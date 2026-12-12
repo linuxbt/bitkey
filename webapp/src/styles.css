@@ -267,15 +267,14 @@ h4 {
 }
 
 .brand-logo {
-  height: 36px;
-  width: 45px;
   filter: none;
 }
 
 .brand-wordmark,
 .standalone-brand-wordmark,
 .not-found-wordmark {
-  background: var(--primary);
+  background: transparent;
+  transform: translateY(0.04em);
 }
 
 .topbar-actions {
@@ -395,8 +394,6 @@ h4 {
 }
 
 .standalone-brand-logo {
-  height: 48px;
-  width: 60px;
   filter: none;
 }
 
@@ -1144,15 +1141,6 @@ textarea {
 
   .standalone-shell {
     max-width: 100%;
-  }
-
-  .standalone-brand-logo {
-    height: 42px;
-    width: 53px;
-  }
-
-  .standalone-brand-wordmark {
-    width: clamp(176px, 58vw, 244px);
   }
 
   .field {
