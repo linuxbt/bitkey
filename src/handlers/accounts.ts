@@ -507,6 +507,7 @@ export async function handleUpdateProfile(request: Request, env: Env, userId: st
   const storage = new StorageService(env.DB);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
+  if (user.status !== 'active') return errorResponse('Account is disabled', 403);
 
   let body: {
     masterPasswordHint?: string | null;

@@ -1,5 +1,6 @@
 import { Env } from './types';
 import { AuthService } from './services/auth';
+import { UserWriteConflictError } from './services/storage-user-repo';
 import { RateLimitService, getClientIdentifier } from './services/ratelimit';
 import { handleCors, errorResponse } from './utils/response';
 import { LIMITS } from './config/limits';
@@ -227,6 +228,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
 
     return errorResponse('Not found', 404);
   } catch (error) {
+    if (error instanceof UserWriteConflictError) return errorResponse(error.message, 409);
     console.error('Request error:', error);
     return errorResponse('Internal server error', 500);
   }

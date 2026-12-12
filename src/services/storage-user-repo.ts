@@ -5,9 +5,18 @@ const USER_SELECT_COLUMNS =
   'id, email, name, master_password_hint, master_password_hash, key, private_key, public_key, ' +
   'kdf_type, kdf_iterations, kdf_memory, kdf_parallelism, security_stamp, role, status, verify_devices, ' +
   'totp_secret, totp_recovery_code, yubikey_key1, yubikey_key2, yubikey_key3, yubikey_key4, yubikey_key5, yubikey_nfc, api_key, user_key_id, created_at, updated_at';
+const USER_WRITE_COLUMNS = USER_SELECT_COLUMNS.split(', ').filter(column => column !== 'user_key_id');
+const userSnapshots = new WeakMap<User, unknown[]>();
+
+export class UserWriteConflictError extends Error {
+  constructor() {
+    super('Account changed; sign in again and retry');
+    this.name = 'UserWriteConflictError';
+  }
+}
 
 function mapUserRow(row: any): User {
-  return {
+  const user: User = {
     id: row.id,
     email: row.email,
     name: row.name,
@@ -37,6 +46,8 @@ function mapUserRow(row: any): User {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+  userSnapshots.set(user, USER_WRITE_COLUMNS.map(column => row[column] ?? null));
+  return user;
 }
 
 export async function getUser(db: D1Database, email: string): Promise<User | null> {
@@ -70,18 +81,9 @@ export async function getAllUsers(db: D1Database): Promise<User[]> {
 }
 
 export async function saveUser(db: D1Database, safeBind: SafeBind, user: User): Promise<void> {
-  const email = user.email.toLowerCase();
-  const stmt = db.prepare(
-    'INSERT INTO users(id, email, name, master_password_hint, master_password_hash, key, private_key, public_key, kdf_type, kdf_iterations, kdf_memory, kdf_parallelism, security_stamp, role, status, verify_devices, totp_secret, totp_recovery_code, yubikey_key1, yubikey_key2, yubikey_key3, yubikey_key4, yubikey_key5, yubikey_nfc, api_key, created_at, updated_at) ' +
-    'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
-    'ON CONFLICT(id) DO UPDATE SET ' +
-    'email=excluded.email, name=excluded.name, master_password_hint=excluded.master_password_hint, master_password_hash=excluded.master_password_hash, key=excluded.key, private_key=excluded.private_key, public_key=excluded.public_key, ' +
-    'kdf_type=excluded.kdf_type, kdf_iterations=excluded.kdf_iterations, kdf_memory=excluded.kdf_memory, kdf_parallelism=excluded.kdf_parallelism, security_stamp=excluded.security_stamp, role=excluded.role, status=excluded.status, verify_devices=excluded.verify_devices, totp_secret=excluded.totp_secret, totp_recovery_code=excluded.totp_recovery_code, yubikey_key1=excluded.yubikey_key1, yubikey_key2=excluded.yubikey_key2, yubikey_key3=excluded.yubikey_key3, yubikey_key4=excluded.yubikey_key4, yubikey_key5=excluded.yubikey_key5, yubikey_nfc=excluded.yubikey_nfc, api_key=excluded.api_key, updated_at=excluded.updated_at'
-  );
-  await safeBind(
-    stmt,
+  const values = [
     user.id,
-    email,
+    user.email.toLowerCase(),
     user.name,
     user.masterPasswordHint,
     user.masterPasswordHash,
@@ -106,8 +108,27 @@ export async function saveUser(db: D1Database, safeBind: SafeBind, user: User): 
     user.yubikeyNfc ? 1 : 0,
     user.apiKey,
     user.createdAt,
-    user.updatedAt
-  ).run();
+    user.updatedAt,
+  ].map(value => value ?? null);
+  const snapshot = userSnapshots.get(user);
+  if (snapshot) {
+    // Write only changed fields, and compare the original row in the same SQL
+    // statement. No stale request may undo a ban, credential change or deletion.
+    const changed = USER_WRITE_COLUMNS.map((column, index) => ({ column, index }))
+      .filter(({ column, index }) => column !== 'id' && column !== 'created_at' && values[index] !== snapshot[index]);
+    const assignments = changed.length ? changed.map(({ column }) => `${column} = ?`).join(', ') : 'id = id';
+    const predicate = USER_WRITE_COLUMNS.map(column => `${column} IS ?`).join(' AND ');
+    const result = await safeBind(db.prepare(`UPDATE users SET ${assignments} WHERE ${predicate}`),
+      ...changed.map(({ index }) => values[index]), ...snapshot).run();
+    if (!result.meta.changes) throw new UserWriteConflictError();
+  } else {
+    // Objects without a read snapshot may create users, but never overwrite one.
+    const result = await safeBind(db.prepare(
+      `INSERT INTO users(${USER_WRITE_COLUMNS.join(', ')}) VALUES(${values.map(() => '?').join(', ')}) ON CONFLICT(id) DO NOTHING`
+    ), ...values).run();
+    if (!result.meta.changes) throw new UserWriteConflictError();
+  }
+  userSnapshots.set(user, values);
 }
 
 export async function createUser(db: D1Database, safeBind: SafeBind, user: User): Promise<void> {

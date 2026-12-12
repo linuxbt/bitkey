@@ -41,8 +41,12 @@ function createUserRow(apiKey) {
 function createDb(apiKey) {
   const budgets = new DatabaseSync(':memory:');
   budgets.exec('CREATE TABLE rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER, expires_at INTEGER, updated_at INTEGER)');
+  const initialUser = createUserRow(apiKey);
+  const columns = Object.keys(initialUser);
+  budgets.exec(`CREATE TABLE users(${columns.map(column => `${column} ${typeof initialUser[column] === 'number' ? 'INTEGER' : 'TEXT'}${column === 'id' ? ' PRIMARY KEY' : ''}`).join(', ')}, user_key_id TEXT)`);
+  budgets.prepare(`INSERT INTO users(${columns.join(', ')}) VALUES(${columns.map(() => '?').join(', ')})`).run(...Object.values(initialUser));
   const state = {
-    user: createUserRow(apiKey),
+    get user() { return budgets.prepare('SELECT * FROM users').get(); },
     userWrites: 0,
     refreshDeletes: 0,
     auditActions: [],
@@ -57,7 +61,7 @@ function createDb(apiKey) {
         },
         async first() {
           if (sql.includes('rate_limit_buckets')) return budgets.prepare(sql).get(...bindings) ?? null;
-          if (/FROM users WHERE id = \?/i.test(sql)) return { ...state.user };
+          if (/FROM users WHERE id = \?/i.test(sql)) return budgets.prepare(sql).get(...bindings) ?? null;
           return null;
         },
         async all() {
@@ -65,11 +69,9 @@ function createDb(apiKey) {
         },
         async run() {
           if (sql.includes('rate_limit_buckets')) return { meta: { changes: Number(budgets.prepare(sql).run(...bindings).changes) } };
-          if (/INSERT INTO users\(/i.test(sql)) {
+          if (/^(?:INSERT INTO|UPDATE) users\b/i.test(sql)) {
             state.userWrites += 1;
-            state.user.security_stamp = bindings[12];
-            state.user.api_key = bindings[24];
-            state.user.updated_at = bindings[26];
+            return { meta: { changes: Number(budgets.prepare(sql).run(...bindings).changes) } };
           }
           if (/DELETE FROM refresh_tokens/i.test(sql)) state.refreshDeletes += 1;
           if (/INSERT INTO audit_logs/i.test(sql)) state.auditActions.push(bindings[2]);
