@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./NodeWarden.svg" alt="NodeWarden Logo" />
+  <img src="./Bitkey.svg" alt="Bitkey Logo" width="520" />
 </p>
 
 <p align="center">
