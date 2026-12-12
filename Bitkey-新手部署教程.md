@@ -1,0 +1,420 @@
+# Bitkey 新手部署与使用教程
+
+> 适用项目：linuxbt/bitkey。按 2026 年 12 月 12 日的项目配置编写。
+> 默认使用 **Cloudflare Workers + D1 + KV**，不需要为附件存储开通 R2。
+> Cloudflare 页面名称可能变化；请按本文中的英文选项名称寻找对应入口。
+
+## 1. 先了解自己要选什么
+
+Bitkey 是可以自行部署的密码管理服务，兼容 Bitwarden 客户端。部署后既能打开网址使用，也能连接手机、电脑和浏览器扩展。
+
+本文说明两种附件存储方式：
+
+| 项目 | 默认方案：KV | 可选方案：R2 |
+|---|---|---|
+| 适合谁 | 日常保存密码、少量小附件的新手 | 附件较多、需要存储更大文件的用户 |
+| 是否开通 R2 | 不需要 | 需要，按 Cloudflare 提示完成订阅及付款方式设置 |
+| 附件与文件 Send | 存在 KV 中 | 存在 R2 中 |
+| 密码条目、账户等数据 | 仍保存在 D1 中 | 仍保存在 D1 中 |
+| 文件大小 | KV 单个值最高 25 MiB；文件加密等开销也占空间，请留余量 | 项目默认附件/Send 文件上限为 100 MiB，还受上传路径和平台限制 |
+| 默认部署命令 | npm run deploy | 按第 7 节修改配置后，仍可用 npm run deploy |
+
+**建议第一次部署先选 KV，完成登录与同步验证再使用。**
+
+KV 和 R2 都不是无限免费。KV 免费计划目前有每天 100,000 次读取、1,000 次写入和 1 GB 存储等额度；Workers、D1 也有各自额度。大量导入、附件或备份操作可能增加消耗。额度与价格以 Cloudflare 官方页面为准。
+
+## 2. 部署前准备
+
+准备好：
+
+1. 一个 GitHub 账号。
+2. 一个 Cloudflare 账号。
+3. 一个浏览器。
+4. 一份用于保存部署信息的安全记录，记录 Worker 名称、资源 ID、网址和 JWT_SECRET。
+
+默认 KV 路线主要在网页操作，不需要先安装 Git、Node.js，也不用上传 node_modules。
+
+### 2.1 本文使用的名称
+
+| 项目 | 默认名称/值 | 含义 |
+|---|---|---|
+| Worker | bitkey | 网站对应的运行服务 |
+| D1 数据库 | bitkey-db | 保存账户、密码条目等数据 |
+| KV 命名空间 | bitkey | 保存附件和文件 Send |
+| KV 绑定名 | ATTACHMENTS_KV | 程序读取 KV 的固定名称 |
+| D1 绑定名 | DB | 程序读取数据库的固定名称 |
+| 可选 R2 存储桶 | bitkey-attachments | 选择 R2 时使用 |
+| R2 绑定名 | ATTACHMENTS | 程序读取 R2 的固定名称 |
+
+**资源名称和绑定名是两回事。** 新手建议直接使用默认名称；DB、ATTACHMENTS_KV、ATTACHMENTS 这些绑定名不能随意改。
+
+Cloudflare 项目名应与 Wrangler 配置里的 name 一致。若改 Worker 名称，请同步修改仓库根目录的 wrangler.toml 和 wrangler.kv.toml，并检查相应资源名。
+
+## 3. 入口一：使用“一键部署”
+
+1. 打开项目仓库：<https://github.com/linuxbt/bitkey>。
+2. 点击 README 顶部的“一键部署”或“Deploy to Cloudflare”。
+3. 登录 Cloudflare，按向导授权 GitHub，选择代码保存的位置。
+4. 如果向导提供创建自己仓库的选项，建议创建到自己的 GitHub 账号下。
+5. 项目名使用 bitkey。
+6. 如出现资源选择，D1 创建/选择 bitkey-db；KV 创建/选择 bitkey。
+7. 本文默认 KV 路线不需要选择 R2。如果页面仍强制要求 R2，请核对是否导入了当前 Bitkey 仓库，而不是旧版本或原 NodeWarden 模板。
+8. 构建配置按下面填写，然后部署。
+
+| 选项 | 填写内容 |
+|---|---|
+| Build command（构建命令） | npm run build |
+| Deploy command（部署命令） | npm run deploy |
+| Root directory（根目录） | / |
+| Production branch（生产分支） | main |
+| Enable Preview builds（预览构建） | 新手先关闭 |
+| Protect with Cloudflare Access | 普通客户端接入场景先关闭，避免额外登录页面挡住 API |
+
+**注意部署命令：** Cloudflare 页面可能默认显示 npx wrangler deploy。这与 npm run deploy 不同。为了执行项目自带的 KV 查找/创建脚本，请手动改为 **npm run deploy**。
+
+当前项目中 npm run deploy 会执行 npm run deploy:kv，因此填写这两个命令都能走 KV 路线。
+
+向导未显示全部配置时，创建后到 Worker → Settings → Builds 检查。构建成功后，继续第 5 节配置运行时密钥。
+
+> “一键部署”表示有引导入口，不表示免除账号授权、资源选择或密钥配置。
+
+## 4. 入口二：连接自己 GitHub 账号下的仓库
+
+这条路线更方便自己保留修改、查看提交和持续更新。与上一节二选一，不用重复创建 Worker。
+
+### 4.1 Fork 项目
+
+1. 打开 <https://github.com/linuxbt/bitkey>。
+2. 点击右上角 Fork。
+3. Owner 选择自己的 GitHub 账号，创建仓库。
+4. 后续 Cloudflare 连接自己的这个仓库。
+
+### 4.2 在 Cloudflare 创建并连接
+
+1. Cloudflare → Workers & Pages → Create application（创建应用）。
+2. 选择创建 Worker，并通过 GitHub 导入仓库；不要创建 Pages 项目。
+3. 按提示安装/授权 Cloudflare 的 GitHub 应用。
+4. 在仓库授权范围中允许访问刚 Fork 的仓库。
+5. 选中仓库，使用第 3 节的构建配置。
+6. 创建/选择 D1、KV 资源并部署。
+
+如果仓库列表为空，先检查 GitHub 应用是否被允许访问该仓库，而不是反复创建项目。
+
+### 4.3 已经有 Worker，如何连接仓库
+
+1. Workers & Pages → 现有 bitkey → Settings → Builds。
+2. 在 Git repository 区域点击 Connect，选择自己的仓库。
+3. Production branch 选择 main。
+4. **Disable builds 保持关闭**，意思是不要禁用构建。
+5. Build command 填 npm run build。
+6. Deploy command 填 npm run deploy。
+7. Root directory 填 /。
+8. 保存配置。
+
+如果顶部出现 This project is disconnected from your Git account，说明授权连接存在问题。点击 Manage 检查 GitHub 应用及仓库权限，按提示恢复连接。保留原来的 Worker、D1 和 KV，不必删掉重建。
+
+## 5. 配置 JWT_SECRET 并完成首次登录
+
+### 5.1 添加运行时 Secret
+
+1. 打开 Cloudflare → Workers & Pages → bitkey。
+2. Settings → Variables and Secrets。
+3. 添加变量，类型选择 **Secret**。
+4. 名称填写 **JWT_SECRET**。
+5. 值填写自己生成的、至少 32 字符的强随机字符串，建议使用 64 字符的随机十六进制值。
+6. 保存，并按页面提示部署/应用配置，使其生效。
+
+这是 **Worker 运行时** 的 Secret，不是 Settings → Builds 中的构建变量。
+
+如果你有 Windows PowerShell，可在自己的电脑运行以下命令生成随机值，然后复制结果到 Secret 中：
+
+~~~powershell
+$secretBytes = New-Object byte[] 32
+$secretRng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+try {
+    $secretRng.GetBytes($secretBytes)
+    -join ($secretBytes | ForEach-Object { $_.ToString('x2') })
+} finally {
+    $secretRng.Dispose()
+}
+~~~
+
+不要把真实密钥写入公开仓库、截图、聊天记录或 README。请安全保存它；正常更新代码不需要更换。随意更换会使已有令牌失效，也可能影响已加密保存的备份连接配置。
+
+### 5.2 检查绑定
+
+在 Worker → Bindings 中检查：
+
+| 绑定 | 类型 | 默认指向 |
+|---|---|---|
+| DB | D1 | bitkey-db |
+| ATTACHMENTS_KV | KV | bitkey |
+| NOTIFICATIONS_HUB | Durable Object | 项目自动部署的 NotificationsHub |
+| BACKUP_TRANSFER_RUNNER | Durable Object | 项目自动部署的 BackupTransferRunner |
+| ASSETS | 静态资源 | 项目构建产物 |
+
+后面三项由部署配置处理，不需要自己建立同名 KV 或存储桶。项目首次处理请求会自动初始化数据库结构，不需要手动上传 SQL。
+
+已有资源的情况下，确认绑定指向原来的资源。**不要为了消除错误而删除数据库或创建空数据库替换原数据库。**
+
+### 5.3 注册管理员
+
+1. 在 Worker 的 Overview 或 Domains 中找到 HTTPS 访问地址。
+2. 打开网址，选择注册。
+3. 填写邮箱、主密码等信息并完成注册。
+4. 登录后确认可以创建、保存、再次打开一个测试条目。
+
+**空数据库的第一个注册账户成为管理员。** 部署好后应立即由自己完成首次注册，再把网址分享给其他人。后续用户需要管理员提供的邀请码。
+
+主密码用于解密保险库，请自己牢记。不要把“服务器密钥 JWT_SECRET”和“账户主密码”当成同一个东西。
+
+### 5.4 可选：绑定自己的域名
+
+在 Worker → Settings → Domains & Routes 添加 Custom Domain，按 Cloudflare 页面提示选择自己有权限管理的域名。
+
+使用生效后的 HTTPS 地址。默认 workers.dev 地址在部分网络环境可能访问不稳定；已经有域名的用户可优先使用自定义域名。
+
+## 6. 两种连接使用方式
+
+### 6.1 方式一：浏览器直接使用
+
+打开部署后的 HTTPS 网站，使用刚注册的账户登录即可。
+
+例如：
+
+~~~text
+https://vault.example.com
+~~~
+
+可在支持的浏览器中按“安装应用/添加到主屏幕”将网页作为应用使用。网站配置更新后，如果安装的旧应用仍显示旧界面，先确认部署版本，再尝试关闭后重新打开。
+
+### 6.2 方式二：Bitwarden 客户端连接自建服务
+
+适用于 Bitwarden 浏览器扩展、手机 App 和桌面客户端。不同版本的入口名称可能略有差异。
+
+1. 安装官方 Bitwarden 客户端。
+2. 在登录前找到“服务器”“登录到”或服务器环境选择。
+3. 选择 **Self-hosted / 自托管**。
+4. Server URL 填 Bitkey 的 HTTPS 根地址。
+5. 保存服务器设置。
+6. 使用在 **自己的 Bitkey 网站注册** 的邮箱和主密码登录。
+7. 创建测试条目，并在网页与客户端分别同步，确认两边一致。
+
+示例：
+
+~~~text
+https://vault.example.com
+~~~
+
+不要填 GitHub 仓库地址、Cloudflare 控制台地址，也不要自行追加 /login、/vault 或 /api。一般只设置 Server URL，其他高级接口地址留给客户端根据根地址生成。
+
+Bitwarden 官方云上的账户与自建 Bitkey 的账户分别保存。两边即使填写相同邮箱，也不是同一个保险库。
+
+需要邀请码时，先到 Bitkey 网页完成注册，再返回客户端登录。
+
+## 7. 可选：改用 R2 存储附件
+
+**不使用 R2 的用户跳过本节。** 当前项目默认没有 R2 配置，不存在 npm run deploy:r2 命令，也没有随仓库提供 wrangler.r2.toml。
+
+下面采用最容易持续维护的方式：保留默认部署命令，在现有配置中加入 R2 绑定。
+
+### 7.1 先确认是否已经有文件
+
+- 新实例、还没有附件和文件 Send：可以按下面步骤配置 R2。
+- 已经使用 KV 保存文件：先阅读第 7.5 节，完成备份与迁移计划，再切换。
+
+### 7.2 开通 R2 并创建存储桶
+
+1. 登录 Cloudflare，选择部署 Worker 的同一个账号。
+2. 左侧 Storage & databases → R2 / R2 Object Storage → Overview。
+3. 如果要求开通 R2，按页面提示完成订阅和付款方式设置。
+4. 点击 Create bucket。
+5. 名称填 **bitkey-attachments**。
+6. 按页面选择存储位置；没有特定需求可采用默认位置，存储类别选择 Standard。
+7. 创建存储桶。
+
+存储桶保持私有，不要启用公开访问、r2.dev 公开地址或公开自定义域名。附件由 Bitkey Worker 的接口读取，无需把桶公开给互联网。
+
+本部署使用 Worker 原生 R2 绑定，不需要为它生成 S3 Access Key 或把 S3 密钥填入代码。
+
+R2 有免费额度，但不代表无限免费；开通前请查看定价和账单设置。
+
+### 7.3 修改自己仓库中的两个配置文件
+
+在自己 GitHub 仓库中打开根目录的 **wrangler.kv.toml**，点击编辑，在文件末尾新增：
+
+~~~toml
+[[r2_buckets]]
+binding = "ATTACHMENTS"
+bucket_name = "bitkey-attachments"
+~~~
+
+然后对根目录的 **wrangler.toml** 做同样修改。
+
+注意：
+
+- 不要把这段写进已有 [[kv_namespaces]] 块内部；作为新的独立块追加即可。
+- 不要重复添加第二个相同的 ATTACHMENTS 绑定。
+- 如果使用自定义桶名，bucket_name 必须与实际创建的桶名一致。
+- DB 和原有 Durable Object 配置保持不变。
+- 两个文件都修改，是为了让默认脚本和直接读取 wrangler.toml 的部署路径配置一致。
+
+### 7.4 提交配置并部署
+
+将修改提交到自己的 main 分支。Cloudflare 构建设置仍为：
+
+~~~text
+Build command: npm run build
+Deploy command: npm run deploy
+~~~
+
+该命令虽然经过 deploy:kv 脚本，但最终读取的是你修改后的 wrangler.kv.toml，新增的 R2 绑定也会一起部署。
+
+可以保留 ATTACHMENTS_KV：脚本仍会查找/创建 KV，但代码在两者同时绑定时优先使用 R2。此时新文件写入 R2，文件读取也优先且只从 R2 获取。
+
+部署成功后：
+
+1. Worker → Bindings，确认 ATTACHMENTS 类型为 R2，指向 bitkey-attachments。
+2. 在 Bitkey 新建一个测试条目，上传小附件。
+3. 下载并打开该附件。
+4. 回到 R2 存储桶，确认出现对象。
+5. 如使用文件 Send，也测试一次上传、分享链接和下载。
+
+**不要只在控制台手动添加 R2 然后忽略仓库配置。** 后续代码部署以配置文件为依据，必须把绑定纳入自己的仓库才能持续维护。
+
+### 7.5 已经有 KV 文件，切换前怎么处理
+
+当前实现不会在 R2 找不到文件时继续回退到 KV，也不会自动迁移文件。只加 R2 绑定就切换，旧 KV 文件可能出现“找不到”或下载失败。
+
+已有数据的新手，建议保持 KV，等有明确的迁移方案再换。确实需要切换时：
+
+1. 先保存能够恢复的完整备份，确认是否包含附件和 Send 文件。只有密码条目的 JSON/CSV 不能替代附件备份。
+2. 暂停新增、修改和删除附件/文件 Send，避免迁移过程中产生不同版本。
+3. 把 KV 中的文件原始字节复制到 R2，**对象键名保持完全一致**，并正确处理原 KV 元数据。不要把解密后的文件直接替换原加密对象。
+4. 核对文件数量、大小及代表性文件，再发布含 R2 绑定的版本。
+5. 分别验证旧附件、旧文件 Send 和新上传文件。
+6. 验证和恢复演练完成前保留原 KV，不要立即清空。
+
+本文不提供一键迁移脚本。不要在没有核验备份的情况下，直接对正在使用的保险库试切换。
+
+同理，R2 再换回 KV 也不会自动搬文件；大于 KV 限制的文件不能原样迁入 KV。
+
+## 8. 后续更新：推送后自动部署
+
+### 8.1 先检查自动构建配置
+
+Worker → Settings → Builds：
+
+- 仓库是自己的正确仓库。
+- Production branch 为 main。
+- Disable builds 为关闭。
+- Build command 为 npm run build。
+- Deploy command 为 npm run deploy。
+- 没有 Git 账号连接断开的提示。
+
+部署后的项目使用的是自己仓库的代码。上游 Bitkey 更新，不会自动变成自己 Fork 的更新；需要在 GitHub 检查 Sync fork，并先审查差异。若自己改过 R2 配置，更新时保留这些改动。
+
+### 8.2 如何确认触发
+
+1. 提交或推送修改到 main。
+2. Cloudflare → bitkey → Deployments。
+3. 找构建历史，必要时点击 View build history。
+4. 核对最新提交的说明和提交号。
+5. 等待构建及部署成功，再打开网址检查。
+
+Queued 表示排队，Building 表示构建，Deploying 表示发布。没有对应提交的新记录，就不能认定已经触发。
+
+连接仓库前已经推送过的代码，不要依赖恢复连接自动补跑。如果没有新构建记录，可在本地克隆仓库后用空提交触发：
+
+~~~powershell
+# 先进入你实际克隆的项目文件夹
+cd D:\你的项目目录\bitkey
+git commit --allow-empty -m "Trigger Cloudflare deployment"
+git push origin main
+~~~
+
+不要直接复制示例目录，先换成自己的真实路径。部署失败时查看日志，不要反复删除 Worker、数据库或存储资源。
+
+## 9. 防止后续部署连错数据
+
+初次部署成功后，可在 Cloudflare 中记录 D1 Database ID 和 KV Namespace ID，并在自己的两个 Wrangler 配置中显式固定：
+
+~~~toml
+[[d1_databases]]
+binding = "DB"
+database_name = "bitkey-db"
+database_id = "替换为你现有数据库的真实ID"
+
+[[kv_namespaces]]
+binding = "ATTACHMENTS_KV"
+id = "替换为你现有KV命名空间的真实ID"
+~~~
+
+这是修改原来的对应块，不是再追加一套重复绑定。两个文件都保持一致。资源 ID 是定位资源的标识，不能代替账号授权；真实 JWT_SECRET、API Token、密码则必须保密。
+
+发布前检查 ID 对应的确实是当前在用的数据，避免误指向空实例。已有 ID 时项目 KV 脚本直接使用它，不会再根据名称选择资源。
+
+## 10. 常见问题
+
+### 一直提示 JWT_SECRET 缺失
+
+检查是否添加到了 Worker 运行时 Variables and Secrets，并选择 Secret。不要只加到 Build variables。保存后应用/部署配置。
+
+### R2 bucket not found / code 10085
+
+桶不存在、账号不一致或 bucket_name 拼写不一致。默认 KV 用户应检查是否误加了 R2 绑定；选择 R2 的用户先创建对应桶，再部署。
+
+### 部署日志出现 KV 命名空间重复 / code 10014
+
+先确认部署命令使用 npm run deploy 或 npm run deploy:kv，而不是绕过项目脚本。已有 KV 时，核对命名空间名称、所属账号和 ID；必要时按第 9 节固定正确 ID。
+
+### 构建报 Node 版本不符合要求
+
+仓库 package.json 的 engines 是实际依据。当前可选择 Node 24.22.1 或兼容的后续 24.x 版本；不要使用更低的 24.x。Cloudflare 支持构建环境版本配置，可按其界面/文档设置 NODE_VERSION 后重新构建。不要为了消除提示把 engines 随意删掉。
+
+### 推送了，Cloudflare 没更新
+
+检查 GitHub 是否真有新提交、连接是否正常、生产分支是否为 main、Disable builds 是否关闭，以及构建历史是否出现对应提交。只改本地文件没有 push，不会触发云端部署。
+
+### 部署成功，但浏览器仍是旧 Logo 或旧页面
+
+先核对当前生效部署是否对应最新提交，再尝试 Ctrl + F5 或无痕窗口。安装为应用/PWA 的用户可先关闭后重新打开。不要一开始就清除全部站点数据，因为其中可能有离线数据；确认在线可登录及同步后再排查缓存。
+
+### 后续注册为什么要求邀请码
+
+只有空数据库的第一个账户直接成为管理员，后续注册需要邀请码。重新部署 Worker 不会清空数据库，所以不会重新获得“首个用户”状态。
+
+### GitHub 提示 main 分支未保护
+
+它不是部署错误。个人维护可设置保护 main 的规则，启用限制删除和禁止强制推送；不强制 PR 的情况下仍可正常推送更新。
+
+### node_modules、.git、.wrangler 要上传吗
+
+- node_modules：不上传，由构建环境安装依赖。
+- .git：不用通过网页上传，它是本地 Git 元数据。
+- .wrangler：不上传，是本地运行状态。
+- .github、.gitignore 等：可能是项目必须文件，不能因为以点开头就全部删除。
+- 密钥文件、.env、真实备份与数据库文件：不要上传到公开仓库。
+
+## 11. 日常使用建议
+
+- 首次部署后立即注册管理员，并启用可用的两步验证，安全保存恢复码。
+- 定期备份，并实际测试恢复。不要把“Cloudflare 有数据”和“自己有可恢复备份”混为一谈。
+- 新账户默认 KDF 为 PBKDF2-SHA256、600,000 次。可在设置中切换 Argon2id 或调整参数，先保证备份可恢复，并考虑最慢设备的性能。
+- 修改 KDF、主密码或两步验证后，按提示重新登录各客户端。
+- 不要向陌生人提供主密码、JWT_SECRET、Cloudflare API Token 或浏览器完整登录令牌。
+- 使用公共仓库时，发布教程和配置示例即可，真实敏感值只放运行时 Secret 或自己的安全记录中。
+
+## 12. 官方参考资料
+
+以下链接用于核对平台界面、额度和客户端入口；Bitkey 项目行为以当前仓库代码为准。
+
+- Bitkey 仓库：<https://github.com/linuxbt/bitkey>
+- Cloudflare Workers 自动构建：<https://developers.cloudflare.com/workers/ci-cd/builds/>
+- Workers 构建配置：<https://developers.cloudflare.com/workers/ci-cd/builds/configuration/>
+- Workers 构建环境：<https://developers.cloudflare.com/workers/ci-cd/builds/build-image/>
+- R2 开通说明：<https://developers.cloudflare.com/r2/get-started/>
+- R2 Worker 绑定：<https://developers.cloudflare.com/r2/api/workers/workers-api-usage/>
+- R2 定价：<https://developers.cloudflare.com/r2/pricing/>
+- KV 限制：<https://developers.cloudflare.com/kv/platform/limits/>
+- Bitwarden 自托管客户端连接：<https://bitwarden.com/help/change-client-environment/>

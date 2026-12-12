@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://workers.cloudflare.com/"><img src="https://img.shields.io/badge/Powered%20by-Cloudflare-F38020?logo=cloudflare&logoColor=white" alt="Powered by Cloudflare" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-LGPL--3.0-2ea44f" alt="License: LGPL-3.0" /></a>
-  <a href="https://github.com/shuaiplus/NodeWarden/releases/latest"><img src="https://img.shields.io/github/v/release/shuaiplus/NodeWarden?display_name=tag" alt="Latest Release" /></a>
+  <a href="https://github.com/shuaiplus/NodeWarden/releases/latest"><img src="https://img.shields.io/github/v/release/shuaiplus/NodeWarden?display_name=tag" alt="Upstream NodeWarden release" /></a>
 
 </p>
 
@@ -30,13 +30,55 @@
 
 > **免责声明**  
 > 本项目仅供学习与交流使用，请定期备份你的密码库。  
-> 本项目与 Bitwarden 官方无关，请不要向 Bitwarden 官方反馈 NodeWarden 的问题。
+> Bitkey 是 NodeWarden 的独立分支，与 Bitwarden 官方无关。Bitkey 的问题请反馈到本仓库，不要向 Bitwarden 或上游 NodeWarden 团队提交本分支的问题。
+
+---
+
+## 关于 Bitkey：与上游 NodeWarden 的区别
+
+Bitkey 基于 [shuaiplus/NodeWarden](https://github.com/shuaiplus/NodeWarden) 开发，在保留上游功能的基础上，整合安全修复、调整部署默认值并完善使用体验。原项目作者、贡献者及 LGPL-3.0 开源协议继续保留。
+
+以下说明针对本分支已整合的上游代码与当前实现，**不是对上游最新版本的实时漏洞判断**。网页密码库、TOTP、Passkey、实时同步、备份中心等基础能力来自上游；这里列出的是本分支的调整和加固，不将它们全部视为新增功能。
+
+### 功能与部署完善
+
+| 项目 | Bitkey 的调整 |
+|---|---|
+| 默认存储 | 默认使用 D1 + KV；`npm run deploy` 自动进入 KV 部署流程，无需先开通 R2。需要 R2 时按教程添加绑定。 |
+| 重复部署 | 部署脚本查找并复用匹配项目名称的 KV；配置已固定 ID 时直接使用该 ID，减少重复创建命名空间的问题。 |
+| 部署名称 | 默认 Worker 为 `bitkey`、D1 为 `bitkey-db`、KV 命名空间为 `bitkey`。 |
+| KDF 设置 | 网页端支持 PBKDF2-SHA256 / Argon2id 切换及参数修改，并完善 Argon2id 登录、离线解锁和主密码修改流程。新账户默认仍为 PBKDF2-SHA256、600,000 次。 |
+| 品牌与界面 | 登录页、后台、404 页、浏览器/PWA 图标和 README 使用 Bitkey 品牌；调整图标比例、文字对齐并修复旧蒙版样式残留。 |
+| 使用文档 | 增加一键部署入口和[新手部署教程](./Bitkey-新手部署教程.md)，覆盖 KV、R2、客户端连接及自动更新。教程目前为中文。 |
+
+### 已实施的安全优化
+
+- **减少公开信息泄露**：登录页不再提供主密码提示；公开 Send 响应不返回创建者邮箱。这里不是仅依赖可伪造的 Origin/Referer 请求头限制访问。
+- **Send 密码存储加固**：客户端提交的密码哈希经随机盐和服务端 KDF 二次处理后保存；旧记录通过读取和可续跑后台任务迁移。Send 密码修改后，已有访问及下载令牌失效。
+- **共享、原子化的请求限流**：请求额度使用跨 Cloudflare 节点共享的 D1 原子计数；导入请求保留独立且有限的额度，不能靠导入请求头无限跳过限流。
+- **敏感操作防猜测**：需要主密码验证的敏感操作使用共享的账号失败额度，当前为每 2 分钟固定窗口最多 10 次，校验成功后重置。
+- **令牌与设备信任撤销**：修改主密码、相关两步验证/Passkey 设置时撤销记住设备的令牌；封禁账户会轮换安全戳并撤销刷新令牌和设备信任，避免解封后旧令牌恢复有效。
+- **内部身份参数隔离**：剥离客户端提交的内部设备身份请求头和通知路由参数，仅由已验证的身份重新设置内部值。
+- **校验与异常处理**：TOTP 令牌签名、登录请求访问码等敏感校验采用常量时间比较，拒绝空访问码；身份接口的畸形请求返回 400，避免作为未处理异常返回 500。
+- **下载与浏览器防护**：清理危险/畸形下载 MIME 类型，增加 `nosniff`；HTTPS 响应增加 HSTS，不强制覆盖子域名。生产页面禁止内联脚本，保留界面需要的内联样式；令牌接口要求 HTTPS，并限制不安全的自定义 WebAuthn 来源。
+- **凭据表单清理**：成功登录、锁定和退出时清理相关邮箱、明文密码及验证表单状态；进入两步验证阶段后清理明文密码。浏览器密码管理器自行保存/回填的内容属于浏览器行为，不等同于应用保留表单状态。
+- **回归验证**：增加安全修复、安全加固、KDF、表单清理等回归测试，并保留现有审计脚本。测试覆盖可重复验证的行为，不能替代生产环境检查或保证没有漏洞。
+
+### 使用前需要了解的边界
+
+- 预登录必须提供真实 KDF 参数，自定义 KDF 账户的存在性无法彻底隐藏。
+- 空数据库的第一个注册用户仍自动成为管理员；请在分享新实例地址前完成首次注册。
+- 刷新令牌有设备、安全戳撤销和绝对有效期，但目前未启用轮换。
+- Send 旧记录迁移完成前，未转换的数据仍有旧存储格式风险；已经泄露或下载的历史备份无法追溯修复。
+- D1 限流增加写入和延迟；请监控配额。KV 与 R2 均受平台额度约束，切换存储不会自动搬迁旧附件。
+
+这些改动降低已识别的风险，不代表“零安全隐患”，也不改变定期备份、验证恢复及保护主密码的必要性。
 
 ---
 
 ## 与 Bitwarden 官方服务端能力对比
 
-| 能力 | Bitwarden免费版 | NodeWarden | 说明 |
+| 能力 | Bitwarden免费版 | Bitkey | 说明 |
 |---|---|---|---|
 | 网页密码库 | ✅ | ✅ | **原创Web Vault界面** |
 | TOTP | ❌ | ✅ | 包括 `steam://` 支持 |
@@ -77,14 +119,14 @@ PBKDF2 可设置 100,000–2,000,000 次；Argon2id 可设置 2–10 次、16–
 
 ## 可视化快速部署
 
-1. Fork NodeWarden 仓库到自己的 GitHub 账号
+1. Fork [Bitkey 仓库](https://github.com/linuxbt/bitkey)到自己的 GitHub 账号
 2. 进入 [Cloudflare Workers & Pages](https://dash.cloudflare.com/?to=/:account/workers-and-pages/create)
 3. 选择 Continue with GitHub 并选择你的仓库
 4. 构建命令填 `npm run build`，部署命令填 `npm run deploy`
-- 如果你打算用 KV 模式，把部署命令改成 `npm run deploy:kv`
+   - 默认使用 KV；`npm run deploy:kv` 是等效命令。需要 R2 时请参考新手教程。
 5. 等部署完成后，打开生成的 Workers 域名
 
-- Workers 默认域名在部分网络环境不可直连。如需自定义域名，到 [Workers 设置](https://dash.cloudflare.com/?to=/:account/workers/services/view/nodewarden/production/settings)里添加。
+- Workers 默认域名在部分网络环境不可直连。如需自定义域名，到 [Workers 设置](https://dash.cloudflare.com/?to=/:account/workers/services/view/bitkey/production/settings)里添加。
 
 - 页面提示缺少 `JWT_SECRET` 时，到 Workers 设置里添加 Secret。正式环境至少使用 32 个字符以上的随机字符串，不要使用临时值或示例值。
 
@@ -99,10 +141,10 @@ PBKDF2 可设置 100,000–2,000,000 次；Argon2id 可设置 2–10 次、16–
 
 
 > [!TIP] 
-> 默认R2与可选KV的区别：
+> 默认 KV 与可选 R2 的区别（配置与迁移步骤见新手教程）：
 >   | 储存 | 是否需绑卡 | 单个附件/Send文件上限 | 免费额度 |
 >   |---|---|---|---|
->   | R2 | 需要 | 100 MB（软限制可更改） | 10 GB |
+>   | R2 | 需要 | 100 MiB（项目默认值，仍受平台限制） | 10 GB |
 >   | KV | 不需要 | 25 MiB（Cloudflare限制） | 1 GB |
 
 
@@ -133,16 +175,16 @@ PBKDF2 可设置 100,000–2,000,000 次；Argon2id 可设置 2–10 次、16–
 ## CLI 部署
 
 ```powershell
-git clone https://github.com/shuaiplus/NodeWarden.git
-cd NodeWarden
+git clone https://github.com/linuxbt/bitkey.git
+cd bitkey
 
-npm install
+npm ci
 npx wrangler login
 
-# 默认：R2 模式
+# 默认：KV 模式
 npm run deploy
 
-# 可选：KV 模式
+# 等效的显式 KV 命令
 npm run deploy:kv
 
 # 本地开发
@@ -161,6 +203,7 @@ LGPL-3.0 License
 
 ## 致谢
 
+- [NodeWarden](https://github.com/shuaiplus/NodeWarden) - 上游项目、原始实现及贡献者
 - [Bitwarden](https://bitwarden.com/) - 原始设计与客户端
 - [Vaultwarden](https://github.com/dani-garcia/vaultwarden) - 服务端实现参考
 - [Cloudflare Workers](https://workers.cloudflare.com/) - 无服务器平台

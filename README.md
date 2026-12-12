@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://workers.cloudflare.com/"><img src="https://img.shields.io/badge/Powered%20by-Cloudflare-F38020?logo=cloudflare&logoColor=white" alt="Powered by Cloudflare" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-LGPL--3.0-2ea44f" alt="License: LGPL-3.0" /></a>
-  <a href="https://github.com/shuaiplus/NodeWarden/releases/latest"><img src="https://img.shields.io/github/v/release/shuaiplus/NodeWarden?display_name=tag" alt="Latest Release" /></a>
+  <a href="https://github.com/shuaiplus/NodeWarden/releases/latest"><img src="https://img.shields.io/github/v/release/shuaiplus/NodeWarden?display_name=tag" alt="Upstream NodeWarden release" /></a>
 
 </p>
 
@@ -30,13 +30,55 @@
 
 > **Disclaimer**  
 > This project is for learning and discussion purposes only. Please back up your vault regularly.  
-> This project is not affiliated with Bitwarden. Please do not report NodeWarden issues to the official Bitwarden team.
+> Bitkey is an independent fork of NodeWarden and is not affiliated with Bitwarden. Report Bitkey issues to this repository rather than to the Bitwarden or upstream NodeWarden teams.
+
+---
+
+## About Bitkey: differences from upstream NodeWarden
+
+Bitkey is based on [shuaiplus/NodeWarden](https://github.com/shuaiplus/NodeWarden). It retains upstream features while integrating security fixes, changing deployment defaults and improving usability. Upstream authorship, contributor attribution and the LGPL-3.0 license are preserved.
+
+This describes the upstream code integrated into this branch and the current implementation; **it is not a live vulnerability assessment of the latest upstream release**. The web vault, TOTP, Passkeys, push sync and backup center originate upstream. The changes below are branch-specific adjustments and hardening, rather than a claim that all these features are new.
+
+### Feature and deployment improvements
+
+| Area | Changes in Bitkey |
+|---|---|
+| Default storage | D1 + KV by default. `npm run deploy` runs the KV deployment flow without requiring R2 activation. R2 remains available by adding its binding as documented. |
+| Repeated deployments | The deployment script finds and reuses a KV namespace matching the project name, or uses its pinned ID, reducing duplicate namespace creation errors. |
+| Resource names | Defaults: Worker `bitkey`, D1 `bitkey-db`, KV namespace `bitkey`. |
+| KDF settings | Web settings support switching PBKDF2-SHA256 / Argon2id and editing parameters, with Argon2id web login, offline unlock and master password changes. New accounts still default to PBKDF2-SHA256 with 600,000 iterations. |
+| Branding and UI | Bitkey branding across login, authenticated pages, the 404 page, browser/PWA icons and README; refined icon proportions, text alignment and removal of obsolete wordmark mask styling. |
+| Documentation | One-click deployment links and a [beginner deployment guide](./Bitkey-新手部署教程.md) covering KV, R2, client connections and automatic updates. The guide is currently in Chinese. |
+
+### Implemented security improvements
+
+- **Less public information exposure:** the login page no longer provides master-password hints, and public Send responses omit creator emails. This protection does not rely solely on spoofable Origin/Referer headers.
+- **Hardened Send password storage:** client-submitted password hashes receive a random salt and a server-side KDF before storage. Reads and resumable background tasks migrate legacy records. Password changes invalidate existing Send access and download tokens.
+- **Shared, atomic rate limits:** request budgets use atomic D1 counters shared across Cloudflare locations. Imports have a separate finite budget; an import header cannot grant unlimited requests.
+- **Protection against master-password guessing:** sensitive operations requiring master-password verification share an account budget, currently 10 attempts per 2-minute fixed window, reset after successful verification.
+- **Token and device-trust revocation:** master-password and relevant 2FA/Passkey changes revoke remembered-device tokens. Banning rotates the security stamp and revokes refresh tokens and device trust, preventing old tokens from becoming valid again after unbanning.
+- **Internal identity isolation:** client-supplied internal device headers and notification routing parameters are stripped; trusted values are set from verified identity.
+- **Validation and error handling:** sensitive checks including TOTP token signatures and login-request access codes use constant-time comparisons; empty access codes are rejected. Malformed identity requests return 400 instead of unhandled 500 errors.
+- **Download and browser protections:** unsafe or malformed download MIME types are sanitized and `nosniff` is applied. HTTPS responses include HSTS without forcing subdomains. Production pages disallow inline scripts while retaining required inline styles. Token endpoints require HTTPS, and unsafe custom WebAuthn origins are restricted.
+- **Credential form cleanup:** successful login, locking and logout clear relevant email, plaintext password and verification form state; entering 2FA clears plaintext passwords. A browser password manager may independently store or refill credentials; that is distinct from retained application form state.
+- **Regression coverage:** additional security-fix, security-hardening, KDF and auth-form cleanup tests accompany existing audit scripts. Tests verify reproducible behavior, not the absence of all vulnerabilities or production deployment issues.
+
+### Remaining constraints
+
+- Prelogin must return real KDF parameters; account enumeration cannot be fully eliminated for custom KDF accounts.
+- The first registered user in an empty database still becomes administrator. Complete initial registration before sharing the instance URL.
+- Refresh tokens have device/security-stamp revocation and an absolute lifetime, but rotation is not enabled.
+- Unconverted legacy Send records retain the old storage risk until migration completes. Previously leaked or downloaded backups cannot be retroactively protected.
+- D1-backed limits add writes and latency; monitor quotas. KV and R2 have platform limits, and switching storage does not automatically migrate existing files.
+
+These changes reduce identified risks; they do not guarantee zero vulnerabilities or replace regular backups, restore testing and protecting your master password.
 
 ---
 
 ## Feature comparison with the official Bitwarden server
 
-| Feature | Bitwarden Free | NodeWarden | Notes |
+| Feature | Bitwarden Free | Bitkey | Notes |
 |---|---|---|---|
 | Web vault | ✅ | ✅ | **Original Web Vault UI** |
 | TOTP | ❌ | ✅ | Includes `steam://` support |
@@ -77,14 +119,14 @@ PBKDF2 accepts 100,000–2,000,000 iterations. Argon2id accepts 2–10 iteration
 
 ## Visual quick deploy
 
-1. Fork the NodeWarden repository to your GitHub account
+1. Fork the [Bitkey repository](https://github.com/linuxbt/bitkey) to your GitHub account
 2. Open [Cloudflare Workers & Pages](https://dash.cloudflare.com/?to=/:account/workers-and-pages/create)
 3. Choose **Continue with GitHub** and select your fork
 4. Set **build command** to `npm run build` and **deploy command** to `npm run deploy`
-   - For KV mode, change the deploy command to `npm run deploy:kv`
+   - KV is the default; `npm run deploy:kv` is an equivalent command. See the beginner guide for R2 setup.
 5. After deployment finishes, open the generated Workers URL
 
-- The default Workers hostname may be unreachable on some networks. To use a custom domain, add it in [Workers settings](https://dash.cloudflare.com/?to=/:account/workers/services/view/nodewarden/production/settings).
+- The default Workers hostname may be unreachable on some networks. To use a custom domain, add it in [Workers settings](https://dash.cloudflare.com/?to=/:account/workers/services/view/bitkey/production/settings).
 
 - If the site reports a missing `JWT_SECRET`, add it as a **Secret** in Workers settings. In production use a random string of at least 32 characters; do not use temporary or example values.
 
@@ -99,10 +141,10 @@ PBKDF2 accepts 100,000–2,000,000 iterations. Argon2id accepts 2–10 iteration
 
 
 > [!TIP] 
-> Default R2 vs optional KV:
+> Default KV vs optional R2 (see the beginner guide for setup and migration):
 >   | Storage | Card required | Max single attachment / Send file | Free tier |
 >   |---|---|---|---|
->   | R2 | Yes | 100 MB (soft limit, adjustable) | 10 GB |
+>   | R2 | Yes | 100 MiB (project default; platform limits also apply) | 10 GB |
 >   | KV | No | 25 MiB (Cloudflare limit) | 1 GB |
 
 
@@ -135,16 +177,16 @@ PBKDF2 accepts 100,000–2,000,000 iterations. Argon2id accepts 2–10 iteration
 ## CLI deploy
 
 ```powershell
-git clone https://github.com/shuaiplus/NodeWarden.git
-cd NodeWarden
+git clone https://github.com/linuxbt/bitkey.git
+cd bitkey
 
-npm install
+npm ci
 npx wrangler login
 
-# Default: R2 mode
+# Default: KV mode
 npm run deploy
 
-# Optional: KV mode
+# Equivalent explicit KV command
 npm run deploy:kv
 
 # Local development
@@ -163,6 +205,7 @@ LGPL-3.0 License
 
 ## Credits
 
+- [NodeWarden](https://github.com/shuaiplus/NodeWarden) - Upstream project, original implementation and contributors
 - [Bitwarden](https://bitwarden.com/) - Original design and clients
 - [Vaultwarden](https://github.com/dani-garcia/vaultwarden) - Server implementation reference
 - [Cloudflare Workers](https://workers.cloudflare.com/) - Serverless platform
