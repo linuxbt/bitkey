@@ -17,13 +17,13 @@
 }
 
 .brand {
-  @apply inline-flex items-center gap-2 text-[34px] font-extrabold text-ink;
+  @apply inline-flex items-center gap-2 text-[30px] font-extrabold text-ink;
 }
 
 .brand-wordmark {
   @apply block max-w-full font-extrabold leading-none;
   color: #116ff9;
-  font-size: 30px;
+  font-size: inherit;
   letter-spacing: -0.035em;
 }
 
@@ -33,7 +33,9 @@
 }
 
 .brand-logo {
-  @apply h-[42px] w-[53px] object-contain;
+  @apply shrink-0 object-contain;
+  width: 0.9em;
+  height: 0.9em;
   filter: drop-shadow(0 10px 22px rgba(43, 102, 217, 0.22));
 }
 

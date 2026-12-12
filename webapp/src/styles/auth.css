@@ -40,7 +40,7 @@
   box-shadow: none;
 }
 
-.not-found-space {
+  .not-found-space {
   @apply pointer-events-none absolute inset-0 overflow-hidden;
   height: 100%;
   min-height: 100%;
@@ -350,17 +350,20 @@
 
 .not-found-brand {
   @apply inline-flex max-w-full items-center justify-center gap-3.5;
+  font-size: clamp(36px, 6vw, 48px);
 }
 
 .not-found-logo {
-  @apply h-14 w-14 shrink-0 object-contain;
+  @apply shrink-0 object-contain;
+  width: 0.9em;
+  height: 0.9em;
   filter: drop-shadow(0 8px 18px rgba(43, 102, 217, 0.22));
 }
 
 .not-found-wordmark {
   @apply block max-w-full font-extrabold leading-none;
   color: #116ff9;
-  font-size: clamp(36px, 6vw, 48px);
+  font-size: inherit;
   letter-spacing: -0.035em;
 }
 
@@ -399,14 +402,6 @@
 
   .not-found-brand {
     @apply gap-2.5;
-  }
-
-  .not-found-logo {
-    @apply h-12 w-[60px];
-  }
-
-  .not-found-wordmark {
-    width: clamp(170px, 52vw, 230px);
   }
 
   .not-found-space {
@@ -456,6 +451,7 @@
 
 .standalone-brand {
   @apply mb-3 inline-flex items-center gap-3.5;
+  font-size: clamp(36px, 6vw, 48px);
 }
 
 .standalone-brand-outside {
@@ -463,14 +459,16 @@
 }
 
 .standalone-brand-logo {
-  @apply h-14 w-[70px] shrink-0 object-contain;
+  @apply shrink-0 object-contain;
+  width: 0.9em;
+  height: 0.9em;
   filter: drop-shadow(0 8px 18px rgba(43, 102, 217, 0.22));
 }
 
 .standalone-brand-wordmark {
   @apply block max-w-full font-extrabold leading-none;
   color: #116ff9;
-  font-size: clamp(36px, 6vw, 48px);
+  font-size: inherit;
   letter-spacing: -0.035em;
 }
 

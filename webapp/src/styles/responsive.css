@@ -75,10 +75,6 @@
     @apply justify-center;
   }
 
-  .standalone-brand-logo {
-    @apply h-11 w-[55px];
-  }
-
   .auth-card {
     @apply rounded-[18px] px-4 py-5;
   }
@@ -114,7 +110,8 @@
   }
 
   .brand-logo {
-    @apply h-[34px] w-[43px];
+    width: 1em;
+    height: 1em;
   }
 
   .brand-wordmark {
