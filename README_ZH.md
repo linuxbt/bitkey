@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./Bitkey.svg" alt="Bitkey Logo" width="520" />
+  <img src="./Bitkey.svg" alt="Bitkey Logo" width="380" />
 </p>
 
 <p align="center">

@@ -362,7 +362,7 @@
 
 .not-found-wordmark {
   @apply block max-w-full font-extrabold leading-none;
-  color: #116ff9;
+  color: #175ddc;
   font-size: inherit;
   letter-spacing: -0.035em;
 }
@@ -467,7 +467,7 @@
 
 .standalone-brand-wordmark {
   @apply block max-w-full font-extrabold leading-none;
-  color: #116ff9;
+  color: #175ddc;
   font-size: inherit;
   letter-spacing: -0.035em;
 }
