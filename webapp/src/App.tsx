@@ -2089,6 +2089,7 @@ export default function App() {
     onBulkDeleteSends: vaultSendActions.bulkDeleteSends,
     uploadingSendFileName: vaultSendActions.uploadingSendFileName,
     sendUploadPercent: vaultSendActions.sendUploadPercent,
+    onChangeKdf: accountSecurityActions.changeKdfSettings,
     onChangePassword: accountSecurityActions.changePassword,
     onSavePasswordHint: accountSecurityActions.savePasswordHint,
     onEnableTotp: async (secret: string, token: string, masterPassword: string) => {

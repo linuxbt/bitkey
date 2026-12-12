@@ -1,6 +1,7 @@
 import {
   createAuthedFetch,
   deriveLoginHashLocally,
+  deriveLoginHash,
   getAccountPasskeyAssertionOptions,
   getProfile,
   loadProfileSnapshot,
@@ -19,7 +20,7 @@ import {
 import { readInviteCodeFromUrl } from '@/lib/app-support';
 import { t, translateServerError } from '@/lib/i18n';
 import {
-  getOfflineUnlockKdfIterations,
+  getOfflineUnlockKdfConfig,
   hasOfflineUnlockRecord,
   kdfIterationsFromLogin,
   loadOfflineProfileSnapshot,
@@ -490,6 +491,9 @@ export async function completeLogin(
     profile,
     profileKey: profile.key,
     kdfIterations: kdfIterationsFromLogin(token, fallbackKdfIterations),
+    kdfType: token.Kdf ?? 0,
+    kdfMemory: token.KdfMemory ?? null,
+    kdfParallelism: token.KdfParallelism ?? null,
   });
   return {
     session: { ...baseSession, ...keys },
@@ -530,6 +534,9 @@ async function completeLoginWithVaultKeys(
     profile,
     profileKey: profile.key,
     kdfIterations: kdfIterationsFromLogin(token, fallbackKdfIterations),
+    kdfType: token.Kdf ?? 0,
+    kdfMemory: token.KdfMemory ?? null,
+    kdfParallelism: token.KdfParallelism ?? null,
   });
   return {
     session: { ...baseSession, ...keys },
@@ -546,7 +553,7 @@ export async function performPasswordLogin(
   fallbackIterations: number
 ): Promise<PasswordLoginResult> {
   const normalizedEmail = email.trim().toLowerCase();
-  const derived = await deriveLoginHashLocally(normalizedEmail, password, fallbackIterations);
+  const derived = await deriveLoginHash(normalizedEmail, password, fallbackIterations);
   const token = await loginWithPassword(normalizedEmail, derived.hash, { useRememberToken: true });
 
   if ('access_token' in token && token.access_token) {
@@ -635,7 +642,10 @@ export async function completePasskeyPasswordLogin(
   pending: PendingPasskeyPassword,
   password: string
 ): Promise<CompletedLogin> {
-  const derived = await deriveLoginHashLocally(pending.email, password, pending.kdfIterations);
+  const derived = await deriveLoginHashLocally(pending.email, password, {
+    kdfType: pending.token.Kdf ?? 0, kdfIterations: pending.kdfIterations,
+    kdfMemory: pending.token.KdfMemory ?? null, kdfParallelism: pending.token.KdfParallelism ?? null,
+  });
   return completeLogin(pending.token, pending.email, derived.masterKey, pending.kdfIterations, derived.hash);
 }
 
@@ -666,7 +676,7 @@ export async function performRecoverTwoFactorLogin(
   fallbackIterations: number
 ): Promise<RecoverTwoFactorResult> {
   const normalizedEmail = email.trim().toLowerCase();
-  const derived = await deriveLoginHashLocally(normalizedEmail, password, fallbackIterations);
+  const derived = await deriveLoginHash(normalizedEmail, password, fallbackIterations);
   const recovered = await recoverTwoFactor(normalizedEmail, derived.hash, recoveryCode.trim());
   const token = await loginWithPassword(normalizedEmail, derived.hash, { useRememberToken: false });
 
@@ -708,10 +718,18 @@ export async function performUnlock(
   fallbackIterations: number
 ): Promise<PasswordLoginResult> {
   const normalizedEmail = (profile?.email || session.email).trim().toLowerCase();
-  const offlineIterations = getOfflineUnlockKdfIterations(normalizedEmail);
-  const hasOfflineUnlock = !!offlineIterations;
-  const kdfIterations = offlineIterations || fallbackIterations;
-  const derived = await deriveLoginHashLocally(normalizedEmail, password, kdfIterations);
+  const offlineKdf = getOfflineUnlockKdfConfig(normalizedEmail);
+  const hasOfflineUnlock = !!offlineKdf;
+  let derived;
+  if (offlineKdf && browserReportsOffline()) {
+    derived = await deriveLoginHashLocally(normalizedEmail, password, offlineKdf);
+  } else {
+    try { derived = await deriveLoginHash(normalizedEmail, password, fallbackIterations); }
+    catch (error) {
+      if (!offlineKdf) throw error;
+      derived = await deriveLoginHashLocally(normalizedEmail, password, offlineKdf);
+    }
+  }
   const unlockOffline = async (): Promise<PasswordLoginResult> => {
     try {
       const offline = await unlockOfflineVaultWithMasterKey(session, profile, derived.masterKey);

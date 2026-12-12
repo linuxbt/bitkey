@@ -1,5 +1,14 @@
 // Complete Japanese locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const ja: Record<string, string> = {
+  "txt_kdf_settings": "鍵導出（KDF）",
+  "txt_kdf_algorithm": "鍵導出アルゴリズム",
+  "txt_kdf_iterations": "反復回数",
+  "txt_kdf_memory": "メモリ（MiB）",
+  "txt_kdf_parallelism": "並列度",
+  "txt_kdf_help": "KDFを変更すると保管庫の鍵が再暗号化され、すべてのデバイスからログアウトします。値を大きくすると、各デバイスで必要な時間とメモリが増えます。",
+  "txt_kdf_confirm": "すべてのデバイスを同期し、変更後に再ログインが必要なことを理解しました。",
+  "txt_kdf_changed": "KDF設定を更新しました。すべてのデバイスで再ログインしてください。",
+
   "nav_account_settings": "アカウント設定",
   "nav_admin_panel": "管理パネル",
   "nav_log_center": "ログセンター",

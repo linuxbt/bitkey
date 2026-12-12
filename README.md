@@ -55,6 +55,12 @@
 
 ---
 
+## Changing key derivation (KDF)
+
+After signing in to the web vault, open **Account Settings → Master Password → Key derivation (KDF)** to switch between PBKDF2-SHA256 and Argon2id and adjust iterations, memory and parallelism. Sync all devices first. Saving requires the current master password and signs out all devices. Only the existing vault key is rewrapped; vault entries are not re-encrypted.
+
+PBKDF2 accepts 100,000–2,000,000 iterations. Argon2id accepts 2–10 iterations, 16–256 MiB of memory and parallelism of 1–16. Choose settings suitable for the slowest device; higher values increase login and unlock time. New accounts still default to PBKDF2-SHA256 with 600,000 iterations. Argon2id supports web login, offline unlock and master password changes.
+
 ## Tested clients
 
 - ✅ Windows desktop

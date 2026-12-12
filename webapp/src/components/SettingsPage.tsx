@@ -4,6 +4,7 @@ import { copyTextToClipboard } from '@/lib/clipboard';
 import qrcode from 'qrcode-generator';
 import type { AccountPasskeyCredential, Profile, TwoFactorPasskeyCredential, TwoFactorPasskeySettings, YubiKeyOtpSettings } from '@/lib/types';
 import { AVAILABLE_LOCALES, getLocale, setLocale, t, type Locale } from '@/lib/i18n';
+import KdfSettings from '@/components/KdfSettings';
 import ConfirmDialog from '@/components/ConfirmDialog';
 
 interface SettingsPageProps {
@@ -16,6 +17,7 @@ interface SettingsPageProps {
   sessionTimeoutAction: 'lock' | 'logout';
   onThemePreferenceChange: (preference: ThemePreference) => void;
   onVerifyMasterPassword: (email: string, password: string) => Promise<void>;
+  onChangeKdf: (password: string, kdf: import('@/lib/api/auth').PreloginKdfConfig) => Promise<void>;
   onChangePassword: (currentPassword: string, nextPassword: string, nextPassword2: string) => Promise<void>;
   onSavePasswordHint: (masterPasswordHint: string) => Promise<void>;
   onEnableTotp: (secret: string, token: string, masterPassword: string) => Promise<void>;
@@ -628,6 +630,7 @@ export default function SettingsPage(props: SettingsPageProps) {
 
           {activeSection === 'masterPassword' && (
             <div className="settings-section-stack">
+              <KdfSettings email={props.profile.email} onSave={props.onChangeKdf} />
               <section className="settings-submodule">
                 <h3>{t('txt_change_master_password')}</h3>
                 <label className="field">

@@ -1,5 +1,14 @@
 // Complete German locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const de: Record<string, string> = {
+  "txt_kdf_settings": "Schlüsselableitung (KDF)",
+  "txt_kdf_algorithm": "Algorithmus zur Schlüsselableitung",
+  "txt_kdf_iterations": "Iterationen",
+  "txt_kdf_memory": "Arbeitsspeicher (MiB)",
+  "txt_kdf_parallelism": "Parallelität",
+  "txt_kdf_help": "Eine KDF-Änderung verschlüsselt Ihren Tresorschlüssel erneut und meldet alle Geräte ab. Höhere Werte benötigen auf jedem Gerät mehr Zeit und Arbeitsspeicher.",
+  "txt_kdf_confirm": "Ich habe alle Geräte synchronisiert und verstehe, dass ich mich erneut anmelden muss.",
+  "txt_kdf_changed": "KDF-Einstellungen aktualisiert. Melden Sie sich auf allen Geräten erneut an.",
+
   "nav_account_settings": "Kontoeinstellungen",
   "nav_admin_panel": "Admin-Panel",
   "nav_log_center": "Protokollcenter",

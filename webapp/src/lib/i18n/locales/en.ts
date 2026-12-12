@@ -1,5 +1,14 @@
 // Complete English locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const en: Record<string, string> = {
+  "txt_kdf_settings": "Key derivation (KDF)",
+  "txt_kdf_algorithm": "Key derivation algorithm",
+  "txt_kdf_iterations": "Iterations",
+  "txt_kdf_memory": "Memory (MiB)",
+  "txt_kdf_parallelism": "Parallelism",
+  "txt_kdf_help": "Changing KDF rewraps your vault key and signs out all devices. Higher settings need more time and memory on every device.",
+  "txt_kdf_confirm": "I have synced all devices and understand that I must sign in again.",
+  "txt_kdf_changed": "KDF settings updated. Sign in again on all devices.",
+
   "nav_account_settings": "Account Settings",
   "nav_admin_panel": "Admin Panel",
   "nav_log_center": "Log Center",

@@ -1,5 +1,14 @@
 // Complete Italian locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const it: Record<string, string> = {
+  "txt_kdf_settings": "Derivazione della chiave (KDF)",
+  "txt_kdf_algorithm": "Algoritmo di derivazione della chiave",
+  "txt_kdf_iterations": "Iterazioni",
+  "txt_kdf_memory": "Memoria (MiB)",
+  "txt_kdf_parallelism": "Parallelismo",
+  "txt_kdf_help": "La modifica del KDF cifra nuovamente la chiave della cassaforte e disconnette tutti i dispositivi. Valori più alti richiedono più tempo e memoria su ogni dispositivo.",
+  "txt_kdf_confirm": "Ho sincronizzato tutti i dispositivi e comprendo che dovrò accedere di nuovo.",
+  "txt_kdf_changed": "Impostazioni KDF aggiornate. Accedi di nuovo su tutti i dispositivi.",
+
   "nav_account_settings": "Impostazioni Account",
   "nav_admin_panel": "Pannello di Amministrazione",
   "nav_log_center": "Centro Registri",

@@ -1,5 +1,14 @@
 // Localización completa en español. Mantener claves y marcadores de posición sin cambios.
 const es: Record<string, string> = {
+  "txt_kdf_settings": "Derivación de claves (KDF)",
+  "txt_kdf_algorithm": "Algoritmo de derivación de claves",
+  "txt_kdf_iterations": "Iteraciones",
+  "txt_kdf_memory": "Memoria (MiB)",
+  "txt_kdf_parallelism": "Paralelismo",
+  "txt_kdf_help": "Cambiar el KDF vuelve a cifrar la clave de la bóveda y cierra las sesiones en todos los dispositivos. Los valores más altos requieren más tiempo y memoria en cada dispositivo.",
+  "txt_kdf_confirm": "He sincronizado todos los dispositivos y entiendo que debo volver a iniciar sesión.",
+  "txt_kdf_changed": "Configuración KDF actualizada. Vuelve a iniciar sesión en todos los dispositivos.",
+
   "nav_account_settings": "Configuración de la cuenta",
   "nav_admin_panel": "Panel de administración",
   "nav_log_center": "Centro de registros",

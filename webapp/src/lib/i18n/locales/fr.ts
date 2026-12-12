@@ -1,5 +1,14 @@
 // Complete French locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const fr: Record<string, string> = {
+  "txt_kdf_settings": "Dérivation de clé (KDF)",
+  "txt_kdf_algorithm": "Algorithme de dérivation de clé",
+  "txt_kdf_iterations": "Itérations",
+  "txt_kdf_memory": "Mémoire (MiB)",
+  "txt_kdf_parallelism": "Parallélisme",
+  "txt_kdf_help": "La modification du KDF chiffre à nouveau la clé du coffre et déconnecte tous les appareils. Des valeurs plus élevées nécessitent davantage de temps et de mémoire sur chaque appareil.",
+  "txt_kdf_confirm": "J’ai synchronisé tous mes appareils et je comprends que je devrai me reconnecter.",
+  "txt_kdf_changed": "Paramètres KDF mis à jour. Reconnectez-vous sur tous les appareils.",
+
   "nav_account_settings": "Paramètres du compte",
   "nav_admin_panel": "Panneau d'administration",
   "nav_log_center": "Centre de journaux",

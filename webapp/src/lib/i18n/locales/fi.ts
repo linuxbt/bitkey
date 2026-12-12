@@ -1,5 +1,14 @@
 // Complete Finnish locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const fi: Record<string, string> = {
+  "txt_kdf_settings": "Avaimen johtaminen (KDF)",
+  "txt_kdf_algorithm": "Avaimen johtamisalgoritmi",
+  "txt_kdf_iterations": "Toistojen määrä",
+  "txt_kdf_memory": "Muisti (MiB)",
+  "txt_kdf_parallelism": "Rinnakkaisuus",
+  "txt_kdf_help": "KDF:n muuttaminen suojaa holvin avaimen uudelleen ja kirjaa ulos kaikki laitteet. Suuremmat arvot vaativat enemmän aikaa ja muistia jokaisessa laitteessa.",
+  "txt_kdf_confirm": "Olen synkronoinut kaikki laitteet ja ymmärrän, että minun on kirjauduttava uudelleen.",
+  "txt_kdf_changed": "KDF-asetukset päivitetty. Kirjaudu uudelleen kaikilla laitteilla.",
+
   "nav_account_settings": "Tilin asetukset",
   "nav_admin_panel": "Hallintapaneeli",
   "nav_log_center": "Lokikeskus",

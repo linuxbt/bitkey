@@ -7,6 +7,8 @@ import {
   requireWebCrypto,
   WebCryptoUnavailableError,
 } from '../crypto';
+import { deriveMasterKey } from '../kdf';
+import { validateKdfConfig } from '../../../../shared/kdf';
 import { t, translateServerError } from '../i18n';
 import type { AuthorizedDevice } from '../types';
 import type {
@@ -28,7 +30,7 @@ const DEVICE_IDENTIFIER_KEY = 'nodewarden.web.device.identifier.v1';
 const TOTP_REMEMBER_TOKEN_KEY = 'nodewarden.web.totp.remember-token.v1';
 const WEB_SESSION_HEADER = 'X-NodeWarden-Web-Session';
 
-export interface PreloginResult {
+export interface PreloginResult extends PreloginKdfConfig {
   hash: string;
   masterKey: Uint8Array;
   kdfIterations: number;
@@ -215,29 +217,19 @@ export function getCurrentDeviceIdentifier(): string {
 }
 
 export async function deriveLoginHash(email: string, password: string, fallbackIterations: number): Promise<PreloginResult> {
-  const pre = await fetch('/identity/accounts/prelogin', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email: email.toLowerCase() }),
-  });
-  if (!pre.ok) throw new Error('prelogin failed');
-  const data = (await parseJson<{ kdfIterations?: number }>(pre)) || {};
-  const iterations = Number(data.kdfIterations || fallbackIterations);
-  const masterKey = await pbkdf2(password, email.toLowerCase(), iterations, 32);
-  const hash = await pbkdf2(masterKey, password, 1, 32);
-  return { hash: bytesToBase64(hash), masterKey, kdfIterations: iterations };
+  const kdf = await getPreloginKdfConfig(email, fallbackIterations);
+  return deriveLoginHashLocally(email, password, kdf);
 }
 
 export async function deriveLoginHashLocally(
-  email: string,
-  password: string,
-  fallbackIterations: number
+  email: string, password: string, config: number | PreloginKdfConfig
 ): Promise<PreloginResult> {
-  const normalizedEmail = String(email || '').trim().toLowerCase();
-  const iterations = Number(fallbackIterations || 600000);
-  const masterKey = await pbkdf2(password, normalizedEmail, iterations, 32);
+  const kdf = typeof config === 'number'
+    ? { kdfType: 0, kdfIterations: config || 600000, kdfMemory: null, kdfParallelism: null }
+    : config;
+  const masterKey = await deriveMasterKey(email, password, kdf);
   const hash = await pbkdf2(masterKey, password, 1, 32);
-  return { hash: bytesToBase64(hash), masterKey, kdfIterations: iterations };
+  return { ...kdf, hash: bytesToBase64(hash), masterKey };
 }
 
 export async function getPreloginKdfConfig(email: string, fallbackIterations: number): Promise<PreloginKdfConfig> {
@@ -631,7 +623,7 @@ export async function changeMasterPassword(
   if (userSym.length !== 64) {
     throw new Error('Invalid profile key');
   }
-  const nextMasterKey = await pbkdf2(args.newPassword, args.email, current.kdfIterations, 32);
+  const nextMasterKey = await deriveMasterKey(args.email, args.newPassword, current);
   const nextHash = await pbkdf2(nextMasterKey, args.newPassword, 1, 32);
   const nextEnc = await hkdfExpand(nextMasterKey, 'enc', 32);
   const nextMac = await hkdfExpand(nextMasterKey, 'mac', 32);
@@ -645,20 +637,20 @@ export async function changeMasterPassword(
       masterPasswordHash: current.hash,
       authenticationData: {
         kdf: {
-          kdfType: 0,
+          kdfType: current.kdfType,
           iterations: current.kdfIterations,
-          memory: null,
-          parallelism: null,
+          memory: current.kdfMemory,
+          parallelism: current.kdfParallelism,
         },
         masterPasswordAuthenticationHash: newMasterPasswordHash,
         salt: args.email.trim().toLowerCase(),
       },
       unlockData: {
         kdf: {
-          kdfType: 0,
+          kdfType: current.kdfType,
           iterations: current.kdfIterations,
-          memory: null,
-          parallelism: null,
+          memory: current.kdfMemory,
+          parallelism: current.kdfParallelism,
         },
         masterKeyWrappedUserKey: newKey,
         salt: args.email.trim().toLowerCase(),
@@ -666,6 +658,41 @@ export async function changeMasterPassword(
     }),
   });
   if (!resp.ok) throw new Error('Change master password failed');
+}
+
+export async function changeKdf(
+  authedFetch: AuthedFetch,
+  args: { email: string; password: string; profileKey: string; kdf: PreloginKdfConfig }
+): Promise<void> {
+  const invalid = validateKdfConfig(args.kdf);
+  if (invalid) throw new Error(invalid);
+  const current = await deriveLoginHash(args.email, args.password, 600000);
+  const userKey = await decryptBw(args.profileKey,
+    await hkdfExpand(current.masterKey, 'enc', 32), await hkdfExpand(current.masterKey, 'mac', 32));
+  if (userKey.length !== 64) throw new Error('Invalid profile key');
+  const next = await deriveLoginHashLocally(args.email, args.password, args.kdf);
+  const key = await encryptBw(userKey,
+    await hkdfExpand(next.masterKey, 'enc', 32), await hkdfExpand(next.masterKey, 'mac', 32));
+  const response = await authedFetch('/api/accounts/kdf', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ masterPasswordHash: current.hash,
+      authenticationData: {
+        salt: args.email.trim().toLowerCase(), masterPasswordAuthenticationHash: next.hash,
+        kdf: { kdfType: args.kdf.kdfType, iterations: args.kdf.kdfIterations,
+          memory: args.kdf.kdfType === 1 ? args.kdf.kdfMemory : null,
+          parallelism: args.kdf.kdfType === 1 ? args.kdf.kdfParallelism : null },
+      },
+      unlockData: {
+        salt: args.email.trim().toLowerCase(), masterKeyWrappedUserKey: key,
+        kdf: { kdfType: args.kdf.kdfType, iterations: args.kdf.kdfIterations,
+          memory: args.kdf.kdfType === 1 ? args.kdf.kdfMemory : null,
+          parallelism: args.kdf.kdfType === 1 ? args.kdf.kdfParallelism : null },
+      } }),
+  });
+  if (!response.ok) {
+    const body = await parseJson<TokenError>(response);
+    throw new Error(body?.error_description || body?.error || 'KDF update failed');
+  }
 }
 
 export async function setTotp(

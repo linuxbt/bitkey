@@ -1,5 +1,14 @@
 // Complete Taiwan Traditional Chinese (zh-TW) locale. Keep keys and placeholders unchanged.
 const zhTW: Record<string, string> = {
+  "txt_kdf_settings": "金鑰衍生（KDF）",
+  "txt_kdf_algorithm": "金鑰衍生演算法",
+  "txt_kdf_iterations": "迭代次數",
+  "txt_kdf_memory": "記憶體（MiB）",
+  "txt_kdf_parallelism": "平行度",
+  "txt_kdf_help": "修改 KDF 會重新封裝密碼庫金鑰並登出所有裝置。參數越高，每台裝置所需的時間和記憶體越多。",
+  "txt_kdf_confirm": "我已同步所有裝置，並了解修改後需要重新登入。",
+  "txt_kdf_changed": "金鑰衍生設定已更新，請在所有裝置重新登入。",
+
   "nav_account_settings": "帳號設定",
   "nav_admin_panel": "使用者管理",
   "nav_log_center": "日誌中心",

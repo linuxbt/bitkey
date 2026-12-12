@@ -1,5 +1,14 @@
 // Complete Simplified Chinese locale. Keep keys and placeholders unchanged.
 const zhCN: Record<string, string> = {
+  "txt_kdf_settings": "密钥派生（KDF）",
+  "txt_kdf_algorithm": "密钥派生算法",
+  "txt_kdf_iterations": "迭代次数",
+  "txt_kdf_memory": "内存（MiB）",
+  "txt_kdf_parallelism": "并行度",
+  "txt_kdf_help": "修改 KDF 会重新封装密码库密钥并退出所有设备。参数越高，每台设备所需的时间和内存越多。",
+  "txt_kdf_confirm": "我已同步所有设备，并了解修改后需要重新登录。",
+  "txt_kdf_changed": "密钥派生设置已更新，请在所有设备重新登录。",
+
   "nav_account_settings": "账户设置",
   "nav_admin_panel": "用户管理",
   "nav_log_center": "日志中心",

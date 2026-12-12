@@ -5,6 +5,7 @@ import { RateLimitService, getClientIdentifier } from '../services/ratelimit';
 import { auditRequestMetadata, writeAuditEvent, safeWriteAuditEvent } from '../services/audit-events';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { generateUUID } from '../utils/uuid';
+import { validateKdfConfig } from '../../shared/kdf';
 import { LIMITS } from '../config/limits';
 import { constantTimeEquals, isStoredApiKeyHash } from '../utils/api-key';
 import { findMatchingTotpCounter, isTotpEnabled } from '../utils/totp';
@@ -643,6 +644,73 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
   });
 
   return jsonResponse(keysResponse(user));
+}
+
+// POST/PUT /api/accounts/kdf: preserve the user key, change only its password wrapping.
+export async function handleChangeKdf(request: Request, env: Env, userId: string): Promise<Response> {
+  let body: Record<string, unknown>;
+  try {
+    const parsed = await request.json();
+    if (!isRecord(parsed)) return errorResponse('Invalid JSON object', 400);
+    body = parsed;
+  } catch { return errorResponse('Invalid JSON', 400); }
+  const hasAuthentication = body.authenticationData !== undefined;
+  const hasUnlock = body.unlockData !== undefined;
+  if (hasAuthentication || hasUnlock) {
+    if (!isRecord(body.authenticationData) || !isRecord(body.unlockData)) {
+      return errorResponse('authenticationData and unlockData must be provided together', 400);
+    }
+    const authKdf = body.authenticationData.kdf;
+    const unlockKdf = body.unlockData.kdf;
+    if (!isRecord(authKdf) || !isRecord(unlockKdf) ||
+        ['kdfType', 'iterations', 'memory', 'parallelism'].some(field => (authKdf[field] ?? null) !== (unlockKdf[field] ?? null))) {
+      return errorResponse('authenticationData and unlockData must use the same KDF settings', 400);
+    }
+    body = { ...body, kdf: authKdf.kdfType, kdfIterations: authKdf.iterations,
+      kdfMemory: authKdf.memory ?? null, kdfParallelism: authKdf.parallelism ?? null,
+      newMasterPasswordHash: body.authenticationData.masterPasswordAuthenticationHash,
+      key: body.unlockData.masterKeyWrappedUserKey };
+  }
+  const config = { kdfType: body.kdf as number, kdfIterations: body.kdfIterations as number,
+    kdfMemory: body.kdfMemory as number | null, kdfParallelism: body.kdfParallelism as number | null };
+  const invalid = validateKdfConfig(config);
+  if (invalid) return errorResponse(invalid, 400);
+  if (typeof body.masterPasswordHash !== 'string' || !body.masterPasswordHash ||
+      typeof body.newMasterPasswordHash !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(body.newMasterPasswordHash) ||
+      typeof body.key !== 'string' || !/^2\.[A-Za-z0-9+/]{22}==\|[A-Za-z0-9+/]{107}=\|[A-Za-z0-9+/]{43}=$/.test(body.key)) {
+    return errorResponse('Current hash, new hash and encrypted user key are required', 400);
+  }
+  const storage = new StorageService(env.DB);
+  const user = await storage.getUserById(userId);
+  if (!user) return errorResponse('User not found', 404);
+  if (hasAuthentication && isRecord(body.authenticationData) && isRecord(body.unlockData)) {
+    const salt = user.email.trim().toLowerCase();
+    if (body.authenticationData.salt !== salt || body.unlockData.salt !== salt) return errorResponse('Invalid master password salt', 400);
+    if (body.unlockData.containedKeyId != null && user.userKeyId != null && body.unlockData.containedKeyId !== user.userKeyId) {
+      return errorResponse('Invalid user key ID', 400);
+    }
+  }
+  const auth = new AuthService(env);
+  if (!await auth.verifyPassword(body.masterPasswordHash, user.masterPasswordHash, user.email, user.id)) {
+    return errorResponse('Invalid password', 400);
+  }
+  const stamp = generateUUID();
+  const verifier = await auth.hashPasswordServer(body.newMasterPasswordHash);
+  // D1 batch atomically replaces the wrapped key/KDF and revokes sessions.
+  const results = await env.DB.batch([
+    env.DB.prepare('UPDATE users SET kdf_type = ?, kdf_iterations = ?, kdf_memory = ?, kdf_parallelism = ?, master_password_hash = ?, key = ?, security_stamp = ?, updated_at = ? WHERE id = ? AND security_stamp = ? AND master_password_hash = ? AND key = ?')
+      .bind(config.kdfType, config.kdfIterations, config.kdfType === 1 ? config.kdfMemory : null,
+        config.kdfType === 1 ? config.kdfParallelism : null, verifier, body.key, stamp, new Date().toISOString(),
+        user.id, user.securityStamp, user.masterPasswordHash, user.key),
+    env.DB.prepare('DELETE FROM refresh_tokens WHERE user_id = ? AND EXISTS (SELECT 1 FROM users WHERE id = ? AND security_stamp = ?)').bind(user.id, user.id, stamp),
+    env.DB.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE user_id = ? AND EXISTS (SELECT 1 FROM users WHERE id = ? AND security_stamp = ?)').bind(user.id, user.id, stamp),
+  ]);
+  if (!results[0].meta.changes) return errorResponse('Account changed; sign in again before changing KDF settings', 409);
+  AuthService.invalidateUserCache(user.id);
+  await writeAuditEvent(storage, { actorUserId: user.id, action: 'user.kdf.change', targetType: 'user',
+    targetId: user.id, category: 'security', level: 'security',
+    metadata: { type: config.kdfType, ...auditRequestMetadata(request) } });
+  return new Response(null, { status: 200 });
 }
 
 // POST/PUT /api/accounts/password

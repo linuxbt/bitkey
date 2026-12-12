@@ -1,5 +1,14 @@
 // Complete Russian locale. Keep keys and placeholders unchanged.
 const ru: Record<string, string> = {
+  "txt_kdf_settings": "Формирование ключа (KDF)",
+  "txt_kdf_algorithm": "Алгоритм формирования ключа",
+  "txt_kdf_iterations": "Итерации",
+  "txt_kdf_memory": "Память (МиБ)",
+  "txt_kdf_parallelism": "Параллелизм",
+  "txt_kdf_help": "Изменение KDF повторно шифрует ключ хранилища и завершает сеансы на всех устройствах. Более высокие значения требуют больше времени и памяти на каждом устройстве.",
+  "txt_kdf_confirm": "Я синхронизировал все устройства и понимаю, что потребуется войти снова.",
+  "txt_kdf_changed": "Параметры KDF обновлены. Войдите снова на всех устройствах.",
+
   "txt_backup_destination_detail_note": "",
   "nav_account_settings": "Настройки учетной записи",
   "nav_admin_panel": "Панель администратора",

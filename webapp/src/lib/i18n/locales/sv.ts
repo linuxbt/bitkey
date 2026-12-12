@@ -1,5 +1,14 @@
 // Complete Swedish locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const sv: Record<string, string> = {
+  "txt_kdf_settings": "Nyckelhärledning (KDF)",
+  "txt_kdf_algorithm": "Algoritm för nyckelhärledning",
+  "txt_kdf_iterations": "Iterationer",
+  "txt_kdf_memory": "Minne (MiB)",
+  "txt_kdf_parallelism": "Parallellism",
+  "txt_kdf_help": "Ändring av KDF krypterar om valvnyckeln och loggar ut alla enheter. Högre värden kräver mer tid och minne på varje enhet.",
+  "txt_kdf_confirm": "Jag har synkroniserat alla enheter och förstår att jag måste logga in igen.",
+  "txt_kdf_changed": "KDF-inställningarna har uppdaterats. Logga in igen på alla enheter.",
+
   "nav_account_settings": "Kontoinställningar",
   "nav_admin_panel": "Administratörspanel",
   "nav_log_center": "Loggcenter",
