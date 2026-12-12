@@ -1,6 +1,6 @@
 {
-  "name": "NodeWarden",
-  "short_name": "NodeWarden",
+  "name": "Bitkey",
+  "short_name": "Bitkey",
   "description": "A lightweight Bitwarden-compatible vault for Cloudflare Workers.",
   "id": "/",
   "start_url": "/vault",

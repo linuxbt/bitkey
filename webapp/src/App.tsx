@@ -561,7 +561,25 @@ export default function App() {
     };
   }, [lockedSessionRefreshError, phase]);
 
+  function clearAuthFormState() {
+    setLoginValues({ email: '', password: '' });
+    setRegisterValues({ name: '', email: '', password: '', password2: '', passwordHint: '', inviteCode: '' });
+    setRecoverValues({ email: '', password: '', recoveryCode: '' });
+    setUnlockPassword('');
+    setPasskeyPassword('');
+    setPendingPasskeyPassword(null);
+    setPendingTotp(null);
+    setPendingTotpMode(null);
+    setTotpCode('');
+    setDisableTotpOpen(false);
+    setDisableTotpPassword('');
+    loginEmailRef.current = '';
+    loginHintRequestSeqRef.current += 1;
+    setLoginHintState({ email: '', loading: false, hint: null });
+  }
+
   async function finalizeLogin(login: CompletedLogin) {
+    clearAuthFormState();
     loginScopedBackupRepairAuthRef.current =
       login.session.accessToken && (login.freshMasterPasswordHash || login.freshUserVerificationToken)
         ? {
@@ -618,6 +636,8 @@ export default function App() {
         return;
       }
       if (result.kind === 'totp') {
+        setLoginValues((prev) => ({ ...prev, password: '' }));
+        setUnlockPassword('');
         setPendingTotp(result.pendingTotp);
         setPendingTotpMode('login');
         setTotpCode('');
@@ -891,6 +911,8 @@ export default function App() {
         return;
       }
       if (result.kind === 'totp') {
+        setLoginValues((prev) => ({ ...prev, password: '' }));
+        setUnlockPassword('');
         setPendingTotp(result.pendingTotp);
         setPendingTotpMode('unlock');
         setTotpCode('');
@@ -923,6 +945,7 @@ export default function App() {
     setTotpCode('');
     setUnlockPreparing(false);
     setLockedSessionRefreshError('');
+    clearAuthFormState();
     setPhase('locked');
     navigate('/lock');
   }
@@ -932,6 +955,7 @@ export default function App() {
   }
 
   function logoutNow() {
+    clearAuthFormState();
     if (!IS_DEMO_MODE) {
       void revokeCurrentSession(sessionRef.current);
     }

@@ -22,6 +22,7 @@
     "test:vault-compatibility": "tsx --tsconfig webapp/tsconfig.json --import ./scripts/offline-workers-loader.mjs --test scripts/vault-compatibility.test.ts",
     "test:two-factor-recovery": "tsx --import ./scripts/offline-workers-loader.mjs --test scripts/two-factor-recovery.test.ts",
     "test:security-fixes": "tsx --import ./scripts/offline-workers-loader.mjs --test scripts/security-fixes.test.ts",
+    "test:auth-form-cleanup": "tsx --test scripts/auth-form-cleanup.test.ts",
     "test:kdf": "tsx --tsconfig webapp/tsconfig.json --import ./scripts/offline-workers-loader.mjs --test scripts/kdf.test.ts",
     "test:security-hardening": "tsx --import ./scripts/offline-workers-loader.mjs --test scripts/security-hardening.test.ts",
     "test:folder-tree": "tsx --test scripts/folder-tree.test.ts",

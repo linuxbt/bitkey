@@ -1,0 +1,53 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+import ts from 'typescript';
+
+// Execute the actual App event handlers with in-memory state setters. No copied cleanup implementation.
+const source = readFileSync(new URL('../webapp/src/App.tsx', import.meta.url), 'utf8');
+const ast = ts.createSourceFile('App.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+const names = new Set(['clearAuthFormState', 'finalizeLogin', 'logoutNow', 'lockCurrentSession', 'handleLogin']);
+const declarations: string[] = [];
+function visit(node: ts.Node) {
+  if (ts.isFunctionDeclaration(node) && node.name && names.has(node.name.text)) declarations.push(node.getText(ast));
+  ts.forEachChild(node, visit);
+}
+visit(ast);
+const code = ts.transpileModule(declarations.join(String.fromCharCode(10)), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+function app() {
+  const state: Record<string, any> = { loginValues: {email: 'user@example.test', password: 'test-password'},
+    registerValues: {name:'User',email:'user@example.test',password:'test-password',password2:'test-password',passwordHint:'hint',inviteCode:'invite'},
+    recoverValues: {email:'user@example.test',password:'test-password',recoveryCode:'code'},
+    unlockPassword:'test-password',passkeyPassword:'test-password',disableTotpPassword:'test-password',totpCode:'123456',
+    pendingPasskeyPassword:{token:'test'},pendingTotp:{masterKey:'test'},pendingTotpMode:'login',
+    phase:'app',profile:{email:'user@example.test'},session:{accessToken:'test-token',symEncKey:'test-key'},
+    loginHintState:{email:'user@example.test',loading:true,hint:'hint'},disableTotpOpen:true };
+  const context: any = { ...state, IS_DEMO_MODE:false, pendingAuthAction:null, defaultKdfIterations:600000,
+    sessionRef:{current:state.session},loginEmailRef:{current:state.loginValues.email},loginHintRequestSeqRef:{current:1},
+    loginScopedBackupRepairAuthRef:{current:null},location:'/login',
+    revokeCurrentSession:async()=>{},clearProfileSnapshot:()=>{},clearOfflineUnlockRecord:()=>{},clearPasswordSecurityCache:()=>{},
+    stripProfileSecrets:(value:any)=>value,navigate:(value:string)=>{state.path=value},pushToast:()=>{},t:(value:string)=>value,
+    performPasswordLogin:async()=>({kind:'totp',pendingTotp:{passwordHash:'derived-only'}}) };
+  for (const name of ['LoginValues','RegisterValues','RecoverValues','UnlockPassword','PasskeyPassword','DisableTotpPassword','TotpCode',
+    'PendingPasskeyPassword','PendingTotp','PendingTotpMode','LoginHintState','DisableTotpOpen','Confirm','Session','Profile','UnlockPreparing',
+    'LockedSessionRefreshError','Phase','DecryptedFolders','DecryptedCiphers','DecryptedSends','RememberDevice','PendingAuthAction']) {
+    const key=name[0].toLowerCase()+name.slice(1);
+    context['set'+name]=(value:any)=>{state[key]=typeof value==='function'?value(state[key]):value;if(key==='session')context.sessionRef.current=state[key];};
+  }
+  vm.createContext(context);vm.runInContext(code,context);
+  return {state,context};
+}
+function cleared(state:Record<string,any>) {
+  assert.equal(state.loginValues.email,'','login email must be cleared');
+  assert.equal(state.loginValues.password,'','login password must be cleared');
+  for(const key of ['unlockPassword','passkeyPassword','disableTotpPassword','totpCode'])assert.equal(state[key],'',key+' must be cleared');
+  for(const key of ['password','password2'])assert.equal(state.registerValues[key],'','registration secret must be cleared');
+  assert.equal(state.recoverValues.password,'');assert.equal(state.recoverValues.recoveryCode,'');
+  assert.equal(state.pendingPasskeyPassword,null);assert.equal(state.pendingTotp,null);
+}
+test('logout clears previously entered credentials before returning to login',()=>{const {state,context}=app();context.logoutNow();cleared(state);assert.equal(state.session,null);assert.equal(state.phase,'login');assert.equal(state.path,'/login');});
+test('successful login releases plaintext form credentials',async()=>{const {state,context}=app();await context.finalizeLogin({session:state.session,profile:state.profile,profilePromise:Promise.resolve(state.profile)});cleared(state);assert.equal(state.phase,'app');});
+test('locking clears hidden credentials while keeping the account session',()=>{const {state,context}=app();context.lockCurrentSession();cleared(state);assert.ok(state.session);assert.equal(state.phase,'locked');assert.equal(state.session.symEncKey,undefined);});
+test('two-factor challenge retains only derived credentials',async()=>{const {state,context}=app();await context.handleLogin();assert.equal(state.loginValues.password,'');assert.equal(state.pendingTotp.passwordHash,'derived-only');assert.equal(state.pendingTotpMode,'login');});
+
