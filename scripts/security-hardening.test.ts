@@ -1,0 +1,238 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { setSendPassword, verifySendPassword, verifySendPasswordHashB64, validatePublicSendAccess, sendToResponse } from '../src/handlers/sends-shared';
+import { AuthService } from '../src/services/auth';
+import { RateLimitService } from '../src/services/ratelimit';
+import { StorageService } from '../src/services/storage';
+import { getSend, saveSend, migrateLegacySendPasswords } from '../src/services/storage-send-repo';
+import { handleRequest } from '../src/router';
+import { handleCreateSend, handleUpdateSend } from '../src/handlers/sends-private';
+import { handleAccessSend, handleAccessSendV2, handleAccessSendFileV2, handleDownloadSendFile, issueSendAccessToken } from '../src/handlers/sends-public';
+import { LIMITS } from '../src/config/limits';
+import type { Env, Send, User } from '../src/types';
+
+function database(ctx: test.TestContext) {
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec('CREATE TABLE rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)');
+  ctx.after(() => sqlite.close());
+  const prepare = (sql: string, values: any[] = []): any => ({
+    bind: (...args: any[]) => prepare(sql, args),
+    run: async () => ({ meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }),
+    first: async () => sqlite.prepare(sql).get(...values) ?? null,
+    all: async () => ({ results: sqlite.prepare(sql).all(...values) }),
+  });
+  return { sqlite, db: { prepare } as unknown as D1Database };
+}
+
+const clientHash = Buffer.alloc(32, 7).toString('base64');
+const send = (): Send => ({
+  id: 'send', userId: 'owner', type: 0, name: 'encrypted', data: '{}', key: 'encrypted-key',
+  passwordHash: null, passwordSalt: null, passwordIterations: null, authType: 0,
+  disabled: false, accessCount: 0, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+  deletionDate: new Date(Date.now() + 86400000).toISOString(),
+} as Send);
+
+test('Send client hashes are salted at rest and stored verifiers cannot open Sends', async () => {
+  const a = send(), b = send();
+  await setSendPassword(a, clientHash);
+  await setSendPassword(b, clientHash);
+  assert.notEqual(a.passwordHash, clientHash);
+  assert.notEqual(a.passwordHash, b.passwordHash);
+  assert.equal(await verifySendPasswordHashB64(a, clientHash), true);
+  assert.equal(await verifySendPasswordHashB64(a, Buffer.alloc(32, 7).toString('base64url')), true);
+  assert.equal(await verifySendPassword(a, clientHash), true);
+  assert.equal(await verifySendPasswordHashB64(a, a.passwordHash!), false);
+  assert.equal(await verifySendPassword(a, a.passwordHash!), false);
+  assert.equal(await verifySendPasswordHashB64(a, Buffer.alloc(32, 8).toString('base64')), false);
+  assert.equal((await validatePublicSendAccess(a, { password_hash_b64: clientHash })).ok, true);
+  assert.equal((await validatePublicSendAccess(a, { password: a.passwordHash })).ok, false);
+  assert.equal((await validatePublicSendAccess(a, {})).ok, false);
+  assert.ok(sendToResponse(a).password);
+});
+
+test('plaintext Send passwords, password removal and existing salted records still work', async () => {
+  const a = send();
+  await setSendPassword(a, 'ordinary password');
+  assert.equal(await verifySendPassword(a, 'ordinary password'), true);
+  assert.equal(await verifySendPassword(a, 'wrong'), false);
+  // A stored plaintext-password digest must not be accepted as a client hash.
+  assert.equal(await verifySendPasswordHashB64(a, a.passwordHash!), false);
+  await setSendPassword(a, null);
+  assert.equal(a.passwordHash, null);
+  assert.equal((await validatePublicSendAccess(a, {})).ok, true);
+});
+
+test('API budgets remain atomic across independent service instances and simultaneous requests', async (ctx) => {
+  const { db } = database(ctx);
+  const previousCache = (globalThis as any).caches;
+  const cached = new Map<string, Response>();
+  (globalThis as any).caches = { open: async () => ({
+    match: async (key: Request) => cached.get(key.url)?.clone(),
+    put: async (key: Request, response: Response) => { cached.set(key.url, response); },
+  }) };
+  ctx.after(() => { (globalThis as any).caches = previousCache; });
+  const results = await Promise.all(Array.from({ length: 40 }, () => new RateLimitService(db).consumeBudget('shared', 5)));
+  assert.equal(results.filter(r => r.allowed).length, 5);
+  assert.equal((await new RateLimitService(db).consumeBudget('shared', 5)).allowed, false);
+  assert.equal((await new RateLimitService(db).consumeBudget('other', 5)).allowed, true);
+  const windowed = await Promise.all(Array.from({ length: 10 }, () => new RateLimitService(db).consumeBudgetWithWindow('window', 3, 120)));
+  assert.equal(windowed.filter(r => r.allowed).length, 3);
+});
+
+test('legacy Send rows migrate without changing their passwords or unrelated rows', async (ctx) => {
+  const { db, sqlite } = database(ctx);
+  sqlite.exec(`CREATE TABLE sends(
+    id TEXT PRIMARY KEY, user_id TEXT, type INTEGER, name TEXT, notes TEXT, data TEXT, key TEXT,
+    password_hash TEXT, password_salt TEXT, password_iterations INTEGER, auth_type INTEGER, emails TEXT,
+    max_access_count INTEGER, access_count INTEGER, disabled INTEGER, hide_email INTEGER,
+    created_at TEXT, updated_at TEXT, expiration_date TEXT, deletion_date TEXT
+  )`);
+  const a = send();
+  // Simulate a database created by the previous release, bypassing saveSend.
+  sqlite.prepare('INSERT INTO sends(id, user_id, password_hash, auth_type, data) VALUES(?, ?, ?, 1, ?)').run(a.id, a.userId, clientHash, '{}');
+  const protectedSend = await getSend(db, a.id);
+  assert.ok(protectedSend);
+  assert.notEqual(protectedSend.passwordHash, clientHash);
+  assert.equal(await verifySendPasswordHashB64(protectedSend, clientHash), true);
+  assert.equal(sqlite.prepare('SELECT password_hash FROM sends WHERE id = ?').get(a.id)!.password_hash, protectedSend.passwordHash);
+  const b = { ...send(), id: 'second', passwordHash: clientHash };
+  await saveSend(db, (stmt, ...values) => stmt.bind(...values.map(v => v === undefined ? null : v)), b);
+  assert.notEqual(b.passwordHash, clientHash);
+  sqlite.prepare('INSERT INTO sends(id, user_id, password_hash) VALUES(?, ?, ?)').run('unread', 'other', clientHash);
+  await migrateLegacySendPasswords(db);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM sends WHERE password_hash NOT LIKE '$s2$%'").get()!.n, 0);
+  // Running again is harmless and does not regenerate existing verifiers.
+  await migrateLegacySendPasswords(db);
+  assert.equal((await getSend(db, a.id))!.passwordHash, protectedSend.passwordHash);
+  const originalPrepare = db.prepare.bind(db);
+  let deleting = false;
+  ctx.mock.method(db, 'prepare', (sql: string) => {
+    const statement = originalPrepare(sql);
+    if (!sql.startsWith('UPDATE sends SET password_hash')) return statement;
+    return { bind: (...values: any[]) => ({ run: async () => {
+      if (deleting) sqlite.prepare('DELETE FROM sends WHERE id = ?').run(a.id);
+      else sqlite.prepare('UPDATE sends SET password_hash = ? WHERE id = ?').run(b.passwordHash!, a.id);
+      return statement.bind(...values).run();
+    } }) } as unknown as D1PreparedStatement;
+  });
+  sqlite.prepare('UPDATE sends SET password_hash = ? WHERE id = ?').run(clientHash, a.id);
+  assert.equal((await getSend(db, a.id))!.passwordHash, b.passwordHash);
+  sqlite.prepare('UPDATE sends SET password_hash = ? WHERE id = ?').run(clientHash, a.id);
+  deleting = true;
+  assert.equal(await getSend(db, a.id), null);
+});
+
+test('secondary master-password verification limits guesses per account across callers', async (ctx) => {
+  ctx.mock.method(Date, 'now', () => 1_800_000_000_000);
+  const { db } = database(ctx);
+  const auth = new AuthService({ DB: db } as Env);
+  const stored = await auth.hashPasswordServer('correct');
+  for (let i = 0; i < LIMITS.rateLimit.loginMaxAttempts; i++) {
+    assert.equal(await auth.verifyPassword('wrong', stored, 'owner@example.test', 'owner'), false);
+  }
+  assert.equal(await new AuthService({ DB: db } as Env).verifyPassword('correct', stored, 'owner@example.test', 'owner'), false);
+  assert.equal(await auth.verifyPassword('correct', stored, 'other@example.test', 'other'), true);
+  // Successful legitimate operations do not exhaust the failure budget.
+  for (let i = 0; i < LIMITS.rateLimit.loginMaxAttempts + 1; i++) {
+    assert.equal(await auth.verifyPassword('correct', stored, 'other@example.test', 'other'), true);
+  }
+  // Password login retains its separately enforced IP/identifier lockout.
+  assert.equal(await auth.verifyPassword('correct', stored, 'owner@example.test'), true);
+});
+
+test('simultaneous secondary guesses are bounded and the account recovers after the window', async (ctx) => {
+  const { db, sqlite } = database(ctx);
+  let now = 1_800_000_000_000;
+  ctx.mock.method(Date, 'now', () => now);
+  const auth = new AuthService({ DB: db } as Env);
+  const stored = await auth.hashPasswordServer('correct');
+  const checks = await Promise.all(Array.from({ length: 40 }, () => auth.verifyPassword('wrong', stored, 'owner@example.test', 'owner')));
+  assert.equal(checks.some(Boolean), false);
+  assert.equal(sqlite.prepare('SELECT count FROM rate_limit_buckets').get()!.count, LIMITS.rateLimit.loginMaxAttempts);
+  assert.equal(await auth.verifyPassword('correct', stored, 'owner@example.test', 'owner'), false);
+  now += LIMITS.rateLimit.loginLockoutMinutes * 60_000;
+  assert.equal(await auth.verifyPassword('correct', stored, 'owner@example.test', 'owner'), true);
+});
+
+test('an import header grants a bounded import budget and cannot skip rate limiting', async (ctx) => {
+  const user = { id: 'owner', status: 'active' } as User;
+  ctx.mock.method(AuthService.prototype, 'verifyAccessTokenWithUser', async () => ({ payload: { sub: user.id }, user }));
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
+  const consume = ctx.mock.method(RateLimitService.prototype, 'consumeBudget', async () => ({ allowed: false, remaining: 0, retryAfterSeconds: 30 }));
+  const env = { JWT_SECRET: 'strong-test-secret-with-more-than-32-characters' } as Env;
+  for (const path of ['/api/ciphers/import', '/api/ciphers/abc/attachment/v2', '/api/ciphers/abc/attachment/def', '/api/ciphers']) {
+    const response = await handleRequest(new Request(`https://vault.example.test${path}`, {
+      method: 'POST', headers: { Authorization: 'Bearer test', 'X-NodeWarden-Import': '1' },
+    }), env);
+    assert.equal(response.status, 429);
+  }
+  assert.equal(consume.mock.callCount(), 4);
+  assert.equal(consume.mock.calls[0].arguments[0], 'owner:import');
+  assert.equal(consume.mock.calls[3].arguments[0], 'owner:api');
+});
+
+test('Send create, owner edit, public access and OAuth access preserve normal passwords', async (ctx) => {
+  let current: Send;
+  ctx.mock.method(StorageService.prototype, 'saveSend', async (value: Send) => { current = structuredClone(value); });
+  ctx.mock.method(StorageService.prototype, 'getSend', async () => structuredClone(current));
+  ctx.mock.method(StorageService.prototype, 'getSendForUser', async () => structuredClone(current));
+  ctx.mock.method(StorageService.prototype, 'updateRevisionDate', async () => new Date().toISOString());
+  ctx.mock.method(StorageService.prototype, 'incrementSendAccessCount', async () => true);
+  ctx.mock.method(RateLimitService.prototype, 'checkLoginAttempt', async () => ({ allowed: true }));
+  ctx.mock.method(RateLimitService.prototype, 'recordFailedLogin', async () => ({ locked: false }));
+  ctx.mock.method(RateLimitService.prototype, 'clearLoginAttempts', async () => {});
+  const env = {
+    JWT_SECRET: 'strong-test-secret-with-more-than-32-characters',
+    DB: { prepare: () => ({ bind: () => ({ first: async () => null }) }) },
+    NOTIFICATIONS_HUB: { idFromName: (id: string) => id, get: () => ({ fetch: async () => new Response() }) },
+  } as unknown as Env;
+  const request = (body: object) => new Request('https://vault.example.test/api/sends', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.7' }, body: JSON.stringify(body),
+  });
+  const created = await handleCreateSend(request({
+    type: 0, name: 'encrypted name', key: 'encrypted key', text: { text: 'encrypted text' },
+    password: clientHash, deletionDate: new Date(Date.now() + 86400000).toISOString(),
+  }), env, 'owner');
+  assert.equal(created.status, 200);
+  const response = await created.json() as any;
+  assert.notEqual(response.password, clientHash);
+  assert.equal((await handleUpdateSend(request({ name: 'updated', password: response.password }), env, 'owner', current!.id)).status, 200);
+  assert.equal(current!.passwordHash, response.password);
+  assert.equal((await handleAccessSend(request({ password_hash_b64: clientHash }), env, response.accessId)).status, 200);
+  assert.equal((await handleAccessSend(request({ password: current!.passwordHash }), env, response.accessId)).status, 400);
+  assert.ok('token' in await issueSendAccessToken(env, current!.id, clientHash));
+  const replay = await issueSendAccessToken(env, current!.id, current!.passwordHash);
+  assert.ok('error' in replay);
+  assert.equal(replay.error.status, 400);
+  const newHash = Buffer.alloc(32, 9).toString('base64');
+  assert.equal((await handleUpdateSend(request({ password: newHash }), env, 'owner', current!.id)).status, 200);
+  assert.ok('error' in await issueSendAccessToken(env, current!.id, clientHash));
+  assert.ok('token' in await issueSendAccessToken(env, current!.id, newHash));
+});
+
+test('changing Send passwords revokes existing access and file download tokens', async (ctx) => {
+  const current = { ...send(), id: '00112233-4455-6677-8899-aabbccddeeff', type: 1, data: JSON.stringify({ id: 'file', fileName: 'encrypted' }) };
+  await setSendPassword(current, clientHash);
+  ctx.mock.method(StorageService.prototype, 'getSend', async () => structuredClone(current));
+  ctx.mock.method(StorageService.prototype, 'incrementSendAccessCount', async () => true);
+  ctx.mock.method(StorageService.prototype, 'updateRevisionDate', async () => new Date().toISOString());
+  ctx.mock.method(StorageService.prototype, 'consumeAttachmentDownloadToken', async () => true);
+  const env = {
+    JWT_SECRET: 'strong-test-secret-with-more-than-32-characters',
+    DB: { prepare: () => ({ bind: () => ({ first: async () => null }) }) },
+    NOTIFICATIONS_HUB: { idFromName: (id: string) => id, get: () => ({ fetch: async () => new Response() }) },
+  } as unknown as Env;
+  const access = await issueSendAccessToken(env, current.id, clientHash);
+  assert.ok('token' in access);
+  const request = () => new Request('https://vault.example.test/api/sends/access', { headers: { Authorization: `Bearer ${access.token}` } });
+  assert.equal((await handleAccessSendV2(request(), env)).status, 200);
+  const file = await handleAccessSendFileV2(request(), env, 'file');
+  assert.equal(file.status, 200);
+  const download = (await file.json() as any).url;
+  assert.equal((await handleDownloadSendFile(new Request(download), env, current.id, 'file')).status, 404);
+  await setSendPassword(current, Buffer.alloc(32, 9).toString('base64'));
+  assert.equal((await handleAccessSendV2(request(), env)).status, 401);
+  assert.equal((await handleAccessSendFileV2(request(), env, 'file')).status, 401);
+  assert.equal((await handleDownloadSendFile(new Request(download), env, current.id, 'file')).status, 401);
+});
