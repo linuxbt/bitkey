@@ -25,14 +25,14 @@ function bindingBlockHasId(toml) {
 
 function expectedTitle(toml) {
   const name = (toml.match(/^\s*name\s*=\s*"([^"]+)"/m) || [])[1] || 'worker';
-  return `${name}-${BINDING.toLowerCase().replace(/_/g, '-')}`;
+  return name;
 }
 
 function resolveId(title) {
   const list = JSON.parse(wrangler('kv namespace list'));
   const hit =
     list.find((namespace) => namespace.title === title) ||
-    list.find((namespace) => typeof namespace.title === 'string' && namespace.title.endsWith('attachments-kv'));
+    list.find((namespace) => namespace.title === `${title}-${BINDING.toLowerCase().replace(/_/g, '-')}`);
   if (hit) {
     console.log(`[ensure-kv] reusing existing namespace "${hit.title}" (${hit.id})`);
     return hit.id;
