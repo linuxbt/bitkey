@@ -22,7 +22,9 @@ Both setups store accounts and vault entries in D1. The choice below concerns at
 | Single-file limit | KV has a 25 MiB value limit; leave room for encryption overhead | Project default: 100 MiB for attachments/file Sends; upload and platform limits also apply |
 | Deployment command | `npm run deploy` | The same command after adding the R2 binding in section 7 |
 
-**Start with KV, then verify login and synchronization before adding real data.** Bitkey also enforces a combined reservation quota of 256 MiB and 1,000 attachment/file-Send objects per user. That quota does not replace Cloudflare's account limits or limit total D1 storage.
+**Start with KV, then verify login and synchronization before adding real data.**
+
+Personal and team deployments automatically use [instance quotas](./README.md#instance-quotas) without extra variables. A D1 database allows up to 50 accounts. Attachments and file Sends share 768 MiB and 3,000 objects across the instance, with up to 256 MiB and 1,000 objects per account. Daily limits on regular writes, uploads, registrations, imports and restores reset at 00:00 UTC. For `429` responses, wait as indicated by `Retry-After`. To free file capacity, delete unneeded attachments or file Sends.
 
 Workers, D1, KV and R2 have their own quotas and billing rules. Check the official references in section 12 before choosing a plan. Imports, file transfers, backups and D1-backed rate limits all consume resources.
 
@@ -149,6 +151,14 @@ try {
     $encryptionRng.Dispose()
 }
 ```
+
+With Node.js installed, you can also run this short command once for each encryption key. Keep the trailing `=`.
+
+```powershell
+node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
+```
+
+The 32 random bytes provide 256 bits of randomness. Standard Base64 represents them with 44 characters. The 64-character hexadecimal JWT example above uses the same number of random bytes. Both encryption keys require standard Base64. A 32-character string or 64 hexadecimal characters will fail validation.
 
 Keep secure copies of the values and their names. Normal code updates do not require changing them. Changing the account key without a migration makes existing encrypted 2FA data unreadable; losing a backup key prevents restoring its archives. Changing `JWT_SECRET` invalidates tokens and can affect stored backup connection configuration.
 

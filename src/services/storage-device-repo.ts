@@ -2,7 +2,6 @@ import type { Device, TrustedDeviceTokenSummary, User } from '../types';
 import { generateUUID } from '../utils/uuid';
 
 type GetUserByEmail = (email: string) => Promise<User | null>;
-type TrustedTokenKeyFn = (token: string) => Promise<string>;
 
 function mapDeviceRow(row: any): Device {
   return {
@@ -279,11 +278,11 @@ export async function deleteDevicesByUserId(db: D1Database, userId: string): Pro
 
 export async function getTrustedDeviceTokenSummariesByUserId(db: D1Database, userId: string): Promise<TrustedDeviceTokenSummary[]> {
   const now = Date.now();
-  await db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE expires_at < ?').bind(now).run();
+  await db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE expires_at <= ?').bind(now).run();
 
   const res = await db
     .prepare(
-      'SELECT device_identifier, MAX(expires_at) AS expires_at, COUNT(*) AS token_count ' +
+      "SELECT device_identifier, MAX(expires_at) AS expires_at, COUNT(*) AS token_count, MAX(token GLOB 'client:sha256:*') AS can_extend " +
         'FROM trusted_two_factor_device_tokens WHERE user_id = ? GROUP BY device_identifier ORDER BY expires_at DESC'
     )
     .bind(userId)
@@ -293,6 +292,7 @@ export async function getTrustedDeviceTokenSummariesByUserId(db: D1Database, use
     deviceIdentifier: row.device_identifier,
     expiresAt: Number(row.expires_at || 0),
     tokenCount: Number(row.token_count || 0),
+    canTrustPermanently: row.can_extend === 1,
   }));
 }
 
@@ -320,9 +320,10 @@ export async function updateTrustedTwoFactorTokensExpiryByDevice(
   expectedSecurityStamp?: string
 ): Promise<number> {
   const now = Date.now();
-  await db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE expires_at < ?').bind(now).run();
+  await db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE expires_at <= ?').bind(now).run();
+  // A web cookie expires after 30 days and cannot be extended by the device API.
   const result = await db
-    .prepare("UPDATE trusted_two_factor_device_tokens SET expires_at = ? WHERE user_id = ? AND device_identifier = ? AND expires_at >= ? AND (? IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active' AND security_stamp = ?))")
+    .prepare("UPDATE trusted_two_factor_device_tokens SET expires_at = ? WHERE user_id = ? AND device_identifier = ? AND token GLOB 'client:sha256:*' AND expires_at > ? AND (? IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active' AND security_stamp = ?))")
     .bind(expiresAtMs, userId, deviceIdentifier, now, expectedSecurityStamp ?? null, userId, expectedSecurityStamp ?? null)
     .run();
   return Number(result.meta.changes ?? 0);
@@ -330,13 +331,11 @@ export async function updateTrustedTwoFactorTokensExpiryByDevice(
 
 export async function saveTrustedTwoFactorDeviceToken(
   db: D1Database,
-  trustedTokenKey: TrustedTokenKeyFn,
-  token: string,
+  tokenKey: string,
   userId: string,
   deviceIdentifier: string,
   expiresAtMs: number
 ): Promise<void> {
-  const tokenKey = await trustedTokenKey(token);
   await db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE expires_at < ?').bind(Date.now()).run();
   await db
     .prepare(
@@ -349,19 +348,17 @@ export async function saveTrustedTwoFactorDeviceToken(
 
 export async function getTrustedTwoFactorDeviceTokenUserId(
   db: D1Database,
-  trustedTokenKey: TrustedTokenKeyFn,
-  token: string,
+  tokenKey: string,
   deviceIdentifier: string
 ): Promise<string | null> {
   const now = Date.now();
-  const tokenKey = await trustedTokenKey(token);
   const row = await db
     .prepare('SELECT user_id, expires_at FROM trusted_two_factor_device_tokens WHERE token = ? AND device_identifier = ?')
     .bind(tokenKey, deviceIdentifier)
     .first<{ user_id: string; expires_at: number }>();
 
   if (!row) return null;
-  if (row.expires_at && row.expires_at < now) {
+  if (row.expires_at <= now) {
     await db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE token = ?').bind(tokenKey).run();
     return null;
   }

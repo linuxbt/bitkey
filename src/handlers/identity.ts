@@ -35,6 +35,7 @@ const TWO_FACTOR_PROVIDER_REMEMBER = 5;
 const TWO_FACTOR_PROVIDER_WEBAUTHN = 7;
 const TWO_FACTOR_PROVIDER_RECOVERY_CODE = 8;
 const WEB_REFRESH_COOKIE = 'nodewarden_web_refresh';
+const WEB_TRUST_COOKIE = '__Secure-bitkey_2fa';
 // Some UI surfaces use -1 for the recovery-code settings dialog. Login itself follows
 // the official Identity provider enum (RecoveryCode = 8), while request parsing remains
 // compatible with older/local provider values.
@@ -200,6 +201,12 @@ function buildRefreshCookie(request: Request, refreshToken: string, maxAgeSecond
 
 function buildClearedRefreshCookie(request: Request): string {
   return buildRefreshCookie(request, '', 0);
+}
+
+function setWebTrustCookie(response: Response, token: string | null): void {
+  const maxAge = token ? TWO_FACTOR_REMEMBER_TTL_MS / 1000 : 0;
+  response.headers.append('Set-Cookie',
+    `${WEB_TRUST_COOKIE}=${encodeURIComponent(token ?? '')}; Path=/identity/connect; Secure; HttpOnly; SameSite=Strict; Max-Age=${maxAge}`);
 }
 
 function withWebRefreshCookie(request: Request, response: Response, refreshToken: string | null): Response {
@@ -397,6 +404,12 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
 
   if (grantType === 'password') {
     // Login with password
+    const webSession = shouldUseWebSession(request);
+    const origin = request.headers.get('Origin');
+    if (webSession && origin && origin !== new URL(request.url).origin) {
+      return identityErrorResponse('Invalid web origin', 'invalid_request', 403);
+    }
+    const trustCookie = webSession ? parseCookieValue(request, WEB_TRUST_COOKIE) : null;
     const email = body.username?.toLowerCase();
     const passwordHash = body.password;
     const authRequestId = readBodyValue(body, ['authRequest', 'AuthRequest']);
@@ -477,12 +490,16 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
 
     // Optional 2FA: enabled by any supported per-user provider.
     let trustedTwoFactorTokenToReturn: string | undefined;
+    let passedByRememberToken = false;
     const effectiveTotpSecret = resolveTotpSecret(user.totpSecret);
     const effectiveYubiKeyPublicIds = userYubiKeyPublicIds(user);
     const effectiveWebAuthnCredentials = await storage.getAccountPasskeyCredentialsByUserId(user.id, 'twoFactor');
     if (effectiveTotpSecret || effectiveYubiKeyPublicIds.length > 0 || effectiveWebAuthnCredentials.length > 0) {
       const normalizedTwoFactorProvider = String(twoFactorProvider ?? '').trim();
-      const normalizedTwoFactorToken = String(twoFactorToken ?? '').trim();
+      const usingRememberProvider = normalizedTwoFactorProvider === String(TWO_FACTOR_PROVIDER_REMEMBER);
+      const normalizedTwoFactorToken = webSession && usingRememberProvider
+        ? trustCookie ?? ''
+        : String(twoFactorToken ?? '').trim();
       let rememberRequested = ['1', 'true', 'True', 'TRUE', 'on', 'yes', 'Yes', 'YES'].includes(String(twoFactorRemember || '').trim());
       const hasProvider = normalizedTwoFactorProvider.length > 0;
       const hasToken = normalizedTwoFactorToken.length > 0;
@@ -494,19 +511,21 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         return await twoFactorRequiredResponse(request, env, storage, user, 'Two factor required.');
       }
 
-      let passedByRememberToken = false;
-      if (normalizedTwoFactorProvider === String(TWO_FACTOR_PROVIDER_REMEMBER)) {
+      if (usingRememberProvider) {
         if (deviceInfo.deviceIdentifier) {
           const trustedUserId = await storage.getTrustedTwoFactorDeviceTokenUserId(
             normalizedTwoFactorToken,
-            deviceInfo.deviceIdentifier
+            deviceInfo.deviceIdentifier,
+            webSession
           );
           passedByRememberToken = trustedUserId === user.id;
         }
 
         // Remember token missing/invalid/expired should re-enter the 2FA challenge flow.
         if (!passedByRememberToken) {
-          return await twoFactorRequiredResponse(request, env, storage, user, 'Two factor required.');
+          const challenge = await twoFactorRequiredResponse(request, env, storage, user, 'Two factor required.');
+          if (webSession) setWebTrustCookie(challenge, null);
+          return challenge;
         }
       } else if (normalizedTwoFactorProvider === String(TWO_FACTOR_PROVIDER_AUTHENTICATOR)) {
         if (!effectiveTotpSecret) {
@@ -594,7 +613,8 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
           trustedTwoFactorTokenToReturn,
           user.id,
           deviceInfo.deviceIdentifier,
-          Date.now() + TWO_FACTOR_REMEMBER_TTL_MS
+          Date.now() + TWO_FACTOR_REMEMBER_TTL_MS,
+          webSession
         );
       }
     }
@@ -641,7 +661,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       expires_in: LIMITS.auth.accessTokenTtlSeconds,
       token_type: 'Bearer',
       ...(shouldUseWebSession(request) ? { web_session: true } : { refresh_token: refreshToken }),
-      ...(trustedTwoFactorTokenToReturn ? { TwoFactorToken: trustedTwoFactorTokenToReturn } : {}),
+      ...(!webSession && trustedTwoFactorTokenToReturn ? { TwoFactorToken: trustedTwoFactorTokenToReturn } : {}),
       Key: authRequestLoginKey || user.key,
       PrivateKey: user.privateKey,
       AccountKeys: accountKeys,
@@ -661,9 +681,13 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     };
 
     const baseResponse = identityJsonResponse(response);
-    return shouldUseWebSession(request)
-      ? withWebRefreshCookie(request, baseResponse, refreshToken)
-      : baseResponse;
+    if (!webSession) return baseResponse;
+    const webResponse = withWebRefreshCookie(request, baseResponse, refreshToken);
+    if (!passedByRememberToken && (trustCookie || trustedTwoFactorTokenToReturn)) {
+      if (trustCookie) await storage.revokeWebDeviceTrust(trustCookie);
+      setWebTrustCookie(webResponse, trustedTwoFactorTokenToReturn ?? null);
+    }
+    return webResponse;
 
   } else if (grantType === 'webauthn') {
     const token = String(body.token || '').trim();
@@ -1160,9 +1184,12 @@ export async function handleRevocation(request: Request, env: Env): Promise<Resp
     status: 200,
     headers: { 'Cache-Control': 'no-store', Pragma: 'no-cache' },
   });
-  return shouldUseWebSession(request)
-    ? withWebRefreshCookie(request, baseResponse, null)
-    : baseResponse;
+  if (!shouldUseWebSession(request)) return baseResponse;
+  const trustCookie = parseCookieValue(request, WEB_TRUST_COOKIE);
+  if (trustCookie) await storage.revokeWebDeviceTrust(trustCookie);
+  const webResponse = withWebRefreshCookie(request, baseResponse, null);
+  setWebTrustCookie(webResponse, null);
+  return webResponse;
 }
 
 export function checkClientCredentialsParam(clientId: unknown, clientSecret: unknown, scope: unknown): boolean {

@@ -3,7 +3,10 @@ import test, { type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { StorageService } from '../src/services/storage';
 import { handleAuthenticatedRoute } from '../src/router-authenticated';
-import { handlePublicUploadAttachment } from '../src/handlers/attachments';
+import { handlePublicUploadAttachment, handleUploadAttachment } from '../src/handlers/attachments';
+import { handleUploadSendFile } from '../src/handlers/sends-private';
+import { LIMITS } from '../src/config/limits';
+import { enforceInstanceDailyLimit } from '../src/services/ratelimit';
 import { cipherToResponse } from '../src/handlers/ciphers';
 import { bytesToBase64, encodeXaesKey, encryptBw, encryptStr, decryptStr } from '../webapp/src/lib/crypto';
 import { decryptSingleCipher } from '../webapp/src/lib/decrypt-cipher';
@@ -75,10 +78,11 @@ async function fixture(ctx: TestContext) {
       reprompt INTEGER, key TEXT, created_at TEXT, updated_at TEXT,
       archived_at TEXT, deleted_at TEXT);
     CREATE TABLE attachments(id TEXT PRIMARY KEY, cipher_id TEXT,
-      file_name TEXT, size INTEGER, size_name TEXT, key TEXT);
+      file_name TEXT, size INTEGER, size_name TEXT, key TEXT, upload_pending INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE folders(id TEXT PRIMARY KEY, user_id TEXT, name TEXT,
       created_at TEXT, updated_at TEXT);
     CREATE TABLE devices(user_id TEXT, push_token TEXT);
+    CREATE TABLE rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
   `);
   const db: any = {
     batch: (statements: { run(): Promise<unknown> }[]) => Promise.all(statements.map((statement) => statement.run())),
@@ -242,6 +246,104 @@ test('direct attachment upload preserves the revision from metadata creation for
   assert.equal((await f.storage.getCipherForUser(id, owner))?.updatedAt, lastKnownRevisionDate);
   assert.equal((await f.route(path, 'PUT', { name: await encrypt('Changed'), lastKnownRevisionDate })).status, 200);
   assert.equal((await f.route(path, 'PUT', { name: await encrypt('Stale'), lastKnownRevisionDate })).status, 400);
+});
+
+for (const backend of ['R2', 'KV']) {
+  test(`${backend} shares one upload permit across signed and authenticated requests, including stale blob reads`, async ctx => {
+    const f = await fixture(ctx);
+    f.env['JWT_SECRET'] = crypto.randomUUID();
+    const created = await f.route(`/api/ciphers/${id}/attachment/v2`, 'POST', {
+      fileName: f.attachment.fileName, key: await encrypt('key'), fileSize: 7,
+    });
+    const metadata = await created.json() as { url: string; attachmentId: string };
+    const writes: string[] = [];
+    const put = async (_key: string, body: ReadableStream) => {
+      writes.push(await new Response(body).text());
+    };
+    if (backend === 'R2') {
+      f.env.ATTACHMENTS = { get: async () => null, put };
+    } else {
+      delete f.env.ATTACHMENTS;
+      f.env.ATTACHMENTS_KV = { getWithMetadata: async () => ({ value: null }), put };
+    }
+    const request = () => new Request(metadata.url, { method: 'PUT', body: 'payload', headers: { 'Content-Length': '7' } });
+    const signed = () => handlePublicUploadAttachment(request(), f.env, id, metadata.attachmentId);
+    const direct = () => handleUploadAttachment(request(), f.env, owner, id, metadata.attachmentId);
+    const results = await Promise.all([signed(), direct(), signed()]);
+    assert.deepEqual(results.map(r => r.status).sort(), [201, 409, 409]);
+    const attachment = await f.storage.getAttachment(metadata.attachmentId);
+    await f.storage.saveAttachment({ ...attachment!, fileName: await encrypt('renamed') });
+    assert.equal((await direct()).status, 409);
+    assert.deepEqual(writes, ['payload']);
+  });
+}
+
+test('attachment and Send share the daily upload limit and a denied upload remains pending', async ctx => {
+  const f = await fixture(ctx);
+  f.env['JWT_SECRET'] = crypto.randomUUID();
+  ctx.mock.method(console, 'warn', () => {});
+  const created = await f.route(`/api/ciphers/${id}/attachment/v2`, 'POST', {
+    fileName: f.attachment.fileName, key: await encrypt('key'), fileSize: 7,
+  });
+  const metadata = await created.json() as { url: string; attachmentId: string };
+  const writes: string[] = [];
+  f.env.ATTACHMENTS.get = async () => null;
+  f.env.ATTACHMENTS.put = async (_key: string, body: ReadableStream) => writes.push(await new Response(body).text());
+  const request = () => new Request(metadata.url, { method: 'PUT', body: 'payload', headers: { 'Content-Length': '7' } });
+  ctx.mock.method(StorageService.prototype, 'getSendForUser', async () => ({ id, userId: otherOwner, type: 1, data: JSON.stringify({ id, size: 7 }) }));
+  await enforceInstanceDailyLimit(f.env.DB, 'fileUploads', LIMITS.instanceDaily.fileUploads - 1);
+  assert.equal((await handleUploadSendFile(request(), f.env, otherOwner, id, id)).status, 201);
+  assert.equal((await handlePublicUploadAttachment(request(), f.env, id, metadata.attachmentId)).status, 429);
+  assert.deepEqual(writes, ['payload']);
+  f.sqlite.exec("DELETE FROM rate_limit_buckets WHERE bucket_key LIKE 'instance:fileUploads:%'");
+  assert.equal((await handleUploadAttachment(request(), f.env, owner, id, metadata.attachmentId)).status, 201);
+  assert.deepEqual(writes, ['payload', 'payload']);
+});
+
+test('an unconfirmed KV cleanup does not reopen an upload permit', async ctx => {
+  const f = await fixture(ctx);
+  f.env['JWT_SECRET'] = crypto.randomUUID();
+  delete f.env.ATTACHMENTS;
+  f.env.ATTACHMENTS_KV = {
+    getWithMetadata: async () => ({ value: null }),
+    put: async () => { throw new Error('Storage unavailable'); },
+    delete: async () => { throw new Error('Cleanup unavailable'); },
+  };
+  const created = await f.route(`/api/ciphers/${id}/attachment/v2`, 'POST', {
+    fileName: f.attachment.fileName, key: await encrypt('key'), fileSize: 7,
+  });
+  const metadata = await created.json() as { url: string; attachmentId: string };
+  const upload = () => handleUploadAttachment(new Request(metadata.url, {
+    method: 'PUT', body: 'payload', headers: { 'Content-Length': '7' },
+  }), f.env, owner, id, metadata.attachmentId);
+  assert.equal((await upload()).status, 500);
+  assert.equal((await upload()).status, 409);
+});
+
+test('only new uploads are writable, and a failed storage write allows a retry', async ctx => {
+  const f = await fixture(ctx);
+  f.env['JWT_SECRET'] = crypto.randomUUID();
+  f.env.ATTACHMENTS.get = async () => null;
+  let attempts = 0;
+  f.env.ATTACHMENTS.put = async (_key: string, body: ReadableStream) => {
+    await new Response(body).text();
+    if (++attempts === 1) throw new Error('Storage unavailable');
+  };
+  const upload = (target: string, user = owner) => handleUploadAttachment(
+    new Request('https://vault.example.test/', { method: 'POST', body: 'payload', headers: { 'Content-Length': '7' } }),
+    f.env, user, id, target
+  );
+  await f.storage.saveAttachment(f.attachment);
+  assert.equal((await upload(attachmentId)).status, 409);
+  const created = await f.route(`/api/ciphers/${id}/attachment/v2`, 'POST', {
+    fileName: f.attachment.fileName, key: await encrypt('key'), fileSize: 7,
+  });
+  const target = (await created.json() as { attachmentId: string }).attachmentId;
+  assert.equal((await upload(target, otherOwner)).status, 404);
+  assert.equal((await upload(target)).status, 500);
+  assert.equal((await upload(target)).status, 201);
+  assert.equal((await upload(target)).status, 409);
+  assert.equal(attempts, 2);
 });
 
 for (const method of ['PUT', 'POST']) {

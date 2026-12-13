@@ -1,7 +1,8 @@
 import { Env, User } from '../types';
 import { StorageService } from '../services/storage';
 import { AuthService } from '../services/auth';
-import { RateLimitService, getClientIdentifier } from '../services/ratelimit';
+import { RateLimitService, enforceInstanceDailyLimit, getClientIdentifier } from '../services/ratelimit';
+import { INSTANCE_ACCOUNT_QUOTA_ERROR } from '../services/storage-quota';
 import { auditRequestMetadata, writeAuditEvent, safeWriteAuditEvent } from '../services/audit-events';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { generateUUID } from '../utils/uuid';
@@ -400,9 +401,15 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
   }
 
   try {
+    const denied = await enforceInstanceDailyLimit(env.DB, 'registrations');
+    if (denied) {
+      await storage.revertInviteUsed(inviteCode, user.id);
+      return denied;
+    }
     await storage.createUser(user);
   } catch (error) {
     await storage.revertInviteUsed(inviteCode, user.id);
+    if (String(error).includes(INSTANCE_ACCOUNT_QUOTA_ERROR)) return errorResponse(INSTANCE_ACCOUNT_QUOTA_ERROR, 409);
     const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
     if (msg.includes('unique') || msg.includes('constraint')) {
       return errorResponse('Email already registered', 409);

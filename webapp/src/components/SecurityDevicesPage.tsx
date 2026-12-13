@@ -241,7 +241,7 @@ export default function SecurityDevicesPage(props: SecurityDevicesPageProps) {
                     <button
                       type="button"
                       className="btn btn-secondary small"
-                      disabled={!device.trusted || !device.trustedUntil || isPermanentTrust(device.trustedUntil)}
+                      disabled={!device.trusted || device.canTrustPermanently === false || !device.trustedUntil || isPermanentTrust(device.trustedUntil)}
                       onClick={() => props.onTrustPermanently(device)}
                     >
                       <ShieldCheck size={14} className="btn-icon" />

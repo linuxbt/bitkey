@@ -1,4 +1,5 @@
 import { LIMITS } from '../config/limits';
+import { errorResponse } from '../utils/response';
 
 // Rate limiting service.
 // - Login attempts: D1-backed (low volume, security-critical, needs cross-colo persistence).
@@ -197,7 +198,8 @@ export class RateLimitService {
   async consumeStrictBudgetWithWindow(
     identifier: string,
     maxRequests: number,
-    windowSeconds: number
+    windowSeconds: number,
+    units = 1
   ): Promise<{ allowed: boolean; remaining: number; retryAfterSeconds?: number; bucketKey?: string }> {
     await this.ensureStrictBudgetTable();
 
@@ -210,16 +212,19 @@ export class RateLimitService {
     const windowEndMs = (windowStart + windowSize) * 1000;
     const retryAfterSeconds = Math.max(1, Math.ceil((windowEndMs - nowMs) / 1000));
     const bucketKey = `${key}:${windowStart}`;
+    if (!Number.isSafeInteger(units) || units < 1 || units > max) {
+      return { allowed: false, remaining: 0, retryAfterSeconds };
+    }
 
     await this.maybeCleanupStrictBudgets(nowMs);
     const row = await this.db
       .prepare(
-        'INSERT INTO rate_limit_buckets(bucket_key, count, expires_at, updated_at) VALUES(?, 1, ?, ?) ' +
-        'ON CONFLICT(bucket_key) DO UPDATE SET count = count + 1, ' +
+        'INSERT INTO rate_limit_buckets(bucket_key, count, expires_at, updated_at) VALUES(?, ?, ?, ?) ' +
+        'ON CONFLICT(bucket_key) DO UPDATE SET count = count + excluded.count, ' +
         'expires_at = excluded.expires_at, updated_at = excluded.updated_at ' +
-        'WHERE count < ? RETURNING count'
+        'WHERE count + excluded.count <= ? RETURNING count'
       )
-      .bind(bucketKey, windowEndMs, nowMs, max)
+      .bind(bucketKey, units, windowEndMs, nowMs, max)
       .first<{ count: number }>();
     const count = Math.max(0, Number(row?.count || 0));
 
@@ -255,6 +260,28 @@ export class RateLimitService {
     await this.db.prepare('DELETE FROM rate_limit_buckets WHERE bucket_key = ?')
       .bind(`${identifier.trim() || 'unknown'}:${windowStart}`).run();
   }
+}
+
+export async function enforceInstanceDailyLimit(
+  db: D1Database,
+  category: keyof typeof LIMITS.instanceDaily,
+  units = 1
+): Promise<Response | null> {
+  const max = LIMITS.instanceDaily[category];
+  const result = await new RateLimitService(db).consumeStrictBudgetWithWindow(`instance:${category}`, max, 86400, units);
+  if (!result.allowed) {
+    const response = errorResponse(`Daily instance quota exceeded (${category})`, 429);
+    response.headers.set('Retry-After', String(result.retryAfterSeconds));
+    return response;
+  }
+  // Only the reservation crossing a threshold logs it, even under concurrent load.
+  const used = max - result.remaining;
+  for (const threshold of [Math.ceil(max * 0.8), max]) {
+    if (used >= threshold && used - units < threshold) {
+      console.warn('Instance daily quota threshold', { category, used, max, threshold });
+    }
+  }
+  return null;
 }
 
 function parseIpv4Octets(input: string): number[] | null {

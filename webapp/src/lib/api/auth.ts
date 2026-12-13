@@ -31,7 +31,8 @@ import { parseJson, type AuthedFetch, type SessionSetter } from './shared';
 const SESSION_KEY = 'nodewarden.web.session.v4';
 const PROFILE_SNAPSHOT_KEY = 'nodewarden.web.profile-snapshot.v1';
 const DEVICE_IDENTIFIER_KEY = 'nodewarden.web.device.identifier.v1';
-const TOTP_REMEMBER_TOKEN_KEY = 'nodewarden.web.totp.remember-token.v1';
+const LEGACY_TOTP_REMEMBER_TOKEN_KEY = 'nodewarden.web.totp.remember-token.v1';
+const DEVICE_TRUST_OPT_IN_KEY = 'bitkey.web.device-trust-opt-in.v1';
 const WEB_SESSION_HEADER = 'X-NodeWarden-Web-Session';
 
 export interface PreloginResult extends PreloginKdfConfig {
@@ -96,33 +97,15 @@ function guessDeviceName(): string {
   return `${browser} on ${os}`.slice(0, 128);
 }
 
-function getRememberTwoFactorToken(): string | null {
-  const token = (localStorage.getItem(TOTP_REMEMBER_TOKEN_KEY) || '').trim();
-  return token || null;
-}
-
-function saveRememberTwoFactorToken(token: string | undefined): void {
-  const normalized = String(token || '').trim();
-  if (!normalized) return;
-  localStorage.setItem(TOTP_REMEMBER_TOKEN_KEY, normalized);
-}
-
 export function clearRememberTwoFactorToken(): void {
-  localStorage.removeItem(TOTP_REMEMBER_TOKEN_KEY);
-}
-
-function hasTwoFactorChallenge(error: TokenError): boolean {
-  const providers = error.TwoFactorProviders ?? error.CustomResponse?.TwoFactorProviders;
-  const providers2 = error.TwoFactorProviders2 ?? error.CustomResponse?.TwoFactorProviders2;
-  if (Array.isArray(providers)) return providers.length > 0;
-  if (providers && typeof providers === 'object') return Object.keys(providers as Record<string, unknown>).length > 0;
-  if (Array.isArray(providers2)) return providers2.length > 0;
-  if (providers2 && typeof providers2 === 'object') return Object.keys(providers2 as Record<string, unknown>).length > 0;
-  return providers != null || providers2 != null;
+  localStorage.removeItem(LEGACY_TOTP_REMEMBER_TOKEN_KEY);
+  localStorage.removeItem(DEVICE_TRUST_OPT_IN_KEY);
 }
 
 export function loadSession(): SessionState | null {
   try {
+    // Discard the previous JS-readable token even when there is no saved session.
+    localStorage.removeItem(LEGACY_TOTP_REMEMBER_TOKEN_KEY);
     const raw = localStorage.getItem(SESSION_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<SessionState> & Partial<PersistedSessionState>;
@@ -298,19 +281,19 @@ export async function loginWithPassword(
   body.set('deviceName', guessDeviceName());
   body.set('deviceType', '14');
 
-  const rememberedToken = options?.useRememberToken ? getRememberTwoFactorToken() : null;
-  if (rememberedToken) {
-    body.set('twoFactorProvider', '5');
-    body.set('twoFactorToken', rememberedToken);
-  } else if (options?.totpCode) {
+  if (options?.totpCode) {
     body.set('twoFactorProvider', String(options.twoFactorProvider ?? 0));
     body.set('twoFactorToken', options.totpCode);
     if (options.rememberDevice) {
       body.set('twoFactorRemember', '1');
     }
+  } else if (options?.useRememberToken && localStorage.getItem(DEVICE_TRUST_OPT_IN_KEY) === '1') {
+    // Logout can clear consent offline. Only the server can read and verify the cookie.
+    body.set('twoFactorProvider', '5');
   }
   const resp = await fetch('/identity/connect/token', {
     method: 'POST',
+    credentials: 'same-origin',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
       [WEB_SESSION_HEADER]: '1',
@@ -318,14 +301,12 @@ export async function loginWithPassword(
     body: body.toString(),
     signal: options?.signal,
   });
-  const json = (await parseJson<TokenSuccess & TokenError>(resp)) || {};
-  if (resp.ok) {
-    saveRememberTwoFactorToken((json as TokenSuccess).TwoFactorToken);
-  } else if (rememberedToken && hasTwoFactorChallenge(json)) {
-    clearRememberTwoFactorToken();
+  const result = (await parseJson<TokenSuccess | TokenError>(resp)) || {};
+  if (options?.totpCode && resp.ok && 'access_token' in result) {
+    if (options.rememberDevice) localStorage.setItem(DEVICE_TRUST_OPT_IN_KEY, '1');
+    else clearRememberTwoFactorToken();
   }
-  if (!resp.ok) return json;
-  return json;
+  return result;
 }
 
 export async function getAccountPasskeyAssertionOptions(): Promise<{ options: unknown; token: string }> {
@@ -436,11 +417,12 @@ export async function revokeCurrentSession(session: SessionState | null): Promis
   await fetch('/identity/connect/revocation', {
     method: 'POST',
     cache: 'no-store',
+    keepalive: true,
     credentials: 'same-origin',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
       ...(session?.accessToken ? { Authorization: `Bearer ${session.accessToken}` } : {}),
-      ...(session?.authMode === 'web-cookie' ? { [WEB_SESSION_HEADER]: '1' } : {}),
+      [WEB_SESSION_HEADER]: '1',
     },
     body: body.toString(),
   }).catch(() => undefined);

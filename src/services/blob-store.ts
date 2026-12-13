@@ -3,6 +3,8 @@ import { Env } from '../types';
 const DEFAULT_CONTENT_TYPE = 'application/octet-stream';
 export const KV_MAX_OBJECT_BYTES = 25 * 1024 * 1024;
 
+export class BlobCleanupError extends Error {}
+
 interface KVBlobMetadata {
   size?: number;
   contentType?: string;
@@ -77,12 +79,21 @@ export async function putBlobObject(
     if (size !== options.size) throw new Error('Blob size does not match reserved capacity');
   }
 
+  const writing = writeBlobObject(env, key, value, options, contentType);
   try {
-    await Promise.all([copying, writeBlobObject(env, key, value, options, contentType)]);
+    await Promise.all([copying, writing]);
   } catch (error) {
     await bounded?.cancel(error).catch(() => {});
+    // Settle the pending write before cleanup or a caller can release its upload permit.
+    await Promise.allSettled([copying, writing]);
     // KV may commit a known-length prefix before a stream length error surfaces.
-    if (copying && hasKvStorage(env) && !hasR2Storage(env)) await env.ATTACHMENTS_KV.delete(key);
+    if (copying && hasKvStorage(env) && !hasR2Storage(env)) {
+      try {
+        await env.ATTACHMENTS_KV.delete(key);
+      } catch {
+        throw new BlobCleanupError('Could not confirm removal of a partial KV object');
+      }
+    }
     throw error;
   }
 }

@@ -5,15 +5,16 @@ import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
 import { Decoder, Encoder } from 'cbor-x';
 import { deriveMasterKey } from '../webapp/src/lib/kdf';
 import { validateKdfConfig, type KdfConfig } from '../shared/kdf';
-import { deriveLoginHashLocally, changeKdf, changeMasterPassword, unlockVaultKey, registerAccount } from '../webapp/src/lib/api/auth';
+import { deriveLoginHashLocally, changeKdf, changeMasterPassword, unlockVaultKey, registerAccount, loadSession, loginWithPassword, revokeCurrentSession, clearRememberTwoFactorToken } from '../webapp/src/lib/api/auth';
 import { performPasswordLogin, performUnlock, completePasskeyPasswordLogin } from '../webapp/src/lib/app-auth';
 import { saveOfflineUnlockRecord, unlockOfflineVault, setOfflineUnlockEnabled } from '../webapp/src/lib/offline-auth';
-import { base64ToBytes, bytesToBase64, createXaesKey, decryptBw, decryptLegacyStr, decryptStr, encryptLegacyBw, encryptStr, hkdfExpand, pbkdf2 } from '../webapp/src/lib/crypto';
+import { base64ToBytes, bytesToBase64, calcTotpNow, createXaesKey, decryptBw, decryptLegacyStr, decryptStr, encryptLegacyBw, encryptStr, hkdfExpand, pbkdf2 } from '../webapp/src/lib/crypto';
 import { buildBitwardenCsvString, buildPasswordProtectedBitwardenJsonString, hasBitwardenCsvFormulaRisk } from '../webapp/src/lib/export-formats';
 import { handleChangeKdf, handleRegister } from '../src/handlers/accounts';
 import { issueSetupKey } from './admin-setup.cjs';
 import { handleAuthenticatedRoute } from '../src/router-authenticated';
-import { handleToken } from '../src/handlers/identity';
+import { handleRevocation, handleToken } from '../src/handlers/identity';
+import { applyCors } from '../src/utils/response';
 import { buildAccountKeys } from '../src/utils/user-decryption';
 import { AuthService } from '../src/services/auth';
 import { StorageService } from '../src/services/storage';
@@ -128,6 +129,7 @@ async function fixture(ctx: TestContext) {
       return Response.json({ kdf: current.kdfType, kdfIterations: current.kdfIterations, kdfMemory: current.kdfMemory, kdfParallelism: current.kdfParallelism });
     }
     if (path === '/identity/connect/token') return handleToken(request, env);
+    if (path === '/identity/connect/revocation') return handleRevocation(request, env);
     const active = (await storage.getUser(email))!;
     const response = await handleAuthenticatedRoute(request, env, active.id, active, path, request.method);
     assert.ok(response, path + ' must be routed');
@@ -138,6 +140,100 @@ async function fixture(ctx: TestContext) {
   const request = (value: unknown) => new Request('https://vault.example.test/api/accounts/kdf', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) });
   return { sqlite, db, env, storage, auth, user, sym, route, fetchMock, body, request, derived, local };
 }
+
+async function twoFactorFixture(ctx: TestContext) {
+  const f = await fixture(ctx);
+  f.env['ACCOUNT_ENCRYPTION_KEY'] = bytesToBase64(crypto.getRandomValues(new Uint8Array(32)));
+  const storage = new StorageService(f.db, f.env.ACCOUNT_ENCRYPTION_KEY);
+  const seed = Array.from(crypto.getRandomValues(new Uint8Array(32)), n => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'[n % 32]).join('');
+  Object.assign(f.user, { totpSecret: seed });
+  await storage.saveUser(f.user);
+  const code = (await calcTotpNow(seed))!.code;
+  return { ...f, code, storage };
+}
+
+test('web trust uses a separate HttpOnly cookie and logout revokes it without leaking it to JS', async ctx => {
+  const f = await twoFactorFixture(ctx);
+  const legacy = 'nodewarden.web.totp.remember-token.v1';
+  f.local.set(legacy, 'legacy-device-token');
+  loadSession();
+  assert.equal(f.local.has(legacy), false);
+  let cookie = '';
+  let cookies: string[] = [];
+  let form = new URLSearchParams();
+  f.fetchMock.mock.mockImplementation(async (path: string, init: RequestInit) => {
+    form = new URLSearchParams(String(init.body));
+    const headers = new Headers(init.headers);
+    if (cookie) headers.set('Cookie', cookie);
+    const response = await f.route(path, { ...init, headers });
+    const result = applyCors(new Request('https://vault.example.test' + path), response, f.env);
+    cookies = result.headers.getSetCookie();
+    return result;
+  });
+  const first = await loginWithPassword(email, f.derived.hash, { totpCode: f.code, rememberDevice: true });
+  assert.ok('access_token' in first);
+  assert.equal(Object.hasOwn(first, 'TwoFactorToken'), false);
+  assert.equal(cookies.length, 2);
+  const trust = cookies.find(value => value.startsWith('__Secure-bitkey_2fa='))!;
+  for (const attribute of ['Path=/identity/connect', 'Secure', 'HttpOnly', 'SameSite=Strict', 'Max-Age=2592000']) {
+    assert.ok(trust.split('; ').includes(attribute));
+  }
+  cookie = trust.split(';')[0];
+  const value = cookie.split('=')[1];
+  assert.ok(value && ![...f.local.values()].includes(value));
+  const device = form.get('deviceIdentifier')!;
+  assert.equal(await f.storage.getTrustedTwoFactorDeviceTokenUserId(value, device, true), f.user.id);
+  assert.equal(await f.storage.getTrustedTwoFactorDeviceTokenUserId(value, device, false), null);
+  assert.equal((await f.storage.getTrustedDeviceTokenSummariesByUserId(f.user.id))[0].canTrustPermanently, false);
+  assert.equal(await f.storage.updateTrustedTwoFactorTokensExpiryByDevice(f.user.id, device, Date.UTC(2099, 11, 31), f.user.securityStamp), 0);
+  assert.equal(f.local.has(legacy), false);
+  await ensureStorageSchema(f.db);
+  loadSession();
+  const again = await loginWithPassword(email, f.derived.hash, { useRememberToken: true });
+  assert.ok('access_token' in again);
+  assert.equal(form.has('twoFactorToken'), false);
+  assert.equal(Object.hasOwn(again, 'TwoFactorToken'), false);
+  assert.equal(cookies.length, 1);
+  await revokeCurrentSession({ authMode: 'web-cookie', email });
+  assert.equal(cookies.filter(line => line.includes('Max-Age=0')).length, 2);
+  assert.equal(f.sqlite.prepare('SELECT COUNT(*) n FROM trusted_two_factor_device_tokens').get()?.n, 0);
+  const afterLogout = await loginWithPassword(email, f.derived.hash, { useRememberToken: true });
+  assert.ok('TwoFactorProviders' in afterLogout);
+  assert.equal(form.get('twoFactorProvider'), '5');
+  assert.ok(cookies.some(line => line.startsWith('__Secure-bitkey_2fa=;') && line.includes('Max-Age=0')));
+  clearRememberTwoFactorToken();
+  const offlineLogout = await loginWithPassword(email, f.derived.hash, { useRememberToken: true });
+  assert.ok('TwoFactorProviders' in offlineLogout);
+  assert.equal(form.has('twoFactorProvider'), false);
+});
+
+test('native clients keep the remember-provider protocol and web clients reject body-based trust', async ctx => {
+  const f = await twoFactorFixture(ctx);
+  const issue = async (values: Record<string, string>, web = false) => f.route('/identity/connect/token', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...(web ? { 'X-NodeWarden-Web-Session': '1' } : {}) },
+    body: JSON.stringify({ grant_type: 'password', username: email, ['password']: f.derived.hash, deviceIdentifier: 'test-device', ...values }),
+  });
+  const response = await issue({ twoFactorProvider: '0', twoFactorToken: f.code, twoFactorRemember: '1' });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('Set-Cookie'), null);
+  const data = await response.json() as { TwoFactorToken: string };
+  assert.ok(data.TwoFactorToken);
+  assert.equal((await f.storage.getTrustedDeviceTokenSummariesByUserId(f.user.id))[0].canTrustPermanently, true);
+  assert.equal(await f.storage.updateTrustedTwoFactorTokensExpiryByDevice(f.user.id, 'test-device', Date.UTC(2099, 11, 31), f.user.securityStamp), 1);
+  const remembered = { twoFactorProvider: '5', twoFactorToken: data.TwoFactorToken };
+  assert.equal((await issue(remembered)).status, 200);
+  assert.equal((await issue(remembered, true)).status, 400);
+  assert.equal((await issue({ ...remembered, deviceIdentifier: 'other-device' })).status, 400);
+});
+
+test('web two-factor verification without consent issues no trust and old trust expires on upgrade', async ctx => {
+  const f = await twoFactorFixture(ctx);
+  f.sqlite.prepare('INSERT INTO trusted_two_factor_device_tokens VALUES (?, ?, ?, ?)').run('sha256:old', f.user.id, 'old', Date.now() + 60000);
+  await ensureStorageSchema(f.db);
+  const result = await loginWithPassword(email, f.derived.hash, { totpCode: f.code });
+  assert.ok('access_token' in result);
+  assert.equal(f.sqlite.prepare('SELECT COUNT(*) n FROM trusted_two_factor_device_tokens').get()?.n, 0);
+});
 
 async function registerAdmin(ctx: TestContext) {
   const f = await fixture(ctx);

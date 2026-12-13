@@ -11,6 +11,8 @@ import { handleRequest } from '../src/router';
 import { handleAdminSetUserStatus } from '../src/handlers/admin';
 import { handleRegister } from '../src/handlers/accounts';
 import { handleToken } from '../src/handlers/identity';
+import { LIMITS } from '../src/config/limits';
+import { enforceInstanceDailyLimit } from '../src/services/ratelimit';
 import type { Env, User } from '../src/types';
 
 async function fixture(ctx: TestContext) {
@@ -140,6 +142,12 @@ test('only the deployment key can initialize an empty instance and later registr
   const code = crypto.randomUUID();
   await storage.createInvite({ code, createdBy: admin.id, usedBy: null, status: 'active', expiresAt: new Date(Date.now() + 60000).toISOString(),
     createdAt: admin.createdAt, updatedAt: admin.updatedAt });
+  ctx.mock.method(console, 'warn', () => {});
+  assert.equal(await enforceInstanceDailyLimit(env.DB, 'registrations', LIMITS.instanceDaily.registrations), null);
+  assert.equal((await register(second, undefined, code)).status, 429);
+  assert.equal((await storage.getInvite(code))?.status, 'active');
+  assert.equal(await storage.getUserCount(), 1);
+  sqlite.exec("DELETE FROM rate_limit_buckets WHERE bucket_key LIKE 'instance:registrations:%'");
   assert.equal((await register(second, undefined, code)).status, 200);
   assert.equal((await storage.getUser(second))?.role, 'user');
   await storage.deleteUserById((await storage.getUser(second))!.id);

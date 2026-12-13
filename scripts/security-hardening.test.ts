@@ -3,7 +3,7 @@ import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { setSendPassword, verifySendPassword, verifySendPasswordHashB64, validatePublicSendAccess, sendToResponse } from '../src/handlers/sends-shared';
 import { AuthService } from '../src/services/auth';
-import { RateLimitService } from '../src/services/ratelimit';
+import { RateLimitService, enforceInstanceDailyLimit } from '../src/services/ratelimit';
 import { StorageService } from '../src/services/storage';
 import { getSend, saveSend, migrateLegacySendPasswords } from '../src/services/storage-send-repo';
 import { handleRequest } from '../src/router';
@@ -171,6 +171,49 @@ test('simultaneous secondary guesses are bounded and the account recovers after 
   assert.equal(await auth.verifyPassword('correct', stored, 'owner@example.test', 'owner'), false);
   now += LIMITS.rateLimit.loginLockoutMinutes * 60_000;
   assert.equal(await auth.verifyPassword('correct', stored, 'owner@example.test', 'owner'), true);
+});
+
+test('daily budgets share atomic weighted reservations across requests and reset at UTC midnight', async ctx => {
+  const { db } = database(ctx);
+  let now = Date.UTC(2026, 11, 14, 23, 59, 58);
+  ctx.mock.method(Date, 'now', () => now);
+  const warnings = ctx.mock.method(console, 'warn', () => {});
+  const reserve = (items: number) => enforceInstanceDailyLimit(db, 'importItems', items);
+  assert.equal((await reserve(LIMITS.instanceDaily.importItems + 1))?.status, 429);
+  assert.equal(await reserve(LIMITS.instanceDaily.importItems - 3), null);
+  const results = await Promise.all([reserve(2), reserve(2)]);
+  assert.equal(results.filter(r => !r).length, 1);
+  assert.equal(await reserve(1), null);
+  const denied = await reserve(1);
+  assert.equal(denied?.status, 429);
+  assert.equal(denied?.headers.get('Retry-After'), '2');
+  assert.equal(warnings.mock.callCount(), 2);
+  assert.equal(await enforceInstanceDailyLimit(db, 'restores'), null);
+  now += 2000;
+  assert.equal(await reserve(1), null);
+});
+
+test('the instance write budget spans users, preserves cleanup and keeps imports separate', async ctx => {
+  const { db, sqlite } = database(ctx);
+  ctx.mock.method(console, 'warn', () => {});
+  let user = { id: 'one', status: 'active' } as User;
+  ctx.mock.method(AuthService.prototype, 'verifyAccessTokenWithUser', async () => ({ payload: { sub: user.id }, user }));
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
+  const env = { DB: db, ['JWT_SECRET']: crypto.randomUUID() } as Env;
+  const call = (path: string, method = 'POST', body = '{}') => handleRequest(new Request('https://vault.example.test' + path, {
+    method, headers: { 'X-NodeWarden-Import': '1' }, body,
+  }), env);
+  assert.equal(await enforceInstanceDailyLimit(db, 'vaultWrites', LIMITS.instanceDaily.vaultWrites - 1), null);
+  assert.equal((await call('/api/ciphers', 'POST', '{')).status, 400);
+  user = { ...user, id: 'two' };
+  for (const path of ['/api/ciphers/create', '/api/ciphers/abc/attachment/v2', '/api/folders', '/api/sends/file/v2']) {
+    assert.equal((await call(path)).status, 429);
+  }
+  assert.equal((await call('/api/ciphers/abc/', 'PUT')).status, 429);
+  assert.equal((await call('/api/ciphers/delete-permanent', 'POST', '{')).status, 400);
+  assert.equal(await enforceInstanceDailyLimit(db, 'importItems', LIMITS.instanceDaily.importItems), null);
+  assert.equal((await call('/api/ciphers/import', 'POST', JSON.stringify({ folders: [{ name: 'folder' }] }))).status, 429);
+  assert.equal(sqlite.prepare("SELECT count FROM rate_limit_buckets WHERE bucket_key LIKE 'instance:imports:%'").get()?.count, 1);
 });
 
 test('an import header grants a bounded import budget and cannot skip rate limiting', async (ctx) => {

@@ -103,9 +103,21 @@
     // 附件上传大小上限（字节）。
     maxFileSizeBytes: 100 * 1024 * 1024,
   },
+  // Shared by all users of this D1 database. Fixed windows reset at UTC midnight.
+  instanceDaily: {
+    vaultWrites: 10000,
+    fileUploads: 800,
+    imports: 100,
+    importItems: 20000,
+    registrations: 20,
+    restores: 10,
+  },
   storage: {
     maxUserFileBytes: 256 * 1024 * 1024,
     maxUserFileObjects: 1000,
+    maxInstanceFileBytes: 768 * 1024 * 1024,
+    maxInstanceFileObjects: 3000,
+    maxInstanceUsers: 50,
   },
   send: {
     // Max file size allowed for Send file uploads.

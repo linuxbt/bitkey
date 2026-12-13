@@ -3,7 +3,7 @@ import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import { ensureStorageSchema } from '../src/services/storage-schema';
-import { saveAttachment, deleteAttachment } from '../src/services/storage-attachment-repo';
+import { saveAttachment, deleteAttachment, createAttachmentForUpload, claimAttachmentUpload } from '../src/services/storage-attachment-repo';
 import { saveSend, deleteSend } from '../src/services/storage-send-repo';
 import { STORAGE_QUOTA_ERROR, STORAGE_QUOTA_TRIGGERS, validateBackupFileQuota } from '../src/services/storage-quota';
 import { LIMITS } from '../src/config/limits';
@@ -51,6 +51,76 @@ async function fixture(ctx: test.TestContext) {
   const send = (id: string, size: number, userId = 'owner'): Send => ({ id, userId, type: 1, name: 'encrypted', notes: null, data: JSON.stringify({ id: 'file-' + id, size }), key: 'key', passwordHash: null, passwordSalt: null, passwordIterations: null, authType: 0, emails: null, maxAccessCount: null, accessCount: 0, disabled: false, hideEmail: null, createdAt: 'now', updatedAt: 'now', expirationDate: null, deletionDate: '2099-01-01' });
   return { sqlite, db, attachment, send, saveAttachment: (item: Attachment) => saveAttachment(db, safeBind, item), saveSend: (item: Send) => saveSend(db, safeBind, item) };
 }
+
+test('upgrading an existing attachment table leaves legacy rows closed and only new uploads claimable', async ctx => {
+  const f = await fixture(ctx);
+  const legacy = f.attachment('legacy', 7);
+  await f.saveAttachment(legacy);
+  f.sqlite.exec('ALTER TABLE attachments DROP COLUMN upload_pending');
+  await ensureStorageSchema(f.db);
+  assert.equal(await claimAttachmentUpload(f.db, legacy, 'owner'), false);
+  const item = f.attachment('new', 7);
+  assert.equal(await createAttachmentForUpload(f.db, item, 'other'), false);
+  assert.equal(await createAttachmentForUpload(f.db, item, 'owner'), true);
+  assert.equal(await claimAttachmentUpload(f.db, item, 'other'), false);
+  assert.equal(await claimAttachmentUpload(f.db, { ...item, size: 0 }, 'owner'), false);
+  assert.equal(await claimAttachmentUpload(f.db, item, 'owner'), true);
+  await f.saveAttachment(item);
+  await ensureStorageSchema(f.db);
+  assert.equal(await claimAttachmentUpload(f.db, item, 'owner'), false);
+});
+
+test('instance quota covers all accounts, file Sends, metadata changes and cascades across upgrades', async ctx => {
+  const f = await fixture(ctx);
+  const max = LIMITS.storage.maxUserFileBytes;
+  for (const user of ['third', 'fourth']) {
+    f.sqlite.prepare("INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,security_stamp,created_at,updated_at) VALUES(?,?,'v','k',1,6,'s','now','now')").run(user, user + '@example.test');
+  }
+  await f.saveAttachment(f.attachment('a', max));
+  await f.saveSend(f.send('b', max, 'other'));
+  await f.saveSend({ ...f.send('text', 1, 'fourth'), type: 0 });
+  await ensureStorageSchema(f.db);
+  const results = await Promise.allSettled([f.saveSend(f.send('c', max, 'third')), f.saveSend(f.send('d', max, 'fourth'))]);
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+  assert.match(String((results.find(result => result.status === 'rejected') as PromiseRejectedResult).reason), /Instance file storage quota/);
+  const totals = () => f.sqlite.prepare('SELECT bytes, objects FROM instance_file_usage').get()!;
+  assert.equal(totals().bytes, LIMITS.storage.maxInstanceFileBytes);
+  assert.equal(totals().objects, 3);
+  await f.saveAttachment({ ...f.attachment('a', max), fileName: 'renamed' });
+  await f.saveSend(f.send('b', max - 1, 'other'));
+  await f.saveSend(f.send('text', 1, 'fourth'));
+  await assert.rejects(f.saveSend(f.send('b', max, 'other')), /Instance file storage quota/);
+  assert.equal(totals().bytes, LIMITS.storage.maxInstanceFileBytes);
+  await f.saveSend({ ...f.send('text', 1, 'fourth'), type: 0 });
+  f.sqlite.exec("DELETE FROM users WHERE id = 'owner'");
+  assert.equal(totals().bytes, 2 * max - 1);
+  assert.equal(totals().objects, 2);
+  await f.saveSend(f.send('b', max, 'other'));
+});
+
+test('instance object and account limits reject growth while cleanup remains available', async ctx => {
+  const f = await fixture(ctx);
+  const insert = f.sqlite.prepare("INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,security_stamp,created_at,updated_at) VALUES(?,?,'v','k',1,6,'s','now','now')");
+  for (let i = 2; i < LIMITS.storage.maxInstanceUsers; i++) insert.run('user' + i, 'user' + i + '@example.test');
+  assert.throws(() => insert.run('extra', 'extra@example.test'), /Instance account quota/);
+  f.sqlite.exec("DELETE FROM users WHERE id = 'user2'");
+  insert.run('extra', 'extra@example.test');
+  f.sqlite.prepare('UPDATE instance_file_usage SET objects = ?').run(LIMITS.storage.maxInstanceFileObjects - 1);
+  await f.saveAttachment(f.attachment('empty', 0));
+  await assert.rejects(f.saveSend(f.send('extra', 0, 'other')), /Instance file storage quota/);
+  await deleteAttachment(f.db, 'empty');
+  await f.saveSend(f.send('extra', 0, 'other'));
+  await ensureStorageSchema(f.db);
+  assert.equal(f.sqlite.prepare('SELECT objects FROM instance_file_usage').get()?.objects, 1);
+});
+
+test('restore preflight rejects aggregate bytes, objects and accounts before writing data', () => {
+  const ciphers = Array.from({ length: 4 }, (_, i) => ({ id: String(i), user_id: String(i) }));
+  const attachments = ciphers.map(c => ({ cipher_id: c.id, size: LIMITS.storage.maxUserFileBytes }));
+  assert.throws(() => validateBackupFileQuota({ ciphers, attachments }), /Instance file storage quota/);
+  assert.throws(() => validateBackupFileQuota({ ciphers, attachments: Array.from({ length: LIMITS.storage.maxInstanceFileObjects + 1 }, (_, i) => ({ cipher_id: String(i % 4), size: 0 })) }), /Instance file storage quota/);
+  assert.throws(() => validateBackupFileQuota({ ciphers, attachments: [], users: Array(LIMITS.storage.maxInstanceUsers + 1) }), /Instance account quota/);
+});
 
 test('concurrent attachment and Send reservations share an atomic per-user byte quota', async ctx => {
   const f = await fixture(ctx);

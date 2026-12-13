@@ -45,6 +45,10 @@
 - Fixed an unexpected error during vault initialization after successful password verification in Bitwarden clients. The web vault signs the account public key and security state with ML-DSA-44 and encrypts the signing key with XAES-256-GCM.
 - New accounts get V2 signatures at registration. For an existing 2.0 account, **sign in once with your master password in the updated web vault**. The browser checks the existing key pair and adds missing signatures. Keep D1, KV or R2 and all three permanent secrets. You can continue using your existing account.
 - D1 adds the signature column automatically. Instance backups and restores preserve account signatures. If the connection drops during setup, the web vault stays usable and retries on the next password sign-in.
+- The web vault leaves “Trust this device for 30 days” unchecked by default. When you opt in, the server sets a `Secure`, `HttpOnly`, `SameSite=Strict` cookie. The web vault no longer receives the trust token in login JSON or stores it in `localStorage`. Web trust lasts at most 30 days. Only Bitwarden clients are eligible for permanent trust. Signing out online revokes trust for that browser. Offline unlock remains a separate option.
+- The server verifies web and Bitwarden client trust separately. The upgrade invalidates all old remember tokens because the old records did not distinguish the two. **Before upgrading, make sure each team member has access to their second factor or recovery code.** They can opt in again at their next two-step login.
+- Signed and authenticated attachment uploads share a single-use D1 write permit for both KV and R2. D1 updates automatically. Existing and restored attachments stay intact. Finish uploads before deploying or start any unfinished uploads again afterward.
+- Added [instance quotas](#instance-quotas) shared across accounts on the same D1 database. Upgrades count existing files automatically and require no new Worker variables.
 
 ### 2.0 - 2026-12-14
 
@@ -86,7 +90,7 @@ Bitkey's first named release consolidates the security audit fixes and deploymen
 
 **Verification:** the release was checked locally with 64 audit-boundary tests, related authentication/concurrency/vault/KDF/notification regressions, backend and frontend TypeScript checks, 11-language validation and a production build. Local workerd/Miniflare checks covered R2/KV upload lengths and D1 quota enforcement. This does not mean that production migration, every official client, or hosted security scans have been verified.
 
-**Remaining boundaries:** KDF and known-device responses retain protocol-related information; anonymous approval spam is reduced, not eliminated. Arbitrary-host DNS rebinding, total-instance resource quotas and offline password guessing remain limitations. A user who explicitly acknowledges the CSV warning may still export formula-like values; use encrypted JSON when unsure. API-key login retains its noninteractive credential model. New proof requirements can affect third-party clients, and production proxy/WAF rules still require deployment-specific checks.
+**Remaining boundaries:** KDF and known-device responses retain protocol-related information. Anonymous approval spam, arbitrary-host DNS rebinding and offline password guessing remain limitations. A user who explicitly acknowledges the CSV warning may still export formula-like values. Use encrypted JSON when unsure. API-key login retains its noninteractive credential model. New proof requirements can affect third-party clients, and production proxy/WAF rules still require deployment-specific checks.
 
 The Send password migration runs in resumable background batches and also protects legacy records when read. To check whether any legacy passwords remain, run this read-only query in the D1 console. A result of `0` means the migration predicate finds no legacy rows:
 
@@ -187,9 +191,27 @@ Instance backup format 3 encrypts `db.enc` using AES-GCM and authenticates `mani
 
 Legacy plaintext `db.json` archives cannot be imported directly. Keep the original instance and trusted backups before upgrading, then create a format 3 backup and test restoring it. Cross-instance restore requires the original `BACKUP_ENCRYPTION_KEY`. The destination instance re-encrypts restored 2FA secrets with its `ACCOUNT_ENCRYPTION_KEY`.
 
-Instance backups exclude Sends, devices, refresh sessions, API keys, push credentials and global Yubico credentials. **Replacement restore clears these existing records**, so preserve Sends separately. Restored outbound backup schedules require administrator reactivation. Backup destinations require HTTPS and cannot redirect. Per-user attachment/file-Send reservations share a 256 MiB / 1,000-object quota; this is not a total D1 database quota.
+Instance backups exclude Sends, devices, refresh sessions, API keys, push credentials and global Yubico credentials. **Replacement restore clears these existing records**, so preserve Sends separately. Restored outbound backup schedules require administrator reactivation. Backup destinations require HTTPS and cannot redirect. Restores check account and attachment quotas before writing files.
 
 The web vault requires fresh master-password proof to approve a login request or trust or delete a device. Third-party clients that omit the proof may have those operations rejected. Offline unlock is opt-in and its encrypted local copy remains subject to offline password guessing. Rate limits trust only `CF-Connecting-IP`. Other deployments must supply it through a trusted ingress that overwrites client input. Set `DISABLE_ICON_DOWNLOAD=1` to prevent third-party domain icon lookups. Both Wrangler configurations preserve dashboard text variables with `keep_vars = true`. Store sensitive values in Secrets.
+
+## Instance quotas
+
+All accounts on the same D1 database share these defaults. Per-user limits still apply. Keep the existing database, file storage and keys when updating a 2.0 instance.
+
+| Resource | Instance limit |
+| --- | --- |
+| Accounts | 50, including administrators and disabled accounts |
+| Attachments and file Sends combined | 768 MiB and 3,000 objects, subject to 256 MiB and 1,000 objects per user |
+| Invited registrations | 20 per day, separate from initial administrator setup |
+| Regular vault item, folder and Send writes | 10,000 requests per day |
+| Attachment and file Send uploads | 800 per day combined |
+| Bulk vault imports | 100 requests and 20,000 folders and items combined per day |
+| Administrator restores from local and remote backups | 10 per day combined |
+
+Daily budgets reset at 00:00 UTC. The Worker logs `Instance daily quota threshold` at 80% and 100% of each daily budget. Requests may count even if they fail after reservation. Requests exceeding a daily limit receive `429` with `Retry-After`. Imports reserve the whole batch before writing. Reads, sync downloads and deletions do not consume the regular write budget.
+
+Creating file metadata reserves capacity and deleting it releases capacity. Upgrades keep existing data above the limits. Clean up excess usage before adding more. Monitor Cloudflare storage, D1 row operations, traffic and costs separately from these application counters. See [limits.ts](./src/config/limits.ts) for defaults. Changing account or file capacity limits also requires updating the migration and replacing the corresponding D1 triggers on existing databases.
 
 ## Client compatibility
 

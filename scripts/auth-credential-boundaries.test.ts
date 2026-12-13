@@ -184,9 +184,9 @@ test('a password change or ban between proof verification and persistence blocks
     "INSERT INTO auth_requests(id, user_id) VALUES('request', 'owner');" +
     "CREATE TABLE devices(user_id TEXT, device_identifier TEXT); INSERT INTO devices VALUES('owner', 'device');" +
     "CREATE TABLE refresh_tokens(user_id TEXT, device_identifier TEXT); INSERT INTO refresh_tokens VALUES('owner', 'device');" +
-    "CREATE TABLE trusted_two_factor_device_tokens(user_id TEXT, device_identifier TEXT, expires_at INTEGER);"
+    "CREATE TABLE trusted_two_factor_device_tokens(user_id TEXT, device_identifier TEXT, expires_at INTEGER, token TEXT);"
   );
-  sqlite.prepare('INSERT INTO trusted_two_factor_device_tokens VALUES(?, ?, ?)').run('owner', 'device', Date.now() + 60000);
+  sqlite.prepare('INSERT INTO trusted_two_factor_device_tokens VALUES(?, ?, ?, ?)').run('owner', 'device', Date.now() + 60000, 'client:sha256:test');
   const db: any = { prepare(sql: string) {
     let values: any[] = [];
     const stmt = { bind(...args: any[]) { values = args; return stmt; },

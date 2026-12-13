@@ -43,6 +43,30 @@ export async function getAttachmentForUser(db: D1Database, id: string, userId: s
   };
 }
 
+export async function createAttachmentForUpload(db: D1Database, attachment: Attachment, userId: string): Promise<boolean> {
+  // D1's change count includes the quota trigger. Check the inserted row itself.
+  const result = await db.prepare(
+    'INSERT INTO attachments(id, cipher_id, file_name, size, size_name, key, upload_pending) ' +
+    'SELECT ?, id, ?, ?, ?, ?, 1 FROM ciphers WHERE id = ? AND user_id = ? RETURNING id'
+  ).bind(attachment.id, attachment.fileName, attachment.size, attachment.sizeName, attachment.key, attachment.cipherId, userId).first<{ id: string }>();
+  return result?.id === attachment.id;
+}
+
+export async function claimAttachmentUpload(db: D1Database, attachment: Attachment, userId: string): Promise<boolean> {
+  const result = await db.prepare(
+    'UPDATE attachments SET upload_pending = 0 WHERE id = ? AND cipher_id = ? AND size = ? AND upload_pending = 1 ' +
+    'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ?)'
+  ).bind(attachment.id, attachment.cipherId, attachment.size, userId).run();
+  return result.meta.changes === 1;
+}
+
+export async function retryAttachmentUpload(db: D1Database, attachment: Attachment, userId: string): Promise<void> {
+  await db.prepare(
+    'UPDATE attachments SET upload_pending = 1 WHERE id = ? AND cipher_id = ? AND size = ? AND upload_pending = 0 ' +
+    'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ?)'
+  ).bind(attachment.id, attachment.cipherId, attachment.size, userId).run();
+}
+
 export async function saveAttachment(db: D1Database, safeBind: SafeBind, attachment: Attachment): Promise<void> {
   const stmt = db.prepare(
     'INSERT INTO attachments(id, cipher_id, file_name, size, size_name, key) VALUES(?, ?, ?, ?, ?, ?) ' +
@@ -172,30 +196,6 @@ export async function getAttachmentsByUserId(db: D1Database, userId: string): Pr
 
 export async function addAttachmentToCipher(db: D1Database, cipherId: string, attachmentId: string): Promise<void> {
   await db.prepare('UPDATE attachments SET cipher_id = ? WHERE id = ?').bind(cipherId, attachmentId).run();
-}
-
-export async function addAttachmentToCipherForUser(
-  db: D1Database,
-  cipherId: string,
-  attachmentId: string,
-  userId: string
-): Promise<void> {
-  await db
-    .prepare(
-      `UPDATE attachments
-       SET cipher_id = ?
-       WHERE id = ?
-         AND EXISTS (
-           SELECT 1 FROM ciphers target_cipher
-           WHERE target_cipher.id = ? AND target_cipher.user_id = ?
-         )
-         AND EXISTS (
-           SELECT 1 FROM ciphers current_cipher
-           WHERE current_cipher.id = attachments.cipher_id AND current_cipher.user_id = ?
-         )`
-    )
-    .bind(cipherId, attachmentId, cipherId, userId, userId)
-    .run();
 }
 
 export async function deleteAllAttachmentsByCipher(db: D1Database, cipherId: string): Promise<void> {

@@ -1,6 +1,7 @@
 import { Env, Cipher, Folder, CipherType } from '../types';
 import { notifyUserVaultSync } from '../durable/notifications-hub';
 import { StorageService } from '../services/storage';
+import { enforceInstanceDailyLimit } from '../services/ratelimit';
 import { errorResponse, jsonResponse } from '../utils/response';
 import { readActingDeviceIdentifier } from '../utils/device';
 import { generateUUID } from '../utils/uuid';
@@ -127,6 +128,15 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
 
   if (folders.length + ciphers.length > LIMITS.performance.importItemLimit) {
     return errorResponse(`Import exceeds maximum of ${LIMITS.performance.importItemLimit} items`, 400);
+  }
+
+  // Reserve the whole request before any folder or cipher batch can commit.
+  const denied = await enforceInstanceDailyLimit(env.DB, 'imports');
+  if (denied) return denied;
+  const items = folders.length + ciphers.length;
+  if (items) {
+    const overLimit = await enforceInstanceDailyLimit(env.DB, 'importItems', items);
+    if (overLimit) return overLimit;
   }
 
   const now = new Date().toISOString();

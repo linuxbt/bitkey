@@ -1,12 +1,12 @@
 import { Env } from './types';
 import { AuthService } from './services/auth';
 import { UserWriteConflictError } from './services/storage-user-repo';
-import { RateLimitService, getClientIdentifier } from './services/ratelimit';
+import { RateLimitService, enforceInstanceDailyLimit, getClientIdentifier } from './services/ratelimit';
 import { handleCors, errorResponse } from './utils/response';
 import { LIMITS } from './config/limits';
 import { handleAuthenticatedRoute } from './router-authenticated';
 import { handlePublicRoute } from './router-public';
-import { STORAGE_QUOTA_ERROR } from './services/storage-quota';
+import { INSTANCE_FILE_QUOTA_ERROR, STORAGE_QUOTA_ERROR } from './services/storage-quota';
 
 function jwtSecretUnsafeReason(env: Env): 'missing' | 'too_short' | null {
   const secret = (env.JWT_SECRET || '').trim();
@@ -40,6 +40,13 @@ function isImportRequest(request: Request, path: string, method: string): boolea
 }
 
 const ACTING_DEVICE_HEADER = 'X-NodeWarden-Acting-Device-Id';
+
+function isVaultWrite(path: string, method: string): boolean {
+  if (method !== 'POST' && method !== 'PUT') return false;
+  if (!/^\/api\/(ciphers|folders|sends)(\/|$)/i.test(path)) return false;
+  // Cleanup stays available. Imports and file bodies have their own shared budgets.
+  return path !== '/api/ciphers/import' && !/\/(delete|delete-permanent|share)$/i.test(path) && !isLargeUploadPath(path);
+}
 
 const BODY_LIMIT_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -225,12 +232,17 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       }
     }
 
+    if (isVaultWrite(path, method)) {
+      const denied = await enforceInstanceDailyLimit(env.DB, 'vaultWrites');
+      if (denied) return denied;
+    }
     const authenticatedResponse = await handleAuthenticatedRoute(request, env, userId, currentUser, path, method);
     if (authenticatedResponse) return authenticatedResponse;
 
     return errorResponse('Not found', 404);
   } catch (error) {
     if (error instanceof UserWriteConflictError) return errorResponse(error.message, 409);
+    if (error instanceof Error && error.message.includes(INSTANCE_FILE_QUOTA_ERROR)) return errorResponse(INSTANCE_FILE_QUOTA_ERROR, 413);
     if (error instanceof Error && error.message.includes(STORAGE_QUOTA_ERROR)) return errorResponse(STORAGE_QUOTA_ERROR, 413);
     console.error('Request error:', error);
     return errorResponse('Internal server error', 500);

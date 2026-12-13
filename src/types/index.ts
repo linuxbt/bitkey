@@ -418,6 +418,7 @@ export interface TrustedDeviceTokenSummary {
   deviceIdentifier: string;
   expiresAt: number;
   tokenCount: number;
+  canTrustPermanently: boolean;
 }
 
 export enum SendType {

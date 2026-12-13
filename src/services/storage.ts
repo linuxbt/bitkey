@@ -65,8 +65,9 @@ import {
 } from './storage-cipher-repo';
 import {
   addAttachmentToCipher as attachStoredAttachmentToCipher,
-  addAttachmentToCipherForUser as attachStoredAttachmentToCipherForUser,
   bulkDeleteAttachmentsByIds as deleteStoredAttachmentsByIds,
+  claimAttachmentUpload,
+  createAttachmentForUpload,
   deleteAllAttachmentsByCipher as deleteStoredAttachmentsByCipher,
   deleteAttachment as deleteStoredAttachment,
   deleteAttachmentForUser as deleteStoredAttachmentForUser,
@@ -75,6 +76,7 @@ import {
   getAttachmentsByCipher as listStoredAttachmentsByCipher,
   getAttachmentsByCipherIds as listStoredAttachmentsByCipherIds,
   getAttachmentsByUserId as listStoredAttachmentsByUserId,
+  retryAttachmentUpload,
   saveAttachment as saveStoredAttachment,
   updateCipherRevisionDate as updateStoredCipherRevisionDate,
 } from './storage-attachment-repo';
@@ -168,8 +170,8 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // Bump this whenever src/services/storage-schema.ts or migrations/0001_init.sql
 // changes. Existing D1 installs only rerun ensureStorageSchema() when this value
 // differs from config.schema.version.
-const STORAGE_SCHEMA_VERSION = '2026-12-14-account-signatures';
-const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'used_refresh_tokens'] as const;
+const STORAGE_SCHEMA_VERSION = '2026-12-14-trust-uploads-instance-quotas';
+const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'used_refresh_tokens', 'instance_file_usage'] as const;
 
 // D1-backed storage.
 // Contract:
@@ -600,6 +602,18 @@ export class StorageService {
     await saveStoredAttachment(this.db, this.safeBind.bind(this), attachment);
   }
 
+  async createAttachmentForUpload(attachment: Attachment, userId: string): Promise<boolean> {
+    return createAttachmentForUpload(this.db, attachment, userId);
+  }
+
+  async claimAttachmentUpload(attachment: Attachment, userId: string): Promise<boolean> {
+    return claimAttachmentUpload(this.db, attachment, userId);
+  }
+
+  async retryAttachmentUpload(attachment: Attachment, userId: string): Promise<void> {
+    await retryAttachmentUpload(this.db, attachment, userId);
+  }
+
   async deleteAttachment(id: string): Promise<void> {
     await deleteStoredAttachment(this.db, id);
   }
@@ -626,10 +640,6 @@ export class StorageService {
 
   async addAttachmentToCipher(cipherId: string, attachmentId: string): Promise<void> {
     await attachStoredAttachmentToCipher(this.db, cipherId, attachmentId);
-  }
-
-  async addAttachmentToCipherForUser(cipherId: string, attachmentId: string, userId: string): Promise<void> {
-    await attachStoredAttachmentToCipherForUser(this.db, cipherId, attachmentId, userId);
   }
 
   async deleteAllAttachmentsByCipher(cipherId: string): Promise<void> {
@@ -769,9 +779,9 @@ export class StorageService {
     await bindStoredRefreshTokenDeviceStamp(this.db, this.refreshTokenKey.bind(this), token, deviceSessionStamp);
   }
 
-  private async trustedTwoFactorTokenKey(token: string): Promise<string> {
+  private async trustedTwoFactorTokenKey(token: string, webSession: boolean): Promise<string> {
     const digest = await this.sha256Hex(token);
-    return `sha256:${digest}`;
+    return `${webSession ? 'web' : 'client'}:sha256:${digest}`;
   }
 
   // --- Devices ---
@@ -930,14 +940,22 @@ export class StorageService {
     token: string,
     userId: string,
     deviceIdentifier: string,
-    expiresAtMs?: number
+    expiresAtMs?: number,
+    webSession = false
   ): Promise<void> {
     const expiresAt = expiresAtMs ?? (Date.now() + TWO_FACTOR_REMEMBER_TTL_MS);
-    await saveStoredTrustedDeviceToken(this.db, this.trustedTwoFactorTokenKey.bind(this), token, userId, deviceIdentifier, expiresAt);
+    const key = await this.trustedTwoFactorTokenKey(token, webSession);
+    await saveStoredTrustedDeviceToken(this.db, key, userId, deviceIdentifier, expiresAt);
   }
 
-  async getTrustedTwoFactorDeviceTokenUserId(token: string, deviceIdentifier: string): Promise<string | null> {
-    return findStoredTrustedTokenUserId(this.db, this.trustedTwoFactorTokenKey.bind(this), token, deviceIdentifier);
+  async getTrustedTwoFactorDeviceTokenUserId(token: string, deviceIdentifier: string, webSession = false): Promise<string | null> {
+    const key = await this.trustedTwoFactorTokenKey(token, webSession);
+    return findStoredTrustedTokenUserId(this.db, key, deviceIdentifier);
+  }
+
+  async revokeWebDeviceTrust(token: string): Promise<void> {
+    const key = await this.trustedTwoFactorTokenKey(token, true);
+    await this.db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE token = ?').bind(key).run();
   }
 
   async consumeTotpLoginCounter(userId: string, timeCounter: number, consumedAtMs: number = Date.now()): Promise<boolean> {

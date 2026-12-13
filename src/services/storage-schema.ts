@@ -61,8 +61,10 @@ const SCHEMA_STATEMENTS: readonly string[] = [
 
   'CREATE TABLE IF NOT EXISTS attachments (' +
   'id TEXT PRIMARY KEY, cipher_id TEXT NOT NULL, file_name TEXT NOT NULL, size INTEGER NOT NULL, ' +
-  'size_name TEXT NOT NULL, key TEXT, ' +
+  'size_name TEXT NOT NULL, key TEXT, upload_pending INTEGER NOT NULL DEFAULT 0, ' +
   'FOREIGN KEY (cipher_id) REFERENCES ciphers(id) ON DELETE CASCADE)',
+  // Only newly issued uploads are writable. Existing and restored files stay closed.
+  'ALTER TABLE attachments ADD COLUMN upload_pending INTEGER NOT NULL DEFAULT 0',
   'CREATE INDEX IF NOT EXISTS idx_attachments_cipher ON attachments(cipher_id)',
 
   'CREATE TABLE IF NOT EXISTS sends (' +
@@ -155,6 +157,8 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   'token TEXT PRIMARY KEY, user_id TEXT NOT NULL, device_identifier TEXT NOT NULL, expires_at INTEGER NOT NULL, ' +
   'FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)',
   'CREATE INDEX IF NOT EXISTS idx_trusted_two_factor_device_tokens_user_device ON trusted_two_factor_device_tokens(user_id, device_identifier)',
+  // Legacy digests did not distinguish browser storage from native client trust.
+  "DELETE FROM trusted_two_factor_device_tokens WHERE token GLOB 'sha256:*'",
 
   'CREATE TABLE IF NOT EXISTS totp_login_replays (' +
   'user_id TEXT NOT NULL, time_counter INTEGER NOT NULL, consumed_at INTEGER NOT NULL, ' +

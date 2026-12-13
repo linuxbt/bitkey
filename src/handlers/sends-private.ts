@@ -1,5 +1,6 @@
 import { Env, Send, SendAuthType, SendType } from '../types';
 import { StorageService } from '../services/storage';
+import { enforceInstanceDailyLimit } from '../services/ratelimit';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { buildDirectUploadUrl, getSafeJwtSecret, parseDirectUploadPayload } from '../utils/direct-upload';
 import { generateUUID } from '../utils/uuid';
@@ -90,6 +91,8 @@ async function processSendFileUpload(
     return errorResponse('Send file has already been uploaded', 409);
   }
 
+  const denied = await enforceInstanceDailyLimit(env.DB, 'fileUploads');
+  if (denied) return denied;
   try {
     await putBlobObject(env, path, upload.body, {
       size: upload.size,

@@ -1,6 +1,7 @@
 import { Env, Attachment, Cipher } from '../types';
 import { notifyUserCipherUpdate, notifyUserVaultSync } from '../durable/notifications-hub';
 import { StorageService } from '../services/storage';
+import { enforceInstanceDailyLimit } from '../services/ratelimit';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { buildDirectUploadUrl, getSafeJwtSecret, parseDirectUploadPayload } from '../utils/direct-upload';
 import { generateUUID } from '../utils/uuid';
@@ -15,6 +16,7 @@ import { applyCipherEmbeddedAttachmentMetadata, cipherToResponse } from './ciphe
 import { LIMITS } from '../config/limits';
 import { readActingDeviceIdentifier } from '../utils/device';
 import {
+  BlobCleanupError,
   deleteBlobObject,
   getAttachmentObjectKey,
   getBlobObject,
@@ -123,10 +125,20 @@ async function processAttachmentUpload(
   }
 
   const path = getAttachmentObjectKey(cipherId, attachment.id);
-  if (await getBlobObject(env, path)) {
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // Both upload routes consume the same D1 permit, even when a KV read is stale.
+  if (await getBlobObject(env, path) || !(await storage.claimAttachmentUpload(attachment, cipher.userId))) {
     return errorResponse('Attachment file has already been uploaded', 409);
   }
 
+  const denied = await enforceInstanceDailyLimit(env.DB, 'fileUploads').catch(async error => {
+    await storage.retryAttachmentUpload(attachment, cipher.userId);
+    throw error;
+  });
+  if (denied) {
+    await storage.retryAttachmentUpload(attachment, cipher.userId);
+    return denied;
+  }
   try {
     await putBlobObject(env, path, upload.body, {
       size: upload.size,
@@ -137,16 +149,19 @@ async function processAttachmentUpload(
       },
     });
   } catch (error) {
+    if (error instanceof BlobCleanupError) {
+      return errorResponse('Upload could not be confirmed. Start a new attachment upload.', 500);
+    }
+    await storage.retryAttachmentUpload(attachment, cipher.userId);
     const message = error instanceof Error ? error.message : String(error);
     if (message.includes('KV object too large')) {
       return errorResponse(`File too large. Maximum size is ${Math.floor(maxFileSize / (1024 * 1024))}MB`, 413);
     }
-    return errorResponse('Attachment storage is not configured', 500);
+    return errorResponse('Attachment storage write failed', 500);
   }
 
   // The metadata response already supplied the cipher revision used by the
   // client. Uploading the bytes completes that attachment without editing it.
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const revisionDate = await storage.updateRevisionDate(cipher.userId);
   notifyVaultSyncForRequest(request, env, cipher.userId, revisionDate);
   notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
@@ -203,11 +218,9 @@ export async function handleCreateAttachment(
     key: body.key,
   };
 
-  // Save attachment metadata
-  await storage.saveAttachment(attachment);
-
-  // Add attachment to cipher
-  await storage.addAttachmentToCipherForUser(cipherId, attachmentId, userId);
+  if (!await storage.createAttachmentForUpload(attachment, userId)) {
+    return errorResponse('Cipher not found', 404);
+  }
 
   // Update cipher revision date
   const revisionInfo = await storage.updateCipherRevisionDate(cipherId);

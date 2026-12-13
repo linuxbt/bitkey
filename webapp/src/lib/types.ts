@@ -438,7 +438,6 @@ export interface TokenSuccess {
   web_session?: boolean;
   expires_in?: number;
   token_type?: string;
-  TwoFactorToken?: string;
   Key?: string;
   PrivateKey?: string | null;
   AccountKeys?: unknown | null;
@@ -596,6 +595,7 @@ export interface AuthorizedDevice {
   hasStoredDevice?: boolean;
   online: boolean;
   trusted: boolean;
+  canTrustPermanently?: boolean;
   trustedTokenCount: number;
   trustedUntil: string | null;
 }

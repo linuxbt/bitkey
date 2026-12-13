@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS attachments (
   size INTEGER NOT NULL,
   size_name TEXT NOT NULL,
   key TEXT,
+  upload_pending INTEGER NOT NULL DEFAULT 0,
   FOREIGN KEY (cipher_id) REFERENCES ciphers(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_attachments_cipher ON attachments(cipher_id);
@@ -308,6 +309,18 @@ CREATE TABLE IF NOT EXISTS used_attachment_download_tokens (
   jti TEXT PRIMARY KEY,
   expires_at INTEGER NOT NULL
 );
+
+-- Instance totals are derived from live reservations, including existing installations.
+CREATE TRIGGER IF NOT EXISTS instance_users_insert BEFORE INSERT ON users WHEN (SELECT COUNT(*) FROM users) >= 50 BEGIN SELECT RAISE(ABORT, 'Instance account quota exceeded'); END;
+CREATE TABLE IF NOT EXISTS instance_file_usage (id INTEGER PRIMARY KEY CHECK(id = 1), bytes INTEGER NOT NULL, objects INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS instance_files_limit BEFORE UPDATE ON instance_file_usage WHEN (NEW.bytes > OLD.bytes AND NEW.bytes > 805306368) OR (NEW.objects > OLD.objects AND NEW.objects > 3000) BEGIN SELECT RAISE(ABORT, 'Instance file storage quota exceeded'); END;
+CREATE TRIGGER IF NOT EXISTS instance_attachments_insert AFTER INSERT ON attachments BEGIN UPDATE instance_file_usage SET bytes = bytes + NEW.size, objects = objects + 1; END;
+CREATE TRIGGER IF NOT EXISTS instance_attachments_delete AFTER DELETE ON attachments BEGIN UPDATE instance_file_usage SET bytes = bytes - OLD.size, objects = objects - 1; END;
+CREATE TRIGGER IF NOT EXISTS instance_attachments_update AFTER UPDATE OF size ON attachments WHEN NEW.size <> OLD.size BEGIN UPDATE instance_file_usage SET bytes = bytes + NEW.size - OLD.size; END;
+CREATE TRIGGER IF NOT EXISTS instance_sends_insert AFTER INSERT ON sends WHEN NEW.type = 1 BEGIN UPDATE instance_file_usage SET bytes = bytes + CASE WHEN NEW.type = 1 THEN json_extract(NEW.data, '$.size') ELSE 0 END, objects = objects + 1; END;
+CREATE TRIGGER IF NOT EXISTS instance_sends_delete AFTER DELETE ON sends WHEN OLD.type = 1 BEGIN UPDATE instance_file_usage SET bytes = bytes - CASE WHEN OLD.type = 1 THEN COALESCE(json_extract(OLD.data, '$.size'), 0) ELSE 0 END, objects = objects - 1; END;
+CREATE TRIGGER IF NOT EXISTS instance_sends_update AFTER UPDATE OF type, data ON sends WHEN CASE WHEN NEW.type = 1 THEN json_extract(NEW.data, '$.size') ELSE 0 END <> CASE WHEN OLD.type = 1 THEN COALESCE(json_extract(OLD.data, '$.size'), 0) ELSE 0 END OR NEW.type <> OLD.type BEGIN UPDATE instance_file_usage SET bytes = bytes + CASE WHEN NEW.type = 1 THEN json_extract(NEW.data, '$.size') ELSE 0 END - CASE WHEN OLD.type = 1 THEN COALESCE(json_extract(OLD.data, '$.size'), 0) ELSE 0 END, objects = objects + (NEW.type = 1) - (OLD.type = 1); END;
+INSERT OR REPLACE INTO instance_file_usage(id, bytes, objects) SELECT 1, (SELECT COALESCE(SUM(size), 0) FROM attachments) + (SELECT COALESCE(SUM(json_extract(data, '$.size')), 0) FROM sends WHERE type = 1), (SELECT COUNT(*) FROM attachments) + (SELECT COUNT(*) FROM sends WHERE type = 1);
 
 -- File metadata reserves per-user storage atomically.
 CREATE TRIGGER IF NOT EXISTS quota_attachments_insert BEFORE INSERT ON attachments BEGIN SELECT CASE WHEN typeof(NEW.size) <> 'integer' OR NEW.size < 0 OR (SELECT COALESCE(SUM(MAX(0, a.size)), 0) FROM attachments a JOIN ciphers c ON c.id = a.cipher_id WHERE c.user_id = (SELECT user_id FROM ciphers WHERE id = NEW.cipher_id) AND a.id <> NEW.id) + (SELECT COALESCE(SUM(MAX(0, COALESCE(json_extract(s.data, '$.size'), 0))), 0) FROM sends s WHERE s.user_id = (SELECT user_id FROM ciphers WHERE id = NEW.cipher_id) AND s.type = 1 AND s.id <> '') + NEW.size > 268435456 OR (SELECT COUNT(*) FROM attachments a JOIN ciphers c ON c.id = a.cipher_id WHERE c.user_id = (SELECT user_id FROM ciphers WHERE id = NEW.cipher_id) AND a.id <> NEW.id) + (SELECT COUNT(*) FROM sends s WHERE s.user_id = (SELECT user_id FROM ciphers WHERE id = NEW.cipher_id) AND s.type = 1 AND s.id <> '') + 1 > 1000 THEN RAISE(ABORT, 'User file storage quota exceeded or invalid file size') END; END;

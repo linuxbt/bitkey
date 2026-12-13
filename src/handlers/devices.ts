@@ -287,10 +287,7 @@ export async function handleGetAuthorizedDevices(request: Request, env: Env, use
   ]);
   const onlineSet = new Set(onlineDeviceIdentifiers);
 
-  const trustedByIdentifier = new Map<string, { expiresAt: number; tokenCount: number }>();
-  for (const row of trusted) {
-    trustedByIdentifier.set(row.deviceIdentifier, { expiresAt: row.expiresAt, tokenCount: row.tokenCount });
-  }
+  const trustedByIdentifier = new Map(trusted.map(row => [row.deviceIdentifier, row]));
 
   const knownIdentifiers = new Set<string>();
   const data = devices.map(device => {
@@ -300,6 +297,7 @@ export async function handleGetAuthorizedDevices(request: Request, env: Env, use
       ...buildDeviceResponse(device),
       online: onlineSet.has(device.deviceIdentifier),
       trusted: !!trustedInfo,
+      canTrustPermanently: trustedInfo?.canTrustPermanently ?? false,
       trustedTokenCount: trustedInfo?.tokenCount || 0,
       trustedUntil: trustedInfo?.expiresAt ? new Date(trustedInfo.expiresAt).toISOString() : null,
       object: 'device',
@@ -331,6 +329,7 @@ export async function handleGetAuthorizedDevices(request: Request, env: Env, use
       hasStoredDevice: false,
       online: onlineSet.has(row.deviceIdentifier),
       trusted: true,
+      canTrustPermanently: row.canTrustPermanently,
       trustedTokenCount: row.tokenCount,
       trustedUntil: row.expiresAt ? new Date(row.expiresAt).toISOString() : null,
       object: 'device',
@@ -392,7 +391,7 @@ export async function handleTrustDevicePermanently(
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const updated = await storage.updateTrustedTwoFactorTokensExpiryByDevice(userId, normalized, PERMANENT_TRUST_EXPIRES_AT_MS, verification);
-  if (!updated) return errorResponse('Device is not currently trusted', 409);
+  if (!updated) return errorResponse('No active client trust eligible for extension', 409);
   await writeAuditEvent(storage, {
     actorUserId: userId,
     action: 'device.trust.permanent',

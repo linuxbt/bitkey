@@ -1,5 +1,6 @@
 import type { Env, User } from '../types';
 import { errorResponse, jsonResponse } from '../utils/response';
+import { enforceInstanceDailyLimit } from '../services/ratelimit';
 import {
   type BackupArchiveBundle,
   MAX_BACKUP_ARCHIVE_BYTES,
@@ -688,6 +689,7 @@ async function collectExternalRemoteAttachmentBlobNames(archiveBytes: Uint8Array
 
 function toImportStatusCode(message: string): number {
   const lower = message.toLowerCase();
+  if (lower.includes('quota exceeded')) return 413;
   if (lower.includes('checksum')) return 400;
   if (lower.includes('invalid remote backup path') || lower.includes('please select a backup zip file')) return 409;
   if (lower.includes('invalid backup') || lower.includes('invalid json')) return 400;
@@ -1146,6 +1148,8 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
 
   try {
     const path = ensureRemoteRestoreCandidate(String(body.path || ''));
+    const denied = await enforceInstanceDailyLimit(env.DB, 'restores');
+    if (denied) return denied;
     const targetDeviceIdentifier = String(request.headers.get('X-NodeWarden-Acting-Device-Id') || '').trim() || null;
     const imported = await restoreRemoteBackupInDurableObject(env, {
       actorUserId: actorUser.id,
@@ -1335,6 +1339,8 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
     if (!checksumOk && !allowChecksumMismatch) {
       return errorResponse('Backup file checksum does not match its filename', 400);
     }
+    const denied = await enforceInstanceDailyLimit(env.DB, 'restores');
+    if (denied) return denied;
     const id = env.BACKUP_TRANSFER_RUNNER.idFromName('configured-backup-runner');
     const response = await env.BACKUP_TRANSFER_RUNNER.get(id).fetch('https://backup-transfer/internal/restore-local-backup', {
       method: 'POST',

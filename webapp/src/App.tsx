@@ -239,7 +239,7 @@ export default function App() {
   const [pendingPasskeyPassword, setPendingPasskeyPassword] = useState<PendingPasskeyPassword | null>(null);
   const [passkeyPassword, setPasskeyPassword] = useState('');
   const [totpCode, setTotpCode] = useState('');
-  const [rememberDevice, setRememberDevice] = useState(true);
+  const [rememberDevice, setRememberDevice] = useState(false);
   const [totpSubmitting, setTotpSubmitting] = useState(false);
 
   const [disableTotpOpen, setDisableTotpOpen] = useState(false);
@@ -642,7 +642,7 @@ export default function App() {
         setPendingTotp(result.pendingTotp);
         setPendingTotpMode('login');
         setTotpCode('');
-        setRememberDevice(true);
+        setRememberDevice(false);
         return;
       }
       pushToast('error', result.message || t('txt_login_failed'));
@@ -938,7 +938,7 @@ export default function App() {
         setPendingTotp(result.pendingTotp);
         setPendingTotpMode('unlock');
         setTotpCode('');
-        setRememberDevice(true);
+        setRememberDevice(false);
         return;
       }
       pushToast('error', result.message || t('txt_unlock_failed_master_password_is_incorrect'));
@@ -2384,14 +2384,14 @@ export default function App() {
             setPendingTotp(null);
             setPendingTotpMode(null);
             setTotpCode('');
-            setRememberDevice(true);
+            setRememberDevice(false);
           }}
           onUseRecoveryCode={() => {
             if (totpSubmitting) return;
             setPendingTotp(null);
             setPendingTotpMode(null);
             setTotpCode('');
-            setRememberDevice(true);
+            setRememberDevice(false);
             navigate('/recover-2fa');
           }}
           totpSubmitting={totpSubmitting}
