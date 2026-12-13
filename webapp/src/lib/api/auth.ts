@@ -48,6 +48,13 @@ interface PersistedSessionState {
   authMode: 'token' | 'web-cookie';
 }
 
+interface PersistedProfileSnapshot {
+  id: string;
+  email: string;
+  name: string;
+  role: 'admin' | 'user';
+}
+
 interface RefreshFailure {
   ok: false;
   transient: boolean;
@@ -157,12 +164,12 @@ export function loadProfileSnapshot(email?: string | null): Profile | null {
   try {
     const raw = localStorage.getItem(PROFILE_SNAPSHOT_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Profile;
+    const parsed = JSON.parse(raw) as Partial<Profile>;
     if (!parsed?.email) return null;
     if (email && parsed.email !== email) return null;
-    const snapshot = stripProfileSecrets(parsed);
+    const snapshot = toPersistedProfileSnapshot(parsed as Profile);
     localStorage.setItem(PROFILE_SNAPSHOT_KEY, JSON.stringify(snapshot));
-    return snapshot;
+    return restoreProfileSnapshot(snapshot);
   } catch {
     return null;
   }
@@ -170,16 +177,16 @@ export function loadProfileSnapshot(email?: string | null): Profile | null {
 
 export function saveProfileSnapshot(profile: Profile | null): void {
   if (!profile) return;
-  const nextSnapshot = stripProfileSecrets(profile);
+  const nextSnapshot = toPersistedProfileSnapshot(profile);
   try {
     const rawExisting = localStorage.getItem(PROFILE_SNAPSHOT_KEY);
     if (rawExisting) {
-      const existing = stripProfileSecrets(JSON.parse(rawExisting) as Profile);
+      const existing = toPersistedProfileSnapshot(JSON.parse(rawExisting) as Profile);
       if (
         existing
-        && existing.email === nextSnapshot?.email
+        && existing.email === nextSnapshot.email
         && existing.role === 'admin'
-        && nextSnapshot?.role !== 'admin'
+        && nextSnapshot.role !== 'admin'
       ) {
         localStorage.setItem(PROFILE_SNAPSHOT_KEY, JSON.stringify({
           ...nextSnapshot,
@@ -207,6 +214,23 @@ export function stripProfileSecrets(profile: Profile | null): Profile | null {
     role: profile.role === 'admin' ? 'admin' : 'user',
     masterPasswordHint: profile.masterPasswordHint ?? null,
     publicKey: profile.publicKey ?? null,
+    key: '',
+    privateKey: null,
+  };
+}
+
+function toPersistedProfileSnapshot(profile: Profile): PersistedProfileSnapshot {
+  return {
+    id: String(profile.id || ''),
+    email: String(profile.email || '').trim().toLowerCase(),
+    name: String(profile.name || ''),
+    role: profile.role === 'admin' ? 'admin' : 'user',
+  };
+}
+
+function restoreProfileSnapshot(snapshot: PersistedProfileSnapshot): Profile {
+  return {
+    ...snapshot,
     key: '',
     privateKey: null,
   };

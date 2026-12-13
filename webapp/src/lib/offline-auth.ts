@@ -20,6 +20,7 @@ interface OfflineUnlockRecord {
   version: 1;
   email: string;
   profile: Profile;
+  // This is the server-issued encrypted profile Key, not the master key or password.
   profileKey: string;
   kdfIterations: number;
   savedAt: number;
@@ -31,8 +32,10 @@ function normalizeEmail(email: string | null | undefined): string {
 
 function stripOfflineProfile(profile: Profile): Profile {
   return {
-    ...profile,
+    id: String(profile.id || ''),
     email: normalizeEmail(profile.email),
+    name: String(profile.name || ''),
+    role: profile.role === 'admin' ? 'admin' : 'user',
     key: '',
     privateKey: null,
   };

@@ -235,7 +235,7 @@ export default function App() {
   const [hashPathRaw, setHashPathRaw] = useState(() => (typeof window !== 'undefined' ? window.location.hash || '' : ''));
   const [unlockPassword, setUnlockPassword] = useState('');
   const [pendingTotp, setPendingTotp] = useState<PendingTotp | null>(null);
-  const [pendingTotpMode, setPendingTotpMode] = useState<'login' | 'unlock' | null>(null);
+  const [, setPendingTotpMode] = useState<'login' | 'unlock' | null>(null);
   const [pendingPasskeyPassword, setPendingPasskeyPassword] = useState<PendingPasskeyPassword | null>(null);
   const [passkeyPassword, setPasskeyPassword] = useState('');
   const [totpCode, setTotpCode] = useState('');
@@ -886,9 +886,27 @@ export default function App() {
     }
   }
 
-  function handleShowLockedPasswordHint() {
+  async function handleShowLockedPasswordHint() {
     if (pendingAuthAction) return;
-    openPasswordHintDialog((IS_DEMO_MODE ? t('txt_demo_master_password_hint') : profile?.masterPasswordHint) ?? null);
+    if (IS_DEMO_MODE) {
+      openPasswordHintDialog(t('txt_demo_master_password_hint'));
+      return;
+    }
+    if (profile?.masterPasswordHint) {
+      openPasswordHintDialog(profile.masterPasswordHint);
+      return;
+    }
+    const email = profile?.email || session?.email;
+    if (!email) {
+      openPasswordHintDialog(null);
+      return;
+    }
+    try {
+      const result = await getPasswordHint(email);
+      openPasswordHintDialog(result.masterPasswordHint);
+    } catch (error) {
+      pushToast('error', error instanceof Error ? error.message : t('txt_password_hint_load_failed'));
+    }
   }
 
   async function handleUnlock() {

@@ -21,6 +21,7 @@ import { applyCors } from '../src/utils/response';
 import { getCreatorIdentifier } from '../src/handlers/sends-shared';
 import { getConfiguredWebAuthnAllowedOrigins, isAllowedWebAuthnOrigin } from '../src/utils/origins';
 import type { Send } from '../src/types';
+import { normalizeEquivalentDomain } from '../shared/domain-normalize';
 
 const JWT_SECRET = 'security-fixes-test-secret-with-32-plus-chars';
 
@@ -180,8 +181,8 @@ test('configured WebAuthn origins reject local addresses while preserving offici
     assert.equal(isAllowedWebAuthnOrigin(origin), false, origin);
   }
   const origins = getConfiguredWebAuthnAllowedOrigins({ WEBAUTHN_ALLOWED_ORIGINS: 'https://127.0.0.1,https://vault.example.test' });
-  assert.equal(origins.includes('https://127.0.0.1'), false);
-  assert.equal(origins.includes('https://vault.example.test'), true);
+  assert.equal(origins.some((origin) => origin === 'https://127.0.0.1'), false);
+  assert.equal(origins.some((origin) => origin === 'https://vault.example.test'), true);
   assert.equal(origins.includes('bw-desktop-file://bundle'), true);
   assert.equal(origins.includes('chrome-extension://nngceckbapebfimnlniiiahkandclblb'), true);
 });
@@ -195,6 +196,17 @@ test('registration rejects malformed email addresses before creating an account'
     assert.equal(response.status, 400, email);
     assert.match(await response.text(), /Invalid email address/);
   }
+  const response = await handleRegister(new Request('https://vault.example.test/api/accounts/register', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: `${'a'.repeat(100_000)}!`, masterPasswordHash: 'test', key: 'test' }),
+  }), { JWT_SECRET } as Env);
+  assert.equal(response.status, 400);
+});
+
+test('domain normalization preserves wildcard and boundary-dot behavior', () => {
+  assert.equal(normalizeEquivalentDomain('***.example.com'), 'example.com');
+  assert.equal(normalizeEquivalentDomain('...example.com...'), 'example.com');
+  assert.equal(normalizeEquivalentDomain('...example..com...'), '');
 });
 
 test('auth request responses require the exact access code', async (ctx) => {

@@ -99,7 +99,7 @@ const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
 function extractHost(input: string): string {
   let raw = input.trim().toLowerCase();
   if (!raw) return '';
-  raw = raw.replace(/\\/g, '/');
+  raw = raw.replaceAll('\\', '/');
 
   try {
     const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`;
@@ -114,10 +114,12 @@ function extractHost(input: string): string {
     if (colonIndex > -1 && raw.indexOf(':') === colonIndex) raw = raw.slice(0, colonIndex);
   }
 
-  return raw
-    .replace(/^\*+\./, '')
-    .replace(/^\.+/, '')
-    .replace(/\.+$/, '');
+  let leadingStars = 0;
+  while (raw[leadingStars] === '*') leadingStars += 1;
+  if (leadingStars > 0 && raw[leadingStars] === '.') raw = raw.slice(leadingStars + 1);
+  while (raw.startsWith('.')) raw = raw.slice(1);
+  while (raw.endsWith('.')) raw = raw.slice(0, -1);
+  return raw;
 }
 
 function isValidHost(host: string): boolean {

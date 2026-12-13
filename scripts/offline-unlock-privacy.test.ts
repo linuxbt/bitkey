@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { hasOfflineUnlockRecord, isOfflineUnlockEnabled, saveOfflineUnlockRecord, setOfflineUnlockEnabled } from '../webapp/src/lib/offline-auth';
+import { loadProfileSnapshot, saveProfileSnapshot } from '../webapp/src/lib/api/auth';
 
 const key = 'nodewarden.web.offline-unlock.v1';
 const email = 'owner@example.test';
-const args = { email, profile: { id: 'owner', email, name: 'Owner', key: '2.wrapped', privateKey: null, role: 'user' as const },
+const args = { email, profile: { id: 'owner', email, name: 'Owner', key: '2.wrapped', privateKey: '2.private',
+  publicKey: 'public', masterPasswordHint: 'hint text', role: 'user' as const },
   profileKey: '2.wrapped', kdfIterations: 600000 };
 
 function storage(ctx: TestContext) {
@@ -42,7 +44,23 @@ test('opt-in allows the selected account and disabling removes its stored wrappe
   const record = JSON.parse(entries.get(key)!);
   assert.equal(record.profileKey, args.profileKey);
   assert.equal(record.profile.key, '');
+  assert.equal(record.profile.privateKey, null);
+  assert.equal(record.profile.publicKey, undefined);
+  assert.equal(record.profile.masterPasswordHint, undefined);
   setOfflineUnlockEnabled(email, false);
   assert.equal(entries.has(key), false);
   assert.equal(hasOfflineUnlockRecord(email), false);
+});
+
+test('cached profile snapshots do not persist password hints or key material', ctx => {
+  const entries = storage(ctx);
+  saveProfileSnapshot({ id: 'owner', email, name: 'Owner', role: 'admin', key: '2.wrapped', privateKey: '2.private',
+    publicKey: 'public', masterPasswordHint: 'hint text' });
+  const key = 'nodewarden.web.profile-snapshot.v1';
+  assert.deepEqual(JSON.parse(entries.get(key)!), { id: 'owner', email, name: 'Owner', role: 'admin' });
+  const profile = loadProfileSnapshot(email)!;
+  assert.equal(profile.masterPasswordHint, undefined);
+  assert.equal(profile.publicKey, undefined);
+  assert.equal(profile.key, '');
+  assert.equal(profile.privateKey, null);
 });

@@ -187,11 +187,28 @@ function readBodyString(body: Record<string, unknown>, names: string[]): string 
   return '';
 }
 
+function isBasicEmailAddress(value: string): boolean {
+  if (value.length < 3) return false;
+  let atIndex = -1;
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index];
+    if (char !== char.trim()) return false;
+    if (char !== '@') continue;
+    if (atIndex >= 0) return false;
+    atIndex = index;
+  }
+  if (atIndex <= 0 || atIndex >= value.length - 1) return false;
+  const dotIndex = value.indexOf('.', atIndex + 1);
+  return dotIndex > atIndex + 1 && dotIndex < value.length - 1;
+}
+
 function readNestedString(source: unknown, path: string[]): string {
   let current = source;
   for (const key of path) {
     if (!current || typeof current !== 'object') return '';
-    current = (current as Record<string, unknown>)[key];
+    const record = current as Record<string, unknown>;
+    if (!Object.prototype.hasOwnProperty.call(record, key)) return '';
+    current = record[key];
   }
   return typeof current === 'string' ? current : '';
 }
@@ -200,7 +217,9 @@ function readNestedNumber(source: unknown, path: string[]): number | undefined {
   let current = source;
   for (const key of path) {
     if (!current || typeof current !== 'object') return undefined;
-    current = (current as Record<string, unknown>)[key];
+    const record = current as Record<string, unknown>;
+    if (!Object.prototype.hasOwnProperty.call(record, key)) return undefined;
+    current = record[key];
   }
   return typeof current === 'number' ? current : undefined;
 }
@@ -299,7 +318,7 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
   }
   // SECURITY FIX [P5]: enforce RFC 5322 basic structure; reject empty local,
   // bare @domain, and obviously invalid forms.
-  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || email.length < 3) {
+  if (!isBasicEmailAddress(email)) {
     return errorResponse('Invalid email address', 400);
   }
   if (!privateKey || !publicKey) {
@@ -556,7 +575,6 @@ export async function handleUpdateProfile(request: Request, env: Env, userId: st
 // the user's preference.
 export async function handleSetVerifyDevices(request: Request, env: Env, userId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
 
