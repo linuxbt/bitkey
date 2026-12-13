@@ -248,7 +248,7 @@ function keysResponse(user: User): Record<string, unknown> {
 }
 
 // POST /api/accounts/register
-// - First user becomes admin.
+// - Creating the first administrator requires the deployment's temporary setup key.
 // - Any subsequent user must provide a valid inviteCode.
 export async function handleRegister(request: Request, env: Env): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
@@ -271,6 +271,7 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     kdfMemory?: number;
     kdfParallelism?: number;
     inviteCode?: string;
+    adminSetupKey?: string;
     masterPasswordHint?: string;
     keys?: {
       publicKey?: string;
@@ -317,6 +318,18 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
   const kdfErr = validateKdfParams(body.kdf, body.kdfIterations, body.kdfMemory, body.kdfParallelism);
   if (kdfErr) return errorResponse(kdfErr, 400);
 
+  const userCount = await storage.getUserCount();
+  if (userCount === 0) {
+    const setupKey = env.ADMIN_SETUP_KEY?.trim();
+    if (!setupKey || setupKey.length < 32 ||
+        [env.JWT_SECRET, env.ACCOUNT_ENCRYPTION_KEY, env.BACKUP_ENCRYPTION_KEY].some(key => key?.trim() === setupKey) ||
+        typeof body.adminSetupKey !== 'string' || !constantTimeEquals(setupKey, body.adminSetupKey.trim())) {
+      return errorResponse('A valid independent ADMIN_SETUP_KEY is required for initial registration', 403);
+    }
+  } else if (!inviteCode) {
+    return errorResponse('Invite code is required', 403);
+  }
+
   const now = new Date().toISOString();
   const auth = new AuthService(env);
   const serverHash = await auth.hashPasswordServer(masterPasswordHash);
@@ -352,14 +365,12 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     updatedAt: now,
   };
 
-  const userCount = await storage.getUserCount();
   if (userCount === 0) {
     user.role = 'admin';
     const created = await storage.createFirstUser(user);
     if (!created) {
       return errorResponse('Registration is temporarily unavailable, retry once', 409);
     }
-    await storage.setRegistered();
     await writeAuditEvent(storage, {
       actorUserId: user.id,
       action: 'user.register.first_admin',
@@ -370,10 +381,6 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
       metadata: { email: user.email, ...auditRequestMetadata(request) },
     });
     return jsonResponse({ success: true, role: user.role }, 200);
-  }
-
-  if (!inviteCode) {
-    return errorResponse('Invite code is required', 403);
   }
 
   const inviteMarked = await storage.markInviteUsed(inviteCode, user.id);
@@ -706,7 +713,6 @@ export async function handleChangeKdf(request: Request, env: Env, userId: string
     env.DB.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE user_id = ? AND EXISTS (SELECT 1 FROM users WHERE id = ? AND security_stamp = ?)').bind(user.id, user.id, stamp),
   ]);
   if (!results[0].meta.changes) return errorResponse('Account changed; sign in again before changing KDF settings', 409);
-  AuthService.invalidateUserCache(user.id);
   await writeAuditEvent(storage, { actorUserId: user.id, action: 'user.kdf.change', targetType: 'user',
     targetId: user.id, category: 'security', level: 'security',
     metadata: { type: config.kdfType, ...auditRequestMetadata(request) } });
@@ -850,7 +856,6 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
   await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(user.id);
   await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
-  AuthService.invalidateUserCache(user.id);
   await writeAuditEvent(storage, {
     actorUserId: user.id,
     action: 'user.password.change',
@@ -1095,7 +1100,6 @@ export async function handlePutTwoFactorAuthenticator(request: Request, env: Env
   await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(user.id);
   await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
-  AuthService.invalidateUserCache(user.id);
   await writeAuditEvent(storage, {
     actorUserId: user.id,
     action: 'account.totp.enable',
@@ -1181,7 +1185,6 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
   await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(user.id);
   await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
-  AuthService.invalidateUserCache(user.id);
   await writeAuditEvent(storage, {
     actorUserId: user.id,
     action: 'account.yubikey.enable',
@@ -1317,7 +1320,6 @@ export async function handleDisableTwoFactorProvider(request: Request, env: Env,
   await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(user.id);
   await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
-  AuthService.invalidateUserCache(user.id);
   await writeAuditEvent(storage, {
     actorUserId: user.id,
     action: type === TWO_FACTOR_PROVIDER_AUTHENTICATOR
@@ -1391,7 +1393,6 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
     await storage.saveUser(user);
     await storage.deleteRefreshTokensByUserId(user.id);
     await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
-    AuthService.invalidateUserCache(user.id);
     await writeAuditEvent(storage, {
       actorUserId: user.id,
       action: 'account.totp.enable',
@@ -1418,7 +1419,6 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
     await storage.saveUser(user);
     await storage.deleteRefreshTokensByUserId(user.id);
     await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
-    AuthService.invalidateUserCache(user.id);
     await writeAuditEvent(storage, {
       actorUserId: user.id,
       action: 'account.totp.disable',
@@ -1551,7 +1551,6 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
   await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(user.id);
   await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
-  AuthService.invalidateUserCache(user.id);
   await rateLimit.clearLoginAttempts(recoverLimitKey, recoverAttemptCheck.reservationKey);
   await safeWriteAuditEvent(env, {
     actorUserId: user.id,
@@ -1700,7 +1699,6 @@ async function apiKey(request: Request, env: Env, userId: string, rotate: boolea
       await storage.deleteRefreshTokensByUserId(user.id);
       await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
     }
-    AuthService.invalidateUserCache(user.id);
     auditAction = rotate ? 'account.api_key.rotate' : 'account.api_key.create';
   }
   await writeAuditEvent(storage, {

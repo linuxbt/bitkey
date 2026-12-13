@@ -11,7 +11,7 @@ test('legacy refresh sessions cannot acquire a new security stamp or an unlimite
   ctx.mock.method(StorageService.prototype, 'getRefreshTokenRecord', async () => record);
   ctx.mock.method(StorageService.prototype, 'getUserById', async () => ({ id: 'owner', status: 'active', securityStamp: 'current' }) as User);
   const remove = ctx.mock.method(StorageService.prototype, 'deleteRefreshToken', async () => {});
-  const extend = ctx.mock.method(StorageService.prototype, 'extendRefreshTokenExpiry', async () => true);
+  const rotate = ctx.mock.method(StorageService.prototype, 'rotateRefreshToken', async () => true);
   const bind = ctx.mock.method(StorageService.prototype, 'bindRefreshTokenSecurityStamp', async () => {});
   ctx.mock.method(AuthService.prototype, 'generateAccessToken', async () => 'access');
   const auth = new AuthService({} as Env);
@@ -22,8 +22,8 @@ test('legacy refresh sessions cannot acquire a new security stamp or an unlimite
   }
   assert.equal(remove.mock.callCount(), 5);
   assert.equal(bind.mock.callCount(), 0);
-  assert.equal(extend.mock.callCount(), 0);
+  assert.equal(rotate.mock.callCount(), 0);
   record = valid;
   assert.equal((await auth.refreshAccessTokenDetailed('current')).ok, true);
-  assert.equal(extend.mock.calls[0].arguments[1], valid.absoluteExpiresAt);
+  assert.equal(rotate.mock.calls[0].arguments[2], valid.absoluteExpiresAt);
 });

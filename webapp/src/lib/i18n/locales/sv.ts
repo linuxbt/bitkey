@@ -1,5 +1,6 @@
 // Complete Swedish locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const sv: Record<string, string> = {
+  "txt_csv_formula_ack": "Tillåt formelliknande värden i den här CSV-exporten",
   "txt_csv_formula_warning": "CSV bevarar originalvärdena. Kalkylprogram kan köra värden som börjar med =, +, - eller @ som formler. Importera i en lösenordshanterare eller välj krypterad JSON; öppna inte filen som ett kalkylblad.",
   "txt_kdf_settings": "Nyckelhärledning (KDF)",
   "txt_offline_unlock_opt_in": "Aktivera offlineupplåsning på den här enheten",

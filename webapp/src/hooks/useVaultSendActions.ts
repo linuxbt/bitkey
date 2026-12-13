@@ -6,6 +6,7 @@ import {
   attachNodeWardenEncryptedAttachmentPayload,
   buildAccountEncryptedBitwardenJsonString,
   buildBitwardenCsvString,
+  hasBitwardenCsvFormulaRisk,
   buildBitwardenZipBytes,
   buildExportFileName,
   buildNodeWardenAttachmentRecords,
@@ -1243,10 +1244,14 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
             bytes: new TextEncoder().encode(await getPlainJson()),
           };
         } else if (format === 'bitwarden_csv') {
+          const doc = await getPlainJsonDoc();
+          if (!request.allowCsvFormulas && hasBitwardenCsvFormulaRisk(doc)) {
+            throw new Error(t('txt_csv_formula_warning'));
+          }
           result = {
             fileName: buildExportFileName(format),
             mimeType: 'text/csv;charset=utf-8',
-            bytes: new TextEncoder().encode(buildBitwardenCsvString(await getPlainJsonDoc())),
+            bytes: new TextEncoder().encode(buildBitwardenCsvString(doc, request.allowCsvFormulas)),
           };
         } else if (format === 'bitwarden_encrypted_json') {
           if (request.encryptedJsonMode === 'password') {

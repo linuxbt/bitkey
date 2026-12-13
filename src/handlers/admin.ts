@@ -388,7 +388,6 @@ export async function handleAdminSetUserStatus(
     await storage.deleteTrustedTwoFactorTokensByUserId(target.id);
     notifyUserLogout(env, target.id);
   }
-  AuthService.invalidateUserCache(target.id);
   await writeAuditLog(storage, actorUser.id, 'admin.user.status', 'user', target.id, {
     status: nextStatus,
   }, request);
@@ -450,7 +449,6 @@ export async function handleAdminDeleteUser(
 
   await storage.deleteRefreshTokensByUserId(target.id);
   await storage.deleteUserById(target.id);
-  AuthService.invalidateUserCache(target.id);
   await writeAuditLog(storage, actorUser.id, 'admin.user.delete', 'user', target.id, {
     targetEmail: target.email,
   }, request);

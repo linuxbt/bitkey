@@ -89,26 +89,37 @@ export async function getRefreshTokenRecord(
   };
 }
 
-export async function extendRefreshTokenExpiry(
+export async function rotateRefreshToken(
   db: D1Database,
   refreshTokenKey: RefreshTokenKeyFn,
   token: string,
+  next: string,
   requestedExpiresAtMs: number,
   nowMs: number
 ): Promise<boolean> {
-  const tokenKey = await refreshTokenKey(token);
+  const [tokenKey, nextKey] = await Promise.all([refreshTokenKey(token), refreshTokenKey(next)]);
+  // The original digest identifies the login across rotations. The trigger archives
+  // the spent digest in the same statement, including for pre-upgrade sessions.
   const result = await db
     .prepare(
-      'UPDATE refresh_tokens SET ' +
-        'expires_at = CASE ' +
-        'WHEN absolute_expires_at IS NOT NULL AND absolute_expires_at < ? THEN absolute_expires_at ' +
-        'ELSE ? END, ' +
-        'last_used_at = ? ' +
-        'WHERE token = ? AND expires_at >= ? AND (absolute_expires_at IS NULL OR absolute_expires_at >= ?)'
+      'UPDATE refresh_tokens SET family_id = COALESCE(family_id, token), token = ?, ' +
+        'expires_at = MIN(absolute_expires_at, ?), last_used_at = ? ' +
+        'WHERE token = ? AND expires_at > ? AND absolute_expires_at > ?'
     )
-    .bind(requestedExpiresAtMs, requestedExpiresAtMs, nowMs, tokenKey, nowMs, nowMs)
+    .bind(nextKey, requestedExpiresAtMs, nowMs, tokenKey, nowMs, nowMs)
     .run();
   return Number(result.meta.changes ?? 0) > 0;
+}
+
+export async function rejectSpentRefreshToken(db: D1Database, tokenKey: string) {
+  const spent = await db.prepare('SELECT family_id, used_at FROM used_refresh_tokens WHERE token = ?')
+    .bind(tokenKey).first<{ family_id: string; used_at: number }>();
+  if (!spent) return 'token_not_found_or_expired' as const;
+  // Never issue credentials for a duplicate. Allow concurrent tabs ten seconds
+  // to receive the winning response before treating reuse as a compromise.
+  if (Date.now() - spent.used_at < 10_000) return 'refresh_in_progress' as const;
+  await db.prepare('DELETE FROM refresh_tokens WHERE family_id = ?').bind(spent.family_id).run();
+  return 'token_reused' as const;
 }
 
 export async function bindRefreshTokenSecurityStamp(
@@ -139,8 +150,8 @@ export async function bindRefreshTokenDeviceStamp(
 
 export async function deleteRefreshToken(db: D1Database, refreshTokenKey: RefreshTokenKeyFn, token: string): Promise<void> {
   const tokenKey = await refreshTokenKey(token);
-  await db.prepare('DELETE FROM refresh_tokens WHERE token = ?').bind(token).run();
-  await db.prepare('DELETE FROM refresh_tokens WHERE token = ?').bind(tokenKey).run();
+  await db.prepare('DELETE FROM refresh_tokens WHERE token = ? OR family_id = (SELECT family_id FROM used_refresh_tokens WHERE token = ?)')
+    .bind(tokenKey, tokenKey).run();
 }
 
 export async function deleteRefreshTokensByUserId(db: D1Database, userId: string): Promise<number> {

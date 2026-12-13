@@ -1,5 +1,6 @@
 // Complete Simplified Chinese locale. Keep keys and placeholders unchanged.
 const zhCN: Record<string, string> = {
+  "txt_csv_formula_ack": "我仍要导出可能被电子表格执行的内容",
   "txt_csv_formula_warning": "CSV 会保留原始密码库内容。电子表格软件可能将以 =、+、- 或 @ 开头的内容当作公式执行。请导入密码管理器，或改用加密 JSON，不要用电子表格打开此文件。",
   "txt_kdf_settings": "密钥派生（KDF）",
   "txt_offline_unlock_opt_in": "在此设备启用离线解锁",

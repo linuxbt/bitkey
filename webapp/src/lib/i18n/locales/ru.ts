@@ -1,5 +1,6 @@
 // Complete Russian locale. Keep keys and placeholders unchanged.
 const ru: Record<string, string> = {
+  "txt_csv_formula_ack": "Разрешить значения, похожие на формулы, в этом CSV",
   "txt_csv_formula_warning": "CSV сохраняет исходные значения. Табличные редакторы могут выполнять значения, начинающиеся с =, +, - или @, как формулы. Импортируйте файл в менеджер паролей или выберите зашифрованный JSON; не открывайте CSV как таблицу.",
   "txt_kdf_settings": "Формирование ключа (KDF)",
   "txt_offline_unlock_opt_in": "Включить автономную разблокировку на этом устройстве",

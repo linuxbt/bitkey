@@ -7,6 +7,8 @@ import { UserWriteConflictError } from '../src/services/storage-user-repo';
 import { AuthService } from '../src/services/auth';
 import { handleRequest } from '../src/router';
 import { handleAdminSetUserStatus } from '../src/handlers/admin';
+import { handleRegister } from '../src/handlers/accounts';
+import { handleToken } from '../src/handlers/identity';
 import type { Env, User } from '../src/types';
 
 async function fixture(ctx: TestContext) {
@@ -59,11 +61,9 @@ async function fixture(ctx: TestContext) {
   };
   await storage.createUser(user);
   const token = await auth.generateAccessToken(user);
-  ctx.after(() => AuthService.invalidateUserCache(user.id));
 
   async function pauseProfile() {
     // The router reads the user for authorization; the second read is the handler's snapshot.
-    AuthService.invalidateUserCache(user.id);
     let reads = 0;
     let releaseRead!: () => void;
     const read = new Promise<void>(resolve => { releaseRead = resolve; });
@@ -88,6 +88,118 @@ async function fixture(ctx: TestContext) {
   return { sqlite, env, storage, auth, user, token, writes, pauseProfile };
 }
 
+test('only the deployment key can initialize an empty instance and later registrations require invitations', async ctx => {
+  const { env, storage, user, sqlite } = await fixture(ctx);
+  await storage.deleteUserById(user.id);
+  const setup = crypto.randomUUID();
+  const register = (email: string, adminSetupKey?: string, inviteCode?: string) => handleRegister(new Request('https://vault.example.test/api/accounts/register', {
+    method: 'POST', body: JSON.stringify({ email, adminSetupKey, inviteCode, masterPasswordHash: 'client-hash',
+      key: '2.a|b|c', keys: { publicKey: 'public', encryptedPrivateKey: '2.d|e|f' } }),
+  }), env);
+  assert.equal((await register(user.email)).status, 403);
+  env.ADMIN_SETUP_KEY = env.JWT_SECRET;
+  assert.equal((await register(user.email, env.ADMIN_SETUP_KEY)).status, 403);
+  env.ADMIN_SETUP_KEY = setup;
+  assert.equal((await register(user.email, crypto.randomUUID(), setup)).status, 403);
+  assert.equal(await storage.getUserCount(), 0);
+  assert.equal((await register(user.email, setup)).status, 200);
+  const admin = (await storage.getUser(user.email))!;
+  assert.equal(admin.role, 'admin');
+  assert.equal(await storage.isRegistered(), true);
+  assert.ok(!JSON.stringify(sqlite.prepare('SELECT metadata FROM audit_logs').all()).includes(setup));
+  const second = 'invited@example.test';
+  assert.equal((await register(second, setup)).status, 403);
+  delete env.ADMIN_SETUP_KEY;
+  const code = crypto.randomUUID();
+  await storage.createInvite({ code, createdBy: admin.id, usedBy: null, status: 'active', expiresAt: new Date(Date.now() + 60000).toISOString(),
+    createdAt: admin.createdAt, updatedAt: admin.updatedAt });
+  assert.equal((await register(second, undefined, code)).status, 200);
+  assert.equal((await storage.getUser(second))?.role, 'user');
+  await storage.deleteUserById((await storage.getUser(second))!.id);
+  await storage.deleteUserById(admin.id);
+  assert.equal(await storage.isRegistered(), true);
+  env.ADMIN_SETUP_KEY = setup;
+  assert.notEqual((await register(user.email, setup)).status, 200);
+});
+
+test('authorization observes a user or device revocation written outside this Worker', async ctx => {
+  const { storage, auth, user, token } = await fixture(ctx);
+  const device = { identifier: 'browser', sessionStamp: crypto.randomUUID() };
+  await storage.upsertDevice(user.id, device.identifier, 'Browser', 14, device.sessionStamp);
+  const header = 'Bearer ' + await auth.generateAccessToken(user, device);
+  assert.ok(await auth.verifyAccessToken(header));
+  await storage.rotateDeviceSessionStamp(user.id, device.identifier, crypto.randomUUID());
+  assert.equal(await auth.verifyAccessToken(header), null);
+  assert.ok(await auth.verifyAccessToken('Bearer ' + token));
+  const current = (await storage.getUserById(user.id))!;
+  current.status = 'banned';
+  await storage.saveUser(current);
+  assert.equal(await auth.verifyAccessToken('Bearer ' + token), null);
+});
+
+test('refresh rotates once under concurrency, rejects old tokens and confines revocation to one login', async ctx => {
+  const { auth, user, storage, sqlite, env } = await fixture(ctx);
+  let now = Date.now();
+  ctx.mock.method(Date, 'now', () => now);
+  const initial = await auth.generateRefreshToken(user);
+  const other = await auth.generateRefreshToken(user);
+  const original = await storage.getRefreshTokenRecord(initial);
+  await ensureStorageSchema(env.DB);
+  const results = await Promise.all([auth.refreshAccessTokenDetailed(initial), auth.refreshAccessTokenDetailed(initial)]);
+  assert.equal(results.filter(r => r.ok).length, 1);
+  const winner = results.find(r => r.ok)!;
+  assert.ok(winner.ok && winner.refreshToken && winner.refreshToken !== initial);
+  assert.equal(await storage.refreshTokenBudgetKey(initial), await storage.refreshTokenBudgetKey(winner.refreshToken));
+  assert.equal(await storage.getRefreshTokenRecord(initial), null);
+  const next = await auth.refreshAccessTokenDetailed(winner.refreshToken);
+  assert.ok(next.ok);
+  assert.equal((await storage.getRefreshTokenRecord(next.refreshToken))?.absoluteExpiresAt, original?.absoluteExpiresAt);
+  now += 15000;
+  const replay = await auth.refreshAccessTokenDetailed(initial);
+  assert.ok(!replay.ok && replay.reason === 'token_reused');
+  assert.equal(await storage.getRefreshTokenRecord(next.refreshToken), null);
+  assert.ok(await storage.getRefreshTokenRecord(other));
+  assert.equal(sqlite.prepare('SELECT count(*) AS n FROM used_refresh_tokens').get()?.n, 0);
+});
+
+test('live refresh tokens survive upgrade from the previous database schema', async ctx => {
+  const { auth, user, storage, env, sqlite } = await fixture(ctx);
+  const legacy = await auth.generateRefreshToken(user);
+  sqlite.exec('DROP TRIGGER record_refresh_rotation; DROP INDEX idx_used_refresh_tokens_family; DROP TABLE used_refresh_tokens; DROP INDEX idx_refresh_tokens_family; ALTER TABLE refresh_tokens DROP COLUMN family_id');
+  await ensureStorageSchema(env.DB);
+  assert.ok(await storage.getRefreshTokenRecord(legacy));
+  assert.ok((await auth.refreshAccessTokenDetailed(legacy)).ok);
+  assert.ok(sqlite.prepare('SELECT family_id FROM refresh_tokens').get()?.family_id);
+});
+
+test('refresh responses replace the cookie or the native client token without clearing a concurrent success', async ctx => {
+  const { auth, user, env, storage } = await fixture(ctx);
+  for (const web of [false, true]) {
+    const initial = await auth.generateRefreshToken(user);
+    const refresh = () => handleToken(new Request('https://vault.example.test/identity/connect/token', {
+      method: 'POST', headers: { 'CF-Connecting-IP': '192.0.2.2', ...(web ? {
+        'X-NodeWarden-Web-Session': '1', Cookie: `nodewarden_web_refresh=${encodeURIComponent(initial)}`,
+      } : {}) }, body: new URLSearchParams({ grant_type: 'refresh_token', ...(web ? {} : { refresh_token: initial }) }),
+    }), env);
+    const response = await refresh();
+    assert.equal(response.status, 200);
+    const data = await response.json() as { refresh_token?: string };
+    const cookie = response.headers.get('set-cookie');
+    if (web) {
+      assert.equal(data.refresh_token, undefined);
+      assert.match(cookie!, /HttpOnly/i);
+    } else assert.equal(cookie, null);
+    const updated = web ? decodeURIComponent(cookie!.split(';')[0].slice('nodewarden_web_refresh='.length)) : data.refresh_token;
+    assert.ok(updated && updated !== initial);
+    const duplicate = await refresh();
+    assert.equal(duplicate.status, 503);
+    assert.equal(duplicate.headers.get('set-cookie'), null);
+    assert.ok(await storage.getRefreshTokenRecord(updated));
+    await storage.deleteRefreshToken(initial);
+    assert.equal(await storage.getRefreshTokenRecord(updated), null);
+  }
+});
+
 test('delayed profile update cannot undo an administrator ban or revive an old token', async ctx => {
   const f = await fixture(ctx);
   const admin = { ...f.user, id: crypto.randomUUID(), email: 'admin@example.test', role: 'admin' as const };
@@ -101,7 +213,6 @@ test('delayed profile update cannot undo an administrator ban or revive an old t
   pending.finish();
   assert.equal((await pending.response).status, 409);
   assert.deepEqual(await f.storage.getUserById(f.user.id), banned);
-  AuthService.invalidateUserCache(f.user.id);
   assert.equal(await f.auth.verifyAccessToken('Bearer ' + f.token), null);
 });
 

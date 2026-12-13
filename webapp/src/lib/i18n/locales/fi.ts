@@ -1,5 +1,6 @@
 // Complete Finnish locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const fi: Record<string, string> = {
+  "txt_csv_formula_ack": "Salli kaavan kaltaiset arvot tässä CSV-viennissä",
   "txt_csv_formula_warning": "CSV säilyttää alkuperäiset arvot. Taulukkolaskenta voi suorittaa merkeillä =, +, - tai @ alkavat arvot kaavoina. Tuo tiedosto salasananhallintaan tai valitse salattu JSON; älä avaa sitä laskentataulukkona.",
   "txt_kdf_settings": "Avaimen johtaminen (KDF)",
   "txt_offline_unlock_opt_in": "Ota offline-avaus käyttöön tällä laitteella",

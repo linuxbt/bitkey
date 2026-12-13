@@ -46,7 +46,9 @@ Bitkey's first named release consolidates the security audit fixes and deploymen
 | Concurrent rate limits | Reserve verification budgets atomically before checking credentials, refund only the successful request's reservation, and apply budgets to token and signed public upload/download routes. Anonymous 2FA recovery cannot consume an authenticated user's sensitive-operation budget. |
 | Trusted client IP | Remove `X-Real-IP` / `X-Forwarded-For` fallbacks. Production rate limits use only `CF-Connecting-IP`; a forged `Host` header cannot enable the local development fallback. |
 | Account secrets and API keys | Encrypt stored TOTP secrets and recovery codes with an independent account key. Migrate old credentials; store API keys as hashes, show new keys once, and distinguish creation from rotation. Password/related 2FA changes and bans invalidate keys; rotation also revokes sessions. |
-| Signed tokens and refresh sessions | Require HS256/JWT headers and a finite, unexpired numeric expiration. Reject legacy refresh records missing security/device stamps or an absolute deadline instead of upgrading them into valid sessions. |
+| First administrator setup | Require a temporary, independent `ADMIN_SETUP_KEY` for the atomic first-admin registration. The database permanently records completed setup; remove the temporary Worker secret after registration. |
+| Session invalidation | Read user and device security state from D1 when authorizing each access token, removing the per-isolate stale-state window. |
+| Signed tokens and refresh sessions | Require HS256/JWT headers and a finite, unexpired numeric expiration. Reject legacy refresh records missing security/device stamps or an absolute deadline. Rotate every refresh token atomically; replay of a spent token after the concurrent-request grace period revokes that login's token family. |
 | Login requests | Require fresh master-password proof for approval, hash access codes at rest, and enforce a single successful redemption. Add an email budget of 5 requests per 10-minute fixed window across IP addresses and device IDs to reduce approval spam. |
 | Devices and privileged actions | Require fresh proof for device trust/deletion and clearing audit logs. Check account status/security stamps when persisting sensitive changes. Restrict global Yubico credential initialization, including implicit paths, to active administrators; binding a new YubiKey requires an OTP. |
 | Backup transport and icons | Require HTTPS backup destinations. WebDAV/S3 requests reject redirects; icon downloads also refuse redirects and private host targets. `DISABLE_ICON_DOWNLOAD=1` disables external domain icon queries. |
@@ -58,15 +60,27 @@ Bitkey's first named release consolidates the security audit fixes and deploymen
 | Offline privacy and caches | Make persistent offline unlock opt-in, discard old automatically saved records without consent, and clean relevant state on logout. Version runtime caches with the build and remove old caches so offline connectors cannot fall back to an earlier build. |
 | Notifications | Bound WebSocket connections and message sizes; logout closes established and unhandshaken connections, and banning a user sends a logout notification. |
 | Response caching | Default JSON API responses use `Cache-Control: no-store` to reduce unintended caching of sensitive responses. |
-| Send and export behavior | Preserve leading/trailing spaces in Send passwords. Add CSV formula warnings in all 11 interface languages while preserving exported field values. CSV formulas are warned about, not neutralized by changing passwords. |
+| Send and export behavior | Preserve leading/trailing spaces in Send passwords. Protect CSV export by detecting formula-like cells and requiring an explicit, localized acknowledgement before preserving those values. |
 | Deployment and CI | Invoke the locally installed Wrangler without shell interpolation and preserve dashboard text variables with `keep_vars = true`. Add type checks, security/compatibility regression tests and a production build to CI; npm audit and Semgrep failures are no longer silently ignored. |
 | Documentation | Add an [English beginner guide](./Bitkey-Beginners-Guide.md) alongside the [Chinese guide](./Bitkey-新手部署教程.md), and document keys, migration, backup exclusions, storage switching and rollback requirements. |
 
-**Upgrade requirements:** configure and preserve independent `ACCOUNT_ENCRYPTION_KEY` and `BACKUP_ENCRYPTION_KEY` values alongside `JWT_SECRET`. Legacy plaintext instance archives cannot be directly restored by 1.0. Back up D1, file storage and configuration before upgrading: rolling back Git code alone does not reverse credential migration. See [security upgrade and backup compatibility](#security-upgrade-and-backup-compatibility) before deployment.
+**Upgrade requirements:** configure and preserve independent `ACCOUNT_ENCRYPTION_KEY` and `BACKUP_ENCRYPTION_KEY` values alongside `JWT_SECRET`. Existing live refresh sessions are retained and rotate on their next refresh. Legacy plaintext instance archives cannot be directly restored by 1.0. Back up D1, file storage and configuration before upgrading: rolling back Git code alone does not reverse credential migration. See [security upgrade and backup compatibility](#security-upgrade-and-backup-compatibility) before deployment.
 
 **Verification:** the release was checked locally with 64 audit-boundary tests, related authentication/concurrency/vault/KDF/notification regressions, backend and frontend TypeScript checks, 11-language validation and a production build. Local workerd/Miniflare checks covered R2/KV upload lengths and D1 quota enforcement. This does not mean that production migration, every official client, or hosted security scans have been verified.
 
-**Remaining boundaries:** KDF and known-device responses retain protocol-related information; anonymous approval spam is reduced, not eliminated. Arbitrary-host DNS rebinding, total-instance resource quotas, offline password guessing and CSV formulas remain limitations. API-key login retains its noninteractive credential model. New proof requirements can affect third-party clients, and production proxy/WAF rules still require deployment-specific checks.
+**Remaining boundaries:** KDF and known-device responses retain protocol-related information; anonymous approval spam is reduced, not eliminated. Arbitrary-host DNS rebinding, total-instance resource quotas and offline password guessing remain limitations. A user who explicitly acknowledges the CSV warning may still export formula-like values; use encrypted JSON when unsure. API-key login retains its noninteractive credential model. New proof requirements can affect third-party clients, and production proxy/WAF rules still require deployment-specific checks.
+
+The Send password migration runs in resumable background batches and also protects legacy records when read. To check whether any legacy passwords remain, run this read-only query in the D1 console. A result of `0` means the migration predicate finds no legacy rows:
+
+```sql
+SELECT COUNT(*) AS remaining_legacy_send_passwords
+FROM sends
+WHERE password_hash IS NOT NULL
+  AND password_hash <> ''
+  AND password_hash NOT LIKE '$%'
+  AND COALESCE(password_salt, '') = ''
+  AND (password_iterations IS NULL OR password_iterations = 0);
+```
 
 ---
 
@@ -103,8 +117,8 @@ This describes the upstream code integrated into this branch and the current imp
 ### Remaining constraints
 
 - Prelogin must return real KDF parameters; account enumeration cannot be fully eliminated for custom KDF accounts.
-- The first registered user in an empty database still becomes administrator. Complete initial registration before sharing the instance URL.
-- Refresh tokens have device/security-stamp revocation and an absolute lifetime, but rotation is not enabled.
+- The first account in an empty database requires a separate temporary `ADMIN_SETUP_KEY`. Setup is permanently marked in D1; later accounts need invitations.
+- Refresh tokens rotate on each refresh. Reusing a spent token during the 10-second concurrency grace period returns a retryable error; later replay revokes only that login's token family.
 - Unconverted legacy Send records retain the old storage risk until migration completes. Previously leaked or downloaded backups cannot be retroactively protected.
 - D1-backed limits add writes and latency; monitor quotas. KV and R2 have platform limits, and switching storage does not automatically migrate existing files.
 
@@ -184,7 +198,7 @@ Login-request approval and device trust/deletion now require fresh master-passwo
 - This hardened build never displays master-password hints on the login page or creator email addresses in public Send responses. Changing a master password or two-factor settings revokes remembered-device tokens, so remembered devices must complete two-factor verification again. Token requests require HTTPS, and custom WebAuthn origins reject HTTP and local/private address literals.
 - Send client password hashes now receive a random salt and a server-side KDF. Existing records are upgraded when read and by a resumable background task after API requests or scheduled events; no link or password changes are required. The first sync can take longer if many old Sends require conversion. Until migration finishes, unread legacy rows may still contain client hashes. Previously downloaded backups cannot be retroactively protected; change the password or recreate a Send if its old hash has leaked. Send access and download tokens are bound to the current password settings and stop working when those settings change. After this upgrade, previously issued short-lived Send tokens must be reacquired.
 - All request budgets use atomic D1 counters shared across locations. Imports retain a separate finite budget (2,000 requests/minute per user). This increases D1 writes and latency versus edge-cache counters, so monitor your D1 quota. Sensitive master-password checks share an account budget of 10 attempts per 2-minute fixed window; successful verification resets it. Production pages no longer allow inline scripts; inline styles remain necessary for the UI.
-- Compatibility limits: prelogin must return the account's real KDF parameters, so account enumeration cannot be fully eliminated for custom KDF settings. First registration still creates the administrator: complete setup before exposing a new instance publicly. Refresh tokens retain device/security-stamp revocation and an absolute lifetime; rotation is not enabled because clients need coordinated concurrency and retry handling. These are residual design constraints, not a guarantee of zero risk.
+- Compatibility limits: prelogin must return the account's real KDF parameters, so account enumeration cannot be fully eliminated for custom KDF settings. Complete initial administrator setup before sharing a new instance URL. Refresh rotation preserves an existing absolute lifetime; concurrent stale-token retries receive a temporary error, and reuse after the grace period revokes that login. These are residual design constraints, not a guarantee of zero risk.
 
 - In this flow you hand code to Cloudflare to build and deploy. `wrangler.toml` or `wrangler.kv.toml` in the repo defines binding names; the Worker initializes the D1 schema on first request—no manual SQL upload.
 

@@ -1,5 +1,6 @@
 // Complete Taiwan Traditional Chinese (zh-TW) locale. Keep keys and placeholders unchanged.
 const zhTW: Record<string, string> = {
+  "txt_csv_formula_ack": "我仍要匯出可能被試算表執行的內容",
   "txt_csv_formula_warning": "CSV 會保留原始保管庫內容。試算表軟體可能將以 =、+、- 或 @ 開頭的內容當作公式執行。請匯入密碼管理器，或改用加密 JSON，不要用試算表開啟此檔案。",
   "txt_kdf_settings": "金鑰衍生（KDF）",
   "txt_offline_unlock_opt_in": "在此裝置啟用離線解鎖",

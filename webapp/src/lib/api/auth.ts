@@ -424,6 +424,7 @@ export async function registerAccount(args: {
   password: string;
   masterPasswordHint?: string;
   inviteCode?: string;
+  adminSetupKey?: string;
   fallbackIterations: number;
 }): Promise<{ ok: true } | { ok: false; message: string }> {
   try {
@@ -463,6 +464,7 @@ export async function registerAccount(args: {
         kdf: 0,
         kdfIterations: fallbackIterations,
         inviteCode: inviteCode || undefined,
+        adminSetupKey: args.adminSetupKey,
         keys: {
           publicKey: bytesToBase64(publicKey),
           encryptedPrivateKey,

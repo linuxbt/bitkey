@@ -10,18 +10,6 @@ import {
   verifyPasswordVerifier,
 } from './password-verifier';
 
-const AUTH_CONTEXT_CACHE_TTL_MS = 15 * 1000;
-
-interface CachedUserEntry {
-  user: User | null;
-  expiresAt: number;
-}
-
-interface CachedDeviceEntry {
-  device: Awaited<ReturnType<StorageService['getDevice']>>;
-  expiresAt: number;
-}
-
 export interface VerifiedAccessContext {
   payload: JWTPayload;
   user: User;
@@ -29,6 +17,8 @@ export interface VerifiedAccessContext {
 
 export type RefreshAccessTokenFailureReason =
   | 'token_not_found_or_expired'
+  | 'refresh_in_progress'
+  | 'token_reused'
   | 'user_missing'
   | 'user_inactive'
   | 'security_stamp_mismatch'
@@ -36,7 +26,7 @@ export type RefreshAccessTokenFailureReason =
   | 'device_session_mismatch';
 
 export type RefreshAccessTokenResult =
-  | { ok: true; accessToken: string; user: User; device: { identifier: string; sessionStamp: string } | null; expiresAt: number }
+  | { ok: true; accessToken: string; refreshToken: string; user: User; device: { identifier: string; sessionStamp: string } | null; expiresAt: number }
   | {
       ok: false;
       reason: RefreshAccessTokenFailureReason;
@@ -46,94 +36,9 @@ export type RefreshAccessTokenResult =
 
 export class AuthService {
   private storage: StorageService;
-  private static userCache = new Map<string, CachedUserEntry>();
-  private static deviceCache = new Map<string, CachedDeviceEntry>();
 
   constructor(private env: Env) {
     this.storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  }
-
-  static invalidateUserCache(userId: string): void {
-    const normalizedUserId = String(userId || '').trim();
-    if (!normalizedUserId) return;
-    AuthService.userCache.delete(normalizedUserId);
-    const prefix = `${normalizedUserId}:`;
-    for (const key of AuthService.deviceCache.keys()) {
-      if (key.startsWith(prefix)) {
-        AuthService.deviceCache.delete(key);
-      }
-    }
-  }
-
-  static invalidateDeviceCache(userId: string, deviceId: string): void {
-    const normalizedUserId = String(userId || '').trim();
-    const normalizedDeviceId = String(deviceId || '').trim();
-    if (!normalizedUserId || !normalizedDeviceId) return;
-    AuthService.deviceCache.delete(`${normalizedUserId}:${normalizedDeviceId}`);
-  }
-
-  private readCachedUser(userId: string): User | null | undefined {
-    const cached = AuthService.userCache.get(userId);
-    if (!cached) return undefined;
-    if (cached.expiresAt <= Date.now()) {
-      AuthService.userCache.delete(userId);
-      return undefined;
-    }
-    return cached.user;
-  }
-
-  private writeCachedUser(userId: string, user: User | null): void {
-    AuthService.userCache.set(userId, {
-      user,
-      expiresAt: Date.now() + AUTH_CONTEXT_CACHE_TTL_MS,
-    });
-  }
-
-  private async getCachedUser(userId: string): Promise<User | null> {
-    const cached = this.readCachedUser(userId);
-    if (cached !== undefined) return cached;
-    const user = await this.storage.getUserById(userId);
-    this.writeCachedUser(userId, user);
-    return user;
-  }
-
-  private async getFreshUser(userId: string): Promise<User | null> {
-    const user = await this.storage.getUserById(userId);
-    this.writeCachedUser(userId, user);
-    return user;
-  }
-
-  private readCachedDevice(userId: string, deviceId: string) {
-    const cacheKey = `${userId}:${deviceId}`;
-    const cached = AuthService.deviceCache.get(cacheKey);
-    if (!cached) return undefined;
-    if (cached.expiresAt <= Date.now()) {
-      AuthService.deviceCache.delete(cacheKey);
-      return undefined;
-    }
-    return cached.device;
-  }
-
-  private writeCachedDevice(userId: string, deviceId: string, device: Awaited<ReturnType<StorageService['getDevice']>>): void {
-    const cacheKey = `${userId}:${deviceId}`;
-    AuthService.deviceCache.set(cacheKey, {
-      device,
-      expiresAt: Date.now() + AUTH_CONTEXT_CACHE_TTL_MS,
-    });
-  }
-
-  private async getCachedDevice(userId: string, deviceId: string) {
-    const cached = this.readCachedDevice(userId, deviceId);
-    if (cached !== undefined) return cached;
-    const device = await this.storage.getDevice(userId, deviceId);
-    this.writeCachedDevice(userId, deviceId, device);
-    return device;
-  }
-
-  private async getFreshDevice(userId: string, deviceId: string) {
-    const device = await this.storage.getDevice(userId, deviceId);
-    this.writeCachedDevice(userId, deviceId, device);
-    return device;
   }
 
   async hashPasswordServer(clientHash: string): Promise<string> {
@@ -166,7 +71,6 @@ export class AuthService {
       const upgraded = await this.hashPasswordServer(inputHash);
       if (await this.storage.upgradePasswordVerifier(user.id, user.masterPasswordHash, user.securityStamp, upgraded)) {
         user.masterPasswordHash = upgraded;
-        AuthService.invalidateUserCache(user.id);
       }
     } catch {
       // Opportunistic migration must not prevent an existing user from logging in.
@@ -221,10 +125,8 @@ export class AuthService {
     const payload = await verifyJWT(parts[1], this.env.JWT_SECRET);
     if (!payload) return null;
 
-    let user = await this.getCachedUser(payload.sub);
-    if (!user || user.status !== 'active' || payload.sstamp !== user.securityStamp) {
-      user = await this.getFreshUser(payload.sub);
-    }
+    // Revocations can be written by another Worker isolate between requests.
+    const user = await this.storage.getUserById(payload.sub);
     if (!user) return null;
     if (user.status !== 'active') return null;
 
@@ -233,10 +135,7 @@ export class AuthService {
     }
 
     if (payload.did) {
-      let device = await this.getCachedDevice(user.id, payload.did);
-      if (!device || !payload.dstamp || payload.dstamp !== device.sessionStamp) {
-        device = await this.getFreshDevice(user.id, payload.did);
-      }
+      const device = await this.storage.getDevice(user.id, payload.did);
       if (!device) return null;
       if (!payload.dstamp || payload.dstamp !== device.sessionStamp) return null;
     }
@@ -253,7 +152,7 @@ export class AuthService {
   // Refresh access token
   async refreshAccessTokenDetailed(refreshToken: string): Promise<RefreshAccessTokenResult> {
     const record = await this.storage.getRefreshTokenRecord(refreshToken);
-    if (!record?.userId) return { ok: false, reason: 'token_not_found_or_expired' };
+    if (!record?.userId) return { ok: false, reason: await this.storage.rejectSpentRefreshToken(refreshToken) };
     if (!record.securityStamp || !record.absoluteExpiresAt || record.absoluteExpiresAt <= Date.now() ||
         (record.deviceIdentifier && !record.deviceSessionStamp)) {
       await this.storage.deleteRefreshToken(refreshToken);
@@ -294,17 +193,17 @@ export class AuthService {
       now + getRefreshTokenSlidingTtlMs(record.clientType),
       record.absoluteExpiresAt
     );
-    const extended = await this.storage.extendRefreshTokenExpiry(refreshToken, expiresAt, now);
-    if (!extended) {
-      return { ok: false, reason: 'token_not_found_or_expired', userId: user.id, deviceIdentifier: record.deviceIdentifier };
-    }
     const accessToken = await this.generateAccessToken(user, device);
-    return { ok: true, accessToken, user, device, expiresAt };
+    const next = createRefreshToken();
+    if (!await this.storage.rotateRefreshToken(refreshToken, next, expiresAt, now)) {
+      return { ok: false, reason: await this.storage.rejectSpentRefreshToken(refreshToken), userId: user.id, deviceIdentifier: record.deviceIdentifier };
+    }
+    return { ok: true, accessToken, refreshToken: next, user, device, expiresAt };
   }
 
   async refreshAccessToken(
     refreshToken: string
-  ): Promise<{ accessToken: string; user: User; device: { identifier: string; sessionStamp: string } | null } | null> {
+  ): Promise<Extract<RefreshAccessTokenResult, { ok: true }> | null> {
     const result = await this.refreshAccessTokenDetailed(refreshToken);
     return result.ok ? result : null;
   }

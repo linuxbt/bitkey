@@ -453,6 +453,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
   const [folderMode, setFolderMode] = useState<'original' | 'none' | 'target'>('original');
   const [targetFolderId, setTargetFolderId] = useState('');
   const [exportFormat, setExportFormat] = useState<ExportFormatId>('bitwarden_json');
+  const [allowCsvFormulas, setAllowCsvFormulas] = useState(false);
   const [encryptedJsonMode, setEncryptedJsonMode] = useState<EncryptedJsonMode>('account');
   const [exportPassword, setExportPassword] = useState('');
   const [zipPassword, setZipPassword] = useState('');
@@ -693,6 +694,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     try {
       await onExport({
         format: exportFormat,
+        allowCsvFormulas: allowCsvFormulas,
         encryptedJsonMode: exportNeedsMode ? encryptedJsonMode : undefined,
         filePassword,
         zipPassword: exportIsZip ? zipPass : '',
@@ -723,6 +725,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
 
   function handleExport() {
     setExportAuthPassword('');
+    setAllowCsvFormulas(false);
     setExportAuthDialogOpen(true);
   }
 
@@ -821,6 +824,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
               value={exportFormat}
               onChange={(e) => {
                 const next = (e.currentTarget as HTMLSelectElement).value as ExportFormatId;
+              setAllowCsvFormulas(false);
                 setExportFormat(next);
               }}
             >
@@ -896,7 +900,12 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           setExportAuthPassword('');
         }}
       >
-        {exportFormat === 'bitwarden_csv' && <p className="backup-inline-note">{t('txt_csv_formula_warning')}</p>}
+        {exportFormat === 'bitwarden_csv' && <>
+          <p className="backup-inline-note">{t('txt_csv_formula_warning')}</p>
+          <label className="field">
+            <span><input type="checkbox" checked={allowCsvFormulas} onChange={event => setAllowCsvFormulas(event.currentTarget.checked)} /> {t('txt_csv_formula_ack')}</span>
+          </label>
+        </>}
         <label className="field">
           <span>{t('txt_master_password')}</span>
           <input

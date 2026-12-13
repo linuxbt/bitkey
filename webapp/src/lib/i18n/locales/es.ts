@@ -1,5 +1,6 @@
 // Localización completa en español. Mantener claves y marcadores de posición sin cambios.
 const es: Record<string, string> = {
+  "txt_csv_formula_ack": "Permitir valores con apariencia de fórmula en este CSV",
   "txt_csv_formula_warning": "CSV conserva los valores originales. Las hojas de cálculo pueden ejecutar como fórmulas los valores que comienzan por =, +, - o @. Importe en un gestor de contraseñas o elija JSON cifrado; no abra el archivo en una hoja de cálculo.",
   "txt_kdf_settings": "Derivación de claves (KDF)",
   "txt_offline_unlock_opt_in": "Activar desbloqueo sin conexión en este dispositivo",

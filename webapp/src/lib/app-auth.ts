@@ -699,6 +699,7 @@ export async function performRegistration(args: {
   password: string;
   masterPasswordHint: string;
   inviteCode: string;
+  adminSetupKey?: string;
   fallbackIterations: number;
 }) {
   return registerAccount({
@@ -707,6 +708,7 @@ export async function performRegistration(args: {
     password: args.password,
     masterPasswordHint: args.masterPasswordHint.trim(),
     inviteCode: args.inviteCode.trim(),
+    adminSetupKey: args.adminSetupKey,
     fallbackIterations: args.fallbackIterations,
   });
 }

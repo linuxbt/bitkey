@@ -138,9 +138,21 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
   last_used_at INTEGER,
   absolute_expires_at INTEGER,
   client_type TEXT,
+  family_id TEXT,
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user ON refresh_tokens(user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_refresh_tokens_family ON refresh_tokens(family_id);
+CREATE TABLE IF NOT EXISTS used_refresh_tokens (
+  token TEXT PRIMARY KEY,
+  family_id TEXT NOT NULL REFERENCES refresh_tokens(family_id) ON DELETE CASCADE,
+  used_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_used_refresh_tokens_family ON used_refresh_tokens(family_id);
+CREATE TRIGGER IF NOT EXISTS record_refresh_rotation AFTER UPDATE OF token ON refresh_tokens
+WHEN OLD.token <> NEW.token BEGIN
+  INSERT INTO used_refresh_tokens(token, family_id, used_at) VALUES(OLD.token, NEW.family_id, NEW.last_used_at);
+END;
 
 CREATE TABLE IF NOT EXISTS invites (
   code TEXT PRIMARY KEY,

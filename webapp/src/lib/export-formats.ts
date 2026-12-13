@@ -23,6 +23,7 @@ export type EncryptedJsonMode = 'account' | 'password';
 
 export interface ExportRequest {
   format: ExportFormatId;
+  allowCsvFormulas?: boolean;
   encryptedJsonMode?: EncryptedJsonMode;
   filePassword?: string;
   zipPassword?: string;
@@ -551,7 +552,7 @@ function buildBitwardenCsvLoginUri(login: Record<string, unknown> | null): strin
     .filter(Boolean));
 }
 
-export function buildBitwardenCsvString(bitwardenJsonDoc: Record<string, unknown>): string {
+function buildBitwardenCsvRows(bitwardenJsonDoc: Record<string, unknown>): string[][] {
   const folderNameById = buildFolderNameById(bitwardenJsonDoc.folders);
   const rows: string[][] = [[...BITWARDEN_CSV_HEADERS]];
   const items = Array.isArray(bitwardenJsonDoc.items) ? bitwardenJsonDoc.items : [];
@@ -574,6 +575,20 @@ export function buildBitwardenCsvString(bitwardenJsonDoc: Record<string, unknown
       isLogin ? csvText(login?.password) : '',
       isLogin ? csvText(login?.totp) : '',
     ]);
+  }
+  return rows;
+}
+
+export function hasBitwardenCsvFormulaRisk(bitwardenJsonDoc: Record<string, unknown>): boolean {
+  return buildBitwardenCsvRows(bitwardenJsonDoc).some(row =>
+    row.some(cell => /^[\s\p{Cc}\p{Cf}]*[=+\-@＝＋－＠]/u.test(cell))
+  );
+}
+
+export function buildBitwardenCsvString(bitwardenJsonDoc: Record<string, unknown>, allowFormulas = false): string {
+  const rows = buildBitwardenCsvRows(bitwardenJsonDoc);
+  if (!allowFormulas && rows.some(row => row.some(cell => /^[\s\p{Cc}\p{Cf}]*[=+\-@＝＋－＠]/u.test(cell)))) {
+    throw new Error('CSV formula risk requires explicit confirmation');
   }
   return `\uFEFF${buildCsvString(rows)}`;
 }

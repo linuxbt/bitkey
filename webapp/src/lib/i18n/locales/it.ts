@@ -1,5 +1,6 @@
 // Complete Italian locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const it: Record<string, string> = {
+  "txt_csv_formula_ack": "Consenti valori simili a formule in questo CSV",
   "txt_csv_formula_warning": "CSV conserva i valori originali. I fogli di calcolo possono eseguire come formule i valori che iniziano con =, +, - o @. Importa in un gestore di password o scegli JSON cifrato; non aprire il file in un foglio di calcolo.",
   "txt_kdf_settings": "Derivazione della chiave (KDF)",
   "txt_offline_unlock_opt_in": "Abilita lo sblocco offline su questo dispositivo",

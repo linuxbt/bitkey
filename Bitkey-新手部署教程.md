@@ -32,7 +32,7 @@ KV 和 R2 都不是无限免费。KV 免费计划目前有每天 100,000 次读�
 1. 一个 GitHub 账号。
 2. 一个 Cloudflare 账号。
 3. 一个浏览器。
-4. 一份用于保存部署信息的安全记录，记录 Worker 名称、资源 ID、网址，以及 JWT_SECRET、ACCOUNT_ENCRYPTION_KEY、BACKUP_ENCRYPTION_KEY 三个独立密钥。
+4. 一份用于保存部署信息的安全记录，记录 Worker 名称、资源 ID、网址，以及三个长期使用的密钥 `JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_ENCRYPTION_KEY`。首次注册还需要单独生成临时 `ADMIN_SETUP_KEY`。
 
 默认 KV 路线主要在网页操作，不需要先安装 Git、Node.js，也不用上传 node_modules。
 
@@ -143,7 +143,7 @@ try {
 
 不要把真实密钥写入公开仓库、截图、聊天记录或 README。请安全保存它；正常更新代码不需要更换。随意更换会使已有令牌失效，也可能影响已加密保存的备份连接配置。
 
-当前安全加固版本还需要两个独立的运行时 Secret：`ACCOUNT_ENCRYPTION_KEY`（两步验证数据加密）和 `BACKUP_ENCRYPTION_KEY`（实例备份加密与认证）。二者均为 32 个随机字节的标准 Base64，不要复用 JWT_SECRET 或互相复用。下面的命令每运行一次生成一个值，分别保存到对应 Secret：
+当前版本还需要两个独立的长期运行时 Secret：`ACCOUNT_ENCRYPTION_KEY`（两步验证数据加密）和 `BACKUP_ENCRYPTION_KEY`（实例备份加密与认证）。二者均为 32 个随机字节的标准 Base64，不要复用 JWT_SECRET 或互相复用。下面的命令每运行一次生成一个值，分别保存到对应 Secret：
 
 ~~~powershell
 $encryptionBytes = New-Object byte[] 32
@@ -154,6 +154,12 @@ try {
 } finally {
     $encryptionRng.Dispose()
 }
+~~~
+
+首次管理员注册还需要一个独立的临时 Secret `ADMIN_SETUP_KEY`。在 PowerShell 中运行以下命令生成随机值，并将它作为运行时 Secret 添加到 Worker：
+
+~~~powershell
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 ~~~
 
 已有账户的明文两步验证秘密会自动迁移。升级前保留可信实例及备份；先设置账户加密密钥，再访问 API。不要随意更换账户加密密钥。新备份为格式 3，旧明文 ZIP 无法直接导入；跨实例恢复时需要原备份加密密钥。覆盖恢复不保留 Sends、设备和会话，操作前请阅读 [README 的升级兼容性说明](./README_ZH.md#本次安全升级与备份兼容性)。
@@ -181,7 +187,7 @@ try {
 3. 填写邮箱、主密码等信息并完成注册。
 4. 登录后确认可以创建、保存、再次打开一个测试条目。
 
-**空数据库的第一个注册账户成为管理员。** 部署好后应立即由自己完成首次注册，再把网址分享给其他人。后续用户需要管理员提供的邀请码。
+**空数据库的首位账户只有提供 `ADMIN_SETUP_KEY` 才能成为管理员。** 注册成功后，从 Worker 运行时 Secrets 中删除该临时值并应用配置，再把网址分享给其他人。数据库会保留已初始化标记；后续用户需要管理员提供的邀请码。
 
 主密码用于解密保险库，请自己牢记。不要把“服务器密钥 JWT_SECRET”和“账户主密码”当成同一个东西。
 
@@ -409,7 +415,7 @@ id = "替换为你现有KV命名空间的真实ID"
 
 ### 后续注册为什么要求邀请码
 
-只有空数据库的第一个账户直接成为管理员，后续注册需要邀请码。重新部署 Worker 不会清空数据库，所以不会重新获得“首个用户”状态。
+首次管理员注册必须提供临时 `ADMIN_SETUP_KEY`，注册成功后可以删除它；数据库永久保留初始化标记。重新部署 Worker 不会清空 D1，也不会重新开启首次注册。后续用户需要邀请码。
 
 ### GitHub 提示 main 分支未保护
 

@@ -1,5 +1,6 @@
 // Complete Japanese locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const ja: Record<string, string> = {
+  "txt_csv_formula_ack": "この CSV で数式のような値を許可する",
   "txt_csv_formula_warning": "CSV は元の値を保持します。表計算ソフトは =、+、-、@ で始まる値を数式として実行する場合があります。パスワード管理ソフトにインポートするか暗号化 JSON を選び、表計算ソフトで開かないでください。",
   "txt_kdf_settings": "鍵導出（KDF）",
   "txt_offline_unlock_opt_in": "この端末でオフライン解除を有効にする",

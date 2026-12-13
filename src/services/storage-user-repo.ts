@@ -174,9 +174,10 @@ export async function createFirstUser(db: D1Database, safeBind: SafeBind, user: 
   const stmt = db.prepare(
     'INSERT INTO users(id, email, name, master_password_hint, master_password_hash, key, private_key, public_key, kdf_type, kdf_iterations, kdf_memory, kdf_parallelism, security_stamp, role, status, verify_devices, totp_secret, totp_recovery_code, yubikey_key1, yubikey_key2, yubikey_key3, yubikey_key4, yubikey_key5, yubikey_nfc, api_key, created_at, updated_at) ' +
     'SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? ' +
-    'WHERE NOT EXISTS (SELECT 1 FROM users LIMIT 1)'
+    'WHERE NOT EXISTS (SELECT 1 FROM users LIMIT 1) ' +
+    "AND NOT EXISTS (SELECT 1 FROM config WHERE key = 'registered' AND value = 'true')"
   );
-  const result = await safeBind(
+  const insert = safeBind(
     stmt,
     user.id,
     email,
@@ -205,8 +206,13 @@ export async function createFirstUser(db: D1Database, safeBind: SafeBind, user: 
     user.apiKey,
     user.createdAt,
     user.updatedAt
-  ).run();
+  );
 
+  // Commit the one-time setup flag and the new administrator together.
+  const [result] = await db.batch([insert, db.prepare(
+    "INSERT INTO config(key, value) SELECT 'registered', 'true' WHERE EXISTS (SELECT 1 FROM users WHERE id = ?) " +
+    'ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+  ).bind(user.id)]);
   return (result.meta.changes ?? 0) > 0;
 }
 

@@ -1,5 +1,6 @@
 // Complete English locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const en: Record<string, string> = {
+  "txt_csv_formula_ack": "Allow formula-like values in this CSV export",
   "txt_csv_formula_warning": "CSV preserves exact vault values. Spreadsheet apps may execute values beginning with =, +, - or @ as formulas. Import into a password manager or choose encrypted JSON; do not open this file as a spreadsheet.",
   "txt_kdf_settings": "Key derivation (KDF)",
   "txt_offline_unlock_opt_in": "Enable offline unlock on this device",

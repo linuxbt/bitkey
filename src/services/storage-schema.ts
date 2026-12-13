@@ -87,6 +87,14 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   'ALTER TABLE refresh_tokens ADD COLUMN last_used_at INTEGER',
   'ALTER TABLE refresh_tokens ADD COLUMN absolute_expires_at INTEGER',
   'ALTER TABLE refresh_tokens ADD COLUMN client_type TEXT',
+  'ALTER TABLE refresh_tokens ADD COLUMN family_id TEXT',
+  'CREATE UNIQUE INDEX IF NOT EXISTS idx_refresh_tokens_family ON refresh_tokens(family_id)',
+  'CREATE TABLE IF NOT EXISTS used_refresh_tokens (' +
+  'token TEXT PRIMARY KEY, family_id TEXT NOT NULL REFERENCES refresh_tokens(family_id) ON DELETE CASCADE, used_at INTEGER NOT NULL)',
+  'CREATE INDEX IF NOT EXISTS idx_used_refresh_tokens_family ON used_refresh_tokens(family_id)',
+  'CREATE TRIGGER IF NOT EXISTS record_refresh_rotation AFTER UPDATE OF token ON refresh_tokens ' +
+  'WHEN OLD.token <> NEW.token BEGIN ' +
+  'INSERT INTO used_refresh_tokens(token, family_id, used_at) VALUES(OLD.token, NEW.family_id, NEW.last_used_at); END',
   "DELETE FROM refresh_tokens WHERE security_stamp IS NULL OR security_stamp = '' OR absolute_expires_at IS NULL",
   "UPDATE refresh_tokens SET created_at = CAST(strftime('%s','now') AS INTEGER) * 1000 WHERE created_at IS NULL",
   "UPDATE refresh_tokens SET last_used_at = created_at WHERE last_used_at IS NULL",

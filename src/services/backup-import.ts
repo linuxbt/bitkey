@@ -9,7 +9,6 @@ import {
   validateBackupPayloadContents,
 } from './backup-archive';
 import { sealAccountSecret } from './account-secret-crypto';
-import { AuthService } from './auth';
 
 // CONTRACT:
 // Restore is intentionally whitelist-based. Old backups may contain retired
@@ -785,7 +784,6 @@ export async function importBackupArchiveBytes(
       replaceExisting,
     });
     await swapShadowTablesIntoPlace(env.DB);
-    for (const row of db.users) AuthService.invalidateUserCache(String(row.id));
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
     if (replaceExisting && previousBlobKeys.size) {
       const nextBlobKeys = await collectCurrentBlobKeys(env.DB).catch(() => null);
@@ -927,7 +925,6 @@ export async function importRemoteBackupArchiveBytes(
       replaceExisting,
     });
     await swapShadowTablesIntoPlace(env.DB);
-    for (const row of db.users) AuthService.invalidateUserCache(String(row.id));
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
 
     if (replaceExisting && previousBlobKeys.size) {

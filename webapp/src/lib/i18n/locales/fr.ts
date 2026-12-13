@@ -1,5 +1,6 @@
 // Complete French locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const fr: Record<string, string> = {
+  "txt_csv_formula_ack": "Autoriser les valeurs ressemblant à des formules dans ce CSV",
   "txt_csv_formula_warning": "Le CSV conserve les valeurs exactes. Un tableur peut exécuter les valeurs commençant par =, +, - ou @ comme des formules. Importez dans un gestionnaire de mots de passe ou choisissez JSON chiffré ; n'ouvrez pas ce fichier dans un tableur.",
   "txt_kdf_settings": "Dérivation de clé (KDF)",
   "txt_offline_unlock_opt_in": "Activer le déverrouillage hors ligne sur cet appareil",

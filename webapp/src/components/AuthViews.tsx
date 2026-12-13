@@ -44,7 +44,7 @@ interface AuthViewsProps {
   onSubmitPasskey: () => void;
   onSubmitPasskeyUnlock: () => void;
   onSubmitPasskeyPassword: () => void;
-  onSubmitRegister: () => void;
+  onSubmitRegister: (adminSetupKey?: string) => void;
   onSubmitUnlock: () => void;
   onGotoLogin: () => void;
   onGotoRegister: () => void;
@@ -120,7 +120,7 @@ export default function AuthViews(props: AuthViewsProps) {
   const registerBusy = props.pendingAction === 'register';
   const unlockBusy = props.pendingAction === 'unlock';
   const passkeyPasswordPending = !!props.pendingPasskeyPasswordEmail;
-  const showInviteCodeField = props.registrationInviteRequired !== false || !!props.registerValues.inviteCode.trim();
+  const initialSetup = props.registrationInviteRequired === false;
 
   if (props.mode === 'locked') {
     return (
@@ -201,7 +201,8 @@ export default function AuthViews(props: AuthViewsProps) {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              props.onSubmitRegister();
+              const key = initialSetup ? new FormData(e.currentTarget).get('adminSetupKey') : null;
+              props.onSubmitRegister(typeof key === 'string' ? key.trim() : undefined);
             }}
           >
             <label className="field">
@@ -251,7 +252,12 @@ export default function AuthViews(props: AuthViewsProps) {
                 }
               />
             </label>
-            {showInviteCodeField ? (
+            {initialSetup ? (
+              <label className="field" key="setup">
+                <span>ADMIN_SETUP_KEY</span>
+                <input className="input" name="adminSetupKey" type="password" autoComplete="off" required minLength={32} />
+              </label>
+            ) : (
               <label className="field">
                 <span>{t('txt_invite_code_required')}</span>
                 <input
@@ -263,7 +269,7 @@ export default function AuthViews(props: AuthViewsProps) {
                   }
                 />
               </label>
-            ) : null}
+            )}
             <button type="submit" className="btn btn-primary full" disabled={registerBusy}>
               <UserPlus size={16} className="btn-icon" />
               {registerBusy ? t('txt_registering') : t('txt_create_account')}

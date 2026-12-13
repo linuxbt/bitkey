@@ -1,5 +1,6 @@
 // Complete German locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const de: Record<string, string> = {
+  "txt_csv_formula_ack": "Formelähnliche Werte in diesem CSV-Export zulassen",
   "txt_csv_formula_warning": "CSV bewahrt die Originalwerte. Tabellenprogramme können Werte mit =, +, - oder @ als Formeln ausführen. Importieren Sie die Datei in einen Passwortmanager oder wählen Sie verschlüsseltes JSON; öffnen Sie sie nicht als Tabelle.",
   "txt_kdf_settings": "Schlüsselableitung (KDF)",
   "txt_offline_unlock_opt_in": "Offline-Entsperrung auf diesem Gerät aktivieren",

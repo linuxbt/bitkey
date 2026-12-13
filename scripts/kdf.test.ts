@@ -7,7 +7,7 @@ import { deriveLoginHashLocally, changeKdf, changeMasterPassword, unlockVaultKey
 import { performPasswordLogin, performUnlock, completePasskeyPasswordLogin } from '../webapp/src/lib/app-auth';
 import { saveOfflineUnlockRecord, unlockOfflineVault, setOfflineUnlockEnabled } from '../webapp/src/lib/offline-auth';
 import { bytesToBase64, encryptBw, decryptStr, hkdfExpand, pbkdf2 } from '../webapp/src/lib/crypto';
-import { buildPasswordProtectedBitwardenJsonString } from '../webapp/src/lib/export-formats';
+import { buildBitwardenCsvString, buildPasswordProtectedBitwardenJsonString, hasBitwardenCsvFormulaRisk } from '../webapp/src/lib/export-formats';
 import { handleChangeKdf } from '../src/handlers/accounts';
 import { handleAuthenticatedRoute } from '../src/router-authenticated';
 import { handleToken } from '../src/handlers/identity';
@@ -257,3 +257,11 @@ test('legacy PBKDF2 offline records remain usable without a KDF type', async ctx
   assert.equal(result.session.symEncKey, bytesToBase64(f.sym.slice(0,32)));
 });
 
+test('CSV export blocks formula-like vault cells until explicitly acknowledged without changing values', () => {
+  const doc = { items: [{ type: 1, name: 'Safe title', login: { username: 'user', password: '\t =1+1' } }] };
+  assert.equal(hasBitwardenCsvFormulaRisk(doc), true);
+  assert.throws(() => buildBitwardenCsvString(doc), /explicit confirmation/);
+  const csv = buildBitwardenCsvString(doc, true);
+  assert.match(csv, /\t =1\+1/);
+  assert.equal(hasBitwardenCsvFormulaRisk({ items: [{ type: 1, name: 'Safe title', login: { password: 'plain-value' } }] }), false);
+});

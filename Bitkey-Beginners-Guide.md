@@ -31,7 +31,7 @@ You need:
 1. A GitHub account.
 2. A Cloudflare account.
 3. A browser.
-4. A secure place to keep resource IDs, the server URL and three independent runtime secrets: `JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY` and `BACKUP_ENCRYPTION_KEY`.
+4. A secure place to keep resource IDs, the server URL and the three permanent runtime secrets: `JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY` and `BACKUP_ENCRYPTION_KEY`. First setup also needs a separate temporary `ADMIN_SETUP_KEY`.
 
 The default dashboard deployment does not require you to install Git or Node.js locally. Cloudflare installs dependencies during its build; do not upload `node_modules`.
 
@@ -108,7 +108,7 @@ If the page says the project is disconnected from your Git account, use its **Ma
 
 ## 5. Configure runtime secrets and sign in
 
-### 5.1 Add all three Secrets
+### 5.1 Add the runtime Secrets
 
 Open **Workers & Pages > bitkey > Settings > Variables and Secrets**. Add each value with the type **Secret**, then apply/deploy the configuration as requested by the dashboard.
 
@@ -119,6 +119,7 @@ These are **Worker runtime Secrets**, not variables under **Settings > Builds**.
 | `JWT_SECRET` | A strong random string of at least 32 characters. Signs tokens and protects stored backup connection configuration. |
 | `ACCOUNT_ENCRYPTION_KEY` | An independently generated 32-byte value in standard Base64: 44 characters ending in `=`. Encrypts stored 2FA secrets and recovery codes. |
 | `BACKUP_ENCRYPTION_KEY` | A different random 32-byte value in the same Base64 format. Encrypts/authenticates instance backup data; keep the original value to restore those archives. |
+| `ADMIN_SETUP_KEY` | A temporary, independent random string of at least 32 characters. It authorizes only first-administrator registration. Remove it after setup. |
 
 Use three different random values. Do not use example strings or reuse your master password.
 
@@ -150,6 +151,12 @@ try {
 
 Keep secure copies of the values and their names. Normal code updates do not require changing them. Changing the account key without a migration makes existing encrypted 2FA data unreadable; losing a backup key prevents restoring its archives. Changing `JWT_SECRET` invalidates tokens and can affect stored backup connection configuration.
 
+Generate a separate one-time setup value for `ADMIN_SETUP_KEY`:
+
+```powershell
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+```
+
 For an existing instance, read [upgrade and rollback preparation](#83-upgrading-to-10-and-preparing-a-rollback) before the new code handles API requests. Initialization migrates plaintext account secrets and hashes existing API keys. Old keys still work after migration but cannot be read back. Newly created API keys are displayed once; keep them securely.
 
 ### 5.2 Verify bindings
@@ -171,10 +178,11 @@ If you already have data, make sure `DB` and file storage still point to those r
 ### 5.3 Register the administrator
 
 1. Find the deployed HTTPS URL on the Worker's overview/domain page.
-2. Open it and register an account using your email and master password.
-3. Sign in, create a test vault entry, save it and open it again.
+2. Open it, register an account, and enter the `ADMIN_SETUP_KEY` when prompted.
+3. After registration succeeds, remove `ADMIN_SETUP_KEY` from Worker runtime secrets and apply the change.
+4. Sign in, create a test vault entry, save it and open it again.
 
-**The first registered account in an empty database becomes administrator.** Register immediately before sharing the URL. Later users need invitation codes from the administrator.
+The first registered account in an empty database becomes administrator only with the deployment key. A database flag permanently records completed setup, so deleting the temporary secret does not reopen initial registration. Later users need invitation codes from the administrator.
 
 Your master password unlocks the vault. It is separate from all three server secrets; remember it and keep recovery information securely.
 
@@ -368,7 +376,7 @@ First confirm the active deployment's commit. Try a hard refresh or a private wi
 
 ### Registration asks for an invitation after redeploying
 
-Redeploying does not empty D1. Only the first account in an empty database becomes administrator without an invitation. Use the existing administrator account to issue an invitation; do not delete the database to bypass registration rules.
+Redeploying does not empty D1. Initial administrator setup requires the temporary deployment key, and a permanent database flag prevents reopening initialization. Use the existing administrator account to issue an invitation; do not delete the database to bypass registration rules.
 
 ### A backup endpoint redirects or uses HTTP
 

@@ -788,7 +788,7 @@ export default function App() {
     }
   }
 
-  async function handleRegister() {
+  async function handleRegister(adminSetupKey?: string) {
     if (pendingAuthAction) return;
     if (IS_DEMO_MODE) {
       pushToast('warning', t('txt_demo_readonly_message'));
@@ -815,13 +815,16 @@ export default function App() {
         name: registerValues.name,
         password: registerValues.password,
         masterPasswordHint: registerValues.passwordHint,
-        inviteCode: registerValues.inviteCode,
+        inviteCode: registrationInviteRequired === false ? '' : registerValues.inviteCode,
+        adminSetupKey,
         fallbackIterations: defaultKdfIterations,
       });
       if (!resp.ok) {
         pushToast('error', resp.message);
         return;
       }
+      setRegistrationInviteRequired(true);
+      clearAuthFormState();
       setLoginValues({ email: registerValues.email.toLowerCase(), password: '' });
       setPhase('login');
       navigate('/login');
@@ -2314,7 +2317,7 @@ export default function App() {
           onSubmitPasskey={() => void handlePasskeyLogin()}
           onSubmitPasskeyUnlock={() => void handlePasskeyUnlock()}
           onSubmitPasskeyPassword={() => void handlePasskeyPasswordLogin()}
-          onSubmitRegister={() => void handleRegister()}
+          onSubmitRegister={(key) => void handleRegister(key)}
           onSubmitUnlock={() => void handleUnlock()}
           onGotoLogin={() => {
             setPendingPasskeyPassword(null);

@@ -476,7 +476,6 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
   await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(userId);
   await storage.deleteTrustedTwoFactorTokensByUserId(userId);
-  AuthService.invalidateUserCache(userId);
 
   await safeWriteAuditEvent(env, {
     actorUserId: userId,
@@ -522,7 +521,6 @@ export async function handleDeleteTwoFactorWebAuthn(request: Request, env: Env, 
   await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(userId);
   await storage.deleteTrustedTwoFactorTokensByUserId(userId);
-  AuthService.invalidateUserCache(userId);
 
   await safeWriteAuditEvent(env, {
     actorUserId: userId,

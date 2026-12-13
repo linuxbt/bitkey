@@ -7,7 +7,6 @@ import {
   getConfigValue as getStoredConfigValue,
   isRegistered as getRegisteredFlag,
   setConfigValue as saveConfigValue,
-  setRegistered as saveRegisteredFlag,
 } from './storage-config-repo';
 import {
   createFirstUser as createFirstStoredUser,
@@ -96,7 +95,8 @@ import {
   deleteRefreshToken as deleteStoredRefreshToken,
   deleteRefreshTokensByDevice as deleteStoredRefreshTokensByDevice,
   deleteRefreshTokensByUserId as deleteStoredRefreshTokensByUserId,
-  extendRefreshTokenExpiry as extendStoredRefreshTokenExpiry,
+  rejectSpentRefreshToken as rejectStoredSpentRefreshToken,
+  rotateRefreshToken as rotateStoredRefreshToken,
   getRefreshTokenRecord as findStoredRefreshTokenRecord,
   saveRefreshToken as saveStoredRefreshToken,
 } from './storage-refresh-token-repo';
@@ -168,8 +168,8 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // Bump this whenever src/services/storage-schema.ts or migrations/0001_init.sql
 // changes. Existing D1 installs only rerun ensureStorageSchema() when this value
 // differs from config.schema.version.
-const STORAGE_SCHEMA_VERSION = '2026-12-13-file-storage-quota';
-const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays'] as const;
+const STORAGE_SCHEMA_VERSION = '2026-12-13-refresh-rotation';
+const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'used_refresh_tokens'] as const;
 
 // D1-backed storage.
 // Contract:
@@ -286,10 +286,6 @@ export class StorageService {
 
   async setConfigValue(key: string, value: string): Promise<void> {
     await saveConfigValue(this.db, key, value);
-  }
-
-  async setRegistered(): Promise<void> {
-    await saveRegisteredFlag(this.db);
   }
 
   // --- Users ---
@@ -748,8 +744,21 @@ export class StorageService {
     return deleteStoredRefreshTokensByDevice(this.db, userId, deviceIdentifier, expectedSecurityStamp);
   }
 
-  async extendRefreshTokenExpiry(token: string, requestedExpiresAtMs: number, nowMs: number = Date.now()): Promise<boolean> {
-    return extendStoredRefreshTokenExpiry(this.db, this.refreshTokenKey.bind(this), token, requestedExpiresAtMs, nowMs);
+  async rotateRefreshToken(token: string, next: string, requestedExpiresAtMs: number, nowMs: number): Promise<boolean> {
+    return rotateStoredRefreshToken(this.db, this.refreshTokenKey.bind(this), token, next, requestedExpiresAtMs, nowMs);
+  }
+
+  async rejectSpentRefreshToken(token: string) {
+    return rejectStoredSpentRefreshToken(this.db, await this.refreshTokenKey(token));
+  }
+
+  async refreshTokenBudgetKey(token: string): Promise<string> {
+    const key = await this.refreshTokenKey(token);
+    const row = await this.db.prepare(
+      'SELECT family_id FROM refresh_tokens WHERE token = ? ' +
+      'UNION ALL SELECT family_id FROM used_refresh_tokens WHERE token = ? LIMIT 1'
+    ).bind(key, key).first<{ family_id: string | null }>();
+    return row?.family_id ?? key;
   }
 
   async bindRefreshTokenSecurityStamp(token: string, securityStamp: string): Promise<void> {

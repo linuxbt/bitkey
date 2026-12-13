@@ -46,6 +46,9 @@
   ],
   "cloudflare": {
     "bindings": {
+      "ADMIN_SETUP_KEY": {
+        "description": "Temporary independent random secret (32+ characters) for first administrator registration only. Remove after setup."
+      },
       "JWT_SECRET": {
         "description": "Use a strong random string (32+ characters recommended)"
       },

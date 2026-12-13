@@ -14,9 +14,3 @@ export async function setConfigValue(db: D1Database, key: string, value: string)
     .bind(key, value)
     .run();
 }
-
-export async function setRegistered(db: D1Database): Promise<void> {
-  await db.prepare('INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-    .bind('registered', 'true')
-    .run();
-}

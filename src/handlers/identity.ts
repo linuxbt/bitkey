@@ -581,7 +581,6 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         await storage.saveUser(user);
         await storage.deleteRefreshTokensByUserId(user.id);
         await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
-        AuthService.invalidateUserCache(user.id);
         rememberRequested = false;
       } else {
         // Unsupported provider for this server profile behaves as an invalid 2FA attempt.
@@ -954,30 +953,39 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       unofficialServer: true,
     });
   } else if (grantType === 'refresh_token') {
-    const refreshToken = String(body.refresh_token || '').trim() || (
+    const presentedToken = String(body.refresh_token || '').trim() || (
       shouldUseWebSession(request)
         ? parseCookieValue(request, WEB_REFRESH_COOKIE)
         : null
     );
-    if (!refreshToken) {
+    if (!presentedToken) {
       return identityErrorResponse('Refresh token is required', 'invalid_request', 400);
     }
 
-    const refreshTokenHash = await sha256Hex(refreshToken);
     try {
-      const sessionLimit = await rateLimit.consumeBudget(
-        `refresh-session:${refreshTokenHash}`,
-        LIMITS.rateLimit.refreshTokenRequestsPerMinute
-      );
       const ipLimit = clientIdentifier
         ? await rateLimit.consumeBudget(
             `refresh-ip:${clientIdentifier}`,
             LIMITS.rateLimit.refreshTokenRequestsPerIpMinute
           )
         : null;
-      const rejected = !sessionLimit.allowed ? sessionLimit : (ipLimit && !ipLimit.allowed ? ipLimit : null);
-      if (rejected) {
-        const retryAfter = Math.max(1, rejected.retryAfterSeconds || 1);
+      if (ipLimit && !ipLimit.allowed) {
+        const retryAfter = Math.max(1, ipLimit.retryAfterSeconds || 1);
+        return identityErrorResponse(
+          `Rate limit exceeded. Try again in ${retryAfter} seconds.`,
+          'temporarily_unavailable',
+          429,
+          { 'Retry-After': String(retryAfter) }
+        );
+      }
+
+      const budgetKey = await storage.refreshTokenBudgetKey(presentedToken);
+      const sessionLimit = await rateLimit.consumeBudget(
+        `refresh-session:${budgetKey}`,
+        LIMITS.rateLimit.refreshTokenRequestsPerMinute
+      );
+      if (!sessionLimit.allowed) {
+        const retryAfter = Math.max(1, sessionLimit.retryAfterSeconds || 1);
         return identityErrorResponse(
           `Rate limit exceeded. Try again in ${retryAfter} seconds.`,
           'temporarily_unavailable',
@@ -1013,7 +1021,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
 
     let result: Awaited<ReturnType<AuthService['refreshAccessTokenDetailed']>>;
     try {
-      result = await auth.refreshAccessTokenDetailed(refreshToken);
+      result = await auth.refreshAccessTokenDetailed(presentedToken);
     } catch (error) {
       await safeWriteAuditEvent(env, {
         action: 'auth.refresh.failed.temporarily_unavailable',
@@ -1030,6 +1038,10 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       );
     }
     if (!result.ok) {
+      if (result.reason === 'refresh_in_progress') {
+        // A parallel tab may already have received the replacement cookie.
+        return identityErrorResponse('Session refresh in progress', 'temporarily_unavailable', 503, { 'Retry-After': '1' });
+      }
       await safeWriteAuditEvent(env, {
         actorUserId: result.userId ?? null,
         action: `auth.refresh.failed.${result.reason}`,
@@ -1050,9 +1062,9 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         : invalidResponse;
     }
 
-    const { accessToken, user, device } = result;
+    const { accessToken, refreshToken, user, device } = result;
     if (device?.identifier) {
-      await storage.touchDeviceLastSeen(user.id, device.identifier);
+      await storage.touchDeviceLastSeen(user.id, device.identifier).catch(() => console.warn('Device last-seen update deferred'));
     }
     const accountKeys = buildAccountKeys(user);
     const userDecryptionOptions = buildUserDecryptionOptions(user);
