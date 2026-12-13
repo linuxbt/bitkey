@@ -307,6 +307,15 @@ This guide does not provide an automatic migration script. Switching back from R
 
 Under **Settings > Builds**, confirm the repository, production branch `main`, enabled builds and the two commands from section 3. Repair a disconnected GitHub account before expecting automatic deployments.
 
+If you want documentation-only commits to skip a Worker rebuild, find **Build watch paths** on the same page and set:
+
+| Setting | Value |
+|---|---|
+| Include paths | `*` |
+| Exclude paths | `*.md` and `*.txt`, added as two separate rules |
+
+This skips a build when a commit changes only README files, guides or other Markdown/TXT files. A commit still builds if it also changes `src/`, `webapp/`, `package.json` or another code/deployment file. Cloudflare evaluates excludes before includes; empty pushes and pushes containing a large number of files or commits can bypass path filtering and build anyway. See the Workers Builds link at the end of this guide for the current platform details.
+
 Cloudflare deploys your repository's code. Upstream changes do not automatically update your fork: review **Sync fork** on GitHub and inspect changes before merging. Preserve your resource IDs and any R2 configuration.
 
 ### 8.2 Confirm that an update deployed

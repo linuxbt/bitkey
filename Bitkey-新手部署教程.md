@@ -346,6 +346,15 @@ Worker → Settings → Builds：
 - Deploy command 为 npm run deploy。
 - 没有 Git 账号连接断开的提示。
 
+如果希望只修改说明文档时不触发 Worker 重建，可以在同一页找到 **Build watch paths**，设置为：
+
+| 项目 | 内容 |
+|---|---|
+| Include paths（包含路径） | `*` |
+| Exclude paths（排除路径） | `*.md`、`*.txt`，分别添加为两条规则 |
+
+这样，单独提交 README、教程或其他 Markdown/TXT 文件时会跳过构建；同一次提交只要还修改了 `src/`、`webapp/`、`package.json` 或其他代码/部署配置，仍会正常构建。Cloudflare 会先应用排除规则，再检查包含规则；空提交，以及一次推送包含大量文件或提交时，平台可能绕过路径过滤并执行构建。页面名称和行为以 Cloudflare 当前界面为准，参考文档见本文末尾的 Workers 自动构建链接。
+
 部署后的项目使用的是自己仓库的代码。上游 Bitkey 更新，不会自动变成自己 Fork 的更新；需要在 GitHub 检查 Sync fork，并先审查差异。若自己改过 R2 配置，更新时保留这些改动。
 
 ### 8.2 如何确认触发
