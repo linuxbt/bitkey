@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createHmac } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { handleChangePassword, handleDisableTwoFactorProvider, handleRecoverTwoFactor } from '../src/handlers/accounts';
 import { handleDeleteTwoFactorWebAuthn } from '../src/handlers/account-passkeys';
@@ -15,7 +15,7 @@ import { deleteRefreshTokensByDevice } from '../src/services/storage-refresh-tok
 import * as jwt from '../src/utils/jwt';
 import type { Env, User } from '../src/types';
 
-const secret = 'audit-only-signing-secret-with-at-least-32-characters';
+const secret = randomBytes(32).toString('base64url');
 const verifiers = [jwt.verifyJWT, jwt.verifyFileDownloadToken, jwt.verifyAttachmentUploadToken,
   jwt.verifySendFileDownloadToken, jwt.verifySendFileUploadToken, jwt.verifySendAccessToken];
 
