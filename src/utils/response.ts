@@ -141,6 +141,7 @@ export function jsonResponse(data: any, status: number = 200, headers: Record<st
     status,
     headers: {
       'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
       ...headers,
     },
   });

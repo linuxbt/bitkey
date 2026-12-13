@@ -5,6 +5,7 @@ import { StorageService } from '../services/storage';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { deleteBlobObject, getAttachmentObjectKey, getSendFileObjectKey } from '../services/blob-store';
 import { auditRequestMetadata, getAuditLogSettings, normalizeAuditLogSettings, saveAuditLogSettings, writeAuditEvent } from '../services/audit-events';
+import { notifyUserLogout } from '../durable/notifications-hub';
 
 function isAdmin(user: User): boolean {
   return user.role === 'admin' && user.status === 'active';
@@ -96,7 +97,7 @@ export async function handleAdminListUsers(
     return errorResponse('Forbidden', 403);
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const users = await storage.getAllUsers();
   const data = await Promise.all(users.map(async user => {
     const hasTwoFactorPasskey = await storage.countAccountPasskeyCredentialsByUserId(user.id, 'twoFactor') > 0;
@@ -138,7 +139,7 @@ export async function handleAdminListAuditLogs(
   const from = String(url.searchParams.get('from') || '').trim() || null;
   const to = String(url.searchParams.get('to') || '').trim() || null;
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const result = await storage.listAuditLogs({ limit, offset, category, level, q, from, to });
   return jsonResponse({
     data: result.logs.map(log => ({
@@ -174,7 +175,7 @@ export async function handleAdminGetAuditLogSettings(
   if (!isAdmin(actorUser)) {
     return errorResponse('Forbidden', 403);
   }
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   return jsonResponse({
     object: 'auditLogSettings',
     ...await getAuditLogSettings(storage),
@@ -196,7 +197,7 @@ export async function handleAdminUpdateAuditLogSettings(
   } catch {
     return errorResponse('Invalid JSON', 400);
   }
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const settings = await saveAuditLogSettings(storage, normalizeAuditLogSettings(body));
   await writeAuditLog(storage, actorUser.id, 'admin.audit.settings.update', 'auditLog', null, { ...settings }, request);
   return jsonResponse({
@@ -214,7 +215,10 @@ export async function handleAdminClearAuditLogs(
   if (!isAdmin(actorUser)) {
     return errorResponse('Forbidden', 403);
   }
-  const storage = new StorageService(env.DB);
+  const body = await readJsonBody(request);
+  const verificationError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash);
+  if (verificationError) return verificationError;
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const deleted = await storage.clearAuditLogs();
   await writeAuditLog(storage, actorUser.id, 'admin.audit.clear', 'auditLog', null, {
     deleted,
@@ -232,7 +236,7 @@ export async function handleAdminCreateInvite(
     return errorResponse('Forbidden', 403);
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const body = await readJsonBody(request);
   const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash);
   if (passwordError) return passwordError;
@@ -270,7 +274,7 @@ export async function handleAdminListInvites(
     return errorResponse('Forbidden', 403);
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const url = new URL(request.url);
   const includeInactive = url.searchParams.get('includeInactive') === 'true';
   const invites = await storage.listInvites(includeInactive);
@@ -296,7 +300,7 @@ export async function handleAdminDeleteInvite(
   const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash);
   if (passwordError) return passwordError;
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const deleted = await storage.deleteInvite(code);
   if (!deleted) {
     return errorResponse('Invite not found', 404);
@@ -322,7 +326,7 @@ export async function handleAdminDeleteAllInvites(
   const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash);
   if (passwordError) return passwordError;
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const url = new URL(request.url);
   if (url.searchParams.get('scope') === 'invalid') {
     const deleted = await storage.deleteInvalidInvites();
@@ -364,7 +368,7 @@ export async function handleAdminSetUserStatus(
     return errorResponse('You cannot ban yourself', 400);
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const target = await storage.getUserById(targetUserId);
   if (!target) {
     return errorResponse('User not found', 404);
@@ -376,11 +380,13 @@ export async function handleAdminSetUserStatus(
     // Rotate the security stamp so access tokens issued before the ban can never
     // become valid again if the account is re-activated later.
     target.securityStamp = generateUUID();
+    target.apiKey = null;
   }
   await storage.saveUser(target);
   if (nextStatus === 'banned') {
     await storage.deleteRefreshTokensByUserId(target.id);
     await storage.deleteTrustedTwoFactorTokensByUserId(target.id);
+    notifyUserLogout(env, target.id);
   }
   AuthService.invalidateUserCache(target.id);
   await writeAuditLog(storage, actorUser.id, 'admin.user.status', 'user', target.id, {
@@ -414,7 +420,7 @@ export async function handleAdminDeleteUser(
   const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash);
   if (passwordError) return passwordError;
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const target = await storage.getUserById(targetUserId);
   if (!target) {
     return errorResponse('User not found', 404);

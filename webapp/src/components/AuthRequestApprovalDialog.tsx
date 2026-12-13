@@ -1,4 +1,5 @@
 import { ShieldCheck, ShieldX } from 'lucide-preact';
+import { useEffect, useState } from 'preact/hooks';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { t } from '@/lib/i18n';
 import type { AuthRequest } from '@/lib/types';
@@ -7,7 +8,7 @@ interface AuthRequestApprovalDialogProps {
   open: boolean;
   authRequest: AuthRequest | null;
   submitting: boolean;
-  onApprove: () => void;
+  onApprove: (masterPassword: string) => void;
   onDeny: () => void;
   onClose: () => void;
 }
@@ -21,6 +22,8 @@ function formatDateTime(value: string | null | undefined): string {
 
 export default function AuthRequestApprovalDialog(props: AuthRequestApprovalDialogProps) {
   const authRequest = props.authRequest;
+  const [masterPassword, setMasterPassword] = useState('');
+  useEffect(() => { setMasterPassword(''); }, [props.open, authRequest?.id]);
   return (
     <ConfirmDialog
       open={props.open && !!authRequest}
@@ -28,16 +31,16 @@ export default function AuthRequestApprovalDialog(props: AuthRequestApprovalDial
       message={t('txt_auth_request_approve_message')}
       confirmText={props.submitting ? t('txt_approving') : t('txt_approve')}
       cancelText={t('txt_later')}
-      confirmDisabled={props.submitting || !authRequest}
+      confirmDisabled={props.submitting || !authRequest || !masterPassword}
       cancelDisabled={props.submitting}
-      onConfirm={props.onApprove}
-      onCancel={props.onClose}
+      onConfirm={() => { const password = masterPassword; setMasterPassword(''); props.onApprove(password); }}
+      onCancel={() => { setMasterPassword(''); props.onClose(); }}
       afterActions={(
         <button
           type="button"
           className="btn btn-danger dialog-btn"
           disabled={props.submitting || !authRequest}
-          onClick={props.onDeny}
+          onClick={() => { setMasterPassword(''); props.onDeny(); }}
         >
           <ShieldX size={14} className="btn-icon" />
           {t('txt_deny')}
@@ -69,6 +72,12 @@ export default function AuthRequestApprovalDialog(props: AuthRequestApprovalDial
           </div>
         </div>
       )}
+      <label className="field">
+        <span>{t('txt_master_password')}</span>
+        <input className="input" type="password" autoComplete="current-password" value={masterPassword}
+          disabled={props.submitting}
+          onInput={(event) => setMasterPassword(event.currentTarget.value)} />
+      </label>
     </ConfirmDialog>
   );
 }

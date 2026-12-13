@@ -2,6 +2,16 @@ import { deriveLoginHashLocally, unlockVaultKey, type PreloginKdfConfig } from '
 import type { Profile, SessionState, TokenSuccess } from '@/lib/types';
 
 const OFFLINE_UNLOCK_KEY = 'nodewarden.web.offline-unlock.v1';
+const OFFLINE_UNLOCK_OPT_IN_KEY = 'bitkey.offline-unlock.enabled';
+
+export function isOfflineUnlockEnabled(email: string): boolean {
+  try { return localStorage.getItem(OFFLINE_UNLOCK_OPT_IN_KEY) === normalizeEmail(email); } catch { return false; }
+}
+
+export function setOfflineUnlockEnabled(email: string, enabled: boolean): void {
+  if (enabled && normalizeEmail(email)) localStorage.setItem(OFFLINE_UNLOCK_OPT_IN_KEY, normalizeEmail(email));
+  else { localStorage.removeItem(OFFLINE_UNLOCK_OPT_IN_KEY); clearOfflineUnlockRecord(); }
+}
 
 interface OfflineUnlockRecord {
   kdfType?: number;
@@ -66,7 +76,9 @@ function parseRecord(raw: string | null): OfflineUnlockRecord | null {
 
 function readRecord(): OfflineUnlockRecord | null {
   if (typeof localStorage === 'undefined') return null;
-  return parseRecord(localStorage.getItem(OFFLINE_UNLOCK_KEY));
+  const record = parseRecord(localStorage.getItem(OFFLINE_UNLOCK_KEY));
+  if (record && !isOfflineUnlockEnabled(record.email)) { clearOfflineUnlockRecord(); return null; }
+  return record;
 }
 
 export function hasOfflineUnlockRecord(email?: string | null): boolean {
@@ -110,6 +122,7 @@ export function saveOfflineUnlockRecord(args: {
 }): void {
   if (typeof localStorage === 'undefined') return;
   const email = normalizeEmail(args.email || args.profile.email);
+  if (!isOfflineUnlockEnabled(email)) { clearOfflineUnlockRecord(); return; }
   const profileKey = String(args.profileKey || '').trim();
   const kdfIterations = Number(args.kdfIterations || 0);
   if (!email || !profileKey || !Number.isFinite(kdfIterations) || kdfIterations <= 0) return;

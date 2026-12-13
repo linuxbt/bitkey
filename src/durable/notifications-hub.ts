@@ -329,6 +329,9 @@ export class NotificationsHub extends DurableObject<Env> {
     if (isAnonymousAuthRequestHub && !requestAuthRequestId) {
       return new Response('Unauthorized', { status: 401 });
     }
+    if (this.ctx.getWebSockets().length >= (isAnonymousAuthRequestHub ? 4 : 32)) {
+      return new Response('Too many notification connections', { status: 429 });
+    }
 
     const pair = new WebSocketPair();
     const client = pair[0];
@@ -377,6 +380,11 @@ export class NotificationsHub extends DurableObject<Env> {
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer | ArrayBufferView): Promise<void> {
+    const size = typeof message === 'string' ? new TextEncoder().encode(message).byteLength : message.byteLength;
+    if (size > 64 * 1024) {
+      ws.close(1009, 'Notification message too large');
+      return;
+    }
     const attachment = ws.deserializeAttachment() as WsAttachment | null;
     if (!attachment) return;
 
@@ -443,7 +451,12 @@ export class NotificationsHub extends DurableObject<Env> {
 
     for (const ws of sockets) {
       const attachment = ws.deserializeAttachment() as WsAttachment | null;
-      if (!attachment?.handshakeComplete) continue;
+      if (!attachment?.handshakeComplete) {
+        if (updateType === SIGNALR_UPDATE_TYPE_LOG_OUT) {
+          try { ws.close(1008, 'Session revoked'); } catch { /* socket already closed */ }
+        }
+        continue;
+      }
       try {
         if (attachment.protocol === 'json') {
           ws.send(buildSignalRJsonInvocation(updateType, payload, contextId));
@@ -456,6 +469,9 @@ export class NotificationsHub extends DurableObject<Env> {
         } catch {
           // ignore close races
         }
+      }
+      if (updateType === SIGNALR_UPDATE_TYPE_LOG_OUT) {
+        try { ws.close(1008, 'Session revoked'); } catch { /* socket already closed */ }
       }
     }
   }

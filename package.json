@@ -1,6 +1,6 @@
 {
   "name": "nodewarden",
-  "version": "1.8.2",
+  "version": "1.0.0",
   "description": "Minimal Bitwarden-compatible server running on Cloudflare Workers",
   "author": "shuaiplus",
   "license": "LGPL-3.0",
@@ -26,6 +26,7 @@
     "test:user-write-race": "tsx --import ./scripts/offline-workers-loader.mjs --test scripts/user-write-race.test.ts",
     "test:kdf": "tsx --tsconfig webapp/tsconfig.json --import ./scripts/offline-workers-loader.mjs --test scripts/kdf.test.ts",
     "test:security-hardening": "tsx --import ./scripts/offline-workers-loader.mjs --test scripts/security-hardening.test.ts",
+    "test:audit-boundaries": "tsx --tsconfig webapp/tsconfig.json --import ./scripts/offline-workers-loader.mjs --test scripts/*audit.test.ts scripts/auth-credential-boundaries.test.ts scripts/backup-bulk-boundaries.test.ts scripts/frontend-security-actions.test.ts scripts/storage-quota.test.ts scripts/offline-unlock-privacy.test.ts",
     "test:folder-tree": "tsx --test scripts/folder-tree.test.ts",
     "test:web-crypto": "tsx --test scripts/web-crypto-availability.test.ts",
     "test:notifications-security": "tsx --test scripts/notifications-security.test.ts",
@@ -47,6 +48,12 @@
     "bindings": {
       "JWT_SECRET": {
         "description": "Use a strong random string (32+ characters recommended)"
+      },
+      "ACCOUNT_ENCRYPTION_KEY": {
+        "description": "Independent random 32-byte key encoded as standard Base64; preserve to read 2FA data"
+      },
+      "BACKUP_ENCRYPTION_KEY": {
+        "description": "Independent random 32-byte key encoded as standard Base64; preserve to restore backups"
       },
       "DB": {
         "description": "D1 database for storing vault data"

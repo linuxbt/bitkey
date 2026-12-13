@@ -117,6 +117,9 @@ export async function pbkdf2(
   iterations: number,
   keyLen: number
 ): Promise<Uint8Array> {
+  if (!Number.isSafeInteger(iterations) || iterations < 1 || iterations > 2000000) {
+    throw new Error('Invalid PBKDF2 parameters');
+  }
   const pwdBytes = typeof passwordOrBytes === 'string' ? new TextEncoder().encode(passwordOrBytes) : passwordOrBytes;
   const saltBytes = typeof saltOrBytes === 'string' ? new TextEncoder().encode(saltOrBytes) : saltOrBytes;
   const subtle = requireWebCrypto().subtle;
@@ -229,15 +232,13 @@ function parseCipherString(s: string): { type: number; iv: Uint8Array; ct: Uint8
   if (type === 2 && parts.length === 3) {
     return { type: 2, iv: base64ToBytes(parts[0]), ct: base64ToBytes(parts[1]), mac: base64ToBytes(parts[2]) };
   }
-  if ((type === 0 || type === 1 || type === 4) && parts.length >= 2) {
-    return { type, iv: base64ToBytes(parts[0]), ct: base64ToBytes(parts[1]), mac: null };
-  }
   throw new Error('unsupported enc type');
 }
 
 export async function decryptBw(cipherString: string, encKey: Uint8Array, macKey?: Uint8Array): Promise<Uint8Array> {
   const parsed = parseCipherString(cipherString);
-  if (parsed.type === 2 && macKey && parsed.mac) {
+  if (parsed.type === 2) {
+    if (!macKey || !parsed.mac) throw new Error('MAC key is required');
     const expected = await hmacSha256(macKey, concatBytes(parsed.iv, parsed.ct));
     if (!constantTimeEqual(expected, parsed.mac)) throw new Error('MAC mismatch');
   }

@@ -70,7 +70,7 @@ async function ensureDatabaseInitialized(env: Env): Promise<void> {
 
   if (!dbInitPromise) {
     dbInitPromise = (async () => {
-      const storage = new StorageService(env.DB);
+      const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
       await storage.initializeDatabase();
       dbInitialized = true;
       dbInitError = null;
@@ -89,6 +89,9 @@ async function ensureDatabaseInitialized(env: Env): Promise<void> {
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    if (new URL(request.url).protocol !== 'https:') {
+      return new Response('HTTPS is required', { status: 403, headers: { 'Cache-Control': 'no-store' } });
+    }
     const normalizedRequest = normalizeRequestUrl(request);
     const requestPath = new URL(normalizedRequest.url).pathname;
 

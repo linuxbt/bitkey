@@ -99,30 +99,31 @@ function env(db) {
   return { DB: db, JWT_SECRET: 'test-secret-at-least-thirty-two-characters' };
 }
 
-const view = createDb('ExistingReadableApiKey1234567');
+const existingKey = 'ExistingApiKey1234567';
+const view = createDb(await hashApiKey(existingKey));
 const viewResponse = await handleGetApiKey(request(), env(view.db), 'user-1');
 const viewBody = await viewResponse.json();
-assert(viewResponse.status === 200, 'Viewing an existing readable API key failed');
-assert(viewBody.apiKey === 'ExistingReadableApiKey1234567', 'View did not return the existing API key');
+assert(viewResponse.status === 200, 'Checking an existing API key failed');
+assert(viewBody.apiKey === null && viewBody.hasApiKey === true, 'Stored API key was disclosed');
 assert(view.state.userWrites === 0, 'View unexpectedly rewrote the user');
 assert(view.state.refreshDeletes === 0, 'View unexpectedly revoked refresh tokens');
 assert(view.state.auditActions.includes('account.api_key.view'), 'View audit action is missing');
 
-const rotate = createDb('ExistingReadableApiKey1234567');
+const rotate = createDb(await hashApiKey(existingKey));
 const rotateResponse = await handleRotateApiKey(request(), env(rotate.db), 'user-1');
 const rotateBody = await rotateResponse.json();
 assert(rotateResponse.status === 200, 'API key rotation failed');
-assert(rotateBody.apiKey !== 'ExistingReadableApiKey1234567', 'Rotation returned the old API key');
-assert(rotate.state.user.api_key === rotateBody.apiKey, 'Rotation did not persist the returned API key');
-assert(rotate.state.user.security_stamp === 'security-stamp-original', 'Rotation changed securityStamp');
-assert(rotate.state.refreshDeletes === 0, 'Rotation revoked unrelated refresh tokens');
-assert(!(await verifyApiKey('ExistingReadableApiKey1234567', rotate.state.user.api_key)), 'Old API key still authenticates');
+assert(rotateBody.apiKey && rotateBody.apiKey !== existingKey, 'Rotation returned the old API key');
+assert(rotate.state.user.api_key === await hashApiKey(rotateBody.apiKey), 'Rotation did not persist only the hash');
+assert(rotate.state.user.security_stamp !== 'security-stamp-original', 'Rotation did not revoke access sessions');
+assert(rotate.state.refreshDeletes === 1, 'Rotation did not revoke refresh sessions');
+assert(!(await verifyApiKey(existingKey, rotate.state.user.api_key)), 'Old API key still authenticates');
 assert(await verifyApiKey(rotateBody.apiKey, rotate.state.user.api_key), 'Rotated API key does not authenticate');
 
 const legacyPlain = 'LegacyHashedApiKey123456789';
 const legacy = createDb(await hashApiKey(legacyPlain));
 const legacyResponse = await handleGetApiKey(request(), env(legacy.db), 'user-1');
-assert(legacyResponse.status === 409, 'Legacy hashed key view should require explicit rotation');
+assert(legacyResponse.status === 200 && (await legacyResponse.json()).apiKey === null, 'Hashed key was disclosed');
 assert(legacy.state.userWrites === 0, 'Legacy hashed key was silently rotated');
 assert(await verifyApiKey(legacyPlain, legacy.state.user.api_key), 'Legacy hashed API key stopped authenticating');
 
@@ -131,5 +132,7 @@ const missingResponse = await handleGetApiKey(request(), env(missing.db), 'user-
 const missingBody = await missingResponse.json();
 assert(missingResponse.status === 200 && !!missingBody.apiKey, 'Missing legacy API key was not initialized');
 assert(missing.state.userWrites === 1, 'Missing legacy API key initialization was not persisted');
+assert(missing.state.user.api_key === await hashApiKey(missingBody.apiKey), 'Initial API key persisted in plaintext');
+assert(!(await verifyApiKey('readable-key', 'readable-key')), 'Plaintext storage is still accepted');
 
-console.log('Bitwarden-compatible API key view and rotation semantics: PASS');
+console.log('Hash-only API key creation, lookup and rotation semantics: PASS');

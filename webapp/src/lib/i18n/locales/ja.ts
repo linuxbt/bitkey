@@ -1,6 +1,10 @@
 // Complete Japanese locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const ja: Record<string, string> = {
+  "txt_csv_formula_warning": "CSV は元の値を保持します。表計算ソフトは =、+、-、@ で始まる値を数式として実行する場合があります。パスワード管理ソフトにインポートするか暗号化 JSON を選び、表計算ソフトで開かないでください。",
   "txt_kdf_settings": "鍵導出（KDF）",
+  "txt_offline_unlock_opt_in": "この端末でオフライン解除を有効にする",
+  "txt_offline_unlock_opt_in_help": "初期設定は無効です。パスワードで暗号化した保管庫キーを端末に保存します。ブラウザのデータが盗まれるとオフラインでパスワードを推測される可能性があります。信頼できる端末のみで有効にし、再ログインしてください。",
+  "txt_api_key_shown_once": "このキーは一度だけ表示されます。今すぐ保存してください。後で新しいキーが必要な場合は再生成してください。以前のキーは無効になります。",
   "txt_kdf_algorithm": "鍵導出アルゴリズム",
   "txt_kdf_iterations": "反復回数",
   "txt_kdf_memory": "メモリ（MiB）",

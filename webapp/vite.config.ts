@@ -10,7 +10,7 @@ const rootDir = fileURLToPath(new URL('.', import.meta.url));
 function buildServiceWorkerSource(precacheUrls: string[], version: string): string {
   return `const CACHE_VERSION = ${JSON.stringify(`nodewarden-pwa-${version}`)};
 const APP_SHELL_CACHE = \`\${CACHE_VERSION}-shell\`;
-const RUNTIME_CACHE = 'nodewarden-pwa-runtime-v1';
+const RUNTIME_CACHE = \`\${CACHE_VERSION}-runtime\`;
 
 const PRECACHE_URLS = ${JSON.stringify(precacheUrls, null, 2)};
 const CRITICAL_SHELL_URLS = ['/', '/index.html'];
@@ -35,7 +35,7 @@ self.addEventListener('activate', (event) => {
     caches.keys()
       .then((keys) => Promise.all(
         keys
-          .filter((key) => key.startsWith('nodewarden-pwa-') && key.endsWith('-shell') && key !== APP_SHELL_CACHE)
+          .filter((key) => key.startsWith('nodewarden-pwa-') && key !== APP_SHELL_CACHE && key !== RUNTIME_CACHE)
           .map((key) => caches.delete(key))
       ))
       .then(() => self.clients.claim())
@@ -116,8 +116,7 @@ async function connectorNavigation(request) {
     const shellCache = await caches.open(APP_SHELL_CACHE);
     const cached =
       (await shellCache.match(request, { ignoreSearch: true }))
-      || (await runtimeCache.match(request, { ignoreSearch: true }))
-      || (await matchLegacyRuntimeCache(request));
+      || (await runtimeCache.match(request, { ignoreSearch: true }));
     return cached || new Response('WebAuthn connector is unavailable while offline.', {
       status: 503,
       headers: { 'Content-Type': 'text/plain; charset=UTF-8' },
@@ -140,25 +139,11 @@ async function cacheFirst(request) {
   const cachedRuntime = await runtimeCache.match(request);
   if (cachedRuntime) return cachedRuntime;
 
-  const legacyRuntime = await matchLegacyRuntimeCache(request);
-  if (legacyRuntime) return legacyRuntime;
-
   const response = await fetch(request);
   if (isCacheableResponse(response)) {
     void runtimeCache.put(request, response.clone()).then(() => trimRuntimeCache(runtimeCache, 120));
   }
   return response;
-}
-
-async function matchLegacyRuntimeCache(request) {
-  const keys = await caches.keys();
-  for (const key of keys) {
-    if (key === RUNTIME_CACHE || !key.startsWith('nodewarden-pwa-') || !key.endsWith('-runtime')) continue;
-    const cache = await caches.open(key);
-    const cached = await cache.match(request);
-    if (cached) return cached;
-  }
-  return null;
 }
 
 self.addEventListener('fetch', (event) => {

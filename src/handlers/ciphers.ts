@@ -28,6 +28,7 @@ import { parsePagination, encodeContinuationToken } from '../utils/pagination';
 import { readActingDeviceIdentifier } from '../utils/device';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 import { readNullableFullUpdateField } from './cipher-full-update';
+import { parseBulkIds } from '../utils/bulk-ids';
 
 // CONTRACT:
 // Cipher JSON is the highest-risk Bitwarden compatibility surface. Preserve
@@ -886,7 +887,7 @@ export function cipherToResponse(
 
 // GET /api/ciphers
 export async function handleGetCiphers(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const url = new URL(request.url);
   const includeDeleted = url.searchParams.get('deleted') === 'true';
   const pagination = parsePagination(url);
@@ -932,7 +933,7 @@ export async function handleGetCiphers(request: Request, env: Env, userId: strin
 
 // GET /api/ciphers/:id
 export async function handleGetCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cipher = await storage.getCipherForUser(id, userId);
 
   if (!cipher || cipher.userId !== userId) {
@@ -954,7 +955,7 @@ async function verifyFolderOwnership(storage: StorageService, folderId: string |
 
 // POST /api/ciphers
 export async function handleCreateCipher(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: any;
   try {
@@ -1035,7 +1036,7 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
 
 // PUT /api/ciphers/:id
 export async function handleUpdateCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const existingCipher = await storage.getCipherForUser(id, userId);
 
   if (!existingCipher || existingCipher.userId !== userId) {
@@ -1151,7 +1152,7 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
 
 // DELETE /api/ciphers/:id
 export async function handleDeleteCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cipher = await storage.getCipherForUser(id, userId);
 
   if (!cipher || cipher.userId !== userId) {
@@ -1183,7 +1184,7 @@ export async function handleDeleteCipher(request: Request, env: Env, userId: str
 // - If item is active -> soft delete.
 // - If item is already soft-deleted -> hard delete.
 export async function handleDeleteCipherCompat(request: Request, env: Env, userId: string, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cipher = await storage.getCipherForUser(id, userId);
 
   if (!cipher || cipher.userId !== userId) {
@@ -1210,7 +1211,7 @@ export async function handleDeleteCipherCompat(request: Request, env: Env, userI
 
 // DELETE /api/ciphers/:id (permanent)
 export async function handlePermanentDeleteCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cipher = await storage.getCipherForUser(id, userId);
 
   if (!cipher || cipher.userId !== userId) {
@@ -1235,7 +1236,7 @@ export async function handlePermanentDeleteCipher(request: Request, env: Env, us
 
 // PUT /api/ciphers/:id/restore
 export async function handleRestoreCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cipher = await storage.getCipherForUser(id, userId);
 
   if (!cipher || cipher.userId !== userId) {
@@ -1257,7 +1258,7 @@ export async function handleRestoreCipher(request: Request, env: Env, userId: st
 
 // PUT /api/ciphers/:id/partial - Update only favorite/folderId
 export async function handlePartialUpdateCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cipher = await storage.getCipherForUser(id, userId);
 
   if (!cipher || cipher.userId !== userId) {
@@ -1297,7 +1298,7 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
 
 // POST/PUT /api/ciphers/move - Bulk move to folder
 export async function handleBulkMoveCiphers(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: { ids?: string[]; folderId?: string | null };
   try {
@@ -1306,8 +1307,9 @@ export async function handleBulkMoveCiphers(request: Request, env: Env, userId: 
     return errorResponse('Invalid JSON', 400);
   }
 
-  if (!body.ids || !Array.isArray(body.ids)) {
-    return errorResponse('ids array is required', 400);
+  const ids = parseBulkIds(body?.ids);
+  if (!ids) {
+    return errorResponse('ids must contain at most 5000 nonempty string IDs of up to 128 characters', 400);
   }
 
   const folderId = normalizeOptionalId(body.folderId);
@@ -1316,7 +1318,7 @@ export async function handleBulkMoveCiphers(request: Request, env: Env, userId: 
     if (!folderOk) return errorResponse('Folder not found', 404);
   }
 
-  const revisionDate = await storage.bulkMoveCiphers(body.ids, folderId, userId);
+  const revisionDate = await storage.bulkMoveCiphers(ids, folderId, userId);
   if (revisionDate) {
     notifyVaultSyncForRequest(request, env, userId, revisionDate);
   }
@@ -1343,13 +1345,12 @@ async function buildCipherListResponse(
 }
 
 function parseCipherIdList(body: { ids?: unknown }): string[] | null {
-  if (!Array.isArray(body.ids)) return null;
-  return Array.from(new Set(body.ids.map((id) => String(id || '').trim()).filter(Boolean)));
+  return parseBulkIds(body?.ids);
 }
 
 // PUT/POST /api/ciphers/:id/archive
 export async function handleArchiveCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cipher = await storage.getCipherForUser(id, userId);
 
   if (!cipher || cipher.userId !== userId) {
@@ -1375,7 +1376,7 @@ export async function handleArchiveCipher(request: Request, env: Env, userId: st
 
 // PUT/POST /api/ciphers/:id/unarchive
 export async function handleUnarchiveCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cipher = await storage.getCipherForUser(id, userId);
 
   if (!cipher || cipher.userId !== userId) {
@@ -1397,7 +1398,7 @@ export async function handleUnarchiveCipher(request: Request, env: Env, userId: 
 
 // PUT/POST /api/ciphers/archive
 export async function handleBulkArchiveCiphers(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: { ids?: unknown };
   try {
@@ -1408,7 +1409,7 @@ export async function handleBulkArchiveCiphers(request: Request, env: Env, userI
 
   const ids = parseCipherIdList(body);
   if (!ids) {
-    return errorResponse('ids array is required', 400);
+    return errorResponse('ids must contain at most 5000 nonempty string IDs of up to 128 characters', 400);
   }
 
   const revisionDate = await storage.bulkArchiveCiphers(ids, userId);
@@ -1422,7 +1423,7 @@ export async function handleBulkArchiveCiphers(request: Request, env: Env, userI
 
 // PUT/POST /api/ciphers/unarchive
 export async function handleBulkUnarchiveCiphers(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: { ids?: unknown };
   try {
@@ -1433,7 +1434,7 @@ export async function handleBulkUnarchiveCiphers(request: Request, env: Env, use
 
   const ids = parseCipherIdList(body);
   if (!ids) {
-    return errorResponse('ids array is required', 400);
+    return errorResponse('ids must contain at most 5000 nonempty string IDs of up to 128 characters', 400);
   }
 
   const revisionDate = await storage.bulkUnarchiveCiphers(ids, userId);
@@ -1447,7 +1448,7 @@ export async function handleBulkUnarchiveCiphers(request: Request, env: Env, use
 
 // POST /api/ciphers/delete - Bulk soft delete
 export async function handleBulkDeleteCiphers(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: { ids?: string[] };
   try {
@@ -1456,16 +1457,17 @@ export async function handleBulkDeleteCiphers(request: Request, env: Env, userId
     return errorResponse('Invalid JSON', 400);
   }
 
-  if (!body.ids || !Array.isArray(body.ids)) {
-    return errorResponse('ids array is required', 400);
+  const ids = parseBulkIds(body?.ids);
+  if (!ids) {
+    return errorResponse('ids must contain at most 5000 nonempty string IDs of up to 128 characters', 400);
   }
 
-  const revisionDate = await storage.bulkSoftDeleteCiphers(body.ids, userId);
+  const revisionDate = await storage.bulkSoftDeleteCiphers(ids, userId);
   if (revisionDate) {
     notifyVaultSyncForRequest(request, env, userId, revisionDate);
     notifyUserCiphersSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
     await writeCipherAudit(storage, request, userId, 'cipher.delete.soft.bulk', {
-      count: body.ids.length,
+      count: ids.length,
     });
   }
 
@@ -1474,7 +1476,7 @@ export async function handleBulkDeleteCiphers(request: Request, env: Env, userId
 
 // PUT /api/ciphers/restore (POST retained for older NodeWarden clients)
 export async function handleBulkRestoreCiphers(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: { ids?: string[] };
   try {
@@ -1483,22 +1485,23 @@ export async function handleBulkRestoreCiphers(request: Request, env: Env, userI
     return errorResponse('Invalid JSON', 400);
   }
 
-  if (!body.ids || !Array.isArray(body.ids)) {
-    return errorResponse('ids array is required', 400);
+  const ids = parseBulkIds(body?.ids);
+  if (!ids) {
+    return errorResponse('ids must contain at most 5000 nonempty string IDs of up to 128 characters', 400);
   }
 
-  const revisionDate = await storage.bulkRestoreCiphers(body.ids, userId);
+  const revisionDate = await storage.bulkRestoreCiphers(ids, userId);
   if (revisionDate) {
     notifyVaultSyncForRequest(request, env, userId, revisionDate);
     notifyUserCiphersSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
   }
 
-  return buildCipherListResponse(request, storage, userId, body.ids);
+  return buildCipherListResponse(request, storage, userId, ids);
 }
 
 // POST /api/ciphers/delete-permanent - Bulk permanent delete
 export async function handleBulkPermanentDeleteCiphers(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: { ids?: string[] };
   try {
@@ -1507,11 +1510,11 @@ export async function handleBulkPermanentDeleteCiphers(request: Request, env: En
     return errorResponse('Invalid JSON', 400);
   }
 
-  if (!body.ids || !Array.isArray(body.ids)) {
-    return errorResponse('ids array is required', 400);
+  const ids = parseBulkIds(body?.ids);
+  if (!ids) {
+    return errorResponse('ids must contain at most 5000 nonempty string IDs of up to 128 characters', 400);
   }
 
-  const ids = Array.from(new Set(body.ids.map((id) => String(id || '').trim()).filter(Boolean)));
   if (!ids.length) {
     return new Response(null, { status: 204 });
   }

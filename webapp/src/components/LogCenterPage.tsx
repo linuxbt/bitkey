@@ -9,7 +9,7 @@ interface LogCenterPageProps {
   onLoadLogs: (filters: AuditLogFilters) => Promise<AuditLogListResult>;
   onLoadSettings: () => Promise<AuditLogSettings>;
   onSaveSettings: (settings: AuditLogSettings) => Promise<AuditLogSettings>;
-  onClearLogs: () => Promise<number>;
+  onClearLogs: (masterPassword: string) => Promise<number>;
   onNotify: (type: 'success' | 'error' | 'warning', text: string) => void;
   mobileLayout?: boolean;
   onMobileBack?: () => void;
@@ -198,6 +198,7 @@ export default function LogCenterPage(props: LogCenterPageProps) {
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
+  const [clearPassword, setClearPassword] = useState('');
   const [retentionMode, setRetentionMode] = useState<RetentionMode>('days');
   const [settings, setSettings] = useState<AuditLogSettings>({ retentionDays: 90, maxEntries: null });
   const [error, setError] = useState('');
@@ -288,7 +289,9 @@ export default function LogCenterPage(props: LogCenterPageProps) {
   async function clearLogs(): Promise<void> {
     setSettingsSaving(true);
     try {
-      await props.onClearLogs();
+      const proofInput = clearPassword;
+      setClearPassword('');
+      await props.onClearLogs(proofInput);
       setLogs([]);
       setTotal(0);
       setHasMore(false);
@@ -478,11 +481,16 @@ export default function LogCenterPage(props: LogCenterPageProps) {
               {clearConfirmOpen ? (
                 <>
                   <p>{t('txt_clear_logs_confirm')}</p>
+                  <label className="field">
+                    <span>{t('txt_master_password')}</span>
+                    <input className="input" type="password" autoComplete="current-password" value={clearPassword}
+                      disabled={settingsSaving} onInput={(event) => setClearPassword(event.currentTarget.value)} />
+                  </label>
                   <div className="actions log-clear-confirm-actions">
-                    <button type="button" className="btn btn-secondary" disabled={settingsSaving} onClick={() => setClearConfirmOpen(false)}>
+                    <button type="button" className="btn btn-secondary" disabled={settingsSaving} onClick={() => { setClearConfirmOpen(false); setClearPassword(''); }}>
                       {t('txt_cancel')}
                     </button>
-                    <button type="button" className="btn btn-danger" disabled={settingsSaving} onClick={() => void clearLogs()}>
+                    <button type="button" className="btn btn-danger" disabled={settingsSaving || !clearPassword} onClick={() => void clearLogs()}>
                       <Trash2 size={14} className="btn-icon" />
                       {t('txt_clear_all_logs')}
                     </button>

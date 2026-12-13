@@ -1,9 +1,11 @@
 import { zipSync, unzipSync, type UnzipFileInfo } from 'fflate';
 import type { Env } from '../types';
+import { validateBackupFileQuota } from './storage-quota';
 import { APP_VERSION } from '../../shared/app-version';
-import { BACKUP_SETTINGS_CONFIG_KEY } from './backup-config';
-import { YUBICO_BOOTSTRAP_CLAIM_CONFIG_KEY } from './yubico-config';
+import { BACKUP_SETTINGS_CONFIG_KEY, isBackupConfigKey } from './backup-config';
 import { exportPortableBackupSettingsEnvelope } from './backup-settings-crypto';
+import { encryptBackupDatabase, decryptBackupDatabase } from './backup-crypto';
+import { openAccountSecret } from './account-secret-crypto';
 import {
   getAttachmentObjectKey,
   getBlobStorageKind,
@@ -25,8 +27,7 @@ import {
 //   envelope must not leave the instance.
 type SqlRow = Record<string, string | number | null>;
 
-const BACKUP_FORMAT_VERSION = 1;
-const BACKUP_RUNNER_LOCK_CONFIG_KEY = 'backup.runner.lock.v1';
+const BACKUP_FORMAT_VERSION = 3;
 const BACKUP_FILE_HASH_PREFIX_LENGTH = 5;
 // Worker-side backup export must stay well below Cloudflare CPU limits.
 // Prefer store-only ZIP entries over heavier compression to keep exports reliable.
@@ -39,7 +40,7 @@ const MAX_BACKUP_DB_JSON_BYTES = 32 * 1024 * 1024;
 const MAX_BACKUP_PATH_SEGMENT_LENGTH = 128;
 
 export interface BackupManifest {
-  formatVersion: 1;
+  formatVersion: 3;
   exportedAt: string;
   appVersion: string;
   storageKind: 'r2' | 'kv' | null;
@@ -114,7 +115,7 @@ function sanitizeConfigRowsForExport(rows: SqlRow[]): SqlRow[] {
   const sanitized: SqlRow[] = [];
   for (const row of rows) {
     const key = String(row.key || '').trim();
-    if (!key || key === BACKUP_RUNNER_LOCK_CONFIG_KEY || key === YUBICO_BOOTSTRAP_CLAIM_CONFIG_KEY) continue;
+    if (!isBackupConfigKey(key)) continue;
 
     if (key === BACKUP_SETTINGS_CONFIG_KEY) {
       const portableOnly = exportPortableBackupSettingsEnvelope(typeof row.value === 'string' ? row.value : null);
@@ -216,7 +217,7 @@ function validateBackupEntryName(name: string): void {
   if (normalized.includes('\\') || normalized.includes('\0') || normalized.startsWith('/') || normalized.includes('//')) {
     throw new Error(`Backup archive contains an unsafe file name: ${normalized}`);
   }
-  if (normalized !== 'manifest.json' && normalized !== 'db.json' && !isSafeBackupAttachmentEntryName(normalized)) {
+  if (normalized !== 'manifest.json' && normalized !== 'db.enc' && !isSafeBackupAttachmentEntryName(normalized)) {
     throw new Error(`Backup archive contains an unsupported file: ${normalized}`);
   }
 }
@@ -234,7 +235,7 @@ function createBackupUnzipFilter(): (file: UnzipFileInfo) => boolean {
     if (!Number.isFinite(originalSize) || originalSize < 0) {
       throw new Error(`Backup archive contains an invalid file size: ${file.name}`);
     }
-    if (file.name === 'db.json' && originalSize > MAX_BACKUP_DB_JSON_BYTES) {
+    if (file.name === 'db.enc' && originalSize > MAX_BACKUP_DB_JSON_BYTES + 28) {
       throw new Error('Backup archive database payload is too large');
     }
     totalOriginalBytes += originalSize;
@@ -294,10 +295,11 @@ export interface ParseBackupArchiveOptions {
   allowExternalAttachmentBlobs?: boolean;
 }
 
-export function parseBackupArchive(
+export async function parseBackupArchive(
   bytes: Uint8Array,
+  env: Pick<Env, 'BACKUP_ENCRYPTION_KEY'>,
   options: ParseBackupArchiveOptions = {}
-): { payload: BackupPayload; files: Record<string, Uint8Array> } {
+): Promise<{ payload: BackupPayload; files: Record<string, Uint8Array> }> {
   validateArchiveSize(bytes);
   let zipped: Record<string, Uint8Array>;
   try {
@@ -319,7 +321,7 @@ export function parseBackupArchive(
     validateBackupEntryName(entry);
     const entryBytes = zipped[entry];
     totalExtractedBytes += entryBytes.byteLength;
-    if (entry === 'db.json' && entryBytes.byteLength > MAX_BACKUP_DB_JSON_BYTES) {
+    if (entry === 'db.enc' && entryBytes.byteLength > MAX_BACKUP_DB_JSON_BYTES + 28) {
       throw new Error('Backup archive database payload is too large');
     }
     if (totalExtractedBytes > MAX_BACKUP_EXTRACTED_BYTES) {
@@ -328,10 +330,11 @@ export function parseBackupArchive(
   }
 
   const manifestBytes = zipped['manifest.json'];
-  const dbBytes = zipped['db.json'];
-  if (!manifestBytes || !dbBytes) {
-    throw new Error('Backup archive is missing manifest.json or db.json');
+  const encryptedDb = zipped['db.enc'];
+  if (!manifestBytes || !encryptedDb) {
+    throw new Error('Backup archive is missing manifest.json or db.enc');
   }
+  const dbBytes = await decryptBackupDatabase(encryptedDb, manifestBytes, env);
 
   const decoder = new TextDecoder();
   let manifest: BackupManifest;
@@ -383,6 +386,7 @@ export function validateBackupPayloadContents(
   const cipherRows = ensureRowArray(payload.db.ciphers, 'ciphers');
   const attachmentRows = ensureRowArray(payload.db.attachments, 'attachments');
   const accountPasskeyRows = ensureRowArray(payload.db.webauthn_credentials || [], 'webauthn_credentials');
+  validateBackupFileQuota({ ciphers: cipherRows, attachments: attachmentRows });
   const externalAttachmentKeys = new Set<string>(
     options.allowExternalAttachmentBlobs
       ? (payload.manifest.attachmentBlobs || []).map((item) => `attachments/${String(item.cipherId || '').trim()}/${String(item.attachmentId || '').trim()}.bin`)
@@ -454,6 +458,9 @@ export function validateBackupPayloadContents(
     if (!files[attachmentPath] && !externalAttachmentKeys.has(attachmentPath)) {
       throw new Error(`Backup archive is missing required file: attachments/${cipherId}/${id}.bin`);
     }
+    if (files[attachmentPath] && files[attachmentPath].byteLength !== row.size) {
+      throw new Error(`Backup attachment size does not match metadata: ${attachmentPath}`);
+    }
   }
 
   const accountPasskeyIds = new Set<string>();
@@ -502,6 +509,13 @@ export async function buildBackupArchive(
     queryRows(env.DB, 'SELECT id, user_id, purpose, name, public_key, credential_id, counter, type, aa_guid, transports, encrypted_user_key, encrypted_public_key, encrypted_private_key, supports_prf, created_at, updated_at FROM webauthn_credentials ORDER BY created_at ASC'),
   ]);
   const exportedConfigRows = sanitizeConfigRowsForExport(configRows);
+  // The authenticated backup has its own key. Do not require the source
+  // instance's account key when restoring it onto a new installation.
+  for (const row of userRows) {
+    for (const field of ['totp_secret', 'totp_recovery_code'] as const) {
+      row[field] = await openAccountSecret(row[field] as string | null, env.ACCOUNT_ENCRYPTION_KEY, String(row.id), field);
+    }
+  }
   const exportedAttachmentRows = includeAttachments ? attachmentRows : [];
   const attachmentBlobs: BackupManifestAttachmentBlob[] = exportedAttachmentRows.map((row) => {
     const cipherId = String(row.cipher_id || '').trim();
@@ -553,6 +567,8 @@ export async function buildBackupArchive(
       webauthn_credentials: accountPasskeyRows,
     }, null, BACKUP_JSON_INDENT)),
   };
+  files['db.enc'] = await encryptBackupDatabase(files['db.json'], files['manifest.json'], env);
+  delete files['db.json'];
 
   await options.progress?.({
     step: 'package_archive',

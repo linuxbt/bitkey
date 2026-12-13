@@ -1,6 +1,10 @@
 // Complete Taiwan Traditional Chinese (zh-TW) locale. Keep keys and placeholders unchanged.
 const zhTW: Record<string, string> = {
+  "txt_csv_formula_warning": "CSV 會保留原始保管庫內容。試算表軟體可能將以 =、+、- 或 @ 開頭的內容當作公式執行。請匯入密碼管理器，或改用加密 JSON，不要用試算表開啟此檔案。",
   "txt_kdf_settings": "金鑰衍生（KDF）",
+  "txt_offline_unlock_opt_in": "在此裝置啟用離線解鎖",
+  "txt_offline_unlock_opt_in_help": "預設關閉。啟用後會在本機儲存以主密碼加密的保管庫金鑰，瀏覽器資料外洩後可能被離線猜測密碼。請僅在可信任裝置啟用，並重新登入以生效。",
+  "txt_api_key_shown_once": "金鑰僅顯示一次，請立即儲存。日後需要新金鑰時請重新產生，舊金鑰將失效。",
   "txt_kdf_algorithm": "金鑰衍生演算法",
   "txt_kdf_iterations": "迭代次數",
   "txt_kdf_memory": "記憶體（MiB）",
@@ -507,7 +511,7 @@ const zhTW: Record<string, string> = {
   "txt_backup_no_file_selected": "尚未選擇備份檔案",
   "txt_backup_selected_file_name": "已選擇檔案：{name}",
   "txt_backup_replace_confirm_title": "替換目前實例資料",
-  "txt_backup_replace_confirm_message": "目前實例裡已經有資料。確認後，系統會先完成校驗與恢復準備，只有在恢復成功後才會用所選備份替換目前實例資料。是否繼續？",
+  "txt_backup_replace_confirm_message": "驗證成功後使用此備份替換目前實例？備份不包含 Sends、裝置與工作階段，原有這些資料將被刪除。推送與全域 Yubico 憑證需重新設定，備份排程需重新啟用。",
   "txt_backup_clear_and_import": "替換並匯入",
   "txt_backup_clear_and_restore": "替換並還原",
   "txt_access_count": "存取次數",

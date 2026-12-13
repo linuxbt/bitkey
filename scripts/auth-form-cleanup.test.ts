@@ -26,7 +26,7 @@ function app() {
   const context: any = { ...state, IS_DEMO_MODE:false, pendingAuthAction:null, defaultKdfIterations:600000,
     sessionRef:{current:state.session},loginEmailRef:{current:state.loginValues.email},loginHintRequestSeqRef:{current:1},
     loginScopedBackupRepairAuthRef:{current:null},location:'/login',
-    revokeCurrentSession:async()=>{},clearProfileSnapshot:()=>{},clearOfflineUnlockRecord:()=>{},clearPasswordSecurityCache:()=>{},
+    revokeCurrentSession:async()=>{},clearProfileSnapshot:()=>{},clearOfflineUnlockRecord:()=>{},clearRememberTwoFactorToken:()=>{state.rememberTokenCleared=true},clearPasswordSecurityCache:()=>{},
     stripProfileSecrets:(value:any)=>value,navigate:(value:string)=>{state.path=value},pushToast:()=>{},t:(value:string)=>value,
     performPasswordLogin:async()=>({kind:'totp',pendingTotp:{passwordHash:'derived-only'}}) };
   for (const name of ['LoginValues','RegisterValues','RecoverValues','UnlockPassword','PasskeyPassword','DisableTotpPassword','TotpCode',
@@ -46,7 +46,7 @@ function cleared(state:Record<string,any>) {
   assert.equal(state.recoverValues.password,'');assert.equal(state.recoverValues.recoveryCode,'');
   assert.equal(state.pendingPasskeyPassword,null);assert.equal(state.pendingTotp,null);
 }
-test('logout clears previously entered credentials before returning to login',()=>{const {state,context}=app();context.logoutNow();cleared(state);assert.equal(state.session,null);assert.equal(state.phase,'login');assert.equal(state.path,'/login');});
+test('logout clears previously entered credentials and remembered 2FA before returning to login',()=>{const {state,context}=app();context.logoutNow();cleared(state);assert.equal(state.rememberTokenCleared,true);assert.equal(state.session,null);assert.equal(state.phase,'login');assert.equal(state.path,'/login');});
 test('successful login releases plaintext form credentials',async()=>{const {state,context}=app();await context.finalizeLogin({session:state.session,profile:state.profile,profilePromise:Promise.resolve(state.profile)});cleared(state);assert.equal(state.phase,'app');});
 test('locking clears hidden credentials while keeping the account session',()=>{const {state,context}=app();context.lockCurrentSession();cleared(state);assert.ok(state.session);assert.equal(state.phase,'locked');assert.equal(state.session.symEncKey,undefined);});
 test('two-factor challenge retains only derived credentials',async()=>{const {state,context}=app();await context.handleLogin();assert.equal(state.loginValues.password,'');assert.equal(state.pendingTotp.passwordHash,'derived-only');assert.equal(state.pendingTotpMode,'login');});

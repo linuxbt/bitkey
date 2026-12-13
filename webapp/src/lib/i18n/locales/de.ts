@@ -1,6 +1,10 @@
 // Complete German locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const de: Record<string, string> = {
+  "txt_csv_formula_warning": "CSV bewahrt die Originalwerte. Tabellenprogramme können Werte mit =, +, - oder @ als Formeln ausführen. Importieren Sie die Datei in einen Passwortmanager oder wählen Sie verschlüsseltes JSON; öffnen Sie sie nicht als Tabelle.",
   "txt_kdf_settings": "Schlüsselableitung (KDF)",
+  "txt_offline_unlock_opt_in": "Offline-Entsperrung auf diesem Gerät aktivieren",
+  "txt_offline_unlock_opt_in_help": "Standardmäßig aus. Speichert einen mit Ihrem Passwort verschlüsselten Tresorschlüssel lokal. Gestohlene Browserdaten erlauben Offline-Passwortversuche. Nur auf vertrauenswürdigen Geräten aktivieren und erneut anmelden.",
+  "txt_api_key_shown_once": "Dieser Schlüssel wird nur einmal angezeigt. Speichern Sie ihn jetzt. Erzeugen Sie bei Bedarf einen neuen Schlüssel; der bisherige wird ungültig.",
   "txt_kdf_algorithm": "Algorithmus zur Schlüsselableitung",
   "txt_kdf_iterations": "Iterationen",
   "txt_kdf_memory": "Arbeitsspeicher (MiB)",

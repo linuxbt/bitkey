@@ -1,6 +1,10 @@
 // Complete Simplified Chinese locale. Keep keys and placeholders unchanged.
 const zhCN: Record<string, string> = {
+  "txt_csv_formula_warning": "CSV 会保留原始密码库内容。电子表格软件可能将以 =、+、- 或 @ 开头的内容当作公式执行。请导入密码管理器，或改用加密 JSON，不要用电子表格打开此文件。",
   "txt_kdf_settings": "密钥派生（KDF）",
+  "txt_offline_unlock_opt_in": "在此设备启用离线解锁",
+  "txt_offline_unlock_opt_in_help": "默认关闭。启用后会在本地保存由主密码加密的密码库密钥，浏览器数据泄露后可能被离线猜测密码。请仅在可信设备启用，并重新登录以生效。",
+  "txt_api_key_shown_once": "密钥仅显示一次，请立即保存。以后需要新密钥时请重新生成，旧密钥将失效。",
   "txt_kdf_algorithm": "密钥派生算法",
   "txt_kdf_iterations": "迭代次数",
   "txt_kdf_memory": "内存（MiB）",
@@ -457,7 +461,7 @@ const zhCN: Record<string, string> = {
   "txt_backup_no_file_selected": "尚未选择备份文件",
   "txt_backup_selected_file_name": "已选择文件：{name}",
   "txt_backup_replace_confirm_title": "替换当前实例数据",
-  "txt_backup_replace_confirm_message": "当前实例里已经有数据。确认后，系统会先完成校验与恢复准备，只有在恢复成功后才会用所选备份替换当前实例数据。是否继续？",
+  "txt_backup_replace_confirm_message": "校验成功后使用此备份替换当前实例？备份不包含 Sends、设备和会话，原有这些数据将被删除。推送和全局 Yubico 凭据需重新配置，备份计划需重新启用。",
   "txt_backup_clear_and_import": "替换并导入",
   "txt_backup_clear_and_restore": "替换并还原",
   "txt_access_count": "访问次数",

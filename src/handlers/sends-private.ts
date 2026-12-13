@@ -107,7 +107,7 @@ async function processSendFileUpload(
     return errorResponse('Attachment storage is not configured', 500);
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const revisionDate = await storage.updateRevisionDate(send.userId);
   notifyVaultSyncForRequest(request, env, send.userId, revisionDate);
   notifySendUpdateForRequest(request, env, send.id, send.userId, revisionDate);
@@ -116,7 +116,7 @@ async function processSendFileUpload(
 }
 
 export async function handleGetSends(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const url = new URL(request.url);
   const pagination = parsePagination(url);
 
@@ -141,7 +141,7 @@ export async function handleGetSends(request: Request, env: Env, userId: string)
 
 export async function handleGetSend(request: Request, env: Env, userId: string, sendId: string): Promise<Response> {
   void request;
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, userId);
 
   if (!send || send.userId !== userId) {
@@ -152,7 +152,7 @@ export async function handleGetSend(request: Request, env: Env, userId: string, 
 }
 
 export async function handleCreateSend(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: unknown;
   try {
@@ -273,7 +273,7 @@ export async function handleCreateSend(request: Request, env: Env, userId: strin
 }
 
 export async function handleCreateFileSendV2(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const maxFileSize = getBlobStorageMaxBytes(env, LIMITS.send.maxFileSizeBytes);
 
   let body: unknown;
@@ -420,7 +420,7 @@ export async function handleGetSendFileUpload(
   fileId: string
 ): Promise<Response> {
   void request;
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, userId);
   if (!send || send.userId !== userId) {
     return errorResponse('Send not found', 404);
@@ -455,7 +455,7 @@ export async function handleUploadSendFile(
   sendId: string,
   fileId: string
 ): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, userId);
   if (!send || send.userId !== userId) {
     return errorResponse('Send not found. Unable to save the file.', 404);
@@ -491,7 +491,7 @@ export async function handlePublicUploadSendFile(
     return errorResponse('Token mismatch', 401);
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, claims.userId);
   if (!send || send.userId !== claims.userId) {
     return errorResponse('Send not found. Unable to save the file.', 404);
@@ -504,7 +504,7 @@ export async function handlePublicUploadSendFile(
 }
 
 export async function handleUpdateSend(request: Request, env: Env, userId: string, sendId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, userId);
   if (!send || send.userId !== userId) {
     return errorResponse('Send not found', 404);
@@ -657,7 +657,7 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
 }
 
 export async function handleDeleteSend(request: Request, env: Env, userId: string, sendId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, userId);
   if (!send || send.userId !== userId) {
     return errorResponse('Send not found', 404);
@@ -684,7 +684,7 @@ export async function handleDeleteSend(request: Request, env: Env, userId: strin
 }
 
 export async function handleBulkDeleteSends(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: { ids?: string[] };
   try {
@@ -723,7 +723,7 @@ export async function handleBulkDeleteSends(request: Request, env: Env, userId: 
 }
 
 export async function handleRemoveSendPassword(request: Request, env: Env, userId: string, sendId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, userId);
   if (!send || send.userId !== userId) {
     return errorResponse('Send not found', 404);
@@ -744,7 +744,7 @@ export async function handleRemoveSendPassword(request: Request, env: Env, userI
 }
 
 export async function handleRemoveSendAuth(request: Request, env: Env, userId: string, sendId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, userId);
   if (!send || send.userId !== userId) {
     return errorResponse('Send not found', 404);

@@ -11,6 +11,7 @@ import { readActingDeviceIdentifier } from '../utils/device';
 import { generateUUID } from '../utils/uuid';
 import { parsePagination, encodeContinuationToken } from '../utils/pagination';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
+import { parseBulkIds } from '../utils/bulk-ids';
 
 function notifyVaultSyncForRequest(
   request: Request,
@@ -55,7 +56,7 @@ function folderToResponse(folder: Folder): FolderResponse {
 
 // GET /api/folders
 export async function handleGetFolders(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const url = new URL(request.url);
   const pagination = parsePagination(url);
 
@@ -79,7 +80,7 @@ export async function handleGetFolders(request: Request, env: Env, userId: strin
 
 // GET /api/folders/:id
 export async function handleGetFolder(request: Request, env: Env, userId: string, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const folder = await storage.getFolderForUser(id, userId);
 
   if (!folder || folder.userId !== userId) {
@@ -91,7 +92,7 @@ export async function handleGetFolder(request: Request, env: Env, userId: string
 
 // POST /api/folders
 export async function handleCreateFolder(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: { name?: string };
   try {
@@ -128,7 +129,7 @@ export async function handleCreateFolder(request: Request, env: Env, userId: str
 
 // PUT /api/folders/:id
 export async function handleUpdateFolder(request: Request, env: Env, userId: string, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const folder = await storage.getFolderForUser(id, userId);
 
   if (!folder || folder.userId !== userId) {
@@ -162,7 +163,7 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
 
 // DELETE /api/folders/:id
 export async function handleDeleteFolder(request: Request, env: Env, userId: string, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const folder = await storage.getFolderForUser(id, userId);
 
   if (!folder || folder.userId !== userId) {
@@ -188,7 +189,7 @@ export async function handleDeleteFolder(request: Request, env: Env, userId: str
 
 // POST /api/folders/delete
 export async function handleBulkDeleteFolders(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: { ids?: string[] };
   try {
@@ -197,9 +198,9 @@ export async function handleBulkDeleteFolders(request: Request, env: Env, userId
     return errorResponse('Invalid JSON', 400);
   }
 
-  const ids = Array.isArray(body.ids) ? body.ids.map((id) => String(id || '').trim()).filter(Boolean) : [];
-  if (!ids.length) {
-    return errorResponse('Folder ids are required', 400);
+  const ids = parseBulkIds(body?.ids);
+  if (!ids || !ids.length) {
+    return errorResponse('ids must contain at most 5000 nonempty string IDs of up to 128 characters', 400);
   }
 
   const folders = (

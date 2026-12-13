@@ -2,6 +2,7 @@ import { User, Cipher, Folder, Attachment, Device, Invite, AuditLog, Send, Trust
 import { LIMITS } from '../config/limits';
 import { ensurePushInstallationCredentials } from './push-relay';
 import { ensureStorageSchema } from './storage-schema';
+import { migrateAccountCredentials } from './account-secret-crypto';
 import {
   getConfigValue as getStoredConfigValue,
   isRegistered as getRegisteredFlag,
@@ -167,7 +168,7 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // Bump this whenever src/services/storage-schema.ts or migrations/0001_init.sql
 // changes. Existing D1 installs only rerun ensureStorageSchema() when this value
 // differs from config.schema.version.
-const STORAGE_SCHEMA_VERSION = '2026-11-04-user-key-id';
+const STORAGE_SCHEMA_VERSION = '2026-12-13-file-storage-quota';
 const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays'] as const;
 
 // D1-backed storage.
@@ -190,7 +191,7 @@ export class StorageService {
   private static readonly TOTP_REPLAY_MARKER_TTL_MS = 5 * 60 * 1000;
   private static readonly PERIODIC_CLEANUP_PROBABILITY = LIMITS.cleanup.cleanupProbability;
 
-  constructor(private db: D1Database) {}
+  constructor(private db: D1Database, private accountEncryptionKey?: string) {}
 
   /**
    * D1 .bind() throws on `undefined` values. This helper converts every
@@ -268,6 +269,7 @@ export class StorageService {
       await saveConfigValue(this.db, STORAGE_SCHEMA_VERSION_KEY, STORAGE_SCHEMA_VERSION);
     }
     await ensurePushInstallationCredentials(this.db);
+    await migrateAccountCredentials(this.db, this.accountEncryptionKey);
 
     StorageService.schemaVerified = true;
   }
@@ -293,11 +295,11 @@ export class StorageService {
   // --- Users ---
 
   async getUser(email: string): Promise<User | null> {
-    return findStoredUserByEmail(this.db, email);
+    return findStoredUserByEmail(this.db, email, this.accountEncryptionKey);
   }
 
   async getUserById(id: string): Promise<User | null> {
-    return findStoredUserById(this.db, id);
+    return findStoredUserById(this.db, id, this.accountEncryptionKey);
   }
 
   async getUserCount(): Promise<number> {
@@ -305,15 +307,15 @@ export class StorageService {
   }
 
   async getAllUsers(): Promise<User[]> {
-    return listStoredUsers(this.db);
+    return listStoredUsers(this.db, this.accountEncryptionKey);
   }
 
   async saveUser(user: User): Promise<void> {
-    await saveStoredUser(this.db, this.safeBind.bind(this), user);
+    await saveStoredUser(this.db, this.safeBind.bind(this), user, this.accountEncryptionKey);
   }
 
   async createUser(user: User): Promise<void> {
-    await createStoredUser(this.db, this.safeBind.bind(this), user);
+    await createStoredUser(this.db, this.safeBind.bind(this), user, this.accountEncryptionKey);
   }
 
   async upgradePasswordVerifier(userId: string, expectedVerifier: string, securityStamp: string, newVerifier: string): Promise<boolean> {
@@ -325,7 +327,7 @@ export class StorageService {
   }
 
   async createFirstUser(user: User): Promise<boolean> {
-    return createFirstStoredUser(this.db, this.safeBind.bind(this), user);
+    return createFirstStoredUser(this.db, this.safeBind.bind(this), user, this.accountEncryptionKey);
   }
 
   async deleteUserById(id: string): Promise<boolean> {
@@ -742,8 +744,8 @@ export class StorageService {
     return deleteStoredRefreshTokensByUserId(this.db, userId);
   }
 
-  async deleteRefreshTokensByDevice(userId: string, deviceIdentifier: string): Promise<number> {
-    return deleteStoredRefreshTokensByDevice(this.db, userId, deviceIdentifier);
+  async deleteRefreshTokensByDevice(userId: string, deviceIdentifier: string, expectedSecurityStamp?: string): Promise<number> {
+    return deleteStoredRefreshTokensByDevice(this.db, userId, deviceIdentifier, expectedSecurityStamp);
   }
 
   async extendRefreshTokenExpiry(token: string, requestedExpiresAtMs: number, nowMs: number = Date.now()): Promise<boolean> {
@@ -845,8 +847,8 @@ export class StorageService {
     return clearStoredDeviceKeys(this.db, userId, deviceIdentifiers);
   }
 
-  async deleteDevice(userId: string, deviceIdentifier: string): Promise<boolean> {
-    return deleteStoredDevice(this.db, userId, deviceIdentifier);
+  async deleteDevice(userId: string, deviceIdentifier: string, expectedSecurityStamp?: string): Promise<boolean> {
+    return deleteStoredDevice(this.db, userId, deviceIdentifier, expectedSecurityStamp);
   }
 
   async deleteDevicesByUserId(userId: string): Promise<number> {
@@ -883,6 +885,7 @@ export class StorageService {
       responseDeviceIdentifier: string;
       key?: string | null;
       masterPasswordHash?: string | null;
+      expectedSecurityStamp?: string;
     }
   ): Promise<boolean> {
     return updateStoredAuthRequestResponse(this.db, id, userId, update);
@@ -900,16 +903,16 @@ export class StorageService {
     return listStoredTrustedTokenSummaries(this.db, userId);
   }
 
-  async deleteTrustedTwoFactorTokensByDevice(userId: string, deviceIdentifier: string): Promise<number> {
-    return deleteStoredTrustedTokensByDevice(this.db, userId, deviceIdentifier);
+  async deleteTrustedTwoFactorTokensByDevice(userId: string, deviceIdentifier: string, expectedSecurityStamp?: string): Promise<number> {
+    return deleteStoredTrustedTokensByDevice(this.db, userId, deviceIdentifier, expectedSecurityStamp);
   }
 
   async deleteTrustedTwoFactorTokensByUserId(userId: string): Promise<number> {
     return deleteStoredTrustedTokensByUserId(this.db, userId);
   }
 
-  async updateTrustedTwoFactorTokensExpiryByDevice(userId: string, deviceIdentifier: string, expiresAtMs: number): Promise<number> {
-    return updateStoredTrustedTokensExpiryByDevice(this.db, userId, deviceIdentifier, expiresAtMs);
+  async updateTrustedTwoFactorTokensExpiryByDevice(userId: string, deviceIdentifier: string, expiresAtMs: number, expectedSecurityStamp?: string): Promise<number> {
+    return updateStoredTrustedTokensExpiryByDevice(this.db, userId, deviceIdentifier, expiresAtMs, expectedSecurityStamp);
   }
 
   // --- Trusted 2FA remember tokens (device-bound) ---

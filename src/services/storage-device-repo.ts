@@ -264,10 +264,10 @@ export async function userHasPushDevice(db: D1Database, userId: string): Promise
   return !!row;
 }
 
-export async function deleteDevice(db: D1Database, userId: string, deviceIdentifier: string): Promise<boolean> {
+export async function deleteDevice(db: D1Database, userId: string, deviceIdentifier: string, expectedSecurityStamp?: string): Promise<boolean> {
   const result = await db
-    .prepare('DELETE FROM devices WHERE user_id = ? AND device_identifier = ?')
-    .bind(userId, deviceIdentifier)
+    .prepare("DELETE FROM devices WHERE user_id = ? AND device_identifier = ? AND (? IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active' AND security_stamp = ?))")
+    .bind(userId, deviceIdentifier, expectedSecurityStamp ?? null, userId, expectedSecurityStamp ?? null)
     .run();
   return Number(result.meta.changes ?? 0) > 0;
 }
@@ -296,10 +296,10 @@ export async function getTrustedDeviceTokenSummariesByUserId(db: D1Database, use
   }));
 }
 
-export async function deleteTrustedTwoFactorTokensByDevice(db: D1Database, userId: string, deviceIdentifier: string): Promise<number> {
+export async function deleteTrustedTwoFactorTokensByDevice(db: D1Database, userId: string, deviceIdentifier: string, expectedSecurityStamp?: string): Promise<number> {
   const result = await db
-    .prepare('DELETE FROM trusted_two_factor_device_tokens WHERE user_id = ? AND device_identifier = ?')
-    .bind(userId, deviceIdentifier)
+    .prepare("DELETE FROM trusted_two_factor_device_tokens WHERE user_id = ? AND device_identifier = ? AND (? IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active' AND security_stamp = ?))")
+    .bind(userId, deviceIdentifier, expectedSecurityStamp ?? null, userId, expectedSecurityStamp ?? null)
     .run();
   return Number(result.meta.changes ?? 0);
 }
@@ -316,13 +316,14 @@ export async function updateTrustedTwoFactorTokensExpiryByDevice(
   db: D1Database,
   userId: string,
   deviceIdentifier: string,
-  expiresAtMs: number
+  expiresAtMs: number,
+  expectedSecurityStamp?: string
 ): Promise<number> {
   const now = Date.now();
   await db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE expires_at < ?').bind(now).run();
   const result = await db
-    .prepare('UPDATE trusted_two_factor_device_tokens SET expires_at = ? WHERE user_id = ? AND device_identifier = ? AND expires_at >= ?')
-    .bind(expiresAtMs, userId, deviceIdentifier, now)
+    .prepare("UPDATE trusted_two_factor_device_tokens SET expires_at = ? WHERE user_id = ? AND device_identifier = ? AND expires_at >= ? AND (? IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active' AND security_stamp = ?))")
+    .bind(expiresAtMs, userId, deviceIdentifier, now, expectedSecurityStamp ?? null, userId, expectedSecurityStamp ?? null)
     .run();
   return Number(result.meta.changes ?? 0);
 }

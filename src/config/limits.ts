@@ -101,6 +101,10 @@
     // 附件上传大小上限（字节）。
     maxFileSizeBytes: 100 * 1024 * 1024,
   },
+  storage: {
+    maxUserFileBytes: 256 * 1024 * 1024,
+    maxUserFileObjects: 1000,
+  },
   send: {
     // Max file size allowed for Send file uploads.
     // Send 文件上传大小上限。

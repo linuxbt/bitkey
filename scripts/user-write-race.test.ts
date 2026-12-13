@@ -45,8 +45,9 @@ async function fixture(ctx: TestContext) {
   };
   await ensureStorageSchema(db);
   sqlite.exec('CREATE TABLE IF NOT EXISTS rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)');
-  const env = { DB: db, JWT_SECRET: 'user-write-race-regression-secret-longer-than-32-chars' } as Env;
-  const storage = new StorageService(db);
+  const env = { DB: db, JWT_SECRET: 'user-write-race-regression-secret-longer-than-32-chars', ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 31).toString('base64') } as Env;
+  const storage = new StorageService(db, env.ACCOUNT_ENCRYPTION_KEY);
+  env.NOTIFICATIONS_HUB = { idFromName: (id: string) => id, get: () => ({ fetch: async () => new Response() }) } as unknown as DurableObjectNamespace;
   const auth = new AuthService(env);
   const user: User = {
     id: crypto.randomUUID(), email: 'race@example.test', name: 'Race test', masterPasswordHint: null,

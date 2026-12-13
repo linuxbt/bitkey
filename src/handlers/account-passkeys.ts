@@ -155,7 +155,7 @@ async function saveChallenge(
 }
 
 export async function handleGetAccountPasskeyAssertionOptions(request: Request, env: Env): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const { rpId } = getAccountPasskeyRpConfig(request, env);
   const options = await generateAuthenticationOptions({
     rpID: rpId,
@@ -255,7 +255,7 @@ export async function assertAccountPasskeyCredential(
 }
 
 export async function handleGetAccountPasskeyCredentials(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const credentials = await storage.getAccountPasskeyCredentialsByUserId(userId);
   return jsonResponse({
     data: credentials.map(accountPasskeyCredentialToResponse),
@@ -351,7 +351,7 @@ export async function handleGetTwoFactorWebAuthn(request: Request, env: Env, use
     return errorResponse('User verification failed.', 400);
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const credentials = await storage.getAccountPasskeyCredentialsByUserId(userId, 'twoFactor');
   return jsonResponse(twoFactorWebAuthnResponse(credentials));
 }
@@ -363,7 +363,7 @@ export async function handleGetTwoFactorWebAuthnChallenge(request: Request, env:
     return errorResponse('User verification failed.', 400);
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const credentials = await storage.getAccountPasskeyCredentialsByUserId(userId, 'twoFactor');
   if (credentials.length >= MAX_TWO_FACTOR_PASSKEYS) {
     return errorResponse('Maximum WebAuthn credential count reached.', 400);
@@ -399,7 +399,7 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
     return errorResponse('User verification failed.', 400);
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const currentCount = await storage.countAccountPasskeyCredentialsByUserId(userId, 'twoFactor');
   if (currentCount >= MAX_TWO_FACTOR_PASSKEYS) {
     return errorResponse('Maximum WebAuthn credential count reached.', 400);
@@ -469,9 +469,11 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
 
   if (!user.totpRecoveryCode) {
     user.totpRecoveryCode = createRecoveryCode();
-    user.updatedAt = now;
-    await storage.saveUser(user);
   }
+  user.securityStamp = generateUUID();
+  user.apiKey = null;
+  user.updatedAt = now;
+  await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(userId);
   await storage.deleteTrustedTwoFactorTokensByUserId(userId);
   AuthService.invalidateUserCache(userId);
@@ -502,7 +504,7 @@ export async function handleDeleteTwoFactorWebAuthn(request: Request, env: Env, 
     return errorResponse('Invalid key id', 400);
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const credentials = await storage.getAccountPasskeyCredentialsByUserId(userId, 'twoFactor');
   if (credentials.length < 2) {
     return errorResponse('Unable to delete WebAuthn credential.', 400);
@@ -514,6 +516,10 @@ export async function handleDeleteTwoFactorWebAuthn(request: Request, env: Env, 
 
   const deleted = await storage.deleteAccountPasskeyCredential(userId, credential.id, 'twoFactor');
   if (!deleted) return errorResponse('Unable to delete WebAuthn credential.', 400);
+  user.securityStamp = generateUUID();
+  user.apiKey = null;
+  user.updatedAt = new Date().toISOString();
+  await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(userId);
   await storage.deleteTrustedTwoFactorTokensByUserId(userId);
   AuthService.invalidateUserCache(userId);
@@ -541,7 +547,7 @@ export async function handleGetAccountPasskeyAttestationOptions(request: Request
       return errorResponse('Master password verification failed', 400);
     }
 
-    const storage = new StorageService(env.DB);
+    const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
     stage = 'load_existing_credentials';
     const credentials = await storage.getAccountPasskeyCredentialsByUserId(userId);
     if (credentials.length >= MAX_ACCOUNT_PASSKEYS) {
@@ -595,7 +601,7 @@ export async function handleGetAccountPasskeyUpdateAssertionOptions(request: Req
     return errorResponse('Master password verification failed', 400);
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   let credentials = await storage.getAccountPasskeyCredentialsByUserId(userId);
   const requestedId = String(body.credentialId || body.id || '').trim();
   if (requestedId) {
@@ -628,7 +634,7 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
   const body = await readJsonBody(request);
   if (!body) return errorResponse('Invalid request payload', 400);
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const payload = await verifyAccountPasskeyToken(env, String(body.token || ''), 'CreateCredential');
   if (!payload || payload.userId !== userId) {
     return errorResponse('Passkey challenge token is invalid or expired', 400);
@@ -733,7 +739,7 @@ export async function handleUpdateAccountPasskeyEncryption(request: Request, env
     return errorResponse('Encrypted passkey key set is required', 400);
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   let assertion: Awaited<ReturnType<typeof assertAccountPasskeyCredential>>;
   try {
     assertion = await assertAccountPasskeyCredential(request, env, storage, {
@@ -774,7 +780,7 @@ export async function handleDeleteAccountPasskeyCredential(request: Request, env
     return errorResponse('Master password verification failed', 400);
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const deleted = await storage.deleteAccountPasskeyCredential(userId, credentialId);
   if (!deleted) return errorResponse('Passkey not found', 404);
 

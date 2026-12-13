@@ -5,6 +5,58 @@ import {
   WebDavBackupDestination,
   normalizeBackupEndpointUrl,
 } from './backup-config';
+import { LIMITS } from '../config/limits';
+
+const BACKUP_TRANSFER_TIMEOUT_MS = 120_000;
+const BACKUP_DOWNLOAD_MAX_BYTES = Math.max(64 * 1024 * 1024, LIMITS.attachment.maxFileSizeBytes);
+const BACKUP_LIST_MAX_BYTES = 4 * 1024 * 1024;
+
+// Do not forward credentials or backup contents to redirect targets.
+async function fetchBackup(input: RequestInfo | URL, init: RequestInit): Promise<Response> {
+  const response = await fetch(input, { ...init, redirect: 'manual', signal: AbortSignal.timeout(BACKUP_TRANSFER_TIMEOUT_MS) });
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel();
+    throw new Error('Backup endpoint redirected; configure its final HTTPS URL');
+  }
+  return response;
+}
+
+async function readBackupResponse(response: Response, maxBytes: number): Promise<Uint8Array> {
+  const length = Number(response.headers.get('Content-Length'));
+  if (Number.isFinite(length) && length > maxBytes) {
+    await response.body?.cancel();
+    throw new Error('Remote backup response exceeds size limit');
+  }
+  if (!response.body) return new Uint8Array();
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let timedOut = false;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    void reader.cancel().catch(() => undefined);
+  }, BACKUP_TRANSFER_TIMEOUT_MS);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (timedOut) throw new Error('Remote backup response timed out');
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error('Remote backup response exceeds size limit');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    clearTimeout(timeout);
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return bytes;
+}
 
 export interface BackupUploadResult {
   provider: BackupDestinationType;
@@ -247,7 +299,7 @@ async function ensureWebDavDirectory(baseUrl: string, directoryPath: string, aut
   for (const segment of segments) {
     current = buildJoinedPath(current, segment);
     const url = buildWebDavUrl(baseUrl, current);
-    const response = await fetch(url, {
+    const response = await fetchBackup(url, {
       method: 'MKCOL',
       headers: {
         Authorization: authHeader,
@@ -270,7 +322,7 @@ async function ensureWebDavDirectoryCached(
     current = buildJoinedPath(current, segment);
     if (ensuredDirectories.has(current)) continue;
     const url = buildWebDavUrl(baseUrl, current);
-    const response = await fetch(url, {
+    const response = await fetchBackup(url, {
       method: 'MKCOL',
       headers: {
         Authorization: authHeader,
@@ -303,7 +355,7 @@ async function putToWebDav(
     }
   }
 
-  const response = await fetch(buildWebDavUrl(config.baseUrl, remoteFilePath), {
+  const response = await fetchBackup(buildWebDavUrl(config.baseUrl, remoteFilePath), {
     method: 'PUT',
     headers: {
       Authorization: authHeader,
@@ -340,7 +392,7 @@ async function listWebDavEntries(config: WebDavBackupDestination, relativePath: 
   const currentPath = normalizeRelativePath(relativePath);
   const targetFullPath = webDavFullPath(config, currentPath);
   const authHeader = toBasicAuthHeader(config.username, config.password);
-  const response = await fetch(buildWebDavUrl(config.baseUrl, targetFullPath), {
+  const response = await fetchBackup(buildWebDavUrl(config.baseUrl, targetFullPath), {
     method: 'PROPFIND',
     headers: {
       Authorization: authHeader,
@@ -361,7 +413,7 @@ async function listWebDavEntries(config: WebDavBackupDestination, relativePath: 
     throw new Error(`WebDAV listing failed: ${response.status}`);
   }
 
-  const xml = await response.text();
+  const xml = new TextDecoder().decode(await readBackupResponse(response, BACKUP_LIST_MAX_BYTES));
   const rootFullPath = trimSlashes(config.remotePath);
   const items: RemoteBackupItem[] = [];
   for (const block of extractXmlBlocks(xml, 'response')) {
@@ -408,7 +460,7 @@ async function downloadFromWebDav(config: WebDavBackupDestination, relativePath:
   }
   const authHeader = toBasicAuthHeader(config.username, config.password);
   const remotePath = webDavFullPath(config, normalized);
-  const response = await fetch(buildWebDavUrl(config.baseUrl, remotePath), {
+  const response = await fetchBackup(buildWebDavUrl(config.baseUrl, remotePath), {
     method: 'GET',
     headers: {
       Authorization: authHeader,
@@ -422,14 +474,14 @@ async function downloadFromWebDav(config: WebDavBackupDestination, relativePath:
     remotePath: normalized,
     fileName: basename(normalized) || 'backup.zip',
     contentType: String(response.headers.get('Content-Type') || 'application/zip').trim() || 'application/zip',
-    bytes: new Uint8Array(await response.arrayBuffer()),
+    bytes: await readBackupResponse(response, BACKUP_DOWNLOAD_MAX_BYTES),
   };
 }
 
 async function deleteFromWebDav(config: WebDavBackupDestination, relativePath: string): Promise<void> {
   const authHeader = toBasicAuthHeader(config.username, config.password);
   const remotePath = webDavFullPath(config, relativePath);
-  const response = await fetch(buildWebDavUrl(config.baseUrl, remotePath), {
+  const response = await fetchBackup(buildWebDavUrl(config.baseUrl, remotePath), {
     method: 'DELETE',
     headers: {
       Authorization: authHeader,
@@ -447,7 +499,7 @@ async function existsInWebDav(config: WebDavBackupDestination, relativePath: str
 async function statWebDavFile(config: WebDavBackupDestination, relativePath: string): Promise<RemoteBackupFileStat | null> {
   const authHeader = toBasicAuthHeader(config.username, config.password);
   const remotePath = webDavFullPath(config, relativePath);
-  const response = await fetch(buildWebDavUrl(config.baseUrl, remotePath), {
+  const response = await fetchBackup(buildWebDavUrl(config.baseUrl, remotePath), {
     method: 'HEAD',
     headers: {
       Authorization: authHeader,
@@ -519,7 +571,7 @@ async function signedS3Request(
     config.region || 'auto'
   );
 
-  return fetch(url, {
+  return fetchBackup(url, {
     method,
     headers: {
       Authorization: authorization,
@@ -561,6 +613,7 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
   const rootPrefix = trimSlashes(config.rootPath);
   const items: RemoteBackupItem[] = [];
   let continuationToken = '';
+  const seenTokens = new Set<string>();
 
   do {
     const url = s3BucketBaseUrl(config);
@@ -574,7 +627,7 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
       throw new Error(`S3 listing failed: ${response.status}`);
     }
 
-    const xml = await response.text();
+    const xml = new TextDecoder().decode(await readBackupResponse(response, BACKUP_LIST_MAX_BYTES));
 
     for (const prefix of extractXmlBlocks(xml, 'CommonPrefixes')) {
       const fullPrefix = trimSlashes(extractXmlFirst(prefix, 'Prefix') || '');
@@ -619,6 +672,12 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
     }
 
     continuationToken = extractXmlFirst(xml, 'NextContinuationToken') || '';
+    if (continuationToken) {
+      if (seenTokens.has(continuationToken) || seenTokens.size >= 100) {
+        throw new Error('S3 listing pagination limit exceeded');
+      }
+      seenTokens.add(continuationToken);
+    }
   } while (continuationToken);
 
   const deduped = new Map<string, RemoteBackupItem>();
@@ -648,7 +707,7 @@ async function downloadFromS3(config: S3BackupDestination, relativePath: string)
     remotePath: normalized,
     fileName: basename(normalized) || 'backup.zip',
     contentType: String(response.headers.get('Content-Type') || 'application/zip').trim() || 'application/zip',
-    bytes: new Uint8Array(await response.arrayBuffer()),
+    bytes: await readBackupResponse(response, BACKUP_DOWNLOAD_MAX_BYTES),
   };
 }
 

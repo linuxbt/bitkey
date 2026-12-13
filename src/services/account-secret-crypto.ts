@@ -1,0 +1,50 @@
+import { hashApiKey, isStoredApiKeyHash } from '../utils/api-key';
+
+const PREFIX = 'aesgcm:v1:';
+
+export async function migrateAccountCredentials(db: D1Database, secret?: string): Promise<void> {
+  while (true) {
+    const rows = await db.prepare(
+      "SELECT id, totp_secret, totp_recovery_code, api_key FROM users WHERE " +
+      "(totp_secret IS NOT NULL AND totp_secret NOT LIKE 'aesgcm:v1:%') OR " +
+      "(totp_recovery_code IS NOT NULL AND totp_recovery_code NOT LIKE 'aesgcm:v1:%') OR " +
+      "(api_key IS NOT NULL AND api_key NOT LIKE 'sha256:%') LIMIT 50"
+    ).all<{ id: string; totp_secret: string | null; totp_recovery_code: string | null; api_key: string | null }>();
+    if (!rows.results?.length) return;
+    for (const row of rows.results) {
+      for (const field of ['totp_secret', 'totp_recovery_code', 'api_key'] as const) {
+        const value = row[field];
+        if (value === null || (field === 'api_key' ? isStoredApiKeyHash(value) : value.startsWith(PREFIX))) continue;
+        const encrypted = field === 'api_key' ? await hashApiKey(value) : await sealAccountSecret(value, secret, row.id, field);
+        // A concurrent credential change must never be overwritten by migration.
+        await db.prepare(`UPDATE users SET ${field} = ? WHERE id = ? AND ${field} = ?`)
+          .bind(encrypted, row.id, value).run();
+      }
+    }
+  }
+}
+
+async function keyFor(secret: string | undefined): Promise<CryptoKey> {
+  if (!secret || !/^[A-Za-z0-9+/]{43}=$/.test(secret)) throw new Error('ACCOUNT_ENCRYPTION_KEY must be a base64-encoded random 32-byte key');
+  const bytes = Uint8Array.from(atob(secret), c => c.charCodeAt(0));
+  if (bytes.length !== 32 || btoa(String.fromCharCode(...bytes)) !== secret) throw new Error('Invalid ACCOUNT_ENCRYPTION_KEY');
+  return crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+
+export async function sealAccountSecret(value: string | null | undefined, secret: string | undefined, userId: string, field: string): Promise<string | null> {
+  if (value == null) return null;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const encrypted = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(`${userId}:${field}`) }, await keyFor(secret), new TextEncoder().encode(value)));
+  return PREFIX + btoa(String.fromCharCode(...iv)) + ':' + btoa(String.fromCharCode(...encrypted));
+}
+
+export async function openAccountSecret(value: string | null | undefined, secret: string | undefined, userId: string, field: string): Promise<string | null> {
+  if (value == null) return null;
+  if (!value.startsWith(PREFIX)) throw new Error('Unencrypted account secret is not supported');
+  const parts = value.slice(PREFIX.length).split(':');
+  if (parts.length !== 2) throw new Error('Invalid encrypted account secret');
+  const iv = Uint8Array.from(atob(parts[0]), c => c.charCodeAt(0));
+  const encrypted = Uint8Array.from(atob(parts[1]), c => c.charCodeAt(0));
+  if (iv.length !== 12) throw new Error('Invalid encrypted account secret');
+  return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(`${userId}:${field}`) }, await keyFor(secret), encrypted));
+}

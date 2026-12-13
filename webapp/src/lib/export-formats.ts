@@ -3,6 +3,7 @@ import { strToU8, zipSync } from 'fflate';
 import { Uint8ArrayReader, Uint8ArrayWriter, ZipReader, ZipWriter, configure as configureZipJs } from '@zip.js/zip.js';
 import type { PreloginKdfConfig } from './api/auth';
 import { base64ToBytes, bytesToBase64, decryptBw, decryptStr, encryptBw, hkdfExpand, pbkdf2 } from './crypto';
+import { assertValidKdfConfig } from './kdf';
 import type { Cipher, Folder } from './types';
 
 configureZipJs({ useWebWorkers: false });
@@ -599,26 +600,27 @@ export async function buildAccountEncryptedBitwardenJsonString(args: BuildEncryp
 }
 
 async function derivePasswordProtectedKey(kdf: PreloginKdfConfig, password: string, saltB64: string): Promise<{ enc: Uint8Array; mac: Uint8Array }> {
-  const iterations = Math.max(1, normalizeNumber(kdf.kdfIterations, 600000));
-  const kdfType = normalizeNumber(kdf.kdfType, 0);
+  assertValidKdfConfig(kdf);
+  const iterations = kdf.kdfIterations;
+  const kdfType = kdf.kdfType;
   const saltTextBytes = new TextEncoder().encode(saltB64);
 
   let keyMaterial: Uint8Array;
   if (kdfType === 1) {
-    const memoryMiB = Math.max(16, normalizeNumber(kdf.kdfMemory, 64));
-    const parallelism = Math.max(1, normalizeNumber(kdf.kdfParallelism, 4));
-    const memoryKiB = Math.floor(memoryMiB * 1024);
+    const memoryKiB = kdf.kdfMemory! * 1024;
     const maxmem = memoryKiB * 1024 + 1024 * 1024;
     keyMaterial = await argon2idAsync(new TextEncoder().encode(password), saltTextBytes, {
-      t: Math.floor(iterations),
+      t: iterations,
       m: memoryKiB,
-      p: Math.floor(parallelism),
+      p: kdf.kdfParallelism!,
       dkLen: 32,
       maxmem,
       asyncTick: 10,
     });
-  } else {
+  } else if (kdfType === 0) {
     keyMaterial = await pbkdf2(password, saltTextBytes, iterations, 32);
+  } else {
+    throw new Error('Unsupported KDF type');
   }
 
   const enc = await hkdfExpand(keyMaterial, 'enc', 32);
@@ -637,19 +639,19 @@ export async function buildPasswordProtectedBitwardenJsonString(args: PasswordPr
   const validation = await encryptBw(new TextEncoder().encode(randomGuid()), key.enc, key.mac);
   const data = await encryptBw(new TextEncoder().encode(args.plaintextJson), key.enc, key.mac);
 
-  const kdfType = normalizeNumber(args.kdf.kdfType, 0);
+  const kdfType = args.kdf.kdfType;
   const out: Record<string, unknown> = {
     encrypted: true,
     passwordProtected: true,
     salt: saltB64,
     kdfType,
-    kdfIterations: Math.max(1, normalizeNumber(args.kdf.kdfIterations, 600000)),
+    kdfIterations: args.kdf.kdfIterations,
     encKeyValidation_DO_NOT_EDIT: validation,
     data,
   };
   if (kdfType === 1) {
-    out.kdfMemory = Math.max(16, normalizeNumber(args.kdf.kdfMemory, 64));
-    out.kdfParallelism = Math.max(1, normalizeNumber(args.kdf.kdfParallelism, 4));
+    out.kdfMemory = args.kdf.kdfMemory;
+    out.kdfParallelism = args.kdf.kdfParallelism;
   }
 
   return JSON.stringify(out, null, 2);

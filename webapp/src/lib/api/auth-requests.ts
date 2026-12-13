@@ -54,6 +54,7 @@ export async function respondToAuthRequest(
     key?: string | null;
     deviceIdentifier: string;
     requestApproved: boolean;
+    masterPasswordHash?: string;
   }
 ): Promise<AuthRequest> {
   const resp = await authedFetch(`/api/auth-requests/${encodeURIComponent(requestId)}`, {

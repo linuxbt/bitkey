@@ -134,7 +134,8 @@ test('banning a user rotates the security stamp and revokes remembered devices',
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ status: 'banned', masterPasswordHash: 'admin-verifier' }),
-  }), { JWT_SECRET } as unknown as Env, admin, target.id);
+  }), { JWT_SECRET, DB: { prepare: () => ({ bind: () => ({ first: async () => null }) }) },
+    NOTIFICATIONS_HUB: { idFromName: () => 'target', get: () => ({ fetch: async () => new Response() }) } } as unknown as Env, admin, target.id);
   assert.equal(response.status, 200);
   assert.equal(target.status, 'banned');
   assert.notEqual(target.securityStamp, 'stamp-before');
@@ -200,7 +201,7 @@ test('auth request responses require the exact access code', async (ctx) => {
   const record = {
     id: '11111111-1111-4111-8111-111111111111',
     userId: 'owner',
-    accessCode: 'correct-access-code',
+    accessCode: await (await import('../src/utils/api-key')).hashApiKey('correct-access-code'),
     creationDate: new Date().toISOString(),
     requestDeviceType: 9,
   } as AuthRequestRecord;

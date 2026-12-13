@@ -58,6 +58,42 @@ export async function putBlobObject(
   options: PutBlobOptions
 ): Promise<void> {
   const contentType = options.contentType || DEFAULT_CONTENT_TYPE;
+  if (!Number.isSafeInteger(options.size) || options.size < 0) throw new Error('Invalid blob size');
+  if (hasKvStorage(env) && !hasR2Storage(env) && options.size > KV_MAX_OBJECT_BYTES) {
+    throw new Error('KV object too large');
+  }
+  if (!hasR2Storage(env) && !hasKvStorage(env)) throw new Error('Attachment storage is not configured');
+
+  let copying: Promise<void> | undefined;
+  let bounded: ReadableStream | undefined;
+  if (value instanceof ReadableStream) {
+    // R2 needs a known-length stream; this also prevents lying about reserved capacity.
+    const stream = new FixedLengthStream(options.size);
+    bounded = stream.readable;
+    copying = value.pipeTo(stream.writable);
+    value = bounded;
+  } else {
+    const size = typeof value === 'string' ? new TextEncoder().encode(value).byteLength : value.byteLength;
+    if (size !== options.size) throw new Error('Blob size does not match reserved capacity');
+  }
+
+  try {
+    await Promise.all([copying, writeBlobObject(env, key, value, options, contentType)]);
+  } catch (error) {
+    await bounded?.cancel(error).catch(() => {});
+    // KV may commit a known-length prefix before a stream length error surfaces.
+    if (copying && hasKvStorage(env) && !hasR2Storage(env)) await env.ATTACHMENTS_KV.delete(key);
+    throw error;
+  }
+}
+
+async function writeBlobObject(
+  env: Env,
+  key: string,
+  value: string | ArrayBuffer | ArrayBufferView | ReadableStream,
+  options: PutBlobOptions,
+  contentType: string
+): Promise<void> {
 
   if (hasR2Storage(env)) {
     await env.ATTACHMENTS.put(key, value, {

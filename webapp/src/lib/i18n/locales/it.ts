@@ -1,6 +1,10 @@
 // Complete Italian locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const it: Record<string, string> = {
+  "txt_csv_formula_warning": "CSV conserva i valori originali. I fogli di calcolo possono eseguire come formule i valori che iniziano con =, +, - o @. Importa in un gestore di password o scegli JSON cifrato; non aprire il file in un foglio di calcolo.",
   "txt_kdf_settings": "Derivazione della chiave (KDF)",
+  "txt_offline_unlock_opt_in": "Abilita lo sblocco offline su questo dispositivo",
+  "txt_offline_unlock_opt_in_help": "Disattivato per impostazione predefinita. Salva localmente una chiave cifrata con la password; il furto dei dati del browser consente tentativi offline. Abilita solo su dispositivi attendibili e accedi di nuovo.",
+  "txt_api_key_shown_once": "Questa chiave viene mostrata una sola volta. Salvala ora. Per ottenerne una nuova, rigenerala; la precedente non funzionerà più.",
   "txt_kdf_algorithm": "Algoritmo di derivazione della chiave",
   "txt_kdf_iterations": "Iterazioni",
   "txt_kdf_memory": "Memoria (MiB)",

@@ -1,5 +1,6 @@
 import type { AuthRequestRecord, AuthRequestType, Env } from '../types';
 import { StorageService } from '../services/storage';
+import { AuthService } from '../services/auth';
 import { generateUUID } from '../utils/uuid';
 import { readAuthRequestDeviceInfo, readActingDeviceIdentifier } from '../utils/device';
 import { errorResponse, jsonResponse } from '../utils/response';
@@ -7,7 +8,7 @@ import { isAuthRequestExpired } from '../services/storage-auth-request-repo';
 import { notifyAuthRequestResponse, notifyUserAuthRequest } from '../durable/notifications-hub';
 import { RateLimitService, getClientIdentifier } from '../services/ratelimit';
 import { LIMITS } from '../config/limits';
-import { constantTimeEquals } from '../utils/api-key';
+import { verifyApiKey } from '../utils/api-key';
 
 const AUTH_REQUEST_TYPE_AUTHENTICATE_AND_UNLOCK = 0;
 const AUTH_REQUEST_TYPE_UNLOCK = 1;
@@ -31,11 +32,7 @@ function isSerializedEncString(value: unknown): value is string {
 }
 
 function getClientIp(request: Request): string | null {
-  return (
-    request.headers.get('CF-Connecting-IP') ||
-    request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
-    null
-  );
+  return request.headers.get('CF-Connecting-IP') || null;
 }
 
 function getCountryName(request: Request): string | null {
@@ -149,7 +146,7 @@ async function enforceAuthRequestCreateRateLimit(
   const encodedDevice = encodeURIComponent(deviceIdentifier || 'missing');
   const budgets = await Promise.all([
     rateLimit.consumeStrictBudget(`auth-request:ip:${clientIdentifier}`, limit),
-    rateLimit.consumeStrictBudget(`auth-request:email:${encodedEmail}`, limit),
+    rateLimit.consumeStrictBudgetWithWindow(`auth-request:email:${encodedEmail}`, limit, 10 * 60),
     rateLimit.consumeStrictBudget(`auth-request:device:${encodedDevice}`, limit),
   ]);
   const blocked = budgets.find((budget) => !budget.allowed);
@@ -170,7 +167,7 @@ function isSupportedAuthRequestType(value: number): value is AuthRequestType {
 }
 
 export async function handleCreateAuthRequest(request: Request, env: Env): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const body = await readJsonBody(request);
   if (!body) return errorResponse('Invalid request payload', 400);
 
@@ -234,7 +231,7 @@ export async function handleCreateAdminAuthRequest(
   userId: string,
   userEmail: string
 ): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const body = await readJsonBody(request);
   if (!body) return errorResponse('Invalid request payload', 400);
 
@@ -295,21 +292,21 @@ export async function handleCreateAdminAuthRequest(
 }
 
 export async function handleGetAuthRequest(request: Request, env: Env, userId: string, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const authRequest = await storage.getAuthRequestByIdForUser(id, userId);
   if (!authRequest || authRequest.userId !== userId) return errorResponse('Not found', 404);
   return jsonResponse(toAuthRequestResponse(request, authRequest));
 }
 
 export async function handleGetAuthRequestResponse(request: Request, env: Env, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const url = new URL(request.url);
   const accessCode = normalizeText(url.searchParams.get('code'), 25);
   const authRequest = await storage.getAuthRequestById(id);
   if (
     !authRequest ||
     !accessCode ||
-    !constantTimeEquals(String(authRequest.accessCode || ''), accessCode) ||
+    !await verifyApiKey(accessCode, authRequest.accessCode) ||
     isAuthRequestExpired(authRequest)
   ) {
     return errorResponse('Not found', 404);
@@ -318,13 +315,13 @@ export async function handleGetAuthRequestResponse(request: Request, env: Env, i
 }
 
 export async function handleListAuthRequests(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const authRequests = await storage.listAuthRequestsByUserId(userId);
   return jsonResponse(listResponse(authRequests.map((authRequest) => toAuthRequestResponse(request, authRequest))));
 }
 
 export async function handleListPendingAuthRequests(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   await storage.pruneExpiredAuthRequests();
   const authRequests = await storage.listPendingAuthRequestsByUserId(userId);
   const rows = await Promise.all(authRequests.map(async (authRequest) => {
@@ -335,7 +332,7 @@ export async function handleListPendingAuthRequests(request: Request, env: Env, 
 }
 
 export async function handleUpdateAuthRequest(request: Request, env: Env, userId: string, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const body = await readJsonBody(request);
   if (!body) return errorResponse('Invalid request payload', 400);
 
@@ -366,12 +363,24 @@ export async function handleUpdateAuthRequest(request: Request, env: Env, userId
   if (approved && !isSerializedEncString(key)) {
     return errorResponse('Encrypted key is not a valid encrypted string.', 400);
   }
+  let expectedSecurityStamp: string | undefined;
+  if (approved) {
+    const masterPasswordHash = normalizeText(readBodyValue(body, ['masterPasswordHash', 'MasterPasswordHash']), 1024);
+    if (!masterPasswordHash) return errorResponse('masterPasswordHash is required to approve the request.', 400);
+    const user = await storage.getUserById(userId);
+    if (!user || user.status !== 'active') return errorResponse('User not found', 404);
+    if (!await new AuthService(env).verifyPassword(masterPasswordHash, user.masterPasswordHash, user.email, user.id)) {
+      return errorResponse('Invalid password', 400);
+    }
+    expectedSecurityStamp = user.securityStamp;
+  }
 
   const updated = await storage.updateAuthRequestResponse(id, userId, {
     approved,
     responseDeviceIdentifier,
     key,
     masterPasswordHash: null,
+    expectedSecurityStamp,
   });
   if (!updated) return errorResponse('Auth request has already been answered.', 409);
   const updatedRequest = await storage.getAuthRequestByIdForUser(id, userId);

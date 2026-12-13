@@ -206,5 +206,5 @@ export async function writeAuditEvent(storage: StorageService, event: AuditEvent
 }
 
 export async function safeWriteAuditEvent(env: Env, event: AuditEventInput): Promise<void> {
-  await writeAuditEvent(new StorageService(env.DB), event);
+  await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), event);
 }

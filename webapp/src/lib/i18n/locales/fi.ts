@@ -1,6 +1,10 @@
 // Complete Finnish locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const fi: Record<string, string> = {
+  "txt_csv_formula_warning": "CSV säilyttää alkuperäiset arvot. Taulukkolaskenta voi suorittaa merkeillä =, +, - tai @ alkavat arvot kaavoina. Tuo tiedosto salasananhallintaan tai valitse salattu JSON; älä avaa sitä laskentataulukkona.",
   "txt_kdf_settings": "Avaimen johtaminen (KDF)",
+  "txt_offline_unlock_opt_in": "Ota offline-avaus käyttöön tällä laitteella",
+  "txt_offline_unlock_opt_in_help": "Oletuksena pois käytöstä. Tallentaa salasanalla salatun holviavaimen paikallisesti. Varastetut selaintiedot mahdollistavat salasanan offline-arvailun. Käytä vain luotetulla laitteella ja kirjaudu uudelleen.",
+  "txt_api_key_shown_once": "Avain näytetään vain kerran. Tallenna se nyt. Luo myöhemmin tarvittaessa uusi avain; vanha avain lakkaa toimimasta.",
   "txt_kdf_algorithm": "Avaimen johtamisalgoritmi",
   "txt_kdf_iterations": "Toistojen määrä",
   "txt_kdf_memory": "Muisti (MiB)",

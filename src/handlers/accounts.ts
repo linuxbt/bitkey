@@ -7,12 +7,12 @@ import { jsonResponse, errorResponse } from '../utils/response';
 import { generateUUID } from '../utils/uuid';
 import { validateKdfConfig } from '../../shared/kdf';
 import { LIMITS } from '../config/limits';
-import { constantTimeEquals, isStoredApiKeyHash } from '../utils/api-key';
+import { constantTimeEquals, hashApiKey } from '../utils/api-key';
 import { findMatchingTotpCounter, isTotpEnabled } from '../utils/totp';
 import { createRecoveryCode, recoveryCodeEquals } from '../utils/recovery-code';
 import { buildAccountKeys } from '../utils/user-decryption';
 import { buildProfileResponse } from '../utils/profile-response';
-import { isYubiKeyEnabled, isYubiKeyPublicId, requestYubicoApiCredentials, verifyYubicoOtp, yubiKeyPublicIdFromOtp } from '../utils/yubico-otp';
+import { isYubiKeyEnabled, isYubiKeyPublicId, requestYubicoApiCredentials, verifyYubicoOtp, yubiKeyPublicIdFromOtp, userYubiKeyPublicIds } from '../utils/yubico-otp';
 import {
   getYubicoCredentials,
   initializeYubicoCredentialsOnce,
@@ -251,7 +251,7 @@ function keysResponse(user: User): Record<string, unknown> {
 // - First user becomes admin.
 // - Any subsequent user must provide a valid inviteCode.
 export async function handleRegister(request: Request, env: Env): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   const unsafe = jwtSecretUnsafeReason(env);
   if (unsafe) {
@@ -346,9 +346,8 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     yubikeyKey4: null,
     yubikeyKey5: null,
     yubikeyNfc: false,
-    // Bitwarden creates a readable personal API key with the account. It is
-    // returned only after fresh user verification and is excluded from backups.
-    apiKey: randomStringAlphanum(LIMITS.auth.clientSecretLength),
+    // Generate an API key only on an explicit, freshly verified request.
+    apiKey: null,
     createdAt: now,
     updatedAt: now,
   };
@@ -419,7 +418,7 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
 
 // POST /api/accounts/password-hint
 export async function handleGetPasswordHint(request: Request, env: Env): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const clientIdentifier = getClientIdentifier(request);
   if (!clientIdentifier) {
     return errorResponse('Client IP is required', 403);
@@ -495,7 +494,7 @@ export async function handleGetPasswordHint(request: Request, env: Env): Promise
 // GET /api/accounts/profile
 export async function handleGetProfile(request: Request, env: Env, userId: string): Promise<Response> {
   void request;
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
   const hasTwoFactorPasskey = await storage.countAccountPasskeyCredentialsByUserId(userId, 'twoFactor') > 0;
@@ -504,7 +503,7 @@ export async function handleGetProfile(request: Request, env: Env, userId: strin
 
 // PUT /api/accounts/profile
 export async function handleUpdateProfile(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
   if (user.status !== 'active') return errorResponse('Account is disabled', 403);
@@ -549,7 +548,7 @@ export async function handleUpdateProfile(request: Request, env: Env, userId: st
 // clear feedback that the feature is unavailable rather than silently ignoring
 // the user's preference.
 export async function handleSetVerifyDevices(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
@@ -574,7 +573,7 @@ export async function handleSetVerifyDevices(request: Request, env: Env, userId:
 // GET /api/accounts/keys
 export async function handleGetKeys(request: Request, env: Env, userId: string): Promise<Response> {
   void request;
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const user = await storage.getUserById(userId);
 
   if (!user) {
@@ -586,7 +585,7 @@ export async function handleGetKeys(request: Request, env: Env, userId: string):
 
 // POST /api/accounts/keys
 export async function handleSetKeys(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
 
@@ -681,7 +680,7 @@ export async function handleChangeKdf(request: Request, env: Env, userId: string
       typeof body.key !== 'string' || !/^2\.[A-Za-z0-9+/]{22}==\|[A-Za-z0-9+/]{107}=\|[A-Za-z0-9+/]{43}=$/.test(body.key)) {
     return errorResponse('Current hash, new hash and encrypted user key are required', 400);
   }
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
   if (hasAuthentication && isRecord(body.authenticationData) && isRecord(body.unlockData)) {
@@ -699,7 +698,7 @@ export async function handleChangeKdf(request: Request, env: Env, userId: string
   const verifier = await auth.hashPasswordServer(body.newMasterPasswordHash);
   // D1 batch atomically replaces the wrapped key/KDF and revokes sessions.
   const results = await env.DB.batch([
-    env.DB.prepare('UPDATE users SET kdf_type = ?, kdf_iterations = ?, kdf_memory = ?, kdf_parallelism = ?, master_password_hash = ?, key = ?, security_stamp = ?, updated_at = ? WHERE id = ? AND security_stamp = ? AND master_password_hash = ? AND key = ?')
+    env.DB.prepare('UPDATE users SET kdf_type = ?, kdf_iterations = ?, kdf_memory = ?, kdf_parallelism = ?, master_password_hash = ?, key = ?, security_stamp = ?, updated_at = ?, api_key = NULL WHERE id = ? AND security_stamp = ? AND master_password_hash = ? AND key = ?')
       .bind(config.kdfType, config.kdfIterations, config.kdfType === 1 ? config.kdfMemory : null,
         config.kdfType === 1 ? config.kdfParallelism : null, verifier, body.key, stamp, new Date().toISOString(),
         user.id, user.securityStamp, user.masterPasswordHash, user.key),
@@ -716,7 +715,7 @@ export async function handleChangeKdf(request: Request, env: Env, userId: string
 
 // POST/PUT /api/accounts/password
 export async function handleChangePassword(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
@@ -846,6 +845,7 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
     user.masterPasswordHint = nextMasterPasswordHint ?? null;
   }
   user.securityStamp = generateUUID();
+  user.apiKey = null;
   user.updatedAt = new Date().toISOString();
   await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(user.id);
@@ -867,7 +867,7 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
 // GET /api/accounts/totp
 export async function handleGetTotpStatus(request: Request, env: Env, userId: string): Promise<Response> {
   void request;
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
 
@@ -946,7 +946,7 @@ async function yubiKeySettingsResponse(storage: StorageService, env: Env, user: 
 // GET /api/two-factor
 export async function handleGetTwoFactorProviders(request: Request, env: Env, userId: string): Promise<Response> {
   void request;
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
 
@@ -965,7 +965,7 @@ export async function handleGetTwoFactorProviders(request: Request, env: Env, us
 
 // POST /api/two-factor/get-authenticator
 export async function handleGetTwoFactorAuthenticator(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
@@ -988,7 +988,7 @@ export async function handleGetTwoFactorAuthenticator(request: Request, env: Env
 
 // POST /api/two-factor/get-yubikey
 export async function handleGetTwoFactorYubiKey(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
@@ -1010,7 +1010,7 @@ export async function handleGetTwoFactorYubiKey(request: Request, env: Env, user
 // POST /api/two-factor/get-device-verification-settings
 export async function handleGetDeviceVerificationSettings(request: Request, env: Env, userId: string): Promise<Response> {
   void request;
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
   return jsonResponse(deviceVerificationSettingsResponse(user));
@@ -1020,7 +1020,7 @@ export async function handleGetDeviceVerificationSettings(request: Request, env:
 // New-device verification is not supported (no email delivery channel).
 // Reject any attempt to enable it; always return disabled state.
 export async function handlePutDeviceVerificationSettings(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
 
@@ -1059,7 +1059,7 @@ export async function handlePutDeviceVerificationSettings(request: Request, env:
 
 // PUT/POST /api/two-factor/authenticator
 export async function handlePutTwoFactorAuthenticator(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
 
@@ -1086,6 +1086,8 @@ export async function handlePutTwoFactorAuthenticator(request: Request, env: Env
   }
 
   user.totpSecret = key;
+  user.securityStamp = generateUUID();
+  user.apiKey = null;
   if (!user.totpRecoveryCode) {
     user.totpRecoveryCode = createRecoveryCode();
   }
@@ -1109,7 +1111,7 @@ export async function handlePutTwoFactorAuthenticator(request: Request, env: Env
 
 // PUT/POST /api/two-factor/yubikey
 export async function handlePutTwoFactorYubiKey(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
@@ -1144,10 +1146,14 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
     const publicId = yubiKeyPublicIdFromOtp(trimmed);
     if (!publicId) return errorResponse('Invalid YubiKey OTP.', 400);
     if (isYubiKeyPublicId(trimmed)) {
+      if (!userYubiKeyPublicIds(user).includes(publicId)) {
+        return errorResponse('A full YubiKey OTP is required to register a new key.', 400);
+      }
       publicIds.push(publicId);
       continue;
     }
     if (!credentials) {
+      if (user.role !== 'admin') return errorResponse('An administrator must configure Yubico validation credentials.', 403);
       const initialized = await initializeYubicoCredentialsOnce(env.DB, user.email, trimmed);
       if (!initialized) return errorResponse('Unable to initialize Yubico validation credentials.', 400);
       credentials = initialized.credentials;
@@ -1166,6 +1172,8 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
   user.yubikeyKey4 = publicIds[3] ?? null;
   user.yubikeyKey5 = publicIds[4] ?? null;
   user.yubikeyNfc = !!(body.nfc ?? body.Nfc);
+  user.securityStamp = generateUUID();
+  user.apiKey = null;
   if (!user.totpRecoveryCode) {
     user.totpRecoveryCode = createRecoveryCode();
   }
@@ -1189,7 +1197,7 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
 
 // PUT/POST /api/two-factor/yubikey/config
 export async function handlePutTwoFactorYubiKeyConfig(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
@@ -1226,10 +1234,11 @@ export async function handlePutTwoFactorYubiKeyConfig(request: Request, env: Env
 
 // POST /api/two-factor/yubikey/bootstrap
 export async function handleBootstrapTwoFactorYubiKeyConfig(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
+  if (user.role !== 'admin' || user.status !== 'active') return errorResponse('Forbidden', 403);
 
   let body: Record<string, unknown>;
   try {
@@ -1244,36 +1253,15 @@ export async function handleBootstrapTwoFactorYubiKeyConfig(request: Request, en
 
   const otp = readBodyString(body, ['otp', 'OTP', 'token', 'Token']).trim();
   if (!yubiKeyPublicIdFromOtp(otp)) return errorResponse('Invalid YubiKey OTP.', 400);
-  const existing = await getYubicoCredentials(env.DB);
-  if (user.role !== 'admin' && existing) {
-    return errorResponse('Yubico validation credentials are already configured.', 403);
+  const credentials = await requestYubicoApiCredentials(user.email, otp);
+  if (!credentials?.clientId || !credentials.secretKey) {
+    return errorResponse('Unable to initialize Yubico validation credentials.', 400);
   }
-
-  let credentials;
-  if (user.role === 'admin') {
-    credentials = await requestYubicoApiCredentials(user.email, otp);
-    if (!credentials?.clientId || !credentials.secretKey) {
-      return errorResponse('Unable to initialize Yubico validation credentials.', 400);
-    }
-    await replaceYubicoCredentials(env.DB, credentials);
-  } else {
-    const initialized = await initializeYubicoCredentialsOnce(env.DB, user.email, otp);
-    if (!initialized?.created) {
-      return errorResponse(
-        initialized?.credentials
-          ? 'Yubico validation credentials are already configured.'
-          : 'Unable to initialize Yubico validation credentials.',
-        initialized?.credentials ? 403 : 400
-      );
-    }
-    credentials = initialized.credentials;
-  }
+  await replaceYubicoCredentials(env.DB, credentials);
 
   await writeAuditEvent(storage, {
     actorUserId: user.id,
-    action: user.role === 'admin'
-      ? 'system.yubico.credentials.reconfigure'
-      : 'system.yubico.credentials.initialize',
+    action: 'system.yubico.credentials.reconfigure',
     category: 'security',
     level: 'security',
     targetType: 'system',
@@ -1286,7 +1274,7 @@ export async function handleBootstrapTwoFactorYubiKeyConfig(request: Request, en
 
 // DELETE /api/two-factor/authenticator and PUT/POST /api/two-factor/disable
 export async function handleDisableTwoFactorProvider(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
@@ -1323,6 +1311,8 @@ export async function handleDisableTwoFactorProvider(request: Request, env: Env,
       await storage.deleteAccountPasskeyCredential(user.id, credential.id, 'twoFactor');
     }
   }
+  user.securityStamp = generateUUID();
+  user.apiKey = null;
   user.updatedAt = new Date().toISOString();
   await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(user.id);
@@ -1349,7 +1339,7 @@ export async function handleDisableTwoFactorProvider(request: Request, env: Env,
 // enable: { enabled: true, secret: "...", token: "123456", masterPasswordHash?: "...", userVerificationToken?: "..." }
 // disable: { enabled: false, masterPasswordHash: "..." }
 export async function handleSetTotpStatus(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
@@ -1392,6 +1382,8 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
       return errorResponse('Invalid TOTP token', 400);
     }
     user.totpSecret = normalizedSecret;
+    user.securityStamp = generateUUID();
+    user.apiKey = null;
     if (!user.totpRecoveryCode) {
       user.totpRecoveryCode = createRecoveryCode();
     }
@@ -1420,6 +1412,8 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
     if (!valid) return errorResponse('Invalid password', 400);
 
     user.totpSecret = null;
+    user.securityStamp = generateUUID();
+    user.apiKey = null;
     user.updatedAt = new Date().toISOString();
     await storage.saveUser(user);
     await storage.deleteRefreshTokensByUserId(user.id);
@@ -1442,7 +1436,7 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
 
 // POST /api/accounts/totp/recovery-code
 export async function handleGetTotpRecoveryCode(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
@@ -1482,7 +1476,7 @@ export async function handleGetTotpRecoveryCode(request: Request, env: Env, user
 // POST /identity/accounts/recover-2fa
 // Disable TOTP by recovery code + password, then rotate recovery code.
 export async function handleRecoverTwoFactor(request: Request, env: Env): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const auth = new AuthService(env);
   const rateLimit = new RateLimitService(env.DB);
 
@@ -1526,7 +1520,9 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
     return errorResponse('Invalid credentials or recovery code', 400);
   }
 
-  const validPassword = await auth.verifyPassword(masterPasswordHash, user.masterPasswordHash, user.email, user.id);
+  // Public recovery attempts use the IP budget above, not the signed-in user's
+  // sensitive-operation budget, which an unauthenticated caller could exhaust.
+  const validPassword = await auth.verifyPassword(masterPasswordHash, user.masterPasswordHash, user.email);
   if (!validPassword) {
     await rateLimit.recordFailedLogin(recoverLimitKey);
     return errorResponse('Invalid credentials or recovery code', 400);
@@ -1550,12 +1546,13 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
   }
   user.totpRecoveryCode = createRecoveryCode();
   user.securityStamp = generateUUID();
+  user.apiKey = null;
   user.updatedAt = new Date().toISOString();
   await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(user.id);
   await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
   AuthService.invalidateUserCache(user.id);
-  await rateLimit.clearLoginAttempts(recoverLimitKey);
+  await rateLimit.clearLoginAttempts(recoverLimitKey, recoverAttemptCheck.reservationKey);
   await safeWriteAuditEvent(env, {
     actorUserId: user.id,
     action: 'account.totp.recover',
@@ -1577,7 +1574,7 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
 // GET /api/accounts/revision-date
 export async function handleGetRevisionDate(request: Request, env: Env, userId: string): Promise<Response> {
   void request;
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const revisionDate = await storage.getRevisionDate(userId);
 
   // Return as milliseconds timestamp (Bitwarden format)
@@ -1605,7 +1602,7 @@ export async function handleSetUserKeyId(request: Request, env: Env, userId: str
     return errorResponse('userKeyId must be a 32-character lowercase hex string', 400);
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
   if (user.userKeyId === userKeyId) return new Response(null, { status: 200 });
@@ -1627,7 +1624,7 @@ export async function handleSetUserKeyId(request: Request, env: Env, userId: str
 
 // POST /api/accounts/verify-password
 export async function handleVerifyPassword(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
 
@@ -1668,7 +1665,7 @@ export async function handleRotateApiKey(request: Request, env: Env, userId: str
 }
 
 async function apiKey(request: Request, env: Env, userId: string, rotate: boolean): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
@@ -1691,18 +1688,18 @@ async function apiKey(request: Request, env: Env, userId: string, rotate: boolea
   const valid = await auth.verifyPassword(currentHash, user.masterPasswordHash, user.email, user.id);
   if (!valid) return errorResponse('Invalid password', 400);
 
-  if (!rotate && isStoredApiKeyHash(user.apiKey)) {
-    return errorResponse(
-      'This API key was created by an older NodeWarden version and cannot be displayed. Rotate it once to use the Bitwarden-compatible readable format.',
-      409
-    );
-  }
-
   let auditAction = 'account.api_key.view';
+  let generatedKey: string | null = null;
   if (rotate || !user.apiKey) {
-    user.apiKey = randomStringAlphanum(LIMITS.auth.clientSecretLength);
+    generatedKey = randomStringAlphanum(LIMITS.auth.clientSecretLength);
+    user.apiKey = await hashApiKey(generatedKey);
+    if (rotate) user.securityStamp = generateUUID();
     user.updatedAt = new Date().toISOString();
     await storage.saveUser(user);
+    if (rotate) {
+      await storage.deleteRefreshTokensByUserId(user.id);
+      await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
+    }
     AuthService.invalidateUserCache(user.id);
     auditAction = rotate ? 'account.api_key.rotate' : 'account.api_key.create';
   }
@@ -1717,7 +1714,8 @@ async function apiKey(request: Request, env: Env, userId: string, rotate: boolea
   });
 
   return jsonResponse({
-    apiKey: user.apiKey,
+    apiKey: generatedKey,
+    hasApiKey: !!user.apiKey,
     revisionDate: user.updatedAt,
     object: 'apiKey',
   });

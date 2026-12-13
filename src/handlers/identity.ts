@@ -352,7 +352,7 @@ async function recordFailedTwoFactorAndBuildResponse(
 
 // POST /identity/connect/token
 export async function handleToken(request: Request, env: Env): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const auth = new AuthService(env);
   const rateLimit = new RateLimitService(env.DB);
 
@@ -442,7 +442,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         !authRequest.authenticationDate &&
         !isAuthRequestExpired(authRequest) &&
         !!authRequest.key &&
-        constantTimeEquals(authRequest.accessCode, passwordHash)
+        await verifyApiKey(passwordHash, authRequest.accessCode)
       );
       if (valid) {
         validatedAuthRequestId = authRequest!.id;
@@ -490,6 +490,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       // Upstream-compatible behavior: if 2FA is required and either provider or token is missing,
       // respond with a 2FA challenge payload.
       if (!hasProvider || !hasToken) {
+        await rateLimit.refundLoginReservation(loginCheck.reservationKey);
         return await twoFactorRequiredResponse(request, env, storage, user, 'Two factor required.');
       }
 
@@ -527,6 +528,9 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         let credentials = await getYubicoCredentials(env.DB);
         let initializedWithCurrentOtp = false;
         if (!credentials) {
+          if (user.role !== 'admin') {
+            return recordFailedTwoFactorAndBuildResponse(rateLimit, loginIdentifier);
+          }
           const initialized = await initializeYubicoCredentialsOnce(env.DB, user.email, normalizedTwoFactorToken);
           if (!initialized) {
             return recordFailedTwoFactorAndBuildResponse(rateLimit, loginIdentifier);
@@ -571,6 +575,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
           await storage.deleteAccountPasskeyCredential(user.id, credential.id, 'twoFactor');
         }
         user.totpRecoveryCode = createRecoveryCode();
+        user.apiKey = null;
         user.securityStamp = generateUUID();
         user.updatedAt = new Date().toISOString();
         await storage.saveUser(user);
@@ -595,6 +600,10 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       }
     }
 
+    if (validatedAuthRequestId && !(await storage.markAuthRequestAuthenticated(validatedAuthRequestId))) {
+      return identityErrorResponse('Login request was already used or expired', 'invalid_grant', 400);
+    }
+
     if (!normalizedAuthRequestId) {
       await auth.upgradePasswordVerifier(user, passwordHash);
     }
@@ -606,10 +615,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     }
 
     // Successful login - clear failed attempts
-    await rateLimit.clearLoginAttempts(loginIdentifier);
-    if (validatedAuthRequestId) {
-      await storage.markAuthRequestAuthenticated(validatedAuthRequestId);
-    }
+    await rateLimit.clearLoginAttempts(loginIdentifier, loginCheck.reservationKey);
 
     const accessToken = await auth.generateAccessToken(user, deviceSession);
     const refreshToken = await auth.generateRefreshToken(user, deviceSession, resolveRefreshClientType(request, body));
@@ -721,7 +727,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       await persistIdentityDevicePushToken(env, storage, user.id, deviceSession, deviceInfo.deviceType, body);
     }
 
-    await rateLimit.clearLoginAttempts(loginIdentifier);
+    await rateLimit.clearLoginAttempts(loginIdentifier, loginCheck.reservationKey);
 
     const accessToken = await auth.generateAccessToken(user, deviceSession);
     const refreshToken = await auth.generateRefreshToken(user, deviceSession, resolveRefreshClientType(request, body));
@@ -847,7 +853,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     }
 
     // Successful login - clear failed attempts
-    await rateLimit.clearLoginAttempts(loginIdentifier);
+    await rateLimit.clearLoginAttempts(loginIdentifier, loginCheck.reservationKey);
 
     const accessToken = await auth.generateAccessToken(user, deviceSession);
     const refreshToken = await auth.generateRefreshToken(user, deviceSession, resolveRefreshClientType(request, body));
@@ -926,7 +932,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     const passwordHashB64 = String(
       body.password_hash_b64 || body.passwordHashB64 || body.passwordHash || body.password_hash || ''
     ).trim() || null;
-    const password = String(body.password || '').trim() || null;
+    const password = typeof body.password === 'string' && body.password.length ? body.password : null;
 
     const result = await issueSendAccessToken(
       env,
@@ -1085,7 +1091,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
 
 // POST /identity/accounts/prelogin
 export async function handlePrelogin(request: Request, env: Env): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: { email?: string };
   try {
@@ -1116,7 +1122,7 @@ export async function handlePrelogin(request: Request, env: Env): Promise<Respon
 // Best-effort OAuth token revocation endpoint.
 // RFC 7009 allows returning 200 even if token is unknown.
 export async function handleRevocation(request: Request, env: Env): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   let body: Record<string, string>;
   const contentType = request.headers.get('content-type') || '';
   try {

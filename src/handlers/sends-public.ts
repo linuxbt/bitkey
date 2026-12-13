@@ -44,7 +44,7 @@ function contentDispositionAttachment(fileName: string | null | undefined): stri
 }
 
 export async function handleAccessSend(request: Request, env: Env, accessId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const sendId = fromAccessId(accessId);
   if (!sendId) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
@@ -64,6 +64,7 @@ export async function handleAccessSend(request: Request, env: Env, accessId: str
 
   let sendPasswordLimitIpKey: string | null = null;
   let sendPasswordRateLimit: RateLimitService | null = null;
+  let sendPasswordReservationKey: string | undefined;
   if (send.passwordHash) {
     const clientIdentifier = getClientIdentifier(request);
     if (!clientIdentifier) {
@@ -72,6 +73,7 @@ export async function handleAccessSend(request: Request, env: Env, accessId: str
     sendPasswordLimitIpKey = sendPasswordLimitKey(clientIdentifier, send.id);
     sendPasswordRateLimit = new RateLimitService(env.DB);
     const sendPasswordCheck = await sendPasswordRateLimit.checkLoginAttempt(sendPasswordLimitIpKey);
+    sendPasswordReservationKey = sendPasswordCheck.reservationKey;
     if (!sendPasswordCheck.allowed) {
       return sendPasswordLockedErrorResponse(sendPasswordCheck.retryAfterSeconds || 60);
     }
@@ -89,7 +91,7 @@ export async function handleAccessSend(request: Request, env: Env, accessId: str
   }
 
   if (send.passwordHash && sendPasswordRateLimit && sendPasswordLimitIpKey) {
-    await sendPasswordRateLimit.clearLoginAttempts(sendPasswordLimitIpKey);
+    await sendPasswordRateLimit.clearLoginAttempts(sendPasswordLimitIpKey, sendPasswordReservationKey);
   }
 
   if (send.type === SendType.Text) {
@@ -117,7 +119,7 @@ export async function handleAccessSendFile(
   if (!safeSecret.ok) return safeSecret.response;
   const { secret } = safeSecret;
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await resolveSendFromIdOrAccessId(storage, idOrAccessId);
   if (!send || !isSendAvailable(send) || send.type !== SendType.File) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
@@ -138,6 +140,7 @@ export async function handleAccessSendFile(
 
   let sendPasswordLimitIpKey: string | null = null;
   let sendPasswordRateLimit: RateLimitService | null = null;
+  let sendPasswordReservationKey: string | undefined;
   if (send.passwordHash) {
     const clientIdentifier = getClientIdentifier(request);
     if (!clientIdentifier) {
@@ -146,6 +149,7 @@ export async function handleAccessSendFile(
     sendPasswordLimitIpKey = sendPasswordLimitKey(clientIdentifier, send.id);
     sendPasswordRateLimit = new RateLimitService(env.DB);
     const sendPasswordCheck = await sendPasswordRateLimit.checkLoginAttempt(sendPasswordLimitIpKey);
+    sendPasswordReservationKey = sendPasswordCheck.reservationKey;
     if (!sendPasswordCheck.allowed) {
       return sendPasswordLockedErrorResponse(sendPasswordCheck.retryAfterSeconds || 60);
     }
@@ -163,7 +167,7 @@ export async function handleAccessSendFile(
   }
 
   if (send.passwordHash && sendPasswordRateLimit && sendPasswordLimitIpKey) {
-    await sendPasswordRateLimit.clearLoginAttempts(sendPasswordLimitIpKey);
+    await sendPasswordRateLimit.clearLoginAttempts(sendPasswordLimitIpKey, sendPasswordReservationKey);
   }
 
   const updated = await storage.incrementSendAccessCount(send.id);
@@ -200,7 +204,7 @@ export async function handleAccessSendV2(request: Request, env: Env): Promise<Re
     return errorResponse('Unauthorized', 401);
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSend(claims.sub);
   if (!send || !isSendAvailable(send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
@@ -236,7 +240,7 @@ export async function handleAccessSendFileV2(request: Request, env: Env, fileId:
     return errorResponse('Unauthorized', 401);
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSend(claims.sub);
   if (!send || !isSendAvailable(send) || send.type !== SendType.File) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
@@ -292,7 +296,7 @@ export async function handleDownloadSendFile(
     return errorResponse('Token mismatch', 401);
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSend(sendId);
   if (!send || !isSendAvailable(send) || send.type !== SendType.File) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
@@ -339,7 +343,7 @@ export async function issueSendAccessToken(
     return { error: jwt.response };
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await resolveSendFromIdOrAccessId(storage, sendIdOrAccessId);
 
   if (!send || !isSendAvailable(send)) {
@@ -381,8 +385,10 @@ export async function issueSendAccessToken(
     rateLimit && clientIdentifier ? sendPasswordLimitKey(clientIdentifier, send.id) : null;
 
   if (send.passwordHash) {
+    let sendPasswordReservationKey: string | undefined;
     if (rateLimit && sendPasswordLimitIpKey) {
       const sendPasswordCheck = await rateLimit.checkLoginAttempt(sendPasswordLimitIpKey);
+      sendPasswordReservationKey = sendPasswordCheck.reservationKey;
       if (!sendPasswordCheck.allowed) {
         return {
           error: sendPasswordLockedOAuthResponse(sendPasswordCheck.retryAfterSeconds || 60),
@@ -423,7 +429,7 @@ export async function issueSendAccessToken(
     }
 
     if (rateLimit && sendPasswordLimitIpKey) {
-      await rateLimit.clearLoginAttempts(sendPasswordLimitIpKey);
+      await rateLimit.clearLoginAttempts(sendPasswordLimitIpKey, sendPasswordReservationKey);
     }
   }
 

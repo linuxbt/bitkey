@@ -191,6 +191,7 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
             masterPasswordHash: derived.hash,
           });
           onNotify('success', t('txt_totp_enabled'));
+          onLogoutNow();
         } catch (error) {
           onNotify('error', error instanceof Error ? error.message : t('txt_enable_totp_failed'));
           throw error;
@@ -207,8 +208,8 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
           const derived = await deriveLoginHash(profile.email, disableTotpPassword, defaultKdfIterations);
           await setTotp(authedFetch, { enabled: false, masterPasswordHash: derived.hash });
           clearDisableTotpDialog();
-          await refetchTwoFactorStatus();
           onNotify('success', t('txt_totp_disabled'));
+          onLogoutNow();
         } catch (error) {
           onNotify('error', error instanceof Error ? error.message : t('txt_disable_totp_failed'));
         }
@@ -228,8 +229,8 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
         if (!normalized) throw new Error(t('txt_master_password_is_required'));
         const derived = await deriveLoginHash(profile.email, normalized, defaultKdfIterations);
         const settings = await saveYubiKeyOtpSettings(authedFetch, { keys, nfc, masterPasswordHash: derived.hash });
-        await refetchTwoFactorStatus();
         onNotify('success', t('txt_yubikeys_updated'));
+        onLogoutNow();
         return settings;
       },
 
@@ -268,8 +269,8 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
         if (!normalized) throw new Error(t('txt_master_password_is_required'));
         const derived = await deriveLoginHash(profile.email, normalized, defaultKdfIterations);
         await disableYubiKeyOtp(authedFetch, derived.hash);
-        await refetchTwoFactorStatus();
         onNotify('success', t('txt_yubikey_disabled'));
+        onLogoutNow();
       },
 
       async getTwoFactorPasskeySettings(masterPassword: string): Promise<TwoFactorPasskeySettings> {
@@ -293,8 +294,8 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
           masterPasswordHash: derived.hash,
           deviceResponse,
         });
-        await refetchTwoFactorStatus();
         onNotify('success', t('txt_two_step_passkey_added'));
+        onLogoutNow();
         return settings;
       },
 
@@ -304,8 +305,8 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
         if (!normalized) throw new Error(t('txt_master_password_is_required'));
         const derived = await deriveLoginHash(profile.email, normalized, defaultKdfIterations);
         const settings = await deleteTwoFactorPasskeyApi(authedFetch, { id, masterPasswordHash: derived.hash });
-        await refetchTwoFactorStatus();
         onNotify('success', t('txt_two_step_passkey_removed'));
+        onLogoutNow();
         return settings;
       },
 
@@ -315,8 +316,8 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
         if (!normalized) throw new Error(t('txt_master_password_is_required'));
         const derived = await deriveLoginHash(profile.email, normalized, defaultKdfIterations);
         await disableTwoFactorPasskeysApi(authedFetch, derived.hash);
-        await refetchTwoFactorStatus();
         onNotify('success', t('txt_two_step_passkeys_disabled'));
+        onLogoutNow();
       },
 
       async getRecoveryCode(masterPassword: string): Promise<string> {
@@ -329,13 +330,13 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
         return code;
       },
 
-      async getApiKey(masterPassword: string): Promise<string> {
+      async getApiKey(masterPassword: string): Promise<string | null> {
         if (!profile) throw new Error(t('txt_profile_unavailable'));
         const normalized = String(masterPassword || '');
         if (!normalized) throw new Error(t('txt_master_password_is_required'));
         const derived = await deriveLoginHash(profile.email, normalized, defaultKdfIterations);
         const key = await getApiKey(authedFetch, derived.hash);
-        if (!key) throw new Error(t('txt_api_key_is_empty'));
+        if (key === '') throw new Error(t('txt_api_key_is_empty'));
         return key;
       },
 
@@ -475,11 +476,14 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
           title: t('txt_trust_device_permanently'),
           message: t('txt_trust_device_permanently_for_name', { name: device.name }),
           danger: false,
-          onConfirm: () => {
+          requireMasterPassword: true,
+          onConfirm: (masterPassword) => {
             onSetConfirm(null);
             void (async () => {
               try {
-                await trustAuthorizedDevicePermanently(authedFetch, device.identifier);
+                if (!profile || !masterPassword) throw new Error(t('txt_master_password_is_required'));
+                const derived = await deriveLoginHash(profile.email, masterPassword, defaultKdfIterations);
+                await trustAuthorizedDevicePermanently(authedFetch, device.identifier, derived.hash);
                 await refetchAuthorizedDevices();
                 onNotify('success', t('txt_device_trusted_permanently'));
               } catch (error) {
@@ -495,11 +499,14 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
           title: t('txt_remove_device'),
           message: t('txt_remove_device_and_sign_out_name', { name: device.name }),
           danger: true,
-          onConfirm: () => {
+          requireMasterPassword: true,
+          onConfirm: (masterPassword) => {
             onSetConfirm(null);
             void (async () => {
               try {
-                await deleteAuthorizedDevice(authedFetch, device.identifier);
+                if (!profile || !masterPassword) throw new Error(t('txt_master_password_is_required'));
+                const derived = await deriveLoginHash(profile.email, masterPassword, defaultKdfIterations);
+                await deleteAuthorizedDevice(authedFetch, device.identifier, derived.hash);
                 if (device.identifier === getCurrentDeviceIdentifier()) {
                   onNotify('success', t('txt_device_removed'));
                   onLogoutNow();
@@ -528,11 +535,14 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
             ? t('txt_remove_selected_devices_and_sign_out_current', { count: selectedDevices.length })
             : t('txt_remove_selected_devices_confirm', { count: selectedDevices.length }),
           danger: true,
-          onConfirm: () => {
+          requireMasterPassword: true,
+          onConfirm: (masterPassword) => {
             onSetConfirm(null);
             void (async () => {
               try {
-                await deleteAuthorizedDevices(authedFetch, selectedDevices);
+                if (!profile || !masterPassword) throw new Error(t('txt_master_password_is_required'));
+                const derived = await deriveLoginHash(profile.email, masterPassword, defaultKdfIterations);
+                await deleteAuthorizedDevices(authedFetch, selectedDevices, derived.hash);
                 onNotify('success', t('txt_selected_devices_removed', { count: selectedDevices.length }));
                 if (includesCurrentDevice) {
                   onLogoutNow();

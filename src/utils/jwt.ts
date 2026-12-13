@@ -38,6 +38,16 @@ function getHmacKey(secret: string): Promise<CryptoKey> {
   return cached;
 }
 
+function hasValidHeader(headerB64: string): boolean {
+  const header = JSON.parse(new TextDecoder().decode(base64UrlDecode(headerB64)));
+  return header?.alg === 'HS256' && header?.typ === 'JWT';
+}
+
+function hasValidExpiration(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object' || !('exp' in payload)) return false;
+  return typeof payload.exp === 'number' && Number.isFinite(payload.exp) && payload.exp > Math.floor(Date.now() / 1000);
+}
+
 // Create JWT
 export async function createJWT(payload: Omit<JWTPayload, 'iat' | 'exp' | 'iss' | 'premium' | 'email_verified' | 'amr'>, secret: string, expiresIn: number = LIMITS.auth.accessTokenTtlSeconds): Promise<string> {
   const header = { alg: 'HS256', typ: 'JWT' };
@@ -74,6 +84,7 @@ export async function verifyJWT(token: string, secret: string): Promise<JWTPaylo
     if (parts.length !== 3) return null;
 
     const [headerB64, payloadB64, signatureB64] = parts;
+    if (!hasValidHeader(headerB64)) return null;
     const encoder = new TextEncoder();
     
     const key = await getHmacKey(secret);
@@ -87,8 +98,7 @@ export async function verifyJWT(token: string, secret: string): Promise<JWTPaylo
     const payload: JWTPayload = JSON.parse(new TextDecoder().decode(base64UrlDecode(payloadB64)));
     
     // Check expiration
-    const now = Math.floor(Date.now() / 1000);
-    if (payload.exp < now) return null;
+    if (!hasValidExpiration(payload)) return null;
 
     return payload;
   } catch {
@@ -158,6 +168,7 @@ export async function verifyFileDownloadToken(
     if (parts.length !== 3) return null;
 
     const [headerB64, payloadB64, signatureB64] = parts;
+    if (!hasValidHeader(headerB64)) return null;
     const encoder = new TextEncoder();
     
     const key = await getHmacKey(secret);
@@ -171,8 +182,7 @@ export async function verifyFileDownloadToken(
     const payload: FileDownloadClaims = JSON.parse(new TextDecoder().decode(base64UrlDecode(payloadB64)));
     
     // Check expiration
-    const now = Math.floor(Date.now() / 1000);
-    if (payload.exp < now) return null;
+    if (!hasValidExpiration(payload)) return null;
 
     return payload;
   } catch {
@@ -216,6 +226,7 @@ export async function verifyAttachmentUploadToken(
     if (parts.length !== 3) return null;
 
     const [headerB64, payloadB64, signatureB64] = parts;
+    if (!hasValidHeader(headerB64)) return null;
     const encoder = new TextEncoder();
 
     const key = await getHmacKey(secret);
@@ -226,8 +237,7 @@ export async function verifyAttachmentUploadToken(
     if (!valid) return null;
 
     const payload: AttachmentUploadClaims = JSON.parse(new TextDecoder().decode(base64UrlDecode(payloadB64)));
-    const now = Math.floor(Date.now() / 1000);
-    if (payload.exp < now) return null;
+    if (!hasValidExpiration(payload)) return null;
     if (!payload.userId || !payload.cipherId || !payload.attachmentId) return null;
     return payload;
   } catch {
@@ -287,6 +297,7 @@ export async function verifySendFileDownloadToken(
     if (parts.length !== 3) return null;
 
     const [headerB64, payloadB64, signatureB64] = parts;
+    if (!hasValidHeader(headerB64)) return null;
     const encoder = new TextEncoder();
 
     const key = await getHmacKey(secret);
@@ -306,8 +317,7 @@ export async function verifySendFileDownloadToken(
     ) {
       return null;
     }
-    const now = Math.floor(Date.now() / 1000);
-    if (payload.exp < now) return null;
+    if (!hasValidExpiration(payload)) return null;
 
     return payload;
   } catch {
@@ -351,6 +361,7 @@ export async function verifySendFileUploadToken(
     if (parts.length !== 3) return null;
 
     const [headerB64, payloadB64, signatureB64] = parts;
+    if (!hasValidHeader(headerB64)) return null;
     const encoder = new TextEncoder();
 
     const key = await getHmacKey(secret);
@@ -361,8 +372,7 @@ export async function verifySendFileUploadToken(
     if (!valid) return null;
 
     const payload: SendFileUploadClaims = JSON.parse(new TextDecoder().decode(base64UrlDecode(payloadB64)));
-    const now = Math.floor(Date.now() / 1000);
-    if (payload.exp < now) return null;
+    if (!hasValidExpiration(payload)) return null;
     if (!payload.userId || !payload.sendId || !payload.fileId) return null;
     return payload;
   } catch {
@@ -406,6 +416,7 @@ export async function verifySendAccessToken(token: string, secret: string): Prom
     if (parts.length !== 3) return null;
 
     const [headerB64, payloadB64, signatureB64] = parts;
+    if (!hasValidHeader(headerB64)) return null;
     const encoder = new TextEncoder();
 
     const key = await getHmacKey(secret);
@@ -416,8 +427,7 @@ export async function verifySendAccessToken(token: string, secret: string): Prom
     if (!valid) return null;
 
     const payload: SendAccessTokenClaims = JSON.parse(new TextDecoder().decode(base64UrlDecode(payloadB64)));
-    const now = Math.floor(Date.now() / 1000);
-    if (payload.exp < now) return null;
+    if (!hasValidExpiration(payload)) return null;
     if (payload.typ !== 'send_access') return null;
     if (!payload.sub) return null;
     return payload;

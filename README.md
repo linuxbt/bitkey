@@ -107,6 +107,18 @@ After signing in to the web vault, open **Account Settings → Master Password �
 
 PBKDF2 accepts 100,000–2,000,000 iterations. Argon2id accepts 2–10 iterations, 16–256 MiB of memory and parallelism of 1–16. Choose settings suitable for the slowest device; higher values increase login and unlock time. New accounts still default to PBKDF2-SHA256 with 600,000 iterations. Argon2id supports web login, offline unlock and master password changes.
 
+## Security upgrade and backup compatibility
+
+Before deploying, configure three independent runtime Secrets: `JWT_SECRET` (a strong random string of at least 32 characters), `ACCOUNT_ENCRYPTION_KEY`, and `BACKUP_ENCRYPTION_KEY`. Each encryption key must be a separately generated 32-byte random value encoded as standard Base64 (44 characters ending in `=`). Keep these outside the repository and build variables. Preserve the account key to read existing 2FA data and the original backup key to restore archives.
+
+Initialization migrates plaintext 2FA secrets/recovery codes to authenticated encryption and existing API keys to hashes. Missing account encryption keys block migration instead of discarding credentials. Existing API keys still work, but cannot be read back; newly created keys are shown once. Password/related 2FA changes invalidate API keys, and key rotation revokes sessions. Legacy refresh sessions lacking security stamps or absolute expiry require login again.
+
+Instance backup format 3 encrypts `db.enc` using AES-GCM and authenticates `manifest.json`. The manifest and original client-encrypted attachments remain visible in the ZIP, including file/count metadata. Legacy plaintext `db.json` archives cannot be directly imported. Retain the original trusted instance and backups before upgrading, then generate and test a format 3 archive. Cross-instance restore requires the original backup key; 2FA secrets are re-encrypted using the destination account key.
+
+Instance backups exclude Sends, devices, refresh sessions, API keys, push credentials and global Yubico credentials. **Replacement restore clears these existing records**, so preserve Sends separately. Restored outbound backup schedules require administrator reactivation. Backup destinations require HTTPS and cannot redirect. Per-user attachment/file-Send reservations share a 256 MiB / 1,000-object quota; this is not a total D1 database quota.
+
+Login-request approval and device trust/deletion now require fresh master-password proof. The web client sends it; third-party clients that omit it may have those operations rejected. Offline unlock is opt-in and its encrypted local copy remains subject to offline password guessing. Rate limits trust only `CF-Connecting-IP`; other deployments must supply it through a trusted ingress that overwrites client input. Set `DISABLE_ICON_DOWNLOAD=1` to prevent third-party domain icon lookups. Both Wrangler configurations preserve dashboard text variables with `keep_vars = true`; sensitive values still belong in Secrets.
+
 ## Tested clients
 
 - ✅ Windows desktop

@@ -1,4 +1,5 @@
 import type { AuthRequestRecord, AuthRequestType } from '../types';
+import { hashApiKey } from '../utils/api-key';
 
 const AUTH_REQUEST_EXPIRATION_MS = 15 * 60 * 1000;
 
@@ -51,7 +52,7 @@ export async function createAuthRequest(db: D1Database, request: AuthRequestReco
       request.requestIpAddress,
       request.requestCountryName,
       request.responseDeviceIdentifier,
-      request.accessCode,
+      await hashApiKey(request.accessCode),
       request.publicKey,
       request.key,
       request.masterPasswordHash,
@@ -108,13 +109,15 @@ export async function updateAuthRequestResponse(
     responseDeviceIdentifier: string;
     key?: string | null;
     masterPasswordHash?: string | null;
+    expectedSecurityStamp?: string;
     responseDate?: string;
   }
 ): Promise<boolean> {
   const result = await db
     .prepare(
       'UPDATE auth_requests SET approved = ?, response_device_identifier = ?, key = ?, master_password_hash = ?, response_date = ? ' +
-        'WHERE id = ? AND user_id = ? AND approved IS NULL AND response_date IS NULL AND authentication_date IS NULL'
+        'WHERE id = ? AND user_id = ? AND approved IS NULL AND response_date IS NULL AND authentication_date IS NULL ' +
+        "AND (? = 0 OR EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active' AND security_stamp = ?))"
     )
     .bind(
       update.approved ? 1 : 0,
@@ -123,7 +126,10 @@ export async function updateAuthRequestResponse(
       update.approved ? (update.masterPasswordHash ?? null) : null,
       update.responseDate || new Date().toISOString(),
       id,
-      userId
+      userId,
+      update.approved ? 1 : 0,
+      userId,
+      update.expectedSecurityStamp ?? null
     )
     .run();
   return Number(result.meta.changes ?? 0) > 0;

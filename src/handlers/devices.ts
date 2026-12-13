@@ -11,6 +11,18 @@ import { generateUUID } from '../utils/uuid';
 
 const PERMANENT_TRUST_EXPIRES_AT_MS = Date.UTC(2099, 11, 31, 23, 59, 59);
 
+async function verifyDeviceSecurityChange(request: Request, env: Env, userId: string): Promise<Response | string> {
+  const body = await readJsonBody(request);
+  const masterPasswordHash = typeof body?.masterPasswordHash === 'string' ? body.masterPasswordHash.trim() : '';
+  if (!masterPasswordHash) return errorResponse('masterPasswordHash is required', 400);
+  const user = await new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY).getUserById(userId);
+  if (!user || user.status !== 'active') return errorResponse('User not found', 404);
+  if (!await new AuthService(env).verifyPassword(masterPasswordHash, user.masterPasswordHash, user.email, user.id)) {
+    return errorResponse('Invalid password', 400);
+  }
+  return user.securityStamp;
+}
+
 function normalizeIdentifier(value: string | null | undefined): string {
   return String(value || '').trim();
 }
@@ -141,7 +153,7 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
   const type = parseDeviceType(body.type ?? body.Type ?? body.deviceType ?? body.DeviceType);
   if (!identifier || type == null) return errorResponse('Device identifier and type are required', 400);
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   await storage.upsertDevice(userId, identifier, name, type, undefined, parseKeysBody(body));
 
   const pushToken = String(body.pushToken ?? body.PushToken ?? '').trim();
@@ -187,7 +199,7 @@ export async function handleReportLostTrust(request: Request, env: Env, userId: 
   );
   if (!deviceInfo.deviceIdentifier) return errorResponse('Please provide a device identifier', 400);
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   await writeAuditEvent(storage, {
     actorUserId: userId,
     action: 'device.lost_trust',
@@ -209,7 +221,7 @@ export async function handleReportLostTrust(request: Request, env: Env, userId: 
 // - X-Request-Email: base64url(email) without padding
 // - X-Device-Identifier: client device identifier
 export async function handleKnownDevice(request: Request, env: Env): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const { email, deviceIdentifier } = readKnownDeviceProbe(request);
 
   if (!email || !deviceIdentifier) {
@@ -223,7 +235,7 @@ export async function handleKnownDevice(request: Request, env: Env): Promise<Res
 // GET /api/devices
 export async function handleGetDevices(request: Request, env: Env, userId: string): Promise<Response> {
   void request;
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const devices = await storage.getDevicesByUserId(userId);
 
   return jsonResponse({
@@ -244,7 +256,7 @@ export async function handleGetDeviceByIdentifier(
   const normalized = normalizeIdentifier(deviceIdentifier);
   if (!normalized) return errorResponse('Invalid device identifier', 400);
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const device = await storage.getDevice(userId, normalized);
   if (!device) {
     return errorResponse('Device not found', 404);
@@ -267,7 +279,7 @@ export async function handleGetDevice(
 // Returns known devices together with active 2FA remember-token expiry.
 export async function handleGetAuthorizedDevices(request: Request, env: Env, userId: string): Promise<Response> {
   void request;
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const [devices, trusted, onlineDeviceIdentifiers] = await Promise.all([
     storage.getDevicesByUserId(userId),
     storage.getTrustedDeviceTokenSummariesByUserId(userId),
@@ -335,7 +347,7 @@ export async function handleGetAuthorizedDevices(request: Request, env: Env, use
 // DELETE /api/devices/authorized
 export async function handleRevokeAllTrustedDevices(request: Request, env: Env, userId: string): Promise<Response> {
   void request;
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const removed = await storage.deleteTrustedTwoFactorTokensByUserId(userId);
   return jsonResponse({ success: true, removed });
 }
@@ -351,7 +363,7 @@ export async function handleRevokeTrustedDevice(
   const normalized = String(deviceIdentifier || '').trim();
   if (!normalized) return errorResponse('Invalid device identifier', 400);
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const removed = await storage.deleteTrustedTwoFactorTokensByDevice(userId, normalized);
   await writeAuditEvent(storage, {
     actorUserId: userId,
@@ -373,12 +385,13 @@ export async function handleTrustDevicePermanently(
   userId: string,
   deviceIdentifier: string
 ): Promise<Response> {
-  void request;
   const normalized = String(deviceIdentifier || '').trim();
   if (!normalized) return errorResponse('Invalid device identifier', 400);
+  const verification = await verifyDeviceSecurityChange(request, env, userId);
+  if (verification instanceof Response) return verification;
 
-  const storage = new StorageService(env.DB);
-  const updated = await storage.updateTrustedTwoFactorTokensExpiryByDevice(userId, normalized, PERMANENT_TRUST_EXPIRES_AT_MS);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  const updated = await storage.updateTrustedTwoFactorTokensExpiryByDevice(userId, normalized, PERMANENT_TRUST_EXPIRES_AT_MS, verification);
   if (!updated) return errorResponse('Device is not currently trusted', 409);
   await writeAuditEvent(storage, {
     actorUserId: userId,
@@ -404,15 +417,16 @@ export async function handleDeleteDevice(
   userId: string,
   deviceIdentifier: string
 ): Promise<Response> {
-  void request;
   const normalized = String(deviceIdentifier || '').trim();
   if (!normalized) return errorResponse('Invalid device identifier', 400);
+  const verification = await verifyDeviceSecurityChange(request, env, userId);
+  if (verification instanceof Response) return verification;
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const device = await storage.getDevice(userId, normalized);
-  await storage.deleteTrustedTwoFactorTokensByDevice(userId, normalized);
-  await storage.deleteRefreshTokensByDevice(userId, normalized);
-  const deleted = await storage.deleteDevice(userId, normalized);
+  await storage.deleteTrustedTwoFactorTokensByDevice(userId, normalized, verification);
+  await storage.deleteRefreshTokensByDevice(userId, normalized, verification);
+  const deleted = await storage.deleteDevice(userId, normalized, verification);
   if (deleted) {
     await unregisterMobilePushDevice(env, device?.pushUuid);
     AuthService.invalidateDeviceCache(userId, normalized);
@@ -444,7 +458,7 @@ export async function handleUpdateDeviceName(
   const name = parseDeviceName(body?.name);
   if (!name) return errorResponse('Device name is required', 400);
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const updated = await storage.updateDeviceName(userId, normalized, name);
   if (!updated) return errorResponse('Device not found', 404);
 
@@ -464,7 +478,7 @@ export async function handleUpdateDeviceName(
 
 // DELETE /api/devices
 export async function handleDeleteAllDevices(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
 
@@ -490,6 +504,7 @@ export async function handleDeleteAllDevices(request: Request, env: Env, userId:
     storage.deleteDevicesByUserId(userId),
   ]);
   user.securityStamp = generateUUID();
+  user.apiKey = null;
   user.updatedAt = new Date().toISOString();
   await storage.saveUser(user);
   AuthService.invalidateUserCache(userId);
@@ -517,7 +532,7 @@ export async function handleUpdateDeviceKeys(
   if (!normalized) return errorResponse('Invalid device identifier', 400);
 
   const body = await readJsonBody(request);
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const device = await storage.getDevice(userId, normalized);
   if (!device) {
     return errorResponse('Device not found', 404);
@@ -539,7 +554,7 @@ export async function handleUpdateDeviceTrust(
   userId: string
 ): Promise<Response> {
   const body = await readJsonBody(request);
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const currentDeviceIdentifier =
     normalizeIdentifier(request.headers.get('Device-Identifier')) ||
     normalizeIdentifier(request.headers.get('X-Device-Identifier'));
@@ -587,7 +602,7 @@ export async function handleUntrustDevices(
   userId: string
 ): Promise<Response> {
   const body = await readJsonBody(request);
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const devices = Array.isArray(body?.devices) ? body.devices.map((id: unknown) => normalizeIdentifier(String(id))) : [];
   const removed = await storage.clearDeviceKeys(userId, devices);
   for (const deviceIdentifier of devices) {
@@ -617,7 +632,7 @@ export async function handleRetrieveDeviceKeys(
   const normalized = normalizeIdentifier(deviceIdentifier);
   if (!normalized) return errorResponse('Invalid device identifier', 400);
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const device = await storage.getDevice(userId, normalized);
   if (!device) {
     return errorResponse('Device not found', 404);
@@ -637,7 +652,7 @@ export async function handleDeactivateDevice(
   const normalized = normalizeIdentifier(deviceIdentifier);
   if (!normalized) return errorResponse('Invalid device identifier', 400);
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const device = await storage.getDevice(userId, normalized);
   await storage.deleteTrustedTwoFactorTokensByDevice(userId, normalized);
   await storage.deleteRefreshTokensByDevice(userId, normalized);
@@ -674,7 +689,7 @@ export async function handleUpdateDeviceToken(
   const pushToken = String(body?.pushToken ?? body?.PushToken ?? '').trim();
   if (!pushToken) return errorResponse('Invalid push token', 400);
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const device = await storage.getDevice(userId, normalized);
   if (!device) return errorResponse('Device not found', 404);
 
@@ -718,7 +733,7 @@ export async function handleClearDeviceToken(
   const normalized = normalizeIdentifier(deviceIdentifier);
   if (!normalized) return errorResponse('Invalid device identifier', 400);
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cleared = await storage.clearDevicePushToken(userId, normalized);
   if (cleared?.pushUuid) {
     await unregisterMobilePushDevice(env, cleared.pushUuid);

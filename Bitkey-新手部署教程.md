@@ -113,7 +113,7 @@ Cloudflare 项目名应与 Wrangler 配置里的 name 一致。若改 Worker 名
 
 如果顶部出现 This project is disconnected from your Git account，说明授权连接存在问题。点击 Manage 检查 GitHub 应用及仓库权限，按提示恢复连接。保留原来的 Worker、D1 和 KV，不必删掉重建。
 
-## 5. 配置 JWT_SECRET 并完成首次登录
+## 5. 配置运行时密钥并完成首次登录
 
 ### 5.1 添加运行时 Secret
 
@@ -140,6 +140,21 @@ try {
 ~~~
 
 不要把真实密钥写入公开仓库、截图、聊天记录或 README。请安全保存它；正常更新代码不需要更换。随意更换会使已有令牌失效，也可能影响已加密保存的备份连接配置。
+
+当前安全加固版本还需要两个独立的运行时 Secret：`ACCOUNT_ENCRYPTION_KEY`（两步验证数据加密）和 `BACKUP_ENCRYPTION_KEY`（实例备份加密与认证）。二者均为 32 个随机字节的标准 Base64，不要复用 JWT_SECRET 或互相复用。下面的命令每运行一次生成一个值，分别保存到对应 Secret：
+
+~~~powershell
+$encryptionBytes = New-Object byte[] 32
+$encryptionRng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+try {
+    $encryptionRng.GetBytes($encryptionBytes)
+    [Convert]::ToBase64String($encryptionBytes)
+} finally {
+    $encryptionRng.Dispose()
+}
+~~~
+
+已有账户的明文两步验证秘密会自动迁移。升级前保留可信实例及备份；先设置账户加密密钥，再访问 API。不要随意更换账户加密密钥。新备份为格式 3，旧明文 ZIP 无法直接导入；跨实例恢复时需要原备份加密密钥。覆盖恢复不保留 Sends、设备和会话，操作前请阅读 [README 的升级兼容性说明](./README_ZH.md#本次安全升级与备份兼容性)。
 
 ### 5.2 检查绑定
 

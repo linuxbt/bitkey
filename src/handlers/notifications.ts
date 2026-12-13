@@ -142,7 +142,7 @@ export async function handleAnonymousNotificationsHub(request: Request, env: Env
     return errorResponse('Expected websocket', 426);
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const authRequest = await storage.getAuthRequestById(authRequestId);
   if (!authRequest || isAuthRequestExpired(authRequest)) {
     return errorResponse('Not found', 404);

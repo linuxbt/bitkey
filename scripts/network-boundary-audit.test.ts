@@ -1,0 +1,145 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createBackupDestinationRecord } from '../shared/backup-schema';
+import { downloadRemoteBackupFile, listRemoteBackupEntries } from '../src/services/backup-uploader';
+import { normalizeBackupEndpointUrl } from '../src/services/backup-config';
+import { handleBootstrapTwoFactorYubiKeyConfig, handlePutTwoFactorYubiKey } from '../src/handlers/accounts';
+import { AuthService } from '../src/services/auth';
+import { StorageService } from '../src/services/storage';
+import { handlePublicRoute } from '../src/router-public';
+import type { Env, User } from '../src/types';
+
+test('backup transfers reject redirects for WebDAV and S3 but accept direct HTTPS downloads', async ctx => {
+  let redirect = true;
+  const calls: RequestInit[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (_input: unknown, init: RequestInit) => {
+    calls.push(init);
+    return redirect ? new Response(null, { status: 302, headers: { Location: 'http://127.0.0.1/secret' } }) : new Response('backup');
+  });
+  for (const type of ['webdav', 's3'] as const) {
+    const destination = createBackupDestinationRecord(type, 0);
+    destination.destination = type === 'webdav'
+      ? { baseUrl: 'https://backup.example.test', username: 'user', password: 'secret', remotePath: '' }
+      : { endpoint: 'https://s3.example.test', bucket: 'backup', addressingStyle: 'path', region: 'auto', accessKeyId: 'key', secretAccessKey: 'secret', rootPath: '' };
+    redirect = true;
+    await assert.rejects(downloadRemoteBackupFile(destination, 'backup.zip'), /redirected/);
+    redirect = false;
+    assert.equal(new TextDecoder().decode((await downloadRemoteBackupFile(destination, 'backup.zip')).bytes), 'backup');
+  }
+  assert.equal(calls.length, 4);
+  assert.ok(calls.every(call => call.redirect === 'manual'));
+});
+
+test('backup endpoints reject HTTP and private destinations', () => {
+  for (const url of ['http://example.com', 'https://127.0.0.1', 'https://[::1]', 'https://169.254.169.254']) {
+    assert.throws(() => normalizeBackupEndpointUrl(url, 'Backup'));
+  }
+  assert.equal(normalizeBackupEndpointUrl('https://backup.example.com/', 'Backup'), 'https://backup.example.com');
+});
+
+test('S3 listing rejects repeated continuation tokens instead of looping forever', async ctx => {
+  const destination = createBackupDestinationRecord('s3', 0);
+  destination.destination = { endpoint: 'https://s3.example.test', bucket: 'backup', addressingStyle: 'path', region: 'auto', accessKeyId: 'key', secretAccessKey: 'secret', rootPath: '' };
+  const outbound = ctx.mock.method(globalThis, 'fetch', async () => new Response('<ListBucketResult><NextContinuationToken>repeat</NextContinuationToken></ListBucketResult>'));
+  await assert.rejects(listRemoteBackupEntries(destination, ''), /pagination limit/);
+  assert.equal(outbound.mock.callCount(), 2);
+});
+
+test('remote responses are bounded by actual bytes even when Content-Length is missing or false', async ctx => {
+  const destination = createBackupDestinationRecord('webdav', 0);
+  destination.destination = { baseUrl: 'https://backup.example.test', username: 'user', password: 'secret', remotePath: '' };
+  let declaredSize = '200000000';
+  ctx.mock.method(globalThis, 'fetch', async () => new Response('backup', { headers: { 'Content-Length': declaredSize } }));
+  await assert.rejects(downloadRemoteBackupFile(destination, 'backup.zip'), /size limit/);
+  declaredSize = '1';
+  ctx.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream({ start(controller) {
+    controller.enqueue(new Uint8Array(4 * 1024 * 1024 + 1)); controller.close();
+  } }), { headers: { 'Content-Length': declaredSize } }));
+  await assert.rejects(listRemoteBackupEntries(destination, ''), /size limit/);
+});
+
+test('icon proxy rejects private hosts and never follows upstream redirects', async ctx => {
+  const calls: RequestInit[] = [];
+  let redirect = true;
+  ctx.mock.method(globalThis, 'fetch', async (_input: unknown, init: RequestInit) => {
+    calls.push(init);
+    return redirect ? new Response(null, { status: 302, headers: { Location: 'https://127.0.0.1/private' } })
+      : new Response(new Uint8Array([137, 80, 78, 71]), { headers: { 'Content-Type': 'image/png' } });
+  });
+  const icon = async (host: string) => {
+    const request = new Request(`https://vault.test/icons/${encodeURIComponent(host)}/icon.png?fallback=404`);
+    return handlePublicRoute(request, {} as Env, new URL(request.url).pathname, 'GET', async () => null);
+  };
+  for (const host of ['127.0.0.1', '169.254.169.254', 'localhost', 'internal.local']) await icon(host);
+  assert.equal(calls.length, 0);
+  const rejected = await icon('example.com');
+  assert.equal(rejected?.status, 404);
+  assert.ok(calls.length > 0);
+  assert.ok(calls.every(call => call.redirect === 'manual'));
+  redirect = false;
+  assert.equal((await icon('example.com'))?.headers.get('Content-Type'), 'image/png');
+  const disabledRequest = new Request('https://vault.test/icons/example.com/icon.png');
+  const previousCalls = calls.length;
+  assert.equal((await handlePublicRoute(disabledRequest, { DISABLE_ICON_DOWNLOAD: '1' } as Env, '/icons/example.com/icon.png', 'GET', async () => null))?.status, 200);
+  assert.equal(calls.length, previousCalls);
+});
+
+test('ordinary users cannot bootstrap global Yubico credentials before request parsing or external calls', async ctx => {
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => ({ role: 'user', status: 'active' }) as User);
+  const outbound = ctx.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected request'); });
+  const response = await handleBootstrapTwoFactorYubiKeyConfig(new Request('https://vault.test/api/two-factor/yubikey/bootstrap', { method: 'POST', body: 'invalid' }), {} as Env, 'user');
+  assert.equal(response.status, 403);
+  assert.equal(outbound.mock.callCount(), 0);
+});
+
+test('YubiKey setup requires possession of a new key while allowing existing public IDs', async ctx => {
+  const user = { id: 'owner', email: 'owner@example.test', role: 'user', status: 'active', yubikeyKey1: 'cccccccccccc', totpRecoveryCode: 'recovery' } as User;
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
+  ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
+  const save = ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
+  ctx.mock.method(StorageService.prototype, 'deleteRefreshTokensByUserId', async () => 0);
+  ctx.mock.method(StorageService.prototype, 'deleteTrustedTwoFactorTokensByUserId', async () => 0);
+  ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
+  ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
+  const env = { DB: { prepare: () => ({ bind: () => ({ all: async () => ({ results: [] }) }) }) } } as unknown as Env;
+  const submit = (key1: string) => handlePutTwoFactorYubiKey(new Request('https://vault.test/api/two-factor/yubikey', {
+    method: 'PUT', body: JSON.stringify({ masterPasswordHash: 'proof', key1 }),
+  }), env, user.id);
+  assert.equal((await submit('dddddddddddd')).status, 400);
+  assert.equal(save.mock.callCount(), 0);
+  assert.equal((await submit(user.yubikeyKey1!)).status, 200);
+  assert.equal(save.mock.callCount(), 1);
+});
+
+test('an administrator with fresh proof and OTP can configure global Yubico credentials', async ctx => {
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => ({ id: 'admin', email: 'admin@example.test', role: 'admin', status: 'active' }) as User);
+  ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
+  ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
+  ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
+  const outbound = ctx.mock.method(globalThis, 'fetch', async () => new Response('Client ID:</th><td><b>123</b> Secret key:</th><td><code>issued-key</code>'));
+  let writes = 0;
+  const db = { prepare: () => ({ bind: () => ({ all: async () => ({ results: [] }) }) }), batch: async (rows: unknown[]) => { writes += rows.length; } };
+  const response = await handleBootstrapTwoFactorYubiKeyConfig(new Request('https://vault.test/api/two-factor/yubikey/bootstrap', {
+    method: 'POST', body: JSON.stringify({ masterPasswordHash: 'proof', otp: 'c'.repeat(44) }),
+  }), { DB: db } as unknown as Env, 'admin');
+  assert.equal(response.status, 200);
+  assert.equal(outbound.mock.callCount(), 1);
+  assert.equal(writes, 2);
+});
+
+test('token and signed upload/download routes enforce public budgets before handlers', async () => {
+  const paths = [
+    ['POST', '/identity/connect/token'],
+    ['GET', '/api/attachments/a/b'],
+    ['PUT', '/api/ciphers/a/attachment/b?token=token'],
+    ['POST', '/api/sends/a/file/b?token=token'],
+    ['GET', '/api/sends/a/b'],
+  ];
+  for (const [method, path] of paths) {
+    const request = new Request('https://vault.test' + path, { method });
+    let calls = 0;
+    const response = await handlePublicRoute(request, {} as Env, new URL(request.url).pathname, method, async () => { calls++; return new Response(null, { status: 429 }); });
+    assert.equal(response?.status, 429, path);
+    assert.equal(calls, 1, path);
+  }
+});

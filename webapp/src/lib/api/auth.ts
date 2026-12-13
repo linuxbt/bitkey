@@ -7,7 +7,7 @@ import {
   requireWebCrypto,
   WebCryptoUnavailableError,
 } from '../crypto';
-import { deriveMasterKey } from '../kdf';
+import { assertValidKdfConfig, deriveMasterKey } from '../kdf';
 import { validateKdfConfig } from '../../../../shared/kdf';
 import { t, translateServerError } from '../i18n';
 import type { AuthorizedDevice } from '../types';
@@ -96,7 +96,7 @@ function saveRememberTwoFactorToken(token: string | undefined): void {
   localStorage.setItem(TOTP_REMEMBER_TOKEN_KEY, normalized);
 }
 
-function clearRememberTwoFactorToken(): void {
+export function clearRememberTwoFactorToken(): void {
   localStorage.removeItem(TOTP_REMEMBER_TOKEN_KEY);
 }
 
@@ -428,6 +428,7 @@ export async function registerAccount(args: {
 }): Promise<{ ok: true } | { ok: false; message: string }> {
   try {
     const { email, name, password, masterPasswordHint, inviteCode, fallbackIterations } = args;
+    assertValidKdfConfig({ kdfType: 0, kdfIterations: fallbackIterations, kdfMemory: null, kdfParallelism: null });
     const webCrypto = requireWebCrypto();
     const masterKey = await pbkdf2(password, email, fallbackIterations, 32);
     const masterHash = await pbkdf2(masterKey, password, 1, 32);
@@ -1137,9 +1138,12 @@ export async function revokeAuthorizedDeviceTrust(
 
 export async function trustAuthorizedDevicePermanently(
   authedFetch: AuthedFetch,
-  deviceIdentifier: string
+  deviceIdentifier: string,
+  masterPasswordHash: string
 ): Promise<void> {
-  const resp = await authedFetch(`/api/devices/authorized/${encodeURIComponent(deviceIdentifier)}/permanent`, { method: 'POST' });
+  const resp = await authedFetch(`/api/devices/authorized/${encodeURIComponent(deviceIdentifier)}/permanent`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ masterPasswordHash }),
+  });
   if (!resp.ok) throw new Error(t('txt_trust_device_permanently_failed'));
 }
 
@@ -1150,15 +1154,19 @@ export async function revokeAllAuthorizedDeviceTrust(authedFetch: AuthedFetch): 
 
 export async function deleteAuthorizedDevice(
   authedFetch: AuthedFetch,
-  deviceIdentifier: string
+  deviceIdentifier: string,
+  masterPasswordHash: string
 ): Promise<void> {
-  const resp = await authedFetch(`/api/devices/${encodeURIComponent(deviceIdentifier)}`, { method: 'DELETE' });
+  const resp = await authedFetch(`/api/devices/${encodeURIComponent(deviceIdentifier)}`, {
+    method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ masterPasswordHash }),
+  });
   if (!resp.ok) throw new Error(t('txt_remove_device_failed'));
 }
 
 export async function deleteAuthorizedDevices(
   authedFetch: AuthedFetch,
-  devices: Array<Pick<AuthorizedDevice, 'identifier' | 'hasStoredDevice'>>
+  devices: Array<Pick<AuthorizedDevice, 'identifier' | 'hasStoredDevice'>>,
+  masterPasswordHash: string
 ): Promise<void> {
   const uniqueDevices = Array.from(
     new Map(devices.map((device) => [String(device.identifier || '').trim(), device])).values()
@@ -1166,7 +1174,7 @@ export async function deleteAuthorizedDevices(
   await Promise.all(uniqueDevices.map((device) => (
     device.hasStoredDevice === false
       ? revokeAuthorizedDeviceTrust(authedFetch, device.identifier)
-      : deleteAuthorizedDevice(authedFetch, device.identifier)
+      : deleteAuthorizedDevice(authedFetch, device.identifier, masterPasswordHash)
   )));
 }
 
@@ -1194,7 +1202,7 @@ export async function deleteAllAuthorizedDevices(authedFetch: AuthedFetch, maste
   if (!resp.ok) throw new Error(t('txt_remove_all_devices_failed'));
 }
 
-export async function getApiKey(authedFetch: AuthedFetch, masterPasswordHash: string): Promise<string> {
+export async function getApiKey(authedFetch: AuthedFetch, masterPasswordHash: string): Promise<string | null> {
   const resp = await authedFetch('/api/accounts/api-key', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1204,7 +1212,8 @@ export async function getApiKey(authedFetch: AuthedFetch, masterPasswordHash: st
     const body = await parseJson<TokenError>(resp);
     throw new Error(translateServerError(body?.error_description || body?.error, t('txt_get_api_key_failed')));
   }
-  const body = (await parseJson<{ apiKey?: string }>(resp)) || {};
+  const body = (await parseJson<{ apiKey?: string | null; hasApiKey?: boolean }>(resp)) || {};
+  if (body.apiKey === null && body.hasApiKey === true) return null;
   return String(body.apiKey || '');
 }
 

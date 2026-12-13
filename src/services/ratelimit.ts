@@ -93,8 +93,17 @@ export class RateLimitService {
   async checkLoginAttempt(ip: string): Promise<{
     allowed: boolean;
     remainingAttempts: number;
+    reservationKey?: string;
     retryAfterSeconds?: number;
   }> {
+    // Reserve before password/2FA verification so simultaneous guesses cannot
+    // all pass the read-only lockout check before failures are recorded.
+    const reservation = await this.consumeStrictBudgetWithWindow(
+      `login-verification:${ip}`, CONFIG.LOGIN_MAX_ATTEMPTS, CONFIG.LOGIN_LOCKOUT_MINUTES * 60
+    );
+    if (!reservation.allowed) {
+      return { allowed: false, remainingAttempts: 0, retryAfterSeconds: reservation.retryAfterSeconds };
+    }
     await this.ensureLoginIpTable();
 
     const key = ip.trim() || 'unknown';
@@ -107,7 +116,7 @@ export class RateLimitService {
       .first<{ attempts: number; locked_until: number | null }>();
 
     if (!row) {
-      return { allowed: true, remainingAttempts: CONFIG.LOGIN_MAX_ATTEMPTS };
+      return { allowed: true, remainingAttempts: CONFIG.LOGIN_MAX_ATTEMPTS, reservationKey: reservation.bucketKey };
     }
 
     if (row.locked_until && row.locked_until > now) {
@@ -120,11 +129,11 @@ export class RateLimitService {
 
     if (row.locked_until && row.locked_until <= now) {
       await this.db.prepare('DELETE FROM login_attempts_ip WHERE ip = ?').bind(key).run();
-      return { allowed: true, remainingAttempts: CONFIG.LOGIN_MAX_ATTEMPTS };
+      return { allowed: true, remainingAttempts: CONFIG.LOGIN_MAX_ATTEMPTS, reservationKey: reservation.bucketKey };
     }
 
     const remainingAttempts = Math.max(0, CONFIG.LOGIN_MAX_ATTEMPTS - (row.attempts || 0));
-    return { allowed: true, remainingAttempts };
+    return { allowed: remainingAttempts > 0, remainingAttempts, reservationKey: reservation.bucketKey, ...(remainingAttempts === 0 ? { retryAfterSeconds: CONFIG.LOGIN_LOCKOUT_MINUTES * 60 } : {}) };
   }
 
   async recordFailedLogin(ip: string): Promise<{ locked: boolean; retryAfterSeconds?: number }> {
@@ -163,10 +172,19 @@ export class RateLimitService {
     return { locked: false };
   }
 
-  async clearLoginAttempts(ip: string): Promise<void> {
+  async clearLoginAttempts(ip: string, reservationKey?: string): Promise<void> {
     await this.ensureLoginIpTable();
     const key = ip.trim() || 'unknown';
     await this.db.prepare('DELETE FROM login_attempts_ip WHERE ip = ?').bind(key).run();
+    await this.refundLoginReservation(reservationKey);
+  }
+
+  async refundLoginReservation(reservationKey?: string): Promise<void> {
+    if (!reservationKey) return;
+    await this.ensureStrictBudgetTable();
+    // Only release this request's original window, preserving concurrent slots.
+    await this.db.prepare('UPDATE rate_limit_buckets SET count = MAX(0, count - 1) WHERE bucket_key = ?')
+      .bind(reservationKey).run();
   }
 
   async consumeStrictBudget(
@@ -180,7 +198,7 @@ export class RateLimitService {
     identifier: string,
     maxRequests: number,
     windowSeconds: number
-  ): Promise<{ allowed: boolean; remaining: number; retryAfterSeconds?: number }> {
+  ): Promise<{ allowed: boolean; remaining: number; retryAfterSeconds?: number; bucketKey?: string }> {
     await this.ensureStrictBudgetTable();
 
     const key = String(identifier || '').trim() || 'unknown';
@@ -208,7 +226,7 @@ export class RateLimitService {
     if (!row) {
       return { allowed: false, remaining: 0, retryAfterSeconds };
     }
-    return { allowed: true, remaining: Math.max(0, max - count) };
+    return { allowed: true, remaining: Math.max(0, max - count), bucketKey };
   }
 
   // General-purpose fixed-window budget.
@@ -355,7 +373,7 @@ function normalizeClientIpForRateLimit(rawIp: string): string | null {
 function isLocalRequest(request: Request): boolean {
   const isLoopbackHost = (host: string | null): boolean => {
     if (!host) return false;
-    const normalized = host.split(':')[0].trim().toLowerCase();
+    const normalized = host.trim().toLowerCase();
     return (
       normalized === 'localhost' ||
       normalized.endsWith('.localhost') ||
@@ -369,22 +387,16 @@ function isLocalRequest(request: Request): boolean {
   try {
     if (isLoopbackHost(new URL(request.url).hostname)) return true;
   } catch {
-    // Ignore malformed URL and fall back to Host header check.
+    return false;
   }
 
-  return isLoopbackHost(request.headers.get('Host'));
+  return false;
 }
 
 export function getClientIdentifier(request: Request): string | null {
-  // Strict fallback order:
-  // 1) CF-Connecting-IP
-  // 2) X-Real-IP
-  // 3) first item of X-Forwarded-For
-  // If none are present/valid, treat client IP as unavailable.
+  // Only the Cloudflare-managed header is trusted in production.
   const candidates: Array<string | null> = [
     request.headers.get('CF-Connecting-IP'),
-    request.headers.get('X-Real-IP'),
-    request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() || null,
   ];
 
   for (const raw of candidates) {

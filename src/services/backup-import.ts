@@ -1,7 +1,6 @@
 import type { Env, User } from '../types';
 import { KV_MAX_OBJECT_BYTES, deleteBlobObject, getAttachmentObjectKey, getBlobStorageKind, putBlobObject } from './blob-store';
-import { BACKUP_SETTINGS_CONFIG_KEY, normalizeImportedBackupSettingsValue } from './backup-config';
-import { YUBICO_BOOTSTRAP_CLAIM_CONFIG_KEY } from './yubico-config';
+import { BACKUP_SETTINGS_CONFIG_KEY, isBackupConfigKey, normalizeImportedBackupSettingsValue } from './backup-config';
 import {
   type BackupManifestAttachmentBlob,
   type BackupPayload,
@@ -9,6 +8,8 @@ import {
   parseBackupArchive,
   validateBackupPayloadContents,
 } from './backup-archive';
+import { sealAccountSecret } from './account-secret-crypto';
+import { AuthService } from './auth';
 
 // CONTRACT:
 // Restore is intentionally whitelist-based. Old backups may contain retired
@@ -276,7 +277,7 @@ async function prepareImportedConfigRows(
   userRows: SqlRow[]
 ): Promise<SqlRow[]> {
   let nextConfigRows = cloneRows(configRows || []).filter(
-    (row) => String(row.key || '').trim() !== YUBICO_BOOTSTRAP_CLAIM_CONFIG_KEY
+    (row) => isBackupConfigKey(String(row.key || ''))
   );
   const rawBackupSettings = nextConfigRows.find((row) => String(row.key || '').trim() === BACKUP_SETTINGS_CONFIG_KEY);
   const normalizedBackupSettings = await normalizeImportedBackupSettingsValue(
@@ -288,7 +289,8 @@ async function prepareImportedConfigRows(
       role: String(row.role || '').trim() as User['role'],
       status: String(row.status || '').trim() as User['status'],
     })),
-    'UTC'
+    'UTC',
+    true
   );
   if (normalizedBackupSettings !== null) {
     nextConfigRows = upsertConfigRow(nextConfigRows, BACKUP_SETTINGS_CONFIG_KEY, normalizedBackupSettings);
@@ -302,6 +304,7 @@ async function importPreparedBackupRows(db: D1Database, payload: BackupPayload['
     config: await prepareImportedConfigRows(env, payload.config || [], payload.users || []),
     users: cloneRows(payload.users || []).map((row) => ({
       ...row,
+      security_stamp: crypto.randomUUID(),
       verify_devices: row.verify_devices ?? 0,
       yubikey_nfc: row.yubikey_nfc ?? 0,
     })),
@@ -318,6 +321,11 @@ async function importPreparedBackupRows(db: D1Database, payload: BackupPayload['
     })),
     attachments: cloneRows(payload.attachments || []),
   };
+  for (const row of preparedDb.users) {
+    for (const field of ['totp_secret', 'totp_recovery_code'] as const) {
+      row[field] = await sealAccountSecret(row[field] as string | null, env.ACCOUNT_ENCRYPTION_KEY, String(row.id), field);
+    }
+  }
   await importBackupRows(db, preparedDb, true);
   return preparedDb;
 }
@@ -593,6 +601,9 @@ async function restoreRemoteAttachmentFiles(
       });
       continue;
     }
+    if (bytes.byteLength !== row.size) {
+      throw new Error(`Backup attachment size does not match metadata: ${inlinePath}`);
+    }
     try {
       await putBlobObject(env, getAttachmentObjectKey(cipherId, attachmentId), bytes, {
         size: bytes.byteLength,
@@ -699,7 +710,7 @@ export async function importBackupArchiveBytes(
   progress?: BackupRestoreProgressReporter,
   fileName: string = 'nodewarden_backup.zip'
 ): Promise<BackupImportExecutionResult> {
-  const parsed = parseBackupArchive(archiveBytes);
+  const parsed = await parseBackupArchive(archiveBytes, env);
   validateBackupPayloadContents(parsed.payload, parsed.files);
   const prepared = prepareImportPayloadForTarget(env, parsed.payload, parsed.files);
 
@@ -774,6 +785,7 @@ export async function importBackupArchiveBytes(
       replaceExisting,
     });
     await swapShadowTablesIntoPlace(env.DB);
+    for (const row of db.users) AuthService.invalidateUserCache(String(row.id));
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
     if (replaceExisting && previousBlobKeys.size) {
       const nextBlobKeys = await collectCurrentBlobKeys(env.DB).catch(() => null);
@@ -840,7 +852,7 @@ export async function importRemoteBackupArchiveBytes(
   progress?: BackupRestoreProgressReporter,
   fileName: string = 'nodewarden_backup.zip'
 ): Promise<BackupImportExecutionResult> {
-  const parsed = parseBackupArchive(archiveBytes, { allowExternalAttachmentBlobs: true });
+  const parsed = await parseBackupArchive(archiveBytes, env, { allowExternalAttachmentBlobs: true });
   const preparedRemote = await prepareRemoteAttachmentPayload(env, parsed.payload, parsed.files, source);
   validateBackupPayloadContents(preparedRemote.payload, parsed.files, { allowExternalAttachmentBlobs: true });
 
@@ -915,6 +927,7 @@ export async function importRemoteBackupArchiveBytes(
       replaceExisting,
     });
     await swapShadowTablesIntoPlace(env.DB);
+    for (const row of db.users) AuthService.invalidateUserCache(String(row.id));
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
 
     if (replaceExisting && previousBlobKeys.size) {

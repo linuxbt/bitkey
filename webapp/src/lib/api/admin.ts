@@ -130,8 +130,9 @@ export async function saveAuditLogSettings(authedFetch: AuthedFetch, settings: A
   };
 }
 
-export async function clearAuditLogs(authedFetch: AuthedFetch): Promise<number> {
-  const resp = await authedFetch('/api/admin/logs', { method: 'DELETE' });
+export async function clearAuditLogs(authedFetch: AuthedFetch, masterPasswordHash: string): Promise<number> {
+  const resp = await authedFetch('/api/admin/logs', { method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ masterPasswordHash }) });
   if (!resp.ok) throw new Error('Failed to clear audit logs');
   const body = await parseJson<{ deleted?: number }>(resp);
   return Number(body?.deleted || 0);

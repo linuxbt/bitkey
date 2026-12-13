@@ -1,4 +1,5 @@
 import { LIMITS } from './config/limits';
+import { normalizeBackupEndpointUrl } from './services/backup-config';
 import {
   handleAccessSend,
   handleAccessSendFile,
@@ -51,7 +52,7 @@ export interface WebBootstrapResponse {
 }
 
 function isWebsiteIconProxyEnabled(env: Env): boolean {
-  return true;
+  return env.DISABLE_ICON_DOWNLOAD !== '1';
 }
 
 function isSameOriginWriteRequest(request: Request): boolean {
@@ -106,6 +107,7 @@ function normalizeIconHost(rawHost: string): string | null {
   if (!decoded || decoded.includes('/') || decoded.includes('\\')) return null;
   try {
     const parsed = new URL(`https://${decoded}`);
+    normalizeBackupEndpointUrl(parsed.toString(), 'Icon source');
     return parsed.hostname === decoded ? decoded : null;
   } catch {
     return null;
@@ -132,7 +134,7 @@ async function fetchIconSource(source: { url: string; headers?: HeadersInit }): 
   try {
     return await fetch(source.url, {
       headers: source.headers,
-      redirect: 'follow',
+      redirect: 'manual',
       signal: controller.signal,
       cf: {
         cacheEverything: true,
@@ -272,7 +274,7 @@ export async function buildWebBootstrapResponse(env: Env): Promise<WebBootstrapR
       : secret.length < LIMITS.auth.jwtSecretMinLength
           ? 'too_short'
           : null;
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const userCount = await storage.getUserCount();
 
   return {
@@ -337,16 +339,22 @@ export async function handlePublicRoute(
 
   const publicAttachmentMatch = path.match(/^\/api\/attachments\/([a-f0-9-]+)\/([a-f0-9-]+)$/i);
   if (publicAttachmentMatch && method === 'GET') {
+    const blocked = await enforcePublicRateLimit('public-file', LIMITS.rateLimit.publicReadRequestsPerMinute);
+    if (blocked) return blocked;
     return handlePublicDownloadAttachment(request, env, publicAttachmentMatch[1], publicAttachmentMatch[2]);
   }
 
   const publicAttachmentUploadMatch = path.match(/^\/api\/ciphers\/([a-f0-9-]+)\/attachment\/([a-f0-9-]+)$/i);
   if (publicAttachmentUploadMatch && (method === 'POST' || method === 'PUT') && new URL(request.url).searchParams.has('token')) {
+    const blocked = await enforcePublicRateLimit('public-upload');
+    if (blocked) return blocked;
     return handlePublicUploadAttachment(request, env, publicAttachmentUploadMatch[1], publicAttachmentUploadMatch[2]);
   }
 
   const publicSendUploadMatch = path.match(/^\/api\/sends\/([^/]+)\/file\/([^/]+)\/?$/i);
   if (publicSendUploadMatch && (method === 'POST' || method === 'PUT') && new URL(request.url).searchParams.has('token')) {
+    const blocked = await enforcePublicRateLimit('public-upload');
+    if (blocked) return blocked;
     return handlePublicUploadSendFile(request, env, publicSendUploadMatch[1], publicSendUploadMatch[2]);
   }
 
@@ -379,6 +387,8 @@ export async function handlePublicRoute(
 
   const sendDownloadMatch = path.match(/^\/api\/sends\/([^/]+)\/([^/]+)\/?$/i);
   if (sendDownloadMatch && method === 'GET') {
+    const blocked = await enforcePublicRateLimit('public-file', LIMITS.rateLimit.publicReadRequestsPerMinute);
+    if (blocked) return blocked;
     return handleDownloadSendFile(request, env, sendDownloadMatch[1], sendDownloadMatch[2]);
   }
 
@@ -396,6 +406,8 @@ export async function handlePublicRoute(
   }
 
   if (path === '/identity/connect/token' && method === 'POST') {
+    const blocked = await enforcePublicRateLimit('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
+    if (blocked) return blocked;
     return handleToken(request, env);
   }
 
@@ -501,10 +513,14 @@ export async function handlePublicRoute(
   }
 
   if (path === '/notifications/hub/negotiate' && method === 'POST') {
+    const blocked = await enforcePublicRateLimit('public-read', LIMITS.rateLimit.publicReadRequestsPerMinute);
+    if (blocked) return blocked;
     return handleNotificationsNegotiate(request, env);
   }
 
   if (path === '/notifications/hub' && method === 'GET') {
+    const blocked = await enforcePublicRateLimit('public-read', LIMITS.rateLimit.publicReadRequestsPerMinute);
+    if (blocked) return blocked;
     return handleNotificationsHub(request, env);
   }
 

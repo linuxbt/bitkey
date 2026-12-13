@@ -26,6 +26,10 @@ import {
 } from '../../shared/backup-schema';
 
 export const BACKUP_SETTINGS_CONFIG_KEY = 'backup.settings.v1';
+
+export function isBackupConfigKey(key: string): boolean {
+  return key === 'registered' || key === 'audit.logs.settings.v1' || key === BACKUP_SETTINGS_CONFIG_KEY;
+}
 const BACKUP_RUNTIME_CONFIG_KEY = 'backup.runtime.v1';
 export const BACKUP_SCHEDULER_WINDOW_MINUTES = 5;
 export const REDACTED_BACKUP_SECRET = '********';
@@ -212,8 +216,8 @@ export function normalizeBackupEndpointUrl(value: string, label: string): string
   } catch {
     throw new Error(`${label} must be a valid URL`);
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`${label} must start with http:// or https://`);
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`${label} must start with https://`);
   }
   if (parsed.username || parsed.password) {
     throw new Error(`${label} must not include credentials`);
@@ -712,22 +716,29 @@ export async function normalizeImportedBackupSettingsValue(
   raw: string | null,
   env: Env,
   users: Pick<User, 'id' | 'publicKey' | 'role' | 'status'>[],
-  fallbackTimezone: string = 'UTC'
+  fallbackTimezone: string = 'UTC',
+  disableSchedules: boolean = false
 ): Promise<string | null> {
   if (!raw) return null;
+  const encryptSettings = (settings: BackupSettings): Promise<string> => {
+    if (disableSchedules) {
+      for (const destination of settings.destinations) destination.schedule.enabled = false;
+    }
+    return encryptBackupSettingsEnvelope(serializeBackupSettings(settings), env, users);
+  };
   const envelope = parseBackupSettingsEnvelope(raw);
   if (envelope) {
     try {
       const decrypted = await decryptBackupSettingsRuntime(raw, env);
       const settings = parseBackupSettings(decrypted, fallbackTimezone);
-      return encryptBackupSettingsEnvelope(serializeBackupSettings(settings), env, users);
+      return encryptSettings(settings);
     } catch {
       // Keep imported portable recovery data intact until an admin signs in and repairs it.
       return raw;
     }
   }
   const settings = parseBackupSettings(raw, fallbackTimezone);
-  return encryptBackupSettingsEnvelope(serializeBackupSettings(settings), env, users);
+  return encryptSettings(settings);
 }
 
 export async function getBackupSettingsRepairState(storage: StorageService, env: Env, fallbackTimezone: string = 'UTC'): Promise<BackupSettingsRepairState> {
@@ -757,6 +768,7 @@ export async function getBackupSettingsRepairState(storage: StorageService, env:
 }
 
 export async function repairBackupSettings(storage: StorageService, env: Env, settings: BackupSettings): Promise<void> {
+  for (const destination of settings.destinations) destination.schedule.enabled = false;
   await saveBackupSettings(storage, env, settings);
 }
 

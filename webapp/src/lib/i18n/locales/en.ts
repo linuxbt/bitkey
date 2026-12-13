@@ -1,6 +1,10 @@
 // Complete English locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const en: Record<string, string> = {
+  "txt_csv_formula_warning": "CSV preserves exact vault values. Spreadsheet apps may execute values beginning with =, +, - or @ as formulas. Import into a password manager or choose encrypted JSON; do not open this file as a spreadsheet.",
   "txt_kdf_settings": "Key derivation (KDF)",
+  "txt_offline_unlock_opt_in": "Enable offline unlock on this device",
+  "txt_offline_unlock_opt_in_help": "Off by default. This stores a password-encrypted vault key locally, which permits offline password guessing if the browser data is stolen. Enable only on a trusted device; sign in again to activate.",
+  "txt_api_key_shown_once": "This key is shown only once. Save it now. To obtain a new key later, regenerate it; the previous key will stop working.",
   "txt_kdf_algorithm": "Key derivation algorithm",
   "txt_kdf_iterations": "Iterations",
   "txt_kdf_memory": "Memory (MiB)",
@@ -507,7 +511,7 @@ const en: Record<string, string> = {
   "txt_backup_no_file_selected": "No backup file selected",
   "txt_backup_selected_file_name": "Selected file: {name}",
   "txt_backup_replace_confirm_title": "Replace Current Instance Data",
-  "txt_backup_replace_confirm_message": "The current instance already contains data. Continue restoring and replace the current instance data with the selected backup after verification succeeds?",
+  "txt_backup_replace_confirm_message": "Replace the current instance with this backup after verification? Sends, devices and sessions are not backed up and will be deleted. Push and global Yubico credentials require reconfiguration; backup schedules require reactivation.",
   "txt_backup_clear_and_import": "Replace and Import",
   "txt_backup_clear_and_restore": "Replace and Restore",
   "txt_access_count": "Access Count",

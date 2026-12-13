@@ -3,10 +3,11 @@ import test, { type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { deriveMasterKey } from '../webapp/src/lib/kdf';
 import { validateKdfConfig, type KdfConfig } from '../shared/kdf';
-import { deriveLoginHashLocally, changeKdf, changeMasterPassword, unlockVaultKey } from '../webapp/src/lib/api/auth';
+import { deriveLoginHashLocally, changeKdf, changeMasterPassword, unlockVaultKey, registerAccount } from '../webapp/src/lib/api/auth';
 import { performPasswordLogin, performUnlock, completePasskeyPasswordLogin } from '../webapp/src/lib/app-auth';
-import { saveOfflineUnlockRecord, unlockOfflineVault } from '../webapp/src/lib/offline-auth';
-import { bytesToBase64, encryptBw, decryptStr, hkdfExpand } from '../webapp/src/lib/crypto';
+import { saveOfflineUnlockRecord, unlockOfflineVault, setOfflineUnlockEnabled } from '../webapp/src/lib/offline-auth';
+import { bytesToBase64, encryptBw, decryptStr, hkdfExpand, pbkdf2 } from '../webapp/src/lib/crypto';
+import { buildPasswordProtectedBitwardenJsonString } from '../webapp/src/lib/export-formats';
 import { handleChangeKdf } from '../src/handlers/accounts';
 import { handleAuthenticatedRoute } from '../src/router-authenticated';
 import { handleToken } from '../src/handlers/identity';
@@ -19,6 +20,61 @@ const pbkdf: KdfConfig = { kdfType: 0, kdfIterations: 600000, kdfMemory: null, k
 const argon: KdfConfig = { kdfType: 1, kdfIterations: 2, kdfMemory: 16, kdfParallelism: 1 };
 const email = 'kdf@example.test';
 const password = 'test master password 密码';
+
+test('master key derivation rejects invalid PBKDF2 iterations before starting the KDF', async () => {
+  for (const iterations of [1.5, 0, -1, 99999, NaN, Infinity, -Infinity, 2000001, Number.MAX_SAFE_INTEGER, '600000', null]) {
+    await assert.rejects(deriveMasterKey(email, password, { ...pbkdf, kdfIterations: iterations as number }), /PBKDF2 iterations/);
+  }
+});
+
+test('PBKDF2 primitive supports single-iteration login hashes while master derivation enforces security bounds', async () => {
+  const key = await pbkdf2('password', 'salt', 1, 32);
+  assert.equal(Buffer.from(key).toString('hex'), '120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b');
+  assert.notEqual(validateKdfConfig({ ...pbkdf, kdfIterations: 1 }), null);
+  await assert.rejects(deriveMasterKey(email, password, { ...pbkdf, kdfIterations: 1 }), /PBKDF2 iterations/);
+});
+
+test('registration cannot pass invalid PBKDF2 fallback iterations to WebCrypto', async ctx => {
+  let requests = 0;
+  ctx.mock.method(globalThis, 'fetch', async () => { requests++; return Response.json({}); });
+  for (const fallbackIterations of [1.5, 0, -1, 99999, Infinity, 2000001]) {
+    const result = await registerAccount({ email, name: 'KDF test', password, fallbackIterations });
+    assert.deepEqual(result, { ok: false, message: 'PBKDF2 iterations must be an integer between 100000 and 2000000' });
+  }
+  assert.equal(requests, 0);
+});
+
+test('password-protected exports reject invalid or excessive KDF parameters', async () => {
+  for (const kdf of [
+    { ...pbkdf, kdfIterations: 1.5 }, { ...pbkdf, kdfIterations: 0 }, { ...pbkdf, kdfIterations: -1 },
+    { ...pbkdf, kdfIterations: 99999 },
+    { ...pbkdf, kdfIterations: NaN }, { ...pbkdf, kdfIterations: Infinity }, { ...pbkdf, kdfIterations: 2000001 },
+    { ...pbkdf, kdfIterations: '600000' as unknown as number }, { ...pbkdf, kdfType: 3 },
+    { ...argon, kdfIterations: 1 }, { ...argon, kdfIterations: 1.5 }, { ...argon, kdfIterations: 11 }, { ...argon, kdfMemory: 257 },
+    { ...argon, kdfMemory: Infinity }, { ...argon, kdfParallelism: 17 }, { ...argon, kdfParallelism: null },
+  ]) {
+    await assert.rejects(buildPasswordProtectedBitwardenJsonString({ plaintextJson: '{}', password, kdf }), /PBKDF2 iterations|Argon2id|KDF type/);
+  }
+});
+
+test('password-protected exports preserve valid PBKDF2 and Argon2id parameters and decrypt correctly', async () => {
+  // Export salts are base64 text directly; unlike account email salts they are not normalized or hashed.
+  for (const kdf of [{ ...pbkdf, kdfIterations: 100000 }, argon]) {
+    const plaintextJson = '{"items":[]}';
+    const doc = JSON.parse(await buildPasswordProtectedBitwardenJsonString({ plaintextJson, password, kdf }));
+    assert.equal(doc.kdfIterations, kdf.kdfIterations);
+    assert.equal(doc.kdfType, kdf.kdfType);
+    const { pbkdf2, base64ToBytes } = await import('../webapp/src/lib/crypto');
+    const { argon2idAsync } = await import('@noble/hashes/argon2.js');
+    const key = kdf.kdfType === 0
+      ? await pbkdf2(password, doc.salt, doc.kdfIterations, 32)
+      : await argon2idAsync(new TextEncoder().encode(password), new TextEncoder().encode(doc.salt), {
+        t: doc.kdfIterations, m: doc.kdfMemory * 1024, p: doc.kdfParallelism, dkLen: 32,
+      });
+    assert.equal(base64ToBytes(doc.salt).length, 16);
+    assert.equal(await decryptStr(doc.data, await hkdfExpand(key, 'enc', 32), await hkdfExpand(key, 'mac', 32)), plaintextJson);
+  }
+});
 
 async function fixture(ctx: TestContext) {
   const sqlite = new DatabaseSync(':memory:');
@@ -58,6 +114,7 @@ async function fixture(ctx: TestContext) {
   Object.defineProperty(globalThis, 'localStorage', { value: {
     getItem: (key: string) => local.get(key) ?? null, setItem: (key: string, value: string) => local.set(key, value), removeItem: (key: string) => local.delete(key),
   }, configurable: true });
+  setOfflineUnlockEnabled(email, true);
   const route = async (input: any, init?: RequestInit) => {
     const path = String(input);
     const request = new Request('https://vault.example.test' + path, init);

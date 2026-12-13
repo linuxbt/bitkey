@@ -33,7 +33,7 @@ async function readPayload(request: Request): Promise<Record<string, unknown>> {
 }
 
 export async function handleGetDomains(env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const settings = await storage.getUserDomainSettings(userId);
   return jsonResponse(buildDomainsResponse(
     settings.equivalentDomains,
@@ -43,7 +43,7 @@ export async function handleGetDomains(env: Env, userId: string): Promise<Respon
 }
 
 export async function handleUpdateDomains(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const payload = await readPayload(request);
   const current = await storage.getUserDomainSettings(userId);
   const equivalentDomainsRaw = firstPresent(payload, [

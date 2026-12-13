@@ -658,8 +658,8 @@ async function downloadRemoteAttachmentBatchViaDurableObject(
   return result;
 }
 
-function collectExternalRemoteAttachmentBlobNames(archiveBytes: Uint8Array): string[] {
-  const parsed = parseBackupArchive(archiveBytes, { allowExternalAttachmentBlobs: true });
+async function collectExternalRemoteAttachmentBlobNames(archiveBytes: Uint8Array, env: Env): Promise<string[]> {
+  const parsed = await parseBackupArchive(archiveBytes, env, { allowExternalAttachmentBlobs: true });
   const refs = new Map(
     (parsed.payload.manifest.attachmentBlobs || [])
       .map((item) => [`${String(item.cipherId || '').trim()}/${String(item.attachmentId || '').trim()}`, item])
@@ -712,7 +712,7 @@ export async function importAndAuditRemoteBackupFile(
   };
   const restoreFileName = remoteFile.fileName || remotePath.split('/').pop() || remotePath;
   await touchLease();
-  const externalAttachmentBlobNames = collectExternalRemoteAttachmentBlobNames(remoteFile.bytes);
+  const externalAttachmentBlobNames = await collectExternalRemoteAttachmentBlobNames(remoteFile.bytes, env);
   const externalAttachmentCache = new Map<string, Uint8Array | null>();
   const progress: BackupRestoreProgressReporter = async (event) => {
     await touchLease();
@@ -817,18 +817,20 @@ async function restoreRemoteBackupInDurableObject(
   return response.json<BackupImportExecutionResult['result']>();
 }
 
-async function runImportAndAudit(
+export async function runImportAndAudit(
   env: Env,
   request: Request,
   actorUser: User,
   archiveBytes: Uint8Array,
   fileName: string,
   replaceExisting: boolean,
-  metadata: Record<string, unknown>
+  metadata: Record<string, unknown>,
+  keepAlive?: () => Promise<void>
 ): Promise<BackupImportExecutionResult> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const targetDeviceIdentifier = String(request.headers.get('X-NodeWarden-Acting-Device-Id') || '').trim() || null;
   const progress: BackupRestoreProgressReporter = async (event) => {
+    await keepAlive?.();
     await notifyUserBackupRestoreProgress(
       env,
       actorUser.id,
@@ -868,7 +870,7 @@ export async function handleGetAdminBackupSettings(request: Request, env: Env, a
   void request;
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   try {
     const settings = await loadBackupSettings(storage, env, 'UTC');
     return jsonResponse(redactBackupSettingsSecrets(settings));
@@ -890,7 +892,7 @@ export async function handleUpdateAdminBackupSettings(request: Request, env: Env
   const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env);
   if (verificationError) return verificationError;
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   let previous;
   try {
     previous = await loadBackupSettings(storage, env, 'UTC');
@@ -917,7 +919,7 @@ export async function handleGetAdminBackupSettingsRepairState(request: Request, 
   void request;
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   try {
     const state = await getBackupSettingsRepairState(storage, env, 'UTC');
     return jsonResponse({
@@ -943,7 +945,7 @@ export async function handleRepairAdminBackupSettings(request: Request, env: Env
   const verificationError = await requireBackupRepairVerification(actorUser, body, env);
   if (verificationError) return verificationError;
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   let previous;
   try {
     previous = await loadBackupSettings(storage, env, 'UTC');
@@ -1010,7 +1012,7 @@ export async function handleRunAdminConfiguredBackup(request: Request, env: Env,
 export async function handleListAdminRemoteBackups(request: Request, env: Env, actorUser: User): Promise<Response> {
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   try {
     const settings = await loadBackupSettings(storage, env, 'UTC');
     const url = new URL(request.url);
@@ -1040,7 +1042,7 @@ export async function handleDownloadAdminRemoteBackup(request: Request, env: Env
   const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env);
   if (verificationError) return verificationError;
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   try {
     const settings = await loadBackupSettings(storage, env, 'UTC');
     const path = ensureRemoteRestoreCandidate(String(body.path || ''));
@@ -1073,7 +1075,7 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
   const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env);
   if (verificationError) return verificationError;
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   try {
     const settings = await loadBackupSettings(storage, env, 'UTC');
     const path = ensureRemoteRestoreCandidate(String(body.path || ''));
@@ -1105,7 +1107,7 @@ export async function handleDeleteAdminRemoteBackup(request: Request, env: Env, 
   const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env);
   if (verificationError) return verificationError;
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   try {
     const settings = await loadBackupSettings(storage, env, 'UTC');
     const path = ensureRemoteRestoreCandidate(String(body.path || ''));
@@ -1165,7 +1167,7 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
 export async function handleAdminExportBackup(request: Request, env: Env, actorUser: User): Promise<Response> {
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const targetDeviceIdentifier = String(request.headers.get('X-NodeWarden-Acting-Device-Id') || '').trim() || null;
   let body: { includeAttachments?: boolean; masterPasswordHash?: string } | null = null;
   try {
@@ -1331,12 +1333,19 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
     if (!checksumOk && !allowChecksumMismatch) {
       return errorResponse('Backup file checksum does not match its filename', 400);
     }
-    const imported = await runImportAndAudit(env, request, actorUser, archiveBytes, fileName || 'nodewarden_backup.zip', replaceExisting, {
-      trigger: 'local',
-      bytes: archiveBytes.byteLength,
-      checksumMismatchAccepted: !checksumOk,
+    const id = env.BACKUP_TRANSFER_RUNNER.idFromName('configured-backup-runner');
+    const response = await env.BACKUP_TRANSFER_RUNNER.get(id).fetch('https://backup-transfer/internal/restore-local-backup', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Backup-Actor': actorUser.id,
+        'X-Backup-File': encodeURIComponent(fileName || 'nodewarden_backup.zip'),
+        'X-Backup-Replace': replaceExisting ? '1' : '0',
+        'X-Backup-Checksum-Mismatch': !checksumOk ? '1' : '0',
+      },
+      body: archiveBytes,
     });
-    return jsonResponse(imported.result);
+    return response;
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Backup import failed';
     return errorResponse(message, toImportStatusCode(message));
@@ -1344,7 +1353,7 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
 }
 
 export async function seedDefaultBackupSettings(env: Env): Promise<void> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const current = await storage.getConfigValue('backup.settings.v1');
   if (current) {
     await normalizeImportedBackupSettings(storage, env, 'UTC');

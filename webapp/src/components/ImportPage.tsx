@@ -2,7 +2,7 @@
 import { argon2idAsync } from '@noble/hashes/argon2.js';
 import { createPortal } from 'preact/compat';
 import { strFromU8, unzipSync, type UnzipFileInfo } from 'fflate';
-import { BlobReader, Uint8ArrayWriter, ZipReader, configure as configureZipJs } from '@zip.js/zip.js';
+import { BlobReader, ZipReader, configure as configureZipJs } from '@zip.js/zip.js';
 import { Download, FileUp } from 'lucide-preact';
 import ConfirmDialog, { useDialogLifecycle } from '@/components/ConfirmDialog';
 import type { CiphersImportPayload } from '@/lib/api/vault';
@@ -22,6 +22,7 @@ import {
   normalizeBitwardenImport,
 } from '@/lib/import-formats-bitwarden';
 import { base64ToBytes, decryptStr, hkdfExpand, pbkdf2 } from '@/lib/crypto';
+import { assertValidKdfConfig } from '@/lib/kdf';
 import { t } from '@/lib/i18n';
 import type { Folder } from '@/lib/types';
 
@@ -110,13 +111,16 @@ function isPasswordProtectedExport(value: unknown): value is BitwardenPasswordPr
   return isRecord(value) && value.encrypted === true && value.passwordProtected === true;
 }
 
-async function derivePasswordProtectedFileKey(
+export async function derivePasswordProtectedFileKey(
   parsed: BitwardenPasswordProtectedInput,
   password: string
 ): Promise<{ enc: Uint8Array; mac: Uint8Array }> {
   const salt = String(parsed.salt || '').trim();
   const iterations = Number(parsed.kdfIterations || 0);
   const kdfType = Number(parsed.kdfType);
+  assertValidKdfConfig({ kdfType, kdfIterations: iterations,
+    kdfMemory: parsed.kdfMemory == null ? null : Number(parsed.kdfMemory),
+    kdfParallelism: parsed.kdfParallelism == null ? null : Number(parsed.kdfParallelism) });
   if (!salt || !Number.isFinite(iterations) || iterations <= 0) {
     throw new Error(t('txt_import_invalid_password_protected_file'));
   }
@@ -127,15 +131,12 @@ async function derivePasswordProtectedFileKey(
   } else if (kdfType === 1) {
     const memoryMiB = Number(parsed.kdfMemory || 0);
     const parallelism = Number(parsed.kdfParallelism || 0);
-    if (!Number.isFinite(memoryMiB) || memoryMiB <= 0 || !Number.isFinite(parallelism) || parallelism <= 0) {
-      throw new Error(t('txt_invalid_argon2id_params'));
-    }
-    const memoryKiB = Math.floor(memoryMiB * 1024);
+    const memoryKiB = memoryMiB * 1024;
     const maxmem = memoryKiB * 1024 + 1024 * 1024;
     keyMaterial = await argon2idAsync(new TextEncoder().encode(password), new TextEncoder().encode(salt), {
-      t: Math.floor(iterations),
+      t: iterations,
       m: memoryKiB,
-      p: Math.floor(parallelism),
+      p: parallelism,
       dkLen: 32,
       maxmem,
       asyncTick: 10,
@@ -302,8 +303,8 @@ function bitwardenZipAttachmentMatch(name: string): RegExpMatchArray | null {
 }
 
 function zipJsEntrySize(entry: unknown): number | null {
-  const size = Number((entry as { uncompressedSize?: unknown })?.uncompressedSize);
-  return Number.isFinite(size) && size >= 0 ? size : null;
+  const size = (entry as { uncompressedSize?: unknown })?.uncompressedSize;
+  return typeof size === 'number' && Number.isSafeInteger(size) && size >= 0 ? size : null;
 }
 
 function validateBitwardenZipEntries(entries: Awaited<ReturnType<ZipReader<unknown>['getEntries']>>): void {
@@ -317,10 +318,12 @@ function validateBitwardenZipEntries(entries: Awaited<ReturnType<ZipReader<unkno
     const name = zipEntryName(entry.filename);
     assertSafeZipEntryName(name);
     const lower = name.toLowerCase();
+    if (lower !== 'data.json' && !bitwardenZipAttachmentMatch(name)) continue;
     const size = zipJsEntrySize(entry);
-    if (lower === 'data.json' && size != null) {
+    if (size == null) throw new Error(t('txt_import_zip_entry_too_large', { size: formatMiB(MAX_IMPORT_TEXT_ENTRY_BYTES) }));
+    if (lower === 'data.json') {
       assertImportEntrySize(size, MAX_IMPORT_TEXT_ENTRY_BYTES);
-    } else if (bitwardenZipAttachmentMatch(name) && size != null) {
+    } else {
       assertImportEntrySize(size, MAX_IMPORT_ATTACHMENT_BYTES);
       totalAttachmentBytes += size;
       if (totalAttachmentBytes > MAX_IMPORT_ATTACHMENT_TOTAL_BYTES) {
@@ -330,7 +333,7 @@ function validateBitwardenZipEntries(entries: Awaited<ReturnType<ZipReader<unkno
   }
 }
 
-async function readBitwardenZipPayload(
+export async function readBitwardenZipPayload(
   file: File,
   passwordRaw: string
 ): Promise<{ jsonText: string; attachments: ImportAttachmentFile[] }> {
@@ -353,15 +356,30 @@ async function readBitwardenZipPayload(
       if (!name) continue;
       assertSafeZipEntryName(name);
 
-      const bytes = await entry.getData(new Uint8ArrayWriter(), options);
       const lower = name.toLowerCase();
+      const attachmentMatch = bitwardenZipAttachmentMatch(name);
+      if (lower !== 'data.json' && !attachmentMatch) continue;
+      const maxBytes = lower === 'data.json'
+        ? Math.min(zipJsEntrySize(entry)!, MAX_IMPORT_TEXT_ENTRY_BYTES)
+        : Math.min(zipJsEntrySize(entry)!, MAX_IMPORT_ATTACHMENT_BYTES, MAX_IMPORT_ATTACHMENT_TOTAL_BYTES - totalAttachmentBytes);
+      const chunks: Uint8Array[] = [];
+      let byteLength = 0;
+      await entry.getData(new WritableStream<Uint8Array>({
+        write(chunk) {
+          byteLength += chunk.byteLength;
+          assertImportEntrySize(byteLength, maxBytes);
+          chunks.push(chunk.slice());
+        },
+      }), options);
+      const bytes = new Uint8Array(byteLength);
+      let offset = 0;
+      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
       if (lower === 'data.json') {
         assertImportEntrySize(bytes.byteLength, MAX_IMPORT_TEXT_ENTRY_BYTES);
         jsonText = new TextDecoder().decode(bytes);
         continue;
       }
 
-      const attachmentMatch = bitwardenZipAttachmentMatch(name);
       if (!attachmentMatch) continue;
       assertImportEntrySize(bytes.byteLength, MAX_IMPORT_ATTACHMENT_BYTES);
       totalAttachmentBytes += bytes.byteLength;
@@ -878,6 +896,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           setExportAuthPassword('');
         }}
       >
+        {exportFormat === 'bitwarden_csv' && <p className="backup-inline-note">{t('txt_csv_formula_warning')}</p>}
         <label className="field">
           <span>{t('txt_master_password')}</span>
           <input

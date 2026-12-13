@@ -6,6 +6,7 @@ import type { AccountPasskeyCredential, Profile, TwoFactorPasskeyCredential, Two
 import { AVAILABLE_LOCALES, getLocale, setLocale, t, type Locale } from '@/lib/i18n';
 import KdfSettings from '@/components/KdfSettings';
 import ConfirmDialog from '@/components/ConfirmDialog';
+import { isOfflineUnlockEnabled, setOfflineUnlockEnabled } from '@/lib/offline-auth';
 
 interface SettingsPageProps {
   profile: Profile;
@@ -32,7 +33,7 @@ interface SettingsPageProps {
   onDeleteTwoFactorPasskey: (id: number, masterPassword: string) => Promise<TwoFactorPasskeySettings>;
   onDisableTwoFactorPasskeys: (masterPassword: string) => Promise<void>;
   onGetRecoveryCode: (masterPassword: string) => Promise<string>;
-  onGetApiKey: (masterPassword: string) => Promise<string>;
+  onGetApiKey: (masterPassword: string) => Promise<string | null>;
   onRotateApiKey: (masterPassword: string) => Promise<string>;
   onListAccountPasskeys: () => Promise<AccountPasskeyCredential[]>;
   onCreateAccountPasskey: (name: string, masterPassword: string, directUnlock: boolean) => Promise<AccountPasskeyCredential | null>;
@@ -129,6 +130,7 @@ export default function SettingsPage(props: SettingsPageProps) {
   const [totpLocked, setTotpLocked] = useState(props.totpEnabled);
   const [recoveryCode, setRecoveryCode] = useState('');
   const [apiKey, setApiKey] = useState('');
+  const [offlineUnlock, setOfflineUnlock] = useState(() => isOfflineUnlockEnabled(props.profile.email));
   const [accountPasskeys, setAccountPasskeys] = useState<AccountPasskeyCredential[]>([]);
   const [accountPasskeysLoading, setAccountPasskeysLoading] = useState(false);
   const [accountPasskeyName, setAccountPasskeyName] = useState(t('txt_account_passkey'));
@@ -252,8 +254,13 @@ export default function SettingsPage(props: SettingsPageProps) {
         props.onNotify?.('success', t('txt_recovery_code_loaded'));
       } else if (masterPasswordPrompt === 'apiKey') {
         const key = await props.onGetApiKey(masterPassword);
-        setApiKey(key);
-        setApiKeyDialogOpen(true);
+        if (key === null) {
+          setApiKey('');
+          props.onNotify?.('warning', t('txt_api_key_shown_once'));
+        } else {
+          setApiKey(key);
+          setApiKeyDialogOpen(true);
+        }
       } else if (masterPasswordPrompt === 'rotateApiKey') {
         const key = await props.onRotateApiKey(masterPassword);
         setApiKey(key);
@@ -596,6 +603,15 @@ export default function SettingsPage(props: SettingsPageProps) {
 
           {activeSection === 'session' && (
             <div className="settings-section-stack">
+              <section className="settings-submodule">
+                <label className="field">
+                  <span><input type="checkbox" checked={offlineUnlock} onChange={(event) => {
+                    setOfflineUnlockEnabled(props.profile.email, event.currentTarget.checked);
+                    setOfflineUnlock(event.currentTarget.checked);
+                  }} /> {t('txt_offline_unlock_opt_in')}</span>
+                  <div className="field-help">{t('txt_offline_unlock_opt_in_help')}</div>
+                </label>
+              </section>
               <section className="settings-submodule">
                 <div className="session-timeout-fields">
                   <label className="field">
@@ -1261,12 +1277,13 @@ export default function SettingsPage(props: SettingsPageProps) {
         message={t('txt_api_key_dialog_intro')}
         hideCancel
         confirmText={t('txt_close')}
-        onConfirm={() => setApiKeyDialogOpen(false)}
-        onCancel={() => setApiKeyDialogOpen(false)}
+        onConfirm={() => { setApiKeyDialogOpen(false); setApiKey(''); }}
+        onCancel={() => { setApiKeyDialogOpen(false); setApiKey(''); }}
       >
         <div className="api-key-warning-panel">
           <div className="api-key-warning-title">{t('txt_warning')}</div>
           <div className="api-key-warning-body">{t('txt_api_key_warning_body')}</div>
+          <div className="api-key-warning-body">{t('txt_api_key_shown_once')}</div>
         </div>
 
         <div className="api-key-credentials-panel">

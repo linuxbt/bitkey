@@ -10,6 +10,7 @@ import { handleRequest } from '../src/router';
 import { handleCreateSend, handleUpdateSend } from '../src/handlers/sends-private';
 import { handleAccessSend, handleAccessSendV2, handleAccessSendFileV2, handleDownloadSendFile, issueSendAccessToken } from '../src/handlers/sends-public';
 import { LIMITS } from '../src/config/limits';
+import { handleToken } from '../src/handlers/identity';
 import type { Env, Send, User } from '../src/types';
 
 function database(ctx: test.TestContext) {
@@ -61,6 +62,23 @@ test('plaintext Send passwords, password removal and existing salted records sti
   await setSendPassword(a, null);
   assert.equal(a.passwordHash, null);
   assert.equal((await validatePublicSendAccess(a, {})).ok, true);
+});
+
+test('OAuth Send access preserves leading and trailing password spaces', async ctx => {
+  const current = { ...send(), id: '00112233-4455-6677-8899-aabbccddeeff' };
+  await setSendPassword(current, ' spaced password ');
+  ctx.mock.method(StorageService.prototype, 'getSend', async () => structuredClone(current));
+  ctx.mock.method(RateLimitService.prototype, 'consumeBudget', async () => ({ allowed: true, remaining: 1 }));
+  ctx.mock.method(RateLimitService.prototype, 'checkLoginAttempt', async () => ({ allowed: true, remainingAttempts: 1 }));
+  ctx.mock.method(RateLimitService.prototype, 'clearLoginAttempts', async () => {});
+  ctx.mock.method(RateLimitService.prototype, 'recordFailedLogin', async () => ({ locked: false }));
+  const env = { JWT_SECRET: 's'.repeat(40) } as Env;
+  const submit = (password: string) => handleToken(new Request('https://localhost/identity/connect/token', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ grant_type: 'send_access', send_id: current.id, password }),
+  }), env);
+  assert.equal((await submit(' spaced password ')).status, 200);
+  assert.equal((await submit('spaced password')).status, 400);
 });
 
 test('API budgets remain atomic across independent service instances and simultaneous requests', async (ctx) => {

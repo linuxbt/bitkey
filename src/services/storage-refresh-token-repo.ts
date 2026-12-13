@@ -148,10 +148,10 @@ export async function deleteRefreshTokensByUserId(db: D1Database, userId: string
   return Number(result.meta.changes ?? 0);
 }
 
-export async function deleteRefreshTokensByDevice(db: D1Database, userId: string, deviceIdentifier: string): Promise<number> {
+export async function deleteRefreshTokensByDevice(db: D1Database, userId: string, deviceIdentifier: string, expectedSecurityStamp?: string): Promise<number> {
   const result = await db
-    .prepare('DELETE FROM refresh_tokens WHERE user_id = ? AND device_identifier = ?')
-    .bind(userId, deviceIdentifier)
+    .prepare("DELETE FROM refresh_tokens WHERE user_id = ? AND device_identifier = ? AND (? IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active' AND security_stamp = ?))")
+    .bind(userId, deviceIdentifier, expectedSecurityStamp ?? null, userId, expectedSecurityStamp ?? null)
     .run();
   return Number(result.meta.changes ?? 0);
 }

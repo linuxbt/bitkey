@@ -6,6 +6,7 @@ import { handleCors, errorResponse } from './utils/response';
 import { LIMITS } from './config/limits';
 import { handleAuthenticatedRoute } from './router-authenticated';
 import { handlePublicRoute } from './router-public';
+import { STORAGE_QUOTA_ERROR } from './services/storage-quota';
 
 function jwtSecretUnsafeReason(env: Env): 'missing' | 'too_short' | null {
   const secret = (env.JWT_SECRET || '').trim();
@@ -106,6 +107,7 @@ async function enforceRequestBodyLimit(
 
 export async function handleRequest(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
+  if (url.protocol !== 'https:') return errorResponse('HTTPS is required', 403);
   const path = url.pathname;
   const method = request.method;
   const clientId = getClientIdentifier(request);
@@ -229,6 +231,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     return errorResponse('Not found', 404);
   } catch (error) {
     if (error instanceof UserWriteConflictError) return errorResponse(error.message, 409);
+    if (error instanceof Error && error.message.includes(STORAGE_QUOTA_ERROR)) return errorResponse(STORAGE_QUOTA_ERROR, 413);
     console.error('Request error:', error);
     return errorResponse('Internal server error', 500);
   }

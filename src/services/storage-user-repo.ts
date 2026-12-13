@@ -1,4 +1,5 @@
 import type { User } from '../types';
+import { sealAccountSecret, openAccountSecret } from './account-secret-crypto';
 
 type SafeBind = (stmt: D1PreparedStatement, ...values: any[]) => D1PreparedStatement;
 const USER_SELECT_COLUMNS =
@@ -7,6 +8,7 @@ const USER_SELECT_COLUMNS =
   'totp_secret, totp_recovery_code, yubikey_key1, yubikey_key2, yubikey_key3, yubikey_key4, yubikey_key5, yubikey_nfc, api_key, user_key_id, created_at, updated_at';
 const USER_WRITE_COLUMNS = USER_SELECT_COLUMNS.split(', ').filter(column => column !== 'user_key_id');
 const userSnapshots = new WeakMap<User, unknown[]>();
+const secretSnapshots = new WeakMap<User, { totpSecret: string | null; totpRecoveryCode: string | null }>();
 
 export class UserWriteConflictError extends Error {
   constructor() {
@@ -15,7 +17,7 @@ export class UserWriteConflictError extends Error {
   }
 }
 
-function mapUserRow(row: any): User {
+async function mapUserRow(row: any, secret?: string): Promise<User> {
   const user: User = {
     id: row.id,
     email: row.email,
@@ -33,8 +35,8 @@ function mapUserRow(row: any): User {
     role: row.role === 'admin' ? 'admin' : 'user',
     status: row.status === 'banned' ? 'banned' : 'active',
     verifyDevices: row.verify_devices == null ? false : !!row.verify_devices,
-    totpSecret: row.totp_secret ?? null,
-    totpRecoveryCode: row.totp_recovery_code ?? null,
+    totpSecret: await openAccountSecret(row.totp_secret, secret, row.id, 'totp_secret'),
+    totpRecoveryCode: await openAccountSecret(row.totp_recovery_code, secret, row.id, 'totp_recovery_code'),
     yubikeyKey1: row.yubikey_key1 ?? null,
     yubikeyKey2: row.yubikey_key2 ?? null,
     yubikeyKey3: row.yubikey_key3 ?? null,
@@ -47,25 +49,26 @@ function mapUserRow(row: any): User {
     updatedAt: row.updated_at,
   };
   userSnapshots.set(user, USER_WRITE_COLUMNS.map(column => row[column] ?? null));
+  secretSnapshots.set(user, { totpSecret: user.totpSecret, totpRecoveryCode: user.totpRecoveryCode });
   return user;
 }
 
-export async function getUser(db: D1Database, email: string): Promise<User | null> {
+export async function getUser(db: D1Database, email: string, secret?: string): Promise<User | null> {
   const row = await db
     .prepare(`SELECT ${USER_SELECT_COLUMNS} FROM users WHERE email = ?`)
     .bind(email.toLowerCase())
     .first<any>();
   if (!row) return null;
-  return mapUserRow(row);
+  return mapUserRow(row, secret);
 }
 
-export async function getUserById(db: D1Database, id: string): Promise<User | null> {
+export async function getUserById(db: D1Database, id: string, secret?: string): Promise<User | null> {
   const row = await db
     .prepare(`SELECT ${USER_SELECT_COLUMNS} FROM users WHERE id = ?`)
     .bind(id)
     .first<any>();
   if (!row) return null;
-  return mapUserRow(row);
+  return mapUserRow(row, secret);
 }
 
 export async function getUserCount(db: D1Database): Promise<number> {
@@ -73,14 +76,14 @@ export async function getUserCount(db: D1Database): Promise<number> {
   return Number(row?.count || 0);
 }
 
-export async function getAllUsers(db: D1Database): Promise<User[]> {
+export async function getAllUsers(db: D1Database, secret?: string): Promise<User[]> {
   const res = await db
     .prepare(`SELECT ${USER_SELECT_COLUMNS} FROM users ORDER BY created_at ASC`)
     .all<any>();
-  return (res.results || []).map((row) => mapUserRow(row));
+  return Promise.all((res.results || []).map((row) => mapUserRow(row, secret)));
 }
 
-export async function saveUser(db: D1Database, safeBind: SafeBind, user: User): Promise<void> {
+export async function saveUser(db: D1Database, safeBind: SafeBind, user: User, secret?: string): Promise<void> {
   const values = [
     user.id,
     user.email.toLowerCase(),
@@ -111,6 +114,13 @@ export async function saveUser(db: D1Database, safeBind: SafeBind, user: User): 
     user.updatedAt,
   ].map(value => value ?? null);
   const snapshot = userSnapshots.get(user);
+  const previousSecrets = secretSnapshots.get(user);
+  for (const [field, property] of [['totp_secret', 'totpSecret'], ['totp_recovery_code', 'totpRecoveryCode']] as const) {
+    const index = USER_WRITE_COLUMNS.indexOf(field);
+    values[index] = snapshot && previousSecrets?.[property] === (user[property] ?? null)
+      ? snapshot[index] as string | null
+      : await sealAccountSecret(user[property], secret, user.id, field);
+  }
   if (snapshot) {
     // Write only changed fields, and compare the original row in the same SQL
     // statement. No stale request may undo a ban, credential change or deletion.
@@ -129,10 +139,11 @@ export async function saveUser(db: D1Database, safeBind: SafeBind, user: User): 
     if (!result.meta.changes) throw new UserWriteConflictError();
   }
   userSnapshots.set(user, values);
+  secretSnapshots.set(user, { totpSecret: user.totpSecret ?? null, totpRecoveryCode: user.totpRecoveryCode ?? null });
 }
 
-export async function createUser(db: D1Database, safeBind: SafeBind, user: User): Promise<void> {
-  await saveUser(db, safeBind, user);
+export async function createUser(db: D1Database, safeBind: SafeBind, user: User, secret?: string): Promise<void> {
+  await saveUser(db, safeBind, user, secret);
 }
 
 export async function upgradePasswordVerifier(
@@ -158,7 +169,7 @@ export async function setUserKeyId(db: D1Database, userId: string, userKeyId: st
   return (result.meta.changes ?? 0) > 0;
 }
 
-export async function createFirstUser(db: D1Database, safeBind: SafeBind, user: User): Promise<boolean> {
+export async function createFirstUser(db: D1Database, safeBind: SafeBind, user: User, secret?: string): Promise<boolean> {
   const email = user.email.toLowerCase();
   const stmt = db.prepare(
     'INSERT INTO users(id, email, name, master_password_hint, master_password_hash, key, private_key, public_key, kdf_type, kdf_iterations, kdf_memory, kdf_parallelism, security_stamp, role, status, verify_devices, totp_secret, totp_recovery_code, yubikey_key1, yubikey_key2, yubikey_key3, yubikey_key4, yubikey_key5, yubikey_nfc, api_key, created_at, updated_at) ' +
@@ -183,8 +194,8 @@ export async function createFirstUser(db: D1Database, safeBind: SafeBind, user: 
     user.role,
     user.status,
     user.verifyDevices ? 1 : 0,
-    user.totpSecret,
-    user.totpRecoveryCode,
+    await sealAccountSecret(user.totpSecret, secret, user.id, 'totp_secret'),
+    await sealAccountSecret(user.totpRecoveryCode, secret, user.id, 'totp_recovery_code'),
     user.yubikeyKey1,
     user.yubikeyKey2,
     user.yubikeyKey3,

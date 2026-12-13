@@ -18,8 +18,9 @@ import { notifyUserBackupProgress, notifyUserBackupRestoreProgress } from './not
 import {
   executeConfiguredBackup,
   importAndAuditRemoteBackupFile,
+  runImportAndAudit,
 } from '../handlers/backup';
-import { isSafeBackupAttachmentBlobName, verifyBackupArchiveFileNameChecksum } from '../services/backup-archive';
+import { MAX_BACKUP_ARCHIVE_BYTES, isSafeBackupAttachmentBlobName, verifyBackupArchiveFileNameChecksum } from '../services/backup-archive';
 import { zipSync } from 'fflate';
 
 const BACKUP_JOB_STATE_KEY = 'backup.job.state.v1';
@@ -151,7 +152,7 @@ export class BackupTransferRunner {
 
     try {
       await this.touchJob(token);
-      const storage = new StorageService(this.env.DB);
+      const storage = new StorageService(this.env.DB, this.env.ACCOUNT_ENCRYPTION_KEY);
       const progress = actorUserId
         ? async (event: {
           operation: 'backup-remote-run';
@@ -212,7 +213,7 @@ export class BackupTransferRunner {
     const failures: Array<{ destinationId: string; error: string }> = [];
     try {
       await this.touchJob(token);
-      const storage = new StorageService(this.env.DB);
+      const storage = new StorageService(this.env.DB, this.env.ACCOUNT_ENCRYPTION_KEY);
       let scanStartMs = Date.now();
 
       while (true) {
@@ -289,7 +290,7 @@ export class BackupTransferRunner {
 
     try {
       await this.touchJob(token);
-      const storage = new StorageService(this.env.DB);
+      const storage = new StorageService(this.env.DB, this.env.ACCOUNT_ENCRYPTION_KEY);
       const settings = await loadBackupSettings(storage, this.env, 'UTC');
       const destination = requireBackupDestination(settings, body.destinationId || null);
       const path = ensureRemoteRestoreCandidate(String(body.path || ''));
@@ -362,6 +363,29 @@ export class BackupTransferRunner {
 
     if (url.pathname === '/internal/restore-remote-backup') {
       return this.restoreRemoteBackup(request);
+    }
+
+    if (url.pathname === '/internal/restore-local-backup') {
+      const actorId = request.headers.get('X-Backup-Actor') || '';
+      const actor = await new StorageService(this.env.DB, this.env.ACCOUNT_ENCRYPTION_KEY).getUserById(actorId);
+      if (!actor || actor.role !== 'admin' || actor.status !== 'active') return badRequest('Forbidden', 403);
+      const token = await this.acquireJob(`restore-local:${actorId}`);
+      if (!token) return badRequest('Another backup or restore run is already in progress', 409);
+      try {
+        const bytes = new Uint8Array(await request.arrayBuffer());
+        if (bytes.byteLength > MAX_BACKUP_ARCHIVE_BYTES) return badRequest('Backup archive is too large', 413);
+        const result = await runImportAndAudit(this.env, request, actor, bytes,
+          decodeURIComponent(request.headers.get('X-Backup-File') || 'nodewarden_backup.zip'),
+          request.headers.get('X-Backup-Replace') === '1', {
+            trigger: 'local', bytes: bytes.byteLength,
+            checksumMismatchAccepted: request.headers.get('X-Backup-Checksum-Mismatch') === '1',
+          }, () => this.touchJob(token));
+        return Response.json(result.result);
+      } catch (error) {
+        return badRequest(error instanceof Error ? error.message : 'Backup import failed', 400);
+      } finally {
+        await this.releaseJob(token);
+      }
     }
 
     if (url.pathname === '/internal/download-remote-attachment') {

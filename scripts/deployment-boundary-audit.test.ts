@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import ts from 'typescript';
+import { BackupTransferRunner } from '../src/durable/backup-transfer-runner';
+import { StorageService } from '../src/services/storage';
+import { AuthService } from '../src/services/auth';
+import { handleAdminClearAuditLogs } from '../src/handlers/admin';
+import type { Env, User } from '../src/types';
+import { NotificationsHub } from '../src/durable/notifications-hub';
+
+test('notification hubs cap connections, bound frames and close established sessions on logout', async () => {
+  const closed: number[] = [];
+  const sockets = [false, true].map(handshakeComplete => ({
+    deserializeAttachment: () => ({ kind: 'user', handshakeComplete, protocol: 'json' }),
+    send() {}, close: (code: number) => { closed.push(code); },
+  }));
+  const hub = Object.create(NotificationsHub.prototype) as NotificationsHub;
+  (hub as any).ctx = { getWebSockets: () => sockets };
+  const logout = await hub.fetch(new Request('https://notifications/internal/notify', {
+    method: 'POST', body: JSON.stringify({ userId: 'owner', updateType: 11 }),
+  }));
+  assert.equal(logout.status, 204);
+  assert.deepEqual(closed, [1008, 1008]);
+  await hub.webSocketMessage(sockets[0] as unknown as WebSocket, 'x'.repeat(65537));
+  assert.equal(closed.at(-1), 1009);
+  for (const [pathname, count] of [['/notifications/hub?nw_uid=owner', 32], ['/notifications/anonymous-hub?nw_auth_request_id=request', 4]] as const) {
+    (hub as any).ctx = { getWebSockets: () => Array(count).fill(sockets[0]) };
+    const response = await hub.fetch(new Request('https://notifications' + pathname, { headers: { Upgrade: 'websocket' } }));
+    assert.equal(response.status, 429);
+  }
+});
+
+test('local restore, remote restore and exports reject the same active backup lease', async ctx => {
+  const entries = new Map<string, unknown>([['backup.job.state.v1', { token: 'existing', expiresAtMs: Date.now() + 60000 }]]);
+  const state = { storage: {
+    get: async (key: string) => entries.get(key),
+    put: async (key: string, value: unknown) => { entries.set(key, value); },
+    delete: async (key: string) => entries.delete(key),
+  } } as unknown as DurableObjectState;
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => ({ id: 'admin', role: 'admin', status: 'active' }) as User);
+  const env = { NOTIFICATIONS_HUB: { idFromName: () => 'notification', get: () => ({ fetch: async () => new Response() }) } } as unknown as Env;
+  const runner = new BackupTransferRunner(state, env);
+  for (const endpoint of ['restore-local-backup', 'restore-remote-backup', 'run-configured-backup', 'run-scheduled-backups']) {
+    const response = await runner.fetch(new Request('https://backup/internal/' + endpoint, {
+      method: 'POST', headers: { 'X-Backup-Actor': 'admin' }, body: JSON.stringify({ actorUserId: 'admin' }),
+    }));
+    assert.equal(response.status, 409, endpoint);
+  }
+  assert.equal((entries.get('backup.job.state.v1') as any).token, 'existing');
+  entries.clear();
+  const invalid = await runner.fetch(new Request('https://backup/internal/restore-local-backup', {
+    method: 'POST', headers: { 'X-Backup-Actor': 'admin' }, body: 'invalid archive',
+  }));
+  assert.equal(invalid.status, 400);
+  assert.equal(entries.has('backup.job.state.v1'), false, 'failed restores release their lease');
+});
+
+test('clearing audit history requires fresh proof before deleting any row', async ctx => {
+  const actor = { id: 'admin', role: 'admin', status: 'active', masterPasswordHash: 'stored', email: 'admin@example.test' } as User;
+  ctx.mock.method(AuthService.prototype, 'verifyPassword', async (proof: string) => proof === 'correct');
+  const clear = ctx.mock.method(StorageService.prototype, 'clearAuditLogs', async () => 3);
+  ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
+  ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
+  const submit = (masterPasswordHash?: string) => handleAdminClearAuditLogs(new Request('https://vault/api/admin/audit', {
+    method: 'DELETE', body: JSON.stringify({ masterPasswordHash }),
+  }), {} as Env, actor);
+  assert.equal((await submit()).status, 400);
+  assert.equal((await submit('wrong')).status, 400);
+  assert.equal(clear.mock.callCount(), 0);
+  const response = await submit('correct');
+  assert.equal(response.status, 200);
+  assert.equal((await response.json() as any).deleted, 3);
+  assert.equal(clear.mock.callCount(), 1);
+  assert.equal(response.headers.get('Cache-Control'), 'no-store');
+});
+
+test('KV provisioning passes malicious project names as a single argument to the installed Wrangler', () => {
+  const calls: { file: string; args: string[]; options: any }[] = [];
+  const title = 'vault$(whoami)&other';
+  let config = `name = "${title}"\n[[kv_namespaces]]\nbinding = "ATTACHMENTS_KV"\n`;
+  const id = 'a'.repeat(32);
+  const modules: Record<string, unknown> = {
+    'node:path': path,
+    'node:fs': { readFileSync: () => config, writeFileSync: (_file: string, value: string) => { config = value; } },
+    'node:child_process': { execFileSync(file: string, args: string[], options: any) {
+      calls.push({ file, args, options });
+      return args.at(-1) === 'list' ? '[]' : `id = "${id}"`;
+    } },
+  };
+  vm.runInNewContext(readFileSync('scripts/ensure-kv.cjs', 'utf8'), {
+    require: (name: string) => { assert.ok(name in modules, name); return modules[name]; },
+    __dirname: path.resolve('scripts'), process: { execPath: process.execPath }, console: { log() {} },
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].file, process.execPath);
+  assert.deepEqual(Array.from(calls[1].args), [path.resolve('node_modules/wrangler/bin/wrangler.js'), 'kv', 'namespace', 'create', title]);
+  assert.equal(calls[1].options.shell, undefined);
+  assert.match(config, new RegExp(`id = "${id}"`));
+});
+
+test('PWA activation removes old runtime caches and never serves their connector while offline', async () => {
+  const source = ts.createSourceFile('vite.config.ts', readFileSync('webapp/vite.config.ts', 'utf8'), ts.ScriptTarget.Latest, true);
+  const declaration = source.statements.find(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === 'buildServiceWorkerSource');
+  assert.ok(declaration);
+  const generator = ts.transpileModule(declaration.getText(source), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  const swSource = vm.runInNewContext(generator + '\nbuildServiceWorkerSource([], "new-release")');
+  const listeners: Record<string, (event: any) => void> = {};
+  const cacheNames = new Set(['nodewarden-pwa-old-runtime', 'nodewarden-pwa-runtime', 'nodewarden-pwa-new-release-shell', 'nodewarden-pwa-new-release-runtime', 'other-app']);
+  const opened: string[] = [];
+  vm.runInNewContext(swSource, {
+    self: { addEventListener: (name: string, handler: (event: any) => void) => { listeners[name] = handler; }, location: { origin: 'https://vault.test' }, clients: { claim: async () => {} } },
+    caches: { keys: async () => [...cacheNames], delete: async (name: string) => cacheNames.delete(name),
+      open: async (name: string) => { opened.push(name); return { match: async () => name === 'nodewarden-pwa-runtime' ? new Response('old connector') : undefined }; } },
+    URL, Response, navigator: { onLine: false }, fetch: async () => { throw new Error('offline'); },
+  });
+  let activation!: Promise<unknown>;
+  listeners.activate({ waitUntil: (promise: Promise<unknown>) => { activation = promise; } });
+  await activation;
+  assert.deepEqual([...cacheNames].sort(), ['nodewarden-pwa-new-release-runtime', 'nodewarden-pwa-new-release-shell', 'other-app']);
+  let response!: Promise<Response>;
+  listeners.fetch({ request: new Request('https://vault.test/webauthn-connector.html'), respondWith: (promise: Promise<Response>) => { response = promise; } });
+  assert.equal((await response).status, 503);
+  assert.ok(opened.every(name => name.startsWith('nodewarden-pwa-new-release-')));
+});

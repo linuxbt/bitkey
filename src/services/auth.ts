@@ -50,7 +50,7 @@ export class AuthService {
   private static deviceCache = new Map<string, CachedDeviceEntry>();
 
   constructor(private env: Env) {
-    this.storage = new StorageService(env.DB);
+    this.storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   }
 
   static invalidateUserCache(userId: string): void {
@@ -254,6 +254,11 @@ export class AuthService {
   async refreshAccessTokenDetailed(refreshToken: string): Promise<RefreshAccessTokenResult> {
     const record = await this.storage.getRefreshTokenRecord(refreshToken);
     if (!record?.userId) return { ok: false, reason: 'token_not_found_or_expired' };
+    if (!record.securityStamp || !record.absoluteExpiresAt || record.absoluteExpiresAt <= Date.now() ||
+        (record.deviceIdentifier && !record.deviceSessionStamp)) {
+      await this.storage.deleteRefreshToken(refreshToken);
+      return { ok: false, reason: 'token_not_found_or_expired' };
+    }
 
     const user = await this.storage.getUserById(record.userId);
     if (!user) {
@@ -269,9 +274,6 @@ export class AuthService {
       await this.storage.deleteRefreshToken(refreshToken);
       return { ok: false, reason: 'security_stamp_mismatch', userId: user.id, deviceIdentifier: record.deviceIdentifier };
     }
-    if (!record.securityStamp) {
-      await this.storage.bindRefreshTokenSecurityStamp(refreshToken, user.securityStamp);
-    }
 
     let device: { identifier: string; sessionStamp: string } | null = null;
     if (record.deviceIdentifier) {
@@ -284,16 +286,13 @@ export class AuthService {
         await this.storage.deleteRefreshToken(refreshToken);
         return { ok: false, reason: 'device_session_mismatch', userId: user.id, deviceIdentifier: record.deviceIdentifier };
       }
-      if (!record.deviceSessionStamp) {
-        await this.storage.bindRefreshTokenDeviceStamp(refreshToken, boundDevice.sessionStamp);
-      }
       device = { identifier: boundDevice.deviceIdentifier, sessionStamp: boundDevice.sessionStamp };
     }
 
     const now = Date.now();
     const expiresAt = Math.min(
       now + getRefreshTokenSlidingTtlMs(record.clientType),
-      record.absoluteExpiresAt || (now + LIMITS.auth.refreshTokenAbsoluteTtlMs)
+      record.absoluteExpiresAt
     );
     const extended = await this.storage.extendRefreshTokenExpiry(refreshToken, expiresAt, now);
     if (!extended) {

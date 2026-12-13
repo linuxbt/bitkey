@@ -1,0 +1,211 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createHmac } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { handleChangePassword, handleDisableTwoFactorProvider, handleRecoverTwoFactor } from '../src/handlers/accounts';
+import { handleDeleteTwoFactorWebAuthn } from '../src/handlers/account-passkeys';
+import { handleAdminSetUserStatus } from '../src/handlers/admin';
+import { handleUpdateAuthRequest } from '../src/handlers/auth-requests';
+import { handleTrustDevicePermanently, handleDeleteDevice } from '../src/handlers/devices';
+import { AuthService } from '../src/services/auth';
+import { StorageService } from '../src/services/storage';
+import { updateAuthRequestResponse } from '../src/services/storage-auth-request-repo';
+import { deleteDevice, deleteTrustedTwoFactorTokensByDevice, updateTrustedTwoFactorTokensExpiryByDevice } from '../src/services/storage-device-repo';
+import { deleteRefreshTokensByDevice } from '../src/services/storage-refresh-token-repo';
+import * as jwt from '../src/utils/jwt';
+import type { Env, User } from '../src/types';
+
+const secret = 'audit-only-signing-secret-with-at-least-32-characters';
+const verifiers = [jwt.verifyJWT, jwt.verifyFileDownloadToken, jwt.verifyAttachmentUploadToken,
+  jwt.verifySendFileDownloadToken, jwt.verifySendFileUploadToken, jwt.verifySendAccessToken];
+
+function sign(payload: unknown, header: unknown = { alg: 'HS256', typ: 'JWT' }): string {
+  const data = Buffer.from(JSON.stringify(header)).toString('base64url') + '.' + Buffer.from(JSON.stringify(payload)).toString('base64url');
+  return data + '.' + createHmac('sha256', secret).update(data).digest('base64url');
+}
+
+test('all six signed-token verifiers require HS256 JWT headers and a numeric unexpired exp', async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const claims = { sub: 'send', typ: 'send_access', userId: 'owner', cipherId: 'cipher', attachmentId: 'attachment',
+    sendId: 'send', fileId: 'file', jti: 'nonce', exp: now + 300 };
+  for (const verify of verifiers) {
+    assert.ok(await verify(sign(claims), secret), verify.name);
+    for (const invalid of [undefined, null, '999999999999', now, now - 1]) {
+      assert.equal(await verify(sign({ ...claims, exp: invalid }), secret), null, verify.name + ': exp=' + invalid);
+    }
+    assert.equal(await verify(sign(null), secret), null);
+    assert.equal(await verify(sign(claims, { alg: 'none', typ: 'JWT' }), secret), null);
+    assert.equal(await verify(sign(claims, { alg: 'HS256', typ: 'unrelated' }), secret), null);
+    assert.equal(await verify(sign(claims), 'different-secret'), null);
+  }
+});
+
+test('server-issued access, attachment and Send tokens retain their existing formats', async () => {
+  assert.ok(await jwt.verifyJWT(await jwt.createJWT({ sub: 'owner', email: 'owner@example.test', sstamp: 'stamp' }, secret), secret));
+  assert.ok(await jwt.verifyFileDownloadToken(await jwt.createFileDownloadToken('cipher', 'attachment', secret), secret));
+  assert.ok(await jwt.verifyAttachmentUploadToken(await jwt.createAttachmentUploadToken('owner', 'cipher', 'attachment', secret), secret));
+  assert.ok(await jwt.verifySendFileDownloadToken(await jwt.createSendFileDownloadToken('send', 'file', secret), secret));
+  assert.ok(await jwt.verifySendFileUploadToken(await jwt.createSendFileUploadToken('owner', 'send', 'file', secret), secret));
+  assert.ok(await jwt.verifySendAccessToken(await jwt.createSendAccessToken('send', secret), secret));
+});
+
+test('anonymous recovery guessing cannot consume the authenticated master-password budget', async ctx => {
+  const sqlite = new DatabaseSync(':memory:');
+  ctx.after(() => sqlite.close());
+  sqlite.exec('CREATE TABLE rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER, expires_at INTEGER, updated_at INTEGER)');
+  sqlite.exec('CREATE TABLE login_attempts_ip(ip TEXT PRIMARY KEY, attempts INTEGER, locked_until INTEGER, updated_at INTEGER)');
+  const db: any = { prepare(sql: string) {
+    let values: any[] = [];
+    const stmt = {
+      bind(...args: any[]) { values = args; return stmt; },
+      async first() { return sqlite.prepare(sql).get(...values) ?? null; },
+      async run() { return { meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; },
+    };
+    return stmt;
+  } };
+  const env = { DB: db } as Env;
+  const auth = new AuthService(env);
+  const storedHash = await auth.hashPasswordServer('correct-client-hash');
+  const user = { id: 'owner', email: 'owner@example.test', status: 'active', masterPasswordHash: storedHash } as User;
+  ctx.mock.method(StorageService.prototype, 'getUser', async () => user);
+  const submit = () => handleRecoverTwoFactor(new Request('https://localhost/api/two-factor/recover', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: user.email, masterPasswordHash: 'wrong-hash', recoveryCode: 'wrong-code' }),
+  }), env);
+  for (let attempt = 0; attempt < 10; attempt++) assert.equal((await submit()).status, 400);
+  assert.equal((await submit()).status, 429);
+  const buckets = sqlite.prepare("SELECT bucket_key FROM rate_limit_buckets WHERE bucket_key LIKE 'master-password:%'").all();
+  assert.deepEqual(buckets, []);
+  assert.equal(await auth.verifyPassword('correct-client-hash', storedHash, user.email, user.id), true);
+});
+
+test('approving a login request requires a fresh master-password proof before a key is released', async ctx => {
+  const user = { id: 'owner', email: 'owner@example.test', status: 'active', securityStamp: 'stamp', masterPasswordHash: 'stored' } as User;
+  const pending = { id: 'request', userId: user.id, type: 0, approved: null, responseDate: null, authenticationDate: null,
+    creationDate: new Date().toISOString(), requestDeviceIdentifier: 'new-device' };
+  ctx.mock.method(StorageService.prototype, 'getAuthRequestByIdForUser', async () => pending);
+  ctx.mock.method(StorageService.prototype, 'listPendingAuthRequestsByUserId', async () => [pending]);
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
+  const verify = ctx.mock.method(AuthService.prototype, 'verifyPassword', async (hash: string) => hash === 'correct');
+  const save = ctx.mock.method(StorageService.prototype, 'updateAuthRequestResponse', async () => true);
+  const env = { NOTIFICATIONS_HUB: { idFromName: () => 'notification', get: () => ({ fetch: async () => new Response() }) } } as unknown as Env;
+  const submit = (approved: boolean, proof?: string) => handleUpdateAuthRequest(new Request('https://localhost/api/auth-requests/request', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ requestApproved: approved, key: '2.a|b|c', masterPasswordHash: proof }),
+  }), env, user.id, pending.id);
+  assert.equal((await submit(true)).status, 400);
+  assert.equal((await submit(true, 'wrong')).status, 400);
+  assert.equal(save.mock.callCount(), 0);
+  assert.equal((await submit(true, 'correct')).status, 200);
+  assert.equal(save.mock.callCount(), 1);
+  assert.equal(verify.mock.calls[0].arguments[3], user.id);
+  assert.equal((await submit(false)).status, 200);
+  assert.equal(save.mock.callCount(), 2);
+  assert.equal(verify.mock.callCount(), 2);
+});
+
+test('device permanent trust and single-device deletion require fresh password proof', async ctx => {
+  const user = { id: 'owner', email: 'owner@example.test', status: 'active', securityStamp: 'stamp', masterPasswordHash: 'stored' } as User;
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
+  ctx.mock.method(AuthService.prototype, 'verifyPassword', async (hash: string) => hash === 'correct');
+  const trust = ctx.mock.method(StorageService.prototype, 'updateTrustedTwoFactorTokensExpiryByDevice', async () => 1);
+  const remove = ctx.mock.method(StorageService.prototype, 'deleteDevice', async () => false);
+  ctx.mock.method(StorageService.prototype, 'getDevice', async () => null);
+  ctx.mock.method(StorageService.prototype, 'deleteTrustedTwoFactorTokensByDevice', async () => 0);
+  ctx.mock.method(StorageService.prototype, 'deleteRefreshTokensByDevice', async () => 0);
+  ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
+  for (const handler of [handleTrustDevicePermanently, handleDeleteDevice]) {
+    const submit = (masterPasswordHash?: string) => handler(new Request('https://localhost/api/devices/device', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ masterPasswordHash }),
+    }), {} as Env, user.id, 'device');
+    assert.equal((await submit()).status, 400);
+    assert.equal((await submit('wrong')).status, 400);
+    assert.equal((await submit('correct')).status, 200);
+  }
+  assert.equal(trust.mock.callCount(), 1);
+  assert.equal(remove.mock.callCount(), 1);
+});
+
+for (const change of ['password', 'disable 2FA', 'delete WebAuthn 2FA'] as const) {
+  test(change + ' invalidates the API key, access stamp and remembered/refresh sessions', async ctx => {
+    const user = { id: 'owner', email: 'owner@example.test', status: 'active', masterPasswordHash: 'stored',
+      securityStamp: 'old-stamp', apiKey: 'sha256:old-key', key: '2.old|key|value', kdfType: 0, kdfIterations: 600000 } as User;
+    ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
+    ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
+    ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
+    const refresh = ctx.mock.method(StorageService.prototype, 'deleteRefreshTokensByUserId', async () => 1);
+    const trust = ctx.mock.method(StorageService.prototype, 'deleteTrustedTwoFactorTokensByUserId', async () => 1);
+    ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialsByUserId', async () => [{ id: 'key-one' }, { id: 'key-two' }]);
+    ctx.mock.method(StorageService.prototype, 'deleteAccountPasskeyCredential', async () => true);
+    ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
+    ctx.mock.method(AuthService.prototype, 'hashPasswordServer', async () => '$s2$new-verifier');
+    const req = new Request('https://localhost/api/accounts/security', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ masterPasswordHash: 'correct',
+        newMasterPasswordHash: 'new', key: '2.new|key|value', type: 0, id: 1 }),
+    });
+    const env = { DB: {} } as Env;
+    const response = change === 'password' ? await handleChangePassword(req, env, user.id)
+      : change === 'disable 2FA' ? await handleDisableTwoFactorProvider(req, env, user.id)
+      : await handleDeleteTwoFactorWebAuthn(req, env, user.id, user);
+    assert.equal(response.status, 200);
+    assert.equal(user.apiKey, null);
+    assert.notEqual(user.securityStamp, 'old-stamp');
+    assert.equal(refresh.mock.callCount(), 1);
+    assert.equal(trust.mock.callCount(), 1);
+  });
+}
+
+test('an administrator ban revokes the target API key permanently', async ctx => {
+  const target = { id: 'target', email: 'target@example.test', status: 'active', securityStamp: 'old-stamp', apiKey: 'sha256:old-key' } as User;
+  const actor = { id: 'admin', email: 'admin@example.test', status: 'active', role: 'admin', masterPasswordHash: 'stored' } as User;
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => target);
+  ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
+  ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
+  ctx.mock.method(StorageService.prototype, 'deleteRefreshTokensByUserId', async () => 1);
+  ctx.mock.method(StorageService.prototype, 'deleteTrustedTwoFactorTokensByUserId', async () => 1);
+  ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
+  const response = await handleAdminSetUserStatus(new Request('https://localhost/api/admin/users/target/status', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status: 'banned', masterPasswordHash: 'correct' }),
+  }), { DB: { prepare: () => ({ bind: () => ({ first: async () => null }) }) },
+    NOTIFICATIONS_HUB: { idFromName: () => 'target', get: () => ({ fetch: async () => new Response() }) } } as unknown as Env, actor, target.id);
+  assert.equal(response.status, 200);
+  assert.equal(target.apiKey, null);
+  assert.notEqual(target.securityStamp, 'old-stamp');
+});
+
+test('a password change or ban between proof verification and persistence blocks approval and device mutations', async ctx => {
+  const sqlite = new DatabaseSync(':memory:');
+  ctx.after(() => sqlite.close());
+  sqlite.exec(
+    "CREATE TABLE users(id TEXT PRIMARY KEY, status TEXT, security_stamp TEXT); INSERT INTO users VALUES('owner', 'active', 'new-stamp');" +
+    "CREATE TABLE auth_requests(id TEXT, user_id TEXT, approved INTEGER, response_device_identifier TEXT, key TEXT, master_password_hash TEXT, response_date TEXT, authentication_date TEXT);" +
+    "INSERT INTO auth_requests(id, user_id) VALUES('request', 'owner');" +
+    "CREATE TABLE devices(user_id TEXT, device_identifier TEXT); INSERT INTO devices VALUES('owner', 'device');" +
+    "CREATE TABLE refresh_tokens(user_id TEXT, device_identifier TEXT); INSERT INTO refresh_tokens VALUES('owner', 'device');" +
+    "CREATE TABLE trusted_two_factor_device_tokens(user_id TEXT, device_identifier TEXT, expires_at INTEGER);"
+  );
+  sqlite.prepare('INSERT INTO trusted_two_factor_device_tokens VALUES(?, ?, ?)').run('owner', 'device', Date.now() + 60000);
+  const db: any = { prepare(sql: string) {
+    let values: any[] = [];
+    const stmt = { bind(...args: any[]) { values = args; return stmt; },
+      async run() { return { meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; } };
+    return stmt;
+  } };
+  const update = { approved: true, responseDeviceIdentifier: 'device', key: '2.a|b|c', expectedSecurityStamp: 'old-stamp' };
+  for (const status of ['active', 'banned']) {
+    sqlite.prepare('UPDATE users SET status = ?').run(status);
+    assert.equal(await updateAuthRequestResponse(db, 'request', 'owner', update), false);
+    assert.equal(await updateTrustedTwoFactorTokensExpiryByDevice(db, 'owner', 'device', Date.now() + 120000, 'old-stamp'), 0);
+    assert.equal(await deleteTrustedTwoFactorTokensByDevice(db, 'owner', 'device', 'old-stamp'), 0);
+    assert.equal(await deleteRefreshTokensByDevice(db, 'owner', 'device', 'old-stamp'), 0);
+    assert.equal(await deleteDevice(db, 'owner', 'device', 'old-stamp'), false);
+  }
+  assert.equal(sqlite.prepare('SELECT key FROM auth_requests').get()!.key, null);
+  sqlite.exec("UPDATE users SET status = 'active'");
+  assert.equal(await updateAuthRequestResponse(db, 'request', 'owner', { ...update, expectedSecurityStamp: 'new-stamp' }), true);
+  assert.equal(await updateTrustedTwoFactorTokensExpiryByDevice(db, 'owner', 'device', Date.now() + 120000, 'new-stamp'), 1);
+  assert.equal(await deleteTrustedTwoFactorTokensByDevice(db, 'owner', 'device', 'new-stamp'), 1);
+  assert.equal(await deleteRefreshTokensByDevice(db, 'owner', 'device', 'new-stamp'), 1);
+  assert.equal(await deleteDevice(db, 'owner', 'device', 'new-stamp'), true);
+});

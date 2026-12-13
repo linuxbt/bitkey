@@ -146,7 +146,7 @@ async function processAttachmentUpload(
 
   // The metadata response already supplied the cipher revision used by the
   // client. Uploading the bytes completes that attachment without editing it.
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const revisionDate = await storage.updateRevisionDate(cipher.userId);
   notifyVaultSyncForRequest(request, env, cipher.userId, revisionDate);
   notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
@@ -162,7 +162,7 @@ export async function handleCreateAttachment(
   userId: string,
   cipherId: string
 ): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   // Verify cipher exists and belongs to user
   const cipher = await storage.getCipherForUser(cipherId, userId);
@@ -187,6 +187,10 @@ export async function handleCreateAttachment(
   }
 
   const fileSize = body.fileSize || 0;
+  const maxFileSize = getBlobStorageMaxBytes(env, LIMITS.attachment.maxFileSizeBytes);
+  if (!Number.isSafeInteger(fileSize) || fileSize < 0 || fileSize > maxFileSize) {
+    return errorResponse('Invalid attachment file size or file exceeds storage limit', 400);
+  }
   const attachmentId = generateUUID();
 
   // Create attachment metadata
@@ -239,7 +243,7 @@ export async function handleUploadAttachment(
   cipherId: string,
   attachmentId: string
 ): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   // Verify cipher exists and belongs to user
   const cipher = await storage.getCipherForUser(cipherId, userId);
@@ -280,7 +284,7 @@ export async function handlePublicUploadAttachment(
     return errorResponse('Token mismatch', 401);
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cipher = await storage.getCipherForUser(cipherId, claims.userId);
   if (!cipher || cipher.userId !== claims.userId) {
     return errorResponse('Cipher not found', 404);
@@ -303,7 +307,7 @@ export async function handleGetAttachment(
   cipherId: string,
   attachmentId: string
 ): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   // Verify cipher exists and belongs to user
   const cipher = await storage.getCipherForUser(cipherId, userId);
@@ -345,7 +349,7 @@ export async function handleUpdateAttachmentMetadata(
   cipherId: string,
   attachmentId: string
 ): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   const cipher = await storage.getCipherForUser(cipherId, userId);
   if (!cipher || cipher.userId !== userId) {
@@ -424,7 +428,7 @@ export async function handlePublicDownloadAttachment(
     return errorResponse('Token mismatch', 401);
   }
 
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   // Verify attachment exists
   const attachment = await storage.getAttachment(attachmentId);
@@ -463,7 +467,7 @@ export async function handleDeleteAttachment(
   cipherId: string,
   attachmentId: string
 ): Promise<Response> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   // Verify cipher exists and belongs to user
   const cipher = await storage.getCipherForUser(cipherId, userId);
@@ -518,7 +522,7 @@ export async function deleteAllAttachmentsForCiphers(
   env: Env,
   cipherIds: string[]
 ): Promise<void> {
-  const storage = new StorageService(env.DB);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const attachmentsByCipher = await storage.getAttachmentsByCipherIds(cipherIds);
   const attachments = Array.from(attachmentsByCipher.entries()).flatMap(([ownedCipherId, items]) =>
     items.map((attachment) => ({ attachment, cipherId: ownedCipherId }))

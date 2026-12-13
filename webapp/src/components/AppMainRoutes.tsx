@@ -127,7 +127,7 @@ export interface AppMainRoutesProps {
   onDeleteTwoFactorPasskey: (id: number, masterPassword: string) => Promise<TwoFactorPasskeySettings>;
   onDisableTwoFactorPasskeys: (masterPassword: string) => Promise<void>;
   onGetRecoveryCode: (masterPassword: string) => Promise<string>;
-  onGetApiKey: (masterPassword: string) => Promise<string>;
+  onGetApiKey: (masterPassword: string) => Promise<string | null>;
   onRotateApiKey: (masterPassword: string) => Promise<string>;
   onListAccountPasskeys: () => Promise<AccountPasskeyCredential[]>;
   onCreateAccountPasskey: (name: string, masterPassword: string, directUnlock: boolean) => Promise<AccountPasskeyCredential | null>;
@@ -162,7 +162,7 @@ export interface AppMainRoutesProps {
   onLoadAuditLogs: (filters: AuditLogFilters) => Promise<AuditLogListResult>;
   onLoadAuditLogSettings: () => Promise<AuditLogSettings>;
   onSaveAuditLogSettings: (settings: AuditLogSettings) => Promise<AuditLogSettings>;
-  onClearAuditLogs: () => Promise<number>;
+  onClearAuditLogs: (masterPassword: string) => Promise<number>;
   onExportBackup: (masterPassword: string, includeAttachments?: boolean) => Promise<void>;
   onImportBackup: (masterPassword: string, file: File, replaceExisting?: boolean) => Promise<AdminBackupImportResponse>;
   onImportBackupAllowingChecksumMismatch: (masterPassword: string, file: File, replaceExisting?: boolean) => Promise<AdminBackupImportResponse>;

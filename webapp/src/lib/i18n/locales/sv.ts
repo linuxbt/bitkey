@@ -1,6 +1,10 @@
 // Complete Swedish locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const sv: Record<string, string> = {
+  "txt_csv_formula_warning": "CSV bevarar originalvärdena. Kalkylprogram kan köra värden som börjar med =, +, - eller @ som formler. Importera i en lösenordshanterare eller välj krypterad JSON; öppna inte filen som ett kalkylblad.",
   "txt_kdf_settings": "Nyckelhärledning (KDF)",
+  "txt_offline_unlock_opt_in": "Aktivera offlineupplåsning på den här enheten",
+  "txt_offline_unlock_opt_in_help": "Av som standard. Sparar en lösenordskrypterad valvnyckel lokalt. Stulna webbläsardata möjliggör lösenordsgissning offline. Aktivera bara på betrodda enheter och logga in igen.",
+  "txt_api_key_shown_once": "Nyckeln visas bara en gång. Spara den nu. Generera en ny nyckel vid behov; den gamla slutar då fungera.",
   "txt_kdf_algorithm": "Algoritm för nyckelhärledning",
   "txt_kdf_iterations": "Iterationer",
   "txt_kdf_memory": "Minne (MiB)",

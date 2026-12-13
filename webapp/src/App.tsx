@@ -14,6 +14,7 @@ import {
   deriveLoginHash,
   getAuthorizedDevices,
   clearProfileSnapshot,
+  clearRememberTwoFactorToken,
   getCurrentDeviceIdentifier,
   getPasswordHint,
   getProfile,
@@ -963,6 +964,7 @@ export default function App() {
     setSession(null);
     clearProfileSnapshot();
     clearOfflineUnlockRecord();
+    clearRememberTwoFactorToken();
     clearPasswordSecurityCache();
     setProfile(null);
     setUnlockPreparing(false);
@@ -1232,15 +1234,17 @@ export default function App() {
     setAuthRequestDialogDismissedId(null);
   }
 
-  async function approveAuthRequest(authRequest: AuthRequest): Promise<void> {
+  async function approveAuthRequest(authRequest: AuthRequest, masterPassword: string): Promise<void> {
     if (!session) throw new Error(t('txt_vault_key_unavailable'));
     setAuthRequestSubmittingId(authRequest.id);
     try {
+      const masterPasswordHash = await deriveCurrentMasterPasswordHash(masterPassword);
       const key = await encryptSessionUserKeyForAuthRequest(session, authRequest);
       await respondToAuthRequest(authedFetch, authRequest.id, {
         key,
         deviceIdentifier: getCurrentDeviceIdentifier(),
         requestApproved: true,
+        masterPasswordHash,
       });
       setAuthRequestDialogDismissedId(null);
       setAuthRequestDialogSelectedId(null);
@@ -2172,7 +2176,7 @@ export default function App() {
     onLoadAuditLogs: (filters: AuditLogFilters) => listAuditLogs(authedFetch, filters),
     onLoadAuditLogSettings: () => getAuditLogSettings(authedFetch),
     onSaveAuditLogSettings: (settings: AuditLogSettings) => saveAuditLogSettings(authedFetch, settings),
-    onClearAuditLogs: () => clearAuditLogs(authedFetch),
+    onClearAuditLogs: async (masterPassword: string) => clearAuditLogs(authedFetch, await deriveCurrentMasterPasswordHash(masterPassword)),
     onExportBackup: async (masterPassword: string, includeAttachments?: boolean) => {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
       return backupActions.exportBackup(hash, includeAttachments);
@@ -2444,9 +2448,9 @@ export default function App() {
         open={authRequestDialogOpen}
         authRequest={authRequestDialogRequest}
         submitting={!!authRequestSubmittingId}
-        onApprove={() => {
+        onApprove={(masterPassword) => {
           if (!authRequestDialogRequest) return;
-          void approveAuthRequest(authRequestDialogRequest).catch((error) => {
+          void approveAuthRequest(authRequestDialogRequest, masterPassword).catch((error) => {
             pushToast('error', error instanceof Error ? error.message : t('txt_auth_request_update_failed'));
           });
         }}

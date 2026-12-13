@@ -1,6 +1,10 @@
 // Localización completa en español. Mantener claves y marcadores de posición sin cambios.
 const es: Record<string, string> = {
+  "txt_csv_formula_warning": "CSV conserva los valores originales. Las hojas de cálculo pueden ejecutar como fórmulas los valores que comienzan por =, +, - o @. Importe en un gestor de contraseñas o elija JSON cifrado; no abra el archivo en una hoja de cálculo.",
   "txt_kdf_settings": "Derivación de claves (KDF)",
+  "txt_offline_unlock_opt_in": "Activar desbloqueo sin conexión en este dispositivo",
+  "txt_offline_unlock_opt_in_help": "Desactivado por defecto. Guarda localmente una clave cifrada con tu contraseña; si se roban los datos del navegador, permite intentos sin conexión. Actívalo solo en dispositivos de confianza y vuelve a iniciar sesión.",
+  "txt_api_key_shown_once": "Esta clave solo se muestra una vez. Guárdala ahora. Para obtener otra, regénérala; la anterior dejará de funcionar.",
   "txt_kdf_algorithm": "Algoritmo de derivación de claves",
   "txt_kdf_iterations": "Iteraciones",
   "txt_kdf_memory": "Memoria (MiB)",
