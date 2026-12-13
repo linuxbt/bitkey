@@ -24,6 +24,7 @@
 
 <p align="center">
   <a href="./README_ZH.md">中文</a> |
+  <a href="./Bitkey-Beginners-Guide.md">Beginner guide</a> |
   <a href="./CONTRIBUTING.md">Contributing</a> |
   <a href="https://nodewarden.app">Official wiki</a>
 </p>
@@ -31,6 +32,41 @@
 > **Disclaimer**  
 > This project is for learning and discussion purposes only. Please back up your vault regularly.  
 > Bitkey is an independent fork of NodeWarden and is not affiliated with Bitwarden. Report Bitkey issues to this repository rather than to the Bitwarden or upstream NodeWarden teams.
+
+---
+
+## Version history
+
+### 1.0 - 2026-12-13
+
+Bitkey's first named release consolidates the security audit fixes and deployment improvements below. The application displays `1.0`; npm package metadata uses `1.0.0`. The earlier Bitkey branding, default D1 + KV deployment and KDF settings remain part of this release; the upstream comparison below describes that foundation separately.
+
+| Area | Fixes and improvements in 1.0 |
+|---|---|
+| Concurrent rate limits | Reserve verification budgets atomically before checking credentials, refund only the successful request's reservation, and apply budgets to token and signed public upload/download routes. Anonymous 2FA recovery cannot consume an authenticated user's sensitive-operation budget. |
+| Trusted client IP | Remove `X-Real-IP` / `X-Forwarded-For` fallbacks. Production rate limits use only `CF-Connecting-IP`; a forged `Host` header cannot enable the local development fallback. |
+| Account secrets and API keys | Encrypt stored TOTP secrets and recovery codes with an independent account key. Migrate old credentials; store API keys as hashes, show new keys once, and distinguish creation from rotation. Password/related 2FA changes and bans invalidate keys; rotation also revokes sessions. |
+| Signed tokens and refresh sessions | Require HS256/JWT headers and a finite, unexpired numeric expiration. Reject legacy refresh records missing security/device stamps or an absolute deadline instead of upgrading them into valid sessions. |
+| Login requests | Require fresh master-password proof for approval, hash access codes at rest, and enforce a single successful redemption. Add an email budget of 5 requests per 10-minute fixed window across IP addresses and device IDs to reduce approval spam. |
+| Devices and privileged actions | Require fresh proof for device trust/deletion and clearing audit logs. Check account status/security stamps when persisting sensitive changes. Restrict global Yubico credential initialization, including implicit paths, to active administrators; binding a new YubiKey requires an OTP. |
+| Backup transport and icons | Require HTTPS backup destinations. WebDAV/S3 requests reject redirects; icon downloads also refuse redirects and private host targets. `DISABLE_ICON_DOWNLOAD=1` disables external domain icon queries. |
+| Backup encryption and configuration | Introduce format 3: AES-GCM encrypted `db.enc` with an authenticated manifest and an independent backup key. Export only allowed configuration and exclude runtime provider secrets; restore 2FA data using the destination account key. |
+| Backup and restore execution | Bound actual response bytes, transfer time and S3 pagination. Local restore, remote restore and export share a task lease. Restore rotates user security stamps, leaves outbound schedules disabled until administrator reactivation, and explicitly warns about records excluded from replacement restore. |
+| File capacity and uploads | Reserve attachment and file-Send capacity atomically: 256 MiB and 1,000 objects combined per user. Enforce actual uploaded bytes for both R2 and KV, and remove partial objects after failed writes. |
+| Imports and bulk operations | Limit bulk ID arrays to 5,000 before database work; check ID types/lengths. Filter ZIP entries before decompression and bound declared and actual decompressed sizes. |
+| Client cryptography | Reject legacy CBC ciphertext without a MAC and reject missing MAC keys or tampering. Validate KDF parameters in derivation, account changes, imports/exports and offline records while retaining valid PBKDF2/Argon2id flows. |
+| Offline privacy and caches | Make persistent offline unlock opt-in, discard old automatically saved records without consent, and clean relevant state on logout. Version runtime caches with the build and remove old caches so offline connectors cannot fall back to an earlier build. |
+| Notifications | Bound WebSocket connections and message sizes; logout closes established and unhandshaken connections, and banning a user sends a logout notification. |
+| Response caching | Default JSON API responses use `Cache-Control: no-store` to reduce unintended caching of sensitive responses. |
+| Send and export behavior | Preserve leading/trailing spaces in Send passwords. Add CSV formula warnings in all 11 interface languages while preserving exported field values. CSV formulas are warned about, not neutralized by changing passwords. |
+| Deployment and CI | Invoke the locally installed Wrangler without shell interpolation and preserve dashboard text variables with `keep_vars = true`. Add type checks, security/compatibility regression tests and a production build to CI; npm audit and Semgrep failures are no longer silently ignored. |
+| Documentation | Add an [English beginner guide](./Bitkey-Beginners-Guide.md) alongside the [Chinese guide](./Bitkey-新手部署教程.md), and document keys, migration, backup exclusions, storage switching and rollback requirements. |
+
+**Upgrade requirements:** configure and preserve independent `ACCOUNT_ENCRYPTION_KEY` and `BACKUP_ENCRYPTION_KEY` values alongside `JWT_SECRET`. Legacy plaintext instance archives cannot be directly restored by 1.0. Back up D1, file storage and configuration before upgrading: rolling back Git code alone does not reverse credential migration. See [security upgrade and backup compatibility](#security-upgrade-and-backup-compatibility) before deployment.
+
+**Verification:** the release was checked locally with 64 audit-boundary tests, related authentication/concurrency/vault/KDF/notification regressions, backend and frontend TypeScript checks, 11-language validation and a production build. Local workerd/Miniflare checks covered R2/KV upload lengths and D1 quota enforcement. This does not mean that production migration, every official client, or hosted security scans have been verified.
+
+**Remaining boundaries:** KDF and known-device responses retain protocol-related information; anonymous approval spam is reduced, not eliminated. Arbitrary-host DNS rebinding, total-instance resource quotas, offline password guessing and CSV formulas remain limitations. API-key login retains its noninteractive credential model. New proof requirements can affect third-party clients, and production proxy/WAF rules still require deployment-specific checks.
 
 ---
 
@@ -49,7 +85,7 @@ This describes the upstream code integrated into this branch and the current imp
 | Resource names | Defaults: Worker `bitkey`, D1 `bitkey-db`, KV namespace `bitkey`. |
 | KDF settings | Web settings support switching PBKDF2-SHA256 / Argon2id and editing parameters, with Argon2id web login, offline unlock and master password changes. New accounts still default to PBKDF2-SHA256 with 600,000 iterations. |
 | Branding and UI | Bitkey branding across login, authenticated pages, the 404 page, browser/PWA icons and README; refined icon proportions, text alignment and removal of obsolete wordmark mask styling. |
-| Documentation | One-click deployment links and a [beginner deployment guide](./Bitkey-新手部署教程.md) covering KV, R2, client connections and automatic updates. The guide is currently in Chinese. |
+| Documentation | One-click deployment links and beginner deployment guides in [English](./Bitkey-Beginners-Guide.md) and [Chinese](./Bitkey-新手部署教程.md), covering KV, R2, client connections, automatic updates and rollback preparation. |
 
 ### Implemented security improvements
 
@@ -141,6 +177,7 @@ Login-request approval and device trust/deletion now require fresh master-passwo
 - The default Workers hostname may be unreachable on some networks. To use a custom domain, add it in [Workers settings](https://dash.cloudflare.com/?to=/:account/workers/services/view/bitkey/production/settings).
 
 - If the site reports a missing `JWT_SECRET`, add it as a **Secret** in Workers settings. In production use a random string of at least 32 characters; do not use temporary or example values.
+- Before using 1.0, also configure independent `ACCOUNT_ENCRYPTION_KEY` and `BACKUP_ENCRYPTION_KEY` Secrets as described in the [beginner guide](./Bitkey-Beginners-Guide.md#5-configure-runtime-secrets-and-sign-in).
 
 - To hide the Web Vault, add a text variable named `HIDE_WEB_VAULT` with the value `1` under **Workers settings → Variables and Secrets**. While enabled, server-hosted frontend pages and static assets return `404 Not Found`, while the login, sync, attachment, icon, notification, and other server endpoints used by Bitwarden clients remain available; an already installed or cached PWA can continue using its local frontend. Delete the variable (or change it to anything other than `1`) to restore the server-hosted Web Vault.
 
