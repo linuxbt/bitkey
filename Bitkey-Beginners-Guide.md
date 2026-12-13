@@ -8,7 +8,9 @@
 
 ## 1. Choose your storage setup
 
-Bitkey is a self-hosted password manager. This web vault uses Argon2id and XAES-256-GCM. Start with a fresh D1 database and empty KV or R2 storage. There is no automatic migration for earlier accounts or ciphertext. Verify the web vault first and test other clients separately.
+Bitkey is a self-hosted password manager. The web vault uses Argon2id and XAES-256-GCM. The official Bitwarden extensions for Chrome and Firefox have passed sign-in tests. CLI tests also covered sync and reading an encrypted item. See [client compatibility](./README.md#client-compatibility).
+
+For a new instance or a move from a version before 2.0, start with a fresh D1 database and empty KV or R2 storage. Earlier accounts and ciphertext do not migrate automatically. **When updating an existing 2.0 instance, keep your database, file storage and all three permanent secrets.**
 
 Both setups store accounts and vault entries in D1. The choice below concerns attachments and file Sends.
 
@@ -208,14 +210,16 @@ For extra privacy, the runtime text variable `DISABLE_ICON_DOWNLOAD=1` stops ext
 
 ### 6.2 Connect an official Bitwarden client
 
-Treat these steps as a compatibility test. Verify XAES-256-GCM support, sign-in, two-way sync, attachments and unlocking with test data on each client version.
+A good starting point is the **official Chrome or Firefox extension**. Both have passed sign-in tests. See [verified features by client](./README.md#client-compatibility) for details.
+
+**After updating an existing 2.0 account**, open the updated Bitkey web vault in a private window and sign in once with your email and master password to add any missing V2 account signatures. Unlocking an existing session skips this step. New accounts can connect immediately.
 
 1. Install a Bitwarden browser extension, mobile app or desktop client.
 2. Before signing in, find its server/environment selector, often called **Logging in on** or **Server**.
 3. Select **Self-hosted**.
 4. Set the **Server URL** to your Bitkey HTTPS root address.
 5. Save the server setting, then sign in with the account registered on your own Bitkey instance.
-6. Create a test entry and synchronize the client and web vault to confirm both show it.
+6. Create a test item in the client, sync and open it in the web vault. Edit it in the web vault, sync again and check that the client shows the change.
 
 Use the root URL shown above. Do not enter the GitHub URL, Cloudflare dashboard URL or add `/login`, `/vault` or `/api`. Normally the client derives advanced endpoint URLs from the server root.
 

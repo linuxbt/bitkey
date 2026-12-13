@@ -25,6 +25,7 @@
 <p align="center">
   <a href="./README_ZH.md">中文</a> |
   <a href="./Bitkey-Beginners-Guide.md">Beginner guide</a> |
+  <a href="#client-compatibility">Client compatibility</a> |
   <a href="./CONTRIBUTING.md">Contributing</a> |
   <a href="https://nodewarden.app">Official wiki</a>
 </p>
@@ -37,9 +38,17 @@
 
 ## Version history
 
+### Updates since 2.0 - 2026-12-14
+
+**Sign-in has been verified with the official Bitwarden extensions for Chrome and Firefox.** The CLI also passed sign-in, sync and decryption checks. See [client compatibility](#client-compatibility) for test coverage.
+
+- Fixed an unexpected error during vault initialization after successful password verification in Bitwarden clients. The web vault signs the account public key and security state with ML-DSA-44 and encrypts the signing key with XAES-256-GCM.
+- New accounts get V2 signatures at registration. For an existing 2.0 account, **sign in once with your master password in the updated web vault**. The browser checks the existing key pair and adds missing signatures. Keep D1, KV or R2 and all three permanent secrets. You can continue using your existing account.
+- D1 adds the signature column automatically. Instance backups and restores preserve account signatures. If the connection drops during setup, the web vault stays usable and retries on the next password sign-in.
+
 ### 2.0 - 2026-12-14
 
-**Bitkey 2.0 uses an incompatible vault format.** Register with fresh D1 and empty KV or R2 storage. Earlier accounts, ciphertext and instance backups cannot be migrated directly. Deployment does not delete resources. Retain any old environment and backups you need.
+**Upgrades from versions before 2.0 require a new vault.** Register with a separate, empty D1 database and empty KV or R2 storage. Earlier accounts, ciphertext and instance backups cannot be migrated directly. Deployment does not delete resources. Retain any old environment and backups you need.
 
 - The web vault uses XAES-256-GCM for items, folders, attachments, Sends and account private keys. Account master keys use Argon2id exclusively, with 6 iterations, 32 MiB and parallelism 4 by default.
 - The master key wraps the user key with AES-256-CBC and HMAC-SHA256. PBKDF2 remains in login verification, Send passwords and external encrypted files. Some public-key operations still depend on RSA. The system does not provide end-to-end post-quantum security.
@@ -59,7 +68,7 @@ Bitkey's first named release consolidates the security audit fixes and deploymen
 | Session invalidation | Read user and device security state from D1 when authorizing each access token, removing the per-isolate stale-state window. |
 | Signed tokens and refresh sessions | Require HS256/JWT headers and a finite, unexpired numeric expiration. Reject legacy refresh records missing security/device stamps or an absolute deadline. Rotate every refresh token atomically; replay of a spent token after the concurrent-request grace period revokes that login's token family. |
 | Login requests | Require fresh master-password proof for approval, hash access codes at rest, and enforce a single successful redemption. Add an email budget of 5 requests per 10-minute fixed window across IP addresses and device IDs to reduce approval spam. |
-| Devices and privileged actions | Require fresh proof for device trust/deletion and clearing audit logs. Check account status/security stamps when persisting sensitive changes. Restrict global Yubico credential initialization, including implicit paths, to active administrators; binding a new YubiKey requires an OTP. |
+| Devices and privileged actions | The web vault requires fresh master-password proof to trust or delete a device and clear audit logs. Only active administrators can initialize global Yubico credentials, including through implicit setup. Binding a new YubiKey requires an OTP. |
 | Backup transport and icons | Require HTTPS backup destinations. WebDAV/S3 requests reject redirects; icon downloads also refuse redirects and private host targets. `DISABLE_ICON_DOWNLOAD=1` disables external domain icon queries. |
 | Backup encryption and configuration | Introduce format 3: AES-GCM encrypted `db.enc` with an authenticated manifest and an independent backup key. Export only allowed configuration and exclude runtime provider secrets; restore 2FA data using the destination account key. |
 | Backup and restore execution | Bound actual response bytes, transfer time and S3 pagination. Local restore, remote restore and export share a task lease. Restore rotates user security stamps, leaves outbound schedules disabled until administrator reactivation, and explicitly warns about records excluded from replacement restore. |
@@ -115,7 +124,7 @@ This describes the upstream code integrated into this branch and the current imp
 - **Less public information exposure:** the login page no longer provides master-password hints, and public Send responses omit creator emails. This protection does not rely solely on spoofable Origin/Referer headers.
 - **Hardened Send password storage:** client-submitted password hashes receive a random salt and a server-side KDF before storage. Reads and resumable background tasks migrate legacy records. Password changes invalidate existing Send access and download tokens.
 - **Shared, atomic rate limits:** request budgets use atomic D1 counters shared across Cloudflare locations. Imports have a separate finite budget; an import header cannot grant unlimited requests.
-- **Protection against master-password guessing:** sensitive operations requiring master-password verification share an account budget, currently 10 attempts per 2-minute fixed window, reset after successful verification.
+- **Master-password checks after sign-in** share an account budget of 10 attempts per 2-minute fixed window, reset after successful verification. Password sign-in has a separate limit per IP and account combination.
 - **Token and device-trust revocation:** master-password and relevant 2FA/Passkey changes revoke remembered-device tokens. Banning rotates the security stamp and revokes refresh tokens and device trust, preventing old tokens from becoming valid again after unbanning.
 - **Internal identity isolation:** client-supplied internal device headers and notification routing parameters are stripped; trusted values are set from verified identity.
 - **Validation and error handling:** sensitive checks including TOTP token signatures and login-request access codes use constant-time comparisons; empty access codes are rejected. Malformed identity requests return 400 instead of unhandled 500 errors.
@@ -146,7 +155,7 @@ These changes reduce identified risks; they do not guarantee zero vulnerabilitie
 | API keys | ✅ | ✅ | CLI keys; create and rotate |
 | Login 2FA | ✅ | ✅ | TOTP, YubiKey, Passkey |
 | 2FA recovery codes | ✅ | ✅ | One-time 2FA disable codes |
-| Real-time push sync | ✅ | ✅ | All device sync |
+| Real-time push sync | ✅ | ✅ | Server-side push support. See [client compatibility](#client-compatibility) for test coverage. |
 | Attachments / Send | ✅ | ✅ | Cloudflare R2 or KV |
 | Import / export | ✅ | ✅ | Bitwarden JSON / CSV / **ZIP** |
 | **Cloud backup center** | ❌ | ✅ | **Scheduled WebDAV / S3 incrementals** |
@@ -172,17 +181,28 @@ Before deploying, configure three independent runtime Secrets: `JWT_SECRET` (a s
 
 Initialization migrates plaintext 2FA secrets/recovery codes to authenticated encryption and existing API keys to hashes. Missing account encryption keys block migration instead of discarding credentials. Existing API keys still work, but cannot be read back; newly created keys are shown once. Password/related 2FA changes invalidate API keys, and key rotation revokes sessions. Legacy refresh sessions lacking security stamps or absolute expiry require login again.
 
-Instance backup format 3 encrypts `db.enc` using AES-GCM and authenticates `manifest.json`. The manifest and original client-encrypted attachments remain visible in the ZIP, including file/count metadata. Legacy plaintext `db.json` archives cannot be directly imported. Retain the original trusted instance and backups before upgrading, then generate and test a format 3 archive. Cross-instance restore requires the original backup key; 2FA secrets are re-encrypted using the destination account key.
+**Personal API keys allow noninteractive sign-in without a separate two-step challenge.** Unlocking the vault still requires a master password or another unlock method. Migration changes how credentials are stored. Rotate any credentials you suspect were exposed.
+
+Instance backup format 3 encrypts `db.enc` using AES-GCM and authenticates `manifest.json`. The manifest is readable and can reveal attachment IDs, sizes and counts. Attachments retain their client-side encryption. Remote backups can store them separately from the ZIP. Download and decrypt attachments as part of a restore test.
+
+Legacy plaintext `db.json` archives cannot be imported directly. Keep the original instance and trusted backups before upgrading, then create a format 3 backup and test restoring it. Cross-instance restore requires the original `BACKUP_ENCRYPTION_KEY`. The destination instance re-encrypts restored 2FA secrets with its `ACCOUNT_ENCRYPTION_KEY`.
 
 Instance backups exclude Sends, devices, refresh sessions, API keys, push credentials and global Yubico credentials. **Replacement restore clears these existing records**, so preserve Sends separately. Restored outbound backup schedules require administrator reactivation. Backup destinations require HTTPS and cannot redirect. Per-user attachment/file-Send reservations share a 256 MiB / 1,000-object quota; this is not a total D1 database quota.
 
-Login-request approval and device trust/deletion now require fresh master-password proof. The web client sends it; third-party clients that omit it may have those operations rejected. Offline unlock is opt-in and its encrypted local copy remains subject to offline password guessing. Rate limits trust only `CF-Connecting-IP`; other deployments must supply it through a trusted ingress that overwrites client input. Set `DISABLE_ICON_DOWNLOAD=1` to prevent third-party domain icon lookups. Both Wrangler configurations preserve dashboard text variables with `keep_vars = true`; sensitive values still belong in Secrets.
+The web vault requires fresh master-password proof to approve a login request or trust or delete a device. Third-party clients that omit the proof may have those operations rejected. Offline unlock is opt-in and its encrypted local copy remains subject to offline password guessing. Rate limits trust only `CF-Connecting-IP`. Other deployments must supply it through a trusted ingress that overwrites client input. Set `DISABLE_ICON_DOWNLOAD=1` to prevent third-party domain icon lookups. Both Wrangler configurations preserve dashboard text variables with `keep_vars = true`. Store sensitive values in Secrets.
 
 ## Client compatibility
 
-After updating an existing Bitkey 2.0 deployment, open the updated web vault in a private window and sign in once with your email and master password before signing in with a Bitwarden client. The browser adds any missing V2 account signatures and keeps your existing vault key. Unlocking an existing web session does not trigger this step. New accounts receive signatures at registration.
+| Client | Verified behavior | Test environment |
+|---|---|---|
+| Bitkey web vault | Sign in and open the vault | Self-hosted instance |
+| Bitwarden Chrome extension | Sign in | Self-hosted instance |
+| Bitwarden Firefox extension | Sign in | Self-hosted instance |
+| Bitwarden CLI `2026.11.2` | Sign in, sync, decrypt and read a test item for both new and upgraded accounts | Local integration test |
 
-Local tests with Bitwarden CLI 2026.11.2 covered sign-in, sync and reading a test item. Mobile, desktop and browser extensions still need separate verification. Use test data to check two-way sync, unlocking and attachment transfers.
+Select **Self-hosted** and enter your Bitkey HTTPS root URL. For an existing 2.0 account missing signatures, sign in to the updated web vault in a private window with your email and master password first. Unlocking an existing session skips signature setup. See [section 6.2 of the beginner guide](./Bitkey-Beginners-Guide.md#62-connect-an-official-bitwarden-client).
+
+Android, iOS and desktop apps still need testing. Two-way edits, autofill, offline unlock and attachment transfers on the extensions also need separate checks.
 
 ---
 
