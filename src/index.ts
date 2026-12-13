@@ -15,6 +15,7 @@ import {
 let dbInitialized = false;
 let dbInitError: string | null = null;
 let dbInitPromise: Promise<void> | null = null;
+const initializedVaults = new WeakSet<D1Database>();
 let sendPasswordMigration: Promise<void> | null = null;
 let lastSendPasswordMigrationAt = 0;
 
@@ -122,6 +123,20 @@ export default {
       return applyCors(normalizedRequest, resp, env);
     }
 
+    // Only the setup form, bootstrap data and first registration are available before activation.
+    if (!initializedVaults.has(env.DB)) {
+      const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+      if (await storage.isRegistered()) {
+        initializedVaults.add(env.DB);
+      } else {
+        const method = normalizedRequest.method;
+        const bootstrap = method === 'GET' && (requestPath === '/api/web-bootstrap' || requestPath === '/web-bootstrap');
+        const registration = method === 'POST' && requestPath === '/api/accounts/register';
+        if (!bootstrap && !registration && method !== 'OPTIONS') {
+          return applyCors(normalizedRequest, jsonResponse({ error: 'Administrator setup required' }, 403), env);
+        }
+      }
+    }
     continueSendPasswordMigration(env, ctx);
     const resp = await handleRequest(normalizedRequest, env);
     return applyCors(normalizedRequest, resp, env);

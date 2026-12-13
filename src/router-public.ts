@@ -281,7 +281,7 @@ export async function buildWebBootstrapResponse(env: Env): Promise<WebBootstrapR
     defaultKdfIterations: LIMITS.auth.defaultKdfIterations,
     jwtUnsafeReason,
     jwtSecretMinLength: LIMITS.auth.jwtSecretMinLength,
-    registrationInviteRequired: userCount > 0,
+    registrationInviteRequired: userCount > 0 || await storage.isRegistered(),
     webAuthnAllowedOrigins: getConfiguredWebAuthnAllowedOrigins(env),
     websiteIconsEnabled: isWebsiteIconProxyEnabled(env),
   };

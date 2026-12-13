@@ -1,4 +1,4 @@
-import { decryptBw, decryptStr } from './crypto';
+import { decryptStr, unwrapXaesKey } from './crypto';
 import { looksLikeCipherString } from './app-support';
 import type { Cipher } from './types';
 
@@ -68,14 +68,12 @@ export async function decryptSingleCipher(
   let usesItemKey = false;
   if (cipher.key) {
     try {
-      const itemKey = await decryptBw(cipher.key, userEnc, userMac);
-      if (itemKey.length >= 64) {
-        itemEnc = itemKey.slice(0, 32);
-        itemMac = itemKey.slice(32, 64);
-        usesItemKey = true;
-      }
+      const itemKey = await unwrapXaesKey(cipher.key, userEnc, userMac);
+      itemEnc = itemKey.enc;
+      itemMac = itemKey.kid;
+      usesItemKey = true;
     } catch {
-      // Keep user key fallback.
+      return { ...cipher, unresolved: true };
     }
   }
 

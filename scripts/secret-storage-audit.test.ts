@@ -59,7 +59,8 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
   await ensureStorageSchema(db);
   const env = { DB: db, ACCOUNT_ENCRYPTION_KEY: key, BACKUP_ENCRYPTION_KEY: key } as Env;
   const storage = new StorageService(db, key);
-  const user = { id: 'owner', email: 'owner@example.test', masterPasswordHash: 'verifier', key: '2.a|b|c', kdfType: 0, kdfIterations: 600000, securityStamp: 'stamp', role: 'user', status: 'active', totpSecret: 'TOTP-secret', totpRecoveryCode: 'recovery-code', createdAt: '2026-12-13', updatedAt: '2026-12-13' } as User;
+  const user = { id: 'owner', email: 'owner@example.test', masterPasswordHash: 'verifier', key: '2.a|b|c', privateKey: '7.ZA==',
+    kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4, securityStamp: 'stamp', role: 'user', status: 'active', totpSecret: 'TOTP-secret', totpRecoveryCode: 'recovery-code', createdAt: '2026-12-13', updatedAt: '2026-12-13' } as User;
   await storage.createUser(user);
   const raw = sqlite.prepare('SELECT totp_secret,totp_recovery_code FROM users').get()!;
   assert.match(String(raw.totp_secret), /^aesgcm:v1:/); assert.match(String(raw.totp_recovery_code), /^aesgcm:v1:/);
@@ -72,6 +73,13 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
   const archive = await buildBackupArchive(env, new Date(), { includeAttachments: false });
   const files = unzipSync(archive.bytes); assert.equal(files['db.json'], undefined); assert.ok(files['db.enc']);
   assert.equal((await parseBackupArchive(archive.bytes, env)).payload.db.users.length, 1);
+  const payload = JSON.parse(new TextDecoder().decode(await decryptBackupDatabase(files['db.enc'], files['manifest.json'], env)));
+  for (const legacy of [{ kdf_type: 0, kdf_iterations: 600000 }, { private_key: '2.a|b|c' }]) {
+    const data = { ...payload, users: [{ ...payload.users[0], ...legacy }] };
+    const encrypted = await encryptBackupDatabase(new TextEncoder().encode(JSON.stringify(data)), files['manifest.json'], env);
+    await assert.rejects(importBackupArchiveBytes(zipSync({ ...files, 'db.enc': encrypted }), env, user.id, true), /Argon2id/);
+    assert.equal((await storage.getUserById(user.id))!.securityStamp, user.securityStamp);
+  }
   const replacementKey = Buffer.alloc(32, 61).toString('base64');
   await importBackupArchiveBytes(archive.bytes, { ...env, ACCOUNT_ENCRYPTION_KEY: replacementKey }, user.id, true);
   const restored = (await new StorageService(db, replacementKey).getUserById(user.id))!;

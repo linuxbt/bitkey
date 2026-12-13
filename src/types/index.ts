@@ -17,7 +17,6 @@ export interface Env {
   JWT_SECRET: string;
   BACKUP_ENCRYPTION_KEY?: string;
   ACCOUNT_ENCRYPTION_KEY?: string;
-  ADMIN_SETUP_KEY?: string;
   WEBAUTHN_RP_ID?: string;
   WEBAUTHN_RP_NAME?: string;
   WEBAUTHN_ALLOWED_ORIGINS?: string;

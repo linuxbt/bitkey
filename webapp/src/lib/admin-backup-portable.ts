@@ -43,7 +43,8 @@ export async function decryptPortableBackupSettings(
   const privateKeyBytes = await decryptBw(
     profile.privateKey,
     base64ToBytes(session.symEncKey),
-    base64ToBytes(session.symMacKey)
+    base64ToBytes(session.symMacKey),
+    'pkcs8'
   );
   const privateKey = await importPortablePrivateKey(privateKeyBytes);
   const portableDek = new Uint8Array(

@@ -15,7 +15,7 @@ import {
   buildPlainBitwardenJsonString,
   encryptZipBytesWithPassword,
 } from '@/lib/export-formats';
-import { base64ToBytes, decryptBw, decryptBwFileData, decryptStr } from '@/lib/crypto';
+import { base64ToBytes, decryptBwFileData, decryptStr, unwrapXaesKey } from '@/lib/crypto';
 import { decryptSingleCipher } from '@/lib/decrypt-cipher';
 import { t } from '@/lib/i18n';
 import {
@@ -1166,11 +1166,9 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
             const itemKey = String(cipher.key || '').trim();
             if (itemKey && looksLikeCipherString(itemKey)) {
               try {
-                const rawItemKey = await decryptBw(itemKey, userEnc, userMac);
-                if (rawItemKey.length >= 64) {
-                  itemEnc = rawItemKey.slice(0, 32);
-                  itemMac = rawItemKey.slice(32, 64);
-                }
+                const rawItemKey = await unwrapXaesKey(itemKey, userEnc, userMac);
+                itemEnc = rawItemKey.enc;
+                itemMac = rawItemKey.kid;
               } catch {
                 // fallback to user key
               }
@@ -1189,11 +1187,9 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
               const attachmentKeyCipher = String(info.key || attachment?.key || '').trim();
               if (attachmentKeyCipher && looksLikeCipherString(attachmentKeyCipher)) {
                 try {
-                  const rawAttachmentKey = await decryptBw(attachmentKeyCipher, itemEnc, itemMac);
-                  if (rawAttachmentKey.length >= 64) {
-                    fileEnc = rawAttachmentKey.slice(0, 32);
-                    fileMac = rawAttachmentKey.slice(32, 64);
-                  }
+                  const rawAttachmentKey = await unwrapXaesKey(attachmentKeyCipher, itemEnc, itemMac);
+                  fileEnc = rawAttachmentKey.enc;
+                  fileMac = rawAttachmentKey.kid;
                 } catch {
                   // fallback to item key
                 }

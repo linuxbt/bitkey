@@ -21,8 +21,8 @@ import {
   normalizeBitwardenEncryptedAccountImport,
   normalizeBitwardenImport,
 } from '@/lib/import-formats-bitwarden';
-import { base64ToBytes, decryptStr, hkdfExpand, pbkdf2 } from '@/lib/crypto';
-import { assertValidKdfConfig } from '@/lib/kdf';
+import { base64ToBytes, decryptLegacyStr, decryptStr, hkdfExpand, pbkdf2 } from '@/lib/crypto';
+import { validatePasswordProtectedFileKdfConfig } from '@shared/kdf';
 import { t } from '@/lib/i18n';
 import type { Folder } from '@/lib/types';
 
@@ -118,9 +118,10 @@ export async function derivePasswordProtectedFileKey(
   const salt = String(parsed.salt || '').trim();
   const iterations = Number(parsed.kdfIterations || 0);
   const kdfType = Number(parsed.kdfType);
-  assertValidKdfConfig({ kdfType, kdfIterations: iterations,
+  const validationError = validatePasswordProtectedFileKdfConfig({ kdfType, kdfIterations: iterations,
     kdfMemory: parsed.kdfMemory == null ? null : Number(parsed.kdfMemory),
     kdfParallelism: parsed.kdfParallelism == null ? null : Number(parsed.kdfParallelism) });
+  if (validationError) throw new Error(validationError);
   if (!salt || !Number.isFinite(iterations) || iterations <= 0) {
     throw new Error(t('txt_import_invalid_password_protected_file'));
   }
@@ -161,12 +162,12 @@ async function decryptPasswordProtectedExport(parsed: BitwardenPasswordProtected
 
   const key = await derivePasswordProtectedFileKey(parsed, pass);
   try {
-    await decryptStr(parsed.encKeyValidation_DO_NOT_EDIT, key.enc, key.mac);
+    await decryptLegacyStr(parsed.encKeyValidation_DO_NOT_EDIT, key.enc, key.mac);
   } catch {
     throw new Error(t('txt_invalid_file_password'));
   }
 
-  const plainJson = await decryptStr(parsed.data, key.enc, key.mac);
+  const plainJson = await decryptLegacyStr(parsed.data, key.enc, key.mac);
   try {
     return JSON.parse(plainJson);
   } catch {

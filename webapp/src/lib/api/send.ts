@@ -1,4 +1,5 @@
-import { base64ToBytes, bytesToBase64, decryptBw, decryptBwFileData, decryptStr, encryptBw, encryptBwFileData, hkdf, pbkdf2 } from '../crypto';
+import { base64ToBytes, bytesToBase64, decryptBw, decryptBwFileData, decryptStr, encryptBw, encryptBwFileData, encryptStr, pbkdf2 } from '../crypto';
+import { deriveSendKeyParts as toSendKeyParts } from '../app-support';
 import type { Send, SendDraft, SessionState } from '../types';
 import { chunkArray, createApiError, parseErrorMessage, parseJson, uploadDirectEncryptedPayload, type AuthedFetch } from './shared';
 
@@ -28,23 +29,13 @@ function base64UrlToBytes(value: string): Uint8Array {
   return base64ToBytes(padded);
 }
 
-const SEND_KEY_SALT = 'bitwarden-send';
-const SEND_KEY_PURPOSE = 'send';
 const SEND_KEY_SEED_BYTES = 16;
 const SEND_PASSWORD_ITERATIONS = 100000;
 
 async function encryptTextValue(value: string, enc: Uint8Array, mac: Uint8Array): Promise<string | null> {
   const s = String(value || '');
   if (!s.trim()) return null;
-  return encryptBw(new TextEncoder().encode(s), enc, mac);
-}
-
-async function toSendKeyParts(sendKeyMaterial: Uint8Array): Promise<{ enc: Uint8Array; mac: Uint8Array }> {
-  if (sendKeyMaterial.length >= 64) {
-    return { enc: sendKeyMaterial.slice(0, 32), mac: sendKeyMaterial.slice(32, 64) };
-  }
-  const derived = await hkdf(sendKeyMaterial, SEND_KEY_SALT, SEND_KEY_PURPOSE, 64);
-  return { enc: derived.slice(0, 32), mac: derived.slice(32, 64) };
+  return encryptStr(s, enc, mac);
 }
 
 async function hashSendPasswordB64(password: string, sendKeyMaterial: Uint8Array): Promise<string> {

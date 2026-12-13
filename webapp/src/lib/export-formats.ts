@@ -2,8 +2,9 @@ import { argon2idAsync } from '@noble/hashes/argon2.js';
 import { strToU8, zipSync } from 'fflate';
 import { Uint8ArrayReader, Uint8ArrayWriter, ZipReader, ZipWriter, configure as configureZipJs } from '@zip.js/zip.js';
 import type { PreloginKdfConfig } from './api/auth';
-import { base64ToBytes, bytesToBase64, decryptBw, decryptStr, encryptBw, hkdfExpand, pbkdf2 } from './crypto';
-import { assertValidKdfConfig } from './kdf';
+import { base64ToBytes, bytesToBase64, decryptStr, encryptLegacyBw, encryptStr, hkdfExpand, unwrapXaesKey, pbkdf2 } from './crypto';
+import { looksLikeCipherString as isCipherString } from './app-support';
+import { validatePasswordProtectedFileKdfConfig } from '../../../shared/kdf';
 import type { Cipher, Folder } from './types';
 
 configureZipJs({ useWebWorkers: false });
@@ -98,10 +99,6 @@ function buildSingleRowCsvString(values: string[]): string {
   return values.map(escapeCsvCell).join(',');
 }
 
-function isCipherString(value: string): boolean {
-  return /^\d+\.[A-Za-z0-9+/=]+\|[A-Za-z0-9+/=]+(?:\|[A-Za-z0-9+/=]+)?$/.test(String(value || '').trim());
-}
-
 function normalizeString(value: unknown): string | null {
   if (value === null || value === undefined) return null;
   return String(value);
@@ -142,14 +139,8 @@ function randomGuid(): string {
 
 async function getCipherKeyParts(cipher: Cipher, userEnc: Uint8Array, userMac: Uint8Array): Promise<{ enc: Uint8Array; mac: Uint8Array }> {
   if (cipher.key && typeof cipher.key === 'string') {
-    try {
-      const raw = await decryptBw(cipher.key, userEnc, userMac);
-      if (raw.length >= 64) {
-        return { enc: raw.slice(0, 32), mac: raw.slice(32, 64) };
-      }
-    } catch {
-      // Fallback to user key.
-    }
+    const raw = await unwrapXaesKey(cipher.key, userEnc, userMac);
+    return { enc: raw.enc, mac: raw.kid };
   }
   return { enc: userEnc, mac: userMac };
 }
@@ -596,7 +587,7 @@ export function buildBitwardenCsvString(bitwardenJsonDoc: Record<string, unknown
 export async function buildAccountEncryptedBitwardenJsonString(args: BuildEncryptedJsonArgs): Promise<string> {
   const userEnc = base64ToBytes(args.userEncB64);
   const userMac = base64ToBytes(args.userMacB64);
-  const validation = await encryptBw(new TextEncoder().encode(randomGuid()), userEnc, userMac);
+  const validation = await encryptStr(randomGuid(), userEnc, userMac);
 
   const folders = args.folders.map((folder) => ({
     id: folder.id,
@@ -615,7 +606,8 @@ export async function buildAccountEncryptedBitwardenJsonString(args: BuildEncryp
 }
 
 async function derivePasswordProtectedKey(kdf: PreloginKdfConfig, password: string, saltB64: string): Promise<{ enc: Uint8Array; mac: Uint8Array }> {
-  assertValidKdfConfig(kdf);
+  const validationError = validatePasswordProtectedFileKdfConfig(kdf);
+  if (validationError) throw new Error(validationError);
   const iterations = kdf.kdfIterations;
   const kdfType = kdf.kdfType;
   const saltTextBytes = new TextEncoder().encode(saltB64);
@@ -651,8 +643,8 @@ export async function buildPasswordProtectedBitwardenJsonString(args: PasswordPr
   const saltB64 = bytesToBase64(salt);
   const key = await derivePasswordProtectedKey(args.kdf, password, saltB64);
 
-  const validation = await encryptBw(new TextEncoder().encode(randomGuid()), key.enc, key.mac);
-  const data = await encryptBw(new TextEncoder().encode(args.plaintextJson), key.enc, key.mac);
+  const validation = await encryptLegacyBw(new TextEncoder().encode(randomGuid()), key.enc, key.mac);
+  const data = await encryptLegacyBw(new TextEncoder().encode(args.plaintextJson), key.enc, key.mac);
 
   const kdfType = args.kdf.kdfType;
   const out: Record<string, unknown> = {
@@ -841,6 +833,6 @@ export async function attachNodeWardenEncryptedAttachmentPayload(
   });
   parsed.nodewardenFormat = 'nodewarden_json';
   parsed.nodewardenVersion = 1;
-  parsed.nodewardenAttachmentsEnc = await encryptBw(new TextEncoder().encode(payload), userEnc, userMac);
+  parsed.nodewardenAttachmentsEnc = await encryptStr(payload, userEnc, userMac);
   return JSON.stringify(parsed, null, 2);
 }

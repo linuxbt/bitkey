@@ -251,7 +251,7 @@ function readWindowBootstrap(): WebBootstrapResponse {
 }
 
 function normalizeBootstrapResponse(boot: WebBootstrapResponse): Pick<InitialAppBootstrapState, 'defaultKdfIterations' | 'registrationInviteRequired' | 'websiteIconsEnabled' | 'jwtWarning'> {
-  const defaultKdfIterations = Number(boot.defaultKdfIterations || 600000);
+  const defaultKdfIterations = Number(boot.defaultKdfIterations || 6);
   const registrationInviteRequired =
     typeof boot.registrationInviteRequired === 'boolean' ? boot.registrationInviteRequired : undefined;
   const websiteIconsEnabled = boot.websiteIconsEnabled !== false;
@@ -491,7 +491,7 @@ export async function completeLogin(
     profile,
     profileKey: profile.key,
     kdfIterations: kdfIterationsFromLogin(token, fallbackKdfIterations),
-    kdfType: token.Kdf ?? 0,
+    kdfType: token.Kdf ?? 1,
     kdfMemory: token.KdfMemory ?? null,
     kdfParallelism: token.KdfParallelism ?? null,
   });
@@ -534,7 +534,7 @@ async function completeLoginWithVaultKeys(
     profile,
     profileKey: profile.key,
     kdfIterations: kdfIterationsFromLogin(token, fallbackKdfIterations),
-    kdfType: token.Kdf ?? 0,
+    kdfType: token.Kdf ?? 1,
     kdfMemory: token.KdfMemory ?? null,
     kdfParallelism: token.KdfParallelism ?? null,
   });
@@ -643,7 +643,7 @@ export async function completePasskeyPasswordLogin(
   password: string
 ): Promise<CompletedLogin> {
   const derived = await deriveLoginHashLocally(pending.email, password, {
-    kdfType: pending.token.Kdf ?? 0, kdfIterations: pending.kdfIterations,
+    kdfType: pending.token.Kdf ?? 1, kdfIterations: pending.kdfIterations,
     kdfMemory: pending.token.KdfMemory ?? null, kdfParallelism: pending.token.KdfParallelism ?? null,
   });
   return completeLogin(pending.token, pending.email, derived.masterKey, pending.kdfIterations, derived.hash);

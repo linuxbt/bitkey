@@ -7,7 +7,7 @@ const key = 'nodewarden.web.offline-unlock.v1';
 const email = 'owner@example.test';
 const args = { email, profile: { id: 'owner', email, name: 'Owner', key: '2.wrapped', privateKey: '2.private',
   publicKey: 'public', masterPasswordHint: 'hint text', role: 'user' as const },
-  profileKey: '2.wrapped', kdfIterations: 600000 };
+  profileKey: '2.wrapped', kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4 };
 
 function storage(ctx: TestContext) {
   const entries = new Map<string, string>();
@@ -49,6 +49,20 @@ test('opt-in allows the selected account and disabling removes its stored wrappe
   assert.equal(record.profile.masterPasswordHint, undefined);
   setOfflineUnlockEnabled(email, false);
   assert.equal(entries.has(key), false);
+  assert.equal(hasOfflineUnlockRecord(email), false);
+});
+
+test('offline records require complete and valid Argon2id settings', ctx => {
+  const entries = storage(ctx);
+  setOfflineUnlockEnabled(email, true);
+  for (const invalid of [{ kdfType: 0 }, { kdfIterations: 1 }, { kdfMemory: 1024 }, { kdfParallelism: null }]) {
+    saveOfflineUnlockRecord({ ...args, ...invalid });
+    assert.equal(entries.has(key), false);
+    entries.set(key, JSON.stringify({ ...args, ...invalid, version: 1 }));
+    assert.equal(hasOfflineUnlockRecord(email), false);
+    entries.delete(key);
+  }
+  entries.set(key, JSON.stringify({ ...args, kdfType: undefined, version: 1 }));
   assert.equal(hasOfflineUnlockRecord(email), false);
 });
 

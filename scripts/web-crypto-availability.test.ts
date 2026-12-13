@@ -68,7 +68,7 @@ test('registration returns an actionable error without contacting the backend', 
       email: 'first@example.test',
       name: 'First Admin',
       password: 'correct horse battery staple',
-      fallbackIterations: 600_000,
+      fallbackIterations: 6,
     });
 
     assert.deepEqual(result, {

@@ -30,14 +30,13 @@ const TOTP_BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 // not decrypt vault data. Password changes must keep encrypted user key material,
 // securityStamp, refresh-token invalidation, and client compatibility together.
 // Password hints are non-secret reminders; never treat them as recovery secrets.
-function looksLikeEncString(value: string): boolean {
-  if (!value) return false;
-  const firstDot = value.indexOf('.');
-  if (firstDot <= 0 || firstDot === value.length - 1) return false;
-  const payload = value.slice(firstDot + 1);
-  const parts = payload.split('|');
-  // Bitwarden encrypted payloads should have at least IV + ciphertext.
-  return parts.length >= 2;
+function looksLikeXaesEncString(value: string): boolean {
+  return /^7\.[A-Za-z0-9+/]+={0,2}$/.test(value);
+}
+
+function looksLikeWrappedUserKey(value: string): boolean {
+  // 16-byte IV, 80-byte encrypted COSE user key and 32-byte HMAC.
+  return /^2\.[A-Za-z0-9+/]{22}==\|[A-Za-z0-9+/]{107}=\|[A-Za-z0-9+/]{43}=$/.test(value);
 }
 
 /**
@@ -45,28 +44,12 @@ function looksLikeEncString(value: string): boolean {
  * Returns an error message if invalid, or null if OK.
  */
 function validateKdfParams(kdfType: number | undefined, kdfIterations: number | undefined, kdfMemory?: number | undefined, kdfParallelism?: number | undefined): string | null {
-  const type = kdfType ?? 0;
-  if (type !== 0 && type !== 1) {
-    return 'KDF type must be PBKDF2-SHA256 or Argon2id';
-  }
-  if (type === 0) {
-    // PBKDF2-SHA256: minimum 100 000 iterations
-    if (typeof kdfIterations === 'number' && kdfIterations < 100_000) {
-      return 'PBKDF2 iterations must be at least 100000';
-    }
-  } else if (type === 1) {
-    // Argon2id: iterations >= 2, memory >= 16 MiB, parallelism >= 1
-    if (typeof kdfIterations === 'number' && kdfIterations < 2) {
-      return 'Argon2id iterations must be at least 2';
-    }
-    if (typeof kdfMemory === 'number' && kdfMemory < 16) {
-      return 'Argon2id memory must be at least 16 MiB';
-    }
-    if (typeof kdfParallelism === 'number' && kdfParallelism < 1) {
-      return 'Argon2id parallelism must be at least 1';
-    }
-  }
-  return null;
+  return validateKdfConfig({
+    kdfType: kdfType ?? 1,
+    kdfIterations: kdfIterations ?? LIMITS.auth.defaultKdfIterations,
+    kdfMemory: kdfMemory ?? LIMITS.auth.defaultKdfMemory,
+    kdfParallelism: kdfParallelism ?? LIMITS.auth.defaultKdfParallelism,
+  });
 }
 
 function normalizeTotpSecret(input: string): string {
@@ -324,10 +307,10 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
   if (!privateKey || !publicKey) {
     return errorResponse('Private key and public key are required', 400);
   }
-  if (!looksLikeEncString(key)) {
-    return errorResponse('key is not a valid encrypted string', 400);
+  if (!looksLikeWrappedUserKey(key)) {
+    return errorResponse('key is not a valid wrapped XAES user key', 400);
   }
-  if (!looksLikeEncString(privateKey)) {
+  if (!looksLikeXaesEncString(privateKey)) {
     return errorResponse('encryptedPrivateKey is not a valid encrypted string', 400);
   }
   if (masterPasswordHint && masterPasswordHint.length > 120) {
@@ -338,12 +321,14 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
   if (kdfErr) return errorResponse(kdfErr, 400);
 
   const userCount = await storage.getUserCount();
+  let setupHash = '';
   if (userCount === 0) {
-    const setupKey = env.ADMIN_SETUP_KEY?.trim();
-    if (!setupKey || setupKey.length < 32 ||
-        [env.JWT_SECRET, env.ACCOUNT_ENCRYPTION_KEY, env.BACKUP_ENCRYPTION_KEY].some(key => key?.trim() === setupKey) ||
-        typeof body.adminSetupKey !== 'string' || !constantTimeEquals(setupKey, body.adminSetupKey.trim())) {
-      return errorResponse('A valid independent ADMIN_SETUP_KEY is required for initial registration', 403);
+    const setupKey = typeof body.adminSetupKey === 'string' ? body.adminSetupKey.trim() : '';
+    if (/^[0-9a-f]{64}$/.test(setupKey)) setupHash = await hashApiKey(setupKey);
+    if (!setupHash || !await env.DB.prepare(
+      "SELECT 1 FROM config WHERE key = 'admin_setup_v1' AND json_extract(value, '$.hash') = ? AND json_extract(value, '$.expires') > unixepoch()"
+    ).bind(setupHash).first()) {
+      return errorResponse('A valid, unexpired ADMIN_SETUP_KEY is required for initial registration', 403);
     }
   } else if (!inviteCode) {
     return errorResponse('Invite code is required', 403);
@@ -362,10 +347,10 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     key,
     privateKey,
     publicKey,
-    kdfType: body.kdf ?? 0,
+    kdfType: body.kdf ?? 1,
     kdfIterations: body.kdfIterations ?? LIMITS.auth.defaultKdfIterations,
-    kdfMemory: body.kdfMemory,
-    kdfParallelism: body.kdfParallelism,
+    kdfMemory: body.kdfMemory ?? LIMITS.auth.defaultKdfMemory,
+    kdfParallelism: body.kdfParallelism ?? LIMITS.auth.defaultKdfParallelism,
     securityStamp: generateUUID(),
     role: 'user',
     status: 'active',
@@ -386,7 +371,7 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
 
   if (userCount === 0) {
     user.role = 'admin';
-    const created = await storage.createFirstUser(user);
+    const created = await storage.createFirstUser(user, setupHash);
     if (!created) {
       return errorResponse('Registration is temporarily unavailable, retry once', 409);
     }
@@ -640,10 +625,10 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
     return errorResponse('Invalid password', 400);
   }
 
-  if (body.key && !looksLikeEncString(body.key)) {
+  if (body.key && !looksLikeWrappedUserKey(body.key)) {
     return errorResponse('key is not a valid encrypted string', 400);
   }
-  if (body.encryptedPrivateKey && !looksLikeEncString(body.encryptedPrivateKey)) {
+  if (body.encryptedPrivateKey && !looksLikeXaesEncString(body.encryptedPrivateKey)) {
     return errorResponse('encryptedPrivateKey is not a valid encrypted string', 400);
   }
 
@@ -702,7 +687,7 @@ export async function handleChangeKdf(request: Request, env: Env, userId: string
   if (invalid) return errorResponse(invalid, 400);
   if (typeof body.masterPasswordHash !== 'string' || !body.masterPasswordHash ||
       typeof body.newMasterPasswordHash !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(body.newMasterPasswordHash) ||
-      typeof body.key !== 'string' || !/^2\.[A-Za-z0-9+/]{22}==\|[A-Za-z0-9+/]{107}=\|[A-Za-z0-9+/]{43}=$/.test(body.key)) {
+      typeof body.key !== 'string' || !looksLikeWrappedUserKey(body.key)) {
     return errorResponse('Current hash, new hash and encrypted user key are required', 400);
   }
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
@@ -840,10 +825,10 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
 
   const nextPrivateKey = body.newEncryptedPrivateKey || body.encryptedPrivateKey;
   const nextPublicKey = body.newPublicKey || body.publicKey;
-  if (!looksLikeEncString(nextKey)) {
+  if (!looksLikeWrappedUserKey(nextKey)) {
     return errorResponse('new key is not a valid encrypted string', 400);
   }
-  if (nextPrivateKey && !looksLikeEncString(nextPrivateKey)) {
+  if (nextPrivateKey && !looksLikeXaesEncString(nextPrivateKey)) {
     return errorResponse('new encryptedPrivateKey is not a valid encrypted string', 400);
   }
 

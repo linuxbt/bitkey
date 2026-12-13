@@ -293,6 +293,7 @@ export function isSerializedEncString(value: unknown): value is string {
   const parts = text.split('.');
   if (parts.length !== 2) return false;
   const type = Number(parts[0]);
+  if (parts[0] === '7') return /^[A-Za-z0-9+/]+={0,2}$/.test(parts[1]);
   const bodyParts = parts[1].split('|');
   if (type === 2) return bodyParts.length === 3 && bodyParts.every(Boolean);
   if (type === 3 || type === 4) return bodyParts.length === 1 && !!bodyParts[0];

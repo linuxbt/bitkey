@@ -1,4 +1,4 @@
-import { base64ToBytes, bytesToBase64, decryptBw, encryptBw, hkdfExpand, toBufferSource } from './crypto';
+import { base64ToBytes, bytesToBase64, concatBytes, decryptBw, encodeXaesKey, encryptBw, hkdfExpand, parseXaesKey, toBufferSource } from './crypto';
 import { t } from './i18n';
 import type { AccountPasskeyPrfOption } from './types';
 
@@ -149,11 +149,8 @@ async function getPublicKeyCredentialWithPrf(
 async function prfOutputToKey(prfOutput: ArrayBuffer): Promise<Uint8Array> {
   const prf = new Uint8Array(prfOutput);
   const enc = await hkdfExpand(prf, 'enc', 32);
-  const mac = await hkdfExpand(prf, 'mac', 32);
-  const out = new Uint8Array(64);
-  out.set(enc, 0);
-  out.set(mac, 32);
-  return out;
+  const kid = await hkdfExpand(prf, 'kid', 16);
+  return concatBytes(enc, kid);
 }
 
 function publicKeyCredentialBase(credential: PublicKeyCredential): Record<string, unknown> {
@@ -312,9 +309,9 @@ export async function buildAccountPasskeyPrfKeySetFromPrfKey(
   prfKey: Uint8Array,
   userKey: { symEncKey: string; symMacKey: string }
 ): Promise<AccountPasskeyPrfKeySet> {
-  const userKeyBytes = new Uint8Array(64);
-  userKeyBytes.set(base64ToBytes(userKey.symEncKey), 0);
-  userKeyBytes.set(base64ToBytes(userKey.symMacKey), 32);
+  const userEnc = base64ToBytes(userKey.symEncKey);
+  const userKid = base64ToBytes(userKey.symMacKey);
+  const userKeyBytes = encodeXaesKey(userEnc, userKid);
 
   const pair = await crypto.subtle.generateKey(
     {
@@ -336,8 +333,8 @@ export async function buildAccountPasskeyPrfKeySetFromPrfKey(
 
   return {
     encryptedUserKey: `4.${bytesToBase64(encryptedUserKeyBytes)}`,
-    encryptedPublicKey: await encryptBw(publicKey, userKeyBytes.slice(0, 32), userKeyBytes.slice(32, 64)),
-    encryptedPrivateKey: await encryptBw(privateKey, prfKey.slice(0, 32), prfKey.slice(32, 64)),
+    encryptedPublicKey: await encryptBw(publicKey, userEnc, userKid, 'spki'),
+    encryptedPrivateKey: await encryptBw(privateKey, prfKey.slice(0, 32), prfKey.slice(32, 48), 'pkcs8'),
   };
 }
 
@@ -350,7 +347,7 @@ export async function unlockVaultKeyWithAccountPasskeyPrf(
   if (!encryptedPrivateKey || !encryptedUserKey) {
     throw new Error(t('txt_passkey_cannot_unlock_vault'));
   }
-  const privateKeyBytes = await decryptBw(encryptedPrivateKey, prfKey.slice(0, 32), prfKey.slice(32, 64));
+  const privateKeyBytes = await decryptBw(encryptedPrivateKey, prfKey.slice(0, 32), prfKey.slice(32, 48), 'pkcs8');
   const privateKey = await crypto.subtle.importKey(
     'pkcs8',
     toBufferSource(privateKeyBytes),
@@ -363,9 +360,9 @@ export async function unlockVaultKeyWithAccountPasskeyPrf(
     privateKey,
     toBufferSource(parseRsaEncryptedUserKey(encryptedUserKey))
   ));
-  if (userKeyBytes.length < 64) throw new Error(t('txt_invalid_passkey_vault_key'));
+  const userKey = parseXaesKey(userKeyBytes);
   return {
-    symEncKey: bytesToBase64(userKeyBytes.slice(0, 32)),
-    symMacKey: bytesToBase64(userKeyBytes.slice(32, 64)),
+    symEncKey: bytesToBase64(userKey.enc),
+    symMacKey: bytesToBase64(userKey.kid),
   };
 }

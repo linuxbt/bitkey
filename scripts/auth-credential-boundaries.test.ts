@@ -141,7 +141,8 @@ for (const change of ['password', 'disable 2FA', 'delete WebAuthn 2FA'] as const
     ctx.mock.method(AuthService.prototype, 'hashPasswordServer', async () => '$s2$new-verifier');
     const req = new Request('https://localhost/api/accounts/security', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ masterPasswordHash: 'correct',
-        newMasterPasswordHash: 'new', key: '2.new|key|value', type: 0, id: 1 }),
+        newMasterPasswordHash: 'new', type: 0, id: 1,
+        key: `2.${Buffer.alloc(16).toString('base64')}|${Buffer.alloc(80).toString('base64')}|${Buffer.alloc(32).toString('base64')}` }),
     });
     const env = { DB: {} } as Env;
     const response = change === 'password' ? await handleChangePassword(req, env, user.id)

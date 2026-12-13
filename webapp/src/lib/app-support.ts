@@ -23,8 +23,9 @@ export interface WebVaultSignalRInvocation {
   }>;
 }
 
-export function looksLikeCipherString(value: string): boolean {
-  return /^\d+\.[A-Za-z0-9+/=]+\|[A-Za-z0-9+/=]+(?:\|[A-Za-z0-9+/=]+)?$/.test(String(value || '').trim());
+export function looksLikeCipherString(value: unknown): boolean {
+  const text = String(value || '').trim();
+  return /^7\.[A-Za-z0-9+/]+={0,2}$/.test(text) || /^\d+\.[A-Za-z0-9+/=]+\|[A-Za-z0-9+/=]+(?:\|[A-Za-z0-9+/=]+)?$/.test(text);
 }
 
 function asText(value: unknown): string {
@@ -352,10 +353,10 @@ export function parseSignalRTextFrames(raw: string): WebVaultSignalRInvocation[]
 }
 
 export async function deriveSendKeyParts(sendKeyMaterial: Uint8Array): Promise<{ enc: Uint8Array; mac: Uint8Array }> {
-  if (sendKeyMaterial.length >= 64) {
-    return { enc: sendKeyMaterial.slice(0, 32), mac: sendKeyMaterial.slice(32, 64) };
+  if (sendKeyMaterial.length >= 48) {
+    return { enc: sendKeyMaterial.slice(0, 32), mac: sendKeyMaterial.slice(32, 48) };
   }
-  const derived = await hkdf(sendKeyMaterial, SEND_KEY_SALT, SEND_KEY_PURPOSE, 64);
-  return { enc: derived.slice(0, 32), mac: derived.slice(32, 64) };
+  const derived = await hkdf(sendKeyMaterial, SEND_KEY_SALT, SEND_KEY_PURPOSE, 48);
+  return { enc: derived.slice(0, 32), mac: derived.slice(32, 48) };
 }
 

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
+import { issueSetupKey } from './admin-setup.cjs';
+import worker from '../src/index';
 import { StorageService } from '../src/services/storage';
 import { ensureStorageSchema } from '../src/services/storage-schema';
 import { UserWriteConflictError } from '../src/services/storage-user-repo';
@@ -88,28 +90,53 @@ async function fixture(ctx: TestContext) {
   return { sqlite, env, storage, auth, user, token, writes, pauseProfile };
 }
 
+test('the deploy script can issue a key before the first Worker request creates the schema', ctx => {
+  const sqlite = new DatabaseSync(':memory:');
+  ctx.after(() => sqlite.close());
+  const setup = issueSetupKey((sql: string) => sqlite.prepare(sql).all());
+  assert.match(setup, /^[0-9a-f]{64}$/);
+  const row = sqlite.prepare("SELECT value FROM config WHERE key='admin_setup_v1'").get()!;
+  assert.ok(!String(row.value).includes(setup));
+  assert.match(JSON.parse(String(row.value)).hash, /^sha256:[0-9a-f]{64}$/);
+});
+
 test('only the deployment key can initialize an empty instance and later registrations require invitations', async ctx => {
   const { env, storage, user, sqlite } = await fixture(ctx);
+  const issue = () => issueSetupKey((sql: string) => sqlite.prepare(sql).all());
+  assert.equal(issue(), null);
   await storage.deleteUserById(user.id);
-  const setup = crypto.randomUUID();
+  const requestConfig = () => worker.fetch(new Request('https://vault.example.test/api/config', {
+    headers: { 'CF-Connecting-IP': '203.0.113.9' },
+  }), env, { waitUntil() {} } as unknown as ExecutionContext);
+  assert.equal((await requestConfig()).status, 403);
+  const key = `2.${Buffer.alloc(16).toString('base64')}|${Buffer.alloc(80).toString('base64')}|${Buffer.alloc(32).toString('base64')}`;
   const register = (email: string, adminSetupKey?: string, inviteCode?: string) => handleRegister(new Request('https://vault.example.test/api/accounts/register', {
     method: 'POST', body: JSON.stringify({ email, adminSetupKey, inviteCode, masterPasswordHash: 'client-hash',
-      key: '2.a|b|c', keys: { publicKey: 'public', encryptedPrivateKey: '2.d|e|f' } }),
+      key, keys: { publicKey: 'public', encryptedPrivateKey: '7.ZA==' } }),
   }), env);
   assert.equal((await register(user.email)).status, 403);
-  env.ADMIN_SETUP_KEY = env.JWT_SECRET;
-  assert.equal((await register(user.email, env.ADMIN_SETUP_KEY)).status, 403);
-  env.ADMIN_SETUP_KEY = setup;
+  const expired = issue();
+  sqlite.exec("UPDATE config SET value=json_set(value,'$.expires',unixepoch()) WHERE key='admin_setup_v1'");
+  assert.equal((await register(user.email, expired)).status, 403);
+  const previous = issue();
+  const setup = issue();
+  assert.notEqual(previous, setup);
+  assert.equal((await register(user.email, previous)).status, 403);
   assert.equal((await register(user.email, crypto.randomUUID(), setup)).status, 403);
   assert.equal(await storage.getUserCount(), 0);
-  assert.equal((await register(user.email, setup)).status, 200);
-  const admin = (await storage.getUser(user.email))!;
+  const attempts = await Promise.all([register(user.email, setup), register('other@example.test', setup)]);
+  assert.equal(attempts.filter(response => response.ok).length, 1);
+  assert.equal(await storage.getUserCount(), 1);
+  assert.equal(await storage.getConfigValue('admin_setup_v1'), null);
+  assert.equal(issue(), null);
+  assert.equal((await requestConfig()).status, 200);
+  const admin = (await storage.getAllUsers())[0];
   assert.equal(admin.role, 'admin');
+  assert.deepEqual([admin.kdfType, admin.kdfIterations, admin.kdfMemory, admin.kdfParallelism], [1, 6, 32, 4]);
   assert.equal(await storage.isRegistered(), true);
   assert.ok(!JSON.stringify(sqlite.prepare('SELECT metadata FROM audit_logs').all()).includes(setup));
   const second = 'invited@example.test';
   assert.equal((await register(second, setup)).status, 403);
-  delete env.ADMIN_SETUP_KEY;
   const code = crypto.randomUUID();
   await storage.createInvite({ code, createdBy: admin.id, usedBy: null, status: 'active', expiresAt: new Date(Date.now() + 60000).toISOString(),
     createdAt: admin.createdAt, updatedAt: admin.updatedAt });
@@ -118,7 +145,7 @@ test('only the deployment key can initialize an empty instance and later registr
   await storage.deleteUserById((await storage.getUser(second))!.id);
   await storage.deleteUserById(admin.id);
   assert.equal(await storage.isRegistered(), true);
-  env.ADMIN_SETUP_KEY = setup;
+  assert.equal(issue(), null);
   assert.notEqual((await register(user.email, setup)).status, 200);
 });
 

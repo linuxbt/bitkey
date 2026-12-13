@@ -18,7 +18,7 @@ export function createDemoBackupSettings(): AdminBackupSettings {
 
 export function createDemoInitialBootstrapState(): InitialAppBootstrapState {
   return {
-    defaultKdfIterations: 600000,
+    defaultKdfIterations: 6,
     registrationInviteRequired: true,
     websiteIconsEnabled: true,
     jwtWarning: null,

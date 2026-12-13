@@ -102,7 +102,8 @@ test('changing the master password revokes remembered 2FA devices', async (ctx) 
   const response = await handleChangePassword(new Request('https://vault.example.test/api/accounts/password', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ masterPasswordHash: 'old', newMasterPasswordHash: 'new', key: '2.new|key|value' }),
+      body: JSON.stringify({ masterPasswordHash: 'old', newMasterPasswordHash: 'new',
+        key: `2.${Buffer.alloc(16).toString('base64')}|${Buffer.alloc(80).toString('base64')}|${Buffer.alloc(32).toString('base64')}` }),
   }), { JWT_SECRET } as unknown as Env, user.id);
   assert.equal(response.status, 200);
   assert.equal(revoke.mock.callCount(), 1);

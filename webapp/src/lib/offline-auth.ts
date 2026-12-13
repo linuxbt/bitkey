@@ -1,5 +1,6 @@
 import { deriveLoginHashLocally, unlockVaultKey, type PreloginKdfConfig } from '@/lib/api/auth';
 import type { Profile, SessionState, TokenSuccess } from '@/lib/types';
+import { validateKdfConfig } from '../../../shared/kdf';
 
 const OFFLINE_UNLOCK_KEY = 'nodewarden.web.offline-unlock.v1';
 const OFFLINE_UNLOCK_OPT_IN_KEY = 'bitkey.offline-unlock.enabled';
@@ -13,16 +14,12 @@ export function setOfflineUnlockEnabled(email: string, enabled: boolean): void {
   else { localStorage.removeItem(OFFLINE_UNLOCK_OPT_IN_KEY); clearOfflineUnlockRecord(); }
 }
 
-interface OfflineUnlockRecord {
-  kdfType?: number;
-  kdfMemory?: number | null;
-  kdfParallelism?: number | null;
+interface OfflineUnlockRecord extends PreloginKdfConfig {
   version: 1;
   email: string;
   profile: Profile;
   // This is the server-issued encrypted profile Key, not the master key or password.
   profileKey: string;
-  kdfIterations: number;
   savedAt: number;
 }
 
@@ -47,10 +44,10 @@ function parseRecord(raw: string | null): OfflineUnlockRecord | null {
     const parsed = JSON.parse(raw) as Partial<OfflineUnlockRecord>;
     const email = normalizeEmail(parsed.email);
     const profileKey = String(parsed.profileKey || '').trim();
-    const iterations = Number(parsed.kdfIterations || 0);
-    if (parsed.version !== 1 || !email || !profileKey || !Number.isFinite(iterations) || iterations <= 0) {
-      return null;
-    }
+    const { kdfType, kdfIterations, kdfMemory, kdfParallelism } = parsed;
+    if (parsed.version !== 1 || !email || !profileKey || kdfType === undefined || kdfIterations === undefined ||
+        kdfMemory === undefined || kdfParallelism === undefined ||
+        validateKdfConfig({ kdfType, kdfIterations, kdfMemory, kdfParallelism })) return null;
     const profile = parsed.profile && typeof parsed.profile === 'object'
       ? stripOfflineProfile(parsed.profile as Profile)
       : {
@@ -66,10 +63,10 @@ function parseRecord(raw: string | null): OfflineUnlockRecord | null {
       email,
       profile,
       profileKey,
-      kdfIterations: iterations,
-      kdfType: parsed.kdfType ?? 0,
-      kdfMemory: parsed.kdfMemory ?? null,
-      kdfParallelism: parsed.kdfParallelism ?? null,
+      kdfIterations,
+      kdfType,
+      kdfMemory,
+      kdfParallelism,
       savedAt: Number(parsed.savedAt || 0) || 0,
     };
   } catch {
@@ -102,8 +99,8 @@ export function getOfflineUnlockKdfIterations(email?: string | null): number | n
 export function getOfflineUnlockKdfConfig(email: string): PreloginKdfConfig | null {
   const record = readRecord();
   if (!record || record.email !== normalizeEmail(email)) return null;
-  return { kdfType: record.kdfType ?? 0, kdfIterations: record.kdfIterations,
-    kdfMemory: record.kdfMemory ?? null, kdfParallelism: record.kdfParallelism ?? null };
+  const { kdfType, kdfIterations, kdfMemory, kdfParallelism } = record;
+  return { kdfType, kdfIterations, kdfMemory, kdfParallelism };
 }
 
 export function loadOfflineProfileSnapshot(email?: string | null): Profile | null {
@@ -114,30 +111,25 @@ export function loadOfflineProfileSnapshot(email?: string | null): Profile | nul
   return stripOfflineProfile(record.profile);
 }
 
-export function saveOfflineUnlockRecord(args: {
+export function saveOfflineUnlockRecord(args: PreloginKdfConfig & {
   email: string;
   profile: Profile;
   profileKey: string;
-  kdfIterations: number;
-  kdfType?: number;
-  kdfMemory?: number | null;
-  kdfParallelism?: number | null;
 }): void {
   if (typeof localStorage === 'undefined') return;
   const email = normalizeEmail(args.email || args.profile.email);
   if (!isOfflineUnlockEnabled(email)) { clearOfflineUnlockRecord(); return; }
   const profileKey = String(args.profileKey || '').trim();
-  const kdfIterations = Number(args.kdfIterations || 0);
-  if (!email || !profileKey || !Number.isFinite(kdfIterations) || kdfIterations <= 0) return;
+  if (!email || !profileKey || validateKdfConfig(args)) { clearOfflineUnlockRecord(); return; }
   const record: OfflineUnlockRecord = {
     version: 1,
     email,
     profile: stripOfflineProfile({ ...args.profile, email }),
     profileKey,
-    kdfIterations,
-    kdfType: args.kdfType ?? 0,
-    kdfMemory: args.kdfMemory ?? null,
-    kdfParallelism: args.kdfParallelism ?? null,
+    kdfIterations: args.kdfIterations,
+    kdfType: args.kdfType,
+    kdfMemory: args.kdfMemory,
+    kdfParallelism: args.kdfParallelism,
     savedAt: Date.now(),
   };
   localStorage.setItem(OFFLINE_UNLOCK_KEY, JSON.stringify(record));
@@ -161,10 +153,7 @@ export async function unlockOfflineVault(
   if (!record || record.email !== email) {
     throw new Error('Offline unlock is not available on this device.');
   }
-  const derived = await deriveLoginHashLocally(record.email, password, {
-    kdfType: record.kdfType ?? 0, kdfIterations: record.kdfIterations,
-    kdfMemory: record.kdfMemory ?? null, kdfParallelism: record.kdfParallelism ?? null,
-  });
+  const derived = await deriveLoginHashLocally(record.email, password, record);
   return unlockOfflineVaultWithMasterKey(session, profile, derived.masterKey);
 }
 
@@ -194,6 +183,6 @@ export async function unlockOfflineVaultWithMasterKey(
 }
 
 export function kdfIterationsFromLogin(token: TokenSuccess, fallbackIterations: number): number {
-  const value = Number(token.KdfIterations || fallbackIterations || 600000);
-  return Number.isFinite(value) && value > 0 ? value : 600000;
+  const value = Number(token.KdfIterations || fallbackIterations || 6);
+  return Number.isFinite(value) && value > 0 ? value : 6;
 }

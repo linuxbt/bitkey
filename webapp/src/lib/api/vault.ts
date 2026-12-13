@@ -1,4 +1,5 @@
-import { base64ToBytes, decryptBw, decryptBwFileData, decryptStr, encryptBw, encryptBwFileData, sha256Base64 } from '../crypto';
+import { base64ToBytes, createXaesKey, decryptBw, decryptBwFileData, decryptStr, encodeXaesKey, encryptBw, encryptBwFileData, encryptStr, parseXaesKey, sha256Base64, unwrapXaesKey } from '../crypto';
+import { looksLikeCipherString } from '../app-support';
 import type {
   Cipher,
   CipherPasswordHistoryEntry,
@@ -49,7 +50,7 @@ export async function createFolder(
   if (!session.symEncKey || !session.symMacKey) throw new Error('Vault key unavailable');
   const enc = base64ToBytes(session.symEncKey);
   const mac = base64ToBytes(session.symMacKey);
-  const encryptedName = await encryptBw(new TextEncoder().encode(name), enc, mac);
+  const encryptedName = await encryptStr(name, enc, mac);
   const resp = await authedFetch('/api/folders', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -65,7 +66,7 @@ export async function encryptFolderImportName(session: SessionState, name: strin
   if (!session.symEncKey || !session.symMacKey) throw new Error('Vault key unavailable');
   const enc = base64ToBytes(session.symEncKey);
   const mac = base64ToBytes(session.symMacKey);
-  return encryptBw(new TextEncoder().encode(name), enc, mac);
+  return encryptStr(name, enc, mac);
 }
 
 export async function deleteFolder(authedFetch: AuthedFetch, folderId: string): Promise<void> {
@@ -100,7 +101,7 @@ export async function updateFolder(
   if (!session.symEncKey || !session.symMacKey) throw new Error('Vault key unavailable');
   const enc = base64ToBytes(session.symEncKey);
   const mac = base64ToBytes(session.symMacKey);
-  const encryptedName = await encryptBw(new TextEncoder().encode(name), enc, mac);
+  const encryptedName = await encryptStr(name, enc, mac);
   const resp = await authedFetch(`/api/folders/${encodeURIComponent(id)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
@@ -220,10 +221,6 @@ export async function getAttachmentDownloadInfo(
   };
 }
 
-function looksLikeCipherString(value: unknown): boolean {
-  return /^\d+\.[A-Za-z0-9+/=]+\|[A-Za-z0-9+/=]+(?:\|[A-Za-z0-9+/=]+)?$/.test(String(value || '').trim());
-}
-
 export async function uploadCipherAttachment(
   authedFetch: AuthedFetch,
   session: SessionState,
@@ -244,10 +241,10 @@ export async function uploadCipherAttachment(
   const encryptedFileName = await encryptTextValue(file.name, itemKeys.enc, itemKeys.mac);
   if (!encryptedFileName) throw new Error('Invalid attachment name');
 
-  const attachmentRawKey = crypto.getRandomValues(new Uint8Array(64));
-  const attachmentWrappedKey = await encryptBw(attachmentRawKey, itemKeys.enc, itemKeys.mac);
+  const attachmentRawKey = createXaesKey();
+  const attachmentWrappedKey = await encryptBw(encodeXaesKey(attachmentRawKey.enc, attachmentRawKey.kid, false), itemKeys.enc, itemKeys.mac, 'coseKey');
   const fileBytes = new Uint8Array(await file.arrayBuffer());
-  const encryptedBytes = await encryptBwFileData(fileBytes, attachmentRawKey.slice(0, 32), attachmentRawKey.slice(32, 64));
+  const encryptedBytes = await encryptBwFileData(fileBytes, attachmentRawKey.enc, attachmentRawKey.kid);
 
   const metaResp = await authedFetch(`/api/ciphers/${encodeURIComponent(id)}/attachment/v2`, {
     method: 'POST',
@@ -336,7 +333,7 @@ async function decryptCipherStringWithKey(
   mac: Uint8Array
 ): Promise<Uint8Array | null> {
   try {
-    return await decryptBw(value, enc, mac);
+    return await decryptBw(value, enc, mac, 'coseKey');
   } catch {
     return null;
   }
@@ -423,24 +420,24 @@ export async function downloadCipherAttachmentDecrypted(
   const keyCipher = String(info.key || '').trim();
   if (keyCipher && looksLikeCipherString(keyCipher)) {
     const itemWrappedKey = await decryptCipherStringWithKey(keyCipher, itemKeys.enc, itemKeys.mac);
-    if (itemWrappedKey && itemWrappedKey.length >= 64) {
-      candidates.push({
-        mode: 'attachment-item',
-        enc: itemWrappedKey.slice(0, 32),
-        mac: itemWrappedKey.slice(32, 64),
-        rawAttachmentKey: itemWrappedKey,
-      });
+    if (itemWrappedKey) {
+      try {
+        const key = parseXaesKey(itemWrappedKey, false);
+        candidates.push({ mode: 'attachment-item', enc: key.enc, mac: key.kid, rawAttachmentKey: itemWrappedKey });
+      } catch {
+        // Invalid wrapped attachment key.
+      }
     }
 
     if (!sameBytes(itemKeys.enc, userEnc) || !sameBytes(itemKeys.mac, userMac)) {
       const userWrappedKey = await decryptCipherStringWithKey(keyCipher, userEnc, userMac);
-      if (userWrappedKey && userWrappedKey.length >= 64) {
-        candidates.push({
-          mode: 'attachment-user',
-          enc: userWrappedKey.slice(0, 32),
-          mac: userWrappedKey.slice(32, 64),
-          rawAttachmentKey: userWrappedKey,
-        });
+      if (userWrappedKey) {
+        try {
+          const key = parseXaesKey(userWrappedKey, false);
+          candidates.push({ mode: 'attachment-user', enc: key.enc, mac: key.kid, rawAttachmentKey: userWrappedKey });
+        } catch {
+          // Invalid wrapped attachment key.
+        }
       }
     }
   }
@@ -473,7 +470,7 @@ export async function downloadCipherAttachmentDecrypted(
     }
 
     if (usedCandidate.mode === 'attachment-user' && usedCandidate.rawAttachmentKey) {
-      metadata.key = await encryptBw(usedCandidate.rawAttachmentKey, itemKeys.enc, itemKeys.mac);
+      metadata.key = await encryptBw(usedCandidate.rawAttachmentKey, itemKeys.enc, itemKeys.mac, 'coseKey');
     } else if (usedCandidate.mode === 'legacy-item') {
       metadata.key = null;
     } else if (usedCandidate.mode === 'legacy-user') {
@@ -512,7 +509,7 @@ function parseFieldType(v: number | string): 0 | 1 | 2 | 3 {
 async function encryptTextValue(value: string, enc: Uint8Array, mac: Uint8Array): Promise<string | null> {
   const s = String(value || '');
   if (!s.trim()) return null;
-  return encryptBw(new TextEncoder().encode(s), enc, mac);
+  return encryptStr(s, enc, mac);
 }
 
 function stripDecodedObjectFields(value: unknown): Record<string, unknown> {
@@ -873,7 +870,7 @@ async function encryptMaybeFidoValue(
 ): Promise<string> {
   const normalized = String(value ?? '').trim() || fallback;
   if (looksLikeCipherString(normalized)) return normalized;
-  return encryptBw(new TextEncoder().encode(normalized), enc, mac);
+  return encryptStr(normalized, enc, mac);
 }
 
 async function encryptMaybeNullableFidoValue(
@@ -884,7 +881,7 @@ async function encryptMaybeNullableFidoValue(
   const normalized = String(value ?? '').trim();
   if (!normalized) return null;
   if (looksLikeCipherString(normalized)) return normalized;
-  return encryptBw(new TextEncoder().encode(normalized), enc, mac);
+  return encryptStr(normalized, enc, mac);
 }
 
 async function normalizeFido2Credentials(
@@ -921,12 +918,8 @@ async function getCipherKeys(
   userMac: Uint8Array
 ): Promise<{ enc: Uint8Array; mac: Uint8Array; key: string | null }> {
   if (cipher?.key) {
-    try {
-      const raw = await decryptBw(cipher.key, userEnc, userMac);
-      if (raw.length >= 64) return { enc: raw.slice(0, 32), mac: raw.slice(32, 64), key: cipher.key };
-    } catch {
-      // use user key
-    }
+    const key = await unwrapXaesKey(cipher.key, userEnc, userMac);
+    return { enc: key.enc, mac: key.kid, key: cipher.key };
   }
   return { enc: userEnc, mac: userMac, key: null };
 }
@@ -1036,14 +1029,12 @@ export async function repairCipherUriChecksums(
       key: null,
     };
     if (looksLikeCipherString(cipher.key)) {
-      let itemKey: Uint8Array;
       try {
-        itemKey = await decryptBw(String(cipher.key).trim(), userEnc, userMac);
+        const key = await unwrapXaesKey(String(cipher.key).trim(), userEnc, userMac);
+        keys = { enc: key.enc, mac: key.kid, key: String(cipher.key).trim() };
       } catch {
         continue;
       }
-      if (itemKey.length < 64) continue;
-      keys = { enc: itemKey.slice(0, 32), mac: itemKey.slice(32, 64), key: String(cipher.key).trim() };
     }
     const repair = await repairCipherLoginUris(cipher, keys.enc, keys.mac);
     if (!repair.changed) continue;
@@ -1220,16 +1211,15 @@ async function hasItemKeyFieldMismatch(
   const probes = getCipherKeyMismatchProbes(cipher);
   if (probes.length === 0) return false;
 
-  let itemKey: Uint8Array;
+  let itemEnc: Uint8Array;
+  let itemMac: Uint8Array;
   try {
-    itemKey = await decryptBw(String(cipher.key).trim(), userEnc, userMac);
+    const key = await unwrapXaesKey(String(cipher.key).trim(), userEnc, userMac);
+    itemEnc = key.enc;
+    itemMac = key.kid;
   } catch {
     return false;
   }
-  if (itemKey.length < 64) return false;
-
-  const itemEnc = itemKey.slice(0, 32);
-  const itemMac = itemKey.slice(32, 64);
   for (const probe of probes) {
     try {
       await decryptStr(probe, itemEnc, itemMac);

@@ -322,8 +322,8 @@ export class StorageService {
     return setStoredUserKeyId(this.db, userId, userKeyId);
   }
 
-  async createFirstUser(user: User): Promise<boolean> {
-    return createFirstStoredUser(this.db, this.safeBind.bind(this), user, this.accountEncryptionKey);
+  async createFirstUser(user: User, setupHash: string): Promise<boolean> {
+    return createFirstStoredUser(this.db, this.safeBind.bind(this), user, setupHash, this.accountEncryptionKey);
   }
 
   async deleteUserById(id: string): Promise<boolean> {

@@ -1120,12 +1120,11 @@ export async function handlePrelogin(request: Request, env: Env): Promise<Respon
   const user = await storage.getUser(email);
 
   // Return default KDF settings even if user doesn't exist (to prevent user enumeration)
-  const kdfType = user?.kdfType ?? 0;
+  const kdfType = user?.kdfType ?? 1;
   const kdfIterations = user?.kdfIterations ?? LIMITS.auth.defaultKdfIterations;
-  // Use ?? null so non-existent users return null (not undefined/omitted) for these fields,
-  // matching the response shape of real PBKDF2 users and reducing enumeration signal.
-  const kdfMemory = user?.kdfMemory ?? null;
-  const kdfParallelism = user?.kdfParallelism ?? null;
+  // Use account defaults for non-existent users too, reducing KDF-based enumeration signal.
+  const kdfMemory = user?.kdfMemory ?? LIMITS.auth.defaultKdfMemory;
+  const kdfParallelism = user?.kdfParallelism ?? LIMITS.auth.defaultKdfParallelism;
 
   return identityJsonResponse(buildPreloginResponse(email, kdfType, kdfIterations, kdfMemory, kdfParallelism));
 }

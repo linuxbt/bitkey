@@ -5,9 +5,10 @@ import { StorageService } from '../src/services/storage';
 import { handleAuthenticatedRoute } from '../src/router-authenticated';
 import { handlePublicUploadAttachment } from '../src/handlers/attachments';
 import { cipherToResponse } from '../src/handlers/ciphers';
-import { bytesToBase64, encryptBw, decryptStr } from '../webapp/src/lib/crypto';
+import { bytesToBase64, encodeXaesKey, encryptBw, encryptStr, decryptStr } from '../webapp/src/lib/crypto';
 import { decryptSingleCipher } from '../webapp/src/lib/decrypt-cipher';
-import { updateCipher, buildCipherImportPayload, repairCipherKeyMismatches } from '../webapp/src/lib/api/vault';
+import { updateCipher, buildCipherImportPayload, repairCipherKeyMismatches, uploadCipherAttachment, downloadCipherAttachmentDecrypted } from '../webapp/src/lib/api/vault';
+import { createSend, buildSendShareKey, decryptPublicSend } from '../webapp/src/lib/api/send';
 import { importCipherToDraft } from '../webapp/src/lib/app-support';
 import { draftFromCipher } from '../webapp/src/components/vault/vault-page-helpers';
 import { t as translate } from '../webapp/src/lib/i18n';
@@ -19,9 +20,49 @@ const otherId = '00000000-0000-4000-8000-000000000004';
 const attachmentId = '00000000-0000-4000-8000-000000000005';
 const revision = '2026-10-04T00:00:00.000Z';
 const enc = new Uint8Array(32).fill(1);
-const mac = new Uint8Array(32).fill(2);
+const mac = new Uint8Array(16).fill(2);
 const session: any = { symEncKey: bytesToBase64(enc), symMacKey: bytesToBase64(mac) };
-const encrypt = (value: string) => encryptBw(new TextEncoder().encode(value), enc, mac);
+const encrypt = (value: string) => encryptStr(value, enc, mac);
+
+test('the web client can download its own XAES attachment with a wrapped file key', async ctx => {
+  let metadata: any;
+  let blob: ArrayBuffer;
+  const url = 'https://vault.example.test/test-attachment';
+  const api = async (_path: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      metadata = JSON.parse(String(init.body));
+      return Response.json({ attachmentId, url, fileUploadType: 1 });
+    }
+    return Response.json({ ...metadata, url, id: attachmentId });
+  };
+  ctx.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    assert.equal(input, url);
+    if (init?.method === 'PUT') { blob = init.body as ArrayBuffer; return new Response(); }
+    return new Response(blob);
+  });
+  const file = new File(['file content'], 'test.txt');
+  const cipher = { id, key: null } as any;
+  const active = { ...session, accessToken: 'test' };
+  await uploadCipherAttachment(api, active, id, file, cipher);
+  assert.match(metadata.key, /^7\./);
+  assert.match(metadata.fileName, /^7\./);
+  assert.equal(new Uint8Array(blob!)[0], 7);
+  const result = await downloadCipherAttachmentDecrypted(api, active, cipher, attachmentId);
+  assert.equal(result.fileName, file.name);
+  assert.equal(new TextDecoder().decode(result.bytes), 'file content');
+});
+
+test('a new text Send opens with the shared key and rejects a different key', async () => {
+  const send = await createSend(async (_path, init) => Response.json({ id, ...JSON.parse(String(init?.body)) }), session, {
+    type: 'text', name: 'Private', notes: '', text: 'test text', file: null, deletionDays: '1',
+    expirationDays: '', maxAccessCount: '', password: '', disabled: false,
+  });
+  const key = await buildSendShareKey(send.key!, session.symEncKey, session.symMacKey);
+  const result = await decryptPublicSend(send, key) as any;
+  assert.equal(result.decName, 'Private');
+  assert.equal(result.decText, 'test text');
+  await assert.rejects(decryptPublicSend(send, Buffer.alloc(16).toString('base64url')));
+});
 
 async function fixture(ctx: TestContext) {
   // Execute production SQL in a fresh in-memory SQLite database. Only the D1
@@ -418,10 +459,10 @@ test('a draft cannot be saved into a different item after the selection changes'
 test('automatic item-key repair preserves linked metadata and the intentional revision-date behavior', async (ctx) => {
   const f = await fixture(ctx);
   const itemEnc = new Uint8Array(32).fill(3);
-  const itemMac = new Uint8Array(32).fill(4);
-  const itemKey = new Uint8Array([...itemEnc, ...itemMac]);
-  const extra = await encryptBw(new TextEncoder().encode('Future secret'), itemEnc, itemMac);
-  const mixed = { ...f.base, key: await encryptBw(itemKey, enc, mac), fields: [
+  const itemMac = new Uint8Array(16).fill(4);
+  const itemKey = encodeXaesKey(itemEnc, itemMac, false);
+  const extra = await encryptStr('Future secret', itemEnc, itemMac);
+  const mixed = { ...f.base, key: await encryptBw(itemKey, enc, mac, 'coseKey'), fields: [
     { type: 3, name: await encrypt('Linked username'), value: null, linkedId: 100, futureEncrypted: extra },
   ] };
   await f.storage.saveCipher(mixed);

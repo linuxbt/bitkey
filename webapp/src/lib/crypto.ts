@@ -1,3 +1,5 @@
+import { Decoder, Encoder } from 'cbor-x';
+
 export const WEB_CRYPTO_UNAVAILABLE_MESSAGE =
   'Secure browser cryptography is unavailable. Open NodeWarden over HTTPS in a supported browser.';
 
@@ -59,9 +61,10 @@ export async function sha256Base64(value: string): Promise<string> {
   return bytesToBase64(new Uint8Array(hash));
 }
 
-const hmacSha256KeyCache = new WeakMap<Uint8Array, Promise<CryptoKey>>();
 const aesCbcEncryptKeyCache = new WeakMap<Uint8Array, Promise<CryptoKey>>();
 const aesCbcDecryptKeyCache = new WeakMap<Uint8Array, Promise<CryptoKey>>();
+const hmacSha256KeyCache = new WeakMap<Uint8Array, Promise<CryptoKey>>();
+const xaesCmacSubkeyCache = new WeakMap<Uint8Array, Promise<Uint8Array>>();
 
 function getCachedCryptoKey(
   cache: WeakMap<Uint8Array, Promise<CryptoKey>>,
@@ -76,14 +79,6 @@ function getCachedCryptoKey(
   });
   cache.set(keyBytes, pending);
   return pending;
-}
-
-function getHmacSha256Key(keyBytes: Uint8Array): Promise<CryptoKey> {
-  return getCachedCryptoKey(
-    hmacSha256KeyCache,
-    keyBytes,
-    () => requireWebCrypto().subtle.importKey('raw', toBufferSource(keyBytes), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
-  );
 }
 
 function getAesCbcEncryptKey(keyBytes: Uint8Array): Promise<CryptoKey> {
@@ -102,13 +97,12 @@ function getAesCbcDecryptKey(keyBytes: Uint8Array): Promise<CryptoKey> {
   );
 }
 
-function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i += 1) {
-    diff |= a[i] ^ b[i];
-  }
-  return diff === 0;
+function getHmacSha256Key(keyBytes: Uint8Array): Promise<CryptoKey> {
+  return getCachedCryptoKey(
+    hmacSha256KeyCache,
+    keyBytes,
+    () => requireWebCrypto().subtle.importKey('raw', toBufferSource(keyBytes), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  );
 }
 
 export async function pbkdf2(
@@ -176,11 +170,6 @@ export async function hkdf(
   return new Uint8Array(bits);
 }
 
-async function hmacSha256(keyBytes: Uint8Array, dataBytes: Uint8Array): Promise<Uint8Array> {
-  const key = await getHmacSha256Key(keyBytes);
-  return new Uint8Array(await requireWebCrypto().subtle.sign('HMAC', key, toBufferSource(dataBytes)));
-}
-
 async function encryptAesCbc(data: Uint8Array, key: Uint8Array, iv: Uint8Array): Promise<Uint8Array> {
   const cryptoKey = await getAesCbcEncryptKey(key);
   return new Uint8Array(await requireWebCrypto().subtle.encrypt({ name: 'AES-CBC', iv: toBufferSource(iv) }, cryptoKey, toBufferSource(data)));
@@ -191,64 +180,253 @@ async function decryptAesCbc(data: Uint8Array, key: Uint8Array, iv: Uint8Array):
   return new Uint8Array(await requireWebCrypto().subtle.decrypt({ name: 'AES-CBC', iv: toBufferSource(iv) }, cryptoKey, toBufferSource(data)));
 }
 
-export async function encryptBwFileData(data: Uint8Array, encKey: Uint8Array, macKey: Uint8Array): Promise<Uint8Array> {
-  const iv = requireWebCrypto().getRandomValues(new Uint8Array(16));
-  const cipher = await encryptAesCbc(data, encKey, iv);
-  const mac = await hmacSha256(macKey, concatBytes(iv, cipher));
-  const out = new Uint8Array(1 + iv.length + mac.length + cipher.length);
-  out[0] = 2; // EncryptionType.AesCbc256_HmacSha256_B64
-  out.set(iv, 1);
-  out.set(mac, 1 + iv.length);
-  out.set(cipher, 1 + iv.length + mac.length);
-  return out;
+async function hmacSha256(keyBytes: Uint8Array, dataBytes: Uint8Array): Promise<Uint8Array> {
+  const key = await getHmacSha256Key(keyBytes);
+  return new Uint8Array(await requireWebCrypto().subtle.sign('HMAC', key, toBufferSource(dataBytes)));
 }
 
-export async function decryptBwFileData(encrypted: Uint8Array, encKey: Uint8Array, macKey: Uint8Array): Promise<Uint8Array> {
-  if (!encrypted || encrypted.length < 1 + 16 + 32 + 1) throw new Error('Invalid encrypted file data');
-  const encType = encrypted[0];
-  if (encType !== 2) throw new Error('Unsupported file encryption type');
-  const iv = encrypted.slice(1, 17);
-  const mac = encrypted.slice(17, 49);
-  const cipher = encrypted.slice(49);
-  const expected = await hmacSha256(macKey, concatBytes(iv, cipher));
-  if (!constantTimeEqual(expected, mac)) throw new Error('MAC mismatch');
-  return decryptAesCbc(cipher, encKey, iv);
+function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a[i] ^ b[i];
+  return diff === 0;
 }
 
-export async function encryptBw(data: Uint8Array, encKey: Uint8Array, macKey: Uint8Array): Promise<string> {
+export async function encryptLegacyBw(data: Uint8Array, encKey: Uint8Array, macKey: Uint8Array): Promise<string> {
+  if (encKey.length !== 32 || macKey.length !== 32) throw new Error('Invalid legacy encryption key');
   const iv = requireWebCrypto().getRandomValues(new Uint8Array(16));
   const cipher = await encryptAesCbc(data, encKey, iv);
   const mac = await hmacSha256(macKey, concatBytes(iv, cipher));
   return `2.${bytesToBase64(iv)}|${bytesToBase64(cipher)}|${bytesToBase64(mac)}`;
 }
 
-function parseCipherString(s: string): { type: number; iv: Uint8Array; ct: Uint8Array; mac: Uint8Array | null } {
-  if (!s || typeof s !== 'string') throw new Error('invalid encrypted string');
-  const p = s.indexOf('.');
-  if (p <= 0) throw new Error('invalid encrypted string');
-  const type = Number(s.slice(0, p));
-  const body = s.slice(p + 1);
-  const parts = body.split('|');
-  if (type === 2 && parts.length === 3) {
-    return { type: 2, iv: base64ToBytes(parts[0]), ct: base64ToBytes(parts[1]), mac: base64ToBytes(parts[2]) };
+export async function decryptLegacyBw(cipherString: string, encKey: Uint8Array, macKey: Uint8Array): Promise<Uint8Array> {
+  if (encKey.length !== 32 || macKey.length !== 32) throw new Error('Invalid legacy encryption key');
+  const match = /^2\.([A-Za-z0-9+/]+={0,2})\|([A-Za-z0-9+/]+={0,2})\|([A-Za-z0-9+/]+={0,2})$/.exec(cipherString);
+  if (!match) throw new Error('Unsupported legacy encrypted string');
+  const iv = base64ToBytes(match[1]);
+  const cipher = base64ToBytes(match[2]);
+  const mac = base64ToBytes(match[3]);
+  if (iv.length !== 16 || !cipher.length || cipher.length % 16 !== 0 || mac.length !== 32) {
+    throw new Error('Invalid legacy encrypted string');
   }
-  throw new Error('unsupported enc type');
+  const expected = await hmacSha256(macKey, concatBytes(iv, cipher));
+  if (!constantTimeEqual(expected, mac)) throw new Error('MAC mismatch');
+  return decryptAesCbc(cipher, encKey, iv);
 }
 
-export async function decryptBw(cipherString: string, encKey: Uint8Array, macKey?: Uint8Array): Promise<Uint8Array> {
-  const parsed = parseCipherString(cipherString);
-  if (parsed.type === 2) {
-    if (!macKey || !parsed.mac) throw new Error('MAC key is required');
-    const expected = await hmacSha256(macKey, concatBytes(parsed.iv, parsed.ct));
-    if (!constantTimeEqual(expected, parsed.mac)) throw new Error('MAC mismatch');
-  }
-  return decryptAesCbc(parsed.ct, encKey, parsed.iv);
+async function encryptAesBlock(key: Uint8Array, block: Uint8Array): Promise<Uint8Array> {
+  if (key.length !== 32 || block.length !== 16) throw new Error('Invalid AES-256 block input');
+  return (await encryptAesCbc(block, key, new Uint8Array(16))).slice(0, 16);
 }
 
-export async function decryptStr(cipherString: string | null | undefined, encKey: Uint8Array, macKey?: Uint8Array): Promise<string> {
+function shiftAesBlock(block: Uint8Array): Uint8Array {
+  const shifted = new Uint8Array(16);
+  let carry = 0;
+  for (let index = block.length - 1; index >= 0; index -= 1) {
+    shifted[index] = ((block[index] << 1) | carry) & 0xff;
+    carry = block[index] >>> 7;
+  }
+  if (carry) shifted[15] ^= 0x87;
+  return shifted;
+}
+
+function xorAesBlocks(a: Uint8Array, b: Uint8Array): Uint8Array {
+  const result = new Uint8Array(16);
+  for (let index = 0; index < result.length; index += 1) result[index] = a[index] ^ b[index];
+  return result;
+}
+
+async function getXaesCmacSubkey(key: Uint8Array): Promise<Uint8Array> {
+  const cached = xaesCmacSubkeyCache.get(key);
+  if (cached) return cached;
+  const pending = encryptAesBlock(key, new Uint8Array(16)).then(shiftAesBlock).catch((error) => {
+    xaesCmacSubkeyCache.delete(key);
+    throw error;
+  });
+  xaesCmacSubkeyCache.set(key, pending);
+  return pending;
+}
+
+// C2SP XAES-256-GCM derives a fresh AES key from the first half of the nonce.
+async function deriveXaesGcmKey(key: Uint8Array, nonce: Uint8Array): Promise<CryptoKey> {
+  if (key.length !== 32 || nonce.length !== 24) throw new Error('Invalid XAES-256-GCM key or nonce');
+  const cmacSubkey = await getXaesCmacSubkey(key);
+  const context = nonce.slice(0, 12);
+  const m1 = new Uint8Array([0, 1, 0x58, 0, ...context]);
+  const m2 = new Uint8Array([0, 2, 0x58, 0, ...context]);
+  const derivedKey = concatBytes(
+    await encryptAesBlock(key, xorAesBlocks(m1, cmacSubkey)),
+    await encryptAesBlock(key, xorAesBlocks(m2, cmacSubkey))
+  );
+  return requireWebCrypto().subtle.importKey('raw', toBufferSource(derivedKey), 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+
+export async function xaes256GcmEncrypt(
+  key: Uint8Array,
+  nonce: Uint8Array,
+  plaintext: Uint8Array,
+  aad: Uint8Array = new Uint8Array()
+): Promise<Uint8Array> {
+  const gcmKey = await deriveXaesGcmKey(key, nonce);
+  return new Uint8Array(await requireWebCrypto().subtle.encrypt(
+    { name: 'AES-GCM', iv: toBufferSource(nonce.slice(12)), additionalData: toBufferSource(aad), tagLength: 128 },
+    gcmKey,
+    toBufferSource(plaintext)
+  ));
+}
+
+export async function xaes256GcmDecrypt(
+  key: Uint8Array,
+  nonce: Uint8Array,
+  ciphertext: Uint8Array,
+  aad: Uint8Array = new Uint8Array()
+): Promise<Uint8Array> {
+  if (ciphertext.length < 16) throw new Error('Invalid XAES-256-GCM ciphertext');
+  const gcmKey = await deriveXaesGcmKey(key, nonce);
+  return new Uint8Array(await requireWebCrypto().subtle.decrypt(
+    { name: 'AES-GCM', iv: toBufferSource(nonce.slice(12)), additionalData: toBufferSource(aad), tagLength: 128 },
+    gcmKey,
+    toBufferSource(ciphertext)
+  ));
+}
+
+const coseEncoder = new Encoder({ useRecords: false, structuredClone: false, pack: false, mapsAsObjects: false, tagUint8Array: false });
+const coseDecoder = new Decoder({ mapsAsObjects: false });
+const COSE_XAES_256_GCM = -70010;
+const PADDED_TEXT = 'application/x.bitwarden.utf8-padded';
+const binaryTypes = { bytes: 42, coseKey: 101, pkcs8: 284, spki: 'application/x.bitwarden.spki-public-key' } as const;
+type BinaryType = keyof typeof binaryTypes;
+type ContentType = typeof PADDED_TEXT | typeof binaryTypes[BinaryType];
+
+export interface XaesKeyParts {
+  enc: Uint8Array;
+  kid: Uint8Array;
+}
+
+export function encodeXaesKey(enc: Uint8Array, kid: Uint8Array, padded = true): Uint8Array {
+  if (enc.length !== 32 || kid.length !== 16) throw new Error('Invalid XAES key material');
+  const coseKey = new Uint8Array(coseEncoder.encode(new Map<number, unknown>([
+    [1, 4], [2, kid], [3, COSE_XAES_256_GCM], [4, [3, 4, 5, 6]], [-1, enc],
+  ])));
+  // The fixed-size COSE key already exceeds 64 bytes. Only the legacy envelope adds padding.
+  return padded ? concatBytes(coseKey, new Uint8Array([1])) : coseKey;
+}
+
+export function parseXaesKey(encoded: Uint8Array, padded = true): XaesKeyParts {
+  if (padded && (encoded.length <= 64 || encoded[encoded.length - 1] !== 1)) throw new Error('Invalid XAES key padding');
+  const key = coseDecoder.decode(padded ? encoded.subarray(0, -1) : encoded);
+  if (!(key instanceof Map)) throw new Error('Invalid COSE symmetric key');
+  const enc = key.get(-1);
+  const kid = key.get(2);
+  const ops = key.get(4);
+  if (key.get(1) !== 4 || key.get(3) !== COSE_XAES_256_GCM || !Array.isArray(ops) || !ops.includes(3) || !ops.includes(4) ||
+      !(enc instanceof Uint8Array) || enc.length !== 32 || !(kid instanceof Uint8Array) || kid.length !== 16) {
+    throw new Error('Invalid COSE symmetric key');
+  }
+  return { enc, kid };
+}
+
+export function createXaesKey(): XaesKeyParts & { encoded: Uint8Array } {
+  const random = requireWebCrypto().getRandomValues(new Uint8Array(48));
+  const enc = random.slice(0, 32);
+  const kid = random.slice(32);
+  return { enc, kid, encoded: encodeXaesKey(enc, kid) };
+}
+
+interface CoseEncrypt0 {
+  protectedHeaders: Uint8Array;
+  nonce: Uint8Array;
+  ciphertext: Uint8Array;
+  kid: Uint8Array;
+  contentType: ContentType;
+}
+
+function parseCoseEncrypt0(encoded: Uint8Array): CoseEncrypt0 {
+  const cose = coseDecoder.decode(encoded);
+  if (!Array.isArray(cose) || cose.length !== 3 || !(cose[0] instanceof Uint8Array) ||
+      !(cose[1] instanceof Map) || !(cose[2] instanceof Uint8Array)) {
+    throw new Error('Invalid COSE_Encrypt0 structure');
+  }
+  const protectedHeaders = coseDecoder.decode(cose[0]);
+  const nonce = cose[1].get(5);
+  const kid = protectedHeaders instanceof Map ? protectedHeaders.get(4) : null;
+  const contentType = protectedHeaders instanceof Map ? protectedHeaders.get(3) : null;
+  if (!(protectedHeaders instanceof Map) || protectedHeaders.size !== 3 || cose[1].size !== 1 || protectedHeaders.get(1) !== COSE_XAES_256_GCM ||
+      !(nonce instanceof Uint8Array) || nonce.length !== 24 || !(kid instanceof Uint8Array) || kid.length !== 16 ||
+      (contentType !== PADDED_TEXT && !Object.values(binaryTypes).includes(contentType)) || cose[2].length < 16) {
+    throw new Error('Invalid COSE_Encrypt0 headers');
+  }
+  return { protectedHeaders: cose[0], nonce, ciphertext: cose[2], kid, contentType };
+}
+
+function coseAad(protectedHeaders: Uint8Array): Uint8Array {
+  return new Uint8Array(coseEncoder.encode(['Encrypt0', protectedHeaders, new Uint8Array()]));
+}
+
+async function encryptCose(data: Uint8Array, encKey: Uint8Array, kid: Uint8Array, contentType: ContentType): Promise<Uint8Array> {
+  if (encKey.length !== 32 || kid.length !== 16) throw new Error('Invalid XAES key material');
+  const nonce = requireWebCrypto().getRandomValues(new Uint8Array(24));
+  const protectedHeaders = new Uint8Array(coseEncoder.encode(new Map<number, unknown>([
+    [1, COSE_XAES_256_GCM], [3, contentType], [4, kid],
+  ])));
+  const ciphertext = await xaes256GcmEncrypt(encKey, nonce, data, coseAad(protectedHeaders));
+  return new Uint8Array(coseEncoder.encode([protectedHeaders, new Map([[5, nonce]]), ciphertext]));
+}
+
+async function decryptCose(encoded: Uint8Array, encKey: Uint8Array, kid: Uint8Array, expectedContentType: ContentType): Promise<Uint8Array> {
+  if (encKey.length !== 32 || kid.length !== 16) throw new Error('Invalid XAES key material');
+  const parsed = parseCoseEncrypt0(encoded);
+  if (!constantTimeEqual(parsed.kid, kid)) throw new Error('Wrong XAES key ID');
+  if (parsed.contentType !== expectedContentType) throw new Error('Unexpected COSE content type');
+  return xaes256GcmDecrypt(encKey, parsed.nonce, parsed.ciphertext, coseAad(parsed.protectedHeaders));
+}
+
+export async function encryptBw(data: Uint8Array, encKey: Uint8Array, kid: Uint8Array, type: BinaryType = 'bytes'): Promise<string> {
+  return `7.${bytesToBase64(await encryptCose(data, encKey, kid, binaryTypes[type]))}`;
+}
+
+export async function encryptStr(value: string, encKey: Uint8Array, kid: Uint8Array): Promise<string> {
+  const text = new TextEncoder().encode(value);
+  const padding = 32 - text.length % 32;
+  const padded = concatBytes(text, new Uint8Array(padding).fill(padding));
+  return `7.${bytesToBase64(await encryptCose(padded, encKey, kid, PADDED_TEXT))}`;
+}
+
+function decodeCipherString(cipherString: string): Uint8Array {
+  if (!cipherString.startsWith('7.')) throw new Error('Unsupported encrypted string type');
+  const encoded = cipherString.slice(2);
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) throw new Error('Invalid COSE encrypted string');
+  return base64ToBytes(encoded);
+}
+
+export async function decryptBw(cipherString: string, encKey: Uint8Array, kid: Uint8Array, type: BinaryType = 'bytes'): Promise<Uint8Array> {
+  return decryptCose(decodeCipherString(cipherString), encKey, kid, binaryTypes[type]);
+}
+
+export async function decryptStr(cipherString: string | null | undefined, encKey: Uint8Array, kid: Uint8Array): Promise<string> {
   if (!cipherString || typeof cipherString !== 'string') return '';
-  const plain = await decryptBw(cipherString, encKey, macKey);
-  return new TextDecoder().decode(plain);
+  const padded = await decryptCose(decodeCipherString(cipherString), encKey, kid, PADDED_TEXT);
+  const n = padded[padded.length - 1];
+  if (!n || n > 32 || padded.length % 32 || !padded.subarray(-n).every(byte => byte === n)) throw new Error('Invalid text padding');
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(padded.subarray(0, -n));
+}
+
+export async function encryptBwFileData(data: Uint8Array, encKey: Uint8Array, kid: Uint8Array): Promise<Uint8Array> {
+  return concatBytes(new Uint8Array([7]), await encryptCose(data, encKey, kid, 42));
+}
+
+export async function decryptBwFileData(encrypted: Uint8Array, encKey: Uint8Array, kid: Uint8Array): Promise<Uint8Array> {
+  if (!encrypted || encrypted.length < 2 || encrypted[0] !== 7) throw new Error('Invalid XAES-GCM file data');
+  return decryptCose(encrypted.slice(1), encKey, kid, 42);
+}
+
+export async function unwrapXaesKey(value: string, enc: Uint8Array, kid: Uint8Array): Promise<XaesKeyParts> {
+  return parseXaesKey(await decryptBw(value, enc, kid, 'coseKey'), false);
+}
+
+export async function decryptLegacyStr(cipherString: string, encKey: Uint8Array, macKey: Uint8Array): Promise<string> {
+  return new TextDecoder().decode(await decryptLegacyBw(cipherString, encKey, macKey));
 }
 
 function normalizeTotpSecret(secret: string): string {

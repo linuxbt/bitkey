@@ -1,8 +1,11 @@
 import {
   bytesToBase64,
-  decryptBw,
+  createXaesKey,
+  decryptLegacyBw,
   encryptBw,
+  encryptLegacyBw,
   hkdfExpand,
+  parseXaesKey,
   pbkdf2,
   requireWebCrypto,
   WebCryptoUnavailableError,
@@ -249,7 +252,7 @@ export async function deriveLoginHashLocally(
   email: string, password: string, config: number | PreloginKdfConfig
 ): Promise<PreloginResult> {
   const kdf = typeof config === 'number'
-    ? { kdfType: 0, kdfIterations: config || 600000, kdfMemory: null, kdfParallelism: null }
+    ? { kdfType: 1, kdfIterations: config || 6, kdfMemory: 32, kdfParallelism: 4 }
     : config;
   const masterKey = await deriveMasterKey(email, password, kdf);
   const hash = await pbkdf2(masterKey, password, 1, 32);
@@ -267,10 +270,10 @@ export async function getPreloginKdfConfig(email: string, fallbackIterations: nu
   if (!pre.ok) throw new Error('prelogin failed');
   const data = (await parseJson<{ kdf?: number; kdfIterations?: number; kdfMemory?: number | null; kdfParallelism?: number | null }>(pre)) || {};
   return {
-    kdfType: Number(data.kdf ?? 0) || 0,
+    kdfType: Number(data.kdf ?? 1),
     kdfIterations: Number(data.kdfIterations || fallbackIterations),
-    kdfMemory: data.kdfMemory == null ? null : Number(data.kdfMemory),
-    kdfParallelism: data.kdfParallelism == null ? null : Number(data.kdfParallelism),
+    kdfMemory: data.kdfMemory == null ? 32 : Number(data.kdfMemory),
+    kdfParallelism: data.kdfParallelism == null ? 4 : Number(data.kdfParallelism),
   };
 }
 
@@ -453,14 +456,15 @@ export async function registerAccount(args: {
 }): Promise<{ ok: true } | { ok: false; message: string }> {
   try {
     const { email, name, password, masterPasswordHint, inviteCode, fallbackIterations } = args;
-    assertValidKdfConfig({ kdfType: 0, kdfIterations: fallbackIterations, kdfMemory: null, kdfParallelism: null });
+    const kdf = { kdfType: 1, kdfIterations: fallbackIterations ?? 6, kdfMemory: 32, kdfParallelism: 4 };
+    assertValidKdfConfig(kdf);
     const webCrypto = requireWebCrypto();
-    const masterKey = await pbkdf2(password, email, fallbackIterations, 32);
+    const masterKey = await deriveMasterKey(email, password, kdf);
     const masterHash = await pbkdf2(masterKey, password, 1, 32);
     const encKey = await hkdfExpand(masterKey, 'enc', 32);
     const macKey = await hkdfExpand(masterKey, 'mac', 32);
-    const sym = webCrypto.getRandomValues(new Uint8Array(64));
-    const encryptedVaultKey = await encryptBw(sym, encKey, macKey);
+    const sym = createXaesKey();
+    const encryptedVaultKey = await encryptLegacyBw(sym.encoded, encKey, macKey);
 
     const keyPair = await webCrypto.subtle.generateKey(
       {
@@ -474,7 +478,7 @@ export async function registerAccount(args: {
     );
     const publicKey = new Uint8Array(await webCrypto.subtle.exportKey('spki', keyPair.publicKey));
     const privateKey = new Uint8Array(await webCrypto.subtle.exportKey('pkcs8', keyPair.privateKey));
-    const encryptedPrivateKey = await encryptBw(privateKey, sym.slice(0, 32), sym.slice(32, 64));
+    const encryptedPrivateKey = await encryptBw(privateKey, sym.enc, sym.kid, 'pkcs8');
 
     const resp = await fetch('/api/accounts/register', {
       method: 'POST',
@@ -485,8 +489,10 @@ export async function registerAccount(args: {
         masterPasswordHint: String(masterPasswordHint || '').trim() || undefined,
         masterPasswordHash: bytesToBase64(masterHash),
         key: encryptedVaultKey,
-        kdf: 0,
-        kdfIterations: fallbackIterations,
+        kdf: kdf.kdfType,
+        kdfIterations: kdf.kdfIterations,
+        kdfMemory: kdf.kdfMemory,
+        kdfParallelism: kdf.kdfParallelism,
         inviteCode: inviteCode || undefined,
         adminSetupKey: args.adminSetupKey,
         keys: {
@@ -625,11 +631,11 @@ export async function updateProfile(
 export async function unlockVaultKey(profileKey: string, masterKey: Uint8Array): Promise<{ symEncKey: string; symMacKey: string }> {
   const encKey = await hkdfExpand(masterKey, 'enc', 32);
   const macKey = await hkdfExpand(masterKey, 'mac', 32);
-  const keyBytes = await decryptBw(profileKey, encKey, macKey);
-  if (!keyBytes || keyBytes.length < 64) throw new Error('Invalid profile key');
+  const keyBytes = await decryptLegacyBw(profileKey, encKey, macKey);
+  const key = parseXaesKey(keyBytes);
   return {
-    symEncKey: bytesToBase64(keyBytes.slice(0, 32)),
-    symMacKey: bytesToBase64(keyBytes.slice(32, 64)),
+    symEncKey: bytesToBase64(key.enc),
+    symMacKey: bytesToBase64(key.kid),
   };
 }
 
@@ -646,15 +652,13 @@ export async function changeMasterPassword(
   const current = await deriveLoginHash(args.email, args.currentPassword, args.currentIterations);
   const oldEnc = await hkdfExpand(current.masterKey, 'enc', 32);
   const oldMac = await hkdfExpand(current.masterKey, 'mac', 32);
-  const userSym = await decryptBw(args.profileKey, oldEnc, oldMac);
-  if (userSym.length !== 64) {
-    throw new Error('Invalid profile key');
-  }
+  const userSym = await decryptLegacyBw(args.profileKey, oldEnc, oldMac);
+  parseXaesKey(userSym);
   const nextMasterKey = await deriveMasterKey(args.email, args.newPassword, current);
   const nextHash = await pbkdf2(nextMasterKey, args.newPassword, 1, 32);
   const nextEnc = await hkdfExpand(nextMasterKey, 'enc', 32);
   const nextMac = await hkdfExpand(nextMasterKey, 'mac', 32);
-  const newKey = await encryptBw(userSym, nextEnc, nextMac);
+  const newKey = await encryptLegacyBw(userSym, nextEnc, nextMac);
   const newMasterPasswordHash = bytesToBase64(nextHash);
 
   const resp = await authedFetch('/api/accounts/password', {
@@ -693,12 +697,12 @@ export async function changeKdf(
 ): Promise<void> {
   const invalid = validateKdfConfig(args.kdf);
   if (invalid) throw new Error(invalid);
-  const current = await deriveLoginHash(args.email, args.password, 600000);
-  const userKey = await decryptBw(args.profileKey,
+  const current = await deriveLoginHash(args.email, args.password, 6);
+  const userKey = await decryptLegacyBw(args.profileKey,
     await hkdfExpand(current.masterKey, 'enc', 32), await hkdfExpand(current.masterKey, 'mac', 32));
-  if (userKey.length !== 64) throw new Error('Invalid profile key');
+  parseXaesKey(userKey);
   const next = await deriveLoginHashLocally(args.email, args.password, args.kdf);
-  const key = await encryptBw(userKey,
+  const key = await encryptLegacyBw(userKey,
     await hkdfExpand(next.masterKey, 'enc', 32), await hkdfExpand(next.masterKey, 'mac', 32));
   const response = await authedFetch('/api/accounts/kdf', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },

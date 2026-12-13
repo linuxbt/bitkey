@@ -1,14 +1,14 @@
 # Bitkey Beginner's Deployment and User Guide
 
-> For linuxbt/bitkey 1.0, based on the repository configuration on December 13, 2026.
+> For linuxbt/bitkey 2.0, based on the repository configuration on December 14, 2026.
 > The default setup uses **Cloudflare Workers + D1 + KV**. R2 is optional.
 > Cloudflare dashboard labels can change. Use the English option names below to find the corresponding settings.
 
-[中文教程](./Bitkey-新手部署教程.md) | [README and 1.0 release notes](./README.md#version-history)
+[中文教程](./Bitkey-新手部署教程.md) | [README and 2.0 release notes](./README.md#version-history)
 
 ## 1. Choose your storage setup
 
-Bitkey is a self-hosted password manager compatible with Bitwarden clients. You can use its web vault or connect a mobile app, desktop app or browser extension to your own server.
+Bitkey is a self-hosted password manager. This web vault uses Argon2id and XAES-256-GCM. Start with a fresh D1 database and empty KV or R2 storage. There is no automatic migration for earlier accounts or ciphertext. Verify the web vault first and test other clients separately.
 
 Both setups store accounts and vault entries in D1. The choice below concerns attachments and file Sends.
 
@@ -31,7 +31,7 @@ You need:
 1. A GitHub account.
 2. A Cloudflare account.
 3. A browser.
-4. A secure place to keep resource IDs, the server URL and the three permanent runtime secrets: `JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY` and `BACKUP_ENCRYPTION_KEY`. First setup also needs a separate temporary `ADMIN_SETUP_KEY`.
+4. A secure place to keep resource IDs, the server URL and the three permanent runtime secrets `JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY` and `BACKUP_ENCRYPTION_KEY`. The deployment script generates the temporary `ADMIN_SETUP_KEY`.
 
 The default dashboard deployment does not require you to install Git or Node.js locally. Cloudflare installs dependencies during its build; do not upload `node_modules`.
 
@@ -119,7 +119,6 @@ These are **Worker runtime Secrets**, not variables under **Settings > Builds**.
 | `JWT_SECRET` | A strong random string of at least 32 characters. Signs tokens and protects stored backup connection configuration. |
 | `ACCOUNT_ENCRYPTION_KEY` | An independently generated 32-byte value in standard Base64: 44 characters ending in `=`. Encrypts stored 2FA secrets and recovery codes. |
 | `BACKUP_ENCRYPTION_KEY` | A different random 32-byte value in the same Base64 format. Encrypts/authenticates instance backup data; keep the original value to restore those archives. |
-| `ADMIN_SETUP_KEY` | A temporary, independent random string of at least 32 characters. It authorizes only first-administrator registration. Remove it after setup. |
 
 Generate each secret independently. Do not use example strings or reuse your master password.
 
@@ -151,23 +150,15 @@ try {
 
 Keep secure copies of the values and their names. Normal code updates do not require changing them. Changing the account key without a migration makes existing encrypted 2FA data unreadable; losing a backup key prevents restoring its archives. Changing `JWT_SECRET` invalidates tokens and can affect stored backup connection configuration.
 
-#### Generate `ADMIN_SETUP_KEY` for first registration only
+#### Get the one-time `ADMIN_SETUP_KEY` from the deployment log
 
-Skip this step when upgrading or redeploying an instance that already has an administrator. For first registration, generate a random value of at least 32 characters that differs from all three permanent secrets.
+Set the production deploy command in Workers Builds to `npm run deploy`. The build token needs read and write access to the target D1 database. Running `npm run build` or `wrangler deploy` alone skips key issuance. Keep the production deploy command off preview branches.
 
-If you have Node.js installed, run this command in PowerShell.
+Open **Builds > View build history** for your Worker. In the latest production deployment log, search for `ADMIN_SETUP_KEY=` and use the 64 hexadecimal characters after the equals sign. The key expires after 15 minutes. Before registration, each successful deployment issues a new key and invalidates the previous one. Redeploy if you lose the key or it expires. No temporary Worker variable is needed.
 
-```powershell
-node -p "require('node:crypto').randomBytes(32).toString('hex')"
-```
+**Anyone who can read the log while the key is valid can claim the first administrator account.** Restrict log access and keep screenshots private. The log may retain the expired value. To keep it out of cloud logs, run the first `npm run deploy` in a private interactive terminal and enable automatic deployments after registration.
 
-Without Node.js, run the entire PowerShell block for `JWT_SECRET` above again and use the new result. Both methods produce 64 hexadecimal characters. No trailing `=` is needed.
-
-In the Worker's **Settings > Variables and Secrets**, add `ADMIN_SETUP_KEY` with type **Secret**, paste the full result and apply the change. Keep the value handy for the registration form in section 5.3.
-
-#### Upgrading an existing instance
-
-For an existing instance, read [upgrade and rollback preparation](#83-upgrading-to-10-and-preparing-a-rollback) before the new code handles API requests. Initialization migrates plaintext account secrets and hashes existing API keys. Old keys still work after migration but cannot be read back. Newly created API keys are displayed once; keep them securely.
+If the key is missing, check the deploy command, the D1 binding and whether setup is already complete. With Wrangler authenticated, run `node scripts/admin-setup.cjs` from a private terminal in the project directory to reissue a key for an uninitialized remote instance. For local development use `npm run setup:local` with local D1.
 
 ### 5.2 Verify bindings
 
@@ -188,11 +179,10 @@ If you already have data, make sure `DB` and file storage still point to those r
 ### 5.3 Register the administrator
 
 1. Find the deployed HTTPS URL on the Worker's overview/domain page.
-2. Open the registration form, enter your email and master password, then paste the temporary value from section 5.1 into `ADMIN_SETUP_KEY` and submit the form.
-3. After registration succeeds, remove only `ADMIN_SETUP_KEY` from Worker runtime secrets and apply the change. Keep the three permanent secrets in place.
-4. Sign in, create a test vault entry, save it and open it again.
+2. Open the registration form, enter your email and master password, then paste the key from the deployment log into `ADMIN_SETUP_KEY` and submit the form.
+3. Sign in, create a test vault entry, save it and open it again.
 
-The first registered account in an empty database becomes administrator only with the deployment key. A database flag permanently records completed setup, so deleting the temporary secret does not reopen initial registration. Later users need invitation codes from the administrator.
+Before setup, only static assets, bootstrap data, registration and CORS preflight are available. Other API calls return 403. D1 stores only a digest and expiry. A successful registration creates the administrator, removes the digest and marks setup complete in one transaction. Later deployments issue no new key. Additional users need invitations.
 
 Your master password unlocks the vault. It is separate from all three server secrets; remember it and keep recovery information securely.
 
@@ -218,6 +208,8 @@ For extra privacy, the runtime text variable `DISABLE_ICON_DOWNLOAD=1` stops ext
 
 ### 6.2 Connect an official Bitwarden client
 
+Treat these steps as a compatibility test. Verify XAES-256-GCM support, sign-in, two-way sync, attachments and unlocking with test data on each client version.
+
 1. Install a Bitwarden browser extension, mobile app or desktop client.
 2. Before signing in, find its server/environment selector, often called **Logging in on** or **Server**.
 3. Select **Self-hosted**.
@@ -229,7 +221,7 @@ Use the root URL shown above. Do not enter the GitHub URL, Cloudflare dashboard 
 
 An account on Bitwarden's hosted service is separate from your self-hosted account, even if the email address is identical. If registration requires an invitation, register on the Bitkey website first.
 
-The 1.0 web client supplies fresh master-password proof for login-request approval and device trust/deletion. Third-party clients that omit the new proof may have those operations rejected; ordinary login/sync testing does not verify every client feature.
+The 2.0 web client supplies fresh master-password proof for login-request approval and device trust/deletion. Third-party clients that omit the proof may have those operations rejected. Test these operations separately from login and sync.
 
 ## 7. Optional: use R2 for file storage
 
@@ -336,15 +328,15 @@ git push origin main
 
 Run those commands from your repository directory. If deployment fails, inspect its logs rather than deleting the Worker, database or file storage.
 
-### 8.3 Upgrading to 1.0 and preparing a rollback
+### 8.3 Switching to 2.0 and preparing a rollback
 
-1. Record the commit currently deployed in Cloudflare. A Git commit identifies an old version even without a release number; you can add a `pre-1.0` tag to that verified commit.
+1. Record the Git commit shown in Cloudflare's deployment history for the active deployment. If it includes updates after the `v1.0` tag, use that commit for rollback.
 2. Before upgrading, save matching D1 and KV/R2 snapshots plus resource IDs, bindings and runtime secrets outside the repository. Verify how to restore them. A vault JSON/CSV export is not a complete instance snapshot.
-3. Preserve `JWT_SECRET` and configure the two independent encryption Secrets before the new code handles API requests. Initialization migrates credentials, and old code cannot correctly use some migrated fields.
-4. Deploy 1.0, then test login, 2FA, synchronization, attachments and Sends. Generate a format 3 backup and rehearse restoring it to a separate test instance. The archive excludes Sends, devices and sessions, so it is not by itself a complete rollback snapshot.
+3. To move from an earlier encryption format, bind fresh D1 and file storage and register a new administrator as described in section 5. Do not restore an old instance archive over this installation. For subsequent updates using the same format, keep all bindings and the three permanent secrets.
+4. Deploy 2.0, then test login, offline unlock, 2FA, synchronization, attachments and Sends. Generate a format 3 backup and rehearse restoring it to a separate 2.0 test instance. The archive excludes Sends, devices and sessions, so it is not by itself a complete rollback snapshot.
 5. If a rollback is necessary, pause writes and prepare the matching old code, database, file storage and configuration. A Git revert or a Cloudflare code rollback does not undo data migration. Restoring an older snapshot loses changes made after that snapshot.
 
-Legacy plaintext instance ZIP archives cannot be imported directly into 1.0. Keep a trusted old recovery environment. Replacement restore clears existing Sends, devices, sessions and other excluded runtime records; restored backup schedules need explicit administrator reactivation. Read [backup compatibility](./README.md#security-upgrade-and-backup-compatibility) before testing on real data.
+Bitkey 2.0 cannot directly restore earlier vaults, even from 1.0 format 3 archives. Keep a trusted old recovery environment. Replacement restore clears existing Sends, devices, sessions and other excluded runtime records. An administrator must reactivate restored backup schedules. Read [backup compatibility](./README.md#security-upgrade-and-backup-compatibility) before testing on real data.
 
 For Git commands that end at an `(END)` screen, press **`q`** to leave the pager. To inspect staged changes without the pager, use `git --no-pager diff --cached --stat`.
 
@@ -371,7 +363,7 @@ Resource IDs identify resources and do not grant account access. API tokens, pas
 
 ### The site reports a missing secret
 
-Check **Worker > Settings > Variables and Secrets**, choose the **Secret** type, and apply the configuration. Build variables are not runtime Secrets. In 1.0, configure the two encryption keys as well as `JWT_SECRET`; encryption keys must decode to 32 bytes of standard Base64.
+Check **Worker > Settings > Variables and Secrets**, choose the **Secret** type, and apply the configuration. Build variables are separate from runtime Secrets. In 2.0, configure the two encryption keys as well as `JWT_SECRET`. Each encryption key must be a standard Base64 string that decodes to 32 bytes.
 
 ### R2 bucket not found / code 10085
 
@@ -383,7 +375,7 @@ Use `npm run deploy` or `npm run deploy:kv` so the lookup script runs. Check the
 
 ### The build rejects the Node.js version
 
-Use the requirements in the repository's `package.json` as the source of truth. For 1.0, the Node 24 range begins at `24.22.1`; earlier Node 24 releases do not meet that declared requirement. Use a compatible build image or its `NODE_VERSION` setting. Do not remove `engines` merely to silence the error.
+Use the requirements in the repository's `package.json` as the source of truth. For 2.0, the Node 24 range begins at `24.22.1`. Use a compatible build image or its `NODE_VERSION` setting. Do not remove `engines` merely to silence the error.
 
 ### I pushed, but Cloudflare has not updated
 
@@ -399,7 +391,7 @@ Redeploying does not empty D1. Initial administrator setup requires the temporar
 
 ### A backup endpoint redirects or uses HTTP
 
-Configure the final HTTPS URL directly. Version 1.0 rejects redirects instead of following them with backup data or credentials. Private/local backup destinations are also rejected; URL checks do not provide a complete DNS-rebinding defense.
+Configure the final HTTPS URL directly. Bitkey 2.0 rejects redirects and private or local backup destinations. URL checks alone cannot fully prevent DNS rebinding.
 
 ### GitHub says `main` is not protected
 
@@ -413,7 +405,8 @@ Keep `node_modules`, `.wrangler`, `.env`, secret files, real backups and databas
 
 - Register the administrator immediately, enable 2FA and store recovery codes securely.
 - Back up regularly and rehearse restores. Data existing in Cloudflare is not the same as having your own recoverable backup.
-- New accounts default to PBKDF2-SHA256 with 600,000 iterations. Web settings also support Argon2id; consider your slowest client and verify backups before changing KDF parameters.
+- Account key derivation uses Argon2id exclusively. The defaults are 6 iterations, 32 MiB and parallelism 4. Consider your slowest client when adjusting them.
+- On a trusted device, enable offline unlock in account settings, sign in again online and let sync finish. Lock the vault and test opening a synced item while disconnected. After signing out, clearing site data or moving to a new device, sign in online again.
 - After master-password, KDF or 2FA changes, sign in again on affected clients. API-key rotation revokes sessions, and old incomplete login requests may need to be recreated after upgrade.
 - Use encrypted JSON rather than CSV for sensitive exports when appropriate. CSV keeps original field values and may execute formulas when opened by spreadsheet software; use the password-manager import flow instead.
 - Do not share master passwords, server secrets, Cloudflare API tokens or full browser access tokens. Monitor quotas and keep deployed clients compatible with the server.
