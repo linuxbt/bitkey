@@ -185,20 +185,33 @@ function parseHttpDate(value: string): string | null {
   return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null;
 }
 
+const XML_ELEMENT_PATTERNS: Record<string, RegExp> = {
+  response: /<(?:[^:>]+:)?response\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?response>/gi,
+  href: /<(?:[^:>]+:)?href\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?href>/gi,
+  resourcetype: /<(?:[^:>]+:)?resourcetype\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?resourcetype>/gi,
+  getcontentlength: /<(?:[^:>]+:)?getcontentlength\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?getcontentlength>/gi,
+  getlastmodified: /<(?:[^:>]+:)?getlastmodified\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?getlastmodified>/gi,
+  commonprefixes: /<(?:[^:>]+:)?CommonPrefixes\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?CommonPrefixes>/gi,
+  prefix: /<(?:[^:>]+:)?Prefix\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?Prefix>/gi,
+  contents: /<(?:[^:>]+:)?Contents\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?Contents>/gi,
+  key: /<(?:[^:>]+:)?Key\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?Key>/gi,
+  size: /<(?:[^:>]+:)?Size\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?Size>/gi,
+  lastmodified: /<(?:[^:>]+:)?LastModified\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?LastModified>/gi,
+  nextcontinuationtoken: /<(?:[^:>]+:)?NextContinuationToken\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?NextContinuationToken>/gi,
+};
+
 function extractXmlBlocks(xml: string, tagName: string): string[] {
-  const pattern = new RegExp(`<(?:[^:>]+:)?${tagName}\\b[^>]*>([\\s\\S]*?)</(?:[^:>]+:)?${tagName}>`, 'gi');
-  const blocks: string[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(xml))) {
-    blocks.push(match[1]);
-  }
-  return blocks;
+  const pattern = XML_ELEMENT_PATTERNS[tagName.toLowerCase()];
+  return pattern ? Array.from(xml.matchAll(pattern), (match) => match[1]) : [];
 }
 
 function extractXmlFirst(xml: string, tagName: string): string | null {
-  const pattern = new RegExp(`<(?:[^:>]+:)?${tagName}\\b[^>]*>([\\s\\S]*?)</(?:[^:>]+:)?${tagName}>`, 'i');
-  const match = xml.match(pattern);
-  return match?.[1] ? decodeXmlText(match[1].trim()) : null;
+  const pattern = XML_ELEMENT_PATTERNS[tagName.toLowerCase()];
+  if (!pattern) return null;
+  for (const match of xml.matchAll(pattern)) {
+    if (match[1]) return decodeXmlText(match[1].trim());
+  }
+  return null;
 }
 
 async function sha256Hex(value: Uint8Array | string): Promise<string> {

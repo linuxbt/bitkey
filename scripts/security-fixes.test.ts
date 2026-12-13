@@ -1,5 +1,6 @@
 // Regression tests for the security fixes from the December 2026 audit.
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import test from 'node:test';
 import {
   handleChangePassword,
@@ -22,6 +23,12 @@ import { getCreatorIdentifier } from '../src/handlers/sends-shared';
 import { getConfiguredWebAuthnAllowedOrigins, isAllowedWebAuthnOrigin } from '../src/utils/origins';
 import type { Send } from '../src/types';
 import { normalizeEquivalentDomain } from '../shared/domain-normalize';
+
+const localeUtils = createRequire(import.meta.url)('./i18n-utils.cjs') as {
+  localeFiles: Array<[string, string, string, string]>;
+  readLocale: (fileName: string, variableName: string) => unknown;
+  writeLocale: (fileName: string, variableName: string, table: unknown, header: string) => void;
+};
 
 const JWT_SECRET = 'security-fixes-test-secret-with-32-plus-chars';
 
@@ -304,4 +311,12 @@ test('router drops a client-supplied acting-device header', async (ctx) => {
   assert.equal(update.mock.callCount(), 1);
   const responseDevice = (update.mock.calls[0].arguments[2] as { responseDeviceIdentifier: string }).responseDeviceIdentifier;
   assert.notEqual(responseDevice, 'spoofed-device');
+});
+
+test('locale file helpers accept configured paths and reject traversal names', () => {
+  for (const [, fileName, variableName] of localeUtils.localeFiles) {
+    assert.ok(localeUtils.readLocale(fileName, variableName));
+  }
+  assert.throws(() => localeUtils.readLocale('../package.json', 'x'), /Unsupported locale file/);
+  assert.throws(() => localeUtils.writeLocale('../package.json', 'x', {}, 'header'), /Unsupported locale file/);
 });

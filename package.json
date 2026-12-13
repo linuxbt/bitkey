@@ -77,13 +77,15 @@
     "ws": "8.23.0",
     "sharp": "0.35.5",
     "browserslist": "4.28.7",
-    "baseline-browser-mapping": "2.11.0"
+    "baseline-browser-mapping": "2.11.0",
+    "node-html-parser": "9.0.21"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261001.1",
     "@preact/preset-vite": "^2.10.6",
     "@tailwindcss/vite": "^4.3.3",
     "@types/node": "^26.6.4",
+    "node-html-parser": "9.0.21",
     "opencc-js": "^1.4.2",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.23.15",

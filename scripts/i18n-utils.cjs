@@ -21,8 +21,16 @@ const localeFiles = [
   ['ja', 'ja.ts', 'ja', 'Japanese'],
 ];
 
+const localePaths = new Map(localeFiles.map(([, fileName]) => [fileName, path.join(localeDir, fileName)]));
+
+function getLocalePath(fileName) {
+  const filePath = localePaths.get(fileName);
+  if (!filePath) throw new Error('Unsupported locale file');
+  return filePath;
+}
+
 function readLocale(fileName, variableName) {
-  let code = fs.readFileSync(path.join(localeDir, fileName), 'utf8');
+  let code = fs.readFileSync(getLocalePath(fileName), 'utf8');
   code = code
     .replace(/const (\w+): Record<string, string> =/g, 'const $1 =')
     .replace(/export default \w+;\s*$/m, '');
@@ -36,7 +44,7 @@ function readLocale(fileName, variableName) {
 function writeLocale(fileName, variableName, table, header) {
   const body = JSON.stringify(table, null, 2);
   fs.writeFileSync(
-    path.join(localeDir, fileName),
+    getLocalePath(fileName),
     `${header}\nconst ${variableName}: Record<string, string> = ${body};\n\nexport default ${variableName};\n`,
     'utf8'
   );
