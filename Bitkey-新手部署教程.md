@@ -156,11 +156,21 @@ try {
 }
 ~~~
 
-首次管理员注册还需要一个独立的临时 Secret `ADMIN_SETUP_KEY`。在 PowerShell 中运行以下命令生成随机值，并将它作为运行时 Secret 添加到 Worker：
+#### 生成临时密钥 `ADMIN_SETUP_KEY`（仅首次注册）
+
+如果已有管理员，升级或重新部署时可以跳过这一步。首次注册管理员时，请单独生成一个至少 32 个字符的随机值，不能与三个长期密钥中的任何一个相同。
+
+已安装 Node.js 时，在 PowerShell 中运行以下命令即可。
 
 ~~~powershell
-node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+node -p "require('node:crypto').randomBytes(32).toString('hex')"
 ~~~
+
+没有安装 Node.js 时，重新运行本节生成 `JWT_SECRET` 的整段 PowerShell 命令，使用这次的新结果。两种方法都会生成 64 个十六进制字符，无需在末尾添加 `=`。
+
+在 Worker 的 **Settings → Variables and Secrets** 中添加类型为 **Secret** 的 `ADMIN_SETUP_KEY`，粘贴完整结果并应用配置。临时保留这个值，第 5.3 节注册时还要填写同一个值。
+
+#### 已有实例升级
 
 已有账户的明文两步验证秘密会自动迁移。升级前保留可信实例及备份；先设置账户加密密钥，再访问 API。不要随意更换账户加密密钥。新备份为格式 3，旧明文 ZIP 无法直接导入；跨实例恢复时需要原备份加密密钥。覆盖恢复不保留 Sends、设备和会话，操作前请阅读 [README 的升级兼容性说明](./README_ZH.md#本次安全升级与备份兼容性)。
 
@@ -184,10 +194,11 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 
 1. 在 Worker 的 Overview 或 Domains 中找到 HTTPS 访问地址。
 2. 打开网址，选择注册。
-3. 填写邮箱、主密码等信息并完成注册。
-4. 登录后确认可以创建、保存、再次打开一个测试条目。
+3. 填写邮箱和主密码，在 `ADMIN_SETUP_KEY` 输入框中粘贴第 5.1 节配置的临时密钥，完成注册。
+4. 注册成功后，从 Worker 运行时 Secrets 中仅删除 `ADMIN_SETUP_KEY` 并应用配置，保留三个长期密钥。
+5. 登录后确认可以创建、保存、再次打开一个测试条目。
 
-**空数据库的首位账户只有提供 `ADMIN_SETUP_KEY` 才能成为管理员。** 注册成功后，从 Worker 运行时 Secrets 中删除该临时值并应用配置，再把网址分享给其他人。数据库会保留已初始化标记；后续用户需要管理员提供的邀请码。
+空数据库的首位账户注册成功后即为管理员。数据库会保留已初始化标记，删除临时密钥不会重新开放首次注册。此时可以把网址分享给其他人，后续用户需要管理员提供的邀请码。
 
 主密码用于解密保险库，请自己牢记。不要把“服务器密钥 JWT_SECRET”和“账户主密码”当成同一个东西。
 

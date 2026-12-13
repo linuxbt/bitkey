@@ -121,7 +121,7 @@ These are **Worker runtime Secrets**, not variables under **Settings > Builds**.
 | `BACKUP_ENCRYPTION_KEY` | A different random 32-byte value in the same Base64 format. Encrypts/authenticates instance backup data; keep the original value to restore those archives. |
 | `ADMIN_SETUP_KEY` | A temporary, independent random string of at least 32 characters. It authorizes only first-administrator registration. Remove it after setup. |
 
-Use three different random values. Do not use example strings or reuse your master password.
+Generate each secret independently. Do not use example strings or reuse your master password.
 
 On Windows, this PowerShell command generates a 64-character hexadecimal value suitable for `JWT_SECRET`:
 
@@ -151,11 +151,21 @@ try {
 
 Keep secure copies of the values and their names. Normal code updates do not require changing them. Changing the account key without a migration makes existing encrypted 2FA data unreadable; losing a backup key prevents restoring its archives. Changing `JWT_SECRET` invalidates tokens and can affect stored backup connection configuration.
 
-Generate a separate one-time setup value for `ADMIN_SETUP_KEY`:
+#### Generate `ADMIN_SETUP_KEY` for first registration only
+
+Skip this step when upgrading or redeploying an instance that already has an administrator. For first registration, generate a random value of at least 32 characters that differs from all three permanent secrets.
+
+If you have Node.js installed, run this command in PowerShell.
 
 ```powershell
-node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+node -p "require('node:crypto').randomBytes(32).toString('hex')"
 ```
+
+Without Node.js, run the entire PowerShell block for `JWT_SECRET` above again and use the new result. Both methods produce 64 hexadecimal characters. No trailing `=` is needed.
+
+In the Worker's **Settings > Variables and Secrets**, add `ADMIN_SETUP_KEY` with type **Secret**, paste the full result and apply the change. Keep the value handy for the registration form in section 5.3.
+
+#### Upgrading an existing instance
 
 For an existing instance, read [upgrade and rollback preparation](#83-upgrading-to-10-and-preparing-a-rollback) before the new code handles API requests. Initialization migrates plaintext account secrets and hashes existing API keys. Old keys still work after migration but cannot be read back. Newly created API keys are displayed once; keep them securely.
 
@@ -178,8 +188,8 @@ If you already have data, make sure `DB` and file storage still point to those r
 ### 5.3 Register the administrator
 
 1. Find the deployed HTTPS URL on the Worker's overview/domain page.
-2. Open it, register an account, and enter the `ADMIN_SETUP_KEY` when prompted.
-3. After registration succeeds, remove `ADMIN_SETUP_KEY` from Worker runtime secrets and apply the change.
+2. Open the registration form, enter your email and master password, then paste the temporary value from section 5.1 into `ADMIN_SETUP_KEY` and submit the form.
+3. After registration succeeds, remove only `ADMIN_SETUP_KEY` from Worker runtime secrets and apply the change. Keep the three permanent secrets in place.
 4. Sign in, create a test vault entry, save it and open it again.
 
 The first registered account in an empty database becomes administrator only with the deployment key. A database flag permanently records completed setup, so deleting the temporary secret does not reopen initial registration. Later users need invitation codes from the administrator.
