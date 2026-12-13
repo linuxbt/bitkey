@@ -3,7 +3,7 @@ import { sealAccountSecret, openAccountSecret } from './account-secret-crypto';
 
 type SafeBind = (stmt: D1PreparedStatement, ...values: any[]) => D1PreparedStatement;
 const USER_SELECT_COLUMNS =
-  'id, email, name, master_password_hint, master_password_hash, key, private_key, public_key, ' +
+  'id, email, name, master_password_hint, master_password_hash, key, private_key, public_key, account_signatures, ' +
   'kdf_type, kdf_iterations, kdf_memory, kdf_parallelism, security_stamp, role, status, verify_devices, ' +
   'totp_secret, totp_recovery_code, yubikey_key1, yubikey_key2, yubikey_key3, yubikey_key4, yubikey_key5, yubikey_nfc, api_key, user_key_id, created_at, updated_at';
 const USER_WRITE_COLUMNS = USER_SELECT_COLUMNS.split(', ').filter(column => column !== 'user_key_id');
@@ -27,6 +27,7 @@ async function mapUserRow(row: any, secret?: string): Promise<User> {
     key: row.key,
     privateKey: row.private_key,
     publicKey: row.public_key,
+    accountSignatures: row.account_signatures == null ? null : JSON.parse(row.account_signatures),
     kdfType: row.kdf_type,
     kdfIterations: row.kdf_iterations,
     kdfMemory: row.kdf_memory ?? undefined,
@@ -93,6 +94,7 @@ export async function saveUser(db: D1Database, safeBind: SafeBind, user: User, s
     user.key,
     user.privateKey,
     user.publicKey,
+    user.accountSignatures ? JSON.stringify(user.accountSignatures) : null,
     user.kdfType,
     user.kdfIterations,
     user.kdfMemory,
@@ -172,8 +174,8 @@ export async function setUserKeyId(db: D1Database, userId: string, userKeyId: st
 export async function createFirstUser(db: D1Database, safeBind: SafeBind, user: User, setupHash: string, secret?: string): Promise<boolean> {
   const email = user.email.toLowerCase();
   const stmt = db.prepare(
-    'INSERT INTO users(id, email, name, master_password_hint, master_password_hash, key, private_key, public_key, kdf_type, kdf_iterations, kdf_memory, kdf_parallelism, security_stamp, role, status, verify_devices, totp_secret, totp_recovery_code, yubikey_key1, yubikey_key2, yubikey_key3, yubikey_key4, yubikey_key5, yubikey_nfc, api_key, created_at, updated_at) ' +
-    'SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? ' +
+    `INSERT INTO users(${USER_WRITE_COLUMNS.join(', ')}) ` +
+    `SELECT ${USER_WRITE_COLUMNS.map(() => '?').join(', ')} ` +
     'WHERE NOT EXISTS (SELECT 1 FROM users LIMIT 1) ' +
     "AND NOT EXISTS (SELECT 1 FROM config WHERE key = 'registered' AND value = 'true') " +
     "AND EXISTS (SELECT 1 FROM config WHERE key = 'admin_setup_v1' " +
@@ -189,6 +191,7 @@ export async function createFirstUser(db: D1Database, safeBind: SafeBind, user: 
     user.key,
     user.privateKey,
     user.publicKey,
+    user.accountSignatures ? JSON.stringify(user.accountSignatures) : null,
     user.kdfType,
     user.kdfIterations,
     user.kdfMemory,

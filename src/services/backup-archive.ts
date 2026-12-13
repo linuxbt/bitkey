@@ -3,6 +3,7 @@ import type { Env } from '../types';
 import { validateBackupFileQuota } from './storage-quota';
 import { APP_VERSION } from '../../shared/app-version';
 import { validateKdfConfig } from '../../shared/kdf';
+import { readAccountSignatures } from '../../shared/account-signatures';
 import { BACKUP_SETTINGS_CONFIG_KEY, isBackupConfigKey } from './backup-config';
 import { exportPortableBackupSettingsEnvelope } from './backup-settings-crypto';
 import { encryptBackupDatabase, decryptBackupDatabase } from './backup-crypto';
@@ -406,6 +407,9 @@ export function validateBackupPayloadContents(
     if (invalidKdf || !String(row.private_key || '').startsWith('7.')) {
       throw new Error('Instance restore requires Argon2id accounts and XAES-GCM vaults');
     }
+    if (row.account_signatures != null && !readAccountSignatures(JSON.parse(String(row.account_signatures)))) {
+      throw new Error('Backup archive contains invalid account signatures');
+    }
     if (userIds.has(id)) throw new Error(`Backup archive contains duplicate user id: ${id}`);
     userIds.add(id);
   }
@@ -508,7 +512,7 @@ export async function buildBackupArchive(
   const encoder = new TextEncoder();
   const [configRows, userRows, domainSettingsRows, revisionRows, folderRows, cipherRows, attachmentRows, accountPasskeyRows] = await Promise.all([
     queryRows(env.DB, 'SELECT key, value FROM config ORDER BY key ASC'),
-    queryRows(env.DB, 'SELECT id, email, name, master_password_hint, master_password_hash, key, private_key, public_key, kdf_type, kdf_iterations, kdf_memory, kdf_parallelism, security_stamp, role, status, verify_devices, totp_secret, totp_recovery_code, yubikey_key1, yubikey_key2, yubikey_key3, yubikey_key4, yubikey_key5, yubikey_nfc, created_at, updated_at FROM users ORDER BY created_at ASC'),
+    queryRows(env.DB, 'SELECT id, email, name, master_password_hint, master_password_hash, key, private_key, public_key, account_signatures, kdf_type, kdf_iterations, kdf_memory, kdf_parallelism, security_stamp, role, status, verify_devices, totp_secret, totp_recovery_code, yubikey_key1, yubikey_key2, yubikey_key3, yubikey_key4, yubikey_key5, yubikey_nfc, created_at, updated_at FROM users ORDER BY created_at ASC'),
     queryRows(env.DB, 'SELECT user_id, equivalent_domains, custom_equivalent_domains, excluded_global_equivalent_domains, updated_at FROM domain_settings ORDER BY user_id ASC'),
     queryRows(env.DB, 'SELECT user_id, revision_date FROM user_revisions ORDER BY user_id ASC'),
     queryRows(env.DB, 'SELECT id, user_id, name, created_at, updated_at FROM folders ORDER BY created_at ASC'),

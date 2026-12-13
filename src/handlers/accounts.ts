@@ -6,6 +6,7 @@ import { auditRequestMetadata, writeAuditEvent, safeWriteAuditEvent } from '../s
 import { jsonResponse, errorResponse } from '../utils/response';
 import { generateUUID } from '../utils/uuid';
 import { validateKdfConfig } from '../../shared/kdf';
+import { readAccountSignatures } from '../../shared/account-signatures';
 import { LIMITS } from '../config/limits';
 import { constantTimeEquals, hashApiKey } from '../utils/api-key';
 import { findMatchingTotpCounter, isTotpEnabled } from '../utils/totp';
@@ -278,6 +279,7 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     keys?: {
       publicKey?: string;
       encryptedPrivateKey?: string;
+      signatures?: unknown;
     };
   };
 
@@ -313,6 +315,10 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
   if (!looksLikeXaesEncString(privateKey)) {
     return errorResponse('encryptedPrivateKey is not a valid encrypted string', 400);
   }
+  const accountSignatures = readAccountSignatures(body.keys?.signatures);
+  if (body.keys?.signatures !== undefined && !accountSignatures) {
+    return errorResponse('Invalid account signatures', 400);
+  }
   if (masterPasswordHint && masterPasswordHint.length > 120) {
     return errorResponse('masterPasswordHint must be 120 characters or fewer', 400);
   }
@@ -347,6 +353,7 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     key,
     privateKey,
     publicKey,
+    accountSignatures,
     kdfType: body.kdf ?? 1,
     kdfIterations: body.kdfIterations ?? LIMITS.auth.defaultKdfIterations,
     kdfMemory: body.kdfMemory ?? LIMITS.auth.defaultKdfMemory,
@@ -608,6 +615,7 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
     key?: string;
     encryptedPrivateKey?: string;
     publicKey?: string;
+    signatures?: unknown;
   };
 
   try {
@@ -632,12 +640,28 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
     return errorResponse('encryptedPrivateKey is not a valid encrypted string', 400);
   }
 
+  // Bind the one-time completion to the original, already authenticated key pair.
+  if (body.signatures !== undefined) {
+    const signatures = readAccountSignatures(body.signatures);
+    if (!signatures || body.key !== undefined || !user.privateKey?.startsWith('7.') || !user.publicKey ||
+        body.encryptedPrivateKey !== user.privateKey || body.publicKey !== user.publicKey) {
+      return errorResponse('Invalid account signature enrollment', 400);
+    }
+    if (user.accountSignatures) return errorResponse('Account signatures already exist', 409);
+    user.accountSignatures = signatures;
+  }
+  if (user.accountSignatures && ((body.publicKey && body.publicKey !== user.publicKey) ||
+      (body.encryptedPrivateKey && body.encryptedPrivateKey !== user.privateKey))) {
+    return errorResponse('Cannot replace a signed key pair independently', 400);
+  }
+
   if (body.key) user.key = body.key;
   if (body.encryptedPrivateKey) user.privateKey = body.encryptedPrivateKey;
   if (body.publicKey) user.publicKey = body.publicKey;
   user.updatedAt = new Date().toISOString();
 
   await storage.saveUser(user);
+  if (body.signatures !== undefined) await storage.updateRevisionDate(userId);
   await writeAuditEvent(storage, {
     actorUserId: user.id,
     action: 'account.keys.update',
@@ -825,6 +849,10 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
 
   const nextPrivateKey = body.newEncryptedPrivateKey || body.encryptedPrivateKey;
   const nextPublicKey = body.newPublicKey || body.publicKey;
+  if (user.accountSignatures && ((nextPublicKey && nextPublicKey !== user.publicKey) ||
+      (nextPrivateKey && nextPrivateKey !== user.privateKey))) {
+    return errorResponse('Cannot replace a signed key pair independently', 400);
+  }
   if (!looksLikeWrappedUserKey(nextKey)) {
     return errorResponse('new key is not a valid encrypted string', 400);
   }

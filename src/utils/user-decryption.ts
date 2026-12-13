@@ -5,23 +5,28 @@ function normalizeOptionalPublicKey(value: unknown): string {
   return String(value);
 }
 
-export function buildAccountKeys(user: Pick<User, 'privateKey' | 'publicKey'>): Record<string, unknown> | null {
+export function buildAccountKeys(user: Pick<User, 'privateKey' | 'publicKey' | 'accountSignatures'>) {
   if (!user.privateKey) {
     return null;
   }
 
   const publicKey = normalizeOptionalPublicKey(user.publicKey);
+  const signatures = user.accountSignatures;
 
   return {
     publicKeyEncryptionKeyPair: {
       wrappedPrivateKey: user.privateKey,
       publicKey,
-      signedPublicKey: null,
+      signedPublicKey: signatures?.signedPublicKey ?? null,
       object: 'publicKeyEncryptionKeyPair',
       Object: 'publicKeyEncryptionKeyPair',
     },
-    securityState: null,
-    signatureKeyPair: null,
+    securityState: signatures ? { securityState: signatures.securityState, securityVersion: 2 } : null,
+    signatureKeyPair: signatures ? {
+      wrappedSigningKey: signatures.wrappedSigningKey,
+      verifyingKey: signatures.verifyingKey,
+      signatureAlgorithm: 'mldsa44',
+    } : null,
     object: 'privateKeys',
     Object: 'privateKeys',
   };

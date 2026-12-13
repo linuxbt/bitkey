@@ -16,6 +16,7 @@ function createUserRow(apiKey) {
     key: 'wrapped-user-key',
     private_key: null,
     public_key: null,
+    account_signatures: null,
     kdf_type: 0,
     kdf_iterations: 600000,
     kdf_memory: null,

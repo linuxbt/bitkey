@@ -1,4 +1,5 @@
 import {
+  base64ToBytes,
   bytesToBase64,
   createXaesKey,
   decryptLegacyBw,
@@ -479,6 +480,8 @@ export async function registerAccount(args: {
     const publicKey = new Uint8Array(await webCrypto.subtle.exportKey('spki', keyPair.publicKey));
     const privateKey = new Uint8Array(await webCrypto.subtle.exportKey('pkcs8', keyPair.privateKey));
     const encryptedPrivateKey = await encryptBw(privateKey, sym.enc, sym.kid, 'pkcs8');
+    const { createAccountSignatures } = await import('../account-signatures');
+    const signatures = await createAccountSignatures(publicKey, sym);
 
     const resp = await fetch('/api/accounts/register', {
       method: 'POST',
@@ -498,6 +501,7 @@ export async function registerAccount(args: {
         keys: {
           publicKey: bytesToBase64(publicKey),
           encryptedPrivateKey,
+          signatures,
         },
       }),
     });
@@ -637,6 +641,33 @@ export async function unlockVaultKey(profileKey: string, masterKey: Uint8Array):
     symEncKey: bytesToBase64(key.enc),
     symMacKey: bytesToBase64(key.kid),
   };
+}
+
+export async function enrollMissingAccountSignatures(
+  authedFetch: AuthedFetch,
+  token: TokenSuccess,
+  keys: { symEncKey: string; symMacKey: string },
+  masterPasswordHash: string
+): Promise<void> {
+  const account = token.AccountKeys ?? token.accountKeys;
+  const encryptedPrivateKey = token.PrivateKey;
+  if (!encryptedPrivateKey?.startsWith('7.') || !account || typeof account !== 'object' ||
+      !('signatureKeyPair' in account) || account.signatureKeyPair !== null ||
+      !('securityState' in account) || account.securityState !== null || !('publicKeyEncryptionKeyPair' in account)) return;
+  const pair = account.publicKeyEncryptionKeyPair;
+  if (!pair || typeof pair !== 'object' || !('publicKey' in pair) || typeof pair.publicKey !== 'string' || !pair.publicKey ||
+      !('wrappedPrivateKey' in pair) || pair.wrappedPrivateKey !== encryptedPrivateKey ||
+      !('signedPublicKey' in pair) || pair.signedPublicKey !== null) return;
+
+  const { completeAccountSignatures } = await import('../account-signatures');
+  const signatures = await completeAccountSignatures(encryptedPrivateKey, pair.publicKey, {
+    enc: base64ToBytes(keys.symEncKey), kid: base64ToBytes(keys.symMacKey),
+  });
+  const saved = await authedFetch('/api/accounts/keys', {
+    method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ masterPasswordHash, signatures, publicKey: pair.publicKey, encryptedPrivateKey }),
+  });
+  if (!saved.ok && saved.status !== 409) throw new Error('Account signature setup failed');
 }
 
 export async function changeMasterPassword(

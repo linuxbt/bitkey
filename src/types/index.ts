@@ -47,6 +47,7 @@ export interface User {
   key: string;
   privateKey: string | null;
   publicKey: string | null;
+  accountSignatures?: import('../../shared/account-signatures').AccountSignatures | null;
   kdfType: number;
   kdfIterations: number;
   kdfMemory?: number;

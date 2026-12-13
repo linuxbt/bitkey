@@ -2,6 +2,7 @@ import {
   createAuthedFetch,
   deriveLoginHashLocally,
   deriveLoginHash,
+  enrollMissingAccountSignatures,
   getAccountPasskeyAssertionOptions,
   getProfile,
   loadProfileSnapshot,
@@ -486,6 +487,14 @@ export async function completeLogin(
     throw new Error('Missing profile key');
   }
   const keys = await unlockVaultKey(profile.key, masterKey);
+  if (freshMasterPasswordHash) {
+    try {
+      await enrollMissingAccountSignatures(tempFetch, token, keys, freshMasterPasswordHash);
+    } catch {
+      // A 2.0 vault is already unlocked. Retry enrollment on the next password login.
+      console.warn('Bitwarden account signature setup deferred until the next password login.');
+    }
+  }
   saveOfflineUnlockRecord({
     email: normalizedEmail,
     profile,

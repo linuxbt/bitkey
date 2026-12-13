@@ -180,7 +180,9 @@ Login-request approval and device trust/deletion now require fresh master-passwo
 
 ## Client compatibility
 
-This encryption change targets the Bitkey web vault. Interoperability with official Bitwarden mobile, desktop, CLI and browser clients remains unverified. Test two-way synchronization, unlocking and attachment transfers using a test account.
+After updating an existing Bitkey 2.0 deployment, open the updated web vault in a private window and sign in once with your email and master password before signing in with a Bitwarden client. The browser adds any missing V2 account signatures and keeps your existing vault key. Unlocking an existing web session does not trigger this step. New accounts receive signatures at registration.
+
+Local tests with Bitwarden CLI 2026.11.2 covered sign-in, sync and reading a test item. Mobile, desktop and browser extensions still need separate verification. Use test data to check two-way sync, unlocking and attachment transfers.
 
 ---
 

@@ -61,6 +61,8 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
   const storage = new StorageService(db, key);
   const user = { id: 'owner', email: 'owner@example.test', masterPasswordHash: 'verifier', key: '2.a|b|c', privateKey: '7.ZA==',
     kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4, securityStamp: 'stamp', role: 'user', status: 'active', totpSecret: 'TOTP-secret', totpRecoveryCode: 'recovery-code', createdAt: '2026-12-13', updatedAt: '2026-12-13' } as User;
+  const encoded = Buffer.alloc(1350, 1).toString('base64');
+  user.accountSignatures = { wrappedSigningKey: '7.' + encoded, verifyingKey: encoded, signedPublicKey: encoded, securityState: encoded };
   await storage.createUser(user);
   const raw = sqlite.prepare('SELECT totp_secret,totp_recovery_code FROM users').get()!;
   assert.match(String(raw.totp_secret), /^aesgcm:v1:/); assert.match(String(raw.totp_recovery_code), /^aesgcm:v1:/);
@@ -85,6 +87,7 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
   const restored = (await new StorageService(db, replacementKey).getUserById(user.id))!;
   assert.equal(restored.totpSecret, 'new-TOTP');
   assert.equal(restored.totpRecoveryCode, 'recovery-code');
+  assert.deepEqual(restored.accountSignatures, user.accountSignatures);
   assert.notEqual(restored.securityStamp, user.securityStamp, 'restore cannot revive access tokens from the archived stamp');
   await assert.rejects(new StorageService(db, key).getUserById(user.id));
   const manifest = files['manifest.json'].slice(); manifest[1] ^= 1;
