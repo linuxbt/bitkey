@@ -1,3 +1,3 @@
 [
-  {"type":-10001,"domains":["nodewarden.example","nw.example"],"excluded":false,"source":"nodewarden"}
+  {"type":-10001,"domains":["bitkey.example","bk.example"],"excluded":false,"source":"bitkey"}
 ]

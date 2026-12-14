@@ -13,13 +13,12 @@
 <p align="center">
   <a href="https://workers.cloudflare.com/"><img src="https://img.shields.io/badge/Powered%20by-Cloudflare-F38020?logo=cloudflare&logoColor=white" alt="Powered by Cloudflare" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-LGPL--3.0-2ea44f" alt="License: LGPL-3.0" /></a>
-  <a href="https://github.com/shuaiplus/NodeWarden/releases/latest"><img src="https://img.shields.io/github/v/release/shuaiplus/NodeWarden?display_name=tag" alt="Upstream NodeWarden release" /></a>
-
+  <a href="https://github.com/linuxbt/bitkey/tags"><img src="https://img.shields.io/github/v/tag/linuxbt/bitkey" alt="Bitkey version" /></a>
 </p>
 
 <p align="center">
-  <a href="https://t.me/NodeWarden_News">Telegram Channel</a> |
-  <a href="https://t.me/NodeWarden_Official">Telegram Group</a>
+  <a href="#version-history">Version history</a> |
+  <a href="https://github.com/linuxbt/bitkey/issues">Issues</a>
 </p>
 
 <p align="center">
@@ -27,7 +26,7 @@
   <a href="./Bitkey-Beginners-Guide.md">Beginner guide</a> |
   <a href="#client-compatibility">Client compatibility</a> |
   <a href="./CONTRIBUTING.md">Contributing</a> |
-  <a href="https://nodewarden.app">Official wiki</a>
+  <a href="./SECURITY.md">Security policy</a>
 </p>
 
 > **Disclaimer**  
@@ -40,6 +39,7 @@
 
 ### Updates since 2.0 - 2026-12-14
 
+- **Settings → Domain Rules → Submit PR** now opens Bitkey's [custom domain rules](./src/static/global_domains.custom.json) for editing on GitHub. The web vault and issue templates now link to Bitkey's project resources.
 **Sign-in has been verified with the official Bitwarden extensions for Chrome and Firefox.** The CLI also passed sign-in, sync and decryption checks. See [client compatibility](#client-compatibility) for test coverage.
 
 - Fixed an unexpected error during vault initialization after successful password verification in Bitwarden clients. The web vault signs the account public key and security state with ML-DSA-44 and encrypts the signing key with XAES-256-GCM.
@@ -109,7 +109,7 @@ WHERE password_hash IS NOT NULL
 
 ## About Bitkey: differences from upstream NodeWarden
 
-Bitkey is based on [shuaiplus/NodeWarden](https://github.com/shuaiplus/NodeWarden). It retains upstream features while integrating security fixes, changing deployment defaults and improving usability. Upstream authorship, contributor attribution and the LGPL-3.0 license are preserved.
+[Bitkey](https://github.com/linuxbt/bitkey) is based on `shuaiplus/NodeWarden`. It retains upstream features while integrating security fixes, changing deployment defaults and improving usability. Upstream authorship, contributor attribution and the LGPL-3.0 license are preserved.
 
 This describes the upstream code integrated into this branch and the current implementation; **it is not a live vulnerability assessment of the latest upstream release**. The web vault, TOTP, Passkeys, push sync and backup center originate upstream. The changes below are branch-specific adjustments and hardening, rather than a claim that all these features are new.
 
@@ -320,7 +320,7 @@ LGPL-3.0 License
 
 ## Credits
 
-- [NodeWarden](https://github.com/shuaiplus/NodeWarden) - Upstream project, original implementation and contributors
+- `shuaiplus/NodeWarden` - Upstream project, original implementation and contributors
 - [Bitwarden](https://bitwarden.com/) - Original design and clients
 - [Vaultwarden](https://github.com/dani-garcia/vaultwarden) - Server implementation reference
 - [Cloudflare Workers](https://workers.cloudflare.com/) - Serverless platform
@@ -329,16 +329,15 @@ LGPL-3.0 License
 
 ## Contributors
 
-<a href="https://github.com/shuaiplus/nodewarden/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=shuaiplus/nodewarden" alt="NodeWarden contributors" />
+<a href="https://github.com/linuxbt/bitkey/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=linuxbt/bitkey" alt="Bitkey contributors" />
 </a>
 
 ## Star History
 
-<a href="https://www.star-history.com/?repos=shuaiplus%2FNodeWarden&type=timeline&legend=top-left">
+<a href="https://www.star-history.com/?repos=linuxbt%2Fbitkey&type=timeline&legend=top-left">
  <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=shuaiplus/NodeWarden&type=timeline&theme=dark&legend=top-left&sealed_token=ck0AMqR8EFMjJ6tMbnGDHT5QwMpO85IUuN7i8e82zRRNPtjoLsAAFwVzxmSZwaid97wLUwy56EEiVE9M-OY0cf16bQKBrU9GaauFoOFXGq-vMqcOyk0tIc4b3o1ZGfDw9IH8o6NUxC125TJkjKSLn9fxhFUUeNr1f1El0UcAUcjsMPl_LX80qQrlvQqp" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=shuaiplus/NodeWarden&type=timeline&legend=top-left&sealed_token=ck0AMqR8EFMjJ6tMbnGDHT5QwMpO85IUuN7i8e82zRRNPtjoLsAAFwVzxmSZwaid97wLUwy56EEiVE9M-OY0cf16bQKBrU9GaauFoOFXGq-vMqcOyk0tIc4b3o1ZGfDw9IH8o6NUxC125TJkjKSLn9fxhFUUeNr1f1El0UcAUcjsMPl_LX80qQrlvQqp" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=shuaiplus/NodeWarden&type=timeline&legend=top-left&sealed_token=ck0AMqR8EFMjJ6tMbnGDHT5QwMpO85IUuN7i8e82zRRNPtjoLsAAFwVzxmSZwaid97wLUwy56EEiVE9M-OY0cf16bQKBrU9GaauFoOFXGq-vMqcOyk0tIc4b3o1ZGfDw9IH8o6NUxC125TJkjKSLn9fxhFUUeNr1f1El0UcAUcjsMPl_LX80qQrlvQqp" />
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=linuxbt/bitkey&type=timeline&theme=dark&legend=top-left" />
+   <img alt="Bitkey Star History" src="https://api.star-history.com/chart?repos=linuxbt/bitkey&type=timeline&legend=top-left" />
  </picture>
 </a>

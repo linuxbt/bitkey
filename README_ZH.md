@@ -13,13 +13,12 @@
 <p align="center">
   <a href="https://workers.cloudflare.com/"><img src="https://img.shields.io/badge/Powered%20by-Cloudflare-F38020?logo=cloudflare&logoColor=white" alt="Powered by Cloudflare" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-LGPL--3.0-2ea44f" alt="License: LGPL-3.0" /></a>
-  <a href="https://github.com/shuaiplus/NodeWarden/releases/latest"><img src="https://img.shields.io/github/v/release/shuaiplus/NodeWarden?display_name=tag" alt="Upstream NodeWarden release" /></a>
-
+  <a href="https://github.com/linuxbt/bitkey/tags"><img src="https://img.shields.io/github/v/tag/linuxbt/bitkey" alt="Bitkey 版本" /></a>
 </p>
 
 <p align="center">
-  <a href="https://t.me/NodeWarden_News">Telegram 频道</a> |
-  <a href="https://t.me/NodeWarden_Official">Telegram 群组</a>
+  <a href="#版本更新记录">版本更新记录</a> |
+  <a href="https://github.com/linuxbt/bitkey/issues">问题反馈</a>
 </p>
 
 <p align="center">
@@ -27,7 +26,7 @@
   <a href="./Bitkey-新手部署教程.md">新手教程</a> |
   <a href="#客户端兼容性">客户端兼容性</a> |
   <a href="./CONTRIBUTING.md">贡献指南</a> |
-  <a href="https://nodewarden.app">官方wiki</a>
+  <a href="./SECURITY.md">安全政策</a>
 </p>
 
 > **免责声明**  
@@ -40,6 +39,7 @@
 
 ### 2.0 发布后更新 - 2026-12-14
 
+- **设置 → 域名规则 → 提交 PR** 现在会打开 Bitkey 的[自定义域名规则文件](./src/static/global_domains.custom.json)编辑页。网页端和 GitHub 问题模板中的项目链接也已更新为 Bitkey 的相关入口。
 **Bitwarden 官方 Chrome 和 Firefox 扩展均已实测登录成功。** CLI 也已通过登录、同步和解密读取测试。详见[客户端兼容性](#客户端兼容性)。
 
 - 修复了部分 Bitwarden 客户端通过密码验证后，在初始化密码库时提示“意外错误”的问题。网页端使用 ML-DSA-44 签署账户公钥和安全状态，并用 XAES-256-GCM 加密签名私钥。
@@ -109,7 +109,7 @@ WHERE password_hash IS NOT NULL
 
 ## 关于 Bitkey：与上游 NodeWarden 的区别
 
-Bitkey 基于 [shuaiplus/NodeWarden](https://github.com/shuaiplus/NodeWarden) 开发，在保留上游功能的基础上，整合安全修复、调整部署默认值并完善使用体验。原项目作者、贡献者及 LGPL-3.0 开源协议继续保留。
+[Bitkey](https://github.com/linuxbt/bitkey) 基于 `shuaiplus/NodeWarden` 开发，在保留上游功能的基础上，整合安全修复、调整部署默认值并完善使用体验。原项目作者、贡献者及 LGPL-3.0 开源协议继续保留。
 
 以下说明针对本分支已整合的上游代码与当前实现，**不是对上游最新版本的实时漏洞判断**。网页密码库、TOTP、Passkey、实时同步、备份中心等基础能力来自上游；这里列出的是本分支的调整和加固，不将它们全部视为新增功能。
 
@@ -326,7 +326,7 @@ LGPL-3.0 License
 
 ## 致谢
 
-- [NodeWarden](https://github.com/shuaiplus/NodeWarden) - 上游项目、原始实现及贡献者
+- `shuaiplus/NodeWarden` - 上游项目、原始实现及贡献者
 - [Bitwarden](https://bitwarden.com/) - 原始设计与客户端
 - [Vaultwarden](https://github.com/dani-garcia/vaultwarden) - 服务端实现参考
 - [Cloudflare Workers](https://workers.cloudflare.com/) - 无服务器平台
@@ -335,16 +335,15 @@ LGPL-3.0 License
 
 ## 贡献者
 
-<a href="https://github.com/shuaiplus/nodewarden/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=shuaiplus/nodewarden" alt="NodeWarden contributors" />
+<a href="https://github.com/linuxbt/bitkey/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=linuxbt/bitkey" alt="Bitkey 贡献者" />
 </a>
 
 ## Star History
 
-<a href="https://www.star-history.com/?repos=shuaiplus%2FNodeWarden&type=timeline&legend=top-left">
+<a href="https://www.star-history.com/?repos=linuxbt%2Fbitkey&type=timeline&legend=top-left">
  <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=shuaiplus/NodeWarden&type=timeline&theme=dark&legend=top-left&sealed_token=ck0AMqR8EFMjJ6tMbnGDHT5QwMpO85IUuN7i8e82zRRNPtjoLsAAFwVzxmSZwaid97wLUwy56EEiVE9M-OY0cf16bQKBrU9GaauFoOFXGq-vMqcOyk0tIc4b3o1ZGfDw9IH8o6NUxC125TJkjKSLn9fxhFUUeNr1f1El0UcAUcjsMPl_LX80qQrlvQqp" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=shuaiplus/NodeWarden&type=timeline&legend=top-left&sealed_token=ck0AMqR8EFMjJ6tMbnGDHT5QwMpO85IUuN7i8e82zRRNPtjoLsAAFwVzxmSZwaid97wLUwy56EEiVE9M-OY0cf16bQKBrU9GaauFoOFXGq-vMqcOyk0tIc4b3o1ZGfDw9IH8o6NUxC125TJkjKSLn9fxhFUUeNr1f1El0UcAUcjsMPl_LX80qQrlvQqp" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=shuaiplus/NodeWarden&type=timeline&legend=top-left&sealed_token=ck0AMqR8EFMjJ6tMbnGDHT5QwMpO85IUuN7i8e82zRRNPtjoLsAAFwVzxmSZwaid97wLUwy56EEiVE9M-OY0cf16bQKBrU9GaauFoOFXGq-vMqcOyk0tIc4b3o1ZGfDw9IH8o6NUxC125TJkjKSLn9fxhFUUeNr1f1El0UcAUcjsMPl_LX80qQrlvQqp" />
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=linuxbt/bitkey&type=timeline&theme=dark&legend=top-left" />
+   <img alt="Bitkey Star 历史趋势" src="https://api.star-history.com/chart?repos=linuxbt/bitkey&type=timeline&legend=top-left" />
  </picture>
 </a>

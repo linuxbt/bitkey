@@ -28,12 +28,12 @@ export default function StandalonePageFrame(props: StandalonePageFrameProps) {
       </div>
 
       <div className="standalone-footer">
-        <a href="https://github.com/shuaiplus/NodeWarden" target="_blank" rel="noreferrer">NodeWarden Repository</a>
+        <a href="https://github.com/linuxbt/bitkey" target="_blank" rel="noreferrer">Bitkey</a>
         <span> | </span>
-        <a href="https://github.com/shuaiplus" target="_blank" rel="noreferrer">Author: @shuaiplus</a>
+        <a href="https://github.com/linuxbt" target="_blank" rel="noreferrer">@linuxbt</a>
         <span> | </span>
         <a
-          href="https://github.com/shuaiplus/NodeWarden/releases/latest"
+          href="https://github.com/linuxbt/bitkey/releases"
           target="_blank"
           rel="noreferrer"
           className="standalone-version"

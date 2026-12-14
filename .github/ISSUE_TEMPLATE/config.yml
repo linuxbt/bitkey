@@ -1,12 +1,12 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Project Wiki/ 项目文档
-    url: https://nodewarden.app
+  - name: Bitkey documentation / 项目文档
+    url: https://github.com/linuxbt/bitkey#readme
     about: |
       Please check the documentation for common questions and troubleshooting steps.
       请先查看文档，常见问题和排查步骤可能已经覆盖了你的问题。
-  - name: Project Discussions / 讨论区
-    url: https://github.com/shuaiplus/nodewarden/discussions
+  - name: Bitkey issues / 已有问题
+    url: https://github.com/linuxbt/bitkey/issues
     about: |
-      For general questions, feature discussions, or if you're not sure which template to use, please post in the Discussions section.
-      如果你有一般性问题、功能讨论，或者不确定使用哪个模板，请在讨论区发帖。
+      Search existing bug reports and feature requests before opening a new issue.
+      提交前请先搜索已有的问题和功能建议。

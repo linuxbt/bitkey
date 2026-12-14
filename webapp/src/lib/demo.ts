@@ -687,7 +687,7 @@ export const DEMO_BACKUP_SETTINGS: AdminBackupSettings = {
       type: 'webdav',
       includeAttachments: true,
       destination: {
-        baseUrl: 'https://dav.example.com/nodewarden',
+        baseUrl: 'https://dav.example.com/bitkey',
         username: 'demo-backup',
         password: 'demo-password',
         remotePath: 'nodewarden',
