@@ -1,16 +1,16 @@
 # Bitkey 新手部署与使用教程
 
-> 适用于 linuxbt/bitkey 2.0。按 2026 年 12 月 14 日的项目配置编写。
+> 适用于 linuxbt/bitkey 2.1。按 2026 年 12 月 14 日的项目配置编写。
 > 默认使用 **Cloudflare Workers + D1 + KV**，不需要为附件存储开通 R2。
 > Cloudflare 页面名称可能变化；请按本文中的英文选项名称寻找对应入口。
 
-[English guide](./Bitkey-Beginners-Guide.md) | [README 与 2.0 更新记录](./README_ZH.md#版本更新记录)
+[English guide](./Bitkey-Beginners-Guide.md) | [README 与 2.1 更新记录](./README_ZH.md#版本更新记录)
 
 ## 1. 先了解自己要选什么
 
 Bitkey 是可以自行部署的密码管理服务。网页密码库使用 Argon2id 和 XAES-256-GCM。Bitwarden 官方 Chrome 和 Firefox 扩展已实测登录成功，CLI 也已验证登录、同步和解密读取。详见[客户端兼容性](./README_ZH.md#客户端兼容性)。
 
-新建实例或从 2.0 之前的版本切换时，请使用全新的 D1 和空的 KV 或 R2。旧账户和旧密文不会自动迁移。**已有 2.0 实例更新时，保留原数据库、文件存储和三个长期密钥。**
+新建实例或从 2.0 之前的版本切换时，请使用全新的 D1 和空的 KV 或 R2。旧账户和旧密文不会自动迁移。**已有 2.0 实例更新到 2.1 时，保留原数据库、文件存储和三个长期密钥。**新的 Passkey 数据库字段会自动添加，不需要手动 SQL 或重建账户。
 
 本文说明两种附件存储方式：
 
@@ -168,6 +168,12 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
 
 这里的 32 指随机字节数，共 256 位。标准 Base64 编码后有 44 个字符，和上面生成 64 个十六进制字符的 `JWT_SECRET` 使用的随机字节数相同。两个加密密钥只接受标准 Base64。直接填写 32 个字符或 64 个十六进制字符都无法通过校验。请分别安全保管三个值，正常升级时保留原值。未经迁移直接更换账户密钥会导致已有两步验证数据无法解密，旧备份也必须用导出时的备份密钥恢复。
 
+**可选的 RSA 兼容开关**
+
+默认无需增加变量。新版网页在为支持 PRF 的 Passkey 开启直接解锁时会同时生成 XAES 和 RSA 两份密钥封装，便于兼容官方客户端。只需要主密码登录、网页直接解锁和离线解锁的用户，可先确认主密码及两步验证可用，再在 Worker 的 **Settings → Variables and Secrets** 添加文本变量 `DISABLE_LEGACY_RSA_KEY_EXCHANGE`，值为 `1`，保存并部署。
+
+开启后，跨设备登录审批停用，服务端停止接收和下发旧 RSA Passkey 解锁字段。新版网页新建或重新启用的直接解锁只写入 PRF/XAES 封装。开关本身不会删除已有封装或改写历史备份。账户密钥和便携式备份设置恢复仍使用 RSA。要恢复兼容模式，将值改为 `0` 并部署。切回兼容模式不会给仅有 XAES 封装的凭据自动补建 RSA 字段。
+
 #### 从部署日志取得一次性 `ADMIN_SETUP_KEY`
 
 在 Cloudflare 的 Workers Builds 中，将生产分支的部署命令设为 `npm run deploy`。构建令牌需要能读写目标 D1。`npm run build` 只构建网页，直接运行 `wrangler deploy` 也会跳过密钥签发。不要给预览分支配置生产部署命令。
@@ -211,6 +217,29 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
 
 使用生效后的 HTTPS 地址。默认 workers.dev 地址在部分网络环境可能访问不稳定；已经有域名的用户可优先使用自定义域名。
 
+### 5.5 在自定义域名上强制 TLS 1.3
+
+1. 在 Worker 的 **Settings → Domains & Routes → Add → Custom Domain** 绑定自己的域名。先确认网页和客户端能用新 HTTPS 根地址登录、同步。换域名时备好主密码和两步验证方式。新域名可能需要重新注册 Passkey 并重新启用离线解锁。
+2. 打开 Cloudflare 中该域名所属的站点，进入 **SSL/TLS → Edge Certificates**。打开 **TLS 1.3**，并将 **Minimum TLS Version** 设为 **TLS 1.3**。单独打开 TLS 1.3 仍允许较旧的版本。免费版可按整个 Zone 设置，影响所有由 Cloudflare 代理的主机名。单独限制某个子域名需要 Advanced Certificate Manager 和主机名设置 API。
+3. `workers.dev` 由 Cloudflare 管理，不受你站点的最低版本设置约束。确认新域名可用后，在 Worker 的 **Settings → Domains & Routes** 禁用 `workers.dev`。Bitkey 实现了 Durable Objects，Cloudflare 不会为此类 Worker 生成 **Version URLs**（原 Preview URLs）。如果你的部署变体提供该入口，也请关闭。检查其他指向生产实例的域名和路由，关闭不用的入口，对保留的入口执行同一 TLS 要求。
+4. 为避免自动部署重新打开入口，在实际部署的 Wrangler 配置文件顶部、`[build]` 之前写入下面两行并重新部署。`npm run deploy` 使用 `wrangler.kv.toml`。还在使用默认域名时请跳过这一步。
+
+```toml
+workers_dev = false
+preview_urls = false
+```
+
+在支持 TLS 1.3 的设备上用 PowerShell 验证自己的域名。请替换示例域名。
+
+```powershell
+curl.exe -I --tlsv1.3 --tls-max 1.3 https://vault.example.com/
+curl.exe -I --tlsv1.2 --tls-max 1.2 https://vault.example.com/
+```
+
+第一条应收到 HTTP 响应，第二条应在 TLS 握手阶段失败。第二条即使收到 HTTP 403 也表示握手成功。若工具本身不支持指定的协议，测试结果无效。此设置只覆盖客户端与 Cloudflare 之间的连接。外部备份服务会单独协商 TLS。
+
+参考 Cloudflare 官方文档中的[最低 TLS 版本](https://developers.cloudflare.com/ssl/edge-certificates/additional-options/minimum-tls/)、[TLS 1.3](https://developers.cloudflare.com/ssl/edge-certificates/additional-options/tls-13/)、[默认域名](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/)及[版本地址](https://developers.cloudflare.com/workers/versions-and-deployments/version-urls/)。
+
 ## 6. 两种连接使用方式
 
 ### 6.1 方式一：浏览器直接使用
@@ -246,6 +275,8 @@ https://vault.example.com
 ~~~
 
 不要填 GitHub 仓库地址、Cloudflare 控制台地址，也不要自行追加 /login、/vault 或 /api。一般只设置 Server URL，其他高级接口地址留给客户端根据根地址生成。
+
+若启用了 `DISABLE_LEGACY_RSA_KEY_EXCHANGE=1`，跨设备登录审批会被禁用。仅有旧 RSA 解锁材料的 Passkey 暂时不能直解锁；请先用主密码登录，再从新版 Bitkey 网页的账户设置重新启用 Passkey 直解锁。
 
 Bitwarden 官方云上的账户与自建 Bitkey 的账户分别保存。两边即使填写相同邮箱，也不是同一个保险库。
 
@@ -428,7 +459,7 @@ id = "替换为你现有KV命名空间的真实ID"
 
 ### 构建报 Node 版本不符合要求
 
-仓库 package.json 的 engines 是实际依据。当前可选择 Node 24.22.1 或兼容的后续 24.x 版本；不要使用更低的 24.x。Cloudflare 支持构建环境版本配置，可按其界面/文档设置 NODE_VERSION 后重新构建。不要为了消除提示把 engines 随意删掉。
+仓库 package.json 的 engines 是实际依据。2.1 可选择 Node 24.22.1 或兼容的后续 24.x 版本；不要使用更低的 24.x。Cloudflare 支持构建环境版本配置，可按其界面/文档设置 NODE_VERSION 后重新构建。不要为了消除提示把 engines 随意删掉。
 
 ### 推送了，Cloudflare 没更新
 

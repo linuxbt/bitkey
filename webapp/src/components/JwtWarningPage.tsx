@@ -76,7 +76,7 @@ export default function JwtWarningPage(props: JwtWarningPageProps) {
 
           <div className="jwt-generator">
             <div className="jwt-warning-label">{t('txt_random_secret_generator')}</div>
-            <input className="input input-readonly" readOnly value={generatedSecret} />
+            <input className="input input-readonly" type="password" autoComplete="off" readOnly value={generatedSecret} />
             <div className="jwt-generator-actions">
               <button type="button" className="btn btn-primary" onClick={() => setSeed((v) => v + 1)}>
                 <RefreshCw size={15} className="btn-icon" />

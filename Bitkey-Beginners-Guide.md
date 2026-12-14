@@ -1,16 +1,16 @@
 # Bitkey Beginner's Deployment and User Guide
 
-> For linuxbt/bitkey 2.0, based on the repository configuration on December 14, 2026.
+> For linuxbt/bitkey 2.1, based on the repository configuration on December 14, 2026.
 > The default setup uses **Cloudflare Workers + D1 + KV**. R2 is optional.
 > Cloudflare dashboard labels can change. Use the English option names below to find the corresponding settings.
 
-[中文教程](./Bitkey-新手部署教程.md) | [README and 2.0 release notes](./README.md#version-history)
+[中文教程](./Bitkey-新手部署教程.md) | [README and 2.1 release notes](./README.md#version-history)
 
 ## 1. Choose your storage setup
 
 Bitkey is a self-hosted password manager. The web vault uses Argon2id and XAES-256-GCM. The official Bitwarden extensions for Chrome and Firefox have passed sign-in tests. CLI tests also covered sync and reading an encrypted item. See [client compatibility](./README.md#client-compatibility).
 
-For a new instance or a move from a version before 2.0, start with a fresh D1 database and empty KV or R2 storage. Earlier accounts and ciphertext do not migrate automatically. **When updating an existing 2.0 instance, keep your database, file storage and all three permanent secrets.**
+For a new instance or a move from a version before 2.0, start with a fresh D1 database and empty KV or R2 storage. Earlier accounts and ciphertext do not migrate automatically. **When updating an existing 2.0 instance to 2.1, keep your database, file storage and all three permanent secrets.** The new passkey column is added automatically; no manual SQL or account reset is needed.
 
 Both setups store accounts and vault entries in D1. The choice below concerns attachments and file Sends.
 
@@ -124,6 +124,12 @@ These are **Worker runtime Secrets**, not variables under **Settings > Builds**.
 | `ACCOUNT_ENCRYPTION_KEY` | An independently generated 32-byte value in standard Base64: 44 characters ending in `=`. Encrypts stored 2FA secrets and recovery codes. |
 | `BACKUP_ENCRYPTION_KEY` | A different random 32-byte value in the same Base64 format. Encrypts/authenticates instance backup data; keep the original value to restore those archives. |
 
+**Optional RSA compatibility setting**
+
+No extra variable is required. By default, the web vault creates both XAES and RSA key wraps when enabling direct unlock with a PRF-capable passkey. To disable RSA-based device approval and legacy passkey unlock, first check that your master password and second factor work. Under the Worker's **Settings → Variables and Secrets**, add the runtime text variable `DISABLE_LEGACY_RSA_KEY_EXCHANGE` with value `1`, save and deploy.
+
+In this mode the server rejects legacy passkey key sets and stops returning those fields. Enabling direct unlock in the new web vault writes only the PRF/XAES wrap. Existing wraps in D1 and past backups are retained. Account keys and portable backup-settings recovery still use RSA. To restore compatibility mode, set the value to `0` and deploy. This does not generate RSA fields for XAES-only credentials.
+
 Generate each secret independently. Do not use example strings or reuse your master password.
 
 On Windows, this PowerShell command generates a 64-character hexadecimal value suitable for `JWT_SECRET`:
@@ -204,6 +210,29 @@ Under the Worker's **Settings > Domains & Routes**, add a **Custom Domain** in a
 
 The default `workers.dev` address may be unavailable on some networks. A custom domain can help, but it does not replace checking DNS, TLS and access rules.
 
+### 5.5 Require TLS 1.3 on a custom domain
+
+1. Under **Settings → Domains & Routes → Add → Custom Domain**, bind a domain you control. Verify web and client sign-in and sync using its HTTPS root URL. Have your master password and second factor available. A domain change may require registering passkeys again and enabling offline unlock on the new origin.
+2. Open that site's **SSL/TLS → Edge Certificates** in Cloudflare. Turn on **TLS 1.3** and set **Minimum TLS Version** to **TLS 1.3**. The toggle alone still allows older versions. Zone-wide configuration is available on the Free plan and affects all proxied hostnames in that zone. Per-hostname settings require Advanced Certificate Manager and the hostname settings API.
+3. The Cloudflare-managed `workers.dev` zone has its own TLS settings. Once the custom domain works, disable `workers.dev` under **Settings → Domains & Routes**. Bitkey implements Durable Objects, so Cloudflare does not generate **Version URLs** (formerly Preview URLs) for this Worker. Disable them if your deployment variant offers them. Check additional production hostnames and routes. Disable unused ones and enforce the same minimum on the rest.
+4. Keep the following two settings at the top of the deployed Wrangler file, before `[build]`, and redeploy. `npm run deploy` uses `wrangler.kv.toml`. Skip this step if you still depend on the default address.
+
+```toml
+workers_dev = false
+preview_urls = false
+```
+
+On a device with TLS 1.3 support, replace the sample hostname with yours and check both versions in PowerShell.
+
+```powershell
+curl.exe -I --tlsv1.3 --tls-max 1.3 https://vault.example.com/
+curl.exe -I --tlsv1.2 --tls-max 1.2 https://vault.example.com/
+```
+
+Expect an HTTP response for the first request and a TLS handshake failure for the second. Even an HTTP 403 on the second request indicates a successful handshake. A local tool that lacks the requested protocol cannot verify this policy. This setting applies to client connections to Cloudflare. External backup destinations negotiate TLS separately.
+
+See Cloudflare's documentation on [minimum TLS version](https://developers.cloudflare.com/ssl/edge-certificates/additional-options/minimum-tls/), [TLS 1.3](https://developers.cloudflare.com/ssl/edge-certificates/additional-options/tls-13/), [workers.dev](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/) and [Version URLs](https://developers.cloudflare.com/workers/versions-and-deployments/version-urls/).
+
 ## 6. Connect and use the vault
 
 ### 6.1 Use the web vault
@@ -232,6 +261,8 @@ A good starting point is the **official Chrome or Firefox extension**. Both have
 6. Create a test item in the client, sync and open it in the web vault. Edit it in the web vault, sync again and check that the client shows the change.
 
 Use the root URL shown above. Do not enter the GitHub URL, Cloudflare dashboard URL or add `/login`, `/vault` or `/api`. Normally the client derives advanced endpoint URLs from the server root.
+
+If `DISABLE_LEGACY_RSA_KEY_EXCHANGE=1` is enabled, device-based login approval is unavailable. Existing RSA-only passkey direct-unlock records will require master-password login until direct unlock is re-enabled from the account settings using the updated Bitkey web vault.
 
 An account on Bitwarden's hosted service is separate from your self-hosted account, even if the email address is identical. If registration requires an invitation, register on the Bitkey website first.
 
@@ -389,7 +420,7 @@ Use `npm run deploy` or `npm run deploy:kv` so the lookup script runs. Check the
 
 ### The build rejects the Node.js version
 
-Use the requirements in the repository's `package.json` as the source of truth. For 2.0, the Node 24 range begins at `24.22.1`. Use a compatible build image or its `NODE_VERSION` setting. Do not remove `engines` merely to silence the error.
+Use the requirements in the repository's `package.json` as the source of truth. For 2.1, the Node 24 range begins at `24.22.1`. Use a compatible build image or its `NODE_VERSION` setting. Do not remove `engines` merely to silence the error.
 
 ### I pushed, but Cloudflare has not updated
 

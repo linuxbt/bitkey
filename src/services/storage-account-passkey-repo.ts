@@ -18,6 +18,7 @@ const ACCOUNT_PASSKEY_CREDENTIAL_COLUMN_DEFS = [
   { name: 'encrypted_user_key', sql: 'encrypted_user_key TEXT' },
   { name: 'encrypted_public_key', sql: 'encrypted_public_key TEXT' },
   { name: 'encrypted_private_key', sql: 'encrypted_private_key TEXT' },
+  { name: 'encrypted_direct_user_key', sql: 'encrypted_direct_user_key TEXT' },
   { name: 'supports_prf', sql: 'supports_prf INTEGER NOT NULL DEFAULT 0' },
   { name: 'created_at', sql: "created_at TEXT NOT NULL DEFAULT ''" },
   { name: 'updated_at', sql: "updated_at TEXT NOT NULL DEFAULT ''" },
@@ -44,7 +45,7 @@ async function ensureAccountPasskeySchema(db: D1Database): Promise<void> {
     .prepare(
       'CREATE TABLE IF NOT EXISTS webauthn_credentials (' +
         "id TEXT PRIMARY KEY, user_id TEXT NOT NULL, purpose TEXT NOT NULL DEFAULT 'login', name TEXT NOT NULL, public_key TEXT NOT NULL, credential_id TEXT NOT NULL, counter INTEGER NOT NULL DEFAULT 0, " +
-        'type TEXT, aa_guid TEXT, transports TEXT, encrypted_user_key TEXT, encrypted_public_key TEXT, encrypted_private_key TEXT, supports_prf INTEGER NOT NULL DEFAULT 0, ' +
+        'type TEXT, aa_guid TEXT, transports TEXT, encrypted_user_key TEXT, encrypted_public_key TEXT, encrypted_private_key TEXT, encrypted_direct_user_key TEXT, supports_prf INTEGER NOT NULL DEFAULT 0, ' +
         'created_at TEXT NOT NULL, updated_at TEXT NOT NULL, ' +
         'FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)'
     )
@@ -112,6 +113,7 @@ function mapCredentialRow(row: {
   encrypted_user_key: string | null;
   encrypted_public_key: string | null;
   encrypted_private_key: string | null;
+  encrypted_direct_user_key: string | null;
   supports_prf: number;
   created_at: string;
   updated_at: string;
@@ -130,6 +132,7 @@ function mapCredentialRow(row: {
     encryptedUserKey: row.encrypted_user_key ?? null,
     encryptedPublicKey: row.encrypted_public_key ?? null,
     encryptedPrivateKey: row.encrypted_private_key ?? null,
+    encryptedDirectUserKey: row.encrypted_direct_user_key ?? null,
     supportsPrf: !!row.supports_prf,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -164,12 +167,12 @@ export async function saveAccountPasskeyCredential(
     db.prepare(
       'INSERT INTO webauthn_credentials(' +
         'id, user_id, purpose, name, public_key, credential_id, counter, type, aa_guid, transports, ' +
-        'encrypted_user_key, encrypted_public_key, encrypted_private_key, supports_prf, created_at, updated_at' +
-        ') VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
+        'encrypted_user_key, encrypted_public_key, encrypted_private_key, encrypted_direct_user_key, supports_prf, created_at, updated_at' +
+        ') VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
         'ON CONFLICT(id) DO UPDATE SET ' +
         'purpose=excluded.purpose, name=excluded.name, public_key=excluded.public_key, credential_id=excluded.credential_id, counter=excluded.counter, ' +
         'type=excluded.type, aa_guid=excluded.aa_guid, transports=excluded.transports, encrypted_user_key=excluded.encrypted_user_key, ' +
-        'encrypted_public_key=excluded.encrypted_public_key, encrypted_private_key=excluded.encrypted_private_key, supports_prf=excluded.supports_prf, updated_at=excluded.updated_at'
+        'encrypted_public_key=excluded.encrypted_public_key, encrypted_private_key=excluded.encrypted_private_key, encrypted_direct_user_key=excluded.encrypted_direct_user_key, supports_prf=excluded.supports_prf, updated_at=excluded.updated_at'
     ),
     credential.id,
     credential.userId,
@@ -184,6 +187,7 @@ export async function saveAccountPasskeyCredential(
     credential.encryptedUserKey,
     credential.encryptedPublicKey,
     credential.encryptedPrivateKey,
+    credential.encryptedDirectUserKey,
     credential.supportsPrf ? 1 : 0,
     credential.createdAt,
     credential.updatedAt
@@ -259,18 +263,19 @@ export async function updateAccountPasskeyEncryption(
   db: D1Database,
   userId: string,
   credentialId: string,
-  encryptedUserKey: string,
-  encryptedPublicKey: string,
-  encryptedPrivateKey: string,
+  encryptedUserKey: string | null,
+  encryptedPublicKey: string | null,
+  encryptedPrivateKey: string | null,
+  encryptedDirectUserKey: string | null,
   updatedAt: string
 ): Promise<boolean> {
   await ensureAccountPasskeySchema(db);
   const result = await db
     .prepare(
-      'UPDATE webauthn_credentials SET encrypted_user_key = ?, encrypted_public_key = ?, encrypted_private_key = ?, supports_prf = 1, updated_at = ? ' +
+      'UPDATE webauthn_credentials SET encrypted_user_key = ?, encrypted_public_key = ?, encrypted_private_key = ?, encrypted_direct_user_key = ?, supports_prf = 1, updated_at = ? ' +
         "WHERE user_id = ? AND credential_id = ? AND purpose = 'login'"
     )
-    .bind(encryptedUserKey, encryptedPublicKey, encryptedPrivateKey, updatedAt, userId, credentialId)
+    .bind(encryptedUserKey, encryptedPublicKey, encryptedPrivateKey, encryptedDirectUserKey, updatedAt, userId, credentialId)
     .run();
   return Number(result.meta.changes || 0) > 0;
 }

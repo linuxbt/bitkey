@@ -9,10 +9,15 @@ import { notifyAuthRequestResponse, notifyUserAuthRequest } from '../durable/not
 import { RateLimitService, getClientIdentifier } from '../services/ratelimit';
 import { LIMITS } from '../config/limits';
 import { verifyApiKey } from '../utils/api-key';
+import { isLegacyRsaKeyExchangeDisabled } from '../utils/crypto-policy';
 
 const AUTH_REQUEST_TYPE_AUTHENTICATE_AND_UNLOCK = 0;
 const AUTH_REQUEST_TYPE_UNLOCK = 1;
 const AUTH_REQUEST_TYPE_ADMIN_APPROVAL = 2;
+
+function disabledAuthRequestResponse(): Response {
+  return errorResponse('Legacy RSA key exchange is disabled for this instance.', 403);
+}
 
 function normalizeText(value: unknown, maxLength: number): string {
   return String(value ?? '').trim().slice(0, maxLength);
@@ -167,6 +172,7 @@ function isSupportedAuthRequestType(value: number): value is AuthRequestType {
 }
 
 export async function handleCreateAuthRequest(request: Request, env: Env): Promise<Response> {
+  if (isLegacyRsaKeyExchangeDisabled(env)) return disabledAuthRequestResponse();
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const body = await readJsonBody(request);
   if (!body) return errorResponse('Invalid request payload', 400);
@@ -193,7 +199,6 @@ export async function handleCreateAuthRequest(request: Request, env: Env): Promi
   if (!isSupportedAuthRequestType(type) || type === AUTH_REQUEST_TYPE_ADMIN_APPROVAL) {
     return errorResponse('Invalid auth request type.', 400);
   }
-
   const user = await storage.getUser(email);
   if (!user || user.status !== 'active') {
     return errorResponse('User or known device not found.', 400);
@@ -231,6 +236,7 @@ export async function handleCreateAdminAuthRequest(
   userId: string,
   userEmail: string
 ): Promise<Response> {
+  if (isLegacyRsaKeyExchangeDisabled(env)) return disabledAuthRequestResponse();
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const body = await readJsonBody(request);
   if (!body) return errorResponse('Invalid request payload', 400);
@@ -292,6 +298,7 @@ export async function handleCreateAdminAuthRequest(
 }
 
 export async function handleGetAuthRequest(request: Request, env: Env, userId: string, id: string): Promise<Response> {
+  if (isLegacyRsaKeyExchangeDisabled(env)) return disabledAuthRequestResponse();
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const authRequest = await storage.getAuthRequestByIdForUser(id, userId);
   if (!authRequest || authRequest.userId !== userId) return errorResponse('Not found', 404);
@@ -299,6 +306,7 @@ export async function handleGetAuthRequest(request: Request, env: Env, userId: s
 }
 
 export async function handleGetAuthRequestResponse(request: Request, env: Env, id: string): Promise<Response> {
+  if (isLegacyRsaKeyExchangeDisabled(env)) return disabledAuthRequestResponse();
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const url = new URL(request.url);
   const accessCode = normalizeText(url.searchParams.get('code'), 25);
@@ -315,12 +323,14 @@ export async function handleGetAuthRequestResponse(request: Request, env: Env, i
 }
 
 export async function handleListAuthRequests(request: Request, env: Env, userId: string): Promise<Response> {
+  if (isLegacyRsaKeyExchangeDisabled(env)) return jsonResponse(listResponse([]));
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const authRequests = await storage.listAuthRequestsByUserId(userId);
   return jsonResponse(listResponse(authRequests.map((authRequest) => toAuthRequestResponse(request, authRequest))));
 }
 
 export async function handleListPendingAuthRequests(request: Request, env: Env, userId: string): Promise<Response> {
+  if (isLegacyRsaKeyExchangeDisabled(env)) return jsonResponse(listResponse([]));
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   await storage.pruneExpiredAuthRequests();
   const authRequests = await storage.listPendingAuthRequestsByUserId(userId);
@@ -332,6 +342,7 @@ export async function handleListPendingAuthRequests(request: Request, env: Env, 
 }
 
 export async function handleUpdateAuthRequest(request: Request, env: Env, userId: string, id: string): Promise<Response> {
+  if (isLegacyRsaKeyExchangeDisabled(env)) return disabledAuthRequestResponse();
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const body = await readJsonBody(request);
   if (!body) return errorResponse('Invalid request payload', 400);

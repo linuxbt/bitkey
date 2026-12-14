@@ -27,6 +27,7 @@ import { createPasskeyUserVerificationToken } from '../utils/user-verification-t
 import { verifyApiKey } from '../utils/api-key';
 import { isYubiKeyEnabled, userYubiKeyPublicIds, verifyYubicoOtp, yubiKeyPublicIdFromOtp } from '../utils/yubico-otp';
 import { getYubicoCredentials, initializeYubicoCredentialsOnce } from '../services/yubico-config';
+import { isLegacyRsaKeyExchangeDisabled } from '../utils/crypto-policy';
 
 const TWO_FACTOR_REMEMBER_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const TWO_FACTOR_PROVIDER_AUTHENTICATOR = 0;
@@ -445,6 +446,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       await auth.performDummyPasswordWork(passwordHash);
       const authRequest = await storage.getAuthRequestByIdForUser(normalizedAuthRequestId, user?.id ?? '');
       valid = !!(
+        !isLegacyRsaKeyExchangeDisabled(env) &&
         user &&
         user.status === 'active' &&
         authRequest &&
@@ -756,7 +758,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     const refreshToken = await auth.generateRefreshToken(user, deviceSession, resolveRefreshClientType(request, body));
     const userVerificationToken = await createPasskeyUserVerificationToken(env, user.id, 'backup.settings.repair');
     const accountKeys = buildAccountKeys(user);
-    const webAuthnPrfOption = buildAccountPasskeyTokenUserDecryptionOption(credential);
+    const webAuthnPrfOption = buildAccountPasskeyTokenUserDecryptionOption(credential, env, shouldUseWebSession(request));
     const userDecryptionOptions = buildUserDecryptionOptions(user, webAuthnPrfOption);
     await safeWriteAuditEvent(env, {
       actorUserId: user.id,

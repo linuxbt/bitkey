@@ -378,7 +378,7 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
               keySet = await buildAccountPasskeyPrfKeySet(pending, {
                 symEncKey: session.symEncKey,
                 symMacKey: session.symMacKey,
-              });
+              }, options.disableLegacyRsa);
             } catch (error) {
               if (!(error instanceof AccountPasskeyPrfUnavailableError)) throw error;
               const shouldSaveLoginOnly = await confirmSaveLoginOnlyAccountPasskey();
@@ -414,7 +414,7 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
         const keySet = await buildAccountPasskeyPrfKeySetFromPrfKey(assertion.prfKey, {
           symEncKey: session.symEncKey,
           symMacKey: session.symMacKey,
-        });
+        }, options.disableLegacyRsa);
         await enableAccountPasskeyDirectUnlockApi(authedFetch, {
           token: assertion.token,
           deviceResponse: assertion.deviceResponse,

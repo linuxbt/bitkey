@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
-import { Clipboard, KeyRound, RefreshCw, ShieldCheck, ShieldOff, Trash2 } from 'lucide-preact';
+import { Clipboard, KeyRound, QrCode, RefreshCw, ShieldCheck, ShieldOff, Trash2 } from 'lucide-preact';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import qrcode from 'qrcode-generator';
 import type { AccountPasskeyCredential, Profile, TwoFactorPasskeyCredential, TwoFactorPasskeySettings, YubiKeyOtpSettings } from '@/lib/types';
 import { AVAILABLE_LOCALES, getLocale, setLocale, t, type Locale } from '@/lib/i18n';
 import KdfSettings from '@/components/KdfSettings';
 import ConfirmDialog from '@/components/ConfirmDialog';
+import SecretInput from '@/components/SecretInput';
 import { isOfflineUnlockEnabled, setOfflineUnlockEnabled } from '@/lib/offline-auth';
 
 interface SettingsPageProps {
@@ -141,6 +142,7 @@ export default function SettingsPage(props: SettingsPageProps) {
   const [rotateApiKeyConfirmOpen, setRotateApiKeyConfirmOpen] = useState(false);
   const [apiKeyDialogOpen, setApiKeyDialogOpen] = useState(false);
   const [totpManageDialogOpen, setTotpManageDialogOpen] = useState(false);
+  const [showTotpQr, setShowTotpQr] = useState(false);
   const [yubiKeyDialogOpen, setYubiKeyDialogOpen] = useState(false);
   const [yubiKeyMasterPassword, setYubiKeyMasterPassword] = useState('');
   const [yubiKeyEnabled, setYubiKeyEnabled] = useState(props.yubikeyEnabled || !!props.profile.yubikeyEnabled);
@@ -332,6 +334,8 @@ export default function SettingsPage(props: SettingsPageProps) {
 
   function closeTotpManageDialog(): void {
     setTotpManageDialogOpen(false);
+    setShowTotpQr(false);
+    setToken('');
     setTotpManagePassword('');
   }
 
@@ -906,13 +910,16 @@ export default function SettingsPage(props: SettingsPageProps) {
         <div className="totp-manage-dialog-body">
           <div className="totp-grid">
             <div className="totp-qr">
-              <img src={qrDataUrl} alt="TOTP QR" />
+              {showTotpQr && <img src={qrDataUrl} alt="TOTP QR" />}
+              <button type="button" className="btn btn-secondary small" aria-expanded={showTotpQr} onClick={() => setShowTotpQr(!showTotpQr)}>
+                <QrCode size={16} /> {showTotpQr ? t('txt_hide') : t('txt_reveal')} QR
+              </button>
             </div>
             <div>
               <label className="field">
                 <span>{t('txt_authenticator_key')}</span>
                 <div className="totp-secret-input-wrap">
-                  <input className="input totp-secret-input" value={secret} disabled={totpLocked} onInput={(e) => setSecret((e.currentTarget as HTMLInputElement).value.toUpperCase())} />
+                  <input className="input totp-secret-input" type="password" autoComplete="off" value={secret} disabled={totpLocked} onInput={(e) => setSecret((e.currentTarget as HTMLInputElement).value.toUpperCase())} />
                   <div className="totp-secret-actions">
                     <button
                       type="button"
@@ -941,7 +948,7 @@ export default function SettingsPage(props: SettingsPageProps) {
               </label>
               <label className="field">
                 <span>{t('txt_verification_code')}</span>
-                <input className="input" value={token} disabled={totpLocked} onInput={(e) => setToken((e.currentTarget as HTMLInputElement).value)} />
+                <input className="input" type="password" inputMode="numeric" autoComplete="one-time-code" value={token} disabled={totpLocked} onInput={(e) => setToken((e.currentTarget as HTMLInputElement).value)} />
               </label>
               <div className="actions">
                 {totpLocked ? (
@@ -1039,7 +1046,7 @@ export default function SettingsPage(props: SettingsPageProps) {
                     </label>
                     <label className="field">
                       <span>Secret key</span>
-                      <input className="input" value={yubiKeyYubicoSecretKey} onInput={(e) => setYubiKeyYubicoSecretKey((e.currentTarget as HTMLInputElement).value)} />
+                      <SecretInput value={yubiKeyYubicoSecretKey} onInput={(e) => setYubiKeyYubicoSecretKey(e.currentTarget.value)} />
                     </label>
                     <label className="field">
                       <span>{t('txt_otp_from_yubikey')}</span>
@@ -1208,7 +1215,7 @@ export default function SettingsPage(props: SettingsPageProps) {
         hideCancel
         closeButton
         onConfirm={() => {}}
-        onCancel={() => setRecoveryCodeDialogOpen(false)}
+        onCancel={() => { setRecoveryCodeDialogOpen(false); setRecoveryCode(''); }}
         afterActions={(
           <button
             type="button"
@@ -1223,7 +1230,9 @@ export default function SettingsPage(props: SettingsPageProps) {
           </button>
         )}
       >
-        <div className="two-step-recovery-code-dialog-value">{recoveryCode}</div>
+        <div className="two-step-recovery-code-dialog-value">
+          <SecretInput readOnly aria-label={t('txt_recovery_code')} value={recoveryCode} />
+        </div>
       </ConfirmDialog>
       <ConfirmDialog
         open={createPasskeyDialogOpen}
@@ -1284,14 +1293,16 @@ export default function SettingsPage(props: SettingsPageProps) {
           </div>
           {([
             [t('txt_client_id'), `user.${props.profile.id}`],
-            [t('txt_client_secret'), apiKey],
+            [t('txt_client_secret'), apiKey, true],
             [t('txt_scope'), 'api'],
             [t('txt_grant_type'), 'client_credentials'],
-          ] as [string, string][]).map(([label, value]) => (
+          ] as [string, string, boolean?][]).map(([label, value, sensitive]) => (
             <label key={label} className="field">
               <span>{label}</span>
               <div className="api-key-credential-row">
-                <input className="input" readOnly value={value} onFocus={(e) => (e.currentTarget as HTMLInputElement).select()} />
+                {sensitive ? <SecretInput readOnly value={value} onFocus={(e) => e.currentTarget.select()} /> : (
+                  <input className="input" readOnly value={value} onFocus={(e) => e.currentTarget.select()} />
+                )}
                 <button
                   type="button"
                   className="btn btn-secondary small"

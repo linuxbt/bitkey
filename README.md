@@ -37,6 +37,15 @@
 
 ## Version history
 
+### 2.1 - 2026-12-14
+
+**Upgrading from 2.0 preserves accounts. Keep the current D1 database, KV/R2 storage and permanent secrets.**
+
+- New Bitkey web passkey unlock stores a PRF-derived, authenticated XAES-256-GCM envelope for direct vault unlock. The standard RSA-wrapped fields remain for official-client compatibility, and existing RSA passkeys keep working by default.
+- Add the optional runtime text variable `DISABLE_LEGACY_RSA_KEY_EXCHANGE=1`. It rejects device/login approval key exchange and stops sending legacy RSA passkey unlock fields. New Bitkey PRF/XAES direct unlock and master-password login remain available. This switch does not remove RSA account-key fields required by the Bitwarden-compatible protocol or RSA wrapping used by portable backup-settings recovery.
+- The web vault masks login passwords, TOTP secrets, card numbers, security codes, identity numbers, bank details, PINs and passport and license numbers during creation and editing. SSH private keys and hidden custom fields retain multiline formatting. API secrets, Yubico secrets, recovery codes and TOTP QR codes are hidden by default in settings.
+- See the deployment guide for the optional RSA compatibility switch and the Cloudflare steps to require TLS 1.3 on a custom domain.
+
 ### Updates since 2.0 - 2026-12-14
 
 - **Settings → Domain Rules → Submit PR** now opens Bitkey's [custom domain rules](./src/static/global_domains.custom.json) for editing on GitHub. The web vault and issue templates now link to Bitkey's project resources.
@@ -197,6 +206,12 @@ Legacy plaintext `db.json` archives cannot be imported directly. Keep the origin
 Instance backups exclude Sends, devices, refresh sessions, API keys, push credentials and global Yubico credentials. **Replacement restore clears these existing records**, so preserve Sends separately. Restored outbound backup schedules require administrator reactivation. Backup destinations require HTTPS and cannot redirect. Restores check account and attachment quotas before writing files.
 
 The web vault requires fresh master-password proof to approve a login request or trust or delete a device. Third-party clients that omit the proof may have those operations rejected. Offline unlock is opt-in and its encrypted local copy remains subject to offline password guessing. Rate limits trust only `CF-Connecting-IP`. Other deployments must supply it through a trusted ingress that overwrites client input. Set `DISABLE_ICON_DOWNLOAD=1` to prevent third-party domain icon lookups. Both Wrangler configurations preserve dashboard text variables with `keep_vars = true`. Store sensitive values in Secrets.
+
+The optional runtime text variable `DISABLE_LEGACY_RSA_KEY_EXCHANGE=1` disables cross-device login approvals and legacy RSA passkey unlock. In this mode, new direct unlock credentials created in the web vault use only PRF/XAES wrapping. Existing wraps in D1 and past backups are retained. Users with older passkeys can sign in with their master password and enable direct unlock again in the web vault. Offline unlock settings are unchanged. Some features still use RSA. Hybrid ML-KEM key exchange is not implemented.
+
+## Require TLS 1.3
+
+Verify sign-in and sync on your Worker's custom domain. Under **SSL/TLS → Edge Certificates** in that zone, enable TLS 1.3 and set **Minimum TLS Version** to **TLS 1.3**. This affects all proxied hostnames in the zone and excludes older clients. Disable `workers.dev` and check any other production routes. See [section 5.5 of the deployment guide](./Bitkey-Beginners-Guide.md#55-require-tls-13-on-a-custom-domain).
 
 ## Instance quotas
 

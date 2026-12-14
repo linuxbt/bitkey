@@ -55,6 +55,7 @@ export default function RecoverTwoFactorPage(props: RecoverTwoFactorPageProps) {
             <span>{t('txt_recovery_code')}</span>
             <input
               className="input"
+              type="password"
               value={props.values.recoveryCode}
               autoComplete="one-time-code"
               onInput={(e) => props.onChange({ ...props.values, recoveryCode: (e.currentTarget as HTMLInputElement).value.toUpperCase() })}

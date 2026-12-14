@@ -64,13 +64,23 @@ test('COSE Encrypt0 XAES strings authenticate the key ID, payload and protected 
   await assert.rejects(decryptBw(`7.${bytesToBase64(header)}`, key.enc, key.kid), /headers/i);
 });
 
-test('passkey private key wrapping preserves the XAES user key and its ID', async () => {
+test('both passkey formats recover the XAES key and strict mode creates only direct wrapping', async () => {
   const key = createXaesKey();
   const user = { symEncKey: bytesToBase64(key.enc), symMacKey: bytesToBase64(key.kid) };
   const prf = crypto.getRandomValues(new Uint8Array(48));
   const option = await buildAccountPasskeyPrfKeySetFromPrfKey(prf, user);
-  assert.deepEqual(await unlockVaultKeyWithAccountPasskeyPrf(prf, option), user);
-  await assert.rejects(unlockVaultKeyWithAccountPasskeyPrf(new Uint8Array(48), option));
+  const legacy = { EncryptedUserKey: option.encryptedUserKey, EncryptedPrivateKey: option.encryptedPrivateKey };
+  assert.deepEqual(await unlockVaultKeyWithAccountPasskeyPrf(prf, legacy), user);
+  await assert.rejects(unlockVaultKeyWithAccountPasskeyPrf(new Uint8Array(48), legacy));
+  const strict = await buildAccountPasskeyPrfKeySetFromPrfKey(prf, user, true);
+  assert.deepEqual(Object.keys(strict), ['encryptedDirectUserKey']);
+  for (const keySet of [option, strict]) {
+    assert.match(keySet.encryptedDirectUserKey, /^7\./);
+    const direct = { BitkeyEncryptedUserKey: keySet.encryptedDirectUserKey };
+    assert.deepEqual(await unlockVaultKeyWithAccountPasskeyPrf(prf, direct), user);
+    await assert.rejects(unlockVaultKeyWithAccountPasskeyPrf(new Uint8Array(48), direct));
+  }
+  await assert.rejects(unlockVaultKeyWithAccountPasskeyPrf(prf, { ...legacy, BitkeyEncryptedUserKey: '7.AA==' }));
 });
 
 test('type 7 attachment payloads use COSE Encrypt0 and reject tampering', async () => {

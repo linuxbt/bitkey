@@ -10,6 +10,8 @@ export interface Env {
   HIDE_WEB_VAULT?: string;
   // Set to "1" to avoid sending vault website domains to icon providers.
   DISABLE_ICON_DOWNLOAD?: string;
+  // Set to "1" to reject RSA-based device approval and legacy RSA passkey unlock options.
+  DISABLE_LEGACY_RSA_KEY_EXCHANGE?: string;
   // Prefer R2 when available. Optional to support KV-only deployments.
   ATTACHMENTS?: R2Bucket;
   // Optional fallback for attachment/send file storage (no credit card required).
@@ -321,6 +323,7 @@ export interface AccountPasskeyCredential {
   encryptedUserKey: string | null;
   encryptedPublicKey: string | null;
   encryptedPrivateKey: string | null;
+  encryptedDirectUserKey: string | null;
   supportsPrf: boolean;
   createdAt: string;
   updatedAt: string;
@@ -510,8 +513,9 @@ export interface MasterPasswordUnlock {
 }
 
 export interface WebAuthnPrfDecryptionOption {
-  EncryptedPrivateKey: string;
-  EncryptedUserKey: string;
+  EncryptedPrivateKey?: string;
+  EncryptedUserKey?: string;
+  BitkeyEncryptedUserKey?: string;
   CredentialId: string;
   Transports: string[];
   Object?: string;

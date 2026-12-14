@@ -522,10 +522,12 @@ export interface AccountPasskeyCreationOptionsResponse {
 export interface AccountPasskeyPrfOption {
   EncryptedPrivateKey?: string;
   EncryptedUserKey?: string;
+  BitkeyEncryptedUserKey?: string;
   CredentialId?: string;
   Transports?: string[];
   encryptedPrivateKey?: string;
   encryptedUserKey?: string;
+  bitkeyEncryptedUserKey?: string;
   credentialId?: string;
   transports?: string[];
 }

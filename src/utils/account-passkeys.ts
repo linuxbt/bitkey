@@ -184,27 +184,37 @@ export function userHandleToUserId(userHandle: string | undefined): string | nul
   }
 }
 
-export function accountPasskeyPrfStatus(credential: Pick<AccountPasskeyCredential, 'supportsPrf' | 'encryptedUserKey' | 'encryptedPublicKey' | 'encryptedPrivateKey'>): AccountPasskeyPrfStatus {
+export function accountPasskeyPrfStatus(credential: AccountPasskeyCredential, allowLegacyRsa = true): AccountPasskeyPrfStatus {
   if (!credential.supportsPrf) return 2;
-  if (credential.encryptedUserKey && credential.encryptedPublicKey && credential.encryptedPrivateKey) return 0;
+  if (credential.encryptedDirectUserKey?.startsWith('7.') && isSerializedEncString(credential.encryptedDirectUserKey)) return 0;
+  if (allowLegacyRsa && credential.encryptedUserKey && credential.encryptedPublicKey && credential.encryptedPrivateKey) return 0;
   return 1;
 }
 
 export function buildWebAuthnPrfOption(
-  credential: AccountPasskeyCredential
+  credential: AccountPasskeyCredential,
+  allowLegacyRsa = true,
+  bitkeyWeb = false
 ): WebAuthnPrfDecryptionOption | null {
-  if (accountPasskeyPrfStatus(credential) !== 0) return null;
+  if (!credential.supportsPrf) return null;
+  const { encryptedDirectUserKey, encryptedUserKey, encryptedPrivateKey } = credential;
+  const direct = bitkeyWeb && encryptedDirectUserKey?.startsWith('7.') && isSerializedEncString(encryptedDirectUserKey);
+  const legacy = allowLegacyRsa && encryptedUserKey && encryptedPrivateKey && credential.encryptedPublicKey;
+  if (!direct && !legacy) return null;
   return {
-    EncryptedPrivateKey: credential.encryptedPrivateKey!,
-    EncryptedUserKey: credential.encryptedUserKey!,
+    ...(direct ? { BitkeyEncryptedUserKey: encryptedDirectUserKey } : {
+      EncryptedPrivateKey: encryptedPrivateKey!, EncryptedUserKey: encryptedUserKey!,
+    }),
     CredentialId: credential.credentialId,
     Transports: credential.transports || [],
     Object: 'webAuthnPrfDecryptionOption',
   };
 }
 
-export function accountPasskeyCredentialToResponse(credential: AccountPasskeyCredential): Record<string, unknown> {
-  const prfStatus = accountPasskeyPrfStatus(credential);
+export function accountPasskeyCredentialToResponse(credential: AccountPasskeyCredential, allowLegacyRsa = true): Record<string, unknown> {
+  const prfStatus = accountPasskeyPrfStatus(credential, allowLegacyRsa);
+  const publicKey = allowLegacyRsa ? credential.encryptedPublicKey : null;
+  const userKey = allowLegacyRsa ? credential.encryptedUserKey : null;
   return {
     Id: credential.id,
     id: credential.id,
@@ -212,10 +222,10 @@ export function accountPasskeyCredentialToResponse(credential: AccountPasskeyCre
     name: credential.name,
     PrfStatus: prfStatus,
     prfStatus,
-    EncryptedPublicKey: credential.encryptedPublicKey,
-    encryptedPublicKey: credential.encryptedPublicKey,
-    EncryptedUserKey: credential.encryptedUserKey,
-    encryptedUserKey: credential.encryptedUserKey,
+    EncryptedPublicKey: publicKey,
+    encryptedPublicKey: publicKey,
+    EncryptedUserKey: userKey,
+    encryptedUserKey: userKey,
     CreationDate: credential.createdAt,
     RevisionDate: credential.updatedAt,
     Object: 'webauthnCredential',

@@ -10,6 +10,7 @@ import {
 } from '../utils/user-decryption';
 import { buildDomainsResponse } from '../services/domain-rules';
 import { buildWebAuthnPrfOption } from '../utils/account-passkeys';
+import { isLegacyRsaKeyExchangeDisabled } from '../utils/crypto-policy';
 import { buildProfileResponse } from '../utils/profile-response';
 
 // CONTRACT:
@@ -66,12 +67,13 @@ export async function handleSync(request: Request, env: Env, userId: string): Pr
     storage.countAccountPasskeyCredentialsByUserId(userId, 'twoFactor'),
   ]);
   const hasTwoFactorPasskey = twoFactorPasskeyCount > 0;
+  const allowLegacyRsa = !isLegacyRsaKeyExchangeDisabled(env);
   const accountPasskeyCacheTag = accountPasskeys
     .map((credential) => [
       credential.id,
       credential.updatedAt,
       credential.supportsPrf ? '1' : '0',
-      credential.encryptedUserKey && credential.encryptedPublicKey && credential.encryptedPrivateKey ? '1' : '0',
+      allowLegacyRsa && credential.encryptedUserKey && credential.encryptedPublicKey && credential.encryptedPrivateKey ? 'rsa' : 'no-rsa',
     ].join(':'))
     .join(',');
   const cacheRequest = buildSyncCacheRequest(request, userId, revisionDate, accountPasskeyCacheTag, hasTwoFactorPasskey, excludeDomains, excludeSends, preserveRepairableUris);
@@ -88,7 +90,7 @@ export async function handleSync(request: Request, env: Env, userId: string): Pr
     excludeDomains ? Promise.resolve(null) : storage.getUserDomainSettings(userId),
   ]);
   const webAuthnPrfOptions = accountPasskeys
-    .map(buildWebAuthnPrfOption)
+    .map((credential) => buildWebAuthnPrfOption(credential, allowLegacyRsa))
     .filter((option): option is NonNullable<typeof option> => !!option);
   const userDecryptionOptions = buildUserDecryptionOptions(user, webAuthnPrfOptions[0] || null);
   const validFolderIds = new Set(folders.map((folder) => folder.id));

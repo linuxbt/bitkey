@@ -53,6 +53,27 @@ const backupSettings = () => ({ destinations: [{
     lastUploadedFileName: null, lastUploadedSizeBytes: null, lastUploadedDestination: null },
 }] });
 
+test('2.0 passkey rows survive schema upgrade and direct unlock survives backup restore', async ctx => {
+  const { env, sqlite, storage } = await fixture(ctx);
+  sqlite.exec(`ALTER TABLE webauthn_credentials DROP COLUMN encrypted_direct_user_key;
+    INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
+    VALUES ('user','user@example.test','test','7.AA==','7.AA==',1,6,32,4,'stamp','admin','now','now');
+    INSERT INTO webauthn_credentials (id,user_id,name,public_key,credential_id,encrypted_user_key,supports_prf,created_at,updated_at)
+    VALUES ('id','user','name','public','credential','4.legacy',1,'now','now')`);
+  await ensureStorageSchema(env.DB);
+  const read = () => storage.getAccountPasskeyCredentialByCredentialId('credential');
+  const old = await read();
+  assert.equal(old?.encryptedUserKey, '4.legacy');
+  assert.equal(old?.encryptedDirectUserKey, null);
+  assert.ok(await storage.updateAccountPasskeyEncryption('user', 'credential', null, null, null, '7.AA=='));
+  const archive = await buildBackupArchive(env, new Date(), { includeAttachments: false });
+  sqlite.exec('DELETE FROM webauthn_credentials');
+  await importBackupArchiveBytes(archive.bytes, env, 'user', true);
+  const restored = await read();
+  assert.equal(restored?.encryptedDirectUserKey, '7.AA==');
+  assert.equal(restored?.encryptedUserKey, null);
+});
+
 test('only restored backup schedules are disabled, including current-instance encrypted settings', async (ctx) => {
   const { env } = await fixture(ctx);
   const plain = JSON.stringify(backupSettings());

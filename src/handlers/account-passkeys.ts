@@ -28,6 +28,7 @@ import {
   userIdToWebAuthnUserId,
   verifyAccountPasskeyToken,
 } from '../utils/account-passkeys';
+import { isLegacyRsaKeyExchangeDisabled } from '../utils/crypto-policy';
 import { auditRequestMetadata, safeWriteAuditEvent } from '../services/audit-events';
 import { createRecoveryCode } from '../utils/recovery-code';
 
@@ -79,10 +80,6 @@ function passkeySetupStageMessage(stage: string): string {
   return 'preparing passkey setup';
 }
 
-function hasCompletePrfKeySet(body: Record<string, any>): boolean {
-  return !!(body.encryptedUserKey && body.encryptedPublicKey && body.encryptedPrivateKey);
-}
-
 function twoFactorWebAuthnResponse(credentials: AccountPasskeyCredential[]): Record<string, unknown> {
   return {
     Enabled: credentials.length > 0,
@@ -120,21 +117,21 @@ function readAuthenticationChallenge(response: ReturnType<typeof normalizeAuthen
   return String(clientData?.challenge || '').trim() || null;
 }
 
-function readPrfKeySet(body: Record<string, any>): {
-  encryptedUserKey: string | null;
-  encryptedPublicKey: string | null;
-  encryptedPrivateKey: string | null;
-} {
-  if (!hasCompletePrfKeySet(body)) {
-    return { encryptedUserKey: null, encryptedPublicKey: null, encryptedPrivateKey: null };
+function readPrfKeySet(body: Record<string, any>, env: Env) {
+  const encryptedDirectUserKey = body.encryptedDirectUserKey ?? null;
+  if (encryptedDirectUserKey !== null && (typeof encryptedDirectUserKey !== 'string' ||
+      !encryptedDirectUserKey.startsWith('7.') || !isSerializedEncString(encryptedDirectUserKey))) {
+    throw new Error('Invalid direct encrypted user key');
   }
-  const encryptedUserKey = String(body.encryptedUserKey).trim();
-  const encryptedPublicKey = String(body.encryptedPublicKey).trim();
-  const encryptedPrivateKey = String(body.encryptedPrivateKey).trim();
-  if (!isSerializedEncString(encryptedUserKey) || !isSerializedEncString(encryptedPublicKey) || !isSerializedEncString(encryptedPrivateKey)) {
+  const encryptedUserKey = String(body.encryptedUserKey || '').trim() || null;
+  const encryptedPublicKey = String(body.encryptedPublicKey || '').trim() || null;
+  const encryptedPrivateKey = String(body.encryptedPrivateKey || '').trim() || null;
+  if ((encryptedUserKey || encryptedPublicKey || encryptedPrivateKey) &&
+      (isLegacyRsaKeyExchangeDisabled(env) || !isSerializedEncString(encryptedUserKey) ||
+       !isSerializedEncString(encryptedPublicKey) || !isSerializedEncString(encryptedPrivateKey))) {
     throw new Error('Invalid encrypted key set');
   }
-  return { encryptedUserKey, encryptedPublicKey, encryptedPrivateKey };
+  return { encryptedUserKey, encryptedPublicKey, encryptedPrivateKey, encryptedDirectUserKey };
 }
 
 async function saveChallenge(
@@ -257,9 +254,11 @@ export async function assertAccountPasskeyCredential(
 export async function handleGetAccountPasskeyCredentials(request: Request, env: Env, userId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const credentials = await storage.getAccountPasskeyCredentialsByUserId(userId);
+  const allowLegacyRsa = !isLegacyRsaKeyExchangeDisabled(env);
+  const data = credentials.map(credential => accountPasskeyCredentialToResponse(credential, allowLegacyRsa));
   return jsonResponse({
-    data: credentials.map(accountPasskeyCredentialToResponse),
-    Data: credentials.map(accountPasskeyCredentialToResponse),
+    data,
+    Data: data,
     object: 'list',
     Object: 'list',
     continuationToken: null,
@@ -462,6 +461,7 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
     encryptedUserKey: null,
     encryptedPublicKey: null,
     encryptedPrivateKey: null,
+    encryptedDirectUserKey: null,
     supportsPrf: false,
     createdAt: now,
     updatedAt: now,
@@ -585,7 +585,7 @@ export async function handleGetAccountPasskeyAttestationOptions(request: Request
       userId,
       rpId,
     });
-    return jsonResponse({ options, token, object: 'webauthnCredentialCreateOptions', Object: 'webauthnCredentialCreateOptions' });
+    return jsonResponse({ options, token, disableLegacyRsa: isLegacyRsaKeyExchangeDisabled(env), object: 'webauthnCredentialCreateOptions', Object: 'webauthnCredentialCreateOptions' });
   } catch (error) {
     logAccountPasskeyHandlerError(stage, error, { userId });
     return errorResponse(`Passkey setup failed while ${passkeySetupStageMessage(stage)}`, 500);
@@ -625,7 +625,7 @@ export async function handleGetAccountPasskeyUpdateAssertionOptions(request: Req
     userId,
     rpId,
   });
-  return jsonResponse({ options, token, object: 'webAuthnLoginAssertionOptions', Object: 'webAuthnLoginAssertionOptions' });
+  return jsonResponse({ options, token, disableLegacyRsa: isLegacyRsaKeyExchangeDisabled(env), object: 'webAuthnLoginAssertionOptions', Object: 'webAuthnLoginAssertionOptions' });
 }
 
 export async function handleCreateAccountPasskeyCredential(request: Request, env: Env, userId: string): Promise<Response> {
@@ -651,7 +651,7 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
 
   let prfKeySet: ReturnType<typeof readPrfKeySet>;
   try {
-    prfKeySet = readPrfKeySet(body);
+    prfKeySet = readPrfKeySet(body, env);
   } catch {
     return errorResponse('Invalid encrypted passkey key set', 400);
   }
@@ -685,7 +685,7 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
   }
 
   const now = new Date().toISOString();
-  const supportsPrf = !!body.supportsPrf || hasCompletePrfKeySet(body);
+  const supportsPrf = !!(body.supportsPrf || prfKeySet.encryptedUserKey || prfKeySet.encryptedDirectUserKey);
   const transports = normalizeTransports(registrationResponse.response.transports);
   const credential: AccountPasskeyCredential = {
     id: generateUUID(),
@@ -701,6 +701,7 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
     encryptedUserKey: prfKeySet.encryptedUserKey,
     encryptedPublicKey: prfKeySet.encryptedPublicKey,
     encryptedPrivateKey: prfKeySet.encryptedPrivateKey,
+    encryptedDirectUserKey: prfKeySet.encryptedDirectUserKey,
     supportsPrf,
     createdAt: now,
     updatedAt: now,
@@ -720,7 +721,7 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
     },
   });
 
-  return jsonResponse(accountPasskeyCredentialToResponse(credential));
+  return jsonResponse(accountPasskeyCredentialToResponse(credential, !isLegacyRsaKeyExchangeDisabled(env)));
 }
 
 export async function handleUpdateAccountPasskeyEncryption(request: Request, env: Env, userId: string): Promise<Response> {
@@ -729,11 +730,11 @@ export async function handleUpdateAccountPasskeyEncryption(request: Request, env
 
   let prfKeySet: ReturnType<typeof readPrfKeySet>;
   try {
-    prfKeySet = readPrfKeySet(body);
+    prfKeySet = readPrfKeySet(body, env);
   } catch {
     return errorResponse('Invalid encrypted passkey key set', 400);
   }
-  if (!prfKeySet.encryptedUserKey || !prfKeySet.encryptedPublicKey || !prfKeySet.encryptedPrivateKey) {
+  if (!prfKeySet.encryptedUserKey && !prfKeySet.encryptedDirectUserKey) {
     return errorResponse('Encrypted passkey key set is required', 400);
   }
 
@@ -755,7 +756,8 @@ export async function handleUpdateAccountPasskeyEncryption(request: Request, env
     assertion.credential.credentialId,
     prfKeySet.encryptedUserKey,
     prfKeySet.encryptedPublicKey,
-    prfKeySet.encryptedPrivateKey
+    prfKeySet.encryptedPrivateKey,
+    prfKeySet.encryptedDirectUserKey
   );
   if (!updated) return errorResponse('Passkey not found', 404);
 
@@ -794,6 +796,6 @@ export async function handleDeleteAccountPasskeyCredential(request: Request, env
   return jsonResponse({ success: true });
 }
 
-export function buildAccountPasskeyTokenUserDecryptionOption(credential: AccountPasskeyCredential) {
-  return buildWebAuthnPrfOption(credential);
+export function buildAccountPasskeyTokenUserDecryptionOption(credential: AccountPasskeyCredential, env: Env, bitkeyWeb: boolean) {
+  return buildWebAuthnPrfOption(credential, !isLegacyRsaKeyExchangeDisabled(env), bitkeyWeb);
 }

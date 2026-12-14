@@ -170,7 +170,7 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // Bump this whenever src/services/storage-schema.ts or migrations/0001_init.sql
 // changes. Existing D1 installs only rerun ensureStorageSchema() when this value
 // differs from config.schema.version.
-const STORAGE_SCHEMA_VERSION = '2026-12-14-trust-uploads-instance-quotas';
+const STORAGE_SCHEMA_VERSION = '2026-12-14-passkey-direct-unlock';
 const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'used_refresh_tokens', 'instance_file_usage'] as const;
 
 // D1-backed storage.
@@ -451,9 +451,10 @@ export class StorageService {
   async updateAccountPasskeyEncryption(
     userId: string,
     credentialId: string,
-    encryptedUserKey: string,
-    encryptedPublicKey: string,
-    encryptedPrivateKey: string,
+    encryptedUserKey: string | null,
+    encryptedPublicKey: string | null,
+    encryptedPrivateKey: string | null,
+    encryptedDirectUserKey: string | null,
     updatedAt: string = new Date().toISOString()
   ): Promise<boolean> {
     return updateStoredAccountPasskeyEncryption(
@@ -463,6 +464,7 @@ export class StorageService {
       encryptedUserKey,
       encryptedPublicKey,
       encryptedPrivateKey,
+      encryptedDirectUserKey,
       updatedAt
     );
   }

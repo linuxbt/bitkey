@@ -947,7 +947,7 @@ export async function listAccountPasskeys(authedFetch: AuthedFetch): Promise<Acc
 export async function getAccountPasskeyAttestationOptions(
   authedFetch: AuthedFetch,
   masterPasswordHash: string
-): Promise<{ options: unknown; token: string }> {
+): Promise<{ options: unknown; token: string; disableLegacyRsa: boolean }> {
   const resp = await authedFetch('/api/webauthn/attestation-options', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -957,16 +957,16 @@ export async function getAccountPasskeyAttestationOptions(
     const body = await parseJson<TokenError>(resp);
     throw new Error(translateServerError(body?.error_description || body?.error, t('txt_master_password_verify_failed')));
   }
-  const body = (await parseJson<{ options?: unknown; token?: string }>(resp)) || {};
+  const body = (await parseJson<{ options?: unknown; token?: string; disableLegacyRsa?: boolean }>(resp)) || {};
   if (!body.options || !body.token) throw new Error('Invalid passkey creation options');
-  return { options: body.options, token: body.token };
+  return { options: body.options, token: body.token, disableLegacyRsa: body.disableLegacyRsa === true };
 }
 
 export async function getAccountPasskeyUpdateAssertionOptions(
   authedFetch: AuthedFetch,
   masterPasswordHash: string,
   credentialId?: string
-): Promise<{ options: unknown; token: string }> {
+): Promise<{ options: unknown; token: string; disableLegacyRsa: boolean }> {
   const resp = await authedFetch('/api/webauthn/assertion-options', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -976,9 +976,9 @@ export async function getAccountPasskeyUpdateAssertionOptions(
     const body = await parseJson<TokenError>(resp);
     throw new Error(translateServerError(body?.error_description || body?.error, t('txt_master_password_verify_failed')));
   }
-  const body = (await parseJson<{ options?: unknown; token?: string }>(resp)) || {};
+  const body = (await parseJson<{ options?: unknown; token?: string; disableLegacyRsa?: boolean }>(resp)) || {};
   if (!body.options || !body.token) throw new Error('Invalid passkey assertion options');
-  return { options: body.options, token: body.token };
+  return { options: body.options, token: body.token, disableLegacyRsa: body.disableLegacyRsa === true };
 }
 
 export async function saveAccountPasskey(
@@ -1002,6 +1002,7 @@ export async function saveAccountPasskey(
       encryptedUserKey: payload.keySet?.encryptedUserKey,
       encryptedPublicKey: payload.keySet?.encryptedPublicKey,
       encryptedPrivateKey: payload.keySet?.encryptedPrivateKey,
+      encryptedDirectUserKey: payload.keySet?.encryptedDirectUserKey,
     }),
   });
   if (!resp.ok) {
@@ -1029,6 +1030,7 @@ export async function enableAccountPasskeyDirectUnlock(
       encryptedUserKey: payload.keySet.encryptedUserKey,
       encryptedPublicKey: payload.keySet.encryptedPublicKey,
       encryptedPrivateKey: payload.keySet.encryptedPrivateKey,
+      encryptedDirectUserKey: payload.keySet.encryptedDirectUserKey,
     }),
   });
   if (!resp.ok) {

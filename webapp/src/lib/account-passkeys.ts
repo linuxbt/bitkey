@@ -20,9 +20,10 @@ export interface PendingAccountPasskeyCredential {
 }
 
 export interface AccountPasskeyPrfKeySet {
-  encryptedUserKey: string;
-  encryptedPublicKey: string;
-  encryptedPrivateKey: string;
+  encryptedUserKey?: string;
+  encryptedPublicKey?: string;
+  encryptedPrivateKey?: string;
+  encryptedDirectUserKey: string;
 }
 
 export class AccountPasskeyPrfUnavailableError extends Error {
@@ -281,10 +282,11 @@ function parseRsaEncryptedUserKey(value: string): Uint8Array {
 
 export async function buildAccountPasskeyPrfKeySet(
   pending: PendingAccountPasskeyCredential,
-  userKey: { symEncKey: string; symMacKey: string }
+  userKey: { symEncKey: string; symMacKey: string },
+  disableLegacyRsa: boolean
 ): Promise<AccountPasskeyPrfKeySet> {
   if (pending.prfKey) {
-    return buildAccountPasskeyPrfKeySetFromPrfKey(pending.prfKey, userKey);
+    return buildAccountPasskeyPrfKeySetFromPrfKey(pending.prfKey, userKey, disableLegacyRsa);
   }
   const rawId = new Uint8Array(pending.deviceResponse.rawId);
   const assertionOptions: PublicKeyCredentialRequestOptions = {
@@ -302,16 +304,19 @@ export async function buildAccountPasskeyPrfKeySet(
   if (!prfResult) {
     throw new AccountPasskeyPrfUnavailableError();
   }
-  return buildAccountPasskeyPrfKeySetFromPrfKey(await prfOutputToKey(prfResult), userKey);
+  return buildAccountPasskeyPrfKeySetFromPrfKey(await prfOutputToKey(prfResult), userKey, disableLegacyRsa);
 }
 
 export async function buildAccountPasskeyPrfKeySetFromPrfKey(
   prfKey: Uint8Array,
-  userKey: { symEncKey: string; symMacKey: string }
+  userKey: { symEncKey: string; symMacKey: string },
+  disableLegacyRsa = false
 ): Promise<AccountPasskeyPrfKeySet> {
   const userEnc = base64ToBytes(userKey.symEncKey);
   const userKid = base64ToBytes(userKey.symMacKey);
   const userKeyBytes = encodeXaesKey(userEnc, userKid);
+  const encryptedDirectUserKey = await encryptBw(userKeyBytes, prfKey.slice(0, 32), prfKey.slice(32, 48), 'coseKey');
+  if (disableLegacyRsa) return { encryptedDirectUserKey };
 
   const pair = await crypto.subtle.generateKey(
     {
@@ -332,9 +337,11 @@ export async function buildAccountPasskeyPrfKeySetFromPrfKey(
   ));
 
   return {
+    // Keep the standard Bitwarden fields for official-client compatibility.
     encryptedUserKey: `4.${bytesToBase64(encryptedUserKeyBytes)}`,
     encryptedPublicKey: await encryptBw(publicKey, userEnc, userKid, 'spki'),
     encryptedPrivateKey: await encryptBw(privateKey, prfKey.slice(0, 32), prfKey.slice(32, 48), 'pkcs8'),
+    encryptedDirectUserKey,
   };
 }
 
@@ -344,7 +351,16 @@ export async function unlockVaultKeyWithAccountPasskeyPrf(
 ): Promise<{ symEncKey: string; symMacKey: string }> {
   const encryptedPrivateKey = option.EncryptedPrivateKey || option.encryptedPrivateKey || '';
   const encryptedUserKey = option.EncryptedUserKey || option.encryptedUserKey || '';
-  if (!encryptedPrivateKey || !encryptedUserKey) {
+  const encryptedDirectUserKey = option.BitkeyEncryptedUserKey || option.bitkeyEncryptedUserKey;
+  if (encryptedDirectUserKey) {
+    const userKeyBytes = await decryptBw(encryptedDirectUserKey, prfKey.slice(0, 32), prfKey.slice(32, 48), 'coseKey');
+    const userKey = parseXaesKey(userKeyBytes);
+    return {
+      symEncKey: bytesToBase64(userKey.enc),
+      symMacKey: bytesToBase64(userKey.kid),
+    };
+  }
+  if (!encryptedUserKey || !encryptedPrivateKey) {
     throw new Error(t('txt_passkey_cannot_unlock_vault'));
   }
   const privateKeyBytes = await decryptBw(encryptedPrivateKey, prfKey.slice(0, 32), prfKey.slice(32, 48), 'pkcs8');
