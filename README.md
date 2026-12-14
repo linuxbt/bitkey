@@ -49,6 +49,7 @@
 - The server verifies web and Bitwarden client trust separately. The upgrade invalidates all old remember tokens because the old records did not distinguish the two. **Before upgrading, make sure each team member has access to their second factor or recovery code.** They can opt in again at their next two-step login.
 - Signed and authenticated attachment uploads share a single-use D1 write permit for both KV and R2. D1 updates automatically. Existing and restored attachments stay intact. Finish uploads before deploying or start any unfinished uploads again afterward.
 - Added [instance quotas](#instance-quotas) shared across accounts on the same D1 database. Upgrades count existing files automatically and require no new Worker variables.
+- The web vault now encrypts the user ID, display name and role in offline unlock records with XAES-256-GCM. Startup removes the separate plaintext profile snapshot. Devices that opted in can still unlock offline. **The first successful unlock or sign-in in the updated web vault** upgrades an existing valid offline record to the encrypted format.
 
 ### 2.0 - 2026-12-14
 
@@ -178,6 +179,8 @@ These changes reduce identified risks; they do not guarantee zero vulnerabilitie
 Open **Account Settings → Master Password → Key derivation (KDF)** to adjust Argon2id parameters. Sync all devices first. Saving requires the current master password and signs out all devices. It rewraps the existing vault key without re-encrypting entries.
 
 Argon2id accepts 2–10 iterations, 16–256 MiB of memory and parallelism of 1–16. Consider your slowest device. For offline unlock, opt in on a trusted device, sign in again online and finish syncing. Use your master password to unlock cached items while disconnected. After signing out or clearing site data, sign in online again.
+
+The offline record and opt-in preference use a randomly salted account hash to avoid duplicating the email address. The lock screen still reads the email from the separate session record. The Argon2id parameters needed for offline unlock remain visible. Older records may contain plaintext profile details until migration succeeds. Disabling offline unlock removes the record and preference. Locking the vault preserves offline access.
 
 ## Security upgrade and backup compatibility
 

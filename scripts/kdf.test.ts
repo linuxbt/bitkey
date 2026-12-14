@@ -6,7 +6,7 @@ import { Decoder, Encoder } from 'cbor-x';
 import { deriveMasterKey } from '../webapp/src/lib/kdf';
 import { validateKdfConfig, type KdfConfig } from '../shared/kdf';
 import { deriveLoginHashLocally, changeKdf, changeMasterPassword, unlockVaultKey, registerAccount, loadSession, loginWithPassword, revokeCurrentSession, clearRememberTwoFactorToken } from '../webapp/src/lib/api/auth';
-import { performPasswordLogin, performUnlock, completePasskeyPasswordLogin } from '../webapp/src/lib/app-auth';
+import { performPasswordLogin, performUnlock, completePasskeyPasswordLogin, hydrateLockedSession } from '../webapp/src/lib/app-auth';
 import { saveOfflineUnlockRecord, unlockOfflineVault, setOfflineUnlockEnabled } from '../webapp/src/lib/offline-auth';
 import { base64ToBytes, bytesToBase64, calcTotpNow, createXaesKey, decryptBw, decryptLegacyStr, decryptStr, encryptLegacyBw, encryptStr, hkdfExpand, pbkdf2 } from '../webapp/src/lib/crypto';
 import { buildBitwardenCsvString, buildPasswordProtectedBitwardenJsonString, hasBitwardenCsvFormulaRisk } from '../webapp/src/lib/export-formats';
@@ -318,15 +318,21 @@ test('a disconnected browser can unlock a synced entry without requesting new to
   const f = await fixture(ctx);
   const entry = await encryptStr('synced password', f.sym.enc, f.sym.kid);
   const profile = { id: f.user.id, email, role: 'admin' as const, name: 'Admin', key: f.user.key, privateKey: null };
-  saveOfflineUnlockRecord({ email, profile, profileKey: f.user.key, ...argon });
+  await saveOfflineUnlockRecord({ email, profile, profileKey: f.user.key, ...argon }, {
+    symEncKey: bytesToBase64(f.sym.enc), symMacKey: bytesToBase64(f.sym.kid),
+  });
   const old = Object.getOwnPropertyDescriptor(navigator, 'onLine');
   Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
   ctx.after(() => { if (old) Object.defineProperty(navigator, 'onLine', old); else Reflect.deleteProperty(navigator, 'onLine'); });
   const fetch = ctx.mock.method(globalThis, 'fetch', async () => { throw new Error('Offline'); });
   const session = { email, authMode: 'web-cookie' as const };
-  assert.equal((await performUnlock(session, profile, 'wrong', 6)).kind, 'error');
-  const unlocked = await performUnlock(session, profile, password, 6);
+  const locked = await hydrateLockedSession(session);
+  assert.equal(locked.kind, 'ready');
+  assert.equal(locked.profile, null);
+  assert.equal((await performUnlock(session, null, 'wrong', 6)).kind, 'error');
+  const unlocked = await performUnlock(session, null, password, 6);
   assert.ok(unlocked.kind === 'success');
+  assert.deepEqual(unlocked.login.profile, profile);
   const keys = unlocked.login.session;
   assert.equal(await decryptStr(entry, base64ToBytes(keys.symEncKey!), base64ToBytes(keys.symMacKey!)), 'synced password');
   assert.equal(fetch.mock.callCount(), 0);

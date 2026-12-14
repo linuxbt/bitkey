@@ -1,141 +1,139 @@
+import { sha256 } from '@noble/hashes/sha2.js';
 import { deriveLoginHashLocally, unlockVaultKey, type PreloginKdfConfig } from '@/lib/api/auth';
+import { base64ToBytes, bytesToBase64, decryptStr, encryptStr, hkdf, parseLegacyBw, requireWebCrypto } from '@/lib/crypto';
 import type { Profile, SessionState, TokenSuccess } from '@/lib/types';
 import { validateKdfConfig } from '../../../shared/kdf';
 
+// Keep the storage slot so a successful upgrade replaces the old record in one write.
 const OFFLINE_UNLOCK_KEY = 'nodewarden.web.offline-unlock.v1';
 const OFFLINE_UNLOCK_OPT_IN_KEY = 'bitkey.offline-unlock.enabled';
+let writeGeneration = 0;
+
+type VaultKeys = { symEncKey: string; symMacKey: string };
+type OfflineProfile = Pick<Profile, 'id' | 'name' | 'role'>;
+type UnlockConfig = PreloginKdfConfig & { profileKey: string };
+type OfflineRecord = UnlockConfig & (
+  | { version: 1; email: string; profile: OfflineProfile }
+  | { version: 2; account: string; encryptedProfile: string }
+);
+
+function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+// A per-device matching tag, not a credential or a guarantee of anonymity.
+function accountTag(email: string, salt = bytesToBase64(requireWebCrypto().getRandomValues(new Uint8Array(16)))): string {
+  const digest = sha256(new TextEncoder().encode(`bitkey.offline.v2:${salt}:${normalizeEmail(email)}`));
+  return `v2.${salt}.${bytesToBase64(digest)}`;
+}
+
+function matchesAccount(value: string | null, email: string): boolean {
+  if (!value || !normalizeEmail(email)) return false;
+  if (value.includes('@')) return value === normalizeEmail(email);
+  const salt = value.split('.')[1];
+  return !!salt && value === accountTag(email, salt);
+}
 
 export function isOfflineUnlockEnabled(email: string): boolean {
-  try { return localStorage.getItem(OFFLINE_UNLOCK_OPT_IN_KEY) === normalizeEmail(email); } catch { return false; }
+  try { return matchesAccount(localStorage.getItem(OFFLINE_UNLOCK_OPT_IN_KEY), email); } catch { return false; }
 }
 
 export function setOfflineUnlockEnabled(email: string, enabled: boolean): void {
-  if (enabled && normalizeEmail(email)) localStorage.setItem(OFFLINE_UNLOCK_OPT_IN_KEY, normalizeEmail(email));
-  else { localStorage.removeItem(OFFLINE_UNLOCK_OPT_IN_KEY); clearOfflineUnlockRecord(); }
-}
-
-interface OfflineUnlockRecord extends PreloginKdfConfig {
-  version: 1;
-  email: string;
-  profile: Profile;
-  // This is the server-issued encrypted profile Key, not the master key or password.
-  profileKey: string;
-  savedAt: number;
-}
-
-function normalizeEmail(email: string | null | undefined): string {
-  return String(email || '').trim().toLowerCase();
-}
-
-function stripOfflineProfile(profile: Profile): Profile {
-  return {
-    id: String(profile.id || ''),
-    email: normalizeEmail(profile.email),
-    name: String(profile.name || ''),
-    role: profile.role === 'admin' ? 'admin' : 'user',
-    key: '',
-    privateKey: null,
-  };
-}
-
-function parseRecord(raw: string | null): OfflineUnlockRecord | null {
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as Partial<OfflineUnlockRecord>;
-    const email = normalizeEmail(parsed.email);
-    const profileKey = String(parsed.profileKey || '').trim();
-    const { kdfType, kdfIterations, kdfMemory, kdfParallelism } = parsed;
-    if (parsed.version !== 1 || !email || !profileKey || kdfType === undefined || kdfIterations === undefined ||
-        kdfMemory === undefined || kdfParallelism === undefined ||
-        validateKdfConfig({ kdfType, kdfIterations, kdfMemory, kdfParallelism })) return null;
-    const profile = parsed.profile && typeof parsed.profile === 'object'
-      ? stripOfflineProfile(parsed.profile as Profile)
-      : {
-          id: '',
-          email,
-          name: email,
-          key: '',
-          privateKey: null,
-          role: 'user' as const,
-        };
-    return {
-      version: 1,
-      email,
-      profile,
-      profileKey,
-      kdfIterations,
-      kdfType,
-      kdfMemory,
-      kdfParallelism,
-      savedAt: Number(parsed.savedAt || 0) || 0,
-    };
-  } catch {
-    return null;
+  if (enabled && normalizeEmail(email)) {
+    if (isOfflineUnlockEnabled(email)) return;
+    clearOfflineUnlockRecord();
+    localStorage.setItem(OFFLINE_UNLOCK_OPT_IN_KEY, accountTag(email));
+  } else {
+    localStorage.removeItem(OFFLINE_UNLOCK_OPT_IN_KEY);
+    clearOfflineUnlockRecord();
   }
 }
 
-function readRecord(): OfflineUnlockRecord | null {
+function offlineProfile(profile: OfflineProfile): OfflineProfile {
+  return { id: String(profile.id || ''), name: String(profile.name || ''), role: profile.role === 'admin' ? 'admin' : 'user' };
+}
+
+function unlockConfig(input: UnlockConfig): UnlockConfig {
+  const { profileKey, kdfType, kdfIterations, kdfMemory, kdfParallelism } = input;
+  if (typeof profileKey !== 'string' || validateKdfConfig(input)) throw new Error('Invalid offline unlock configuration');
+  parseLegacyBw(profileKey);
+  return { profileKey, kdfType, kdfIterations, kdfMemory, kdfParallelism };
+}
+
+function readRecord(email?: string | null): OfflineRecord | null {
   if (typeof localStorage === 'undefined') return null;
-  const record = parseRecord(localStorage.getItem(OFFLINE_UNLOCK_KEY));
-  if (record && !isOfflineUnlockEnabled(record.email)) { clearOfflineUnlockRecord(); return null; }
-  return record;
+  try {
+    const raw = localStorage.getItem(OFFLINE_UNLOCK_KEY);
+    if (!raw) return null;
+    const consent = localStorage.getItem(OFFLINE_UNLOCK_OPT_IN_KEY);
+    const record = JSON.parse(raw) as OfflineRecord;
+    const config = unlockConfig(record);
+    if (record.version === 2 && record.account === consent && consent?.startsWith('v2.') &&
+        typeof record.encryptedProfile === 'string' && record.encryptedProfile.startsWith('7.')) {
+      if (email && !matchesAccount(consent, email)) return null;
+      return { ...config, version: 2, account: consent, encryptedProfile: record.encryptedProfile };
+    }
+    if (record.version === 1 && consent && record.email === consent && consent.includes('@') && record.profile) {
+      if (email && normalizeEmail(email) !== consent) return null;
+      return { ...config, version: 1, email: consent, profile: offlineProfile(record.profile) };
+    }
+  } catch {
+    // Unreadable or invalid data must never enable offline unlock.
+  }
+  clearOfflineUnlockRecord();
+  return null;
 }
 
 export function hasOfflineUnlockRecord(email?: string | null): boolean {
-  const record = readRecord();
-  if (!record) return false;
-  const normalized = normalizeEmail(email);
-  return !normalized || record.email === normalized;
+  return !!readRecord(email);
 }
 
 export function getOfflineUnlockKdfIterations(email?: string | null): number | null {
-  const record = readRecord();
-  if (!record) return null;
-  const normalized = normalizeEmail(email);
-  if (normalized && record.email !== normalized) return null;
-  return record.kdfIterations;
+  return readRecord(email)?.kdfIterations ?? null;
 }
 
 export function getOfflineUnlockKdfConfig(email: string): PreloginKdfConfig | null {
-  const record = readRecord();
-  if (!record || record.email !== normalizeEmail(email)) return null;
+  const record = readRecord(email);
+  if (!record || !normalizeEmail(email)) return null;
   const { kdfType, kdfIterations, kdfMemory, kdfParallelism } = record;
   return { kdfType, kdfIterations, kdfMemory, kdfParallelism };
 }
 
-export function loadOfflineProfileSnapshot(email?: string | null): Profile | null {
-  const record = readRecord();
-  if (!record) return null;
-  const normalized = normalizeEmail(email);
-  if (normalized && record.email !== normalized) return null;
-  return stripOfflineProfile(record.profile);
+async function profileCipher(keys: VaultKeys, account: string, config: UnlockConfig) {
+  const { profileKey, kdfType, kdfIterations, kdfMemory, kdfParallelism } = config;
+  const context = JSON.stringify(['bitkey.offline.profile.v2', account, profileKey, kdfType, kdfIterations, kdfMemory, kdfParallelism]);
+  const material = await hkdf(base64ToBytes(keys.symEncKey), base64ToBytes(keys.symMacKey), context, 48);
+  return { enc: material.subarray(0, 32), kid: material.subarray(32) };
 }
 
-export function saveOfflineUnlockRecord(args: PreloginKdfConfig & {
-  email: string;
-  profile: Profile;
-  profileKey: string;
-}): void {
+export async function saveOfflineUnlockRecord(args: UnlockConfig & { email: string; profile: Profile }, keys: VaultKeys): Promise<void> {
   if (typeof localStorage === 'undefined') return;
-  const email = normalizeEmail(args.email || args.profile.email);
-  if (!isOfflineUnlockEnabled(email)) { clearOfflineUnlockRecord(); return; }
-  const profileKey = String(args.profileKey || '').trim();
-  if (!email || !profileKey || validateKdfConfig(args)) { clearOfflineUnlockRecord(); return; }
-  const record: OfflineUnlockRecord = {
-    version: 1,
-    email,
-    profile: stripOfflineProfile({ ...args.profile, email }),
-    profileKey,
-    kdfIterations: args.kdfIterations,
-    kdfType: args.kdfType,
-    kdfMemory: args.kdfMemory,
-    kdfParallelism: args.kdfParallelism,
-    savedAt: Date.now(),
-  };
-  localStorage.setItem(OFFLINE_UNLOCK_KEY, JSON.stringify(record));
+  const generation = ++writeGeneration;
+  try {
+    const consent = localStorage.getItem(OFFLINE_UNLOCK_OPT_IN_KEY);
+    if (!consent || !matchesAccount(consent, args.email) || normalizeEmail(args.profile.email) !== normalizeEmail(args.email)) {
+      clearOfflineUnlockRecord();
+      return;
+    }
+    const previous = localStorage.getItem(OFFLINE_UNLOCK_KEY);
+    const config = unlockConfig(args);
+    const account = consent.includes('@') ? accountTag(args.email) : consent;
+    const profile = offlineProfile(args.profile);
+    const { enc, kid } = await profileCipher(keys, account, config);
+    const encryptedProfile = await encryptStr(JSON.stringify(profile), enc, kid);
+    if (generation !== writeGeneration || consent !== localStorage.getItem(OFFLINE_UNLOCK_OPT_IN_KEY) ||
+        previous !== localStorage.getItem(OFFLINE_UNLOCK_KEY)) return;
+    const record: OfflineRecord = { version: 2, account, ...config, encryptedProfile };
+    localStorage.setItem(OFFLINE_UNLOCK_KEY, JSON.stringify(record));
+    if (account !== consent) localStorage.setItem(OFFLINE_UNLOCK_OPT_IN_KEY, account);
+  } catch {
+    // Offline caching is optional. Never fall back to a plaintext profile.
+    if (generation === writeGeneration) clearOfflineUnlockRecord();
+  }
 }
 
 export function clearOfflineUnlockRecord(): void {
+  writeGeneration++;
   try {
     localStorage.removeItem(OFFLINE_UNLOCK_KEY);
   } catch {
@@ -148,12 +146,9 @@ export async function unlockOfflineVault(
   profile: Profile | null,
   password: string
 ): Promise<{ session: SessionState; profile: Profile }> {
-  const record = readRecord();
-  const email = normalizeEmail(profile?.email || session.email);
-  if (!record || record.email !== email) {
-    throw new Error('Offline unlock is not available on this device.');
-  }
-  const derived = await deriveLoginHashLocally(record.email, password, record);
+  const kdf = getOfflineUnlockKdfConfig(session.email);
+  if (!kdf) throw new Error('Offline unlock is not available on this device.');
+  const derived = await deriveLoginHashLocally(session.email, password, kdf);
   return unlockOfflineVaultWithMasterKey(session, profile, derived.masterKey);
 }
 
@@ -162,24 +157,24 @@ export async function unlockOfflineVaultWithMasterKey(
   profile: Profile | null,
   masterKey: Uint8Array
 ): Promise<{ session: SessionState; profile: Profile }> {
-  const record = readRecord();
-  const email = normalizeEmail(profile?.email || session.email);
-  if (!record || record.email !== email) {
+  const email = normalizeEmail(session.email);
+  const record = readRecord(email);
+  if (!email || !record || (profile && normalizeEmail(profile.email) !== email)) {
     throw new Error('Offline unlock is not available on this device.');
   }
+  const generation = writeGeneration;
   const keys = await unlockVaultKey(record.profileKey, masterKey);
-  const { accessToken: _accessToken, refreshToken: _refreshToken, ...offlineSession } = session;
-  return {
-    session: {
-      ...offlineSession,
-      email: record.email,
-      ...keys,
-    },
-    profile: {
-      ...stripOfflineProfile(record.profile),
-      key: record.profileKey,
-    },
-  };
+  let details: OfflineProfile;
+  if (record.version === 2) {
+    const { enc, kid } = await profileCipher(keys, record.account, record);
+    details = offlineProfile(JSON.parse(await decryptStr(record.encryptedProfile, enc, kid)));
+  } else {
+    details = record.profile;
+  }
+  if (generation !== writeGeneration || !isOfflineUnlockEnabled(email)) throw new Error('Offline unlock cancelled');
+  const unlocked = { ...details, email, key: record.profileKey, privateKey: null };
+  if (record.version === 1) await saveOfflineUnlockRecord({ ...record, profile: unlocked }, keys);
+  return { session: { email, authMode: session.authMode, ...keys }, profile: unlocked };
 }
 
 export function kdfIterationsFromLogin(token: TokenSuccess, fallbackIterations: number): number {

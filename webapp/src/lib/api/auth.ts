@@ -29,7 +29,7 @@ import { recordNodeWardenReachable, recordNodeWardenUnreachable } from '../netwo
 import { parseJson, type AuthedFetch, type SessionSetter } from './shared';
 
 const SESSION_KEY = 'nodewarden.web.session.v4';
-const PROFILE_SNAPSHOT_KEY = 'nodewarden.web.profile-snapshot.v1';
+const LEGACY_PROFILE_SNAPSHOT_KEY = 'nodewarden.web.profile-snapshot.v1';
 const DEVICE_IDENTIFIER_KEY = 'nodewarden.web.device.identifier.v1';
 const LEGACY_TOTP_REMEMBER_TOKEN_KEY = 'nodewarden.web.totp.remember-token.v1';
 const DEVICE_TRUST_OPT_IN_KEY = 'bitkey.web.device-trust-opt-in.v1';
@@ -53,12 +53,7 @@ interface PersistedSessionState {
   authMode: 'token' | 'web-cookie';
 }
 
-interface PersistedProfileSnapshot {
-  id: string;
-  email: string;
-  name: string;
-  role: 'admin' | 'user';
-}
+let profileSnapshot: Profile | null = null;
 
 interface RefreshFailure {
   ok: false;
@@ -106,6 +101,7 @@ export function loadSession(): SessionState | null {
   try {
     // Discard the previous JS-readable token even when there is no saved session.
     localStorage.removeItem(LEGACY_TOTP_REMEMBER_TOKEN_KEY);
+    localStorage.removeItem(LEGACY_PROFILE_SNAPSHOT_KEY);
     const raw = localStorage.getItem(SESSION_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<SessionState> & Partial<PersistedSessionState>;
@@ -137,6 +133,7 @@ export function loadSession(): SessionState | null {
 
 export function saveSession(session: SessionState | null): void {
   if (!session) {
+    clearProfileSnapshot();
     localStorage.removeItem(SESSION_KEY);
     return;
   }
@@ -148,48 +145,25 @@ export function saveSession(session: SessionState | null): void {
 }
 
 export function loadProfileSnapshot(email?: string | null): Profile | null {
-  try {
-    const raw = localStorage.getItem(PROFILE_SNAPSHOT_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<Profile>;
-    if (!parsed?.email) return null;
-    if (email && parsed.email !== email) return null;
-    const snapshot = toPersistedProfileSnapshot(parsed as Profile);
-    localStorage.setItem(PROFILE_SNAPSHOT_KEY, JSON.stringify(snapshot));
-    return restoreProfileSnapshot(snapshot);
-  } catch {
-    return null;
-  }
+  if (!profileSnapshot || profileSnapshot.email !== email?.trim().toLowerCase()) return null;
+  return { ...profileSnapshot };
 }
 
 export function saveProfileSnapshot(profile: Profile | null): void {
   if (!profile) return;
-  const nextSnapshot = toPersistedProfileSnapshot(profile);
-  try {
-    const rawExisting = localStorage.getItem(PROFILE_SNAPSHOT_KEY);
-    if (rawExisting) {
-      const existing = toPersistedProfileSnapshot(JSON.parse(rawExisting) as Profile);
-      if (
-        existing
-        && existing.email === nextSnapshot.email
-        && existing.role === 'admin'
-        && nextSnapshot.role !== 'admin'
-      ) {
-        localStorage.setItem(PROFILE_SNAPSHOT_KEY, JSON.stringify({
-          ...nextSnapshot,
-          role: 'admin',
-        }));
-        return;
-      }
-    }
-  } catch {
-    // Fall back to writing the normalized snapshot below.
-  }
-  localStorage.setItem(PROFILE_SNAPSHOT_KEY, JSON.stringify(nextSnapshot));
+  // Across reloads the offline profile is available only after vault unlock.
+  profileSnapshot = {
+    id: String(profile.id || ''),
+    email: profile.email.trim().toLowerCase(),
+    name: String(profile.name || ''),
+    role: profile.role === 'admin' ? 'admin' : 'user',
+    key: '',
+    privateKey: null,
+  };
 }
 
 export function clearProfileSnapshot(): void {
-  localStorage.removeItem(PROFILE_SNAPSHOT_KEY);
+  profileSnapshot = null;
 }
 
 export function stripProfileSecrets(profile: Profile | null): Profile | null {
@@ -201,23 +175,6 @@ export function stripProfileSecrets(profile: Profile | null): Profile | null {
     role: profile.role === 'admin' ? 'admin' : 'user',
     masterPasswordHint: profile.masterPasswordHint ?? null,
     publicKey: profile.publicKey ?? null,
-    key: '',
-    privateKey: null,
-  };
-}
-
-function toPersistedProfileSnapshot(profile: Profile): PersistedProfileSnapshot {
-  return {
-    id: String(profile.id || ''),
-    email: String(profile.email || '').trim().toLowerCase(),
-    name: String(profile.name || ''),
-    role: profile.role === 'admin' ? 'admin' : 'user',
-  };
-}
-
-function restoreProfileSnapshot(snapshot: PersistedProfileSnapshot): Profile {
-  return {
-    ...snapshot,
     key: '',
     privateKey: null,
   };

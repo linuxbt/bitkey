@@ -24,7 +24,6 @@ import {
   getOfflineUnlockKdfConfig,
   hasOfflineUnlockRecord,
   kdfIterationsFromLogin,
-  loadOfflineProfileSnapshot,
   saveOfflineUnlockRecord,
   unlockOfflineVaultWithMasterKey,
 } from '@/lib/offline-auth';
@@ -417,7 +416,7 @@ export async function hydrateLockedSession(
     return {
       kind: 'ready',
       session,
-      profile: fallbackProfile || loadOfflineProfileSnapshot(session.email),
+      profile: fallbackProfile,
     };
   }
 
@@ -430,7 +429,7 @@ export async function hydrateLockedSession(
       return {
         kind: 'ready',
         session,
-        profile: fallbackProfile || loadOfflineProfileSnapshot(session.email),
+        profile: fallbackProfile,
       };
     }
     return {
@@ -495,7 +494,7 @@ export async function completeLogin(
       console.warn('Bitwarden account signature setup deferred until the next password login.');
     }
   }
-  saveOfflineUnlockRecord({
+  await saveOfflineUnlockRecord({
     email: normalizedEmail,
     profile,
     profileKey: profile.key,
@@ -503,7 +502,7 @@ export async function completeLogin(
     kdfType: token.Kdf ?? 1,
     kdfMemory: token.KdfMemory ?? null,
     kdfParallelism: token.KdfParallelism ?? null,
-  });
+  }, keys);
   return {
     session: { ...baseSession, ...keys },
     profile,
@@ -538,7 +537,7 @@ async function completeLoginWithVaultKeys(
     () => {}
   );
   const profile = buildTransientProfile(token, normalizedEmail, fallbackProfile);
-  saveOfflineUnlockRecord({
+  await saveOfflineUnlockRecord({
     email: normalizedEmail,
     profile,
     profileKey: profile.key,
@@ -546,7 +545,7 @@ async function completeLoginWithVaultKeys(
     kdfType: token.Kdf ?? 1,
     kdfMemory: token.KdfMemory ?? null,
     kdfParallelism: token.KdfParallelism ?? null,
-  });
+  }, keys);
   return {
     session: { ...baseSession, ...keys },
     profile,

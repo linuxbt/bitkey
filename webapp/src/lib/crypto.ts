@@ -200,8 +200,7 @@ export async function encryptLegacyBw(data: Uint8Array, encKey: Uint8Array, macK
   return `2.${bytesToBase64(iv)}|${bytesToBase64(cipher)}|${bytesToBase64(mac)}`;
 }
 
-export async function decryptLegacyBw(cipherString: string, encKey: Uint8Array, macKey: Uint8Array): Promise<Uint8Array> {
-  if (encKey.length !== 32 || macKey.length !== 32) throw new Error('Invalid legacy encryption key');
+export function parseLegacyBw(cipherString: string) {
   const match = /^2\.([A-Za-z0-9+/]+={0,2})\|([A-Za-z0-9+/]+={0,2})\|([A-Za-z0-9+/]+={0,2})$/.exec(cipherString);
   if (!match) throw new Error('Unsupported legacy encrypted string');
   const iv = base64ToBytes(match[1]);
@@ -210,6 +209,12 @@ export async function decryptLegacyBw(cipherString: string, encKey: Uint8Array, 
   if (iv.length !== 16 || !cipher.length || cipher.length % 16 !== 0 || mac.length !== 32) {
     throw new Error('Invalid legacy encrypted string');
   }
+  return { iv, cipher, mac };
+}
+
+export async function decryptLegacyBw(cipherString: string, encKey: Uint8Array, macKey: Uint8Array): Promise<Uint8Array> {
+  if (encKey.length !== 32 || macKey.length !== 32) throw new Error('Invalid legacy encryption key');
+  const { iv, cipher, mac } = parseLegacyBw(cipherString);
   const expected = await hmacSha256(macKey, concatBytes(iv, cipher));
   if (!constantTimeEqual(expected, mac)) throw new Error('MAC mismatch');
   return decryptAesCbc(cipher, encKey, iv);
