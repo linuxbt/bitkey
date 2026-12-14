@@ -240,6 +240,7 @@ export interface CipherPasswordHistoryEntry {
 export interface Cipher {
   id: string;
   type: number;
+  data?: string | null;
   folderId?: string | null;
   favorite?: boolean;
   reprompt?: number;

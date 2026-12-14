@@ -37,6 +37,12 @@
 
 ## Version history
 
+### 2.1 password-protected JSON imports and exports - 2026-12-15
+
+- Bitkey now derives the file key using Bitwarden's Argon2id salt handling and preserves leading and trailing spaces in the file password. The web vault can still open older Bitkey exports.
+- Fixed imports and sync for Bitwarden clients that encrypt the name inside the item. The web vault can read, edit and re-export these imported items. A rejected item no longer leaves newly created folders behind during validation.
+- **Using an older Bitkey file with an official client?** Export a fresh password-protected JSON file from the updated web vault. If you only have the old file, import it into an empty Bitkey vault first. Importing into the original vault can create duplicates. No database migration or key rotation is required.
+
 ### 2.1 deployment update - 2026-12-15
 
 Both `workers.dev` and Version URLs are disabled by default. **If you rely on `workers.dev`, verify a custom domain before updating or keep `workers_dev = true` in your deployment.** See [Worker URLs](#worker-urls).
@@ -253,7 +259,7 @@ Creating file metadata reserves capacity and deleting it releases capacity. Upgr
 | Bitkey web vault | Sign in and open the vault | Self-hosted instance |
 | Bitwarden Chrome extension | Sign in | Self-hosted instance |
 | Bitwarden Firefox extension | Sign in | Self-hosted instance |
-| Bitwarden CLI `2026.11.2` | Sign in, sync, decrypt and read a test item for both new and upgraded accounts | Local integration test |
+| Bitwarden CLI `2026.11.2` | Sign in, sync and read a test item on new and upgraded accounts. On a new account, import the CLI's own password-protected JSON, exchange files in both directions with the web vault and verify the synced login | Local integration test |
 
 Select **Self-hosted** and enter your Bitkey HTTPS root URL. For an existing 2.0 account missing signatures, sign in to the updated web vault in a private window with your email and master password first. Unlocking an existing session skips signature setup. See [section 6.2 of the beginner guide](./Bitkey-Beginners-Guide.md#62-connect-an-official-bitwarden-client).
 

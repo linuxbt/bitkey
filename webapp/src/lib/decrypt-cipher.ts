@@ -1,4 +1,5 @@
 import { decryptStr, unwrapXaesKey } from './crypto';
+import { expandSealedCipher } from './cipher-blob';
 import { looksLikeCipherString } from './app-support';
 import type { Cipher } from './types';
 
@@ -66,15 +67,16 @@ export async function decryptSingleCipher(
   let itemEnc = userEnc;
   let itemMac = userMac;
   let usesItemKey = false;
-  if (cipher.key) {
-    try {
+  try {
+    if (cipher.name == null && cipher.data != null) cipher = await expandSealedCipher(cipher, userEnc, userMac);
+    if (cipher.key) {
       const itemKey = await unwrapXaesKey(cipher.key, userEnc, userMac);
       itemEnc = itemKey.enc;
       itemMac = itemKey.kid;
       usesItemKey = true;
-    } catch {
-      return { ...cipher, unresolved: true };
     }
+  } catch {
+    return { ...cipher, unresolved: true };
   }
 
   const canFallbackToUserKey = usesItemKey;

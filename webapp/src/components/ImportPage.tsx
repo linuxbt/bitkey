@@ -1,5 +1,4 @@
 ﻿import { useState } from 'preact/hooks';
-import { argon2idAsync } from '@noble/hashes/argon2.js';
 import { createPortal } from 'preact/compat';
 import { strFromU8, unzipSync, type UnzipFileInfo } from 'fflate';
 import { BlobReader, ZipReader, configure as configureZipJs } from '@zip.js/zip.js';
@@ -8,6 +7,7 @@ import ConfirmDialog, { useDialogLifecycle } from '@/components/ConfirmDialog';
 import type { CiphersImportPayload } from '@/lib/api/vault';
 import {
   type EncryptedJsonMode,
+  derivePasswordProtectedKey,
   EXPORT_FORMATS,
   type ExportFormatId,
   type ExportRequest,
@@ -21,8 +21,7 @@ import {
   normalizeBitwardenEncryptedAccountImport,
   normalizeBitwardenImport,
 } from '@/lib/import-formats-bitwarden';
-import { base64ToBytes, decryptLegacyStr, decryptStr, hkdfExpand, pbkdf2 } from '@/lib/crypto';
-import { validatePasswordProtectedFileKdfConfig } from '@shared/kdf';
+import { base64ToBytes, decryptLegacyStr, decryptStr, parseLegacyBw } from '@/lib/crypto';
 import { t } from '@/lib/i18n';
 import type { Folder } from '@/lib/types';
 
@@ -113,63 +112,50 @@ function isPasswordProtectedExport(value: unknown): value is BitwardenPasswordPr
 
 export async function derivePasswordProtectedFileKey(
   parsed: BitwardenPasswordProtectedInput,
-  password: string
+  password: string,
+  legacyBitkey = false
 ): Promise<{ enc: Uint8Array; mac: Uint8Array }> {
-  const salt = String(parsed.salt || '').trim();
-  const iterations = Number(parsed.kdfIterations || 0);
-  const kdfType = Number(parsed.kdfType);
-  const validationError = validatePasswordProtectedFileKdfConfig({ kdfType, kdfIterations: iterations,
-    kdfMemory: parsed.kdfMemory == null ? null : Number(parsed.kdfMemory),
-    kdfParallelism: parsed.kdfParallelism == null ? null : Number(parsed.kdfParallelism) });
-  if (validationError) throw new Error(validationError);
-  if (!salt || !Number.isFinite(iterations) || iterations <= 0) {
+  if (typeof parsed.salt !== 'string' || !parsed.salt.trim()) {
     throw new Error(t('txt_import_invalid_password_protected_file'));
   }
-
-  let keyMaterial: Uint8Array;
-  if (kdfType === 0) {
-    keyMaterial = await pbkdf2(password, salt, iterations, 32);
-  } else if (kdfType === 1) {
-    const memoryMiB = Number(parsed.kdfMemory || 0);
-    const parallelism = Number(parsed.kdfParallelism || 0);
-    const memoryKiB = memoryMiB * 1024;
-    const maxmem = memoryKiB * 1024 + 1024 * 1024;
-    keyMaterial = await argon2idAsync(new TextEncoder().encode(password), new TextEncoder().encode(salt), {
-      t: iterations,
-      m: memoryKiB,
-      p: parallelism,
-      dkLen: 32,
-      maxmem,
-      asyncTick: 10,
-    });
-  } else {
-    throw new Error(t('txt_unsupported_kdf_type', { type: String(kdfType) }));
-  }
-
-  const enc = await hkdfExpand(keyMaterial, 'enc', 32);
-  const mac = await hkdfExpand(keyMaterial, 'mac', 32);
-  return { enc, mac };
+  return derivePasswordProtectedKey({
+    kdfType: parsed.kdfType ?? -1,
+    kdfIterations: parsed.kdfIterations ?? 0,
+    kdfMemory: parsed.kdfMemory ?? null,
+    kdfParallelism: parsed.kdfParallelism ?? null,
+  }, password, parsed.salt, legacyBitkey);
 }
 
-async function decryptPasswordProtectedExport(parsed: BitwardenPasswordProtectedInput, password: string): Promise<unknown> {
-  if (!parsed.encKeyValidation_DO_NOT_EDIT || !parsed.data) {
+export async function decryptPasswordProtectedExport(parsed: BitwardenPasswordProtectedInput, password: string): Promise<unknown> {
+  const validation = parsed.encKeyValidation_DO_NOT_EDIT;
+  if (typeof validation !== 'string' || typeof parsed.data !== 'string' || !parsed.data.startsWith('2.')) {
     throw new Error(t('txt_import_invalid_password_protected_file'));
   }
-  const pass = String(password || '').trim();
-  if (!pass) {
+  if (!password.trim()) {
     throw new Error(t('txt_import_file_password_required'));
   }
-
-  const key = await derivePasswordProtectedFileKey(parsed, pass);
   try {
-    await decryptLegacyStr(parsed.encKeyValidation_DO_NOT_EDIT, key.enc, key.mac);
+    parseLegacyBw(validation);
   } catch {
-    throw new Error(t('txt_invalid_file_password'));
+    throw new Error(t('txt_import_invalid_password_protected_file'));
   }
-
-  const plainJson = await decryptLegacyStr(parsed.data, key.enc, key.mac);
+  let key = await derivePasswordProtectedFileKey(parsed, password);
   try {
-    return JSON.parse(plainJson);
+    await decryptLegacyStr(validation, key.enc, key.mac);
+  } catch {
+    // Older Bitkey exports trimmed the password and skipped the Argon2id salt hash.
+    if (parsed.kdfType !== 1 || !/^[A-Za-z0-9+/]{22}==$/.test(parsed.salt || '')) {
+      throw new Error(t('txt_invalid_file_password'));
+    }
+    key = await derivePasswordProtectedFileKey(parsed, password.trim(), true);
+    try {
+      await decryptLegacyStr(validation, key.enc, key.mac);
+    } catch {
+      throw new Error(t('txt_invalid_file_password'));
+    }
+  }
+  try {
+    return JSON.parse(await decryptLegacyStr(parsed.data, key.enc, key.mac));
   } catch {
     throw new Error(t('txt_import_decrypt_failed'));
   }
@@ -697,7 +683,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         format: exportFormat,
         allowCsvFormulas: allowCsvFormulas,
         encryptedJsonMode: exportNeedsMode ? encryptedJsonMode : undefined,
-        filePassword,
+        filePassword: (exportNeedsFilePassword ? exportPassword : undefined),
         zipPassword: exportIsZip ? zipPass : '',
         masterPassword,
       });

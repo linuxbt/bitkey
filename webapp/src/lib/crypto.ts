@@ -300,9 +300,10 @@ const coseEncoder = new Encoder({ useRecords: false, structuredClone: false, pac
 const coseDecoder = new Decoder({ mapsAsObjects: false });
 const COSE_XAES_256_GCM = -70010;
 const PADDED_TEXT = 'application/x.bitwarden.utf8-padded';
+const LEGACY_ITEM_KEY = 'application/x.bitwarden.legacy-key';
 const binaryTypes = { bytes: 42, coseKey: 101, pkcs8: 284, spki: 'application/x.bitwarden.spki-public-key' } as const;
 type BinaryType = keyof typeof binaryTypes;
-type ContentType = typeof PADDED_TEXT | typeof binaryTypes[BinaryType];
+type ContentType = typeof PADDED_TEXT | typeof LEGACY_ITEM_KEY | typeof binaryTypes[BinaryType];
 
 export interface XaesKeyParts {
   enc: Uint8Array;
@@ -359,7 +360,7 @@ function parseCoseEncrypt0(encoded: Uint8Array): CoseEncrypt0 {
   const contentType = protectedHeaders instanceof Map ? protectedHeaders.get(3) : null;
   if (!(protectedHeaders instanceof Map) || protectedHeaders.size !== 3 || cose[1].size !== 1 || protectedHeaders.get(1) !== COSE_XAES_256_GCM ||
       !(nonce instanceof Uint8Array) || nonce.length !== 24 || !(kid instanceof Uint8Array) || kid.length !== 16 ||
-      (contentType !== PADDED_TEXT && !Object.values(binaryTypes).includes(contentType)) || cose[2].length < 16) {
+      (contentType !== PADDED_TEXT && contentType !== LEGACY_ITEM_KEY && !Object.values(binaryTypes).includes(contentType)) || cose[2].length < 16) {
     throw new Error('Invalid COSE_Encrypt0 headers');
   }
   return { protectedHeaders: cose[0], nonce, ciphertext: cose[2], kid, contentType };
@@ -428,6 +429,44 @@ export async function decryptBwFileData(encrypted: Uint8Array, encKey: Uint8Arra
 
 export async function unwrapXaesKey(value: string, enc: Uint8Array, kid: Uint8Array): Promise<XaesKeyParts> {
   return parseXaesKey(await decryptBw(value, enc, kid, 'coseKey'), false);
+}
+
+function unpadBlobBytes(bytes: Uint8Array): Uint8Array {
+  const count = bytes[bytes.length - 1];
+  if (!count || count >= bytes.length || !bytes.subarray(-count).every(b => b === count)) throw new Error('Invalid blob padding');
+  return bytes.subarray(0, -count);
+}
+
+// Bitwarden wraps a one-use AES-GCM content key under the item key. Only the SDK's
+// authenticated type-2 wrapper uses a padded COSE key inside a legacy item key.
+export async function decryptVaultItemEnvelope(
+  key: string, wrappedCek: string, envelope: string, userEnc: Uint8Array, userKid: Uint8Array
+): Promise<Uint8Array> {
+  let encodedCek: Uint8Array;
+  if (wrappedCek.startsWith('2.')) {
+    const raw = await decryptCose(decodeCipherString(key), userEnc, userKid, LEGACY_ITEM_KEY);
+    if (raw.length !== 64) throw new Error('Invalid item key');
+    encodedCek = unpadBlobBytes(await decryptLegacyBw(wrappedCek, raw.subarray(0, 32), raw.subarray(32)));
+  } else {
+    const item = await unwrapXaesKey(key, userEnc, userKid);
+    encodedCek = await decryptBw(wrappedCek, item.enc, item.kid, 'coseKey');
+  }
+  const cek = coseDecoder.decode(encodedCek);
+  const box = coseDecoder.decode(base64ToBytes(envelope));
+  if (!(cek instanceof Map) || cek.get(1) !== 4 || cek.get(3) !== 3 || !Array.isArray(cek.get(4)) || !cek.get(4).includes(4) ||
+      !(cek.get(-1) instanceof Uint8Array) || cek.get(-1).length !== 32 || !(cek.get(2) instanceof Uint8Array) || cek.get(2).length !== 16 ||
+      !Array.isArray(box) || box.length !== 3 || !(box[0] instanceof Uint8Array) || !(box[1] instanceof Map) ||
+      box[1].size !== 1 || !(box[2] instanceof Uint8Array) || box[2].length < 16) throw new Error('Invalid vault item envelope');
+  const headers = coseDecoder.decode(box[0]);
+  const iv = box[1].get(5);
+  // The protected namespaces bind this envelope to DataEnvelope / VaultItem.
+  if (!(headers instanceof Map) || headers.size !== 5 || headers.get(1) !== 3 || headers.get(3) !== 'application/x.bitwarden.cbor-padded' ||
+      headers.get(-80002) !== 2 || headers.get(-80001) !== 1 || !(headers.get(4) instanceof Uint8Array) ||
+      !constantTimeEqual(headers.get(4), cek.get(2)) || !(iv instanceof Uint8Array) || iv.length !== 12) throw new Error('Invalid vault item headers');
+  const subtle = requireWebCrypto().subtle;
+  const aes = await subtle.importKey('raw', toBufferSource(cek.get(-1)), 'AES-GCM', false, ['decrypt']);
+  const plain = await subtle.decrypt({ name: 'AES-GCM', iv: toBufferSource(iv), additionalData: toBufferSource(coseAad(box[0])) }, aes, toBufferSource(box[2]));
+  return unpadBlobBytes(new Uint8Array(plain));
 }
 
 export async function decryptLegacyStr(cipherString: string, encKey: Uint8Array, macKey: Uint8Array): Promise<string> {

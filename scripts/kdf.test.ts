@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test, { type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
@@ -10,6 +11,7 @@ import { performPasswordLogin, performUnlock, completePasskeyPasswordLogin, hydr
 import { saveOfflineUnlockRecord, unlockOfflineVault, setOfflineUnlockEnabled } from '../webapp/src/lib/offline-auth';
 import { base64ToBytes, bytesToBase64, calcTotpNow, createXaesKey, decryptBw, decryptLegacyStr, decryptStr, encryptLegacyBw, encryptStr, hkdfExpand, pbkdf2 } from '../webapp/src/lib/crypto';
 import { buildBitwardenCsvString, buildPasswordProtectedBitwardenJsonString, hasBitwardenCsvFormulaRisk } from '../webapp/src/lib/export-formats';
+import { decryptPasswordProtectedExport } from '../webapp/src/components/ImportPage';
 import { handleChangeKdf, handleRegister } from '../src/handlers/accounts';
 import { issueSetupKey } from './admin-setup.cjs';
 import { handleAuthenticatedRoute } from '../src/router-authenticated';
@@ -61,8 +63,8 @@ test('password-protected exports reject invalid or excessive KDF parameters', as
   }
 });
 
-test('password-protected exports preserve valid PBKDF2 and Argon2id parameters and decrypt correctly', async () => {
-  // Export salts are base64 text directly; unlike account email salts they are not normalized or hashed.
+test('password-protected exports use Bitwarden file salts and preserve password whitespace', async () => {
+  const password = '  test file 密码  ';
   for (const kdf of [{ ...pbkdfFile, kdfIterations: 100000 }, argon]) {
     const plaintextJson = '{"items":[]}';
     const doc = JSON.parse(await buildPasswordProtectedBitwardenJsonString({ plaintextJson, password, kdf }));
@@ -72,12 +74,42 @@ test('password-protected exports preserve valid PBKDF2 and Argon2id parameters a
     const { argon2idAsync } = await import('@noble/hashes/argon2.js');
     const key = kdf.kdfType === 0
       ? await pbkdf2(password, doc.salt, doc.kdfIterations, 32)
-      : await argon2idAsync(new TextEncoder().encode(password), new TextEncoder().encode(doc.salt), {
+      : await argon2idAsync(new TextEncoder().encode(password), createHash('sha256').update(doc.salt).digest(), {
         t: doc.kdfIterations, m: doc.kdfMemory * 1024, p: doc.kdfParallelism, dkLen: 32,
       });
     assert.equal(base64ToBytes(doc.salt).length, 16);
     assert.equal(await decryptLegacyStr(doc.data, await hkdfExpand(key, 'enc', 32), await hkdfExpand(key, 'mac', 32)), plaintextJson);
+    assert.deepEqual(await decryptPasswordProtectedExport(doc, password), { items: [] });
   }
+});
+
+test('Bitwarden SDK encrypted JSON imports authenticate the validation string and the payload', async () => {
+  // Synthetic vector from PureCrypto.derive_kdf_material and symmetric_encrypt_string.
+  const doc = {
+    encrypted: true, passwordProtected: true, ...argon, salt: 'CRV9hUnIq2y0QUqOHKyuVA==',
+    encKeyValidation_DO_NOT_EDIT: '2.4v6tBoCMLRrurpg6FDeKZw==|NhhW3EoeGrTFQJYPRylksPeUCWrg3IqVq1u0Km1hEKjb52nLgtb58gOAShkNrbSb|fxC1aO0zpx7Mw2cT1mtyxfSb2nDOVE2bnMgOQIptauY=',
+    data: '2.hIKD+z2V85hvXtpk3HLlCQ==|cEtOOSzw24tDonDQyo9R3evGz4yjGWBPaqbB46Wou6l4PrI/OodJ8p15gAH3PZkL8SQS5GGGvnZEh7Bxp6PSlZjUxY4CE9ZzQD5CoWG0z5ZNCltUXNY8JH44NQFXVDwO|FB0N5tqompp0op2q08GXVWm120UvK5eRp6GiATjSHZk=',
+  } as const;
+  const pass = '  demo test  ';
+  assert.deepEqual(await decryptPasswordProtectedExport(doc, pass), { encrypted: false, items: [{ name: 'Example', type: 2, secureNote: { type: 0 } }] });
+  await assert.rejects(decryptPasswordProtectedExport(doc, pass.trim()));
+  await assert.rejects(decryptPasswordProtectedExport({ ...doc, data: doc.data.replace('2.h', '2.j') }, pass));
+  await assert.rejects(decryptPasswordProtectedExport({ ...doc, encKeyValidation_DO_NOT_EDIT: '0.invalid' }, pass));
+});
+
+test('older Bitkey Argon2id exports still require authenticated decryption with their original salt', async () => {
+  const salt = 'CRV9hUnIq2y0QUqOHKyuVA==';
+  const { argon2idAsync } = await import('@noble/hashes/argon2.js');
+  const material = await argon2idAsync(Buffer.from(password), Buffer.from(salt), { t: 2, m: 16384, p: 1, dkLen: 32 });
+  const enc = await hkdfExpand(material, 'enc', 32);
+  const mac = await hkdfExpand(material, 'mac', 32);
+  const doc = {
+    encrypted: true, passwordProtected: true, ...argon, salt,
+    encKeyValidation_DO_NOT_EDIT: await encryptLegacyBw(Buffer.from('validation'), enc, mac),
+    data: await encryptLegacyBw(Buffer.from('{"items":[]}'), enc, mac),
+  } as const;
+  assert.deepEqual(await decryptPasswordProtectedExport(doc, ` ${password} `), { items: [] });
+  await assert.rejects(decryptPasswordProtectedExport(doc, 'wrong'));
 });
 
 async function fixture(ctx: TestContext) {

@@ -2,7 +2,8 @@ import { argon2idAsync } from '@noble/hashes/argon2.js';
 import { strToU8, zipSync } from 'fflate';
 import { Uint8ArrayReader, Uint8ArrayWriter, ZipReader, ZipWriter, configure as configureZipJs } from '@zip.js/zip.js';
 import type { PreloginKdfConfig } from './api/auth';
-import { base64ToBytes, bytesToBase64, decryptStr, encryptLegacyBw, encryptStr, hkdfExpand, unwrapXaesKey, pbkdf2 } from './crypto';
+import { expandSealedCipher } from './cipher-blob';
+import { base64ToBytes, bytesToBase64, decryptStr, encryptLegacyBw, encryptStr, hkdfExpand, unwrapXaesKey, pbkdf2, requireWebCrypto } from './crypto';
 import { looksLikeCipherString as isCipherString } from './app-support';
 import { validatePasswordProtectedFileKdfConfig } from '../../../shared/kdf';
 import type { Cipher, Folder } from './types';
@@ -193,6 +194,7 @@ function mapCipherCommonMetadata(cipher: Cipher): Record<string, unknown> {
 
 function mapCipherEncrypted(cipher: Cipher): Record<string, unknown> {
   const out = mapCipherCommonMetadata(cipher);
+  if (cipher.name == null && cipher.data != null) return { ...out, name: null, key: cipher.key, data: cipher.data };
   out.name = cipher.name ?? null;
   out.notes = cipher.notes ?? null;
   out.key = cipher.key ?? null;
@@ -289,6 +291,7 @@ function mapCipherEncrypted(cipher: Cipher): Record<string, unknown> {
 }
 
 async function mapCipherPlain(cipher: Cipher, userEnc: Uint8Array, userMac: Uint8Array): Promise<Record<string, unknown>> {
+  if (cipher.name == null && cipher.data != null) cipher = await expandSealedCipher(cipher, userEnc, userMac);
   const keyParts = await getCipherKeyParts(cipher, userEnc, userMac);
   const out = mapCipherCommonMetadata(cipher);
 
@@ -605,7 +608,7 @@ export async function buildAccountEncryptedBitwardenJsonString(args: BuildEncryp
   return JSON.stringify(doc, null, 2);
 }
 
-async function derivePasswordProtectedKey(kdf: PreloginKdfConfig, password: string, saltB64: string): Promise<{ enc: Uint8Array; mac: Uint8Array }> {
+export async function derivePasswordProtectedKey(kdf: PreloginKdfConfig, password: string, saltB64: string, legacyBitkey = false): Promise<{ enc: Uint8Array; mac: Uint8Array }> {
   const validationError = validatePasswordProtectedFileKdfConfig(kdf);
   if (validationError) throw new Error(validationError);
   const iterations = kdf.kdfIterations;
@@ -616,7 +619,9 @@ async function derivePasswordProtectedKey(kdf: PreloginKdfConfig, password: stri
   if (kdfType === 1) {
     const memoryKiB = kdf.kdfMemory! * 1024;
     const maxmem = memoryKiB * 1024 + 1024 * 1024;
-    keyMaterial = await argon2idAsync(new TextEncoder().encode(password), saltTextBytes, {
+    // Bitwarden hashes the case-sensitive Base64 text for Argon2id only.
+    const salt = legacyBitkey ? saltTextBytes : new Uint8Array(await requireWebCrypto().subtle.digest('SHA-256', saltTextBytes));
+    keyMaterial = await argon2idAsync(new TextEncoder().encode(password), salt, {
       t: iterations,
       m: memoryKiB,
       p: kdf.kdfParallelism!,
@@ -636,8 +641,8 @@ async function derivePasswordProtectedKey(kdf: PreloginKdfConfig, password: stri
 }
 
 export async function buildPasswordProtectedBitwardenJsonString(args: PasswordProtectedArgs): Promise<string> {
-  const password = String(args.password || '').trim();
-  if (!password) throw new Error('File password is required');
+  const { password } = args;
+  if (!password?.trim()) throw new Error('File password is required');
 
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const saltB64 = bytesToBase64(salt);

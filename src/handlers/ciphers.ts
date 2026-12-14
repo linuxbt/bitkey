@@ -29,6 +29,7 @@ import { readActingDeviceIdentifier } from '../utils/device';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 import { readNullableFullUpdateField } from './cipher-full-update';
 import { parseBulkIds } from '../utils/bulk-ids';
+import { parseSealedCipherBlob } from '../../shared/cipher-blob';
 
 // CONTRACT:
 // Cipher JSON is the highest-risk Bitwarden compatibility surface. Preserve
@@ -781,7 +782,7 @@ function normalizePasswordHistoryForCompatibility(passwordHistory: any): Passwor
 }
 
 export function isCipherResponseSyncCompatible(cipher: CipherResponse): boolean {
-  return isValidEncString(cipher.name);
+  return isValidEncString(cipher.name) || (cipher.name == null && !!parseSealedCipherBlob(cipher.data, cipher.key));
 }
 
 // Convert internal cipher to API response format.
@@ -1124,6 +1125,10 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   cipher.folderId = normalizeOptionalId(readNullableFullUpdateField<string>(cipherData, ['folderId', 'FolderId']));
   cipher.notes = readNullableFullUpdateField<string>(cipherData, ['notes', 'Notes']);
   cipher.fields = readNullableFullUpdateField<Cipher['fields']>(cipherData, ['fields', 'Fields']);
+  // The SDK prefers data over individual fields. A full field-based save replaces the old blob.
+  if (cipherData.name != null && cipherData.data == null && parseSealedCipherBlob(existingCipher.data, existingCipher.key)) {
+    cipher.data = null;
+  }
   normalizeCipherForStorage(cipher);
   const compatibilityError = validateCipherEncryptedFieldsForCompatibility(cipher);
   if (compatibilityError) return errorResponse(compatibilityError, 400);

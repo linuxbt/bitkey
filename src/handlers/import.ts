@@ -6,6 +6,7 @@ import { errorResponse, jsonResponse } from '../utils/response';
 import { readActingDeviceIdentifier } from '../utils/device';
 import { generateUUID } from '../utils/uuid';
 import { LIMITS } from '../config/limits';
+import { parseSealedCipherBlob } from '../../shared/cipher-blob';
 import { normalizeCipherLoginForStorage, normalizeCipherSshKeyForCompatibility, validateCipherEncryptedFieldsForCompatibility } from './ciphers';
 
 // Bitwarden client import request format
@@ -162,18 +163,6 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     folderRows.push(folder);
   }
 
-  if (folderRows.length > 0) {
-    const folderStatements = folderRows.map(folder =>
-      env.DB
-        .prepare(
-          'INSERT INTO folders(id, user_id, name, created_at, updated_at) VALUES(?, ?, ?, ?, ?) ' +
-          'ON CONFLICT(id) DO UPDATE SET user_id=excluded.user_id, name=excluded.name, updated_at=excluded.updated_at'
-        )
-        .bind(folder.id, folder.userId, folder.name, folder.createdAt, folder.updatedAt)
-    );
-    await runBatchInChunks(env.DB, folderStatements, batchChunkSize);
-  }
-
   // Build cipher index -> folder id mapping from relationships
   const cipherFolderMap = new Map<number, string>();
   for (const rel of folderRelationships) {
@@ -205,6 +194,9 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     const fields = readAliasedImportProp<any[] | null>(c, ['fields', 'Fields']);
     const passwordHistory = readAliasedImportProp<any[] | null>(c, ['passwordHistory', 'PasswordHistory']);
     const key = readAliasedImportProp<string | null>(c, ['key', 'Key']);
+    if (c.name == null && !parseSealedCipherBlob(c.data, key)) {
+      return errorResponse(`Cipher ${i + 1}: Missing encrypted name or invalid sealed data.`, 400);
+    }
 
     const cipher: Cipher = {
       ...c,
@@ -212,7 +204,7 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       userId: userId,
       type: c.type as CipherType,
       folderId: folderId,
-      name: c.name ?? 'Untitled',
+      name: c.name ?? null,
       notes: c.notes ?? null,
       favorite: c.favorite ?? false,
       login: login ? {
@@ -289,6 +281,19 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
 
     cipherRows.push(cipher);
     cipherMapRows.push({ index: i, sourceId, id: cipher.id });
+  }
+
+  // Validate every item before creating folders so a rejected retry leaves no duplicate folders.
+  if (folderRows.length > 0) {
+    const folderStatements = folderRows.map(folder =>
+      env.DB
+        .prepare(
+          'INSERT INTO folders(id, user_id, name, created_at, updated_at) VALUES(?, ?, ?, ?, ?) ' +
+          'ON CONFLICT(id) DO UPDATE SET user_id=excluded.user_id, name=excluded.name, updated_at=excluded.updated_at'
+        )
+        .bind(folder.id, folder.userId, folder.name, folder.createdAt, folder.updatedAt)
+    );
+    await runBatchInChunks(env.DB, folderStatements, batchChunkSize);
   }
 
   if (cipherRows.length > 0) {
