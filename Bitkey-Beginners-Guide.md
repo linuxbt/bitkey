@@ -1,6 +1,6 @@
 # Bitkey Beginner's Deployment and User Guide
 
-> For linuxbt/bitkey 2.1, based on the repository configuration on December 14, 2026.
+> For linuxbt/bitkey 2.1, based on the repository configuration on December 15, 2026.
 > The default setup uses **Cloudflare Workers + D1 + KV**. R2 is optional.
 > Cloudflare dashboard labels can change. Use the English option names below to find the corresponding settings.
 
@@ -29,6 +29,8 @@ Personal and team deployments automatically use [instance quotas](./README.md#in
 Workers, D1, KV and R2 have their own quotas and billing rules. Check the official references in section 12 before choosing a plan. Imports, file transfers, backups and D1-backed rate limits all consume resources.
 
 ## 2. Prepare your accounts and records
+
+**Choose a URL before deployment.** Bitkey disables `workers.dev` and Version URLs by default. Add your own domain after the first deployment or enable `workers.dev` as described in [section 5.3](#53-choose-a-worker-url). If you currently rely on `workers.dev`, verify your custom domain before updating or keep `workers_dev = true` in the deployment.
 
 You need:
 
@@ -194,9 +196,28 @@ The deployment configuration defines the Durable Objects and static assets; do n
 
 If you already have data, make sure `DB` and file storage still point to those resources. Do not replace a populated database with an empty one to clear a deployment error.
 
-### 5.3 Register the administrator
+### 5.3 Choose a Worker URL
 
-1. Find the deployed HTTPS URL on the Worker's overview/domain page.
+Both Wrangler files use the following defaults. Without a custom domain or another route, a successful deployment has no public URL.
+
+```toml
+workers_dev = false
+preview_urls = false
+```
+
+**Use a custom domain** by opening **Settings → Domains & Routes → Add → Custom Domain** in your Worker and adding a hostname you manage. Wait for HTTPS to work. Leave both settings at `false`.
+
+**Use the default hostname** by enabling `workers.dev` on its own.
+
+1. In your own GitHub repository, open [wrangler.kv.toml](./wrangler.kv.toml) and select Edit. This is the file used by `npm run deploy`. For a direct `npx wrangler deploy`, edit [wrangler.toml](./wrangler.toml).
+2. Above `[build]`, change the existing `workers_dev = false` to `workers_dev = true`. Keep `preview_urls = false`. These are Wrangler settings. No Worker environment variables are needed.
+3. Commit to your production branch and wait for automatic deployment, or run `npm run deploy` locally. Under **Settings → Domains & Routes**, verify that `workers.dev` is enabled and open the listed HTTPS address. To switch to a custom domain later, verify the new URL first, then change `workers_dev` back to `false` and redeploy.
+
+**Version URLs** can be enabled on supported Workers by setting `preview_urls = true` and redeploying. Cloudflare does not generate Version URLs for Workers that implement Durable Objects, including the current Bitkey Worker. Preview builds under **Settings → Builds** have a separate setting.
+
+### 5.4 Register the administrator
+
+1. Open the HTTPS URL from section 5.3. If you just redeployed, use `ADMIN_SETUP_KEY` from the latest production deployment log. See section 5.1 to reissue an expired key.
 2. Open the registration form, enter your email and master password, then paste the key from the deployment log into `ADMIN_SETUP_KEY` and submit the form.
 3. Sign in, create a test vault entry, save it and open it again.
 
@@ -204,23 +225,11 @@ Before setup, only static assets, bootstrap data, registration and CORS prefligh
 
 Your master password unlocks the vault. It is separate from all three server secrets; remember it and keep recovery information securely.
 
-### 5.4 Add a custom domain if needed
-
-Under the Worker's **Settings > Domains & Routes**, add a **Custom Domain** in a domain you manage. Follow Cloudflare's prompts and use the working HTTPS address.
-
-The default `workers.dev` address may be unavailable on some networks. A custom domain can help, but it does not replace checking DNS, TLS and access rules.
-
 ### 5.5 Require TLS 1.3 on a custom domain
 
 1. Under **Settings → Domains & Routes → Add → Custom Domain**, bind a domain you control. Verify web and client sign-in and sync using its HTTPS root URL. Have your master password and second factor available. A domain change may require registering passkeys again and enabling offline unlock on the new origin.
 2. Open that site's **SSL/TLS → Edge Certificates** in Cloudflare. Turn on **TLS 1.3** and set **Minimum TLS Version** to **TLS 1.3**. The toggle alone still allows older versions. Zone-wide configuration is available on the Free plan and affects all proxied hostnames in that zone. Per-hostname settings require Advanced Certificate Manager and the hostname settings API.
-3. The Cloudflare-managed `workers.dev` zone has its own TLS settings. Once the custom domain works, disable `workers.dev` under **Settings → Domains & Routes**. Bitkey implements Durable Objects, so Cloudflare does not generate **Version URLs** (formerly Preview URLs) for this Worker. Disable them if your deployment variant offers them. Check additional production hostnames and routes. Disable unused ones and enforce the same minimum on the rest.
-4. Keep the following two settings at the top of the deployed Wrangler file, before `[build]`, and redeploy. `npm run deploy` uses `wrangler.kv.toml`. Skip this step if you still depend on the default address.
-
-```toml
-workers_dev = false
-preview_urls = false
-```
+3. Your zone's TLS minimum does not apply to `workers.dev`. Once the custom domain works, keep both settings in section 5.3 at `false`. If you enabled either one, restore the defaults and redeploy. Under **Settings → Domains & Routes**, disable unused production routes and enforce the same minimum on all remaining hostnames.
 
 On a device with TLS 1.3 support, replace the sample hostname with yours and check both versions in PowerShell.
 

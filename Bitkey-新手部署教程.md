@@ -1,6 +1,6 @@
 # Bitkey 新手部署与使用教程
 
-> 适用于 linuxbt/bitkey 2.1。按 2026 年 12 月 14 日的项目配置编写。
+> 适用于 linuxbt/bitkey 2.1。按 2026 年 12 月 15 日的项目配置编写。
 > 默认使用 **Cloudflare Workers + D1 + KV**，不需要为附件存储开通 R2。
 > Cloudflare 页面名称可能变化；请按本文中的英文选项名称寻找对应入口。
 
@@ -30,6 +30,8 @@ Bitkey 是可以自行部署的密码管理服务。网页密码库使用 Argon2
 KV 和 R2 都不是无限免费。KV 免费计划目前有每天 100,000 次读取、1,000 次写入和 1 GB 存储等额度；Workers、D1 也有各自额度。大量导入、附件或备份操作可能增加消耗。额度与价格以 Cloudflare 官方页面为准。
 
 ## 2. 部署前准备
+
+**先选好访问地址。** Bitkey 默认关闭 `workers.dev` 和版本预览地址。已有域名的用户可以在首次部署后绑定自定义域名。没有域名的用户可按[第 5.3 节](#53-设置访问地址)开启 `workers.dev`。如果现有实例只通过 `workers.dev` 访问，请在更新前确认新域名可用，或在本次部署中保留 `workers_dev = true`。
 
 准备好：
 
@@ -200,9 +202,28 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
 
 已有资源的情况下，确认绑定指向原来的资源。**不要为了消除错误而删除数据库或创建空数据库替换原数据库。**
 
-### 5.3 注册管理员
+### 5.3 设置访问地址
 
-1. 在 Worker 的 Overview 或 Domains 中找到 HTTPS 访问地址。
+两份 Wrangler 配置都默认关闭以下入口。没有自定义域名或其他路由时，即使显示部署成功，也没有公开访问地址。
+
+```toml
+workers_dev = false
+preview_urls = false
+```
+
+**使用自定义域名**。在 Worker 的 **Settings → Domains & Routes → Add → Custom Domain** 添加自己管理的域名，等待 HTTPS 生效。上面两项保持 `false` 即可。
+
+**使用默认域名**。没有自定义域名时，可按以下步骤单独开启 `workers.dev`。
+
+1. 在自己的 GitHub 仓库中打开 [wrangler.kv.toml](./wrangler.kv.toml)，点击编辑。`npm run deploy` 使用这份配置。如果用的是 `npx wrangler deploy`，则编辑 [wrangler.toml](./wrangler.toml)。
+2. 找到文件开头、`[build]` 之前的 `workers_dev = false`，改成 `workers_dev = true`。保留 `preview_urls = false`。这两项是 Wrangler 配置，无需添加 Worker 环境变量。
+3. 提交到生产分支，等待自动部署完成。本地部署时运行 `npm run deploy`。在 **Settings → Domains & Routes** 确认 `workers.dev` 已启用，打开列出的 HTTPS 地址。后续使用自定义域名时，确认新地址可用后把 `workers_dev` 改回 `false` 并重新部署。
+
+支持版本预览地址（Version URLs）的 Worker 可设置 `preview_urls = true` 并重新部署。当前 Bitkey 实现了 Durable Objects，Cloudflare 不为这类 Worker 生成版本地址。此项与 **Settings → Builds** 中的预览构建开关相互独立。
+
+### 5.4 注册管理员
+
+1. 使用第 5.3 节确认的 HTTPS 地址。若刚重新部署，请使用最新生产部署日志中的 `ADMIN_SETUP_KEY`。密钥过期后可按第 5.1 节重新签发。
 2. 打开网址，选择注册。
 3. 填写邮箱和主密码，在 `ADMIN_SETUP_KEY` 输入框中粘贴第 5.1 节日志中的临时密钥，完成注册。
 4. 登录后确认可以创建、保存、再次打开一个测试条目。
@@ -211,23 +232,11 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
 
 主密码用于解密保险库，请自己牢记。不要把“服务器密钥 JWT_SECRET”和“账户主密码”当成同一个东西。
 
-### 5.4 可选：绑定自己的域名
-
-在 Worker → Settings → Domains & Routes 添加 Custom Domain，按 Cloudflare 页面提示选择自己有权限管理的域名。
-
-使用生效后的 HTTPS 地址。默认 workers.dev 地址在部分网络环境可能访问不稳定；已经有域名的用户可优先使用自定义域名。
-
 ### 5.5 在自定义域名上强制 TLS 1.3
 
 1. 在 Worker 的 **Settings → Domains & Routes → Add → Custom Domain** 绑定自己的域名。先确认网页和客户端能用新 HTTPS 根地址登录、同步。换域名时备好主密码和两步验证方式。新域名可能需要重新注册 Passkey 并重新启用离线解锁。
 2. 打开 Cloudflare 中该域名所属的站点，进入 **SSL/TLS → Edge Certificates**。打开 **TLS 1.3**，并将 **Minimum TLS Version** 设为 **TLS 1.3**。单独打开 TLS 1.3 仍允许较旧的版本。免费版可按整个 Zone 设置，影响所有由 Cloudflare 代理的主机名。单独限制某个子域名需要 Advanced Certificate Manager 和主机名设置 API。
-3. `workers.dev` 由 Cloudflare 管理，不受你站点的最低版本设置约束。确认新域名可用后，在 Worker 的 **Settings → Domains & Routes** 禁用 `workers.dev`。Bitkey 实现了 Durable Objects，Cloudflare 不会为此类 Worker 生成 **Version URLs**（原 Preview URLs）。如果你的部署变体提供该入口，也请关闭。检查其他指向生产实例的域名和路由，关闭不用的入口，对保留的入口执行同一 TLS 要求。
-4. 为避免自动部署重新打开入口，在实际部署的 Wrangler 配置文件顶部、`[build]` 之前写入下面两行并重新部署。`npm run deploy` 使用 `wrangler.kv.toml`。还在使用默认域名时请跳过这一步。
-
-```toml
-workers_dev = false
-preview_urls = false
-```
+3. `workers.dev` 不受你站点的最低 TLS 版本设置约束。确认自定义域名可用后，保持第 5.3 节的两个开关为 `false`。如果此前开启过，改回 `false` 并重新部署。在 **Settings → Domains & Routes** 核对所有生产入口，关闭不用的入口，对保留的域名执行同一 TLS 要求。
 
 在支持 TLS 1.3 的设备上用 PowerShell 验证自己的域名。请替换示例域名。
 

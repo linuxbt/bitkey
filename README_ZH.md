@@ -37,6 +37,10 @@
 
 ## 版本更新记录
 
+### 2.1 部署配置更新 - 2026-12-15
+
+默认关闭 `workers.dev` 和版本预览地址。**如果目前只通过 `workers.dev` 访问，请在更新前绑定并验证自定义域名，或在本次部署中保留 `workers_dev = true`。** 详见[访问地址设置](#访问地址设置)。
+
 ### 2.1 - 2026-12-14
 
 **这是从 2.0 兼容升级。保留当前 D1、KV/R2 和长期密钥，不需要重建账户或清空数据。**
@@ -217,9 +221,20 @@ Argon2id 可设置 2–10 次、16–256 MiB 内存和 1–16 并行度。请考
 
 可选设置运行时文本变量 `DISABLE_LEGACY_RSA_KEY_EXCHANGE=1`。严格模式下，跨设备登录审批和旧 RSA Passkey 直解锁停用，网页版新建的直解锁凭据只保存 PRF/XAES 封装。开关不会自动清除 D1 或历史备份中的已有封装。旧 Passkey 用户可先用主密码登录，再到网页账户设置重新启用直接解锁。离线解锁设置不变。此版本仍使用部分 RSA 功能，尚未实现混合 ML-KEM 密钥交换。
 
+## 访问地址设置
+
+Bitkey 默认使用 `workers_dev = false` 和 `preview_urls = false`。首次部署后，在 Worker 的 **Settings → Domains & Routes → Add → Custom Domain** 绑定自己的域名。没有自定义域名或其他路由时，部署成功也没有公开访问地址。
+
+`npm run deploy` 使用 [wrangler.kv.toml](./wrangler.kv.toml)。直接使用 `npx wrangler deploy` 时修改 [wrangler.toml](./wrangler.toml)。在所用文件的 `[build]` 之前修改已有设置，然后重新部署。
+
+- 需要默认域名时，设置 `workers_dev = true`，保留 `preview_urls = false`。
+- 支持版本预览地址的 Worker 可设置 `preview_urls = true`。当前 Bitkey 实现了 Durable Objects，Cloudflare 不为此类 Worker 生成版本地址。
+
+详见[新手教程第 5.3 节](./Bitkey-新手部署教程.md#53-设置访问地址)。
+
 ## 要求只使用 TLS 1.3
 
-先验证 Worker 自定义域名能登录和同步，再进入该域名所在站点的 **SSL/TLS → Edge Certificates**，启用 TLS 1.3 并将 **Minimum TLS Version** 设为 **TLS 1.3**。该设置覆盖整个 Zone 的代理域名，旧客户端将无法连接。请同时关闭 `workers.dev` 并检查其他生产入口。详见[新手教程第 5.5 节](./Bitkey-新手部署教程.md#55-在自定义域名上强制-tls-13)。
+先验证 Worker 自定义域名能登录和同步，再进入该域名所在站点的 **SSL/TLS → Edge Certificates**，启用 TLS 1.3 并将 **Minimum TLS Version** 设为 **TLS 1.3**。该设置覆盖整个 Zone 的代理域名，旧客户端将无法连接。请保持 `workers.dev` 和版本预览地址关闭，并检查其他生产入口。详见[新手教程第 5.5 节](./Bitkey-新手部署教程.md#55-在自定义域名上强制-tls-13)。
 
 ## 全实例资源配额
 
@@ -261,9 +276,8 @@ Android、iOS 和桌面端尚待实测。浏览器扩展的双向编辑同步、
 3. 选择 Continue with GitHub 并选择你的仓库
 4. 构建命令填 `npm run build`，部署命令填 `npm run deploy`
    - 默认使用 KV；`npm run deploy:kv` 是等效命令。需要 R2 时请参考新手教程。
-5. 配置下方三个长期 Secret。在最新生产部署日志里找到 `ADMIN_SETUP_KEY=`，打开 Workers 域名，在 15 分钟内用这把密钥完成首次注册。过期后重新执行 `npm run deploy`。
-
-- Workers 默认域名在部分网络环境不可直连。如需自定义域名，到 [Workers 设置](https://dash.cloudflare.com/?to=/:account/workers/services/view/bitkey/production/settings)里添加。
+5. 配置下方三个长期 Secret，按[访问地址设置](#访问地址设置)绑定自定义域名或开启 `workers.dev`。
+6. 打开已生效的 HTTPS 地址，用最新生产部署日志里的 `ADMIN_SETUP_KEY=` 完成首次注册。密钥自签发起 15 分钟有效，过期后重新执行 `npm run deploy`。
 
 - 页面提示缺少 `JWT_SECRET` 时，到 Workers 设置里添加 Secret。正式环境至少使用 32 个字符以上的随机字符串，不要使用临时值或示例值。
 - 使用 2.0 前，还需配置独立的 `ACCOUNT_ENCRYPTION_KEY` 和 `BACKUP_ENCRYPTION_KEY` 运行时 Secret，生成与保存方法见[新手教程](./Bitkey-新手部署教程.md#51-添加运行时-secret)。

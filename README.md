@@ -37,6 +37,10 @@
 
 ## Version history
 
+### 2.1 deployment update - 2026-12-15
+
+Both `workers.dev` and Version URLs are disabled by default. **If you rely on `workers.dev`, verify a custom domain before updating or keep `workers_dev = true` in your deployment.** See [Worker URLs](#worker-urls).
+
 ### 2.1 - 2026-12-14
 
 **Upgrading from 2.0 preserves accounts. Keep the current D1 database, KV/R2 storage and permanent secrets.**
@@ -209,9 +213,20 @@ The web vault requires fresh master-password proof to approve a login request or
 
 The optional runtime text variable `DISABLE_LEGACY_RSA_KEY_EXCHANGE=1` disables cross-device login approvals and legacy RSA passkey unlock. In this mode, new direct unlock credentials created in the web vault use only PRF/XAES wrapping. Existing wraps in D1 and past backups are retained. Users with older passkeys can sign in with their master password and enable direct unlock again in the web vault. Offline unlock settings are unchanged. Some features still use RSA. Hybrid ML-KEM key exchange is not implemented.
 
+## Worker URLs
+
+Bitkey defaults to `workers_dev = false` and `preview_urls = false`. After the first deployment, add a custom domain under **Settings → Domains & Routes → Add → Custom Domain** in your Worker. Without a custom domain or another route, a successful deployment has no public URL.
+
+`npm run deploy` uses [wrangler.kv.toml](./wrangler.kv.toml). For a direct `npx wrangler deploy`, edit [wrangler.toml](./wrangler.toml). Update the existing settings above `[build]` in the active file and redeploy.
+
+- To enable the default hostname, set `workers_dev = true` and leave `preview_urls = false`.
+- To request Version URLs, set `preview_urls = true`. Cloudflare does not generate Version URLs for Workers that implement Durable Objects, including the current Bitkey Worker.
+
+See [section 5.3 of the deployment guide](./Bitkey-Beginners-Guide.md#53-choose-a-worker-url).
+
 ## Require TLS 1.3
 
-Verify sign-in and sync on your Worker's custom domain. Under **SSL/TLS → Edge Certificates** in that zone, enable TLS 1.3 and set **Minimum TLS Version** to **TLS 1.3**. This affects all proxied hostnames in the zone and excludes older clients. Disable `workers.dev` and check any other production routes. See [section 5.5 of the deployment guide](./Bitkey-Beginners-Guide.md#55-require-tls-13-on-a-custom-domain).
+Verify sign-in and sync on your Worker's custom domain. Under **SSL/TLS → Edge Certificates** in that zone, enable TLS 1.3 and set **Minimum TLS Version** to **TLS 1.3**. This affects all proxied hostnames in the zone and excludes older clients. Keep `workers.dev` and Version URLs disabled and check any other production routes. See [section 5.5 of the deployment guide](./Bitkey-Beginners-Guide.md#55-require-tls-13-on-a-custom-domain).
 
 ## Instance quotas
 
@@ -253,9 +268,8 @@ Android, iOS and desktop apps still need testing. Two-way edits, autofill, offli
 3. Choose **Continue with GitHub** and select your fork
 4. Set **build command** to `npm run build` and **deploy command** to `npm run deploy`
    - KV is the default; `npm run deploy:kv` is an equivalent command. See the beginner guide for R2 setup.
-5. Configure the three permanent Secrets below. Find `ADMIN_SETUP_KEY=` in the latest production deployment log and use the key at the Workers URL within 15 minutes. Run `npm run deploy` again if it expires.
-
-- The default Workers hostname may be unreachable on some networks. To use a custom domain, add it in [Workers settings](https://dash.cloudflare.com/?to=/:account/workers/services/view/bitkey/production/settings).
+5. Configure the three permanent Secrets below. Follow [Worker URLs](#worker-urls) to add a custom domain or enable `workers.dev`.
+6. Open the active HTTPS URL and register using `ADMIN_SETUP_KEY=` from the latest production deployment log. The key expires 15 minutes after issuance. Run `npm run deploy` again if it expires.
 
 - If the site reports a missing `JWT_SECRET`, add it as a **Secret** in Workers settings. In production use a random string of at least 32 characters; do not use temporary or example values.
 - Before using 2.0, also configure independent `ACCOUNT_ENCRYPTION_KEY` and `BACKUP_ENCRYPTION_KEY` Secrets as described in the [beginner guide](./Bitkey-Beginners-Guide.md#5-configure-runtime-secrets-and-sign-in).
