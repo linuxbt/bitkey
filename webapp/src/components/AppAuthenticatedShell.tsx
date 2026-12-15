@@ -131,7 +131,7 @@ export default function AppAuthenticatedShell(props: AppAuthenticatedShellProps)
   const groupedNav = (
     <>
       {renderSideLink('/vault', props.location === '/vault', <KeyRound size={16} />, t('nav_vault_items'))}
-      {renderSideLink('/sends', props.location === '/sends', <SendIcon size={16} />, t('nav_sends'))}
+      {__BITKEY_ENABLE_SEND__ && renderSideLink('/sends', props.location === '/sends', <SendIcon size={16} />, t('nav_sends'))}
       {renderNavGroup(
         'tools',
         t('nav_group_tools'),
@@ -235,10 +235,12 @@ export default function AppAuthenticatedShell(props: AppAuthenticatedShellProps)
             <Sparkles size={18} />
             <span>{t('nav_generator')}</span>
           </Link>
-          <Link href="/sends" className={`mobile-tab ${props.mobilePrimaryRoute === '/sends' ? 'active' : ''}`}>
-            <SendIcon size={18} />
-            <span>{t('nav_sends')}</span>
-          </Link>
+          {__BITKEY_ENABLE_SEND__ && (
+            <Link href="/sends" className={`mobile-tab ${props.mobilePrimaryRoute === '/sends' ? 'active' : ''}`}>
+              <SendIcon size={18} />
+              <span>{t('nav_sends')}</span>
+            </Link>
+          )}
           <Link href="/settings" className={`mobile-tab ${props.mobilePrimaryRoute === '/settings' ? 'active' : ''}`}>
             <SettingsIcon size={18} />
             <span>{t('txt_settings')}</span>

@@ -23,11 +23,6 @@
     // Minimum required JWT secret length.
     // JWT 密钥最小长度要求。
     jwtSecretMinLength: 32,
-    // Bitwarden-aligned Argon2id defaults: 6 iterations, 32 MiB, 4 lanes.
-    // 与 Bitwarden 对齐的 Argon2id 默认参数：6 次、32 MiB、4 并行度。
-    defaultKdfIterations: 6,
-    defaultKdfMemory: 32,
-    defaultKdfParallelism: 4,
     // clientSecret length
     // clientSecret 长度
     clientSecretLength: 30,

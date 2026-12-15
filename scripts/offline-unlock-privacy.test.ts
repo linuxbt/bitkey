@@ -117,7 +117,8 @@ test('offline records require a wrapped key and complete, valid Argon2id setting
   const entries = storage(ctx);
   const { input, keys } = await fixture();
   setOfflineUnlockEnabled(email, true);
-  for (const invalid of [{ profileKey: 'unwrapped' }, { kdfType: 0 }, { kdfIterations: 1 }, { kdfMemory: 1024 }, { kdfParallelism: null }]) {
+  for (const invalid of [{ profileKey: 'unwrapped' }, { kdfType: 0 }, { kdfIterations: 1 }, { kdfMemory: 1024 }, { kdfParallelism: null },
+    { kdfIterations: 2 }, { kdfMemory: 31 }, { kdfParallelism: 2 }, { kdfMemory: 64 }]) {
     await saveOfflineUnlockRecord({ ...input, ...invalid }, keys);
     assert.equal(entries.has(key), false);
     entries.set(key, JSON.stringify({ ...input, ...invalid, version: 1 }));

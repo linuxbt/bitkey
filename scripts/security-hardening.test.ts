@@ -103,7 +103,45 @@ test('plaintext Send passwords, password removal and existing salted records sti
   assert.equal((await validatePublicSendAccess(a, {})).ok, true);
 });
 
+test('disabled Send blocks private, public and file routes before accessing storage', async () => {
+  const env = { JWT_SECRET: 's'.repeat(40), ENABLE_SEND: '1' } as unknown as Env;
+  for (const [method, path] of [
+    ['GET', '/api/sends'], ['POST', '/api/sends'], ['PUT', '/api/sends/one'], ['DELETE', '/api/sends/one'],
+    ['POST', '/api/sends/file/v2'], ['POST', '/api/sends/one/file/two?token=test'], ['GET', '/api/sends/one/two?t=test'],
+    ['POST', '/api/sends/access'], ['POST', '/api/SENDS/access/one'], ['POST', '/api/sends/access/file/one'],
+    ['POST', '/api/sends/one/access/file/two'],
+  ]) {
+    const response = await handleRequest(new Request('https://vault.example.test' + path, { method }), env);
+    assert.equal(response.status, 404, path);
+  }
+});
+
+test('personal API keys and Send grants require independent build flags', async ctx => {
+  const env = { ENABLE_API_KEY: '1', ENABLE_SEND: '1' } as unknown as Env;
+  const grant = async (type: string) => {
+    const response = await handleToken(new Request('https://localhost/identity/connect/token', {
+      method: 'POST', body: new URLSearchParams({ grant_type: type }),
+    }), env);
+    assert.equal(response.status, 400);
+    return (await response.json() as any).error;
+  };
+  ctx.mock.method(RateLimitService.prototype, 'consumeBudget', async () => ({ allowed: true, remaining: 1 }));
+  assert.equal(await grant('client_credentials'), 'unsupported_grant_type');
+  assert.equal(await grant('send_access'), 'unsupported_grant_type');
+  const flags = globalThis as any;
+  ctx.after(() => { delete flags.__BITKEY_ENABLE_API_KEY__; delete flags.__BITKEY_ENABLE_SEND__; });
+  flags.__BITKEY_ENABLE_API_KEY__ = true;
+  assert.equal(await grant('client_credentials'), 'invalid_request');
+  assert.equal(await grant('send_access'), 'unsupported_grant_type');
+  flags.__BITKEY_ENABLE_API_KEY__ = false;
+  flags.__BITKEY_ENABLE_SEND__ = true;
+  assert.equal(await grant('client_credentials'), 'unsupported_grant_type');
+  assert.equal(await grant('send_access'), 'invalid_request');
+});
+
 test('OAuth Send access preserves leading and trailing password spaces', async ctx => {
+  (globalThis as any).__BITKEY_ENABLE_SEND__ = true;
+  ctx.after(() => { delete (globalThis as any).__BITKEY_ENABLE_SEND__; });
   const current = { ...send(), id: '00112233-4455-6677-8899-aabbccddeeff' };
   await setSendPassword(current, ' spaced password ');
   ctx.mock.method(StorageService.prototype, 'getSend', async () => structuredClone(current));
@@ -242,6 +280,8 @@ test('daily budgets share atomic weighted reservations across requests and reset
 });
 
 test('the instance write budget spans users, preserves cleanup and keeps imports separate', async ctx => {
+  (globalThis as any).__BITKEY_ENABLE_SEND__ = true;
+  ctx.after(() => { delete (globalThis as any).__BITKEY_ENABLE_SEND__; });
   const { db, sqlite } = database(ctx);
   ctx.mock.method(console, 'warn', () => {});
   let user = { id: 'one', status: 'active' } as User;

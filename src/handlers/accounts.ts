@@ -6,7 +6,7 @@ import { INSTANCE_ACCOUNT_QUOTA_ERROR } from '../services/storage-quota';
 import { auditRequestMetadata, writeAuditEvent, safeWriteAuditEvent } from '../services/audit-events';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { generateUUID } from '../utils/uuid';
-import { validateKdfConfig } from '../../shared/kdf';
+import { ACCOUNT_KDF, validateKdfConfig } from '../../shared/kdf';
 import { readAccountSignatures } from '../../shared/account-signatures';
 import { LIMITS } from '../config/limits';
 import { constantTimeEquals, hashApiKey } from '../utils/api-key';
@@ -39,19 +39,6 @@ function looksLikeXaesEncString(value: string): boolean {
 function looksLikeWrappedUserKey(value: string): boolean {
   // 16-byte IV, 80-byte encrypted COSE user key and 32-byte HMAC.
   return /^2\.[A-Za-z0-9+/]{22}==\|[A-Za-z0-9+/]{107}=\|[A-Za-z0-9+/]{43}=$/.test(value);
-}
-
-/**
- * Validate KDF parameters according to Bitwarden minimum requirements.
- * Returns an error message if invalid, or null if OK.
- */
-function validateKdfParams(kdfType: number | undefined, kdfIterations: number | undefined, kdfMemory?: number | undefined, kdfParallelism?: number | undefined): string | null {
-  return validateKdfConfig({
-    kdfType: kdfType ?? 1,
-    kdfIterations: kdfIterations ?? LIMITS.auth.defaultKdfIterations,
-    kdfMemory: kdfMemory ?? LIMITS.auth.defaultKdfMemory,
-    kdfParallelism: kdfParallelism ?? LIMITS.auth.defaultKdfParallelism,
-  });
 }
 
 function normalizeTotpSecret(input: string): string {
@@ -324,7 +311,9 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     return errorResponse('masterPasswordHint must be 120 characters or fewer', 400);
   }
 
-  const kdfErr = validateKdfParams(body.kdf, body.kdfIterations, body.kdfMemory, body.kdfParallelism);
+  const { kdf = ACCOUNT_KDF.kdfType, kdfIterations = ACCOUNT_KDF.kdfIterations,
+    kdfMemory = ACCOUNT_KDF.kdfMemory, kdfParallelism = ACCOUNT_KDF.kdfParallelism } = body;
+  const kdfErr = validateKdfConfig({ kdfType: kdf, kdfIterations, kdfMemory, kdfParallelism });
   if (kdfErr) return errorResponse(kdfErr, 400);
 
   const userCount = await storage.getUserCount();
@@ -355,10 +344,7 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     privateKey,
     publicKey,
     accountSignatures,
-    kdfType: body.kdf ?? 1,
-    kdfIterations: body.kdfIterations ?? LIMITS.auth.defaultKdfIterations,
-    kdfMemory: body.kdfMemory ?? LIMITS.auth.defaultKdfMemory,
-    kdfParallelism: body.kdfParallelism ?? LIMITS.auth.defaultKdfParallelism,
+    ...ACCOUNT_KDF,
     securityStamp: generateUUID(),
     role: 'user',
     status: 'active',
@@ -687,72 +673,6 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
   return jsonResponse(keysResponse(user));
 }
 
-// POST/PUT /api/accounts/kdf: preserve the user key, change only its password wrapping.
-export async function handleChangeKdf(request: Request, env: Env, userId: string): Promise<Response> {
-  let body: Record<string, unknown>;
-  try {
-    const parsed = await request.json();
-    if (!isRecord(parsed)) return errorResponse('Invalid JSON object', 400);
-    body = parsed;
-  } catch { return errorResponse('Invalid JSON', 400); }
-  const hasAuthentication = body.authenticationData !== undefined;
-  const hasUnlock = body.unlockData !== undefined;
-  if (hasAuthentication || hasUnlock) {
-    if (!isRecord(body.authenticationData) || !isRecord(body.unlockData)) {
-      return errorResponse('authenticationData and unlockData must be provided together', 400);
-    }
-    const authKdf = body.authenticationData.kdf;
-    const unlockKdf = body.unlockData.kdf;
-    if (!isRecord(authKdf) || !isRecord(unlockKdf) ||
-        ['kdfType', 'iterations', 'memory', 'parallelism'].some(field => (authKdf[field] ?? null) !== (unlockKdf[field] ?? null))) {
-      return errorResponse('authenticationData and unlockData must use the same KDF settings', 400);
-    }
-    body = { ...body, kdf: authKdf.kdfType, kdfIterations: authKdf.iterations,
-      kdfMemory: authKdf.memory ?? null, kdfParallelism: authKdf.parallelism ?? null,
-      newMasterPasswordHash: body.authenticationData.masterPasswordAuthenticationHash,
-      key: body.unlockData.masterKeyWrappedUserKey };
-  }
-  const config = { kdfType: body.kdf as number, kdfIterations: body.kdfIterations as number,
-    kdfMemory: body.kdfMemory as number | null, kdfParallelism: body.kdfParallelism as number | null };
-  const invalid = validateKdfConfig(config);
-  if (invalid) return errorResponse(invalid, 400);
-  if (typeof body.masterPasswordHash !== 'string' || !body.masterPasswordHash ||
-      typeof body.newMasterPasswordHash !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(body.newMasterPasswordHash) ||
-      typeof body.key !== 'string' || !looksLikeWrappedUserKey(body.key)) {
-    return errorResponse('Current hash, new hash and encrypted user key are required', 400);
-  }
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const user = await storage.getUserById(userId);
-  if (!user) return errorResponse('User not found', 404);
-  if (hasAuthentication && isRecord(body.authenticationData) && isRecord(body.unlockData)) {
-    const salt = user.email.trim().toLowerCase();
-    if (body.authenticationData.salt !== salt || body.unlockData.salt !== salt) return errorResponse('Invalid master password salt', 400);
-    if (body.unlockData.containedKeyId != null && user.userKeyId != null && body.unlockData.containedKeyId !== user.userKeyId) {
-      return errorResponse('Invalid user key ID', 400);
-    }
-  }
-  const auth = new AuthService(env);
-  if (!await auth.verifyPassword(body.masterPasswordHash, user.masterPasswordHash, user.email, user.id)) {
-    return errorResponse('Invalid password', 400);
-  }
-  const stamp = generateUUID();
-  const verifier = await auth.hashPasswordServer(body.newMasterPasswordHash);
-  // D1 batch atomically replaces the wrapped key/KDF and revokes sessions.
-  const results = await env.DB.batch([
-    env.DB.prepare('UPDATE users SET kdf_type = ?, kdf_iterations = ?, kdf_memory = ?, kdf_parallelism = ?, master_password_hash = ?, key = ?, security_stamp = ?, updated_at = ?, api_key = NULL WHERE id = ? AND security_stamp = ? AND master_password_hash = ? AND key = ?')
-      .bind(config.kdfType, config.kdfIterations, config.kdfType === 1 ? config.kdfMemory : null,
-        config.kdfType === 1 ? config.kdfParallelism : null, verifier, body.key, stamp, new Date().toISOString(),
-        user.id, user.securityStamp, user.masterPasswordHash, user.key),
-    env.DB.prepare('DELETE FROM refresh_tokens WHERE user_id = ? AND EXISTS (SELECT 1 FROM users WHERE id = ? AND security_stamp = ?)').bind(user.id, user.id, stamp),
-    env.DB.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE user_id = ? AND EXISTS (SELECT 1 FROM users WHERE id = ? AND security_stamp = ?)').bind(user.id, user.id, stamp),
-  ]);
-  if (!results[0].meta.changes) return errorResponse('Account changed; sign in again before changing KDF settings', 409);
-  await writeAuditEvent(storage, { actorUserId: user.id, action: 'user.kdf.change', targetType: 'user',
-    targetId: user.id, category: 'security', level: 'security',
-    metadata: { type: config.kdfType, ...auditRequestMetadata(request) } });
-  return new Response(null, { status: 200 });
-}
-
 // POST/PUT /api/accounts/password
 export async function handleChangePassword(request: Request, env: Env, userId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
@@ -788,10 +708,8 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
   if (!currentHash) return errorResponse('Current password hash is required', 400);
   const valid = await auth.verifyPassword(currentHash, user.masterPasswordHash, user.email, user.id);
   if (!valid) return errorResponse('Invalid password', 400);
-  if (validateKdfConfig({ kdfType: user.kdfType, kdfIterations: user.kdfIterations,
-    kdfMemory: user.kdfMemory ?? null, kdfParallelism: user.kdfParallelism ?? null })) {
-    return errorResponse('Upgrade your KDF settings before changing the master password', 400);
-  }
+  const kdfError = validateKdfConfig(user);
+  if (kdfError) return errorResponse(kdfError, 400);
 
   const hasAuthenticationData = isRecord(body.authenticationData);
   const hasUnlockData = isRecord(body.unlockData);

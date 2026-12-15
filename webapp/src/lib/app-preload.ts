@@ -5,7 +5,7 @@ let demoExperiencePreloadStarted = false;
 export function preloadAuthenticatedWorkspace(isAdmin: boolean): Promise<unknown> {
   if (!workspacePreload) {
     workspacePreload = Promise.allSettled([
-      import('@/components/SendsPage'),
+      __BITKEY_ENABLE_SEND__ && import('@/components/SendsPage'),
       import('@/components/TotpCodesPage'),
       import('@/components/SettingsPage'),
       import('@/components/DomainRulesPage'),
@@ -39,7 +39,7 @@ export function preloadDemoExperience(): () => void {
 
   const tasks = [
     () => import('@/components/VaultPage'),
-    () => import('@/components/SendsPage'),
+    ...(__BITKEY_ENABLE_SEND__ ? [() => import('@/components/SendsPage')] : []),
     () => import('@/components/TotpCodesPage'),
     () => import('@/components/SettingsPage'),
     () => import('@/components/DomainRulesPage'),

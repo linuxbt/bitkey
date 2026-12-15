@@ -1,4 +1,5 @@
 import { Env, JWTPayload, User } from '../types';
+import { validateKdfConfig } from '../../shared/kdf';
 import { verifyJWT, createJWT, createRefreshToken } from '../utils/jwt';
 import { getRefreshTokenSlidingTtlMs, LIMITS } from '../config/limits';
 import { StorageService } from './storage';
@@ -128,7 +129,7 @@ export class AuthService {
     // Revocations can be written by another Worker isolate between requests.
     const user = await this.storage.getUserById(payload.sub);
     if (!user) return null;
-    if (user.status !== 'active') return null;
+    if (user.status !== 'active' || validateKdfConfig(user)) return null;
 
     if (payload.sstamp !== user.securityStamp) {
       return null;
@@ -164,7 +165,7 @@ export class AuthService {
       await this.storage.deleteRefreshToken(refreshToken);
       return { ok: false, reason: 'user_missing', userId: record.userId, deviceIdentifier: record.deviceIdentifier };
     }
-    if (user.status !== 'active') {
+    if (user.status !== 'active' || validateKdfConfig(user)) {
       await this.storage.deleteRefreshToken(refreshToken);
       return { ok: false, reason: 'user_inactive', userId: user.id, deviceIdentifier: record.deviceIdentifier };
     }

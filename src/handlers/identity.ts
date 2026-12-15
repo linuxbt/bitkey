@@ -1,4 +1,6 @@
 import { Env, TokenResponse, User } from '../types';
+import { ACCOUNT_KDF, validateKdfConfig } from '../../shared/kdf';
+import { isApiKeyEnabled, isSendEnabled } from '../../shared/features';
 import { StorageService } from '../services/storage';
 import { AuthService } from '../services/auth';
 import { RateLimitService, getClientIdentifier } from '../services/ratelimit';
@@ -225,13 +227,8 @@ function withWebRefreshCookie(request: Request, response: Response, refreshToken
   });
 }
 
-function buildPreloginResponse(
-  email: string,
-  kdfType: number,
-  kdfIterations: number,
-  kdfMemory: number | null,
-  kdfParallelism: number | null
-): Record<string, unknown> {
+function buildPreloginResponse(email: string): Record<string, unknown> {
+  const { kdfType, kdfIterations, kdfMemory, kdfParallelism } = ACCOUNT_KDF;
   return {
     kdf: kdfType,
     kdfIterations,
@@ -467,7 +464,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       const passwordValid = await auth.verifyPassword(passwordHash, user?.masterPasswordHash ?? null, user?.email ?? email);
       valid = !!user && user.status === 'active' && passwordValid;
     }
-    if (!valid || !user) {
+    if (!valid || !user || validateKdfConfig(user)) {
       await safeWriteAuditEvent(env, {
         actorUserId: user?.id,
         action: user && user.status !== 'active'
@@ -741,7 +738,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     }
 
     const { user, credential } = asserted;
-    if (user.status !== 'active') {
+    if (user.status !== 'active' || validateKdfConfig(user)) {
       await rateLimit.recordFailedLogin(loginIdentifier);
       return identityErrorResponse('Account is disabled', 'invalid_grant', 400);
     }
@@ -806,7 +803,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       ? withWebRefreshCookie(request, baseResponse, refreshToken)
       : baseResponse;
 
-  } else if (grantType === 'client_credentials') {
+  } else if (grantType === 'client_credentials' && isApiKeyEnabled()) {
     // Login with client credentials
     const clientId = body.client_id;
     const clientSecret = body.client_secret;
@@ -831,7 +828,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     }
 
     const user = await storage.getUserById(uid);
-    if (!user) {
+    if (!user || validateKdfConfig(user)) {
       await rateLimit.recordFailedLogin(loginIdentifier);
       return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
     }
@@ -928,7 +925,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       ? withWebRefreshCookie(request, baseResponse, refreshToken)
       : baseResponse;
 
-  } else if (grantType === 'send_access') {
+  } else if (grantType === 'send_access' && isSendEnabled()) {
     const sendAccessLimit = await rateLimit.consumeBudget(`${clientIdentifier}:public`, LIMITS.rateLimit.publicRequestsPerMinute);
     if (!sendAccessLimit.allowed) {
       return identityErrorResponse(
@@ -1128,9 +1125,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
 }
 
 // POST /identity/accounts/prelogin
-export async function handlePrelogin(request: Request, env: Env): Promise<Response> {
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-
+export async function handlePrelogin(request: Request): Promise<Response> {
   let body: { email?: string };
   try {
     body = await request.json();
@@ -1138,21 +1133,12 @@ export async function handlePrelogin(request: Request, env: Env): Promise<Respon
     return errorResponse('Invalid JSON', 400);
   }
 
-  const email = body.email?.toLowerCase();
+  const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '';
   if (!email) {
     return errorResponse('Email is required', 400);
   }
 
-  const user = await storage.getUser(email);
-
-  // Return default KDF settings even if user doesn't exist (to prevent user enumeration)
-  const kdfType = user?.kdfType ?? 1;
-  const kdfIterations = user?.kdfIterations ?? LIMITS.auth.defaultKdfIterations;
-  // Use account defaults for non-existent users too, reducing KDF-based enumeration signal.
-  const kdfMemory = user?.kdfMemory ?? LIMITS.auth.defaultKdfMemory;
-  const kdfParallelism = user?.kdfParallelism ?? LIMITS.auth.defaultKdfParallelism;
-
-  return identityJsonResponse(buildPreloginResponse(email, kdfType, kdfIterations, kdfMemory, kdfParallelism));
+  return identityJsonResponse(buildPreloginResponse(email));
 }
 
 // POST /identity/connect/revocation

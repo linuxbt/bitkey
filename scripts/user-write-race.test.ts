@@ -58,7 +58,7 @@ async function fixture(ctx: TestContext) {
   const user: User = {
     id: crypto.randomUUID(), email: 'race@example.test', name: 'Race test', masterPasswordHint: null,
     masterPasswordHash: await auth.hashPasswordServer('test-client-hash'), key: '2.a|b|c',
-    privateKey: null, publicKey: null, kdfType: 0, kdfIterations: 600000, securityStamp: crypto.randomUUID(),
+    privateKey: null, publicKey: null, kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4, securityStamp: crypto.randomUUID(),
     role: 'user', status: 'active', verifyDevices: false, totpSecret: null, totpRecoveryCode: null,
     yubikeyKey1: null, yubikeyKey2: null, yubikeyKey3: null, yubikeyKey4: null, yubikeyKey5: null,
     yubikeyNfc: false, apiKey: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
@@ -95,11 +95,13 @@ async function fixture(ctx: TestContext) {
 test('the deploy script can issue a key before the first Worker request creates the schema', ctx => {
   const sqlite = new DatabaseSync(':memory:');
   ctx.after(() => sqlite.close());
+  sqlite.function('unixepoch', () => 1800000000);
   const setup = issueSetupKey((sql: string) => sqlite.prepare(sql).all());
   assert.match(setup, /^[0-9a-f]{64}$/);
   const row = sqlite.prepare("SELECT value FROM config WHERE key='admin_setup_v1'").get()!;
   assert.ok(!String(row.value).includes(setup));
   assert.match(JSON.parse(String(row.value)).hash, /^sha256:[0-9a-f]{64}$/);
+  assert.equal(JSON.parse(String(row.value)).expires, 1800000600);
 });
 
 test('only the deployment key can initialize an empty instance and later registrations require invitations', async ctx => {
@@ -112,20 +114,26 @@ test('only the deployment key can initialize an empty instance and later registr
   }), env, { waitUntil() {} } as unknown as ExecutionContext);
   assert.equal((await requestConfig()).status, 403);
   const key = `2.${Buffer.alloc(16).toString('base64')}|${Buffer.alloc(80).toString('base64')}|${Buffer.alloc(32).toString('base64')}`;
-  const register = (email: string, adminSetupKey?: string, inviteCode?: string) => handleRegister(new Request('https://vault.example.test/api/accounts/register', {
-    method: 'POST', body: JSON.stringify({ email, adminSetupKey, inviteCode, masterPasswordHash: 'client-hash',
+  const register = (email: string, adminSetupKey?: string, inviteCode?: string, kdf = {}) => handleRegister(new Request('https://vault.example.test/api/accounts/register', {
+    method: 'POST', body: JSON.stringify({ email, adminSetupKey, inviteCode, ...kdf, masterPasswordHash: 'client-hash',
       key, keys: { publicKey: 'public', encryptedPrivateKey: '7.ZA==' } }),
   }), env);
   assert.equal((await register(user.email)).status, 403);
+  let now = Math.floor(Date.now() / 1000);
+  sqlite.function('unixepoch', () => now);
   const expired = issue();
-  sqlite.exec("UPDATE config SET value=json_set(value,'$.expires',unixepoch()) WHERE key='admin_setup_v1'");
+  now += 600;
   assert.equal((await register(user.email, expired)).status, 403);
   const previous = issue();
   const setup = issue();
   assert.notEqual(previous, setup);
   assert.equal((await register(user.email, previous)).status, 403);
   assert.equal((await register(user.email, crypto.randomUUID(), setup)).status, 403);
+  for (const kdf of [{ kdf: 0 }, { kdfIterations: 3 }, { kdfMemory: 64 }, { kdfParallelism: 3 }]) {
+    assert.equal((await register(user.email, setup, undefined, kdf)).status, 400);
+  }
   assert.equal(await storage.getUserCount(), 0);
+  now += 599;
   const attempts = await Promise.all([register(user.email, setup), register('other@example.test', setup)]);
   assert.equal(attempts.filter(response => response.ok).length, 1);
   assert.equal(await storage.getUserCount(), 1);

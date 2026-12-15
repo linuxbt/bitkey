@@ -112,8 +112,7 @@ function isPasswordProtectedExport(value: unknown): value is BitwardenPasswordPr
 
 export async function derivePasswordProtectedFileKey(
   parsed: BitwardenPasswordProtectedInput,
-  password: string,
-  legacyBitkey = false
+  password: string
 ): Promise<{ enc: Uint8Array; mac: Uint8Array }> {
   if (typeof parsed.salt !== 'string' || !parsed.salt.trim()) {
     throw new Error(t('txt_import_invalid_password_protected_file'));
@@ -123,7 +122,7 @@ export async function derivePasswordProtectedFileKey(
     kdfIterations: parsed.kdfIterations ?? 0,
     kdfMemory: parsed.kdfMemory ?? null,
     kdfParallelism: parsed.kdfParallelism ?? null,
-  }, password, parsed.salt, legacyBitkey);
+  }, password, parsed.salt);
 }
 
 export async function decryptPasswordProtectedExport(parsed: BitwardenPasswordProtectedInput, password: string): Promise<unknown> {
@@ -139,20 +138,11 @@ export async function decryptPasswordProtectedExport(parsed: BitwardenPasswordPr
   } catch {
     throw new Error(t('txt_import_invalid_password_protected_file'));
   }
-  let key = await derivePasswordProtectedFileKey(parsed, password);
+  const key = await derivePasswordProtectedFileKey(parsed, password);
   try {
     await decryptLegacyStr(validation, key.enc, key.mac);
   } catch {
-    // Older Bitkey exports trimmed the password and skipped the Argon2id salt hash.
-    if (parsed.kdfType !== 1 || !/^[A-Za-z0-9+/]{22}==$/.test(parsed.salt || '')) {
-      throw new Error(t('txt_invalid_file_password'));
-    }
-    key = await derivePasswordProtectedFileKey(parsed, password.trim(), true);
-    try {
-      await decryptLegacyStr(validation, key.enc, key.mac);
-    } catch {
-      throw new Error(t('txt_invalid_file_password'));
-    }
+    throw new Error(t('txt_invalid_file_password'));
   }
   try {
     return JSON.parse(await decryptLegacyStr(parsed.data, key.enc, key.mac));

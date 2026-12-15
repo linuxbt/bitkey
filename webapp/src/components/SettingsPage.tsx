@@ -19,7 +19,6 @@ interface SettingsPageProps {
   sessionTimeoutAction: 'lock' | 'logout';
   onThemePreferenceChange: (preference: ThemePreference) => void;
   onVerifyMasterPassword: (email: string, password: string) => Promise<void>;
-  onChangeKdf: (password: string, kdf: import('@/lib/api/auth').PreloginKdfConfig) => Promise<void>;
   onChangePassword: (currentPassword: string, nextPassword: string, nextPassword2: string) => Promise<void>;
   onSavePasswordHint: (masterPasswordHint: string) => Promise<void>;
   onEnableTotp: (secret: string, token: string, masterPassword: string) => Promise<void>;
@@ -538,8 +537,8 @@ export default function SettingsPage(props: SettingsPageProps) {
     { id: 'session', label: t('txt_session_timeout') },
     { id: 'masterPassword', label: t('txt_master_password') },
     { id: 'twoStep', label: t('txt_two_step_login') },
-    { id: 'keys', label: t('txt_keys') },
   ];
+  if (__BITKEY_ENABLE_API_KEY__) settingsSections.push({ id: 'keys', label: t('txt_keys') });
 
   return (
     <div className="settings-page-categorized">
@@ -641,7 +640,7 @@ export default function SettingsPage(props: SettingsPageProps) {
 
           {activeSection === 'masterPassword' && (
             <div className="settings-section-stack">
-              <KdfSettings email={props.profile.email} onSave={props.onChangeKdf} />
+              <KdfSettings />
               <section className="settings-submodule">
                 <h3>{t('txt_change_master_password')}</h3>
                 <label className="field">
@@ -849,7 +848,7 @@ export default function SettingsPage(props: SettingsPageProps) {
             </div>
           )}
 
-          {activeSection === 'keys' && (
+          {__BITKEY_ENABLE_API_KEY__ && activeSection === 'keys' && (
             <div className="settings-section-stack">
               <section className="settings-submodule sensitive-action">
                 <div>

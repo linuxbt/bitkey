@@ -608,7 +608,7 @@ export async function buildAccountEncryptedBitwardenJsonString(args: BuildEncryp
   return JSON.stringify(doc, null, 2);
 }
 
-export async function derivePasswordProtectedKey(kdf: PreloginKdfConfig, password: string, saltB64: string, legacyBitkey = false): Promise<{ enc: Uint8Array; mac: Uint8Array }> {
+export async function derivePasswordProtectedKey(kdf: PreloginKdfConfig, password: string, saltB64: string): Promise<{ enc: Uint8Array; mac: Uint8Array }> {
   const validationError = validatePasswordProtectedFileKdfConfig(kdf);
   if (validationError) throw new Error(validationError);
   const iterations = kdf.kdfIterations;
@@ -620,7 +620,7 @@ export async function derivePasswordProtectedKey(kdf: PreloginKdfConfig, passwor
     const memoryKiB = kdf.kdfMemory! * 1024;
     const maxmem = memoryKiB * 1024 + 1024 * 1024;
     // Bitwarden hashes the case-sensitive Base64 text for Argon2id only.
-    const salt = legacyBitkey ? saltTextBytes : new Uint8Array(await requireWebCrypto().subtle.digest('SHA-256', saltTextBytes));
+    const salt = new Uint8Array(await requireWebCrypto().subtle.digest('SHA-256', saltTextBytes));
     keyMaterial = await argon2idAsync(new TextEncoder().encode(password), salt, {
       t: iterations,
       m: memoryKiB,

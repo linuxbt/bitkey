@@ -76,7 +76,8 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
   const files = unzipSync(archive.bytes); assert.equal(files['db.json'], undefined); assert.ok(files['db.enc']);
   assert.equal((await parseBackupArchive(archive.bytes, env)).payload.db.users.length, 1);
   const payload = JSON.parse(new TextDecoder().decode(await decryptBackupDatabase(files['db.enc'], files['manifest.json'], env)));
-  for (const legacy of [{ kdf_type: 0, kdf_iterations: 600000 }, { private_key: '2.a|b|c' }]) {
+  for (const legacy of [{ kdf_type: 0, kdf_iterations: 600000 }, { private_key: '2.a|b|c' },
+    { kdf_iterations: 2 }, { kdf_memory: 31 }, { kdf_parallelism: 2 }, { kdf_memory: 64 }]) {
     const data = { ...payload, users: [{ ...payload.users[0], ...legacy }] };
     const encrypted = await encryptBackupDatabase(new TextEncoder().encode(JSON.stringify(data)), files['manifest.json'], env);
     await assert.rejects(importBackupArchiveBytes(zipSync({ ...files, 'db.enc': encrypted }), env, user.id, true), /Argon2id/);

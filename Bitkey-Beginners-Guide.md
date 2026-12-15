@@ -8,7 +8,7 @@
 
 ## 1. Choose your storage setup
 
-Bitkey is a self-hosted password manager. The web vault uses Argon2id and XAES-256-GCM. The official Bitwarden extensions for Chrome and Firefox have passed sign-in tests. CLI tests also covered sync and reading an encrypted item. See [client compatibility](./README.md#client-compatibility).
+Bitkey is a self-hosted password manager. The web vault uses Argon2id and XAES-256-GCM. See [client compatibility](./README.md#client-compatibility) for previous extension and CLI test results.
 
 For a new instance or a move from a version before 2.0, start with a fresh D1 database and empty KV or R2 storage. Earlier accounts and ciphertext do not migrate automatically. **When updating an existing 2.0 instance to 2.1, keep your database, file storage and all three permanent secrets.** The new passkey column is added automatically; no manual SQL or account reset is needed.
 
@@ -79,7 +79,7 @@ The dashboard may suggest `npx wrangler deploy`. Change it to **`npm run deploy`
 
 If the wizard hides some settings, review them afterward under the Worker's **Settings > Builds**. After deployment, configure all runtime secrets in section 5 before registering an account or calling APIs.
 
-The deployment button starts a guided setup. You still need to authorize accounts, select resources and configure secrets.
+The deployment button starts a guided setup. You still need to authorize accounts, select resources and configure secrets. Personal API keys and Send are off by default. See [section 4.4](#44-optional-build-features) to enable either feature.
 
 ## 4. Option B: connect your own GitHub fork
 
@@ -111,6 +111,29 @@ If the repository list is empty, check the GitHub app's repository permissions. 
 6. Save and check the connection status.
 
 If the page says the project is disconnected from your Git account, use its **Manage** option to repair GitHub authorization. Keep the existing Worker, D1 and KV resources; do not delete them to reconnect a repository.
+
+### 4.4 Optional build features
+
+This applies to both deployment methods. Leave both variables unset to keep personal API keys and Send disabled. Ordinary sign-in, vault sync and attachments still work.
+
+| Build variable | Value | Enables |
+|---|---|---|
+| `ENABLE_API_KEY` | `1` | Personal API key settings, creation, rotation and CLI sign-in with `client_credentials`. This sign-in method skips the separate two-step challenge. |
+| `ENABLE_SEND` | `1` | Text and file Sends, public links and Send sync. |
+
+1. In **Workers & Pages > your Worker > Settings > Builds**, add the desired **build variables**. Enter each name and value separately. Worker runtime variables and secrets cannot turn on these features.
+2. Keep `npm run build` as the build command and `npm run deploy` as the deploy command. Save, then trigger a new production build and deployment. Direct `wrangler deploy` skips the project's Worker flag handling.
+3. Refresh the web vault. Check for the Keys tab in Account Settings or the Send navigation item, depending on what you enabled.
+
+For a local PowerShell deployment, the following example enables only Send. To enable personal API keys, change the first value to `1`.
+
+```powershell
+$env:ENABLE_API_KEY = '0'
+$env:ENABLE_SEND = '1'
+npm run deploy
+```
+
+To turn a feature off again, remove its variable or set it to `0` and rebuild and deploy. Only `1` enables it. With Send off, links stop working, `/api/sends` returns 404 and sync returns an empty Send list. With personal API keys off, existing keys cannot start new sessions. Disabling either feature preserves stored data and active sessions. Still-valid keys and links may work again after re-enabling.
 
 ## 5. Configure runtime secrets and sign in
 
@@ -176,7 +199,7 @@ Keep secure copies of the values and their names. Normal code updates do not req
 
 Set the production deploy command in Workers Builds to `npm run deploy`. The build token needs read and write access to the target D1 database. Running `npm run build` or `wrangler deploy` alone skips key issuance. Keep the production deploy command off preview branches.
 
-Open **Builds > View build history** for your Worker. In the latest production deployment log, search for `ADMIN_SETUP_KEY=` and use the 64 hexadecimal characters after the equals sign. The key expires after 15 minutes. Before registration, each successful deployment issues a new key and invalidates the previous one. Redeploy if you lose the key or it expires. No temporary Worker variable is needed.
+Open **Builds > View build history** for your Worker. In the latest production deployment log, search for `ADMIN_SETUP_KEY=` and use the 64 hexadecimal characters after the equals sign. The key expires after **10 minutes**. Before registration, each successful deployment issues a new key and invalidates the previous one. Redeploy if you lose the key or it expires. No temporary Worker variable is needed.
 
 **Anyone who can read the log while the key is valid can claim the first administrator account.** Restrict log access and keep screenshots private. The log may retain the expired value. To keep it out of cloud logs, run the first `npm run deploy` in a private interactive terminal and enable automatic deployments after registration.
 
@@ -260,7 +283,7 @@ For extra privacy, the runtime text variable `DISABLE_ICON_DOWNLOAD=1` stops ext
 
 ### 6.2 Connect an official Bitwarden client
 
-A good starting point is the **official Chrome or Firefox extension**. Both have passed sign-in tests. See [verified features by client](./README.md#client-compatibility) for details.
+The public device lookup has been removed. Anonymous requests to `GET /api/devices/knowndevice` receive `401`. You can still manage your own devices after signing in. If a client requires this check, sign in through the web vault instead. [Previous client tests](./README.md#client-compatibility) predate this change.
 
 **After updating an existing 2.0 account**, open the updated Bitkey web vault in a private window and sign in once with your email and master password to add any missing V2 account signatures. Unlocking an existing session skips this step. New accounts can connect immediately.
 
@@ -344,7 +367,7 @@ For an instance with real data, keep KV until you have a verified migration plan
 2. Pause file creation, changes and deletions during migration.
 3. Copy the original stored bytes from KV to R2 using **exactly the same object keys**, handling the KV metadata appropriately. Do not replace encrypted objects with decrypted file contents.
 4. Compare counts, sizes and representative objects before deploying the R2 binding.
-5. Test old attachments, old file Sends and new uploads.
+5. Test old attachments and new uploads. If Send is enabled, also test existing file Sends.
 6. Keep the original KV data until checks and a restore rehearsal succeed.
 
 This guide does not provide an automatic migration script. Switching back from R2 to KV also requires copying files; objects larger than KV's limit cannot be moved there unchanged.
@@ -461,9 +484,10 @@ Keep `node_modules`, `.wrangler`, `.env`, secret files, real backups and databas
 
 - Register the administrator immediately, enable 2FA and store recovery codes securely.
 - Back up regularly and rehearse restores. Data existing in Cloudflare is not the same as having your own recoverable backup.
-- Account key derivation uses Argon2id exclusively. The defaults are 6 iterations, 32 MiB and parallelism 4. Consider your slowest client when adjusting them.
+- Account key derivation is fixed at Argon2id with 6 iterations, 32 MiB and parallelism 4. Settings are read-only. Prelogin returns this profile for every email. Other account profiles cannot sign in or be restored.
+- For password-protected JSON files, including those in ZIP archives, Argon2id requires 6–10 iterations, 32–256 MiB and parallelism of 4–16. Files with weaker settings or the old Bitkey salt cannot be imported. Re-export them from the source vault. Keep any leading or trailing spaces in the file password.
 - On a trusted device, enable offline unlock in account settings, sign in again online and let sync finish. Lock the vault and test opening a synced item while disconnected. After signing out, clearing site data or moving to a new device, sign in online again.
-- After master-password, KDF or 2FA changes, sign in again on affected clients. API-key rotation revokes sessions, and old incomplete login requests may need to be recreated after upgrade.
+- After master-password or 2FA changes, sign in again on affected clients. If personal API keys are enabled, rotating a key revokes sessions. Old incomplete login requests may need to be recreated after upgrade.
 - Use encrypted JSON rather than CSV for sensitive exports when appropriate. CSV keeps original field values and may execute formulas when opened by spreadsheet software; use the password-manager import flow instead.
 - Do not share master passwords, server secrets, Cloudflare API tokens or full browser access tokens. Monitor quotas and keep deployed clients compatible with the server.
 

@@ -1,8 +1,6 @@
 import { useMemo } from 'preact/hooks';
 import {
   changeMasterPassword,
-  changeKdf,
-  type PreloginKdfConfig,
   bootstrapYubiKeyOtpApiCredentials,
   deleteAllAuthorizedDevices,
   deleteAuthorizedDevice,
@@ -141,13 +139,6 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
             })();
           },
         });
-      },
-
-      async changeKdfSettings(password: string, kdf: PreloginKdfConfig) {
-        if (!profile) return;
-        await changeKdf(authedFetch, { email: profile.email, password, profileKey: profile.key, kdf });
-        onNotify('success', t('txt_kdf_changed'));
-        onLogoutNow();
       },
 
       async savePasswordHint(masterPasswordHint: string) {

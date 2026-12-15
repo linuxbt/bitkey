@@ -19,7 +19,6 @@ const DEFAULT_CORS_HEADERS = [
   'Bitwarden-Client-Version',
   'Bitwarden-Package-Type',
   'Is-Prerelease',
-  'X-Request-Email',
   'X-Device-Identifier',
   'X-Device-Name',
   'X-NodeWarden-Web-Session',

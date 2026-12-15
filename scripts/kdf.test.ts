@@ -6,16 +6,16 @@ import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
 import { Decoder, Encoder } from 'cbor-x';
 import { deriveMasterKey } from '../webapp/src/lib/kdf';
 import { validateKdfConfig, type KdfConfig } from '../shared/kdf';
-import { deriveLoginHashLocally, changeKdf, changeMasterPassword, unlockVaultKey, registerAccount, loadSession, loginWithPassword, revokeCurrentSession, clearRememberTwoFactorToken } from '../webapp/src/lib/api/auth';
+import { deriveLoginHashLocally, changeMasterPassword, unlockVaultKey, registerAccount, loadSession, loginWithPassword, revokeCurrentSession, clearRememberTwoFactorToken } from '../webapp/src/lib/api/auth';
 import { performPasswordLogin, performUnlock, completePasskeyPasswordLogin, hydrateLockedSession } from '../webapp/src/lib/app-auth';
 import { saveOfflineUnlockRecord, unlockOfflineVault, setOfflineUnlockEnabled } from '../webapp/src/lib/offline-auth';
 import { base64ToBytes, bytesToBase64, calcTotpNow, createXaesKey, decryptBw, decryptLegacyStr, decryptStr, encryptLegacyBw, encryptStr, hkdfExpand, pbkdf2 } from '../webapp/src/lib/crypto';
 import { buildBitwardenCsvString, buildPasswordProtectedBitwardenJsonString, hasBitwardenCsvFormulaRisk } from '../webapp/src/lib/export-formats';
 import { decryptPasswordProtectedExport } from '../webapp/src/components/ImportPage';
-import { handleChangeKdf, handleRegister } from '../src/handlers/accounts';
+import { handleRegister } from '../src/handlers/accounts';
 import { issueSetupKey } from './admin-setup.cjs';
 import { handleAuthenticatedRoute } from '../src/router-authenticated';
-import { handleRevocation, handleToken } from '../src/handlers/identity';
+import { handlePrelogin, handleRevocation, handleToken } from '../src/handlers/identity';
 import { applyCors } from '../src/utils/response';
 import { buildAccountKeys } from '../src/utils/user-decryption';
 import { AuthService } from '../src/services/auth';
@@ -24,7 +24,7 @@ import { ensureStorageSchema } from '../src/services/storage-schema';
 import type { Env, User } from '../src/types';
 
 const pbkdfFile: KdfConfig = { kdfType: 0, kdfIterations: 600000, kdfMemory: null, kdfParallelism: null };
-const argon: KdfConfig = { kdfType: 1, kdfIterations: 3, kdfMemory: 32, kdfParallelism: 3 };
+const argon: KdfConfig = { kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4 };
 const legacyArgon: KdfConfig = { kdfType: 1, kdfIterations: 2, kdfMemory: 16, kdfParallelism: 1 };
 const email = 'kdf@example.test';
 const password = 'test master password 密码';
@@ -44,15 +44,17 @@ test('PBKDF2 primitive supports single-iteration login hashes while master deriv
 test('registration rejects invalid Argon2id iterations before making requests', async ctx => {
   let requests = 0;
   ctx.mock.method(globalThis, 'fetch', async () => { requests++; return Response.json({}); });
-  for (const fallbackIterations of [2, 1.5, 0, -1, 99999, Infinity, 2000001]) {
+  for (const fallbackIterations of [2, 3, 7, 1.5, 0, -1, 99999, Infinity, 2000001]) {
     const result = await registerAccount({ email, name: 'KDF test', password, fallbackIterations });
-    assert.deepEqual(result, { ok: false, message: 'Argon2id iterations must be an integer between 3 and 10' });
+    assert.equal(result.ok, false);
+    if (!result.ok) assert.match(result.message, /Argon2id/);
   }
   assert.equal(requests, 0);
 });
 
 test('password-protected exports reject invalid or excessive KDF parameters', async () => {
   for (const kdf of [
+    legacyArgon, { ...argon, kdfIterations: 5 }, { ...argon, kdfMemory: 31 }, { ...argon, kdfParallelism: 3 },
     { ...pbkdfFile, kdfIterations: 1.5 }, { ...pbkdfFile, kdfIterations: 0 }, { ...pbkdfFile, kdfIterations: -1 },
     { ...pbkdfFile, kdfIterations: 99999 },
     { ...pbkdfFile, kdfIterations: NaN }, { ...pbkdfFile, kdfIterations: Infinity }, { ...pbkdfFile, kdfIterations: 2000001 },
@@ -81,10 +83,14 @@ test('password-protected exports use Bitwarden file salts and preserve password 
     assert.equal(base64ToBytes(doc.salt).length, 16);
     assert.equal(await decryptLegacyStr(doc.data, await hkdfExpand(key, 'enc', 32), await hkdfExpand(key, 'mac', 32)), plaintextJson);
     assert.deepEqual(await decryptPasswordProtectedExport(doc, password), { items: [] });
+    await assert.rejects(decryptPasswordProtectedExport(doc, password.trim()));
+    const alteredData = `2.${doc.data[2] === 'A' ? 'B' : 'A'}${doc.data.slice(3)}`;
+    await assert.rejects(decryptPasswordProtectedExport({ ...doc, data: alteredData }, password));
+    await assert.rejects(decryptPasswordProtectedExport({ ...doc, encKeyValidation_DO_NOT_EDIT: '0.invalid' }, password));
   }
 });
 
-test('Bitwarden SDK encrypted JSON imports authenticate the validation string and the payload', async () => {
+test('encrypted JSON imports reject weak Argon2id parameters even with the correct password', async () => {
   // Synthetic vector from PureCrypto.derive_kdf_material and symmetric_encrypt_string.
   const doc = {
     encrypted: true, passwordProtected: true, ...legacyArgon, salt: 'CRV9hUnIq2y0QUqOHKyuVA==',
@@ -92,28 +98,27 @@ test('Bitwarden SDK encrypted JSON imports authenticate the validation string an
     data: '2.hIKD+z2V85hvXtpk3HLlCQ==|cEtOOSzw24tDonDQyo9R3evGz4yjGWBPaqbB46Wou6l4PrI/OodJ8p15gAH3PZkL8SQS5GGGvnZEh7Bxp6PSlZjUxY4CE9ZzQD5CoWG0z5ZNCltUXNY8JH44NQFXVDwO|FB0N5tqompp0op2q08GXVWm120UvK5eRp6GiATjSHZk=',
   } as const;
   const pass = '  demo test  ';
-  assert.deepEqual(await decryptPasswordProtectedExport(doc, pass), { encrypted: false, items: [{ name: 'Example', type: 2, secureNote: { type: 0 } }] });
-  await assert.rejects(decryptPasswordProtectedExport(doc, pass.trim()));
-  await assert.rejects(decryptPasswordProtectedExport({ ...doc, data: doc.data.replace('2.h', '2.j') }, pass));
-  await assert.rejects(decryptPasswordProtectedExport({ ...doc, encKeyValidation_DO_NOT_EDIT: '0.invalid' }, pass));
+  for (const kdf of [legacyArgon, { ...argon, kdfIterations: 5 }, { ...argon, kdfMemory: 31 }, { ...argon, kdfParallelism: 3 }]) {
+    await assert.rejects(decryptPasswordProtectedExport({ ...doc, ...kdf }, pass), /Argon2id/);
+  }
 });
 
-test('older Bitkey Argon2id exports still require authenticated decryption with their original salt', async () => {
+test('encrypted JSON imports do not retry with the old Bitkey salt or a trimmed password', async () => {
   const salt = 'CRV9hUnIq2y0QUqOHKyuVA==';
   const { argon2idAsync } = await import('@noble/hashes/argon2.js');
-  const material = await argon2idAsync(Buffer.from(password), Buffer.from(salt), { t: 2, m: 16384, p: 1, dkLen: 32 });
+  const material = await argon2idAsync(Buffer.from(password), Buffer.from(salt), { t: 6, m: 32768, p: 4, dkLen: 32 });
   const enc = await hkdfExpand(material, 'enc', 32);
   const mac = await hkdfExpand(material, 'mac', 32);
   const doc = {
-    encrypted: true, passwordProtected: true, ...legacyArgon, salt,
+    encrypted: true, passwordProtected: true, ...argon, salt,
     encKeyValidation_DO_NOT_EDIT: await encryptLegacyBw(Buffer.from('validation'), enc, mac),
     data: await encryptLegacyBw(Buffer.from('{"items":[]}'), enc, mac),
   } as const;
-  assert.deepEqual(await decryptPasswordProtectedExport(doc, ` ${password} `), { items: [] });
-  await assert.rejects(decryptPasswordProtectedExport(doc, 'wrong'));
+  await assert.rejects(decryptPasswordProtectedExport(doc, ` ${password} `));
+  await assert.rejects(decryptPasswordProtectedExport(doc, password));
 });
 
-async function fixture(ctx: TestContext, storedKdf = argon) {
+async function fixture(ctx: TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   ctx.after(async () => { await new Promise(resolve => setImmediate(resolve)); sqlite.close(); });
   const db: any = {
@@ -138,11 +143,11 @@ async function fixture(ctx: TestContext, storedKdf = argon) {
   const env = { DB: db, JWT_SECRET: 'kdf-regression-test-secret-with-more-than-32-chars' } as Env;
   const storage = new StorageService(db);
   const auth = new AuthService(env);
-  const derived = await deriveLoginHashLocally(email, password, storedKdf);
+  const derived = await deriveLoginHashLocally(email, password, argon);
   const sym = createXaesKey();
   const key = await encryptLegacyBw(sym.encoded, await hkdfExpand(derived.masterKey, 'enc', 32), await hkdfExpand(derived.masterKey, 'mac', 32));
   const user = { id: crypto.randomUUID(), email, name: 'KDF user', masterPasswordHash: await auth.hashPasswordServer(derived.hash),
-    key, privateKey: null, publicKey: null, ...storedKdf, securityStamp: crypto.randomUUID(),
+    key, privateKey: null, publicKey: null, ...argon, securityStamp: crypto.randomUUID(),
     role: 'admin', status: 'active', verifyDevices: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() } as User;
   await storage.saveUser(user);
   const local = new Map<string, string>();
@@ -157,10 +162,7 @@ async function fixture(ctx: TestContext, storedKdf = argon) {
     const request = new Request('https://vault.example.test' + path, init);
     request.headers.set('CF-Connecting-IP', '203.0.113.9');
     if (path === '/api/accounts/register') return handleRegister(request, env);
-    if (path === '/identity/accounts/prelogin') {
-      const current = (await storage.getUser(email))!;
-      return Response.json({ kdf: current.kdfType, kdfIterations: current.kdfIterations, kdfMemory: current.kdfMemory, kdfParallelism: current.kdfParallelism });
-    }
+    if (path === '/identity/accounts/prelogin') return handlePrelogin(request);
     if (path === '/identity/connect/token') return handleToken(request, env);
     if (path === '/identity/connect/revocation') return handleRevocation(request, env);
     const active = (await storage.getUser(email))!;
@@ -169,9 +171,7 @@ async function fixture(ctx: TestContext, storedKdf = argon) {
     return response;
   };
   const fetchMock = ctx.mock.method(globalThis, 'fetch', route);
-  const body = { masterPasswordHash: derived.hash, newMasterPasswordHash: derived.hash, key, kdf: 1, kdfIterations: 3, kdfMemory: 32, kdfParallelism: 3 };
-  const request = (value: unknown) => new Request('https://vault.example.test/api/accounts/kdf', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) });
-  return { sqlite, db, env, storage, auth, user, sym, route, fetchMock, body, request, derived, local };
+  return { sqlite, db, env, storage, auth, user, sym, route, fetchMock, derived, local };
 }
 
 async function twoFactorFixture(ctx: TestContext) {
@@ -371,69 +371,47 @@ test('a disconnected browser can unlock a synced entry without requesting new to
   assert.equal(fetch.mock.callCount(), 0);
 });
 
-test('Argon2id matches the official Bitwarden SDK fixed vector', async () => {
-  // bitwarden/sdk-internal crates/bitwarden-crypto/src/keys/kdf.rs test_master_key_derive_argon2
-  const key = await deriveMasterKey('test_key', '67t9b5g67$%Dh89n', { kdfType: 1, kdfIterations: 4, kdfMemory: 32, kdfParallelism: 2 });
-  assert.deepEqual([...key], [207,240,225,177,162,19,163,76,98,106,179,175,224,9,17,240,20,147,237,47,246,150,141,184,62,225,131,242,51,53,225,242]);
+test('account Argon2id matches the node:crypto vector for the fixed profile', async () => {
+  const key = await deriveMasterKey(' KDF@EXAMPLE.TEST ', 'local KDF test', argon);
+  assert.equal(Buffer.from(key).toString('hex'), '0d3dd79be7367772ca71188a355dafc41f06af884802d9166f73031ee192cb44');
 });
 
-test('Argon2id KDF changes preserve vault entries, password login and offline unlock', async ctx => {
-  const f = await fixture(ctx, legacyArgon);
+test('fixed KDF supports password login, offline unlock and passkey password completion', async ctx => {
+  const f = await fixture(ctx);
   const initial = await performPasswordLogin(email, password, 6);
   assert.ok(initial.kind === 'success');
   await initial.login.profilePromise;
   const offline = await unlockOfflineVault(initial.login.session, initial.login.profile, password);
   assert.equal(offline.session.symEncKey, bytesToBase64(f.sym.enc));
   const entry = await encryptStr('existing secret', f.sym.enc, f.sym.kid);
-  for (const config of [{ ...argon, kdfIterations: 4 }, { ...argon, kdfMemory: 64 }, { ...argon, kdfParallelism: 4 }]) {
-    const current = (await f.storage.getUserById(f.user.id))!;
-    const oldToken = await f.auth.generateAccessToken(current);
-    assert.ok(await f.auth.verifyAccessToken('Bearer ' + oldToken));
-    f.sqlite.prepare('INSERT INTO refresh_tokens(token, user_id, expires_at) VALUES (?, ?, ?)').run('old-refresh', current.id, Date.now()+60000);
-    f.sqlite.prepare('INSERT INTO trusted_two_factor_device_tokens(token, user_id, device_identifier, expires_at) VALUES (?, ?, ?, ?)').run('old-trust', current.id, 'test-device', Date.now()+60000);
-    await changeKdf(f.route as any, { email, password, profileKey: current.key, kdf: config });
-    const changed = (await f.storage.getUserById(current.id))!;
-    assert.equal(changed.kdfType, config.kdfType);
-    assert.equal(changed.kdfIterations, config.kdfIterations);
-    assert.notEqual(changed.key, current.key);
-    assert.equal(changed.privateKey, current.privateKey);
-    assert.notEqual(changed.securityStamp, current.securityStamp);
-    assert.equal(f.sqlite.prepare('SELECT count(*) AS n FROM refresh_tokens').get()!.n, 0);
-    assert.equal(f.sqlite.prepare('SELECT count(*) AS n FROM trusted_two_factor_device_tokens').get()!.n, 0);
-    assert.equal(await f.auth.verifyAccessToken('Bearer ' + oldToken), null);
-    const result = await performPasswordLogin(email, password, 6);
-    assert.equal(result.kind, 'success', JSON.stringify(result));
-    if (result.kind !== 'success') throw new Error('Login failed');
-    await result.login.profilePromise;
-    assert.equal(await decryptStr(entry, f.sym.enc, f.sym.kid), 'existing secret');
-    assert.equal(result.login.session.symEncKey, bytesToBase64(f.sym.enc));
-    const offline = await unlockOfflineVault(result.login.session, result.login.profile, password);
-    assert.equal(offline.session.symEncKey, result.login.session.symEncKey);
-    const unlocked = await performUnlock(result.login.session, result.login.profile, password, 6);
-    assert.equal(unlocked.kind, 'success');
-    const token = { access_token: oldToken, Key: changed.key, Kdf: changed.kdfType, KdfIterations: changed.kdfIterations,
-      KdfMemory: changed.kdfMemory, KdfParallelism: changed.kdfParallelism };
-    const passkey = await completePasskeyPasswordLogin({ email, kdfIterations: changed.kdfIterations, token: token as any }, password);
-    await passkey.profilePromise;
-    assert.equal(passkey.session.symEncKey, result.login.session.symEncKey);
-  }
+  assert.equal(await decryptStr(entry, base64ToBytes(offline.session.symEncKey!), base64ToBytes(offline.session.symMacKey!)), 'existing secret');
+  const unlocked = await performUnlock(initial.login.session, initial.login.profile, password, 6);
+  assert.equal(unlocked.kind, 'success');
+  const token = { access_token: await f.auth.generateAccessToken(f.user), Key: f.user.key, Kdf: 1, KdfIterations: 6,
+    KdfMemory: 32, KdfParallelism: 4 };
+  const passkey = await completePasskeyPasswordLogin({ email, kdfIterations: 6, token: token as any }, password);
+  await passkey.profilePromise;
+  assert.equal(passkey.session.symEncKey, initial.login.session.symEncKey);
 });
 
-test('legacy Argon2id users must upgrade their KDF before changing their password', async ctx => {
-  const f = await fixture(ctx, legacyArgon);
+test('nonstandard stored KDFs cannot authenticate, refresh or rewrite a wrapped key', async ctx => {
+  const f = await fixture(ctx);
+  const access = await f.auth.generateAccessToken(f.user);
+  const refresh = await f.auth.generateRefreshToken(f.user);
+  f.sqlite.exec('UPDATE users SET kdf_iterations=2, kdf_memory=16, kdf_parallelism=1');
+  assert.equal(await f.auth.verifyAccessToken('Bearer ' + access), null);
+  assert.equal((await f.auth.refreshAccessTokenDetailed(refresh)).ok, false);
+  assert.ok(!('access_token' in await loginWithPassword(email, f.derived.hash)));
   const response = await f.route('/api/accounts/password', { method: 'POST', body: JSON.stringify({
     masterPasswordHash: f.derived.hash, newMasterPasswordHash: f.derived.hash, key: f.user.key,
   }) });
   assert.equal(response.status, 400);
-  assert.match(await response.text(), /upgrade.*KDF/i);
-  await assert.rejects(changeMasterPassword(f.route as any, { email, currentPassword: password,
-    newPassword: 'new master password 123', currentIterations: 6, profileKey: f.user.key }), /upgrade.*KDF/i);
+  assert.match(await response.text(), /KDF/i);
   assert.equal((await f.storage.getUserById(f.user.id))!.securityStamp, f.user.securityStamp);
 });
 
-test('changing the master password after Argon2id preserves keys and the chosen KDF', async ctx => {
+test('changing the master password preserves vault keys and the fixed KDF', async ctx => {
   const f = await fixture(ctx);
-  await changeKdf(f.route as any, { email, password, profileKey: f.user.key, kdf: argon });
   const current = (await f.storage.getUserById(f.user.id))!;
   await changeMasterPassword(f.route as any, { email, currentPassword: password, newPassword: 'new master password 123', currentIterations: 6, profileKey: current.key });
   const updated = (await f.storage.getUserById(f.user.id))!;
@@ -444,61 +422,65 @@ test('changing the master password after Argon2id preserves keys and the chosen 
   assert.equal(keys.symEncKey, bytesToBase64(f.sym.enc));
 });
 
-test('invalid, missing, fractional or excessive KDF parameters cannot change the account', async ctx => {
-  const f = await fixture(ctx);
-  for (const extra of [{ kdf: 9 }, { kdfIterations: null }, { kdfIterations: 2.5 }, { kdfIterations: 11 },
-    { kdfIterations: 2 }, { kdfMemory: 31 }, { kdfParallelism: 2 },
-    { kdfMemory: null }, { kdfMemory: 1025 }, { kdfParallelism: 0 }, { kdfParallelism: 17 },
-    { kdf: 0, kdfIterations: 600000 }, { kdf: 2 }, { key: '2.bad|bad' }, { newMasterPasswordHash: 'bad' }]) {
-    const response = await handleChangeKdf(f.request({ ...f.body, ...extra }), f.env, f.user.id);
-    assert.equal(response.status, 400, JSON.stringify(extra));
+test('account key derivation rejects weak, incomplete and custom profiles', async () => {
+  for (const extra of [legacyArgon, pbkdfFile, { kdfIterations: 3 }, { kdfIterations: 7 }, { kdfIterations: 6.5 },
+    { kdfMemory: null }, { kdfMemory: 64 }, { kdfParallelism: 3 }, { kdfParallelism: 5 }]) {
+    const config = { ...argon, ...extra };
+    assert.notEqual(validateKdfConfig(config), null);
+    await assert.rejects(deriveMasterKey(email, password, config), /Argon2id/);
   }
-  assert.equal((await handleChangeKdf(f.request(null), f.env, f.user.id)).status, 400);
-  assert.equal((await f.storage.getUserById(f.user.id))!.key, f.user.key);
-  assert.notEqual(validateKdfConfig(pbkdfFile), null);
   assert.equal(validateKdfConfig(argon), null);
 });
 
-test('wrong master password and mismatched nested KDF/salt/key ID cannot update the account', async ctx => {
+test('API key creation and rotation require a build opt-in for all route aliases', async ctx => {
   const f = await fixture(ctx);
-  assert.equal((await handleChangeKdf(f.request({ ...f.body, masterPasswordHash: 'wrong' }), f.env, f.user.id)).status, 400);
-  const kdf = { kdfType: 1, iterations: 3, memory: 32, parallelism: 3 };
-  const authenticationData = { kdf, salt: email, masterPasswordAuthenticationHash: f.derived.hash };
-  const unlockData = { kdf, salt: email, masterKeyWrappedUserKey: f.user.key };
-  for (const body of [
-    { masterPasswordHash: f.derived.hash, authenticationData },
-    { masterPasswordHash: f.derived.hash, authenticationData, unlockData: { ...unlockData, kdf: { ...kdf, iterations: 4 } } },
-    { masterPasswordHash: f.derived.hash, authenticationData, unlockData: { ...unlockData, salt: 'other@example.test' } },
-  ]) assert.equal((await handleChangeKdf(f.request(body), f.env, f.user.id)).status, 400);
-  f.sqlite.prepare('UPDATE users SET user_key_id = ? WHERE id = ?').run('current-key-id', f.user.id);
-  assert.equal((await handleChangeKdf(f.request({ masterPasswordHash: f.derived.hash, authenticationData,
-    unlockData: { ...unlockData, containedKeyId: 'different-key-id' } }), f.env, f.user.id)).status, 400);
-  assert.equal((await f.storage.getUserById(f.user.id))!.securityStamp, f.user.securityStamp);
+  const request = (path: string) => f.route('/api/accounts/' + path, {
+    method: 'POST', body: JSON.stringify({ masterPasswordHash: f.derived.hash }),
+  });
+  for (const path of ['api-key', 'api_key', 'rotate-api-key', 'rotate_api_key']) {
+    assert.equal((await request(path)).status, 404);
+  }
+  assert.equal((await f.storage.getUser(email))!.apiKey, null);
+  (globalThis as any).__BITKEY_ENABLE_API_KEY__ = true;
+  ctx.after(() => { delete (globalThis as any).__BITKEY_ENABLE_API_KEY__; });
+  assert.equal((await request('api-key')).status, 200);
+  assert.equal((await request('rotate_api_key')).status, 200);
+  const stored = (await f.storage.getUser(email))!.apiKey;
+  assert.ok(stored);
+  (globalThis as any).__BITKEY_ENABLE_API_KEY__ = false;
+  assert.equal((await request('rotate-api-key')).status, 404);
+  assert.equal((await f.storage.getUser(email))!.apiKey, stored);
 });
 
-test('stale KDF updates return 409 and leave new account state intact', async ctx => {
+test('both KDF update routes reject flat and nested changes without changing account state', async ctx => {
   const f = await fixture(ctx);
-  const originalBatch = f.db.batch.bind(f.db);
-  f.db.batch = async (statements: any[]) => {
-    f.sqlite.prepare('UPDATE users SET security_stamp = ? WHERE id = ?').run('concurrent-stamp', f.user.id);
-    return originalBatch(statements);
-  };
-  const response = await handleChangeKdf(f.request(f.body), f.env, f.user.id);
-  assert.equal(response.status, 409);
-  const user = (await f.storage.getUserById(f.user.id))!;
-  assert.equal(user.securityStamp, 'concurrent-stamp');
-  assert.equal(user.kdfType, 1);
-  assert.equal(user.key, f.user.key);
+  const before = await f.storage.getUser(email);
+  const kdf = { kdfType: 1, iterations: 6, memory: 64, parallelism: 4 };
+  const flat = { masterPasswordHash: f.derived.hash, newMasterPasswordHash: f.derived.hash, key: f.user.key,
+    kdf: 1, kdfIterations: 6, kdfMemory: 64, kdfParallelism: 4 };
+  const nested = { masterPasswordHash: f.derived.hash,
+    authenticationData: { kdf, salt: email, masterPasswordAuthenticationHash: f.derived.hash },
+    unlockData: { kdf, salt: email, masterKeyWrappedUserKey: f.user.key } };
+  for (const path of ['/api/accounts/kdf', '/accounts/kdf']) {
+    for (const method of ['POST', 'PUT']) {
+      for (const body of [flat, nested]) {
+        const response = await f.route(path, { method, body: JSON.stringify(body) });
+        assert.equal(response.status, 400);
+        assert.match(await response.text(), /KDF/);
+      }
+    }
+  }
+  for (const body of [flat, nested]) {
+    assert.equal((await f.route('/api/accounts/password', { method: 'POST', body: JSON.stringify(body) })).status, 400);
+  }
+  assert.deepEqual(await f.storage.getUser(email), before);
 });
 
-test('failure inside the transaction rolls back the KDF and wrapped key together', async ctx => {
+test('custom Argon2id parameters are rejected even above the old minimum', async ctx => {
   const f = await fixture(ctx);
-  f.sqlite.exec('DROP TABLE trusted_two_factor_device_tokens');
-  await assert.rejects(handleChangeKdf(f.request(f.body), f.env, f.user.id));
-  const user = (await f.storage.getUserById(f.user.id))!;
-  assert.equal(user.securityStamp, f.user.securityStamp);
-  assert.equal(user.kdfType, 1);
-  assert.equal(user.key, f.user.key);
+  f.sqlite.exec('UPDATE users SET kdf_memory=64');
+  assert.ok(!('access_token' in await loginWithPassword(email, f.derived.hash)));
+  assert.equal((await f.storage.getUser(email))!.kdfMemory, 64);
 });
 
 test('CSV export blocks formula-like vault cells until explicitly acknowledged without changing values', () => {

@@ -2,7 +2,7 @@ import { zipSync, unzipSync, type UnzipFileInfo } from 'fflate';
 import type { Env } from '../types';
 import { validateBackupFileQuota } from './storage-quota';
 import { APP_VERSION } from '../../shared/app-version';
-import { validateStoredKdfConfig } from '../../shared/kdf';
+import { validateKdfConfig } from '../../shared/kdf';
 import { readAccountSignatures } from '../../shared/account-signatures';
 import { BACKUP_SETTINGS_CONFIG_KEY, isBackupConfigKey } from './backup-config';
 import { exportPortableBackupSettingsEnvelope } from './backup-settings-crypto';
@@ -400,11 +400,12 @@ export function validateBackupPayloadContents(
     const id = String(row.id || '').trim();
     const email = String(row.email || '').trim();
     if (!id || !email) throw new Error('Backup archive contains an invalid user row');
-    const invalidKdf = validateStoredKdfConfig({
+    const invalidKdf = validateKdfConfig({
       kdfType: row.kdf_type as number, kdfIterations: row.kdf_iterations as number,
       kdfMemory: row.kdf_memory as number, kdfParallelism: row.kdf_parallelism as number,
     });
-    if (invalidKdf || !String(row.private_key || '').startsWith('7.')) {
+    if (invalidKdf) throw new Error(invalidKdf);
+    if (!String(row.private_key || '').startsWith('7.')) {
       throw new Error('Instance restore requires Argon2id accounts and XAES-GCM vaults');
     }
     if (row.account_signatures != null && !readAccountSignatures(JSON.parse(String(row.account_signatures)))) {

@@ -1,4 +1,5 @@
 import type { Env, User } from './types';
+import { isApiKeyEnabled } from '../shared/features';
 import { errorResponse, jsonResponse, unsupportedResponse } from './utils/response';
 import {
   handleGetProfile,
@@ -9,7 +10,6 @@ import {
   handleSetUserKeyId,
   handleVerifyPassword,
   handleChangePassword,
-  handleChangeKdf,
   handleSetVerifyDevices,
   handleGetTotpStatus,
   handleSetTotpStatus,
@@ -120,7 +120,7 @@ export async function handleAuthenticatedRoute(
   }
 
   if ((path === '/api/accounts/kdf' || path === '/accounts/kdf') && (method === 'POST' || method === 'PUT')) {
-    return handleChangeKdf(request, env, userId);
+    return errorResponse('Account KDF settings are fixed for this instance', 400);
   }
 
   const mailBackedAccountPaths = new Set([
@@ -256,10 +256,12 @@ export async function handleAuthenticatedRoute(
   }
 
   if ((path === '/api/accounts/api-key' || path === '/api/accounts/api_key') && method === 'POST') {
+    if (!isApiKeyEnabled()) return errorResponse('Not found', 404);
     return handleGetApiKey(request, env, userId);
   }
 
   if ((path === '/api/accounts/rotate-api-key' || path === '/api/accounts/rotate_api_key') && method === 'POST') {
+    if (!isApiKeyEnabled()) return errorResponse('Not found', 404);
     return handleRotateApiKey(request, env, userId);
   }
 

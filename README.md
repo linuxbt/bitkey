@@ -39,23 +39,26 @@
 
 ### 2.1 security audit fixes - 2026-12-15
 
+**Personal API keys and Send now default to off.** Enable either feature with a [build variable](#optional-build-features) and redeploy. The one-time `ADMIN_SETUP_KEY` for the first administrator now expires after **10 minutes**.
+
 **Before deploying with WebDAV or S3**, configure an independent `BACKUP_SETTINGS_ENCRYPTION_KEY` and set `BACKUP_ALLOWED_HOSTS`. Keep the original `JWT_SECRET` until you verify the settings migration and test a restore. Follow the [remote backup upgrade steps](#security-upgrade-and-backup-compatibility).
 
 - **V-01 and V-02** Master-password and Send checks no longer accept legacy verifier values directly. Background batches migrate recognized records and disable Sends with unrecognized unsalted verifiers. [Check migration progress in D1](#legacy-credential-checks) after deployment.
 - **V-03** Remote backup transfers require an exact allowlisted hostname and HTTPS on port 443. Redirects are rejected. An empty list blocks remote transfers. This reduces DNS rebinding risk but does not pin connection IPs.
-- **V-04** Registration and KDF changes require at least 3 Argon2id iterations, 32 MiB of memory and parallelism of 3. Existing accounts can still sign in and unlock offline. Accounts below these limits must upgrade the KDF before changing the master password.
+- **V-04 and account privacy** All accounts use fixed Argon2id parameters (6 iterations, 32 MiB, parallelism 4). Both prelogin routes return the same KDF for every email without looking up the account. Custom account KDFs are no longer supported.
+- **Device privacy** Removed the public email and device lookup. Anonymous requests to `GET /api/devices/knowndevice` now receive `401` regardless of the supplied headers. Signed-in users can still manage their own devices.
 - **V-05** JWT checks cover issuer, audience, purpose, issue time and lifetime. Clients may need to refresh sessions or sign in again. Regenerate temporary upload and download links.
 - **V-06** Opening backup settings as an administrator migrates v2 connection settings to v3 using an independent key. Backup archives still use the original `BACKUP_ENCRYPTION_KEY`.
 - **V-07** Both Wrangler configurations now set `compatibility_date` to `2026-07-01`.
 - **Anonymous login approval requests** are limited to 60 per instance and one per email and device pair in each fixed one-minute window.
 
-**Local verification** passed all 225 tests, frontend and backend TypeScript checks, validation for 11 languages and the production build. Migration checks used local D1 test data. Administrators still need to verify production D1 migration and test a remote backup restore after deployment.
+**Local verification** passed all 230 tests, frontend and backend TypeScript checks and validation for 11 languages. We checked the web and Worker builds with each feature enabled separately, both enabled, both unset and invalid values. Switching Send on or off forces a fresh sync on the next connection while keeping cached vault items available offline. Migration checks used local D1 test data. Administrators still need to verify production D1 migration and test a remote backup restore after deployment.
 
 ### 2.1 password-protected JSON imports and exports - 2026-12-15
 
-- Bitkey now derives the file key using Bitwarden's Argon2id salt handling and preserves leading and trailing spaces in the file password. The web vault can still open older Bitkey exports.
+- Bitkey uses Bitwarden's Argon2id salt handling and preserves leading and trailing spaces in the file password. It no longer retries with the old Bitkey salt or a trimmed password.
 - Fixed imports and sync for Bitwarden clients that encrypt the name inside the item. The web vault can read, edit and re-export these imported items. A rejected item no longer leaves newly created folders behind during validation.
-- **Using an older Bitkey file with an official client?** Export a fresh password-protected JSON file from the updated web vault. If you only have the old file, import it into an empty Bitkey vault first. Importing into the original vault can create duplicates. The JSON compatibility fix alone requires no database migration or key rotation.
+- **Argon2id file limits** Password-protected JSON, including JSON inside ZIP archives, requires 6–10 iterations, 32–256 MiB of memory and parallelism of 4–16. Files outside these limits or using the old Bitkey salt must be re-exported from their source. Editing the KDF fields cannot convert an encrypted file.
 
 ### 2.1 deployment update - 2026-12-15
 
@@ -73,7 +76,7 @@ Both `workers.dev` and Version URLs are disabled by default. **If you rely on `w
 ### Updates since 2.0 - 2026-12-14
 
 - **Settings → Domain Rules → Submit PR** now opens Bitkey's [custom domain rules](./src/static/global_domains.custom.json) for editing on GitHub. The web vault and issue templates now link to Bitkey's project resources.
-**Sign-in has been verified with the official Bitwarden extensions for Chrome and Firefox.** The CLI also passed sign-in, sync and decryption checks. See [client compatibility](#client-compatibility) for test coverage.
+The Chrome and Firefox extension and CLI tests predate the removal of the public device lookup. See [client compatibility](#client-compatibility) for test coverage.
 
 - Fixed an unexpected error during vault initialization after successful password verification in Bitwarden clients. The web vault signs the account public key and security state with ML-DSA-44 and encrypts the signing key with XAES-256-GCM.
 - New accounts get V2 signatures at registration. For an existing 2.0 account, **sign in once with your master password in the updated web vault**. The browser checks the existing key pair and adds missing signatures. Keep D1, KV or R2 and all three permanent secrets. You can continue using your existing account.
@@ -88,9 +91,9 @@ Both `workers.dev` and Version URLs are disabled by default. **If you rely on `w
 
 **Upgrades from versions before 2.0 require a new vault.** Register with a separate, empty D1 database and empty KV or R2 storage. Earlier accounts, ciphertext and instance backups cannot be migrated directly. Deployment does not delete resources. Retain any old environment and backups you need.
 
-- The web vault uses XAES-256-GCM for items, folders, attachments, Sends and account private keys. Account master keys use Argon2id exclusively, with 6 iterations, 32 MiB and parallelism 4 by default.
+- The web vault uses XAES-256-GCM for items, folders, attachments, Sends and account private keys. All account master keys use Argon2id with 6 iterations, 32 MiB and parallelism 4.
 - The master key wraps the user key with AES-256-CBC and HMAC-SHA256. PBKDF2 remains in login verification, Send passwords and external encrypted files. Some public-key operations still depend on RSA. The system does not provide end-to-end post-quantum security.
-- Run `npm run deploy` and find `ADMIN_SETUP_KEY=` in the private deployment log. Use the 64 hexadecimal characters after the equals sign within 15 minutes. Redeploying before registration replaces the key. No temporary Worker variable is needed.
+- Run `npm run deploy` and find `ADMIN_SETUP_KEY=` in the private deployment log. Use the 64 hexadecimal characters after the equals sign within 10 minutes. Redeploying before registration replaces the key. No temporary Worker variable is needed.
 - **Restrict access to deployment logs.** Anyone who can read the key while valid can claim the first administrator account. D1 stores only the digest and expiry. First registration consumes the key and permanently marks setup complete in one transaction. Subsequent deployments issue no new key. See the [beginner guide](./Bitkey-Beginners-Guide.md).
 
 ### 1.0 - 2026-12-13
@@ -124,7 +127,7 @@ Bitkey's first named release consolidates the security audit fixes and deploymen
 
 **Verification:** the release was checked locally with 64 audit-boundary tests, related authentication/concurrency/vault/KDF/notification regressions, backend and frontend TypeScript checks, 11-language validation and a production build. Local workerd/Miniflare checks covered R2/KV upload lengths and D1 quota enforcement. This does not mean that production migration, every official client, or hosted security scans have been verified.
 
-**Remaining boundaries:** KDF and known-device responses retain protocol-related information. Anonymous approval spam, arbitrary-host DNS rebinding and offline password guessing remain limitations. A user who explicitly acknowledges the CSV warning may still export formula-like values. Use encrypted JSON when unsure. API-key login retains its noninteractive credential model. New proof requirements can affect third-party clients, and production proxy/WAF rules still require deployment-specific checks.
+**Remaining boundaries in 1.0** included account-specific KDF and known-device responses. See the [2.1 changes](#version-history) for the current controls. Anonymous approval spam, DNS rebinding and offline password guessing remain limitations. A user who explicitly acknowledges the CSV warning may still export formula-like values. Use encrypted JSON when unsure. When enabled, API-key login remains noninteractive. New proof requirements can affect third-party clients, and production proxy/WAF rules still require deployment-specific checks.
 
 ## Legacy credential checks
 
@@ -166,7 +169,7 @@ This describes the upstream code integrated into this branch and the current imp
 | Default storage | D1 + KV by default. `npm run deploy` runs the KV deployment flow without requiring R2 activation. R2 remains available by adding its binding as documented. |
 | Repeated deployments | The deployment script finds and reuses a KV namespace matching the project name, or uses its pinned ID, reducing duplicate namespace creation errors. |
 | Resource names | Defaults: Worker `bitkey`, D1 `bitkey-db`, KV namespace `bitkey`. |
-| KDF settings | The web vault uses Argon2id exclusively for account key derivation, including sign-in, offline unlock and master password changes. |
+| KDF settings | The web vault shows a read-only Argon2id profile shared by registration, sign-in, offline unlock and master password changes. |
 | Branding and UI | Bitkey branding across login, authenticated pages, the 404 page, browser/PWA icons and README; refined icon proportions, text alignment and removal of obsolete wordmark mask styling. |
 | Documentation | One-click deployment links and beginner deployment guides in [English](./Bitkey-Beginners-Guide.md) and [Chinese](./Bitkey-新手部署教程.md), covering KV, R2, client connections, automatic updates and rollback preparation. |
 
@@ -185,7 +188,7 @@ This describes the upstream code integrated into this branch and the current imp
 
 ### Remaining constraints
 
-- Prelogin must return real KDF parameters; account enumeration cannot be fully eliminated for custom KDF accounts.
+- Third-party clients that require a successful public device lookup may fail to sign in. Test the client version you plan to deploy.
 - The first account in an empty database requires a separate temporary `ADMIN_SETUP_KEY`. Setup is permanently marked in D1; later accounts need invitations.
 - Refresh tokens rotate on each refresh. Reusing a spent token during the 10-second concurrency grace period returns a retryable error; later replay revokes only that login's token family.
 - Unconverted legacy Send records retain the old storage risk until migration completes. Previously leaked or downloaded backups cannot be retroactively protected.
@@ -203,11 +206,11 @@ These changes reduce identified risks; they do not guarantee zero vulnerabilitie
 | TOTP | ❌ | ✅ | Includes `steam://` support |
 | **PWA / offline** | ❌ | ✅ | **Installable, offline** |
 | **Passkey login** | ✅ | ✅ | **passwordless auth** |
-| API keys | ✅ | ✅ | CLI keys; create and rotate |
+| API keys | ✅ | Off by default | `ENABLE_API_KEY=1` enables personal CLI keys |
 | Login 2FA | ✅ | ✅ | TOTP, YubiKey, Passkey |
 | 2FA recovery codes | ✅ | ✅ | One-time 2FA disable codes |
 | Real-time push sync | ✅ | ✅ | Server-side push support. See [client compatibility](#client-compatibility) for test coverage. |
-| Attachments / Send | ✅ | ✅ | Cloudflare R2 or KV |
+| Attachments / Send | ✅ | Attachments enabled, Send off by default | R2 or KV. Enable Send with `ENABLE_SEND=1` |
 | Import / export | ✅ | ✅ | Bitwarden JSON / CSV / **ZIP** |
 | **Cloud backup center** | ❌ | ✅ | **Scheduled WebDAV / S3 incrementals** |
 | Device management | ✅ | ✅ | **Remove devices; trust controls** |
@@ -220,11 +223,22 @@ These changes reduce identified risks; they do not guarantee zero vulnerabilitie
 
 ---
 
-## Changing key derivation (KDF)
+## Optional build features
 
-Open **Account Settings → Master Password → Key derivation (KDF)** to adjust Argon2id parameters. Sync all devices first. Saving requires the current master password and signs out all devices. It rewraps the existing vault key without re-encrypting entries.
+Both features are **off by default**. In Cloudflare Workers Builds, open **Settings > Builds** and add only the build variables you need. Keep `npm run build` and `npm run deploy` as the build and deploy commands. Rebuild and deploy after each change. Worker runtime variables and secrets cannot enable these features.
 
-Registration and KDF changes accept 3–10 iterations, 32–256 MiB of memory and parallelism of 3–16. Existing accounts can still sign in and unlock offline with their original parameters. Accounts below these limits must upgrade their KDF before changing the master password. Consider your slowest device. For offline unlock, opt in on a trusted device, sign in again online and finish syncing. Use your master password to unlock cached items while disconnected. After signing out or clearing site data, sign in online again.
+| Build variable | Behavior while off |
+|---|---|
+| `ENABLE_API_KEY=1` | The web vault hides personal API key settings. Creation and rotation are unavailable, and `client_credentials` sign-in is rejected even for existing keys. |
+| `ENABLE_SEND=1` | The Send page, public links and file transfers are unavailable. `/api/sends` and its subpaths return 404, `send_access` is rejected and `/api/sync` returns `sends: []`. Regular vault attachments still work. |
+
+Only the exact value `1` enables a feature. For local deployments, set the chosen variables in the shell running `npm run deploy`. Direct `wrangler deploy` skips the project's Worker flag handling. To turn a feature off, remove its variable or set it to `0` and rebuild and deploy. Disabling a feature does not delete stored keys or Sends, revoke active sessions or erase downloaded copies. Still-valid keys and links can work again after re-enabling. See the [beginner guide](./Bitkey-Beginners-Guide.md#44-optional-build-features).
+
+## Account key derivation (KDF)
+
+**Account Settings > Master Password > Key derivation (KDF)** shows the fixed Argon2id profile (6 iterations, 32 MiB, parallelism 4). Both prelogin endpoints use this profile regardless of whether an email is registered. Registration, login, offline unlock and instance restore reject other account profiles. Editing database values alone cannot rewrap the vault key. For password-protected JSON, these three values are the Argon2id minimums. External PBKDF2 files retain their separate iteration limits.
+
+For offline unlock, opt in on a trusted device, sign in again online and finish syncing. Use your master password to unlock cached items while disconnected. After signing out or clearing site data, sign in online again.
 
 The offline record and opt-in preference use a randomly salted account hash to avoid duplicating the email address. The lock screen still reads the email from the separate session record. The Argon2id parameters needed for offline unlock remain visible. Older records may contain plaintext profile details until migration succeeds. Disabling offline unlock removes the record and preference. Locking the vault preserves offline access.
 
@@ -246,7 +260,7 @@ FROM config WHERE key = 'backup.settings.v1';
 
 The allowlist does not pin connection IPs. Only authorize hosts with trusted DNS. Use a controlled egress proxy if you require IP validation and pinning.
 
-Initialization migrates plaintext 2FA secrets/recovery codes to authenticated encryption and existing API keys to hashes. Missing account encryption keys block migration instead of discarding credentials. Existing API keys still work, but cannot be read back; newly created keys are shown once. Password/related 2FA changes invalidate API keys, and key rotation revokes sessions. Legacy refresh sessions lacking security stamps or absolute expiry require login again.
+Initialization migrates plaintext 2FA secrets/recovery codes to authenticated encryption and existing API keys to hashes. Missing account encryption keys block migration instead of discarding credentials. Existing API keys work only when enabled and cannot be read back. Newly created keys are shown once. Password/related 2FA changes invalidate API keys, and key rotation revokes sessions. Legacy refresh sessions lacking security stamps or absolute expiry require login again.
 
 **Personal API keys allow noninteractive sign-in without a separate two-step challenge.** Unlocking the vault still requires a master password or another unlock method. Migration changes how credentials are stored. Rotate any credentials you suspect were exposed.
 
@@ -295,6 +309,8 @@ Creating file metadata reserves capacity and deleting it releases capacity. Upgr
 
 ## Client compatibility
 
+These results were recorded before the public device lookup was removed and the file KDF limits changed. The official clients have not been retested with these changes.
+
 | Client | Verified behavior | Test environment |
 |---|---|---|
 | Bitkey web vault | Sign in and open the vault | Self-hosted instance |
@@ -316,7 +332,7 @@ Android, iOS and desktop apps still need testing. Two-way edits, autofill, offli
 4. Set **build command** to `npm run build` and **deploy command** to `npm run deploy`
    - KV is the default; `npm run deploy:kv` is an equivalent command. See the beginner guide for R2 setup.
 5. Configure the three permanent Secrets below. Follow [Worker URLs](#worker-urls) to add a custom domain or enable `workers.dev`.
-6. Open the active HTTPS URL and register using `ADMIN_SETUP_KEY=` from the latest production deployment log. The key expires 15 minutes after issuance. Run `npm run deploy` again if it expires.
+6. Open the active HTTPS URL and register using `ADMIN_SETUP_KEY=` from the latest production deployment log. The key expires 10 minutes after issuance. Run `npm run deploy` again if it expires.
 
 - If the site reports a missing `JWT_SECRET`, add it as a **Secret** in Workers settings. In production use a random string of at least 32 characters; do not use temporary or example values.
 - Before using 2.0, also configure independent `ACCOUNT_ENCRYPTION_KEY` and `BACKUP_ENCRYPTION_KEY` Secrets as described in the [beginner guide](./Bitkey-Beginners-Guide.md#5-configure-runtime-secrets-and-sign-in).
@@ -326,7 +342,7 @@ Android, iOS and desktop apps still need testing. Two-way edits, autofill, offli
 - This hardened build never displays master-password hints on the login page or creator email addresses in public Send responses. Changing a master password or two-factor settings revokes remembered-device tokens, so remembered devices must complete two-factor verification again. Token requests require HTTPS, and custom WebAuthn origins reject HTTP and local/private address literals.
 - Send client password hashes now receive a random salt and a server-side KDF. Reads and background tasks migrate recognized records without changing links or passwords. Reset the password or recreate any Send disabled due to an unrecognized unsalted format. The first sync can take longer if many old Sends require conversion. Until migration finishes, unread legacy rows may still contain client hashes. Previously downloaded backups cannot be retroactively protected; change the password or recreate a Send if its old hash has leaked. Send access and download tokens are bound to the current password settings and stop working when those settings change. After this upgrade, previously issued short-lived Send tokens must be reacquired.
 - All request budgets use atomic D1 counters shared across locations. Imports retain a separate finite budget (2,000 requests/minute per user). This increases D1 writes and latency versus edge-cache counters, so monitor your D1 quota. Sensitive master-password checks share an account budget of 10 attempts per 2-minute fixed window; successful verification resets it. Production pages no longer allow inline scripts; inline styles remain necessary for the UI.
-- Compatibility limits: prelogin must return the account's real KDF parameters, so account enumeration cannot be fully eliminated for custom KDF settings. Complete initial administrator setup before sharing a new instance URL. Refresh rotation preserves an existing absolute lifetime; concurrent stale-token retries receive a temporary error, and reuse after the grace period revokes that login. These are residual design constraints, not a guarantee of zero risk.
+- Complete initial administrator setup before sharing a new instance URL. Refresh rotation preserves an existing absolute lifetime. Concurrent stale-token retries receive a temporary error, and reuse after the grace period revokes that login.
 
 - In this flow you hand code to Cloudflare to build and deploy. `wrangler.toml` or `wrangler.kv.toml` in the repo defines binding names; the Worker initializes the D1 schema on first request—no manual SQL upload.
 

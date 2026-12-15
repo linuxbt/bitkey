@@ -73,7 +73,7 @@ test('password-protected import refuses excessive, fractional and weak KDF param
     { kdfIterations: 1 }, { kdfIterations: 100000.5 }, { kdfIterations: 2000001 },
     { kdfType: 1, kdfIterations: 1, kdfMemory: 64, kdfParallelism: 4 },
     { kdfType: 1, kdfIterations: 11, kdfMemory: 64, kdfParallelism: 4 },
-    { kdfType: 1, kdfIterations: 3, kdfMemory: 257, kdfParallelism: 4 },
-    { kdfType: 1, kdfIterations: 3, kdfMemory: 64, kdfParallelism: 4.5 },
+    { kdfType: 1, kdfIterations: 6, kdfMemory: 257, kdfParallelism: 4 },
+    { kdfType: 1, kdfIterations: 6, kdfMemory: 64, kdfParallelism: 4.5 },
   ]) await assert.rejects(derivePasswordProtectedFileKey({ ...base, ...extra } as any, 'password'), /PBKDF2 iterations|Argon2id/);
 });

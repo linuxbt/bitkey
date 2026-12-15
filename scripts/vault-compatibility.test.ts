@@ -273,8 +273,8 @@ test('sync canonicalizes stored login aliases and reports passkey-only two-step 
     if (previousCaches) Object.defineProperty(globalThis, 'caches', previousCaches);
     else Reflect.deleteProperty(globalThis, 'caches');
   });
-  const sync = async () => {
-    const request = new Request('https://vault.example.test/api/sync?excludeDomains=true&excludeSends=true');
+  const sync = async (excludeSends = true) => {
+    const request = new Request(`https://vault.example.test/api/sync?excludeDomains=true&excludeSends=${excludeSends}`);
     const response = await handleAuthenticatedRoute(request, f.env, owner, user, '/api/sync', 'GET');
     assert.equal(response?.status, 200);
     return await response!.json() as any;
@@ -292,6 +292,52 @@ test('sync canonicalizes stored login aliases and reports passkey-only two-step 
   count = 0;
   assert.equal((await sync()).profile.twoFactorEnabled, false);
   assert.equal(cache.size, 2);
+  const loadSends = ctx.mock.method(StorageService.prototype, 'getAllSends', async () => [{ id: 'one', type: 0 }] as any);
+  (globalThis as any).__BITKEY_ENABLE_SEND__ = true;
+  ctx.after(() => { delete (globalThis as any).__BITKEY_ENABLE_SEND__; });
+  assert.equal((await sync(false)).sends.length, 1);
+  assert.equal((await sync()).sends.length, 0);
+  (globalThis as any).__BITKEY_ENABLE_SEND__ = false;
+  assert.deepEqual((await sync(false)).sends, []);
+  cache.clear();
+  assert.deepEqual((await sync(false)).sends, []);
+  assert.equal(loadSends.mock.callCount(), 1);
+});
+
+test('changing the Send build flag refreshes the vault cache without losing offline items', async ctx => {
+  const { loadCachedVaultCoreSnapshot, saveCachedVaultCoreSnapshot } = await import('../webapp/src/lib/vault-cache');
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+  const flags = globalThis as any;
+  ctx.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'indexedDB', previous);
+    else delete flags.indexedDB;
+    delete flags.__BITKEY_ENABLE_SEND__;
+  });
+  function complete(result: unknown) {
+    const request = { result, onsuccess: () => {} };
+    queueMicrotask(() => request.onsuccess());
+    return request;
+  }
+  let record: any;
+  const store = { get: () => complete(record), put: (value: unknown) => complete(record = value) };
+  const database = { transaction: () => ({ objectStore: () => store }) };
+  Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: { open: () => complete(database) } });
+
+  const snapshot = { ciphers: [{ id }], folders: [], sends: [{ id: otherId }] } as any;
+  flags.__BITKEY_ENABLE_SEND__ = true;
+  await saveCachedVaultCoreSnapshot(owner, 123, snapshot);
+  assert.equal((await loadCachedVaultCoreSnapshot(owner))?.revisionStamp, 123);
+  assert.deepEqual(record.snapshot.sends, snapshot.sends);
+  flags.__BITKEY_ENABLE_SEND__ = false;
+  const disabled = await loadCachedVaultCoreSnapshot(owner);
+  assert.equal(disabled?.revisionStamp, 0);
+  assert.deepEqual(disabled?.snapshot.ciphers, snapshot.ciphers);
+  assert.deepEqual(disabled?.snapshot.sends, []);
+  await saveCachedVaultCoreSnapshot(owner, 123, snapshot);
+  assert.deepEqual(record.snapshot.sends, []);
+  assert.equal((await loadCachedVaultCoreSnapshot(owner))?.revisionStamp, 123);
+  flags.__BITKEY_ENABLE_SEND__ = true;
+  assert.equal((await loadCachedVaultCoreSnapshot(owner))?.revisionStamp, 0);
 });
 
 test('direct attachment upload preserves the revision from metadata creation for a subsequent cipher save', async (ctx) => {

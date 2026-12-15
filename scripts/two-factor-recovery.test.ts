@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { ACCOUNT_KDF } from '../shared/kdf';
 import { handleRecoverTwoFactor } from '../src/handlers/accounts';
 import { handleToken } from '../src/handlers/identity';
 import { AuthService } from '../src/services/auth';
@@ -27,6 +28,7 @@ for (const entry of ['account recovery', 'recovery-code login'] as const) {
       }) }) },
     } as unknown as Env;
     const user = {
+      ...ACCOUNT_KDF,
       id: 'owner', email: 'owner@example.test', status: 'active', securityStamp: 'before-recovery',
       masterPasswordHash: 'stored-test-verifier', totpSecret: 'JBSWY3DPEHPK3PXP', totpRecoveryCode: recoveryCode,
     } as User;

@@ -7,7 +7,7 @@ import {
   handleAccessSendFileV2,
   handleDownloadSendFile,
 } from './handlers/sends';
-import { handleKnownDevice } from './handlers/devices';
+import { ACCOUNT_KDF } from '../shared/kdf';
 import {
   handleDigitalAssetLinkCheck,
   handleFillAssistForms,
@@ -278,7 +278,7 @@ export async function buildWebBootstrapResponse(env: Env): Promise<WebBootstrapR
   const userCount = await storage.getUserCount();
 
   return {
-    defaultKdfIterations: LIMITS.auth.defaultKdfIterations,
+    defaultKdfIterations: ACCOUNT_KDF.kdfIterations,
     jwtUnsafeReason,
     jwtSecretMinLength: LIMITS.auth.jwtSecretMinLength,
     registrationInviteRequired: userCount > 0 || await storage.isRegistered(),
@@ -411,12 +411,6 @@ export async function handlePublicRoute(
     return handleToken(request, env);
   }
 
-  if (path === '/api/devices/knowndevice' && method === 'GET') {
-    const blocked = await enforcePublicRateLimit();
-    if (blocked) return jsonResponse(false);
-    return handleKnownDevice(request, env);
-  }
-
   const clearDeviceTokenMatch = path.match(/^\/api\/devices\/identifier\/([^/]+)\/clear-token$/i);
   if (clearDeviceTokenMatch && (method === 'PUT' || method === 'POST')) {
     return new Response(null, { status: 200 });
@@ -428,16 +422,10 @@ export async function handlePublicRoute(
     return handleRevocation(request, env);
   }
 
-  if (path === '/identity/accounts/prelogin' && method === 'POST') {
+  if ((path === '/identity/accounts/prelogin' || path === '/identity/accounts/prelogin/password') && method === 'POST') {
     const blocked = await enforcePublicRateLimit('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
     if (blocked) return blocked;
-    return handlePrelogin(request, env);
-  }
-
-  if (path === '/identity/accounts/prelogin/password' && method === 'POST') {
-    const blocked = await enforcePublicRateLimit('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
-    if (blocked) return blocked;
-    return handlePrelogin(request, env);
+    return handlePrelogin(request);
   }
 
   if (path === '/identity/accounts/webauthn/assertion-options' && method === 'GET') {

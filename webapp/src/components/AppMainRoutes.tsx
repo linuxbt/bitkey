@@ -12,7 +12,7 @@ import type { AccountPasskeyCredential, AdminInvite, AdminUser, AuditLogListResu
 import type { ExportRequest } from '@/lib/export-formats';
 
 const VaultPage = lazy(() => import('@/components/VaultPage'));
-const SendsPage = lazy(() => import('@/components/SendsPage'));
+const SendsPage = __BITKEY_ENABLE_SEND__ ? lazy(() => import('@/components/SendsPage')) : null;
 const PasswordGeneratorPage = lazy(() => import('@/components/PasswordGeneratorPage'));
 const PasswordSecurityPage = lazy(() => import('@/components/PasswordSecurityPage'));
 const TotpCodesPage = lazy(() => import('@/components/TotpCodesPage'));
@@ -112,7 +112,6 @@ export interface AppMainRoutesProps {
   onBulkDeleteSends: (ids: string[]) => Promise<void>;
   uploadingSendFileName: string;
   sendUploadPercent: number | null;
-  onChangeKdf: (password: string, kdf: import('@/lib/api/auth').PreloginKdfConfig) => Promise<void>;
   onChangePassword: (currentPassword: string, nextPassword: string, nextPassword2: string) => Promise<void>;
   onSavePasswordHint: (masterPasswordHint: string) => Promise<void>;
   onEnableTotp: (secret: string, token: string, masterPassword: string) => Promise<void>;
@@ -230,7 +229,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
           <PasswordGeneratorPage />
         </Suspense>
       </Route>
-      <Route path="/sends">
+      {SendsPage && <Route path="/sends">
         <Suspense fallback={<RouteContentFallback />}>
           <SendsPage
             sends={props.decryptedSends}
@@ -246,7 +245,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
             onNotify={props.onNotify}
           />
         </Suspense>
-      </Route>
+      </Route>}
       <Route path="/vault/totp">
         <Suspense fallback={<RouteContentFallback />}>
           <TotpCodesPage ciphers={props.decryptedCiphers} loading={props.ciphersLoading} onNotify={props.onNotify} />
@@ -310,7 +309,6 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
                 sessionTimeoutAction={props.sessionTimeoutAction}
                 onThemePreferenceChange={props.onThemePreferenceChange}
                 onVerifyMasterPassword={props.onVerifyMasterPassword}
-                onChangeKdf={props.onChangeKdf}
                 onChangePassword={props.onChangePassword}
                 onSavePasswordHint={props.onSavePasswordHint}
                 onEnableTotp={props.onEnableTotp}

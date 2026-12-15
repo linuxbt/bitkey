@@ -6,6 +6,7 @@ import { LIMITS } from '../src/config/limits';
 import { StorageService } from '../src/services/storage';
 import { AuthService } from '../src/services/auth';
 import { handleToken } from '../src/handlers/identity';
+import { handleRequest } from '../src/router';
 import { markAuthRequestAuthenticated } from '../src/services/storage-auth-request-repo';
 import { hashApiKey } from '../src/utils/api-key';
 import { createAuthRequest, getAuthRequestById } from '../src/services/storage-auth-request-repo';
@@ -30,6 +31,65 @@ function database() {
   } };
   return { sqlite, db };
 }
+
+test('both prelogin routes return the same public KDF without reading account data', async ctx => {
+  const { sqlite, db } = database(); ctx.after(() => sqlite.close());
+  await ensureStorageSchema(db);
+  const env = { DB: db, JWT_SECRET: 's'.repeat(40) } as Env;
+  const query = ctx.mock.method(db, 'prepare');
+  const email = 'owner@example.test';
+  const probe = async (path: string) => {
+    const response = await handleRequest(new Request('https://vault.test' + path, {
+      method: 'POST', headers: { 'CF-Connecting-IP': '203.0.113.7' }, body: JSON.stringify({ email }),
+    }), env);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    return response.json();
+  };
+  const missing = await probe('/identity/accounts/prelogin');
+  sqlite.prepare(`INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,created_at,updated_at)
+    VALUES('owner',?,'hash','key',1,7,64,4,'stamp','now','now')`).run(email);
+  for (const path of ['/identity/accounts/prelogin', '/identity/accounts/prelogin/password']) {
+    assert.deepEqual(await probe(path), missing);
+  }
+  assert.deepEqual(missing, { kdf: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4,
+    kdfSettings: { kdfType: 1, iterations: 6, memory: 32, parallelism: 4 }, salt: null,
+    KdfSettings: { KdfType: 1, Iterations: 6, Memory: 32, Parallelism: 4 }, Salt: email });
+  assert.ok(query.mock.calls.every(call => !/\busers\b/i.test(String(call.arguments[0]))));
+});
+
+test('anonymous device checks never disclose an email association and owners can still list devices', async ctx => {
+  const { sqlite, db } = database(); ctx.after(() => sqlite.close());
+  await ensureStorageSchema(db);
+  const env = { DB: db, JWT_SECRET: 's'.repeat(40) } as Env;
+  const email = 'owner@example.test';
+  sqlite.exec(`INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,created_at,updated_at)
+    VALUES('owner','owner@example.test','hash','key',1,6,32,4,'stamp','now','now')`);
+  const storage = new StorageService(db);
+  await storage.upsertDevice('owner', 'known', 'Client', 14);
+  const query = ctx.mock.method(db, 'prepare');
+  const headers = { 'CF-Connecting-IP': '203.0.113.1' };
+  const anonymous = await handleRequest(new Request('https://vault.test/api/devices', { headers }), env);
+  assert.equal(anonymous.status, 401);
+  const unauthorized = await anonymous.text();
+  for (const [address, device] of [[email, 'known'], [Buffer.from(email).toString('base64url'), 'known'],
+    [email, 'unknown'], ['other@example.test', 'known'], ['', '']]) {
+    const response = await handleRequest(new Request('https://vault.test/api/devices/knowndevice', {
+      headers: { ...headers, 'X-Request-Email': address, 'X-Device-Identifier': device },
+    }), env);
+    assert.equal(response.status, 401);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.equal(await response.text(), unauthorized);
+  }
+  assert.equal(query.mock.callCount(), 0);
+  const token = await new AuthService(env).generateAccessToken((await storage.getUser(email))!);
+  const devices = await handleRequest(new Request('https://vault.test/api/devices', {
+    headers: { ...headers, Authorization: `Bearer ${token}` },
+  }), env);
+  assert.equal(devices.status, 200);
+  const { data } = await devices.json() as { data: { identifier: string }[] };
+  assert.deepEqual(data.map(device => device.identifier), ['known']);
+});
 
 test('auth-request access codes are hashed at rest and only the exact code opens a response', async ctx => {
   const { sqlite, db } = database(); ctx.after(() => sqlite.close());
@@ -134,7 +194,8 @@ test('successful verifications refund reservations without clearing concurrent a
 test('only one concurrent approved login request redemption issues tokens', async ctx => {
   const { sqlite, db } = database(); ctx.after(() => sqlite.close());
   sqlite.exec("CREATE TABLE auth_requests(id TEXT PRIMARY KEY, authentication_date TEXT); INSERT INTO auth_requests VALUES('request-1', NULL)");
-  const user = { id: 'owner', email: 'owner@example.test', status: 'active', securityStamp: 'stamp' } as User;
+  const user = { id: 'owner', email: 'owner@example.test', status: 'active', securityStamp: 'stamp',
+    kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4 } as User;
   const accessCode = await hashApiKey('access-code');
   ctx.mock.method(StorageService.prototype, 'getUser', async () => user);
   ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialsByUserId', async () => []);
@@ -161,7 +222,8 @@ test('only one concurrent approved login request redemption issues tokens', asyn
 test('ordinary YubiKey login cannot bootstrap global validation credentials', async ctx => {
   const { sqlite, db } = database(); ctx.after(() => sqlite.close());
   const publicId = 'cccccccccccc';
-  const user = { id: 'yubikey-owner', email: 'yubikey@example.test', role: 'user', status: 'active', yubikeyKey1: publicId } as User;
+  const user = { id: 'yubikey-owner', email: 'yubikey@example.test', role: 'user', status: 'active', yubikeyKey1: publicId,
+    kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4 } as User;
   ctx.mock.method(StorageService.prototype, 'getUser', async () => user);
   ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialsByUserId', async () => []);
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);

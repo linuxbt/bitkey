@@ -1,4 +1,5 @@
 import type { Cipher, Folder, Send } from './types';
+import { isSendEnabled } from '../../../shared/features';
 
 export interface VaultCoreSnapshot {
   ciphers: Cipher[];
@@ -9,6 +10,7 @@ export interface VaultCoreSnapshot {
 interface VaultCoreCacheRecord {
   cacheKey: string;
   revisionStamp: number;
+  sendsEnabled?: boolean;
   savedAt: number;
   snapshot: VaultCoreSnapshot;
 }
@@ -37,7 +39,7 @@ function sanitizeSnapshotForCache(snapshot: VaultCoreSnapshot): VaultCoreSnapsho
   return {
     ciphers: stripDecryptedCacheFields(Array.isArray(snapshot.ciphers) ? snapshot.ciphers : []),
     folders: stripDecryptedCacheFields(Array.isArray(snapshot.folders) ? snapshot.folders : []),
-    sends: stripDecryptedCacheFields(Array.isArray(snapshot.sends) ? snapshot.sends : []),
+    sends: isSendEnabled() && Array.isArray(snapshot.sends) ? stripDecryptedCacheFields(snapshot.sends) : [],
   };
 }
 
@@ -94,7 +96,13 @@ export async function loadCachedVaultCoreSnapshot(cacheKey: string): Promise<Vau
     const request = store.get(normalized);
     request.onsuccess = () => {
       const record = request.result as VaultCoreCacheRecord | undefined;
-      resolve(record ? { ...record, snapshot: sanitizeSnapshotForCache(record.snapshot) } : null);
+      if (!record) return resolve(null);
+      // A rebuild changes Send availability without advancing the server's vault revision.
+      resolve({
+        ...record,
+        revisionStamp: record.sendsEnabled === isSendEnabled() ? record.revisionStamp : 0,
+        snapshot: sanitizeSnapshotForCache(record.snapshot),
+      });
     };
     request.onerror = () => resolve(null);
   }));
@@ -111,6 +119,7 @@ export async function saveCachedVaultCoreSnapshot(
     const record: VaultCoreCacheRecord = {
       cacheKey: normalized,
       revisionStamp,
+      sendsEnabled: isSendEnabled(),
       savedAt: Date.now(),
       snapshot: sanitizeSnapshotForCache(snapshot),
     };

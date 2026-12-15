@@ -1,7 +1,5 @@
-import type { Device, TrustedDeviceTokenSummary, User } from '../types';
+import type { Device, TrustedDeviceTokenSummary } from '../types';
 import { generateUUID } from '../utils/uuid';
-
-type GetUserByEmail = (email: string) => Promise<User | null>;
 
 function mapDeviceRow(row: any): Device {
   return {
@@ -163,25 +161,6 @@ export async function clearDeviceKeys(
     .bind(new Date().toISOString(), userId, ...uniqueIds)
     .run();
   return Number(result.meta.changes ?? 0);
-}
-
-export async function isKnownDevice(db: D1Database, userId: string, deviceIdentifier: string): Promise<boolean> {
-  const row = await db
-    .prepare('SELECT 1 FROM devices WHERE user_id = ? AND device_identifier = ? LIMIT 1')
-    .bind(userId, deviceIdentifier)
-    .first<{ '1': number }>();
-  return !!row;
-}
-
-export async function isKnownDeviceByEmail(
-  getUserByEmail: GetUserByEmail,
-  isKnownDeviceForUser: (userId: string, deviceIdentifier: string) => Promise<boolean>,
-  email: string,
-  deviceIdentifier: string
-): Promise<boolean> {
-  const user = await getUserByEmail(email);
-  if (!user) return false;
-  return isKnownDeviceForUser(user.id, deviceIdentifier);
 }
 
 export async function getDevicesByUserId(db: D1Database, userId: string): Promise<Device[]> {

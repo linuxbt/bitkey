@@ -115,7 +115,7 @@ const APP_ROUTE_PATHS = [
   '/vault/totp',
   '/security/password-health',
   '/generator',
-  '/sends',
+  ...(__BITKEY_ENABLE_SEND__ ? ['/sends'] : []),
   '/admin',
   '/logs',
   LEGACY_DEVICE_MANAGEMENT_ROUTE,
@@ -472,7 +472,7 @@ export default function App() {
         ? (window.location.hash || '').replace(/^#/, '').split('?')[0].split('#')[0]
         : '';
       const normalizedCurrentHashPath = currentHashPath.replace(/^\/+/, '').replace(/\/+$/, '');
-      const isDemoPublicSendRoute = /^send\/[^/]+(?:\/[^/]+)?$/i.test(normalizedCurrentHashPath);
+      const isDemoPublicSendRoute = __BITKEY_ENABLE_SEND__ && /^send\/[^/]+(?:\/[^/]+)?$/i.test(normalizedCurrentHashPath);
       setDefaultKdfIterations(initialBootstrap.defaultKdfIterations);
       setRegistrationInviteRequired(initialBootstrap.registrationInviteRequired);
       setJwtWarning(null);
@@ -1107,7 +1107,7 @@ export default function App() {
     }
     setDecryptedFolders(DEMO_FOLDERS.map((folder) => ({ ...folder })));
     setDecryptedCiphers(DEMO_CIPHERS.map((cipher) => ({ ...cipher })));
-    setDecryptedSends(DEMO_SENDS.map((send) => ({ ...send })));
+    if (__BITKEY_ENABLE_SEND__) setDecryptedSends(DEMO_SENDS.map((send) => ({ ...send })));
     setDemoUsers(DEMO_ADMIN_USERS.map((user) => ({ ...user })));
     setDemoInvites(DEMO_ADMIN_INVITES.map((invite) => ({ ...invite })));
     setDemoAuthorizedDevices(DEMO_AUTHORIZED_DEVICES.map((device) => ({ ...device })));
@@ -1160,15 +1160,15 @@ export default function App() {
   const encryptedVaultCore = vaultCoreQuery.data || cachedVaultCore;
   const encryptedFolders = encryptedVaultCore?.folders;
   const encryptedCiphers = encryptedVaultCore?.ciphers;
-  const encryptedSendsFromSync = encryptedVaultCore?.sends;
+  const encryptedSendsFromSync = __BITKEY_ENABLE_SEND__ ? encryptedVaultCore?.sends : undefined;
   const sendsQueryKey = useMemo(() => ['sends', vaultCacheKey || session?.email] as const, [vaultCacheKey, session?.email]);
   const sendsQuery = useQuery({
     queryKey: sendsQueryKey,
     queryFn: () => getSends(authedFetch),
-    enabled: !IS_DEMO_MODE && phase === 'app' && !!session?.accessToken && !!session?.symEncKey && !!session?.symMacKey && location === '/sends' && !encryptedSendsFromSync,
+    enabled: __BITKEY_ENABLE_SEND__ && !IS_DEMO_MODE && phase === 'app' && !!session?.accessToken && !!session?.symEncKey && !!session?.symMacKey && location === '/sends' && !encryptedSendsFromSync,
     staleTime: 30_000,
   });
-  const encryptedSends = sendsQuery.data || encryptedSendsFromSync;
+  const encryptedSends = __BITKEY_ENABLE_SEND__ ? sendsQuery.data || encryptedSendsFromSync : undefined;
   async function refetchSendsFromVaultCore() {
     const result = await refetchVaultCoreData() as { data?: VaultCoreSnapshot };
     const sends = Array.isArray(result.data?.sends) ? result.data.sends : [];
@@ -1839,6 +1839,7 @@ export default function App() {
             deleteFolderLocally(resourceId, revisionStamp);
             continue;
           }
+          if (!__BITKEY_ENABLE_SEND__) continue;
           if ((updateType === SIGNALR_UPDATE_TYPE_SYNC_SEND_CREATE || updateType === SIGNALR_UPDATE_TYPE_SYNC_SEND_UPDATE) && resourceId) {
             void upsertSendFromNotification(resourceId, revisionStamp);
             continue;
@@ -1978,7 +1979,7 @@ export default function App() {
   const normalizedLocation = normalizeRoutePath(location);
   const routeLocation = hashPath.startsWith('/') ? normalizedHashPath : normalizedLocation;
   const effectiveLocation = routeLocation;
-  const publicSendMatch = effectiveLocation.match(/^\/send\/([^/]+)(?:\/([^/]+))?\/?$/i);
+  const publicSendMatch = __BITKEY_ENABLE_SEND__ && effectiveLocation.match(/^\/send\/([^/]+)(?:\/([^/]+))?\/?$/i);
   const isRecoverTwoFactorRoute = effectiveLocation === '/recover-2fa';
   const isPublicSendRoute = !!publicSendMatch;
   const isMalformedSendRoute = /^\/send(?:\/|$)/i.test(effectiveLocation) && !publicSendMatch;
@@ -2138,7 +2139,6 @@ export default function App() {
     onBulkDeleteSends: vaultSendActions.bulkDeleteSends,
     uploadingSendFileName: vaultSendActions.uploadingSendFileName,
     sendUploadPercent: vaultSendActions.sendUploadPercent,
-    onChangeKdf: accountSecurityActions.changeKdfSettings,
     onChangePassword: accountSecurityActions.changePassword,
     onSavePasswordHint: accountSecurityActions.savePasswordHint,
     onEnableTotp: async (secret: string, token: string, masterPassword: string) => {

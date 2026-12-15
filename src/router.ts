@@ -1,4 +1,5 @@
 import { Env } from './types';
+import { isSendEnabled } from '../shared/features';
 import { AuthService } from './services/auth';
 import { UserWriteConflictError } from './services/storage-user-repo';
 import { RateLimitService, enforceInstanceDailyLimit, getClientIdentifier } from './services/ratelimit';
@@ -161,6 +162,9 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
 
   if (method === 'OPTIONS') {
     return handleCors(request, env);
+  }
+  if (!isSendEnabled() && /^\/api\/sends(?:\/|$)/i.test(path)) {
+    return errorResponse('Not found', 404);
   }
 
   // X-NodeWarden-Acting-Device-Id is an internal header that is derived from the

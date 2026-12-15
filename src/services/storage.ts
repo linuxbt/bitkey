@@ -114,8 +114,6 @@ import {
   getDevicesByUserId as listStoredDevicesByUserId,
   getTrustedDeviceTokenSummariesByUserId as listStoredTrustedTokenSummaries,
   getTrustedTwoFactorDeviceTokenUserId as findStoredTrustedTokenUserId,
-  isKnownDevice as getKnownStoredDevice,
-  isKnownDeviceByEmail as getKnownStoredDeviceByEmail,
   saveTrustedTwoFactorDeviceToken as saveStoredTrustedDeviceToken,
   rotateDeviceSessionStamp as rotateStoredDeviceSessionStamp,
   touchDeviceLastSeen as touchStoredDeviceLastSeen,
@@ -801,14 +799,6 @@ export class StorageService {
     }
   ): Promise<void> {
     await saveStoredDevice(this.db, this.getDevice.bind(this), userId, deviceIdentifier, name, type, sessionStamp, keys);
-  }
-
-  async isKnownDevice(userId: string, deviceIdentifier: string): Promise<boolean> {
-    return getKnownStoredDevice(this.db, userId, deviceIdentifier);
-  }
-
-  async isKnownDeviceByEmail(email: string, deviceIdentifier: string): Promise<boolean> {
-    return getKnownStoredDeviceByEmail(this.getUser.bind(this), this.isKnownDevice.bind(this), email, deviceIdentifier);
   }
 
   async getDevicesByUserId(userId: string): Promise<Device[]> {

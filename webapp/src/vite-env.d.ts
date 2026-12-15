@@ -26,3 +26,5 @@ interface Window {
 }
 
 declare const __NODEWARDEN_DEMO__: boolean;
+declare const __BITKEY_ENABLE_API_KEY__: boolean;
+declare const __BITKEY_ENABLE_SEND__: boolean;

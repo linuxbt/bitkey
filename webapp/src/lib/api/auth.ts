@@ -12,7 +12,7 @@ import {
   WebCryptoUnavailableError,
 } from '../crypto';
 import { assertValidKdfConfig, deriveMasterKey } from '../kdf';
-import { validateKdfConfig } from '../../../../shared/kdf';
+import { ACCOUNT_KDF } from '../../../../shared/kdf';
 import { t, translateServerError } from '../i18n';
 import type { AuthorizedDevice } from '../types';
 import type {
@@ -193,7 +193,7 @@ export async function deriveLoginHashLocally(
   email: string, password: string, config: number | PreloginKdfConfig
 ): Promise<PreloginResult> {
   const kdf = typeof config === 'number'
-    ? { kdfType: 1, kdfIterations: config || 6, kdfMemory: 32, kdfParallelism: 4 }
+    ? { ...ACCOUNT_KDF, kdfIterations: config }
     : config;
   const masterKey = await deriveMasterKey(email, password, kdf);
   const hash = await pbkdf2(masterKey, password, 1, 32);
@@ -210,12 +210,14 @@ export async function getPreloginKdfConfig(email: string, fallbackIterations: nu
   });
   if (!pre.ok) throw new Error('prelogin failed');
   const data = (await parseJson<{ kdf?: number; kdfIterations?: number; kdfMemory?: number | null; kdfParallelism?: number | null }>(pre)) || {};
-  return {
-    kdfType: Number(data.kdf ?? 1),
-    kdfIterations: Number(data.kdfIterations || fallbackIterations),
-    kdfMemory: data.kdfMemory == null ? 32 : Number(data.kdfMemory),
-    kdfParallelism: data.kdfParallelism == null ? 4 : Number(data.kdfParallelism),
+  const kdf = {
+    kdfType: data.kdf ?? ACCOUNT_KDF.kdfType,
+    kdfIterations: data.kdfIterations ?? fallbackIterations,
+    kdfMemory: data.kdfMemory ?? ACCOUNT_KDF.kdfMemory,
+    kdfParallelism: data.kdfParallelism ?? ACCOUNT_KDF.kdfParallelism,
   };
+  assertValidKdfConfig(kdf);
+  return kdf;
 }
 
 export async function loginWithPassword(
@@ -396,7 +398,7 @@ export async function registerAccount(args: {
 }): Promise<{ ok: true } | { ok: false; message: string }> {
   try {
     const { email, name, password, masterPasswordHint, inviteCode, fallbackIterations } = args;
-    const kdf = { kdfType: 1, kdfIterations: fallbackIterations ?? 6, kdfMemory: 32, kdfParallelism: 4 };
+    const kdf = { ...ACCOUNT_KDF, kdfIterations: fallbackIterations ?? ACCOUNT_KDF.kdfIterations };
     assertValidKdfConfig(kdf);
     const webCrypto = requireWebCrypto();
     const masterKey = await deriveMasterKey(email, password, kdf);
@@ -620,7 +622,6 @@ export async function changeMasterPassword(
   }
 ): Promise<void> {
   const current = await deriveLoginHash(args.email, args.currentPassword, args.currentIterations);
-  if (validateKdfConfig(current)) throw new Error('Upgrade your KDF settings before changing the master password');
   const oldEnc = await hkdfExpand(current.masterKey, 'enc', 32);
   const oldMac = await hkdfExpand(current.masterKey, 'mac', 32);
   const userSym = await decryptLegacyBw(args.profileKey, oldEnc, oldMac);
@@ -660,41 +661,6 @@ export async function changeMasterPassword(
     }),
   });
   if (!resp.ok) throw new Error('Change master password failed');
-}
-
-export async function changeKdf(
-  authedFetch: AuthedFetch,
-  args: { email: string; password: string; profileKey: string; kdf: PreloginKdfConfig }
-): Promise<void> {
-  const invalid = validateKdfConfig(args.kdf);
-  if (invalid) throw new Error(invalid);
-  const current = await deriveLoginHash(args.email, args.password, 6);
-  const userKey = await decryptLegacyBw(args.profileKey,
-    await hkdfExpand(current.masterKey, 'enc', 32), await hkdfExpand(current.masterKey, 'mac', 32));
-  parseXaesKey(userKey);
-  const next = await deriveLoginHashLocally(args.email, args.password, args.kdf);
-  const key = await encryptLegacyBw(userKey,
-    await hkdfExpand(next.masterKey, 'enc', 32), await hkdfExpand(next.masterKey, 'mac', 32));
-  const response = await authedFetch('/api/accounts/kdf', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ masterPasswordHash: current.hash,
-      authenticationData: {
-        salt: args.email.trim().toLowerCase(), masterPasswordAuthenticationHash: next.hash,
-        kdf: { kdfType: args.kdf.kdfType, iterations: args.kdf.kdfIterations,
-          memory: args.kdf.kdfType === 1 ? args.kdf.kdfMemory : null,
-          parallelism: args.kdf.kdfType === 1 ? args.kdf.kdfParallelism : null },
-      },
-      unlockData: {
-        salt: args.email.trim().toLowerCase(), masterKeyWrappedUserKey: key,
-        kdf: { kdfType: args.kdf.kdfType, iterations: args.kdf.kdfIterations,
-          memory: args.kdf.kdfType === 1 ? args.kdf.kdfMemory : null,
-          parallelism: args.kdf.kdfType === 1 ? args.kdf.kdfParallelism : null },
-      } }),
-  });
-  if (!response.ok) {
-    const body = await parseJson<TokenError>(response);
-    throw new Error(body?.error_description || body?.error || 'KDF update failed');
-  }
 }
 
 export async function setTotp(

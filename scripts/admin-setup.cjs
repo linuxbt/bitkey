@@ -1,6 +1,7 @@
 const { execFileSync } = require('node:child_process');
 const { createHash, randomBytes } = require('node:crypto');
 const path = require('node:path');
+const SETUP_KEY_MINUTES = 10;
 
 function execute(sql) {
   const local = process.argv.includes('--local');
@@ -26,7 +27,7 @@ function issueSetupKey(query) {
   const key = randomBytes(32).toString('hex');
   const digest = createHash('sha256').update(key).digest('hex');
   const issued = query(`INSERT INTO config(key, value)
-    SELECT 'admin_setup_v1', json_object('hash', 'sha256:${digest}', 'expires', unixepoch() + 900)
+    SELECT 'admin_setup_v1', json_object('hash', 'sha256:${digest}', 'expires', unixepoch() + ${SETUP_KEY_MINUTES * 60})
     WHERE NOT EXISTS (SELECT 1 FROM config WHERE key = 'registered' AND value = 'true') ${noUsers}
     ON CONFLICT(key) DO UPDATE SET value = excluded.value RETURNING 1 AS issued`);
   return issued[0]?.issued === 1 ? key : null;
@@ -35,7 +36,7 @@ function issueSetupKey(query) {
 if (require.main === module) {
   if (process.env.WORKERS_CI === '1' || (process.stdout.isTTY && !process.env.CI)) {
     const key = issueSetupKey(execute);
-    if (key) console.log(`[Bitkey] Private, one use, expires in 15 minutes. ADMIN_SETUP_KEY=${key}`);
+    if (key) console.log(`[Bitkey] Private, one use, expires in ${SETUP_KEY_MINUTES} minutes. ADMIN_SETUP_KEY=${key}`);
   } else {
     console.log('[Bitkey] Setup key issuance skipped outside Workers Builds or a private interactive terminal.');
   }

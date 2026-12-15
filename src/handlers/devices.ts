@@ -6,7 +6,7 @@ import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events'
 import { registerMobilePushDevice, unregisterMobilePushDevice } from '../services/push-relay';
 import { StorageService } from '../services/storage';
 import { errorResponse, jsonResponse } from '../utils/response';
-import { readAuthRequestDeviceInfo, readKnownDeviceProbe } from '../utils/device';
+import { readAuthRequestDeviceInfo } from '../utils/device';
 import { generateUUID } from '../utils/uuid';
 
 const PERMANENT_TRUST_EXPIRES_AT_MS = Date.UTC(2099, 11, 31, 23, 59, 59);
@@ -214,22 +214,6 @@ export async function handleReportLostTrust(request: Request, env: Env, userId: 
     },
   });
   return new Response(null, { status: 200 });
-}
-
-// GET /api/devices/knowndevice
-// Compatible with Bitwarden/Vaultwarden behavior:
-// - X-Request-Email: base64url(email) without padding
-// - X-Device-Identifier: client device identifier
-export async function handleKnownDevice(request: Request, env: Env): Promise<Response> {
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const { email, deviceIdentifier } = readKnownDeviceProbe(request);
-
-  if (!email || !deviceIdentifier) {
-    return jsonResponse(false);
-  }
-
-  const known = await storage.isKnownDeviceByEmail(email, deviceIdentifier);
-  return jsonResponse(known);
 }
 
 // GET /api/devices

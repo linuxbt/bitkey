@@ -1,22 +1,6 @@
 const DEFAULT_DEVICE_NAME = 'Unknown device';
 const DEFAULT_DEVICE_TYPE = 14;
 
-function decodeBase64UrlUtf8(value: string): string | null {
-  try {
-    const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
-    const padding = normalized.length % 4;
-    const padded = padding === 0 ? normalized : normalized + '='.repeat(4 - padding);
-    const binary = atob(padded);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    return new TextDecoder().decode(bytes);
-  } catch {
-    return null;
-  }
-}
-
 function normalizeDeviceIdentifier(value: string | undefined | null): string | null {
   if (!value) return null;
   const normalized = String(value).trim();
@@ -61,15 +45,6 @@ export function readAuthRequestDeviceInfo(
     deviceName: normalizeDeviceName(bodyName || headerName),
     deviceType: parseDeviceType(bodyType || headerType),
   };
-}
-
-export function readKnownDeviceProbe(request: Request): { email: string | null; deviceIdentifier: string | null } {
-  const encodedEmail = request.headers.get('X-Request-Email') || '';
-  const decodedEmail = decodeBase64UrlUtf8(encodedEmail);
-  const fallbackRawEmail = request.headers.get('X-Request-Email');
-  const email = (decodedEmail || fallbackRawEmail || '').trim().toLowerCase() || null;
-  const deviceIdentifier = normalizeDeviceIdentifier(request.headers.get('X-Device-Identifier'));
-  return { email, deviceIdentifier };
 }
 
 export function readActingDeviceIdentifier(request: Request): string | null {
