@@ -20,7 +20,6 @@ import {
   getBackupSettingsRepairState,
   loadBackupSettings,
   normalizeBackupSettingsInput,
-  normalizeImportedBackupSettings,
   redactBackupSettingsSecrets,
   repairBackupSettings,
   requireBackupDestination,
@@ -381,7 +380,7 @@ export async function executeConfiguredBackup(
         ? 'txt_backup_remote_run_progress_sync_attachments_detail'
         : 'txt_backup_remote_run_progress_sync_attachments_skipped_detail',
     });
-    const remoteSession = createRemoteBackupTransferSession(destination);
+    const remoteSession = createRemoteBackupTransferSession(destination, env.BACKUP_ALLOWED_HOSTS);
     if (destination.includeAttachments) {
       await touchLease();
       const remoteAttachmentIndex = await loadRemoteAttachmentIndex(remoteSession);
@@ -448,7 +447,7 @@ export async function executeConfiguredBackup(
         stageTitle: 'txt_backup_remote_run_progress_cleanup_title',
         stageDetail: 'txt_backup_remote_run_progress_cleanup_detail',
       });
-      prunedFileCount = await pruneRemoteBackupArchives(destination, destination.schedule.retentionCount, archive.fileName);
+      prunedFileCount = await pruneRemoteBackupArchives(destination, destination.schedule.retentionCount, env.BACKUP_ALLOWED_HOSTS, archive.fileName);
     } catch (error) {
       pruneErrorMessage = error instanceof Error ? error.message : 'Old backup cleanup failed';
     }
@@ -900,18 +899,22 @@ export async function handleUpdateAdminBackupSettings(request: Request, env: Env
   let previous;
   try {
     previous = await loadBackupSettings(storage, env, 'UTC');
-  } catch {
-    previous = getDefaultBackupSettings('UTC');
+  } catch (error) {
+    return errorResponse(error instanceof Error ? error.message : 'Backup settings could not be loaded', 409);
   }
 
   let next;
   try {
-    next = normalizeBackupSettingsInput(body, previous);
+    next = normalizeBackupSettingsInput(body, previous, env.BACKUP_ALLOWED_HOSTS);
   } catch (error) {
     return errorResponse(error instanceof Error ? error.message : 'Backup settings are invalid', 400);
   }
 
-  await saveBackupSettings(storage, env, next);
+  try {
+    await saveBackupSettings(storage, env, next);
+  } catch (error) {
+    return errorResponse(error instanceof Error ? error.message : 'Backup settings could not be saved', 409);
+  }
   await writeAuditLog(storage, actorUser.id, 'admin.backup.settings.update', 'backup', null, {
     destinationCount: next.destinations.length,
     scheduledDestinationCount: next.destinations.filter((destination) => destination.schedule.enabled).length,
@@ -950,21 +953,20 @@ export async function handleRepairAdminBackupSettings(request: Request, env: Env
   if (verificationError) return verificationError;
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  let previous;
-  try {
-    previous = await loadBackupSettings(storage, env, 'UTC');
-  } catch {
-    previous = getDefaultBackupSettings('UTC');
-  }
+  if (!Array.isArray(body.destinations)) return errorResponse('Backup destinations are required for repair', 400);
 
   let next;
   try {
-    next = normalizeBackupSettingsInput(body, previous);
+    next = normalizeBackupSettingsInput(body, { destinations: [] }, env.BACKUP_ALLOWED_HOSTS);
   } catch (error) {
     return errorResponse(error instanceof Error ? error.message : 'Backup settings repair payload is invalid', 400);
   }
 
-  await repairBackupSettings(storage, env, next);
+  try {
+    await repairBackupSettings(storage, env, next);
+  } catch (error) {
+    return errorResponse(error instanceof Error ? error.message : 'Backup settings could not be repaired', 409);
+  }
   await writeAuditLog(storage, actorUser.id, 'admin.backup.settings.repair', 'backup', null, {
     destinationCount: next.destinations.length,
     scheduledDestinationCount: next.destinations.filter((destination) => destination.schedule.enabled).length,
@@ -1021,7 +1023,7 @@ export async function handleListAdminRemoteBackups(request: Request, env: Env, a
     const settings = await loadBackupSettings(storage, env, 'UTC');
     const url = new URL(request.url);
     const destination = requireBackupDestination(settings, url.searchParams.get('destinationId') || null);
-    const listing = await listRemoteBackupEntries(destination, url.searchParams.get('path') || '');
+    const listing = await listRemoteBackupEntries(destination, url.searchParams.get('path') || '', env.BACKUP_ALLOWED_HOSTS);
     return jsonResponse({
       object: 'backup-remote-browser',
       destinationId: destination.id,
@@ -1051,7 +1053,7 @@ export async function handleDownloadAdminRemoteBackup(request: Request, env: Env
     const settings = await loadBackupSettings(storage, env, 'UTC');
     const path = ensureRemoteRestoreCandidate(String(body.path || ''));
     const destination = requireBackupDestination(settings, body.destinationId || null);
-    const remoteFile = await downloadRemoteBackupFile(destination, path);
+    const remoteFile = await downloadRemoteBackupFile(destination, path, env.BACKUP_ALLOWED_HOSTS);
     return new Response(remoteFile.bytes, {
       status: 200,
       headers: {
@@ -1084,7 +1086,7 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
     const settings = await loadBackupSettings(storage, env, 'UTC');
     const path = ensureRemoteRestoreCandidate(String(body.path || ''));
     const destination = requireBackupDestination(settings, body.destinationId || null);
-    const remoteFile = await downloadRemoteBackupFile(destination, path);
+    const remoteFile = await downloadRemoteBackupFile(destination, path, env.BACKUP_ALLOWED_HOSTS);
     const integrity = await inspectBackupArchiveFileNameChecksum(remoteFile.bytes, remoteFile.fileName || path);
     return jsonResponse({
       object: 'backup-remote-integrity',
@@ -1116,7 +1118,7 @@ export async function handleDeleteAdminRemoteBackup(request: Request, env: Env, 
     const settings = await loadBackupSettings(storage, env, 'UTC');
     const path = ensureRemoteRestoreCandidate(String(body.path || ''));
     const destination = requireBackupDestination(settings, body.destinationId || null);
-    await deleteRemoteBackupFile(destination, path);
+    await deleteRemoteBackupFile(destination, path, env.BACKUP_ALLOWED_HOSTS);
     await writeAuditLog(storage, actorUser.id, 'admin.backup.remote.delete', 'backup', null, {
       ...getBackupDestinationSummary(destination),
       remotePath: path,
@@ -1364,7 +1366,7 @@ export async function seedDefaultBackupSettings(env: Env): Promise<void> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const current = await storage.getConfigValue('backup.settings.v1');
   if (current) {
-    await normalizeImportedBackupSettings(storage, env, 'UTC');
+    await loadBackupSettings(storage, env, 'UTC');
     return;
   }
   await saveBackupSettings(storage, env, getDefaultBackupSettings('UTC'));

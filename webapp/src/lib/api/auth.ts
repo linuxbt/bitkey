@@ -620,6 +620,7 @@ export async function changeMasterPassword(
   }
 ): Promise<void> {
   const current = await deriveLoginHash(args.email, args.currentPassword, args.currentIterations);
+  if (validateKdfConfig(current)) throw new Error('Upgrade your KDF settings before changing the master password');
   const oldEnc = await hkdfExpand(current.masterKey, 'enc', 32);
   const oldMac = await hkdfExpand(current.masterKey, 'mac', 32);
   const userSym = await decryptLegacyBw(args.profileKey, oldEnc, oldMac);

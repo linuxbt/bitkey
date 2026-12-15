@@ -9,6 +9,7 @@ import {
   validateBackupPayloadContents,
 } from './backup-archive';
 import { sealAccountSecret } from './account-secret-crypto';
+import { createPasswordVerifier, isLegacyClientHash } from './password-verifier';
 
 // CONTRACT:
 // Restore is intentionally whitelist-based. Old backups may contain retired
@@ -321,6 +322,9 @@ async function importPreparedBackupRows(db: D1Database, payload: BackupPayload['
     attachments: cloneRows(payload.attachments || []),
   };
   for (const row of preparedDb.users) {
+    if (isLegacyClientHash(row.master_password_hash)) {
+      row.master_password_hash = await createPasswordVerifier(row.master_password_hash);
+    }
     for (const field of ['totp_secret', 'totp_recovery_code'] as const) {
       row[field] = await sealAccountSecret(row[field] as string | null, env.ACCOUNT_ENCRYPTION_KEY, String(row.id), field);
     }

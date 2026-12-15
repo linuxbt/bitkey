@@ -37,11 +37,25 @@
 
 ## Version history
 
+### 2.1 security audit fixes - 2026-12-15
+
+**Before deploying with WebDAV or S3**, configure an independent `BACKUP_SETTINGS_ENCRYPTION_KEY` and set `BACKUP_ALLOWED_HOSTS`. Keep the original `JWT_SECRET` until you verify the settings migration and test a restore. Follow the [remote backup upgrade steps](#security-upgrade-and-backup-compatibility).
+
+- **V-01 and V-02** Master-password and Send checks no longer accept legacy verifier values directly. Background batches migrate recognized records and disable Sends with unrecognized unsalted verifiers. [Check migration progress in D1](#legacy-credential-checks) after deployment.
+- **V-03** Remote backup transfers require an exact allowlisted hostname and HTTPS on port 443. Redirects are rejected. An empty list blocks remote transfers. This reduces DNS rebinding risk but does not pin connection IPs.
+- **V-04** Registration and KDF changes require at least 3 Argon2id iterations, 32 MiB of memory and parallelism of 3. Existing accounts can still sign in and unlock offline. Accounts below these limits must upgrade the KDF before changing the master password.
+- **V-05** JWT checks cover issuer, audience, purpose, issue time and lifetime. Clients may need to refresh sessions or sign in again. Regenerate temporary upload and download links.
+- **V-06** Opening backup settings as an administrator migrates v2 connection settings to v3 using an independent key. Backup archives still use the original `BACKUP_ENCRYPTION_KEY`.
+- **V-07** Both Wrangler configurations now set `compatibility_date` to `2026-07-01`.
+- **Anonymous login approval requests** are limited to 60 per instance and one per email and device pair in each fixed one-minute window.
+
+**Local verification** passed all 225 tests, frontend and backend TypeScript checks, validation for 11 languages and the production build. Migration checks used local D1 test data. Administrators still need to verify production D1 migration and test a remote backup restore after deployment.
+
 ### 2.1 password-protected JSON imports and exports - 2026-12-15
 
 - Bitkey now derives the file key using Bitwarden's Argon2id salt handling and preserves leading and trailing spaces in the file password. The web vault can still open older Bitkey exports.
 - Fixed imports and sync for Bitwarden clients that encrypt the name inside the item. The web vault can read, edit and re-export these imported items. A rejected item no longer leaves newly created folders behind during validation.
-- **Using an older Bitkey file with an official client?** Export a fresh password-protected JSON file from the updated web vault. If you only have the old file, import it into an empty Bitkey vault first. Importing into the original vault can create duplicates. No database migration or key rotation is required.
+- **Using an older Bitkey file with an official client?** Export a fresh password-protected JSON file from the updated web vault. If you only have the old file, import it into an empty Bitkey vault first. Importing into the original vault can create duplicates. The JSON compatibility fix alone requires no database migration or key rotation.
 
 ### 2.1 deployment update - 2026-12-15
 
@@ -112,9 +126,19 @@ Bitkey's first named release consolidates the security audit fixes and deploymen
 
 **Remaining boundaries:** KDF and known-device responses retain protocol-related information. Anonymous approval spam, arbitrary-host DNS rebinding and offline password guessing remain limitations. A user who explicitly acknowledges the CSV warning may still export formula-like values. Use encrypted JSON when unsure. API-key login retains its noninteractive credential model. New proof requirements can affect third-party clients, and production proxy/WAF rules still require deployment-specific checks.
 
-The Send password migration runs in resumable background batches and also protects legacy records when read. To check whether any legacy passwords remain, run this read-only query in the D1 console. A result of `0` means the migration predicate finds no legacy rows:
+## Legacy credential checks
+
+Background batches migrate recognized legacy master-password and Send verifiers. Retry sign-in after migration. Unrecognized master-password formats require account recovery. Reading a legacy Send also triggers migration. Reset the password or recreate any Send disabled due to an unrecognized unsalted format. Migration cannot revoke previously exposed credentials. Change affected passwords if exposure is suspected.
+
+Run these read-only counts in D1 and check migration warnings. The first two counts should reach `0`. The third identifies Sends requiring attention. Keep verifier values private.
 
 ```sql
+SELECT COUNT(*) AS raw_legacy_master_hashes
+FROM users
+WHERE master_password_hash IS NOT NULL
+  AND master_password_hash <> ''
+  AND master_password_hash NOT LIKE '$%';
+
 SELECT COUNT(*) AS remaining_legacy_send_passwords
 FROM sends
 WHERE password_hash IS NOT NULL
@@ -122,6 +146,9 @@ WHERE password_hash IS NOT NULL
   AND password_hash NOT LIKE '$%'
   AND COALESCE(password_salt, '') = ''
   AND (password_iterations IS NULL OR password_iterations = 0);
+
+SELECT COUNT(*) AS sends_requiring_password_reset
+FROM sends WHERE password_hash = '$invalid$';
 ```
 
 ---
@@ -197,13 +224,27 @@ These changes reduce identified risks; they do not guarantee zero vulnerabilitie
 
 Open **Account Settings → Master Password → Key derivation (KDF)** to adjust Argon2id parameters. Sync all devices first. Saving requires the current master password and signs out all devices. It rewraps the existing vault key without re-encrypting entries.
 
-Argon2id accepts 2–10 iterations, 16–256 MiB of memory and parallelism of 1–16. Consider your slowest device. For offline unlock, opt in on a trusted device, sign in again online and finish syncing. Use your master password to unlock cached items while disconnected. After signing out or clearing site data, sign in online again.
+Registration and KDF changes accept 3–10 iterations, 32–256 MiB of memory and parallelism of 3–16. Existing accounts can still sign in and unlock offline with their original parameters. Accounts below these limits must upgrade their KDF before changing the master password. Consider your slowest device. For offline unlock, opt in on a trusted device, sign in again online and finish syncing. Use your master password to unlock cached items while disconnected. After signing out or clearing site data, sign in online again.
 
 The offline record and opt-in preference use a randomly salted account hash to avoid duplicating the email address. The lock screen still reads the email from the separate session record. The Argon2id parameters needed for offline unlock remain visible. Older records may contain plaintext profile details until migration succeeds. Disabling offline unlock removes the record and preference. Locking the vault preserves offline access.
 
 ## Security upgrade and backup compatibility
 
 Before deploying, configure three independent runtime Secrets: `JWT_SECRET` (a strong random string of at least 32 characters), `ACCOUNT_ENCRYPTION_KEY`, and `BACKUP_ENCRYPTION_KEY`. Each encryption key must be a separately generated 32-byte random value encoded as standard Base64 (44 characters ending in `=`). Keep these outside the repository and build variables. Preserve the account key to read existing 2FA data and the original backup key to restore archives.
+
+**Remote backup upgrade**
+
+1. Back up D1, file storage and existing keys. Keep the original `JWT_SECRET`. Saving or migrating WebDAV/S3 settings requires a new independent `BACKUP_SETTINGS_ENCRYPTION_KEY` Secret in the same 32-byte Base64 format. Set the runtime text variable `BACKUP_ALLOWED_HOSTS` to exact trusted hostnames, such as `dav.example.com,vault.s3.example.com`. Include the bucket for virtual-hosted S3. Transfers require HTTPS on port 443 and reject wildcards, IPs, redirects and unlisted hosts. An empty list blocks all remote transfers. Re-enter credentials when changing hosts.
+2. After deployment, open backup settings as an administrator to migrate existing settings. Check that the query below returns `3` and `1`, then test backup and restore. It returns no row if settings were never saved. If decryption fails, check the original keys or use administrator recovery. Re-enable schedules after recovery.
+3. Once migration and recovery checks succeed, you can rotate `JWT_SECRET` independently. Preserve the settings key. Older JWTs lack required claims, so clients may need to refresh or sign in again. Regenerate temporary upload and download links.
+
+```sql
+SELECT json_extract(value, '$.version') AS settings_version,
+       length(json_extract(value, '$.runtime.ciphertext')) > 0 AS has_runtime
+FROM config WHERE key = 'backup.settings.v1';
+```
+
+The allowlist does not pin connection IPs. Only authorize hosts with trusted DNS. Use a controlled egress proxy if you require IP validation and pinning.
 
 Initialization migrates plaintext 2FA secrets/recovery codes to authenticated encryption and existing API keys to hashes. Missing account encryption keys block migration instead of discarding credentials. Existing API keys still work, but cannot be read back; newly created keys are shown once. Password/related 2FA changes invalidate API keys, and key rotation revokes sessions. Legacy refresh sessions lacking security stamps or absolute expiry require login again.
 
@@ -283,7 +324,7 @@ Android, iOS and desktop apps still need testing. Two-way edits, autofill, offli
 - To hide the Web Vault, add a text variable named `HIDE_WEB_VAULT` with the value `1` under **Workers settings → Variables and Secrets**. While enabled, server-hosted frontend pages and static assets return `404 Not Found`, while the login, sync, attachment, icon, notification, and other server endpoints used by Bitwarden clients remain available; an already installed or cached PWA can continue using its local frontend. Delete the variable (or change it to anything other than `1`) to restore the server-hosted Web Vault.
 
 - This hardened build never displays master-password hints on the login page or creator email addresses in public Send responses. Changing a master password or two-factor settings revokes remembered-device tokens, so remembered devices must complete two-factor verification again. Token requests require HTTPS, and custom WebAuthn origins reject HTTP and local/private address literals.
-- Send client password hashes now receive a random salt and a server-side KDF. Existing records are upgraded when read and by a resumable background task after API requests or scheduled events; no link or password changes are required. The first sync can take longer if many old Sends require conversion. Until migration finishes, unread legacy rows may still contain client hashes. Previously downloaded backups cannot be retroactively protected; change the password or recreate a Send if its old hash has leaked. Send access and download tokens are bound to the current password settings and stop working when those settings change. After this upgrade, previously issued short-lived Send tokens must be reacquired.
+- Send client password hashes now receive a random salt and a server-side KDF. Reads and background tasks migrate recognized records without changing links or passwords. Reset the password or recreate any Send disabled due to an unrecognized unsalted format. The first sync can take longer if many old Sends require conversion. Until migration finishes, unread legacy rows may still contain client hashes. Previously downloaded backups cannot be retroactively protected; change the password or recreate a Send if its old hash has leaked. Send access and download tokens are bound to the current password settings and stop working when those settings change. After this upgrade, previously issued short-lived Send tokens must be reacquired.
 - All request budgets use atomic D1 counters shared across locations. Imports retain a separate finite budget (2,000 requests/minute per user). This increases D1 writes and latency versus edge-cache counters, so monitor your D1 quota. Sensitive master-password checks share an account budget of 10 attempts per 2-minute fixed window; successful verification resets it. Production pages no longer allow inline scripts; inline styles remain necessary for the UI.
 - Compatibility limits: prelogin must return the account's real KDF parameters, so account enumeration cannot be fully eliminated for custom KDF settings. Complete initial administrator setup before sharing a new instance URL. Refresh rotation preserves an existing absolute lifetime; concurrent stale-token retries receive a temporary error, and reuse after the grace period revokes that login. These are residual design constraints, not a guarantee of zero risk.
 

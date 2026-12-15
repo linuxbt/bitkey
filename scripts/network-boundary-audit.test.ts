@@ -2,12 +2,67 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createBackupDestinationRecord } from '../shared/backup-schema';
 import { downloadRemoteBackupFile, listRemoteBackupEntries } from '../src/services/backup-uploader';
-import { normalizeBackupEndpointUrl } from '../src/services/backup-config';
+import { normalizeBackupEndpointUrl, normalizeBackupSettingsInput, redactBackupSettingsSecrets } from '../src/services/backup-config';
 import { handleBootstrapTwoFactorYubiKeyConfig, handlePutTwoFactorYubiKey } from '../src/handlers/accounts';
 import { AuthService } from '../src/services/auth';
 import { StorageService } from '../src/services/storage';
 import { handlePublicRoute } from '../src/router-public';
 import type { Env, User } from '../src/types';
+
+const allowedHosts = 'backup.example.test, S3.EXAMPLE.TEST';
+
+test('remote backups require an explicit exact host both on save and on transfer', async ctx => {
+  const outbound = ctx.mock.method(globalThis, 'fetch', async () => new Response('backup'));
+  const record = createBackupDestinationRecord('webdav', 0);
+  const config = { baseUrl: 'https://backup.example.test', username: 'user', ['password']: 'test', remotePath: '' };
+  record.destination = config;
+  const input = { destinations: [record] };
+  for (const hosts of [undefined, '', 'example.test', '*.example.test', 'other.example.test']) {
+    assert.throws(() => normalizeBackupSettingsInput(input, { destinations: [] }, hosts), /BACKUP_ALLOWED_HOSTS/);
+    await assert.rejects(downloadRemoteBackupFile(record, 'backup.zip', hosts), /BACKUP_ALLOWED_HOSTS/);
+  }
+  for (const host of ['backup.example.test:8443', '127.0.0.1', '[::1]', '169.254.169.254', '192.168.1.1', '10.0.0.1']) {
+    config.baseUrl = `https://${host}`;
+    await assert.rejects(downloadRemoteBackupFile(record, 'backup.zip', `${allowedHosts},${host}`));
+  }
+  assert.equal(outbound.mock.callCount(), 0);
+  config.baseUrl = 'https://backup.example.test:443';
+  assert.equal(normalizeBackupSettingsInput(input, { destinations: [] }, allowedHosts).destinations.length, 1);
+});
+
+test('virtual-hosted S3 requires the final bucket hostname', async ctx => {
+  const record = createBackupDestinationRecord('s3', 0);
+  Object.assign(record.destination, { endpoint: 'https://s3.example.test', bucket: 'vault', addressingStyle: 'virtual-hosted-style',
+    accessKeyId: 'test', ['secretAccessKey']: 'test' });
+  const outbound = ctx.mock.method(globalThis, 'fetch', async () => new Response('backup'));
+  await assert.rejects(downloadRemoteBackupFile(record, 'backup.zip', allowedHosts), /BACKUP_ALLOWED_HOSTS/);
+  assert.equal(outbound.mock.callCount(), 0);
+  await downloadRemoteBackupFile(record, 'backup.zip', 'vault.s3.example.test');
+  assert.equal(String(outbound.mock.calls[0].arguments[0]), 'https://vault.s3.example.test/backup.zip');
+});
+
+test('masked credentials cannot move between approved backup hosts', () => {
+  const hosts = 'one.example.test,two.example.test';
+  for (const type of ['webdav', 's3'] as const) {
+    const record = createBackupDestinationRecord(type, 0);
+    if (type === 'webdav') {
+      Object.assign(record.destination, { baseUrl: 'https://one.example.test', ['password']: 'fixture' });
+    } else {
+      Object.assign(record.destination, { endpoint: 'https://example.test', bucket: 'one',
+        addressingStyle: 'virtual-hosted-style', ['secretAccessKey']: 'fixture' });
+    }
+    const previous = { destinations: [record] };
+    const input = redactBackupSettingsSecrets(previous);
+    const config = input.destinations[0].destination;
+    assert.deepEqual(normalizeBackupSettingsInput(input, previous, hosts).destinations[0].destination, record.destination);
+    if ('bucket' in config) config.bucket = 'two';
+    else config.baseUrl = 'https://two.example.test';
+    assert.throws(() => normalizeBackupSettingsInput(input, previous, hosts), /re-enter/i);
+    if ('bucket' in config) Object.assign(config, { ['secretAccessKey']: 'replacement' });
+    else Object.assign(config, { ['password']: 'replacement' });
+    assert.equal(normalizeBackupSettingsInput(input, previous, hosts).destinations.length, 1);
+  }
+});
 
 test('backup transfers reject redirects for WebDAV and S3 but accept direct HTTPS downloads', async ctx => {
   let redirect = true;
@@ -22,9 +77,9 @@ test('backup transfers reject redirects for WebDAV and S3 but accept direct HTTP
       ? { baseUrl: 'https://backup.example.test', username: 'user', password: 'secret', remotePath: '' }
       : { endpoint: 'https://s3.example.test', bucket: 'backup', addressingStyle: 'path', region: 'auto', accessKeyId: 'key', secretAccessKey: 'secret', rootPath: '' };
     redirect = true;
-    await assert.rejects(downloadRemoteBackupFile(destination, 'backup.zip'), /redirected/);
+    await assert.rejects(downloadRemoteBackupFile(destination, 'backup.zip', allowedHosts), /redirected/);
     redirect = false;
-    assert.equal(new TextDecoder().decode((await downloadRemoteBackupFile(destination, 'backup.zip')).bytes), 'backup');
+    assert.equal(new TextDecoder().decode((await downloadRemoteBackupFile(destination, 'backup.zip', allowedHosts)).bytes), 'backup');
   }
   assert.equal(calls.length, 4);
   assert.ok(calls.every(call => call.redirect === 'manual'));
@@ -41,7 +96,7 @@ test('S3 listing rejects repeated continuation tokens instead of looping forever
   const destination = createBackupDestinationRecord('s3', 0);
   destination.destination = { endpoint: 'https://s3.example.test', bucket: 'backup', addressingStyle: 'path', region: 'auto', accessKeyId: 'key', secretAccessKey: 'secret', rootPath: '' };
   const outbound = ctx.mock.method(globalThis, 'fetch', async () => new Response('<ListBucketResult><NextContinuationToken>repeat</NextContinuationToken></ListBucketResult>'));
-  await assert.rejects(listRemoteBackupEntries(destination, ''), /pagination limit/);
+  await assert.rejects(listRemoteBackupEntries(destination, '', allowedHosts), /pagination limit/);
   assert.equal(outbound.mock.callCount(), 2);
 });
 
@@ -50,12 +105,12 @@ test('remote responses are bounded by actual bytes even when Content-Length is m
   destination.destination = { baseUrl: 'https://backup.example.test', username: 'user', password: 'secret', remotePath: '' };
   let declaredSize = '200000000';
   ctx.mock.method(globalThis, 'fetch', async () => new Response('backup', { headers: { 'Content-Length': declaredSize } }));
-  await assert.rejects(downloadRemoteBackupFile(destination, 'backup.zip'), /size limit/);
+  await assert.rejects(downloadRemoteBackupFile(destination, 'backup.zip', allowedHosts), /size limit/);
   declaredSize = '1';
   ctx.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream({ start(controller) {
     controller.enqueue(new Uint8Array(4 * 1024 * 1024 + 1)); controller.close();
   } }), { headers: { 'Content-Length': declaredSize } }));
-  await assert.rejects(listRemoteBackupEntries(destination, ''), /size limit/);
+  await assert.rejects(listRemoteBackupEntries(destination, '', allowedHosts), /size limit/);
 });
 
 test('icon proxy rejects private hosts and never follows upstream redirects', async ctx => {

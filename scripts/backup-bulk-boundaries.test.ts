@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
+import { hkdfSync, randomBytes } from 'node:crypto';
 import { unzipSync, zipSync } from 'fflate';
 import { ensureStorageSchema } from '../src/services/storage-schema';
 import { StorageService } from '../src/services/storage';
 import { buildBackupArchive, parseBackupArchive } from '../src/services/backup-archive';
 import { importBackupArchiveBytes } from '../src/services/backup-import';
-import { BACKUP_SETTINGS_CONFIG_KEY, normalizeImportedBackupSettingsValue, loadBackupSettings, saveBackupSettings, repairBackupSettings } from '../src/services/backup-config';
-import { encryptBackupSettingsEnvelope, decryptBackupSettingsRuntime } from '../src/services/backup-settings-crypto';
+import { BACKUP_SETTINGS_CONFIG_KEY, getBackupSettingsRepairState, normalizeImportedBackupSettingsValue, loadBackupSettings, saveBackupSettings, repairBackupSettings } from '../src/services/backup-config';
+import { encryptBackupSettingsEnvelope, decryptBackupSettingsRuntime, exportPortableBackupSettingsEnvelope } from '../src/services/backup-settings-crypto';
 import { parseBulkIds } from '../src/utils/bulk-ids';
 import { decryptBackupDatabase, encryptBackupDatabase } from '../src/services/backup-crypto';
 import { LIMITS } from '../src/config/limits';
@@ -42,6 +43,7 @@ async function fixture(ctx: test.TestContext) {
   };
   await ensureStorageSchema(db);
   const env = { DB: db, JWT_SECRET: 'backup-boundary-test-secret-more-than-32-characters', BACKUP_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64') } as Env;
+  env.BACKUP_SETTINGS_ENCRYPTION_KEY = randomBytes(32).toString('base64');
   return { sqlite, env, storage: new StorageService(db) };
 }
 
@@ -53,11 +55,68 @@ const backupSettings = () => ({ destinations: [{
     lastUploadedFileName: null, lastUploadedSizeBytes: null, lastUploadedDestination: null },
 }] });
 
+async function legacySettings(env: Env) {
+  const bytes = hkdfSync('sha256', env.JWT_SECRET, 'nodewarden.backup-settings.runtime.v2', 'runtime', 32);
+  const key = await crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt']);
+  const iv = randomBytes(12);
+  const plain = JSON.stringify(backupSettings());
+  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(plain));
+  const portable = JSON.parse(await encryptBackupSettingsEnvelope(plain, env, [])).portable;
+  return JSON.stringify({ version: 2, portable, runtime: { iv: iv.toString('base64'), ciphertext: Buffer.from(ciphertext).toString('base64') } });
+}
+
+test('v2 settings migrate once, preserve portable recovery and survive JWT rotation', async ctx => {
+  const { env, storage } = await fixture(ctx);
+  const raw = await legacySettings(env);
+  await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, raw);
+  const read = () => storage.getConfigValue(BACKUP_SETTINGS_CONFIG_KEY);
+  for (const key of [undefined, 'bad', env.BACKUP_ENCRYPTION_KEY]) {
+    const missing = { ...env, BACKUP_SETTINGS_ENCRYPTION_KEY: key };
+    await assert.rejects(loadBackupSettings(storage, missing), /BACKUP_SETTINGS_ENCRYPTION_KEY/);
+    await assert.rejects(saveBackupSettings(storage, missing, backupSettings()), /BACKUP_SETTINGS_ENCRYPTION_KEY/);
+    assert.equal(await read(), raw);
+  }
+  assert.equal((await getBackupSettingsRepairState(storage, env)).needsRepair, false);
+  assert.equal(JSON.parse((await read())!).version, 3);
+  const settings = await loadBackupSettings(storage, env);
+  assert.equal(settings.destinations[0].schedule.enabled, true);
+  const upgraded = (await read())!;
+  assert.equal(JSON.parse(upgraded).version, 3);
+  assert.deepEqual(JSON.parse(upgraded).portable, JSON.parse(raw).portable);
+  assert.equal(upgraded.includes('provider-secret'), false);
+  const rotated = { ...env, ['JWT_SECRET']: crypto.randomUUID() };
+  assert.deepEqual(await loadBackupSettings(storage, rotated), settings);
+  assert.equal(await read(), upgraded);
+  const changedKey = { ...env, BACKUP_SETTINGS_ENCRYPTION_KEY: randomBytes(32).toString('base64') };
+  await assert.rejects(loadBackupSettings(storage, changedKey), /reactivation/);
+  assert.equal((await getBackupSettingsRepairState(storage, changedKey)).needsRepair, true);
+  assert.equal(await read(), upgraded);
+  await repairBackupSettings(storage, changedKey, settings);
+  assert.equal((await loadBackupSettings(storage, changedKey)).destinations[0].schedule.enabled, false);
+  await assert.rejects(loadBackupSettings(storage, env), /reactivation/);
+});
+
+test('settings migration preserves concurrent writes and rejects unknown or malformed envelopes', async ctx => {
+  const { env, storage } = await fixture(ctx);
+  const raw = await legacySettings(env);
+  const concurrent = await encryptBackupSettingsEnvelope(JSON.stringify({ destinations: [] }), env, []);
+  await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, raw);
+  const work = loadBackupSettings(storage, env);
+  await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, concurrent);
+  await assert.rejects(work, /changed during migration/);
+  assert.equal(await storage.getConfigValue(BACKUP_SETTINGS_CONFIG_KEY), concurrent);
+  for (const invalid of ['{', '{"version":3}', JSON.stringify({ ...JSON.parse(raw), version: 4 })]) {
+    await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, invalid);
+    await assert.rejects(loadBackupSettings(storage, env), /invalid/);
+    assert.equal(await storage.getConfigValue(BACKUP_SETTINGS_CONFIG_KEY), invalid);
+  }
+});
+
 test('2.0 passkey rows survive schema upgrade and direct unlock survives backup restore', async ctx => {
   const { env, sqlite, storage } = await fixture(ctx);
   sqlite.exec(`ALTER TABLE webauthn_credentials DROP COLUMN encrypted_direct_user_key;
     INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
-    VALUES ('user','user@example.test','test','7.AA==','7.AA==',1,6,32,4,'stamp','admin','now','now');
+    VALUES ('user','user@example.test','test','7.AA==','7.AA==',1,2,16,1,'stamp','admin','now','now');
     INSERT INTO webauthn_credentials (id,user_id,name,public_key,credential_id,encrypted_user_key,supports_prf,created_at,updated_at)
     VALUES ('id','user','name','public','credential','4.legacy',1,'now','now')`);
   await ensureStorageSchema(env.DB);
@@ -65,10 +124,12 @@ test('2.0 passkey rows survive schema upgrade and direct unlock survives backup 
   const old = await read();
   assert.equal(old?.encryptedUserKey, '4.legacy');
   assert.equal(old?.encryptedDirectUserKey, null);
+  sqlite.prepare('UPDATE users SET master_password_hash = ?').run(randomBytes(32).toString('base64'));
   assert.ok(await storage.updateAccountPasskeyEncryption('user', 'credential', null, null, null, '7.AA=='));
   const archive = await buildBackupArchive(env, new Date(), { includeAttachments: false });
   sqlite.exec('DELETE FROM webauthn_credentials');
   await importBackupArchiveBytes(archive.bytes, env, 'user', true);
+  assert.match((await storage.getUserById('user'))!.masterPasswordHash, /^\$s2\$/);
   const restored = await read();
   assert.equal(restored?.encryptedDirectUserKey, '7.AA==');
   assert.equal(restored?.encryptedUserKey, null);
@@ -78,7 +139,7 @@ test('only restored backup schedules are disabled, including current-instance en
   const { env } = await fixture(ctx);
   const plain = JSON.stringify(backupSettings());
   const encrypted = await encryptBackupSettingsEnvelope(plain, env, []);
-  for (const raw of [plain, encrypted]) {
+  for (const raw of [plain, encrypted, await legacySettings(env)]) {
     const restored = await normalizeImportedBackupSettingsValue(raw, env, [], 'UTC', true);
     const settings = JSON.parse(await decryptBackupSettingsRuntime(restored!, env));
     assert.equal(settings.destinations[0].schedule.enabled, false);
@@ -91,11 +152,26 @@ test('only restored backup schedules are disabled, including current-instance en
 test('automatic portable-settings repair cannot reactivate a restored outbound schedule', async ctx => {
   const { env, storage } = await fixture(ctx);
   const settings = backupSettings();
+  const raw = await encryptBackupSettingsEnvelope(JSON.stringify(settings), env, []);
+  await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, exportPortableBackupSettingsEnvelope(raw)!);
   await repairBackupSettings(storage, env, settings);
   assert.equal((await loadBackupSettings(storage, env)).destinations[0].schedule.enabled, false);
   settings.destinations[0].schedule.enabled = true;
   await saveBackupSettings(storage, env, settings);
+  await assert.rejects(repairBackupSettings(storage, env, backupSettings()), /no longer/);
   assert.equal((await loadBackupSettings(storage, env)).destinations[0].schedule.enabled, true);
+});
+
+test('a concurrent settings edit wins over automatic backup repair', async ctx => {
+  const { env, storage } = await fixture(ctx);
+  const newer = await encryptBackupSettingsEnvelope(JSON.stringify({ destinations: [] }), env, []);
+  await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, exportPortableBackupSettingsEnvelope(newer)!);
+  ctx.mock.method(storage, 'getAllUsers', async () => {
+    await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, newer);
+    return [];
+  });
+  await assert.rejects(repairBackupSettings(storage, env, backupSettings()), /changed during/);
+  assert.equal(await storage.getConfigValue(BACKUP_SETTINGS_CONFIG_KEY), newer);
 });
 
 test('export excludes provider credentials and unknown config; restoring portable settings still requires activation', async (ctx) => {

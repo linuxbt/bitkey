@@ -2,7 +2,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { deriveLoginHashLocally, unlockVaultKey, type PreloginKdfConfig } from '@/lib/api/auth';
 import { base64ToBytes, bytesToBase64, decryptStr, encryptStr, hkdf, parseLegacyBw, requireWebCrypto } from '@/lib/crypto';
 import type { Profile, SessionState, TokenSuccess } from '@/lib/types';
-import { validateKdfConfig } from '../../../shared/kdf';
+import { validateStoredKdfConfig } from '../../../shared/kdf';
 
 // Keep the storage slot so a successful upgrade replaces the old record in one write.
 const OFFLINE_UNLOCK_KEY = 'nodewarden.web.offline-unlock.v1';
@@ -55,7 +55,7 @@ function offlineProfile(profile: OfflineProfile): OfflineProfile {
 
 function unlockConfig(input: UnlockConfig): UnlockConfig {
   const { profileKey, kdfType, kdfIterations, kdfMemory, kdfParallelism } = input;
-  if (typeof profileKey !== 'string' || validateKdfConfig(input)) throw new Error('Invalid offline unlock configuration');
+  if (typeof profileKey !== 'string' || validateStoredKdfConfig(input)) throw new Error('Invalid offline unlock configuration');
   parseLegacyBw(profileKey);
   return { profileKey, kdfType, kdfIterations, kdfMemory, kdfParallelism };
 }

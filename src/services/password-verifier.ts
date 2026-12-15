@@ -45,6 +45,11 @@ export async function createPasswordVerifier(clientHash: string): Promise<string
   return `${PREFIX}${ITERATIONS}$${toBase64(salt)}$${digest}`;
 }
 
+// Only the canonical 32-byte client hash is a recognized unversioned format.
+export function isLegacyClientHash(value: unknown): value is string {
+  return typeof value === 'string' && decode32Bytes(value) !== null;
+}
+
 export async function performDummyPasswordWork(clientHash: string): Promise<void> {
   // The result is discarded and can never authenticate anyone. The salt need
   // not be random here; no password verifier is being stored.
@@ -68,9 +73,9 @@ export async function verifyPasswordVerifier(
   // Missing users, raw legacy verifiers and malformed/unknown formats all pay
   // the same PBKDF2 cost. Reserved formats must never fall back to raw equality.
   await performDummyPasswordWork(clientHash);
-  return !!stored && !stored.startsWith('$') && constantTimeEquals(clientHash, stored);
+  return false;
 }
 
 export function needsPasswordVerifierUpgrade(stored: string): boolean {
-  return stored.startsWith(LEGACY_PREFIX) || !stored.startsWith('$');
+  return stored.startsWith(LEGACY_PREFIX);
 }

@@ -91,7 +91,7 @@ test('password hint responses do not disclose account existence or hints', async
 
 test('changing the master password revokes remembered 2FA devices', async (ctx) => {
   mockAudit(ctx);
-  const user = baseUser();
+  const user = baseUser({ kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4 });
   ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
   ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
   ctx.mock.method(StorageService.prototype, 'deleteRefreshTokensByUserId', async () => 0);

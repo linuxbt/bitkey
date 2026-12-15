@@ -1,5 +1,6 @@
 import type { User } from '../types';
 import { sealAccountSecret, openAccountSecret } from './account-secret-crypto';
+import { createPasswordVerifier, isLegacyClientHash } from './password-verifier';
 
 type SafeBind = (stmt: D1PreparedStatement, ...values: any[]) => D1PreparedStatement;
 const USER_SELECT_COLUMNS =
@@ -146,6 +147,30 @@ export async function saveUser(db: D1Database, safeBind: SafeBind, user: User, s
 
 export async function createUser(db: D1Database, safeBind: SafeBind, user: User, secret?: string): Promise<void> {
   await saveUser(db, safeBind, user, secret);
+}
+
+// Migrate from storage only, never from an unauthenticated login attempt.
+export async function migrateLegacyMasterPasswords(db: D1Database): Promise<void> {
+  const deadline = Date.now() + 20_000;
+  let cursor = '';
+  let invalid = 0;
+  while (Date.now() < deadline) {
+    const { results } = await db.prepare(
+      "SELECT id, master_password_hash, security_stamp FROM users WHERE id > ? AND master_password_hash NOT LIKE '$%' ORDER BY id LIMIT 20"
+    ).bind(cursor).all<{ id: string; master_password_hash: string; security_stamp: string }>();
+    for (const row of results) {
+      cursor = row.id;
+      if (!isLegacyClientHash(row.master_password_hash)) {
+        invalid++;
+        continue;
+      }
+      const verifier = await createPasswordVerifier(row.master_password_hash);
+      await db.prepare('UPDATE users SET master_password_hash = ? WHERE id = ? AND master_password_hash = ? AND security_stamp = ?')
+        .bind(verifier, row.id, row.master_password_hash, row.security_stamp).run();
+    }
+    if (results.length < 20) break;
+  }
+  if (invalid) console.warn('Unrecognized master password formats requiring recovery:', invalid);
 }
 
 export async function upgradePasswordVerifier(

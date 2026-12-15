@@ -2,9 +2,11 @@ import type { Env, User } from '../types';
 import { StorageService } from './storage';
 import {
   type BackupSettingsPortableEnvelope,
+  BackupSettingsKeyError,
   decryptBackupSettingsRuntime,
   encryptBackupSettingsEnvelope,
   parseBackupSettingsEnvelope,
+  upgradeBackupSettingsRuntime,
 } from './backup-settings-crypto';
 import {
   BACKUP_DEFAULT_INTERVAL_HOURS,
@@ -209,7 +211,7 @@ function assertBackupEndpointHostAllowed(hostname: string, label: string): void 
   }
 }
 
-export function normalizeBackupEndpointUrl(value: string, label: string): string {
+export function normalizeBackupEndpointUrl(value: string, label: string, allowedHosts?: string): string {
   let parsed: URL;
   try {
     parsed = new URL(value);
@@ -226,7 +228,39 @@ export function normalizeBackupEndpointUrl(value: string, label: string): string
     throw new Error(`${label} must not include query or fragment`);
   }
   assertBackupEndpointHostAllowed(parsed.hostname, label);
+  // The icon proxy and stored-settings parser use only the URL safety checks.
+  if (allowedHosts !== undefined) {
+    const host = parsed.hostname.toLowerCase();
+    if (parsed.port || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(host) || parseIpv4Address(host) ||
+        !allowedHosts.split(',').some(entry => entry.trim().toLowerCase() === host)) {
+      throw new Error(`${label} requires an exact HTTPS host on port 443 in BACKUP_ALLOWED_HOSTS`);
+    }
+  }
   return parsed.toString().replace(/\/+$/, '');
+}
+
+export function s3BucketBaseUrl(config: S3BackupDestination): URL {
+  const endpoint = new URL(normalizeBackupEndpointUrl(config.endpoint, 'S3 endpoint'));
+  const bucket = config.bucket.trim();
+  if (config.addressingStyle === 'virtual-hosted-style' && bucket) {
+    const name = bucket.toLowerCase();
+    if (!/^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/.test(name)) throw new Error('Invalid S3 bucket hostname');
+    if (endpoint.hostname !== name && !endpoint.hostname.startsWith(`${name}.`)) {
+      endpoint.hostname = `${name}.${endpoint.hostname}`;
+    }
+    return endpoint;
+  }
+  return new URL(`${endpoint.toString().replace(/\/+$/, '')}/${encodeURIComponent(bucket)}`);
+}
+
+function backupTarget(config: BackupDestinationConfig): string {
+  if ('endpoint' in config) return config.endpoint ? s3BucketBaseUrl(config).href : '';
+  return config.baseUrl;
+}
+
+export function allowedBackupOrigin(record: BackupDestinationRecord, allowedHosts: string | undefined): string {
+  const target = backupTarget(record.destination);
+  return new URL(normalizeBackupEndpointUrl(target, 'Backup destination', allowedHosts ?? '')).origin;
 }
 
 function assertValidTimeZone(timezone: string): string {
@@ -443,6 +477,19 @@ function normalizeDestinationRecord(
     withPreservedDestinationSecret(type, input.destination, previous),
     !schedule.enabled
   );
+  if (previous?.type === type) {
+    const source = isPlainObject(input.destination) ? input.destination : {};
+    const preserved = 'endpoint' in destination
+      ? destination.secretAccessKey && shouldPreserveBackupSecret(source.secretAccessKey)
+      : destination.password && shouldPreserveBackupSecret(source.password);
+    if (preserved) {
+      const from = backupTarget(previous.destination);
+      const to = backupTarget(destination);
+      if (!from || !to || new URL(from).origin !== new URL(to).origin) {
+        throw new Error('Re-enter the backup credentials when changing hosts');
+      }
+    }
+  }
 
   return {
     id,
@@ -599,13 +646,14 @@ export function parseBackupSettings(raw: string | null, fallbackTimezone: string
     }
     return parseLegacyBackupSettings(parsed, fallbackTimezone);
   } catch {
-    return getDefaultBackupSettings(fallbackTimezone);
+    throw new Error('Stored backup settings are invalid');
   }
 }
 
 export function normalizeBackupSettingsInput(
   input: BackupSettingsInput,
-  previous: BackupSettings
+  previous: BackupSettings,
+  allowedHosts: string | undefined
 ): BackupSettings {
   if (!isPlainObject(input)) {
     throw new Error('Backup settings payload is invalid');
@@ -614,6 +662,10 @@ export function normalizeBackupSettingsInput(
   const previousById = mapDestinationsById(previous.destinations);
   const rawDestinations = input.destinations ?? previous.destinations;
   const destinations = parseDestinations(rawDestinations, previousById, BACKUP_DEFAULT_TIMEZONE);
+  for (const record of destinations) {
+    const config = record.destination;
+    if ('endpoint' in config ? config.endpoint : config.baseUrl) allowedBackupOrigin(record, allowedHosts);
+  }
 
   return {
     destinations,
@@ -649,30 +701,44 @@ export function redactBackupSettingsSecrets(settings: BackupSettings): BackupSet
   };
 }
 
-export async function loadBackupSettings(storage: StorageService, env: Env, fallbackTimezone: string = 'UTC'): Promise<BackupSettings> {
+async function replaceBackupSettings(db: D1Database, previous: string, encrypted: string): Promise<void> {
+  const updated = await db.prepare('UPDATE config SET value = ? WHERE key = ? AND value = ?')
+    .bind(encrypted, BACKUP_SETTINGS_CONFIG_KEY, previous).run();
+  if (!updated.meta.changes) throw new Error('Backup settings changed during migration, retry');
+}
+
+async function readBackupSettings(storage: StorageService, env: Env, fallbackTimezone: string): Promise<
+  { settings: BackupSettings } | { portable: BackupSettingsPortableEnvelope; raw: string }
+> {
   const raw = await storage.getConfigValue(BACKUP_SETTINGS_CONFIG_KEY);
-  const mergeRuntime = async (settings: BackupSettings): Promise<BackupSettings> => (
-    mergeRuntimeStates(settings, await loadBackupRuntimeStates(storage))
-  );
-  if (!raw) {
-    const settings = getDefaultBackupSettings(fallbackTimezone);
-    await saveBackupSettings(storage, env, settings);
-    return mergeRuntime(settings);
-  }
+  if (!raw) return { settings: getDefaultBackupSettings(fallbackTimezone) };
 
   const envelope = parseBackupSettingsEnvelope(raw);
-  if (!envelope) {
-    const settings = parseBackupSettings(raw, fallbackTimezone);
-    await saveBackupSettings(storage, env, settings);
-    return mergeRuntime(settings);
+  let plaintext = raw;
+  if (envelope) {
+    try {
+      plaintext = await decryptBackupSettingsRuntime(raw, env);
+    } catch (error) {
+      if (error instanceof BackupSettingsKeyError) throw error;
+      return { portable: envelope.portable, raw };
+    }
   }
+  const settings = parseBackupSettings(plaintext, fallbackTimezone);
+  if (!envelope || envelope.version === 2) {
+    // Retain existing portable recovery wraps and never overwrite a concurrent edit.
+    const upgraded = envelope
+      ? await upgradeBackupSettingsRuntime(plaintext, envelope.portable, env)
+      : await encryptBackupSettingsEnvelope(plaintext, env, await storage.getAllUsers());
+    if (await decryptBackupSettingsRuntime(upgraded, env) !== plaintext) throw new Error('Backup settings migration failed');
+    await replaceBackupSettings(env.DB, raw, upgraded);
+  }
+  return { settings };
+}
 
-  try {
-    const decrypted = await decryptBackupSettingsRuntime(raw, env);
-    return mergeRuntime(parseBackupSettings(decrypted, fallbackTimezone));
-  } catch {
-    throw new Error('Backup settings need administrator reactivation after restore');
-  }
+export async function loadBackupSettings(storage: StorageService, env: Env, fallbackTimezone: string = 'UTC'): Promise<BackupSettings> {
+  const result = await readBackupSettings(storage, env, fallbackTimezone);
+  if ('portable' in result) throw new Error('Backup settings need administrator reactivation after restore');
+  return mergeRuntimeStates(result.settings, await loadBackupRuntimeStates(storage));
 }
 
 export async function saveBackupSettings(storage: StorageService, env: Env, settings: BackupSettings): Promise<void> {
@@ -702,16 +768,6 @@ export async function updateBackupDestinationRuntime(
   return next;
 }
 
-export async function normalizeImportedBackupSettings(storage: StorageService, env: Env, fallbackTimezone: string = 'UTC'): Promise<void> {
-  const raw = await storage.getConfigValue(BACKUP_SETTINGS_CONFIG_KEY);
-  if (!raw) return;
-  const users = await storage.getAllUsers();
-  const normalized = await normalizeImportedBackupSettingsValue(raw, env, users, fallbackTimezone);
-  if (normalized !== null) {
-    await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, normalized);
-  }
-}
-
 export async function normalizeImportedBackupSettingsValue(
   raw: string | null,
   env: Env,
@@ -728,48 +784,36 @@ export async function normalizeImportedBackupSettingsValue(
   };
   const envelope = parseBackupSettingsEnvelope(raw);
   if (envelope) {
+    if (!envelope.runtime.ciphertext && !envelope.runtime.iv) return raw;
+    let decrypted: string;
     try {
-      const decrypted = await decryptBackupSettingsRuntime(raw, env);
-      const settings = parseBackupSettings(decrypted, fallbackTimezone);
-      return encryptSettings(settings);
-    } catch {
+      decrypted = await decryptBackupSettingsRuntime(raw, env);
+    } catch (error) {
+      if (error instanceof BackupSettingsKeyError) throw error;
       // Keep imported portable recovery data intact until an admin signs in and repairs it.
+      if (disableSchedules) return JSON.stringify({ ...envelope, portableOnly: true, runtime: { iv: '', ciphertext: '' } });
       return raw;
     }
+    return encryptSettings(parseBackupSettings(decrypted, fallbackTimezone));
   }
   const settings = parseBackupSettings(raw, fallbackTimezone);
   return encryptSettings(settings);
 }
 
 export async function getBackupSettingsRepairState(storage: StorageService, env: Env, fallbackTimezone: string = 'UTC'): Promise<BackupSettingsRepairState> {
-  const raw = await storage.getConfigValue(BACKUP_SETTINGS_CONFIG_KEY);
-  if (!raw) {
-    const settings = getDefaultBackupSettings(fallbackTimezone);
-    await saveBackupSettings(storage, env, settings);
-    return { needsRepair: false, portable: null };
-  }
-
-  const envelope = parseBackupSettingsEnvelope(raw);
-  if (!envelope) {
-    const settings = parseBackupSettings(raw, fallbackTimezone);
-    await saveBackupSettings(storage, env, settings);
-    return { needsRepair: false, portable: null };
-  }
-
-  try {
-    await decryptBackupSettingsRuntime(raw, env);
-    return { needsRepair: false, portable: null };
-  } catch {
-    return {
-      needsRepair: true,
-      portable: envelope.portable,
-    };
-  }
+  const result = await readBackupSettings(storage, env, fallbackTimezone);
+  return 'portable' in result
+    ? { needsRepair: true, portable: result.portable }
+    : { needsRepair: false, portable: null };
 }
 
 export async function repairBackupSettings(storage: StorageService, env: Env, settings: BackupSettings): Promise<void> {
+  const current = await readBackupSettings(storage, env, 'UTC');
+  if ('settings' in current) throw new Error('Backup settings no longer need repair');
   for (const destination of settings.destinations) destination.schedule.enabled = false;
-  await saveBackupSettings(storage, env, settings);
+  const encrypted = await encryptBackupSettingsEnvelope(serializeBackupSettings(settings), env, await storage.getAllUsers());
+  await replaceBackupSettings(env.DB, current.raw, encrypted);
+  await saveBackupRuntimeStates(storage, settings);
 }
 
 export function findBackupDestination(

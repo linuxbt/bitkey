@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { RateLimitService, getClientIdentifier } from '../src/services/ratelimit';
+import { LIMITS } from '../src/config/limits';
 import { StorageService } from '../src/services/storage';
 import { AuthService } from '../src/services/auth';
 import { handleToken } from '../src/handlers/identity';
@@ -67,6 +68,35 @@ test('auth-request harassment budget follows the email across IP, device and min
   assert.equal(save.mock.callCount(), 5);
   now += 600000;
   assert.equal((await submit(6)).status, 200);
+});
+
+test('anonymous approval requests suppress duplicate notifications and share a global budget', async ctx => {
+  const { sqlite, db } = database(); ctx.after(() => sqlite.close());
+  await ensureStorageSchema(db);
+  let now = 1800000000000;
+  ctx.mock.method(Date, 'now', () => now);
+  ctx.mock.method(StorageService.prototype, 'getUser', async () => ({ id: 'owner', status: 'active' }) as User);
+  ctx.mock.method(StorageService.prototype, 'pruneExpiredAuthRequests', async () => 0);
+  const save = ctx.mock.method(StorageService.prototype, 'createAuthRequest', async () => {});
+  const warn = ctx.mock.method(console, 'warn', () => {});
+  const notify = ctx.mock.fn(async () => new Response());
+  const env = { DB: db, NOTIFICATIONS_HUB: { idFromName: () => 'notification', get: () => ({ fetch: notify }) } } as unknown as Env;
+  const submit = (index: number, device = 'same') => handleCreateAuthRequest(new Request('https://vault.test/api/auth-requests', {
+    method: 'POST', headers: { 'CF-Connecting-IP': `203.0.113.${index}` },
+    body: JSON.stringify({ email: 'owner@example.test', publicKey: 'public', accessCode: 'code', deviceIdentifier: device }),
+  }), env);
+  const responses = await Promise.all([submit(1), submit(2)]);
+  assert.deepEqual(responses.map(r => r.status).sort(), [200, 429]);
+  assert.equal(save.mock.callCount(), 1);
+  assert.equal(notify.mock.callCount(), 1);
+  now += 60000;
+  const max = LIMITS.rateLimit.authRequestGlobalPerMinute;
+  await new RateLimitService(db).consumeStrictBudgetWithWindow('auth-request:global', max, 60, max - 1);
+  assert.equal((await submit(3)).status, 200);
+  assert.equal((await submit(4, 'other')).status, 429);
+  assert.equal(save.mock.callCount(), 2);
+  assert.equal(warn.mock.callCount(), 1);
+  assert.doesNotMatch(JSON.stringify(warn.mock.calls[0].arguments), /owner|example.test/);
 });
 
 test('concurrent login checks reserve the verification budget before failures are recorded', async ctx => {

@@ -24,14 +24,30 @@ function sign(payload: unknown, header: unknown = { alg: 'HS256', typ: 'JWT' }):
   return data + '.' + createHmac('sha256', secret).update(data).digest('base64url');
 }
 
-test('all six signed-token verifiers require HS256 JWT headers and a numeric unexpired exp', async () => {
+test('all six signed-token verifiers enforce issuer, audience, purpose, lifetime and HS256', async () => {
   const now = Math.floor(Date.now() / 1000);
-  const claims = { sub: 'send', typ: 'send_access', userId: 'owner', cipherId: 'cipher', attachmentId: 'attachment',
-    sendId: 'send', fileId: 'file', jti: 'nonce', exp: now + 300 };
-  for (const verify of verifiers) {
-    assert.ok(await verify(sign(claims), secret), verify.name);
-    for (const invalid of [undefined, null, '999999999999', now, now - 1]) {
-      assert.equal(await verify(sign({ ...claims, exp: invalid }), secret), null, verify.name + ': exp=' + invalid);
+  const tokens = await Promise.all([
+    jwt.createJWT({ sub: 'owner', email: 'owner@example.test', name: null, sstamp: 'stamp' }, secret),
+    jwt.createFileDownloadToken('cipher', 'attachment', secret),
+    jwt.createAttachmentUploadToken('owner', 'cipher', 'attachment', secret),
+    jwt.createSendFileDownloadToken('send', 'file', secret),
+    jwt.createSendFileUploadToken('owner', 'send', 'file', secret),
+    jwt.createSendAccessToken('send', secret),
+  ]);
+  for (const [index, verify] of verifiers.entries()) {
+    const claims = JSON.parse(Buffer.from(tokens[index].split('.')[1], 'base64url').toString());
+    assert.ok(await verify(tokens[index], secret), verify.name);
+    for (const [other, token] of tokens.entries()) {
+      if (other !== index) assert.equal(await verify(token, secret), null, verify.name);
+    }
+    for (const invalid of [
+      { exp: undefined }, { exp: null }, { exp: '999999999999' }, { exp: now }, { exp: now - 1 }, { exp: now + 86400 },
+      { iat: undefined }, { iat: now + 60 }, { iat: now - 0.5 }, { iss: undefined }, { iss: 'other' },
+      { aud: undefined }, { aud: [claims.aud] }, { aud: 'other' }, { typ: undefined }, { typ: 'other' },
+      ...(claims.sub ? [{ sub: '' }, { sub: ' ' }, { sub: 123 }] : []),
+      ...(claims.jti ? [{ jti: '' }] : []),
+    ]) {
+      assert.equal(await verify(sign({ ...claims, ...invalid }), secret), null, verify.name + JSON.stringify(invalid));
     }
     assert.equal(await verify(sign(null), secret), null);
     assert.equal(await verify(sign(claims, { alg: 'none', typ: 'JWT' }), secret), null);
@@ -40,13 +56,11 @@ test('all six signed-token verifiers require HS256 JWT headers and a numeric une
   }
 });
 
-test('server-issued access, attachment and Send tokens retain their existing formats', async () => {
-  assert.ok(await jwt.verifyJWT(await jwt.createJWT({ sub: 'owner', email: 'owner@example.test', sstamp: 'stamp' }, secret), secret));
-  assert.ok(await jwt.verifyFileDownloadToken(await jwt.createFileDownloadToken('cipher', 'attachment', secret), secret));
-  assert.ok(await jwt.verifyAttachmentUploadToken(await jwt.createAttachmentUploadToken('owner', 'cipher', 'attachment', secret), secret));
-  assert.ok(await jwt.verifySendFileDownloadToken(await jwt.createSendFileDownloadToken('send', 'file', secret), secret));
-  assert.ok(await jwt.verifySendFileUploadToken(await jwt.createSendFileUploadToken('owner', 'send', 'file', secret), secret));
-  assert.ok(await jwt.verifySendAccessToken(await jwt.createSendAccessToken('send', secret), secret));
+test('access tokens require a security stamp and paired device claims', async () => {
+  const input = { sub: 'owner', email: 'owner@example.test', name: null, sstamp: 'stamp' };
+  for (const invalid of [{ sstamp: '' }, { did: 'device' }, { dstamp: 'device-stamp' }]) {
+    assert.equal(await jwt.verifyJWT(await jwt.createJWT({ ...input, ...invalid }, secret), secret), null);
+  }
 });
 
 test('anonymous recovery guessing cannot consume the authenticated master-password budget', async ctx => {
@@ -130,6 +144,7 @@ for (const change of ['password', 'disable 2FA', 'delete WebAuthn 2FA'] as const
   test(change + ' invalidates the API key, access stamp and remembered/refresh sessions', async ctx => {
     const user = { id: 'owner', email: 'owner@example.test', status: 'active', masterPasswordHash: 'stored',
       securityStamp: 'old-stamp', apiKey: 'sha256:old-key', key: '2.old|key|value', kdfType: 0, kdfIterations: 600000 } as User;
+    if (change === 'password') Object.assign(user, { kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4 });
     ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
     ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
     ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});

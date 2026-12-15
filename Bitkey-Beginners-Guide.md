@@ -122,7 +122,7 @@ These are **Worker runtime Secrets**, not variables under **Settings > Builds**.
 
 | Name | Required value and purpose |
 |---|---|
-| `JWT_SECRET` | A strong random string of at least 32 characters. Signs tokens and protects stored backup connection configuration. |
+| `JWT_SECRET` | A strong random string of at least 32 characters. Signs tokens and allows migration of old backup settings. |
 | `ACCOUNT_ENCRYPTION_KEY` | An independently generated 32-byte value in standard Base64: 44 characters ending in `=`. Encrypts stored 2FA secrets and recovery codes. |
 | `BACKUP_ENCRYPTION_KEY` | A different random 32-byte value in the same Base64 format. Encrypts/authenticates instance backup data; keep the original value to restore those archives. |
 
@@ -168,7 +168,9 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
 
 The 32 random bytes provide 256 bits of randomness. Standard Base64 represents them with 44 characters. The 64-character hexadecimal JWT example above uses the same number of random bytes. Both encryption keys require standard Base64. A 32-character string or 64 hexadecimal characters will fail validation.
 
-Keep secure copies of the values and their names. Normal code updates do not require changing them. Changing the account key without a migration makes existing encrypted 2FA data unreadable; losing a backup key prevents restoring its archives. Changing `JWT_SECRET` invalidates tokens and can affect stored backup connection configuration.
+Keep secure copies of the values and their names. Normal code updates do not require changing them. Changing the account key without a migration makes existing encrypted 2FA data unreadable. Losing a backup key prevents restoring its archives. Changing `JWT_SECRET` invalidates signed tokens.
+
+**For remote backups**, generate a separate 32-byte Base64 Secret named `BACKUP_SETTINGS_ENCRYPTION_KEY` using the same command. Set `BACKUP_ALLOWED_HOSTS` to a comma-separated list of trusted final hostnames, including virtual-hosted S3 bucket names. Keep the original `JWT_SECRET` until the [settings migration checks](./README.md#security-upgrade-and-backup-compatibility) pass.
 
 #### Get the one-time `ADMIN_SETUP_KEY` from the deployment log
 

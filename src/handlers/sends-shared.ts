@@ -311,13 +311,7 @@ export async function verifySendPasswordHashB64(send: Send, passwordHashB64: str
   if (!send.passwordHash || !passwordHashB64) return false;
   // Salted plaintext-password rows must never fall through to digest equality.
   if (send.passwordSalt || send.passwordIterations) return false;
-  if (send.passwordHash.startsWith('$')) {
-    return verifyProtectedSendPasswordHash(send.passwordHash, passwordHashB64);
-  }
-  const expected = base64UrlDecode(send.passwordHash);
-  const provided = base64UrlDecode(passwordHashB64);
-  if (!expected || !provided) return false;
-  return constantTimeEqual(expected, provided);
+  return verifyProtectedSendPasswordHash(send.passwordHash, passwordHashB64);
 }
 
 export function validateDeletionDate(date: Date): Response | null {

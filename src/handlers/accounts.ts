@@ -788,6 +788,10 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
   if (!currentHash) return errorResponse('Current password hash is required', 400);
   const valid = await auth.verifyPassword(currentHash, user.masterPasswordHash, user.email, user.id);
   if (!valid) return errorResponse('Invalid password', 400);
+  if (validateKdfConfig({ kdfType: user.kdfType, kdfIterations: user.kdfIterations,
+    kdfMemory: user.kdfMemory ?? null, kdfParallelism: user.kdfParallelism ?? null })) {
+    return errorResponse('Upgrade your KDF settings before changing the master password', 400);
+  }
 
   const hasAuthenticationData = isRecord(body.authenticationData);
   const hasUnlockData = isRecord(body.unlockData);

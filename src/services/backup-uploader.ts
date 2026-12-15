@@ -1,9 +1,10 @@
 import {
   BackupDestinationRecord,
   BackupDestinationType,
-  S3BackupDestination,
-  WebDavBackupDestination,
-  normalizeBackupEndpointUrl,
+  type S3BackupDestination as S3Config,
+  type WebDavBackupDestination as WebDavConfig,
+  allowedBackupOrigin,
+  s3BucketBaseUrl,
 } from './backup-config';
 import { LIMITS } from '../config/limits';
 
@@ -11,9 +12,14 @@ const BACKUP_TRANSFER_TIMEOUT_MS = 120_000;
 const BACKUP_DOWNLOAD_MAX_BYTES = Math.max(64 * 1024 * 1024, LIMITS.attachment.maxFileSizeBytes);
 const BACKUP_LIST_MAX_BYTES = 4 * 1024 * 1024;
 
+type WebDavBackupDestination = WebDavConfig & { approvedOrigin: string };
+type S3BackupDestination = S3Config & { approvedOrigin: string };
+
 // Do not forward credentials or backup contents to redirect targets.
-async function fetchBackup(input: RequestInfo | URL, init: RequestInit): Promise<Response> {
-  const response = await fetch(input, { ...init, redirect: 'manual', signal: AbortSignal.timeout(BACKUP_TRANSFER_TIMEOUT_MS) });
+async function fetchBackup(approvedOrigin: string, input: string | URL, init: RequestInit): Promise<Response> {
+  const url = new URL(input);
+  if (url.origin !== approvedOrigin || url.username || url.password) throw new Error('Unexpected backup destination');
+  const response = await fetch(url, { ...init, redirect: 'manual', signal: AbortSignal.timeout(BACKUP_TRANSFER_TIMEOUT_MS) });
   if (response.status >= 300 && response.status < 400) {
     await response.body?.cancel();
     throw new Error('Backup endpoint redirected; configure its final HTTPS URL');
@@ -285,17 +291,15 @@ async function buildAwsV4Authorization(
 
 function ensureDestinationConfigReady(destination: BackupDestinationRecord): void {
   if (destination.type === 'webdav') {
-    const config = destination.destination as WebDavBackupDestination;
+    const config = destination.destination as WebDavConfig;
     if (!String(config.baseUrl || '').trim()) throw new Error('WebDAV server URL is required');
-    normalizeBackupEndpointUrl(String(config.baseUrl || '').trim(), 'WebDAV server URL');
     if (!String(config.username || '').trim()) throw new Error('WebDAV username is required');
     if (!String(config.password || '')) throw new Error('WebDAV password is required');
     return;
   }
   if (destination.type === 's3') {
-    const config = destination.destination as S3BackupDestination;
+    const config = destination.destination as S3Config;
     if (!String(config.endpoint || '').trim()) throw new Error('S3 endpoint is required');
-    normalizeBackupEndpointUrl(String(config.endpoint || '').trim(), 'S3 endpoint');
     if (!String(config.bucket || '').trim()) throw new Error('S3 bucket is required');
     if (!String(config.accessKeyId || '').trim()) throw new Error('S3 access key is required');
     if (!String(config.secretAccessKey || '')) throw new Error('S3 secret key is required');
@@ -312,13 +316,13 @@ function webDavFullPath(config: WebDavBackupDestination, relativePath: string): 
   return buildJoinedPath(config.remotePath, normalizeRelativePath(relativePath));
 }
 
-async function ensureWebDavDirectory(baseUrl: string, directoryPath: string, authHeader: string): Promise<void> {
+async function ensureWebDavDirectory(config: WebDavBackupDestination, directoryPath: string, authHeader: string): Promise<void> {
   const segments = trimSlashes(directoryPath).split('/').filter(Boolean);
   let current = '';
   for (const segment of segments) {
     current = buildJoinedPath(current, segment);
-    const url = buildWebDavUrl(baseUrl, current);
-    const response = await fetchBackup(url, {
+    const url = buildWebDavUrl(config.baseUrl, current);
+    const response = await fetchBackup(config.approvedOrigin, url, {
       method: 'MKCOL',
       headers: {
         Authorization: authHeader,
@@ -330,7 +334,7 @@ async function ensureWebDavDirectory(baseUrl: string, directoryPath: string, aut
 }
 
 async function ensureWebDavDirectoryCached(
-  baseUrl: string,
+  config: WebDavBackupDestination,
   directoryPath: string,
   authHeader: string,
   ensuredDirectories: Set<string>
@@ -340,8 +344,8 @@ async function ensureWebDavDirectoryCached(
   for (const segment of segments) {
     current = buildJoinedPath(current, segment);
     if (ensuredDirectories.has(current)) continue;
-    const url = buildWebDavUrl(baseUrl, current);
-    const response = await fetchBackup(url, {
+    const url = buildWebDavUrl(config.baseUrl, current);
+    const response = await fetchBackup(config.approvedOrigin, url, {
       method: 'MKCOL',
       headers: {
         Authorization: authHeader,
@@ -368,13 +372,13 @@ async function putToWebDav(
 
   if (remoteDir) {
     if (ensuredDirectories) {
-      await ensureWebDavDirectoryCached(config.baseUrl, remoteDir, authHeader, ensuredDirectories);
+      await ensureWebDavDirectoryCached(config, remoteDir, authHeader, ensuredDirectories);
     } else {
-      await ensureWebDavDirectory(config.baseUrl, remoteDir, authHeader);
+      await ensureWebDavDirectory(config, remoteDir, authHeader);
     }
   }
 
-  const response = await fetchBackup(buildWebDavUrl(config.baseUrl, remoteFilePath), {
+  const response = await fetchBackup(config.approvedOrigin, buildWebDavUrl(config.baseUrl, remoteFilePath), {
     method: 'PUT',
     headers: {
       Authorization: authHeader,
@@ -411,7 +415,7 @@ async function listWebDavEntries(config: WebDavBackupDestination, relativePath: 
   const currentPath = normalizeRelativePath(relativePath);
   const targetFullPath = webDavFullPath(config, currentPath);
   const authHeader = toBasicAuthHeader(config.username, config.password);
-  const response = await fetchBackup(buildWebDavUrl(config.baseUrl, targetFullPath), {
+  const response = await fetchBackup(config.approvedOrigin, buildWebDavUrl(config.baseUrl, targetFullPath), {
     method: 'PROPFIND',
     headers: {
       Authorization: authHeader,
@@ -479,7 +483,7 @@ async function downloadFromWebDav(config: WebDavBackupDestination, relativePath:
   }
   const authHeader = toBasicAuthHeader(config.username, config.password);
   const remotePath = webDavFullPath(config, normalized);
-  const response = await fetchBackup(buildWebDavUrl(config.baseUrl, remotePath), {
+  const response = await fetchBackup(config.approvedOrigin, buildWebDavUrl(config.baseUrl, remotePath), {
     method: 'GET',
     headers: {
       Authorization: authHeader,
@@ -500,7 +504,7 @@ async function downloadFromWebDav(config: WebDavBackupDestination, relativePath:
 async function deleteFromWebDav(config: WebDavBackupDestination, relativePath: string): Promise<void> {
   const authHeader = toBasicAuthHeader(config.username, config.password);
   const remotePath = webDavFullPath(config, relativePath);
-  const response = await fetchBackup(buildWebDavUrl(config.baseUrl, remotePath), {
+  const response = await fetchBackup(config.approvedOrigin, buildWebDavUrl(config.baseUrl, remotePath), {
     method: 'DELETE',
     headers: {
       Authorization: authHeader,
@@ -518,7 +522,7 @@ async function existsInWebDav(config: WebDavBackupDestination, relativePath: str
 async function statWebDavFile(config: WebDavBackupDestination, relativePath: string): Promise<RemoteBackupFileStat | null> {
   const authHeader = toBasicAuthHeader(config.username, config.password);
   const remotePath = webDavFullPath(config, relativePath);
-  const response = await fetchBackup(buildWebDavUrl(config.baseUrl, remotePath), {
+  const response = await fetchBackup(config.approvedOrigin, buildWebDavUrl(config.baseUrl, remotePath), {
     method: 'HEAD',
     headers: {
       Authorization: authHeader,
@@ -535,25 +539,6 @@ async function statWebDavFile(config: WebDavBackupDestination, relativePath: str
     size: Number.isFinite(size) ? size : null,
     modifiedAt: parseHttpDate(response.headers.get('Last-Modified') || ''),
   };
-}
-
-function isBucketHostedS3Endpoint(endpoint: URL, bucket: string): boolean {
-  const hostname = endpoint.hostname.toLowerCase();
-  const bucketName = bucket.trim().toLowerCase();
-  return !!bucketName && (hostname === bucketName || hostname.startsWith(`${bucketName}.`));
-}
-
-function s3BucketBaseUrl(config: S3BackupDestination): URL {
-  const endpoint = new URL(trimTrailingSlashes(config.endpoint));
-  const bucket = config.bucket.trim();
-
-  if (config.addressingStyle === 'virtual-hosted-style') {
-    if (isBucketHostedS3Endpoint(endpoint, bucket)) return endpoint;
-    endpoint.hostname = `${bucket}.${endpoint.hostname}`;
-    return endpoint;
-  }
-
-  return new URL(`${trimTrailingSlashes(endpoint.toString())}/${encodeURIComponent(bucket)}`);
 }
 
 function s3ObjectUrl(config: S3BackupDestination, objectKey: string): URL {
@@ -590,7 +575,7 @@ async function signedS3Request(
     config.region || 'auto'
   );
 
-  return fetchBackup(url, {
+  return fetchBackup(config.approvedOrigin, url, {
     method,
     headers: {
       Authorization: authorization,
@@ -784,14 +769,16 @@ export interface RemoteBackupTransferSession {
 }
 
 function resolveConfiguredDestinationAdapter(
-  destination: BackupDestinationRecord
+  destination: BackupDestinationRecord,
+  allowedHosts: string | undefined
 ): ConfiguredDestinationAdapter {
   ensureDestinationConfigReady(destination);
+  const approvedOrigin = allowedBackupOrigin(destination, allowedHosts);
 
   if (destination.type === 'webdav') {
     return {
       provider: 'webdav',
-      config: destination.destination as WebDavBackupDestination,
+      config: { ...destination.destination as WebDavConfig, approvedOrigin },
       upload: (config, archive, fileName) => uploadToWebDav(config as WebDavBackupDestination, archive, fileName),
       putFile: (config, relativePath, bytes, options) => putToWebDav(config as WebDavBackupDestination, relativePath, bytes, options),
       list: (config, relativePath) => listWebDavEntries(config as WebDavBackupDestination, relativePath),
@@ -804,7 +791,7 @@ function resolveConfiguredDestinationAdapter(
   if (destination.type === 's3') {
     return {
       provider: 's3',
-      config: destination.destination as S3BackupDestination,
+      config: { ...destination.destination as S3Config, approvedOrigin },
       upload: (config, archive, fileName) => uploadToS3(config as S3BackupDestination, archive, fileName),
       putFile: (config, relativePath, bytes, options) => putToS3(config as S3BackupDestination, relativePath, bytes, options),
       list: (config, relativePath) => listS3Entries(config as S3BackupDestination, relativePath),
@@ -818,8 +805,8 @@ function resolveConfiguredDestinationAdapter(
   throw new Error('Unsupported backup destination type');
 }
 
-export function createRemoteBackupTransferSession(destination: BackupDestinationRecord): RemoteBackupTransferSession {
-  const adapter = resolveConfiguredDestinationAdapter(destination);
+export function createRemoteBackupTransferSession(destination: BackupDestinationRecord, allowedHosts: string | undefined): RemoteBackupTransferSession {
+  const adapter = resolveConfiguredDestinationAdapter(destination, allowedHosts);
   const ensuredDirectories = adapter.provider === 'webdav' ? new Set<string>() : null;
 
   const putFile = async (relativePath: string, bytes: Uint8Array, options: RemoteBackupFilePutOptions = {}): Promise<void> => {
@@ -854,37 +841,39 @@ export function createRemoteBackupTransferSession(destination: BackupDestination
 export async function uploadBackupArchive(
   destination: BackupDestinationRecord,
   archive: Uint8Array,
-  fileName: string
+  fileName: string,
+  allowedHosts: string | undefined
 ): Promise<BackupUploadResult> {
-  return createRemoteBackupTransferSession(destination).uploadArchive(archive, fileName);
+  return createRemoteBackupTransferSession(destination, allowedHosts).uploadArchive(archive, fileName);
 }
 
-export async function listRemoteBackupEntries(destination: BackupDestinationRecord, relativePath: string): Promise<RemoteBackupListResult> {
-  return createRemoteBackupTransferSession(destination).list(relativePath);
+export async function listRemoteBackupEntries(destination: BackupDestinationRecord, relativePath: string, allowedHosts: string | undefined): Promise<RemoteBackupListResult> {
+  return createRemoteBackupTransferSession(destination, allowedHosts).list(relativePath);
 }
 
-export async function downloadRemoteBackupFile(destination: BackupDestinationRecord, relativePath: string): Promise<RemoteBackupFile> {
-  return createRemoteBackupTransferSession(destination).download(relativePath);
+export async function downloadRemoteBackupFile(destination: BackupDestinationRecord, relativePath: string, allowedHosts: string | undefined): Promise<RemoteBackupFile> {
+  return createRemoteBackupTransferSession(destination, allowedHosts).download(relativePath);
 }
 
-export async function deleteRemoteBackupFile(destination: BackupDestinationRecord, relativePath: string): Promise<void> {
+export async function deleteRemoteBackupFile(destination: BackupDestinationRecord, relativePath: string, allowedHosts: string | undefined): Promise<void> {
   const normalized = ensureRemoteRestoreCandidate(relativePath);
-  await createRemoteBackupTransferSession(destination).deleteFile(normalized);
+  await createRemoteBackupTransferSession(destination, allowedHosts).deleteFile(normalized);
 }
 
-export async function remoteBackupFileExists(destination: BackupDestinationRecord, relativePath: string): Promise<boolean> {
+export async function remoteBackupFileExists(destination: BackupDestinationRecord, relativePath: string, allowedHosts: string | undefined): Promise<boolean> {
   const normalized = normalizeRelativePath(relativePath);
-  return createRemoteBackupTransferSession(destination).exists(normalized);
+  return createRemoteBackupTransferSession(destination, allowedHosts).exists(normalized);
 }
 
 export async function uploadRemoteBackupFile(
   destination: BackupDestinationRecord,
   relativePath: string,
   bytes: Uint8Array,
+  allowedHosts: string | undefined,
   options: RemoteBackupFilePutOptions = {}
 ): Promise<void> {
   const normalized = normalizeRelativePath(relativePath);
-  await createRemoteBackupTransferSession(destination).putFile(normalized, bytes, options);
+  await createRemoteBackupTransferSession(destination, allowedHosts).putFile(normalized, bytes, options);
 }
 
 function compareBackupItemsByRecency(a: RemoteBackupItem, b: RemoteBackupItem, preferredFileName?: string): number {
@@ -902,10 +891,11 @@ function compareBackupItemsByRecency(a: RemoteBackupItem, b: RemoteBackupItem, p
 export async function pruneRemoteBackupArchives(
   destination: BackupDestinationRecord,
   retentionCount: number | null,
+  allowedHosts: string | undefined,
   preferredFileName?: string
 ): Promise<number> {
   if (retentionCount === null) return 0;
-  const adapter = resolveConfiguredDestinationAdapter(destination);
+  const adapter = resolveConfiguredDestinationAdapter(destination, allowedHosts);
   const listing = await adapter.list(adapter.config, '');
   const backupFiles = listing.items
     .filter((item) => !item.isDirectory && isBackupArchiveName(item.name))

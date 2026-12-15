@@ -199,6 +199,19 @@ export async function handleCreateAuthRequest(request: Request, env: Env): Promi
   if (!isSupportedAuthRequestType(type) || type === AUTH_REQUEST_TYPE_ADMIN_APPROVAL) {
     return errorResponse('Invalid auth request type.', 400);
   }
+  // Reserve before looking up the account or sending notifications, including concurrent retries.
+  const limiter = new RateLimitService(env.DB);
+  const pair = `auth-request:pair:${encodeURIComponent(email)}:${encodeURIComponent(deviceInfo.deviceIdentifier)}`;
+  const duplicate = await limiter.consumeStrictBudget(pair, 1);
+  const budget = duplicate.allowed
+    ? await limiter.consumeStrictBudget('auth-request:global', LIMITS.rateLimit.authRequestGlobalPerMinute)
+    : duplicate;
+  if (!budget.allowed) {
+    const response = errorResponse('Too many authentication requests. Try again later.', 429);
+    response.headers.set('Retry-After', String(budget.retryAfterSeconds));
+    return response;
+  }
+  if (budget.remaining === 0) console.warn('Anonymous approval request limit reached for this minute');
   const user = await storage.getUser(email);
   if (!user || user.status !== 'active') {
     return errorResponse('User or known device not found.', 400);

@@ -56,6 +56,12 @@
       "BACKUP_ENCRYPTION_KEY": {
         "description": "Independent random 32-byte key encoded as standard Base64; preserve to restore backups"
       },
+      "BACKUP_SETTINGS_ENCRYPTION_KEY": {
+        "description": "Independent random 32-byte key in standard Base64 for WebDAV/S3 credentials"
+      },
+      "BACKUP_ALLOWED_HOSTS": {
+        "description": "Comma-separated exact HTTPS hostnames for remote backups, including virtual-hosted S3 buckets"
+      },
       "DB": {
         "description": "D1 database for storing vault data"
       },

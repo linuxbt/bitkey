@@ -1,9 +1,9 @@
 import type { Env, User } from '../types';
 
 // CONTRACT:
-// Backup settings contain provider credentials. They are stored as a v2 envelope:
-// - runtime: AES-GCM encrypted with a key derived from JWT_SECRET for the current
-//   server's scheduled backup runner.
+// Backup settings contain provider credentials. They are stored as a v3 envelope:
+// - runtime: AES-GCM with an independent settings key. Only legacy v2 reads
+//   derive a key from JWT_SECRET.
 // - portable: AES-GCM encrypted with a random DEK; that DEK is RSA-wrapped for
 //   active admin public keys so settings can be repaired after restore/migration.
 //   Historical/imported databases may not have usable admin public keys; in that
@@ -36,8 +36,8 @@ export interface BackupSettingsPortableEnvelope {
   wraps: BackupSettingsPortableWrap[];
 }
 
-export interface BackupSettingsEnvelopeV2 {
-  version: 2;
+export interface BackupSettingsEnvelope {
+  version: 2 | 3;
   runtime: BackupSettingsRuntimeEnvelope;
   portable: BackupSettingsPortableEnvelope;
 }
@@ -64,7 +64,8 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
-async function deriveRuntimeKey(secret: string): Promise<CryptoKey> {
+async function deriveLegacyRuntimeKey(secret: string): Promise<CryptoKey> {
+  if (!secret) throw new Error('JWT_SECRET is required to migrate backup settings');
   const encoder = new TextEncoder();
   const keyMaterial = await crypto.subtle.importKey(
     'raw',
@@ -83,7 +84,18 @@ async function deriveRuntimeKey(secret: string): Promise<CryptoKey> {
     keyMaterial,
     256
   );
-  return crypto.subtle.importKey('raw', bits, { name: AES_GCM_ALGORITHM }, false, ['encrypt', 'decrypt']);
+  return crypto.subtle.importKey('raw', bits, { name: AES_GCM_ALGORITHM }, false, ['decrypt']);
+}
+
+export class BackupSettingsKeyError extends Error {}
+
+function settingsKey(env: Env): Promise<CryptoKey> {
+  const encoded = env.BACKUP_SETTINGS_ENCRYPTION_KEY || '';
+  if (!/^[A-Za-z0-9+/]{43}=$/.test(encoded) || bytesToBase64(base64ToBytes(encoded)) !== encoded ||
+      [env.JWT_SECRET, env.ACCOUNT_ENCRYPTION_KEY, env.BACKUP_ENCRYPTION_KEY].includes(encoded)) {
+    throw new BackupSettingsKeyError('BACKUP_SETTINGS_ENCRYPTION_KEY must be an independent base64-encoded random 32-byte key');
+  }
+  return crypto.subtle.importKey('raw', base64ToBytes(encoded), AES_GCM_ALGORITHM, false, ['encrypt', 'decrypt']);
 }
 
 async function encryptAesGcm(plaintext: Uint8Array, key: CryptoKey): Promise<{ iv: Uint8Array; ciphertext: Uint8Array }> {
@@ -133,19 +145,23 @@ function getEligiblePortableUsers(users: Pick<User, 'id' | 'publicKey' | 'role' 
     }));
 }
 
-export function parseBackupSettingsEnvelope(raw: string | null): BackupSettingsEnvelopeV2 | null {
+export function parseBackupSettingsEnvelope(raw: string | null): BackupSettingsEnvelope | null {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!isPlainObject(parsed) || Number(parsed.version) !== 2) return null;
+    if (!isPlainObject(parsed)) throw new Error();
+    if (!('portable' in parsed) && !(isPlainObject(parsed.runtime) && 'ciphertext' in parsed.runtime) &&
+        (parsed.version === undefined || parsed.version === 1) &&
+        (Array.isArray(parsed.destinations) || isPlainObject(parsed.destination))) return null;
+    if (parsed.version !== 2 && parsed.version !== 3) throw new Error();
     const runtime = parsed.runtime;
     const portable = parsed.portable;
-    if (!isPlainObject(runtime) || !isPlainObject(portable)) return null;
-    if (!Array.isArray(portable.wraps)) return null;
-    if (typeof runtime.iv !== 'string' || typeof runtime.ciphertext !== 'string') return null;
-    if (typeof portable.iv !== 'string' || typeof portable.ciphertext !== 'string') return null;
+    if (!isPlainObject(runtime) || !isPlainObject(portable)) throw new Error();
+    if (!Array.isArray(portable.wraps)) throw new Error();
+    if (typeof runtime.iv !== 'string' || typeof runtime.ciphertext !== 'string') throw new Error();
+    if (typeof portable.iv !== 'string' || typeof portable.ciphertext !== 'string') throw new Error();
     return {
-      version: 2,
+      version: parsed.version,
       runtime: {
         iv: runtime.iv,
         ciphertext: runtime.ciphertext,
@@ -163,7 +179,7 @@ export function parseBackupSettingsEnvelope(raw: string | null): BackupSettingsE
       },
     };
   } catch {
-    return null;
+    throw new Error('Backup settings envelope is invalid');
   }
 }
 
@@ -171,7 +187,7 @@ export function exportPortableBackupSettingsEnvelope(raw: string | null): string
   const envelope = parseBackupSettingsEnvelope(raw);
   if (!envelope) return null;
   return JSON.stringify({
-    version: 2,
+    version: envelope.version,
     portableOnly: true,
     runtime: {
       iv: '',
@@ -189,8 +205,7 @@ export async function encryptBackupSettingsEnvelope(
   const encoder = new TextEncoder();
   const eligibleUsers = getEligiblePortableUsers(users);
 
-  const runtimeKey = await deriveRuntimeKey(env.JWT_SECRET);
-  const runtime = await encryptAesGcm(encoder.encode(plaintext), runtimeKey);
+  const runtime = await encryptRuntime(plaintext, env);
 
   const portableDek = crypto.getRandomValues(new Uint8Array(PORTABLE_DEK_BYTES));
   const portableKey = await crypto.subtle.importKey(
@@ -222,12 +237,9 @@ export async function encryptBackupSettingsEnvelope(
     }
   }
 
-  const envelope: BackupSettingsEnvelopeV2 = {
-    version: 2,
-    runtime: {
-      iv: bytesToBase64(runtime.iv),
-      ciphertext: bytesToBase64(runtime.ciphertext),
-    },
+  const envelope: BackupSettingsEnvelope = {
+    version: 3,
+    runtime,
     portable: {
       iv: bytesToBase64(portableCipher.iv),
       ciphertext: bytesToBase64(portableCipher.ciphertext),
@@ -238,12 +250,21 @@ export async function encryptBackupSettingsEnvelope(
   return JSON.stringify(envelope);
 }
 
+async function encryptRuntime(plaintext: string, env: Env): Promise<BackupSettingsRuntimeEnvelope> {
+  const runtime = await encryptAesGcm(new TextEncoder().encode(plaintext), await settingsKey(env));
+  return { iv: bytesToBase64(runtime.iv), ciphertext: bytesToBase64(runtime.ciphertext) };
+}
+
+export async function upgradeBackupSettingsRuntime(plaintext: string, portable: BackupSettingsPortableEnvelope, env: Env): Promise<string> {
+  return JSON.stringify({ version: 3, portable, runtime: await encryptRuntime(plaintext, env) });
+}
+
 export async function decryptBackupSettingsRuntime(raw: string, env: Env): Promise<string> {
   const envelope = parseBackupSettingsEnvelope(raw);
   if (!envelope) {
     throw new Error('Backup settings envelope is invalid');
   }
-  const runtimeKey = await deriveRuntimeKey(env.JWT_SECRET);
+  const runtimeKey = envelope.version === 2 ? await deriveLegacyRuntimeKey(env.JWT_SECRET) : await settingsKey(env);
   const plaintext = await decryptAesGcm(
     base64ToBytes(envelope.runtime.ciphertext),
     base64ToBytes(envelope.runtime.iv),

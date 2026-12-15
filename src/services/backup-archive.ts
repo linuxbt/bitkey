@@ -2,7 +2,7 @@ import { zipSync, unzipSync, type UnzipFileInfo } from 'fflate';
 import type { Env } from '../types';
 import { validateBackupFileQuota } from './storage-quota';
 import { APP_VERSION } from '../../shared/app-version';
-import { validateKdfConfig } from '../../shared/kdf';
+import { validateStoredKdfConfig } from '../../shared/kdf';
 import { readAccountSignatures } from '../../shared/account-signatures';
 import { BACKUP_SETTINGS_CONFIG_KEY, isBackupConfigKey } from './backup-config';
 import { exportPortableBackupSettingsEnvelope } from './backup-settings-crypto';
@@ -400,7 +400,7 @@ export function validateBackupPayloadContents(
     const id = String(row.id || '').trim();
     const email = String(row.email || '').trim();
     if (!id || !email) throw new Error('Backup archive contains an invalid user row');
-    const invalidKdf = validateKdfConfig({
+    const invalidKdf = validateStoredKdfConfig({
       kdfType: row.kdf_type as number, kdfIterations: row.kdf_iterations as number,
       kdfMemory: row.kdf_memory as number, kdfParallelism: row.kdf_parallelism as number,
     });

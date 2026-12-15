@@ -1,5 +1,5 @@
 import type { Send } from '../types';
-import { protectSendPasswordHash } from './send-password';
+import { normalizeSendPasswordHash, protectSendPasswordHash } from './send-password';
 
 type SafeBind = (stmt: D1PreparedStatement, ...values: any[]) => D1PreparedStatement;
 type SqlChunkSize = (fixedBindCount: number) => number;
@@ -33,13 +33,20 @@ function mapSendRow(row: any): Send {
 async function protectLegacySend(db: D1Database, row: any): Promise<Send | null> {
   const send = mapSendRow(row);
   if (send.passwordHash && !send.passwordHash.startsWith('$') && !send.passwordSalt && !send.passwordIterations) {
-    const verifier = await protectSendPasswordHash(send.passwordHash);
+    const normalized = normalizeSendPasswordHash(send.passwordHash);
+    // Keep a nonempty, unverifiable marker so re-enabling alone cannot remove password protection.
+    const verifier = normalized ? await protectSendPasswordHash(normalized) : '$invalid$';
     const updated = await db.prepare(
-      'UPDATE sends SET password_hash = ? WHERE id = ? AND user_id = ? AND password_hash = ? ' +
+      'UPDATE sends SET password_hash = ?, disabled = CASE WHEN ? THEN 1 ELSE disabled END ' +
+      'WHERE id = ? AND user_id = ? AND password_hash = ? ' +
       "AND COALESCE(password_salt, '') = '' AND (password_iterations IS NULL OR password_iterations = 0)"
-    ).bind(verifier, send.id, send.userId, send.passwordHash).run();
+    ).bind(verifier, normalized ? 0 : 1, send.id, send.userId, send.passwordHash).run();
     if (Number(updated.meta.changes) > 0) {
       send.passwordHash = verifier;
+      if (!normalized) {
+        send.disabled = true;
+        console.warn('Disabled one Send with an unrecognized legacy password format');
+      }
     } else {
       // Another request may have changed the password while the KDF ran.
       const current = await db.prepare('SELECT * FROM sends WHERE id = ? AND user_id = ?')

@@ -6,6 +6,7 @@ import { AuthService } from '../src/services/auth';
 import { RateLimitService, enforceInstanceDailyLimit } from '../src/services/ratelimit';
 import { StorageService } from '../src/services/storage';
 import { getSend, saveSend, migrateLegacySendPasswords } from '../src/services/storage-send-repo';
+import { migrateLegacyMasterPasswords } from '../src/services/storage-user-repo';
 import { handleRequest } from '../src/router';
 import { handleCreateSend, handleUpdateSend } from '../src/handlers/sends-private';
 import { handleAccessSend, handleAccessSendV2, handleAccessSendFileV2, handleDownloadSendFile, issueSendAccessToken } from '../src/handlers/sends-public';
@@ -33,6 +34,44 @@ const send = (): Send => ({
   disabled: false, accessCount: 0, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
   deletionDate: new Date(Date.now() + 86400000).toISOString(),
 } as Send);
+
+test('unversioned master and Send records fail closed before migration', async ctx => {
+  const env = { ['JWT_SECRET']: crypto.randomUUID() } as Env;
+  const auth = new AuthService(env);
+  for (const value of [clientHash, 'unknown', '$unknown$format', '$s2$invalid']) {
+    assert.equal(await auth.verifyPassword(value, value, 'owner@example.test'), false);
+  }
+  const legacy = { ...send(), id: crypto.randomUUID(), passwordHash: clientHash, authType: 1 };
+  ctx.mock.method(StorageService.prototype, 'getSend', async () => legacy);
+  assert.equal(await verifySendPasswordHashB64(legacy, clientHash), false);
+  assert.equal((await validatePublicSendAccess(legacy, { password: clientHash })).ok, false);
+  const result = await issueSendAccessToken(env, legacy.id, clientHash);
+  assert.ok('error' in result && result.error.status === 400);
+});
+
+test('master password migration is idempotent, skips unknown formats and preserves concurrent changes', async ctx => {
+  const { db, sqlite } = database(ctx);
+  sqlite.exec('CREATE TABLE users(id TEXT PRIMARY KEY, master_password_hash TEXT, security_stamp TEXT)');
+  const insert = sqlite.prepare("INSERT INTO users VALUES(?, ?, 'stamp')");
+  for (let i = 0; i < 20; i++) insert.run('bad' + i, 'unknown');
+  insert.run('legacy', clientHash);
+  insert.run('a-race', clientHash);
+  const warn = ctx.mock.method(console, 'warn', () => {});
+  const read = (id: string) => String(sqlite.prepare('SELECT master_password_hash FROM users WHERE id = ?').get(id)!.master_password_hash);
+  const work = migrateLegacyMasterPasswords(db);
+  sqlite.prepare("UPDATE users SET master_password_hash = '$new$' WHERE id = 'a-race'").run();
+  await work;
+  const stored = read('legacy');
+  assert.match(stored, /^\$s2\$/);
+  const auth = new AuthService({ DB: db } as Env);
+  assert.ok(await auth.verifyPassword(clientHash, stored, 'owner@example.test'));
+  assert.equal(await auth.verifyPassword(stored, stored, 'owner@example.test'), false);
+  await migrateLegacyMasterPasswords(db);
+  assert.equal(read('legacy'), stored);
+  assert.equal(read('bad0'), 'unknown');
+  assert.equal(read('a-race'), '$new$');
+  assert.equal(warn.mock.calls[0].arguments[1], 20);
+});
 
 test('Send client hashes are salted at rest and stored verifiers cannot open Sends', async () => {
   const a = send(), b = send();
@@ -123,6 +162,15 @@ test('legacy Send rows migrate without changing their passwords or unrelated row
   // Running again is harmless and does not regenerate existing verifiers.
   await migrateLegacySendPasswords(db);
   assert.equal((await getSend(db, a.id))!.passwordHash, protectedSend.passwordHash);
+  const warning = ctx.mock.method(console, 'warn', () => {});
+  sqlite.prepare('INSERT INTO sends(id, user_id, password_hash) VALUES(?, ?, ?)').run('invalid', 'other', 'unknown-format');
+  await migrateLegacySendPasswords(db);
+  const invalid = await getSend(db, 'invalid');
+  assert.equal(invalid?.disabled, true);
+  assert.ok(invalid?.passwordHash && invalid.passwordHash !== 'unknown-format');
+  assert.equal(await verifySendPasswordHashB64(invalid, clientHash), false);
+  assert.equal(warning.mock.callCount(), 1);
+  assert.doesNotMatch(JSON.stringify(warning.mock.calls[0].arguments), /unknown-format/);
   const originalPrepare = db.prepare.bind(db);
   let deleting = false;
   ctx.mock.method(db, 'prepare', (sql: string) => {

@@ -4,6 +4,7 @@ import { BackupTransferRunner } from './durable/backup-transfer-runner';
 import { handleRequest } from './router';
 import { StorageService } from './services/storage';
 import { migrateLegacySendPasswords } from './services/storage-send-repo';
+import { migrateLegacyMasterPasswords } from './services/storage-user-repo';
 import { applyCors, jsonResponse } from './utils/response';
 import { runScheduledBackupIfDue } from './handlers/backup';
 import {
@@ -16,16 +17,17 @@ let dbInitialized = false;
 let dbInitError: string | null = null;
 let dbInitPromise: Promise<void> | null = null;
 const initializedVaults = new WeakSet<D1Database>();
-let sendPasswordMigration: Promise<void> | null = null;
-let lastSendPasswordMigrationAt = 0;
+let passwordMigration: Promise<void> | null = null;
+let lastPasswordMigrationAt = 0;
 
-function continueSendPasswordMigration(env: Env, ctx: ExecutionContext): void {
-  if (sendPasswordMigration || Date.now() - lastSendPasswordMigrationAt < 60_000) return;
-  lastSendPasswordMigrationAt = Date.now();
-  sendPasswordMigration = migrateLegacySendPasswords(env.DB)
-    .catch(error => console.error('Send password migration failed; will retry:', error))
-    .finally(() => { sendPasswordMigration = null; });
-  ctx.waitUntil(sendPasswordMigration);
+function continuePasswordMigration(env: Env, ctx: ExecutionContext): void {
+  if (passwordMigration || Date.now() - lastPasswordMigrationAt < 60_000) return;
+  lastPasswordMigrationAt = Date.now();
+  passwordMigration = Promise.all([
+    migrateLegacyMasterPasswords(env.DB).catch(() => console.error('Master password migration failed, will retry')),
+    migrateLegacySendPasswords(env.DB).catch(() => console.error('Send password migration failed, will retry')),
+  ]).then(() => { passwordMigration = null; });
+  ctx.waitUntil(passwordMigration);
 }
 
 function normalizeRequestUrl(request: Request): Request {
@@ -137,7 +139,7 @@ export default {
         }
       }
     }
-    continueSendPasswordMigration(env, ctx);
+    continuePasswordMigration(env, ctx);
     const resp = await handleRequest(normalizedRequest, env);
     return applyCors(normalizedRequest, resp, env);
   },
@@ -149,7 +151,7 @@ export default {
       console.error('Skipping scheduled backup because DB init failed:', dbInitError);
       return;
     }
-    continueSendPasswordMigration(env, ctx);
+    continuePasswordMigration(env, ctx);
     ctx.waitUntil(runScheduledBackupIfDue(env).catch((error) => {
       console.error('Scheduled backup failed:', error);
     }));

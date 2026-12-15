@@ -313,7 +313,7 @@ export class BackupTransferRunner {
         targetDeviceIdentifier
       );
 
-      const remoteFile = await downloadRemoteBackupFile(destination, path);
+      const remoteFile = await downloadRemoteBackupFile(destination, path, this.env.BACKUP_ALLOWED_HOSTS);
       const checksumOk = await verifyBackupArchiveFileNameChecksum(remoteFile.bytes, remoteFile.fileName || path);
       if (!checksumOk && !body.allowChecksumMismatch) {
         return badRequest('Remote backup file checksum does not match its filename');
@@ -399,7 +399,7 @@ export class BackupTransferRunner {
       if (!body?.destination || !isSafeBackupAttachmentBlobName(blobName)) {
         return badRequest('Remote attachment download payload is invalid');
       }
-      const file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`).catch(() => null);
+      const file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`, this.env.BACKUP_ALLOWED_HOSTS).catch(() => null);
       if (!file) {
         return badRequest('Remote attachment not found', 404);
       }
@@ -433,7 +433,7 @@ export class BackupTransferRunner {
       const files: Record<string, Uint8Array> = {};
       for (let i = 0; i < blobNames.length; i += 1) {
         const blobName = blobNames[i];
-        const file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`).catch(() => null);
+        const file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`, this.env.BACKUP_ALLOWED_HOSTS).catch(() => null);
         if (!file) continue;
         const path = `files/${i}.bin`;
         entries.push({ blobName, path });
@@ -465,7 +465,7 @@ export class BackupTransferRunner {
       return badRequest('Attachment chunk payload is invalid');
     }
 
-    const remoteSession = createRemoteBackupTransferSession(body.destination);
+    const remoteSession = createRemoteBackupTransferSession(body.destination, this.env.BACKUP_ALLOWED_HOSTS);
     let uploaded = 0;
 
     for (const attachment of body.attachments) {

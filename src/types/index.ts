@@ -18,6 +18,8 @@ export interface Env {
   ATTACHMENTS_KV?: KVNamespace;
   JWT_SECRET: string;
   BACKUP_ENCRYPTION_KEY?: string;
+  BACKUP_SETTINGS_ENCRYPTION_KEY?: string;
+  BACKUP_ALLOWED_HOSTS?: string;
   ACCOUNT_ENCRYPTION_KEY?: string;
   WEBAUTHN_RP_ID?: string;
   WEBAUTHN_RP_NAME?: string;
@@ -493,6 +495,8 @@ export interface JWTPayload {
   iat: number;
   exp: number;
   iss: string;
+  aud: string;
+  typ: 'access';
   premium: boolean;
 }
 
