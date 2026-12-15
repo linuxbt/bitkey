@@ -663,6 +663,7 @@ const ru: Record<string, string> = {
   "txt_delete_invite_confirm_message": "Удалить этот пригласительный код? Это действие нельзя отменить.",
   "txt_delete_invite_failed": "Не удалось удалить приглашение",
   "txt_invite_code_required": "Пригласительный код (обязательно)",
+  "txt_registration_disabled": "Регистрация отключена",
   "txt_invite_created": "Приглашение создано",
   "txt_invite_deleted": "Приглашение удалено",
   "txt_invalid_invites_deleted": "Недействительные приглашения удалены",

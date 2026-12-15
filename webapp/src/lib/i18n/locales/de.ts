@@ -663,6 +663,7 @@ const de: Record<string, string> = {
   "txt_delete_invite_confirm_message": "Diesen Einladungscode löschen? Dies kann nicht rückgängig gemacht werden.",
   "txt_delete_invite_failed": "Fehler beim Löschen der Einladung",
   "txt_invite_code_required": "Einladungscode (Erforderlich)",
+  "txt_registration_disabled": "Registrierung ist deaktiviert",
   "txt_invite_created": "Einladung erstellt",
   "txt_invite_deleted": "Einladung gelöscht",
   "txt_invalid_invites_deleted": "Ungültige Einladungen gelöscht",

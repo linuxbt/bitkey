@@ -8,6 +8,7 @@ import { jsonResponse, errorResponse } from '../utils/response';
 import { generateUUID } from '../utils/uuid';
 import { ACCOUNT_KDF, validateKdfConfig } from '../../shared/kdf';
 import { readAccountSignatures } from '../../shared/account-signatures';
+import { isInviteEnabled } from '../../shared/features';
 import { LIMITS } from '../config/limits';
 import { constantTimeEquals, hashApiKey } from '../utils/api-key';
 import { findMatchingTotpCounter, isTotpEnabled } from '../utils/totp';
@@ -326,6 +327,8 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     ).bind(setupHash).first()) {
       return errorResponse('A valid, unexpired ADMIN_SETUP_KEY is required for initial registration', 403);
     }
+  } else if (!isInviteEnabled()) {
+    return errorResponse('Registration is disabled', 403);
   } else if (!inviteCode) {
     return errorResponse('Invite code is required', 403);
   }

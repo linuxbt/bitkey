@@ -666,6 +666,7 @@ const zhCN: Record<string, string> = {
   "txt_delete_invite_confirm_message": "确定删除该邀请码吗？删除后无法恢复。",
   "txt_delete_invite_failed": "删除邀请码失败",
   "txt_invite_code_required": "邀请码（必填）",
+  "txt_registration_disabled": "注册功能已关闭",
   "txt_invite_created": "邀请码已创建",
   "txt_invite_deleted": "邀请码已删除",
   "txt_invalid_invites_deleted": "无效邀请码已删除",

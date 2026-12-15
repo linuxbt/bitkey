@@ -264,6 +264,7 @@ export default defineConfig(({ mode }) => {
       __NODEWARDEN_DEMO__: JSON.stringify(isDemo),
       __BITKEY_ENABLE_API_KEY__: JSON.stringify(process.env.ENABLE_API_KEY === '1'),
       __BITKEY_ENABLE_SEND__: JSON.stringify(process.env.ENABLE_SEND === '1'),
+      __BITKEY_ENABLE_INVITES__: JSON.stringify(process.env.ENABLE_INVITES === '1'),
     },
     resolve: {
       alias: {

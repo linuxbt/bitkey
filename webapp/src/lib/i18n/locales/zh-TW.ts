@@ -716,6 +716,7 @@ const zhTW: Record<string, string> = {
   "txt_delete_invite_confirm_message": "確定刪除此邀請碼嗎？刪除後無法復原。",
   "txt_delete_invite_failed": "刪除邀請碼失敗",
   "txt_invite_code_required": "邀請碼（必填）",
+  "txt_registration_disabled": "註冊功能已關閉",
   "txt_invite_created": "邀請碼已建立",
   "txt_invite_deleted": "邀請碼已刪除",
   "txt_invalid_invites_deleted": "無效邀請碼已刪除",

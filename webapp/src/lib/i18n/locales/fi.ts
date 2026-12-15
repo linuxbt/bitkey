@@ -663,6 +663,7 @@ const fi: Record<string, string> = {
   "txt_delete_invite_confirm_message": "Poistetaanko tämä kutsukoodi? Tätä ei voi perua.",
   "txt_delete_invite_failed": "Kutsun poisto epäonnistui",
   "txt_invite_code_required": "Kutsukoodi (Vaadittu)",
+  "txt_registration_disabled": "Rekisteröityminen on poissa käytöstä",
   "txt_invite_created": "Kutsu luotu",
   "txt_invite_deleted": "Kutsu poistettu",
   "txt_invalid_invites_deleted": "Virheelliset kutsut poistettu",

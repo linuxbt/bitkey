@@ -663,6 +663,7 @@ const sv: Record<string, string> = {
   "txt_delete_invite_confirm_message": "Ta bort denna inbjudningskod? Detta kan inte ångras.",
   "txt_delete_invite_failed": "Misslyckades med att ta bort inbjudan",
   "txt_invite_code_required": "Inbjudningskod (krävs)",
+  "txt_registration_disabled": "Registrering är inaktiverad",
   "txt_invite_created": "Inbjudan skapad",
   "txt_invite_deleted": "Inbjudan borttagen",
   "txt_invalid_invites_deleted": "Ogiltiga inbjudningar raderade",

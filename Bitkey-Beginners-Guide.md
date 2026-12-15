@@ -120,6 +120,7 @@ This applies to both deployment methods. Leave both variables unset to keep pers
 |---|---|---|
 | `ENABLE_API_KEY` | `1` | Personal API key settings, creation, rotation and CLI sign-in with `client_credentials`. This sign-in method skips the separate two-step challenge. |
 | `ENABLE_SEND` | `1` | Text and file Sends, public links and Send sync. |
+| `ENABLE_INVITES` | `1` | Invite-code registration for additional users. Off by default; the first administrator is still created with `ADMIN_SETUP_KEY`. |
 
 1. In **Workers & Pages > your Worker > Settings > Builds**, add the desired **build variables**. Enter each name and value separately. Worker runtime variables and secrets cannot turn on these features.
 2. Keep `npm run build` as the build command and `npm run deploy` as the deploy command. Save, then trigger a new production build and deployment. Direct `wrangler deploy` skips the project's Worker flag handling.
@@ -130,6 +131,7 @@ For a local PowerShell deployment, the following example enables only Send. To e
 ```powershell
 $env:ENABLE_API_KEY = '0'
 $env:ENABLE_SEND = '1'
+$env:ENABLE_INVITES = '0'
 npm run deploy
 ```
 

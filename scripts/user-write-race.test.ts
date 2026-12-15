@@ -152,6 +152,8 @@ test('only the deployment key can initialize an empty instance and later registr
     createdAt: admin.createdAt, updatedAt: admin.updatedAt });
   ctx.mock.method(console, 'warn', () => {});
   assert.equal(await enforceInstanceDailyLimit(env.DB, 'registrations', LIMITS.instanceDaily.registrations), null);
+  (globalThis as any).__BITKEY_ENABLE_INVITES__ = true;
+  ctx.after(() => { delete (globalThis as any).__BITKEY_ENABLE_INVITES__; });
   assert.equal((await register(second, undefined, code)).status, 429);
   assert.equal((await storage.getInvite(code))?.status, 'active');
   assert.equal(await storage.getUserCount(), 1);

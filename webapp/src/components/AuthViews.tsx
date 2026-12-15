@@ -257,6 +257,10 @@ export default function AuthViews(props: AuthViewsProps) {
                 <span>ADMIN_SETUP_KEY</span>
                 <input className="input" name="adminSetupKey" type="password" autoComplete="off" required pattern="[0-9a-f]{64}" maxLength={64} />
               </label>
+            ) : !__BITKEY_ENABLE_INVITES__ ? (
+              <label className="field">
+                <span>{t('txt_registration_disabled')}</span>
+              </label>
             ) : (
               <label className="field">
                 <span>{t('txt_invite_code_required')}</span>

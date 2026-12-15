@@ -716,6 +716,7 @@ const ja: Record<string, string> = {
   "txt_delete_invite_confirm_message": "この招待コードを削除しますか？この操作は元に戻せません。",
   "txt_delete_invite_failed": "招待の削除に失敗しました",
   "txt_invite_code_required": "招待コード（必須）",
+  "txt_registration_disabled": "登録は無効になっています",
   "txt_invite_created": "招待を作成しました",
   "txt_invite_deleted": "招待を削除しました",
   "txt_invalid_invites_deleted": "無効な招待を削除しました",

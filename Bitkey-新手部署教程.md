@@ -125,12 +125,13 @@ Cloudflare 项目名应与 Wrangler 配置里的 name 一致。若改 Worker 名
 
 ### 4.4 可选功能开关
 
-两种部署方式都适用。无需个人 API key 或 Send 时，两个变量都留空即可。普通登录、密码库同步和附件功能照常使用。
+两种部署方式都适用。无需个人 API key、Send 或邀请注册时，将对应变量留空即可。普通登录、密码库同步和附件功能照常使用。
 
 | 构建变量名 | 值 | 启用的功能 |
 |---|---|---|
 | `ENABLE_API_KEY` | `1` | 个人 API key 设置、创建、轮换和 CLI 的 `client_credentials` 登录。此登录方式无需单独输入两步验证码。 |
 | `ENABLE_SEND` | `1` | 文本和文件 Send、公开分享链接、Send 同步。 |
+| `ENABLE_INVITES` | `1` | 邀请码注册。默认关闭；首位管理员仍可通过 `ADMIN_SETUP_KEY` 创建。 |
 
 1. 打开 **Workers & Pages → 你的 Worker → Settings → Builds**，按需添加**构建变量**，名称和值分开填写。仅在 Worker 运行时的 Variables and Secrets 中添加同名变量不会生效。
 2. 构建命令保持 `npm run build`，部署命令保持 `npm run deploy`。保存后，触发一次新的生产构建和部署。直接运行 `wrangler deploy` 会跳过项目的 Worker 开关处理。

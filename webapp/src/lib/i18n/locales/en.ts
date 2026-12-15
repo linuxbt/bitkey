@@ -716,6 +716,7 @@ const en: Record<string, string> = {
   "txt_delete_invite_confirm_message": "Delete this invite code? This cannot be undone.",
   "txt_delete_invite_failed": "Failed to delete invite",
   "txt_invite_code_required": "Invite Code (Required)",
+  "txt_registration_disabled": "Registration is disabled",
   "txt_invite_created": "Invite created",
   "txt_invite_deleted": "Invite deleted",
   "txt_invalid_invites_deleted": "Invalid invites deleted",

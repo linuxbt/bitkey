@@ -14,6 +14,7 @@ import {
 } from './handlers/admin';
 import { handleAdminBackupRoute } from './router-admin-backup';
 import { errorResponse } from './utils/response';
+import { isInviteEnabled } from '../shared/features';
 
 function isKnownAdminPath(path: string): boolean {
   return (
@@ -65,6 +66,10 @@ export async function handleAdminRoute(
 
   const adminBackupResponse = await handleAdminBackupRoute(request, env, actorUser, path, method);
   if (adminBackupResponse) return adminBackupResponse;
+
+  if (!isInviteEnabled() && (path === '/api/admin/invites' || /^\/api\/admin\/invites\//i.test(path))) {
+    return errorResponse('Not found', 404);
+  }
 
   if (path === '/api/admin/invites') {
     if (method === 'GET') return handleAdminListInvites(request, env, actorUser);

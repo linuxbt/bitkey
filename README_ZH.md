@@ -215,7 +215,7 @@ FROM sends WHERE password_hash = '$invalid$';
 | **云端备份中心** | ❌ | ✅ | **支持 WebDAV / S3 定时增量备份** |
 | 设备管理 | ✅ | ✅ | **删除设备、撤销信任、永久信任** |
 | 登录请求 | ✅ | ✅ | **多端免密登录审批、跨设备解锁请求** |
-| **多用户使用** | ✅ | ✅ | 支持邀请码注册 |
+| **多用户使用** | ✅ | ✅ | 支持邀请码注册（默认关闭，需 `ENABLE_INVITES=1`） |
 | 域名规则 | ✅ | ✅ | 自定义等效域名、全局域名排除 |
 | Fill-assist | ✅ | ✅ | `POST /fill-assist` 辅助客户端自动填充；不能绕过保险库解锁 |
 | 组织 / 集合 / 成员权限 | ✅ | ❌ | 未实现 |
@@ -225,12 +225,13 @@ FROM sends WHERE password_hash = '$invalid$';
 
 ## 可选功能开关
 
-两项功能均**默认关闭**，可以分别启用。在 Cloudflare Worker 的 **Settings → Builds** 中按需添加构建变量。构建命令使用 `npm run build`，部署命令使用 `npm run deploy`。每次修改后都要重新构建并部署。仅在 Worker 运行时的 Variables and Secrets 中添加同名变量无法启用功能。
+以下功能均**默认关闭**，可以分别启用。在 Cloudflare Worker 的 **Settings → Builds** 中按需添加构建变量。构建命令使用 `npm run build`，部署命令使用 `npm run deploy`。每次修改后都要重新构建并部署。仅在 Worker 运行时的 Variables and Secrets 中添加同名变量无法启用功能。
 
 | 启用所需的构建变量 | 关闭时的行为 |
 |---|---|
 | `ENABLE_API_KEY=1` | 隐藏个人 API key 设置，禁止创建和轮换。即使已有密钥，也无法通过 `client_credentials` 登录。 |
 | `ENABLE_SEND=1` | Send 页面、公开链接和文件传输不可用。`/api/sends` 及其子路径返回 404，拒绝 `send_access`，`/api/sync` 返回 `sends: []`。普通密码库附件照常使用。 |
+| `ENABLE_INVITES=1` | 邀请码注册和管理后台的邀请面板不可用。`/api/admin/invites` 及其子路径返回 404，注册返回 403。首位管理员仍可通过 `ADMIN_SETUP_KEY` 创建。 |
 
 仅当值为 `1` 时才会启用。若在本地部署，请在运行 `npm run deploy` 的终端中设置相应环境变量。直接执行 `wrangler deploy` 会跳过项目的 Worker 开关处理。要关闭功能，请删除对应变量或设为 `0`，再重新构建并部署。关闭操作不会删除已存储的密钥或 Send，不会撤销已登录的会话，也无法收回已下载的副本。重新启用后，仍有效的密钥和链接可能恢复可用。详见[新手部署教程第 4.4 节](./Bitkey-新手部署教程.md#44-可选功能开关)。
 

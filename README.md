@@ -215,7 +215,7 @@ These changes reduce identified risks; they do not guarantee zero vulnerabilitie
 | **Cloud backup center** | ❌ | ✅ | **Scheduled WebDAV / S3 incrementals** |
 | Device management | ✅ | ✅ | **Remove devices; trust controls** |
 | Login requests | ✅ | ✅ | **Cross-device login approval/unlock** |
-| **Multi-user** | ✅ | ✅ | Invite-code registration |
+| **Multi-user** | ✅ | ✅ | Invite-code registration (off by default, enable with `ENABLE_INVITES=1`) |
 | Domain rules | ✅ | ✅ | Equivalent domains, global exclusions |
 | Fill-assist | ✅ | ✅ | `POST /fill-assist`|
 | Organizations / collections / roles | ✅ | ❌ | Not implemented |
@@ -225,12 +225,13 @@ These changes reduce identified risks; they do not guarantee zero vulnerabilitie
 
 ## Optional build features
 
-Both features are **off by default**. In Cloudflare Workers Builds, open **Settings > Builds** and add only the build variables you need. Keep `npm run build` and `npm run deploy` as the build and deploy commands. Rebuild and deploy after each change. Worker runtime variables and secrets cannot enable these features.
+These features are **off by default**. In Cloudflare Workers Builds, open **Settings > Builds** and add only the build variables you need. Keep `npm run build` and `npm run deploy` as the build and deploy commands. Rebuild and deploy after each change. Worker runtime variables and secrets cannot enable these features.
 
 | Build variable | Behavior while off |
 |---|---|
 | `ENABLE_API_KEY=1` | The web vault hides personal API key settings. Creation and rotation are unavailable, and `client_credentials` sign-in is rejected even for existing keys. |
 | `ENABLE_SEND=1` | The Send page, public links and file transfers are unavailable. `/api/sends` and its subpaths return 404, `send_access` is rejected and `/api/sync` returns `sends: []`. Regular vault attachments still work. |
+| `ENABLE_INVITES=1` | Invite-code registration and the admin invite panel are unavailable. `/api/admin/invites` and its subpaths return 404 and registration returns 403. The first administrator can still be created with `ADMIN_SETUP_KEY`. |
 
 Only the exact value `1` enables a feature. For local deployments, set the chosen variables in the shell running `npm run deploy`. Direct `wrangler deploy` skips the project's Worker flag handling. To turn a feature off, remove its variable or set it to `0` and rebuild and deploy. Disabling a feature does not delete stored keys or Sends, revoke active sessions or erase downloaded copies. Still-valid keys and links can work again after re-enabling. See the [beginner guide](./Bitkey-Beginners-Guide.md#44-optional-build-features).
 

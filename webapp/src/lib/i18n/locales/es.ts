@@ -663,6 +663,7 @@ const es: Record<string, string> = {
   "txt_delete_invite_confirm_message": "¿Eliminar este código de invitación? Esta acción no se puede deshacer.",
   "txt_delete_invite_failed": "Error al eliminar invitación",
   "txt_invite_code_required": "Código de invitación (obligatorio)",
+  "txt_registration_disabled": "El registro está deshabilitado",
   "txt_invite_created": "Invitación creada",
   "txt_invite_deleted": "Invitación eliminada",
   "txt_invalid_invites_deleted": "Invitaciones inválidas eliminadas",
