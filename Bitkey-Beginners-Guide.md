@@ -193,7 +193,11 @@ The 32 random bytes provide 256 bits of randomness. Standard Base64 represents t
 
 Keep secure copies of the values and their names. Normal code updates do not require changing them. Changing the account key without a migration makes existing encrypted 2FA data unreadable. Losing a backup key prevents restoring its archives. Changing `JWT_SECRET` invalidates signed tokens.
 
-**For remote backups**, generate a separate 32-byte Base64 Secret named `BACKUP_SETTINGS_ENCRYPTION_KEY` using the same command. Set `BACKUP_ALLOWED_HOSTS` to a comma-separated list of trusted final hostnames, including virtual-hosted S3 bucket names. Keep the original `JWT_SECRET` until the [settings migration checks](./README.md#security-upgrade-and-backup-compatibility) pass.
+**For remote backups**, generate a separate 32-byte Base64 Secret named `BACKUP_SETTINGS_ENCRYPTION_KEY` using the same command. Keep the original `JWT_SECRET` until the [settings migration checks](./README.md#security-upgrade-and-backup-compatibility) pass.
+
+Under the Worker's **Settings → Variables and Secrets**, add the runtime variable `BACKUP_ALLOWED_HOSTS`. You can select `Text` or `Secret`. For either type, enter a comma-separated list of trusted final hostnames, such as `dav.example.com,vault.s3.example.com`. Include the bucket name for virtual-hosted S3.
+
+**For greater privacy, choose `Secret`** so the Cloudflare dashboard hides the allowlist after you save it. Bitkey administrators with access to backup settings can still see configured backup addresses.
 
 #### Get the one-time `ADMIN_SETUP_KEY` from the deployment log
 

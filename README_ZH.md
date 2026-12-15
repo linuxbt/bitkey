@@ -255,7 +255,10 @@ FROM sends WHERE password_hash = '$invalid$';
 
 **远程备份升级顺序**
 
-1. 先备份 D1、文件存储和原有密钥。保留原 `JWT_SECRET`，添加 `BACKUP_SETTINGS_ENCRYPTION_KEY`。配置运行时文本变量 `BACKUP_ALLOWED_HOSTS`，例如 `dav.example.com,vault.s3.example.com`。只填写可信的最终主机名，S3 虚拟主机模式要包含桶名。仅支持 HTTPS 443，不接受通配符、IP 或跳转，未配置时拒绝远程传输。更换主机需重新输入凭据。
+1. 先备份 D1、文件存储和原有密钥。保留原 `JWT_SECRET`，添加 `BACKUP_SETTINGS_ENCRYPTION_KEY`。配置 Worker 运行时变量 `BACKUP_ALLOWED_HOSTS`，例如 `dav.example.com,vault.s3.example.com`。只填写可信的最终主机名，S3 虚拟主机模式要包含桶名。仅支持 HTTPS 443，不接受通配符、IP 或跳转，未配置时拒绝远程传输。更换主机需重新输入凭据。
+
+   `BACKUP_ALLOWED_HOSTS` 支持 `Text` 和 `Secret`，填写格式相同。**如果优先考虑隐私，建议选择 `Secret`**。保存后，Cloudflare 控制台会隐藏白名单原文。Bitkey 中有权查看备份设置的管理员仍能看到已配置的备份地址。
+
 2. 部署后由管理员打开备份设置，触发旧配置迁移。用下方只读查询确认已有配置返回 `3` 和 `1`，再测试备份与恢复。没有保存过配置时不返回记录。若配置无法解密，请先检查原密钥或通过管理员恢复，恢复后需重新启用计划。
 3. 确认迁移和恢复验证成功后，才可单独轮换 `JWT_SECRET`。妥善保管独立的配置密钥。旧 JWT 缺少新声明，客户端需刷新或重新登录，临时上传和下载链接需要重新生成。
 

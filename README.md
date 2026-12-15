@@ -248,7 +248,10 @@ Before deploying, configure three independent runtime Secrets: `JWT_SECRET` (a s
 
 **Remote backup upgrade**
 
-1. Back up D1, file storage and existing keys. Keep the original `JWT_SECRET`. Saving or migrating WebDAV/S3 settings requires a new independent `BACKUP_SETTINGS_ENCRYPTION_KEY` Secret in the same 32-byte Base64 format. Set the runtime text variable `BACKUP_ALLOWED_HOSTS` to exact trusted hostnames, such as `dav.example.com,vault.s3.example.com`. Include the bucket for virtual-hosted S3. Transfers require HTTPS on port 443 and reject wildcards, IPs, redirects and unlisted hosts. An empty list blocks all remote transfers. Re-enter credentials when changing hosts.
+1. Back up D1, file storage and existing keys. Keep the original `JWT_SECRET`. Saving or migrating WebDAV/S3 settings requires a new independent `BACKUP_SETTINGS_ENCRYPTION_KEY` Secret in the same 32-byte Base64 format. Set the Worker runtime variable `BACKUP_ALLOWED_HOSTS` to exact trusted hostnames, such as `dav.example.com,vault.s3.example.com`. Include the bucket for virtual-hosted S3. Transfers require HTTPS on port 443 and reject wildcards, IPs, redirects and unlisted hosts. An empty list blocks all remote transfers. Re-enter credentials when changing hosts.
+
+   `BACKUP_ALLOWED_HOSTS` accepts both `Text` and `Secret` with the same hostname format. **For greater privacy, choose `Secret`** so the Cloudflare dashboard hides the allowlist after you save it. Bitkey administrators with access to backup settings can still see configured backup addresses.
+
 2. After deployment, open backup settings as an administrator to migrate existing settings. Check that the query below returns `3` and `1`, then test backup and restore. It returns no row if settings were never saved. If decryption fails, check the original keys or use administrator recovery. Re-enable schedules after recovery.
 3. Once migration and recovery checks succeed, you can rotate `JWT_SECRET` independently. Preserve the settings key. Older JWTs lack required claims, so clients may need to refresh or sign in again. Regenerate temporary upload and download links.
 

@@ -195,7 +195,11 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
 
 这里的 32 指随机字节数，共 256 位。标准 Base64 编码后有 44 个字符，和上面生成 64 个十六进制字符的 `JWT_SECRET` 使用的随机字节数相同。两个加密密钥只接受标准 Base64。直接填写 32 个字符或 64 个十六进制字符都无法通过校验。请分别安全保管三个值，正常升级时保留原值。未经迁移直接更换账户密钥会导致已有两步验证数据无法解密，旧备份也必须用导出时的备份密钥恢复。
 
-**使用远程备份时**，请用上面的命令再单独生成一个 32 字节的标准 Base64 密钥，保存为 Secret `BACKUP_SETTINGS_ENCRYPTION_KEY`。添加运行时文本变量 `BACKUP_ALLOWED_HOSTS`，用英文逗号分隔可信的最终主机名，S3 虚拟主机模式要包含桶名。在[备份配置迁移核验](./README_ZH.md#本次安全升级与备份兼容性)通过前，保留原 `JWT_SECRET`。
+**使用远程备份时**，请用上面的命令再单独生成一个 32 字节的标准 Base64 密钥，保存为 Secret `BACKUP_SETTINGS_ENCRYPTION_KEY`。在[备份配置迁移核验](./README_ZH.md#本次安全升级与备份兼容性)通过前，保留原 `JWT_SECRET`。
+
+在 Worker 的 **Settings → Variables and Secrets** 中添加运行时变量 `BACKUP_ALLOWED_HOSTS`，类型可选 `Text` 或 `Secret`。两种类型都直接填写可信的最终主机名，用英文逗号分隔，例如 `dav.example.com,vault.s3.example.com`。S3 虚拟主机模式要包含桶名。
+
+**如果优先考虑隐私，建议选择 `Secret`**。保存后，Cloudflare 控制台会隐藏白名单原文。Bitkey 中有权查看备份设置的管理员仍能看到已配置的备份地址。
 
 **可选的 RSA 兼容开关**
 
