@@ -365,20 +365,29 @@ export async function handlePublicRoute(
 
   const sendAccessMatch = path.match(/^\/api\/sends\/access\/([^/]+)$/i);
   if (sendAccessMatch && method === 'POST') {
-    const blocked = await enforcePublicRateLimit();
+    const blocked = await enforcePublicRateLimit(
+      'send-access',
+      LIMITS.rateLimit.sendAccessRequestsPerMinute
+    );
     if (blocked) return blocked;
     return handleAccessSend(request, env, sendAccessMatch[1]);
   }
 
   if (path === '/api/sends/access' && method === 'POST') {
-    const blocked = await enforcePublicRateLimit();
+    const blocked = await enforcePublicRateLimit(
+      'send-access',
+      LIMITS.rateLimit.sendAccessRequestsPerMinute
+    );
     if (blocked) return blocked;
     return handleAccessSendV2(request, env);
   }
 
   const sendAccessFileV2Match = path.match(/^\/api\/sends\/access\/file\/([^/]+)\/?$/i);
   if (sendAccessFileV2Match && method === 'POST') {
-    const blocked = await enforcePublicRateLimit();
+    const blocked = await enforcePublicRateLimit(
+      'send-access',
+      LIMITS.rateLimit.sendAccessRequestsPerMinute
+    );
     if (blocked) return blocked;
     return handleAccessSendFileV2(request, env, sendAccessFileV2Match[1]);
   }

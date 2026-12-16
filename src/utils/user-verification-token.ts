@@ -13,6 +13,8 @@ interface UserVerificationTokenPayload {
   purpose: UserVerificationPurpose;
   iat: number;
   exp: number;
+  // One-time-use identifier; consumed atomically in D1 on first use.
+  jti: string;
 }
 
 function textBytes(value: string): Uint8Array {
@@ -46,6 +48,7 @@ export async function createPasskeyUserVerificationToken(
   purpose: UserVerificationPurpose
 ): Promise<string> {
   const now = Date.now();
+  const jti = crypto.randomUUID();
   const payload: UserVerificationTokenPayload = {
     typ: USER_VERIFICATION_TOKEN_TYPE,
     userId,
@@ -53,6 +56,7 @@ export async function createPasskeyUserVerificationToken(
     purpose,
     iat: now,
     exp: now + USER_VERIFICATION_TOKEN_TTL_MS,
+    jti,
   };
   const header = { alg: 'HS256', typ: 'JWT' };
   const data = `${encodeJson(header)}.${encodeJson(payload)}`;
@@ -65,6 +69,9 @@ export async function verifyPasskeyUserVerificationToken(
   token: string,
   userId: string,
   purpose: UserVerificationPurpose
+  // Atomic one-time consumption hook backed by D1. Returns true only on the
+  // first successful write of the jti; replays return false.
+, consumeJti?: (jti: string) => Promise<boolean>
 ): Promise<boolean> {
   try {
     const parts = String(token || '').split('.');
@@ -81,7 +88,18 @@ export async function verifyPasskeyUserVerificationToken(
     const payload = decodeJson<UserVerificationTokenPayload>(parts[1]);
     if (!payload || payload.typ !== USER_VERIFICATION_TOKEN_TYPE) return false;
     if (payload.userId !== userId || payload.purpose !== purpose || payload.method !== 'passkey') return false;
-    if (!Number.isFinite(payload.exp) || payload.exp < Date.now()) return false;
+    if (!Number.isFinite(payload.iat) || !Number.isFinite(payload.exp)) return false;
+    // Reject tokens whose lifetime exceeds the maximum or that were issued in the future.
+    if (payload.exp - payload.iat > USER_VERIFICATION_TOKEN_TTL_MS + 5_000) return false;
+    if (payload.iat > Date.now() + 5_000) return false;
+    if (payload.exp < Date.now()) return false;
+    // jti must be present; legacy tokens without jti are rejected.
+    if (typeof payload.jti !== 'string' || !payload.jti) return false;
+    // One-time consumption: caller supplies an atomic D1-backed hook.
+    if (consumeJti) {
+      const consumed = await consumeJti(payload.jti);
+      if (!consumed) return false;
+    }
     return true;
   } catch {
     return false;

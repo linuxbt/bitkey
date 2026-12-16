@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { setSendPassword, verifySendPassword, verifySendPasswordHashB64, validatePublicSendAccess, sendToResponse } from '../src/handlers/sends-shared';
+import { createPasskeyUserVerificationToken, verifyPasskeyUserVerificationToken } from '../src/utils/user-verification-token';
 import { AuthService } from '../src/services/auth';
 import { RateLimitService, enforceInstanceDailyLimit } from '../src/services/ratelimit';
 import { StorageService } from '../src/services/storage';
@@ -358,6 +359,38 @@ test('Send create, owner edit, public access and OAuth access preserve normal pa
   assert.equal((await handleUpdateSend(request({ password: newHash }), env, 'owner', current!.id)).status, 200);
   assert.ok('error' in await issueSendAccessToken(env, current!.id, clientHash));
   assert.ok('token' in await issueSendAccessToken(env, current!.id, newHash));
+});
+
+test('passkey user verification token is single-use and rejects replays', async (ctx) => {
+  const sqlite = new DatabaseSync(':memory:');
+  ctx.after(() => sqlite.close());
+  const db: any = {
+    prepare(sql: string) {
+      let values: any[] = [];
+      const statement = {
+        bind(...args: any[]) { values = args; return statement; },
+        async run() { return { meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; },
+        async first() { return sqlite.prepare(sql).get(...values) ?? null; },
+        async all() { return { results: sqlite.prepare(sql).all(...values) }; },
+      };
+      return statement;
+    },
+  };
+  await db.prepare('CREATE TABLE IF NOT EXISTS used_user_verification_tokens (jti TEXT PRIMARY KEY, user_id TEXT NOT NULL, consumed_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)').run();
+  const env = { ['JWT_SECRET']: crypto.randomUUID() } as Env;
+  const userId = crypto.randomUUID();
+  const token = await createPasskeyUserVerificationToken(env, userId, 'backup.settings.repair');
+  const consumeJti = async (jti: string) => {
+    const nowMs = Date.now();
+    const result = await db.prepare(
+      'INSERT INTO used_user_verification_tokens(jti, user_id, consumed_at, expires_at) VALUES(?, ?, ?, ?) ON CONFLICT(jti) DO NOTHING'
+    ).bind(jti, userId, nowMs, nowMs + 10 * 60 * 1000).run();
+    return (result.meta.changes ?? 0) > 0;
+  };
+  assert.equal(await verifyPasskeyUserVerificationToken(env, token, userId, 'backup.settings.repair', consumeJti), true);
+  assert.equal(await verifyPasskeyUserVerificationToken(env, token, userId, 'backup.settings.repair', consumeJti), false);
+  assert.equal(await verifyPasskeyUserVerificationToken(env, token, userId, 'other.purpose', consumeJti), false);
+  assert.equal(await verifyPasskeyUserVerificationToken(env, token, crypto.randomUUID(), 'backup.settings.repair', consumeJti), false);
 });
 
 test('changing Send passwords revokes existing access and file download tokens', async (ctx) => {

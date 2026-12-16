@@ -60,6 +60,12 @@
     // Register endpoint budget per IP per minute.
     // 注册接口每 IP 每分钟请求配额。
     registerRequestsPerMinute: 5,
+    // Send-access grant (OAuth send_access) budget per IP per minute.
+    // send_access 授权每 IP 每分钟请求配额。
+    sendAccessGrantPerMinute: 15,
+    // Password-protected Send access endpoints budget per IP per minute.
+    // 受密码保护的 Send 访问接口每 IP 每分钟请求配额。
+    sendAccessRequestsPerMinute: 10,
     // Refresh-token grant budget per IP per minute.
     // refresh_token 授权每 IP 每分钟请求配额。
     refreshTokenRequestsPerMinute: 30,

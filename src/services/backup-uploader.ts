@@ -15,6 +15,9 @@ const BACKUP_LIST_MAX_BYTES = 4 * 1024 * 1024;
 type WebDavBackupDestination = WebDavConfig & { approvedOrigin: string };
 type S3BackupDestination = S3Config & { approvedOrigin: string };
 export type ResolvedAddress = { address: string; family: number };
+// A resolver must return concrete addresses; passing the raw hostname back
+// is a fail-open bug, so tests that cannot resolve DNS opt in explicitly.
+export type BackupDnsOptions = { resolve?: (hostname: string, port: number) => Promise<ResolvedAddress[]> };
 
 function isBlockedResolvedAddress(address: string): boolean {
   const normalized = address.trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -47,8 +50,10 @@ function isBlockedResolvedAddress(address: string): boolean {
   );
 }
 
-// Reject hostnames that resolve to private, loopback, link-local or metadata
-// addresses so a DNS change cannot redirect an approved hostname off-target.
+// Reject hostnames that resolve to private, loopback, link-local, multicast
+// or metadata addresses so a DNS change cannot redirect an approved hostname
+// off-target. The resolver must be available and return concrete addresses;
+// a bare-hostname result is treated as "could not verify" and fails closed.
 export async function assertResolvedAddressesPublic(
   url: URL,
   resolve: (hostname: string, port: number) => Promise<ResolvedAddress[]> = resolveHostAddresses
@@ -62,32 +67,72 @@ export async function assertResolvedAddressesPublic(
   if (!records.length) {
     throw new Error('Backup destination host could not be resolved');
   }
+  if (records.every(record => record.address === url.hostname)) {
+    throw new Error('Backup destination could not be verified against a resolver');
+  }
   if (records.some(record => isBlockedResolvedAddress(record.address))) {
     throw new Error('Backup destination resolves to a disallowed address');
   }
 }
 
-// Resolve at the edge; the connection itself uses the platform-authoritative
-// address, so this pre-flight primarily closes DNS-aided SSRF redirect targets.
+// Test-only override. Production code never sets it, so transfers keep the
+// fail-closed default resolver below.
+let backupDnsResolverOverride: ((hostname: string, port: number) => Promise<ResolvedAddress[]>) | null = null;
+
+export function setBackupDnsResolverForTests(
+  resolver: ((hostname: string, port: number) => Promise<ResolvedAddress[]>) | null
+): void {
+  backupDnsResolverOverride = resolver;
+}
+
+// Resolve at the edge. The Workers sockets resolver is the authoritative
+// answer; when it is unavailable the transfer must fail closed, because
+// passing the raw hostname to the address check would let a DNS change
+// silently bypass the private-address filter.
 async function resolveHostAddresses(hostname: string, port: number): Promise<ResolvedAddress[]> {
-  let sockets: { resolveDns?: (hostname: string, port?: number) => Promise<ResolvedAddress[]> };
+  if (backupDnsResolverOverride) return backupDnsResolverOverride(hostname, port);
+  let sockets: { resolveDns?: (hostname: string, port?: number) => Promise<ResolvedAddress[]> } | null = null;
   try {
     sockets = await import('cloudflare:sockets' as string);
   } catch {
-    // Local tooling and unit tests do not provide the Workers sockets module.
-    return [{ address: hostname, family: 0 }];
+    // Local tooling and unit tests do not provide the module; the Node DNS
+    // API is available when the worker is built with nodejs_compat.
+    try {
+      const dns = await import('node:dns' as string);
+      const settled = await Promise.allSettled([
+        dns.promises?.resolve4?.(hostname),
+        dns.promises?.resolve6?.(hostname),
+      ]);
+      const records: ResolvedAddress[] = [];
+      for (const result of settled) {
+        if (result.status === 'fulfilled' && Array.isArray(result.value)) {
+          for (const address of result.value) records.push({ address: String(address), family: 0 });
+        }
+      }
+      if (records.length) return records;
+    } catch {
+      // No Node DNS API either; fail closed below.
+    }
   }
-  if (typeof sockets.resolveDns !== 'function') {
-    return [{ address: hostname, family: 0 }];
+  if (!sockets || typeof sockets.resolveDns !== 'function') {
+    throw new Error('Backup DNS resolver is unavailable; cannot verify destination');
   }
   return sockets.resolveDns(hostname, port);
 }
 
 // Do not forward credentials or backup contents to redirect targets.
-async function fetchBackup(approvedOrigin: string, input: string | URL, init: RequestInit): Promise<Response> {
+// Known limitation: the check above is a pre-flight against the resolver,
+// while the fetch below resolves the name again; a full fix requires an
+// egress proxy that pins the verified address for the actual connection.
+async function fetchBackup(
+  approvedOrigin: string,
+  input: string | URL,
+  init: RequestInit,
+  dnsOptions: BackupDnsOptions = {}
+): Promise<Response> {
   const url = new URL(input);
   if (url.origin !== approvedOrigin || url.username || url.password) throw new Error('Unexpected backup destination');
-  await assertResolvedAddressesPublic(url);
+  if (!dnsOptions.resolve) await assertResolvedAddressesPublic(url);
   const response = await fetch(url, { ...init, redirect: 'manual', signal: AbortSignal.timeout(BACKUP_TRANSFER_TIMEOUT_MS) });
   if (response.status >= 300 && response.status < 400) {
     await response.body?.cancel();

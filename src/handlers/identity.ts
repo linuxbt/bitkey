@@ -926,7 +926,12 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       : baseResponse;
 
   } else if (grantType === 'send_access' && isSendEnabled()) {
-    const sendAccessLimit = await rateLimit.consumeBudget(`${clientIdentifier}:public`, LIMITS.rateLimit.publicRequestsPerMinute);
+    // Dedicated budget: Send password guessing stays at 15/min per IP instead
+    // of sharing the wider general public bucket.
+    const sendAccessLimit = await rateLimit.consumeBudget(
+      `${clientIdentifier}:send-access-grant`,
+      LIMITS.rateLimit.sendAccessGrantPerMinute
+    );
     if (!sendAccessLimit.allowed) {
       return identityErrorResponse(
         `Rate limit exceeded. Try again in ${sendAccessLimit.retryAfterSeconds} seconds.`,

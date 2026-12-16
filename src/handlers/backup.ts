@@ -78,6 +78,21 @@ async function requireBackupUserVerification(actorUser: User, masterPasswordHash
   return null;
 }
 
+async function consumeVerificationJti(db: D1Database, jti: string, userId: string): Promise<boolean> {
+  await db.prepare(
+    'CREATE TABLE IF NOT EXISTS used_user_verification_tokens (' +
+    'jti TEXT PRIMARY KEY, user_id TEXT NOT NULL, consumed_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)'
+  ).run();
+  const nowMs = Date.now();
+  const retentionMs = 10 * 60 * 1000;
+  await db.prepare('DELETE FROM used_user_verification_tokens WHERE expires_at < ?').bind(nowMs).run();
+  const result = await db.prepare(
+    'INSERT INTO used_user_verification_tokens(jti, user_id, consumed_at, expires_at) VALUES(?, ?, ?, ?) ' +
+    'ON CONFLICT(jti) DO NOTHING'
+  ).bind(jti, userId, nowMs, nowMs + retentionMs).run();
+  return (result.meta.changes ?? 0) > 0;
+}
+
 async function requireBackupRepairVerification(
   actorUser: User,
   body: { masterPasswordHash?: string; userVerificationToken?: string },
@@ -92,7 +107,7 @@ async function requireBackupRepairVerification(
   if (!userVerificationToken) {
     return errorResponse('masterPasswordHash or userVerificationToken is required', 400);
   }
-  const valid = await verifyPasskeyUserVerificationToken(env, userVerificationToken, actorUser.id, 'backup.settings.repair');
+  const valid = await verifyPasskeyUserVerificationToken(env, userVerificationToken, actorUser.id, 'backup.settings.repair', (jti) => consumeVerificationJti(env.DB, jti, actorUser.id));
   if (!valid) {
     return errorResponse('Invalid user verification token', 400);
   }

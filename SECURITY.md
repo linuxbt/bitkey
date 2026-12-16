@@ -96,3 +96,11 @@ Recent audit remediation applied on the default branch. Each entry names the aff
 | - | Leaked master password check | Registration and password changes query the Pwned Passwords k-anonymity range API (only the first 5 hex digits of a SHA-1 leave the browser) and refuse passwords present in known breaches. The check fails open when the service is unreachable. |
 | - | Website icon lookups | Third-party icon lookups are off by default (`DISABLE_ICON_DOWNLOAD=1`); vault website domains are only sent to external icon services when a deployer explicitly sets `DISABLE_ICON_DOWNLOAD=0`. |
 | - | CSV export formula injection | Cells that a spreadsheet could interpret as formulas (leading `=`, `+`, `-`, `@` and full-width variants, after whitespace) are neutralized with a tab prefix instead of only warning, so opening an export cannot execute injected formulas. |
+
+### Follow-up hardening (2026-12-17)
+
+| ID | Area | Fix |
+| --- | --- | --- |
+| F-10 | Passkey verification token replay | The user verification token issued after a passkey login now includes a random `jti` and an `iat` claim. Tokens with `exp - iat > 5 min` or `iat` in the future are rejected. The `jti` is consumed atomically in D1 on first use via a `used_user_verification_tokens` table, so a stolen token cannot be replayed even within its TTL. |
+| - | Backup DNS rebinding (hardened) | The resolver now fails closed when neither the Workers sockets API nor the Node `dns` API (with `nodejs_compat`) is available. A bare hostname result is treated as "could not verify" and blocks the transfer. A test-only override allows unit tests to supply their own resolver. |
+| - | Send access rate limits | The `send_access` OAuth grant and `/api/sends/access/*` endpoints now have dedicated per-IP budgets (15 and 10 requests per minute respectively), isolating Send password attempts from the general public request budget. |
