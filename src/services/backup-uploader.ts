@@ -95,29 +95,40 @@ async function resolveHostAddresses(hostname: string, port: number): Promise<Res
   try {
     sockets = await import('cloudflare:sockets' as string);
   } catch {
-    // Local tooling and unit tests do not provide the module; the Node DNS
-    // API is available when the worker is built with nodejs_compat.
-    try {
-      const dns = await import('node:dns' as string);
-      const settled = await Promise.allSettled([
-        dns.promises?.resolve4?.(hostname),
-        dns.promises?.resolve6?.(hostname),
-      ]);
-      const records: ResolvedAddress[] = [];
-      for (const result of settled) {
-        if (result.status === 'fulfilled' && Array.isArray(result.value)) {
-          for (const address of result.value) records.push({ address: String(address), family: 0 });
-        }
+    // Local tooling and unit tests do not provide the module; fall through
+    // to the Node DNS API when the worker is built with nodejs_compat.
+  }
+  if (sockets && typeof sockets.resolveDns === 'function') {
+    return sockets.resolveDns(hostname, port);
+  }
+  // The sockets module may load without resolveDns (its API is not
+  // documented), so try the Node DNS API before failing closed.
+  try {
+    const dns = await import('node:dns' as string);
+    const settled = await Promise.allSettled([
+      dns.promises?.resolve4?.(hostname),
+      dns.promises?.resolve6?.(hostname),
+    ]);
+    const records: ResolvedAddress[] = [];
+    for (const result of settled) {
+      if (result.status === 'fulfilled' && Array.isArray(result.value)) {
+        for (const address of result.value) records.push({ address: String(address), family: 0 });
       }
-      if (records.length) return records;
-    } catch {
-      // No Node DNS API either; fail closed below.
     }
+    if (records.length) return records;
+    // lookup() is the documented Workers-supported entry point; it may be
+    // available when the resolve functions are not.
+    const looked = await dns.promises?.lookup?.(hostname, { all: true });
+    if (Array.isArray(looked)) {
+      return looked.map((entry: { address: string; family: number }) => ({
+        address: String(entry.address),
+        family: Number(entry.family) || 0,
+      }));
+    }
+  } catch {
+    // No Node DNS API either; fail closed below.
   }
-  if (!sockets || typeof sockets.resolveDns !== 'function') {
-    throw new Error('Backup DNS resolver is unavailable; cannot verify destination');
-  }
-  return sockets.resolveDns(hostname, port);
+  throw new Error('Backup DNS resolver is unavailable; cannot verify destination');
 }
 
 // Do not forward credentials or backup contents to redirect targets.
