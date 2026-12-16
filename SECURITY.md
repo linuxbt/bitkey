@@ -69,3 +69,30 @@ Security fixes are generally provided for the latest release and the latest code
 ## Rewards
 
 Bitkey does not currently operate a paid bug bounty program.
+
+## Security Hardening Log
+
+Recent audit remediation applied on the default branch. Each entry names the affected area and the behavior after the change.
+
+### 2.1 audit round (2026-12-15)
+
+| ID | Area | Fix |
+| --- | --- | --- |
+| V-01, V-02 | Master-password and Send verifiers | Legacy verifier values are no longer accepted directly. Recognized records migrate in background batches; Sends with unrecognized unsalted verifiers are disabled. |
+| V-03 | Remote backup egress | Transfers require an exact allowlisted hostname over HTTPS on port 443 and reject redirects. An empty allowlist blocks remote transfers. |
+| V-04 | Account KDF | Every account uses fixed Argon2id parameters (6 iterations, 32 MiB, parallelism 4). Both prelogin routes return the same KDF for every email without looking up the account. |
+| V-05 | JWT validation | Tokens are checked for issuer, audience, purpose, issue time and lifetime. Temporary upload and download links must be regenerated. |
+| V-06 | Backup settings at rest | v2 connection settings migrate to v3 with an independent `BACKUP_SETTINGS_ENCRYPTION_KEY` when an administrator opens backup settings. Backup archives still use `BACKUP_ENCRYPTION_KEY`. |
+| V-07 | Platform | Both Wrangler configurations set `compatibility_date` to `2026-07-01`. |
+
+### Follow-up hardening (2026-12-16)
+
+| ID | Area | Fix |
+| --- | --- | --- |
+| F-01 | First-administrator initialization | `ADMIN_SETUP_KEY` is a deployer-configured Worker variable or Secret, never generated or printed by the deploy script. A successful first registration permanently records setup completion in D1; redeploying, restoring the variable or deleting every user cannot reopen registration. |
+| F-08 | Backup egress DNS rebinding | Every remote backup transfer resolves the destination hostname first and rejects private, loopback, link-local, multicast and cloud-metadata addresses, so a DNS change cannot redirect an allowlisted hostname off-target. |
+| F-09 | Anonymous approval-request budget | The instance-wide per-minute budget for anonymous login approval requests is consumed only after the target account is confirmed valid. Requests for nonexistent accounts are still limited per IP, device and email, but can no longer exhaust the global notification budget. |
+| - | Master password policy | Registration and password changes require at least 16 characters with upper case, lower case, numbers and a special character, and reject common, predictable or identity-derived passwords. Checks run entirely in the browser; plaintext master passwords never reach the server. |
+| - | Leaked master password check | Registration and password changes query the Pwned Passwords k-anonymity range API (only the first 5 hex digits of a SHA-1 leave the browser) and refuse passwords present in known breaches. The check fails open when the service is unreachable. |
+| - | Website icon lookups | Third-party icon lookups are off by default (`DISABLE_ICON_DOWNLOAD=1`); vault website domains are only sent to external icon services when a deployer explicitly sets `DISABLE_ICON_DOWNLOAD=0`. |
+| - | CSV export formula injection | Cells that a spreadsheet could interpret as formulas (leading `=`, `+`, `-`, `@` and full-width variants, after whitespace) are neutralized with a tab prefix instead of only warning, so opening an export cannot execute injected formulas. |

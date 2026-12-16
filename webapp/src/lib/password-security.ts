@@ -136,6 +136,54 @@ export function isWeakPassword(password: string, username: string = ''): boolean
   return password.length < 14 && classes < 3;
 }
 
+// Master password gate for registration and password changes. Runs entirely in
+// the browser so the plaintext password never reaches the server.
+export const MASTER_PASSWORD_MIN_LENGTH = 16;
+const MASTER_PASSWORD_COMMON_FRAGMENTS = [
+  'password', 'passw0rd', 'qwerty', 'letmein', 'welcome', 'admin', 'iloveyou', 'changeme', 'monkey', 'dragon',
+  '123456', '12345678', '111111', '000000', '654321', 'abc123', 'qwerty123', 'a1b2c3', 'zxcvbn', 'asdfgh',
+  'football', 'baseball', 'sunshine', 'princess', 'trustno1', 'hunter2', 'master', 'secret',
+];
+
+export function validateMasterPasswordStrength(password: string, username: string = ''): string | null {
+  const value = String(password || '');
+  if (value.length < MASTER_PASSWORD_MIN_LENGTH) {
+    return 'txt_master_password_too_short';
+  }
+  if (isWeakPassword(value, username)) {
+    return 'txt_master_password_too_predictable';
+  }
+  const classes = [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter((pattern) => pattern.test(value)).length;
+  if (classes < 4) {
+    return 'txt_master_password_missing_classes';
+  }
+  const normalized = value.toLowerCase();
+  if (MASTER_PASSWORD_COMMON_FRAGMENTS.some(fragment => normalized.includes(fragment))) {
+    return 'txt_master_password_common_fragment';
+  }
+  const uniqueChars = new Set(value).size;
+  if (uniqueChars < 8) {
+    return 'txt_master_password_low_variety';
+  }
+  const compactUsername = username.split('@')[0]?.trim().toLowerCase() || '';
+  if (compactUsername.length >= 3 && normalized.includes(compactUsername)) {
+    return 'txt_master_password_contains_identity';
+  }
+  return null;
+}
+
+// Optional breach check via Pwned Passwords k-anonymity: only the first 5 hex
+// characters of the SHA-1 leave the browser. Rejects a known-leaked password.
+export async function validateMasterPasswordBreached(
+  password: string,
+  fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const result = await checkPasswordLeaked(password, fetchImpl, signal);
+  if (result.available && (result.count ?? 0) > 0) return 'txt_master_password_breached';
+  return null;
+}
+
 function isEligibleCipher(cipher: Cipher): boolean {
   return Number(cipher.type) === 1 && !cipher.deletedDate && !(cipher as { deletedAt?: string | null }).deletedAt && !!cipher.login?.decPassword;
 }

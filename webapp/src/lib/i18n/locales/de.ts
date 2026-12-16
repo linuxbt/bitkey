@@ -1480,6 +1480,13 @@ Object.assign(de, {
 
 Object.assign(de, { "txt_password_security_last_checked": "Zuletzt überprüft: {value}" });
 Object.assign(de, { "txt_no_password_risks_in_filter": "Keine Passwortrisiken in dieser Kategorie" });
-Object.assign(de, { "txt_password_security_show_all": "Alle anzeigen", "txt_password_security_hide_all": "Alle ausblenden", "txt_password_security_jump": "Öffnen", "txt_password_security_exposed_short": "{count}-mal geleakt", "txt_password_security_weak_short": "Schwaches Passwort", "txt_password_security_reused_short": "Wiederverwendet" });
+Object.assign(de, { "txt_password_security_show_all": "Alle anzeigen", "txt_password_security_hide_all": "Alle ausblenden", "txt_password_security_jump": "Öffnen", "txt_password_security_exposed_short": "{count}-mal geleakt", "txt_password_security_weak_short": "Schwaches Passwort", "txt_password_security_reused_short": "Wiederverwendet","txt_master_password_too_short": "Das Master-Passwort muss mindestens 16 Zeichen lang sein",
+  "txt_master_password_too_predictable": "Das Master-Passwort ist zu vorhersehbar; versuchen Sie eine Passphrase oder einen zufälligen String",
+  "txt_master_password_common_fragment": "Das Master-Passwort enthält ein häufig verwendetes Fragment",
+  "txt_master_password_low_variety": "Das Master-Passwort hat zu wenig Zeichenvarietät",
+  "txt_master_password_contains_identity": "Das Master-Passwort sollte nicht Ihre E-Mail oder Ihren Namen enthalten",
+  "txt_master_password_missing_classes": "Das Master-Passwort muss Großbuchstaben, Kleinbuchstaben, Zahlen und ein Sonderzeichen enthalten",
+  "txt_master_password_breached": "Dieses Master-Passwort ist in einem bekannten Datenschutzverstoß aufgetreten. Bitte wählen Sie ein sicheres, nicht geleaktes Passwort",
+});
 
 export default de;

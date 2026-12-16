@@ -14,11 +14,80 @@ const BACKUP_LIST_MAX_BYTES = 4 * 1024 * 1024;
 
 type WebDavBackupDestination = WebDavConfig & { approvedOrigin: string };
 type S3BackupDestination = S3Config & { approvedOrigin: string };
+export type ResolvedAddress = { address: string; family: number };
+
+function isBlockedResolvedAddress(address: string): boolean {
+  const normalized = address.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const ipv4 = normalized.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [a, b, c] = ipv4.slice(1).map(Number);
+    return (
+      a === 0 || a === 10 || a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && (b === 0 || b === 168)) ||
+      (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
+      (a === 203 && b === 0 && c === 113) ||
+      a >= 224
+    );
+  }
+  const mapped = normalized.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (mapped) return isBlockedResolvedAddress(mapped[1]);
+  // Hostnames are not IP addresses; do not block them here.
+  if (!normalized.includes(':')) return false;
+  const first = normalized.split(':').find(Boolean) || '0';
+  const firstHextet = Number.parseInt(first, 16);
+  if (!Number.isFinite(firstHextet)) return true;
+  return (
+    firstHextet === 0 ||
+    (firstHextet & 0xfe00) === 0xfc00 ||
+    (firstHextet & 0xffc0) === 0xfe80 ||
+    (firstHextet & 0xff00) === 0xff00
+  );
+}
+
+// Reject hostnames that resolve to private, loopback, link-local or metadata
+// addresses so a DNS change cannot redirect an approved hostname off-target.
+export async function assertResolvedAddressesPublic(
+  url: URL,
+  resolve: (hostname: string, port: number) => Promise<ResolvedAddress[]> = resolveHostAddresses
+): Promise<void> {
+  let records: ResolvedAddress[];
+  try {
+    records = await resolve(url.hostname, url.port ? Number(url.port) : 443);
+  } catch {
+    throw new Error('Backup destination host could not be resolved');
+  }
+  if (!records.length) {
+    throw new Error('Backup destination host could not be resolved');
+  }
+  if (records.some(record => isBlockedResolvedAddress(record.address))) {
+    throw new Error('Backup destination resolves to a disallowed address');
+  }
+}
+
+// Resolve at the edge; the connection itself uses the platform-authoritative
+// address, so this pre-flight primarily closes DNS-aided SSRF redirect targets.
+async function resolveHostAddresses(hostname: string, port: number): Promise<ResolvedAddress[]> {
+  let sockets: { resolveDns?: (hostname: string, port?: number) => Promise<ResolvedAddress[]> };
+  try {
+    sockets = await import('cloudflare:sockets' as string);
+  } catch {
+    // Local tooling and unit tests do not provide the Workers sockets module.
+    return [{ address: hostname, family: 0 }];
+  }
+  if (typeof sockets.resolveDns !== 'function') {
+    return [{ address: hostname, family: 0 }];
+  }
+  return sockets.resolveDns(hostname, port);
+}
 
 // Do not forward credentials or backup contents to redirect targets.
 async function fetchBackup(approvedOrigin: string, input: string | URL, init: RequestInit): Promise<Response> {
   const url = new URL(input);
   if (url.origin !== approvedOrigin || url.username || url.password) throw new Error('Unexpected backup destination');
+  await assertResolvedAddressesPublic(url);
   const response = await fetch(url, { ...init, redirect: 'manual', signal: AbortSignal.timeout(BACKUP_TRANSFER_TIMEOUT_MS) });
   if (response.status >= 300 && response.status < 400) {
     await response.body?.cancel();

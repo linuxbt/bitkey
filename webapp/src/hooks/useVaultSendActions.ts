@@ -1236,13 +1236,10 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           };
         } else if (format === 'bitwarden_csv') {
           const doc = await getPlainJsonDoc();
-          if (!request.allowCsvFormulas && hasBitwardenCsvFormulaRisk(doc)) {
-            throw new Error(t('txt_csv_formula_warning'));
-          }
           result = {
             fileName: buildExportFileName(format),
             mimeType: 'text/csv;charset=utf-8',
-            bytes: new TextEncoder().encode(buildBitwardenCsvString(doc, request.allowCsvFormulas)),
+            bytes: new TextEncoder().encode(buildBitwardenCsvString(doc)),
           };
         } else if (format === 'bitwarden_encrypted_json') {
           if (request.encryptedJsonMode === 'password') {

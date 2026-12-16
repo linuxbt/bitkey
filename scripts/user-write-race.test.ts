@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { issueSetupKey } from './admin-setup.cjs';
 import worker from '../src/index';
 import { StorageService } from '../src/services/storage';
 import { ensureStorageSchema } from '../src/services/storage-schema';
@@ -53,6 +52,7 @@ async function fixture(ctx: TestContext) {
   sqlite.exec('CREATE TABLE IF NOT EXISTS rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)');
   const env = { DB: db, JWT_SECRET: 'user-write-race-regression-secret-longer-than-32-chars', ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 31).toString('base64') } as Env;
   const storage = new StorageService(db, env.ACCOUNT_ENCRYPTION_KEY);
+  env.ADMIN_SETUP_KEY = 'hardcoded-test-setup-key';
   env.NOTIFICATIONS_HUB = { idFromName: (id: string) => id, get: () => ({ fetch: async () => new Response() }) } as unknown as DurableObjectNamespace;
   const auth = new AuthService(env);
   const user: User = {
@@ -92,22 +92,9 @@ async function fixture(ctx: TestContext) {
   return { sqlite, env, storage, auth, user, token, writes, pauseProfile };
 }
 
-test('the deploy script can issue a key before the first Worker request creates the schema', ctx => {
-  const sqlite = new DatabaseSync(':memory:');
-  ctx.after(() => sqlite.close());
-  sqlite.function('unixepoch', () => 1800000000);
-  const setup = issueSetupKey((sql: string) => sqlite.prepare(sql).all());
-  assert.match(setup, /^[0-9a-f]{64}$/);
-  const row = sqlite.prepare("SELECT value FROM config WHERE key='admin_setup_v1'").get()!;
-  assert.ok(!String(row.value).includes(setup));
-  assert.match(JSON.parse(String(row.value)).hash, /^sha256:[0-9a-f]{64}$/);
-  assert.equal(JSON.parse(String(row.value)).expires, 1800000600);
-});
-
-test('only the deployment key can initialize an empty instance and later registrations require invitations', async ctx => {
+test('only the deployer-configured key can initialize an empty instance and later registrations require invitations', async ctx => {
   const { env, storage, user, sqlite } = await fixture(ctx);
-  const issue = () => issueSetupKey((sql: string) => sqlite.prepare(sql).all());
-  assert.equal(issue(), null);
+  const deployerKey = env.ADMIN_SETUP_KEY!;
   await storage.deleteUserById(user.id);
   const requestConfig = () => worker.fetch(new Request('https://vault.example.test/api/config', {
     headers: { 'CF-Connecting-IP': '203.0.113.9' },
@@ -119,34 +106,23 @@ test('only the deployment key can initialize an empty instance and later registr
       key, keys: { publicKey: 'public', encryptedPrivateKey: '7.ZA==' } }),
   }), env);
   assert.equal((await register(user.email)).status, 403);
-  let now = Math.floor(Date.now() / 1000);
-  sqlite.function('unixepoch', () => now);
-  const expired = issue();
-  now += 600;
-  assert.equal((await register(user.email, expired)).status, 403);
-  const previous = issue();
-  const setup = issue();
-  assert.notEqual(previous, setup);
-  assert.equal((await register(user.email, previous)).status, 403);
-  assert.equal((await register(user.email, crypto.randomUUID(), setup)).status, 403);
+  assert.equal((await register(user.email, 'wrong-setup-key')).status, 403);
   for (const kdf of [{ kdf: 0 }, { kdfIterations: 3 }, { kdfMemory: 64 }, { kdfParallelism: 3 }]) {
-    assert.equal((await register(user.email, setup, undefined, kdf)).status, 400);
+    assert.equal((await register(user.email, deployerKey, undefined, kdf)).status, 400);
   }
   assert.equal(await storage.getUserCount(), 0);
-  now += 599;
-  const attempts = await Promise.all([register(user.email, setup), register('other@example.test', setup)]);
+  const attempts = await Promise.all([register(user.email, deployerKey), register('second@example.test', deployerKey)]);
   assert.equal(attempts.filter(response => response.ok).length, 1);
+  // A concurrent loser is rejected by the post-insert user count check (409).
+  assert.ok(attempts.filter(response => !response.ok).every(response => response.status === 409));
   assert.equal(await storage.getUserCount(), 1);
-  assert.equal(await storage.getConfigValue('admin_setup_v1'), null);
-  assert.equal(issue(), null);
   assert.equal((await requestConfig()).status, 200);
   const admin = (await storage.getAllUsers())[0];
   assert.equal(admin.role, 'admin');
   assert.deepEqual([admin.kdfType, admin.kdfIterations, admin.kdfMemory, admin.kdfParallelism], [1, 6, 32, 4]);
   assert.equal(await storage.isRegistered(), true);
-  assert.ok(!JSON.stringify(sqlite.prepare('SELECT metadata FROM audit_logs').all()).includes(setup));
-  const second = 'invited@example.test';
-  assert.equal((await register(second, setup)).status, 403);
+  const second = 'second@example.test';
+  assert.equal((await register(second, deployerKey)).status, 403);
   const code = crypto.randomUUID();
   await storage.createInvite({ code, createdBy: admin.id, usedBy: null, status: 'active', expiresAt: new Date(Date.now() + 60000).toISOString(),
     createdAt: admin.createdAt, updatedAt: admin.updatedAt });
@@ -163,10 +139,11 @@ test('only the deployment key can initialize an empty instance and later registr
   await storage.deleteUserById((await storage.getUser(second))!.id);
   await storage.deleteUserById(admin.id);
   assert.equal(await storage.isRegistered(), true);
-  assert.equal(issue(), null);
-  assert.notEqual((await register(user.email, setup)).status, 200);
+  // The permanent lock survives deleting every user and redeploying with the
+  // same ADMIN_SETUP_KEY: an empty instance stays closed once registered.
+  assert.equal((await register(user.email, deployerKey)).status, 403);
+  assert.equal((await register(user.email, 'wrong-setup-key')).status, 403);
 });
-
 test('authorization observes a user or device revocation written outside this Worker', async ctx => {
   const { storage, auth, user, token } = await fixture(ctx);
   const device = { identifier: 'browser', sessionStamp: crypto.randomUUID() };

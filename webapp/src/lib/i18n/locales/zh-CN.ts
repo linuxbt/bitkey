@@ -1509,7 +1509,14 @@ Object.assign(zhCN, {
   "txt_open_vault": "打开密码库",
   "txt_check_password_breach": "检查泄露",
   "txt_password_not_found_in_breaches": "未在泄露密码库中发现",
-  "txt_password_security_check_failed": "无法完成泄露检查。"
+  "txt_password_security_check_failed": "无法完成泄露检查。",
+  "txt_master_password_too_short": "主密码必须至少包含 16 个字符",
+  "txt_master_password_too_predictable": "主密码过于可预测；请尝试使用口令短语或随机字符串",
+  "txt_master_password_common_fragment": "主密码包含常用片段",
+  "txt_master_password_low_variety": "主密码字符种类过少",
+  "txt_master_password_contains_identity": "主密码不应包含您的邮箱或姓名",
+  "txt_master_password_missing_classes": "主密码必须同时包含大写字母、小写字母、数字和特殊字符",
+  "txt_master_password_breached": "该主密码出现在已知数据泄露中，请换一个未泄露的强密码",
 });
 
 export default zhCN;

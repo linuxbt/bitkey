@@ -212,11 +212,11 @@ async function readRequestBody(request: Request): Promise<Record<string, unknown
 
 function masterPasswordPolicyResponse(): Record<string, unknown> {
   return {
-    minComplexity: 0,
-    minLength: 0,
-    requireUpper: false,
-    requireLower: false,
-    requireNumbers: false,
+    minComplexity: 4,
+    minLength: 16,
+    requireUpper: true,
+    requireLower: true,
+    requireNumbers: true,
     requireSpecial: false,
     enforceOnLogin: false,
     object: 'masterPasswordPolicy',
@@ -318,14 +318,17 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
   if (kdfErr) return errorResponse(kdfErr, 400);
 
   const userCount = await storage.getUserCount();
-  let setupHash = '';
   if (userCount === 0) {
-    const setupKey = typeof body.adminSetupKey === 'string' ? body.adminSetupKey.trim() : '';
-    if (/^[0-9a-f]{64}$/.test(setupKey)) setupHash = await hashApiKey(setupKey);
-    if (!setupHash || !await env.DB.prepare(
-      "SELECT 1 FROM config WHERE key = 'admin_setup_v1' AND json_extract(value, '$.hash') = ? AND json_extract(value, '$.expires') > unixepoch()"
-    ).bind(setupHash).first()) {
-      return errorResponse('A valid, unexpired ADMIN_SETUP_KEY is required for initial registration', 403);
+    if (await storage.isRegistered()) {
+      return errorResponse('Registration is disabled', 403);
+    }
+    const configuredKey = typeof env.ADMIN_SETUP_KEY === 'string' ? env.ADMIN_SETUP_KEY.trim() : '';
+    if (!configuredKey) {
+      return errorResponse('Initial registration is disabled until the deployer sets ADMIN_SETUP_KEY', 403);
+    }
+    const submittedKey = typeof body.adminSetupKey === 'string' ? body.adminSetupKey.trim() : '';
+    if (!submittedKey || !constantTimeEquals(await hashApiKey(submittedKey), await hashApiKey(configuredKey))) {
+      return errorResponse('A valid ADMIN_SETUP_KEY is required for initial registration', 403);
     }
   } else if (!isInviteEnabled()) {
     return errorResponse('Registration is disabled', 403);
@@ -368,7 +371,7 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
 
   if (userCount === 0) {
     user.role = 'admin';
-    const created = await storage.createFirstUser(user, setupHash);
+    const created = await storage.createFirstUser(user);
     if (!created) {
       return errorResponse('Registration is temporarily unavailable, retry once', 409);
     }

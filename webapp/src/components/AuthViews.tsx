@@ -255,7 +255,7 @@ export default function AuthViews(props: AuthViewsProps) {
             {initialSetup ? (
               <label className="field" key="setup">
                 <span>ADMIN_SETUP_KEY</span>
-                <input className="input" name="adminSetupKey" type="password" autoComplete="off" required pattern="[0-9a-f]{64}" maxLength={64} />
+                <input className="input" name="adminSetupKey" type="password" autoComplete="off" required maxLength={256} />
               </label>
             ) : !__BITKEY_ENABLE_INVITES__ ? (
               <label className="field">

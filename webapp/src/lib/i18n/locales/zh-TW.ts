@@ -1557,6 +1557,13 @@ const zhTW: Record<string, string> = {
   "txt_password_security_check_failed": "無法完成外洩檢查。",
   "txt_create_subfolder": "建立子資料夾",
   "txt_nested_folder_help": "使用 / 建立多層目錄，例如 工作/郵件。請先建立父資料夾。重新命名資料夾不會同時重新命名其子資料夾。",
+  "txt_master_password_too_short": "主密碼必須至少包含 16 個字符",
+  "txt_master_password_too_predictable": "主密碼過於可預測；請嘗試使用口令短語或隨機字符串",
+  "txt_master_password_common_fragment": "主密碼包含常用片段",
+  "txt_master_password_low_variety": "主密碼字符種類過少",
+  "txt_master_password_contains_identity": "主密碼不應包含您的郵箱或姓名",
+  "txt_master_password_missing_classes": "主密碼必須同時包含大寫字母、小寫字母、數字與特殊符號",
+  "txt_master_password_breached": "該主密碼出現在已知資料外洩中，請更換未外洩的強密碼",
 };
 
 export default zhTW;

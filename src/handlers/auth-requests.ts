@@ -147,17 +147,27 @@ async function enforceAuthRequestCreateRateLimit(
 
   const rateLimit = new RateLimitService(env.DB);
   const limit = LIMITS.rateLimit.authRequestRequestsPerMinute;
-  const encodedEmail = encodeURIComponent(email || 'missing');
-  const encodedDevice = encodeURIComponent(deviceIdentifier || 'missing');
-  const budgets = await Promise.all([
-    rateLimit.consumeStrictBudget(`auth-request:ip:${clientIdentifier}`, limit),
-    rateLimit.consumeStrictBudgetWithWindow(`auth-request:email:${encodedEmail}`, limit, 10 * 60),
-    rateLimit.consumeStrictBudget(`auth-request:device:${encodedDevice}`, limit),
-  ]);
-  const blocked = budgets.find((budget) => !budget.allowed);
-  if (!blocked) return null;
+  const ipBudget = await rateLimit.consumeStrictBudget(`auth-request:ip:${clientIdentifier}`, limit);
+  if (!ipBudget.allowed) return tooManyAuthRequests(ipBudget.retryAfterSeconds);
+  const emailBudget = await rateLimit.consumeStrictBudgetWithWindow(
+    `auth-request:email:${encodeURIComponent(email || 'missing')}`,
+    limit,
+    10 * 60
+  );
+  if (!emailBudget.allowed) return tooManyAuthRequests(emailBudget.retryAfterSeconds);
+  const deviceBudget = await rateLimit.consumeStrictBudget(
+    `auth-request:device:${encodeURIComponent(deviceIdentifier || 'missing')}`,
+    limit
+  );
+  if (!deviceBudget.allowed) return tooManyAuthRequests(deviceBudget.retryAfterSeconds);
 
-  return errorResponse('Too many authentication requests. Try again later.', 429);
+  return null;
+}
+
+function tooManyAuthRequests(retryAfterSeconds?: number): Response {
+  const response = errorResponse('Too many authentication requests. Try again later.', 429);
+  if (retryAfterSeconds) response.headers.set('Retry-After', String(retryAfterSeconds));
+  return response;
 }
 
 function readBodyValue(body: Record<string, any>, names: string[]): unknown {
@@ -199,23 +209,30 @@ export async function handleCreateAuthRequest(request: Request, env: Env): Promi
   if (!isSupportedAuthRequestType(type) || type === AUTH_REQUEST_TYPE_ADMIN_APPROVAL) {
     return errorResponse('Invalid auth request type.', 400);
   }
-  // Reserve before looking up the account or sending notifications, including concurrent retries.
+  // Reserve pair budget (email+device combo) before looking up account, before global budget below.
   const limiter = new RateLimitService(env.DB);
   const pair = `auth-request:pair:${encodeURIComponent(email)}:${encodeURIComponent(deviceInfo.deviceIdentifier)}`;
   const duplicate = await limiter.consumeStrictBudget(pair, 1);
-  const budget = duplicate.allowed
-    ? await limiter.consumeStrictBudget('auth-request:global', LIMITS.rateLimit.authRequestGlobalPerMinute)
-    : duplicate;
-  if (!budget.allowed) {
+  if (!duplicate.allowed) {
     const response = errorResponse('Too many authentication requests. Try again later.', 429);
-    response.headers.set('Retry-After', String(budget.retryAfterSeconds));
+    response.headers.set('Retry-After', String(duplicate.retryAfterSeconds));
     return response;
   }
-  if (budget.remaining === 0) console.warn('Anonymous approval request limit reached for this minute');
+
   const user = await storage.getUser(email);
   if (!user || user.status !== 'active') {
     return errorResponse('User or known device not found.', 400);
   }
+
+  // Global budget consumed only after confirmed valid account to prevent resource exhaustion
+  // by distributed anonymous requests against non-existent accounts.
+  const globalBudget = await limiter.consumeStrictBudget('auth-request:global', LIMITS.rateLimit.authRequestGlobalPerMinute);
+  if (!globalBudget.allowed) {
+    const response = errorResponse('Too many authentication requests. Try again later.', 429);
+    response.headers.set('Retry-After', String(globalBudget.retryAfterSeconds));
+    return response;
+  }
+  if (globalBudget.remaining === 0) console.warn('Anonymous approval request limit reached for this minute');
 
   await storage.pruneExpiredAuthRequests();
   const now = new Date().toISOString();

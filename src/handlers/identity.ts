@@ -256,11 +256,11 @@ function buildPreloginResponse(email: string): Record<string, unknown> {
 
 function masterPasswordPolicyResponse(): TokenResponse['MasterPasswordPolicy'] {
   return {
-    minComplexity: 0,
-    minLength: 0,
-    requireUpper: false,
-    requireLower: false,
-    requireNumbers: false,
+    minComplexity: 4,
+    minLength: 16,
+    requireUpper: true,
+    requireLower: true,
+    requireNumbers: true,
     requireSpecial: false,
     enforceOnLogin: false,
     Object: 'masterPasswordPolicy',

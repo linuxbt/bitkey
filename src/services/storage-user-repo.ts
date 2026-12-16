@@ -196,15 +196,13 @@ export async function setUserKeyId(db: D1Database, userId: string, userKeyId: st
   return (result.meta.changes ?? 0) > 0;
 }
 
-export async function createFirstUser(db: D1Database, safeBind: SafeBind, user: User, setupHash: string, secret?: string): Promise<boolean> {
+export async function createFirstUser(db: D1Database, safeBind: SafeBind, user: User, secret?: string): Promise<boolean> {
   const email = user.email.toLowerCase();
   const stmt = db.prepare(
     `INSERT INTO users(${USER_WRITE_COLUMNS.join(', ')}) ` +
     `SELECT ${USER_WRITE_COLUMNS.map(() => '?').join(', ')} ` +
     'WHERE NOT EXISTS (SELECT 1 FROM users LIMIT 1) ' +
-    "AND NOT EXISTS (SELECT 1 FROM config WHERE key = 'registered' AND value = 'true') " +
-    "AND EXISTS (SELECT 1 FROM config WHERE key = 'admin_setup_v1' " +
-    "AND json_extract(value, '$.hash') = ? AND json_extract(value, '$.expires') > unixepoch())"
+    "AND NOT EXISTS (SELECT 1 FROM config WHERE key = 'registered' AND value = 'true')"
   );
   const insert = safeBind(
     stmt,
@@ -235,16 +233,15 @@ export async function createFirstUser(db: D1Database, safeBind: SafeBind, user: 
     user.yubikeyNfc ? 1 : 0,
     user.apiKey,
     user.createdAt,
-    user.updatedAt,
-    setupHash
+    user.updatedAt
   );
 
-  // Recheck the current digest and expiry at insertion, then consume it in the same D1 batch.
+  // The insert is guarded by the empty-instance and unregistered checks; the
+  // registration flag is written in the same D1 batch so a redeploy can never
+  // reopen first-admin registration.
   const [result] = await db.batch([insert, db.prepare(
     "INSERT INTO config(key, value) SELECT 'registered', 'true' WHERE EXISTS (SELECT 1 FROM users WHERE id = ?) " +
     'ON CONFLICT(key) DO UPDATE SET value = excluded.value'
-  ).bind(user.id), db.prepare(
-    "DELETE FROM config WHERE key = 'admin_setup_v1' AND EXISTS (SELECT 1 FROM users WHERE id = ?)"
   ).bind(user.id)]);
   return (result.meta.changes ?? 0) > 0;
 }

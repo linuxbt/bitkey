@@ -54,7 +54,7 @@ export interface WebBootstrapResponse {
 }
 
 function isWebsiteIconProxyEnabled(env: Env): boolean {
-  return env.DISABLE_ICON_DOWNLOAD !== '1';
+  return env.DISABLE_ICON_DOWNLOAD === '0';
 }
 
 function isSameOriginWriteRequest(request: Request): boolean {
@@ -225,11 +225,13 @@ async function handleWebsiteIcon(env: Env, host: string, fallbackMode: 'default'
   const requestHeaders = { 'User-Agent': 'NodeWarden/1.0' };
   const upstreamSources: IconSource[] = [
     {
-      url: `https://favicon.im/zh/${encodedHost}?larger=true&throw-error-on-404=true`,
+          url: `https://favicon.im/${encodedHost}?larger=true&throw-error-on-404=true`,
       headers: requestHeaders,
     },
     {
       url: `https://icons.bitwarden.net/${encodedHost}/icon.png`,
+      // Third-party icon services can answer with their generic globe for an
+      // unknown host; that would disclose the queried domain for nothing.
       rejectImage: {
         byteLength: BITWARDEN_DEFAULT_GLOBE_ICON_BYTES,
         sha256: BITWARDEN_DEFAULT_GLOBE_ICON_SHA256,

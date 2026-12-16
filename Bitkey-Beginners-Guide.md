@@ -37,7 +37,7 @@ You need:
 1. A GitHub account.
 2. A Cloudflare account.
 3. A browser.
-4. A secure place to keep resource IDs, the server URL and the three permanent runtime secrets `JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY` and `BACKUP_ENCRYPTION_KEY`. The deployment script generates the temporary `ADMIN_SETUP_KEY`.
+4. A secure place to keep resource IDs, the server URL, the three permanent runtime secrets `JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY` and `BACKUP_ENCRYPTION_KEY`, and the one-time `ADMIN_SETUP_KEY` you choose for the first administrator.
 
 The default dashboard deployment does not require you to install Git or Node.js locally. Cloudflare installs dependencies during its build; do not upload `node_modules`.
 
@@ -120,7 +120,7 @@ This applies to both deployment methods. Leave both variables unset to keep pers
 |---|---|---|
 | `ENABLE_API_KEY` | `1` | Personal API key settings, creation, rotation and CLI sign-in with `client_credentials`. This sign-in method skips the separate two-step challenge. |
 | `ENABLE_SEND` | `1` | Text and file Sends, public links and Send sync. |
-| `ENABLE_INVITES` | `1` | Invite-code registration for additional users. Off by default; the first administrator is still created with `ADMIN_SETUP_KEY`. |
+| `ENABLE_INVITES` | `1` | Invite-code registration for additional users. Off by default; the first administrator is still created with the configured `ADMIN_SETUP_KEY`. |
 
 1. In **Workers & Pages > your Worker > Settings > Builds**, add the desired **build variables**. Enter each name and value separately. Worker runtime variables and secrets cannot turn on these features.
 2. Keep `npm run build` as the build command and `npm run deploy` as the deploy command. Save, then trigger a new production build and deployment. Direct `wrangler deploy` skips the project's Worker flag handling.
@@ -201,15 +201,26 @@ Under the Worker's **Settings → Variables and Secrets**, add the runtime varia
 
 **For greater privacy, choose `Secret`** so the Cloudflare dashboard hides the allowlist after you save it. Bitkey administrators with access to backup settings can still see configured backup addresses.
 
-#### Get the one-time `ADMIN_SETUP_KEY` from the deployment log
+#### Set your own one-time `ADMIN_SETUP_KEY`
 
-Set the production deploy command in Workers Builds to `npm run deploy`. The build token needs read and write access to the target D1 database. Running `npm run build` or `wrangler deploy` alone skips key issuance. Keep the production deploy command off preview branches.
+The first administrator proves deployment ownership with a key you choose yourself. Nothing is generated during the build, so deployment logs never contain it.
 
-Open **Builds > View build history** for your Worker. In the latest production deployment log, search for `ADMIN_SETUP_KEY=` and use the 64 hexadecimal characters after the equals sign. The key expires after **10 minutes**. Before registration, each successful deployment issues a new key and invalidates the previous one. Redeploy if you lose the key or it expires. No temporary Worker variable is needed.
+1. In a private terminal, generate a strong random value. On Windows PowerShell:
 
-**Anyone who can read the log while the key is valid can claim the first administrator account.** Restrict log access and keep screenshots private. The log may retain the expired value. To keep it out of cloud logs, run the first `npm run deploy` in a private interactive terminal and enable automatic deployments after registration.
+```powershell
+$bytes = New-Object byte[] 32
+$rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') }) } finally { $rng.Dispose() }
+```
 
-If the key is missing, check the deploy command, the D1 binding and whether setup is already complete. With Wrangler authenticated, run `node scripts/admin-setup.cjs` from a private terminal in the project directory to reissue a key for an uninitialized remote instance. For local development use `npm run setup:local` with local D1.
+With Node.js installed, the equivalent one-liner is `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`.
+
+2. Open **Workers & Pages > your Worker > Settings > Variables and Secrets**, add `ADMIN_SETUP_KEY`, paste the value and choose **Secret** so the dashboard hides it after saving. Deploy if prompted.
+3. Keep it private until you register. Anyone who knows the value before the first account exists can claim the first administrator account.
+
+There is no expiry and no reissue step: the value stays in the Worker configuration until you change or delete it. Registration itself is the one-time event. After the first administrator is created, the instance permanently marks setup complete in D1, so redeploying, restoring the variable or re-running the deploy command cannot reopen registration. You can delete `ADMIN_SETUP_KEY` from the Worker afterwards.
+
+If registration is already complete, the key is ignored. If you lost the value before registering, set a new `ADMIN_SETUP_KEY` under Variables and Secrets and deploy again.
 
 ### 5.2 Verify bindings
 
@@ -248,11 +259,11 @@ preview_urls = false
 
 ### 5.4 Register the administrator
 
-1. Open the HTTPS URL from section 5.3. If you just redeployed, use `ADMIN_SETUP_KEY` from the latest production deployment log. See section 5.1 to reissue an expired key.
-2. Open the registration form, enter your email and master password, then paste the key from the deployment log into `ADMIN_SETUP_KEY` and submit the form.
+1. Open the HTTPS URL from section 5.3.
+2. Open the registration form, enter your email and master password, then paste the `ADMIN_SETUP_KEY` value you configured into its field and submit the form.
 3. Sign in, create a test vault entry, save it and open it again.
 
-Before setup, only static assets, bootstrap data, registration and CORS preflight are available. Other API calls return 403. D1 stores only a digest and expiry. A successful registration creates the administrator, removes the digest and marks setup complete in one transaction. Later deployments issue no new key. Additional users need invitations.
+Before setup, only static assets, bootstrap data, registration and CORS preflight are available. Other API calls return 403. A successful registration creates the administrator and marks setup complete in one D1 transaction. The lock is permanent even after every user is deleted, and later deployments never reopen it. Additional users need invitations.
 
 Your master password unlocks the vault. It is separate from all three server secrets; remember it and keep recovery information securely.
 

@@ -39,7 +39,7 @@
 
 ### 2.1 security audit fixes - 2026-12-15
 
-**Personal API keys and Send now default to off.** Enable either feature with a [build variable](#optional-build-features) and redeploy. The one-time `ADMIN_SETUP_KEY` for the first administrator now expires after **10 minutes**.
+**Personal API keys, Send and third-party website icon lookups now default to off.** Enable each with a [build variable](#optional-build-features) and redeploy. The first administrator now registers with an `ADMIN_SETUP_KEY` you configure yourself as a Worker variable, instead of a key printed to the deployment log.
 
 **Before deploying with WebDAV or S3**, configure an independent `BACKUP_SETTINGS_ENCRYPTION_KEY` and set `BACKUP_ALLOWED_HOSTS`. Keep the original `JWT_SECRET` until you verify the settings migration and test a restore. Follow the [remote backup upgrade steps](#security-upgrade-and-backup-compatibility).
 
@@ -50,7 +50,11 @@
 - **V-05** JWT checks cover issuer, audience, purpose, issue time and lifetime. Clients may need to refresh sessions or sign in again. Regenerate temporary upload and download links.
 - **V-06** Opening backup settings as an administrator migrates v2 connection settings to v3 using an independent key. Backup archives still use the original `BACKUP_ENCRYPTION_KEY`.
 - **V-07** Both Wrangler configurations now set `compatibility_date` to `2026-07-01`.
-- **Anonymous login approval requests** are limited to 60 per instance and one per email and device pair in each fixed one-minute window.
+- **Anonymous login approval requests** are limited to 60 per instance and one per email and device pair in each fixed one-minute window. The instance-wide budget is consumed only after the target account is confirmed valid, so requests for nonexistent accounts cannot exhaust it.
+- **Remote backup destinations** are resolved before each transfer and rejected if the hostname points at a private, loopback, link-local or metadata address, so a DNS change cannot bypass the allowlist.
+- **Master password policy** The web vault now requires at least 16 characters with upper case, lower case, numbers and a special character when registering or changing the master password. Common and predictable passwords (for example `Admin...` or `123456...`) are rejected. Registration and password changes also check against the public Pwned Passwords k-anonymity range API (only the first 5 hex digits of a SHA-1 leave the browser) and refuse passwords known to have leaked. All checks run in the browser; the plaintext password is never sent to the server.
+- **Website icon lookups** are off by default. Set `DISABLE_ICON_DOWNLOAD=0` only if you accept sending vault website domains to third-party icon services.
+- **CSV exports** now neutralize formula-triggering cells (leading `=`, `+`, `-`, `@`, tab, CR) instead of only warning, so opening an export in a spreadsheet cannot execute injected formulas.
 
 **Local verification** passed all 230 tests, frontend and backend TypeScript checks and validation for 11 languages. We checked the web and Worker builds with each feature enabled separately, both enabled, both unset and invalid values. Switching Send on or off forces a fresh sync on the next connection while keeping cached vault items available offline. Migration checks used local D1 test data. Administrators still need to verify production D1 migration and test a remote backup restore after deployment.
 
@@ -93,8 +97,7 @@ The Chrome and Firefox extension and CLI tests predate the removal of the public
 
 - The web vault uses XAES-256-GCM for items, folders, attachments, Sends and account private keys. All account master keys use Argon2id with 6 iterations, 32 MiB and parallelism 4.
 - The master key wraps the user key with AES-256-CBC and HMAC-SHA256. PBKDF2 remains in login verification, Send passwords and external encrypted files. Some public-key operations still depend on RSA. The system does not provide end-to-end post-quantum security.
-- Run `npm run deploy` and find `ADMIN_SETUP_KEY=` in the private deployment log. Use the 64 hexadecimal characters after the equals sign within 10 minutes. Redeploying before registration replaces the key. No temporary Worker variable is needed.
-- **Restrict access to deployment logs.** Anyone who can read the key while valid can claim the first administrator account. D1 stores only the digest and expiry. First registration consumes the key and permanently marks setup complete in one transaction. Subsequent deployments issue no new key. See the [beginner guide](./Bitkey-Beginners-Guide.md).
+- Configure the `ADMIN_SETUP_KEY` Worker variable (or Secret) in Cloudflare before the first registration. Generate a strong random string (64 hex characters recommended) and set it once. The first administrator must submit this exact value when registering. After the first account exists, registration locks permanently: redeploying or changing the variable never reopens it. See the [beginner guide](./Bitkey-Beginners-Guide.md).
 
 ### 1.0 - 2026-12-13
 
@@ -105,7 +108,7 @@ Bitkey's first named release consolidates the security audit fixes and deploymen
 | Concurrent rate limits | Reserve verification budgets atomically before checking credentials, refund only the successful request's reservation, and apply budgets to token and signed public upload/download routes. Anonymous 2FA recovery cannot consume an authenticated user's sensitive-operation budget. |
 | Trusted client IP | Remove `X-Real-IP` / `X-Forwarded-For` fallbacks. Production rate limits use only `CF-Connecting-IP`; a forged `Host` header cannot enable the local development fallback. |
 | Account secrets and API keys | Encrypt stored TOTP secrets and recovery codes with an independent account key. Migrate old credentials; store API keys as hashes, show new keys once, and distinguish creation from rotation. Password/related 2FA changes and bans invalidate keys; rotation also revokes sessions. |
-| First administrator setup | Require an independent `ADMIN_SETUP_KEY` and permanently record setup in D1. Starting with 2.0, Bitkey issues and consumes this key automatically. |
+| First administrator setup | Require a deployer-configured `ADMIN_SETUP_KEY` Worker variable and permanently record setup in D1. The key is never printed to deployment logs. |
 | Session invalidation | Read user and device security state from D1 when authorizing each access token, removing the per-isolate stale-state window. |
 | Signed tokens and refresh sessions | Require HS256/JWT headers and a finite, unexpired numeric expiration. Reject legacy refresh records missing security/device stamps or an absolute deadline. Rotate every refresh token atomically; replay of a spent token after the concurrent-request grace period revokes that login's token family. |
 | Login requests | Require fresh master-password proof for approval, hash access codes at rest, and enforce a single successful redemption. Add an email budget of 5 requests per 10-minute fixed window across IP addresses and device IDs to reduce approval spam. |
@@ -189,7 +192,7 @@ This describes the upstream code integrated into this branch and the current imp
 ### Remaining constraints
 
 - Third-party clients that require a successful public device lookup may fail to sign in. Test the client version you plan to deploy.
-- The first account in an empty database requires a separate temporary `ADMIN_SETUP_KEY`. Setup is permanently marked in D1; later accounts need invitations.
+- The first account in an empty database requires the deployer-configured `ADMIN_SETUP_KEY` Worker variable. Setup is permanently marked in D1; later accounts need invitations.
 - Refresh tokens rotate on each refresh. Reusing a spent token during the 10-second concurrency grace period returns a retryable error; later replay revokes only that login's token family.
 - Unconverted legacy Send records retain the old storage risk until migration completes. Previously leaked or downloaded backups cannot be retroactively protected.
 - D1-backed limits add writes and latency; monitor quotas. KV and R2 have platform limits, and switching storage does not automatically migrate existing files.
@@ -231,7 +234,7 @@ These features are **off by default**. In Cloudflare Workers Builds, open **Sett
 |---|---|
 | `ENABLE_API_KEY=1` | The web vault hides personal API key settings. Creation and rotation are unavailable, and `client_credentials` sign-in is rejected even for existing keys. |
 | `ENABLE_SEND=1` | The Send page, public links and file transfers are unavailable. `/api/sends` and its subpaths return 404, `send_access` is rejected and `/api/sync` returns `sends: []`. Regular vault attachments still work. |
-| `ENABLE_INVITES=1` | Invite-code registration and the admin invite panel are unavailable. `/api/admin/invites` and its subpaths return 404 and registration returns 403. The first administrator can still be created with `ADMIN_SETUP_KEY`. |
+| `ENABLE_INVITES=1` | Invite-code registration and the admin invite panel are unavailable. `/api/admin/invites` and its subpaths return 404 and registration returns 403. The first administrator is still created with the configured `ADMIN_SETUP_KEY`. |
 
 Only the exact value `1` enables a feature. For local deployments, set the chosen variables in the shell running `npm run deploy`. Direct `wrangler deploy` skips the project's Worker flag handling. To turn a feature off, remove its variable or set it to `0` and rebuild and deploy. Disabling a feature does not delete stored keys or Sends, revoke active sessions or erase downloaded copies. Still-valid keys and links can work again after re-enabling. See the [beginner guide](./Bitkey-Beginners-Guide.md#44-optional-build-features).
 
@@ -336,7 +339,7 @@ Android, iOS and desktop apps still need testing. Two-way edits, autofill, offli
 4. Set **build command** to `npm run build` and **deploy command** to `npm run deploy`
    - KV is the default; `npm run deploy:kv` is an equivalent command. See the beginner guide for R2 setup.
 5. Configure the three permanent Secrets below. Follow [Worker URLs](#worker-urls) to add a custom domain or enable `workers.dev`.
-6. Open the active HTTPS URL and register using `ADMIN_SETUP_KEY=` from the latest production deployment log. The key expires 10 minutes after issuance. Run `npm run deploy` again if it expires.
+6. Open the active HTTPS URL and register using the `ADMIN_SETUP_KEY` you configured as a Worker variable. The key is never shown in deployment logs.
 
 - If the site reports a missing `JWT_SECRET`, add it as a **Secret** in Workers settings. In production use a random string of at least 32 characters; do not use temporary or example values.
 - Before using 2.0, also configure independent `ACCOUNT_ENCRYPTION_KEY` and `BACKUP_ENCRYPTION_KEY` Secrets as described in the [beginner guide](./Bitkey-Beginners-Guide.md#5-configure-runtime-secrets-and-sign-in).

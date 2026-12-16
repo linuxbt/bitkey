@@ -879,12 +879,9 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           setExportAuthPassword('');
         }}
       >
-        {exportFormat === 'bitwarden_csv' && <>
+        {exportFormat === 'bitwarden_csv' && (
           <p className="backup-inline-note">{t('txt_csv_formula_warning')}</p>
-          <label className="field">
-            <span><input type="checkbox" checked={allowCsvFormulas} onChange={event => setAllowCsvFormulas(event.currentTarget.checked)} /> {t('txt_csv_formula_ack')}</span>
-          </label>
-        </>}
+        )}
         <label className="field">
           <span>{t('txt_master_password')}</span>
           <input

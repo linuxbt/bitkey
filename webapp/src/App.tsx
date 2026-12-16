@@ -70,6 +70,7 @@ import { APP_NOTIFY_EVENT, type AppNotifyDetail } from '@/lib/app-notify';
 import { dispatchBackupProgress, type BackupProgressDetail } from '@/lib/backup-restore-progress';
 import { clearOfflineUnlockRecord } from '@/lib/offline-auth';
 import { clearPasswordSecurityCache } from '@/lib/password-security-cache';
+import { validateMasterPasswordBreached, validateMasterPasswordStrength } from '@/lib/password-security';
 import { decryptSends, decryptVaultCore } from '@/lib/vault-decrypt';
 import { decryptSendsInWorker, decryptVaultCoreInWorker } from '@/lib/vault-worker';
 import {
@@ -800,8 +801,17 @@ export default function App() {
       pushToast('error', t('txt_please_input_email_and_password'));
       return;
     }
-    if (registerValues.password.length < 12) {
-      pushToast('error', t('txt_master_password_must_be_at_least_12_chars'));
+    const passwordIssue = validateMasterPasswordStrength(
+      registerValues.password,
+      `${registerValues.email} ${registerValues.name}`
+    );
+    if (passwordIssue) {
+      pushToast('error', t(passwordIssue));
+      return;
+    }
+    const breachIssue = await validateMasterPasswordBreached(registerValues.password);
+    if (breachIssue) {
+      pushToast('error', t(breachIssue));
       return;
     }
     if (registerValues.password !== registerValues.password2) {

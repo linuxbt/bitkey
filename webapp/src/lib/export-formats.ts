@@ -87,7 +87,12 @@ function csvText(value: unknown): string {
 }
 
 function escapeCsvCell(value: unknown): string {
-  const text = csvText(value);
+  let text = csvText(value);
+  // Neutralize spreadsheet formulas (= + - @ and full-width variants) by
+  // prefixing a tab, so opening the CSV cannot execute attacker-controlled cells.
+  if (/^[\s\p{Cc}\p{Cf}]*[=+\-@＝＋－＠]/u.test(text)) {
+    text = `\t${text}`;
+  }
   if (!/[",\r\n]/.test(text)) return text;
   return `"${text.replace(/"/g, '""')}"`;
 }
@@ -579,11 +584,8 @@ export function hasBitwardenCsvFormulaRisk(bitwardenJsonDoc: Record<string, unkn
   );
 }
 
-export function buildBitwardenCsvString(bitwardenJsonDoc: Record<string, unknown>, allowFormulas = false): string {
+export function buildBitwardenCsvString(bitwardenJsonDoc: Record<string, unknown>): string {
   const rows = buildBitwardenCsvRows(bitwardenJsonDoc);
-  if (!allowFormulas && rows.some(row => row.some(cell => /^[\s\p{Cc}\p{Cf}]*[=+\-@＝＋－＠]/u.test(cell)))) {
-    throw new Error('CSV formula risk requires explicit confirmation');
-  }
   return `\uFEFF${buildCsvString(rows)}`;
 }
 

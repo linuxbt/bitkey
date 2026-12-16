@@ -1556,7 +1556,14 @@ const ja: Record<string, string> = {
   "txt_open_vault": "保管庫を開く",
   "txt_check_password_breach": "漏洩をチェック",
   "txt_password_not_found_in_breaches": "漏洩データベースには見つかりませんでした",
-  "txt_password_security_check_failed": "漏洩チェックを完了できませんでした。"
+  "txt_password_security_check_failed": "漏洩チェックを完了できませんでした。",
+  "txt_master_password_too_short": "マスターパスワードは16文字以上である必要があります",
+  "txt_master_password_too_predictable": "マスターパスワードが予測しやすすぎます。パスフレーズまたはランダムな文字列を試してください",
+  "txt_master_password_common_fragment": "マスターパスワードに一般的な文字列が含まれています",
+  "txt_master_password_low_variety": "マスターパスワードの文字種が少なすぎます",
+  "txt_master_password_contains_identity": "マスターパスワードにメールアドレスや氏名を含めないでください",
+  "txt_master_password_missing_classes": "マスターパスワードには大文字、小文字、数字、特殊文字をすべて含めてください",
+  "txt_master_password_breached": "このマスターパスワードは既知の情報漏洩に含まれています。漏洩していない強力なパスワードを選んでください",
 };
 
 export default ja;

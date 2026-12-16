@@ -1480,6 +1480,13 @@ Object.assign(it, {
 
 Object.assign(it, { "txt_password_security_last_checked": "Ultimo controllo: {value}" });
 Object.assign(it, { "txt_no_password_risks_in_filter": "Nessun rischio password in questa categoria" });
-Object.assign(it, { "txt_password_security_show_all": "Show all", "txt_password_security_hide_all": "Hide all", "txt_password_security_jump": "Go to item", "txt_password_security_exposed_short": "Exposed {count} times", "txt_password_security_weak_short": "Weak password", "txt_password_security_reused_short": "Reused" });
+Object.assign(it, { "txt_password_security_show_all": "Show all", "txt_password_security_hide_all": "Hide all", "txt_password_security_jump": "Go to item", "txt_password_security_exposed_short": "Exposed {count} times", "txt_password_security_weak_short": "Weak password", "txt_password_security_reused_short": "Reused","txt_master_password_too_short": "La password master deve contenere almeno 16 caratteri",
+  "txt_master_password_too_predictable": "La password master è troppo prevedibile; provare una passphrase o una stringa casuale",
+  "txt_master_password_common_fragment": "La password master contiene un frammento di uso comune",
+  "txt_master_password_low_variety": "La password master ha troppa poca varietà di caratteri",
+  "txt_master_password_contains_identity": "La password master non deve contenere la vostra email o il vostro nome",
+  "txt_master_password_missing_classes": "La password master deve includere lettere maiuscole, minuscole, numeri e un carattere speciale",
+  "txt_master_password_breached": "Questa password master appare in una violazione di dati nota. Scegli una password sicura non compromessa",
+});
 
 export default it;

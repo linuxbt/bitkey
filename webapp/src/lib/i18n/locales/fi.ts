@@ -1480,6 +1480,13 @@ Object.assign(fi, {
 
 Object.assign(fi, { "txt_password_security_last_checked": "Tarkistettu viimeksi: {value}" });
 Object.assign(fi, { "txt_no_password_risks_in_filter": "Tässä luokassa ei ole salasanojen riskejä" });
-Object.assign(fi, { "txt_password_security_show_all": "Show all", "txt_password_security_hide_all": "Hide all", "txt_password_security_jump": "Go to item", "txt_password_security_exposed_short": "Exposed {count} times", "txt_password_security_weak_short": "Weak password", "txt_password_security_reused_short": "Reused" });
+Object.assign(fi, { "txt_password_security_show_all": "Show all", "txt_password_security_hide_all": "Hide all", "txt_password_security_jump": "Go to item", "txt_password_security_exposed_short": "Exposed {count} times", "txt_password_security_weak_short": "Weak password", "txt_password_security_reused_short": "Reused","txt_master_password_too_short": "Salasanan on oltava vähintään 16 merkkiä pitkä",
+  "txt_master_password_too_predictable": "Salasana on liian ennustettava; kokeile salasanalausetta tai satunnaista merkkijonoa",
+  "txt_master_password_common_fragment": "Salasana sisältää yleisesti käytetyn osan",
+  "txt_master_password_low_variety": "Salasanassa on liian vähän merkkinyvaihtelu",
+  "txt_master_password_contains_identity": "Salasana ei saa sisältää sähköpostiosoitettasi tai nimeäsi",
+  "txt_master_password_missing_classes": "Salasanan on sisällettävä isoja ja pieniä kirjaimia, numeroita ja erikoismerkkejä",
+  "txt_master_password_breached": "Tämä pääasanasana on tullut tunnetussa tietovuodossa vastaan. Valitse vahva, vuotamaton salasana",
+});
 
 export default fi;

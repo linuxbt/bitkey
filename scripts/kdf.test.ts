@@ -13,7 +13,6 @@ import { base64ToBytes, bytesToBase64, calcTotpNow, createXaesKey, decryptBw, de
 import { buildBitwardenCsvString, buildPasswordProtectedBitwardenJsonString, hasBitwardenCsvFormulaRisk } from '../webapp/src/lib/export-formats';
 import { decryptPasswordProtectedExport } from '../webapp/src/components/ImportPage';
 import { handleRegister } from '../src/handlers/accounts';
-import { issueSetupKey } from './admin-setup.cjs';
 import { handleAuthenticatedRoute } from '../src/router-authenticated';
 import { handlePrelogin, handleRevocation, handleToken } from '../src/handlers/identity';
 import { applyCors } from '../src/utils/response';
@@ -140,7 +139,7 @@ async function fixture(ctx: TestContext) {
   };
   await ensureStorageSchema(db);
   sqlite.exec('CREATE TABLE IF NOT EXISTS rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)');
-  const env = { DB: db, JWT_SECRET: 'kdf-regression-test-secret-with-more-than-32-chars' } as Env;
+  const env = { DB: db, JWT_SECRET: 'kdf-regression-test-secret-with-more-than-32-chars', ADMIN_SETUP_KEY: 'kdf-test-setup-key' } as Env;
   const storage = new StorageService(db);
   const auth = new AuthService(env);
   const derived = await deriveLoginHashLocally(email, password, argon);
@@ -271,7 +270,7 @@ test('web two-factor verification without consent issues no trust and old trust 
 async function registerAdmin(ctx: TestContext) {
   const f = await fixture(ctx);
   await f.storage.deleteUserById(f.user.id);
-  const adminSetupKey = issueSetupKey((sql: string) => f.sqlite.prepare(sql).all());
+  const adminSetupKey = f.env.ADMIN_SETUP_KEY;
   const registered = await registerAccount({ email, name: 'Admin', password, fallbackIterations: 6, adminSetupKey });
   assert.deepEqual(registered, { ok: true });
   const user = (await f.storage.getUser(email))!;
@@ -483,11 +482,14 @@ test('custom Argon2id parameters are rejected even above the old minimum', async
   assert.equal((await f.storage.getUser(email))!.kdfMemory, 64);
 });
 
-test('CSV export blocks formula-like vault cells until explicitly acknowledged without changing values', () => {
+test('CSV export always neutralizes formula-like vault cells while preserving their text', () => {
   const doc = { items: [{ type: 1, name: 'Safe title', login: { username: 'user', password: '\t =1+1' } }] };
   assert.equal(hasBitwardenCsvFormulaRisk(doc), true);
-  assert.throws(() => buildBitwardenCsvString(doc), /explicit confirmation/);
-  const csv = buildBitwardenCsvString(doc, true);
-  assert.match(csv, /\t =1\+1/);
+  const csv = buildBitwardenCsvString(doc);
+  // A tab prefix prevents spreadsheet formula execution; the original text stays intact.
+  assert.match(csv, /\t\t =1\+1/);
+  // No cell may start directly with a formula character after an optional quote.
+  assert.ok(!csv.split('\r\n').some((line) =>
+    line.split(',').some((cell) => /^"?[=+\-@＝＋－＠]/u.test(cell))))
   assert.equal(hasBitwardenCsvFormulaRisk({ items: [{ type: 1, name: 'Safe title', login: { password: 'plain-value' } }] }), false);
 });

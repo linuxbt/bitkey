@@ -125,14 +125,27 @@ test('icon proxy rejects private hosts and never follows upstream redirects', as
     const request = new Request(`https://vault.test/icons/${encodeURIComponent(host)}/icon.png?fallback=404`);
     return handlePublicRoute(request, {} as Env, new URL(request.url).pathname, 'GET', async () => null);
   };
+  const iconEnv = { DISABLE_ICON_DOWNLOAD: '0' } as Env;
   for (const host of ['127.0.0.1', '169.254.169.254', 'localhost', 'internal.local']) await icon(host);
   assert.equal(calls.length, 0);
-  const rejected = await icon('example.com');
+  const rejected = await handlePublicRoute(
+    new Request('https://vault.test/icons/example.com/icon.png?fallback=404'),
+    iconEnv,
+    '/icons/example.com/icon.png',
+    'GET',
+    async () => null
+  );
   assert.equal(rejected?.status, 404);
   assert.ok(calls.length > 0);
   assert.ok(calls.every(call => call.redirect === 'manual'));
   redirect = false;
-  assert.equal((await icon('example.com'))?.headers.get('Content-Type'), 'image/png');
+  assert.equal((await handlePublicRoute(
+    new Request('https://vault.test/icons/example.com/icon.png'),
+    iconEnv,
+    '/icons/example.com/icon.png',
+    'GET',
+    async () => null
+  ))?.headers.get('Content-Type'), 'image/png');
   const disabledRequest = new Request('https://vault.test/icons/example.com/icon.png');
   const previousCalls = calls.length;
   assert.equal((await handlePublicRoute(disabledRequest, { DISABLE_ICON_DOWNLOAD: '1' } as Env, '/icons/example.com/icon.png', 'GET', async () => null))?.status, 200);

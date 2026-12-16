@@ -21,6 +21,9 @@ export interface Env {
   BACKUP_SETTINGS_ENCRYPTION_KEY?: string;
   BACKUP_ALLOWED_HOSTS?: string;
   ACCOUNT_ENCRYPTION_KEY?: string;
+  // Deployer-chosen secret required once, for the very first admin account.
+  // Registration locks permanently afterwards; redeploying does not reopen it.
+  ADMIN_SETUP_KEY?: string;
   WEBAUTHN_RP_ID?: string;
   WEBAUTHN_RP_NAME?: string;
   WEBAUTHN_ALLOWED_ORIGINS?: string;

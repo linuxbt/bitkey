@@ -38,7 +38,7 @@ KV 和 R2 都不是无限免费。KV 免费计划目前有每天 100,000 次读�
 1. 一个 GitHub 账号。
 2. 一个 Cloudflare 账号。
 3. 一个浏览器。
-4. 一份用于保存部署信息的安全记录，记录 Worker 名称、资源 ID、网址，以及三个长期使用的密钥 `JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_ENCRYPTION_KEY`。首次注册的 `ADMIN_SETUP_KEY` 由部署脚本生成。
+4. 一份用于保存部署信息的安全记录，记录 Worker 名称、资源 ID、网址，三个长期使用的密钥 `JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_ENCRYPTION_KEY`，以及您为首次注册自行设定的一次性 `ADMIN_SETUP_KEY`。
 
 默认 KV 路线主要在网页操作，不需要先安装 Git、Node.js，也不用上传 node_modules。
 
@@ -131,7 +131,7 @@ Cloudflare 项目名应与 Wrangler 配置里的 name 一致。若改 Worker 名
 |---|---|---|
 | `ENABLE_API_KEY` | `1` | 个人 API key 设置、创建、轮换和 CLI 的 `client_credentials` 登录。此登录方式无需单独输入两步验证码。 |
 | `ENABLE_SEND` | `1` | 文本和文件 Send、公开分享链接、Send 同步。 |
-| `ENABLE_INVITES` | `1` | 邀请码注册。默认关闭；首位管理员仍可通过 `ADMIN_SETUP_KEY` 创建。 |
+| `ENABLE_INVITES` | `1` | 邀请码注册。默认关闭；首位管理员仍通过预配置的 `ADMIN_SETUP_KEY` 创建。 |
 
 1. 打开 **Workers & Pages → 你的 Worker → Settings → Builds**，按需添加**构建变量**，名称和值分开填写。仅在 Worker 运行时的 Variables and Secrets 中添加同名变量不会生效。
 2. 构建命令保持 `npm run build`，部署命令保持 `npm run deploy`。保存后，触发一次新的生产构建和部署。直接运行 `wrangler deploy` 会跳过项目的 Worker 开关处理。
@@ -208,15 +208,26 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
 
 开启后，跨设备登录审批停用，服务端停止接收和下发旧 RSA Passkey 解锁字段。新版网页新建或重新启用的直接解锁只写入 PRF/XAES 封装。开关本身不会删除已有封装或改写历史备份。账户密钥和便携式备份设置恢复仍使用 RSA。要恢复兼容模式，将值改为 `0` 并部署。切回兼容模式不会给仅有 XAES 封装的凭据自动补建 RSA 字段。
 
-#### 从部署日志取得一次性 `ADMIN_SETUP_KEY`
+#### 自行设置一次性 `ADMIN_SETUP_KEY`
 
-在 Cloudflare 的 Workers Builds 中，将生产分支的部署命令设为 `npm run deploy`。构建令牌需要能读写目标 D1。`npm run build` 只构建网页，直接运行 `wrangler deploy` 也会跳过密钥签发。不要给预览分支配置生产部署命令。
+首位管理员通过您自己设定的密钥证明部署者身份。构建过程不再生成任何密钥，因此部署日志中永远不会出现它。
 
-打开该 Worker 的 **Builds → View build history**，选择刚完成的生产部署，在日志末尾搜索 `ADMIN_SETUP_KEY=`。复制等号后面的 64 个十六进制字符。首次注册前，每次成功执行部署脚本都会签发新密钥，上一把立即失效。有效期为 **10 分钟**，过期或丢失时重新执行部署。无需在 Worker 变量中添加或删除这个值。
+1. 在私有终端生成强随机值。Windows PowerShell：
 
-**能查看部署日志的人在有效期内可以抢先成为管理员。** 请限制日志访问，避免转发日志或截图。注册成功后历史日志可能仍保留原文，密钥已失效。若不希望将密钥写入云端日志，可在自己的私有交互式终端执行 `npm run deploy` 完成首次部署，再启用自动部署。
+```powershell
+$bytes = New-Object byte[] 32
+$rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') }) } finally { $rng.Dispose() }
+```
 
-如已配置三个长期密钥但找不到初始化密钥，确认部署命令、D1 绑定、数据库是否已有账户或初始化标记。已登录 Wrangler 的部署者也可在项目目录的私有终端执行 `node scripts/admin-setup.cjs` 为未初始化的远端实例重新签发。本地开发用 `npm run setup:local`，只操作本地 D1。
+已安装 Node.js 时也可执行 `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`。
+
+2. 打开 **Workers & Pages → 您的 Worker → Settings → Variables and Secrets**，添加 `ADMIN_SETUP_KEY`，粘贴该值，类型选择 **Secret**，保存后控制台将不再显示明文。如提示部署，请重新部署。
+3. 注册前请严格保密。在首个账户存在之前，知道该值的人都能抢先注册管理员。
+
+该密钥没有有效期，也不需要重新签发。首次注册成功后，实例会在 D1 中永久记录初始化完成，重新部署、恢复变量或再次执行部署命令都不会重新开启注册。注册完成后可以从 Worker 中删除 `ADMIN_SETUP_KEY`。
+
+如果实例已完成初始化，该密钥会被忽略。如果在注册前丢失了值，在 Variables and Secrets 中设置新的 `ADMIN_SETUP_KEY` 并重新部署即可。
 
 ### 5.2 检查绑定
 
@@ -255,12 +266,12 @@ preview_urls = false
 
 ### 5.4 注册管理员
 
-1. 使用第 5.3 节确认的 HTTPS 地址。若刚重新部署，请使用最新生产部署日志中的 `ADMIN_SETUP_KEY`。密钥过期后可按第 5.1 节重新签发。
+1. 使用第 5.3 节确认的 HTTPS 地址。
 2. 打开网址，选择注册。
-3. 填写邮箱和主密码，在 `ADMIN_SETUP_KEY` 输入框中粘贴第 5.1 节日志中的临时密钥，完成注册。
+3. 填写邮箱和主密码，在 `ADMIN_SETUP_KEY` 输入框中粘贴您在第 5.1 节配置的密钥，完成注册。
 4. 登录后确认可以创建、保存、再次打开一个测试条目。
 
-首次注册前，网页静态资源、初始化信息、注册入口及跨域预检可用，其余 API 返回 403。D1 只保存临时密钥摘要与过期时间。首次注册成功时，系统同时创建管理员、删除摘要并写入永久初始化标记。之后部署不会再签发密钥，后续用户需要邀请码。
+首次注册前，网页静态资源、初始化信息、注册入口及跨域预检可用，其余 API 返回 403。首次注册成功时，系统在同一个 D1 事务中创建管理员并写入永久初始化标记。即使之后删除了所有用户，该锁定也不会解除，重新部署同样不会重新开启。后续用户需要邀请码。
 
 主密码用于解密保险库，请自己牢记。不要把“服务器密钥 JWT_SECRET”和“账户主密码”当成同一个东西。
 
@@ -512,7 +523,7 @@ id = "替换为你现有KV命名空间的真实ID"
 
 ### 后续注册为什么要求邀请码
 
-首次管理员注册会自动消耗 `ADMIN_SETUP_KEY`，数据库永久保留初始化标记。重新部署 Worker 不会清空 D1，也不会重新开启首次注册。后续用户需要邀请码。
+首次管理员注册成功后会永久锁定初始化。数据库保留初始化标记，重新部署 Worker 不会清空 D1，也不会重新开启首次注册。后续用户需要邀请码。
 
 ### GitHub 提示 main 分支未保护
 

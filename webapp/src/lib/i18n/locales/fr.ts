@@ -1480,6 +1480,13 @@ Object.assign(fr, {
 
 Object.assign(fr, { "txt_password_security_last_checked": "Dernière vérification : {value}" });
 Object.assign(fr, { "txt_no_password_risks_in_filter": "Aucun risque de mot de passe dans cette catégorie" });
-Object.assign(fr, { "txt_password_security_show_all": "Tout afficher", "txt_password_security_hide_all": "Tout masquer", "txt_password_security_jump": "Ouvrir", "txt_password_security_exposed_short": "Exposé {count} fois", "txt_password_security_weak_short": "Mot de passe faible", "txt_password_security_reused_short": "Réutilisé" });
+Object.assign(fr, { "txt_password_security_show_all": "Tout afficher", "txt_password_security_hide_all": "Tout masquer", "txt_password_security_jump": "Ouvrir", "txt_password_security_exposed_short": "Exposé {count} fois", "txt_password_security_weak_short": "Mot de passe faible", "txt_password_security_reused_short": "Réutilisé","txt_master_password_too_short": "Le mot de passe principal doit contenir au moins 16 caractères",
+  "txt_master_password_too_predictable": "Le mot de passe principal est trop prévisible ; essayez une phrase de passe ou une chaîne aléatoire",
+  "txt_master_password_common_fragment": "Le mot de passe principal contient un fragment couramment utilisé",
+  "txt_master_password_low_variety": "Le mot de passe principal a trop peu de variété de caractères",
+  "txt_master_password_contains_identity": "Le mot de passe principal ne doit pas contenir votre email ou votre nom",
+  "txt_master_password_missing_classes": "Le mot de passe principal doit inclure une majuscule, une minuscule, un chiffre et un caractère spécial",
+  "txt_master_password_breached": "Ce mot de passe principal figure dans une fuite de données connue. Choisissez un mot de passe fort qui n'a pas fui",
+});
 
 export default fr;

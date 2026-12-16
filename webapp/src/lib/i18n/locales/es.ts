@@ -1480,6 +1480,13 @@ Object.assign(es, {
 
 Object.assign(es, { "txt_password_security_last_checked": "Última comprobación: {value}" });
 Object.assign(es, { "txt_no_password_risks_in_filter": "No hay riesgos de contraseña en esta categoría" });
-Object.assign(es, { "txt_password_security_show_all": "Show all", "txt_password_security_hide_all": "Hide all", "txt_password_security_jump": "Go to item", "txt_password_security_exposed_short": "Exposed {count} times", "txt_password_security_weak_short": "Weak password", "txt_password_security_reused_short": "Reused" });
+Object.assign(es, { "txt_password_security_show_all": "Show all", "txt_password_security_hide_all": "Hide all", "txt_password_security_jump": "Go to item", "txt_password_security_exposed_short": "Exposed {count} times", "txt_password_security_weak_short": "Weak password", "txt_password_security_reused_short": "Reused","txt_master_password_too_short": "La contraseña maestra debe tener al menos 16 caracteres",
+  "txt_master_password_too_predictable": "La contraseña maestra es demasiado predecible; intente una frase de contraseña o una cadena aleatoria",
+  "txt_master_password_common_fragment": "La contraseña maestra contiene un fragmento de uso común",
+  "txt_master_password_low_variety": "La contraseña maestra tiene muy poca variedad de caracteres",
+  "txt_master_password_contains_identity": "La contraseña maestra no debe contener su correo electrónico o nombre",
+  "txt_master_password_missing_classes": "La contraseña maestra debe incluir mayúsculas, minúsculas, números y un carácter especial",
+  "txt_master_password_breached": "Esta contraseña maestra aparece en una filtración conocida. Elija una contraseña segura que no haya sido filtrada",
+});
 
 export default es;

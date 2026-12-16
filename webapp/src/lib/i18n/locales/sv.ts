@@ -1480,6 +1480,13 @@ Object.assign(sv, {
 
 Object.assign(sv, { "txt_password_security_last_checked": "Senast kontrollerad: {value}" });
 Object.assign(sv, { "txt_no_password_risks_in_filter": "Inga lösenordsrisker i denna kategori" });
-Object.assign(sv, { "txt_password_security_show_all": "Show all", "txt_password_security_hide_all": "Hide all", "txt_password_security_jump": "Go to item", "txt_password_security_exposed_short": "Exposed {count} times", "txt_password_security_weak_short": "Weak password", "txt_password_security_reused_short": "Reused" });
+Object.assign(sv, { "txt_password_security_show_all": "Show all", "txt_password_security_hide_all": "Hide all", "txt_password_security_jump": "Go to item", "txt_password_security_exposed_short": "Exposed {count} times", "txt_password_security_weak_short": "Weak password", "txt_password_security_reused_short": "Reused","txt_master_password_too_short": "Huvudlösenordet måste vara minst 16 tecken långt",
+  "txt_master_password_too_predictable": "Huvudlösenordet är för förutsägbart; försök med en lösenordsfras eller en slumpmässig sträng",
+  "txt_master_password_common_fragment": "Huvudlösenordet innehåller ett vanligt förekommande fragment",
+  "txt_master_password_low_variety": "Huvudlösenordet har för lite teckenvariation",
+  "txt_master_password_contains_identity": "Huvudlösenordet bör inte innehålla din e-post eller ditt namn",
+  "txt_master_password_missing_classes": "Huvudlösenordet måste innehålla versaler, gemener, siffror och ett specialtecken",
+  "txt_master_password_breached": "Detta huvudlösenord finns i en känd dataläcka. Välj ett starkt lösenord som inte har läckt",
+});
 
 export default sv;
