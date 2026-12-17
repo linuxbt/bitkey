@@ -2,6 +2,8 @@ const TOTP_STEP_SECONDS = 30;
 const TOTP_DIGITS = 6;
 const TOTP_WINDOW = 1; // allow previous/current/next step for small clock drift
 
+type TotpHash = 'SHA-1' | 'SHA-256' | 'SHA-512';
+
 function normalizeBase32(input: string): string {
   const raw = String(input || '').toUpperCase();
   let out = '';
@@ -38,7 +40,41 @@ function base32Decode(input: string): Uint8Array | null {
   return output.length > 0 ? new Uint8Array(output) : null;
 }
 
-async function hotp(secret: Uint8Array, counter: number): Promise<string> {
+function parseTotpHash(input: string): TotpHash {
+  const normalized = String(input || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (normalized === 'SHA256') return 'SHA-256';
+  if (normalized === 'SHA512') return 'SHA-512';
+  return 'SHA-1';
+}
+
+function otpauthParam(query: string, name: string): string | null {
+  // Callers may normalize the URI to upper case, so match keys
+  // case-insensitively instead of relying on URLSearchParams.
+  for (const pair of query.split('&')) {
+    const [key, ...rest] = pair.split('=');
+    if (key.toUpperCase() === name.toUpperCase()) {
+      try {
+        return decodeURIComponent(rest.join('='));
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function parseTotpInput(input: string): { secret: string; hash: TotpHash } {
+  // Full otpauth:// URIs carry the secret and algorithm parameters; plain
+  // base32 secrets and steam:// secrets use the RFC 4226 SHA-1 default.
+  const match = String(input || '').match(/otpauth:\/\/[^?]*\?([^#]*)/i);
+  if (!match) return { secret: input, hash: 'SHA-1' };
+  return {
+    secret: otpauthParam(match[1], "secret") || "",
+    hash: parseTotpHash(otpauthParam(match[1], 'algorithm') || ''),
+  };
+}
+
+async function hotp(secret: Uint8Array, counter: number, hash: TotpHash): Promise<string> {
   const counterBytes = new Uint8Array(8);
   let c = counter;
   for (let i = 7; i >= 0; i--) {
@@ -49,7 +85,7 @@ async function hotp(secret: Uint8Array, counter: number): Promise<string> {
   const key = await crypto.subtle.importKey(
     'raw',
     secret,
-    { name: 'HMAC', hash: 'SHA-1' },
+    { name: 'HMAC', hash },
     false,
     ['sign']
   );
@@ -78,14 +114,15 @@ export async function findMatchingTotpCounter(
   const token = normalizeToken(tokenRaw);
   if (!/^\d{6}$/.test(token)) return null;
 
-  const secret = base32Decode(secretRaw);
+  const { secret: uriSecret, hash } = parseTotpInput(secretRaw);
+  const secret = base32Decode(uriSecret);
   if (!secret) return null;
 
   const currentCounter = Math.floor(nowMs / 1000 / TOTP_STEP_SECONDS);
   let matchedCounter: number | null = null;
   for (let delta = -TOTP_WINDOW; delta <= TOTP_WINDOW; delta++) {
     const candidateCounter = currentCounter + delta;
-    const expected = await hotp(secret, candidateCounter);
+    const expected = await hotp(secret, candidateCounter, hash);
     // Constant-time comparison: always check all windows, never short-circuit.
     const a = new TextEncoder().encode(expected);
     const b = new TextEncoder().encode(token);
@@ -103,5 +140,6 @@ export async function verifyTotpToken(secretRaw: string, tokenRaw: string, nowMs
 }
 
 export function isTotpEnabled(secretRaw: string | undefined | null): boolean {
-  return Boolean(secretRaw && normalizeBase32(secretRaw).length > 0);
+  if (!secretRaw) return false;
+  return Boolean(base32Decode(parseTotpInput(secretRaw).secret));
 }
