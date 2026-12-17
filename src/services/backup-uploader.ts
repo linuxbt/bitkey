@@ -159,23 +159,31 @@ async function resolveHostAddresses(hostname: string, port: number): Promise<Res
       dns.promises?.resolve6?.(hostname),
     ]);
     const records: ResolvedAddress[] = [];
+    let failed = false;
     for (const result of settled) {
-      // A rejected lookup is a DNS failure (timeout, SERVFAIL, ...), not
-      // "no records of this family"; checking only the successful family
-      // could miss addresses the later fetch still connects to.
-      if (result.status === 'rejected') throw result.reason;
-      if (!Array.isArray(result.value)) throw new Error('DNS resolver returned an invalid answer');
-      for (const address of result.value) records.push({ address: String(address), family: 0 });
+      if (result.status === 'fulfilled' && Array.isArray(result.value)) {
+        for (const address of result.value) records.push({ address: String(address), family: 0 });
+      } else if (result.status === 'rejected') {
+        // ENODATA/ENOTFOUND means this family simply has no records, which
+        // is normal for IPv4-only or IPv6-only hosts. Other errors (timeout,
+        // SERVFAIL) are real failures and must not be ignored.
+        const code = String((result.reason as { code?: string } | null)?.code || '');
+        if (!['ENODATA', 'ENOTFOUND', 'EAI_NONAME', 'EAI_NODATA'].includes(code)) failed = true;
+      } else {
+        failed = true;
+      }
     }
-    if (records.length) return records;
-    // lookup() is the documented Workers-supported entry point; it may be
-    // available when the resolve functions are not.
-    const looked = await dns.promises?.lookup?.(hostname, { all: true });
-    if (Array.isArray(looked)) {
-      return looked.map((entry: { address: string; family: number }) => ({
-        address: String(entry.address),
-        family: Number(entry.family) || 0,
-      }));
+    if (records.length && !failed) return records;
+    if (!records.length && !failed) {
+      // Both families answered "no records"; lookup() is the documented
+      // Workers-supported entry point and may still know the host.
+      const looked = await dns.promises?.lookup?.(hostname, { all: true });
+      if (Array.isArray(looked)) {
+        return looked.map((entry: { address: string; family: number }) => ({
+          address: String(entry.address),
+          family: Number(entry.family) || 0,
+        }));
+      }
     }
   } catch {
     // No Node DNS API either; fail closed below.
