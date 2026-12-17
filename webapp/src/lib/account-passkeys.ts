@@ -3,6 +3,13 @@ import { t } from './i18n';
 import type { AccountPasskeyPrfOption } from './types';
 
 const LOGIN_WITH_PRF_SALT = 'passwordless-login';
+// HKDF context labels for PRF-derived keys. Different labels ensure keys
+// derived for different purposes cannot be substituted for each other.
+const PRF_KEY_CONTEXT = 'bitkey-passkey-prf';
+const PRF_KEY_LABELS = {
+  vaultUnlock: 'vault-unlock',
+  backupEnc: 'backup-enc',
+} as const;
 
 export interface AccountPasskeyAssertion {
   token: string;
@@ -149,8 +156,11 @@ async function getPublicKeyCredentialWithPrf(
 
 async function prfOutputToKey(prfOutput: ArrayBuffer): Promise<Uint8Array> {
   const prf = new Uint8Array(prfOutput);
-  const enc = await hkdfExpand(prf, 'enc', 32);
-  const kid = await hkdfExpand(prf, 'kid', 16);
+  // Derive purpose-specific subkeys via HKDF-SHA256 with domain-separated labels.
+  // First derive a master key from the PRF output, then expand for each purpose.
+  const master = await hkdfExpand(prf, PRF_KEY_CONTEXT, 64);
+  const enc = await hkdfExpand(master, PRF_KEY_LABELS.vaultUnlock, 32);
+  const kid = await hkdfExpand(master, PRF_KEY_LABELS.backupEnc, 16);
   return concatBytes(enc, kid);
 }
 
