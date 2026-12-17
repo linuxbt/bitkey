@@ -107,7 +107,7 @@ test('an allowlisted hostname resolving to non-public addresses is rejected', as
   globalThis.fetch = (async () => { outbound.count++; return new Response('backup'); }) as typeof fetch;
   try {
     const blocked = [
-      '127.0.0.1', '10.0.0.1', '169.254.169.254',
+      '127.0.0.1', '10.0.0.1', '169.254.169.254', '192.88.99.1',
       '::1', '::', '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:a9fe:a9fe',
       'fc00::1', 'fe80::1', 'ff02::1', '2001:db8::1', '64:ff9b::7f00:1',
     ];
