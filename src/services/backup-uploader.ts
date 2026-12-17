@@ -19,35 +19,84 @@ export type ResolvedAddress = { address: string; family: number };
 // is a fail-open bug, so tests that cannot resolve DNS opt in explicitly.
 export type BackupDnsOptions = { resolve?: (hostname: string, port: number) => Promise<ResolvedAddress[]> };
 
+function isBlockedIpv4(a: number, b: number, c: number): boolean {
+  return (
+    a === 0 || a === 10 || a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && (b === 0 || b === 168)) ||
+    (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
+    (a === 203 && b === 0 && c === 113) ||
+    a >= 224
+  );
+}
+
 function isBlockedResolvedAddress(address: string): boolean {
   const normalized = address.trim().toLowerCase().replace(/^\[|\]$/g, '');
   const ipv4 = normalized.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (ipv4) {
     const [a, b, c] = ipv4.slice(1).map(Number);
-    return (
-      a === 0 || a === 10 || a === 127 ||
-      (a === 100 && b >= 64 && b <= 127) ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && (b === 0 || b === 168)) ||
-      (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
-      (a === 203 && b === 0 && c === 113) ||
-      a >= 224
-    );
+    return isBlockedIpv4(a, b, c);
   }
-  const mapped = normalized.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
-  if (mapped) return isBlockedResolvedAddress(mapped[1]);
   // Hostnames are not IP addresses; do not block them here.
   if (!normalized.includes(':')) return false;
-  const first = normalized.split(':').find(Boolean) || '0';
-  const firstHextet = Number.parseInt(first, 16);
-  if (!Number.isFinite(firstHextet)) return true;
-  return (
-    firstHextet === 0 ||
-    (firstHextet & 0xfe00) === 0xfc00 ||
-    (firstHextet & 0xffc0) === 0xfe80 ||
-    (firstHextet & 0xff00) === 0xff00
-  );
+  const hextets = parseIpv6Hextets(normalized);
+  // An IPv6-looking string we cannot parse must not be treated as public.
+  return hextets ? isBlockedIpv6(hextets) : true;
+}
+
+// Expands an IPv6 literal into eight hextets, including dotted-quad tails.
+function parseIpv6Hextets(value: string): number[] | null {
+  let text = value.split('%')[0].replace(/^\[|\]$/g, '');
+  if (!text.includes(':')) return null;
+  const dotted = text.match(/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (dotted) {
+    const parts = dotted.slice(1).map(Number);
+    if (parts.some((part) => part > 255)) return null;
+    text = text.slice(0, text.length - dotted[0].length)
+      + ((parts[0] << 8) | parts[1]).toString(16) + ':'
+      + ((parts[2] << 8) | parts[3]).toString(16);
+  }
+  const sides = text.split('::');
+  if (sides.length > 2) return null;
+  const toGroups = (side: string) => (side ? side.split(':') : []);
+  const left = toGroups(sides[0]);
+  const right = sides.length === 2 ? toGroups(sides[1]) : [];
+  const missing = 8 - left.length - right.length;
+  if (sides.length === 2 ? missing < 1 : missing !== 0) return null;
+  const groups = [...left, ...Array<string>(Math.max(missing, 0)).fill('0'), ...right];
+  const hextets = groups.map((group) => (/^[0-9a-f]{1,4}$/.test(group) ? Number.parseInt(group, 16) : Number.NaN));
+  return hextets.some(Number.isNaN) ? null : hextets;
+}
+
+function embeddedIpv4(high: number, low: number): string {
+  return `${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`;
+}
+
+function isBlockedIpv6(hextets: number[]): boolean {
+  const [first, second] = hextets;
+  const lastHigh = hextets[6];
+  const lastLow = hextets[7];
+  // IPv4-mapped (::ffff:a.b.c.d) and the deprecated IPv4-compatible form
+  // (::a.b.c.d, which includes ::1 and ::) inherit the IPv4 verdict.
+  if (hextets.slice(0, 5).every((part) => part === 0) && (hextets[5] === 0xffff || hextets[5] === 0)) {
+    return isBlockedResolvedAddress(embeddedIpv4(lastHigh, lastLow));
+  }
+  // NAT64 (64:ff9b::/96) embeds the IPv4 destination in the last 32 bits.
+  if (first === 0x64 && second === 0xff9b && hextets.slice(2, 6).every((part) => part === 0)) {
+    return isBlockedResolvedAddress(embeddedIpv4(lastHigh, lastLow));
+  }
+  const blocked =
+    first === 0 ||                                 // unspecified and other low ranges
+    (first & 0xfe00) === 0xfc00 ||                  // unique local
+    (first & 0xffc0) === 0xfe80 ||                  // link-local
+    (first & 0xff00) === 0xff00 ||                  // multicast
+    (first === 0x2001 && second === 0x0db8) ||      // documentation
+    first === 0x2002 ||                            // 6to4 embeds an unchecked IPv4 address
+    (first === 0x0100 && hextets.slice(1, 4).every((part) => part === 0)); // discard-only
+  // Only global unicast (2000::/3) passes; anything unclassified is denied.
+  return blocked || (first & 0xe000) !== 0x2000;
 }
 
 // Reject hostnames that resolve to private, loopback, link-local, multicast
@@ -111,9 +160,12 @@ async function resolveHostAddresses(hostname: string, port: number): Promise<Res
     ]);
     const records: ResolvedAddress[] = [];
     for (const result of settled) {
-      if (result.status === 'fulfilled' && Array.isArray(result.value)) {
-        for (const address of result.value) records.push({ address: String(address), family: 0 });
-      }
+      // A rejected lookup is a DNS failure (timeout, SERVFAIL, ...), not
+      // "no records of this family"; checking only the successful family
+      // could miss addresses the later fetch still connects to.
+      if (result.status === 'rejected') throw result.reason;
+      if (!Array.isArray(result.value)) throw new Error('DNS resolver returned an invalid answer');
+      for (const address of result.value) records.push({ address: String(address), family: 0 });
     }
     if (records.length) return records;
     // lookup() is the documented Workers-supported entry point; it may be

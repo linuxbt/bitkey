@@ -99,6 +99,37 @@ test('backup endpoints reject HTTP and private destinations', () => {
   assert.equal(normalizeBackupEndpointUrl('https://backup.example.com/', 'Backup'), 'https://backup.example.com');
 });
 
+test('an allowlisted hostname resolving to non-public addresses is rejected', async () => {
+  const record = createBackupDestinationRecord('webdav', 0);
+  record.destination = { baseUrl: 'https://backup.example.test', username: 'user', password: 'secret', remotePath: '' };
+  const outbound = { count: 0 };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => { outbound.count++; return new Response('backup'); }) as typeof fetch;
+  try {
+    const blocked = [
+      '127.0.0.1', '10.0.0.1', '169.254.169.254',
+      '::1', '::', '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:a9fe:a9fe',
+      'fc00::1', 'fe80::1', 'ff02::1', '2001:db8::1', '64:ff9b::7f00:1',
+    ];
+    for (const address of blocked) {
+      setBackupDnsResolverForTests(async () => [{ address, family: address.includes(':') ? 6 : 4 }]);
+      await assert.rejects(
+        downloadRemoteBackupFile(record, 'backup.zip', 'backup.example.test'),
+        /disallowed address/,
+        address
+      );
+    }
+    for (const address of ['8.8.8.8', '2606:4700:4700::1111', '::ffff:8.8.8.8']) {
+      setBackupDnsResolverForTests(async () => [{ address, family: address.includes(':') ? 6 : 4 }]);
+      await downloadRemoteBackupFile(record, 'backup.zip', 'backup.example.test');
+    }
+    assert.equal(outbound.count, 3);
+  } finally {
+    setBackupDnsResolverForTests(null);
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('S3 listing rejects repeated continuation tokens instead of looping forever', async ctx => {
   setBackupDnsResolverForTests(dnsResolver);
   ctx.after(() => setBackupDnsResolverForTests(null));
