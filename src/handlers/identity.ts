@@ -261,7 +261,9 @@ function masterPasswordPolicyResponse(): TokenResponse['MasterPasswordPolicy'] {
     requireUpper: true,
     requireLower: true,
     requireNumbers: true,
-    requireSpecial: false,
+    // Matches the Web UI gate (validateMasterPasswordStrength): all four
+    // character classes, including a special character, are required.
+    requireSpecial: true,
     enforceOnLogin: false,
     Object: 'masterPasswordPolicy',
     object: 'masterPasswordPolicy',

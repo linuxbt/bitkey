@@ -12,14 +12,32 @@ test('only the iframe connector drops anti-framing headers', () => {
   const connectorRequest = new Request('https://vault.example.test/webauthn-connector.html');
   const connector = applyCors(connectorRequest, new Response('<!doctype html>'), env);
   assert.equal(connector.headers.get('X-Frame-Options'), null);
-  assert.doesNotMatch(connector.headers.get('Content-Security-Policy') || '', /frame-ancestors/);
+  // WebAuthn connector gets its own stricter CSP: no embedding allowed, scripts from self.
+  assert.match(connector.headers.get('Content-Security-Policy') || '', /default-src 'none'/);
   assert.match(connector.headers.get('Content-Security-Policy') || '', /script-src 'self'/);
+  // The connector page must remain frameable by official clients, so it
+  // intentionally omits frame-ancestors and X-Frame-Options.
+  assert.doesNotMatch(connector.headers.get('Content-Security-Policy') || '', /frame-ancestors/);
 
   for (const path of ['/', '/webauthn-fallback-connector.html', '/webauthn-mobile-connector.html']) {
     const request = new Request(`https://vault.example.test${path}`);
-    const response = applyCors(request, new Response('<!doctype html>'), env);
+    // The asset server always serves HTML pages with text/html, including "/".
+    const response = applyCors(
+      request,
+      new Response('<!doctype html>', { headers: { 'Content-Type': 'text/html; charset=utf-8' } }),
+      env
+    );
     assert.equal(response.headers.get('X-Frame-Options'), 'DENY');
+    // Main SPA and fallback pages get the full HTML CSP.
+    assert.match(response.headers.get('Content-Security-Policy') || '', /default-src 'self'/);
+    assert.match(response.headers.get('Content-Security-Policy') || '', /script-src 'self'/);
+    assert.match(response.headers.get('Content-Security-Policy') || '', /style-src 'self' 'unsafe-inline'/);
+    assert.match(response.headers.get('Content-Security-Policy') || '', /connect-src 'self' ws: wss:/);
+    assert.match(response.headers.get('Content-Security-Policy') || '', /object-src 'none'/);
+    assert.match(response.headers.get('Content-Security-Policy') || '', /base-uri 'none'/);
+    assert.match(response.headers.get('Content-Security-Policy') || '', /form-action 'none'/);
     assert.match(response.headers.get('Content-Security-Policy') || '', /frame-ancestors 'none'/);
+    assert.match(response.headers.get('Content-Security-Policy') || '', /upgrade-insecure-requests/);
   }
 });
 

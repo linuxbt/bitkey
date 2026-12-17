@@ -125,7 +125,35 @@ export function applyCors(
     headers.set('X-Frame-Options', 'DENY');
   }
   if (!isWebAuthnFrameConnector && !headers.has('Content-Security-Policy')) {
-    headers.set('Content-Security-Policy', "frame-ancestors 'none'; img-src 'self' data:");
+    // Full CSP for HTML documents and SPA assets: restrict script/style/worker
+    // sources to same-origin, block object/base/form actions, and disallow embedding.
+    // WebAuthn connector has its own stricter policy above; API responses inherit
+    // this policy without breaking JSON responses.
+    const contentType = String(headers.get('Content-Type') || '').toLowerCase();
+    const isHtmlOrAsset =
+      /\.(html|css|js|mjs|png|svg|webmanifest|woff2?|ico)$/i.test(new URL(request.url).pathname)
+      || contentType.includes('text/html');
+    if (isHtmlOrAsset) {
+      headers.set(
+        'Content-Security-Policy',
+        [
+          "default-src 'self'",
+          "script-src 'self'",
+          "style-src 'self' 'unsafe-inline'",
+          "img-src 'self' data:",
+          "connect-src 'self' ws: wss:",
+          "worker-src 'self'",
+          "object-src 'none'",
+          "base-uri 'none'",
+          "form-action 'none'",
+          "frame-ancestors 'none'",
+          "upgrade-insecure-requests",
+        ].join('; ')
+      );
+    } else {
+      // API endpoints: no scripts or styles, block embedding and upgrade HTTP.
+      headers.set('Content-Security-Policy', "default-src 'none'; img-src 'self' data:; frame-ancestors 'none'; upgrade-insecure-requests");
+    }
   }
   return new Response(response.body, {
     status: response.status,
