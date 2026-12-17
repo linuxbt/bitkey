@@ -323,7 +323,7 @@ export async function buildAccountPasskeyPrfKeySetFromPrfKey(
       name: 'RSA-OAEP',
       modulusLength: 2048,
       publicExponent: new Uint8Array([1, 0, 1]),
-      hash: 'SHA-1',
+      hash: 'SHA-256',
     },
     true,
     ['encrypt', 'decrypt']
@@ -364,18 +364,29 @@ export async function unlockVaultKeyWithAccountPasskeyPrf(
     throw new Error(t('txt_passkey_cannot_unlock_vault'));
   }
   const privateKeyBytes = await decryptBw(encryptedPrivateKey, prfKey.slice(0, 32), prfKey.slice(32, 48), 'pkcs8');
-  const privateKey = await crypto.subtle.importKey(
-    'pkcs8',
-    toBufferSource(privateKeyBytes),
-    { name: 'RSA-OAEP', hash: 'SHA-1' },
-    false,
-    ['decrypt']
-  );
-  const userKeyBytes = new Uint8Array(await crypto.subtle.decrypt(
-    { name: 'RSA-OAEP' },
-    privateKey,
-    toBufferSource(parseRsaEncryptedUserKey(encryptedUserKey))
-  ));
+  // New passkey keys use OAEP-SHA256; legacy keys were created with
+  // OAEP-SHA1, which is only kept for decryption.
+  let userKeyBytes: Uint8Array | null = null;
+  for (const hash of ['SHA-256', 'SHA-1']) {
+    try {
+      const privateKey = await crypto.subtle.importKey(
+        'pkcs8',
+        toBufferSource(privateKeyBytes),
+        { name: 'RSA-OAEP', hash },
+        false,
+        ['decrypt']
+      );
+      userKeyBytes = new Uint8Array(await crypto.subtle.decrypt(
+        { name: 'RSA-OAEP' },
+        privateKey,
+        toBufferSource(parseRsaEncryptedUserKey(encryptedUserKey))
+      ));
+      break;
+    } catch {
+      // Try the legacy hash next.
+    }
+  }
+  if (!userKeyBytes) throw new Error(t('txt_passkey_cannot_unlock_vault'));
   const userKey = parseXaesKey(userKeyBytes);
   return {
     symEncKey: bytesToBase64(userKey.enc),

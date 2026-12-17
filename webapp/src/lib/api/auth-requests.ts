@@ -81,10 +81,11 @@ export async function encryptSessionUserKeyForAuthRequest(session: SessionState,
   if (!authRequest.publicKey) throw new Error(t('txt_auth_request_missing_public_key'));
 
   const userKeyBytes = encodeXaesKey(base64ToBytes(session.symEncKey), base64ToBytes(session.symMacKey));
+  const publicKeyBytes = base64ToBytes(authRequest.publicKey);
   const publicKey = await crypto.subtle.importKey(
     'spki',
-    toBufferSource(base64ToBytes(authRequest.publicKey)),
-    { name: 'RSA-OAEP', hash: 'SHA-1' },
+    toBufferSource(publicKeyBytes),
+    { name: 'RSA-OAEP', hash: 'SHA-256' },
     false,
     ['encrypt']
   );

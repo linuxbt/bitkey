@@ -1,10 +1,83 @@
 import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
-import { Encoder } from 'cbor-x';
+import { Decoder, Encoder } from 'cbor-x';
 import type { AccountSignatures } from '../../../shared/account-signatures';
-import { bytesToBase64, decryptBw, encryptBw, requireWebCrypto, toBufferSource, type XaesKeyParts } from './crypto';
+import { base64ToBytes, bytesToBase64, decryptBw, encryptBw, requireWebCrypto, toBufferSource, type XaesKeyParts } from './crypto';
 
 const encoder = new Encoder({ useRecords: false, mapsAsObjects: false, tagUint8Array: false });
 const encode = (value: unknown) => new Uint8Array(encoder.encode(value));
+const SIGNATURE_NAMESPACE_PUBLIC_KEY = 1;
+const SIGNATURE_NAMESPACE_SECURITY_STATE = 2;
+const COSE_ALG_ML_DSA_44 = -48;
+
+function decodeCoseKey(encoded: string) {
+  const decoder = new Decoder({ mapsAsObjects: false });
+  const value = decoder.decode(base64ToBytes(encoded));
+  if (!(value instanceof Map)) throw new Error('Invalid COSE key');
+  return value;
+}
+
+function coseKeyId(key: Map<unknown, unknown>): Uint8Array {
+  // cbor-x may decode byte strings as Uint8Array, Buffer or a number array,
+  // depending on runtime and decoder options; normalize all of them.
+  const kid = key.get(2);
+  if (kid instanceof Uint8Array) return kid;
+  if (Array.isArray(kid) && kid.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255)) {
+    return new Uint8Array(kid);
+  }
+  throw new Error('Invalid COSE key id');
+}
+
+function verifyingPublicKey(verifyingKey: string): { kid: Uint8Array; publicKey: Uint8Array } {
+  const cose = decodeCoseKey(verifyingKey);
+  if (cose.get(1) !== 7 || cose.get(3) !== COSE_ALG_ML_DSA_44) throw new Error('Unsupported account signing key');
+  const publicKey = cose.get(-1);
+  if (!(publicKey instanceof Uint8Array)) throw new Error('Invalid account signing key');
+  return { kid: coseKeyId(cose), publicKey };
+}
+
+// Verify a COSE_Sign1 value produced by sign(). The signature must commit to
+// the same key id as the verifying key and to the expected namespace, so a
+// signature for one purpose cannot be replayed as another.
+function verifyCoseSign1(encoded: string, verifyingKey: string, namespace: 1 | 2): unknown {
+  const { kid, publicKey } = verifyingPublicKey(verifyingKey);
+  const decoder = new Decoder({ mapsAsObjects: false });
+  const decoded = decoder.decode(base64ToBytes(encoded));
+  if (!Array.isArray(decoded) || decoded.length !== 4) throw new Error('Invalid account signature');
+  const [protectedBytes, , payload, signature] = decoded;
+  if (!(protectedBytes instanceof Uint8Array) || !(payload instanceof Uint8Array) || !(signature instanceof Uint8Array)) {
+    throw new Error('Invalid account signature');
+  }
+  const headers = decoder.decode(protectedBytes);
+  // In COSE_Sign1 protected headers the key id is parameter 4 (kid); in a
+  // COSE_Key it is parameter 2.
+  const headerKid = headers instanceof Map ? headers.get(4) : null;
+  if (!(headers instanceof Map) || headers.get(1) !== COSE_ALG_ML_DSA_44 ||
+      headers.get(-80000) !== namespace || !(headerKid instanceof Uint8Array) || !bytesEqual(headerKid, kid)) {
+    throw new Error('Account signature metadata mismatch');
+  }
+  const input = encode(['Signature1', protectedBytes, new Uint8Array(), payload]);
+  if (!ml_dsa44.verify(signature, input, publicKey)) throw new Error('Account signature verification failed');
+  return decoder.decode(payload);
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+// Verify that a server-supplied account public key was signed by the account's
+// ML-DSA-44 signing key. Call this before trusting a public key for encryption.
+export function verifyAccountPublicKey(signatures: AccountSignatures, publicKey: string): void {
+  const content = verifyCoseSign1(signatures.signedPublicKey, signatures.verifyingKey, SIGNATURE_NAMESPACE_PUBLIC_KEY);
+  if (!(content instanceof Map) || content.get('algorithm') !== 0 || content.get('contentFormat') !== 0 ||
+      bytesToBase64(content.get('publicKey') as Uint8Array) !== publicKey) {
+    throw new Error('Signed account public key mismatch');
+  }
+  const state = verifyCoseSign1(signatures.securityState, signatures.verifyingKey, SIGNATURE_NAMESPACE_SECURITY_STATE);
+  if (!(state instanceof Map) || state.get('version') !== 2) throw new Error('Unsupported account security state');
+}
 
 export async function createAccountSignatures(publicKey: Uint8Array, userKey: XaesKeyParts): Promise<AccountSignatures> {
   const crypto = requireWebCrypto();
@@ -27,8 +100,8 @@ export async function createAccountSignatures(publicKey: Uint8Array, userKey: Xa
     return {
       wrappedSigningKey: await encryptBw(signingKey, userKey.enc, userKey.kid, 'coseKey'),
       verifyingKey,
-      signedPublicKey: sign(1, encode(new Map<string, unknown>([['algorithm', 0], ['contentFormat', 0], ['publicKey', publicKey]]))),
-      securityState: sign(2, encode(new Map([['version', 2]]))),
+      signedPublicKey: sign(SIGNATURE_NAMESPACE_PUBLIC_KEY, encode(new Map<string, unknown>([['algorithm', 0], ['contentFormat', 0], ['publicKey', publicKey]]))),
+      securityState: sign(SIGNATURE_NAMESPACE_SECURITY_STATE, encode(new Map([['version', 2]]))),
     };
   } finally {
     signingKey.fill(0);
@@ -43,7 +116,9 @@ export async function completeAccountSignatures(wrappedPrivateKey: string, publi
   const subtle = requireWebCrypto().subtle;
   const pkcs8 = await decryptBw(wrappedPrivateKey, userKey.enc, userKey.kid, 'pkcs8');
   try {
-    const algorithm = { name: 'RSA-OAEP', hash: 'SHA-1' };
+    // The OAEP hash does not affect key identity: JWK/SPKI export is the same
+    // for keys originally created with SHA-1 or SHA-256.
+    const algorithm = { name: 'RSA-OAEP', hash: 'SHA-256' };
     const key = await subtle.importKey('pkcs8', toBufferSource(pkcs8), algorithm, true, ['decrypt']);
     const { n, e, kty } = await subtle.exportKey('jwk', key);
     const pub = await subtle.importKey('jwk', { n, e, kty }, algorithm, true, ['encrypt']);

@@ -413,7 +413,7 @@ export async function registerAccount(args: {
         name: 'RSA-OAEP',
         modulusLength: 2048,
         publicExponent: new Uint8Array([1, 0, 1]),
-        hash: 'SHA-1',
+        hash: 'SHA-256',
       },
       true,
       ['encrypt', 'decrypt']
@@ -550,7 +550,29 @@ export async function getProfile(authedFetch: AuthedFetch): Promise<Profile> {
   if (!resp.ok) throw new Error('Failed to load profile');
   const body = await parseJson<Profile>(resp);
   if (!body) throw new Error('Invalid profile');
+  await verifyProfileAccountKeys(body);
   return body;
+}
+
+// When the server returns signed account keys, verify them before the app
+// trusts the public key for encryption. Legacy accounts without signatures
+// have nothing to verify and are left alone.
+async function verifyProfileAccountKeys(profile: Profile): Promise<void> {
+  const account = profile.accountKeys as {
+    publicKeyEncryptionKeyPair?: { publicKey?: string; signedPublicKey?: string | null } | null;
+    signatureKeyPair?: { verifyingKey?: string } | null;
+    securityState?: { securityState?: string } | null;
+  } | null;
+  const pair = account?.publicKeyEncryptionKeyPair;
+  const signed = pair?.signedPublicKey;
+  const verifyingKey = account?.signatureKeyPair?.verifyingKey;
+  const securityState = account?.securityState?.securityState;
+  if (!pair?.publicKey || !signed || !verifyingKey || !securityState) return;
+  const { verifyAccountPublicKey } = await import('../account-signatures');
+  verifyAccountPublicKey(
+    { signedPublicKey: signed, verifyingKey, securityState, wrappedSigningKey: '' },
+    pair.publicKey
+  );
 }
 
 export async function updateProfile(
