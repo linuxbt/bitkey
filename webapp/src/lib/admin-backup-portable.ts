@@ -3,7 +3,7 @@ import type { AdminBackupSettings, BackupSettingsPortablePayload } from './api/b
 import type { Profile, SessionState } from './types';
 
 const PORTABLE_ALGORITHM = 'RSA-OAEP';
-const PORTABLE_HASH = 'SHA-1';
+const PORTABLE_HASH = 'SHA-256';
 const AES_GCM_ALGORITHM = 'AES-GCM';
 
 async function importPortablePrivateKey(pkcs8: Uint8Array): Promise<CryptoKey> {

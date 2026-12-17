@@ -116,8 +116,6 @@ export async function completeAccountSignatures(wrappedPrivateKey: string, publi
   const subtle = requireWebCrypto().subtle;
   const pkcs8 = await decryptBw(wrappedPrivateKey, userKey.enc, userKey.kid, 'pkcs8');
   try {
-    // The OAEP hash does not affect key identity: JWK/SPKI export is the same
-    // for keys originally created with SHA-1 or SHA-256.
     const algorithm = { name: 'RSA-OAEP', hash: 'SHA-256' };
     const key = await subtle.importKey('pkcs8', toBufferSource(pkcs8), algorithm, true, ['decrypt']);
     const { n, e, kty } = await subtle.exportKey('jwk', key);
