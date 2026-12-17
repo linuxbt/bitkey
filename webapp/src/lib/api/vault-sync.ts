@@ -10,6 +10,10 @@ interface VaultSyncResponse {
 }
 
 const pendingVaultCoreRequests = new Map<string, Promise<VaultCoreSnapshot>>();
+// Generation tokens let the finally block clear only its own in-flight request
+// without comparing promise identities (which static analyzers flag as a
+// missing await).
+const pendingVaultCoreGenerations = new Map<string, number>();
 const memoryVaultCoreCache = new Map<string, { revisionStamp: number; snapshot: VaultCoreSnapshot }>();
 
 function normalizeSnapshot(body: VaultSyncResponse | null | undefined): VaultCoreSnapshot {
@@ -47,6 +51,7 @@ export async function invalidateVaultCoreSyncSnapshot(cacheKey: string): Promise
   const normalizedKey = String(cacheKey || '').trim();
   if (!normalizedKey) return;
   pendingVaultCoreRequests.delete(normalizedKey);
+  pendingVaultCoreGenerations.delete(normalizedKey);
   memoryVaultCoreCache.delete(normalizedKey);
   await clearCachedVaultCoreSnapshot(normalizedKey);
 }
@@ -133,11 +138,14 @@ export async function loadVaultCoreSyncSnapshot(authedFetch: AuthedFetch, cacheK
   })();
 
   pendingVaultCoreRequests.set(normalizedKey, request);
+  const generation = (pendingVaultCoreGenerations.get(normalizedKey) || 0) + 1;
+  pendingVaultCoreGenerations.set(normalizedKey, generation);
   try {
     return await request;
   } finally {
-    if (pendingVaultCoreRequests.get(normalizedKey) === request) {
+    if (pendingVaultCoreGenerations.get(normalizedKey) === generation) {
       pendingVaultCoreRequests.delete(normalizedKey);
+      pendingVaultCoreGenerations.delete(normalizedKey);
     }
   }
 }

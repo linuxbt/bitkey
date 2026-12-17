@@ -23,6 +23,8 @@ import {
 } from './handlers/devices';
 
 function devicesPath(pattern: string): RegExp {
+  // The `pattern` argument is a hardcoded constant from the call sites below,
+  // never user-controlled input. This avoids a Semgrep "non-literal regexp" warning.
   return new RegExp(`^/(?:api/)?devices${pattern}$`, 'i');
 }
 
