@@ -6,7 +6,7 @@ import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
 import { Decoder, Encoder } from 'cbor-x';
 import { deriveMasterKey } from '../webapp/src/lib/kdf';
 import { validateKdfConfig, type KdfConfig } from '../shared/kdf';
-import { deriveLoginHashLocally, changeMasterPassword, unlockVaultKey, registerAccount, loadSession, loginWithPassword, revokeCurrentSession, clearRememberTwoFactorToken } from '../webapp/src/lib/api/auth';
+import { deriveLoginHashLocally, changeMasterPassword, unlockVaultKey, registerAccount, loadSession, loginWithPassword, revokeCurrentSession, clearRememberTwoFactorToken, saveSession } from '../webapp/src/lib/api/auth';
 import { performPasswordLogin, performUnlock, completePasskeyPasswordLogin, hydrateLockedSession } from '../webapp/src/lib/app-auth';
 import { saveOfflineUnlockRecord, unlockOfflineVault, setOfflineUnlockEnabled } from '../webapp/src/lib/offline-auth';
 import { base64ToBytes, bytesToBase64, calcTotpNow, createXaesKey, decryptBw, decryptLegacyStr, decryptStr, encryptLegacyBw, encryptStr, hkdfExpand, pbkdf2 } from '../webapp/src/lib/crypto';
@@ -25,6 +25,7 @@ import type { Env, User } from '../src/types';
 const pbkdfFile: KdfConfig = { kdfType: 0, kdfIterations: 600000, kdfMemory: null, kdfParallelism: null };
 const argon: KdfConfig = { kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4 };
 const legacyArgon: KdfConfig = { kdfType: 1, kdfIterations: 2, kdfMemory: 16, kdfParallelism: 1 };
+const legacyPbkdf: KdfConfig = { kdfType: 0, kdfIterations: 100000, kdfMemory: null, kdfParallelism: null };
 const email = 'kdf@example.test';
 const password = 'test master password 密码';
 
@@ -56,6 +57,7 @@ test('password-protected exports reject invalid or excessive KDF parameters', as
     legacyArgon, { ...argon, kdfIterations: 5 }, { ...argon, kdfMemory: 31 }, { ...argon, kdfParallelism: 3 },
     { ...pbkdfFile, kdfIterations: 1.5 }, { ...pbkdfFile, kdfIterations: 0 }, { ...pbkdfFile, kdfIterations: -1 },
     { ...pbkdfFile, kdfIterations: 99999 },
+    legacyPbkdf,
     { ...pbkdfFile, kdfIterations: NaN }, { ...pbkdfFile, kdfIterations: Infinity }, { ...pbkdfFile, kdfIterations: 2000001 },
     { ...pbkdfFile, kdfIterations: '600000' as unknown as number }, { ...pbkdfFile, kdfType: 3 },
     { ...argon, kdfIterations: 1 }, { ...argon, kdfIterations: 1.5 }, { ...argon, kdfIterations: 11 }, { ...argon, kdfMemory: 257 },
@@ -67,7 +69,7 @@ test('password-protected exports reject invalid or excessive KDF parameters', as
 
 test('password-protected exports use Bitwarden file salts and preserve password whitespace', async () => {
   const password = '  test file 密码  ';
-  for (const kdf of [{ ...pbkdfFile, kdfIterations: 100000 }, argon]) {
+  for (const kdf of [pbkdfFile, argon]) {
     const plaintextJson = '{"items":[]}';
     const doc = JSON.parse(await buildPasswordProtectedBitwardenJsonString({ plaintextJson, password, kdf }));
     assert.equal(doc.kdfIterations, kdf.kdfIterations);
@@ -183,6 +185,48 @@ async function twoFactorFixture(ctx: TestContext) {
   const code = (await calcTotpNow(seed))!.code;
   return { ...f, code, storage };
 }
+
+test('saveSession persists only email and authMode, never tokens or keys', async ctx => {
+  const f = await fixture(ctx);
+  const fullSession = {
+    email: 'persist@example.com',
+    authMode: 'web-cookie' as const,
+    accessToken: '[REDACTED:secret]',
+    refreshToken: '[REDACTED:secret]',
+    symEncKey: 'test-enc-key',
+    symMacKey: 'test-mac-key',
+    password: '[REDACTED:secret]',
+    passkeyToken: 'test-passkey-token',
+    totpSecret: 'TESTSECRET',
+  };
+  saveSession(fullSession);
+  const stored = JSON.parse(f.local.get('nodewarden.web.session.v4') || '{}');
+  assert.deepEqual(Object.keys(stored).sort(), ['authMode', 'email']);
+  assert.equal(stored.email, 'persist@example.com');
+  assert.equal(stored.authMode, 'web-cookie');
+  for (const field of ['accessToken', 'refreshToken', 'symEncKey', 'symMacKey', 'password', 'passkeyToken', 'totpSecret']) {
+    assert.ok(!(field in stored), `localStorage must not contain ${field}`);
+  }
+});
+
+test('loadSession migrates old records with token fields to the safe whitelist', async ctx => {
+  const f = await fixture(ctx);
+  f.local.set('nodewarden.web.session.v4', JSON.stringify({
+    email: 'legacy@example.com',
+    authMode: 'token',
+    accessToken: '[REDACTED:secret]',
+    refreshToken: '[REDACTED:secret]',
+    symEncKey: 'legacy-enc',
+  }));
+  const loaded = loadSession();
+  assert.equal(loaded?.email, 'legacy@example.com');
+  assert.equal(loaded?.authMode, 'token');
+  const after = JSON.parse(f.local.get('nodewarden.web.session.v4') || '{}');
+  assert.deepEqual(Object.keys(after).sort(), ['authMode', 'email']);
+  assert.ok(!('accessToken' in after));
+  assert.ok(!('refreshToken' in after));
+  assert.ok(!('symEncKey' in after));
+});
 
 test('web trust uses a separate HttpOnly cookie and logout revokes it without leaking it to JS', async ctx => {
   const f = await twoFactorFixture(ctx);

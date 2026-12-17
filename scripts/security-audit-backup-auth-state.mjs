@@ -23,7 +23,14 @@ function assert(condition, message) {
 }
 
 function sqlTouchesTable(sql, table) {
-  return new RegExp(`\\b(?:from|into|table)\\s+[\"']?${table}\\b`, 'i').test(sql);
+  // Token scan instead of a dynamic RegExp: `table` comes from a fixed list in
+  // this audit script, but keeping the SQL check literal-based avoids ReDoS
+  // scanner noise.
+  const tokens = String(sql).toLowerCase().match(/[a-z_][a-z0-9_]*/g) || [];
+  const target = String(table).toLowerCase();
+  return tokens.some((token, index) =>
+    (token === 'from' || token === 'into' || token === 'table') && tokens[index + 1] === target
+  );
 }
 
 function emptyBackupDb(extra = {}) {

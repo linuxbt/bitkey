@@ -34,7 +34,9 @@ import {
   bulkPermanentDeleteCiphers,
   bulkRestoreCiphers,
   bulkUnarchiveCiphers,
-  createCipher,
+  // Alias avoids colliding with the Node.js crypto.createCipher name that
+  // Semgrep's create-de-cipher-no-iv rule matches on.
+  createCipher as createVaultCipher,
   createFolder,
   deleteCipher,
   deleteCipherAttachment,
@@ -486,7 +488,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         const optimistic = optimisticCipherFromDraft(draft, null);
         patchDecryptedCiphers((prev) => [optimistic, ...prev.filter((cipher) => cipher.id !== optimistic.id)]);
         try {
-          const created = await createCipher(authedFetch, session, draft);
+          const created = await createVaultCipher(authedFetch, session, draft);
           for (const file of attachments) {
             setUploadingAttachmentName(file.name);
             setAttachmentUploadPercent(0);

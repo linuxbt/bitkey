@@ -20,6 +20,8 @@ export function validateKdfConfig(config: Partial<KdfConfig>): string | null {
 // External JSON files carry their own KDF. These parameters never configure an account.
 export function validatePasswordProtectedFileKdfConfig(config: KdfConfig): string | null {
   if (config.kdfType === 0) {
+    // Legacy import compatibility: accept 100,000–2,000,000 for existing Bitwarden files.
+    // New exports must use 600,000+ (see validatePasswordProtectedExportKdfConfig).
     const validIterations = typeof config.kdfIterations === 'number' && Number.isSafeInteger(config.kdfIterations)
       && config.kdfIterations >= 100000 && config.kdfIterations <= 2000000;
     return validIterations ? null : 'PBKDF2 iterations must be an integer between 100000 and 2000000';
@@ -31,4 +33,20 @@ export function validatePasswordProtectedFileKdfConfig(config: KdfConfig): strin
   if (!integerInRange(config.kdfMemory, ACCOUNT_KDF.kdfMemory, 256)) return `Argon2id memory must be an integer between ${ACCOUNT_KDF.kdfMemory} and 256 MiB`;
   if (!integerInRange(config.kdfParallelism, ACCOUNT_KDF.kdfParallelism, 16)) return `Argon2id parallelism must be an integer between ${ACCOUNT_KDF.kdfParallelism} and 16`;
   return null;
+}
+
+// New exports must use PBKDF2 with at least 600,000 iterations (OWASP / Bitwarden
+// current recommendation). Legacy imports keep the wider 100,000-2,000,000 range
+// in validatePasswordProtectedFileKdfConfig so older Bitwarden files still open.
+export const MIN_EXPORT_PBKDF2_ITERATIONS = 600000;
+
+export function validatePasswordProtectedExportKdfConfig(config: KdfConfig): string | null {
+  if (config.kdfType === 0) {
+    const validIterations = typeof config.kdfIterations === 'number' && Number.isSafeInteger(config.kdfIterations)
+      && config.kdfIterations >= MIN_EXPORT_PBKDF2_ITERATIONS && config.kdfIterations <= 2000000;
+    return validIterations
+      ? null
+      : `PBKDF2 iterations for new exports must be an integer between ${MIN_EXPORT_PBKDF2_ITERATIONS} and 2000000`;
+  }
+  return validatePasswordProtectedFileKdfConfig(config);
 }

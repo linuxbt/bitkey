@@ -95,18 +95,29 @@ async function getTableCreateSql(db: D1Database, table: BackupTableName): Promis
   return sql;
 }
 
+// Static patterns per allowlisted table keep regex sources literal, so no
+// runtime string (and therefore no user input) ever becomes a regex.
+const CREATE_TABLE_PATTERNS = Object.fromEntries(
+  BACKUP_TABLES.map((table) => [
+    table,
+    new RegExp(`^CREATE TABLE(?:\\s+IF NOT EXISTS)?\\s+(?:\"${table}\"|${table})(?=\\s*\\()`, 'i'),
+  ])
+) as Record<BackupTableName, RegExp>;
+const REFERENCE_PATTERNS = Object.fromEntries(
+  BACKUP_TABLES.map((table) => [
+    table,
+    new RegExp(`\\bREFERENCES\\s+(?:\"${table}\"|${table})(?=\\s*\\()`, 'gi'),
+  ])
+) as Record<BackupTableName, RegExp>;
+
 function buildShadowTableCreateSql(createSql: string, table: BackupTableName): string {
-  // `table` is a member of the internal BackupTableName union, never
-  // user-controlled input, so the interpolated patterns are constant.
-  const tablePattern = new RegExp(`^CREATE TABLE(?:\\s+IF NOT EXISTS)?\\s+(?:\"${table}\"|${table})(?=\\s*\\()`, 'i');
-  let next = createSql.replace(tablePattern, `CREATE TABLE "${shadowTableName(table)}"`);
+  let next = createSql.replace(CREATE_TABLE_PATTERNS[table], `CREATE TABLE "${shadowTableName(table)}"`);
   if (next === createSql) {
     throw new Error(`Restore shadow schema could not rewrite CREATE TABLE statement for ${table}`);
   }
   for (const currentTable of BACKUP_TABLES) {
-    const referencePattern = new RegExp(`\\bREFERENCES\\s+(?:\"${currentTable}\"|${currentTable})(?=\\s*\\()`, 'gi');
     next = next.replace(
-      referencePattern,
+      REFERENCE_PATTERNS[currentTable],
       `REFERENCES "${shadowTableName(currentTable)}"`
     );
   }

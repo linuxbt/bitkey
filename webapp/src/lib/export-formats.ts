@@ -5,7 +5,7 @@ import type { PreloginKdfConfig } from './api/auth';
 import { expandSealedCipher } from './cipher-blob';
 import { base64ToBytes, bytesToBase64, decryptStr, encryptLegacyBw, encryptStr, hkdfExpand, unwrapXaesKey, pbkdf2, requireWebCrypto } from './crypto';
 import { looksLikeCipherString as isCipherString } from './app-support';
-import { validatePasswordProtectedFileKdfConfig } from '../../../shared/kdf';
+import { validatePasswordProtectedExportKdfConfig, validatePasswordProtectedFileKdfConfig } from '../../../shared/kdf';
 import type { Cipher, Folder } from './types';
 
 configureZipJs({ useWebWorkers: false });
@@ -645,6 +645,8 @@ export async function derivePasswordProtectedKey(kdf: PreloginKdfConfig, passwor
 export async function buildPasswordProtectedBitwardenJsonString(args: PasswordProtectedArgs): Promise<string> {
   const { password } = args;
   if (!password?.trim()) throw new Error('File password is required');
+  const exportError = validatePasswordProtectedExportKdfConfig(args.kdf);
+  if (exportError) throw new Error(exportError);
 
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const saltB64 = bytesToBase64(salt);

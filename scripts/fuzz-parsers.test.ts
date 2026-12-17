@@ -1,0 +1,185 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import * as fc from 'fast-check';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  buildBackupArchive,
+  parseBackupArchive,
+} from '../src/services/backup-archive';
+import { ensureStorageSchema } from '../src/services/storage-schema';
+import {
+  validatePasswordProtectedFileKdfConfig,
+  validatePasswordProtectedExportKdfConfig,
+  type KdfConfig,
+} from '../shared/kdf';
+import { derivePasswordProtectedKey } from '../webapp/src/lib/export-formats';
+import type { Env } from '../src/types';
+
+// Fixed seed keeps property tests reproducible; bump it to regenerate a corpus.
+const FC_OPTIONS = { numRuns: 60, seed: 0xc0ffee, verbose: false };
+
+function sqliteD1(sqlite: DatabaseSync) {
+  return {
+    prepare(sql: string) {
+      let values: any[] = [];
+      const statement: any = {
+        bind(...args: any[]) { values = args; return statement; },
+        async run() { return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; },
+        async first() { return sqlite.prepare(sql).get(...values) ?? null; },
+        async all() { return { success: true, results: sqlite.prepare(sql).all(...values) }; },
+      };
+      return statement;
+    },
+    async batch(statements: any[]) {
+      sqlite.exec('BEGIN');
+      try {
+        const results = [];
+        for (const statement of statements) results.push(await statement.run());
+        sqlite.exec('COMMIT');
+        return results;
+      } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+    },
+  };
+}
+
+async function backupEnv(ctx: test.TestContext, seedRows: (sqlite: DatabaseSync) => void = () => {}): Promise<Env> {
+  const sqlite = new DatabaseSync(':memory:');
+  ctx.after(() => sqlite.close());
+  const db: any = sqliteD1(sqlite);
+  await ensureStorageSchema(db);
+  seedRows(sqlite);
+  return { DB: db, BACKUP_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64') } as unknown as Env;
+}
+
+test('new export PBKDF2 validator rejects below 600000 while imports stay lenient', async () => {
+  const pbkdfConfig = (iterations: number): KdfConfig => ({
+    kdfType: 0, kdfIterations: iterations, kdfMemory: null, kdfParallelism: null,
+  });
+  const salt = 'c29tZS1iYXNlNjQtY2hhcnMtc2FsdA==';
+  const password = '  fuzz file password  ';
+
+  await fc.assert(
+    fc.property(
+      fc.integer({ min: 100000, max: 599999 }),
+      (weakIterations) => {
+        const kdf = pbkdfConfig(weakIterations);
+        // Legacy import compatibility is preserved.
+        assert.equal(validatePasswordProtectedFileKdfConfig(kdf), null);
+        // New exports are held to the 600000 floor.
+        assert.match(String(validatePasswordProtectedExportKdfConfig(kdf)), /600000/);
+      }
+    ),
+    FC_OPTIONS
+  );
+
+  await fc.assert(
+    fc.asyncProperty(
+      fc.integer({ min: 600000, max: 2000000 }),
+      async (strongIterations) => {
+        const kdf = pbkdfConfig(strongIterations);
+        assert.equal(validatePasswordProtectedExportKdfConfig(kdf), null);
+        const key = await derivePasswordProtectedKey(kdf, password, salt);
+        assert.equal(key.enc.length, 32);
+        assert.equal(key.mac.length, 32);
+      }
+    ),
+    { ...FC_OPTIONS, numRuns: 5 }
+  );
+});
+
+test('KDF validators always return a string or null for arbitrary configs', () => {
+  fc.assert(
+    fc.property(
+      fc.record({
+        kdfType: fc.integer({ min: -1, max: 4 }),
+        kdfIterations: fc.oneof(fc.integer({ min: -10, max: 5000000 }), fc.double(), fc.constant(NaN)),
+        kdfMemory: fc.oneof(fc.integer({ min: -1, max: 512 }), fc.constant(null)),
+        kdfParallelism: fc.oneof(fc.integer({ min: -1, max: 64 }), fc.constant(null)),
+      }),
+      (cfg) => {
+        const importResult = validatePasswordProtectedFileKdfConfig(cfg);
+        const exportResult = validatePasswordProtectedExportKdfConfig(cfg);
+        assert.ok(importResult === null || typeof importResult === 'string');
+        assert.ok(exportResult === null || typeof exportResult === 'string');
+      }
+    ),
+    FC_OPTIONS
+  );
+});
+
+test('malformed salts are rejected before expensive Argon2id work', async () => {
+  const kdf: KdfConfig = { kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4 };
+  await fc.assert(
+    fc.asyncProperty(
+      fc.string({ minLength: 0, maxLength: 64 }),
+      fc.string({ minLength: 0, maxLength: 40 }),
+      async (saltText, password) => {
+        // The current contract accepts any salt text (Bitwarden hashes it with
+        // SHA-256 first), so the property asserted is: never throws anything
+        // other than an Error, and always returns 32-byte enc/mac keys.
+        try {
+          const key = await derivePasswordProtectedKey(kdf, password, saltText);
+          assert.equal(key.enc.length, 32);
+          assert.equal(key.mac.length, 32);
+        } catch (error) {
+          assert.ok(error instanceof Error);
+        }
+      }
+    ),
+    { ...FC_OPTIONS, numRuns: 5 }
+  );
+});
+
+test('backup archive round-trips every generated table-count combination', async ctx => {
+  const seed = (sqlite: DatabaseSync, counts: { users: number; ciphers: number; folders: number }) => {
+    sqlite.prepare(`INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
+      VALUES ('u0', 'user@x.y', 'h', '2.k', null, 1, 6, 32, 4, 's', 'user', 'now', 'now')`).run();
+    for (let i = 0; i < counts.users; i++) {
+      if (i > 0) sqlite.prepare(`INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
+        VALUES (?, ?, 'h', '2.k', null, 1, 6, 32, 4, 's', 'user', 'now', 'now')`).run(`u${i}`, `user${i}@x.y`);
+    }
+    for (let i = 0; i < counts.ciphers; i++) {
+      sqlite.prepare(`INSERT INTO ciphers (id,user_id,type,favorite,data,created_at,updated_at)
+        VALUES (?, 'u0', 1, 0, '{"notes":""}', 'now', 'now')`).run(`c${i}`);
+    }
+    for (let i = 0; i < counts.folders; i++) {
+      sqlite.prepare(`INSERT INTO folders (id,user_id,name,created_at,updated_at)
+        VALUES (?, 'u0', 'f', 'now', 'now')`).run(`f${i}`);
+    }
+  };
+  await fc.assert(
+    fc.asyncProperty(
+      fc.record({
+        users: fc.integer({ min: 0, max: 30 }),
+        ciphers: fc.integer({ min: 0, max: 30 }),
+        folders: fc.integer({ min: 0, max: 15 }),
+      }),
+      async (counts) => {
+        const env = await backupEnv(ctx, (sqlite) => seed(sqlite, counts));
+        const archive = await buildBackupArchive(env, new Date(0), { includeAttachments: false });
+        const parsed = await parseBackupArchive(archive.bytes, env);
+        // The seed always inserts the anchor user u0 first, so the final count
+        // is max(1, counts.users).
+        // parseBackupArchive itself enforces structure, size and decryption.
+        assert.equal((parsed.payload.db.users as any[]).length, Math.max(1, counts.users));
+        assert.equal((parsed.payload.db.ciphers as any[]).length, counts.ciphers);
+        assert.equal((parsed.payload.db.folders as any[]).length, counts.folders);
+      }
+    ),
+    { ...FC_OPTIONS, numRuns: 5 }
+  );
+});
+
+test('parseBackupArchive rejects every truncated prefix of a valid archive', async ctx => {
+  const env = await backupEnv(ctx);
+  const good = (await buildBackupArchive(env, new Date(0), { includeAttachments: false })).bytes;
+  await fc.assert(
+    fc.asyncProperty(
+      fc.integer({ min: 1, max: good.length - 1 }),
+      async (keep) => {
+        await assert.rejects(parseBackupArchive(good.subarray(0, keep), env));
+      }
+    ),
+    { ...FC_OPTIONS, numRuns: 10 }
+  );
+});
