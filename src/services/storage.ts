@@ -453,6 +453,8 @@ export class StorageService {
     encryptedPublicKey: string | null,
     encryptedPrivateKey: string | null,
     encryptedDirectUserKey: string | null,
+    mlkemPublicKey: string | null,
+    mlkemEncryptedPrivateKey: string | null,
     updatedAt: string = new Date().toISOString()
   ): Promise<boolean> {
     return updateStoredAccountPasskeyEncryption(
@@ -463,6 +465,8 @@ export class StorageService {
       encryptedPublicKey,
       encryptedPrivateKey,
       encryptedDirectUserKey,
+      mlkemPublicKey,
+      mlkemEncryptedPrivateKey,
       updatedAt
     );
   }

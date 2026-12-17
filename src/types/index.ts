@@ -329,6 +329,10 @@ export interface AccountPasskeyCredential {
   encryptedPublicKey: string | null;
   encryptedPrivateKey: string | null;
   encryptedDirectUserKey: string | null;
+  /** ML-KEM-768 public key (base64) for hybrid KEM */
+  mlkemPublicKey?: string | null;
+  /** ML-KEM-768 encrypted private key (XAES) for hybrid KEM */
+  mlkemEncryptedPrivateKey?: string | null;
   supportsPrf: boolean;
   createdAt: string;
   updatedAt: string;

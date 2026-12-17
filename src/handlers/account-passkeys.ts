@@ -126,12 +126,28 @@ function readPrfKeySet(body: Record<string, any>, env: Env) {
   const encryptedUserKey = String(body.encryptedUserKey || '').trim() || null;
   const encryptedPublicKey = String(body.encryptedPublicKey || '').trim() || null;
   const encryptedPrivateKey = String(body.encryptedPrivateKey || '').trim() || null;
+  const mlkemPublicKey = String(body.mlkemPublicKey || '').trim() || null;
+  const mlkemEncryptedPrivateKey = String(body.mlkemEncryptedPrivateKey || '').trim() || null;
+  if (mlkemPublicKey !== null && !/^[A-Za-z0-9+/]+={0,2}$/.test(mlkemPublicKey)) {
+    throw new Error('Invalid ML-KEM public key');
+  }
+  if (mlkemEncryptedPrivateKey !== null &&
+      (!mlkemEncryptedPrivateKey.startsWith('7.') || !isSerializedEncString(mlkemEncryptedPrivateKey))) {
+    throw new Error('Invalid ML-KEM encrypted private key');
+  }
   if ((encryptedUserKey || encryptedPublicKey || encryptedPrivateKey) &&
       (isLegacyRsaKeyExchangeDisabled(env) || !isSerializedEncString(encryptedUserKey) ||
        !isSerializedEncString(encryptedPublicKey) || !isSerializedEncString(encryptedPrivateKey))) {
     throw new Error('Invalid encrypted key set');
   }
-  return { encryptedUserKey, encryptedPublicKey, encryptedPrivateKey, encryptedDirectUserKey };
+  return {
+    encryptedUserKey,
+    encryptedPublicKey,
+    encryptedPrivateKey,
+    encryptedDirectUserKey,
+    mlkemPublicKey,
+    mlkemEncryptedPrivateKey,
+  };
 }
 
 async function saveChallenge(
@@ -702,6 +718,8 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
     encryptedPublicKey: prfKeySet.encryptedPublicKey,
     encryptedPrivateKey: prfKeySet.encryptedPrivateKey,
     encryptedDirectUserKey: prfKeySet.encryptedDirectUserKey,
+    mlkemPublicKey: prfKeySet.mlkemPublicKey,
+    mlkemEncryptedPrivateKey: prfKeySet.mlkemEncryptedPrivateKey,
     supportsPrf,
     createdAt: now,
     updatedAt: now,
@@ -757,7 +775,9 @@ export async function handleUpdateAccountPasskeyEncryption(request: Request, env
     prfKeySet.encryptedUserKey,
     prfKeySet.encryptedPublicKey,
     prfKeySet.encryptedPrivateKey,
-    prfKeySet.encryptedDirectUserKey
+    prfKeySet.encryptedDirectUserKey,
+    prfKeySet.mlkemPublicKey,
+    prfKeySet.mlkemEncryptedPrivateKey
   );
   if (!updated) return errorResponse('Passkey not found', 404);
 
