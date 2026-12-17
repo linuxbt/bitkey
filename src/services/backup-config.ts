@@ -101,6 +101,7 @@ function isBlockedIpv4Address(octets: number[]): boolean {
     (a === 192 && (b === 0 || b === 168)) ||
     (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
     (a === 203 && b === 0 && c === 113) ||
+    (a === 192 && b === 88 && c === 99) ||   // 192.88.99.0/24 - deprecated 6to4 relay anycast
     a >= 224
   );
 }
