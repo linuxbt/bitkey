@@ -66,7 +66,9 @@ function otpauthParam(query: string, name: string): string | null {
 function parseTotpInput(input: string): { secret: string; hash: TotpHash } {
   // Full otpauth:// URIs carry the secret and algorithm parameters; plain
   // base32 secrets and steam:// secrets use the RFC 4226 SHA-1 default.
-  const match = String(input || '').match(/otpauth:\/\/[^?]*\?([^#]*)/i);
+  // Anchor the match: an unanchored prefix search rescans the rest of the
+  // string from every position, which is quadratic on hostile input.
+  const match = String(input || '').trim().match(/^otpauth:\/\/[^?]*\?([^#]*)/i);
   if (!match) return { secret: input, hash: 'SHA-1' };
   return {
     secret: otpauthParam(match[1], "secret") || "",
