@@ -132,3 +132,11 @@ Recent audit remediation applied on the default branch. Each entry names the aff
 | - | Cipher nested array quotas | Server validates element counts for `login.uris`, `login.fido2Credentials`, `fields`, and `passwordHistory` arrays (default limits: 100, 50, 200, 100 entries). This prevents a small JSON body from carrying thousands of decryptable entries that would exhaust browser memory. |
 | - | Vault decrypt bounded concurrency | The client-side vault decryption now uses a bounded parallelism of 8 instead of `Promise.all`, avoiding a burst of thousands of simultaneous WebCrypto operations and key-material allocations when unlocking a large vault. |
 | - | Security CI fuzz integration | The `security-extra` workflow now runs `npm run test:fuzz` alongside regression and build steps, and uses `npm ci --legacy-peer-deps` to accommodate the Preact/react-query peer dependency mismatch. |
+
+### Follow-up hardening (2026-12-18 continued)
+
+| ID | Area | Fix |
+| --- | --- | --- |
+| - | Encrypted field length limits | All FIDO2, SSH, password history, and custom field encrypted strings are now validated with length limits (1000/10000 chars) both at the API boundary and when normalizing responses. |
+| - | Nested decrypt bounded concurrency | Client decrypts cipher sub-arrays (URIs, password history, custom fields, attachments) with bounded parallelism (4) instead of `Promise.all`, so the inner loops of one cipher cannot burst thousands of concurrent WebCrypto jobs. |
+| - | Per-cipher attachment quota enforced atomically | Attachment creation checks the per-cipher limit inside the same D1 statement that inserts the row, so concurrent creates cannot race past `cipherMaxAttachments`. |

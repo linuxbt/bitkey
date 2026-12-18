@@ -443,7 +443,7 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
       for (const cred of login.fido2Credentials) {
         if (!cred || typeof cred !== 'object') continue;
         for (const key of FIDO2_ENCRYPTED_KEYS) {
-          if (cred[key] != null && !isValidEncString(cred[key])) return `FIDO2 credential ${key} must be an encrypted string.`;
+          if (cred[key] != null && !optionalEncStringWithin(cred[key], 10000)) return `FIDO2 credential ${key} must be an encrypted string.`;
         }
       }
     }
@@ -452,10 +452,10 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
   // Validate SSH key fields — all three must be encrypted strings.
   const sshKey = cipher.sshKey as any;
   if (sshKey && typeof sshKey === 'object') {
-    if (sshKey.privateKey != null && !isValidEncString(sshKey.privateKey)) return 'SSH key private key must be an encrypted string.';
-    if (sshKey.publicKey != null && !isValidEncString(sshKey.publicKey)) return 'SSH key public key must be an encrypted string.';
+    if (sshKey.privateKey != null && !optionalEncStringWithin(sshKey.privateKey, 10000)) return 'SSH key private key must be an encrypted string.';
+    if (sshKey.publicKey != null && !optionalEncStringWithin(sshKey.publicKey, 10000)) return 'SSH key public key must be an encrypted string.';
     const fingerprint = sshKey.keyFingerprint ?? sshKey.fingerprint;
-    if (fingerprint != null && !isValidEncString(fingerprint)) return 'SSH key fingerprint must be an encrypted string.';
+    if (fingerprint != null && !optionalEncStringWithin(fingerprint, 10000)) return 'SSH key fingerprint must be an encrypted string.';
   }
 
   const typedEncryptedObjects: Array<[string, any, readonly string[]]> = [
@@ -477,7 +477,7 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
     if (cipher.passwordHistory.length > LIMITS.request.cipherMaxPasswordHistory) return `Password history exceeds the maximum of ${LIMITS.request.cipherMaxPasswordHistory} entries.`;
     for (const entry of cipher.passwordHistory) {
       if (!entry || typeof entry !== 'object') continue;
-      if (entry.password != null && !isValidEncString(entry.password)) return 'Password history entry must be an encrypted string.';
+      if (entry.password != null && !optionalEncStringWithin(entry.password, 10000)) return 'Password history entry must be an encrypted string.';
     }
   }
 
@@ -485,6 +485,11 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
   // and the per-entry encrypted value length.
   if (Array.isArray((cipher as any).fields)) {
     if ((cipher as any).fields.length > LIMITS.request.cipherMaxFields) return `Cipher fields exceed the maximum of ${LIMITS.request.cipherMaxFields} entries.`;
+    for (const field of (cipher as any).fields) {
+      if (!field || typeof field !== 'object') continue;
+      if (field.name != null && !optionalEncStringWithin(field.name, 1000)) return 'Cipher field name must be an encrypted string up to 1000 characters.';
+      if (field.value != null && !optionalEncStringWithin(field.value, 10000)) return 'Cipher field value must be an encrypted string up to 10000 characters.';
+    }
   }
 
   return null;
@@ -492,6 +497,7 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
 
 function normalizeFido2CredentialsForCompatibility(credentials: any): any[] | null {
   if (!Array.isArray(credentials) || credentials.length === 0) return null;
+    if (credentials.length > LIMITS.request.cipherMaxFido2Credentials) credentials = credentials.slice(0, LIMITS.request.cipherMaxFido2Credentials);
   const out: any[] = [];
 
   for (const credential of credentials) {
@@ -499,16 +505,15 @@ function normalizeFido2CredentialsForCompatibility(credentials: any): any[] | nu
     const next: Record<string, any> = { ...credential };
     let valid = true;
     for (const key of FIDO2_REQUIRED_ENCRYPTED_KEYS) {
-      if (!isValidEncString(next[key])) {
+        if (!optionalEncStringWithin(next[key], 10000)) {
         valid = false;
         break;
       }
-      next[key] = String(next[key]).trim();
     }
     if (!valid) continue;
     for (const key of FIDO2_OPTIONAL_ENCRYPTED_KEYS) {
       if (Object.prototype.hasOwnProperty.call(next, key)) {
-        next[key] = optionalEncString(next[key]);
+          next[key] = optionalEncStringWithin(next[key], 10000);
       }
     }
     out.push(next);
@@ -533,9 +538,9 @@ export function normalizeCipherSshKeyForCompatibility(sshKey: any): any {
       : String(candidate);
 
   if (
-    !isValidEncString(sshKey.privateKey) ||
-    !isValidEncString(sshKey.publicKey) ||
-    !isValidEncString(normalizedFingerprint)
+    !optionalEncStringWithin(sshKey.privateKey, 10000) ||
+    !optionalEncStringWithin(sshKey.publicKey, 10000) ||
+    !optionalEncStringWithin(normalizedFingerprint, 10000)
   ) {
     return null;
   }
@@ -764,13 +769,14 @@ export function applyCipherEmbeddedAttachmentMetadata(cipherData: any, attachmen
 
 function normalizeCipherFieldsForCompatibility(fields: any): any[] | null {
   if (!Array.isArray(fields) || fields.length === 0) return null;
-  const out = fields
-    .map((field: any) => {
+    const limited = fields.length > LIMITS.request.cipherMaxFields ? fields.slice(0, LIMITS.request.cipherMaxFields) : fields;
+  const out = limited
+      .map((field: any) => {
       if (!field || typeof field !== 'object') return null;
       return {
         ...field,
-        name: optionalEncString(field.name),
-        value: optionalEncString(field.value),
+          name: optionalEncStringWithin(field.name, 1000),
+          value: optionalEncStringWithin(field.value, 10000),
         type: Number(field.type) || 0,
         linkedId: field.linkedId ?? null,
       };
@@ -781,11 +787,14 @@ function normalizeCipherFieldsForCompatibility(fields: any): any[] | null {
 
 function normalizePasswordHistoryForCompatibility(passwordHistory: any): PasswordHistory[] | null {
   if (!Array.isArray(passwordHistory) || passwordHistory.length === 0) return null;
-  const out = passwordHistory
-    .filter((entry: any) => entry && typeof entry === 'object' && isValidEncString(entry.password))
+    const limited = passwordHistory.length > LIMITS.request.cipherMaxPasswordHistory
+      ? passwordHistory.slice(0, LIMITS.request.cipherMaxPasswordHistory)
+      : passwordHistory;
+  const out = limited
+      .filter((entry: any) => entry && typeof entry === 'object' && optionalEncStringWithin(entry.password, 10000))
     .map((entry: any) => ({
       ...entry,
-      password: String(entry.password).trim(),
+        password: String(entry.password).trim().slice(0, 10000),
       lastUsedDate: normalizeCipherTimestamp(entry.lastUsedDate) ?? new Date().toISOString(),
     }));
   return out.length ? out : null;

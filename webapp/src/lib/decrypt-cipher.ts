@@ -3,6 +3,30 @@ import { expandSealedCipher } from './cipher-blob';
 import { looksLikeCipherString } from './app-support';
 import type { Cipher } from './types';
 
+// Bounded parallel map: nested cipher arrays (URIs, password history, custom
+// fields, attachments) must not launch unbounded concurrent WebCrypto jobs
+// even though the top-level vault loop is also bounded.
+const NESTED_DECRYPT_CONCURRENCY = 4;
+
+async function mapWithConcurrency<T, R>(
+  values: T[],
+  limit: number,
+  worker: (value: T) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(values.length);
+  let nextIndex = 0;
+  const run = async () => {
+    while (true) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= values.length) return;
+      results[index] = await worker(values[index]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, values.length) }, run));
+  return results;
+}
+
 async function decryptCipherField(
   value: string | null | undefined,
   itemEnc: Uint8Array,
@@ -99,21 +123,25 @@ export async function decryptSingleCipher(
       decUsername: await decField(cipher.login.username || ''),
       decPassword: await decField(cipher.login.password || ''),
       decTotp: await decField(cipher.login.totp || ''),
-      uris: await Promise.all(
-        (cipher.login.uris || []).map(async (uri) => ({
+      uris: await mapWithConcurrency(
+        cipher.login.uris || [],
+        NESTED_DECRYPT_CONCURRENCY,
+        async (uri) => ({
           ...uri,
           decUri: await decField(uri.uri || ''),
-        }))
+        })
       ),
     };
   }
 
   if (Array.isArray(cipher.passwordHistory)) {
-    nextCipher.passwordHistory = await Promise.all(
-      cipher.passwordHistory.map(async (entry) => ({
+    nextCipher.passwordHistory = await mapWithConcurrency(
+      cipher.passwordHistory,
+      NESTED_DECRYPT_CONCURRENCY,
+      async (entry) => ({
         ...entry,
         decPassword: await decField(entry?.password || ''),
-      }))
+      })
     );
   }
 
@@ -187,20 +215,26 @@ export async function decryptSingleCipher(
   }
 
   if (cipher.fields) {
-    nextCipher.fields = await Promise.all(
-      cipher.fields.map(async (field) => ({
+    nextCipher.fields = await mapWithConcurrency(
+      cipher.fields,
+      NESTED_DECRYPT_CONCURRENCY,
+      async (field) => ({
         ...field,
         decName: await decField(field.name || ''),
         decValue: await decField(field.value || ''),
-      }))
+      })
     );
   }
 
   if (Array.isArray(cipher.attachments)) {
-    nextCipher.attachments = await Promise.all(cipher.attachments.map(async (attachment) => ({
-      ...attachment,
-      decFileName: await decryptCipherField(attachment.fileName, itemEnc, itemMac, userEnc, userMac, canFallbackToUserKey),
-    })));
+    nextCipher.attachments = await mapWithConcurrency(
+      cipher.attachments,
+      NESTED_DECRYPT_CONCURRENCY,
+      async (attachment) => ({
+        ...attachment,
+        decFileName: await decryptCipherField(attachment.fileName, itemEnc, itemMac, userEnc, userMac, canFallbackToUserKey),
+      })
+    );
   }
 
   nextCipher.unresolved = hasDecryptionFailure;

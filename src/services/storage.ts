@@ -606,8 +606,8 @@ export class StorageService {
     await saveStoredAttachment(this.db, this.safeBind.bind(this), attachment);
   }
 
-  async createAttachmentForUpload(attachment: Attachment, userId: string): Promise<boolean> {
-    return createAttachmentForUpload(this.db, attachment, userId);
+  async createAttachmentForUpload(attachment: Attachment, userId: string, maxPerCipher: number): Promise<boolean> {
+    return createAttachmentForUpload(this.db, attachment, userId, maxPerCipher);
   }
 
   async claimAttachmentUpload(attachment: Attachment, userId: string): Promise<boolean> {

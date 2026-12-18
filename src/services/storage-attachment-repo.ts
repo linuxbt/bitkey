@@ -43,12 +43,15 @@ export async function getAttachmentForUser(db: D1Database, id: string, userId: s
   };
 }
 
-export async function createAttachmentForUpload(db: D1Database, attachment: Attachment, userId: string): Promise<boolean> {
+export async function createAttachmentForUpload(db: D1Database, attachment: Attachment, userId: string, maxPerCipher: number): Promise<boolean> {
   // D1's change count includes the quota trigger. Check the inserted row itself.
+  // The per-cipher attachment count is enforced in the same statement so
+  // concurrent creates cannot race past the quota.
   const result = await db.prepare(
     'INSERT INTO attachments(id, cipher_id, file_name, size, size_name, key, upload_pending) ' +
-    'SELECT ?, id, ?, ?, ?, ?, 1 FROM ciphers WHERE id = ? AND user_id = ? RETURNING id'
-  ).bind(attachment.id, attachment.fileName, attachment.size, attachment.sizeName, attachment.key, attachment.cipherId, userId).first<{ id: string }>();
+    'SELECT ?, c.id, ?, ?, ?, ?, 1 FROM ciphers c WHERE c.id = ? AND c.user_id = ? ' +
+    'AND (SELECT COUNT(*) FROM attachments a WHERE a.cipher_id = c.id) < ? RETURNING id'
+  ).bind(attachment.id, attachment.fileName, attachment.size, attachment.sizeName, attachment.key, attachment.cipherId, userId, maxPerCipher).first<{ id: string }>();
   return result?.id === attachment.id;
 }
 

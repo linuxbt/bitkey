@@ -218,8 +218,8 @@ export async function handleCreateAttachment(
     key: body.key,
   };
 
-  if (!await storage.createAttachmentForUpload(attachment, userId)) {
-    return errorResponse('Cipher not found', 404);
+  if (!await storage.createAttachmentForUpload(attachment, userId, LIMITS.request.cipherMaxAttachments)) {
+    return errorResponse('Cipher not found or attachment limit reached', 404);
   }
 
   // Update cipher revision date
