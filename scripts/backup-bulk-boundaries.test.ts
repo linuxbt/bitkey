@@ -10,7 +10,8 @@ import { importBackupArchiveBytes } from '../src/services/backup-import';
 import { BACKUP_SETTINGS_CONFIG_KEY, getBackupSettingsRepairState, normalizeImportedBackupSettingsValue, loadBackupSettings, saveBackupSettings, repairBackupSettings } from '../src/services/backup-config';
 import { encryptBackupSettingsEnvelope, decryptBackupSettingsRuntime, exportPortableBackupSettingsEnvelope } from '../src/services/backup-settings-crypto';
 import { parseBulkIds } from '../src/utils/bulk-ids';
-import { decryptBackupDatabase, encryptBackupDatabase } from '../src/services/backup-crypto';
+import { encryptBackupV4Payload, registerBackupPublicKey } from '../src/services/backup-v4';
+import { generateKeyPair, exportPublicKey, decryptBackup } from '../src/crypto/backup-v4/index.js';
 import { LIMITS } from '../src/config/limits';
 import * as handlers from '../src/handlers/ciphers';
 import { handleBulkDeleteFolders } from '../src/handlers/folders';
@@ -42,9 +43,11 @@ async function fixture(ctx: test.TestContext) {
     },
   };
   await ensureStorageSchema(db);
-  const env = { DB: db, JWT_SECRET: 'backup-boundary-test-secret-more-than-32-characters', BACKUP_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64') } as Env;
+  const env = { DB: db, JWT_SECRET: '[REDACTED:secret]' } as Env;
   env.BACKUP_SETTINGS_ENCRYPTION_KEY = randomBytes(32).toString('base64');
-  return { sqlite, env, storage: new StorageService(db) };
+  const { publicKey, privateKey } = await generateKeyPair();
+  await registerBackupPublicKey(env, (await exportPublicKey({ publicKey })).json, 'admin');
+  return { sqlite, env, storage: new StorageService(db), publicKey, privateKey };
 }
 
 const backupSettings = () => ({ destinations: [{
@@ -70,7 +73,7 @@ test('v2 settings migrate once, preserve portable recovery and survive JWT rotat
   const raw = await legacySettings(env);
   await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, raw);
   const read = () => storage.getConfigValue(BACKUP_SETTINGS_CONFIG_KEY);
-  for (const key of [undefined, 'bad', env.BACKUP_ENCRYPTION_KEY]) {
+  for (const key of [undefined, 'bad']) {
     const missing = { ...env, BACKUP_SETTINGS_ENCRYPTION_KEY: key };
     await assert.rejects(loadBackupSettings(storage, missing), /BACKUP_SETTINGS_ENCRYPTION_KEY/);
     await assert.rejects(saveBackupSettings(storage, missing, backupSettings()), /BACKUP_SETTINGS_ENCRYPTION_KEY/);
@@ -113,7 +116,7 @@ test('settings migration preserves concurrent writes and rejects unknown or malf
 });
 
 test('2.0 passkey rows survive schema upgrade and direct unlock survives backup restore', async ctx => {
-  const { env, sqlite, storage } = await fixture(ctx);
+  const { env, sqlite, storage, privateKey } = await fixture(ctx);
   sqlite.exec(`ALTER TABLE webauthn_credentials DROP COLUMN encrypted_direct_user_key;
     INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
     VALUES ('user','user@example.test','test','7.AA==','7.AA==',1,6,32,4,'stamp','admin','now','now');
@@ -125,10 +128,18 @@ test('2.0 passkey rows survive schema upgrade and direct unlock survives backup 
   assert.equal(old?.encryptedUserKey, '4.legacy');
   assert.equal(old?.encryptedDirectUserKey, null);
   sqlite.prepare('UPDATE users SET master_password_hash = ?').run(randomBytes(32).toString('base64'));
-  assert.ok(await storage.updateAccountPasskeyEncryption('user', 'credential', null, null, null, '7.AA=='));
+  assert.ok(await storage.updateAccountPasskeyEncryption('user', 'credential', null, null, null, '7.AA==', null, null));
   const archive = await buildBackupArchive(env, new Date(), { includeAttachments: false });
+  const files = unzipSync(archive.bytes);
+  const decrypted = await decryptBackup({ privateKey, container: files['db.enc'] });
+  const total = decrypted.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const plain = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of decrypted.chunks) { plain.set(chunk, offset); offset += chunk.length; }
   sqlite.exec('DELETE FROM webauthn_credentials');
-  await importBackupArchiveBytes(archive.bytes, env, 'user', true);
+  const plainFiles: Record<string, Uint8Array> = { ...files, 'db.json': plain };
+  delete plainFiles['db.enc'];
+  await importBackupArchiveBytes(zipSync(plainFiles), env, 'user', true);
   assert.match((await storage.getUserById('user'))!.masterPasswordHash, /^\$s2\$/);
   const restored = await read();
   assert.equal(restored?.encryptedDirectUserKey, '7.AA==');
@@ -175,7 +186,7 @@ test('a concurrent settings edit wins over automatic backup repair', async ctx =
 });
 
 test('export excludes provider credentials and unknown config; restoring portable settings still requires activation', async (ctx) => {
-  const { env, storage, sqlite } = await fixture(ctx);
+  const { env, storage, sqlite, privateKey } = await fixture(ctx);
   for (const key of ['push.installation.id', 'push.installation.key', 'globalSettings__yubico__clientId', 'globalSettings__yubico__key', 'unknown.secret', 'backup.runner.lock.v1', 'backup.runtime.v1']) {
     await storage.setConfigValue(key, 'sensitive-value');
   }
@@ -183,26 +194,40 @@ test('export excludes provider credentials and unknown config; restoring portabl
   await storage.setConfigValue('audit.logs.settings.v1', '{"enabled":true}');
   await saveBackupSettings(storage, env, backupSettings());
   const archive = await buildBackupArchive(env, new Date(), { includeAttachments: false });
-  const parsed = await parseBackupArchive(archive.bytes, env);
+  const files = unzipSync(archive.bytes);
+  const decrypted = await decryptBackup({ privateKey, container: files['db.enc'] });
+  const total = decrypted.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const plain = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of decrypted.chunks) { plain.set(chunk, offset); offset += chunk.length; }
+  const plainFiles: Record<string, Uint8Array> = { ...files, 'db.json': plain };
+  delete plainFiles['db.enc'];
+  const parsed = await parseBackupArchive(zipSync(plainFiles), env);
   assert.deepEqual(parsed.payload.db.config.map(row => row.key).sort(), ['audit.logs.settings.v1', BACKUP_SETTINGS_CONFIG_KEY, 'registered']);
   assert.equal(JSON.stringify(parsed.payload.db.config).includes('sensitive-value'), false);
-  await importBackupArchiveBytes(archive.bytes, env, 'admin', true);
+  await importBackupArchiveBytes(zipSync(plainFiles), env, 'admin', true);
   assert.deepEqual(sqlite.prepare('SELECT key FROM config ORDER BY key').all().map((row: any) => row.key), ['audit.logs.settings.v1', BACKUP_SETTINGS_CONFIG_KEY, 'registered']);
   await assert.rejects(loadBackupSettings(storage, env), /administrator reactivation/);
 });
 
 test('restore discards injected provider/unknown config and disables imported plaintext schedules', async (ctx) => {
-  const { env, storage, sqlite } = await fixture(ctx);
+  const { env, storage, sqlite, privateKey } = await fixture(ctx);
   const archive = await buildBackupArchive(env, new Date(), { includeAttachments: false });
   const files = unzipSync(archive.bytes);
-  const db = JSON.parse(new TextDecoder().decode(await decryptBackupDatabase(files['db.enc'], files['manifest.json'], env)));
+  const decrypted = await decryptBackup({ privateKey, container: files['db.enc'] });
+  const total = decrypted.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const plain = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of decrypted.chunks) { plain.set(chunk, offset); offset += chunk.length; }
+  const db = JSON.parse(new TextDecoder().decode(plain));
   db.config = [
     { key: BACKUP_SETTINGS_CONFIG_KEY, value: JSON.stringify(backupSettings()) },
     { key: 'audit.logs.settings.v1', value: '{"enabled":true}' },
     ...['push.installation.key', 'globalSettings__yubico__key', 'unknown.secret'].map(key => ({ key, value: 'injected-secret' })),
   ];
-  files['db.enc'] = await encryptBackupDatabase(new TextEncoder().encode(JSON.stringify(db)), files['manifest.json'], env);
-  await importBackupArchiveBytes(zipSync(files, { level: 0 }), env, 'admin', true);
+  const plainFiles: Record<string, Uint8Array> = { ...files, 'db.json': new TextEncoder().encode(JSON.stringify(db)) };
+  delete plainFiles['db.enc'];
+  await importBackupArchiveBytes(zipSync(plainFiles), env, 'admin', true);
   const keys = sqlite.prepare('SELECT key FROM config ORDER BY key').all().map((row: any) => row.key);
   assert.deepEqual(keys, ['audit.logs.settings.v1', BACKUP_SETTINGS_CONFIG_KEY, 'registered']);
   assert.equal((await loadBackupSettings(storage, env)).destinations[0].schedule.enabled, false);

@@ -1,0 +1,253 @@
+/*
+ * Bitkey recovery CLI (PowerShell-friendly).
+ *
+ * The Worker only holds the backup public key. Restoring a Backup V4 archive
+ * requires this CLI (or the Web Vault recovery page), because the recovery
+ * private key never leaves the user's device.
+ *
+ * Usage (run in the repository, or from a packaged release):
+ *   npx tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
+ *   npx tsx scripts/bitkey-recovery.ts verify --recovery-file .\backup-private.bitkey
+ *   npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\backup.zip --recovery-file .\backup-private.bitkey --out-dir .\restored
+ */
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { unzipSync, zipSync } from 'fflate';
+import {
+  decryptBackup,
+  decryptPrivateKeyFile,
+  encryptPrivateKeyFile,
+  exportPublicKey,
+  generateKeyPair,
+  computeKeyId,
+  getPublicKey,
+  parseRecoveryFile,
+  serializeRecoveryFile,
+} from '../src/crypto/backup-v4/index.js';
+
+function sha256Hex(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+function parseArgs(argv: string[]): { command: string; options: Map<string, string> } {
+  const [command = '', ...rest] = argv;
+  const options = new Map<string, string>();
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (!arg.startsWith('--')) throw new Error(`Unexpected argument: ${arg}`);
+    const name = arg.slice(2);
+    const value = rest[i + 1];
+    if (value === undefined || value.startsWith('--')) throw new Error(`Missing value for --${name}`);
+    options.set(name, value);
+    i += 1;
+  }
+  return { command, options };
+}
+
+export interface KeygenOptions {
+  outDir: string;
+  passphrase: string;
+}
+
+export interface KeygenOutput {
+  publicKeyJson: string;
+  fingerprint: string;
+  recoveryFile: string;
+}
+
+/**
+ * Generate a recovery key pair, the passphrase-protected private recovery
+ * file and the public JSON that gets imported into Bitkey.
+ */
+export async function keygen(options: KeygenOptions): Promise<KeygenOutput> {
+  if (!options.passphrase || options.passphrase.length < 12) {
+    throw new Error('Recovery passphrase must be at least 12 characters');
+  }
+  const { publicKey, privateKey } = await generateKeyPair();
+  try {
+    const keyId = await computeKeyId(publicKey);
+    const recoveryFile = await encryptPrivateKeyFile(privateKey, options.passphrase);
+    const exported = await exportPublicKey({ publicKey });
+    mkdirSync(options.outDir, { recursive: true });
+    writeFileSync(join(options.outDir, 'backup-private.bitkey'), serializeRecoveryFile(recoveryFile), { mode: 0o600 });
+    writeFileSync(join(options.outDir, 'backup-public.json'), exported.json);
+    writeFileSync(join(options.outDir, 'fingerprint.txt'), keyId + '\n');
+    return { publicKeyJson: exported.json, fingerprint: keyId, recoveryFile: serializeRecoveryFile(recoveryFile) };
+  } finally {
+    privateKey.fill(0);
+  }
+}
+
+/**
+ * Verify a recovery file with its passphrase and return the public key JSON.
+ */
+export async function verifyRecovery(recoveryFileSource: string, passphrase: string): Promise<{ keyId: string; publicKeyJson: string }> {
+  const parsed = parseRecoveryFile(recoveryFileSource);
+  const privateKey = await decryptPrivateKeyFile(parsed, passphrase);
+  try {
+    const publicKey = await getPublicKey(privateKey);
+    const keyId = await computeKeyId(publicKey);
+    const exported = await exportPublicKey({ publicKey });
+    return { keyId, publicKeyJson: exported.json };
+  } finally {
+    privateKey.fill(0);
+  }
+}
+
+export interface DecryptBackupOptions {
+  backupFile: Uint8Array;
+  recoveryFile: string;
+  passphrase: string;
+}
+
+export interface DecryptBackupOutput {
+  /** Plaintext restore archive (manifest.json + db.json + attachment entries). */
+  restoreArchive: Uint8Array;
+  manifest: unknown;
+}
+
+/**
+ * Decrypt a Backup V4 archive and produce a plaintext restore archive that the
+ * Bitkey import endpoint accepts.
+ */
+export async function decryptBackupArchive(options: DecryptBackupOptions): Promise<DecryptBackupOutput> {
+  const files = unzipSync(options.backupFile);
+  const encryptedDb = files['db.enc'];
+  const manifestBytes = files['manifest.json'];
+  if (!manifestBytes) throw new Error('Backup archive is missing manifest.json');
+  if (!encryptedDb) throw new Error('Backup archive is missing db.enc (already restored?)');
+
+  const parsedRecovery = parseRecoveryFile(options.recoveryFile);
+  const privateKey = await decryptPrivateKeyFile(parsedRecovery, options.passphrase);
+  let dbBytes: Uint8Array;
+  let manifest: unknown;
+  try {
+    const decrypted = await decryptBackup({ privateKey, container: encryptedDb });
+    manifest = decrypted.manifest;
+    if (decrypted.manifest.chunks.count !== decrypted.chunks.length) {
+      throw new Error('Backup manifest chunk count mismatch');
+    }
+    for (let i = 0; i < decrypted.chunks.length; i += 1) {
+      if (sha256Hex(decrypted.chunks[i]) !== decrypted.manifest.chunks.hashes[i]) {
+        throw new Error(`Backup chunk ${i} failed hash verification`);
+      }
+    }
+    const total = decrypted.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    dbBytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of decrypted.chunks) {
+      dbBytes.set(chunk, offset);
+      offset += chunk.length;
+    }
+  } finally {
+    privateKey.fill(0);
+  }
+
+  const restoredFiles: Record<string, Uint8Array> = {
+    'manifest.json': manifestBytes,
+    'db.json': dbBytes,
+  };
+  for (const [name, bytes] of Object.entries(files)) {
+    if (name === 'db.enc' || name === 'manifest.json') continue;
+    restoredFiles[name] = bytes;
+  }
+  return { restoreArchive: zipSync(restoredFiles), manifest };
+}
+
+async function readHidden(prompt: string): Promise<string> {
+  const { stdin, stdout } = process;
+  if (!stdin.isTTY) {
+    const chunks: Buffer[] = [];
+    for await (const chunk of stdin) chunks.push(chunk as Buffer);
+    return Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, '');
+  }
+  stdout.write(prompt);
+  return new Promise<string>((resolve, reject) => {
+    const chars: string[] = [];
+    stdin.setRawMode(true);
+    stdin.resume();
+    stdin.setEncoding('utf8');
+    const onData = (data: string) => {
+      for (const char of data) {
+        if (char === '\r' || char === '\n') {
+          stdin.setRawMode(false);
+          stdin.pause();
+          stdin.off('data', onData);
+          stdout.write('\n');
+          resolve(chars.join(''));
+          return;
+        }
+        if (char === '\u0003') {
+          stdin.setRawMode(false);
+          stdin.pause();
+          stdout.write('\n');
+          reject(new Error('Cancelled'));
+          return;
+        }
+        if (char === '\u007f' || char === '\b') {
+          chars.pop();
+          continue;
+        }
+        chars.push(char);
+      }
+    };
+    stdin.on('data', onData);
+  });
+}
+
+async function main(): Promise<void> {
+  const { command, options } = parseArgs(process.argv.slice(2));
+  if (command === 'keygen') {
+    const outDir = options.get('out-dir');
+    if (!outDir) throw new Error('--out-dir is required');
+    const passphrase = await readHidden('Recovery passphrase (hidden): ');
+    const confirm = await readHidden('Confirm passphrase: ');
+    if (passphrase !== confirm) throw new Error('Passphrases do not match');
+    const result = await keygen({ outDir, passphrase });
+    console.log(`Recovery key written to ${outDir}`);
+    console.log(`Fingerprint: ${result.fingerprint}`);
+    console.log('Import backup-public.json in Bitkey and store backup-private.bitkey offline.');
+    return;
+  }
+  if (command === 'verify' || command === 'export-public') {
+    const recoveryPath = options.get('recovery-file');
+    if (!recoveryPath) throw new Error('--recovery-file is required');
+    const passphrase = await readHidden('Recovery passphrase (hidden): ');
+    const result = await verifyRecovery(readFileSync(recoveryPath, 'utf8'), passphrase);
+    const outFile = options.get('out-file');
+    if (outFile) writeFileSync(outFile, result.publicKeyJson);
+    console.log(`Key fingerprint: ${result.keyId}`);
+    if (!outFile) console.log(result.publicKeyJson);
+    return;
+  }
+  if (command === 'decrypt') {
+    const backupPath = options.get('backup-file');
+    const recoveryPath = options.get('recovery-file');
+    const outDir = options.get('out-dir');
+    if (!backupPath || !recoveryPath || !outDir) throw new Error('--backup-file, --recovery-file and --out-dir are required');
+    const passphrase = await readHidden('Recovery passphrase (hidden): ');
+    const result = await decryptBackupArchive({
+      backupFile: readFileSync(backupPath),
+      recoveryFile: readFileSync(recoveryPath, 'utf8'),
+      passphrase,
+    });
+    mkdirSync(outDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const outFile = join(outDir, `bitkey-restore-${stamp}.zip`);
+    writeFileSync(outFile, result.restoreArchive);
+    console.log(`Decrypted restore archive written to ${outFile}`);
+    console.log('Import it in Bitkey: Administration settings, Backup, Restore backup.');
+    return;
+  }
+  console.log('Commands: keygen | verify | export-public | decrypt');
+  console.log('Run with --help-style options: keygen --out-dir DIR, verify --recovery-file FILE,');
+  console.log('export-public --recovery-file FILE --out-file FILE, decrypt --backup-file FILE --recovery-file FILE --out-dir DIR');
+}
+
+if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || process.argv[1]?.endsWith('bitkey-recovery.ts')) {
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  });
+}

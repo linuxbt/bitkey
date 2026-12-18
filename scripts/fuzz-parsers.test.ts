@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as fc from 'fast-check';
 import { DatabaseSync } from 'node:sqlite';
-import {
-  buildBackupArchive,
-  parseBackupArchive,
-} from '../src/services/backup-archive';
+import { buildBackupArchive } from '../src/services/backup-archive';
+import { createHash } from 'node:crypto';
 import { ensureStorageSchema } from '../src/services/storage-schema';
+import { registerBackupPublicKey } from '../src/services/backup-v4';
+import { decryptBackup, generateKeyPair, exportPublicKey, decodeContainer } from '../src/crypto/backup-v4/index.js';
+import { unzipSync } from 'fflate';
 import {
   validatePasswordProtectedFileKdfConfig,
   validatePasswordProtectedExportKdfConfig,
@@ -42,13 +43,17 @@ function sqliteD1(sqlite: DatabaseSync) {
   };
 }
 
-async function backupEnv(ctx: test.TestContext, seedRows: (sqlite: DatabaseSync) => void = () => {}): Promise<Env> {
+async function backupEnv(ctx: test.TestContext, seedRows: (sqlite: DatabaseSync) => void = () => {}): Promise<{ env: Env; privateKey: Uint8Array }> {
   const sqlite = new DatabaseSync(':memory:');
   ctx.after(() => sqlite.close());
   const db: any = sqliteD1(sqlite);
   await ensureStorageSchema(db);
   seedRows(sqlite);
-  return { DB: db, BACKUP_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64') } as unknown as Env;
+  const env = { DB: db } as unknown as Env;
+  const { publicKey, privateKey } = await generateKeyPair();
+  const exported = await exportPublicKey({ publicKey });
+  await registerBackupPublicKey(env, exported.json, 'u0');
+  return { env, privateKey };
 }
 
 test('new export PBKDF2 validator rejects below 600000 while imports stay lenient', async () => {
@@ -155,12 +160,20 @@ test('backup archive round-trips every generated table-count combination', async
         folders: fc.integer({ min: 0, max: 15 }),
       }),
       async (counts) => {
-        const env = await backupEnv(ctx, (sqlite) => seed(sqlite, counts));
+        const { env, privateKey } = await backupEnv(ctx, (sqlite) => seed(sqlite, counts));
         const archive = await buildBackupArchive(env, new Date(0), { includeAttachments: false });
-        const parsed = await parseBackupArchive(archive.bytes, env);
+        const files = unzipSync(archive.bytes);
+        const decrypted = await decryptBackup({ privateKey, container: files['db.enc'] });
+        assert.equal(
+          decrypted.manifest.archiveManifestHash,
+          createHash('sha256').update(files['manifest.json']).digest('hex'),
+          'V4 payload must be bound to the archive manifest'
+        );
+        const dbJson = mergeChunks(decrypted.chunks);
+        const parsed = { payload: { db: JSON.parse(new TextDecoder().decode(dbJson)) } };
         // The seed always inserts the anchor user u0 first, so the final count
         // is max(1, counts.users).
-        // parseBackupArchive itself enforces structure, size and decryption.
+        // decryptBackup enforces structure, size and authentication.
         assert.equal((parsed.payload.db.users as any[]).length, Math.max(1, counts.users));
         assert.equal((parsed.payload.db.ciphers as any[]).length, counts.ciphers);
         assert.equal((parsed.payload.db.folders as any[]).length, counts.folders);
@@ -171,15 +184,30 @@ test('backup archive round-trips every generated table-count combination', async
 });
 
 test('parseBackupArchive rejects every truncated prefix of a valid archive', async ctx => {
-  const env = await backupEnv(ctx);
+  const { env } = await backupEnv(ctx);
   const good = (await buildBackupArchive(env, new Date(0), { includeAttachments: false })).bytes;
   await fc.assert(
     fc.asyncProperty(
       fc.integer({ min: 1, max: good.length - 1 }),
       async (keep) => {
-        await assert.rejects(parseBackupArchive(good.subarray(0, keep), env));
+        await assert.rejects(async () => {
+          const files = unzipSync(good.subarray(0, keep));
+          if (!files['db.enc']) throw new Error('Missing db.enc');
+          decodeContainer(files['db.enc']);
+        });
       }
     ),
     { ...FC_OPTIONS, numRuns: 10 }
   );
 });
+
+function mergeChunks(chunks: Uint8Array[]): Uint8Array {
+  const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return merged;
+}

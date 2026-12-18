@@ -6,7 +6,7 @@ import { validateKdfConfig } from '../../shared/kdf';
 import { readAccountSignatures } from '../../shared/account-signatures';
 import { BACKUP_SETTINGS_CONFIG_KEY, isBackupConfigKey } from './backup-config';
 import { exportPortableBackupSettingsEnvelope } from './backup-settings-crypto';
-import { encryptBackupDatabase, decryptBackupDatabase } from './backup-crypto';
+import { encryptBackupV4Database, getActiveBackupPublicKey } from './backup-v4';
 import { openAccountSecret } from './account-secret-crypto';
 import {
   getAttachmentObjectKey,
@@ -29,7 +29,7 @@ import {
 //   envelope must not leave the instance.
 type SqlRow = Record<string, string | number | null>;
 
-const BACKUP_FORMAT_VERSION = 3;
+const BACKUP_FORMAT_VERSION = 4;
 const BACKUP_FILE_HASH_PREFIX_LENGTH = 5;
 // Worker-side backup export must stay well below Cloudflare CPU limits.
 // Prefer store-only ZIP entries over heavier compression to keep exports reliable.
@@ -42,7 +42,7 @@ const MAX_BACKUP_DB_JSON_BYTES = 32 * 1024 * 1024;
 const MAX_BACKUP_PATH_SEGMENT_LENGTH = 128;
 
 export interface BackupManifest {
-  formatVersion: 3;
+  formatVersion: 4;
   exportedAt: string;
   appVersion: string;
   storageKind: 'r2' | 'kv' | null;
@@ -96,6 +96,10 @@ export interface BuildBackupArchiveOptions {
   includeAttachments?: boolean;
   progress?: BackupArchiveBuildProgressReporter;
   timeZone?: string;
+}
+
+export interface ParseBackupArchiveOptions {
+  allowExternalAttachmentBlobs?: boolean;
 }
 
 export interface BackupArchiveBuildProgressEvent {
@@ -219,7 +223,7 @@ function validateBackupEntryName(name: string): void {
   if (normalized.includes('\\') || normalized.includes('\0') || normalized.startsWith('/') || normalized.includes('//')) {
     throw new Error(`Backup archive contains an unsafe file name: ${normalized}`);
   }
-  if (normalized !== 'manifest.json' && normalized !== 'db.enc' && !isSafeBackupAttachmentEntryName(normalized)) {
+  if (normalized !== 'manifest.json' && normalized !== 'db.enc' && normalized !== 'db.json' && !isSafeBackupAttachmentEntryName(normalized)) {
     throw new Error(`Backup archive contains an unsupported file: ${normalized}`);
   }
 }
@@ -293,13 +297,9 @@ function createZipEntries(files: Record<string, Uint8Array>): Record<string, Uin
   return entries;
 }
 
-export interface ParseBackupArchiveOptions {
-  allowExternalAttachmentBlobs?: boolean;
-}
-
 export async function parseBackupArchive(
   bytes: Uint8Array,
-  env: Pick<Env, 'BACKUP_ENCRYPTION_KEY'>,
+  _env: Env,
   options: ParseBackupArchiveOptions = {}
 ): Promise<{ payload: BackupPayload; files: Record<string, Uint8Array> }> {
   validateArchiveSize(bytes);
@@ -332,11 +332,24 @@ export async function parseBackupArchive(
   }
 
   const manifestBytes = zipped['manifest.json'];
-  const encryptedDb = zipped['db.enc'];
-  if (!manifestBytes || !encryptedDb) {
-    throw new Error('Backup archive is missing manifest.json or db.enc');
+  if (!manifestBytes) {
+    throw new Error('Backup archive is missing manifest.json');
   }
-  const dbBytes = await decryptBackupDatabase(encryptedDb, manifestBytes, env);
+  if (zipped['db.enc']) {
+    // V4 backups are end-to-end encrypted to the user's ML-KEM public key.
+    // The server never holds the recovery private key, so it cannot decrypt
+    // them. Users decrypt locally with the recovery CLI and import the
+    // resulting plaintext restore archive.
+    throw new Error(
+      'Encrypted Backup V4 archives cannot be restored by the server. ' +
+      'Decrypt the archive locally with the Bitkey recovery CLI, then import the plaintext restore archive.'
+    );
+  }
+  const dbJson = zipped['db.json'];
+  if (!dbJson) {
+    throw new Error('Backup archive is missing db.json or db.enc');
+  }
+  const dbBytes = dbJson;
 
   const decoder = new TextDecoder();
   let manifest: BackupManifest;
@@ -580,7 +593,11 @@ export async function buildBackupArchive(
       webauthn_credentials: accountPasskeyRows,
     }, null, BACKUP_JSON_INDENT)),
   };
-  files['db.enc'] = await encryptBackupDatabase(files['db.json'], files['manifest.json'], env);
+  const activeKeyRecord = await getActiveBackupPublicKey(env);
+  if (!activeKeyRecord) {
+    throw new Error('No active backup public key: configure Backup encryption before exporting');
+  }
+  files['db.enc'] = await encryptBackupV4Database(files['db.json'], files['manifest.json'], activeKeyRecord);
   delete files['db.json'];
 
   await options.progress?.({

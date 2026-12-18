@@ -37,6 +37,18 @@
 
 ## Version history
 
+### 2.1 post-quantum instance backups (Backup V4) - 2026-12-19
+
+Instance backups now use **ML-KEM-768 + XAES-256-GCM** end-to-end encryption (Backup V4). The Worker only ever holds your backup **public** key; the recovery **private** key stays on your device. A stolen backup object, or a read-only copy of D1/KV/R2, cannot be decrypted without the recovery file and its passphrase.
+
+**Before deploying**, register a backup public key. Until one is active, exports fail with `No active backup public key`. See [backup recovery keys](#backup-recovery-keys).
+
+- The archive is still a ZIP with `manifest.json`, `db.enc` and attachment blobs. `db.enc` is now a V4 container: a fixed header, an authenticated manifest encrypted under an HKDF-SHA256-derived key, and XAES-256-GCM chunks.
+- The manifest is bound to the archive's readable `manifest.json` hash, so swapping the encrypted payload between archives is rejected on decrypt.
+- The server cannot restore an encrypted V4 archive. Decrypt it locally with the recovery CLI, then import the resulting plaintext archive. The remote-restore runner can also accept the recovery file and passphrase; decryption happens there once and is never persisted or logged.
+- `BACKUP_ENCRYPTION_KEY` is no longer used for instance backups and can be removed. Keep `ACCOUNT_ENCRYPTION_KEY`: it still protects stored 2FA secrets. Keep `BACKUP_SETTINGS_ENCRYPTION_KEY` for WebDAV/S3 credentials.
+- Old symmetric backups cannot be decrypted by this version. Restore them with the matching older release first if you still need them.
+
 ### 2.1 security audit fixes - 2026-12-15
 
 **Personal API keys, Send and third-party website icon lookups now default to off.** Enable each with a [build variable](#optional-build-features) and redeploy. The first administrator now registers with an `ADMIN_SETUP_KEY` you configure yourself as a Worker variable, instead of a key printed to the deployment log.
@@ -48,7 +60,7 @@
 - **V-04 and account privacy** All accounts use fixed Argon2id parameters (6 iterations, 32 MiB, parallelism 4). Both prelogin routes return the same KDF for every email without looking up the account. Custom account KDFs are no longer supported.
 - **Device privacy** Removed the public email and device lookup. Anonymous requests to `GET /api/devices/knowndevice` now receive `401` regardless of the supplied headers. Signed-in users can still manage their own devices.
 - **V-05** JWT checks cover issuer, audience, purpose, issue time and lifetime. Clients may need to refresh sessions or sign in again. Regenerate temporary upload and download links.
-- **V-06** Opening backup settings as an administrator migrates v2 connection settings to v3 using an independent key. Backup archives still use the original `BACKUP_ENCRYPTION_KEY`.
+- **V-06** Opening backup settings as an administrator migrates v2 connection settings to v3 using an independent key. Since Backup V4, archives are encrypted to your ML-KEM-768 recovery key instead of a server-held `BACKUP_ENCRYPTION_KEY` (see [backup recovery keys](#backup-recovery-keys)).
 - **V-07** Both Wrangler configurations now set `compatibility_date` to `2026-07-01`.
 - **Anonymous login approval requests** are limited to 60 per instance and one per email and device pair in each fixed one-minute window. The instance-wide budget is consumed only after the target account is confirmed valid, so requests for nonexistent accounts cannot exhaust it.
 - **Send password attempts** are limited: the `send_access` OAuth grant and the `/api/sends/access/*` endpoints each have dedicated per-IP budgets (15 and 10 requests per minute respectively), so a leaked Send link cannot be brute-forced.
@@ -127,7 +139,7 @@ Bitkey's first named release consolidates the security audit fixes and deploymen
 | Deployment and CI | Invoke the locally installed Wrangler without shell interpolation and preserve dashboard text variables with `keep_vars = true`. Add type checks, security/compatibility regression tests and a production build to CI; npm audit and Semgrep failures are no longer silently ignored. |
 | Documentation | Add an [English beginner guide](./Bitkey-Beginners-Guide.md) alongside the [Chinese guide](./Bitkey-新手部署教程.md), and document keys, migration, backup exclusions, storage switching and rollback requirements. |
 
-**Upgrade requirements:** configure and preserve independent `ACCOUNT_ENCRYPTION_KEY` and `BACKUP_ENCRYPTION_KEY` values alongside `JWT_SECRET`. Existing live refresh sessions are retained and rotate on their next refresh. Legacy plaintext instance archives cannot be directly restored by 1.0. Back up D1, file storage and configuration before upgrading: rolling back Git code alone does not reverse credential migration. See [security upgrade and backup compatibility](#security-upgrade-and-backup-compatibility) before deployment.
+**Upgrade requirements:** configure and preserve an independent `ACCOUNT_ENCRYPTION_KEY` alongside `JWT_SECRET`, and register an ML-KEM-768 backup recovery key. Existing live refresh sessions are retained and rotate on their next refresh. Legacy plaintext instance archives cannot be directly restored by 1.0. Back up D1, file storage and configuration before upgrading: rolling back Git code alone does not reverse credential migration. See [security upgrade and backup compatibility](#security-upgrade-and-backup-compatibility) before deployment.
 
 **Verification:** the release was checked locally with 64 audit-boundary tests, related authentication/concurrency/vault/KDF/notification regressions, backend and frontend TypeScript checks, 11-language validation and a production build. Local workerd/Miniflare checks covered R2/KV upload lengths and D1 quota enforcement. This does not mean that production migration, every official client, or hosted security scans have been verified.
 
@@ -249,7 +261,7 @@ The offline record and opt-in preference use a randomly salted account hash to a
 
 ## Security upgrade and backup compatibility
 
-Before deploying, configure three independent runtime Secrets: `JWT_SECRET` (a strong random string of at least 32 characters), `ACCOUNT_ENCRYPTION_KEY`, and `BACKUP_ENCRYPTION_KEY`. Each encryption key must be a separately generated 32-byte random value encoded as standard Base64 (44 characters ending in `=`). Keep these outside the repository and build variables. Preserve the account key to read existing 2FA data and the original backup key to restore archives.
+Before deploying, configure two independent runtime Secrets: `JWT_SECRET` (a strong random string of at least 32 characters) and `ACCOUNT_ENCRYPTION_KEY` (a 32-byte random value encoded as standard Base64, 44 characters ending in `=`). Keep these outside the repository and build variables. Preserve the account key to read existing 2FA data. Instance backups use the ML-KEM-768 recovery key described in [backup recovery keys](#backup-recovery-keys) instead of a server-held symmetric backup key.
 
 **Remote backup upgrade**
 
@@ -268,13 +280,45 @@ FROM config WHERE key = 'backup.settings.v1';
 
 The allowlist does not pin connection IPs. Only authorize hosts with trusted DNS. Use a controlled egress proxy if you require IP validation and pinning.
 
+## Backup recovery keys
+
+Backup V4 encrypts to an ML-KEM-768 public key. Generate the key pair once, import the public key into Bitkey, and keep the recovery file offline.
+
+**Generate (repo checkout, PowerShell or any shell with Node.js):**
+
+```powershell
+npx tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
+```
+
+You are prompted for a hidden passphrase (at least 12 characters) and write:
+
+- `backup-private.bitkey`: the passphrase-protected recovery file. Store it offline. Anyone with this file and its passphrase can decrypt your backups.
+- `backup-public.json`: the public key to import into Bitkey.
+- `fingerprint.txt`: the ML-KEM-768 key ID (SHA-256 of the public key).
+
+**Register:** in the web vault, open Administration settings, then Backup encryption, and paste `backup-public.json`. Only one key can be active. Retire the old key before registering a replacement.
+
+**Verify a copy:**
+
+```powershell
+npx tsx scripts/bitkey-recovery.ts verify --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey
+```
+
+**Restore a downloaded V4 archive:**
+
+```powershell
+npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\nodewarden_backup_YYYYMMDD_HHMMSS_abcde.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --out-dir .\restored
+```
+
+Import the produced `bitkey-restore-*.zip` under Administration settings, Backup, Restore backup. The server never sees the recovery private key, and decrypted archives should be deleted after the restore.
+
 Initialization migrates plaintext 2FA secrets/recovery codes to authenticated encryption and existing API keys to hashes. Missing account encryption keys block migration instead of discarding credentials. Existing API keys work only when enabled and cannot be read back. Newly created keys are shown once. Password/related 2FA changes invalidate API keys, and key rotation revokes sessions. Legacy refresh sessions lacking security stamps or absolute expiry require login again.
 
 **Personal API keys allow noninteractive sign-in without a separate two-step challenge.** Unlocking the vault still requires a master password or another unlock method. Migration changes how credentials are stored. Rotate any credentials you suspect were exposed.
 
-Instance backup format 3 encrypts `db.enc` using AES-GCM and authenticates `manifest.json`. The manifest is readable and can reveal attachment IDs, sizes and counts. Attachments retain their client-side encryption. Remote backups can store them separately from the ZIP. Download and decrypt attachments as part of a restore test.
+Instance backup format 4 encrypts `db.enc` with ML-KEM-768 + XAES-256-GCM and authenticates `manifest.json`. The manifest is readable and can reveal attachment IDs, sizes and counts. Attachments retain their client-side encryption. Remote backups can store them separately from the ZIP. Download and decrypt attachments as part of a restore test.
 
-Legacy plaintext `db.json` archives cannot be imported directly. Keep the original instance and trusted backups before upgrading, then create a format 3 backup and test restoring it. Cross-instance restore requires the original `BACKUP_ENCRYPTION_KEY`. The destination instance re-encrypts restored 2FA secrets with its `ACCOUNT_ENCRYPTION_KEY`.
+Instance backup restore requires a plaintext archive. Decrypt the format 4 archive locally with your recovery file and passphrase first. Keep the original instance and trusted backups before upgrading, then create a format 4 backup and test a full decrypt-and-restore. The recovery private key is required for any restore; it never leaves your device. The destination instance re-encrypts restored 2FA secrets with its `ACCOUNT_ENCRYPTION_KEY`.
 
 Instance backups exclude Sends, devices, refresh sessions, API keys, push credentials and global Yubico credentials. **Replacement restore clears these existing records**, so preserve Sends separately. Restored outbound backup schedules require administrator reactivation. Backup destinations require HTTPS and cannot redirect. Restores check account and attachment quotas before writing files.
 
@@ -343,7 +387,8 @@ Android, iOS and desktop apps still need testing. Two-way edits, autofill, offli
 6. Open the active HTTPS URL and register using the `ADMIN_SETUP_KEY` you configured as a Worker variable. The key is never shown in deployment logs.
 
 - If the site reports a missing `JWT_SECRET`, add it as a **Secret** in Workers settings. In production use a random string of at least 32 characters; do not use temporary or example values.
-- Before using 2.0, also configure independent `ACCOUNT_ENCRYPTION_KEY` and `BACKUP_ENCRYPTION_KEY` Secrets as described in the [beginner guide](./Bitkey-Beginners-Guide.md#5-configure-runtime-secrets-and-sign-in).
+- Before using 2.0, also configure an independent `ACCOUNT_ENCRYPTION_KEY` Secret as described in the [beginner guide](./Bitkey-Beginners-Guide.md#5-configure-runtime-secrets-and-sign-in).
+- Instance backups are encrypted to an ML-KEM-768 recovery key. Generate it once, register the public key in Administration settings, and keep the private recovery file offline as described in [backup recovery keys](#backup-recovery-keys).
 
 - To hide the Web Vault, add a text variable named `HIDE_WEB_VAULT` with the value `1` under **Workers settings → Variables and Secrets**. While enabled, server-hosted frontend pages and static assets return `404 Not Found`, while the login, sync, attachment, icon, notification, and other server endpoints used by Bitwarden clients remain available; an already installed or cached PWA can continue using its local frontend. Delete the variable (or change it to anything other than `1`) to restore the server-hosted Web Vault.
 

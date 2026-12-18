@@ -21,6 +21,7 @@ import {
   runImportAndAudit,
 } from '../handlers/backup';
 import { MAX_BACKUP_ARCHIVE_BYTES, isSafeBackupAttachmentBlobName, verifyBackupArchiveFileNameChecksum } from '../services/backup-archive';
+import { decryptBackupV4Container } from '../services/backup-v4';
 import { zipSync } from 'fflate';
 
 const BACKUP_JOB_STATE_KEY = 'backup.job.state.v1';
@@ -374,6 +375,24 @@ export class BackupTransferRunner {
       try {
         const bytes = new Uint8Array(await request.arrayBuffer());
         if (bytes.byteLength > MAX_BACKUP_ARCHIVE_BYTES) return badRequest('Backup archive is too large', 413);
+        const recoveryFile = decodeURIComponent(request.headers.get('X-Backup-Recovery-File') || '');
+        const recoveryPassphrase = request.headers.get('X-Backup-Recovery-Passphrase') || '';
+        if (recoveryFile || recoveryPassphrase) {
+          if (!recoveryFile || !recoveryPassphrase) {
+            return badRequest('Both the recovery file and its passphrase are required', 400);
+          }
+          const decrypted = await decryptBackupV4Container(bytes, {
+            recoveryFile: decodeURIComponent(recoveryFile),
+            passphrase: decodeURIComponent(recoveryPassphrase),
+          });
+          const result = await runImportAndAudit(this.env, request, actor, decrypted,
+            decodeURIComponent(request.headers.get('X-Backup-File') || 'nodewarden_backup.zip'),
+            request.headers.get('X-Backup-Replace') === '1', {
+              trigger: 'local', bytes: bytes.byteLength, decryptedLocally: true,
+              checksumMismatchAccepted: request.headers.get('X-Backup-Checksum-Mismatch') === '1',
+            }, () => this.touchJob(token));
+          return Response.json(result.result);
+        }
         const result = await runImportAndAudit(this.env, request, actor, bytes,
           decodeURIComponent(request.headers.get('X-Backup-File') || 'nodewarden_backup.zip'),
           request.headers.get('X-Backup-Replace') === '1', {

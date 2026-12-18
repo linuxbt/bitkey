@@ -4,8 +4,16 @@ import { DatabaseSync } from 'node:sqlite';
 import { unzipSync, zipSync } from 'fflate';
 import { sealAccountSecret, openAccountSecret, migrateAccountCredentials } from '../src/services/account-secret-crypto';
 import { verifyApiKey } from '../src/utils/api-key';
-import { encryptBackupDatabase, decryptBackupDatabase } from '../src/services/backup-crypto';
-import { buildBackupArchive, parseBackupArchive } from '../src/services/backup-archive';
+import { buildBackupArchive } from '../src/services/backup-archive';
+import { encryptBackupV4Payload, registerBackupPublicKey, decryptBackupV4Container } from '../src/services/backup-v4';
+import {
+  generateKeyPair,
+  exportPublicKey,
+  decryptBackup,
+  encryptPrivateKeyFile,
+  serializeRecoveryFile,
+} from '../src/crypto/backup-v4/index.js';
+import { createHash } from 'node:crypto';
 import { importBackupArchiveBytes } from '../src/services/backup-import';
 import { StorageService } from '../src/services/storage';
 import { ensureStorageSchema } from '../src/services/storage-schema';
@@ -27,20 +35,6 @@ test('account secrets require a key and cannot move between fields or users', as
   await assert.rejects(sealAccountSecret('secret', undefined, 'user', 'totp_secret'));
 });
 
-test('backup encryption authenticates database and manifest and requires an independent key', async () => {
-  const env = { BACKUP_ENCRYPTION_KEY: key };
-  const manifest = new TextEncoder().encode('manifest');
-  const bytes = new TextEncoder().encode('database-secret');
-  const encrypted = await encryptBackupDatabase(bytes, manifest, env);
-  assert.deepEqual(await decryptBackupDatabase(encrypted, manifest, env), bytes);
-  assert.equal(new TextDecoder().decode(encrypted).includes('database-secret'), false);
-  const tampered = encrypted.slice(); tampered[15] ^= 1;
-  await assert.rejects(decryptBackupDatabase(tampered, manifest, env), /authentication failed/);
-  await assert.rejects(decryptBackupDatabase(encrypted, new Uint8Array([1]), env), /authentication failed/);
-  await assert.rejects(decryptBackupDatabase(encrypted, manifest, { BACKUP_ENCRYPTION_KEY: Buffer.alloc(32, 99).toString('base64') }), /authentication failed/);
-  await assert.rejects(encryptBackupDatabase(bytes, manifest, {}), /BACKUP_ENCRYPTION_KEY/);
-});
-
 test('storage encrypts TOTP and recovery fields, retaining stale-write protection and encrypted backups', async ctx => {
   const sqlite = new DatabaseSync(':memory:'); ctx.after(() => sqlite.close());
   const db: any = { prepare(sql: string) {
@@ -57,7 +51,9 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
     } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
   } };
   await ensureStorageSchema(db);
-  const env = { DB: db, ACCOUNT_ENCRYPTION_KEY: key, BACKUP_ENCRYPTION_KEY: key } as Env;
+  const env = { DB: db, ACCOUNT_ENCRYPTION_KEY: key } as Env;
+  const { publicKey, privateKey } = await generateKeyPair();
+  await registerBackupPublicKey(env, (await exportPublicKey({ publicKey })).json, 'owner');
   const storage = new StorageService(db, key);
   const user = { id: 'owner', email: 'owner@example.test', masterPasswordHash: 'verifier', key: '2.a|b|c', privateKey: '7.ZA==',
     kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4, securityStamp: 'stamp', role: 'user', status: 'active', totpSecret: 'TOTP-secret', totpRecoveryCode: 'recovery-code', createdAt: '2026-12-13', updatedAt: '2026-12-13' } as User;
@@ -74,26 +70,39 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
   stale.name = 'stale'; await assert.rejects(storage.saveUser(stale), UserWriteConflictError);
   const archive = await buildBackupArchive(env, new Date(), { includeAttachments: false });
   const files = unzipSync(archive.bytes); assert.equal(files['db.json'], undefined); assert.ok(files['db.enc']);
-  assert.equal((await parseBackupArchive(archive.bytes, env)).payload.db.users.length, 1);
-  const payload = JSON.parse(new TextDecoder().decode(await decryptBackupDatabase(files['db.enc'], files['manifest.json'], env)));
+  const decrypted = await decryptBackup({ privateKey, container: files['db.enc'] });
+  const merged = decrypted.chunks.reduce((all, chunk) => all + chunk.length, 0);
+  const dbPlain = new Uint8Array(merged);
+  let dbOffset = 0;
+  for (const chunk of decrypted.chunks) { dbPlain.set(chunk, dbOffset); dbOffset += chunk.length; }
+  const payload = JSON.parse(new TextDecoder().decode(dbPlain));
+  assert.equal(payload.users.length, 1);
+  // The server cannot decrypt V4 archives: restore is a local decrypt followed
+  // by a plaintext import. Rebuild the plaintext archive for the KDF checks.
+  const plainFiles: Record<string, Uint8Array> = { ...files, 'db.json': dbPlain };
+  delete plainFiles['db.enc'];
   for (const legacy of [{ kdf_type: 0, kdf_iterations: 600000 }, { private_key: '2.a|b|c' },
     { kdf_iterations: 2 }, { kdf_memory: 31 }, { kdf_parallelism: 2 }, { kdf_memory: 64 }]) {
     const data = { ...payload, users: [{ ...payload.users[0], ...legacy }] };
-    const encrypted = await encryptBackupDatabase(new TextEncoder().encode(JSON.stringify(data)), files['manifest.json'], env);
-    await assert.rejects(importBackupArchiveBytes(zipSync({ ...files, 'db.enc': encrypted }), env, user.id, true), /Argon2id/);
+    plainFiles['db.json'] = new TextEncoder().encode(JSON.stringify(data));
+    await assert.rejects(importBackupArchiveBytes(zipSync(plainFiles), env, user.id, true), /Argon2id/);
     assert.equal((await storage.getUserById(user.id))!.securityStamp, user.securityStamp);
   }
+  plainFiles['db.json'] = dbPlain;
   const replacementKey = Buffer.alloc(32, 61).toString('base64');
-  await importBackupArchiveBytes(archive.bytes, { ...env, ACCOUNT_ENCRYPTION_KEY: replacementKey }, user.id, true);
+  await importBackupArchiveBytes(zipSync(plainFiles), { ...env, ACCOUNT_ENCRYPTION_KEY: replacementKey }, user.id, true);
   const restored = (await new StorageService(db, replacementKey).getUserById(user.id))!;
   assert.equal(restored.totpSecret, 'new-TOTP');
   assert.equal(restored.totpRecoveryCode, 'recovery-code');
   assert.deepEqual(restored.accountSignatures, user.accountSignatures);
   assert.notEqual(restored.securityStamp, user.securityStamp, 'restore cannot revive access tokens from the archived stamp');
   await assert.rejects(new StorageService(db, key).getUserById(user.id));
+  const tampered = files['db.enc'].slice(); tampered[tampered.length - 1] ^= 1;
+  await assert.rejects(decryptBackup({ privateKey, container: tampered }));
   const manifest = files['manifest.json'].slice(); manifest[1] ^= 1;
-  await assert.rejects(parseBackupArchive(zipSync({ ...files, 'manifest.json': manifest }), env), /authentication failed/);
-  await assert.rejects(parseBackupArchive(zipSync({ 'manifest.json': files['manifest.json'], 'db.json': new TextEncoder().encode('{}') }), env));
+  const decryptedOther = await decryptBackup({ privateKey, container: files['db.enc'] });
+  assert.notEqual(decryptedOther.manifest.archiveManifestHash, createHash('sha256').update(manifest).digest('hex'));
+  await assert.rejects(decryptBackupV4Container(files['db.enc'], { recoveryFile: serializeRecoveryFile(await encryptPrivateKeyFile(privateKey, 'test-passphrase-123')), passphrase: 'test-passphrase-123' }, createHash('sha256').update(manifest).digest('hex')), /does not match the archive/);
 });
 
 test('upgrading plaintext 2FA and API credentials preserves them and migration is idempotent', async ctx => {

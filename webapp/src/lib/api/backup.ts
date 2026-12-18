@@ -313,6 +313,57 @@ export async function getAdminBackupSettingsRepairState(
   return body;
 }
 
+export interface BackupPublicKeyResponse {
+  object: 'backup-public-key';
+  keyId: string;
+  json?: string;
+  retired?: string;
+}
+
+export async function registerBackupPublicKey(
+  authedFetch: AuthedFetch,
+  publicKeyJson: string,
+  masterPasswordHash?: string,
+  userVerificationToken?: string
+): Promise<BackupPublicKeyResponse> {
+  const resp = await authedFetch('/api/admin/backup/public-key', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ publicKeyJson, masterPasswordHash, userVerificationToken }),
+  });
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Backup public key registration failed'));
+  const body = await parseJson<BackupPublicKeyResponse>(resp);
+  if (!body || body.object !== 'backup-public-key') throw new Error('Invalid backup public key response');
+  return body;
+}
+
+export async function retireBackupPublicKey(
+  authedFetch: AuthedFetch,
+  keyId: string,
+  masterPasswordHash?: string,
+  userVerificationToken?: string
+): Promise<BackupPublicKeyResponse> {
+  const resp = await authedFetch('/api/admin/backup/public-key', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ keyId, masterPasswordHash, userVerificationToken }),
+  });
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Backup public key retirement failed'));
+  const body = await parseJson<BackupPublicKeyResponse>(resp);
+  if (!body || body.object !== 'backup-public-key') throw new Error('Invalid backup public key response');
+  return body;
+}
+
+export async function exportBackupPublicKey(
+  authedFetch: AuthedFetch
+): Promise<BackupPublicKeyResponse> {
+  const resp = await authedFetch('/api/admin/backup/public-key', { method: 'GET' });
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Backup public key export failed'));
+  const body = await parseJson<BackupPublicKeyResponse>(resp);
+  if (!body || body.object !== 'backup-public-key') throw new Error('Invalid backup public key response');
+  return body;
+}
+
 export async function repairAdminBackupSettings(
   authedFetch: AuthedFetch,
   verification: BackupUserVerificationPayload,

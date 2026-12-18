@@ -1386,3 +1386,69 @@ export async function seedDefaultBackupSettings(env: Env): Promise<void> {
   }
   await saveBackupSettings(storage, env, getDefaultBackupSettings('UTC'));
 }
+
+export async function handleRegisterBackupPublicKey(request: Request, env: Env, actorUser: User): Promise<Response> {
+  if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
+
+  let body: { publicKeyJson: string; masterPasswordHash?: string; userVerificationToken?: string } | null = null;
+  try {
+    body = await request.json<{ publicKeyJson: string; masterPasswordHash?: string; userVerificationToken?: string }>();
+  } catch {
+    return errorResponse('Backup public key payload is invalid', 400);
+  }
+
+  const verificationError = await requireBackupRepairVerification(actorUser, body || {}, env);
+  if (verificationError) return verificationError;
+
+  const publicKeyJson = String(body?.publicKeyJson || '').trim();
+  if (!publicKeyJson) {
+    return errorResponse('publicKeyJson is required', 400);
+  }
+
+  try {
+    const { registerBackupPublicKey } = await import('../services/backup-v4');
+    const result = await registerBackupPublicKey(env, publicKeyJson, actorUser.id);
+    return jsonResponse({ object: 'backup-public-key', keyId: result.keyId });
+  } catch (error) {
+    return errorResponse(error instanceof Error ? error.message : 'Backup public key registration failed', 409);
+  }
+}
+
+export async function handleRetireBackupPublicKey(request: Request, env: Env, actorUser: User): Promise<Response> {
+  if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
+
+  let body: { keyId: string; masterPasswordHash?: string; userVerificationToken?: string } | null = null;
+  try {
+    body = await request.json<{ keyId: string; masterPasswordHash?: string; userVerificationToken?: string }>();
+  } catch {
+    return errorResponse('Backup public key retire payload is invalid', 400);
+  }
+
+  const verificationError = await requireBackupRepairVerification(actorUser, body || {}, env);
+  if (verificationError) return verificationError;
+
+  const keyId = String(body?.keyId || '').trim();
+  if (!keyId) {
+    return errorResponse('keyId is required', 400);
+  }
+
+  try {
+    const { retireBackupPublicKey } = await import('../services/backup-v4');
+    await retireBackupPublicKey(env, keyId, actorUser.id);
+    return jsonResponse({ object: 'backup-public-key', retired: keyId });
+  } catch (error) {
+    return errorResponse(error instanceof Error ? error.message : 'Backup public key retirement failed', 409);
+  }
+}
+
+export async function handleGetBackupPublicKeyExport(request: Request, env: Env, actorUser: User): Promise<Response> {
+  if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
+
+  try {
+    const { getBackupPublicKeyExport } = await import('../services/backup-v4');
+    const result = await getBackupPublicKeyExport(env);
+    return jsonResponse({ object: 'backup-public-key', ...result });
+  } catch (error) {
+    return errorResponse(error instanceof Error ? error.message : 'Backup public key export failed', 409);
+  }
+}

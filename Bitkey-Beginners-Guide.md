@@ -37,7 +37,7 @@ You need:
 1. A GitHub account.
 2. A Cloudflare account.
 3. A browser.
-4. A secure place to keep resource IDs, the server URL, the three permanent runtime secrets `JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY` and `BACKUP_ENCRYPTION_KEY`, and the one-time `ADMIN_SETUP_KEY` you choose for the first administrator.
+4. A secure place to keep resource IDs, the server URL, the two permanent runtime secrets `JWT_SECRET` and `ACCOUNT_ENCRYPTION_KEY`, your offline backup recovery file, and the one-time `ADMIN_SETUP_KEY` you choose for the first administrator.
 
 The default dashboard deployment does not require you to install Git or Node.js locally. Cloudflare installs dependencies during its build; do not upload `node_modules`.
 
@@ -149,7 +149,6 @@ These are **Worker runtime Secrets**, not variables under **Settings > Builds**.
 |---|---|
 | `JWT_SECRET` | A strong random string of at least 32 characters. Signs tokens and allows migration of old backup settings. |
 | `ACCOUNT_ENCRYPTION_KEY` | An independently generated 32-byte value in standard Base64: 44 characters ending in `=`. Encrypts stored 2FA secrets and recovery codes. |
-| `BACKUP_ENCRYPTION_KEY` | A different random 32-byte value in the same Base64 format. Encrypts/authenticates instance backup data; keep the original value to restore those archives. |
 
 **Optional RSA compatibility setting**
 
@@ -172,7 +171,7 @@ try {
 }
 ```
 
-Run the following separately for `ACCOUNT_ENCRYPTION_KEY` and `BACKUP_ENCRYPTION_KEY`. Each execution generates a fresh value:
+Run the following for `ACCOUNT_ENCRYPTION_KEY`:
 
 ```powershell
 $encryptionBytes = New-Object byte[] 32
@@ -185,17 +184,33 @@ try {
 }
 ```
 
-With Node.js installed, you can also run this short command once for each encryption key. Keep the trailing `=`.
+With Node.js installed, you can also run this short command for the encryption key. Keep the trailing `=`.
 
 ```powershell
 node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
 ```
 
-The 32 random bytes provide 256 bits of randomness. Standard Base64 represents them with 44 characters. The 64-character hexadecimal JWT example above uses the same number of random bytes. Both encryption keys require standard Base64. A 32-character string or 64 hexadecimal characters will fail validation.
+The 32 random bytes provide 256 bits of randomness. Standard Base64 represents them with 44 characters. The 64-character hexadecimal JWT example above uses the same number of random bytes. The encryption key requires standard Base64. A 32-character string or 64 hexadecimal characters will fail validation.
 
-Keep secure copies of the values and their names. Normal code updates do not require changing them. Changing the account key without a migration makes existing encrypted 2FA data unreadable. Losing a backup key prevents restoring its archives. Changing `JWT_SECRET` invalidates signed tokens.
+Keep secure copies of the values and their names. Normal code updates do not require changing them. Changing the account key without a migration makes existing encrypted 2FA data unreadable. Losing the backup recovery file prevents restoring its archives. Changing `JWT_SECRET` invalidates signed tokens.
 
 **For remote backups**, generate a separate 32-byte Base64 Secret named `BACKUP_SETTINGS_ENCRYPTION_KEY` using the same command. Keep the original `JWT_SECRET` until the [settings migration checks](./README.md#security-upgrade-and-backup-compatibility) pass.
+
+#### Create your backup recovery key
+
+Instance backups use ML-KEM-768 encryption. The Worker only receives the backup **public** key; the private recovery key stays on your device.
+
+1. In a private terminal with Node.js available, run this from the project folder:
+
+   ```powershell
+   npx tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
+   ```
+
+2. You will be asked for a passphrase that protects the recovery file. Use a long, unique passphrase and store it separately from the file.
+3. Keep `backup-private.bitkey` offline in a safe place. Anyone with this file and its passphrase can decrypt your backups.
+4. After deployment, sign in as an administrator, open Administration settings, then Backup encryption, and paste the contents of `backup-public.json`. Only one key can be active. Retire the old key before registering a replacement.
+
+Until a public key is registered, instance exports fail with `No active backup public key`.
 
 Under the Worker's **Settings → Variables and Secrets**, add the runtime variable `BACKUP_ALLOWED_HOSTS`. You can select `Text` or `Secret`. For either type, enter a comma-separated list of trusted final hostnames, such as `dav.example.com,vault.s3.example.com`. Include the bucket name for virtual-hosted S3.
 
@@ -265,7 +280,7 @@ preview_urls = false
 
 Before setup, only static assets, bootstrap data, registration and CORS preflight are available. Other API calls return 403. A successful registration creates the administrator and marks setup complete in one D1 transaction. The lock is permanent even after every user is deleted, and later deployments never reopen it. Additional users need invitations.
 
-Your master password unlocks the vault. It is separate from all three server secrets; remember it and keep recovery information securely.
+Your master password unlocks the vault. It is separate from the server secrets and your backup recovery file; remember it and keep recovery information securely.
 
 ### 5.5 Require TLS 1.3 on a custom domain
 
@@ -428,8 +443,8 @@ Run those commands from your repository directory. If deployment fails, inspect 
 
 1. Record the Git commit shown in Cloudflare's deployment history for the active deployment. If it includes updates after the `v1.0` tag, use that commit for rollback.
 2. Before upgrading, save matching D1 and KV/R2 snapshots plus resource IDs, bindings and runtime secrets outside the repository. Verify how to restore them. A vault JSON/CSV export is not a complete instance snapshot.
-3. To move from an earlier encryption format, bind fresh D1 and file storage and register a new administrator as described in section 5. Do not restore an old instance archive over this installation. For subsequent updates using the same format, keep all bindings and the three permanent secrets.
-4. Deploy 2.0, then test login, offline unlock, 2FA, synchronization, attachments and Sends. Generate a format 3 backup and rehearse restoring it to a separate 2.0 test instance. The archive excludes Sends, devices and sessions, so it is not by itself a complete rollback snapshot.
+3. To move from an earlier encryption format, bind fresh D1 and file storage and register a new administrator as described in section 5. Do not restore an old instance archive over this installation. For subsequent updates using the same format, keep all bindings and the permanent secrets.
+4. Deploy 2.0, then test login, offline unlock, 2FA, synchronization, attachments and Sends. Register a backup public key (see section 5.1), generate a format 4 backup and rehearse decrypting it with your recovery file. The archive excludes Sends, devices and sessions, so it is not by itself a complete rollback snapshot.
 5. If a rollback is necessary, pause writes and prepare the matching old code, database, file storage and configuration. A Git revert or a Cloudflare code rollback does not undo data migration. Restoring an older snapshot loses changes made after that snapshot.
 
 Bitkey 2.0 cannot directly restore earlier vaults, even from 1.0 format 3 archives. Keep a trusted old recovery environment. Replacement restore clears existing Sends, devices, sessions and other excluded runtime records. An administrator must reactivate restored backup schedules. Read [backup compatibility](./README.md#security-upgrade-and-backup-compatibility) before testing on real data.
@@ -459,7 +474,7 @@ Resource IDs identify resources and do not grant account access. API tokens, pas
 
 ### The site reports a missing secret
 
-Check **Worker > Settings > Variables and Secrets**, choose the **Secret** type, and apply the configuration. Build variables are separate from runtime Secrets. In 2.0, configure the two encryption keys as well as `JWT_SECRET`. Each encryption key must be a standard Base64 string that decodes to 32 bytes.
+Check **Worker > Settings > Variables and Secrets**, choose the **Secret** type, and apply the configuration. Build variables are separate from runtime Secrets. In 2.0, configure `ACCOUNT_ENCRYPTION_KEY` as well as `JWT_SECRET`. The encryption key must be a standard Base64 string that decodes to 32 bytes.
 
 ### R2 bucket not found / code 10085
 

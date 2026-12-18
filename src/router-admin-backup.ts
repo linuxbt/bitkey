@@ -14,6 +14,11 @@ import {
   handleRunAdminConfiguredBackup,
   handleUpdateAdminBackupSettings,
 } from './handlers/backup';
+import {
+  handleRegisterBackupPublicKey,
+  handleRetireBackupPublicKey,
+  handleGetBackupPublicKeyExport,
+} from './handlers/backup';
 import { errorResponse } from './utils/response';
 
 export async function handleAdminBackupRoute(
@@ -23,6 +28,17 @@ export async function handleAdminBackupRoute(
   path: string,
   method: string
 ): Promise<Response | null> {
+  // Backup V4 public key management (before auth checks so we can require admin + MFA)
+  if (path === '/api/admin/backup/public-key' && method === 'POST') {
+    return handleRegisterBackupPublicKey(request, env, actorUser);
+  }
+  if (path === '/api/admin/backup/public-key' && method === 'DELETE') {
+    return handleRetireBackupPublicKey(request, env, actorUser);
+  }
+  if (path === '/api/admin/backup/public-key' && method === 'GET') {
+    return handleGetBackupPublicKeyExport(request, env, actorUser);
+  }
+
   if (path === '/api/admin/backup/export' && method === 'POST') {
     return handleAdminExportBackup(request, env, actorUser);
   }

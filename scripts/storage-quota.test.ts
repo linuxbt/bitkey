@@ -60,8 +60,8 @@ test('upgrading an existing attachment table leaves legacy rows closed and only 
   await ensureStorageSchema(f.db);
   assert.equal(await claimAttachmentUpload(f.db, legacy, 'owner'), false);
   const item = f.attachment('new', 7);
-  assert.equal(await createAttachmentForUpload(f.db, item, 'other'), false);
-  assert.equal(await createAttachmentForUpload(f.db, item, 'owner'), true);
+  assert.equal(await createAttachmentForUpload(f.db, item, 'other', LIMITS.request.cipherMaxAttachments), false);
+  assert.equal(await createAttachmentForUpload(f.db, item, 'owner', LIMITS.request.cipherMaxAttachments), true);
   assert.equal(await claimAttachmentUpload(f.db, item, 'other'), false);
   assert.equal(await claimAttachmentUpload(f.db, { ...item, size: 0 }, 'owner'), false);
   assert.equal(await claimAttachmentUpload(f.db, item, 'owner'), true);

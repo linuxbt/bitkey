@@ -5,9 +5,19 @@ import {
   validateBackupPayloadContents,
 } from '../src/services/backup-archive.ts';
 import { importBackupArchiveBytes } from '../src/services/backup-import.ts';
-import { encryptBackupDatabase, decryptBackupDatabase } from '../src/services/backup-crypto.ts';
+import { generateKeyPair, exportPublicKey, decryptBackup } from '../src/crypto/backup-v4/index.js';
 
-const backupSecrets = { BACKUP_ENCRYPTION_KEY: Buffer.alloc(32, 19).toString('base64') };
+const { publicKey, privateKey } = await generateKeyPair();
+const exportedPublicKey = await exportPublicKey({ publicKey });
+const activeKeyRow = {
+  key_id: exportedPublicKey.keyId,
+  kem: 'ML-KEM-768',
+  public_key: exportedPublicKey.json ? JSON.parse(exportedPublicKey.json).publicKey : '',
+  format_version: 1,
+  status: 'active',
+  created_at: '2026-01-01T00:00:00.000Z',
+  updated_at: '2026-01-01T00:00:00.000Z',
+};
 
 const forbiddenRuntimeTables = [
   'devices',
@@ -47,11 +57,11 @@ function emptyBackupDb(extra = {}) {
   };
 }
 
-async function archiveBytes(db, tableCounts = {}) {
+function archiveBytes(db, tableCounts = {}) {
   const encoder = new TextEncoder();
-  const files = {
+  return zipSync({
     'manifest.json': encoder.encode(JSON.stringify({
-      formatVersion: 3,
+      formatVersion: 4,
       exportedAt: new Date(0).toISOString(),
       appVersion: 'test',
       storageKind: null,
@@ -61,10 +71,7 @@ async function archiveBytes(db, tableCounts = {}) {
       attachmentBlobs: [],
     })),
     'db.json': encoder.encode(JSON.stringify(db)),
-  };
-  files['db.enc'] = await encryptBackupDatabase(files['db.json'], files['manifest.json'], backupSecrets);
-  delete files['db.json'];
-  return zipSync(files, { level: 0 });
+  }, { level: 0 });
 }
 
 function createD1Mock({ exportMode = false } = {}) {
@@ -84,6 +91,7 @@ function createD1Mock({ exportMode = false } = {}) {
           return { results: [] };
         },
         async first() {
+          if (/FROM backup_public_keys/i.test(sql)) return activeKeyRow;
           if (/SELECT sql FROM sqlite_master/i.test(sql)) {
             const table = String(bindings[0] || '').trim();
             return { sql: `CREATE TABLE ${table} (id TEXT)` };
@@ -106,10 +114,15 @@ function createD1Mock({ exportMode = false } = {}) {
 }
 
 const exportMock = createD1Mock({ exportMode: true });
-const exported = await buildBackupArchive({ DB: exportMock.db, ...backupSecrets }, new Date(0), { includeAttachments: false });
+const exported = await buildBackupArchive({ DB: exportMock.db }, new Date(0), { includeAttachments: false });
 const exportedZip = unzipSync(exported.bytes);
 const exportedManifest = JSON.parse(new TextDecoder().decode(exportedZip['manifest.json']));
-const exportedDb = JSON.parse(new TextDecoder().decode(await decryptBackupDatabase(exportedZip['db.enc'], exportedZip['manifest.json'], backupSecrets)));
+const decrypted = await decryptBackup({ privateKey, container: exportedZip['db.enc'] });
+const total = decrypted.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+const dbPlain = new Uint8Array(total);
+let offset = 0;
+for (const chunk of decrypted.chunks) { dbPlain.set(chunk, offset); offset += chunk.length; }
+const exportedDb = JSON.parse(new TextDecoder().decode(dbPlain));
 
 for (const table of forbiddenRuntimeTables) {
   assert(!(table in exportedDb), `Export contains forbidden runtime table: ${table}`);
@@ -133,14 +146,14 @@ const legacyArchive = await archiveBytes(legacyDb, {
   account_passkey_challenges: 1,
   used_attachment_download_tokens: 1,
 });
-const parsedLegacy = await parseBackupArchive(legacyArchive, backupSecrets);
+const parsedLegacy = await parseBackupArchive(legacyArchive, {});
 validateBackupPayloadContents(parsedLegacy.payload, parsedLegacy.files);
 for (const table of forbiddenRuntimeTables) {
   assert(!(table in parsedLegacy.payload.db), `Legacy runtime table was not ignored: ${table}`);
 }
 
 const restoreMock = createD1Mock();
-await importBackupArchiveBytes(legacyArchive, { DB: restoreMock.db, ...backupSecrets }, 'actor', false);
+await importBackupArchiveBytes(legacyArchive, { DB: restoreMock.db, ACCOUNT_ENCRYPTION_KEY: '' }, 'actor', false);
 for (const table of forbiddenRuntimeTables) {
   assert(
     !restoreMock.preparedSql.some((sql) => sqlTouchesTable(sql, table)),
