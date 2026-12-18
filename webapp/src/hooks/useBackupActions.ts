@@ -4,11 +4,14 @@ import {
   buildCompleteAdminBackupExport,
   deleteRemoteBackup,
   downloadRemoteBackup as fetchRemoteBackupPayload,
+  exportBackupPublicKey,
   getAdminBackupSettings,
   importAdminBackup,
   inspectRemoteBackupIntegrity,
   listRemoteBackups,
+  registerBackupPublicKey,
   restoreRemoteBackup as restoreRemoteBackupRequest,
+  retireBackupPublicKey,
   runAdminBackupNow,
   saveAdminBackupSettings,
 } from '@/lib/api/backup';
@@ -100,6 +103,18 @@ export default function useBackupActions(options: UseBackupActionsOptions) {
         const result = await restoreRemoteBackupRequest(authedFetch, masterPasswordHash, destinationId, path, replaceExisting, true);
         onRestored?.();
         return result;
+      },
+
+      async loadBackupPublicKey() {
+        return exportBackupPublicKey(authedFetch);
+      },
+
+      async registerBackupPublicKey(publicKeyJson: string, masterPasswordHash: string) {
+        return registerBackupPublicKey(authedFetch, publicKeyJson, masterPasswordHash);
+      },
+
+      async retireBackupPublicKey(keyId: string, masterPasswordHash: string) {
+        return retireBackupPublicKey(authedFetch, keyId, masterPasswordHash);
       },
     }),
     [authedFetch, onImported, onRestored]

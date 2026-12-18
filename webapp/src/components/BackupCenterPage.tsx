@@ -8,6 +8,7 @@ import {
   type BackupFileIntegrityCheckResult,
   type BackupDestinationRecord,
   type BackupDestinationType,
+  type BackupPublicKeyResponse,
   type RemoteBackupBrowserResponse,
   verifyBackupFileIntegrity,
 } from '@/lib/api/backup';
@@ -32,6 +33,7 @@ import { t } from '@/lib/i18n';
 import { BackupDestinationDetail } from './backup-center/BackupDestinationDetail';
 import { BackupDestinationSidebar } from './backup-center/BackupDestinationSidebar';
 import { BackupOperationsSidebar } from './backup-center/BackupOperationsSidebar';
+import { BackupRecoveryKeyPanel } from './backup-center/BackupRecoveryKeyPanel';
 
 interface BackupCenterPageProps {
   currentUserId: string | null;
@@ -47,6 +49,9 @@ interface BackupCenterPageProps {
   onDeleteRemoteBackup: (masterPassword: string, destinationId: string, path: string) => Promise<void>;
   onRestoreRemoteBackup: (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean) => Promise<AdminBackupImportResponse>;
   onRestoreRemoteBackupAllowingChecksumMismatch: (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean) => Promise<AdminBackupImportResponse>;
+  onLoadBackupPublicKey: () => Promise<BackupPublicKeyResponse>;
+  onRegisterBackupPublicKey: (publicKeyJson: string, masterPassword: string) => Promise<BackupPublicKeyResponse>;
+  onRetireBackupPublicKey: (keyId: string, masterPassword: string) => Promise<BackupPublicKeyResponse>;
   onNotify: (type: 'success' | 'error' | 'warning', text: string) => void;
 }
 
@@ -1022,6 +1027,14 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
           if (!currentRemoteBrowserKey) return;
           setRemoteBrowserPageByKey((current) => ({ ...current, [currentRemoteBrowserKey]: page }));
         }}
+      />
+
+      <BackupRecoveryKeyPanel
+        disableWhileBusy={disableWhileBusy}
+        onLoadPublicKey={props.onLoadBackupPublicKey}
+        onRegisterPublicKey={props.onRegisterBackupPublicKey}
+        onRetirePublicKey={props.onRetireBackupPublicKey}
+        onNotify={props.onNotify}
       />
 
       {restoreProgress && typeof document !== 'undefined' ? createPortal((

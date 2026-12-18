@@ -4,7 +4,7 @@ import { Link, Route, Switch } from 'wouter';
 import { ArrowUpDown, Cloud, FileClock, Globe2, LogOut, Settings as SettingsIcon, Shield, ShieldCheck, ShieldUser } from 'lucide-preact';
 import type { ImportAttachmentFile, ImportResultSummary } from '@/components/ImportPage';
 import LoadingState from '@/components/LoadingState';
-import type { AdminBackupImportResponse, AdminBackupRunResponse, AdminBackupSettings, RemoteBackupBrowserResponse } from '@/lib/api/backup';
+import type { AdminBackupImportResponse, AdminBackupRunResponse, AdminBackupSettings, BackupPublicKeyResponse, RemoteBackupBrowserResponse } from '@/lib/api/backup';
 import type { AuditLogFilters } from '@/lib/api/admin';
 import type { CiphersImportPayload } from '@/lib/api/vault';
 import { t } from '@/lib/i18n';
@@ -174,6 +174,9 @@ export interface AppMainRoutesProps {
   onDeleteRemoteBackup: (masterPassword: string, destinationId: string, path: string) => Promise<void>;
   onRestoreRemoteBackup: (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean) => Promise<AdminBackupImportResponse>;
   onRestoreRemoteBackupAllowingChecksumMismatch: (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean) => Promise<AdminBackupImportResponse>;
+  onLoadBackupPublicKey: () => Promise<BackupPublicKeyResponse>;
+  onRegisterBackupPublicKey: (publicKeyJson: string, masterPassword: string) => Promise<BackupPublicKeyResponse>;
+  onRetireBackupPublicKey: (keyId: string, masterPassword: string) => Promise<BackupPublicKeyResponse>;
 }
 
 export default function AppMainRoutes(props: AppMainRoutesProps) {
@@ -539,6 +542,9 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
                 onRestoreRemoteBackupAllowingChecksumMismatch={props.onRestoreRemoteBackupAllowingChecksumMismatch}
                 onSaveSettings={props.onSaveBackupSettings}
                 onRunRemoteBackup={props.onRunRemoteBackup}
+                onLoadBackupPublicKey={props.onLoadBackupPublicKey}
+                onRegisterBackupPublicKey={props.onRegisterBackupPublicKey}
+                onRetireBackupPublicKey={props.onRetireBackupPublicKey}
                 onNotify={props.onNotify}
               />
             </Suspense>

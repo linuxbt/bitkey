@@ -200,6 +200,22 @@ Keep secure copies of the values and their names. Normal code updates do not req
 
 Instance backups use ML-KEM-768 encryption. The Worker only receives the backup **public** key; the private recovery key stays on your device.
 
+You can create the recovery key in either of two ways:
+
+**Method 1: In the admin web UI (recommended for beginners, no command line)**
+
+1. After deployment, sign in to the Bitkey admin console as an administrator.
+2. Open **Administration settings → Backup center → Backup Recovery Key** and click "Show Recovery Key".
+3. Set a recovery passphrase (at least 12 characters), confirm it, and click **Generate Recovery Key**.
+   - Everything runs locally in your browser. The private key is **never uploaded** to the server or Cloudflare.
+   - The private-key file (`backup-private-<keyId>.json`) is shown only once. **Download it immediately and store it offline.**
+4. Copy the public key JSON shown on the page, enter your master password in the **Register Public Key** section, and confirm.
+5. After registration the panel shows the active key ID.
+
+> ⚠ **Important**: keep the private-key file and the passphrase in separate places. You need both. The private key is shown once and cannot be recovered.
+
+**Method 2: CLI (for power users and developers)**
+
 1. In a private terminal with Node.js available, run this from the project folder:
 
    ```powershell
@@ -209,6 +225,8 @@ Instance backups use ML-KEM-768 encryption. The Worker only receives the backup 
 2. You will be asked for a passphrase that protects the recovery file. Use a long, unique passphrase and store it separately from the file.
 3. Keep `backup-private.bitkey` offline in a safe place. Anyone with this file and its passphrase can decrypt your backups.
 4. After deployment, sign in as an administrator, open Administration settings, then Backup encryption, and paste the contents of `backup-public.json`. Only one key can be active. Retire the old key before registering a replacement.
+
+Both methods produce compatible recovery files (same `bitkey-recovery-private` format and Argon2id `argon2id-v1-64m-t3-p1` profile), so either file verifies against either workflow.
 
 Until a public key is registered, instance exports fail with `No active backup public key`.
 

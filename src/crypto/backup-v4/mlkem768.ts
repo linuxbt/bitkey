@@ -113,7 +113,8 @@ export async function computeKeyId(publicKey: Uint8Array): Promise<string> {
   if (publicKey.length !== BACKUP_V4.kemPublicKeyBytes) {
     throw new Error('Invalid ML-KEM-768 public key length');
   }
-  const hash = await crypto.subtle.digest('SHA-256', publicKey);
+  const data = publicKey.buffer.slice(publicKey.byteOffset, publicKey.byteOffset + publicKey.byteLength) as ArrayBuffer;
+  const hash = await crypto.subtle.digest('SHA-256', data);
   return Array.from(new Uint8Array(hash))
     .map(b => b.toString(16).padStart(2, '0'))
     .join('');

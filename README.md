@@ -284,6 +284,10 @@ The allowlist does not pin connection IPs. Only authorize hosts with trusted DNS
 
 Backup V4 encrypts to an ML-KEM-768 public key. Generate the key pair once, import the public key into Bitkey, and keep the recovery file offline.
 
+**Beginner path (admin web UI):** sign in as an administrator, open **Administration settings → Backup center → Backup Recovery Key**, set a recovery passphrase (at least 12 characters) and generate the key. Everything runs locally in the browser: the private key is never uploaded, is shown only once, and must be downloaded and stored offline. Then paste the displayed public key into the registration section and confirm with your master password. The registered key is stored server-side in D1 (`backup_public_keys`), not in a Cloudflare Secret, so it can be rotated and retired from the UI.
+
+The CLI below is the equivalent power-user path and produces the same compatible recovery-file format.
+
 **Generate (repo checkout, PowerShell or any shell with Node.js):**
 
 ```powershell

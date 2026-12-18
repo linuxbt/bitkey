@@ -1,6 +1,15 @@
 export function downloadBytesAsFile(bytes: Uint8Array, fileName: string, mimeType: string): void {
   const payload = bytes.slice();
   const blob = new Blob([payload], { type: mimeType || 'application/octet-stream' });
+  downloadBlobAsFile(blob, fileName);
+}
+
+export function downloadTextAsFile(text: string, fileName: string, mimeType: string): void {
+  const blob = new Blob([text], { type: mimeType || 'text/plain' });
+  downloadBlobAsFile(blob, fileName);
+}
+
+function downloadBlobAsFile(blob: Blob, fileName: string): void {
   const objectUrl = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = objectUrl;

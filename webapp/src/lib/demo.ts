@@ -1625,5 +1625,14 @@ export function createDemoMainRoutesProps(base: AppMainRoutesProps, notify: Noti
       notify('success', t('txt_backup_remote_restore_completed_verified'));
       return createDemoImportBackupResult();
     },
+    onLoadBackupPublicKey: async () => ({ object: 'backup-public-key' as const, keyId: '' }),
+    onRegisterBackupPublicKey: async () => {
+      notify('warning', t('txt_backup_recovery_key_demo_unavailable'));
+      return { object: 'backup-public-key' as const, keyId: 'demo-key' };
+    },
+    onRetireBackupPublicKey: async () => {
+      notify('warning', t('txt_backup_recovery_key_demo_unavailable'));
+      return { object: 'backup-public-key' as const, keyId: '' };
+    },
   };
 }

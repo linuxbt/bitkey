@@ -791,6 +791,129 @@ h4 {
   grid-template-columns: 260px 280px minmax(0, 1fr);
 }
 
+.backup-grid > .backup-recovery-panel {
+  grid-column: 1 / -1;
+}
+
+.backup-recovery-panel {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.backup-recovery-panel .section-head {
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.backup-recovery-panel .section-head > div {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.backup-recovery-intro {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.backup-recovery-active {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--panel-soft);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.backup-recovery-active.muted {
+  color: var(--muted);
+}
+
+.backup-recovery-body {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+.backup-recovery-note,
+.backup-recovery-block p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.backup-recovery-generate,
+.backup-recovery-result {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.backup-recovery-warning {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--warning, #b45309);
+  border-radius: var(--radius-md);
+  background: rgba(180, 83, 9, 0.08);
+}
+
+.backup-recovery-warning p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.backup-recovery-block {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--panel-soft);
+}
+
+.backup-recovery-block h4 {
+  margin: 0;
+}
+
+.backup-recovery-block .btn {
+  justify-self: start;
+}
+
+.backup-recovery-public-json {
+  max-height: 220px;
+  margin: 0;
+  padding: 10px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--panel);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.backup-recovery-downloaded {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.backup-recovery-retire {
+  border-color: var(--danger-line, var(--line));
+}
+
 .backup-operations-sidebar,
 .backup-destination-sidebar,
 .backup-detail-panel {

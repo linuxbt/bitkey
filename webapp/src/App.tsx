@@ -2258,6 +2258,15 @@ export default function App() {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
       return backupActions.restoreRemoteBackupAllowingChecksumMismatch(hash, destinationId, path, replaceExisting);
     },
+    onLoadBackupPublicKey: backupActions.loadBackupPublicKey,
+    onRegisterBackupPublicKey: async (publicKeyJson: string, masterPassword: string) => {
+      const hash = await deriveCurrentMasterPasswordHash(masterPassword);
+      return backupActions.registerBackupPublicKey(publicKeyJson, hash);
+    },
+    onRetireBackupPublicKey: async (keyId: string, masterPassword: string) => {
+      const hash = await deriveCurrentMasterPasswordHash(masterPassword);
+      return backupActions.retireBackupPublicKey(keyId, hash);
+    },
   };
   const effectiveMainRoutesProps = IS_DEMO_MODE
     ? createDemoMainRoutesProps(mainRoutesProps, pushToast, {
