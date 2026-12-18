@@ -84,12 +84,15 @@ jobs:
         with:
           node-version: "22.23.4"
           cache: npm
-      - run: npm ci
+      # The web app runs Preact via preact/compat, so react's peer dependency
+      # of @tanstack/react-query is intentionally unsatisfied.
+      - run: npm ci --legacy-peer-deps
       - run: npx --no-install tsc --noEmit
       - run: npx --no-install tsc --noEmit -p webapp/tsconfig.json
       - run: npm run test:audit-boundaries
       - run: npm run test:security-fixes && npm run test:security-hardening && npm run test:user-write-race
       - run: npm run test:kdf && npm run test:vault-compatibility && npm run test:two-factor-recovery
+      - run: npm run test:fuzz
       - run: npm run build
 
   semgrep:

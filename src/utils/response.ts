@@ -141,7 +141,9 @@ export function applyCors(
           "script-src 'self'",
           "style-src 'self' 'unsafe-inline'",
           "img-src 'self' data:",
-          "connect-src 'self' ws: wss:",
+          // api.pwnedpasswords.com is required for the k-anonymity breach check
+          // performed by the Web Vault (only a 5-char SHA-1 prefix is sent).
+          "connect-src 'self' ws: wss: https://api.pwnedpasswords.com",
           "worker-src 'self'",
           "object-src 'none'",
           "base-uri 'none'",

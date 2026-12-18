@@ -123,3 +123,12 @@ Recent audit remediation applied on the default branch. Each entry names the aff
 | - | Session persistence regression tests | Tests assert `saveSession()` persists only `email` and `authMode` (no access/refresh tokens, vault keys or passwords) and that `loadSession()` migrates legacy records containing token fields to the safe whitelist. |
 | - | Content-Security-Policy hardening | Main web vault responses now include a full CSP: `default-src 'self'`, `script-src 'self'`, `style-src 'self' 'unsafe-inline'`, `connect-src 'self' ws: wss:`, `worker-src 'self'`, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`, `frame-ancestors 'none'`, `upgrade-insecure-requests`. API endpoints get a restrictive `default-src 'none'` policy. WebAuthn connector retains its own dedicated CSP. |
 | - | Master password policy alignment | Server's `MasterPasswordPolicy` response now sets `requireSpecial: true` to match the Web UI gate (`validateMasterPasswordStrength` requires all four classes). Legacy clients that don't enforce special characters will still receive the updated policy; the actual check remains client-side per the threat model. |
+
+### Follow-up hardening (2026-12-18)
+
+| ID | Area | Fix |
+| --- | --- | --- |
+| - | Pwned Passwords CSP allowance | Main web vault `Content-Security-Policy` now allows `connect-src https://api.pwnedpasswords.com` so the client-side k-anonymity breach check functions without being blocked by the HTTP header (the HTML meta CSP already permitted it). |
+| - | Cipher nested array quotas | Server validates element counts for `login.uris`, `login.fido2Credentials`, `fields`, and `passwordHistory` arrays (default limits: 100, 50, 200, 100 entries). This prevents a small JSON body from carrying thousands of decryptable entries that would exhaust browser memory. |
+| - | Vault decrypt bounded concurrency | The client-side vault decryption now uses a bounded parallelism of 8 instead of `Promise.all`, avoiding a burst of thousands of simultaneous WebCrypto operations and key-material allocations when unlocking a large vault. |
+| - | Security CI fuzz integration | The `security-extra` workflow now runs `npm run test:fuzz` alongside regression and build steps, and uses `npm ci --legacy-peer-deps` to accommodate the Preact/react-query peer dependency mismatch. |

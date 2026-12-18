@@ -174,6 +174,16 @@
     // Hard body size limit for JSON API endpoints (bytes). File upload paths are exempt.
     // JSON 接口请求 body 大小上限（字节），文件上传接口除外。
     maxBodyBytes: 25 * 1024 * 1024,
+    // Structural quotas for nested cipher arrays. Length checks alone allow a
+    // small body to carry thousands of tiny encrypted entries, each of which
+    // is decrypted in the client, so element counts are bounded separately.
+    // Cipher 嵌套数组的结构配额：仅限制字节长度时，小体积 body 仍可携带
+    // 数千个微小加密条目并在客户端逐个解密，因此单独限制元素数量。
+    cipherMaxUris: 100,
+    cipherMaxFido2Credentials: 50,
+    cipherMaxFields: 200,
+    cipherMaxPasswordHistory: 100,
+    cipherMaxAttachments: 100,
   },
   compatibility: {
     // Single source of truth for /config.version and /api/version.

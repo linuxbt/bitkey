@@ -30,6 +30,7 @@ import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events'
 import { readNullableFullUpdateField } from './cipher-full-update';
 import { parseBulkIds } from '../utils/bulk-ids';
 import { parseSealedCipherBlob } from '../../shared/cipher-blob';
+import { LIMITS } from '../config/limits';
 
 // CONTRACT:
 // Cipher JSON is the highest-risk Bitwarden compatibility surface. Preserve
@@ -428,6 +429,7 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
     if (login.uri != null && !optionalEncStringWithin(login.uri, 10000)) return 'Login URI must be an encrypted string up to 10000 characters.';
 
     if (Array.isArray(login.uris)) {
+      if (login.uris.length > LIMITS.request.cipherMaxUris) return `Login URIs exceed the maximum of ${LIMITS.request.cipherMaxUris} entries.`;
       for (const uri of login.uris) {
         if (!uri || typeof uri !== 'object') continue;
         if (uri.uri != null && !optionalEncStringWithin(uri.uri, 10000)) return 'Login URI must be an encrypted string up to 10000 characters.';
@@ -437,6 +439,7 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
 
     // Validate FIDO2 credentials — all encrypted-string fields, both required and optional, must be valid.
     if (Array.isArray(login.fido2Credentials)) {
+      if (login.fido2Credentials.length > LIMITS.request.cipherMaxFido2Credentials) return `FIDO2 credentials exceed the maximum of ${LIMITS.request.cipherMaxFido2Credentials} entries.`;
       for (const cred of login.fido2Credentials) {
         if (!cred || typeof cred !== 'object') continue;
         for (const key of FIDO2_ENCRYPTED_KEYS) {
@@ -471,10 +474,17 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
 
   // Validate password history — each password must be an encrypted string.
   if (Array.isArray(cipher.passwordHistory)) {
+    if (cipher.passwordHistory.length > LIMITS.request.cipherMaxPasswordHistory) return `Password history exceeds the maximum of ${LIMITS.request.cipherMaxPasswordHistory} entries.`;
     for (const entry of cipher.passwordHistory) {
       if (!entry || typeof entry !== 'object') continue;
       if (entry.password != null && !isValidEncString(entry.password)) return 'Password history entry must be an encrypted string.';
     }
+  }
+
+  // Custom fields are an array of small encrypted entries: bound both the count
+  // and the per-entry encrypted value length.
+  if (Array.isArray((cipher as any).fields)) {
+    if ((cipher as any).fields.length > LIMITS.request.cipherMaxFields) return `Cipher fields exceed the maximum of ${LIMITS.request.cipherMaxFields} entries.`;
   }
 
   return null;

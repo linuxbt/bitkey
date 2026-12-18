@@ -22,6 +22,29 @@ export interface DecryptSendsArgs {
   origin: string;
 }
 
+// Bounded parallel map: a large vault must not launch thousands of concurrent
+// decrypt jobs (each one allocates key material and awaits WebCrypto).
+const VAULT_DECRYPT_CONCURRENCY = 8;
+
+async function mapWithConcurrency<T, R>(
+  values: T[],
+  limit: number,
+  worker: (value: T) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(values.length);
+  let nextIndex = 0;
+  const run = async () => {
+    while (true) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= values.length) return;
+      results[index] = await worker(values[index]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, values.length) }, run));
+  return results;
+}
+
 async function decryptField(
   value: string | null | undefined,
   enc: Uint8Array,
@@ -39,14 +62,20 @@ export async function decryptVaultCore(args: DecryptVaultCoreArgs): Promise<Decr
   const userEnc = base64ToBytes(args.symEncKeyB64);
   const userMac = base64ToBytes(args.symMacKeyB64);
 
-  const folders = await Promise.all(
-    args.folders.map(async (folder) => ({
+  const folders = await mapWithConcurrency(
+    args.folders,
+    VAULT_DECRYPT_CONCURRENCY,
+    async (folder) => ({
       ...folder,
       decName: await decryptField(folder.name, userEnc, userMac),
-    }))
+    })
   );
 
-  const ciphers = await Promise.all(args.ciphers.map((cipher) => decryptSingleCipher(cipher, userEnc, userMac)));
+  const ciphers = await mapWithConcurrency(
+    args.ciphers,
+    VAULT_DECRYPT_CONCURRENCY,
+    (cipher) => decryptSingleCipher(cipher, userEnc, userMac)
+  );
 
   return { folders, ciphers };
 }
@@ -54,8 +83,10 @@ export async function decryptVaultCore(args: DecryptVaultCoreArgs): Promise<Decr
 export async function decryptSends(args: DecryptSendsArgs): Promise<Send[]> {
   const userEnc = base64ToBytes(args.symEncKeyB64);
   const userMac = base64ToBytes(args.symMacKeyB64);
-  return Promise.all(
-    args.sends.map(async (send) => {
+  return mapWithConcurrency(
+    args.sends,
+    VAULT_DECRYPT_CONCURRENCY,
+    async (send) => {
       const nextSend: Send = { ...send };
       try {
         if (send.key) {
@@ -85,6 +116,6 @@ export async function decryptSends(args: DecryptSendsArgs): Promise<Send[]> {
         nextSend.decName = 'Decrypt failed';
       }
       return nextSend;
-    })
+    }
   );
 }
