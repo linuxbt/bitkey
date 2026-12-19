@@ -1,0 +1,12 @@
+# CodeQL exclusions for this repository.
+#
+# Each entry is a reviewed false positive, not a silent suppression. Keep the
+# reason next to the entry and re-check it whenever the excluded file changes.
+rules:
+  # saveSession() persists only { email, authMode } (see PersistedSessionState);
+  # access/refresh tokens, symmetric keys and passwords never reach
+  # localStorage, and loadSession() migrates legacy records with token fields
+  # to that whitelist. CodeQL taints the whole login result because email
+  # originates from it, so it cannot tell which fields are stored.
+  - id: js/clear-text-storage-of-sensitive-data
+    file: webapp/src/lib/api/auth.ts
