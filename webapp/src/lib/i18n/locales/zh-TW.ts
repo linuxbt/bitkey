@@ -295,6 +295,8 @@ const zhTW: Record<string, string> = {
   "txt_backup_restore_progress_file": "目前檔案：{name}",
   "txt_backup_restore_progress_elapsed": "已耗時 {seconds} 秒",
   "txt_backup_archive_progress_collect_title": "正在收集密碼庫資料",
+  "txt_backup_archive_progress_fetch_attachments_title": "正在讀取附件檔案",
+  "txt_backup_archive_progress_fetch_attachments_detail": "伺服器正在把附件物件寫入已簽名的備份壓縮檔。",
   "txt_backup_archive_progress_collect_detail": "伺服器正在讀取資料庫資料表，並整理備份所需的資料內容。",
   "txt_backup_archive_progress_collect_with_attachments_detail": "伺服器正在讀取資料庫資料表，並整理附件中繼資料與備份內容。",
   "txt_backup_archive_progress_package_title": "正在打包備份壓縮檔",

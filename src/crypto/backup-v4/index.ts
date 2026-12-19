@@ -21,10 +21,6 @@ import {
 import {
   encrypt,
   decrypt,
-  computeAad,
-  generateXaesKey,
-  validateXaesKey,
-  validateXaesNonce,
   validateXaesCiphertext,
   type XaesEncryptionResult,
   type XaesDecryptionInput,
@@ -32,24 +28,14 @@ import {
 import {
   encryptPrivateKeyFile,
   decryptPrivateKeyFile,
-  serializeRecoveryFile,
-  parseRecoveryFile,
   type RecoveryFile,
   type RecoveryFileHeader,
 } from './private-key-file.js';
 import {
-  V4_MAGIC,
-  V4_MAGIC_LENGTH,
-  V4_HEADER_LENGTH,
   V4_SUITE_ID,
   type V4Header,
   type V4Manifest,
   type V4EncryptedBlob,
-  encodeHeader,
-  decodeHeader,
-  encodeManifest,
-  decodeManifest,
-  validateHeader,
   validateManifest,
   encryptManifest,
   decryptManifest,
@@ -57,7 +43,6 @@ import {
   decryptChunk,
   encodeContainer,
   decodeContainer,
-  decodeContainerHeader,
 } from './container.js';
 import { bytesToBase64Url, base64UrlToBytes } from './base64.js';
 

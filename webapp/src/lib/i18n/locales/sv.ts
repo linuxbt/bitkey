@@ -242,6 +242,8 @@ const sv: Record<string, string> = {
   "txt_backup_restore_progress_file": "Aktuell fil: {name}",
   "txt_backup_restore_progress_elapsed": "{seconds}s förflutit",
   "txt_backup_archive_progress_collect_title": "Samlar in valvdata",
+  "txt_backup_archive_progress_fetch_attachments_title": "Hämtar bifogade filer",
+  "txt_backup_archive_progress_fetch_attachments_detail": "Servern lägger in bilagor i det signerade säkerhetskopiearkivet.",
   "txt_backup_archive_progress_collect_detail": "Servern läser databastabeller och sammanställer säkerhetskopians payload.",
   "txt_backup_archive_progress_collect_with_attachments_detail": "Servern läser databastabeller och samlar in bilagemetadata för säkerhetskopians payload.",
   "txt_backup_archive_progress_package_title": "Packar säkerhetskopia",

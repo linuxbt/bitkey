@@ -245,6 +245,8 @@ const zhCN: Record<string, string> = {
   "txt_backup_restore_progress_file": "当前文件：{name}",
   "txt_backup_restore_progress_elapsed": "已耗时 {seconds} 秒",
   "txt_backup_archive_progress_collect_title": "正在收集密码库数据",
+  "txt_backup_archive_progress_fetch_attachments_title": "正在读取附件文件",
+  "txt_backup_archive_progress_fetch_attachments_detail": "服务器正在把附件对象写入已签名的备份压缩包。",
   "txt_backup_archive_progress_collect_detail": "服务器正在读取数据库表，并整理备份所需的数据内容。",
   "txt_backup_archive_progress_collect_with_attachments_detail": "服务器正在读取数据库表，并整理附件元数据与备份内容。",
   "txt_backup_archive_progress_package_title": "正在打包备份压缩包",

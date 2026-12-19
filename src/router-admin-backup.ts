@@ -19,6 +19,9 @@ import {
   handleRetireBackupPublicKey,
   handleGetBackupPublicKeyExport,
   handleGetBackupSignerPublicKey,
+  handleListTrustedBackupSignerKeys,
+  handleAddTrustedBackupSignerKey,
+  handleDeleteTrustedBackupSignerKey,
 } from './handlers/backup';
 import { errorResponse } from './utils/response';
 
@@ -41,6 +44,15 @@ export async function handleAdminBackupRoute(
   }
   if (path === '/api/admin/backup/signer-public-key' && method === 'GET') {
     return handleGetBackupSignerPublicKey(request, env, actorUser);
+  }
+  if (path === '/api/admin/backup/trusted-signer-keys' && method === 'GET') {
+    return handleListTrustedBackupSignerKeys(request, env, actorUser);
+  }
+  if (path === '/api/admin/backup/trusted-signer-keys' && method === 'POST') {
+    return handleAddTrustedBackupSignerKey(request, env, actorUser);
+  }
+  if (path === '/api/admin/backup/trusted-signer-keys' && method === 'DELETE') {
+    return handleDeleteTrustedBackupSignerKey(request, env, actorUser);
   }
 
   if (path === '/api/admin/backup/export' && method === 'POST') {

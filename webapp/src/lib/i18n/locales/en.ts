@@ -295,6 +295,8 @@ const en: Record<string, string> = {
   "txt_backup_restore_progress_file": "Current file: {name}",
   "txt_backup_restore_progress_elapsed": "{seconds}s elapsed",
   "txt_backup_archive_progress_collect_title": "Collecting vault data",
+  "txt_backup_archive_progress_fetch_attachments_title": "Fetching attachment files",
+  "txt_backup_archive_progress_fetch_attachments_detail": "The server is loading attachment objects into the signed backup archive.",
   "txt_backup_archive_progress_collect_detail": "The server is reading database tables and assembling the backup payload.",
   "txt_backup_archive_progress_collect_with_attachments_detail": "The server is reading database tables and collecting attachment metadata for the backup payload.",
   "txt_backup_archive_progress_package_title": "Packaging backup archive",

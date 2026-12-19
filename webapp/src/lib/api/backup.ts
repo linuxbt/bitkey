@@ -18,7 +18,6 @@ import {
 } from './shared';
 import { readResponseBytesWithProgress } from '../download';
 import { toBufferSource } from '../crypto';
-import { unzipSync, zipSync } from 'fflate';
 
 export type {
   BackupDestinationConfig,
@@ -146,34 +145,7 @@ export interface BackupExportClientProgressEvent {
   error?: string | null;
 }
 
-interface BackupExportManifestAttachmentBlob {
-  cipherId: string;
-  attachmentId: string;
-  blobName: string;
-}
-
-interface BackupExportManifest {
-  attachmentBlobs?: BackupExportManifestAttachmentBlob[];
-}
-
 const BACKUP_FILE_HASH_PREFIX_LENGTH = 5;
-
-function extractBackupTimestampFromFileName(fileName: string): string | null {
-  const match = String(fileName || '').match(/nodewarden_backup_(\d{8})_(\d{6})(?:_[0-9a-f]{5})?\.zip$/i);
-  if (!match) return null;
-  return `${match[1]}_${match[2]}`;
-}
-
-function buildBackupFileName(timestamp: string, checksumPrefix: string): string {
-  return `nodewarden_backup_${timestamp}_${checksumPrefix}.zip`;
-}
-
-async function applyBackupFileIntegrityName(fileName: string, bytes: Uint8Array): Promise<string> {
-  const integrity = await verifyBackupFileIntegrity(bytes, fileName);
-  const timestamp = extractBackupTimestampFromFileName(fileName);
-  if (!timestamp) return fileName;
-  return buildBackupFileName(timestamp, integrity.actualPrefix);
-}
 
 export async function exportAdminBackup(
   authedFetch: AuthedFetch,
@@ -188,23 +160,9 @@ export async function exportAdminBackup(
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_export_failed')));
 
   const mimeType = String(resp.headers.get('Content-Type') || 'application/zip').trim() || 'application/zip';
-  const fileName = parseContentDispositionFileName(resp, 'nodewarden_backup.zip');
+  const fileName = parseContentDispositionFileName(resp, 'bitkey_backup.zip');
   const bytes = new Uint8Array(await resp.arrayBuffer());
   return { fileName, mimeType, bytes };
-}
-
-export async function downloadAdminBackupAttachmentBlob(
-  authedFetch: AuthedFetch,
-  blobName: string,
-  masterPasswordHash: string
-): Promise<Uint8Array<ArrayBuffer>> {
-  const resp = await authedFetch('/api/admin/backup/blob', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ blobName, masterPasswordHash }),
-  });
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_export_failed')));
-  return new Uint8Array(await resp.arrayBuffer());
 }
 
 export async function buildCompleteAdminBackupExport(
@@ -214,67 +172,18 @@ export async function buildCompleteAdminBackupExport(
   onProgress?: (event: BackupExportClientProgressEvent) => void | Promise<void>
 ): Promise<AdminBackupExportPayload> {
   const payload = await exportAdminBackup(authedFetch, masterPasswordHash, includeAttachments);
-  if (!includeAttachments) {
-    await onProgress?.({
-      operation: 'backup-export',
-      source: 'local',
-      step: 'export_client_save',
-      fileName: payload.fileName,
-      stageTitle: 'txt_backup_export_progress_save_title',
-      stageDetail: 'txt_backup_export_progress_save_detail',
-    });
-    return payload;
-  }
-
-  const zipped = unzipSync(payload.bytes);
-  const manifestBytes = zipped['manifest.json'];
-  if (!manifestBytes) {
-    throw new Error(t('txt_backup_export_failed'));
-  }
-
-  let manifest: BackupExportManifest;
-  try {
-    manifest = JSON.parse(new TextDecoder().decode(manifestBytes)) as BackupExportManifest;
-  } catch {
-    throw new Error(t('txt_backup_export_failed'));
-  }
-
-  await onProgress?.({
-    operation: 'backup-export',
-    source: 'local',
-    step: 'export_client_fetch_attachments',
-    fileName: payload.fileName,
-    stageTitle: 'txt_backup_export_progress_fetch_attachments_title',
-    stageDetail: 'txt_backup_export_progress_fetch_attachments_detail',
-  });
-  for (const attachment of manifest.attachmentBlobs || []) {
-    const bytes = await downloadAdminBackupAttachmentBlob(authedFetch, attachment.blobName, masterPasswordHash);
-    zipped[`attachments/${attachment.cipherId}/${attachment.attachmentId}.bin`] = bytes;
-  }
-
-  await onProgress?.({
-    operation: 'backup-export',
-    source: 'local',
-    step: 'export_client_rebuild',
-    fileName: payload.fileName,
-    stageTitle: 'txt_backup_export_progress_rebuild_title',
-    stageDetail: 'txt_backup_export_progress_rebuild_detail',
-  });
-  const rebuiltBytes = zipSync(zipped, { level: 0 });
-  const rebuiltFileName = await applyBackupFileIntegrityName(payload.fileName, rebuiltBytes);
+  // The server embeds attachment blobs into the archive before signing it, so
+  // the browser saves the server bytes as-is. Re-zipping client-side would
+  // invalidate the signature and the file-name checksum.
   await onProgress?.({
     operation: 'backup-export',
     source: 'local',
     step: 'export_client_save',
-    fileName: rebuiltFileName,
+    fileName: payload.fileName,
     stageTitle: 'txt_backup_export_progress_save_title',
     stageDetail: 'txt_backup_export_progress_save_detail',
   });
-  return {
-    ...payload,
-    bytes: rebuiltBytes,
-    fileName: rebuiltFileName,
-  };
+  return payload;
 }
 
 export async function getAdminBackupSettings(authedFetch: AuthedFetch): Promise<AdminBackupSettings> {
@@ -379,6 +288,49 @@ export async function exportBackupSignerPublicKey(
   const body = await parseJson<BackupSignerPublicKeyResponse>(resp);
   if (!body || body.object !== 'backup-signer-key') throw new Error('Invalid backup signer public key response');
   return body;
+}
+
+export interface BackupTrustedSignerKey {
+  keyId: string;
+  publicKey: string;
+  createdAt: string;
+}
+
+export async function listTrustedBackupSignerKeys(
+  authedFetch: AuthedFetch
+): Promise<BackupTrustedSignerKey[]> {
+  const resp = await authedFetch('/api/admin/backup/trusted-signer-keys', { method: 'GET' });
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Trusted signer key list failed'));
+  const body = await parseJson<{ object: string; keys: BackupTrustedSignerKey[] }>(resp);
+  if (!body || body.object !== 'backup-trusted-signer-keys' || !Array.isArray(body.keys)) {
+    throw new Error('Invalid trusted signer key response');
+  }
+  return body.keys;
+}
+
+export async function addTrustedBackupSignerKey(
+  authedFetch: AuthedFetch,
+  keyId: string,
+  publicKey: string
+): Promise<void> {
+  const resp = await authedFetch('/api/admin/backup/trusted-signer-keys', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ keyId, publicKey }),
+  });
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Trusted signer key registration failed'));
+}
+
+export async function removeTrustedBackupSignerKey(
+  authedFetch: AuthedFetch,
+  keyId: string
+): Promise<void> {
+  const resp = await authedFetch('/api/admin/backup/trusted-signer-keys', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ keyId }),
+  });
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Trusted signer key deletion failed'));
 }
 
 export async function repairAdminBackupSettings(

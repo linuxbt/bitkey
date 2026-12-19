@@ -242,6 +242,8 @@ const fi: Record<string, string> = {
   "txt_backup_restore_progress_file": "Nykyinen tiedosto: {name}",
   "txt_backup_restore_progress_elapsed": "{seconds}s kulunut",
   "txt_backup_archive_progress_collect_title": "Kerätään holvin dataa",
+  "txt_backup_archive_progress_fetch_attachments_title": "Liitetiedostoja haetaan",
+  "txt_backup_archive_progress_fetch_attachments_detail": "Palvelin lisää liitteet allekirjoitettuun varmuuskopioarkistoon.",
   "txt_backup_archive_progress_collect_detail": "Palvelin lukee tietokantatauluja ja kokoaa varmuuskopion dataa.",
   "txt_backup_archive_progress_collect_with_attachments_detail": "Palvelin lukee tietokantatauluja ja kerää liitteiden metadataa varmuuskopion dataa varten.",
   "txt_backup_archive_progress_package_title": "Pakataan varmuuskopioarkistoa",

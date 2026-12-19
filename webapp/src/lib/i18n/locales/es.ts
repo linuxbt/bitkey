@@ -242,6 +242,8 @@ const es: Record<string, string> = {
   "txt_backup_restore_progress_file": "Archivo actual: {name}",
   "txt_backup_restore_progress_elapsed": "{seconds} s transcurridos",
   "txt_backup_archive_progress_collect_title": "Recopilando datos de la bóveda",
+  "txt_backup_archive_progress_fetch_attachments_title": "Obteniendo archivos adjuntos",
+  "txt_backup_archive_progress_fetch_attachments_detail": "El servidor está incorporando los adjuntos al archivo de copia firmado.",
   "txt_backup_archive_progress_collect_detail": "El servidor está leyendo las tablas de la base de datos y ensamblando la carga útil de la copia de seguridad.",
   "txt_backup_archive_progress_collect_with_attachments_detail": "El servidor está leyendo las tablas de la base de datos y recopilando metadatos de adjuntos para la carga útil de la copia de seguridad.",
   "txt_backup_archive_progress_package_title": "Empaquetando archivo de copia de seguridad",

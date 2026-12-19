@@ -242,6 +242,8 @@ const de: Record<string, string> = {
   "txt_backup_restore_progress_file": "Aktuelle Datei: {name}",
   "txt_backup_restore_progress_elapsed": "{seconds}s vergangen",
   "txt_backup_archive_progress_collect_title": "Tresordaten werden gesammelt",
+  "txt_backup_archive_progress_fetch_attachments_title": "Anhänge werden geladen",
+  "txt_backup_archive_progress_fetch_attachments_detail": "Der Server fügt Anhänge in das signierte Backup-Archiv ein.",
   "txt_backup_archive_progress_collect_detail": "Der Server liest Datenbanktabellen und stellt die Backup-Nutzdaten zusammen.",
   "txt_backup_archive_progress_collect_with_attachments_detail": "Der Server liest Datenbanktabellen und sammelt Anhangsmetadaten für die Backup-Nutzdaten.",
   "txt_backup_archive_progress_package_title": "Backup-Archiv wird gepackt",

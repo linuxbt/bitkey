@@ -4,7 +4,7 @@
  */
 import { argon2idAsync } from '@noble/hashes/argon2.js';
 import { BACKUP_V4 } from './suite.js';
-import { encrypt, decrypt, computeAad } from './xaes.js';
+import { encrypt, decrypt } from './xaes.js';
 import { validatePrivateKey, computeKeyId } from './mlkem768.js';
 import { bytesToBase64Url, base64UrlToBytes } from './base64.js';
 import { validateRecoveryPassphrase } from './passphrase-policy.js';

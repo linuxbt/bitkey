@@ -295,6 +295,8 @@ const ja: Record<string, string> = {
   "txt_backup_restore_progress_file": "現在のファイル: {name}",
   "txt_backup_restore_progress_elapsed": "{seconds} 秒経過",
   "txt_backup_archive_progress_collect_title": "保管庫のデータを収集しています",
+  "txt_backup_archive_progress_fetch_attachments_title": "添付ファイルを取得中",
+  "txt_backup_archive_progress_fetch_attachments_detail": "サーバーが添付ファイルを署名済みバックアップに格納しています。",
   "txt_backup_archive_progress_collect_detail": "サーバーがデータベースのテーブルを読み取り、バックアップデータを組み立てています。",
   "txt_backup_archive_progress_collect_with_attachments_detail": "サーバーがデータベースのテーブルを読み取り、バックアップデータ用に添付ファイルのメタデータを収集しています。",
   "txt_backup_archive_progress_package_title": "バックアップアーカイブを作成しています",

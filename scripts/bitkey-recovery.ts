@@ -24,7 +24,6 @@ import {
   getPublicKey,
   parseRecoveryFile,
   serializeRecoveryFile,
-  type V4Manifest,
 } from '../src/crypto/backup-v4/index.js';
 import { validateRecoveryPassphrase } from '../src/crypto/backup-v4/passphrase-policy.js';
 import { verifyBackupSignature, buildAttachmentsDigestInput, BACKUP_SIGNATURE_SCHEME, type BackupSignature } from '../src/crypto/backup-signing.js';
@@ -162,9 +161,8 @@ interface PinnedSignerKey {
 
 async function assertBackupArchiveSignature(
   files: Record<string, Uint8Array>,
-  encryptedDb: Uint8Array,
+  dbBytes: Uint8Array,
   manifestBytes: Uint8Array,
-  v4Manifest: V4Manifest,
   options: DecryptBackupOptions,
 ): Promise<void> {
   const signatureBytes = files['signature.json'];
@@ -186,9 +184,9 @@ async function assertBackupArchiveSignature(
     throw new Error('Backup signature does not match the pinned signer key');
   }
   const verified = verifyBackupSignature(base64UrlToBytes(pinned.publicKey), signature.signature, {
-    keyId: v4Manifest.keyId,
-    exportedAt: v4Manifest.exportedAt,
-    dbEncHash: sha256Hex(encryptedDb),
+    keyId: signature.signedFields.keyId,
+    exportedAt: signature.signedFields.exportedAt,
+    dbJsonHash: sha256Hex(dbBytes),
     archiveManifestHash: sha256Hex(manifestBytes),
     attachmentsHash: sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput(
       Object.entries(files)
@@ -199,6 +197,49 @@ async function assertBackupArchiveSignature(
   if (!verified) {
     throw new Error('Backup signature verification failed; the archive may be forged or tampered with');
   }
+}
+
+// Verifies signature.json against a signer public key for an already
+// decrypted plaintext restore archive (db.json form).
+export async function assertPlaintextRestoreSignature(
+  files: Record<string, Uint8Array>,
+  signerKeyJson: string,
+): Promise<{ signerKeyId: string }> {
+  const signatureBytes = files['signature.json'];
+  if (!signatureBytes) {
+    throw new Error('Backup archive is not signed; signed archives are required');
+  }
+  const manifestBytes = files['manifest.json'];
+  const dbBytes = files['db.json'];
+  if (!manifestBytes || !dbBytes) {
+    throw new Error('Plaintext restore archive is missing manifest.json or db.json');
+  }
+  const signature = JSON.parse(new TextDecoder().decode(signatureBytes)) as BackupSignature;
+  if (signature.scheme !== BACKUP_SIGNATURE_SCHEME) {
+    throw new Error('Unsupported backup signature scheme');
+  }
+  const pinned = JSON.parse(signerKeyJson) as PinnedSignerKey;
+  if (!pinned.publicKey) {
+    throw new Error('Signer key file is missing its public key');
+  }
+  if (pinned.keyId && signature.signerKeyId && pinned.keyId !== signature.signerKeyId) {
+    throw new Error('Backup signature does not match the pinned signer key');
+  }
+  const verified = verifyBackupSignature(base64UrlToBytes(pinned.publicKey), signature.signature, {
+    keyId: signature.signedFields.keyId,
+    exportedAt: signature.signedFields.exportedAt,
+    dbJsonHash: sha256Hex(dbBytes),
+    archiveManifestHash: sha256Hex(manifestBytes),
+    attachmentsHash: sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput(
+      Object.entries(files)
+        .filter(([name]) => name.startsWith('attachments/'))
+        .map(([name, bytes]) => ({ name, sha256Hex: sha256Hex(bytes) })),
+    ))),
+  });
+  if (!verified) {
+    throw new Error('Backup signature verification failed; the archive may be forged or tampered with');
+  }
+  return { signerKeyId: signature.signerKeyId };
 }
 
 export async function decryptBackupArchive(options: DecryptBackupOptions): Promise<DecryptBackupOutput> {
@@ -232,7 +273,6 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
       throw new Error('Backup manifest does not match the encrypted database; archive was tampered with');
     }
     // Verify the source-authentication signature (Worker-held signer, Option A).
-    await assertBackupArchiveSignature(files, encryptedDb, manifestBytes, decrypted.manifest, options);
     const total = decrypted.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
     dbBytes = new Uint8Array(total);
     let offset = 0;
@@ -240,6 +280,7 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
       dbBytes.set(chunk, offset);
       offset += chunk.length;
     }
+    await assertBackupArchiveSignature(files, dbBytes, manifestBytes, options);
   } finally {
     privateKey.fill(0);
   }
@@ -247,6 +288,7 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
   const restoredFiles: Record<string, Uint8Array> = {
     'manifest.json': manifestBytes,
     'db.json': dbBytes,
+    'signature.json': files['signature.json'],
   };
   for (const [name, bytes] of Object.entries(files)) {
     if (name === 'db.enc' || name === 'manifest.json' || name === 'signature.json') continue;

@@ -11,6 +11,7 @@ import { signBackupDigest, buildAttachmentsDigestInput, BACKUP_SIGNATURE_SCHEME,
 import { openAccountSecret } from './account-secret-crypto';
 import {
   getAttachmentObjectKey,
+  getBlobObject,
   getBlobStorageKind,
 } from './blob-store';
 
@@ -607,8 +608,42 @@ export async function buildBackupArchive(
   if (!activeKeyRecord) {
     throw new Error('No active backup public key: configure Backup encryption before exporting');
   }
-  files['db.enc'] = await encryptBackupV4Database(files['db.json'], files['manifest.json'], activeKeyRecord);
+  const dbJsonBytes = files['db.json'];
+  files['db.enc'] = await encryptBackupV4Database(dbJsonBytes, files['manifest.json'], activeKeyRecord);
   delete files['db.json'];
+
+  // Attachment bytes must be inside the archive before it is signed: the
+  // signature covers every attachments/ entry, and the server never ships a
+  // signed archive that the client would have to re-zip afterwards.
+  if (includeAttachments && attachmentBlobs.length) {
+    await options.progress?.({
+      step: 'fetch_attachments',
+      fileName: '',
+      stageTitle: 'txt_backup_archive_progress_fetch_attachments_title',
+      stageDetail: 'txt_backup_archive_progress_fetch_attachments_detail',
+      includeAttachments,
+    });
+    const declaredBytes = attachmentBlobs.reduce((sum, item) => sum + item.sizeBytes, 0);
+    if (declaredBytes > MAX_BACKUP_EXTRACTED_BYTES) {
+      throw new Error(
+        `Backup attachments exceed the archive limit. The current limit is ${Math.floor(MAX_BACKUP_EXTRACTED_BYTES / (1024 * 1024))} MiB`
+      );
+    }
+    for (const blob of attachmentBlobs) {
+      if (!isSafeBackupAttachmentBlobName(blob.blobName)) {
+        throw new Error('Backup archive contains an invalid attachment blob name');
+      }
+      const object = await getBlobObject(env, blob.blobName);
+      if (!object) {
+        throw new Error(`Backup attachment blob is missing: ${blob.blobName}`);
+      }
+      const bytes = new Uint8Array(await new Response(object.body).arrayBuffer());
+      if (bytes.byteLength !== blob.sizeBytes) {
+        throw new Error(`Backup attachment size does not match metadata: ${blob.blobName}`);
+      }
+      files[`attachments/${blob.blobName}.bin`] = bytes;
+    }
+  }
 
   // Sign the archive (Worker-held signer, Option A) so a restore can authenticate
   // its source. The signature covers the encrypted payload, the outer manifest,
@@ -623,7 +658,7 @@ export async function buildBackupArchive(
   const signedFields = {
     keyId: activeKeyRecord.keyId,
     exportedAt: manifestBase.exportedAt,
-    dbEncHash: await sha256Hex(files['db.enc']),
+    dbJsonHash: await sha256Hex(dbJsonBytes),
     archiveManifestHash: await sha256Hex(files['manifest.json']),
     attachmentsHash: await sha256Hex(encoder.encode(buildAttachmentsDigestInput(attachmentDigestEntries))),
   };

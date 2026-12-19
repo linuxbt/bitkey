@@ -1464,3 +1464,51 @@ export async function handleGetBackupSignerPublicKey(request: Request, env: Env,
     return errorResponse(error instanceof Error ? error.message : 'Backup signer key export failed', 409);
   }
 }
+
+export async function handleListTrustedBackupSignerKeys(request: Request, env: Env, actorUser: User): Promise<Response> {
+  if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
+  try {
+    const { listTrustedBackupSignerKeys } = await import('../services/backup-v4');
+    const keys = await listTrustedBackupSignerKeys(env);
+    return jsonResponse({ object: 'backup-trusted-signer-keys', keys });
+  } catch (error) {
+    return errorResponse(error instanceof Error ? error.message : 'Trusted signer key list failed', 409);
+  }
+}
+
+export async function handleAddTrustedBackupSignerKey(request: Request, env: Env, actorUser: User): Promise<Response> {
+  if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
+  let body: { keyId?: unknown; publicKey?: unknown };
+  try {
+    body = await request.json();
+  } catch {
+    return errorResponse('Invalid JSON body', 400);
+  }
+  try {
+    const { addTrustedBackupSignerKey } = await import('../services/backup-v4');
+    await addTrustedBackupSignerKey(env, String(body?.keyId || ''), String(body?.publicKey || ''));
+    return jsonResponse({ object: 'backup-trusted-signer-key', keyId: String(body?.keyId || '').trim() });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Trusted signer key registration failed';
+    return errorResponse(message, /required/.test(message) ? 400 : 409);
+  }
+}
+
+export async function handleDeleteTrustedBackupSignerKey(request: Request, env: Env, actorUser: User): Promise<Response> {
+  if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
+  let body: { keyId?: unknown };
+  try {
+    body = await request.json();
+  } catch {
+    return errorResponse('Invalid JSON body', 400);
+  }
+  const keyId = String(body?.keyId || '').trim();
+  if (!keyId) return errorResponse('keyId is required', 400);
+  try {
+    const { removeTrustedBackupSignerKey } = await import('../services/backup-v4');
+    await removeTrustedBackupSignerKey(env, keyId);
+    return jsonResponse({ object: 'backup-trusted-signer-key', keyId, deleted: true });
+  } catch (error) {
+    return errorResponse(error instanceof Error ? error.message : 'Trusted signer key deletion failed', 409);
+  }
+}

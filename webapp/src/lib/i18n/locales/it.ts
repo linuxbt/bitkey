@@ -242,6 +242,8 @@ const it: Record<string, string> = {
   "txt_backup_restore_progress_file": "File attuale: {name}",
   "txt_backup_restore_progress_elapsed": "{seconds}s trascorsi",
   "txt_backup_archive_progress_collect_title": "Raccolta dati della cassaforte",
+  "txt_backup_archive_progress_fetch_attachments_title": "Recupero dei file allegati",
+  "txt_backup_archive_progress_fetch_attachments_detail": "Il server sta inserendo gli allegati nell’archivio di backup firmato.",
   "txt_backup_archive_progress_collect_detail": "Il server legge le tabelle del database e assembla il payload del backup.",
   "txt_backup_archive_progress_collect_with_attachments_detail": "Il server legge le tabelle del database e raccoglie i metadati degli allegati per il payload del backup.",
   "txt_backup_archive_progress_package_title": "Creazione dell'archivio di backup",

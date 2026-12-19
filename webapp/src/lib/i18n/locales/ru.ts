@@ -242,6 +242,8 @@ const ru: Record<string, string> = {
   "txt_backup_restore_progress_file": "Текущий файл: {name}",
   "txt_backup_restore_progress_elapsed": "Прошло {seconds} с.",
   "txt_backup_archive_progress_collect_title": "Сбор данных хранилища",
+  "txt_backup_archive_progress_fetch_attachments_title": "Загрузка вложений",
+  "txt_backup_archive_progress_fetch_attachments_detail": "Сервер добавляет вложения в подписанный архив резервной копии.",
   "txt_backup_archive_progress_collect_detail": "Сервер читает таблицы базы данных и собирает полезные данные для резервного копирования.",
   "txt_backup_archive_progress_collect_with_attachments_detail": "Сервер читает таблицы базы данных и собирает метаданные вложений для полезной нагрузки резервного копирования.",
   "txt_backup_archive_progress_package_title": "Упаковка резервного архива",

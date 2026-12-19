@@ -1,4 +1,5 @@
 import { unzipSync, zipSync } from 'fflate';
+import { createHash } from 'node:crypto';
 import {
   buildBackupArchive,
   parseBackupArchive,
@@ -6,6 +7,24 @@ import {
 } from '../src/services/backup-archive.ts';
 import { importBackupArchiveBytes } from '../src/services/backup-import.ts';
 import { generateKeyPair, exportPublicKey, decryptBackup } from '../src/crypto/backup-v4/index.js';
+import {
+  generateBackupSignerKey,
+  signBackupDigest,
+  buildAttachmentsDigestInput,
+  BACKUP_SIGNATURE_SCHEME,
+  BACKUP_SIGNATURE_ALG,
+} from '../src/crypto/backup-signing.js';
+import { bytesToBase64Url } from '../src/crypto/backup-v4/base64.js';
+import { sealSignerPrivateKeyForTest } from '../src/services/backup-v4.ts';
+
+const signer = await generateBackupSignerKey();
+const accountEncryptionKey = Buffer.alloc(32, 9).toString('base64');
+const signerRow = {
+  key_id: signer.keyId,
+  public_key: bytesToBase64Url(signer.publicKey),
+  private_key: await sealSignerPrivateKeyForTest({ ACCOUNT_ENCRYPTION_KEY: accountEncryptionKey }, signer.privateKey),
+};
+const sha256Hex = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 const { publicKey, privateKey } = await generateKeyPair();
 const exportedPublicKey = await exportPublicKey({ publicKey });
@@ -30,6 +49,16 @@ const forbiddenRuntimeTables = [
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
+}
+
+async function assertRejects(work, pattern, message) {
+  try {
+    await work();
+  } catch (error) {
+    if (pattern.test(error instanceof Error ? error.message : String(error))) return;
+    throw new Error(`${message}: unexpected error ${error instanceof Error ? error.message : String(error)}`);
+  }
+  throw new Error(message);
 }
 
 function sqlTouchesTable(sql, table) {
@@ -57,21 +86,37 @@ function emptyBackupDb(extra = {}) {
   };
 }
 
-function archiveBytes(db, tableCounts = {}) {
+function archiveBytes(db, tableCounts = {}, { signed = true } = {}) {
   const encoder = new TextEncoder();
-  return zipSync({
-    'manifest.json': encoder.encode(JSON.stringify({
-      formatVersion: 4,
+  const manifestBytes = encoder.encode(JSON.stringify({
+    formatVersion: 4,
+    exportedAt: new Date(0).toISOString(),
+    appVersion: 'test',
+    storageKind: null,
+    tableCounts,
+    includes: { attachments: false },
+    blobSummary: { attachmentFiles: 0, totalBytes: 0, largestObjectBytes: 0 },
+    attachmentBlobs: [],
+  }));
+  const dbBytes = encoder.encode(JSON.stringify(db));
+  const files = { 'manifest.json': manifestBytes, 'db.json': dbBytes };
+  if (signed) {
+    const signedFields = {
+      keyId: 'test-backup-key',
       exportedAt: new Date(0).toISOString(),
-      appVersion: 'test',
-      storageKind: null,
-      tableCounts,
-      includes: { attachments: false },
-      blobSummary: { attachmentFiles: 0, totalBytes: 0, largestObjectBytes: 0 },
-      attachmentBlobs: [],
-    })),
-    'db.json': encoder.encode(JSON.stringify(db)),
-  }, { level: 0 });
+      dbJsonHash: sha256Hex(dbBytes),
+      archiveManifestHash: sha256Hex(manifestBytes),
+      attachmentsHash: sha256Hex(encoder.encode(buildAttachmentsDigestInput([]))),
+    };
+    files['signature.json'] = encoder.encode(JSON.stringify({
+      scheme: BACKUP_SIGNATURE_SCHEME,
+      alg: BACKUP_SIGNATURE_ALG,
+      signerKeyId: signer.keyId,
+      signature: signBackupDigest(signer.privateKey, signedFields),
+      signedFields,
+    }));
+  }
+  return zipSync(files, { level: 0 });
 }
 
 function createD1Mock({ exportMode = false } = {}) {
@@ -87,13 +132,22 @@ function createD1Mock({ exportMode = false } = {}) {
           return statement;
         },
         async all() {
+          if (/PRAGMA table_info/i.test(sql)) {
+            return { results: [{ name: 'id' }] };
+          }
           if (exportMode) return { results: [] };
           return { results: [] };
         },
         async first() {
           if (/FROM backup_public_keys/i.test(sql)) return activeKeyRow;
+          if (/FROM backup_signer_key/i.test(sql) && /SELECT key_id, public_key FROM/i.test(sql)) return signerRow;
+          if (/FROM backup_signer_key/i.test(sql) && /WHERE singleton = 1/i.test(sql)) return { ...signerRow };
+          if (/FROM backup_signer_key/i.test(sql)) return { key_id: '', public_key: '', private_key: '' };
           if (/SELECT sql FROM sqlite_master/i.test(sql)) {
             const table = String(bindings[0] || '').trim();
+            if (table === 'backup_signer_key') {
+              return { sql: 'CREATE TABLE IF NOT EXISTS backup_signer_key (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), key_id TEXT NOT NULL, public_key TEXT NOT NULL, private_key TEXT NOT NULL, created_at TEXT NOT NULL)' };
+            }
             return { sql: `CREATE TABLE ${table} (id TEXT)` };
           }
           if (/SELECT COUNT\(\*\).*FROM config__restore/i.test(sql)) return { count: 1 };
@@ -101,7 +155,7 @@ function createD1Mock({ exportMode = false } = {}) {
           return null;
         },
         async run() {
-          return { meta: { changes: 0 } };
+          return { meta: { changes: /UPDATE backup_signer_key/i.test(sql) ? 1 : 0 } };
         },
       };
       return statement;
@@ -114,7 +168,11 @@ function createD1Mock({ exportMode = false } = {}) {
 }
 
 const exportMock = createD1Mock({ exportMode: true });
-const exported = await buildBackupArchive({ DB: exportMock.db }, new Date(0), { includeAttachments: false });
+const exported = await buildBackupArchive(
+  { DB: exportMock.db, ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 9).toString('base64') },
+  new Date(0),
+  { includeAttachments: false }
+);
 const exportedZip = unzipSync(exported.bytes);
 const exportedManifest = JSON.parse(new TextDecoder().decode(exportedZip['manifest.json']));
 const decrypted = await decryptBackup({ privateKey, container: exportedZip['db.enc'] });
@@ -151,6 +209,25 @@ validateBackupPayloadContents(parsedLegacy.payload, parsedLegacy.files);
 for (const table of forbiddenRuntimeTables) {
   assert(!(table in parsedLegacy.payload.db), `Legacy runtime table was not ignored: ${table}`);
 }
+
+// A plaintext archive without a valid signature must never reach the shadow
+// tables: otherwise anyone with write access to remote backup storage could
+// inject an admin account that the restore path would happily import.
+await assertRejects(
+  () => importBackupArchiveBytes(archiveBytes(legacyDb, {}, { signed: false }), { DB: createD1Mock().db, ACCOUNT_ENCRYPTION_KEY: '' }, 'actor', false),
+  /not signed/i,
+  'unsigned plaintext archive must be rejected'
+);
+const tamperedArchive = unzipSync(legacyArchive);
+tamperedArchive['db.json'] = new TextEncoder().encode(JSON.stringify({
+  ...legacyDb,
+  users: [{ id: 'attacker', email: 'attacker@example.com', role: 'admin', status: 'active' }],
+}));
+await assertRejects(
+  () => importBackupArchiveBytes(zipSync(tamperedArchive, { level: 0 }), { DB: createD1Mock().db, ACCOUNT_ENCRYPTION_KEY: '' }, 'actor', false),
+  /signature/i,
+  'tampered plaintext archive must be rejected'
+);
 
 const restoreMock = createD1Mock();
 await importBackupArchiveBytes(legacyArchive, { DB: restoreMock.db, ACCOUNT_ENCRYPTION_KEY: '' }, 'actor', false);

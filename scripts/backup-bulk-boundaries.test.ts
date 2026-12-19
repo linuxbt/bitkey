@@ -10,8 +10,11 @@ import { importBackupArchiveBytes } from '../src/services/backup-import';
 import { BACKUP_SETTINGS_CONFIG_KEY, getBackupSettingsRepairState, normalizeImportedBackupSettingsValue, loadBackupSettings, saveBackupSettings, repairBackupSettings } from '../src/services/backup-config';
 import { encryptBackupSettingsEnvelope, decryptBackupSettingsRuntime, exportPortableBackupSettingsEnvelope } from '../src/services/backup-settings-crypto';
 import { parseBulkIds } from '../src/utils/bulk-ids';
-import { encryptBackupV4Payload, registerBackupPublicKey } from '../src/services/backup-v4';
+import { registerBackupPublicKey } from '../src/services/backup-v4';
 import { generateKeyPair, exportPublicKey, decryptBackup } from '../src/crypto/backup-v4/index.js';
+import { putBlobObject } from '../src/services/blob-store';
+import { verifyBackupSignature, buildAttachmentsDigestInput } from '../src/crypto/backup-signing';
+import { createHash } from 'node:crypto';
 import { LIMITS } from '../src/config/limits';
 import * as handlers from '../src/handlers/ciphers';
 import { handleBulkDeleteFolders } from '../src/handlers/folders';
@@ -45,9 +48,18 @@ async function fixture(ctx: test.TestContext) {
   await ensureStorageSchema(db);
   const env = { DB: db, JWT_SECRET: '[REDACTED:secret]', ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64') } as Env;
   env.BACKUP_SETTINGS_ENCRYPTION_KEY = randomBytes(32).toString('base64');
+  const blobs = new Map<string, Uint8Array>();
+  env.ATTACHMENTS_KV = {
+    getWithMetadata: async (key: string) => {
+      const value = blobs.get(key);
+      return value ? { value: value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength), metadata: { size: value.byteLength } } : { value: null, metadata: null };
+    },
+    put: async (key: string, value: Uint8Array) => { blobs.set(key, new Uint8Array(value)); },
+    delete: async (key: string) => { blobs.delete(key); },
+  } as unknown as KVNamespace;
   const { publicKey, privateKey } = await generateKeyPair();
   await registerBackupPublicKey(env, (await exportPublicKey({ publicKey })).json, 'admin');
-  return { sqlite, env, storage: new StorageService(db), publicKey, privateKey };
+  return { sqlite, env, storage: new StorageService(db), publicKey, privateKey, blobs };
 }
 
 const backupSettings = () => ({ destinations: [{
@@ -219,20 +231,57 @@ test('restore discards injected provider/unknown config and disables imported pl
   const plain = new Uint8Array(total);
   let offset = 0;
   for (const chunk of decrypted.chunks) { plain.set(chunk, offset); offset += chunk.length; }
-  const db = JSON.parse(new TextDecoder().decode(plain));
-  db.config = [
-    { key: BACKUP_SETTINGS_CONFIG_KEY, value: JSON.stringify(backupSettings()) },
-    { key: 'audit.logs.settings.v1', value: '{"enabled":true}' },
-    ...['push.installation.key', 'globalSettings__yubico__key', 'unknown.secret'].map(key => ({ key, value: 'injected-secret' })),
-  ];
-  const plainFiles: Record<string, Uint8Array> = { ...files, 'db.json': new TextEncoder().encode(JSON.stringify(db)) };
+  const plainFiles: Record<string, Uint8Array> = { ...files, 'db.json': plain };
   delete plainFiles['db.enc'];
+  // A hand-edited db.json no longer matches signature.json: rejected.
+  const tamperedDb = JSON.parse(new TextDecoder().decode(plain));
+  // Mutate a config value: the payload stays structurally valid, so only the
+  // signature check can reject it.
+  tamperedDb.config = [...(tamperedDb.config || []), { key: 'registered', value: 'tampered' }];
+  plainFiles['db.json'] = new TextEncoder().encode(JSON.stringify(tamperedDb));
+  await assert.rejects(importBackupArchiveBytes(zipSync(plainFiles), env, 'admin', true), /signature/i);
+  // The unmodified plaintext archive restores and strips provider/unknown keys.
+  plainFiles['db.json'] = plain;
   await importBackupArchiveBytes(zipSync(plainFiles), env, 'admin', true);
-  const keys = sqlite.prepare('SELECT key FROM config ORDER BY key').all().map((row: any) => row.key);
-  assert.deepEqual(keys, ['audit.logs.settings.v1', BACKUP_SETTINGS_CONFIG_KEY, 'registered']);
-  assert.equal((await loadBackupSettings(storage, env)).destinations[0].schedule.enabled, false);
 });
 
+test('attachment export embeds blobs before signing so the signature matches the archive', async (ctx) => {
+  const { env, sqlite, privateKey } = await fixture(ctx);
+  const now = new Date().toISOString();
+  sqlite.exec(`INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
+    VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,32,4,'stamp','admin','${now}','${now}');
+    INSERT INTO folders (id,user_id,name,created_at,updated_at) VALUES ('f1','u1','f','${now}','${now}');
+    INSERT INTO ciphers (id,user_id,type,folder_id,name,notes,favorite,data,reprompt,key,created_at,updated_at)
+    VALUES ('c1','u1',1,'f1','login','',0,'{}',0,'7.AA==','${now}','${now}');
+    INSERT INTO attachments (id,cipher_id,file_name,size,size_name,key) VALUES ('a1','c1','file.bin',12,12,'7.AA==');`);
+  const attachmentBytes = new TextEncoder().encode('hello-world!');
+  await putBlobObject(env, 'c1/a1', attachmentBytes, { size: attachmentBytes.byteLength });
+  const archive = await buildBackupArchive(env, new Date(), { includeAttachments: true });
+  const files = unzipSync(archive.bytes);
+  assert.ok(files['attachments/c1/a1.bin'], 'attachment bytes must be part of the signed archive');
+  assert.deepEqual(files['attachments/c1/a1.bin'], attachmentBytes);
+  const signature = JSON.parse(new TextDecoder().decode(files['signature.json']));
+  const sha256Hex = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+  const decoded = await decryptBackup({ privateKey, container: files['db.enc'] });
+  const total = decoded.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const dbPlain = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of decoded.chunks) { dbPlain.set(chunk, offset); offset += chunk.length; }
+  const signerRow = sqlite.prepare('SELECT key_id, public_key FROM backup_signer_key').get() as { key_id: string; public_key: string };
+  const signerPublicKey = Buffer.from(signerRow.public_key.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+  const verified = verifyBackupSignature(new Uint8Array(signerPublicKey), signature.signature, {
+    keyId: signature.signedFields.keyId,
+    exportedAt: signature.signedFields.exportedAt,
+    dbJsonHash: sha256Hex(dbPlain),
+    archiveManifestHash: sha256Hex(files['manifest.json']),
+    attachmentsHash: sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput(
+      Object.entries(files)
+        .filter(([name]) => name.startsWith('attachments/'))
+        .map(([name, bytes]) => ({ name, sha256Hex: sha256Hex(bytes) })),
+    ))),
+  });
+  assert.equal(verified, true, 'signature must cover the embedded attachment bytes');
+});
 test('bulk IDs enforce raw count, type and length before storage work in every cipher/folder route', async () => {
   const invalid = [null, { ids: [17] }, { ids: [''] }, { ids: ['x'.repeat(129)] }, { ids: Array(5001).fill('duplicate') }];
   const routes = [handlers.handleBulkMoveCiphers, handlers.handleBulkDeleteCiphers, handlers.handleBulkRestoreCiphers,

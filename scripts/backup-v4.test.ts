@@ -158,18 +158,18 @@ test('backup source-authentication signature verifies only the exact signed fiel
   const signedFields = {
     keyId: 'a'.repeat(64),
     exportedAt: '2026-12-19T00:00:00.000Z',
-    dbEncHash: 'b'.repeat(64),
+    dbJsonHash: 'b'.repeat(64),
     archiveManifestHash: 'c'.repeat(64),
     attachmentsHash: 'e'.repeat(64),
   };
   const signature = signBackupDigest(signer.privateKey, signedFields);
   assert.equal(verifyBackupSignature(signer.publicKey, signature, signedFields), true);
-  assert.equal(verifyBackupSignature(signer.publicKey, signature, { ...signedFields, dbEncHash: 'd'.repeat(64) }), false);
+  assert.equal(verifyBackupSignature(signer.publicKey, signature, { ...signedFields, dbJsonHash: 'd'.repeat(64) }), false);
   assert.equal(verifyBackupSignature(signer.publicKey, signature, { ...signedFields, attachmentsHash: 'f'.repeat(64) }), false);
   const other = await generateBackupSignerKey();
   assert.equal(verifyBackupSignature(other.publicKey, signature, signedFields), false);
   assert.equal(verifyBackupSignature(signer.publicKey, 'not-base64url!', signedFields), false);
-  assert.equal(BACKUP_SIGNATURE_SCHEME, 'bitkey-v4-sig-v2');
+  assert.equal(BACKUP_SIGNATURE_SCHEME, 'bitkey-v4-sig-v3');
   // Attachment digest input is order-independent: a swapped attachment blob
   // changes its hash and therefore the signed attachmentsHash.
   const attachments = [

@@ -7,7 +7,14 @@
  */
 import type { Env } from '../types';
 import { StorageService } from './storage';
-import { generateBackupSignerKey, type BackupSignerKey } from '../crypto/backup-signing.js';
+import {
+  generateBackupSignerKey,
+  buildAttachmentsDigestInput,
+  verifyBackupSignature,
+  BACKUP_SIGNATURE_SCHEME,
+  type BackupSignature,
+  type BackupSignerKey,
+} from '../crypto/backup-signing.js';
 import {
   BACKUP_V4,
   encryptBackup,
@@ -243,6 +250,11 @@ async function sealSignerPrivateKey(env: Env, privateKey: Uint8Array): Promise<s
   return SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX + bytesToBase64Url(iv) + '.' + bytesToBase64Url(new Uint8Array(ciphertext));
 }
 
+/** Test-only helper: let audit fixtures seed a signer row that unseals with the real code path. */
+export async function sealSignerPrivateKeyForTest(env: Env, privateKey: Uint8Array): Promise<string> {
+  return sealSignerPrivateKey(env, privateKey);
+}
+
 async function openSignerPrivateKey(
   env: Env,
   stored: string,
@@ -371,6 +383,141 @@ export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> 
 export async function getBackupSignerPublicKeyExport(env: Env): Promise<{ keyId: string; publicKey: string }> {
   const signer = await ensureBackupSignerKey(env);
   return { keyId: signer.keyId, publicKey: bytesToBase64Url(signer.publicKey) };
+}
+
+// Locally pinned signer public keys. A restore must match the instance signer
+// AND every pinned key, so an admin-held offline copy remains an independent
+// check even if the Cloudflare-side signer is later replaced.
+const BACKUP_TRUSTED_SIGNER_KEYS_TABLE = 'backup_trusted_signer_keys';
+
+async function ensureTrustedSignerKeysTable(env: Env): Promise<void> {
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} (
+      key_id TEXT PRIMARY KEY,
+      public_key TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )`
+  ).run();
+}
+
+export async function listTrustedBackupSignerKeys(
+  env: Env
+): Promise<Array<{ keyId: string; publicKey: string; createdAt: string }>> {
+  await ensureTrustedSignerKeysTable(env);
+  const rows = await env.DB.prepare(
+    `SELECT key_id, public_key, created_at FROM ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} ORDER BY created_at ASC`
+  ).all<{ key_id: string; public_key: string; created_at: string }>();
+  return (rows.results || []).map((row) => ({
+    keyId: String(row.key_id || ''),
+    publicKey: String(row.public_key || ''),
+    createdAt: String(row.created_at || ''),
+  }));
+}
+
+export async function addTrustedBackupSignerKey(
+  env: Env,
+  keyId: string,
+  publicKey: string
+): Promise<void> {
+  const normalizedKeyId = String(keyId || '').trim();
+  const normalizedPublicKey = String(publicKey || '').trim();
+  if (!normalizedKeyId || !normalizedPublicKey) {
+    throw new Error('Signer key id and public key are required');
+  }
+  await ensureTrustedSignerKeysTable(env);
+  await env.DB.prepare(
+    `INSERT INTO ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} (key_id, public_key, created_at) VALUES (?, ?, ?)`
+  ).bind(normalizedKeyId, normalizedPublicKey, new Date().toISOString()).run();
+}
+
+export async function removeTrustedBackupSignerKey(env: Env, keyId: string): Promise<number> {
+  await ensureTrustedSignerKeysTable(env);
+  const result = await env.DB.prepare(
+    `DELETE FROM ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} WHERE key_id = ?`
+  ).bind(String(keyId || '').trim()).run();
+  return Number(result.meta?.changes ?? 0);
+}
+
+/**
+ * Read the existing signer public key without creating a signer. Verification
+ * only needs the public half, so it also works when the private key cannot be
+ * unsealed (for example after a deliberate ACCOUNT_ENCRYPTION_KEY change).
+ */
+async function readExistingSignerPublicKey(env: Env): Promise<{ keyId: string; publicKey: string } | null> {
+  const sql = await readSignerTableSql(env);
+  if (!sql) return null;
+  const row = await env.DB.prepare(
+    `SELECT key_id, public_key FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
+  ).first<{ key_id: string; public_key: string }>();
+  const keyId = String(row?.key_id || '').trim();
+  const publicKey = String(row?.public_key || '').trim();
+  return keyId && publicKey ? { keyId, publicKey } : null;
+}
+
+/**
+ * Verify signature.json for an already decrypted plaintext restore archive.
+ *
+ * The archive must carry a signature from this instance's Worker-held signer
+ * (so a forged archive written directly to remote storage is rejected), and
+ * every locally pinned signer key must also accept it (so an admin who saved
+ * the signer key offline keeps a second, independent check). Fails closed.
+ */
+export async function assertPlaintextRestoreSignature(
+  env: Env,
+  files: Record<string, Uint8Array>
+): Promise<void> {
+  const signatureBytes = files['signature.json'];
+  if (!signatureBytes) {
+    throw new Error('Backup archive is not signed; signed archives are required');
+  }
+  const manifestBytes = files['manifest.json'];
+  const dbBytes = files['db.json'];
+  if (!manifestBytes || !dbBytes) {
+    throw new Error('Plaintext restore archive is missing manifest.json or db.json');
+  }
+  let signature: BackupSignature;
+  try {
+    signature = JSON.parse(new TextDecoder().decode(signatureBytes)) as BackupSignature;
+  } catch {
+    throw new Error('Backup signature is malformed');
+  }
+  if (signature?.scheme !== BACKUP_SIGNATURE_SCHEME) {
+    throw new Error('Unsupported backup signature scheme');
+  }
+  const sha256Hex = async (bytes: Uint8Array): Promise<string> => {
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, '0')).join('');
+  };
+  const attachmentEntries: Array<{ name: string; sha256Hex: string }> = [];
+  for (const [name, bytes] of Object.entries(files)) {
+    if (!name.startsWith('attachments/')) continue;
+    attachmentEntries.push({ name, sha256Hex: await sha256Hex(bytes) });
+  }
+  const signedFields = {
+    keyId: signature.signedFields?.keyId ?? '',
+    exportedAt: signature.signedFields?.exportedAt ?? '',
+    dbJsonHash: await sha256Hex(dbBytes),
+    archiveManifestHash: await sha256Hex(manifestBytes),
+    attachmentsHash: await sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput(attachmentEntries))),
+  };
+
+  const trustedKeys: Array<{ keyId: string; publicKey: string }> = [];
+  const ownSigner = await readExistingSignerPublicKey(env);
+  if (ownSigner) trustedKeys.push(ownSigner);
+  trustedKeys.push(...(await listTrustedBackupSignerKeys(env)).map((row) => ({
+    keyId: row.keyId,
+    publicKey: row.publicKey,
+  })));
+  if (!trustedKeys.length) {
+    throw new Error('No trusted backup signer key is configured; pin the signer public key before restoring');
+  }
+  const matchesTrustedKey = trustedKeys.some((key) =>
+    (!key.keyId || key.keyId === signature.signerKeyId) &&
+    verifyBackupSignature(base64UrlToBytes(key.publicKey), signature.signature, signedFields)
+  );
+  if (!matchesTrustedKey) {
+    throw new Error('Backup signature does not match any trusted signer key; the archive may be forged or tampered with');
+  }
 }
 
 /**

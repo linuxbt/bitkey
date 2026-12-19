@@ -131,6 +131,8 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
   // by a plaintext import. Rebuild the plaintext archive for the KDF checks.
   const plainFiles: Record<string, Uint8Array> = { ...files, 'db.json': dbPlain };
   delete plainFiles['db.enc'];
+  // signature.json stays in the archive: the server verifies it against the
+  // instance signer before importing plaintext rows.
   for (const legacy of [{ kdf_type: 0, kdf_iterations: 600000 }, { private_key: '2.a|b|c' },
     { kdf_iterations: 2 }, { kdf_memory: 31 }, { kdf_parallelism: 2 }, { kdf_memory: 64 }]) {
     const data = { ...payload, users: [{ ...payload.users[0], ...legacy }] };
@@ -205,7 +207,7 @@ test('V4 restore rejects a tampered outer manifest.json while db.enc is unchange
   const signedFields = {
     keyId: manifest.manifest.keyId,
     exportedAt: manifest.manifest.exportedAt,
-    dbEncHash: sha256Hex(container),
+    dbJsonHash: sha256Hex(dbJson),
     archiveManifestHash: sha256Hex(outerManifest),
     attachmentsHash: sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput([]))),
   };

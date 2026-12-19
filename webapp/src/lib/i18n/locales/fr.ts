@@ -242,6 +242,8 @@ const fr: Record<string, string> = {
   "txt_backup_restore_progress_file": "Fichier actuel : {name}",
   "txt_backup_restore_progress_elapsed": "{seconds}s écoulées",
   "txt_backup_archive_progress_collect_title": "Collecte des données du coffre-fort",
+  "txt_backup_archive_progress_fetch_attachments_title": "Récupération des fichiers joints",
+  "txt_backup_archive_progress_fetch_attachments_detail": "Le serveur intègre les pièces jointes dans l’archive de sauvegarde signée.",
   "txt_backup_archive_progress_collect_detail": "Le serveur lit les tables de la base de données et assemble la charge utile de la sauvegarde.",
   "txt_backup_archive_progress_collect_with_attachments_detail": "Le serveur lit les tables de la base de données et collecte les métadonnées des pièces jointes pour la charge utile de la sauvegarde.",
   "txt_backup_archive_progress_package_title": "Empaquetage de l'archive de sauvegarde",
