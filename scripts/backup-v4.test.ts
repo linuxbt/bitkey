@@ -153,8 +153,8 @@ test('container encoding rejects inconsistent block counts', async () => {
 
 test('backup source-authentication signature verifies only the exact signed fields', async () => {
   const signer = await generateBackupSignerKey();
-  assert.equal(signer.publicJwk.kty, 'EC');
-  assert.equal(signer.publicJwk.d, undefined);
+  assert.equal(signer.publicKey.byteLength, 1312);
+  assert.equal(signer.privateKey.byteLength, 2560);
   const signedFields = {
     keyId: 'a'.repeat(64),
     exportedAt: '2026-12-19T00:00:00.000Z',
@@ -162,14 +162,14 @@ test('backup source-authentication signature verifies only the exact signed fiel
     archiveManifestHash: 'c'.repeat(64),
     attachmentsHash: 'e'.repeat(64),
   };
-  const signature = await signBackupDigest(signer.privateJwk, signedFields);
-  assert.equal(await verifyBackupSignature(signer.publicJwk, signature, signedFields), true);
-  assert.equal(await verifyBackupSignature(signer.publicJwk, signature, { ...signedFields, dbEncHash: 'd'.repeat(64) }), false);
-  assert.equal(await verifyBackupSignature(signer.publicJwk, signature, { ...signedFields, attachmentsHash: 'f'.repeat(64) }), false);
+  const signature = signBackupDigest(signer.privateKey, signedFields);
+  assert.equal(verifyBackupSignature(signer.publicKey, signature, signedFields), true);
+  assert.equal(verifyBackupSignature(signer.publicKey, signature, { ...signedFields, dbEncHash: 'd'.repeat(64) }), false);
+  assert.equal(verifyBackupSignature(signer.publicKey, signature, { ...signedFields, attachmentsHash: 'f'.repeat(64) }), false);
   const other = await generateBackupSignerKey();
-  assert.equal(await verifyBackupSignature(other.publicJwk, signature, signedFields), false);
-  assert.equal(await verifyBackupSignature(signer.publicJwk, 'not-base64url!', signedFields), false);
-  assert.equal(BACKUP_SIGNATURE_SCHEME, 'bitkey-v4-sig-v1');
+  assert.equal(verifyBackupSignature(other.publicKey, signature, signedFields), false);
+  assert.equal(verifyBackupSignature(signer.publicKey, 'not-base64url!', signedFields), false);
+  assert.equal(BACKUP_SIGNATURE_SCHEME, 'bitkey-v4-sig-v2');
   // Attachment digest input is order-independent: a swapped attachment blob
   // changes its hash and therefore the signed attachmentsHash.
   const attachments = [

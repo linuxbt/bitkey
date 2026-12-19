@@ -7,6 +7,7 @@ import { verifyApiKey } from '../src/utils/api-key';
 import { buildBackupArchive } from '../src/services/backup-archive';
 import { encryptBackupV4Payload, registerBackupPublicKey, decryptBackupV4Container, ensureBackupSignerKey } from '../src/services/backup-v4';
 import { decryptBackupArchive } from './bitkey-recovery.js';
+import { bytesToBase64Url } from '../src/crypto/backup-v4/base64.js';
 import {
   generateKeyPair,
   exportPublicKey,
@@ -62,14 +63,17 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
   await ensureStorageSchema(db);
   const env = { DB: db, ACCOUNT_ENCRYPTION_KEY: key, JWT_SECRET: '[REDACTED:secret]' } as Env;
   const signerKey = await ensureBackupSignerKey(env);
-  const signerRow = sqlite.prepare('SELECT private_jwk FROM backup_signer_key').get() as { private_jwk: string };
-  assert.match(signerRow.private_jwk, /^aesgcm:v1:/);
-  assert.ok(!signerRow.private_jwk.includes(String(signerKey.privateJwk.d)));
-  assert.deepEqual((await ensureBackupSignerKey(env)).privateJwk, signerKey.privateJwk);
+  const signerRow = sqlite.prepare('SELECT private_key FROM backup_signer_key').get() as { private_key: string };
+  assert.match(signerRow.private_key, /^aesgcm:v1:/);
+  assert.ok(!signerRow.private_key.includes(signerKey.privateKey.toString()));
+  assert.deepEqual((await ensureBackupSignerKey(env)).privateKey, signerKey.privateKey);
   await assert.rejects(ensureBackupSignerKey({ ...env, JWT_SECRET: '[REDACTED:secret]' + 'x' }), /./);
-  sqlite.prepare('UPDATE backup_signer_key SET private_jwk = ?').run(JSON.stringify(signerKey.privateJwk));
-  assert.deepEqual((await ensureBackupSignerKey(env)).privateJwk, signerKey.privateJwk);
-  assert.match((sqlite.prepare('SELECT private_jwk FROM backup_signer_key').get() as { private_jwk: string }).private_jwk, /^aesgcm:v1:/);
+  // A legacy plaintext private key must be rejected after the algorithm
+  // switch: only sealed envelopes are accepted now.
+  const sealedValue = signerRow.private_key;
+  sqlite.prepare('UPDATE backup_signer_key SET private_key = ?').run(Buffer.from(signerKey.privateKey).toString('base64'));
+  await assert.rejects(ensureBackupSignerKey(env), /./);
+  sqlite.prepare('UPDATE backup_signer_key SET private_key = ?').run(sealedValue);
   const { publicKey, privateKey } = await generateKeyPair();
   await registerBackupPublicKey(env, (await exportPublicKey({ publicKey })).json, 'owner');
   const storage = new StorageService(db, key);
@@ -181,10 +185,10 @@ test('V4 restore rejects a tampered outer manifest.json while db.enc is unchange
     scheme: BACKUP_SIGNATURE_SCHEME,
     alg: BACKUP_SIGNATURE_ALG,
     signerKeyId: signer.keyId,
-    signature: await signBackupDigest(signer.privateJwk, signedFields),
+    signature: signBackupDigest(signer.privateKey, signedFields),
     signedFields,
   } satisfies BackupSignature));
-  const signerKeyJson = JSON.stringify({ keyId: signer.keyId, publicJwk: signer.publicJwk });
+  const signerKeyJson = JSON.stringify({ keyId: signer.keyId, publicKey: bytesToBase64Url(signer.publicKey) });
   const goodZip = zipSync({ 'manifest.json': outerManifest, 'db.enc': container, 'signature.json': signatureJson });
 
   // Untampered restore succeeds.

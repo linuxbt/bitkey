@@ -631,7 +631,7 @@ export async function buildBackupArchive(
     scheme: BACKUP_SIGNATURE_SCHEME,
     alg: BACKUP_SIGNATURE_ALG,
     signerKeyId: signer.keyId,
-    signature: await signBackupDigest(signer.privateJwk, signedFields),
+    signature: signBackupDigest(signer.privateKey, signedFields),
     signedFields,
   }, null, BACKUP_JSON_INDENT));
 

@@ -28,6 +28,7 @@ import {
 } from '../src/crypto/backup-v4/index.js';
 import { validateRecoveryPassphrase } from '../src/crypto/backup-v4/passphrase-policy.js';
 import { verifyBackupSignature, buildAttachmentsDigestInput, BACKUP_SIGNATURE_SCHEME, type BackupSignature } from '../src/crypto/backup-signing.js';
+import { base64UrlToBytes } from '../src/crypto/backup-v4/base64.js';
 
 function sha256Hex(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
@@ -105,6 +106,13 @@ export interface DecryptBackupOptions {
   signerKeyJson?: string;
 }
 
+/** Refuse files that are obviously not ZIP archives before any parsing. */
+function assertZipMagic(zip: Uint8Array): void {
+  if (zip.byteLength < 22 || zip[0] !== 0x50 || zip[1] !== 0x4b || zip[2] !== 0x03 || zip[3] !== 0x04) {
+    throw new Error('Invalid backup archive: not a ZIP file');
+  }
+}
+
 export interface DecryptBackupOutput {
   /** Plaintext restore archive (manifest.json + db.json + attachment entries). */
   restoreArchive: Uint8Array;
@@ -144,7 +152,8 @@ function assertBackupArchiveBounds(files: Record<string, Uint8Array>): void {
 
 interface PinnedSignerKey {
   keyId?: string;
-  publicJwk?: Record<string, unknown>;
+  /** base64url ML-DSA-44 public key, exported from the admin backup settings. */
+  publicKey?: string;
 }
 
 async function assertBackupArchiveSignature(
@@ -166,13 +175,13 @@ async function assertBackupArchiveSignature(
     throw new Error('Unsupported backup signature scheme');
   }
   const pinned = JSON.parse(options.signerKeyJson) as PinnedSignerKey;
-  if (!pinned.publicJwk) {
-    throw new Error('Signer key file is missing its public JWK');
+  if (!pinned.publicKey) {
+    throw new Error('Signer key file is missing its public key');
   }
   if (pinned.keyId && signature.signerKeyId && pinned.keyId !== signature.signerKeyId) {
     throw new Error('Backup signature does not match the pinned signer key');
   }
-  const verified = await verifyBackupSignature(pinned.publicJwk as Parameters<typeof verifyBackupSignature>[0], signature.signature, {
+  const verified = verifyBackupSignature(base64UrlToBytes(pinned.publicKey), signature.signature, {
     keyId: v4Manifest.keyId,
     exportedAt: v4Manifest.exportedAt,
     dbEncHash: sha256Hex(encryptedDb),
@@ -189,6 +198,7 @@ async function assertBackupArchiveSignature(
 }
 
 export async function decryptBackupArchive(options: DecryptBackupOptions): Promise<DecryptBackupOutput> {
+  assertZipMagic(options.backupFile);
   assertZipCentralDirectoryBounds(options.backupFile);
   const files = unzipSync(options.backupFile);
   assertBackupArchiveBounds(files);

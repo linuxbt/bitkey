@@ -228,23 +228,18 @@ async function deriveSignerKeyEncryptionKey(jwtSecret: string): Promise<CryptoKe
   );
 }
 
-async function sealSignerPrivateJwk(jwtSecret: string, privateJwk: JsonWebKey): Promise<string> {
+async function sealSignerPrivateKey(jwtSecret: string, privateKey: Uint8Array): Promise<string> {
   const key = await deriveSignerKeyEncryptionKey(jwtSecret);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ciphertext = await crypto.subtle.encrypt(
     { name: 'AES-GCM', iv },
     key,
-    new TextEncoder().encode(JSON.stringify(privateJwk))
+    privateKey
   );
   return SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX + bytesToBase64Url(iv) + '.' + bytesToBase64Url(new Uint8Array(ciphertext));
 }
 
-async function openSignerPrivateJwk(jwtSecret: string, stored: string): Promise<JsonWebKey> {
-  // Legacy rows written before encryption still hold a plaintext JWK; upgrade
-  // them lazily on the next read instead of breaking an existing deployment.
-  if (!stored.startsWith(SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX)) {
-    return JSON.parse(stored) as JsonWebKey;
-  }
+async function openSignerPrivateKey(jwtSecret: string, stored: string): Promise<Uint8Array> {
   const [ivPart, ciphertextPart] = stored.slice(SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX.length).split('.');
   if (!ivPart || !ciphertextPart) throw new Error('Backup signer key envelope is malformed');
   const key = await deriveSignerKeyEncryptionKey(jwtSecret);
@@ -253,50 +248,54 @@ async function openSignerPrivateJwk(jwtSecret: string, stored: string): Promise<
     key,
     base64UrlToBytes(ciphertextPart)
   );
-  return JSON.parse(new TextDecoder().decode(plaintext)) as JsonWebKey;
-}
-
-function isSignerPrivateJwkSealed(stored: string): boolean {
-  return stored.startsWith(SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX);
+  return new Uint8Array(plaintext);
 }
 
 export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> {
   await env.DB.prepare(`
     CREATE TABLE IF NOT EXISTS ${BACKUP_SIGNER_KEY_TABLE} (
       key_id TEXT PRIMARY KEY,
-      public_jwk TEXT NOT NULL,
-      private_jwk TEXT NOT NULL,
+      public_key TEXT NOT NULL,
+      private_key TEXT NOT NULL,
       created_at TEXT NOT NULL
     )
   `).run();
-  const existing = await env.DB.prepare(
-    `SELECT key_id, public_jwk, private_jwk FROM ${BACKUP_SIGNER_KEY_TABLE} LIMIT 1`
-  ).first<{ key_id: string; public_jwk: string; private_jwk: string }>();
+  let existing: { key_id: string; public_key: string; private_key: string } | null = null;
+  try {
+    existing = await env.DB.prepare(
+      `SELECT key_id, public_key, private_key FROM ${BACKUP_SIGNER_KEY_TABLE} LIMIT 1`
+    ).first<{ key_id: string; public_key: string; private_key: string }>();
+  } catch {
+    // Legacy ECDSA layout (public_jwk/private_jwk). The old key cannot verify
+    // ML-DSA-44 signatures, so drop it and generate a fresh one below.
+    await env.DB.prepare(`DROP TABLE ${BACKUP_SIGNER_KEY_TABLE}`).run();
+    await env.DB.prepare(`
+      CREATE TABLE IF NOT EXISTS ${BACKUP_SIGNER_KEY_TABLE} (
+        key_id TEXT PRIMARY KEY,
+        public_key TEXT NOT NULL,
+        private_key TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )
+    `).run();
+  }
   if (existing) {
-    let privateJwk = await openSignerPrivateJwk(env.JWT_SECRET, existing.private_jwk);
-    if (!isSignerPrivateJwkSealed(existing.private_jwk)) {
-      const sealed = await sealSignerPrivateJwk(env.JWT_SECRET, privateJwk);
-      await env.DB.prepare(
-        `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET private_jwk = ? WHERE key_id = ?`
-      ).bind(sealed, existing.key_id).run();
-    }
     return {
       keyId: existing.key_id,
-      publicJwk: JSON.parse(existing.public_jwk) as JsonWebKey,
-      privateJwk,
+      publicKey: base64UrlToBytes(existing.public_key),
+      privateKey: await openSignerPrivateKey(env.JWT_SECRET, existing.private_key),
     };
   }
   const signer = await generateBackupSignerKey();
   await env.DB.prepare(
-    `INSERT INTO ${BACKUP_SIGNER_KEY_TABLE} (key_id, public_jwk, private_jwk, created_at) VALUES (?, ?, ?, ?)`
-  ).bind(signer.keyId, JSON.stringify(signer.publicJwk), await sealSignerPrivateJwk(env.JWT_SECRET, signer.privateJwk), new Date().toISOString()).run();
+    `INSERT INTO ${BACKUP_SIGNER_KEY_TABLE} (key_id, public_key, private_key, created_at) VALUES (?, ?, ?, ?)`
+  ).bind(signer.keyId, bytesToBase64Url(signer.publicKey), await sealSignerPrivateKey(env.JWT_SECRET, signer.privateKey), new Date().toISOString()).run();
   return signer;
 }
 
 /** Public export only, for the admin to pin locally before restores. */
-export async function getBackupSignerPublicKeyExport(env: Env): Promise<{ keyId: string; publicJwk: JsonWebKey }> {
+export async function getBackupSignerPublicKeyExport(env: Env): Promise<{ keyId: string; publicKey: string }> {
   const signer = await ensureBackupSignerKey(env);
-  return { keyId: signer.keyId, publicJwk: signer.publicJwk };
+  return { keyId: signer.keyId, publicKey: bytesToBase64Url(signer.publicKey) };
 }
 
 /**
