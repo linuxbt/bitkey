@@ -312,7 +312,28 @@ async function prepareImportedConfigRows(
   return nextConfigRows;
 }
 
+const IMPORT_ALLOWED_USER_ROLES = new Set(['admin', 'user']);
+const IMPORT_ALLOWED_USER_STATUSES = new Set(['active', 'banned']);
+
+// Restore is a trust boundary: a forged backup must not be able to write
+// privilege-relevant user fields. Whitelist role/status to the known enum
+// values; anything else means the archive was not produced by Bitkey and the
+// whole import is rejected.
+function assertImportedUserFieldsAreKnown(payloadUsers: SqlRow[]): void {
+  for (const row of payloadUsers) {
+    const role = String(row.role ?? '').trim();
+    const status = String(row.status ?? '').trim();
+    if (!IMPORT_ALLOWED_USER_ROLES.has(role)) {
+      throw new Error('Backup user row has an invalid role; import rejected');
+    }
+    if (!IMPORT_ALLOWED_USER_STATUSES.has(status)) {
+      throw new Error('Backup user row has an invalid status; import rejected');
+    }
+  }
+}
+
 async function importPreparedBackupRows(db: D1Database, payload: BackupPayload['db'], env: Env): Promise<BackupPayload['db']> {
+  assertImportedUserFieldsAreKnown(payload.users || []);
   const preparedDb: BackupPayload['db'] = {
     config: await prepareImportedConfigRows(env, payload.config || [], payload.users || []),
     users: cloneRows(payload.users || []).map((row) => ({

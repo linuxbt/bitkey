@@ -45,7 +45,7 @@ Instance backups now use **ML-KEM-768 + XAES-256-GCM** end-to-end encryption (Ba
 
 - The archive is still a ZIP with `manifest.json`, `db.enc` and attachment blobs. `db.enc` is now a V4 container: a fixed header, an authenticated manifest encrypted under an HKDF-SHA256-derived key, and XAES-256-GCM chunks.
 - The manifest is bound to the archive's readable `manifest.json` hash, so swapping the encrypted payload between archives is rejected on decrypt.
-- The server cannot restore an encrypted V4 archive. Decrypt it locally with the recovery CLI, then import the resulting plaintext archive. The remote-restore runner can also accept the recovery file and passphrase; decryption happens there once and is never persisted or logged.
+- The server cannot restore an encrypted V4 archive. Decrypt it locally with the recovery CLI, then import the resulting plaintext archive. The recovery private key and passphrase never leave your device; the Worker only accepts the resulting plaintext archive.
 - `BACKUP_ENCRYPTION_KEY` is no longer used for instance backups and can be removed. Keep `ACCOUNT_ENCRYPTION_KEY`: it still protects stored 2FA secrets. Keep `BACKUP_SETTINGS_ENCRYPTION_KEY` for WebDAV/S3 credentials.
 - Old symmetric backups cannot be decrypted by this version. Restore them with the matching older release first if you still need them.
 

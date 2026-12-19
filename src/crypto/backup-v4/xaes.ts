@@ -22,6 +22,9 @@ export interface XaesDecryptionInput {
 const COSE_XAES_256_GCM = -70010;
 
 // Cache of CMAC subkeys, keyed by the hex of the AES key.
+// Bounded so a long-running Worker that rotates many backup public keys cannot
+// accumulate an unbounded number of derived subkeys in memory.
+const MAX_XAES_CMAC_SUBKEY_CACHE = 32;
 const xaesCmacSubkeyCache = new Map<string, Promise<Uint8Array>>();
 
 function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
@@ -78,6 +81,10 @@ async function getXaesCmacSubkey(key: Uint8Array): Promise<Uint8Array> {
   const cacheKey = hexOf(key);
   const cached = xaesCmacSubkeyCache.get(cacheKey);
   if (cached) return cached;
+  if (xaesCmacSubkeyCache.size >= MAX_XAES_CMAC_SUBKEY_CACHE) {
+    const oldest = xaesCmacSubkeyCache.keys().next().value;
+    if (oldest !== undefined) xaesCmacSubkeyCache.delete(oldest);
+  }
   const pending = encryptAesBlock(key, new Uint8Array(16)).then(shiftAesBlock).catch((error) => {
     xaesCmacSubkeyCache.delete(cacheKey);
     throw error;

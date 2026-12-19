@@ -111,8 +111,36 @@ export interface DecryptBackupOutput {
  * Decrypt a Backup V4 archive and produce a plaintext restore archive that the
  * Bitkey import endpoint accepts.
  */
+// Resource bounds that mirror the server-side import limits, so a malicious or
+// corrupt archive cannot exhaust the local process's memory during restore.
+const CLI_MAX_BACKUP_ENTRY_COUNT = 10_000;
+const CLI_MAX_BACKUP_EXTRACTED_BYTES = 64 * 1024 * 1024;
+const CLI_MAX_BACKUP_DB_ENC_BYTES = 32 * 1024 * 1024 + 28;
+
+function assertBackupArchiveBounds(files: Record<string, Uint8Array>): void {
+  const names = Object.keys(files);
+  if (names.length > CLI_MAX_BACKUP_ENTRY_COUNT) {
+    throw new Error('Backup archive contains too many files');
+  }
+  let total = 0;
+  for (const name of names) {
+    const bytes = files[name];
+    total += bytes.byteLength;
+    if (name === 'db.enc' && bytes.byteLength > CLI_MAX_BACKUP_DB_ENC_BYTES) {
+      throw new Error('Backup archive database payload is too large');
+    }
+    if (total > CLI_MAX_BACKUP_EXTRACTED_BYTES) {
+      throw new Error('Backup archive expands beyond the current restore limit');
+    }
+    if (name.includes('\\') || name.includes('\0') || name.startsWith('/') || name.split('/').includes('..')) {
+      throw new Error(`Backup archive contains an unsafe file name: ${name}`);
+    }
+  }
+}
+
 export async function decryptBackupArchive(options: DecryptBackupOptions): Promise<DecryptBackupOutput> {
   const files = unzipSync(options.backupFile);
+  assertBackupArchiveBounds(files);
   const encryptedDb = files['db.enc'];
   const manifestBytes = files['manifest.json'];
   if (!manifestBytes) throw new Error('Backup archive is missing manifest.json');
@@ -132,6 +160,11 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
       if (sha256Hex(decrypted.chunks[i]) !== decrypted.manifest.chunks.hashes[i]) {
         throw new Error(`Backup chunk ${i} failed hash verification`);
       }
+    }
+    // Bind the outer manifest.json to the encrypted container: an attacker who
+    // swaps only the plaintext manifest.json (leaving db.enc intact) must fail.
+    if (sha256Hex(manifestBytes) !== decrypted.manifest.archiveManifestHash) {
+      throw new Error('Backup manifest does not match the encrypted database; archive was tampered with');
     }
     const total = decrypted.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
     dbBytes = new Uint8Array(total);

@@ -58,6 +58,13 @@ export async function ensureBackupPublicKeysTable(env: Env): Promise<void> {
   await env.DB.prepare(
     `CREATE INDEX IF NOT EXISTS idx_backup_public_keys_status ON ${BACKUP_PUBLIC_KEY_TABLE}(status)`
   ).run();
+  // Enforce "at most one active key" at the database level. The check-then-insert
+  // in registerBackupPublicKey covers the common case; this partial unique index
+  // makes a concurrent second insert fail atomically instead of leaving two
+  // active keys (which would strand backups the user cannot restore).
+  await env.DB.prepare(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_backup_public_keys_single_active ON ${BACKUP_PUBLIC_KEY_TABLE}(status) WHERE status = 'active'`
+  ).run();
 }
 
 /**
@@ -115,10 +122,19 @@ export async function registerBackupPublicKey(
   }
 
   const now = new Date().toISOString();
-  await env.DB.prepare(
-    `INSERT INTO ${BACKUP_PUBLIC_KEY_TABLE} (key_id, kem, public_key, format_version, status, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'active', ?, ?)`
-  ).bind(keyId, BACKUP_V4.kem, bytesToBase64Url(publicKey), BACKUP_V4.formatVersion, now, now).run();
+  try {
+    await env.DB.prepare(
+      `INSERT INTO ${BACKUP_PUBLIC_KEY_TABLE} (key_id, kem, public_key, format_version, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'active', ?, ?)`
+    ).bind(keyId, BACKUP_V4.kem, bytesToBase64Url(publicKey), BACKUP_V4.formatVersion, now, now).run();
+  } catch (error) {
+    // The partial unique index rejects a concurrent second active insert. Surface
+    // it with the same clean error the pre-check above produces.
+    if (error instanceof Error && /UNIQUE constraint failed/i.test(error.message)) {
+      throw new Error('An active backup key already exists: retire or reset it first');
+    }
+    throw error;
+  }
 
   await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
     actorUserId: userId,

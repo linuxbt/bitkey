@@ -196,21 +196,25 @@ export async function encryptBackup(options: BackupEncryptOptions): Promise<Uint
   const prk = await extractPrk(sharedSecret, header.kdfSalt);
   const manifestKey = await deriveManifestKey(prk, headerBinding);
 
-  // 3. Encrypt manifest and chunks
-  const encryptedManifest = await encryptManifest(manifest, manifestKey, headerBinding);
-  const encryptedChunks: V4EncryptedBlob[] = [];
-  for (let i = 0; i < options.chunks.length; i += 1) {
-    const chunkKey = await deriveChunkKey(prk, headerBinding, i);
-    encryptedChunks.push(await encryptChunk(i, options.chunks[i], chunkKey, headerBinding));
-    chunkKey.fill(0);
+  // 3. Encrypt manifest and chunks, then serialize. All derived key material is
+  // wiped on both the success and the error path.
+  try {
+    const encryptedManifest = await encryptManifest(manifest, manifestKey, headerBinding);
+    const encryptedChunks: V4EncryptedBlob[] = [];
+    for (let i = 0; i < options.chunks.length; i += 1) {
+      const chunkKey = await deriveChunkKey(prk, headerBinding, i);
+      try {
+        encryptedChunks.push(await encryptChunk(i, options.chunks[i], chunkKey, headerBinding));
+      } finally {
+        chunkKey.fill(0);
+      }
+    }
+    return encodeContainer({ header, manifest: encryptedManifest, chunks: encryptedChunks });
+  } finally {
+    sharedSecret.fill(0);
+    prk.fill(0);
+    manifestKey.fill(0);
   }
-
-  // 4. Serialize and wipe sensitive material
-  const container = encodeContainer({ header, manifest: encryptedManifest, chunks: encryptedChunks });
-  sharedSecret.fill(0);
-  prk.fill(0);
-  manifestKey.fill(0);
-  return container;
 }
 
 /**
@@ -250,28 +254,32 @@ export async function decryptBackup(options: BackupDecryptOptions): Promise<Back
   const prk = await extractPrk(sharedSecret, header.kdfSalt);
   const manifestKey = await deriveManifestKey(prk, headerBinding);
 
-  // 3. Decrypt and validate the manifest
-  options.onProgress?.('manifest', 0, 1);
-  const manifest = await decryptManifest(decoded.manifest, manifestKey, headerBinding);
-  validateManifest(manifest, header);
-  options.onProgress?.('manifest', 1, 1);
+  // 3. Decrypt and validate the manifest, then the chunks. Derived key material
+  // is wiped on both the success and the error path.
+  try {
+    options.onProgress?.('manifest', 0, 1);
+    const manifest = await decryptManifest(decoded.manifest, manifestKey, headerBinding);
+    validateManifest(manifest, header);
+    options.onProgress?.('manifest', 1, 1);
 
-  // 4. Decrypt chunks with bounded sequential processing (per-key, per-AAD)
-  const chunks: Uint8Array[] = [];
-  for (let i = 0; i < decoded.chunks.length; i += 1) {
-    const chunkKey = await deriveChunkKey(prk, headerBinding, i);
-    const plaintext = await decryptChunk(i, decoded.chunks[i], chunkKey, headerBinding);
-    chunks.push(plaintext);
-    chunkKey.fill(0);
-    options.onProgress?.('chunks', i + 1, decoded.chunks.length);
+    // 4. Decrypt chunks with bounded sequential processing (per-key, per-AAD)
+    const chunks: Uint8Array[] = [];
+    for (let i = 0; i < decoded.chunks.length; i += 1) {
+      const chunkKey = await deriveChunkKey(prk, headerBinding, i);
+      try {
+        const plaintext = await decryptChunk(i, decoded.chunks[i], chunkKey, headerBinding);
+        chunks.push(plaintext);
+        options.onProgress?.('chunks', i + 1, decoded.chunks.length);
+      } finally {
+        chunkKey.fill(0);
+      }
+    }
+    return { manifest, chunks };
+  } finally {
+    sharedSecret.fill(0);
+    prk.fill(0);
+    manifestKey.fill(0);
   }
-
-  // 5. Best-effort wipe
-  sharedSecret.fill(0);
-  prk.fill(0);
-  manifestKey.fill(0);
-
-  return { manifest, chunks };
 }
 
 /**

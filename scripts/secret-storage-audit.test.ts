@@ -6,6 +6,7 @@ import { sealAccountSecret, openAccountSecret, migrateAccountCredentials } from 
 import { verifyApiKey } from '../src/utils/api-key';
 import { buildBackupArchive } from '../src/services/backup-archive';
 import { encryptBackupV4Payload, registerBackupPublicKey, decryptBackupV4Container } from '../src/services/backup-v4';
+import { decryptBackupArchive } from './bitkey-recovery.js';
 import {
   generateKeyPair,
   exportPublicKey,
@@ -132,4 +133,38 @@ test('HTTP is rejected before asset serving or database access', async () => {
     assert.equal(response.status, 403);
     assert.equal(await response.text(), 'HTTPS is required');
   }
+});
+
+test('V4 restore rejects a tampered outer manifest.json while db.enc is unchanged', async () => {
+  const { publicKey, privateKey } = await generateKeyPair();
+  const passphrase = 'manifest-binding-passphrase';
+  const recoveryFileJson = serializeRecoveryFile(await encryptPrivateKeyFile(privateKey, passphrase));
+
+  const dbJson = new TextEncoder().encode(JSON.stringify({ users: [{ id: 'u1', role: 'admin', status: 'active' }], config: [] }));
+  const outerManifest = new TextEncoder().encode(JSON.stringify({
+    exportedAt: '2026-12-18T00:00:00.000Z',
+    appVersion: '2.1.0',
+    tableCounts: { users: 1 },
+    includes: { attachments: false },
+    blobSummary: {},
+  }));
+
+  const container = await encryptBackupV4Payload(dbJson, outerManifest, publicKey);
+  const goodZip = zipSync({ 'manifest.json': outerManifest, 'db.enc': container });
+
+  // Untampered restore succeeds.
+  const ok = await decryptBackupArchive({ backupFile: goodZip, recoveryFile: recoveryFileJson, passphrase });
+  assert.ok(ok.restoreArchive.byteLength > 0);
+
+  // Swap ONLY the outer manifest.json and keep db.enc byte-identical. The
+  // archiveManifestHash binding must reject the tampered archive.
+  const tamperedManifest = new TextEncoder().encode(JSON.stringify({
+    ...JSON.parse(new TextDecoder().decode(outerManifest)),
+    appVersion: 'attacker',
+  }));
+  const tamperedZip = zipSync({ 'manifest.json': tamperedManifest, 'db.enc': container });
+  await assert.rejects(
+    decryptBackupArchive({ backupFile: tamperedZip, recoveryFile: recoveryFileJson, passphrase }),
+    /manifest/i,
+  );
 });
