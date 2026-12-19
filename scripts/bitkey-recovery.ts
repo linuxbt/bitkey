@@ -27,7 +27,7 @@ import {
   type V4Manifest,
 } from '../src/crypto/backup-v4/index.js';
 import { validateRecoveryPassphrase } from '../src/crypto/backup-v4/passphrase-policy.js';
-import { verifyBackupSignature, BACKUP_SIGNATURE_SCHEME, type BackupSignature } from '../src/crypto/backup-signing.js';
+import { verifyBackupSignature, buildAttachmentsDigestInput, BACKUP_SIGNATURE_SCHEME, type BackupSignature } from '../src/crypto/backup-signing.js';
 
 function sha256Hex(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
@@ -103,8 +103,6 @@ export interface DecryptBackupOptions {
   passphrase: string;
   /** Pinned signer public key (JSON) used to verify a signed archive. */
   signerKeyJson?: string;
-  /** When set, an unsigned (legacy) archive is rejected. */
-  requireSignature?: boolean;
 }
 
 export interface DecryptBackupOutput {
@@ -158,11 +156,7 @@ async function assertBackupArchiveSignature(
 ): Promise<void> {
   const signatureBytes = files['signature.json'];
   if (!signatureBytes) {
-    if (options.requireSignature) {
-      throw new Error('Backup archive is not signed; signed archives are required');
-    }
-    console.warn('Backup archive has no signature (legacy); proceeding without source-authentication.');
-    return;
+    throw new Error('Backup archive is not signed; signed archives are required');
   }
   if (!options.signerKeyJson) {
     throw new Error('Backup archive is signed but no signer key was provided; pass --signer-key <file>');
@@ -183,6 +177,11 @@ async function assertBackupArchiveSignature(
     exportedAt: v4Manifest.exportedAt,
     dbEncHash: sha256Hex(encryptedDb),
     archiveManifestHash: sha256Hex(manifestBytes),
+    attachmentsHash: sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput(
+      Object.entries(files)
+        .filter(([name]) => name.startsWith('attachments/'))
+        .map(([name, bytes]) => ({ name, sha256Hex: sha256Hex(bytes) })),
+    ))),
   });
   if (!verified) {
     throw new Error('Backup signature verification failed; the archive may be forged or tampered with');
@@ -190,6 +189,7 @@ async function assertBackupArchiveSignature(
 }
 
 export async function decryptBackupArchive(options: DecryptBackupOptions): Promise<DecryptBackupOutput> {
+  assertZipCentralDirectoryBounds(options.backupFile);
   const files = unzipSync(options.backupFile);
   assertBackupArchiveBounds(files);
   const encryptedDb = files['db.enc'];
@@ -239,6 +239,54 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
     restoredFiles[name] = bytes;
   }
   return { restoreArchive: zipSync(restoredFiles), manifest };
+}
+
+/**
+ * fflate's unzipSync decompresses everything into memory, so the post-inflate
+ * bounds check is too late for a malicious archive. Read the ZIP central
+ * directory first (stored uncompressed at the end of the file) and reject
+ * archives whose declared uncompressed total or entry count exceed the limits.
+ */
+function assertZipCentralDirectoryBounds(zip: Uint8Array): void {
+  const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
+  // End of central directory record: 22 bytes + up to 64 KiB comment.
+  const minEocdOffset = Math.max(0, zip.byteLength - 22 - 0xffff);
+  let eocd = -1;
+  for (let offset = zip.byteLength - 22; offset >= minEocdOffset; offset -= 1) {
+    if (view.getUint32(offset, true) === 0x06054b50) { eocd = offset; break; }
+  }
+  if (eocd < 0) throw new Error('Invalid backup archive: ZIP end record not found');
+  const entryCount = view.getUint16(eocd + 10, true);
+  const centralDirectorySize = view.getUint32(eocd + 12, true);
+  const centralDirectoryOffset = view.getUint32(eocd + 16, true);
+  if (entryCount === 0xffff || centralDirectorySize === 0xffffffff || centralDirectoryOffset === 0xffffffff) {
+    throw new Error('Backup archive uses ZIP64 metadata and exceeds the current restore limit');
+  }
+  if (entryCount > CLI_MAX_BACKUP_ENTRY_COUNT) {
+    throw new Error('Backup archive contains too many files');
+  }
+  if (centralDirectoryOffset + centralDirectorySize > zip.byteLength) {
+    throw new Error('Invalid backup archive: central directory is out of bounds');
+  }
+  let totalUncompressed = 0;
+  let offset = centralDirectoryOffset;
+  for (let index = 0; index < entryCount; index += 1) {
+    if (offset + 46 > zip.byteLength || view.getUint32(offset, true) !== 0x02014b50) {
+      throw new Error('Invalid backup archive: malformed central directory');
+    }
+    const uncompressedSize = view.getUint32(offset + 24, true);
+    if (uncompressedSize === 0xffffffff) {
+      throw new Error('Backup archive uses ZIP64 metadata and exceeds the current restore limit');
+    }
+    totalUncompressed += uncompressedSize;
+    if (totalUncompressed > CLI_MAX_BACKUP_EXTRACTED_BYTES) {
+      throw new Error('Backup archive expands beyond the current restore limit');
+    }
+    const nameLength = view.getUint16(offset + 28, true);
+    const extraLength = view.getUint16(offset + 30, true);
+    const commentLength = view.getUint16(offset + 32, true);
+    offset += 46 + nameLength + extraLength + commentLength;
+  }
 }
 
 async function readHidden(prompt: string): Promise<string> {
@@ -319,7 +367,6 @@ async function main(): Promise<void> {
       recoveryFile: readFileSync(recoveryPath, 'utf8'),
       passphrase,
       signerKeyJson: signerKeyPath ? readFileSync(signerKeyPath, 'utf8') : undefined,
-      requireSignature: options.get('require-signature') === '1',
     });
     mkdirSync(outDir, { recursive: true });
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -332,7 +379,7 @@ async function main(): Promise<void> {
   console.log('Commands: keygen | verify | export-public | decrypt');
   console.log('Run with --help-style options: keygen --out-dir DIR, verify --recovery-file FILE,');
   console.log('export-public --recovery-file FILE --out-file FILE,');
-  console.log('decrypt --backup-file FILE --recovery-file FILE --out-dir DIR [--signer-key FILE] [--require-signature 1]');
+  console.log('decrypt --backup-file FILE --recovery-file FILE --out-dir DIR --signer-key FILE');
 }
 
 if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || process.argv[1]?.endsWith('bitkey-recovery.ts')) {

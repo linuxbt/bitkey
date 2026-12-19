@@ -209,6 +209,56 @@ export async function getBackupPublicKeyExport(env: Env): Promise<ExportPublicKe
  * access.
  */
 const BACKUP_SIGNER_KEY_TABLE = 'backup_signer_key';
+const SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX = 'aesgcm:v1:';
+
+async function deriveSignerKeyEncryptionKey(jwtSecret: string): Promise<CryptoKey> {
+  if (!jwtSecret) throw new Error('JWT_SECRET is required to protect the backup signer key');
+  const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(jwtSecret), 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: new TextEncoder().encode('bitkey.backup-signer.private-key.v1'),
+      info: new TextEncoder().encode('aes-256-gcm'),
+    },
+    material,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+async function sealSignerPrivateJwk(jwtSecret: string, privateJwk: JsonWebKey): Promise<string> {
+  const key = await deriveSignerKeyEncryptionKey(jwtSecret);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    key,
+    new TextEncoder().encode(JSON.stringify(privateJwk))
+  );
+  return SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX + bytesToBase64Url(iv) + '.' + bytesToBase64Url(new Uint8Array(ciphertext));
+}
+
+async function openSignerPrivateJwk(jwtSecret: string, stored: string): Promise<JsonWebKey> {
+  // Legacy rows written before encryption still hold a plaintext JWK; upgrade
+  // them lazily on the next read instead of breaking an existing deployment.
+  if (!stored.startsWith(SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX)) {
+    return JSON.parse(stored) as JsonWebKey;
+  }
+  const [ivPart, ciphertextPart] = stored.slice(SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX.length).split('.');
+  if (!ivPart || !ciphertextPart) throw new Error('Backup signer key envelope is malformed');
+  const key = await deriveSignerKeyEncryptionKey(jwtSecret);
+  const plaintext = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: base64UrlToBytes(ivPart) },
+    key,
+    base64UrlToBytes(ciphertextPart)
+  );
+  return JSON.parse(new TextDecoder().decode(plaintext)) as JsonWebKey;
+}
+
+function isSignerPrivateJwkSealed(stored: string): boolean {
+  return stored.startsWith(SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX);
+}
 
 export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> {
   await env.DB.prepare(`
@@ -223,16 +273,23 @@ export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> 
     `SELECT key_id, public_jwk, private_jwk FROM ${BACKUP_SIGNER_KEY_TABLE} LIMIT 1`
   ).first<{ key_id: string; public_jwk: string; private_jwk: string }>();
   if (existing) {
+    let privateJwk = await openSignerPrivateJwk(env.JWT_SECRET, existing.private_jwk);
+    if (!isSignerPrivateJwkSealed(existing.private_jwk)) {
+      const sealed = await sealSignerPrivateJwk(env.JWT_SECRET, privateJwk);
+      await env.DB.prepare(
+        `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET private_jwk = ? WHERE key_id = ?`
+      ).bind(sealed, existing.key_id).run();
+    }
     return {
       keyId: existing.key_id,
       publicJwk: JSON.parse(existing.public_jwk) as JsonWebKey,
-      privateJwk: JSON.parse(existing.private_jwk) as JsonWebKey,
+      privateJwk,
     };
   }
   const signer = await generateBackupSignerKey();
   await env.DB.prepare(
     `INSERT INTO ${BACKUP_SIGNER_KEY_TABLE} (key_id, public_jwk, private_jwk, created_at) VALUES (?, ?, ?, ?)`
-  ).bind(signer.keyId, JSON.stringify(signer.publicJwk), JSON.stringify(signer.privateJwk), new Date().toISOString()).run();
+  ).bind(signer.keyId, JSON.stringify(signer.publicJwk), await sealSignerPrivateJwk(env.JWT_SECRET, signer.privateJwk), new Date().toISOString()).run();
   return signer;
 }
 

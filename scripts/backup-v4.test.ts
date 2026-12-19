@@ -25,6 +25,7 @@ import {
 } from '../src/crypto/backup-v4/index.js';
 import {
   BACKUP_SIGNATURE_SCHEME,
+  buildAttachmentsDigestInput,
   generateBackupSignerKey,
   signBackupDigest,
   verifyBackupSignature,
@@ -159,12 +160,25 @@ test('backup source-authentication signature verifies only the exact signed fiel
     exportedAt: '2026-12-19T00:00:00.000Z',
     dbEncHash: 'b'.repeat(64),
     archiveManifestHash: 'c'.repeat(64),
+    attachmentsHash: 'e'.repeat(64),
   };
   const signature = await signBackupDigest(signer.privateJwk, signedFields);
   assert.equal(await verifyBackupSignature(signer.publicJwk, signature, signedFields), true);
   assert.equal(await verifyBackupSignature(signer.publicJwk, signature, { ...signedFields, dbEncHash: 'd'.repeat(64) }), false);
+  assert.equal(await verifyBackupSignature(signer.publicJwk, signature, { ...signedFields, attachmentsHash: 'f'.repeat(64) }), false);
   const other = await generateBackupSignerKey();
   assert.equal(await verifyBackupSignature(other.publicJwk, signature, signedFields), false);
   assert.equal(await verifyBackupSignature(signer.publicJwk, 'not-base64url!', signedFields), false);
   assert.equal(BACKUP_SIGNATURE_SCHEME, 'bitkey-v4-sig-v1');
+  // Attachment digest input is order-independent: a swapped attachment blob
+  // changes its hash and therefore the signed attachmentsHash.
+  const attachments = [
+    { name: 'attachments/b/2.bin', sha256Hex: '11'.repeat(32) },
+    { name: 'attachments/a/1.bin', sha256Hex: '22'.repeat(32) },
+  ];
+  assert.equal(buildAttachmentsDigestInput(attachments), buildAttachmentsDigestInput([...attachments].reverse()));
+  assert.notEqual(
+    buildAttachmentsDigestInput(attachments),
+    buildAttachmentsDigestInput([attachments[0], { ...attachments[1], sha256Hex: '33'.repeat(32) }]),
+  );
 });

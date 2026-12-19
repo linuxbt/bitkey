@@ -5,7 +5,7 @@ import { unzipSync, zipSync } from 'fflate';
 import { sealAccountSecret, openAccountSecret, migrateAccountCredentials } from '../src/services/account-secret-crypto';
 import { verifyApiKey } from '../src/utils/api-key';
 import { buildBackupArchive } from '../src/services/backup-archive';
-import { encryptBackupV4Payload, registerBackupPublicKey, decryptBackupV4Container } from '../src/services/backup-v4';
+import { encryptBackupV4Payload, registerBackupPublicKey, decryptBackupV4Container, ensureBackupSignerKey } from '../src/services/backup-v4';
 import { decryptBackupArchive } from './bitkey-recovery.js';
 import {
   generateKeyPair,
@@ -15,6 +15,14 @@ import {
   serializeRecoveryFile,
 } from '../src/crypto/backup-v4/index.js';
 import { createHash } from 'node:crypto';
+import {
+  BACKUP_SIGNATURE_SCHEME,
+  BACKUP_SIGNATURE_ALG,
+  buildAttachmentsDigestInput,
+  generateBackupSignerKey,
+  signBackupDigest,
+  type BackupSignature,
+} from '../src/crypto/backup-signing';
 import { importBackupArchiveBytes } from '../src/services/backup-import';
 import { StorageService } from '../src/services/storage';
 import { ensureStorageSchema } from '../src/services/storage-schema';
@@ -52,7 +60,16 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
     } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
   } };
   await ensureStorageSchema(db);
-  const env = { DB: db, ACCOUNT_ENCRYPTION_KEY: key } as Env;
+  const env = { DB: db, ACCOUNT_ENCRYPTION_KEY: key, JWT_SECRET: '[REDACTED:secret]' } as Env;
+  const signerKey = await ensureBackupSignerKey(env);
+  const signerRow = sqlite.prepare('SELECT private_jwk FROM backup_signer_key').get() as { private_jwk: string };
+  assert.match(signerRow.private_jwk, /^aesgcm:v1:/);
+  assert.ok(!signerRow.private_jwk.includes(String(signerKey.privateJwk.d)));
+  assert.deepEqual((await ensureBackupSignerKey(env)).privateJwk, signerKey.privateJwk);
+  await assert.rejects(ensureBackupSignerKey({ ...env, JWT_SECRET: '[REDACTED:secret]' + 'x' }), /./);
+  sqlite.prepare('UPDATE backup_signer_key SET private_jwk = ?').run(JSON.stringify(signerKey.privateJwk));
+  assert.deepEqual((await ensureBackupSignerKey(env)).privateJwk, signerKey.privateJwk);
+  assert.match((sqlite.prepare('SELECT private_jwk FROM backup_signer_key').get() as { private_jwk: string }).private_jwk, /^aesgcm:v1:/);
   const { publicKey, privateKey } = await generateKeyPair();
   await registerBackupPublicKey(env, (await exportPublicKey({ publicKey })).json, 'owner');
   const storage = new StorageService(db, key);
@@ -139,6 +156,7 @@ test('V4 restore rejects a tampered outer manifest.json while db.enc is unchange
   const { publicKey, privateKey } = await generateKeyPair();
   const passphrase = 'Manifest-binding-passphrase-1';
   const recoveryFileJson = serializeRecoveryFile(await encryptPrivateKeyFile(privateKey, passphrase));
+  const signer = await generateBackupSignerKey();
 
   const dbJson = new TextEncoder().encode(JSON.stringify({ users: [{ id: 'u1', role: 'admin', status: 'active' }], config: [] }));
   const outerManifest = new TextEncoder().encode(JSON.stringify({
@@ -150,10 +168,27 @@ test('V4 restore rejects a tampered outer manifest.json while db.enc is unchange
   }));
 
   const container = await encryptBackupV4Payload(dbJson, outerManifest, publicKey);
-  const goodZip = zipSync({ 'manifest.json': outerManifest, 'db.enc': container });
+  const manifest = await decryptBackup({ privateKey, container });
+  const sha256Hex = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
+  const signedFields = {
+    keyId: manifest.manifest.keyId,
+    exportedAt: manifest.manifest.exportedAt,
+    dbEncHash: sha256Hex(container),
+    archiveManifestHash: sha256Hex(outerManifest),
+    attachmentsHash: sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput([]))),
+  };
+  const signatureJson = new TextEncoder().encode(JSON.stringify({
+    scheme: BACKUP_SIGNATURE_SCHEME,
+    alg: BACKUP_SIGNATURE_ALG,
+    signerKeyId: signer.keyId,
+    signature: await signBackupDigest(signer.privateJwk, signedFields),
+    signedFields,
+  } satisfies BackupSignature));
+  const signerKeyJson = JSON.stringify({ keyId: signer.keyId, publicJwk: signer.publicJwk });
+  const goodZip = zipSync({ 'manifest.json': outerManifest, 'db.enc': container, 'signature.json': signatureJson });
 
   // Untampered restore succeeds.
-  const ok = await decryptBackupArchive({ backupFile: goodZip, recoveryFile: recoveryFileJson, passphrase });
+  const ok = await decryptBackupArchive({ backupFile: goodZip, recoveryFile: recoveryFileJson, passphrase, signerKeyJson });
   assert.ok(ok.restoreArchive.byteLength > 0);
 
   // Swap ONLY the outer manifest.json and keep db.enc byte-identical. The
@@ -162,9 +197,20 @@ test('V4 restore rejects a tampered outer manifest.json while db.enc is unchange
     ...JSON.parse(new TextDecoder().decode(outerManifest)),
     appVersion: 'attacker',
   }));
-  const tamperedZip = zipSync({ 'manifest.json': tamperedManifest, 'db.enc': container });
+  const tamperedZip = zipSync({ 'manifest.json': tamperedManifest, 'db.enc': container, 'signature.json': signatureJson });
   await assert.rejects(
-    decryptBackupArchive({ backupFile: tamperedZip, recoveryFile: recoveryFileJson, passphrase }),
+    decryptBackupArchive({ backupFile: tamperedZip, recoveryFile: recoveryFileJson, passphrase, signerKeyJson }),
     /manifest/i,
+  );
+
+  // A signed archive without the pinned signer key must be rejected, and an
+  // unsigned archive must never decrypt now that signatures are mandatory.
+  await assert.rejects(
+    decryptBackupArchive({ backupFile: goodZip, recoveryFile: recoveryFileJson, passphrase }),
+    /signer key/i,
+  );
+  await assert.rejects(
+    decryptBackupArchive({ backupFile: zipSync({ 'manifest.json': outerManifest, 'db.enc': container }), recoveryFile: recoveryFileJson, passphrase }),
+    /not signed/i,
   );
 });

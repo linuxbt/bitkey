@@ -7,7 +7,7 @@ import { readAccountSignatures } from '../../shared/account-signatures';
 import { BACKUP_SETTINGS_CONFIG_KEY, isBackupConfigKey } from './backup-config';
 import { exportPortableBackupSettingsEnvelope } from './backup-settings-crypto';
 import { encryptBackupV4Database, getActiveBackupPublicKey, ensureBackupSignerKey } from './backup-v4';
-import { signBackupDigest, BACKUP_SIGNATURE_SCHEME, BACKUP_SIGNATURE_ALG } from '../crypto/backup-signing';
+import { signBackupDigest, buildAttachmentsDigestInput, BACKUP_SIGNATURE_SCHEME, BACKUP_SIGNATURE_ALG } from '../crypto/backup-signing';
 import { openAccountSecret } from './account-secret-crypto';
 import {
   getAttachmentObjectKey,
@@ -615,11 +615,17 @@ export async function buildBackupArchive(
   // the V4 key and the timestamp, and is written as a separate entry so the
   // encrypted container stays bound to the exact manifest it was created with.
   const signer = await ensureBackupSignerKey(env);
+  const attachmentDigestEntries: Array<{ name: string; sha256Hex: string }> = [];
+  for (const [name, bytes] of Object.entries(files)) {
+    if (!name.startsWith('attachments/')) continue;
+    attachmentDigestEntries.push({ name, sha256Hex: await sha256Hex(bytes) });
+  }
   const signedFields = {
     keyId: activeKeyRecord.keyId,
     exportedAt: manifestBase.exportedAt,
     dbEncHash: await sha256Hex(files['db.enc']),
     archiveManifestHash: await sha256Hex(files['manifest.json']),
+    attachmentsHash: await sha256Hex(encoder.encode(buildAttachmentsDigestInput(attachmentDigestEntries))),
   };
   files['signature.json'] = encoder.encode(JSON.stringify({
     scheme: BACKUP_SIGNATURE_SCHEME,

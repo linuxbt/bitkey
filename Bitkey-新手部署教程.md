@@ -268,17 +268,17 @@ try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') 
 远程备份（WebDAV / S3）里下载到的 ZIP 是 ML-KEM-768 加密的 V4 归档，服务器无法解密，必须在自己的设备上用恢复私钥解密后再导入。
 
 1. 在管理后台 **备份中心** 下载远程备份 ZIP（文件名形如 `bitkey_backup_20261219_030000_xxxx.zip`），或直接在 WebDAV / S3 里取同名文件。
-2. 需要校验来源签名时，先在后台 `GET /api/admin/backup/signer-public-key`（管理设置里导出）取得签名公钥 JSON 并保存为 `backup-signer-public.json`。
+2. 先在后台 `GET /api/admin/backup/signer-public-key`（管理设置里导出）取得签名公钥 JSON 并保存为 `backup-signer-public.json`。签名校验是强制的，没有它无法解密 V4 归档。
 3. 在项目文件夹运行：
 
    ~~~powershell
-   npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_xxx.zip --recovery-file .\backup-private.bitkey --out-dir .\restored --signer-key .\backup-signer-public.json --require-signature 1
+   npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_xxx.zip --recovery-file .\backup-private.bitkey --out-dir .\restored --signer-key .\backup-signer-public.json
    ~~~
 
 4. 输入恢复通行短语。成功后 `restored` 目录会生成 `bitkey-restore-<时间戳>.zip`。
 5. 回到管理后台 **备份中心 → 还原**，上传这个明文 ZIP 完成还原。
 
-不带 `--signer-key` 时无法解密带签名的归档；`--require-signature 1` 会拒绝没有签名的旧归档。没有签名需求时可以省略这两个参数（旧归档仍会提示警告）。
+没有签名或没有提供 `--signer-key` 的归档会被直接拒绝；旧版无签名备份必须先在新版本上重新导出。
 
 ### 5.2 检查绑定
 
