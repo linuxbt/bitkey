@@ -69,3 +69,6 @@ opencode.jsonc
 
 # Local audit reference (not part of the published project)
 /opus5.5-fix-nodewarden/
+
+# Local restore drill output from the recovery CLI (contains real vault data)
+/restored/

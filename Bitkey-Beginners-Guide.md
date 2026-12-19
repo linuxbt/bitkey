@@ -235,7 +235,7 @@ Until a public key is registered, instance exports fail with `No active backup p
 A remote backup (WebDAV / S3) is a ML-KEM-768 encrypted V4 archive. The server cannot decrypt it, so you must decrypt it on your own device with the recovery private key and then import the plaintext archive.
 
 1. Download the remote backup ZIP from **Backup center** in the admin console (named like `bitkey_backup_20261219_030000_xxxx.zip`), or take the same file directly from WebDAV / S3.
-2. Export the signer public key from `GET /api/admin/backup/signer-public-key` and save it as `backup-signer-public.json`. Signature verification is mandatory: without it a V4 archive cannot be decrypted.
+2. Export the signer public key from `GET /api/admin/backup/signer-public-key` and save it as `backup-signer-public.json`. Signature verification is mandatory: without it a V4 archive cannot be decrypted. Keep it offline with the recovery private key and pin it to the instance via `POST /api/admin/backup/trusted-signer-keys` (see "Pin the signer public key" below).
 3. Run this from the project folder:
 
    ~~~powershell
@@ -246,6 +246,19 @@ A remote backup (WebDAV / S3) is a ML-KEM-768 encrypted V4 archive. The server c
 5. Back in the admin console, open **Backup center → Restore** and upload that plaintext ZIP.
 
 Archives without a signature, or without the pinned `--signer-key`, are rejected outright; legacy unsigned backups must be re-exported on the new version.
+
+The server verifies `signature.json` again when the plaintext ZIP is uploaded: it must match this instance's signer key and every pinned signer public key. Unsigned or tampered archives are rejected before any row is written.
+
+**Pin the signer public key (recommended)**: store the offline copy of `backup-signer-public.json` in D1 via the admin API:
+
+```powershell
+# keyId and publicKey come from backup-signer-public.json
+Invoke-RestMethod -Method Post -Uri "https://your-domain/api/admin/backup/trusted-signer-keys" `
+  -Headers @{ Authorization = "Bearer <access-token>"; "Content-Type" = "application/json" } `
+  -Body (@{ keyId = "<keyId>"; publicKey = "<publicKey>" } | ConvertTo-Json)
+```
+
+`GET /api/admin/backup/trusted-signer-keys` lists pinned keys; `DELETE` on the same path with `{ "keyId": "..." }` removes one.
 
 Under the Worker's **Settings → Variables and Secrets**, add the runtime variable `BACKUP_ALLOWED_HOSTS`. You can select `Text` or `Secret`. For either type, enter a comma-separated list of trusted final hostnames, such as `dav.example.com,vault.s3.example.com`. Include the bucket name for virtual-hosted S3.
 

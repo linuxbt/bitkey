@@ -140,3 +140,14 @@ Recent audit remediation applied on the default branch. Each entry names the aff
 | - | Encrypted field length limits | All FIDO2, SSH, password history, and custom field encrypted strings are now validated with length limits (1000/10000 chars) both at the API boundary and when normalizing responses. |
 | - | Nested decrypt bounded concurrency | Client decrypts cipher sub-arrays (URIs, password history, custom fields, attachments) with bounded parallelism (4) instead of `Promise.all`, so the inner loops of one cipher cannot burst thousands of concurrent WebCrypto jobs. |
 | - | Per-cipher attachment quota enforced atomically | Attachment creation checks the per-cipher limit inside the same D1 statement that inserts the row, so concurrent creates cannot race past `cipherMaxAttachments`. |
+
+### Follow-up hardening (2026-12-19: audit remediation)
+
+| ID | Area | Fix |
+| --- | --- | --- |
+| BK-01 | Repository hygiene | `/restored/` is git-ignored; the accidentally committed restore drill archive was purged from history and the leaked test admin account must be reset or deleted on the live instance. |
+| BK-02 | Restore source authentication | The server now requires and verifies `signature.json` for both local and remote plaintext imports against the instance ML-DSA-44 signer and every pinned signer public key (`backup_trusted_signer_keys`, managed via `/api/admin/backup/trusted-signer-keys`). Unsigned or tampered archives are rejected before any row is imported. The signature scheme is `bitkey-v4-sig-v3` and covers the decrypted `db.json` hash, so the offline CLI and the Worker verify identical fields. |
+| BK-03 | Signed attachment export | Attachment bytes are embedded in the archive before signing, so the signed `attachmentsHash` matches what the recovery CLI recomputes. The web client no longer re-zips the export afterwards, and its file-name handling follows `bitkey_backup_`. |
+| BK-05 | Auth-request enumeration | `POST /api/auth-requests` returns a uniform silent response for unknown or inactive users and unknown devices, without creating a request or sending a push. |
+| BK-06 | Shadow-table restore | Restore copies rows with explicit column lists read from `PRAGMA table_info`, so databases upgraded with `ALTER TABLE ADD COLUMN` restore correctly. |
+| BK-07 | XML parsing DoS | WebDAV/S3 listing XML is parsed by a bounded linear scan instead of backtracking regular expressions, so hostile remote responses cannot amplify CPU time. |

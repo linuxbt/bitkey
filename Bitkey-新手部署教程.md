@@ -268,7 +268,7 @@ try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') 
 远程备份（WebDAV / S3）里下载到的 ZIP 是 ML-KEM-768 加密的 V4 归档，服务器无法解密，必须在自己的设备上用恢复私钥解密后再导入。
 
 1. 在管理后台 **备份中心** 下载远程备份 ZIP（文件名形如 `bitkey_backup_20261219_030000_xxxx.zip`），或直接在 WebDAV / S3 里取同名文件。
-2. 先在后台 `GET /api/admin/backup/signer-public-key`（管理设置里导出）取得签名公钥 JSON 并保存为 `backup-signer-public.json`。签名校验是强制的，没有它无法解密 V4 归档。
+2. 先在后台 `GET /api/admin/backup/signer-public-key`（管理设置里导出）取得签名公钥 JSON 并保存为 `backup-signer-public.json`。签名校验是强制的，没有它无法解密 V4 归档。建议把它和恢复私钥一起离线保存，并通过 `POST /api/admin/backup/trusted-signer-keys` 固定到实例（见下方“固定签名公钥”）。
 3. 在项目文件夹运行：
 
    ~~~powershell
@@ -279,6 +279,19 @@ try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') 
 5. 回到管理后台 **备份中心 → 还原**，上传这个明文 ZIP 完成还原。
 
 没有签名或没有提供 `--signer-key` 的归档会被直接拒绝；旧版无签名备份必须先在新版本上重新导出。
+
+上传明文 ZIP 时，服务端也会再次校验 `signature.json`：它必须同时匹配本实例的签名密钥，以及所有已固定的签名公钥。未签名或被篡改的归档会在写入任何数据之前被拒绝。
+
+**固定签名公钥（推荐）**：把离线保存的 `backup-signer-public.json` 内容通过管理 API 固定到 D1 表 `backup_trusted_signer_keys`：
+
+```powershell
+# keyId 与 publicKey 取自 backup-signer-public.json
+Invoke-RestMethod -Method Post -Uri "https://你的域名/api/admin/backup/trusted-signer-keys" `
+  -Headers @{ Authorization = "Bearer <访问令牌>"; "Content-Type" = "application/json" } `
+  -Body (@{ keyId = "<keyId>"; publicKey = "<publicKey>" } | ConvertTo-Json)
+```
+
+`GET /api/admin/backup/trusted-signer-keys` 可查看已固定的公钥，`DELETE` 同一路径并传入 `{ "keyId": "..." }` 可移除。
 
 ### 5.2 检查绑定
 
