@@ -206,7 +206,7 @@ You can create the recovery key in either of two ways:
 
 1. After deployment, sign in to the Bitkey admin console as an administrator.
 2. Open **Administration settings → Backup center → Backup Recovery Key** and click "Show Recovery Key".
-3. Set a recovery passphrase (at least 12 characters), confirm it, and click **Generate Recovery Key**.
+3. Set a recovery passphrase (at least 16 characters, including an uppercase letter, a lowercase letter, a digit, and a special character), confirm it, and click **Generate Recovery Key**.
    - Everything runs locally in your browser. The private key is **never uploaded** to the server or Cloudflare.
    - The private-key file (`backup-private-<keyId>.json`) is shown only once. **Download it immediately and store it offline.**
 4. Copy the public key JSON shown on the page, enter your master password in the **Register Public Key** section, and confirm.
@@ -222,13 +222,30 @@ You can create the recovery key in either of two ways:
    npx tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
    ```
 
-2. You will be asked for a passphrase that protects the recovery file. Use a long, unique passphrase and store it separately from the file.
+2. You will be asked for a passphrase that protects the recovery file. It must be at least 16 characters and include an uppercase letter, a lowercase letter, a digit and a special character. Use a long, unique passphrase and store it separately from the file.
 3. Keep `backup-private.bitkey` offline in a safe place. Anyone with this file and its passphrase can decrypt your backups.
 4. After deployment, sign in as an administrator, open Administration settings, then Backup encryption, and paste the contents of `backup-public.json`. Only one key can be active. Retire the old key before registering a replacement.
 
-Both methods produce compatible recovery files (same `bitkey-recovery-private` format and Argon2id `argon2id-v1-64m-t3-p1` profile), so either file verifies against either workflow.
+Both methods produce compatible recovery files (same `bitkey-recovery-private` format and Argon2id `argon2id-v1-64m-t3-p4` profile), so either file verifies against either workflow. Files created with the older `p1` profile must be regenerated.
 
 Until a public key is registered, instance exports fail with `No active backup public key`.
+
+#### Restore a remote backup (local decryption)
+
+A remote backup (WebDAV / S3) is a ML-KEM-768 encrypted V4 archive. The server cannot decrypt it, so you must decrypt it on your own device with the recovery private key and then import the plaintext archive.
+
+1. Download the remote backup ZIP from **Backup center** in the admin console (named like `bitkey_backup_20261219_030000_xxxx.zip`), or take the same file directly from WebDAV / S3.
+2. To check the source signature, export the signer public key from `GET /api/admin/backup/signer-public-key` and save it as `backup-signer-public.json`.
+3. Run this from the project folder:
+
+   ~~~powershell
+   npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_xxx.zip --recovery-file .\backup-private.bitkey --out-dir .\restored --signer-key .\backup-signer-public.json --require-signature 1
+   ~~~
+
+4. Enter the recovery passphrase. On success, `restored` contains `bitkey-restore-<timestamp>.zip`.
+5. Back in the admin console, open **Backup center → Restore** and upload that plaintext ZIP.
+
+A signed archive cannot be decrypted without `--signer-key`; `--require-signature 1` rejects legacy unsigned archives. Omit both flags only when you do not need source authentication (legacy archives still print a warning).
 
 Under the Worker's **Settings → Variables and Secrets**, add the runtime variable `BACKUP_ALLOWED_HOSTS`. You can select `Text` or `Secret`. For either type, enter a comma-separated list of trusted final hostnames, such as `dav.example.com,vault.s3.example.com`. Include the bucket name for virtual-hosted S3.
 

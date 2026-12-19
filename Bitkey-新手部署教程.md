@@ -239,7 +239,7 @@ try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') 
 
 1. 完成部署并以管理员身份登录 Bitkey 管理后台。
 2. 进入 **管理设置 → 备份中心 → 备份恢复密钥** 面板（点击“显示恢复密钥”展开）。
-3. 设置恢复通行短语（至少 12 字符），确认后点击 **生成恢复密钥**。
+3. 设置恢复通行短语（至少 16 字符，且同时包含大写字母、小写字母、数字和特殊字符），确认后点击 **生成恢复密钥**。
    - 整个过程在浏览器本地完成，私钥**绝不上传**到服务器或 Cloudflare。
    - 生成的私钥文件（`backup-private-<keyId>.json`）只显示一次，**请立即下载并离线保存**。
 4. 复制页面显示的公钥 JSON，在 **注册公钥** 区域输入主密码并确认。
@@ -255,13 +255,30 @@ try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') 
    npx tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
    ~~~
 
-2. 系统会要求您输入一个保护恢复文件的通行短语。请使用长且唯一的短语，并与文件分开保存。
+2. 系统会要求您输入一个保护恢复文件的通行短语。至少 16 字符，且同时包含大写字母、小写字母、数字和特殊字符。请使用长且唯一的短语，并与文件分开保存。
 3. 将 `backup-private.bitkey` 离线存放在安全位置。任何拥有此文件及其通行短语的人都可以解密您的备份。
 4. 部署后，以管理员身份登录，打开管理设置，然后选择备份加密，粘贴 `backup-public.json` 的内容。同一时间只能有一个激活的密钥。在注册新密钥前，请先停用旧密钥。
 
-两种方法生成的恢复文件格式完全兼容（均为 `bitkey-recovery-private` 格式、Argon2id `argon2id-v1-64m-t3-p1` 参数），可相互验证。
+两种方法生成的恢复文件格式完全兼容（均为 `bitkey-recovery-private` 格式、Argon2id `argon2id-v1-64m-t3-p4` 参数），可相互验证。此前的 `p1` 参数文件需要重新生成恢复密钥。
 
 在注册公钥之前，实例导出会失败并提示 `No active backup public key`。
+
+#### 从远程备份还原（本地解密）
+
+远程备份（WebDAV / S3）里下载到的 ZIP 是 ML-KEM-768 加密的 V4 归档，服务器无法解密，必须在自己的设备上用恢复私钥解密后再导入。
+
+1. 在管理后台 **备份中心** 下载远程备份 ZIP（文件名形如 `bitkey_backup_20261219_030000_xxxx.zip`），或直接在 WebDAV / S3 里取同名文件。
+2. 需要校验来源签名时，先在后台 `GET /api/admin/backup/signer-public-key`（管理设置里导出）取得签名公钥 JSON 并保存为 `backup-signer-public.json`。
+3. 在项目文件夹运行：
+
+   ~~~powershell
+   npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_xxx.zip --recovery-file .\backup-private.bitkey --out-dir .\restored --signer-key .\backup-signer-public.json --require-signature 1
+   ~~~
+
+4. 输入恢复通行短语。成功后 `restored` 目录会生成 `bitkey-restore-<时间戳>.zip`。
+5. 回到管理后台 **备份中心 → 还原**，上传这个明文 ZIP 完成还原。
+
+不带 `--signer-key` 时无法解密带签名的归档；`--require-signature 1` 会拒绝没有签名的旧归档。没有签名需求时可以省略这两个参数（旧归档仍会提示警告）。
 
 ### 5.2 检查绑定
 
