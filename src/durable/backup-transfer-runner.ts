@@ -378,7 +378,7 @@ export class BackupTransferRunner {
         // The recovery private key and passphrase never enter the Worker, so this
         // branch only accepts a plaintext restore archive.
         const result = await runImportAndAudit(this.env, request, actor, bytes,
-          decodeURIComponent(request.headers.get('X-Backup-File') || 'nodewarden_backup.zip'),
+    decodeURIComponent(request.headers.get('X-Backup-File') || 'bitkey_backup.zip'),
           request.headers.get('X-Backup-Replace') === '1', {
             trigger: 'local', bytes: bytes.byteLength,
             checksumMismatchAccepted: request.headers.get('X-Backup-Checksum-Mismatch') === '1',

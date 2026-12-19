@@ -745,7 +745,7 @@ export async function importBackupArchiveBytes(
   actorUserId: string,
   replaceExisting: boolean,
   progress?: BackupRestoreProgressReporter,
-  fileName: string = 'nodewarden_backup.zip'
+  fileName: string = 'bitkey_backup.zip'
 ): Promise<BackupImportExecutionResult> {
   const parsed = await parseBackupArchive(archiveBytes, env);
   validateBackupPayloadContents(parsed.payload, parsed.files);
@@ -886,7 +886,7 @@ export async function importRemoteBackupArchiveBytes(
   replaceExisting: boolean,
   source: RemoteAttachmentSource,
   progress?: BackupRestoreProgressReporter,
-  fileName: string = 'nodewarden_backup.zip'
+  fileName: string = 'bitkey_backup.zip'
 ): Promise<BackupImportExecutionResult> {
   const parsed = await parseBackupArchive(archiveBytes, env, { allowExternalAttachmentBlobs: true });
   const preparedRemote = await prepareRemoteAttachmentPayload(env, parsed.payload, parsed.files, source);

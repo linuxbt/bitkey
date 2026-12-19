@@ -166,7 +166,7 @@ function ensureBackupBlobName(value: string): string {
 }
 
 function contentDispositionBackup(fileName: string | null | undefined): string {
-  const fallback = 'nodewarden_backup.zip';
+  const fallback = 'bitkey_backup.zip';
   const value = String(fileName || fallback)
     .replace(/[\\/\r\n"]/g, '_')
     .trim() || fallback;
@@ -1364,7 +1364,7 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
       headers: {
         'Content-Type': 'application/octet-stream',
         'X-Backup-Actor': actorUser.id,
-        'X-Backup-File': encodeURIComponent(fileName || 'nodewarden_backup.zip'),
+      'X-Backup-File': encodeURIComponent(fileName || 'bitkey_backup.zip'),
         'X-Backup-Replace': replaceExisting ? '1' : '0',
         'X-Backup-Checksum-Mismatch': !checksumOk ? '1' : '0',
       },
