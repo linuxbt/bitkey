@@ -221,7 +221,16 @@ export async function handleCreateAuthRequest(request: Request, env: Env): Promi
 
   const user = await storage.getUser(email);
   if (!user || user.status !== 'active') {
-    return errorResponse('User or known device not found.', 400);
+    // Uniform success for unknown accounts so the response cannot be used to
+    // enumerate registered emails; nothing is created or pushed.
+    return jsonResponse({ object: 'auth-request', request: null, Request: null, status: 'unavailable' });
+  }
+  // Only devices already registered to that account may trigger a push
+  // prompt; otherwise an anonymous caller could spam any mailbox. Unknown
+  // devices get the same silent response as unknown accounts.
+  const knownDevice = await storage.getDevice(user.id, deviceInfo.deviceIdentifier);
+  if (!knownDevice) {
+    return jsonResponse({ object: 'auth-request', request: null, Request: null, status: 'unavailable' });
   }
 
   // Global budget consumed only after confirmed valid account to prevent resource exhaustion

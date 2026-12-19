@@ -115,6 +115,7 @@ test('auth-request harassment budget follows the email across IP, device and min
   let now = 1800000000000;
   ctx.mock.method(Date, 'now', () => now);
   ctx.mock.method(StorageService.prototype, 'getUser', async () => ({ id: 'owner', status: 'active' }) as User);
+  ctx.mock.method(StorageService.prototype, 'getDevice', async () => ({ userId: 'owner' }) as never);
   ctx.mock.method(StorageService.prototype, 'pruneExpiredAuthRequests', async () => 0);
   const save = ctx.mock.method(StorageService.prototype, 'createAuthRequest', async () => {});
   const env = { DB: db, NOTIFICATIONS_HUB: { idFromName: () => 'notification', get: () => ({ fetch: async () => new Response() }) } } as unknown as Env;
@@ -136,6 +137,7 @@ test('anonymous approval requests suppress duplicate notifications and share a g
   let now = 1800000000000;
   ctx.mock.method(Date, 'now', () => now);
   ctx.mock.method(StorageService.prototype, 'getUser', async () => ({ id: 'owner', status: 'active' }) as User);
+  ctx.mock.method(StorageService.prototype, 'getDevice', async (_userId: string, deviceIdentifier: string) => (deviceIdentifier === 'same' ? ({ userId: 'owner', deviceIdentifier }) as never : null));
   ctx.mock.method(StorageService.prototype, 'pruneExpiredAuthRequests', async () => 0);
   const save = ctx.mock.method(StorageService.prototype, 'createAuthRequest', async () => {});
   const warn = ctx.mock.method(console, 'warn', () => {});
@@ -153,7 +155,8 @@ test('anonymous approval requests suppress duplicate notifications and share a g
   const max = LIMITS.rateLimit.authRequestGlobalPerMinute;
   await new RateLimitService(db).consumeStrictBudgetWithWindow('auth-request:global', max, 60, max - 1);
   assert.equal((await submit(3)).status, 200);
-  assert.equal((await submit(4, 'other')).status, 429);
+  // Unknown devices are silently ignored (200) and never consume the global budget.
+  assert.equal((await submit(4, 'other')).status, 200);
   assert.equal(save.mock.callCount(), 2);
   assert.equal(warn.mock.callCount(), 1);
   assert.doesNotMatch(JSON.stringify(warn.mock.calls[0].arguments), /owner|example.test/);
