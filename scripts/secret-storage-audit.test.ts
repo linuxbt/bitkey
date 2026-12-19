@@ -103,7 +103,7 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
   const manifest = files['manifest.json'].slice(); manifest[1] ^= 1;
   const decryptedOther = await decryptBackup({ privateKey, container: files['db.enc'] });
   assert.notEqual(decryptedOther.manifest.archiveManifestHash, createHash('sha256').update(manifest).digest('hex'));
-  await assert.rejects(decryptBackupV4Container(files['db.enc'], { recoveryFile: serializeRecoveryFile(await encryptPrivateKeyFile(privateKey, 'test-passphrase-123')), passphrase: 'test-passphrase-123' }, createHash('sha256').update(manifest).digest('hex')), /does not match the archive/);
+  await assert.rejects(decryptBackupV4Container(files['db.enc'], { recoveryFile: serializeRecoveryFile(await encryptPrivateKeyFile(privateKey, 'Test-passphrase-123')), passphrase: 'Test-passphrase-123' }, createHash('sha256').update(manifest).digest('hex')), /does not match the archive/);
 });
 
 test('upgrading plaintext 2FA and API credentials preserves them and migration is idempotent', async ctx => {
@@ -137,7 +137,7 @@ test('HTTP is rejected before asset serving or database access', async () => {
 
 test('V4 restore rejects a tampered outer manifest.json while db.enc is unchanged', async () => {
   const { publicKey, privateKey } = await generateKeyPair();
-  const passphrase = 'manifest-binding-passphrase';
+  const passphrase = 'Manifest-binding-passphrase-1';
   const recoveryFileJson = serializeRecoveryFile(await encryptPrivateKeyFile(privateKey, passphrase));
 
   const dbJson = new TextEncoder().encode(JSON.stringify({ users: [{ id: 'u1', role: 'admin', status: 'active' }], config: [] }));

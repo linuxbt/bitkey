@@ -18,6 +18,7 @@ import {
   handleRegisterBackupPublicKey,
   handleRetireBackupPublicKey,
   handleGetBackupPublicKeyExport,
+  handleGetBackupSignerPublicKey,
 } from './handlers/backup';
 import { errorResponse } from './utils/response';
 
@@ -37,6 +38,9 @@ export async function handleAdminBackupRoute(
   }
   if (path === '/api/admin/backup/public-key' && method === 'GET') {
     return handleGetBackupPublicKeyExport(request, env, actorUser);
+  }
+  if (path === '/api/admin/backup/signer-public-key' && method === 'GET') {
+    return handleGetBackupSignerPublicKey(request, env, actorUser);
   }
 
   if (path === '/api/admin/backup/export' && method === 'POST') {

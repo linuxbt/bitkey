@@ -7,6 +7,7 @@ import { BACKUP_V4 } from './suite.js';
 import { encrypt, decrypt, computeAad } from './xaes.js';
 import { validatePrivateKey, computeKeyId } from './mlkem768.js';
 import { bytesToBase64Url, base64UrlToBytes } from './base64.js';
+import { validateRecoveryPassphrase } from './passphrase-policy.js';
 
 export interface RecoveryFileHeader {
   format: 'bitkey-recovery-private';
@@ -83,8 +84,9 @@ export async function encryptPrivateKeyFile(
   if (!validatePrivateKey(privateKey)) {
     throw new Error('Invalid ML-KEM-768 private key');
   }
-  if (!passphrase || passphrase.length < 8) {
-    throw new Error('Recovery passphrase too short');
+  const passphraseError = validateRecoveryPassphrase(passphrase);
+  if (passphraseError) {
+    throw new Error(passphraseError);
   }
   const publicKey = await import('./mlkem768.js').then(m => m.getPublicKey(privateKey));
   const keyId = await computeKeyId(publicKey);

@@ -6,7 +6,8 @@ import { validateKdfConfig } from '../../shared/kdf';
 import { readAccountSignatures } from '../../shared/account-signatures';
 import { BACKUP_SETTINGS_CONFIG_KEY, isBackupConfigKey } from './backup-config';
 import { exportPortableBackupSettingsEnvelope } from './backup-settings-crypto';
-import { encryptBackupV4Database, getActiveBackupPublicKey } from './backup-v4';
+import { encryptBackupV4Database, getActiveBackupPublicKey, ensureBackupSignerKey } from './backup-v4';
+import { signBackupDigest, BACKUP_SIGNATURE_SCHEME, BACKUP_SIGNATURE_ALG } from '../crypto/backup-signing';
 import { openAccountSecret } from './account-secret-crypto';
 import {
   getAttachmentObjectKey,
@@ -223,7 +224,16 @@ function validateBackupEntryName(name: string): void {
   if (normalized.includes('\\') || normalized.includes('\0') || normalized.startsWith('/') || normalized.includes('//')) {
     throw new Error(`Backup archive contains an unsafe file name: ${normalized}`);
   }
-  if (normalized !== 'manifest.json' && normalized !== 'db.enc' && normalized !== 'db.json' && !isSafeBackupAttachmentEntryName(normalized)) {
+  // signature.json is accepted only so a re-import of our own V4 export is not
+  // rejected on the file name alone: it is never parsed server-side and is
+  // dropped together with db.enc before any plaintext import happens.
+  if (
+    normalized !== 'manifest.json' &&
+    normalized !== 'db.enc' &&
+    normalized !== 'db.json' &&
+    normalized !== 'signature.json' &&
+    !isSafeBackupAttachmentEntryName(normalized)
+  ) {
     throw new Error(`Backup archive contains an unsupported file: ${normalized}`);
   }
 }
@@ -599,6 +609,25 @@ export async function buildBackupArchive(
   }
   files['db.enc'] = await encryptBackupV4Database(files['db.json'], files['manifest.json'], activeKeyRecord);
   delete files['db.json'];
+
+  // Sign the archive (Worker-held signer, Option A) so a restore can authenticate
+  // its source. The signature covers the encrypted payload, the outer manifest,
+  // the V4 key and the timestamp, and is written as a separate entry so the
+  // encrypted container stays bound to the exact manifest it was created with.
+  const signer = await ensureBackupSignerKey(env);
+  const signedFields = {
+    keyId: activeKeyRecord.keyId,
+    exportedAt: manifestBase.exportedAt,
+    dbEncHash: await sha256Hex(files['db.enc']),
+    archiveManifestHash: await sha256Hex(files['manifest.json']),
+  };
+  files['signature.json'] = encoder.encode(JSON.stringify({
+    scheme: BACKUP_SIGNATURE_SCHEME,
+    alg: BACKUP_SIGNATURE_ALG,
+    signerKeyId: signer.keyId,
+    signature: await signBackupDigest(signer.privateJwk, signedFields),
+    signedFields,
+  }, null, BACKUP_JSON_INDENT));
 
   await options.progress?.({
     step: 'package_archive',

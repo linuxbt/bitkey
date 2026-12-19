@@ -16,9 +16,10 @@ import {
   type RecoveryFile,
 } from '../../../src/crypto/backup-v4/index';
 import { bytesToBase64Url, base64UrlToBytes } from '../../../src/crypto/backup-v4/base64';
+import { RECOVERY_PASSPHRASE_MIN_LENGTH, validateRecoveryPassphrase } from '../../../src/crypto/backup-v4/passphrase-policy';
 import { xaes256GcmEncrypt, xaes256GcmDecrypt } from './crypto';
 
-export const BACKUP_RECOVERY_MIN_PASSPHRASE_LENGTH = 12;
+export const BACKUP_RECOVERY_MIN_PASSPHRASE_LENGTH = RECOVERY_PASSPHRASE_MIN_LENGTH;
 
 export interface BackupRecoveryKeyMaterial {
   /** backup-private.bitkey contents (JSON). Shown to the user exactly once. */
@@ -59,9 +60,8 @@ async function deriveKek(passphrase: string, salt: Uint8Array): Promise<Uint8Arr
 }
 
 function validatePassphrase(passphrase: string): void {
-  if (!passphrase || passphrase.length < BACKUP_RECOVERY_MIN_PASSPHRASE_LENGTH) {
-    throw new Error(`The recovery passphrase must be at least ${BACKUP_RECOVERY_MIN_PASSPHRASE_LENGTH} characters`);
-  }
+  const error = validateRecoveryPassphrase(passphrase);
+  if (error) throw new Error(error);
 }
 
 /**

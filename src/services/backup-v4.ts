@@ -7,6 +7,7 @@
  */
 import type { Env } from '../types';
 import { StorageService } from './storage';
+import { generateBackupSignerKey, type BackupSignerKey } from '../crypto/backup-signing.js';
 import {
   BACKUP_V4,
   encryptBackup,
@@ -198,6 +199,47 @@ export async function getBackupPublicKeyExport(env: Env): Promise<ExportPublicKe
   const record = await getActiveBackupPublicKey(env);
   if (!record) throw new Error('No active backup public key registered');
   return exportPublicKey({ publicKey: base64UrlToBytes(record.publicKey) });
+}
+
+/**
+ * Worker-held backup source-authentication signer (Option A). Generated on the
+ * first backup and stored server-side so unattended automatic backups keep
+ * working. Storing the private key here means a full Cloudflare compromise can
+ * forge signatures; it does stop an attacker with only remote-storage write
+ * access.
+ */
+const BACKUP_SIGNER_KEY_TABLE = 'backup_signer_key';
+
+export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> {
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS ${BACKUP_SIGNER_KEY_TABLE} (
+      key_id TEXT PRIMARY KEY,
+      public_jwk TEXT NOT NULL,
+      private_jwk TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )
+  `).run();
+  const existing = await env.DB.prepare(
+    `SELECT key_id, public_jwk, private_jwk FROM ${BACKUP_SIGNER_KEY_TABLE} LIMIT 1`
+  ).first<{ key_id: string; public_jwk: string; private_jwk: string }>();
+  if (existing) {
+    return {
+      keyId: existing.key_id,
+      publicJwk: JSON.parse(existing.public_jwk) as JsonWebKey,
+      privateJwk: JSON.parse(existing.private_jwk) as JsonWebKey,
+    };
+  }
+  const signer = await generateBackupSignerKey();
+  await env.DB.prepare(
+    `INSERT INTO ${BACKUP_SIGNER_KEY_TABLE} (key_id, public_jwk, private_jwk, created_at) VALUES (?, ?, ?, ?)`
+  ).bind(signer.keyId, JSON.stringify(signer.publicJwk), JSON.stringify(signer.privateJwk), new Date().toISOString()).run();
+  return signer;
+}
+
+/** Public export only, for the admin to pin locally before restores. */
+export async function getBackupSignerPublicKeyExport(env: Env): Promise<{ keyId: string; publicJwk: JsonWebKey }> {
+  const signer = await ensureBackupSignerKey(env);
+  return { keyId: signer.keyId, publicJwk: signer.publicJwk };
 }
 
 /**

@@ -23,6 +23,12 @@ import {
   V4_SUITE_ID,
   type V4Manifest,
 } from '../src/crypto/backup-v4/index.js';
+import {
+  BACKUP_SIGNATURE_SCHEME,
+  generateBackupSignerKey,
+  signBackupDigest,
+  verifyBackupSignature,
+} from '../src/crypto/backup-signing.js';
 
 function makeManifest(overrides: Partial<V4Manifest> = {}): V4Manifest {
   return {
@@ -110,13 +116,13 @@ test('V4 container rejects tampering, wrong keys and truncated input', async () 
 
 test('recovery file is encrypted with the passphrase and rejects the wrong one', async () => {
   const { privateKey } = await generateKeyPair();
-  const passphrase = 'correct horse battery staple';
+  const passphrase = 'Correct horse battery staple 1';
   const file = await encryptPrivateKeyFile(privateKey, passphrase);
   assert.equal(file.header.format, 'bitkey-recovery-private');
   assert.equal(file.header.kdf.profile, BACKUP_V4.localKdfProfile);
   const recovered = await decryptPrivateKeyFile(file, passphrase);
   assert.deepEqual(recovered, privateKey);
-  await assert.rejects(decryptPrivateKeyFile(file, 'wrong passphrase'), /authentication failed/);
+  await assert.rejects(decryptPrivateKeyFile(file, 'Wrong passphrase 123'), /authentication failed/);
 });
 
 test('public key export/import round-trips and rejects a mismatched fingerprint', async () => {
@@ -142,4 +148,23 @@ test('container encoding rejects inconsistent block counts', async () => {
   });
   const decoded = decodeContainer(container);
   assert.throws(() => encodeContainer({ ...decoded, chunks: [] }), /Chunk count does not match/);
+});
+
+test('backup source-authentication signature verifies only the exact signed fields', async () => {
+  const signer = await generateBackupSignerKey();
+  assert.equal(signer.publicJwk.kty, 'EC');
+  assert.equal(signer.publicJwk.d, undefined);
+  const signedFields = {
+    keyId: 'a'.repeat(64),
+    exportedAt: '2026-12-19T00:00:00.000Z',
+    dbEncHash: 'b'.repeat(64),
+    archiveManifestHash: 'c'.repeat(64),
+  };
+  const signature = await signBackupDigest(signer.privateJwk, signedFields);
+  assert.equal(await verifyBackupSignature(signer.publicJwk, signature, signedFields), true);
+  assert.equal(await verifyBackupSignature(signer.publicJwk, signature, { ...signedFields, dbEncHash: 'd'.repeat(64) }), false);
+  const other = await generateBackupSignerKey();
+  assert.equal(await verifyBackupSignature(other.publicJwk, signature, signedFields), false);
+  assert.equal(await verifyBackupSignature(signer.publicJwk, 'not-base64url!', signedFields), false);
+  assert.equal(BACKUP_SIGNATURE_SCHEME, 'bitkey-v4-sig-v1');
 });

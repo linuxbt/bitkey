@@ -24,7 +24,10 @@ import {
   getPublicKey,
   parseRecoveryFile,
   serializeRecoveryFile,
+  type V4Manifest,
 } from '../src/crypto/backup-v4/index.js';
+import { validateRecoveryPassphrase } from '../src/crypto/backup-v4/passphrase-policy.js';
+import { verifyBackupSignature, BACKUP_SIGNATURE_SCHEME, type BackupSignature } from '../src/crypto/backup-signing.js';
 
 function sha256Hex(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
@@ -61,9 +64,8 @@ export interface KeygenOutput {
  * file and the public JSON that gets imported into Bitkey.
  */
 export async function keygen(options: KeygenOptions): Promise<KeygenOutput> {
-  if (!options.passphrase || options.passphrase.length < 12) {
-    throw new Error('Recovery passphrase must be at least 12 characters');
-  }
+  const passphraseError = validateRecoveryPassphrase(options.passphrase);
+  if (passphraseError) throw new Error(passphraseError);
   const { publicKey, privateKey } = await generateKeyPair();
   try {
     const keyId = await computeKeyId(publicKey);
@@ -99,6 +101,10 @@ export interface DecryptBackupOptions {
   backupFile: Uint8Array;
   recoveryFile: string;
   passphrase: string;
+  /** Pinned signer public key (JSON) used to verify a signed archive. */
+  signerKeyJson?: string;
+  /** When set, an unsigned (legacy) archive is rejected. */
+  requireSignature?: boolean;
 }
 
 export interface DecryptBackupOutput {
@@ -138,6 +144,51 @@ function assertBackupArchiveBounds(files: Record<string, Uint8Array>): void {
   }
 }
 
+interface PinnedSignerKey {
+  keyId?: string;
+  publicJwk?: Record<string, unknown>;
+}
+
+async function assertBackupArchiveSignature(
+  files: Record<string, Uint8Array>,
+  encryptedDb: Uint8Array,
+  manifestBytes: Uint8Array,
+  v4Manifest: V4Manifest,
+  options: DecryptBackupOptions,
+): Promise<void> {
+  const signatureBytes = files['signature.json'];
+  if (!signatureBytes) {
+    if (options.requireSignature) {
+      throw new Error('Backup archive is not signed; signed archives are required');
+    }
+    console.warn('Backup archive has no signature (legacy); proceeding without source-authentication.');
+    return;
+  }
+  if (!options.signerKeyJson) {
+    throw new Error('Backup archive is signed but no signer key was provided; pass --signer-key <file>');
+  }
+  const signature = JSON.parse(new TextDecoder().decode(signatureBytes)) as BackupSignature;
+  if (signature.scheme !== BACKUP_SIGNATURE_SCHEME) {
+    throw new Error('Unsupported backup signature scheme');
+  }
+  const pinned = JSON.parse(options.signerKeyJson) as PinnedSignerKey;
+  if (!pinned.publicJwk) {
+    throw new Error('Signer key file is missing its public JWK');
+  }
+  if (pinned.keyId && signature.signerKeyId && pinned.keyId !== signature.signerKeyId) {
+    throw new Error('Backup signature does not match the pinned signer key');
+  }
+  const verified = await verifyBackupSignature(pinned.publicJwk as Parameters<typeof verifyBackupSignature>[0], signature.signature, {
+    keyId: v4Manifest.keyId,
+    exportedAt: v4Manifest.exportedAt,
+    dbEncHash: sha256Hex(encryptedDb),
+    archiveManifestHash: sha256Hex(manifestBytes),
+  });
+  if (!verified) {
+    throw new Error('Backup signature verification failed; the archive may be forged or tampered with');
+  }
+}
+
 export async function decryptBackupArchive(options: DecryptBackupOptions): Promise<DecryptBackupOutput> {
   const files = unzipSync(options.backupFile);
   assertBackupArchiveBounds(files);
@@ -166,6 +217,8 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
     if (sha256Hex(manifestBytes) !== decrypted.manifest.archiveManifestHash) {
       throw new Error('Backup manifest does not match the encrypted database; archive was tampered with');
     }
+    // Verify the source-authentication signature (Worker-held signer, Option A).
+    await assertBackupArchiveSignature(files, encryptedDb, manifestBytes, decrypted.manifest, options);
     const total = decrypted.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
     dbBytes = new Uint8Array(total);
     let offset = 0;
@@ -182,7 +235,7 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
     'db.json': dbBytes,
   };
   for (const [name, bytes] of Object.entries(files)) {
-    if (name === 'db.enc' || name === 'manifest.json') continue;
+    if (name === 'db.enc' || name === 'manifest.json' || name === 'signature.json') continue;
     restoredFiles[name] = bytes;
   }
   return { restoreArchive: zipSync(restoredFiles), manifest };
@@ -259,11 +312,14 @@ async function main(): Promise<void> {
     const recoveryPath = options.get('recovery-file');
     const outDir = options.get('out-dir');
     if (!backupPath || !recoveryPath || !outDir) throw new Error('--backup-file, --recovery-file and --out-dir are required');
+    const signerKeyPath = options.get('signer-key');
     const passphrase = await readHidden('Recovery passphrase (hidden): ');
     const result = await decryptBackupArchive({
       backupFile: readFileSync(backupPath),
       recoveryFile: readFileSync(recoveryPath, 'utf8'),
       passphrase,
+      signerKeyJson: signerKeyPath ? readFileSync(signerKeyPath, 'utf8') : undefined,
+      requireSignature: options.get('require-signature') === '1',
     });
     mkdirSync(outDir, { recursive: true });
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -275,7 +331,8 @@ async function main(): Promise<void> {
   }
   console.log('Commands: keygen | verify | export-public | decrypt');
   console.log('Run with --help-style options: keygen --out-dir DIR, verify --recovery-file FILE,');
-  console.log('export-public --recovery-file FILE --out-file FILE, decrypt --backup-file FILE --recovery-file FILE --out-dir DIR');
+  console.log('export-public --recovery-file FILE --out-file FILE,');
+  console.log('decrypt --backup-file FILE --recovery-file FILE --out-dir DIR [--signer-key FILE] [--require-signature 1]');
 }
 
 if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || process.argv[1]?.endsWith('bitkey-recovery.ts')) {

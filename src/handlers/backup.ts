@@ -1452,3 +1452,15 @@ export async function handleGetBackupPublicKeyExport(request: Request, env: Env,
     return errorResponse(error instanceof Error ? error.message : 'Backup public key export failed', 409);
   }
 }
+
+export async function handleGetBackupSignerPublicKey(request: Request, env: Env, actorUser: User): Promise<Response> {
+  if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
+
+  try {
+    const { getBackupSignerPublicKeyExport } = await import('../services/backup-v4');
+    const result = await getBackupSignerPublicKeyExport(env);
+    return jsonResponse({ object: 'backup-signer-key', ...result });
+  } catch (error) {
+    return errorResponse(error instanceof Error ? error.message : 'Backup signer key export failed', 409);
+  }
+}

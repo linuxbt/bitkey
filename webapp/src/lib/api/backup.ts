@@ -364,6 +364,22 @@ export async function exportBackupPublicKey(
   return body;
 }
 
+export interface BackupSignerPublicKeyResponse {
+  object: 'backup-signer-key';
+  keyId: string;
+  publicJwk: JsonWebKey;
+}
+
+export async function exportBackupSignerPublicKey(
+  authedFetch: AuthedFetch
+): Promise<BackupSignerPublicKeyResponse> {
+  const resp = await authedFetch('/api/admin/backup/signer-public-key', { method: 'GET' });
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Backup signer public key export failed'));
+  const body = await parseJson<BackupSignerPublicKeyResponse>(resp);
+  if (!body || body.object !== 'backup-signer-key') throw new Error('Invalid backup signer public key response');
+  return body;
+}
+
 export async function repairAdminBackupSettings(
   authedFetch: AuthedFetch,
   verification: BackupUserVerificationPayload,

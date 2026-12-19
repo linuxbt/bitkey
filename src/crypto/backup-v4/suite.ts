@@ -25,10 +25,12 @@ export const BACKUP_V4 = Object.freeze({
   chunkLabelPrefix: 'BitkeyBackup/V4/chunk' as const,
   // Local private key file
   localKdf: 'Argon2id',
-  localKdfProfile: 'argon2id-v1-64m-t3-p1',
+  // NOTE: raising parallelism (or any local KDF parameter) changes the profile,
+  // so existing recovery files created under the old profile no longer decrypt.
+  localKdfProfile: 'argon2id-v1-64m-t3-p4',
   localKdfMemoryKiB: 65536,
   localKdfIterations: 3,
-  localKdfParallelism: 1,
+  localKdfParallelism: 4,
   localSaltBytes: 16,
   localKeyBytes: 32,
   // Chunking
