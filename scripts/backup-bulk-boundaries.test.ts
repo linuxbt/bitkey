@@ -229,8 +229,8 @@ test('restore discards injected provider/unknown config and disables imported pl
   const decrypted = await decryptBackup({ privateKey, container: files['db.enc'] });
   const total = decrypted.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
   const plain = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of decrypted.chunks) { plain.set(chunk, offset); offset += chunk.length; }
+  let writeOffset = 0;
+  for (const chunk of decrypted.chunks) { plain.set(chunk, writeOffset); writeOffset += chunk.length; }
   const plainFiles: Record<string, Uint8Array> = { ...files, 'db.json': plain };
   delete plainFiles['db.enc'];
   // A hand-edited db.json no longer matches signature.json: rejected.

@@ -151,3 +151,12 @@ Recent audit remediation applied on the default branch. Each entry names the aff
 | BK-05 | Auth-request enumeration | `POST /api/auth-requests` returns a uniform silent response for unknown or inactive users and unknown devices, without creating a request or sending a push. |
 | BK-06 | Shadow-table restore | Restore copies rows with explicit column lists read from `PRAGMA table_info`, so databases upgraded with `ALTER TABLE ADD COLUMN` restore correctly. |
 | BK-07 | XML parsing DoS | WebDAV/S3 listing XML is parsed by a bounded linear scan instead of backtracking regular expressions, so hostile remote responses cannot amplify CPU time. |
+
+### Code scanning triage (2026-12-20)
+
+| ID | Area | Fix |
+| --- | --- | --- |
+| - | Semgrep `create-de-cipher-no-iv` (false positive) | The match was the API helper `createCipher()` from `webapp/src/lib/api/vault.ts` (a `POST /api/ciphers` wrapper), imported under an alias. No Node.js `crypto.createCipher` is used; the alias and the rule-triggering name were removed and the import now uses its real name. |
+| - | Semgrep `detect-non-literal-regexp` | XML tag patterns in `backup-uploader.ts` and the restore shadow-table patterns in `backup-import.ts` are built from allowlisted tag/table names only, always escaped with `escapeRegExp()` or drawn from the fixed `BACKUP_TABLES` list, and are bounded linear scans. No user-controlled input becomes a regex source; alerts are false positives. |
+| - | CodeQL unused variable | Removed duplicate type/value imports in `src/crypto/backup-v4/index.ts` and renamed a local `offset` in `scripts/backup-bulk-boundaries.test.ts` so it no longer shadows an outer variable. |
+| - | CodeQL clear-text storage (false positive) | `saveSession()` persists only `email` and `authMode`; tokens, keys and passwords never reach `localStorage`. Recorded in `.github/codeql-exclusions.yml`. |

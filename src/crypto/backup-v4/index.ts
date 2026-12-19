@@ -21,15 +21,11 @@ import {
 import {
   encrypt,
   decrypt,
-  validateXaesCiphertext,
-  type XaesEncryptionResult,
-  type XaesDecryptionInput,
 } from './xaes.js';
 import {
   encryptPrivateKeyFile,
   decryptPrivateKeyFile,
   type RecoveryFile,
-  type RecoveryFileHeader,
 } from './private-key-file.js';
 import {
   V4_SUITE_ID,
