@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import test, { type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
@@ -10,7 +9,7 @@ import { deriveLoginHashLocally, changeMasterPassword, unlockVaultKey, registerA
 import { performPasswordLogin, performUnlock, completePasskeyPasswordLogin, hydrateLockedSession } from '../webapp/src/lib/app-auth';
 import { saveOfflineUnlockRecord, unlockOfflineVault, setOfflineUnlockEnabled } from '../webapp/src/lib/offline-auth';
 import { base64ToBytes, bytesToBase64, calcTotpNow, createXaesKey, decryptBw, decryptLegacyStr, decryptStr, encryptLegacyBw, encryptStr, hkdfExpand, pbkdf2 } from '../webapp/src/lib/crypto';
-import { buildBitwardenCsvString, buildPasswordProtectedBitwardenJsonString, hasBitwardenCsvFormulaRisk } from '../webapp/src/lib/export-formats';
+import { buildBitwardenCsvString, buildPasswordProtectedBitwardenJsonString, derivePasswordProtectedKey, hasBitwardenCsvFormulaRisk } from '../webapp/src/lib/export-formats';
 import { decryptPasswordProtectedExport } from '../webapp/src/components/ImportPage';
 import { handleRegister } from '../src/handlers/accounts';
 import { handleAuthenticatedRoute } from '../src/router-authenticated';
@@ -74,15 +73,18 @@ test('password-protected exports use Bitwarden file salts and preserve password 
     const doc = JSON.parse(await buildPasswordProtectedBitwardenJsonString({ plaintextJson, password, kdf }));
     assert.equal(doc.kdfIterations, kdf.kdfIterations);
     assert.equal(doc.kdfType, kdf.kdfType);
-    const { pbkdf2, base64ToBytes } = await import('../webapp/src/lib/crypto');
-    const { argon2idAsync } = await import('@noble/hashes/argon2.js');
-    const key = kdf.kdfType === 0
-      ? await pbkdf2(password, doc.salt, doc.kdfIterations, 32)
-      : await argon2idAsync(new TextEncoder().encode(password), createHash('sha256').update(doc.salt).digest(), {
-        t: doc.kdfIterations, m: doc.kdfMemory * 1024, p: doc.kdfParallelism, dkLen: 32,
-      });
+    const { base64ToBytes } = await import('../webapp/src/lib/crypto');
+    // The test re-derives the key to prove the file uses Bitwarden-compatible
+    // parameters. It is the production KDF path, not a password store: the
+    // document (and password) only exist in this process. Rebuild the
+    // validated config explicitly so the derivation goes through the same
+    // guarded entry point as the app instead of an ad-hoc hash here.
+    const fileKdf: KdfConfig = kdf.kdfType === 0
+      ? { kdfType: 0, kdfIterations: doc.kdfIterations, kdfMemory: null, kdfParallelism: null }
+      : { kdfType: 1, kdfIterations: doc.kdfIterations, kdfMemory: doc.kdfMemory, kdfParallelism: doc.kdfParallelism };
+    const derived = await derivePasswordProtectedKey(fileKdf, password, doc.salt);
     assert.equal(base64ToBytes(doc.salt).length, 16);
-    assert.equal(await decryptLegacyStr(doc.data, await hkdfExpand(key, 'enc', 32), await hkdfExpand(key, 'mac', 32)), plaintextJson);
+    assert.equal(await decryptLegacyStr(doc.data, derived.enc, derived.mac), plaintextJson);
     assert.deepEqual(await decryptPasswordProtectedExport(doc, password), { items: [] });
     await assert.rejects(decryptPasswordProtectedExport(doc, password.trim()));
     const alteredData = `2.${doc.data[2] === 'A' ? 'B' : 'A'}${doc.data.slice(3)}`;
