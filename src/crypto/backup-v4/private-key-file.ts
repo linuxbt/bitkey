@@ -92,6 +92,7 @@ export async function encryptPrivateKeyFile(
   const keyId = await computeKeyId(publicKey);
   const salt = crypto.getRandomValues(new Uint8Array(BACKUP_V4.localSaltBytes));
   const kek = await deriveKek(passphrase, salt);
+  try {
 
   const header: RecoveryFileHeader = {
     format: 'bitkey-recovery-private',
@@ -112,14 +113,15 @@ export async function encryptPrivateKeyFile(
 
   // AAD binds header fields except the nonce itself (which is random per file)
   const aad = recoveryAad(header);
-  const encrypted = await encrypt(kek, privateKey, aad);
-  header.aead.nonce = base64urlEncode(encrypted.nonce);
-
-  kek.fill(0);
-  return {
-    header,
-    ciphertext: base64urlEncode(encrypted.ciphertext),
-  };
+    const encrypted = await encrypt(kek, privateKey, aad);
+    header.aead.nonce = base64urlEncode(encrypted.nonce);
+    return {
+      header,
+      ciphertext: base64urlEncode(encrypted.ciphertext),
+    };
+  } finally {
+    kek.fill(0);
+  }
 }
 
 /**

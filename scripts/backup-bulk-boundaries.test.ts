@@ -43,7 +43,7 @@ async function fixture(ctx: test.TestContext) {
     },
   };
   await ensureStorageSchema(db);
-  const env = { DB: db, JWT_SECRET: '[REDACTED:secret]' } as Env;
+  const env = { DB: db, JWT_SECRET: '[REDACTED:secret]', ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64') } as Env;
   env.BACKUP_SETTINGS_ENCRYPTION_KEY = randomBytes(32).toString('base64');
   const { publicKey, privateKey } = await generateKeyPair();
   await registerBackupPublicKey(env, (await exportPublicKey({ publicKey })).json, 'admin');

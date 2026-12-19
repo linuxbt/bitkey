@@ -11,7 +11,7 @@
  *   npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\backup.zip --recovery-file .\backup-private.bitkey --out-dir .\restored
  */
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { unzipSync, zipSync } from 'fflate';
 import {
@@ -128,6 +128,10 @@ export interface DecryptBackupOutput {
 const CLI_MAX_BACKUP_ENTRY_COUNT = 10_000;
 const CLI_MAX_BACKUP_EXTRACTED_BYTES = 64 * 1024 * 1024;
 const CLI_MAX_BACKUP_DB_ENC_BYTES = 32 * 1024 * 1024 + 28;
+/** Local read limit for a compressed backup archive (server export limit is 64 MiB). */
+const MAX_LOCAL_BACKUP_BYTES = 256 * 1024 * 1024;
+/** A pinned signer key is a small JSON document. */
+const MAX_LOCAL_SIGNER_KEY_BYTES = 16 * 1024;
 
 function assertBackupArchiveBounds(files: Record<string, Uint8Array>): void {
   const names = Object.keys(files);
@@ -372,6 +376,14 @@ async function main(): Promise<void> {
     if (!backupPath || !recoveryPath || !outDir) throw new Error('--backup-file, --recovery-file and --out-dir are required');
     const signerKeyPath = options.get('signer-key');
     const passphrase = await readHidden('Recovery passphrase (hidden): ');
+    // Check sizes before reading: a huge file must not be buffered in memory.
+    const backupSize = statSync(backupPath).size;
+    if (backupSize > MAX_LOCAL_BACKUP_BYTES) {
+      throw new Error(`Backup archive is too large (${backupSize} bytes); the local limit is ${MAX_LOCAL_BACKUP_BYTES} bytes`);
+    }
+    if (signerKeyPath && statSync(signerKeyPath).size > MAX_LOCAL_SIGNER_KEY_BYTES) {
+      throw new Error('Signer key file is unexpectedly large');
+    }
     const result = await decryptBackupArchive({
       backupFile: readFileSync(backupPath),
       recoveryFile: readFileSync(recoveryPath, 'utf8'),

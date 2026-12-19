@@ -284,7 +284,7 @@ The allowlist does not pin connection IPs. Only authorize hosts with trusted DNS
 
 Backup V4 encrypts to an ML-KEM-768 public key. Generate the key pair once, import the public key into Bitkey, and keep the recovery file offline.
 
-**Beginner path (admin web UI):** sign in as an administrator, open **Administration settings → Backup center → Backup Recovery Key**, set a recovery passphrase (at least 12 characters) and generate the key. Everything runs locally in the browser: the private key is never uploaded, is shown only once, and must be downloaded and stored offline. Then paste the displayed public key into the registration section and confirm with your master password. The registered key is stored server-side in D1 (`backup_public_keys`), not in a Cloudflare Secret, so it can be rotated and retired from the UI.
+**Beginner path (admin web UI):** sign in as an administrator, open **Administration settings → Backup center → Backup Recovery Key**, set a recovery passphrase (at least 16 characters with uppercase, lowercase, digit and special character) and generate the key. Everything runs locally in the browser: the private key is never uploaded, is shown only once, and must be downloaded and stored offline. Then paste the displayed public key into the registration section and confirm with your master password. The registered key is stored server-side in D1 (`backup_public_keys`), not in a Cloudflare Secret, so it can be rotated and retired from the UI.
 
 The CLI below is the equivalent power-user path and produces the same compatible recovery-file format.
 
@@ -294,7 +294,7 @@ The CLI below is the equivalent power-user path and produces the same compatible
 npx tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
 ```
 
-You are prompted for a hidden passphrase (at least 12 characters) and write:
+You are prompted for a hidden passphrase (at least 16 characters with uppercase, lowercase, digit and special character) and write:
 
 - `backup-private.bitkey`: the passphrase-protected recovery file. Store it offline. Anyone with this file and its passphrase can decrypt your backups.
 - `backup-public.json`: the public key to import into Bitkey.
@@ -310,8 +310,13 @@ npx tsx scripts/bitkey-recovery.ts verify --recovery-file $HOME\BitkeyRecovery\b
 
 **Restore a downloaded V4 archive:**
 
+First export the backup signer public key. Every V4 archive is signed with ML-DSA-44, and the recovery CLI refuses to decrypt one without the pinned signer key:
+
+1. In the web vault, open **Administration settings → Backup center** and export the signer public key (`GET /api/admin/backup/signer-public-key`). Save it offline as `backup-signer-public.json`, together with its key ID.
+2. Use the copy you saved when the backup was first configured, not one downloaded on the day of the restore from the possibly compromised server.
+
 ```powershell
-npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\nodewarden_backup_YYYYMMDD_HHMMSS_abcde.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --out-dir .\restored
+npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_YYYYMMDD_HHMMSS_abcde.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --signer-key .\BitkeyRecovery\backup-signer-public.json --out-dir .\restored
 ```
 
 Import the produced `bitkey-restore-*.zip` under Administration settings, Backup, Restore backup. The server never sees the recovery private key, and decrypted archives should be deleted after the restore.

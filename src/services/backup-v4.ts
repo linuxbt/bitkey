@@ -209,16 +209,17 @@ export async function getBackupPublicKeyExport(env: Env): Promise<ExportPublicKe
  * access.
  */
 const BACKUP_SIGNER_KEY_TABLE = 'backup_signer_key';
-const SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX = 'aesgcm:v1:';
+const SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX = 'aesgcm:v2:';
+const SIGNER_PRIVATE_KEY_LEGACY_ENVELOPE_PREFIX = 'aesgcm:v1:';
 
-async function deriveSignerKeyEncryptionKey(jwtSecret: string): Promise<CryptoKey> {
-  if (!jwtSecret) throw new Error('JWT_SECRET is required to protect the backup signer key');
-  const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(jwtSecret), 'HKDF', false, ['deriveKey']);
+async function deriveSignerKeyEncryptionKey(rootSecret: string | undefined, salt: string): Promise<CryptoKey> {
+  if (!rootSecret) throw new Error('A root secret is required to protect the backup signer key');
+  const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(rootSecret), 'HKDF', false, ['deriveKey']);
   return crypto.subtle.deriveKey(
     {
       name: 'HKDF',
       hash: 'SHA-256',
-      salt: new TextEncoder().encode('bitkey.backup-signer.private-key.v1'),
+      salt: new TextEncoder().encode(salt),
       info: new TextEncoder().encode('aes-256-gcm'),
     },
     material,
@@ -228,8 +229,11 @@ async function deriveSignerKeyEncryptionKey(jwtSecret: string): Promise<CryptoKe
   );
 }
 
-async function sealSignerPrivateKey(jwtSecret: string, privateKey: Uint8Array): Promise<string> {
-  const key = await deriveSignerKeyEncryptionKey(jwtSecret);
+// The signer key is sealed with the stable ACCOUNT_ENCRYPTION_KEY, not
+// JWT_SECRET: the README allows rotating JWT_SECRET after migration, and a
+// rotation must not make the stored signer key unreadable.
+async function sealSignerPrivateKey(env: Env, privateKey: Uint8Array): Promise<string> {
+  const key = await deriveSignerKeyEncryptionKey(env.ACCOUNT_ENCRYPTION_KEY, 'bitkey.backup-signer.private-key.v2');
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ciphertext = await crypto.subtle.encrypt(
     { name: 'AES-GCM', iv },
@@ -239,56 +243,127 @@ async function sealSignerPrivateKey(jwtSecret: string, privateKey: Uint8Array): 
   return SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX + bytesToBase64Url(iv) + '.' + bytesToBase64Url(new Uint8Array(ciphertext));
 }
 
-async function openSignerPrivateKey(jwtSecret: string, stored: string): Promise<Uint8Array> {
-  const [ivPart, ciphertextPart] = stored.slice(SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX.length).split('.');
+async function openSignerPrivateKey(
+  env: Env,
+  stored: string,
+): Promise<{ privateKey: Uint8Array; needsRewrap: boolean }> {
+  const legacy = stored.startsWith(SIGNER_PRIVATE_KEY_LEGACY_ENVELOPE_PREFIX);
+  const prefix = legacy ? SIGNER_PRIVATE_KEY_LEGACY_ENVELOPE_PREFIX : SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX;
+  if (!stored.startsWith(prefix)) throw new Error('Backup signer key envelope is malformed');
+  const [ivPart, ciphertextPart] = stored.slice(prefix.length).split('.');
   if (!ivPart || !ciphertextPart) throw new Error('Backup signer key envelope is malformed');
-  const key = await deriveSignerKeyEncryptionKey(jwtSecret);
+  const key = legacy
+    ? await deriveSignerKeyEncryptionKey(env.JWT_SECRET, 'bitkey.backup-signer.private-key.v1')
+    : await deriveSignerKeyEncryptionKey(env.ACCOUNT_ENCRYPTION_KEY, 'bitkey.backup-signer.private-key.v2');
   const plaintext = await crypto.subtle.decrypt(
     { name: 'AES-GCM', iv: base64UrlToBytes(ivPart) },
     key,
     base64UrlToBytes(ciphertextPart)
   );
-  return new Uint8Array(plaintext);
+  return { privateKey: new Uint8Array(plaintext), needsRewrap: legacy };
+}
+
+const BACKUP_SIGNER_KEY_TABLE_V2 = `${BACKUP_SIGNER_KEY_TABLE}_v2`;
+
+async function readSignerTableSql(env: Env): Promise<string | null> {
+  const row = await env.DB.prepare(
+    `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`
+  ).bind(BACKUP_SIGNER_KEY_TABLE).first<{ sql: string | null }>();
+  return row?.sql ?? null;
+}
+
+function createSignerTableSql(table: string): string {
+  return `CREATE TABLE IF NOT EXISTS ${table} (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    key_id TEXT NOT NULL,
+    public_key TEXT NOT NULL,
+    private_key TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`;
+}
+
+/**
+ * Migrate known older layouts to the singleton layout. Only a confirmed
+ * schema is touched; any unexpected table definition fails closed so a
+ * transient database error can never delete an existing signer key.
+ */
+async function ensureSignerTableLayout(env: Env): Promise<void> {
+  const sql = await readSignerTableSql(env);
+  if (!sql) {
+    // A previous migration may have been interrupted between DROP and RENAME;
+    // adopt the migrated table instead of silently creating an empty one.
+    const leftover = await env.DB.prepare(
+      `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`
+    ).bind(BACKUP_SIGNER_KEY_TABLE_V2).first<{ sql: string | null }>();
+    if (leftover?.sql) {
+      await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE_V2} RENAME TO ${BACKUP_SIGNER_KEY_TABLE}`).run();
+      return;
+    }
+    await env.DB.prepare(createSignerTableSql(BACKUP_SIGNER_KEY_TABLE)).run();
+    return;
+  }
+  const normalized = sql.replace(/\s+/g, ' ').toLowerCase();
+  if (normalized.includes('singleton')) return;
+
+  const isLegacyEcdsa = normalized.includes('public_jwk') || normalized.includes('private_jwk');
+  const isMlDsaUnsigned = normalized.includes('public_key') && normalized.includes('private_key');
+  if (!isLegacyEcdsa && !isMlDsaUnsigned) {
+    throw new Error('Unrecognized backup signer key table layout; refusing to migrate');
+  }
+
+  await env.DB.prepare(createSignerTableSql(BACKUP_SIGNER_KEY_TABLE_V2)).run();
+  if (isMlDsaUnsigned) {
+    // Copy ML-DSA rows as the singleton. Legacy ECDSA rows are intentionally
+    // not copied: they cannot verify ML-DSA-44 signatures.
+    await env.DB.prepare(`
+      INSERT OR IGNORE INTO ${BACKUP_SIGNER_KEY_TABLE_V2} (singleton, key_id, public_key, private_key, created_at)
+      SELECT 1, key_id, public_key, private_key, created_at FROM ${BACKUP_SIGNER_KEY_TABLE} LIMIT 1
+    `).run();
+  }
+  await env.DB.prepare(`DROP TABLE ${BACKUP_SIGNER_KEY_TABLE}`).run();
+  await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE_V2} RENAME TO ${BACKUP_SIGNER_KEY_TABLE}`).run();
 }
 
 export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> {
-  await env.DB.prepare(`
-    CREATE TABLE IF NOT EXISTS ${BACKUP_SIGNER_KEY_TABLE} (
-      key_id TEXT PRIMARY KEY,
-      public_key TEXT NOT NULL,
-      private_key TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    )
-  `).run();
-  let existing: { key_id: string; public_key: string; private_key: string } | null = null;
-  try {
-    existing = await env.DB.prepare(
-      `SELECT key_id, public_key, private_key FROM ${BACKUP_SIGNER_KEY_TABLE} LIMIT 1`
-    ).first<{ key_id: string; public_key: string; private_key: string }>();
-  } catch {
-    // Legacy ECDSA layout (public_jwk/private_jwk). The old key cannot verify
-    // ML-DSA-44 signatures, so drop it and generate a fresh one below.
-    await env.DB.prepare(`DROP TABLE ${BACKUP_SIGNER_KEY_TABLE}`).run();
-    await env.DB.prepare(`
-      CREATE TABLE IF NOT EXISTS ${BACKUP_SIGNER_KEY_TABLE} (
-        key_id TEXT PRIMARY KEY,
-        public_key TEXT NOT NULL,
-        private_key TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      )
-    `).run();
-  }
-  if (existing) {
+  await ensureSignerTableLayout(env);
+  // Reserve the singleton row first so concurrent first backups converge on
+  // one key: only the request that wins the conditional UPDATE keeps its key.
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO ${BACKUP_SIGNER_KEY_TABLE} (singleton, key_id, public_key, private_key, created_at) VALUES (1, '', '', '', ?)`
+  ).bind(new Date().toISOString()).run();
+  const existing = await env.DB.prepare(
+    `SELECT key_id, public_key, private_key FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
+  ).first<{ key_id: string; public_key: string; private_key: string }>();
+  if (!existing) throw new Error('Backup signer key row is missing after initialization');
+  if (existing.key_id) {
+    const opened = await openSignerPrivateKey(env, existing.private_key);
+    if (opened.needsRewrap) {
+      await env.DB.prepare(
+        `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET private_key = ? WHERE singleton = 1 AND key_id = ?`
+      ).bind(await sealSignerPrivateKey(env, opened.privateKey), existing.key_id).run();
+    }
     return {
       keyId: existing.key_id,
       publicKey: base64UrlToBytes(existing.public_key),
-      privateKey: await openSignerPrivateKey(env.JWT_SECRET, existing.private_key),
+      privateKey: opened.privateKey,
     };
   }
   const signer = await generateBackupSignerKey();
-  await env.DB.prepare(
-    `INSERT INTO ${BACKUP_SIGNER_KEY_TABLE} (key_id, public_key, private_key, created_at) VALUES (?, ?, ?, ?)`
-  ).bind(signer.keyId, bytesToBase64Url(signer.publicKey), await sealSignerPrivateKey(env.JWT_SECRET, signer.privateKey), new Date().toISOString()).run();
+  const update = await env.DB.prepare(
+    `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET key_id = ?, public_key = ?, private_key = ?, created_at = ? WHERE singleton = 1 AND key_id = ''`
+  ).bind(signer.keyId, bytesToBase64Url(signer.publicKey), await sealSignerPrivateKey(env, signer.privateKey), new Date().toISOString()).run();
+  if (Number(update.meta?.changes ?? 0) === 0) {
+    // A concurrent request initialized the key first; use the winner.
+    const winner = await env.DB.prepare(
+      `SELECT key_id, public_key, private_key FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
+    ).first<{ key_id: string; public_key: string; private_key: string }>();
+    if (!winner?.key_id) throw new Error('Backup signer key initialization did not converge');
+    return {
+      keyId: winner.key_id,
+      publicKey: base64UrlToBytes(winner.public_key),
+      privateKey: (await openSignerPrivateKey(env, winner.private_key)).privateKey,
+    };
+  }
   return signer;
 }
 

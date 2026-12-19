@@ -25,7 +25,11 @@ const COSE_XAES_256_GCM = -70010;
 // Bounded so a long-running Worker that rotates many backup public keys cannot
 // accumulate an unbounded number of derived subkeys in memory.
 const MAX_XAES_CMAC_SUBKEY_CACHE = 32;
-const xaesCmacSubkeyCache = new Map<string, Promise<Uint8Array>>();
+interface CachedCmacSubkey {
+  promise: Promise<Uint8Array>;
+  refs: number;
+}
+const xaesCmacSubkeyCache = new Map<string, CachedCmacSubkey>();
 
 function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
   const result = new Uint8Array(a.length + b.length);
@@ -77,34 +81,67 @@ function hexOf(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function getXaesCmacSubkey(key: Uint8Array): Promise<Uint8Array> {
+async function acquireXaesCmacSubkey(key: Uint8Array): Promise<{ subkey: Uint8Array; release: () => void }> {
   const cacheKey = hexOf(key);
-  const cached = xaesCmacSubkeyCache.get(cacheKey);
-  if (cached) return cached;
-  if (xaesCmacSubkeyCache.size >= MAX_XAES_CMAC_SUBKEY_CACHE) {
-    const oldest = xaesCmacSubkeyCache.keys().next().value;
-    if (oldest !== undefined) xaesCmacSubkeyCache.delete(oldest);
+  let entry = xaesCmacSubkeyCache.get(cacheKey);
+  if (!entry) {
+    if (xaesCmacSubkeyCache.size >= MAX_XAES_CMAC_SUBKEY_CACHE) {
+      const oldestKey = xaesCmacSubkeyCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        const oldest = xaesCmacSubkeyCache.get(oldestKey);
+        xaesCmacSubkeyCache.delete(oldestKey);
+        // Zero an idle evicted subkey now; one still in use is zeroed by its
+        // last release() so an active derivation never reads a wiped buffer.
+        if (oldest && oldest.refs === 0) {
+          void oldest.promise.then((subkey) => subkey.fill(0)).catch(() => undefined);
+        }
+      }
+    }
+    const created: CachedCmacSubkey = {
+      promise: encryptAesBlock(key, new Uint8Array(16)).then(shiftAesBlock),
+      refs: 0,
+    };
+    void created.promise.catch(() => {
+      if (xaesCmacSubkeyCache.get(cacheKey) === created) xaesCmacSubkeyCache.delete(cacheKey);
+    });
+    xaesCmacSubkeyCache.set(cacheKey, created);
+    entry = created;
   }
-  const pending = encryptAesBlock(key, new Uint8Array(16)).then(shiftAesBlock).catch((error) => {
-    xaesCmacSubkeyCache.delete(cacheKey);
-    throw error;
-  });
-  xaesCmacSubkeyCache.set(cacheKey, pending);
-  return pending;
+  entry.refs += 1;
+  const owner = entry;
+  const subkey = await owner.promise;
+  let released = false;
+  return {
+    subkey,
+    release: () => {
+      if (released) return;
+      released = true;
+      owner.refs -= 1;
+      if (owner.refs === 0 && xaesCmacSubkeyCache.get(cacheKey) !== owner) subkey.fill(0);
+    },
+  };
 }
 
 // C2SP XAES-256-GCM derives a fresh AES key from the first half of the nonce.
 async function deriveXaesGcmKey(key: Uint8Array, nonce: Uint8Array): Promise<CryptoKey> {
   if (key.length !== 32 || nonce.length !== 24) throw new Error('Invalid XAES-256-GCM key or nonce');
-  const cmacSubkey = await getXaesCmacSubkey(key);
-  const context = nonce.slice(0, 12);
-  const m1 = new Uint8Array([0, 1, 0x58, 0, ...context]);
-  const m2 = new Uint8Array([0, 2, 0x58, 0, ...context]);
-  const derivedKey = concatBytes(
-    await encryptAesBlock(key, xorAesBlocks(m1, cmacSubkey)),
-    await encryptAesBlock(key, xorAesBlocks(m2, cmacSubkey))
-  );
-  return requireWebCrypto().subtle.importKey('raw', toBufferSource(derivedKey), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  const { subkey: cmacSubkey, release } = await acquireXaesCmacSubkey(key);
+  try {
+    const context = nonce.slice(0, 12);
+    const m1 = new Uint8Array([0, 1, 0x58, 0, ...context]);
+    const m2 = new Uint8Array([0, 2, 0x58, 0, ...context]);
+    const derivedKey = concatBytes(
+      await encryptAesBlock(key, xorAesBlocks(m1, cmacSubkey)),
+      await encryptAesBlock(key, xorAesBlocks(m2, cmacSubkey))
+    );
+    try {
+      return await requireWebCrypto().subtle.importKey('raw', toBufferSource(derivedKey), 'AES-GCM', false, ['encrypt', 'decrypt']);
+    } finally {
+      derivedKey.fill(0);
+    }
+  } finally {
+    release();
+  }
 }
 
 /**

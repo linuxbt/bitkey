@@ -32,7 +32,9 @@ test('only the iframe connector drops anti-framing headers', () => {
     assert.match(response.headers.get('Content-Security-Policy') || '', /default-src 'self'/);
     assert.match(response.headers.get('Content-Security-Policy') || '', /script-src 'self'/);
     assert.match(response.headers.get('Content-Security-Policy') || '', /style-src 'self' 'unsafe-inline'/);
-    assert.match(response.headers.get('Content-Security-Policy') || '', /connect-src 'self' ws: wss:/);
+  // Same-origin WebSocket only: bare ws:/wss: would allow every host.
+  assert.match(response.headers.get('Content-Security-Policy') || '', /connect-src 'self' https:\/\/api\.pwnedpasswords\.com/);
+  assert.doesNotMatch(response.headers.get('Content-Security-Policy') || '', /ws: wss:/);
     assert.match(response.headers.get('Content-Security-Policy') || '', /object-src 'none'/);
     assert.match(response.headers.get('Content-Security-Policy') || '', /base-uri 'none'/);
     assert.match(response.headers.get('Content-Security-Policy') || '', /form-action 'none'/);

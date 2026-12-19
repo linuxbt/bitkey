@@ -267,6 +267,8 @@ FROM sends WHERE password_hash = '$invalid$';
 2. 部署后由管理员打开备份设置，触发旧配置迁移。用下方只读查询确认已有配置返回 `3` 和 `1`，再测试备份与恢复。没有保存过配置时不返回记录。若配置无法解密，请先检查原密钥或通过管理员恢复，恢复后需重新启用计划。
 3. 确认迁移和恢复验证成功后，才可单独轮换 `JWT_SECRET`。妥善保管独立的配置密钥。旧 JWT 缺少新声明，客户端需刷新或重新登录，临时上传和下载链接需要重新生成。
 
+备份恢复口令至少 16 位，且必须同时包含大写字母、小写字母、数字和特殊字符。恢复 V4 备份时还需要离线保存的备份签名公钥（`backup-signer-public.json`），详见[新手部署教程](./Bitkey-新手部署教程.md)的“从远程备份还原（本地解密）”一节。
+
 ```sql
 SELECT json_extract(value, '$.version') AS settings_version,
        length(json_extract(value, '$.runtime.ciphertext')) > 0 AS has_runtime

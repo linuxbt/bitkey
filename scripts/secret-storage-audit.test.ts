@@ -64,16 +64,44 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
   const env = { DB: db, ACCOUNT_ENCRYPTION_KEY: key, JWT_SECRET: '[REDACTED:secret]' } as Env;
   const signerKey = await ensureBackupSignerKey(env);
   const signerRow = sqlite.prepare('SELECT private_key FROM backup_signer_key').get() as { private_key: string };
-  assert.match(signerRow.private_key, /^aesgcm:v1:/);
+  assert.match(signerRow.private_key, /^aesgcm:v2:/);
   assert.ok(!signerRow.private_key.includes(signerKey.privateKey.toString()));
   assert.deepEqual((await ensureBackupSignerKey(env)).privateKey, signerKey.privateKey);
-  await assert.rejects(ensureBackupSignerKey({ ...env, JWT_SECRET: '[REDACTED:secret]' + 'x' }), /./);
+  // Rotating JWT_SECRET must not break the signer key: the v2 seal derives
+  // from the stable account encryption key instead.
+  assert.deepEqual(
+    (await ensureBackupSignerKey({ ...env, JWT_SECRET: '[REDACTED:secret]' + 'x' })).privateKey,
+    signerKey.privateKey,
+  );
+  // Losing the account encryption key fails closed.
+  await assert.rejects(ensureBackupSignerKey({ ...env, ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64') }), /./);
   // A legacy plaintext private key must be rejected after the algorithm
   // switch: only sealed envelopes are accepted now.
   const sealedValue = signerRow.private_key;
   sqlite.prepare('UPDATE backup_signer_key SET private_key = ?').run(Buffer.from(signerKey.privateKey).toString('base64'));
   await assert.rejects(ensureBackupSignerKey(env), /./);
   sqlite.prepare('UPDATE backup_signer_key SET private_key = ?').run(sealedValue);
+  // A v1 seal (JWT_SECRET-derived) is opened once and rewrapped to v2.
+  const v1Material = await crypto.subtle.importKey('raw', new TextEncoder().encode('[REDACTED:secret]'), 'HKDF', false, ['deriveKey']);
+  const v1Key = await crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt: new TextEncoder().encode('bitkey.backup-signer.private-key.v1'), info: new TextEncoder().encode('aes-256-gcm') },
+    v1Material,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt'],
+  );
+  const v1Iv = crypto.getRandomValues(new Uint8Array(12));
+  const v1Ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: v1Iv }, v1Key, signerKey.privateKey);
+  sqlite.prepare('UPDATE backup_signer_key SET private_key = ?').run(
+    'aesgcm:v1:' + bytesToBase64Url(v1Iv) + '.' + bytesToBase64Url(new Uint8Array(v1Ciphertext)),
+  );
+  assert.deepEqual((await ensureBackupSignerKey(env)).privateKey, signerKey.privateKey);
+  assert.match((sqlite.prepare('SELECT private_key FROM backup_signer_key').get() as { private_key: string }).private_key, /^aesgcm:v2:/);
+  // Concurrent first initialization converges on exactly one key and one row.
+  sqlite.prepare("UPDATE backup_signer_key SET key_id = '', public_key = '', private_key = ''").run();
+  const concurrent = await Promise.all([ensureBackupSignerKey(env), ensureBackupSignerKey(env), ensureBackupSignerKey(env)]);
+  assert.equal(new Set(concurrent.map((entry) => bytesToBase64Url(entry.publicKey))).size, 1);
+  assert.equal((sqlite.prepare('SELECT COUNT(*) AS n FROM backup_signer_key').get() as { n: number }).n, 1);
   const { publicKey, privateKey } = await generateKeyPair();
   await registerBackupPublicKey(env, (await exportPublicKey({ publicKey })).json, 'owner');
   const storage = new StorageService(db, key);
