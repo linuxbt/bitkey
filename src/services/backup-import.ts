@@ -10,6 +10,7 @@ import {
 } from './backup-archive';
 import { sealAccountSecret } from './account-secret-crypto';
 import { createPasswordVerifier, isLegacyClientHash } from './password-verifier';
+import { assertPlaintextRestoreSignature } from './backup-v4';
 
 // CONTRACT:
 // Restore is intentionally whitelist-based. Old backups may contain retired
@@ -95,6 +96,18 @@ async function getTableCreateSql(db: D1Database, table: BackupTableName): Promis
   return sql;
 }
 
+// Live tables may have been upgraded with ALTER TABLE ADD COLUMN, so their
+// actual column set can differ from the CREATE TABLE text in sqlite_master.
+// Enumerate real columns instead of relying on positional SELECT * copies.
+async function getTableColumnNames(db: D1Database, table: BackupTableName): Promise<string[]> {
+  const response = await db.prepare(`PRAGMA table_info("${table}")`).all<{ name: string }>();
+  const columns = (response.results || []).map((row) => String(row.name || '')).filter(Boolean);
+  if (!columns.length) {
+    throw new Error(`Restore shadow schema is missing column information for ${table}`);
+  }
+  return columns;
+}
+
 // Static patterns per allowlisted table keep regex sources literal, so no
 // runtime string (and therefore no user input) ever becomes a regex.
 const CREATE_TABLE_PATTERNS = Object.fromEntries(
@@ -166,7 +179,11 @@ async function swapShadowTablesIntoPlace(db: D1Database): Promise<void> {
     statements.push(sql);
   }
   for (const table of BACKUP_TABLES) {
-    statements.push(db.prepare(`INSERT INTO ${table} SELECT * FROM ${shadowTableName(table)}`));
+    const columns = await getTableColumnNames(db, table);
+    const columnList = columns.map((column) => `"${column}"`).join(', ');
+    statements.push(
+      db.prepare(`INSERT INTO ${table} (${columnList}) SELECT ${columnList} FROM ${shadowTableName(table)}`)
+    );
   }
   await db.batch(statements);
 }
@@ -749,6 +766,7 @@ export async function importBackupArchiveBytes(
 ): Promise<BackupImportExecutionResult> {
   const parsed = await parseBackupArchive(archiveBytes, env);
   validateBackupPayloadContents(parsed.payload, parsed.files);
+  await assertPlaintextRestoreSignature(env, parsed.files);
   const prepared = prepareImportPayloadForTarget(env, parsed.payload, parsed.files);
 
   try {
@@ -891,6 +909,7 @@ export async function importRemoteBackupArchiveBytes(
   const parsed = await parseBackupArchive(archiveBytes, env, { allowExternalAttachmentBlobs: true });
   const preparedRemote = await prepareRemoteAttachmentPayload(env, parsed.payload, parsed.files, source);
   validateBackupPayloadContents(preparedRemote.payload, parsed.files, { allowExternalAttachmentBlobs: true });
+  await assertPlaintextRestoreSignature(env, parsed.files);
 
   try {
     await ensureImportTargetIsFresh(env.DB);
