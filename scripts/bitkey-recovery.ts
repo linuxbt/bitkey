@@ -11,7 +11,7 @@
  *   npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\backup.zip --recovery-file .\backup-private.bitkey --out-dir .\restored
  */
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { unzipSync, zipSync } from 'fflate';
 import {
@@ -131,6 +131,37 @@ const CLI_MAX_BACKUP_DB_ENC_BYTES = 32 * 1024 * 1024 + 28;
 const MAX_LOCAL_BACKUP_BYTES = 256 * 1024 * 1024;
 /** A pinned signer key is a small JSON document. */
 const MAX_LOCAL_SIGNER_KEY_BYTES = 16 * 1024;
+/** The recovery file is a small JSON envelope. */
+const MAX_LOCAL_RECOVERY_FILE_BYTES = 64 * 1024;
+
+// Open once, then check size and read through the same file descriptor: a
+// path-based stat followed by a path-based read is a TOCTOU race where the
+// file can be swapped in between.
+function readBoundedFile(filePath: string, maxBytes: number): Buffer {
+  const fd = openSync(filePath, 'r');
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error(`Not a regular file: ${filePath}`);
+    if (stat.size > maxBytes) {
+      throw new Error(`File is too large (${stat.size} bytes); the limit is ${maxBytes} bytes`);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    while (true) {
+      const chunk = Buffer.alloc(Math.min(1024 * 1024, maxBytes + 1 - total));
+      const read = readSync(fd, chunk, 0, chunk.length, null);
+      if (read === 0) break;
+      total += read;
+      if (total > maxBytes) {
+        throw new Error(`File grew beyond the limit while reading (${maxBytes} bytes): ${filePath}`);
+      }
+      chunks.push(chunk.subarray(0, read));
+    }
+    return Buffer.concat(chunks);
+  } finally {
+    closeSync(fd);
+  }
+}
 
 function assertBackupArchiveBounds(files: Record<string, Uint8Array>): void {
   const names = Object.keys(files);
@@ -418,19 +449,18 @@ async function main(): Promise<void> {
     if (!backupPath || !recoveryPath || !outDir) throw new Error('--backup-file, --recovery-file and --out-dir are required');
     const signerKeyPath = options.get('signer-key');
     const passphrase = await readHidden('Recovery passphrase (hidden): ');
-    // Check sizes before reading: a huge file must not be buffered in memory.
-    const backupSize = statSync(backupPath).size;
-    if (backupSize > MAX_LOCAL_BACKUP_BYTES) {
-      throw new Error(`Backup archive is too large (${backupSize} bytes); the local limit is ${MAX_LOCAL_BACKUP_BYTES} bytes`);
-    }
-    if (signerKeyPath && statSync(signerKeyPath).size > MAX_LOCAL_SIGNER_KEY_BYTES) {
-      throw new Error('Signer key file is unexpectedly large');
-    }
+    // Bounded reads: a huge file must not be buffered in memory, and the size
+    // check must apply to the same opened file that is read.
+    const backupBytes = readBoundedFile(backupPath, MAX_LOCAL_BACKUP_BYTES);
+    const recoveryFile = new TextDecoder().decode(readBoundedFile(recoveryPath, MAX_LOCAL_RECOVERY_FILE_BYTES));
+    const signerKeyJson = signerKeyPath
+      ? new TextDecoder().decode(readBoundedFile(signerKeyPath, MAX_LOCAL_SIGNER_KEY_BYTES))
+      : undefined;
     const result = await decryptBackupArchive({
-      backupFile: readFileSync(backupPath),
-      recoveryFile: readFileSync(recoveryPath, 'utf8'),
+      backupFile: backupBytes,
+      recoveryFile,
       passphrase,
-      signerKeyJson: signerKeyPath ? readFileSync(signerKeyPath, 'utf8') : undefined,
+      signerKeyJson,
     });
     mkdirSync(outDir, { recursive: true });
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
