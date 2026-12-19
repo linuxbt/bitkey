@@ -377,31 +377,63 @@ function parseHttpDate(value: string): string | null {
   return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null;
 }
 
-const XML_ELEMENT_PATTERNS: Record<string, RegExp> = {
-  response: /<(?:[^:>]+:)?response\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?response>/gi,
-  href: /<(?:[^:>]+:)?href\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?href>/gi,
-  resourcetype: /<(?:[^:>]+:)?resourcetype\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?resourcetype>/gi,
-  getcontentlength: /<(?:[^:>]+:)?getcontentlength\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?getcontentlength>/gi,
-  getlastmodified: /<(?:[^:>]+:)?getlastmodified\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?getlastmodified>/gi,
-  commonprefixes: /<(?:[^:>]+:)?CommonPrefixes\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?CommonPrefixes>/gi,
-  prefix: /<(?:[^:>]+:)?Prefix\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?Prefix>/gi,
-  contents: /<(?:[^:>]+:)?Contents\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?Contents>/gi,
-  key: /<(?:[^:>]+:)?Key\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?Key>/gi,
-  size: /<(?:[^:>]+:)?Size\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?Size>/gi,
-  lastmodified: /<(?:[^:>]+:)?LastModified\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?LastModified>/gi,
-  nextcontinuationtoken: /<(?:[^:>]+:)?NextContinuationToken\b[^>]*>([\s\S]*?)<\/(?:[^:>]+:)?NextContinuationToken>/gi,
-};
+const XML_KNOWN_TAGS = new Set([
+  'response',
+  'href',
+  'resourcetype',
+  'getcontentlength',
+  'getlastmodified',
+  'commonprefixes',
+  'prefix',
+  'contents',
+  'key',
+  'size',
+  'lastmodified',
+  'nextcontinuationtoken',
+]);
+// Bounded so a hostile server cannot force unbounded work or memory even
+// though the raw response is already capped.
+const XML_MAX_BLOCKS = 10_000;
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Linear scan: find each opening tag, then the next matching closing tag.
+// No backtracking regex is involved, so unclosed tags cost O(n) each pass.
 function extractXmlBlocks(xml: string, tagName: string): string[] {
-  const pattern = XML_ELEMENT_PATTERNS[tagName.toLowerCase()];
-  return pattern ? Array.from(xml.matchAll(pattern), (match) => match[1]) : [];
+  const tag = tagName.toLowerCase();
+  if (!XML_KNOWN_TAGS.has(tag)) return [];
+  const blocks: string[] = [];
+  const openPattern = new RegExp(`<(?:[^:>\\s]+:)?${escapeRegExp(tag)}(?=[\\s>])`, 'gi');
+  let searchFrom = 0;
+  while (blocks.length < XML_MAX_BLOCKS) {
+    openPattern.lastIndex = searchFrom;
+    const open = openPattern.exec(xml);
+    if (!open) break;
+    const tagEnd = xml.indexOf('>', open.index);
+    if (tagEnd === -1) break;
+    if (xml[tagEnd - 1] === '/') {
+      blocks.push('');
+      searchFrom = tagEnd + 1;
+      continue;
+    }
+    const closePattern = new RegExp(`</(?:[^:>\\s]+:)?${escapeRegExp(tag)}\\s*>`, 'gi');
+    closePattern.lastIndex = tagEnd + 1;
+    const close = closePattern.exec(xml);
+    if (!close) break;
+    blocks.push(xml.slice(tagEnd + 1, close.index));
+    searchFrom = close.index + close[0].length;
+  }
+  return blocks;
 }
 
 function extractXmlFirst(xml: string, tagName: string): string | null {
-  const pattern = XML_ELEMENT_PATTERNS[tagName.toLowerCase()];
-  if (!pattern) return null;
-  for (const match of xml.matchAll(pattern)) {
-    if (match[1]) return decodeXmlText(match[1].trim());
+  const tag = tagName.toLowerCase();
+  if (!XML_KNOWN_TAGS.has(tag)) return null;
+  const blocks = extractXmlBlocks(xml, tagName);
+  for (const block of blocks) {
+    if (block) return decodeXmlText(block.trim());
   }
   return null;
 }
