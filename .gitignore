@@ -72,3 +72,8 @@ opencode.jsonc
 
 # Local restore drill output from the recovery CLI (contains real vault data)
 /restored/
+/recovered/
+/decrypted/
+/restore-drill/
+*.restore.json
+*.backup.zip
