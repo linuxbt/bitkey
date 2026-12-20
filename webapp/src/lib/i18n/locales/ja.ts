@@ -1580,7 +1580,7 @@ const ja: Record<string, string> = {
   "txt_backup_recovery_key_show_once_title": "秘密鍵は一度しか表示されません",
   "txt_backup_recovery_key_show_once_body": "今すぐ秘密鍵ファイルをダウンロードして安全に保管してください。再表示はできません。",
   "txt_backup_recovery_key_private_file": "秘密鍵ファイル",
-  "txt_backup_recovery_key_private_file_help": "このファイルを安全に保管してください。暗号化された ML-KEM-768 秘密鍵が含まれています。",
+  "txt_backup_recovery_key_private_file_help": "このファイルを安全に保管してください。暗号化された ML-KEM 秘密鍵が含まれています。",
   "txt_backup_recovery_key_download_private": "秘密鍵をダウンロード",
   "txt_backup_recovery_key_downloaded_once": "ダウンロード済み。このファイルは再表示されません。",
   "txt_backup_recovery_key_public_key": "公開鍵",

@@ -70,6 +70,9 @@
       },
       "ATTACHMENTS_KV": {
         "description": "Optional KV namespace fallback for attachment/send-file storage"
+      },
+      "BITKEY_PQ_SUITE": {
+        "description": "Optional: maximum (default) = ML-KEM-1024 + ML-DSA-87; balanced = ML-KEM-768 + ML-DSA-44"
       }
     }
   },

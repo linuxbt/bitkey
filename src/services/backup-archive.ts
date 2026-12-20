@@ -673,9 +673,9 @@ export async function buildBackupArchive(
   };
   files['signature.json'] = encoder.encode(JSON.stringify({
     scheme: BACKUP_SIGNATURE_SCHEME,
-    alg: BACKUP_SIGNATURE_ALG,
+    alg: signer.alg,
     signerKeyId: signer.keyId,
-    signature: signBackupDigest(signer.privateKey, signedFields),
+    signature: signBackupDigest(signer.privateKey, signedFields, signer.alg),
     signedFields,
   }, null, BACKUP_JSON_INDENT));
 

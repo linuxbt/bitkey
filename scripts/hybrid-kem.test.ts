@@ -4,12 +4,12 @@ import { generateHybridKeyPair, hybridEncapsulate, hybridDecapsulate } from "../
 import { buildMlkemUserKeyBlob, parseMlkemPasskeyBlob, unlockUserKeyWithMlkem } from "../webapp/src/lib/hybrid-kem-passkey";
 import { bytesToBase64, createXaesKey, encodeXaesKey } from "../webapp/src/lib/crypto";
 
-test("hybrid KEM roundtrip combines ML-KEM-768 and RSA-OAEP-SHA256", async () => {
+test("hybrid KEM roundtrip combines ML-KEM-1024 and RSA-OAEP-SHA256", async () => {
   const pair = await generateHybridKeyPair();
-  assert.equal(pair.mlkemPublicKey.length, 1184);
-  assert.equal(pair.mlkemSecretKey.length, 2400);
+  assert.equal(pair.mlkemPublicKey.length, 1568);
+  assert.equal(pair.mlkemSecretKey.length, 3168);
   const result = await hybridEncapsulate(pair.mlkemPublicKey, pair.rsaPublicKey, "passkey");
-  assert.equal(result.mlkemCiphertext.length, 1088);
+  assert.equal(result.mlkemCiphertext.length, 1568);
   assert.equal(result.sharedSecret.length, 32);
   const recovered = await hybridDecapsulate(
     { mlkemCiphertext: result.mlkemCiphertext, rsaCiphertext: result.rsaCiphertext },
@@ -43,7 +43,8 @@ test("ML-KEM passkey blob roundtrip unlocks the same user key", async () => {
   assert.ok(material.mlkemEncryptedUserKey.startsWith("{"));
   const blob = parseMlkemPasskeyBlob(material.mlkemEncryptedUserKey);
   assert.ok(blob);
-  assert.equal(blob.kem, "ML-KEM-768+RSA-OAEP-SHA256");
+  assert.equal(blob.v, 2);
+  assert.equal(blob.kem, "ML-KEM-1024+RSA-OAEP-SHA256");
 
   const legacyEncryptedPrivateKey = await import("../webapp/src/lib/crypto").then((cryptoModule) =>
     cryptoModule.encryptBw(pair.rsaPrivateKey, prfKey.slice(0, 32), prfKey.slice(32, 48), "pkcs8")

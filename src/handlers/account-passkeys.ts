@@ -142,9 +142,14 @@ function readPrfKeySet(body: Record<string, any>, env: Env) {
         return -1;
       }
     };
-    if (!blob || typeof blob !== 'object' || blob.v !== 1 ||
+    // v1 = ML-KEM-768 hybrid blob, v2 = ML-KEM-1024 hybrid blob. Both are
+    // accepted so credentials created before the parameter upgrade keep
+    // working; the KEM ciphertext length must match the declared version.
+    const mlkemCtBytes = base64Bytes(blob?.mlkemCt);
+    const expectedMlkemCt = blob?.v === 1 ? 1088 : blob?.v === 2 ? 1568 : -1;
+    if (!blob || typeof blob !== 'object' || (blob.v !== 1 && blob.v !== 2) ||
         typeof blob.kem !== 'string' || !blob.kem ||
-        base64Bytes(blob.mlkemCt) !== 1088 ||
+        mlkemCtBytes !== expectedMlkemCt ||
         base64Bytes(blob.rsaCt) !== 256 ||
         typeof blob.userKey !== 'string' || !blob.userKey.startsWith('7.') || !isSerializedEncString(blob.userKey) ||
         typeof blob.userKeyLabel !== 'string' || !blob.userKeyLabel) {

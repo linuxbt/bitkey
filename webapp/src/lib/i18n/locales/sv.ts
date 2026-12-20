@@ -1503,7 +1503,7 @@ Object.assign(sv, { "txt_password_security_show_all": "Show all", "txt_password_
   "txt_backup_recovery_key_show_once_title": "Den privata nyckeln visas endast en gång",
   "txt_backup_recovery_key_show_once_body": "Ladda ner filen med den privata nyckeln nu och förvara den säkert. Den kan inte visas igen.",
   "txt_backup_recovery_key_private_file": "Fil med privat nyckel",
-  "txt_backup_recovery_key_private_file_help": "Förvara denna fil säkert. Den innehåller den krypterade privata ML-KEM-768-nyckeln.",
+  "txt_backup_recovery_key_private_file_help": "Förvara denna fil säkert. Den innehåller den krypterade privata ML-KEM-nyckeln.",
   "txt_backup_recovery_key_download_private": "Ladda ner privat nyckel",
   "txt_backup_recovery_key_downloaded_once": "Nedladdad. Denna fil visas inte igen.",
   "txt_backup_recovery_key_public_key": "Publik nyckel",

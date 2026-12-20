@@ -1580,7 +1580,7 @@ const zhTW: Record<string, string> = {
   "txt_backup_recovery_key_show_once_title": "私鑰只顯示一次",
   "txt_backup_recovery_key_show_once_body": "請立即下載私鑰檔案並妥善保存，之後將無法再次顯示。",
   "txt_backup_recovery_key_private_file": "私鑰檔案",
-  "txt_backup_recovery_key_private_file_help": "請安全保存此檔案，其中包含經過加密的 ML-KEM-768 私鑰。",
+  "txt_backup_recovery_key_private_file_help": "請安全保存此檔案，其中包含經過加密的 ML-KEM 私鑰。",
   "txt_backup_recovery_key_download_private": "下載私鑰",
   "txt_backup_recovery_key_downloaded_once": "已下載。該檔案不會再顯示。",
   "txt_backup_recovery_key_public_key": "公鑰",

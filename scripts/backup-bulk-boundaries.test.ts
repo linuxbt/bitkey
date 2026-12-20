@@ -13,7 +13,7 @@ import { parseBulkIds } from '../src/utils/bulk-ids';
 import { registerBackupPublicKey } from '../src/services/backup-v4';
 import { generateKeyPair, exportPublicKey, decryptBackup } from '../src/crypto/backup-v4/index.js';
 import { putBlobObject } from '../src/services/blob-store';
-import { verifyBackupSignature, buildAttachmentsDigestInput } from '../src/crypto/backup-signing';
+import { verifyBackupSignature, buildAttachmentsDigestInput, resolveSignatureDsa } from '../src/crypto/backup-signing';
 import { createHash } from 'node:crypto';
 import { LIMITS } from '../src/config/limits';
 import * as handlers from '../src/handlers/ciphers';
@@ -57,7 +57,7 @@ async function fixture(ctx: test.TestContext) {
     put: async (key: string, value: Uint8Array) => { blobs.set(key, new Uint8Array(value)); },
     delete: async (key: string) => { blobs.delete(key); },
   } as unknown as KVNamespace;
-  const { publicKey, privateKey } = await generateKeyPair();
+  const { publicKey, privateKey } = await generateKeyPair('ML-KEM-1024');
   await registerBackupPublicKey(env, (await exportPublicKey({ publicKey })).json, 'admin');
   return { sqlite, env, storage: new StorageService(db), publicKey, privateKey, blobs };
 }
@@ -280,7 +280,7 @@ test('attachment export embeds blobs before signing so the signature matches the
         .filter(([name]) => name.startsWith('attachments/'))
         .map(([name, bytes]) => ({ name, sha256Hex: sha256Hex(bytes) })),
     ))),
-  });
+  }, resolveSignatureDsa(signature.alg));
   assert.equal(verified, true, 'signature must cover the embedded attachment bytes');
 });
 test('bulk IDs enforce raw count, type and length before storage work in every cipher/folder route', async () => {

@@ -2,7 +2,7 @@
  * Bitkey Backup V4 - Main entry point
  * High-level operations for backup encryption (Worker) and recovery (Browser/CLI)
  */
-import { BACKUP_V4 } from './suite.js';
+import { BACKUP_KEM_PARAMS, BACKUP_V4, backupKemFromEnv, normalizeBackupKem, type BackupKemId } from './suite.js';
 import {
   generateKeyPair,
   getPublicKey,
@@ -11,7 +11,7 @@ import {
   computeKeyId,
   validatePublicKey,
   validatePrivateKey,
-} from './mlkem768.js';
+} from './mlkem.js';
 import {
   computeHeaderBinding,
   extractPrk,
@@ -28,7 +28,8 @@ import {
   type RecoveryFile,
 } from './private-key-file.js';
 import {
-  V4_SUITE_ID,
+  kemFromSuiteId,
+  suiteIdFor,
   type V4Header,
   type V4Manifest,
   type V4EncryptedBlob,
@@ -42,19 +43,21 @@ import {
 } from './container.js';
 import { bytesToBase64Url, base64UrlToBytes } from './base64.js';
 
-export { BACKUP_V4 } from './suite.js';
+export { BACKUP_KEM_PARAMS, BACKUP_V4, backupKemFromEnv, backupSuiteFor, normalizeBackupKem, type BackupKemId } from './suite.js';
 export {
+  computeKeyId,
+  decapsulate,
+  encapsulate,
   generateKeyPair,
   getPublicKey,
-  encapsulate,
-  decapsulate,
-  computeKeyId,
+  kemFor,
+  validateCiphertext,
   validatePublicKey,
   validatePrivateKey,
   validateSharedSecret,
   type MlkemKeyPair,
   type MlkemEncapsulation,
-} from './mlkem768.js';
+} from './mlkem.js';
 export {
   computeHeaderBinding,
   extractPrk,
@@ -85,6 +88,9 @@ export {
   V4_MAGIC_LENGTH,
   V4_HEADER_LENGTH,
   V4_SUITE_ID,
+  headerLengthFor,
+  kemFromSuiteId,
+  suiteIdFor,
   type V4Header,
   type V4Manifest,
   type V4EncryptedBlob,
@@ -115,12 +121,13 @@ function buildHeaderFor(
   keyId: string,
   kemCiphertext: Uint8Array,
   chunkSize: number,
-  chunkCount: number
+  chunkCount: number,
+  kem: BackupKemId
 ): V4Header {
   return {
     magic: new TextEncoder().encode('BITKEYBKUP'),
     formatVersion: BACKUP_V4.formatVersion,
-    suiteId: V4_SUITE_ID,
+    suiteId: suiteIdFor(kem),
     keyId,
     backupId: getGlobalCrypto().getRandomValues(new Uint8Array(BACKUP_V4.backupIdBytes)),
     kdfSalt: getGlobalCrypto().getRandomValues(new Uint8Array(BACKUP_V4.kdfSaltBytes)),
@@ -137,13 +144,29 @@ function buildHeaderFor(
  * Returns a fully serialized V4 container.
  */
 export interface BackupEncryptOptions {
-  publicKey: Uint8Array; // 1184-byte ML-KEM-768 public key
+  publicKey: Uint8Array; // ML-KEM public key (1568 bytes for 1024, 1184 for 768)
   manifest: Omit<V4Manifest, 'formatVersion' | 'suiteId' | 'keyId' | 'backupId'>;
   chunks: Uint8Array[]; // plaintext chunks to encrypt
+  /** KEM suite to encapsulate with. Defaults to the key's suite (or the deployment default). */
+  kem?: BackupKemId;
 }
 
 export async function encryptBackup(options: BackupEncryptOptions): Promise<Uint8Array> {
-  if (!validatePublicKey(options.publicKey)) throw new Error('Invalid public key for backup encryption');
+  let kem = options.kem;
+  if (!kem) {
+    // A key id is a SHA-256 fingerprint and cannot reveal the suite, so when the
+    // caller did not pin one (e.g. a key registered before ML-KEM agility was
+    // available) try the deployment default and let the public key size check
+    // fall through to the other known suite.
+    for (const candidate of ['ML-KEM-1024', 'ML-KEM-768']) {
+      if (validatePublicKey(candidate as BackupKemId, options.publicKey)) {
+        kem = candidate as BackupKemId;
+        break;
+      }
+    }
+  }
+  if (!kem) throw new Error('Invalid public key for backup encryption');
+  if (!validatePublicKey(kem, options.publicKey)) throw new Error('Invalid public key for backup encryption');
   if (options.chunks.length === 0) throw new Error('Backup requires at least one chunk');
   if (options.chunks.length > BACKUP_V4.maxChunkCount) throw new Error('Too many backup chunks');
   const chunkSize = BACKUP_V4.defaultChunkSize;
@@ -152,11 +175,11 @@ export async function encryptBackup(options: BackupEncryptOptions): Promise<Uint
   }
 
   // 1. KEM encapsulation
-  const { ciphertext: kemCiphertext, sharedSecret } = await encapsulate(options.publicKey);
+  const { ciphertext: kemCiphertext, sharedSecret } = await encapsulate(kem, options.publicKey);
 
   // 2. Header + key derivation
   const keyId = await computeKeyId(options.publicKey);
-  const header = buildHeaderFor(keyId, kemCiphertext, chunkSize, options.chunks.length);
+  const header = buildHeaderFor(keyId, kemCiphertext, chunkSize, options.chunks.length, kem);
   const manifest: V4Manifest = {
     ...options.manifest,
     formatVersion: header.formatVersion,
@@ -203,7 +226,7 @@ export async function encryptBackup(options: BackupEncryptOptions): Promise<Uint
  * Uses the local ML-KEM-768 private key (from the recovery file) to decrypt a V4 container.
  */
 export interface BackupDecryptOptions {
-  privateKey: Uint8Array; // 2400-byte ML-KEM-768 decapsulation key
+  privateKey: Uint8Array; // ML-KEM decapsulation key (3168 bytes for 1024, 2400 for 768)
   container: Uint8Array; // serialized V4 container
   onProgress?: (stage: 'manifest' | 'chunks', current: number, total: number) => void;
 }
@@ -214,12 +237,13 @@ export interface BackupDecryptResult {
 }
 
 export async function decryptBackup(options: BackupDecryptOptions): Promise<BackupDecryptResult> {
-  if (!validatePrivateKey(options.privateKey)) throw new Error('Invalid private key for backup decryption');
   const decoded = decodeContainer(options.container);
   const { header } = decoded;
+  const kem = kemFromSuiteId(header.suiteId);
+  if (!kem || !validatePrivateKey(kem, options.privateKey)) throw new Error('Invalid private key for backup decryption');
 
   // 1. KEM decapsulation
-  const sharedSecret = await decapsulate(header.kemCiphertext, options.privateKey);
+  const sharedSecret = await decapsulate(kem, header.kemCiphertext, options.privateKey);
 
   // 2. HKDF key derivation
   const headerBinding = await computeHeaderBinding({
@@ -278,9 +302,10 @@ export interface GenerateRecoveryResult {
 }
 
 export async function generateRecoveryKey(options: GenerateRecoveryOptions): Promise<GenerateRecoveryResult> {
-  const { publicKey, privateKey } = await generateKeyPair();
+  const kem = backupKemFromEnv((globalThis as { env?: { BITKEY_PQ_SUITE?: string; BITKEY_PQ_KEM?: string } }).env);
+  const { publicKey, privateKey } = await generateKeyPair(kem);
   const keyId = await computeKeyId(publicKey);
-  const recoveryFile = await encryptPrivateKeyFile(privateKey, options.passphrase);
+  const recoveryFile = await encryptPrivateKeyFile(privateKey, options.passphrase, kem);
   return { publicKey, privateKey, recoveryFile, keyId };
 }
 
@@ -300,7 +325,9 @@ export interface VerifyRecoveryResult {
 
 export async function verifyRecoveryFile(options: VerifyRecoveryOptions): Promise<VerifyRecoveryResult> {
   const privateKey = await decryptPrivateKeyFile(options.recoveryFile, options.passphrase);
-  const publicKey = await getPublicKey(privateKey);
+  // decryptPrivateKeyFile reads the KEM from the recovery file header.
+  const kem = normalizeBackupKem(options.recoveryFile.header.kem) ?? BACKUP_V4.kem;
+  const publicKey = await getPublicKey(kem, privateKey);
   const keyId = await computeKeyId(publicKey);
   return { privateKey, publicKey, keyId };
 }
@@ -309,7 +336,7 @@ export async function verifyRecoveryFile(options: VerifyRecoveryOptions): Promis
  * Create a public key export file (backup-public.json).
  */
 export interface ExportPublicKeyOptions {
-  publicKey: Uint8Array;
+  publicKey: Uint8Array; // ML-KEM public key
 }
 
 export interface ExportPublicKeyResult {
@@ -317,16 +344,18 @@ export interface ExportPublicKeyResult {
   keyId: string;
 }
 
-export async function exportPublicKey(options: ExportPublicKeyOptions): Promise<ExportPublicKeyResult> {
-  if (!validatePublicKey(options.publicKey)) {
+export async function exportPublicKey(options: ExportPublicKeyOptions & { kem?: BackupKemId }): Promise<ExportPublicKeyResult> {
+  const kem = options.kem ?? BACKUP_V4.kem;
+  const params = BACKUP_KEM_PARAMS[kem];
+  if (!validatePublicKey(kem, options.publicKey)) {
     throw new Error('Invalid public key for export');
   }
   const keyId = await computeKeyId(options.publicKey);
   const output = {
     format: 'bitkey-backup-public',
     formatVersion: BACKUP_V4.formatVersion,
-    kem: BACKUP_V4.kem,
-    publicKeyEncoding: 'FIPS203-ML-KEM-768-ek',
+    kem,
+    publicKeyEncoding: params.publicKeyEncoding,
     publicKey: bytesToBase64Url(options.publicKey),
     keyId,
   };
@@ -339,6 +368,7 @@ export async function exportPublicKey(options: ExportPublicKeyOptions): Promise<
 export interface ImportPublicKeyResult {
   publicKey: Uint8Array;
   keyId: string;
+  kem: BackupKemId;
 }
 
 export async function importPublicKey(json: string): Promise<ImportPublicKeyResult> {
@@ -353,15 +383,16 @@ export async function importPublicKey(json: string): Promise<ImportPublicKeyResu
   const record = parsed as Record<string, unknown>;
   if (record.format !== 'bitkey-backup-public') throw new Error('Invalid public key format');
   if (record.formatVersion !== BACKUP_V4.formatVersion) throw new Error('Unsupported format version');
-  if (record.kem !== BACKUP_V4.kem) throw new Error('Unsupported KEM');
-  if (record.publicKeyEncoding !== 'FIPS203-ML-KEM-768-ek') throw new Error('Unsupported encoding');
+  const kem = normalizeBackupKem(record.kem);
+  if (!kem) throw new Error('Unsupported KEM');
+  if (record.publicKeyEncoding !== BACKUP_KEM_PARAMS[kem].publicKeyEncoding) throw new Error('Unsupported encoding');
   if (typeof record.publicKey !== 'string' || typeof record.keyId !== 'string') throw new Error('Invalid public key fields');
 
   const publicKey = base64UrlToBytes(record.publicKey);
-  if (!validatePublicKey(publicKey)) throw new Error('Invalid public key length');
+  if (!validatePublicKey(kem, publicKey)) throw new Error('Invalid public key length');
 
   const keyId = await computeKeyId(publicKey);
   if (keyId !== record.keyId) throw new Error('Public key fingerprint mismatch');
 
-  return { publicKey, keyId };
+  return { publicKey, keyId, kem };
 }

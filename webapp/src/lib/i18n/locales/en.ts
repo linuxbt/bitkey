@@ -1583,7 +1583,7 @@ Object.assign(en, {
   "txt_backup_recovery_key_show_once_title": "Private key shown only once",
   "txt_backup_recovery_key_show_once_body": "Download the private key file now and store it safely. It cannot be shown again.",
   "txt_backup_recovery_key_private_file": "Private Key File",
-  "txt_backup_recovery_key_private_file_help": "Save this file securely. It contains the encrypted ML-KEM-768 private key.",
+  "txt_backup_recovery_key_private_file_help": "Save this file securely. It contains the encrypted ML-KEM private key.",
   "txt_backup_recovery_key_download_private": "Download Private Key",
   "txt_backup_recovery_key_downloaded_once": "Downloaded. This file will not be shown again.",
   "txt_backup_recovery_key_public_key": "Public Key",

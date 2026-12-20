@@ -11,12 +11,18 @@ import {
   generateBackupSignerKey,
   buildAttachmentsDigestInput,
   verifyBackupSignature,
+  backupDsaFromEnv,
+  normalizeBackupDsa,
+  resolveSignatureDsa,
+  BACKUP_DSA_PARAMS,
   BACKUP_SIGNATURE_SCHEME,
+  type BackupDsaAlg,
   type BackupSignature,
   type BackupSignerKey,
 } from '../crypto/backup-signing.js';
 import {
   BACKUP_V4,
+  backupKemFromEnv,
   encryptBackup,
   decryptBackup,
   generateRecoveryKey,
@@ -31,7 +37,9 @@ import {
   type VerifyRecoveryResult,
   type ImportPublicKeyResult,
   type ExportPublicKeyResult,
+  type BackupKemId,
 } from '../crypto/backup-v4/index.js';
+import { normalizeBackupKem } from '../crypto/backup-v4/suite.js';
 import { base64UrlToBytes, bytesToBase64Url } from '../crypto/backup-v4/base64.js';
 import { writeAuditEvent } from './audit-events';
 
@@ -115,7 +123,7 @@ export async function registerBackupPublicKey(
   userId: string
 ): Promise<ImportPublicKeyResult> {
   await ensureBackupPublicKeysTable(env);
-  const { publicKey, keyId } = await importPublicKey(publicKeyJson);
+  const { publicKey, keyId, kem } = await importPublicKey(publicKeyJson);
 
   const existing = await env.DB.prepare(
     `SELECT key_id FROM ${BACKUP_PUBLIC_KEY_TABLE} WHERE key_id = ?`
@@ -134,7 +142,7 @@ export async function registerBackupPublicKey(
     await env.DB.prepare(
       `INSERT INTO ${BACKUP_PUBLIC_KEY_TABLE} (key_id, kem, public_key, format_version, status, created_at, updated_at)
        VALUES (?, ?, ?, ?, 'active', ?, ?)`
-    ).bind(keyId, BACKUP_V4.kem, bytesToBase64Url(publicKey), BACKUP_V4.formatVersion, now, now).run();
+    ).bind(keyId, kem, bytesToBase64Url(publicKey), BACKUP_V4.formatVersion, now, now).run();
   } catch (error) {
     // The partial unique index rejects a concurrent second active insert. Surface
     // it with the same clean error the pre-check above produces.
@@ -151,10 +159,10 @@ export async function registerBackupPublicKey(
     level: 'security',
     targetType: 'backup_public_key',
     targetId: keyId,
-    metadata: { keyId, kem: BACKUP_V4.kem, publicKeyBytes: publicKey.length },
+    metadata: { keyId, kem, publicKeyBytes: publicKey.length },
   });
 
-  return { publicKey, keyId };
+  return { publicKey, keyId, kem };
 }
 
 /**
@@ -292,10 +300,24 @@ function createSignerTableSql(table: string): string {
   return `CREATE TABLE IF NOT EXISTS ${table} (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     key_id TEXT NOT NULL,
+    alg TEXT NOT NULL DEFAULT '',
     public_key TEXT NOT NULL,
     private_key TEXT NOT NULL,
     created_at TEXT NOT NULL
   )`;
+}
+
+/** Infer the signer algorithm from a stored public key length. */
+function dsaForPublicKeyLength(length: number): BackupDsaAlg | null {
+  for (const [alg, params] of Object.entries(BACKUP_DSA_PARAMS) as Array<[BackupDsaAlg, { publicKeyBytes: number }]>) {
+    if (params.publicKeyBytes === length) return alg;
+  }
+  return null;
+}
+
+/** Use the stored algorithm when it is valid, else infer it from the key size. */
+function resolveStoredDsa(stored: unknown, publicKeyBytes: number): BackupDsaAlg {
+  return normalizeBackupDsa(stored) ?? dsaForPublicKeyLength(publicKeyBytes) ?? 'ML-DSA-44';
 }
 
 /**
@@ -319,7 +341,13 @@ async function ensureSignerTableLayout(env: Env): Promise<void> {
     return;
   }
   const normalized = sql.replace(/\s+/g, ' ').toLowerCase();
-  if (normalized.includes('singleton')) return;
+  if (normalized.includes('singleton')) {
+    // Additive migration for deployments created before algorithm agility.
+    if (!normalized.includes('alg')) {
+      await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE} ADD COLUMN alg TEXT NOT NULL DEFAULT ''`).run();
+    }
+    return;
+  }
 
   const isLegacyEcdsa = normalized.includes('public_jwk') || normalized.includes('private_jwk');
   const isMlDsaUnsigned = normalized.includes('public_key') && normalized.includes('private_key');
@@ -332,8 +360,8 @@ async function ensureSignerTableLayout(env: Env): Promise<void> {
     // Copy ML-DSA rows as the singleton. Legacy ECDSA rows are intentionally
     // not copied: they cannot verify ML-DSA-44 signatures.
     await env.DB.prepare(`
-      INSERT OR IGNORE INTO ${BACKUP_SIGNER_KEY_TABLE_V2} (singleton, key_id, public_key, private_key, created_at)
-      SELECT 1, key_id, public_key, private_key, created_at FROM ${BACKUP_SIGNER_KEY_TABLE} LIMIT 1
+      INSERT OR IGNORE INTO ${BACKUP_SIGNER_KEY_TABLE_V2} (singleton, key_id, alg, public_key, private_key, created_at)
+      SELECT 1, key_id, '', public_key, private_key, created_at FROM ${BACKUP_SIGNER_KEY_TABLE} LIMIT 1
     `).run();
   }
   await env.DB.prepare(`DROP TABLE ${BACKUP_SIGNER_KEY_TABLE}`).run();
@@ -345,11 +373,11 @@ export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> 
   // Reserve the singleton row first so concurrent first backups converge on
   // one key: only the request that wins the conditional UPDATE keeps its key.
   await env.DB.prepare(
-    `INSERT OR IGNORE INTO ${BACKUP_SIGNER_KEY_TABLE} (singleton, key_id, public_key, private_key, created_at) VALUES (1, '', '', '', ?)`
+    `INSERT OR IGNORE INTO ${BACKUP_SIGNER_KEY_TABLE} (singleton, key_id, alg, public_key, private_key, created_at) VALUES (1, '', '', '', '', ?)`
   ).bind(new Date().toISOString()).run();
   const existing = await env.DB.prepare(
-    `SELECT key_id, public_key, private_key FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
-  ).first<{ key_id: string; public_key: string; private_key: string }>();
+    `SELECT key_id, alg, public_key, private_key FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
+  ).first<{ key_id: string; alg: string; public_key: string; private_key: string }>();
   if (!existing) throw new Error('Backup signer key row is missing after initialization');
   if (existing.key_id) {
     const opened = await openSignerPrivateKey(env, existing.private_key);
@@ -358,25 +386,33 @@ export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> 
         `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET private_key = ? WHERE singleton = 1 AND key_id = ?`
       ).bind(await sealSignerPrivateKey(env, opened.privateKey), existing.key_id).run();
     }
+    const publicKey = base64UrlToBytes(existing.public_key);
+    const alg = resolveStoredDsa(existing.alg, publicKey.byteLength);
     return {
       keyId: existing.key_id,
-      publicKey: base64UrlToBytes(existing.public_key),
+      alg,
+      publicKey,
       privateKey: opened.privateKey,
     };
   }
-  const signer = await generateBackupSignerKey();
+  const signer = await generateBackupSignerKey(backupDsaFromEnv({
+    BITKEY_PQ_SUITE: (env as Env & { BITKEY_PQ_SUITE?: string }).BITKEY_PQ_SUITE,
+    BITKEY_PQ_SIGNATURE: (env as Env & { BITKEY_PQ_SIGNATURE?: string }).BITKEY_PQ_SIGNATURE,
+  }));
   const update = await env.DB.prepare(
-    `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET key_id = ?, public_key = ?, private_key = ?, created_at = ? WHERE singleton = 1 AND key_id = ''`
-  ).bind(signer.keyId, bytesToBase64Url(signer.publicKey), await sealSignerPrivateKey(env, signer.privateKey), new Date().toISOString()).run();
+    `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET key_id = ?, alg = ?, public_key = ?, private_key = ?, created_at = ? WHERE singleton = 1 AND key_id = ''`
+  ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), await sealSignerPrivateKey(env, signer.privateKey), new Date().toISOString()).run();
   if (Number(update.meta?.changes ?? 0) === 0) {
     // A concurrent request initialized the key first; use the winner.
     const winner = await env.DB.prepare(
-      `SELECT key_id, public_key, private_key FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
-    ).first<{ key_id: string; public_key: string; private_key: string }>();
+      `SELECT key_id, alg, public_key, private_key FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
+    ).first<{ key_id: string; alg: string; public_key: string; private_key: string }>();
     if (!winner?.key_id) throw new Error('Backup signer key initialization did not converge');
+    const winnerPublicKey = base64UrlToBytes(winner.public_key);
     return {
       keyId: winner.key_id,
-      publicKey: base64UrlToBytes(winner.public_key),
+      alg: resolveStoredDsa(winner.alg, winnerPublicKey.byteLength),
+      publicKey: winnerPublicKey,
       privateKey: (await openSignerPrivateKey(env, winner.private_key)).privateKey,
     };
   }
@@ -384,16 +420,15 @@ export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> 
 }
 
 /** Public export only, for the admin to pin locally before restores. */
-export async function getBackupSignerPublicKeyExport(env: Env): Promise<{ keyId: string; publicKey: string }> {
+export async function getBackupSignerPublicKeyExport(env: Env): Promise<{ keyId: string; publicKey: string; alg: BackupDsaAlg }> {
   const signer = await ensureBackupSignerKey(env);
-  return { keyId: signer.keyId, publicKey: bytesToBase64Url(signer.publicKey) };
+  return { keyId: signer.keyId, publicKey: bytesToBase64Url(signer.publicKey), alg: signer.alg };
 }
 
 // Locally pinned signer public keys. A restore must match the instance signer
 // AND every pinned key, so an admin-held offline copy remains an independent
 // check even if the Cloudflare-side signer is later replaced.
 const BACKUP_TRUSTED_SIGNER_KEYS_TABLE = 'backup_trusted_signer_keys';
-const ML_DSA_44_PUBLIC_KEY_BYTES = 1312;
 
 async function ensureTrustedSignerKeysTable(env: Env): Promise<void> {
   await env.DB.prepare(
@@ -438,8 +473,10 @@ export async function addTrustedBackupSignerKey(
   } catch {
     throw new Error('Signer public key is not valid base64url');
   }
-  if (publicKeyBytes.byteLength !== ML_DSA_44_PUBLIC_KEY_BYTES) {
-    throw new Error(`Signer public key must be ${ML_DSA_44_PUBLIC_KEY_BYTES} bytes (ML-DSA-44)`);
+  const dsa = dsaForPublicKeyLength(publicKeyBytes.byteLength);
+  if (!dsa) {
+    const allowed = Object.entries(BACKUP_DSA_PARAMS).map(([alg, p]) => `${alg}=${p.publicKeyBytes}`).join(', ');
+    throw new Error(`Signer public key must be one of: ${allowed} bytes`);
   }
   await ensureTrustedSignerKeysTable(env);
   await env.DB.prepare(
@@ -541,7 +578,7 @@ export async function assertPlaintextRestoreSignature(
     } catch {
       return false;
     }
-    return verifyBackupSignature(publicKeyBytes, signatureBytesValue, signedFields);
+    return verifyBackupSignature(publicKeyBytes, signatureBytesValue, signedFields, resolveSignatureDsa(signature.alg));
   };
 
   const ownSigner = await readExistingSignerPublicKey(env);
@@ -570,7 +607,8 @@ export async function encryptBackupV4Database(
   manifestJson: Uint8Array,
   activeKey: BackupPublicKeyRecord
 ): Promise<Uint8Array> {
-  return encryptBackupV4Payload(dbJson, manifestJson, base64UrlToBytes(activeKey.publicKey));
+  const kem = normalizeBackupKem(activeKey.kem) ?? undefined;
+  return encryptBackupV4Payload(dbJson, manifestJson, base64UrlToBytes(activeKey.publicKey), kem);
 }
 
 /**
@@ -580,7 +618,8 @@ export async function encryptBackupV4Database(
 export async function encryptBackupV4Payload(
   dbJson: Uint8Array,
   manifestJson: Uint8Array,
-  publicKey: Uint8Array
+  publicKey: Uint8Array,
+  kem?: BackupKemId
 ): Promise<Uint8Array> {
   if (manifestJson.length > MAX_MANIFEST_JSON_BYTES) throw new Error('Backup manifest is too large');
   let archiveManifest: Record<string, unknown>;
@@ -614,7 +653,7 @@ export async function encryptBackupV4Payload(
     chunks: { count: chunks.length, size: chunkSize, hashes },
     archiveManifestHash: await sha256Hex(manifestJson),
   };
-  return encryptBackup({ publicKey, manifest, chunks });
+  return encryptBackup({ publicKey, manifest, chunks, kem });
 }
 
 /**

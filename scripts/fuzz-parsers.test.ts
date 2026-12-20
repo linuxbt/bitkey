@@ -50,7 +50,7 @@ async function backupEnv(ctx: test.TestContext, seedRows: (sqlite: DatabaseSync)
   await ensureStorageSchema(db);
   seedRows(sqlite);
   const env = { DB: db, ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 5).toString('base64') } as unknown as Env;
-  const { publicKey, privateKey } = await generateKeyPair();
+  const { publicKey, privateKey } = await generateKeyPair('ML-KEM-1024');
   const exported = await exportPublicKey({ publicKey });
   await registerBackupPublicKey(env, exported.json, 'u0');
   return { env, privateKey };

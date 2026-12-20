@@ -1503,7 +1503,7 @@ Object.assign(ru, { "txt_password_security_show_all": "Show all", "txt_password_
   "txt_backup_recovery_key_show_once_title": "Закрытый ключ показывается только один раз",
   "txt_backup_recovery_key_show_once_body": "Скачайте файл закрытого ключа сейчас и сохраните его в надёжном месте. Он больше не будет показан.",
   "txt_backup_recovery_key_private_file": "Файл закрытого ключа",
-  "txt_backup_recovery_key_private_file_help": "Надёжно сохраните этот файл. Он содержит зашифрованный закрытый ключ ML-KEM-768.",
+  "txt_backup_recovery_key_private_file_help": "Надёжно сохраните этот файл. Он содержит зашифрованный закрытый ключ ML-KEM.",
   "txt_backup_recovery_key_download_private": "Скачать закрытый ключ",
   "txt_backup_recovery_key_downloaded_once": "Скачано. Этот файл больше не будет показан.",
   "txt_backup_recovery_key_public_key": "Открытый ключ",

@@ -1,11 +1,11 @@
 /*
- * Local recovery file format for ML-KEM-768 private key
+ * Local recovery file format for an ML-KEM private key (768 or 1024)
  * Protected with Argon2id-derived KEK and XAES-256-GCM
  */
 import { argon2idAsync } from '@noble/hashes/argon2.js';
-import { BACKUP_V4 } from './suite.js';
+import { BACKUP_KEM_PARAMS, BACKUP_V4, normalizeBackupKem } from './suite.js';
 import { encrypt, decrypt } from './xaes.js';
-import { validatePrivateKey, computeKeyId } from './mlkem768.js';
+import { validatePrivateKey, computeKeyId, getPublicKey } from './mlkem.js';
 import { bytesToBase64Url, base64UrlToBytes } from './base64.js';
 import { validateRecoveryPassphrase } from './passphrase-policy.js';
 
@@ -72,23 +72,26 @@ function recoveryAad(header: RecoveryFileHeader): Uint8Array {
 }
 
 /**
- * Encrypt an ML-KEM-768 private key into a recovery file object.
- * @param privateKey - 2400-byte FIPS 203 decapsulation key
+ * Encrypt an ML-KEM private key into a recovery file object.
+ * @param privateKey - FIPS 203 decapsulation key (2400 bytes for 768, 3168 for 1024)
  * @param passphrase - user-supplied recovery passphrase (must be strong)
+ * @param kem - KEM suite; defaults to the deployment default
  * @returns RecoveryFile object ready to be serialized as JSON
  */
 export async function encryptPrivateKeyFile(
   privateKey: Uint8Array,
-  passphrase: string
+  passphrase: string,
+  kem: 'ML-KEM-768' | 'ML-KEM-1024' = BACKUP_V4.kem
 ): Promise<RecoveryFile> {
-  if (!validatePrivateKey(privateKey)) {
-    throw new Error('Invalid ML-KEM-768 private key');
+  const params = BACKUP_KEM_PARAMS[kem];
+  if (!validatePrivateKey(kem, privateKey)) {
+    throw new Error(`Invalid ${kem} private key`);
   }
   const passphraseError = validateRecoveryPassphrase(passphrase);
   if (passphraseError) {
     throw new Error(passphraseError);
   }
-  const publicKey = await import('./mlkem768.js').then(m => m.getPublicKey(privateKey));
+  const publicKey = await getPublicKey(kem, privateKey);
   const keyId = await computeKeyId(publicKey);
   const salt = crypto.getRandomValues(new Uint8Array(BACKUP_V4.localSaltBytes));
   const kek = await deriveKek(passphrase, salt);
@@ -97,8 +100,8 @@ export async function encryptPrivateKeyFile(
   const header: RecoveryFileHeader = {
     format: 'bitkey-recovery-private',
     formatVersion: BACKUP_V4.formatVersion,
-    kem: BACKUP_V4.kem,
-    privateKeyEncoding: 'FIPS203-ML-KEM-768-dk',
+    kem,
+    privateKeyEncoding: params.privateKeyEncoding,
     keyId,
     kdf: {
       name: BACKUP_V4.localKdf,
@@ -125,10 +128,10 @@ export async function encryptPrivateKeyFile(
 }
 
 /**
- * Decrypt an ML-KEM-768 private key from a recovery file object.
+ * Decrypt an ML-KEM private key from a recovery file object.
  * @param recovery - parsed RecoveryFile JSON
  * @param passphrase - user-supplied recovery passphrase
- * @returns 2400-byte ML-KEM-768 decapsulation key
+ * @returns FIPS 203 decapsulation key (2400 bytes for 768, 3168 for 1024)
  */
 export async function decryptPrivateKeyFile(
   recovery: RecoveryFile,
@@ -137,8 +140,10 @@ export async function decryptPrivateKeyFile(
   const { header, ciphertext } = recovery;
   if (header.format !== 'bitkey-recovery-private') throw new Error('Unsupported recovery file format');
   if (header.formatVersion !== BACKUP_V4.formatVersion) throw new Error('Unsupported recovery file version');
-  if (header.kem !== BACKUP_V4.kem) throw new Error('Unsupported KEM in recovery file');
-  if (header.privateKeyEncoding !== 'FIPS203-ML-KEM-768-dk') throw new Error('Unsupported private key encoding');
+  const kem = normalizeBackupKem(header.kem);
+  if (!kem) throw new Error('Unsupported KEM in recovery file');
+  const params = BACKUP_KEM_PARAMS[kem];
+  if (header.privateKeyEncoding !== params.privateKeyEncoding) throw new Error('Unsupported private key encoding');
   if (header.kdf.name !== BACKUP_V4.localKdf) throw new Error('Unsupported KDF in recovery file');
   if (header.kdf.profile !== BACKUP_V4.localKdfProfile) throw new Error('Unsupported KDF profile');
   if (header.aead.name !== BACKUP_V4.aead) throw new Error('Unsupported AEAD in recovery file');
@@ -148,7 +153,7 @@ export async function decryptPrivateKeyFile(
   const nonce = base64urlDecode(header.aead.nonce);
   if (nonce.length !== BACKUP_V4.xaesNonceBytes) throw new Error('Invalid AEAD nonce length');
   const encryptedBytes = base64urlDecode(ciphertext);
-  if (encryptedBytes.length < BACKUP_V4.kemPrivateKeyBytes + BACKUP_V4.xaesTagBytes) {
+  if (encryptedBytes.length < params.privateKeyBytes + BACKUP_V4.xaesTagBytes) {
     throw new Error('Recovery file ciphertext too short');
   }
 
@@ -163,11 +168,10 @@ export async function decryptPrivateKeyFile(
     kek.fill(0);
   }
 
-  if (!validatePrivateKey(privateKey)) throw new Error('Decrypted private key has invalid length');
+  if (!validatePrivateKey(kem, privateKey)) throw new Error('Decrypted private key has invalid length');
 
   // Verify the keyId matches the public key derived from the private key
-  const { getPublicKey } = await import('./mlkem768.js');
-  const publicKey = await getPublicKey(privateKey);
+  const publicKey = await getPublicKey(kem, privateKey);
   const computedKeyId = await computeKeyId(publicKey);
   if (computedKeyId !== header.keyId) {
     privateKey.fill(0);

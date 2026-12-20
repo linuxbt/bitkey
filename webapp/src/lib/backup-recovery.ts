@@ -1,11 +1,13 @@
 /*
  * Backup V4 recovery-key operations that run entirely in the browser.
- * The ML-KEM-768 private key is generated locally, encrypted with the
- * user's passphrase (Argon2id + XAES-256-GCM) and only ever handed back
- * to the caller as a recovery file. Nothing here touches the network.
+ * The ML-KEM private key (1024 by default, 768 for balanced deployments) is
+ * generated locally, encrypted with the user's passphrase (Argon2id +
+ * XAES-256-GCM) and only ever handed back to the caller as a recovery file.
+ * Nothing here touches the network.
  */
 import { argon2idAsync } from '@noble/hashes/argon2.js';
 import {
+  BACKUP_KEM_PARAMS,
   BACKUP_V4,
   computeKeyId,
   exportPublicKey,
@@ -16,6 +18,7 @@ import {
   type RecoveryFile,
 } from '../../../src/crypto/backup-v4/index';
 import { bytesToBase64Url, base64UrlToBytes } from '../../../src/crypto/backup-v4/base64';
+import { backupKemFromEnv, normalizeBackupKem } from '../../../src/crypto/backup-v4/suite';
 import { RECOVERY_PASSPHRASE_MIN_LENGTH, validateRecoveryPassphrase } from '../../../src/crypto/backup-v4/passphrase-policy';
 import { xaes256GcmEncrypt, xaes256GcmDecrypt } from './crypto';
 
@@ -71,7 +74,9 @@ function validatePassphrase(passphrase: string): void {
  */
 export async function generateBackupRecoveryKey(passphrase: string): Promise<BackupRecoveryKeyMaterial> {
   validatePassphrase(passphrase);
-  const { publicKey, privateKey } = await generateKeyPair();
+  const kem = backupKemFromEnv((globalThis as { env?: { BITKEY_PQ_SUITE?: string; BITKEY_PQ_KEM?: string } }).env);
+  const kemParams = BACKUP_KEM_PARAMS[kem];
+  const { publicKey, privateKey } = await generateKeyPair(kem);
   try {
     const keyId = await computeKeyId(publicKey);
     const salt = crypto.getRandomValues(new Uint8Array(BACKUP_V4.localSaltBytes));
@@ -81,8 +86,8 @@ export async function generateBackupRecoveryKey(passphrase: string): Promise<Bac
       const header: RecoveryFile['header'] = {
         format: 'bitkey-recovery-private',
         formatVersion: BACKUP_V4.formatVersion,
-        kem: BACKUP_V4.kem,
-        privateKeyEncoding: 'FIPS203-ML-KEM-768-dk',
+        kem,
+        privateKeyEncoding: kemParams.privateKeyEncoding,
         keyId,
         kdf: {
           name: BACKUP_V4.localKdf,
@@ -105,7 +110,7 @@ export async function generateBackupRecoveryKey(passphrase: string): Promise<Bac
     } finally {
       kek.fill(0);
     }
-    const exported = await exportPublicKey({ publicKey });
+    const exported = await exportPublicKey({ publicKey, kem });
     return {
       recoveryFileJson: serializeRecoveryFile(recoveryFile),
       publicKeyJson: exported.json,
@@ -128,8 +133,10 @@ export async function verifyBackupRecoveryFile(
   const { header, ciphertext } = parsed;
   if (header.format !== 'bitkey-recovery-private') throw new Error('Unsupported recovery file format');
   if (header.formatVersion !== BACKUP_V4.formatVersion) throw new Error('Unsupported recovery file version');
-  if (header.kem !== BACKUP_V4.kem) throw new Error('Unsupported KEM in recovery file');
-  if (header.privateKeyEncoding !== 'FIPS203-ML-KEM-768-dk') throw new Error('Unsupported private key encoding');
+  const kem = normalizeBackupKem(header.kem);
+  if (!kem) throw new Error('Unsupported KEM in recovery file');
+  const kemParams = BACKUP_KEM_PARAMS[kem];
+  if (header.privateKeyEncoding !== kemParams.privateKeyEncoding) throw new Error('Unsupported private key encoding');
   if (header.kdf.name !== BACKUP_V4.localKdf || header.kdf.profile !== BACKUP_V4.localKdfProfile) {
     throw new Error('Unsupported KDF in recovery file');
   }
@@ -139,7 +146,7 @@ export async function verifyBackupRecoveryFile(
   const nonce = base64UrlToBytes(header.aead.nonce);
   if (nonce.length !== BACKUP_V4.xaesNonceBytes) throw new Error('Invalid AEAD nonce length');
   const ciphertextBytes = base64UrlToBytes(ciphertext);
-  if (ciphertextBytes.length < BACKUP_V4.kemPrivateKeyBytes + BACKUP_V4.xaesTagBytes) {
+  if (ciphertextBytes.length < kemParams.privateKeyBytes + BACKUP_V4.xaesTagBytes) {
     throw new Error('Recovery file ciphertext too short');
   }
 
@@ -153,11 +160,11 @@ export async function verifyBackupRecoveryFile(
     kek.fill(0);
   }
   try {
-    if (privateKey.length !== BACKUP_V4.kemPrivateKeyBytes) throw new Error('Invalid private key length');
-    const publicKey = await getPublicKey(privateKey);
+    if (privateKey.length !== kemParams.privateKeyBytes) throw new Error('Invalid private key length');
+    const publicKey = await getPublicKey(kem, privateKey);
     const keyId = await computeKeyId(publicKey);
     if (keyId !== header.keyId) throw new Error('Recovery file key ID mismatch');
-    const exported = await exportPublicKey({ publicKey });
+    const exported = await exportPublicKey({ publicKey, kem });
     return { keyId, publicKeyJson: exported.json };
   } finally {
     privateKey.fill(0);

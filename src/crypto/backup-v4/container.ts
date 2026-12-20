@@ -9,26 +9,42 @@
  *     keyId length          1 byte   + keyId bytes,   zero padded to 64 bytes
  *     backupId             16 bytes
  *     kdfSalt              32 bytes
- *     kemCiphertext      1088 bytes
+ *     kemCiphertext      1568 bytes (ML-KEM-1024) or 1088 bytes (ML-KEM-768)
  *     chunkSize             4 bytes
  *     chunkCount            4 bytes
  *     manifestLength        4 bytes
  *   manifest block: uint32 ciphertextLength | uint32 nonceLength | ciphertext | nonce
  *   chunk block:    uint32 ciphertextLength | uint32 nonceLength | ciphertext | nonce
  */
-import { BACKUP_V4 } from './suite.js';
+import { BACKUP_KEM_PARAMS, BACKUP_V4, backupSuiteFor, normalizeBackupKem, type BackupKemId } from './suite.js';
 import { encrypt, decrypt, computeAad } from './xaes.js';
 
 export const V4_MAGIC = new TextEncoder().encode('BITKEYBKUP');
 export const V4_MAGIC_LENGTH = V4_MAGIC.length;
 export const V4_SUITE_ID = `${BACKUP_V4.kem}+${BACKUP_V4.aead}`;
 
+export function suiteIdFor(kem: BackupKemId): string {
+  return `${kem}+${BACKUP_V4.aead}`;
+}
+
+/** Resolve the KEM named by a suite id such as `ML-KEM-1024+XAES-256-GCM`. */
+export function kemFromSuiteId(suiteId: string): BackupKemId | null {
+  const [kem, aead] = String(suiteId || '').split('+');
+  if (aead !== BACKUP_V4.aead) return null;
+  return normalizeBackupKem(kem);
+}
+
 const SUITE_ID_SLOT = 64;
 const KEY_ID_SLOT = 64;
-export const V4_HEADER_LENGTH =
+const V4_HEADER_FIXED_LENGTH =
   V4_MAGIC_LENGTH + 1 + 1 + SUITE_ID_SLOT + 1 + KEY_ID_SLOT +
-  BACKUP_V4.backupIdBytes + BACKUP_V4.kdfSaltBytes + BACKUP_V4.kemCiphertextBytes +
-  4 + 4 + 4;
+  BACKUP_V4.backupIdBytes + BACKUP_V4.kdfSaltBytes + 4 + 4 + 4;
+
+export function headerLengthFor(kem: BackupKemId): number {
+  return V4_HEADER_FIXED_LENGTH + BACKUP_KEM_PARAMS[kem].ciphertextBytes;
+}
+
+export const V4_HEADER_LENGTH = headerLengthFor(BACKUP_V4.kem);
 
 export interface V4Header {
   magic: Uint8Array;
@@ -37,7 +53,7 @@ export interface V4Header {
   keyId: string; // 64 hex chars (SHA-256 of the public key)
   backupId: Uint8Array; // 16 bytes
   kdfSalt: Uint8Array; // 32 bytes
-  kemCiphertext: Uint8Array; // 1088 bytes
+  kemCiphertext: Uint8Array; // 1568 bytes (ML-KEM-1024) or 1088 bytes (ML-KEM-768)
   chunkSize: number;
   chunkCount: number;
   manifestLength: number;
@@ -97,15 +113,18 @@ function bytesToHex(bytes: Uint8Array): string {
  * Encode the V4 header to its fixed binary layout.
  */
 export function encodeHeader(header: V4Header): Uint8Array {
+  const kem = kemFromSuiteId(header.suiteId);
+  if (!kem) throw new Error(`Unsupported backup suite: ${header.suiteId}`);
+  const suite = backupSuiteFor(kem);
   const suiteIdBytes = new TextEncoder().encode(header.suiteId);
   const keyIdBytes = new TextEncoder().encode(header.keyId);
   if (suiteIdBytes.length > SUITE_ID_SLOT) throw new Error('suiteId too long');
   if (keyIdBytes.length > KEY_ID_SLOT) throw new Error('keyId too long');
-  if (header.backupId.length !== BACKUP_V4.backupIdBytes) throw new Error('Invalid backupId length');
-  if (header.kdfSalt.length !== BACKUP_V4.kdfSaltBytes) throw new Error('Invalid kdfSalt length');
-  if (header.kemCiphertext.length !== BACKUP_V4.kemCiphertextBytes) throw new Error('Invalid KEM ciphertext length');
+  if (header.backupId.length !== suite.backupIdBytes) throw new Error('Invalid backupId length');
+  if (header.kdfSalt.length !== suite.kdfSaltBytes) throw new Error('Invalid kdfSalt length');
+  if (header.kemCiphertext.length !== suite.kemCiphertextBytes) throw new Error('Invalid KEM ciphertext length');
 
-  const out = new Uint8Array(V4_HEADER_LENGTH);
+  const out = new Uint8Array(headerLengthFor(kem));
   let offset = 0;
   out.set(V4_MAGIC, offset); offset += V4_MAGIC_LENGTH;
   out[offset] = header.formatVersion & 0xff; offset += 1;
@@ -113,13 +132,13 @@ export function encodeHeader(header: V4Header): Uint8Array {
   out.set(suiteIdBytes, offset); offset += SUITE_ID_SLOT;
   out[offset] = keyIdBytes.length; offset += 1;
   out.set(keyIdBytes, offset); offset += KEY_ID_SLOT;
-  out.set(header.backupId, offset); offset += BACKUP_V4.backupIdBytes;
-  out.set(header.kdfSalt, offset); offset += BACKUP_V4.kdfSaltBytes;
-  out.set(header.kemCiphertext, offset); offset += BACKUP_V4.kemCiphertextBytes;
+  out.set(header.backupId, offset); offset += suite.backupIdBytes;
+  out.set(header.kdfSalt, offset); offset += suite.kdfSaltBytes;
+  out.set(header.kemCiphertext, offset); offset += suite.kemCiphertextBytes;
   writeUint32BE(out, offset, header.chunkSize); offset += 4;
   writeUint32BE(out, offset, header.chunkCount); offset += 4;
   writeUint32BE(out, offset, header.manifestLength); offset += 4;
-  if (offset !== V4_HEADER_LENGTH) throw new Error('Header encoding length mismatch');
+  if (offset !== out.length) throw new Error('Header encoding length mismatch');
   return out;
 }
 
@@ -140,14 +159,17 @@ export function decodeHeader(bytes: Uint8Array): V4Header {
   if (suiteIdLength === 0 || suiteIdLength > SUITE_ID_SLOT) throw new Error('Invalid suiteId length');
   const suiteId = new TextDecoder().decode(bytes.subarray(offset, offset + suiteIdLength));
   offset += SUITE_ID_SLOT;
-  if (suiteId !== V4_SUITE_ID) throw new Error(`Unsupported backup suite: ${suiteId}`);
+  const kem = kemFromSuiteId(suiteId);
+  if (!kem) throw new Error(`Unsupported backup suite: ${suiteId}`);
+  const suite = backupSuiteFor(kem);
+  if (bytes.length < headerLengthFor(kem)) throw new Error('Container too short for V4 header');
   const keyIdLength = bytes[offset]; offset += 1;
   if (keyIdLength === 0 || keyIdLength > KEY_ID_SLOT) throw new Error('Invalid keyId length');
   const keyId = new TextDecoder().decode(bytes.subarray(offset, offset + keyIdLength));
   offset += KEY_ID_SLOT;
-  const backupId = bytes.slice(offset, offset + BACKUP_V4.backupIdBytes); offset += BACKUP_V4.backupIdBytes;
-  const kdfSalt = bytes.slice(offset, offset + BACKUP_V4.kdfSaltBytes); offset += BACKUP_V4.kdfSaltBytes;
-  const kemCiphertext = bytes.slice(offset, offset + BACKUP_V4.kemCiphertextBytes); offset += BACKUP_V4.kemCiphertextBytes;
+  const backupId = bytes.slice(offset, offset + suite.backupIdBytes); offset += suite.backupIdBytes;
+  const kdfSalt = bytes.slice(offset, offset + suite.kdfSaltBytes); offset += suite.kdfSaltBytes;
+  const kemCiphertext = bytes.slice(offset, offset + suite.kemCiphertextBytes); offset += suite.kemCiphertextBytes;
   const chunkSize = readUint32BE(view, offset); offset += 4;
   const chunkCount = readUint32BE(view, offset); offset += 4;
   const manifestLength = readUint32BE(view, offset); offset += 4;
@@ -174,11 +196,13 @@ export function decodeHeader(bytes: Uint8Array): V4Header {
 export function validateHeader(header: V4Header): void {
   if (!header.magic || header.magic.length !== V4_MAGIC_LENGTH) throw new Error('Invalid magic');
   if (header.formatVersion !== BACKUP_V4.formatVersion) throw new Error('Unsupported format version');
-  if (header.suiteId !== V4_SUITE_ID) throw new Error('Unsupported suite');
+  const kem = kemFromSuiteId(header.suiteId);
+  if (!kem) throw new Error('Unsupported suite');
+  const suite = backupSuiteFor(kem);
   if (!/^[0-9a-f]{64}$/.test(header.keyId)) throw new Error('Invalid keyId format');
-  if (!header.backupId || header.backupId.length !== BACKUP_V4.backupIdBytes) throw new Error('Invalid backupId');
-  if (!header.kdfSalt || header.kdfSalt.length !== BACKUP_V4.kdfSaltBytes) throw new Error('Invalid kdfSalt');
-  if (!header.kemCiphertext || header.kemCiphertext.length !== BACKUP_V4.kemCiphertextBytes) throw new Error('Invalid KEM ciphertext');
+  if (!header.backupId || header.backupId.length !== suite.backupIdBytes) throw new Error('Invalid backupId');
+  if (!header.kdfSalt || header.kdfSalt.length !== suite.kdfSaltBytes) throw new Error('Invalid kdfSalt');
+  if (!header.kemCiphertext || header.kemCiphertext.length !== suite.kemCiphertextBytes) throw new Error('Invalid KEM ciphertext');
   if (!Number.isSafeInteger(header.chunkSize) || header.chunkSize < 1024 || header.chunkSize > 64 * 1024 * 1024) throw new Error('Invalid chunk size');
   if (!Number.isSafeInteger(header.chunkCount) || header.chunkCount < 1 || header.chunkCount > BACKUP_V4.maxChunkCount) throw new Error('Invalid chunk count');
   if (!Number.isSafeInteger(header.manifestLength) || header.manifestLength < BACKUP_V4.xaesTagBytes + 2 || header.manifestLength > 16 * 1024 * 1024) {
@@ -386,7 +410,7 @@ export function encodeContainer(input: V4ContainerInput): Uint8Array {
 export function decodeContainer(bytes: Uint8Array): V4DecodedContainer {
   const header = decodeHeader(bytes);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let offset = V4_HEADER_LENGTH;
+  let offset = headerLengthFor(kemFromSuiteId(header.suiteId)!);
   const manifestRead = readBlob(bytes, view, offset);
   if (manifestRead.blob.ciphertext.length !== header.manifestLength) throw new Error('Manifest length mismatch');
   offset = manifestRead.offset;

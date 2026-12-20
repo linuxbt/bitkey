@@ -1503,7 +1503,7 @@ Object.assign(fr, { "txt_password_security_show_all": "Tout afficher", "txt_pass
   "txt_backup_recovery_key_show_once_title": "La clé privée n'est affichée qu'une seule fois",
   "txt_backup_recovery_key_show_once_body": "Téléchargez maintenant le fichier de clé privée et conservez-le en lieu sûr. Il ne pourra plus être affiché.",
   "txt_backup_recovery_key_private_file": "Fichier de clé privée",
-  "txt_backup_recovery_key_private_file_help": "Conservez ce fichier en lieu sûr. Il contient la clé privée ML-KEM-768 chiffrée.",
+  "txt_backup_recovery_key_private_file_help": "Conservez ce fichier en lieu sûr. Il contient la clé privée ML-KEM chiffrée.",
   "txt_backup_recovery_key_download_private": "Télécharger la clé privée",
   "txt_backup_recovery_key_downloaded_once": "Téléchargé. Ce fichier ne sera plus affiché.",
   "txt_backup_recovery_key_public_key": "Clé publique",

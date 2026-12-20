@@ -26,11 +26,11 @@ const signerRow = {
 };
 const sha256Hex = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
-const { publicKey, privateKey } = await generateKeyPair();
+const { publicKey, privateKey } = await generateKeyPair('ML-KEM-1024');
 const exportedPublicKey = await exportPublicKey({ publicKey });
 const activeKeyRow = {
   key_id: exportedPublicKey.keyId,
-  kem: 'ML-KEM-768',
+  kem: 'ML-KEM-1024',
   public_key: exportedPublicKey.json ? JSON.parse(exportedPublicKey.json).publicKey : '',
   format_version: 1,
   status: 'active',
@@ -113,7 +113,7 @@ function archiveBytes(db, tableCounts = {}, { signed = true } = {}) {
       scheme: BACKUP_SIGNATURE_SCHEME,
       alg: BACKUP_SIGNATURE_ALG,
       signerKeyId: signer.keyId,
-      signature: signBackupDigest(signer.privateKey, signedFields),
+      signature: signBackupDigest(signer.privateKey, signedFields, signer.alg),
       signedFields,
     }));
   }

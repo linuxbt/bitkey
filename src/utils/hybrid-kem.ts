@@ -1,9 +1,9 @@
-import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
+import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 import { expand } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 
 /**
- * Hybrid KEM: ML-KEM-768 + RSA-OAEP-SHA256
+ * Hybrid KEM: ML-KEM-1024 + RSA-OAEP-SHA256
  * 
  * Following the IETF hybrid KEM draft approach (draft-irtf-cfrg-hybrid-kems):
  * - Both KEMs are run independently
@@ -34,9 +34,9 @@ export interface HybridKemDecapsulateInput {
 }
 
 export interface HybridKemKeyPair {
-  /** ML-KEM public key (1184 bytes for ML-KEM-768) */
+  /** ML-KEM public key (1568 bytes for ML-KEM-1024) */
   mlkemPublicKey: Uint8Array;
-  /** ML-KEM secret key (2400 bytes for ML-KEM-768) */
+  /** ML-KEM secret key (3168 bytes for ML-KEM-1024) */
   mlkemSecretKey: Uint8Array;
   /** RSA public key (SPKI) */
   rsaPublicKey: Uint8Array;
@@ -56,13 +56,13 @@ async function hkdfExpandCombiner(
   return expand(sha256, ikm, info, length);
 }
 
-/** Generate a hybrid key pair (ML-KEM-768 + RSA-2048-OAEP-SHA256) */
+/** Generate a hybrid key pair (ML-KEM-1024 + RSA-2048-OAEP-SHA256) */
 export async function generateHybridKeyPair(): Promise<HybridKemKeyPair> {
-  // ML-KEM-768 keygen
-  const mlkemSeedLength = ml_kem768.lengths.seed;
-  if (mlkemSeedLength === undefined) throw new Error("ML-KEM-768 seed length is undefined");
+  // ML-KEM-1024 keygen
+  const mlkemSeedLength = ml_kem1024.lengths.seed;
+  if (mlkemSeedLength === undefined) throw new Error("ML-KEM-1024 seed length is undefined");
   const mlkemSeed = crypto.getRandomValues(new Uint8Array(mlkemSeedLength));
-  const mlkemKeys = ml_kem768.keygen(mlkemSeed);
+  const mlkemKeys = ml_kem1024.keygen(mlkemSeed);
 
   // RSA-2048-OAEP-SHA256 keygen
   const rsaPair = await crypto.subtle.generateKey(
@@ -94,7 +94,7 @@ export async function hybridEncapsulate(
   purpose: 'passkey' | 'backup-settings' | 'device'
 ): Promise<HybridKemResult> {
   // ML-KEM encapsulate
-  const { cipherText: mlkemCiphertext, sharedSecret: mlkemSecret } = ml_kem768.encapsulate(mlkemPublicKey);
+  const { cipherText: mlkemCiphertext, sharedSecret: mlkemSecret } = ml_kem1024.encapsulate(mlkemPublicKey);
 
   // RSA-OAEP-SHA256 encapsulate (generate random DEK and wrap it)
   const dek = crypto.getRandomValues(new Uint8Array(32));
@@ -129,7 +129,7 @@ export async function hybridDecapsulate(
   purpose: 'passkey' | 'backup-settings' | 'device'
 ): Promise<Uint8Array> {
   // ML-KEM decapsulate
-  const mlkemSecret = ml_kem768.decapsulate(input.mlkemCiphertext, mlkemSecretKey);
+  const mlkemSecret = ml_kem1024.decapsulate(input.mlkemCiphertext, mlkemSecretKey);
 
   // RSA decapsulate
   const rsaKey = await crypto.subtle.importKey(
@@ -227,7 +227,7 @@ export async function legacyRsaToSharedSecret(
   const dek = await rsaOnlyDecapsulate(rsaCiphertext, rsaPrivateKey);
   // For backward compatibility, we use a fixed zero ML-KEM secret to match
   // the HKDF input structure, but with only the RSA-derived DEK
-  const combined = new Uint8Array(32 + 32); // ML-KEM-768 secret is 32 bytes
+  const combined = new Uint8Array(32 + 32); // ML-KEM-1024 shared secret is 32 bytes
   combined.set(new Uint8Array(32), 0); // zero ML-KEM secret
   combined.set(dek, 32);
   return hkdfExpandCombiner(combined, `${purpose}:legacy`, 32);

@@ -276,8 +276,9 @@ export async function exportBackupPublicKey(
 export interface BackupSignerPublicKeyResponse {
   object: 'backup-signer-key';
   keyId: string;
-  /** base64url ML-DSA-44 public key, pinned locally for restore verification. */
+  /** base64url ML-DSA public key (44/65/87), pinned locally for restore verification. */
   publicKey: string;
+  alg?: string;
 }
 
 export async function exportBackupSignerPublicKey(

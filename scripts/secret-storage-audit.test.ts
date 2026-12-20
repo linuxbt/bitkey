@@ -102,7 +102,7 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
   const concurrent = await Promise.all([ensureBackupSignerKey(env), ensureBackupSignerKey(env), ensureBackupSignerKey(env)]);
   assert.equal(new Set(concurrent.map((entry) => bytesToBase64Url(entry.publicKey))).size, 1);
   assert.equal((sqlite.prepare('SELECT COUNT(*) AS n FROM backup_signer_key').get() as { n: number }).n, 1);
-  const { publicKey, privateKey } = await generateKeyPair();
+  const { publicKey, privateKey } = await generateKeyPair('ML-KEM-1024');
   await registerBackupPublicKey(env, (await exportPublicKey({ publicKey })).json, 'owner');
   const storage = new StorageService(db, key);
   const user = { id: 'owner', email: 'owner@example.test', masterPasswordHash: 'verifier', key: '2.a|b|c', privateKey: '7.ZA==',
@@ -187,7 +187,7 @@ test('HTTP is rejected before asset serving or database access', async () => {
 });
 
 test('V4 restore rejects a tampered outer manifest.json while db.enc is unchanged', async () => {
-  const { publicKey, privateKey } = await generateKeyPair();
+  const { publicKey, privateKey } = await generateKeyPair('ML-KEM-1024');
   const passphrase = 'Manifest-binding-passphrase-1';
   const recoveryFileJson = serializeRecoveryFile(await encryptPrivateKeyFile(privateKey, passphrase));
   const signer = await generateBackupSignerKey();
@@ -216,7 +216,7 @@ test('V4 restore rejects a tampered outer manifest.json while db.enc is unchange
     scheme: BACKUP_SIGNATURE_SCHEME,
     alg: BACKUP_SIGNATURE_ALG,
     signerKeyId: signer.keyId,
-    signature: signBackupDigest(signer.privateKey, signedFields),
+    signature: signBackupDigest(signer.privateKey, signedFields, signer.alg),
     signedFields,
   } satisfies BackupSignature));
   const signerKeyJson = JSON.stringify({ keyId: signer.keyId, publicKey: bytesToBase64Url(signer.publicKey) });

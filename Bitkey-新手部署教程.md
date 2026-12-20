@@ -231,7 +231,7 @@ try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') 
 
 #### 创建您的备份恢复密钥
 
-实例备份使用 ML-KEM-768 加密。Worker 只接收备份**公钥**；私有恢复密钥留在您的设备上。
+实例备份使用 ML-KEM-1024 加密。Worker 只接收备份**公钥**；私有恢复密钥留在您的设备上。
 
 您可以通过以下两种方式创建恢复密钥：
 
@@ -265,7 +265,7 @@ try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') 
 
 #### 从远程备份还原（本地解密）
 
-远程备份（WebDAV / S3）里下载到的 ZIP 是 ML-KEM-768 加密的 V4 归档，服务器无法解密，必须在自己的设备上用恢复私钥解密后再导入。
+远程备份（WebDAV / S3）里下载到的 ZIP 是 ML-KEM-1024 加密的 V4 归档，服务器无法解密，必须在自己的设备上用恢复私钥解密后再导入。
 
 1. 在管理后台 **备份中心** 下载远程备份 ZIP（文件名形如 `bitkey_backup_20261219_030000_xxxx.zip`），或直接在 WebDAV / S3 里取同名文件。
 2. 先在后台 `GET /api/admin/backup/signer-public-key`（管理设置里导出）取得签名公钥 JSON 并保存为 `backup-signer-public.json`。签名校验是强制的，没有它无法解密 V4 归档。建议把它和恢复私钥一起离线保存，并通过 `POST /api/admin/backup/trusted-signer-keys` 固定到实例（见下方“固定签名公钥”）。
@@ -282,7 +282,7 @@ try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') 
 
 上传明文 ZIP 时，服务端也会再次校验 `signature.json`：它必须同时匹配本实例的签名密钥，以及所有已固定的签名公钥。未签名或被篡改的归档会在写入任何数据之前被拒绝。
 
-**说明**：文件名里的校验和（`bitkey_backup_..._xxxxx.zip` 后缀）只作为“下载完整性提示”，缺少后缀或开启 `allowChecksumMismatch` 时可跳过，它不是来源认证边界。真正的来源认证是强制的 `signature.json`（ML-DSA-44）验签：没有签名或签名与受信任公钥不匹配的归档会被直接拒绝。
+**说明**：文件名里的校验和（`bitkey_backup_..._xxxxx.zip` 后缀）只作为“下载完整性提示”，缺少后缀或开启 `allowChecksumMismatch` 时可跳过，它不是来源认证边界。真正的来源认证是强制的 `signature.json`（ML-DSA-87）验签：没有签名或签名与受信任公钥不匹配的归档会被直接拒绝。
 
 固定公钥的语义：归档必须由本实例的签名密钥签署；若已固定至少一把公钥，归档还必须通过其中至少一把固定公钥的验签。因此即使 Cloudflare 侧的签名密钥被替换，管理员离线保存的公钥仍能挡住伪造归档。推荐只固定你亲自离线保存的那把公钥。
 
@@ -295,7 +295,7 @@ Invoke-RestMethod -Method Post -Uri "https://你的域名/api/admin/backup/trust
   -Body (@{ keyId = "<keyId>"; publicKey = "<publicKey>"; masterPasswordHash = "<主密码哈希>" } | ConvertTo-Json)
 ```
 
-`GET /api/admin/backup/trusted-signer-keys` 可查看已固定的公钥，`DELETE` 同一路径并传入 `{ "keyId": "...", "masterPasswordHash": "..." }`（或 `userVerificationToken`）可移除。添加和删除都需要主密码或通行密钥验证，并会写入审计日志。`keyId` 必须是 64 位十六进制指纹，`publicKey` 必须是合法的 ML-DSA-44 公钥（base64url，1312 字节）。
+`GET /api/admin/backup/trusted-signer-keys` 可查看已固定的公钥，`DELETE` 同一路径并传入 `{ "keyId": "...", "masterPasswordHash": "..." }`（或 `userVerificationToken`）可移除。添加和删除都需要主密码或通行密钥验证，并会写入审计日志。`keyId` 必须是 64 位十六进制指纹，`publicKey` 必须是合法的 ML-DSA 公钥（base64url；ML-DSA-87 为 2592 字节，兼容 44/65）。
 
 ### 5.2 检查绑定
 

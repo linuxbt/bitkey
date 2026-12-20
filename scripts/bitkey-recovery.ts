@@ -26,7 +26,7 @@ import {
   serializeRecoveryFile,
 } from '../src/crypto/backup-v4/index.js';
 import { validateRecoveryPassphrase } from '../src/crypto/backup-v4/passphrase-policy.js';
-import { verifyBackupSignature, buildAttachmentsDigestInput, BACKUP_SIGNATURE_SCHEME, type BackupSignature } from '../src/crypto/backup-signing.js';
+import { verifyBackupSignature, buildAttachmentsDigestInput, resolveSignatureDsa, BACKUP_SIGNATURE_SCHEME, type BackupSignature } from '../src/crypto/backup-signing.js';
 import { base64UrlToBytes } from '../src/crypto/backup-v4/base64.js';
 
 function sha256Hex(bytes: Uint8Array): string {
@@ -186,7 +186,7 @@ function assertBackupArchiveBounds(files: Record<string, Uint8Array>): void {
 
 interface PinnedSignerKey {
   keyId?: string;
-  /** base64url ML-DSA-44 public key, exported from the admin backup settings. */
+  /** base64url ML-DSA public key (44/65/87), exported from the admin backup settings. */
   publicKey?: string;
 }
 
@@ -232,7 +232,7 @@ async function assertBackupArchiveSignature(
         .filter(([name]) => name.startsWith('attachments/'))
         .map(([name, bytes]) => ({ name, sha256Hex: sha256Hex(bytes) })),
     ))),
-  });
+  }, resolveSignatureDsa(signature.alg));
   if (!verified) {
     throw new Error('Backup signature verification failed; the archive may be forged or tampered with');
   }
@@ -282,7 +282,7 @@ export async function assertPlaintextRestoreSignature(
         .filter(([name]) => name.startsWith('attachments/'))
         .map(([name, bytes]) => ({ name, sha256Hex: sha256Hex(bytes) })),
     ))),
-  });
+  }, resolveSignatureDsa(signature.alg));
   if (!verified) {
     throw new Error('Backup signature verification failed; the archive may be forged or tampered with');
   }

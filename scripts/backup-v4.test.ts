@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BACKUP_V4,
+  BACKUP_KEM_PARAMS,
   generateKeyPair,
   encapsulate,
   decapsulate,
@@ -47,18 +48,21 @@ function makeManifest(overrides: Partial<V4Manifest> = {}): V4Manifest {
   };
 }
 
-test('ML-KEM-768 keygen/encaps/decaps round-trips and keys have FIPS 203 lengths', async () => {
-  const { publicKey, privateKey } = await generateKeyPair();
-  assert.equal(publicKey.length, BACKUP_V4.kemPublicKeyBytes);
-  assert.equal(privateKey.length, BACKUP_V4.kemPrivateKeyBytes);
-  const { ciphertext, sharedSecret } = await encapsulate(publicKey);
-  assert.equal(ciphertext.length, BACKUP_V4.kemCiphertextBytes);
-  assert.equal(sharedSecret.length, BACKUP_V4.kemSharedSecretBytes);
-  const recovered = await decapsulate(ciphertext, privateKey);
-  assert.deepEqual(recovered, sharedSecret);
+for (const kem of ['ML-KEM-1024', 'ML-KEM-768'] as const) {
+  test(`${kem} keygen/encaps/decaps round-trips and keys have FIPS 203 lengths`, async () => {
+    const { publicKey, privateKey } = await generateKeyPair(kem);
+    assert.equal(publicKey.length, BACKUP_KEM_PARAMS[kem].publicKeyBytes);
+    assert.equal(privateKey.length, BACKUP_KEM_PARAMS[kem].privateKeyBytes);
+    const { ciphertext, sharedSecret } = await encapsulate(kem, publicKey);
+    assert.equal(ciphertext.length, BACKUP_KEM_PARAMS[kem].ciphertextBytes);
+    assert.equal(sharedSecret.length, BACKUP_V4.kemSharedSecretBytes);
+    const recovered = await decapsulate(kem, ciphertext, privateKey);
+    assert.deepEqual(recovered, sharedSecret);
+
   const keyId = await computeKeyId(publicKey);
   assert.match(keyId, /^[0-9a-f]{64}$/);
-});
+  });
+}
 
 test('XAES-256-GCM round-trips and rejects tampered ciphertext or AAD', async () => {
   const key = crypto.getRandomValues(new Uint8Array(BACKUP_V4.xaesKeyBytes));
@@ -76,7 +80,7 @@ test('XAES-256-GCM round-trips and rejects tampered ciphertext or AAD', async ()
 });
 
 test('V4 backup container round-trips through ML-KEM encapsulation', async () => {
-  const { publicKey, privateKey } = await generateKeyPair();
+  const { publicKey, privateKey } = await generateKeyPair('ML-KEM-1024');
   const keyId = await computeKeyId(publicKey);
   const chunks = [
     new TextEncoder().encode('first chunk of the backup'),
@@ -98,8 +102,8 @@ test('V4 backup container round-trips through ML-KEM encapsulation', async () =>
 });
 
 test('V4 container rejects tampering, wrong keys and truncated input', async () => {
-  const { publicKey, privateKey } = await generateKeyPair();
-  const other = await generateKeyPair();
+  const { publicKey, privateKey } = await generateKeyPair('ML-KEM-1024');
+  const other = await generateKeyPair('ML-KEM-1024');
   const keyId = await computeKeyId(publicKey);
   const chunks = [new TextEncoder().encode('payload')];
   const manifest = makeManifest({
@@ -116,7 +120,7 @@ test('V4 container rejects tampering, wrong keys and truncated input', async () 
 });
 
 test('recovery file is encrypted with the passphrase and rejects the wrong one', async () => {
-  const { privateKey } = await generateKeyPair();
+  const { privateKey } = await generateKeyPair('ML-KEM-1024');
   const passphrase = 'Correct horse battery staple 1';
   const file = await encryptPrivateKeyFile(privateKey, passphrase);
   assert.equal(file.header.format, 'bitkey-recovery-private');
@@ -127,7 +131,7 @@ test('recovery file is encrypted with the passphrase and rejects the wrong one',
 });
 
 test('public key export/import round-trips and rejects a mismatched fingerprint', async () => {
-  const { publicKey } = await generateKeyPair();
+  const { publicKey } = await generateKeyPair('ML-KEM-1024');
   const exported = await exportPublicKey({ publicKey });
   const imported = await importPublicKey(exported.json);
   assert.deepEqual(imported.publicKey, publicKey);
@@ -139,7 +143,7 @@ test('public key export/import round-trips and rejects a mismatched fingerprint'
 });
 
 test('container encoding rejects inconsistent block counts', async () => {
-  const { publicKey } = await generateKeyPair();
+  const { publicKey } = await generateKeyPair('ML-KEM-1024');
   const keyId = await computeKeyId(publicKey);
   const manifest = makeManifest({ keyId });
   const container = await encryptBackup({
@@ -153,8 +157,9 @@ test('container encoding rejects inconsistent block counts', async () => {
 
 test('backup source-authentication signature verifies only the exact signed fields', async () => {
   const signer = await generateBackupSignerKey();
-  assert.equal(signer.publicKey.byteLength, 1312);
-  assert.equal(signer.privateKey.byteLength, 2560);
+  assert.equal(signer.alg, 'ML-DSA-87');
+  assert.equal(signer.publicKey.byteLength, 2592);
+  assert.equal(signer.privateKey.byteLength, 4896);
   const signedFields = {
     keyId: 'a'.repeat(64),
     signerKeyId: signer.keyId,
@@ -163,13 +168,19 @@ test('backup source-authentication signature verifies only the exact signed fiel
     archiveManifestHash: 'c'.repeat(64),
     attachmentsHash: 'e'.repeat(64),
   };
-  const signature = signBackupDigest(signer.privateKey, signedFields);
-  assert.equal(verifyBackupSignature(signer.publicKey, signature, signedFields), true);
-  assert.equal(verifyBackupSignature(signer.publicKey, signature, { ...signedFields, dbJsonHash: 'd'.repeat(64) }), false);
-  assert.equal(verifyBackupSignature(signer.publicKey, signature, { ...signedFields, attachmentsHash: 'f'.repeat(64) }), false);
+  const signature = signBackupDigest(signer.privateKey, signedFields, signer.alg);
+  assert.equal(verifyBackupSignature(signer.publicKey, signature, signedFields, signer.alg), true);
+  assert.equal(verifyBackupSignature(signer.publicKey, signature, { ...signedFields, dbJsonHash: 'd'.repeat(64) }, signer.alg), false);
+  assert.equal(verifyBackupSignature(signer.publicKey, signature, { ...signedFields, attachmentsHash: 'f'.repeat(64) }, signer.alg), false);
   const other = await generateBackupSignerKey();
-  assert.equal(verifyBackupSignature(other.publicKey, signature, signedFields), false);
-  assert.equal(verifyBackupSignature(signer.publicKey, 'not-base64url!', signedFields), false);
+  assert.equal(verifyBackupSignature(other.publicKey, signature, signedFields, signer.alg), false);
+  assert.equal(verifyBackupSignature(signer.publicKey, 'not-base64url!', signedFields, signer.alg), false);
+  // An ML-DSA-44 verifier must not accept an ML-DSA-87 signature/key pair.
+  assert.equal(verifyBackupSignature(signer.publicKey, signature, signedFields, 'ML-DSA-44'), false);
+  const balanced = await generateBackupSignerKey('ML-DSA-44');
+  const balancedFields = { ...signedFields, signerKeyId: balanced.keyId };
+  const balancedSignature = signBackupDigest(balanced.privateKey, balancedFields, 'ML-DSA-44');
+  assert.equal(verifyBackupSignature(balanced.publicKey, balancedSignature, balancedFields, 'ML-DSA-44'), true);
   assert.equal(BACKUP_SIGNATURE_SCHEME, 'bitkey-v4-sig-v4');
   // Attachment digest input is order-independent: a swapped attachment blob
   // changes its hash and therefore the signed attachmentsHash.

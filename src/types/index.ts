@@ -12,6 +12,12 @@ export interface Env {
   DISABLE_ICON_DOWNLOAD?: string;
   // Set to "1" to reject RSA-based device approval and legacy RSA passkey unlock options.
   DISABLE_LEGACY_RSA_KEY_EXCHANGE?: string;
+  // Post-quantum suite selector for Bitkey's own crypto surfaces (backup KEM/signature).
+  // Unset or "maximum" = ML-KEM-1024 + ML-DSA-87; "balanced" = ML-KEM-768 + ML-DSA-44.
+  BITKEY_PQ_SUITE?: string;
+  // Explicit overrides, each wins over BITKEY_PQ_SUITE (e.g. "ML-KEM-768", "ML-DSA-65").
+  BITKEY_PQ_KEM?: string;
+  BITKEY_PQ_SIGNATURE?: string;
   // Prefer R2 when available. Optional to support KV-only deployments.
   ATTACHMENTS?: R2Bucket;
   // Optional fallback for attachment/send file storage (no credit card required).
@@ -329,11 +335,11 @@ export interface AccountPasskeyCredential {
   encryptedPublicKey: string | null;
   encryptedPrivateKey: string | null;
   encryptedDirectUserKey: string | null;
-  /** ML-KEM-768 public key (base64) for hybrid KEM */
+  /** ML-KEM public key (base64; ML-KEM-1024 for new wraps, 768 for v1 blobs) */
   mlkemPublicKey?: string | null;
-  /** ML-KEM-768 encrypted private key (XAES) for hybrid KEM */
+  /** ML-KEM encrypted private key (XAES) for hybrid KEM */
   mlkemEncryptedPrivateKey?: string | null;
-  /** Hybrid KEM (ML-KEM-768 + RSA-OAEP) wrapped user key payload (JSON) */
+  /** Hybrid KEM (ML-KEM + RSA-OAEP) wrapped user key payload (JSON) */
   mlkemEncryptedUserKey?: string | null;
   supportsPrf: boolean;
   createdAt: string;

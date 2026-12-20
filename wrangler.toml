@@ -13,6 +13,11 @@ command = "npm run build"
 # Icon lookups send vault website domains to third-party services. They stay
 # off unless a deployer explicitly opts in with "0".
 DISABLE_ICON_DOWNLOAD = "1"
+# Post-quantum suite for Bitkey's own crypto surfaces (backup KEM + source
+# signature). Unset or "maximum" = ML-KEM-1024 + ML-DSA-87 (highest NIST
+# category); "balanced" = ML-KEM-768 + ML-DSA-44. Bitwarden's official client
+# protocol (RSA account keys, COSE ML-DSA-44 signatures) is unaffected.
+# BITKEY_PQ_SUITE = "maximum"
 
 [assets]
 binding = "ASSETS"

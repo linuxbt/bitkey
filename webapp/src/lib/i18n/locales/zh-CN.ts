@@ -1533,7 +1533,7 @@ Object.assign(zhCN, {
   "txt_backup_recovery_key_show_once_title": "私钥只显示一次",
   "txt_backup_recovery_key_show_once_body": "请立即下载私钥文件并妥善保存，之后将无法再次显示。",
   "txt_backup_recovery_key_private_file": "私钥文件",
-  "txt_backup_recovery_key_private_file_help": "请安全保存此文件，其中包含经过加密的 ML-KEM-768 私钥。",
+  "txt_backup_recovery_key_private_file_help": "请安全保存此文件，其中包含经过加密的 ML-KEM 私钥。",
   "txt_backup_recovery_key_download_private": "下载私钥",
   "txt_backup_recovery_key_downloaded_once": "已下载。该文件不会再显示。",
   "txt_backup_recovery_key_public_key": "公钥",

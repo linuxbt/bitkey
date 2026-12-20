@@ -1,4 +1,4 @@
-import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
+import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 import { hybridDecapsulate, hybridEncapsulate } from '../../../src/utils/hybrid-kem';
 import { bytesToBase64, base64ToBytes, encryptBw, decryptBw, hkdfExpand, parseXaesKey } from './crypto';
 import { t } from './i18n';
@@ -6,19 +6,22 @@ import { t } from './i18n';
 /**
  * Hybrid KEM storage for passkey-derived vault key unwrapping.
  *
- * ML-KEM-768 and RSA-OAEP-SHA256 run independently; their shared secrets are
+ * ML-KEM-1024 and RSA-OAEP-SHA256 run independently; their shared secrets are
  * combined with HKDF-SHA256 (IETF hybrid KEM draft). The ML-KEM ciphertext
  * plus the standard Bitwarden `4.` RSA-wrapped user key are stored in a JSON
  * blob (`mlkemEncryptedUserKey`), while the legacy fields stay unchanged so
- * official clients keep working.
+ * official clients keep working: they only consume the RSA fields, so the
+ * ML-KEM half can use Bitkey's maximum parameter set without breaking them.
  */
 
-const HYBRID_KEM_LABEL = 'ML-KEM-768+RSA-OAEP-SHA256';
-// v1 blob: ML-KEM ciphertext + RSA-wrapped DEK, user key sealed under the hybrid secret.
+const HYBRID_KEM_LABEL = 'ML-KEM-1024+RSA-OAEP-SHA256';
+// v2 blob: ML-KEM ciphertext + RSA-wrapped DEK, user key sealed under the hybrid secret.
+// v1 blobs (ML-KEM-768) remain parseable but fall back to the RSA path when
+// their ciphertext length cannot be decapsulated by ML-KEM-1024.
 const USER_KEY_LABEL = 'bitkey-passkey-userkey';
 
 export interface MlkemPasskeyBlob {
-  v: 1;
+  v: 1 | 2;
   kem: typeof HYBRID_KEM_LABEL;
   mlkemCt: string;
   rsaCt: string;
@@ -40,7 +43,7 @@ export function parseMlkemPasskeyBlob(value: string | null | undefined): MlkemPa
   if (typeof value !== 'string' || !value.trim()) return null;
   try {
     const blob = JSON.parse(value) as MlkemPasskeyBlob;
-    if (!blob || blob.v !== 1 || blob.kem !== HYBRID_KEM_LABEL ||
+    if (!blob || (blob.v !== 1 && blob.v !== 2) || typeof blob.kem !== 'string' || !blob.kem.startsWith('ML-KEM-') ||
         typeof blob.mlkemCt !== 'string' || typeof blob.rsaCt !== 'string' ||
         typeof blob.userKey !== 'string' || blob.userKeyLabel !== USER_KEY_LABEL) {
       return null;
@@ -56,13 +59,13 @@ export async function buildMlkemUserKeyBlob(
   userKeyBytes: Uint8Array,
   rsaPublicKey: Uint8Array
 ): Promise<MlkemPasskeyMaterial> {
-  const seed = crypto.getRandomValues(new Uint8Array(ml_kem768.lengths.seed!));
-  const mlkemKeys = ml_kem768.keygen(seed);
+  const seed = crypto.getRandomValues(new Uint8Array(ml_kem1024.lengths.seed!));
+  const mlkemKeys = ml_kem1024.keygen(seed);
   const hybrid = await hybridEncapsulate(mlkemKeys.publicKey, rsaPublicKey, 'passkey');
   const enc = await hkdfExpand(hybrid.sharedSecret, USER_KEY_LABEL, 32);
   const kid = await hkdfExpand(hybrid.sharedSecret, `${USER_KEY_LABEL}-kid`, 16);
   const blob: MlkemPasskeyBlob = {
-    v: 1,
+    v: 2,
     kem: HYBRID_KEM_LABEL,
     mlkemCt: bytesToBase64(hybrid.mlkemCiphertext),
     rsaCt: bytesToBase64(hybrid.rsaCiphertext),

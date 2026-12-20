@@ -1503,7 +1503,7 @@ Object.assign(fi, { "txt_password_security_show_all": "Show all", "txt_password_
   "txt_backup_recovery_key_show_once_title": "Yksityisavain näytetään vain kerran",
   "txt_backup_recovery_key_show_once_body": "Lataa yksityisavaintiedosto nyt ja säilytä se turvallisesti. Sitä ei voi näyttää uudelleen.",
   "txt_backup_recovery_key_private_file": "Yksityisavaintiedosto",
-  "txt_backup_recovery_key_private_file_help": "Säilytä tämä tiedosto turvallisesti. Se sisältää salatun ML-KEM-768-yksityisavaimen.",
+  "txt_backup_recovery_key_private_file_help": "Säilytä tämä tiedosto turvallisesti. Se sisältää salatun ML-KEM-yksityisavaimen.",
   "txt_backup_recovery_key_download_private": "Lataa yksityisavain",
   "txt_backup_recovery_key_downloaded_once": "Ladattu. Tätä tiedostoa ei näytetä uudelleen.",
   "txt_backup_recovery_key_public_key": "Julkinen avain",

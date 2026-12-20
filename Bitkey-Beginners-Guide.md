@@ -198,7 +198,7 @@ Keep secure copies of the values and their names. Normal code updates do not req
 
 #### Create your backup recovery key
 
-Instance backups use ML-KEM-768 encryption. The Worker only receives the backup **public** key; the private recovery key stays on your device.
+Instance backups use ML-KEM-1024 encryption. The Worker only receives the backup **public** key; the private recovery key stays on your device.
 
 You can create the recovery key in either of two ways:
 
@@ -232,7 +232,7 @@ Until a public key is registered, instance exports fail with `No active backup p
 
 #### Restore a remote backup (local decryption)
 
-A remote backup (WebDAV / S3) is a ML-KEM-768 encrypted V4 archive. The server cannot decrypt it, so you must decrypt it on your own device with the recovery private key and then import the plaintext archive.
+A remote backup (WebDAV / S3) is a ML-KEM-1024 encrypted V4 archive. The server cannot decrypt it, so you must decrypt it on your own device with the recovery private key and then import the plaintext archive.
 
 1. Download the remote backup ZIP from **Backup center** in the admin console (named like `bitkey_backup_20261219_030000_xxxx.zip`), or take the same file directly from WebDAV / S3.
 2. Export the signer public key from `GET /api/admin/backup/signer-public-key` and save it as `backup-signer-public.json`. Signature verification is mandatory: without it a V4 archive cannot be decrypted. Keep it offline with the recovery private key and pin it to the instance via `POST /api/admin/backup/trusted-signer-keys` (see "Pin the signer public key" below).
