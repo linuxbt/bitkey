@@ -157,6 +157,7 @@ test('backup source-authentication signature verifies only the exact signed fiel
   assert.equal(signer.privateKey.byteLength, 2560);
   const signedFields = {
     keyId: 'a'.repeat(64),
+    signerKeyId: signer.keyId,
     exportedAt: '2026-12-19T00:00:00.000Z',
     dbJsonHash: 'b'.repeat(64),
     archiveManifestHash: 'c'.repeat(64),
@@ -169,7 +170,7 @@ test('backup source-authentication signature verifies only the exact signed fiel
   const other = await generateBackupSignerKey();
   assert.equal(verifyBackupSignature(other.publicKey, signature, signedFields), false);
   assert.equal(verifyBackupSignature(signer.publicKey, 'not-base64url!', signedFields), false);
-  assert.equal(BACKUP_SIGNATURE_SCHEME, 'bitkey-v4-sig-v3');
+  assert.equal(BACKUP_SIGNATURE_SCHEME, 'bitkey-v4-sig-v4');
   // Attachment digest input is order-independent: a swapped attachment blob
   // changes its hash and therefore the signed attachmentsHash.
   const attachments = [

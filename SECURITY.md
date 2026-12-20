@@ -82,7 +82,7 @@ Recent audit remediation applied on the default branch. Each entry names the aff
 | V-03 | Remote backup egress | Transfers require an exact allowlisted hostname over HTTPS on port 443 and reject redirects. An empty allowlist blocks remote transfers. |
 | V-04 | Account KDF | Every account uses fixed Argon2id parameters (6 iterations, 32 MiB, parallelism 4). Both prelogin routes return the same KDF for every email without looking up the account. |
 | V-05 | JWT validation | Tokens are checked for issuer, audience, purpose, issue time and lifetime. Temporary upload and download links must be regenerated. |
-| V-06 | Backup settings at rest | v2 connection settings migrate to v3 with an independent `BACKUP_SETTINGS_ENCRYPTION_KEY` when an administrator opens backup settings. Backup archives still use `BACKUP_ENCRYPTION_KEY`. |
+| V-06 | Backup settings at rest | v2 connection settings migrate to v3 with an independent `BACKUP_SETTINGS_ENCRYPTION_KEY` when an administrator opens backup settings. Instance backup archives use Backup V4 (ML-KEM-768 to the user's recovery key) and no longer use `BACKUP_ENCRYPTION_KEY`. |
 | V-07 | Platform | Both Wrangler configurations set `compatibility_date` to `2026-07-01`. |
 
 ### Follow-up hardening (2026-12-16)
@@ -146,7 +146,7 @@ Recent audit remediation applied on the default branch. Each entry names the aff
 | ID | Area | Fix |
 | --- | --- | --- |
 | BK-01 | Repository hygiene | `/restored/` is git-ignored; the accidentally committed restore drill archive was purged from history and the leaked test admin account must be reset or deleted on the live instance. |
-| BK-02 | Restore source authentication | The server now requires and verifies `signature.json` for both local and remote plaintext imports against the instance ML-DSA-44 signer and every pinned signer public key (`backup_trusted_signer_keys`, managed via `/api/admin/backup/trusted-signer-keys`). Unsigned or tampered archives are rejected before any row is imported. The signature scheme is `bitkey-v4-sig-v3` and covers the decrypted `db.json` hash, so the offline CLI and the Worker verify identical fields. |
+| BK-02 | Restore source authentication | The server now requires and verifies `signature.json` for both local and remote plaintext imports against the instance ML-DSA-44 signer key and, when pinned signer public keys are configured, at least one pinned key (`backup_trusted_signer_keys`, managed via `/api/admin/backup/trusted-signer-keys`). Unsigned or tampered archives are rejected before any row is imported. The signature scheme is `bitkey-v4-sig-v4` and binds the decrypted `db.json` hash and the signer key id, so the offline CLI and the Worker verify identical fields. |
 | BK-03 | Signed attachment export | Attachment bytes are embedded in the archive before signing, so the signed `attachmentsHash` matches what the recovery CLI recomputes. The web client no longer re-zips the export afterwards, and its file-name handling follows `bitkey_backup_`. |
 | BK-05 | Auth-request enumeration | `POST /api/auth-requests` returns a uniform silent response for unknown or inactive users and unknown devices, without creating a request or sending a push. |
 | BK-06 | Shadow-table restore | Restore copies rows with explicit column lists read from `PRAGMA table_info`, so databases upgraded with `ALTER TABLE ADD COLUMN` restore correctly. |
@@ -160,3 +160,15 @@ Recent audit remediation applied on the default branch. Each entry names the aff
 | - | Semgrep `detect-non-literal-regexp` | XML tag patterns in `backup-uploader.ts` and the restore shadow-table patterns in `backup-import.ts` are built from allowlisted tag/table names only, always escaped with `escapeRegExp()` or drawn from the fixed `BACKUP_TABLES` list, and are bounded linear scans. No user-controlled input becomes a regex source; alerts are false positives. |
 | - | CodeQL unused variable | Removed duplicate type/value imports in `src/crypto/backup-v4/index.ts` and renamed a local `offset` in `scripts/backup-bulk-boundaries.test.ts` so it no longer shadows an outer variable. |
 | - | CodeQL clear-text storage (false positive) | `saveSession()` persists only `email` and `authMode`; tokens, keys and passwords never reach `localStorage`. Recorded in `.github/codeql-exclusions.yml`. |
+
+### Audit follow-up (2026-12-20: review N-01 to N-06)
+
+| ID | Area | Fix |
+| --- | --- | --- |
+| N-01 | Pinned signer semantics | A restore must now match this instance's signer AND, when any key is pinned, at least one pinned key. An archive signed by a replaced Cloudflare-side signer no longer passes on its own. Docs state the exact semantics. |
+| N-02 | Trusted signer management | `POST`/`DELETE /api/admin/backup/trusted-signer-keys` require master-password or passkey verification, validate the key id (64 hex) and the ML-DSA-44 public key (base64url, 1312 bytes), and write audit events. Malformed pinned keys can no longer make restores throw outside the verification try/catch. |
+| N-03 | Export size budget | The attachment export budget is computed over the whole extracted archive (`db.enc`, manifest, signature plus attachments), so the server can no longer produce an archive that its own restore path rejects as too large. |
+| N-04 | External attachment integrity | Exported manifests record a SHA-256 for each external attachment blob (covered by the archive signature), and remote restores reject blob bytes whose hash does not match the signed manifest. |
+| N-05 | Restore error mapping | Signature failures during import now return 400 instead of 500. |
+| N-06 | Signer hygiene | `sealSignerPrivateKeyForTest` is inert unless a test-only flag is set, and the public-key read migrates old signer table layouts before querying `singleton`. |
+| - | Documentation drift | Removed the stale `BACKUP_ENCRYPTION_KEY` claims from README_ZH, fixed the `signature.json` comment, the default import file name (`bitkey_backup.zip`), and the `JWT_SECRET` rotation note (export once first to rewrap the signer key). |

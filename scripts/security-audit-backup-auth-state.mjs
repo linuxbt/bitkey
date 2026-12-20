@@ -22,7 +22,7 @@ const accountEncryptionKey = Buffer.alloc(32, 9).toString('base64');
 const signerRow = {
   key_id: signer.keyId,
   public_key: bytesToBase64Url(signer.publicKey),
-  private_key: await sealSignerPrivateKeyForTest({ ACCOUNT_ENCRYPTION_KEY: accountEncryptionKey }, signer.privateKey),
+  private_key: await sealSignerPrivateKeyForTest({ ACCOUNT_ENCRYPTION_KEY: accountEncryptionKey, BACKUP_SIGNER_TEST_HOOKS: '1' }, signer.privateKey),
 };
 const sha256Hex = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
@@ -103,6 +103,7 @@ function archiveBytes(db, tableCounts = {}, { signed = true } = {}) {
   if (signed) {
     const signedFields = {
       keyId: 'test-backup-key',
+      signerKeyId: signer.keyId,
       exportedAt: new Date(0).toISOString(),
       dbJsonHash: sha256Hex(dbBytes),
       archiveManifestHash: sha256Hex(manifestBytes),
@@ -223,9 +224,11 @@ tamperedArchive['db.json'] = new TextEncoder().encode(JSON.stringify({
   ...legacyDb,
   users: [{ id: 'attacker', email: 'attacker@example.com', role: 'admin', status: 'active' }],
 }));
+// Reject for any reason (payload validation or signature): the point is that
+// no tampered archive ever reaches the restore writes.
 await assertRejects(
   () => importBackupArchiveBytes(zipSync(tamperedArchive, { level: 0 }), { DB: createD1Mock().db, ACCOUNT_ENCRYPTION_KEY: '' }, 'actor', false),
-  /signature/i,
+  /KDF type must be Argon2id|signature/i,
   'tampered plaintext archive must be rejected'
 );
 

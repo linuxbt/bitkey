@@ -481,7 +481,7 @@ export async function importAdminBackup(
   allowChecksumMismatch: boolean = false
 ): Promise<AdminBackupImportResponse> {
   const formData = new FormData();
-  formData.set('file', file, file.name || 'nodewarden_backup.zip');
+  formData.set('file', file, file.name || 'bitkey_backup.zip');
   formData.set('masterPasswordHash', masterPasswordHash);
   if (replaceExisting) {
     formData.set('replaceExisting', '1');

@@ -251,7 +251,11 @@ async function sealSignerPrivateKey(env: Env, privateKey: Uint8Array): Promise<s
 }
 
 /** Test-only helper: let audit fixtures seed a signer row that unseals with the real code path. */
+// Test-only helper, gated on a test flag so it is inert in production builds.
 export async function sealSignerPrivateKeyForTest(env: Env, privateKey: Uint8Array): Promise<string> {
+  if (!(env as Env & { BACKUP_SIGNER_TEST_HOOKS?: string }).BACKUP_SIGNER_TEST_HOOKS) {
+    throw new Error('sealSignerPrivateKeyForTest is only available in tests');
+  }
   return sealSignerPrivateKey(env, privateKey);
 }
 
@@ -389,6 +393,7 @@ export async function getBackupSignerPublicKeyExport(env: Env): Promise<{ keyId:
 // AND every pinned key, so an admin-held offline copy remains an independent
 // check even if the Cloudflare-side signer is later replaced.
 const BACKUP_TRUSTED_SIGNER_KEYS_TABLE = 'backup_trusted_signer_keys';
+const ML_DSA_44_PUBLIC_KEY_BYTES = 1312;
 
 async function ensureTrustedSignerKeysTable(env: Env): Promise<void> {
   await env.DB.prepare(
@@ -424,6 +429,18 @@ export async function addTrustedBackupSignerKey(
   if (!normalizedKeyId || !normalizedPublicKey) {
     throw new Error('Signer key id and public key are required');
   }
+  if (!/^[0-9a-f]{64}$/i.test(normalizedKeyId)) {
+    throw new Error('Signer key id must be a 64-character hex fingerprint');
+  }
+  let publicKeyBytes: Uint8Array;
+  try {
+    publicKeyBytes = base64UrlToBytes(normalizedPublicKey);
+  } catch {
+    throw new Error('Signer public key is not valid base64url');
+  }
+  if (publicKeyBytes.byteLength !== ML_DSA_44_PUBLIC_KEY_BYTES) {
+    throw new Error(`Signer public key must be ${ML_DSA_44_PUBLIC_KEY_BYTES} bytes (ML-DSA-44)`);
+  }
   await ensureTrustedSignerKeysTable(env);
   await env.DB.prepare(
     `INSERT INTO ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} (key_id, public_key, created_at) VALUES (?, ?, ?)`
@@ -443,9 +460,12 @@ export async function removeTrustedBackupSignerKey(env: Env, keyId: string): Pro
  * only needs the public half, so it also works when the private key cannot be
  * unsealed (for example after a deliberate ACCOUNT_ENCRYPTION_KEY change).
  */
-async function readExistingSignerPublicKey(env: Env): Promise<{ keyId: string; publicKey: string } | null> {
+export async function readExistingSignerPublicKey(env: Env): Promise<{ keyId: string; publicKey: string } | null> {
   const sql = await readSignerTableSql(env);
   if (!sql) return null;
+  // Older layouts (pre-singleton) must be migrated first: this read is also
+  // reached on a restore before any export has initialized the signer.
+  await ensureSignerTableLayout(env);
   const row = await env.DB.prepare(
     `SELECT key_id, public_key FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
   ).first<{ key_id: string; public_key: string }>();
@@ -459,8 +479,9 @@ async function readExistingSignerPublicKey(env: Env): Promise<{ keyId: string; p
  *
  * The archive must carry a signature from this instance's Worker-held signer
  * (so a forged archive written directly to remote storage is rejected), and
- * every locally pinned signer key must also accept it (so an admin who saved
- * the signer key offline keeps a second, independent check). Fails closed.
+ * when the admin pinned signer keys offline the archive must also verify
+ * against at least one pinned key (so a replaced Cloudflare-side signer cannot
+ * silently re-authorize forged archives). Fails closed.
  */
 export async function assertPlaintextRestoreSignature(
   env: Env,
@@ -493,30 +514,49 @@ export async function assertPlaintextRestoreSignature(
     if (!name.startsWith('attachments/')) continue;
     attachmentEntries.push({ name, sha256Hex: await sha256Hex(bytes) });
   }
+  const signatureKeyId = String(signature.signerKeyId || '').trim();
+  const signatureBytesValue = String(signature.signature || '').trim();
+  if (!/^[0-9a-f]{64}$/i.test(signatureKeyId)) {
+    throw new Error('Backup signature has an invalid signer key id');
+  }
+  if (!signatureBytesValue) {
+    throw new Error('Backup signature is missing the signature value');
+  }
+  if (String(signature.signedFields?.signerKeyId ?? '') !== signatureKeyId) {
+    throw new Error('Backup signature signer key id does not match the signed fields');
+  }
   const signedFields = {
     keyId: signature.signedFields?.keyId ?? '',
+    signerKeyId: signature.signedFields?.signerKeyId ?? '',
     exportedAt: signature.signedFields?.exportedAt ?? '',
     dbJsonHash: await sha256Hex(dbBytes),
     archiveManifestHash: await sha256Hex(manifestBytes),
     attachmentsHash: await sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput(attachmentEntries))),
   };
+  const verifyAgainst = (key: { keyId: string; publicKey: string }): boolean => {
+    if (key.keyId !== signatureKeyId) return false;
+    let publicKeyBytes: Uint8Array;
+    try {
+      publicKeyBytes = base64UrlToBytes(String(key.publicKey || ''));
+    } catch {
+      return false;
+    }
+    return verifyBackupSignature(publicKeyBytes, signatureBytesValue, signedFields);
+  };
 
-  const trustedKeys: Array<{ keyId: string; publicKey: string }> = [];
   const ownSigner = await readExistingSignerPublicKey(env);
-  if (ownSigner) trustedKeys.push(ownSigner);
-  trustedKeys.push(...(await listTrustedBackupSignerKeys(env)).map((row) => ({
+  const pinnedKeys = (await listTrustedBackupSignerKeys(env)).map((row) => ({
     keyId: row.keyId,
     publicKey: row.publicKey,
-  })));
-  if (!trustedKeys.length) {
+  }));
+  if (!ownSigner && !pinnedKeys.length) {
     throw new Error('No trusted backup signer key is configured; pin the signer public key before restoring');
   }
-  const matchesTrustedKey = trustedKeys.some((key) =>
-    (!key.keyId || key.keyId === signature.signerKeyId) &&
-    verifyBackupSignature(base64UrlToBytes(key.publicKey), signature.signature, signedFields)
-  );
-  if (!matchesTrustedKey) {
-    throw new Error('Backup signature does not match any trusted signer key; the archive may be forged or tampered with');
+  if (ownSigner && !verifyAgainst(ownSigner)) {
+    throw new Error('Backup signature does not match this instance signer key; the archive may be forged or tampered with');
+  }
+  if (pinnedKeys.length && !pinnedKeys.some(verifyAgainst)) {
+    throw new Error('Backup signature does not match any pinned signer key; the archive may be forged or tampered with');
   }
 }
 

@@ -206,6 +206,7 @@ test('V4 restore rejects a tampered outer manifest.json while db.enc is unchange
   const sha256Hex = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
   const signedFields = {
     keyId: manifest.manifest.keyId,
+    signerKeyId: signer.keyId,
     exportedAt: manifest.manifest.exportedAt,
     dbJsonHash: sha256Hex(dbJson),
     archiveManifestHash: sha256Hex(outerManifest),

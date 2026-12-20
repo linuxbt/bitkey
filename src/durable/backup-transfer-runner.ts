@@ -10,6 +10,7 @@ import {
 import {
   createRemoteBackupTransferSession,
   downloadRemoteBackupFile,
+  BACKUP_DOWNLOAD_MAX_BYTES,
   ensureRemoteRestoreCandidate,
 } from '../services/backup-uploader';
 import { getBlobObject } from '../services/blob-store';
@@ -50,6 +51,8 @@ interface RemoteAttachmentDownloadRequest {
 interface RemoteAttachmentBatchDownloadRequest {
   destination: BackupDestinationRecord;
   blobNames?: string[] | null;
+  /** Per-blob byte cap from the signed db.json; larger stored blobs are skipped. */
+  maxBlobBytes?: number | null;
 }
 
 interface ConfiguredBackupRunRequest {
@@ -430,19 +433,35 @@ export class BackupTransferRunner {
       if (!body?.destination || !blobNames.length || blobNames.length > 40) {
         return badRequest('Remote attachment batch download payload is invalid');
       }
-
-      const encoder = new TextEncoder();
-      const entries: Array<{ blobName: string; path: string }> = [];
-      const files: Record<string, Uint8Array> = {};
-      for (let i = 0; i < blobNames.length; i += 1) {
-        const blobName = blobNames[i];
-        const file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`, this.env.BACKUP_ALLOWED_HOSTS).catch(() => null);
-        if (!file) continue;
-        const path = `files/${i}.bin`;
-        entries.push({ blobName, path });
-        files[path] = file.bytes;
-      }
-      files['manifest.json'] = encoder.encode(JSON.stringify({ version: 1, entries }));
+       // Memory bounds: per-blob cap comes from the signed manifest (db.json
+       // row.size), so a write-only storage attacker cannot swap in a huge
+       // blob and OOM this runner. The total buffered batch is capped as well.
+       const maxBlobBytes = Number(body?.maxBlobBytes);
+       const perBlobCap = Number.isFinite(maxBlobBytes) && maxBlobBytes > 0 ? maxBlobBytes : BACKUP_DOWNLOAD_MAX_BYTES;
+       const batchBudget = MAX_BACKUP_ARCHIVE_BYTES;
+       const encoder = new TextEncoder();
+       const entries: Array<{ blobName: string; path: string; sizeBytes: number }> = [];
+       const files: Record<string, Uint8Array> = {};
+       let bufferedBytes = 0;
+       let truncated = false;
+       for (let i = 0; i < blobNames.length; i += 1) {
+         const blobName = blobNames[i];
+         const file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`, this.env.BACKUP_ALLOWED_HOSTS).catch(() => null);
+         if (!file) continue;
+         if (file.bytes.byteLength > perBlobCap) {
+           truncated = true;
+           continue;
+         }
+         if (bufferedBytes + file.bytes.byteLength > batchBudget) {
+           truncated = true;
+           break;
+         }
+         bufferedBytes += file.bytes.byteLength;
+         const path = `files/${i}.bin`;
+         entries.push({ blobName, path, sizeBytes: file.bytes.byteLength });
+         files[path] = file.bytes;
+       }
+       files['manifest.json'] = encoder.encode(JSON.stringify({ version: 1, truncated, entries }));
 
       return new Response(zipSync(files), {
         status: 200,

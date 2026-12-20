@@ -9,7 +9,7 @@ import {
 import { LIMITS } from '../config/limits';
 
 const BACKUP_TRANSFER_TIMEOUT_MS = 120_000;
-const BACKUP_DOWNLOAD_MAX_BYTES = Math.max(64 * 1024 * 1024, LIMITS.attachment.maxFileSizeBytes);
+export const BACKUP_DOWNLOAD_MAX_BYTES = Math.max(64 * 1024 * 1024, LIMITS.attachment.maxFileSizeBytes);
 const BACKUP_LIST_MAX_BYTES = 4 * 1024 * 1024;
 
 type WebDavBackupDestination = WebDavConfig & { approvedOrigin: string };

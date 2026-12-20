@@ -20,7 +20,7 @@
 import { bytesToBase64Url, base64UrlToBytes } from './backup-v4/base64';
 import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
 
-export const BACKUP_SIGNATURE_SCHEME = 'bitkey-v4-sig-v3';
+export const BACKUP_SIGNATURE_SCHEME = 'bitkey-v4-sig-v4';
 export const BACKUP_SIGNATURE_ALG = 'ML-DSA-44';
 
 export interface BackupSignature {
@@ -29,7 +29,11 @@ export interface BackupSignature {
   signerKeyId: string;
   signature: string; // base64url of the ML-DSA-44 signature
   signedFields: {
+    // keyId is the backup encryption (ML-KEM) key id.
     keyId: string;
+    // signerKeyId is the ML-DSA signer key id; signing it binds the
+    // signature to the exact key pair that produced it.
+    signerKeyId: string;
     exportedAt: string;
     // Hash of the decrypted db.json. It is only known after decryption, which
     // lets a plaintext-restore consumer verify the signature too. db.enc is
@@ -63,6 +67,7 @@ export function buildBackupSigningDigest(signedFields: BackupSignature['signedFi
   return [
     BACKUP_SIGNATURE_SCHEME,
     signedFields.keyId,
+    signedFields.signerKeyId,
     signedFields.exportedAt,
     signedFields.dbJsonHash,
     signedFields.archiveManifestHash,

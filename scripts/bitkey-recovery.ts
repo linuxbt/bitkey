@@ -11,7 +11,7 @@
  *   npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\backup.zip --recovery-file .\backup-private.bitkey --out-dir .\restored
  */
 import { createHash } from 'node:crypto';
-import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, mkdirSync, openSync, readSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { unzipSync, zipSync } from 'fflate';
 import {
@@ -211,11 +211,19 @@ async function assertBackupArchiveSignature(
   if (!pinned.publicKey) {
     throw new Error('Signer key file is missing its public key');
   }
-  if (pinned.keyId && signature.signerKeyId && pinned.keyId !== signature.signerKeyId) {
+  const signatureKeyId = String(signature.signerKeyId ?? '').trim();
+  if (!/^[0-9a-f]{64}$/i.test(signatureKeyId)) {
+    throw new Error('Backup signature has an invalid signer key id');
+  }
+  if (String(signature.signedFields?.signerKeyId ?? '') !== signatureKeyId) {
+    throw new Error('Backup signature signer key id does not match the signed fields');
+  }
+  if (pinned.keyId && pinned.keyId !== signatureKeyId) {
     throw new Error('Backup signature does not match the pinned signer key');
   }
   const verified = verifyBackupSignature(base64UrlToBytes(pinned.publicKey), signature.signature, {
     keyId: signature.signedFields.keyId,
+    signerKeyId: signature.signedFields.signerKeyId,
     exportedAt: signature.signedFields.exportedAt,
     dbJsonHash: sha256Hex(dbBytes),
     archiveManifestHash: sha256Hex(manifestBytes),
@@ -253,11 +261,19 @@ export async function assertPlaintextRestoreSignature(
   if (!pinned.publicKey) {
     throw new Error('Signer key file is missing its public key');
   }
-  if (pinned.keyId && signature.signerKeyId && pinned.keyId !== signature.signerKeyId) {
+  const signatureKeyId = String(signature.signerKeyId ?? '').trim();
+  if (!/^[0-9a-f]{64}$/i.test(signatureKeyId)) {
+    throw new Error('Backup signature has an invalid signer key id');
+  }
+  if (String(signature.signedFields?.signerKeyId ?? '') !== signatureKeyId) {
+    throw new Error('Backup signature signer key id does not match the signed fields');
+  }
+  if (pinned.keyId && pinned.keyId !== signatureKeyId) {
     throw new Error('Backup signature does not match the pinned signer key');
   }
   const verified = verifyBackupSignature(base64UrlToBytes(pinned.publicKey), signature.signature, {
     keyId: signature.signedFields.keyId,
+    signerKeyId: signature.signedFields.signerKeyId,
     exportedAt: signature.signedFields.exportedAt,
     dbJsonHash: sha256Hex(dbBytes),
     archiveManifestHash: sha256Hex(manifestBytes),
@@ -435,7 +451,7 @@ async function main(): Promise<void> {
     const recoveryPath = options.get('recovery-file');
     if (!recoveryPath) throw new Error('--recovery-file is required');
     const passphrase = await readHidden('Recovery passphrase (hidden): ');
-    const result = await verifyRecovery(readFileSync(recoveryPath, 'utf8'), passphrase);
+    const result = await verifyRecovery(new TextDecoder().decode(readBoundedFile(recoveryPath, MAX_LOCAL_RECOVERY_FILE_BYTES)), passphrase);
     const outFile = options.get('out-file');
     if (outFile) writeFileSync(outFile, result.publicKeyJson);
     console.log(`Key fingerprint: ${result.keyId}`);

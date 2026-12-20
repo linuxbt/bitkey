@@ -271,6 +271,7 @@ test('attachment export embeds blobs before signing so the signature matches the
   const signerPublicKey = Buffer.from(signerRow.public_key.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
   const verified = verifyBackupSignature(new Uint8Array(signerPublicKey), signature.signature, {
     keyId: signature.signedFields.keyId,
+    signerKeyId: signature.signedFields.signerKeyId,
     exportedAt: signature.signedFields.exportedAt,
     dbJsonHash: sha256Hex(dbPlain),
     archiveManifestHash: sha256Hex(files['manifest.json']),

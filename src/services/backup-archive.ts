@@ -65,6 +65,8 @@ export interface BackupManifestAttachmentBlob {
   attachmentId: string;
   blobName: string;
   sizeBytes: number;
+  /** SHA-256 of the external blob bytes, bound by the archive signature. */
+  sha256Hex?: string;
 }
 
 export interface BackupPayload {
@@ -225,9 +227,10 @@ function validateBackupEntryName(name: string): void {
   if (normalized.includes('\\') || normalized.includes('\0') || normalized.startsWith('/') || normalized.includes('//')) {
     throw new Error(`Backup archive contains an unsafe file name: ${normalized}`);
   }
-  // signature.json is accepted only so a re-import of our own V4 export is not
-  // rejected on the file name alone: it is never parsed server-side and is
-  // dropped together with db.enc before any plaintext import happens.
+  // signature.json is accepted because the plaintext restore path verifies it
+  // (assertPlaintextRestoreSignature) before writing any data. db.enc is
+  // dropped after decryption; a re-import of our own V4 export keeps its
+  // signature so the source-authentication check can run.
   if (
     normalized !== 'manifest.json' &&
     normalized !== 'db.enc' &&
@@ -623,10 +626,14 @@ export async function buildBackupArchive(
       stageDetail: 'txt_backup_archive_progress_fetch_attachments_detail',
       includeAttachments,
     });
+    // The restore limit applies to the whole extracted archive (db.enc,
+    // manifest and signature included), so the budget must start from what is
+    // already in `files`, not from the attachment total alone.
+    const fixedBytes = Object.values(files).reduce((sum, entry) => sum + entry.byteLength, 0);
     const declaredBytes = attachmentBlobs.reduce((sum, item) => sum + item.sizeBytes, 0);
-    if (declaredBytes > MAX_BACKUP_EXTRACTED_BYTES) {
+    if (fixedBytes + declaredBytes > MAX_BACKUP_EXTRACTED_BYTES) {
       throw new Error(
-        `Backup attachments exceed the archive limit. The current limit is ${Math.floor(MAX_BACKUP_EXTRACTED_BYTES / (1024 * 1024))} MiB`
+        `Backup archive exceeds the extracted size limit with attachments. The current limit is ${Math.floor(MAX_BACKUP_EXTRACTED_BYTES / (1024 * 1024))} MiB`
       );
     }
     for (const blob of attachmentBlobs) {
@@ -641,6 +648,7 @@ export async function buildBackupArchive(
       if (bytes.byteLength !== blob.sizeBytes) {
         throw new Error(`Backup attachment size does not match metadata: ${blob.blobName}`);
       }
+      blob.sha256Hex = await sha256Hex(bytes);
       files[`attachments/${blob.blobName}.bin`] = bytes;
     }
   }
@@ -657,6 +665,7 @@ export async function buildBackupArchive(
   }
   const signedFields = {
     keyId: activeKeyRecord.keyId,
+    signerKeyId: signer.keyId,
     exportedAt: manifestBase.exportedAt,
     dbJsonHash: await sha256Hex(dbJsonBytes),
     archiveManifestHash: await sha256Hex(files['manifest.json']),

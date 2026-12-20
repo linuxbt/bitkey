@@ -646,7 +646,8 @@ async function restoreRemoteAttachmentFiles(
       });
       continue;
     }
-    const bytes = files[inlinePath] || (ref ? await source.loadAttachment(ref.blobName) : null);
+    const inlineBytes = files[inlinePath];
+    const bytes = inlineBytes || (ref ? await source.loadAttachment(ref.blobName) : null);
     if (!bytes) {
       skippedItems.push({
         kind: 'attachment',
@@ -657,6 +658,16 @@ async function restoreRemoteAttachmentFiles(
     }
     if (bytes.byteLength !== row.size) {
       throw new Error(`Backup attachment size does not match metadata: ${inlinePath}`);
+    }
+    // External blobs are not part of the signed ZIP (the manifest is), so the
+    // manifest must carry their hash; otherwise a write-only storage attacker
+    // could swap the blob bytes without invalidating the signature.
+    if (!inlineBytes && ref?.sha256Hex) {
+      const digest = await crypto.subtle.digest('SHA-256', bytes);
+      const actual = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+      if (actual !== ref.sha256Hex.toLowerCase()) {
+        throw new Error(`Backup attachment content does not match the signed manifest: ${inlinePath}`);
+      }
     }
     try {
       await putBlobObject(env, getAttachmentObjectKey(cipherId, attachmentId), bytes, {

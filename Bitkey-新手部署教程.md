@@ -282,16 +282,20 @@ try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') 
 
 上传明文 ZIP 时，服务端也会再次校验 `signature.json`：它必须同时匹配本实例的签名密钥，以及所有已固定的签名公钥。未签名或被篡改的归档会在写入任何数据之前被拒绝。
 
+**说明**：文件名里的校验和（`bitkey_backup_..._xxxxx.zip` 后缀）只作为“下载完整性提示”，缺少后缀或开启 `allowChecksumMismatch` 时可跳过，它不是来源认证边界。真正的来源认证是强制的 `signature.json`（ML-DSA-44）验签：没有签名或签名与受信任公钥不匹配的归档会被直接拒绝。
+
+固定公钥的语义：归档必须由本实例的签名密钥签署；若已固定至少一把公钥，归档还必须通过其中至少一把固定公钥的验签。因此即使 Cloudflare 侧的签名密钥被替换，管理员离线保存的公钥仍能挡住伪造归档。推荐只固定你亲自离线保存的那把公钥。
+
 **固定签名公钥（推荐）**：把离线保存的 `backup-signer-public.json` 内容通过管理 API 固定到 D1 表 `backup_trusted_signer_keys`：
 
 ```powershell
 # keyId 与 publicKey 取自 backup-signer-public.json
 Invoke-RestMethod -Method Post -Uri "https://你的域名/api/admin/backup/trusted-signer-keys" `
   -Headers @{ Authorization = "Bearer <访问令牌>"; "Content-Type" = "application/json" } `
-  -Body (@{ keyId = "<keyId>"; publicKey = "<publicKey>" } | ConvertTo-Json)
+  -Body (@{ keyId = "<keyId>"; publicKey = "<publicKey>"; masterPasswordHash = "<主密码哈希>" } | ConvertTo-Json)
 ```
 
-`GET /api/admin/backup/trusted-signer-keys` 可查看已固定的公钥，`DELETE` 同一路径并传入 `{ "keyId": "..." }` 可移除。
+`GET /api/admin/backup/trusted-signer-keys` 可查看已固定的公钥，`DELETE` 同一路径并传入 `{ "keyId": "...", "masterPasswordHash": "..." }`（或 `userVerificationToken`）可移除。添加和删除都需要主密码或通行密钥验证，并会写入审计日志。`keyId` 必须是 64 位十六进制指纹，`publicKey` 必须是合法的 ML-DSA-44 公钥（base64url，1312 字节）。
 
 ### 5.2 检查绑定
 

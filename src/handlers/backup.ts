@@ -52,6 +52,7 @@ import { notifyUserBackupProgress, notifyUserBackupRestoreProgress } from '../du
 import { getMultipartRequestMaxBytes } from '../utils/direct-upload';
 import { verifyPasskeyUserVerificationToken } from '../utils/user-verification-token';
 import { unzipSync } from 'fflate';
+import { UnzipFileInfo } from 'fflate';
 
 function isAdmin(user: User): boolean {
   return user.role === 'admin' && user.status === 'active';
@@ -636,11 +637,21 @@ async function downloadRemoteAttachmentViaDurableObject(
 async function downloadRemoteAttachmentBatchViaDurableObject(
   env: Env,
   destination: BackupDestinationRecord,
-  blobNames: string[]
+  blobNames: string[],
+  blobSizes: Map<string, number> | null = null
 ): Promise<Map<string, Uint8Array>> {
   const names = Array.from(new Set(blobNames.map((blobName) => String(blobName || '').trim()).filter(Boolean)));
   const result = new Map<string, Uint8Array>();
   if (!names.length) return result;
+  const sizes = new Map<string, number>();
+  let maxBlobBytes = 0;
+  for (const name of names) {
+    const size = Number(blobSizes?.get(name) || 0);
+    if (Number.isFinite(size) && size > 0) {
+      sizes.set(name, size);
+      maxBlobBytes = Math.max(maxBlobBytes, size);
+    }
+  }
 
   const id = env.BACKUP_TRANSFER_RUNNER.idFromName('remote-attachment-restore');
   const stub = env.BACKUP_TRANSFER_RUNNER.get(id);
@@ -652,18 +663,31 @@ async function downloadRemoteAttachmentBatchViaDurableObject(
     body: JSON.stringify({
       destination,
       blobNames: names,
+      ...(sizes.size ? { maxBlobBytes } : {}),
     }),
   });
   if (!response.ok) {
     throw new Error(`Remote attachment batch download failed: ${response.status}`);
   }
 
-  const files = unzipSync(new Uint8Array(await response.arrayBuffer()));
+  // The DO batches at most 40 attachment blobs, each capped by the signed
+  // db.json row.size, into a single ZIP. Decompress with the same kind of
+  // bounds as backup archives so a tampered or buggy batch cannot expand
+  // without limit and exhaust Worker memory.
+  const files = unzipSync(new Uint8Array(await response.arrayBuffer()), {
+    filter: createAttachmentBatchUnzipFilter(),
+  });
   const manifestBytes = files['manifest.json'];
   if (!manifestBytes) return result;
   const manifest = JSON.parse(new TextDecoder().decode(manifestBytes)) as {
+    truncated?: boolean;
     entries?: Array<{ blobName?: string; path?: string }>;
   };
+  if (manifest.truncated) {
+    // The durable runner stopped at its memory budget; fall back to the
+    // bounded single-file download for any blob it did not include.
+    throw new Error('Remote attachment batch was truncated by the size budget');
+  }
   for (const entry of manifest.entries || []) {
     const blobName = String(entry.blobName || '').trim();
     const path = String(entry.path || '').trim();
@@ -675,15 +699,38 @@ async function downloadRemoteAttachmentBatchViaDurableObject(
   return result;
 }
 
-async function collectExternalRemoteAttachmentBlobNames(archiveBytes: Uint8Array, env: Env): Promise<string[]> {
+// Bounded decompression of the attachment batch ZIP produced by the durable
+// runner: at most 40 attachment entries plus the manifest.
+function createAttachmentBatchUnzipFilter(): (file: UnzipFileInfo) => boolean {
+  let entryCount = 0;
+  let totalOriginalBytes = 0;
+  return (file: UnzipFileInfo): boolean => {
+    entryCount += 1;
+    if (entryCount > 42) {
+      throw new Error('Remote attachment batch archive contains too many files');
+    }
+    const originalSize = Number(file.originalSize);
+    if (!Number.isFinite(originalSize) || originalSize < 0) {
+      throw new Error('Remote attachment batch archive contains an invalid file size');
+    }
+    if (file.name !== 'manifest.json' && originalSize > MAX_BACKUP_ARCHIVE_BYTES) {
+      throw new Error('Remote attachment batch archive entry is too large');
+    }
+    totalOriginalBytes += originalSize;
+    if (totalOriginalBytes > MAX_BACKUP_ARCHIVE_BYTES + 64 * 1024) {
+      throw new Error('Remote attachment batch archive expands beyond the restore limit');
+    }
+    return true;
+  };
+}
+
+async function collectExternalRemoteAttachmentBlobSizes(archiveBytes: Uint8Array, env: Env): Promise<Map<string, number>> {
   const parsed = await parseBackupArchive(archiveBytes, env, { allowExternalAttachmentBlobs: true });
   const refs = new Map(
     (parsed.payload.manifest.attachmentBlobs || [])
       .map((item) => [`${String(item.cipherId || '').trim()}/${String(item.attachmentId || '').trim()}`, item])
   );
-  const names: string[] = [];
-  const seen = new Set<string>();
-
+  const sizes = new Map<string, number>();
   for (const row of parsed.payload.db.attachments || []) {
     const cipherId = String(row.cipher_id || '').trim();
     const attachmentId = String(row.id || '').trim();
@@ -692,19 +739,20 @@ async function collectExternalRemoteAttachmentBlobNames(archiveBytes: Uint8Array
     const ref = refs.get(`${cipherId}/${attachmentId}`);
     const blobName = String(ref?.blobName || '').trim();
     if (!isSafeBackupAttachmentBlobName(blobName)) continue;
-    if (blobName && !seen.has(blobName)) {
-      seen.add(blobName);
-      names.push(blobName);
+    const sizeBytes = Number(row.size || 0) || 0;
+    if (!sizes.has(blobName) || sizes.get(blobName)! < sizeBytes) {
+      sizes.set(blobName, sizeBytes);
     }
   }
-
-  return names;
+  return sizes;
 }
+
 
 function toImportStatusCode(message: string): number {
   const lower = message.toLowerCase();
   if (lower.includes('quota exceeded')) return 413;
   if (lower.includes('checksum')) return 400;
+  if (lower.includes('signature') || lower.includes('not signed')) return 400;
   if (lower.includes('invalid remote backup path') || lower.includes('please select a backup zip file')) return 409;
   if (lower.includes('invalid backup') || lower.includes('invalid json')) return 400;
   if (lower.includes('fresh instance')) return 409;
@@ -730,7 +778,8 @@ export async function importAndAuditRemoteBackupFile(
   };
   const restoreFileName = remoteFile.fileName || remotePath.split('/').pop() || remotePath;
   await touchLease();
-  const externalAttachmentBlobNames = await collectExternalRemoteAttachmentBlobNames(remoteFile.bytes, env);
+  const externalAttachmentBlobSizes = await collectExternalRemoteAttachmentBlobSizes(remoteFile.bytes, env);
+  const externalAttachmentBlobNames = Array.from(externalAttachmentBlobSizes.keys());
   const externalAttachmentCache = new Map<string, Uint8Array | null>();
   const progress: BackupRestoreProgressReporter = async (event) => {
     await touchLease();
@@ -767,12 +816,17 @@ export async function importAndAuditRemoteBackupFile(
         }
 
         try {
-          const batch = await downloadRemoteAttachmentBatchViaDurableObject(env, destination, batchNames);
+          const batch = await downloadRemoteAttachmentBatchViaDurableObject(env, destination, batchNames, externalAttachmentBlobSizes);
           for (const name of batchNames) {
             externalAttachmentCache.set(name, batch.get(name) || null);
           }
         } catch {
-          externalAttachmentCache.set(normalized, await downloadRemoteAttachmentViaDurableObject(env, destination, normalized).catch(() => null));
+          // Batch download failed or was truncated by the size budget: fall back
+          // to the bounded single-file download for each uncached blob.
+          for (const name of batchNames) {
+            if (externalAttachmentCache.has(name)) continue;
+            externalAttachmentCache.set(name, await downloadRemoteAttachmentViaDurableObject(env, destination, name).catch(() => null));
+          }
         }
         await touchLease();
         return externalAttachmentCache.get(normalized) || null;
@@ -1457,8 +1511,20 @@ export async function handleGetBackupSignerPublicKey(request: Request, env: Env,
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
 
   try {
-    const { getBackupSignerPublicKeyExport } = await import('../services/backup-v4');
+    const { getBackupSignerPublicKeyExport, readExistingSignerPublicKey } = await import('../services/backup-v4');
+    const hadSignerKey = (await readExistingSignerPublicKey(env)) !== null;
     const result = await getBackupSignerPublicKeyExport(env);
+    if (!hadSignerKey) {
+      await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
+        actorUserId: actorUser.id,
+        action: 'backup_signer_key_created',
+        category: 'security',
+        level: 'security',
+        targetType: 'backup_signer_key',
+        targetId: result.keyId,
+        metadata: { keyId: result.keyId, implicit: true },
+      });
+    }
     return jsonResponse({ object: 'backup-signer-key', ...result });
   } catch (error) {
     return errorResponse(error instanceof Error ? error.message : 'Backup signer key export failed', 409);
@@ -1478,25 +1544,40 @@ export async function handleListTrustedBackupSignerKeys(request: Request, env: E
 
 export async function handleAddTrustedBackupSignerKey(request: Request, env: Env, actorUser: User): Promise<Response> {
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
-  let body: { keyId?: unknown; publicKey?: unknown };
+  let body: { keyId?: unknown; publicKey?: unknown; masterPasswordHash?: string; userVerificationToken?: string };
   try {
     body = await request.json();
   } catch {
     return errorResponse('Invalid JSON body', 400);
   }
+  const verificationError = await requireBackupRepairVerification(actorUser, body, env);
+  if (verificationError) return verificationError;
   try {
     const { addTrustedBackupSignerKey } = await import('../services/backup-v4');
-    await addTrustedBackupSignerKey(env, String(body?.keyId || ''), String(body?.publicKey || ''));
-    return jsonResponse({ object: 'backup-trusted-signer-key', keyId: String(body?.keyId || '').trim() });
+    const keyId = String(body?.keyId || '').trim();
+    await addTrustedBackupSignerKey(env, keyId, String(body?.publicKey || ''));
+    await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
+      actorUserId: actorUser.id,
+      action: 'backup_trusted_signer_key_added',
+      category: 'security',
+      level: 'security',
+      targetType: 'backup_trusted_signer_key',
+      targetId: keyId,
+      metadata: { keyId },
+    });
+    return jsonResponse({ object: 'backup-trusted-signer-key', keyId });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Trusted signer key registration failed';
-    return errorResponse(message, /required/.test(message) ? 400 : 409);
+    if (message.includes('UNIQUE constraint failed')) {
+      return errorResponse('A trusted signer key with this key id already exists', 409);
+    }
+    return errorResponse(message, /required|must be|not valid/.test(message) ? 400 : 409);
   }
 }
 
 export async function handleDeleteTrustedBackupSignerKey(request: Request, env: Env, actorUser: User): Promise<Response> {
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
-  let body: { keyId?: unknown };
+  let body: { keyId?: unknown; masterPasswordHash?: string; userVerificationToken?: string };
   try {
     body = await request.json();
   } catch {
@@ -1504,9 +1585,22 @@ export async function handleDeleteTrustedBackupSignerKey(request: Request, env: 
   }
   const keyId = String(body?.keyId || '').trim();
   if (!keyId) return errorResponse('keyId is required', 400);
+  const verificationError = await requireBackupRepairVerification(actorUser, body, env);
+  if (verificationError) return verificationError;
   try {
     const { removeTrustedBackupSignerKey } = await import('../services/backup-v4');
-    await removeTrustedBackupSignerKey(env, keyId);
+    const removed = await removeTrustedBackupSignerKey(env, keyId);
+    if (removed > 0) {
+      await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
+        actorUserId: actorUser.id,
+        action: 'backup_trusted_signer_key_removed',
+        category: 'security',
+        level: 'security',
+        targetType: 'backup_trusted_signer_key',
+        targetId: keyId,
+        metadata: { keyId },
+      });
+    }
     return jsonResponse({ object: 'backup-trusted-signer-key', keyId, deleted: true });
   } catch (error) {
     return errorResponse(error instanceof Error ? error.message : 'Trusted signer key deletion failed', 409);
