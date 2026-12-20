@@ -524,11 +524,15 @@ export interface AccountPasskeyPrfOption {
   EncryptedPrivateKey?: string;
   EncryptedUserKey?: string;
   BitkeyEncryptedUserKey?: string;
+    MlkemEncryptedUserKey?: string;
+    MlkemEncryptedPrivateKey?: string;
   CredentialId?: string;
   Transports?: string[];
   encryptedPrivateKey?: string;
   encryptedUserKey?: string;
   bitkeyEncryptedUserKey?: string;
+    mlkemEncryptedUserKey?: string;
+    mlkemEncryptedPrivateKey?: string;
   credentialId?: string;
   transports?: string[];
 }

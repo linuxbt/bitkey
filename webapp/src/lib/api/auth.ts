@@ -992,6 +992,9 @@ export async function saveAccountPasskey(
       encryptedPublicKey: payload.keySet?.encryptedPublicKey,
       encryptedPrivateKey: payload.keySet?.encryptedPrivateKey,
       encryptedDirectUserKey: payload.keySet?.encryptedDirectUserKey,
+      mlkemPublicKey: payload.keySet?.mlkemPublicKey,
+      mlkemEncryptedPrivateKey: payload.keySet?.mlkemEncryptedPrivateKey,
+      mlkemEncryptedUserKey: payload.keySet?.mlkemEncryptedUserKey,
     }),
   });
   if (!resp.ok) {
@@ -1020,6 +1023,9 @@ export async function enableAccountPasskeyDirectUnlock(
       encryptedPublicKey: payload.keySet.encryptedPublicKey,
       encryptedPrivateKey: payload.keySet.encryptedPrivateKey,
       encryptedDirectUserKey: payload.keySet.encryptedDirectUserKey,
+      mlkemPublicKey: payload.keySet.mlkemPublicKey,
+      mlkemEncryptedPrivateKey: payload.keySet.mlkemEncryptedPrivateKey,
+      mlkemEncryptedUserKey: payload.keySet.mlkemEncryptedUserKey,
     }),
   });
   if (!resp.ok) {

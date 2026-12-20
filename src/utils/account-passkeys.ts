@@ -187,6 +187,7 @@ export function userHandleToUserId(userHandle: string | undefined): string | nul
 export function accountPasskeyPrfStatus(credential: AccountPasskeyCredential, allowLegacyRsa = true): AccountPasskeyPrfStatus {
   if (!credential.supportsPrf) return 2;
   if (credential.encryptedDirectUserKey?.startsWith('7.') && isSerializedEncString(credential.encryptedDirectUserKey)) return 0;
+  if (credential.mlkemEncryptedUserKey && credential.mlkemEncryptedPrivateKey) return 0;
   if (allowLegacyRsa && credential.encryptedUserKey && credential.encryptedPublicKey && credential.encryptedPrivateKey) return 0;
   return 1;
 }
@@ -199,10 +200,15 @@ export function buildWebAuthnPrfOption(
   if (!credential.supportsPrf) return null;
   const { encryptedDirectUserKey, encryptedUserKey, encryptedPrivateKey } = credential;
   const direct = bitkeyWeb && encryptedDirectUserKey?.startsWith('7.') && isSerializedEncString(encryptedDirectUserKey);
+  const mlkem = bitkeyWeb && credential.mlkemEncryptedUserKey && credential.mlkemEncryptedPrivateKey;
   const legacy = allowLegacyRsa && encryptedUserKey && encryptedPrivateKey && credential.encryptedPublicKey;
-  if (!direct && !legacy) return null;
+  if (!direct && !mlkem && !legacy) return null;
   return {
-    ...(direct ? { BitkeyEncryptedUserKey: encryptedDirectUserKey } : {
+    ...(direct ? { BitkeyEncryptedUserKey: encryptedDirectUserKey } : mlkem ? {
+      MlkemEncryptedUserKey: credential.mlkemEncryptedUserKey!,
+      MlkemEncryptedPrivateKey: credential.mlkemEncryptedPrivateKey!,
+      ...(legacy ? { EncryptedPrivateKey: encryptedPrivateKey!, EncryptedUserKey: encryptedUserKey! } : {}),
+    } : {
       EncryptedPrivateKey: encryptedPrivateKey!, EncryptedUserKey: encryptedUserKey!,
     }),
     CredentialId: credential.credentialId,

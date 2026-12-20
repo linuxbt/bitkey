@@ -140,7 +140,7 @@ test('2.0 passkey rows survive schema upgrade and direct unlock survives backup 
   assert.equal(old?.encryptedUserKey, '4.legacy');
   assert.equal(old?.encryptedDirectUserKey, null);
   sqlite.prepare('UPDATE users SET master_password_hash = ?').run(randomBytes(32).toString('base64'));
-  assert.ok(await storage.updateAccountPasskeyEncryption('user', 'credential', null, null, null, '7.AA==', null, null));
+  assert.ok(await storage.updateAccountPasskeyEncryption('user', 'credential', null, null, null, '7.AA==', null, null, null));
   const archive = await buildBackupArchive(env, new Date(), { includeAttachments: false });
   const files = unzipSync(archive.bytes);
   const decrypted = await decryptBackup({ privateKey, container: files['db.enc'] });

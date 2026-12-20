@@ -100,7 +100,7 @@ export async function hybridEncapsulate(
   const dek = crypto.getRandomValues(new Uint8Array(32));
   const rsaKey = await crypto.subtle.importKey(
     'spki',
-    rsaPublicKey,
+    rsaPublicKey as BufferSource,
     { name: 'RSA-OAEP', hash: 'SHA-256' },
     false,
     ['encrypt']
@@ -134,12 +134,12 @@ export async function hybridDecapsulate(
   // RSA decapsulate
   const rsaKey = await crypto.subtle.importKey(
     'pkcs8',
-    rsaPrivateKey,
+    rsaPrivateKey as BufferSource,
     { name: 'RSA-OAEP', hash: 'SHA-256' },
     false,
     ['decrypt']
   );
-  const dek = new Uint8Array(await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, rsaKey, input.rsaCiphertext));
+  const dek = new Uint8Array(await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, rsaKey, input.rsaCiphertext as BufferSource));
 
   // Combine
   const combined = new Uint8Array(mlkemSecret.length + dek.length);
@@ -182,12 +182,12 @@ export async function rsaOnlyEncapsulate(
 ): Promise<Uint8Array> {
   const rsaKey = await crypto.subtle.importKey(
     'spki',
-    rsaPublicKey,
+    rsaPublicKey as BufferSource,
     { name: 'RSA-OAEP', hash: 'SHA-256' },
     false,
     ['encrypt']
   );
-  return new Uint8Array(await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, rsaKey, dek));
+  return new Uint8Array(await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, rsaKey, dek as BufferSource));
 }
 
 /**
@@ -199,12 +199,12 @@ export async function rsaOnlyDecapsulate(
 ): Promise<Uint8Array> {
   const rsaKey = await crypto.subtle.importKey(
     'pkcs8',
-    rsaPrivateKey,
+    rsaPrivateKey as BufferSource,
     { name: 'RSA-OAEP', hash: 'SHA-256' },
     false,
     ['decrypt']
   );
-  return new Uint8Array(await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, rsaKey, rsaCiphertext));
+  return new Uint8Array(await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, rsaKey, rsaCiphertext as BufferSource));
 }
 
 /**

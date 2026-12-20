@@ -333,6 +333,8 @@ export interface AccountPasskeyCredential {
   mlkemPublicKey?: string | null;
   /** ML-KEM-768 encrypted private key (XAES) for hybrid KEM */
   mlkemEncryptedPrivateKey?: string | null;
+  /** Hybrid KEM (ML-KEM-768 + RSA-OAEP) wrapped user key payload (JSON) */
+  mlkemEncryptedUserKey?: string | null;
   supportsPrf: boolean;
   createdAt: string;
   updatedAt: string;
@@ -527,6 +529,8 @@ export interface WebAuthnPrfDecryptionOption {
   EncryptedPrivateKey?: string;
   EncryptedUserKey?: string;
   BitkeyEncryptedUserKey?: string;
+  MlkemEncryptedUserKey?: string;
+  MlkemEncryptedPrivateKey?: string;
   CredentialId: string;
   Transports: string[];
   Object?: string;

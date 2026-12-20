@@ -9,7 +9,7 @@ import { StorageService } from '../services/storage';
 import { AuthService } from '../services/auth';
 import { errorResponse, jsonResponse } from '../utils/response';
 import { generateUUID } from '../utils/uuid';
-import { bytesToBase64Url, parseClientDataJSON } from '../utils/passkey';
+import { base64UrlToBytes, bytesToBase64Url, parseClientDataJSON } from '../utils/passkey';
 import {
   accountPasskeyCredentialToResponse,
   accountPasskeyPrfStatus,
@@ -123,6 +123,34 @@ function readPrfKeySet(body: Record<string, any>, env: Env) {
       !encryptedDirectUserKey.startsWith('7.') || !isSerializedEncString(encryptedDirectUserKey))) {
     throw new Error('Invalid direct encrypted user key');
   }
+  const mlkemEncryptedUserKey = body.mlkemEncryptedUserKey ?? null;
+  if (mlkemEncryptedUserKey !== null) {
+    if (typeof mlkemEncryptedUserKey !== 'string' || mlkemEncryptedUserKey.length > 8192) {
+      throw new Error('Invalid ML-KEM encrypted user key');
+    }
+    let blob: Record<string, any>;
+    try {
+      blob = JSON.parse(mlkemEncryptedUserKey);
+    } catch {
+      throw new Error('Invalid ML-KEM encrypted user key');
+    }
+    const base64Bytes = (value: unknown): number => {
+      if (typeof value !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return -1;
+      try {
+        return base64UrlToBytes(value).length;
+      } catch {
+        return -1;
+      }
+    };
+    if (!blob || typeof blob !== 'object' || blob.v !== 1 ||
+        typeof blob.kem !== 'string' || !blob.kem ||
+        base64Bytes(blob.mlkemCt) !== 1088 ||
+        base64Bytes(blob.rsaCt) !== 256 ||
+        typeof blob.userKey !== 'string' || !blob.userKey.startsWith('7.') || !isSerializedEncString(blob.userKey) ||
+        typeof blob.userKeyLabel !== 'string' || !blob.userKeyLabel) {
+      throw new Error('Invalid ML-KEM encrypted user key');
+    }
+  }
   const encryptedUserKey = String(body.encryptedUserKey || '').trim() || null;
   const encryptedPublicKey = String(body.encryptedPublicKey || '').trim() || null;
   const encryptedPrivateKey = String(body.encryptedPrivateKey || '').trim() || null;
@@ -147,6 +175,7 @@ function readPrfKeySet(body: Record<string, any>, env: Env) {
     encryptedDirectUserKey,
     mlkemPublicKey,
     mlkemEncryptedPrivateKey,
+    mlkemEncryptedUserKey,
   };
 }
 
@@ -701,7 +730,7 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
   }
 
   const now = new Date().toISOString();
-  const supportsPrf = !!(body.supportsPrf || prfKeySet.encryptedUserKey || prfKeySet.encryptedDirectUserKey);
+  const supportsPrf = !!(body.supportsPrf || prfKeySet.encryptedUserKey || prfKeySet.encryptedDirectUserKey || prfKeySet.mlkemEncryptedUserKey);
   const transports = normalizeTransports(registrationResponse.response.transports);
   const credential: AccountPasskeyCredential = {
     id: generateUUID(),
@@ -720,6 +749,7 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
     encryptedDirectUserKey: prfKeySet.encryptedDirectUserKey,
     mlkemPublicKey: prfKeySet.mlkemPublicKey,
     mlkemEncryptedPrivateKey: prfKeySet.mlkemEncryptedPrivateKey,
+    mlkemEncryptedUserKey: prfKeySet.mlkemEncryptedUserKey,
     supportsPrf,
     createdAt: now,
     updatedAt: now,
@@ -777,7 +807,8 @@ export async function handleUpdateAccountPasskeyEncryption(request: Request, env
     prfKeySet.encryptedPrivateKey,
     prfKeySet.encryptedDirectUserKey,
     prfKeySet.mlkemPublicKey,
-    prfKeySet.mlkemEncryptedPrivateKey
+    prfKeySet.mlkemEncryptedPrivateKey,
+    prfKeySet.mlkemEncryptedUserKey
   );
   if (!updated) return errorResponse('Passkey not found', 404);
 

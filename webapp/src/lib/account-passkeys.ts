@@ -1,6 +1,7 @@
 import { base64ToBytes, bytesToBase64, concatBytes, decryptBw, encodeXaesKey, encryptBw, hkdfExpand, parseXaesKey, toBufferSource } from './crypto';
 import { t } from './i18n';
 import type { AccountPasskeyPrfOption } from './types';
+import { buildMlkemUserKeyBlob, unlockUserKeyWithMlkem } from './hybrid-kem-passkey';
 
 const LOGIN_WITH_PRF_SALT = 'passwordless-login';
 // HKDF context labels for PRF-derived keys. Different labels ensure keys
@@ -31,6 +32,9 @@ export interface AccountPasskeyPrfKeySet {
   encryptedPublicKey?: string;
   encryptedPrivateKey?: string;
   encryptedDirectUserKey: string;
+  mlkemPublicKey?: string;
+  mlkemEncryptedPrivateKey?: string;
+  mlkemEncryptedUserKey?: string;
 }
 
 export class AccountPasskeyPrfUnavailableError extends Error {
@@ -346,12 +350,14 @@ export async function buildAccountPasskeyPrfKeySetFromPrfKey(
     toBufferSource(userKeyBytes)
   ));
 
+  const mlkem = await buildMlkemUserKeyBlob(prfKey, userKeyBytes, publicKey);
   return {
     // Keep the standard Bitwarden fields for official-client compatibility.
     encryptedUserKey: `4.${bytesToBase64(encryptedUserKeyBytes)}`,
     encryptedPublicKey: await encryptBw(publicKey, userEnc, userKid, 'spki'),
     encryptedPrivateKey: await encryptBw(privateKey, prfKey.slice(0, 32), prfKey.slice(32, 48), 'pkcs8'),
     encryptedDirectUserKey,
+    ...mlkem,
   };
 }
 
@@ -359,6 +365,15 @@ export async function unlockVaultKeyWithAccountPasskeyPrf(
   prfKey: Uint8Array,
   option: AccountPasskeyPrfOption
 ): Promise<{ symEncKey: string; symMacKey: string }> {
+  const mlkemEncryptedUserKey = option.MlkemEncryptedUserKey || option.mlkemEncryptedUserKey;
+  const mlkemEncryptedPrivateKey = option.MlkemEncryptedPrivateKey || option.mlkemEncryptedPrivateKey;
+  if (mlkemEncryptedUserKey && mlkemEncryptedPrivateKey) {
+    try {
+      return await unlockUserKeyWithMlkem(prfKey, option);
+    } catch {
+      // Fall back to the direct XAES / legacy RSA paths for older credentials.
+    }
+  }
   const encryptedPrivateKey = option.EncryptedPrivateKey || option.encryptedPrivateKey || '';
   const encryptedUserKey = option.EncryptedUserKey || option.encryptedUserKey || '';
   const encryptedDirectUserKey = option.BitkeyEncryptedUserKey || option.bitkeyEncryptedUserKey;
