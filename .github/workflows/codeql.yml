@@ -26,8 +26,14 @@ jobs:
         include:
           - language: actions
             build-mode: none
+            packs: ""
           - language: javascript-typescript
             build-mode: none
+            # AlertSuppression tags results matched by in-source
+            # // codeql[<rule-id>] comments with SARIF suppressions[] so the
+            # dismiss-alerts step below can dismiss them; GitHub code
+            # scanning itself ignores SARIF suppressions.
+            packs: "codeql/javascript-queries:AlertSuppression.ql"
 
     steps:
       - name: Checkout repository
@@ -41,8 +47,23 @@ jobs:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
           queries: security-extended,security-and-quality
+          packs: ${{ matrix.packs }}
 
       - name: Perform CodeQL Analysis
+        id: analyze
         uses: github/codeql-action/analyze@411bbbe57033eedfc1a82d68c01345aa96c737d7
         with:
           category: "/language:${{ matrix.language }}"
+          output: sarif-results
+
+      # Dismiss alerts suppressed in source (see .github/codeql-exclusions.yml).
+      # Dismissal is a global property, so this runs on the default branch
+      # only, and only for the language carrying the AlertSuppression pack.
+      - name: Dismiss suppressed alerts
+        if: matrix.language == 'javascript-typescript' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: advanced-security/dismiss-alerts@a18f986bdb40edba0dd7a74382c15d4a3d50a1c8 # v2.0.3
+        with:
+          sarif-id: ${{ steps.analyze.outputs.sarif-id }}
+          sarif-file: sarif-results/javascript-typescript.sarif
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
