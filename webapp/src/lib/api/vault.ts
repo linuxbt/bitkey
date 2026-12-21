@@ -160,13 +160,23 @@ export interface ImportedCipherMapEntry {
   id: string;
 }
 
+export interface ImportCiphersResult {
+  cipherMap: ImportedCipherMapEntry[] | null;
+  // Items the server precheck skipped (oversized / unimportable)
+  // while importing the rest of the batch. skippedIndexes are payload
+  // cipher indexes, so the summary can exclude them from the imported
+  // count and attachments targeting them fail explicitly.
+  skippedCount: number;
+  skippedIndexes: number[];
+}
+
 const IMPORT_ITEM_LIMIT = 5000;
 
 export async function importCiphers(
   authedFetch: AuthedFetch,
   payload: CiphersImportPayload,
   options?: { returnCipherMap?: boolean }
-): Promise<ImportedCipherMapEntry[] | null> {
+): Promise<ImportCiphersResult> {
   const returnCipherMap = !!options?.returnCipherMap;
   const url = returnCipherMap ? '/api/ciphers/import?returnCipherMap=1' : '/api/ciphers/import';
   const totalItems = (payload.folders?.length || 0) + (payload.ciphers?.length || 0);
@@ -190,13 +200,21 @@ export async function importCiphers(
     body: JSON.stringify(wirePayload),
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Import failed'));
-  if (!returnCipherMap) return null;
+  const headerSkipped = Number(resp.headers.get('X-Import-Skipped-Items'));
+  const skippedCount = Number.isInteger(headerSkipped) && headerSkipped > 0 ? headerSkipped : 0;
+  if (!returnCipherMap) return { cipherMap: null, skippedCount, skippedIndexes: [] };
 
   const body =
     (await parseJson<{
       cipherMap?: Array<{ index?: number; sourceId?: string | null; id?: string }>;
+      skipped?: Array<{ index?: number }>;
     }>(resp)) || {};
-  if (!Array.isArray(body.cipherMap)) return [];
+  const skippedIndexes = (Array.isArray(body.skipped) ? body.skipped : [])
+    .map((row) => Number(row?.index))
+    .filter((index) => Number.isInteger(index) && index >= 0);
+  if (!Array.isArray(body.cipherMap)) {
+    return { cipherMap: [], skippedCount: Math.max(skippedCount, skippedIndexes.length), skippedIndexes };
+  }
 
   const responses: ImportedCipherMapEntry[] = [];
   for (const row of body.cipherMap) {
@@ -210,7 +228,11 @@ export async function importCiphers(
       sourceId: sourceRaw || null,
     });
   }
-  return responses;
+  return {
+    cipherMap: responses,
+    skippedCount: Math.max(skippedCount, skippedIndexes.length),
+    skippedIndexes,
+  };
 }
 
 export interface AttachmentDownloadInfo {

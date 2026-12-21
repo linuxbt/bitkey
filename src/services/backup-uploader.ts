@@ -1136,6 +1136,20 @@ function compareBackupItemsByRecency(a: RemoteBackupItem, b: RemoteBackupItem, p
   return b.name.localeCompare(a.name, 'en');
 }
 
+export interface PruneRemoteBackupArchivesResult {
+  /** Archives actually deleted (excess archives whose delete succeeded). */
+  prunedArchiveNames: string[];
+  /** Archives still on the destination, including excess ones whose delete failed. */
+  retainedArchiveNames: string[];
+  /** Excess archives whose delete failed; they remain and count as retained. */
+  failedArchiveNames: string[];
+  archivePruneError: string | null;
+  deletedAttachmentBlobNames: string[];
+  /** Blob listings/deletes that failed during the orphan scan. */
+  attachmentPruneFailedCount: number;
+  attachmentPruneError: string | null;
+}
+
 export interface PruneRemoteBackupArchivesOptions {
   /**
    * Attachment blob names referenced by each archive, keyed by archive
@@ -1146,13 +1160,17 @@ export interface PruneRemoteBackupArchivesOptions {
    * "unreferenced" blobs then could break its restore.
    */
   archiveAttachmentRefs?: ReadonlyMap<string, readonly string[]>;
+  /**
+   * Lease renewal hook, awaited between scan/delete batches. The orphan
+   * scan walks one remote directory per cipher, so on a large vault it
+   * can outlive the backup runner lease unless the caller renews it;
+   * batching exists so this hook gets regular chances to run.
+   */
+  keepAlive?: () => Promise<void>;
+  /** Cipher directories scanned per batch (tests shrink this). */
+  attachmentScanBatchSize?: number;
   /** Called with the outcome so the caller can persist index updates. */
-  onPruned?: (result: {
-    prunedArchiveNames: string[];
-    retainedArchiveNames: string[];
-    deletedAttachmentBlobNames: string[];
-    attachmentPruneError: string | null;
-  }) => Promise<void>;
+  onPruned?: (result: PruneRemoteBackupArchivesResult) => Promise<void>;
 }
 
 function isSafeRemoteAttachmentBlobName(value: string): boolean {
@@ -1161,32 +1179,71 @@ function isSafeRemoteAttachmentBlobName(value: string): boolean {
     && parts.every((part) => part !== '.' && part !== '..' && /^[A-Za-z0-9._-]+$/.test(part));
 }
 
+const DEFAULT_ATTACHMENT_SCAN_BATCH_SIZE = 25;
+const MAX_PRUNE_ERROR_SAMPLES = 5;
+
+function pruneErrorMessage(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message ? error.message : fallback;
+}
+
 /**
  * Delete external attachment blobs (attachments/<cipherId>/<attachmentId>)
  * that no retained archive references. Only the exact two-segment blob
  * shape this instance uploads is a candidate; the index file and any
- * unknown shape are left alone. Returns the deleted blob names.
+ * unknown shape are left alone.
+ *
+ * The scan is batched by cipher directory with the caller's lease renewed
+ * between batches, and failures are collected per directory/blob instead
+ * of aborting the whole scan: one unreadable directory must neither stop
+ * cleanup of the rest nor be silently reported as success. The result
+ * carries the failure count and sample errors so the caller can surface
+ * them (audit / run result) rather than claiming a clean prune.
  */
 async function pruneOrphanedRemoteAttachmentBlobs(
   adapter: ConfiguredDestinationAdapter,
-  referencedBlobNames: ReadonlySet<string>
-): Promise<string[]> {
+  referencedBlobNames: ReadonlySet<string>,
+  options: Pick<PruneRemoteBackupArchivesOptions, 'keepAlive' | 'attachmentScanBatchSize'>
+): Promise<{ deleted: string[]; failedCount: number; errors: string[] }> {
   const deleted: string[] = [];
+  const errors: string[] = [];
+  let failedCount = 0;
+  const recordFailure = (where: string, error: unknown) => {
+    failedCount += 1;
+    if (errors.length < MAX_PRUNE_ERROR_SAMPLES) {
+      errors.push(`${where}: ${pruneErrorMessage(error, 'Remote attachment blob cleanup failed')}`);
+    }
+  };
+
   const top = await adapter.list(adapter.config, 'attachments');
-  for (const item of top.items) {
-    if (!item.isDirectory) continue;
-    if (!/^[A-Za-z0-9._-]+$/.test(item.name) || item.name === '.' || item.name === '..') continue;
-    const listing = await adapter.list(adapter.config, `attachments/${item.name}`);
-    for (const entry of listing.items) {
-      if (entry.isDirectory) continue;
-      const blobName = `${item.name}/${entry.name}`;
-      if (!isSafeRemoteAttachmentBlobName(blobName)) continue;
-      if (referencedBlobNames.has(blobName)) continue;
-      await adapter.deleteFile(adapter.config, `attachments/${blobName}`);
-      deleted.push(blobName);
+  const cipherDirs = top.items.filter((item) => item.isDirectory
+    && /^[A-Za-z0-9._-]+$/.test(item.name) && item.name !== '.' && item.name !== '..');
+  const batchSize = Math.max(1, Math.floor(options.attachmentScanBatchSize || DEFAULT_ATTACHMENT_SCAN_BATCH_SIZE));
+  for (let offset = 0; offset < cipherDirs.length; offset += batchSize) {
+    await options.keepAlive?.();
+    for (const item of cipherDirs.slice(offset, offset + batchSize)) {
+      let listing;
+      try {
+        listing = await adapter.list(adapter.config, `attachments/${item.name}`);
+      } catch (error) {
+        recordFailure(`attachments/${item.name}`, error);
+        continue;
+      }
+      for (const entry of listing.items) {
+        if (entry.isDirectory) continue;
+        const blobName = `${item.name}/${entry.name}`;
+        if (!isSafeRemoteAttachmentBlobName(blobName)) continue;
+        if (referencedBlobNames.has(blobName)) continue;
+        try {
+          await adapter.deleteFile(adapter.config, `attachments/${blobName}`);
+          deleted.push(blobName);
+        } catch (error) {
+          recordFailure(`attachments/${blobName}`, error);
+        }
+      }
     }
   }
-  return deleted;
+  await options.keepAlive?.();
+  return { deleted, failedCount, errors };
 }
 
 export async function pruneRemoteBackupArchives(
@@ -1204,9 +1261,33 @@ export async function pruneRemoteBackupArchives(
     .sort((a, b) => compareBackupItemsByRecency(a, b, preferredFileName));
   const retained = backupFiles.slice(0, retentionCount);
   const excess = backupFiles.slice(retentionCount);
+
+  // Delete excess archives one by one, collecting failures: a single
+  // failed delete must not abort the rest, and a failed archive is still
+  // on the destination, so it stays "retained" for blob-reference and
+  // index purposes instead of being reported as pruned.
+  const prunedArchiveNames: string[] = [];
+  const failedArchiveNames: string[] = [];
+  const archiveErrors: string[] = [];
   for (const item of excess) {
-    await adapter.deleteFile(adapter.config, item.path);
+    await options.keepAlive?.();
+    try {
+      await adapter.deleteFile(adapter.config, item.path);
+      prunedArchiveNames.push(item.name);
+    } catch (error) {
+      failedArchiveNames.push(item.name);
+      if (archiveErrors.length < MAX_PRUNE_ERROR_SAMPLES) {
+        archiveErrors.push(`${item.name}: ${pruneErrorMessage(error, 'Remote backup archive delete failed')}`);
+      }
+    }
   }
+  const archivePruneError = failedArchiveNames.length
+    ? `${failedArchiveNames.length} excess backup archive(s) could not be deleted: ${archiveErrors.join('; ')}`
+    : null;
+  const stillRetained = [
+    ...retained,
+    ...excess.filter((item) => failedArchiveNames.includes(item.name)),
+  ];
 
   // Retention must also reclaim the external attachment blobs of pruned
   // archives (and of attachments deleted from the vault): without this
@@ -1214,31 +1295,45 @@ export async function pruneRemoteBackupArchives(
   // was excess, since a blob can become orphaned while every archive is
   // still retained.
   let deletedAttachmentBlobNames: string[] = [];
+  let attachmentPruneFailedCount = 0;
   let attachmentPruneError: string | null = null;
   const refs = options.archiveAttachmentRefs;
-  if (refs && retained.every((item) => refs.has(item.name))) {
+  if (refs && stillRetained.every((item) => refs.has(item.name))) {
     const referenced = new Set<string>();
-    for (const item of retained) {
+    for (const item of stillRetained) {
       for (const blobName of refs.get(item.name) || []) {
         if (isSafeRemoteAttachmentBlobName(blobName)) referenced.add(blobName);
       }
     }
     try {
-      deletedAttachmentBlobNames = await pruneOrphanedRemoteAttachmentBlobs(adapter, referenced);
+      const outcome = await pruneOrphanedRemoteAttachmentBlobs(adapter, referenced, options);
+      deletedAttachmentBlobNames = outcome.deleted;
+      attachmentPruneFailedCount = outcome.failedCount;
+      if (outcome.failedCount) {
+        attachmentPruneError =
+          `${outcome.failedCount} attachment blob cleanup operation(s) failed: ${outcome.errors.join('; ')}`;
+        console.warn('Remote attachment blob prune partially failed', { error: attachmentPruneError });
+      }
     } catch (error) {
       // Archive pruning already committed; surface the blob failure to the
-      // caller (audit) instead of failing the whole backup run.
-      attachmentPruneError = error instanceof Error ? error.message : 'Remote attachment blob cleanup failed';
+      // caller (audit) instead of failing the whole backup run. A scan
+      // that could not even list the attachments root is one failure,
+      // never a silent success.
+      attachmentPruneFailedCount = Math.max(1, attachmentPruneFailedCount);
+      attachmentPruneError = pruneErrorMessage(error, 'Remote attachment blob cleanup failed');
       console.warn('Remote attachment blob prune failed', { error: attachmentPruneError });
     }
   }
   await options.onPruned?.({
-    prunedArchiveNames: excess.map((item) => item.name),
-    retainedArchiveNames: retained.map((item) => item.name),
+    prunedArchiveNames,
+    retainedArchiveNames: stillRetained.map((item) => item.name),
+    failedArchiveNames,
+    archivePruneError,
     deletedAttachmentBlobNames,
+    attachmentPruneFailedCount,
     attachmentPruneError,
   });
-  return excess.length;
+  return prunedArchiveNames.length;
 }
 
 export function ensureRemoteRestoreCandidate(relativePath: string): string {

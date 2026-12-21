@@ -13,6 +13,7 @@ import {
   FOLDER_SORT_STORAGE_KEY,
   VAULT_SORT_STORAGE_KEY,
   bankAccountListSubtitle,
+  buildCipherSearchText,
   cipherTypeKey,
   cipherTypeLabel,
   createEmptyDraft,
@@ -32,6 +33,7 @@ import {
   type VaultSortMode,
 } from '@/components/vault/vault-page-helpers';
 import { calcTotpNow, type TotpCodeResult } from '@/lib/crypto';
+import { getLockGeneration, isLockGenerationCurrent } from '@/lib/lock-generation';
 import { computeSshFingerprint, generateDefaultSshKeyMaterial } from '@/lib/ssh';
 import { ChevronLeft } from 'lucide-preact';
 import type { Cipher, CustomFieldType, Folder, VaultDraft, VaultDraftField } from '@/lib/types';
@@ -310,23 +312,12 @@ export default function VaultPage(props: VaultPageProps) {
     }>();
     for (const cipher of props.ciphers) {
       const name = String(cipher.decName || cipher.name || '');
-      const username = String(cipher.login?.decUsername || '');
       const uri = firstCipherUri(cipher);
-      const typedText = [
-        cipher.bankAccount?.decBankName,
-        cipher.bankAccount?.decNameOnAccount,
-        cipher.bankAccount?.decAccountNumber,
-        cipher.driversLicense?.decLicenseNumber,
-        cipher.driversLicense?.decFirstName,
-        cipher.driversLicense?.decLastName,
-        cipher.passport?.decPassportNumber,
-        cipher.passport?.decGivenName,
-        cipher.passport?.decSurname,
-      ].filter(Boolean).join('\n');
-      const cipherId = String(cipher.id || '').trim();
       meta.set(cipher.id, {
         name,
-        searchText: `${cipherId}\n${cipherId.replace(/-/g, '')}\n${name}\n${username}\n${uri}\n${typedText}`.toLowerCase(),
+        // Reprompt items index only id + name (see buildCipherSearchText):
+        // gated plaintext must not be probeable through the search box.
+        searchText: buildCipherSearchText(cipher),
         firstUri: uri,
         typeKey: cipherTypeKey(Number(cipher.type || 1)),
         sortTime: sortTimeValue(cipher),
@@ -604,12 +595,16 @@ export default function VaultPage(props: VaultPageProps) {
     }
     let stopped = false;
     let timer = 0;
+    // A lock (manual, timeout or cross-tab) bumps the lock generation; a
+    // TOTP computation still in flight at that moment must not land its
+    // code afterwards.
+    const generation = getLockGeneration();
     const tick = async () => {
       try {
         const now = await calcTotpNow(raw);
-        if (!stopped) setTotpLive(now);
+        if (!stopped && isLockGenerationCurrent(generation)) setTotpLive(now);
       } catch {
-        if (!stopped) setTotpLive(null);
+        if (!stopped && isLockGenerationCurrent(generation)) setTotpLive(null);
       }
     };
     void tick();
@@ -714,9 +709,13 @@ const folderName = useCallback((id: string | null | undefined): string => {
 
   async function seedSshDefaults(force = false): Promise<void> {
     const ticket = ++sshSeedTicketRef.current;
+    const generation = getLockGeneration();
     try {
       const generated = await generateDefaultSshKeyMaterial();
       if (ticket !== sshSeedTicketRef.current) return;
+      // Locked while generating: drop the fresh private key instead of
+      // writing it into draft state behind the lock screen.
+      if (!isLockGenerationCurrent(generation)) return;
       setDraft((prev) => {
         if (!prev || prev.type !== 5) return prev;
         if (!force && (prev.sshPrivateKey.trim() || prev.sshPublicKey.trim())) return prev;
@@ -734,8 +733,10 @@ const folderName = useCallback((id: string | null | undefined): string => {
 
   async function recalculateSshFingerprint(publicKey: string): Promise<void> {
     const ticket = ++sshFingerprintTicketRef.current;
+    const generation = getLockGeneration();
     const fingerprint = await computeSshFingerprint(publicKey);
     if (ticket !== sshFingerprintTicketRef.current) return;
+    if (!isLockGenerationCurrent(generation)) return;
     setDraft((prev) => {
       if (!prev || prev.type !== 5) return prev;
       if (prev.sshPublicKey !== publicKey) return prev;

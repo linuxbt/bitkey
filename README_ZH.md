@@ -37,13 +37,16 @@
 
 ## 版本更新记录
 
-### 2.2 后量子加固与二次认证 step-up - 2026-12-21
+### 2.1 后量子实例备份（Backup V4）- 2026-12-19
 
-Bitkey 自有密码面固定为最高 NIST 等级，无降级配置：混合 **ML-KEM-1024 + P-384 ECDH** KEM（CFRG 混合 KEM 组合器，passkey 与 backup 用途域分离）+ **ML-DSA-87** 备份签名。备份 V4 容器、恢复文件与公钥导出升级为 formatVersion 2（双公钥、混合指纹），纯 ML-KEM 钥匙与容器直接拒绝。旧 RSA 密钥交换路径（Passkey RSA 包裹副本、跨设备登录审批 / auth-requests、备份设置 portable DEK）与匿名通知 hub 已直接删除，服务端不再有 RSA 运算；RSA 仅保留在 Bitwarden 协议要求的账户密钥对字段。
+实例备份现使用 **ML-KEM-1024 + P-384 混合 KEM + XAES-256-GCM** 端到端加密（Backup V4）。Worker 只持有备份**公钥**，恢复**私钥**留在您的设备上。备份对象被盗、或 D1/KV/R2 被只读复制，没有恢复文件及其通行短语都无法解密。
 
-已启用任一因子时，因子管理操作需要 step-up 证明：替换/禁用 TOTP、查看恢复码、增删 YubiKey 或 2FA Passkey、改主密码、换密钥、查看/轮换 API key、备份与管理员操作均须出示现有 TOTP 码或恢复码（服务端强制 + Web Vault 输入框）。登录与 step-up 限流新增跨 IP 账号维度预算：渐进延迟 + 小时封顶，预扣式预约防并发突破；附件 size 以服务端记录为准。恢复码登录与 2FA 恢复流程会一并删除 login 用途的账号 Passkey。
+**部署前**先注册备份公钥；没有激活的公钥时导出会以 `No active backup public key` 失败。见[备份恢复密钥](#备份恢复密钥)。
 
-升级注意：旧的纯 ML-KEM 恢复钥匙与备份归档不再可读——部署后请生成新的混合恢复钥匙并重新做一次备份再依赖它；`backup_public_keys` 表首次写入时自动增加 `ecdh_public_key` 列。网页端（Web Vault）的浏览器 Passkey 现在只按配置的来源验证：请设置 `WEBAUTHN_ALLOWED_ORIGINS=https://<你的域名>` 或 `WEBAUTHN_RP_ID=<你的域名>`（官方客户端不受影响）。详见新手教程部署清单。
+- 归档仍是含 `manifest.json`、`db.enc` 与附件 blob 的 ZIP。`db.enc` 现在是 V4 容器：固定头、由 HKDF-SHA256 派生密钥加密的认证 manifest、XAES-256-GCM 分块。
+- manifest 与归档可读的 `manifest.json` 哈希绑定，把加密载荷在归档之间调换会在解密时被拒绝。
+- 服务端无法还原加密的 V4 归档。用恢复 CLI 在本地解密，再导入得到的明文归档。恢复私钥与通行短语不离开设备，Worker 只接收明文归档。
+- 旧对称备份无法被本版本解密。仍需要时，先用对应的旧版本还原。
 
 ### 2.1 安全审计修复 - 2026-12-15
 
@@ -92,7 +95,7 @@ Bitkey 自有密码面固定为最高 NIST 等级，无降级配置：混合 **M
 Chrome、Firefox 官方扩展和 CLI 的测试结果来自移除公开设备查询之前的版本。详见[客户端兼容性](#客户端兼容性)。
 
 - 修复了部分 Bitwarden 客户端通过密码验证后，在初始化密码库时提示“意外错误”的问题。网页端使用 ML-DSA-44 签署账户公钥和安全状态，并用 XAES-256-GCM 加密签名私钥。
-- 新账户注册时自动生成 V2 账户签名。已有 2.0 账户更新后，**先在新版网页用主密码完整登录一次**，浏览器会校验原密钥对并补齐缺失的签名。保留原有 D1、KV 或 R2 及三个长期密钥，无需重新注册。
+- 新账户注册时自动生成 V2 账户签名。已有 2.0 账户更新后，**先在新版网页用主密码完整登录一次**，浏览器会校验原密钥对并补齐缺失的签名。保留原有 D1、KV 或 R2 及三个长期 Secret（`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`；前两个始终必需，第三个在保存远程备份设置前必需），无需重新注册。
 - D1 自动添加签名字段，实例备份和恢复保留账户签名。若补签时网络中断，网页版仍可使用，下次用主密码登录时会重试。
 - 网页端默认不勾选“信任此设备 30 天”。主动勾选后，服务器通过 `Secure`、`HttpOnly`、`SameSite=Strict` Cookie 保存设备信任令牌。网页不再从登录响应正文或 `localStorage` 读取该令牌。网页信任最多 30 天，仅 Bitwarden 客户端可设为永久信任。联网退出时撤销当前浏览器的信任，离线解锁仍可单独启用。
 - 网页和 Bitwarden 客户端分开验证设备信任。旧记录无法区分来源，升级时会统一失效。**升级前请确认团队成员能使用各自的两步验证方式或恢复码**。下次需要两步验证时可重新选择信任设备。
@@ -298,9 +301,52 @@ Bitkey 自有密码面只用最高 NIST 类别：ML-KEM-1024（与 P-384 混合�
 
 在网页端信任或删除设备时，需要再次验证主密码。未发送验证字段的第三方客户端可能无法完成这些操作。离线解锁由用户主动开启，浏览器中保留的加密副本仍允许离线猜测主密码，不能由服务器限流或 2FA 消除。
 
-限流身份只接受 `CF-Connecting-IP`，生产 API 缺少此头会拒绝请求；其他部署环境必须由可信入口覆盖并提供该头。不要直接信任来自互联网的同名请求头。图标默认仍会向第三方图标服务查询域名，可设置 `DISABLE_ICON_DOWNLOAD=1` 禁止外部查询。Wrangler 配置使用 `keep_vars = true` 保留控制台普通变量；密钥仍应保存为 Secret。
+限流身份只接受 `CF-Connecting-IP`，生产 API 缺少此头会拒绝请求；其他部署环境必须由可信入口覆盖并提供该头。不要直接信任来自互联网的同名请求头。网站图标查询默认关闭（出厂 `DISABLE_ICON_DOWNLOAD=1`，代码只在显式设为 `0` 时才向第三方图标服务查询域名）；只有接受把保险库网站域名发给第三方图标服务时才设 `DISABLE_ICON_DOWNLOAD=0`。Wrangler 配置使用 `keep_vars = true` 保留控制台普通变量；密钥仍应保存为 Secret。
 
 跨设备登录审批与旧 RSA Passkey 解锁已删除，不可开关恢复。网页版新建的直解锁凭据保存 PRF/XAES 直接封装 + ML-KEM-1024+P-384 混合封装；提交旧 RSA 包裹字段会被拒绝。旧 Passkey 用户可先用主密码登录，再到网页账户设置重新启用直接解锁。离线解锁设置不变。RSA 仅剩官方 Bitwarden 协议所需的账户密钥对字段。
+
+## 备份恢复密钥
+
+Backup V4 加密给 ML-KEM-1024 + P-384 混合接收方密钥。生成一次密钥对，把公钥导入 Bitkey，恢复文件离线保存。纯 ML-KEM 备份密钥与归档不接受。
+
+Bitkey 自有密码面只用最高 NIST 类别：ML-KEM-1024（与 P-384 混合）+ ML-DSA-87。没有降级配置；备份签名声明其他算法一律拒绝。Bitwarden 官方客户端协议（RSA 账户密钥、COSE ML-DSA-44 账户签名）由客户端定义，是独立面。
+
+**新手路径（管理员网页 UI）**：以管理员登录，打开**管理设置 → 备份中心 → 备份恢复密钥**，设置恢复通行短语（至少 16 字符，含大写、小写、数字和特殊字符）并生成密钥。全程在浏览器本地完成：私钥从不上传、只显示一次，必须下载并离线保存。然后把显示的公钥 JSON 粘贴到注册区，输入主密码确认，并按提示重输恢复通行短语回答持有证明挑战。注册的公钥存在服务端 D1（`backup_public_keys`），不是 Cloudflare Secret，因此可在 UI 轮换与退役。已有恢复文件也可以在同一面板**导入注册**：浏览器在本地导出公钥并回答挑战，私钥不离开设备；只有公钥无法注册。退役激活密钥会先提示并关闭全部远程备份计划，已有备份仍可还原。
+
+下方 CLI 是等效的高级路径，产出兼容的恢复文件格式。
+
+**生成（仓库检出目录，PowerShell 或任何带 Node.js 的 shell）**：
+
+```powershell
+npx tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
+```
+
+系统会提示输入隐藏的通行短语（至少 16 字符，含大写、小写、数字和特殊字符），并写入：
+
+- `backup-private.bitkey`：通行短语保护的恢复文件，仅所有者可读写（POSIX `0600`）。离线保存。任何人拿到此文件及其通行短语都能解密您的备份。`keygen` 拒绝覆盖输出目录中已存在的恢复文件；换一个新的 `--out-dir`，只有明确退役旧钥匙时才加 `--force-overwrite`。
+- `backup-public.json`：要导入 Bitkey 的公钥。
+- `fingerprint.txt`：混合 key ID（对长度前缀的 ML-KEM-1024 与 P-384 公钥做 SHA-256）。
+
+**注册**：在网页端打开管理设置 → 备份中心 → 备份恢复密钥，导入恢复文件（或粘贴 `backup-public.json` 并按提示完成持有证明）。同一时间只能有一个激活密钥；注册替代密钥前先退役旧密钥。
+
+**验证副本**：
+
+```powershell
+npx tsx scripts/bitkey-recovery.ts verify --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey
+```
+
+**还原下载的 V4 归档（远程备份同理）**：
+
+先导出备份签名公钥。每份 V4 归档都由 ML-DSA-87 签名，恢复 CLI 没有固定签名公钥就拒绝解密：
+
+1. 在网页端打开**管理设置 → 备份中心 → 备份签名密钥**，导出签名公钥（`GET /api/admin/backup/signer-public-key`），并在同一面板点**固定刚导出的公钥**（或粘贴离线保存的 `backup-signer-public.json` 后点**固定签名公钥**），输入主密码（及 step-up 验证码）确认。把文件连同 key ID 一起离线保存。
+2. 使用首次配置备份时保存的那份，不要用还原当天从可能已失陷的服务器现下载的。
+
+```powershell
+npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_YYYYMMDD_HHMMSS_abcde.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --signer-key .\BitkeyRecovery\backup-signer-public.json --out-dir .\restored
+```
+
+把生成的 `bitkey-restore-*.zip` 在管理设置 → 备份 → 还原备份处导入。服务端永远看不到恢复私钥。解密出的归档是明文保险库数据：CLI 以仅所有者可读写（POSIX `0600`）落盘，还原一完成必须立即删除。远程备份上传后会下载回读并校验哈希，通过后才清理旧备份；备份计划在所选时区所选时间启动、按所选小时重复、每天从启动时间重置。
 
 ## 访问地址设置
 
@@ -315,7 +361,7 @@ Bitkey 默认使用 `workers_dev = false` 和 `preview_urls = false`。首次部
 
 ## 要求只使用 TLS 1.3
 
-先验证 Worker 自定义域名能登录和同步，再进入该域名所在站点的 **SSL/TLS → Edge Certificates**，启用 TLS 1.3 并将 **Minimum TLS Version** 设为 **TLS 1.3**。该设置覆盖整个 Zone 的代理域名，旧客户端将无法连接。请保持 `workers.dev` 和版本预览地址关闭，并检查其他生产入口。详见[新手教程第 5.5 节](./Bitkey-新手部署教程.md#55-在自定义域名上强制-tls-13)。
+先验证 Worker 自定义域名能登录和同步，再进入该域名所在站点的 **SSL/TLS → Edge Certificates**，启用 TLS 1.3 并将 **Minimum TLS Version** 设为 **TLS 1.3**。该设置覆盖整个 Zone 的代理域名，旧客户端将无法连接。请保持 `workers.dev` 和版本预览地址关闭，并检查其他生产入口。详见[新手教程第 5.6 节](./Bitkey-新手部署教程.md#56-在自定义域名上强制-tls-13)。
 
 ## 全实例资源配额
 
@@ -354,34 +400,36 @@ Android、iOS 和桌面端尚待实测。浏览器扩展的双向编辑同步、
 
 ## 可视化快速部署
 
-1. Fork [Bitkey 仓库](https://github.com/linuxbt/bitkey)到自己的 GitHub 账号
-2. 进入 [Cloudflare Workers & Pages](https://dash.cloudflare.com/?to=/:account/workers-and-pages/create)
-3. 选择 Continue with GitHub 并选择你的仓库
-4. 构建命令填 `npm run build`，部署命令填 `npm run deploy`
-   - 默认使用 KV；`npm run deploy:kv` 是等效命令。需要 R2 时请参考新手教程。
-5. 配置下方三个长期 Secret，按[访问地址设置](#访问地址设置)绑定自定义域名或开启 `workers.dev`。
-6. 打开已生效的 HTTPS 地址，用您配置的 Worker 变量 `ADMIN_SETUP_KEY` 完成首次注册。密钥不会出现在部署日志中。
+本节可独立完成首次部署；[新手教程](./Bitkey-新手部署教程.md)是同一步骤的详细版。
 
-- 页面提示缺少 `JWT_SECRET` 时，到 Workers 设置里添加 Secret。正式环境至少使用 32 个字符以上的随机字符串，不要使用临时值或示例值。
-- 使用 2.0 前，还需配置独立的 `ACCOUNT_ENCRYPTION_KEY` 运行时 Secret（远程备份另需 `BACKUP_SETTINGS_ENCRYPTION_KEY`），生成与保存方法见[新手教程](./Bitkey-新手部署教程.md#51-添加运行时-secret)。
+**CI 说明**：本仓库的 GitHub Actions 只是门禁（不持有 Cloudflare 凭据、永不部署，见 `.github/CI.md`）。Cloudflare Workers Builds 在推送生产分支时自动部署、不等 CI，因此推送或同步 fork 前先确认该提交 CI 全绿。
 
-- 如需隐藏 Web Vault，在 Workers 的“设置 → 变量和机密”中添加文本变量 `HIDE_WEB_VAULT`，值设为 `1`。启用后，服务器上的前端页面和静态资源统一返回 `404 Not Found`，Bitwarden 客户端所需的登录、同步、附件、图标、通知等服务端接口仍可使用；已经安装或缓存的 PWA 可以继续使用本地前端。删除该变量（或将值改为非 `1`）即可恢复服务器上的 Web Vault。
+1. Fork [Bitkey 仓库](https://github.com/linuxbt/bitkey)到自己的 GitHub 账号（Cloudflare 看不到仓库时改名，见常见问题）。
+2. 进入 [Cloudflare Workers & Pages](https://dash.cloudflare.com/?to=/:account/workers-and-pages/create)，选择 Continue with GitHub 并选择你的仓库。项目名用 `bitkey`；如出现资源选择，D1 创建/选择 `bitkey-db`，KV 创建/选择 `bitkey`。不需要 R2。
+3. 构建命令填 `npm run build`，部署命令填 `npm run deploy`（默认 KV；`npm run deploy:kv` 等效），根目录 `/`，生产分支 `main`。先部署一次，让 Worker 存在。
+4. 打开 Worker → **Settings → Variables and Secrets**，添加以下**运行时 Secret**（类型选 **Secret**，不是构建变量；各自独立生成、不要复用主密码、离线备份）：
+   - `JWT_SECRET`——至少 32 字符的强随机字符串（建议 64 位十六进制）。
+   - `ACCOUNT_ENCRYPTION_KEY`——32 个随机字节的标准 Base64（44 字符，末尾 `=`）。
+   - `BACKUP_SETTINGS_ENCRYPTION_KEY`——第三个长期 Secret，另一个独立的 32 字节标准 Base64 值；保存 WebDAV/S3 备份设置前必需，将来可能用远程备份的现在就设置。
+   - `ADMIN_SETUP_KEY`——您自选的一次性首管理员密钥（强随机字符串）；注册后删除。
+   - `WEBAUTHN_ALLOWED_ORIGINS`——`https://<您的域名>`（不带尾部 `/`），Web Vault Passkey 必需；或用 `WEBAUTHN_RP_ID` 填裸主机名。
+   - 仅远程备份需要：`BACKUP_ALLOWED_HOSTS`——逗号分隔的可信最终主机名（建议 Secret 类型）。
+   如控制台提示，应用/部署该配置。
+5. 给 Worker 一个地址：**Settings → Domains & Routes → Add → Custom Domain** 绑定自定义域名，或在 `wrangler.kv.toml` 设 `workers_dev = true` 后重新部署（见[访问地址设置](#访问地址设置)）。两者都没有时，部署成功也没有公开地址。
+6. 核对 **Bindings**：`DB` → D1 `bitkey-db`，`ATTACHMENTS_KV` → KV `bitkey`（Durable Objects 与 `ASSETS` 来自配置）。然后在两个 Wrangler 文件中固定 D1/KV 的 ID（见下方 CLI 部署说明）。
+7. 打开 HTTPS 地址，用 `ADMIN_SETUP_KEY` 注册首位管理员，登录后创建、保存并重新打开一个测试条目。启用 2FA 并保存恢复码。
+8. 放入真实数据或启用备份计划前：**管理设置 → 备份中心 → 备份恢复密钥**生成恢复密钥、下载私钥文件离线保存、注册公钥。跑一次备份后，在**备份签名密钥**导出签名公钥、离线保存并点**固定刚导出的公钥**。依赖备份前先演练一次解密还原（见[备份恢复密钥](#备份恢复密钥)）。
 
-- 本加固版本不会在登录页显示主密码提示，也不会在公开 Send 响应中返回创建者邮箱。修改主密码或两步验证设置会撤销记住设备的令牌，这些设备需要重新完成两步验证。令牌请求要求 HTTPS，自定义 WebAuthn 来源不允许 HTTP 或本地、私有 IP 地址。
-- Send 客户端密码哈希现使用随机盐和服务端 KDF 二次处理。读取和后台任务会自动迁移可识别的旧记录，无须更改链接或密码。无法识别的无盐旧 Send 会被停用，请重设密码或重新创建。大量旧 Send 首次转换时可能增加同步耗时。迁移完成前，尚未读取的旧记录仍可能保留客户端哈希。已下载的历史备份无法追溯保护；若旧哈希已泄露，请更换 Send 密码或重建链接。Send 访问和下载令牌绑定当前密码配置，配置变更后失效；本次升级前签发的短期 Send 令牌需要重新获取。
-- 所有请求额度使用跨数据中心共享的 D1 原子计数；导入保留每用户每分钟 2,000 次的独立有限额度。相较边缘缓存计数，这会增加 D1 写入和请求延迟，请留意 D1 配额。敏感操作的主密码校验共享每账号每 2 分钟固定窗口 10 次的额度，校验成功后重置。生产页面不再允许内联脚本；界面所需的内联样式仍保留。
-- 请在分享新实例地址前完成首次管理员初始化。刷新轮换保留原绝对期限。并发旧令牌请求会收到临时错误，宽限期后重放会撤销该登录。
+- 页面提示缺少 `JWT_SECRET` 时，多半是加成了构建变量；运行时 Secret 在 **Workers → Settings → Variables and Secrets**。Secret 跨部署保留，普通明文变量可能不会。
+- 如需隐藏 Web Vault，在 Workers 的“设置 → 变量和机密”中添加文本变量 `HIDE_WEB_VAULT`，值设为 `1`。启用后服务器前端页面和静态资源返回 `404`，Bitwarden 客户端所需的登录、同步、附件、图标、通知等接口仍可用；已缓存的 PWA 可继续用本地前端。删除该变量（或改为非 `1`）即可恢复。
+- 分享新实例地址前先完成首管理员初始化：谁先用 `ADMIN_SETUP_KEY` 注册谁就是管理员，之后注册永久锁定。
 
-- 这套流程里，用户实际做的是把代码交给 Cloudflare 构建并部署。代码里的 `wrangler.toml` 或 `wrangler.kv.toml` 决定绑定名，Worker 第一次处理请求时会自动初始化 D1 schema，不需要用户上传 SQL。
-
-
-> [!TIP] 
+> [!TIP]
 > 默认 KV 与可选 R2 的区别（配置与迁移步骤见新手教程）：
 >   | 储存 | 是否需绑卡 | 单个附件/Send文件上限 | 免费额度 |
 >   |---|---|---|---|
 >   | R2 | 需要 | 100 MiB（项目默认值，仍受平台限制） | 10 GB |
 >   | KV | 不需要 | 25 MiB（Cloudflare限制） | 1 GB |
-
 
 ## 常见问题：
 - **Fork 完仓库后，在 Cloudflare 连接 GitHub 账户时看不到自己的仓库，或者选择仓库后返回 404？**  
@@ -402,23 +450,45 @@ Android、iOS 和桌面端尚待实测。浏览器扩展的双向编辑同步、
 ---
 
 ## 更新方法：
-- 手动：打开你 Fork 的 GitHub 仓库，看到顶部同步提示后，点击 `Sync fork` ➜ `Update branch`
 
-
-
+- 先确认要部署的提交在 GitHub Actions CI 全绿（CodeQL/Semgrep/Scorecard 门禁、`npm run i18n:validate`、测试、Worker 打包 dry-run；阈值见 `.github/CI.md`）。CI 永不部署，合并到 main 本身也不部署——但 Cloudflare Workers Builds 推送生产分支即自动部署、不等 CI，先推后查等于绕过门禁。定时 CI 变红须在下次部署前处理。
+- 手动：打开你 Fork 的 GitHub 仓库，看到顶部同步提示后先审查差异，再点击 `Sync fork` ➜ `Update branch`。保留已固定的资源 ID 与 R2 配置。
+- 部署后核对绑定、登录、同步与附件上传；CI 全绿不证明您账号的绑定或密钥正确。
 
 ## CLI 部署
+
+前置条件：Node.js 版本符合 `package.json` 的 `engines`、一个 Cloudflare 账号、已克隆本仓库。以下顺序可独立完成首次部署；Secret 用 Wrangler 设置，敏感值不进仓库。
 
 ```powershell
 git clone https://github.com/linuxbt/bitkey.git
 cd bitkey
-
 npm ci
 npx wrangler login
 
-# 默认：KV 模式
+# 首次部署（默认 KV；创建/复用 D1 bitkey-db 与 KV bitkey）。
+# workers_dev/preview_urls 默认 false：之后在控制台绑定自定义域名，
+# 或在 wrangler.kv.toml 中设 workers_dev = true。
 npm run deploy
+```
 
+然后设置运行时 Secret（每条命令会提示输入值；各自独立生成并离线备份）。`JWT_SECRET` 为至少 32 字符的强随机字符串；两个加密密钥为 32 个随机字节的标准 Base64（44 字符，末尾 `=`）：
+
+```powershell
+npx wrangler secret put JWT_SECRET -c wrangler.kv.toml
+npx wrangler secret put ACCOUNT_ENCRYPTION_KEY -c wrangler.kv.toml
+# 第三个长期 Secret；保存 WebDAV/S3 备份设置前必需：
+npx wrangler secret put BACKUP_SETTINGS_ENCRYPTION_KEY -c wrangler.kv.toml
+# 自选的一次性首管理员密钥；注册后删除：
+npx wrangler secret put ADMIN_SETUP_KEY -c wrangler.kv.toml
+# Web Vault Passkey（确切来源，不带尾部斜杠）：
+npx wrangler secret put WEBAUTHN_ALLOWED_ORIGINS -c wrangler.kv.toml
+# 仅远程备份需要：逗号分隔的可信最终主机名：
+npx wrangler secret put BACKUP_ALLOWED_HOSTS -c wrangler.kv.toml
+```
+
+重新部署（`npm run deploy`），在控制台核对绑定与地址，用 `ADMIN_SETUP_KEY` 注册首位管理员，然后在启用备份计划前于管理 UI 创建/注册备份恢复密钥并固定签名公钥（见[备份恢复密钥](#备份恢复密钥)）。可选功能开关在运行 `npm run deploy` 的终端里把 `ENABLE_API_KEY` / `ENABLE_SEND` / `ENABLE_INVITES` 设为 `1`（见[可选功能开关](#可选功能开关)）；直接 `wrangler deploy` 会跳过开关处理。
+
+```powershell
 # 等效的显式 KV 命令
 npm run deploy:kv
 
@@ -430,7 +500,6 @@ npm run dev:kv
 > **首次部署成功后必做：** 在 `wrangler.toml` 与 `wrangler.kv.toml` **两个文件**中固定真实的 `database_id` 和 KV 命名空间 `id`（两个文件都预留了占位注释行）。未固定前资源按名称解析：改 Worker 名会新建一个空 KV 命名空间（附件看起来全丢了），同一账号里用默认名部署的第二实例会悄悄连上生产数据库和生产 KV。第二实例必须有独立的 Worker 名、`database_name`/`database_id`、KV `id`、运行时密钥与恢复密钥，绝不能把固定好的生产 ID 抄过去。详见[新手部署教程第 9 节](./Bitkey-新手部署教程.md#9-固定资源-id必做改名与第二实例)。
 
 ---
-
 
 ## 开源协议
 

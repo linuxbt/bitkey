@@ -1633,6 +1633,13 @@ export function createDemoMainRoutesProps(base: AppMainRoutesProps, notify: Noti
     onExportBackupSignerPublicKey: async () => {
       throw new Error(t('txt_demo_readonly_message'));
     },
+    onListPinnedBackupSignerKeys: async () => [],
+    onPinBackupSignerKey: async () => {
+      throw new Error(t('txt_demo_readonly_message'));
+    },
+    onRemovePinnedBackupSignerKey: async () => {
+      throw new Error(t('txt_demo_readonly_message'));
+    },
     onRegisterBackupPublicKey: async () => {
       notify('warning', t('txt_backup_recovery_key_demo_unavailable'));
       return { object: 'backup-public-key' as const, keyId: 'demo-key' };

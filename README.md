@@ -37,14 +37,6 @@
 
 ## Version history
 
-### 2.2 post-quantum hardening and two-factor step-up - 2026-12-21
-
-Bitkey's own crypto surfaces are now fixed at the highest NIST category with no downgrade configuration: hybrid **ML-KEM-1024 + P-384 ECDH** KEM (CFRG hybrid-KEM combiner, passkey and backup purposes domain-separated) plus **ML-DSA-87** backup signatures. Backup V4 archives, recovery files and public-key exports move to format version 2 (dual public keys, hybrid fingerprint); pure-ML-KEM keys and containers are rejected. The legacy RSA key-exchange paths (passkey RSA wrap copy, cross-device login approval / auth-requests, backup-settings portable DEK) and the anonymous notification hub have been removed outright; RSA remains only in the Bitwarden-protocol account key-pair fields.
-
-Two-factor management now requires step-up proof when a factor already exists: replacing/disabling TOTP, revealing recovery codes, adding or removing YubiKey or 2FA passkeys, changing the master password, rotating keys or API keys, and backup/administrator operations all require the current TOTP code or recovery code, enforced server-side and surfaced in the Web Vault. Login and step-up rate limiting gained a cross-IP per-account budget with progressive delay and an hourly cap (pre-deducted reservation), and cipher attachment sizes are now authoritative server-side. Vault recovery via recovery code or 2FA recovery also removes login-purpose account passkeys.
-
-Upgrade notes: existing pure-ML-KEM recovery keys and backup archives are no longer readable — generate a new hybrid recovery key pair and make a fresh backup after deploying; the `backup_public_keys` table gains an `ecdh_public_key` column automatically on first write. Web Vault browser passkeys now verify only against configured origins: set `WEBAUTHN_ALLOWED_ORIGINS=https://<your-domain>` or `WEBAUTHN_RP_ID=<your-domain>` (official clients are unaffected). See the deployment checklist in the beginner guides.
-
 ### 2.1 post-quantum instance backups (Backup V4) - 2026-12-19
 
 Instance backups now use **ML-KEM-1024 + P-384 hybrid KEM + XAES-256-GCM** end-to-end encryption (Backup V4). The Worker only ever holds your backup **public** keys; the recovery **private** keys stay on your device. A stolen backup object, or a read-only copy of D1/KV/R2, cannot be decrypted without the recovery file and its passphrase.
@@ -103,7 +95,7 @@ Both `workers.dev` and Version URLs are disabled by default. **If you rely on `w
 The Chrome and Firefox extension and CLI tests predate the removal of the public device lookup. See [client compatibility](#client-compatibility) for test coverage.
 
 - Fixed an unexpected error during vault initialization after successful password verification in Bitwarden clients. The web vault signs the account public key and security state with ML-DSA-44 and encrypts the signing key with XAES-256-GCM.
-- New accounts get V2 signatures at registration. For an existing 2.0 account, **sign in once with your master password in the updated web vault**. The browser checks the existing key pair and adds missing signatures. Keep D1, KV or R2 and all three permanent secrets. You can continue using your existing account.
+- New accounts get V2 signatures at registration. For an existing 2.0 account, **sign in once with your master password in the updated web vault**. The browser checks the existing key pair and adds missing signatures. Keep D1, KV or R2 and all three permanent Secrets (`JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY`, `BACKUP_SETTINGS_ENCRYPTION_KEY`; the first two are always required, the third before remote backup settings are saved). You can continue using your existing account.
 - D1 adds the signature column automatically. Instance backups and restores preserve account signatures. If the connection drops during setup, the web vault stays usable and retries on the next password sign-in.
 - The web vault leaves “Trust this device for 30 days” unchecked by default. When you opt in, the server sets a `Secure`, `HttpOnly`, `SameSite=Strict` cookie. The web vault no longer receives the trust token in login JSON or stores it in `localStorage`. Web trust lasts at most 30 days. Only Bitwarden clients are eligible for permanent trust. Signing out online revokes trust for that browser. Offline unlock remains a separate option.
 - The server verifies web and Bitwarden client trust separately. The upgrade invalidates all old remember tokens because the old records did not distinguish the two. **Before upgrading, make sure each team member has access to their second factor or recovery code.** They can opt in again at their next two-step login.
@@ -309,7 +301,7 @@ You are prompted for a hidden passphrase (at least 16 characters with uppercase,
 - `backup-public.json`: the public key to import into Bitkey.
 - `fingerprint.txt`: the hybrid key ID (SHA-256 over length-prefixed ML-KEM-1024 and P-384 public keys).
 
-**Register:** in the web vault, open Administration settings, then Backup encryption, and paste `backup-public.json`. Only one key can be active. Retire the old key before registering a replacement.
+**Register:** in the web vault, open Administration settings → Backup center → Backup Recovery Key and import the recovery file (or paste `backup-public.json` and answer the proof-of-possession challenge when prompted; a bare public key alone cannot register). Only one key can be active. Retire the old key before registering a replacement — retiring warns first and turns off all remote backup schedules, while existing backups stay restorable.
 
 **Verify a copy:**
 
@@ -321,7 +313,7 @@ npx tsx scripts/bitkey-recovery.ts verify --recovery-file $HOME\BitkeyRecovery\b
 
 First export the backup signer public key. Every V4 archive is signed with ML-DSA-87, and the recovery CLI refuses to decrypt one without the pinned signer key:
 
-1. In the web vault, open **Administration settings → Backup center** and export the signer public key (`GET /api/admin/backup/signer-public-key`). Save it offline as `backup-signer-public.json`, together with its key ID.
+1. In the web vault, open **Administration settings → Backup center → Backup signer key** and export the signer public key (`GET /api/admin/backup/signer-public-key`), then choose **Pin exported key** in the same panel — or paste the offline-saved `backup-signer-public.json` into the pin box and choose **Pin signer key** — confirming with your master password (plus a step-up code if 2FA is on). Save the file offline together with its key ID.
 2. Use the copy you saved when the backup was first configured, not one downloaded on the day of the restore from the possibly compromised server.
 
 ```powershell
@@ -340,7 +332,7 @@ Instance backup restore requires a plaintext archive. Decrypt the format 4 archi
 
 Instance backups exclude Sends, devices, refresh sessions, API keys, push credentials and global Yubico credentials. **Replacement restore clears these existing records**, so preserve Sends separately. Restored outbound backup schedules require administrator reactivation. Backup destinations require HTTPS and cannot redirect. Restores check account and attachment quotas before writing files.
 
-The web vault requires fresh master-password proof to trust or delete a device. Third-party clients that omit the proof may have those operations rejected. Offline unlock is opt-in and its encrypted local copy remains subject to offline password guessing. Rate limits trust only `CF-Connecting-IP`. Other deployments must supply it through a trusted ingress that overwrites client input. Set `DISABLE_ICON_DOWNLOAD=1` to prevent third-party domain icon lookups. Both Wrangler configurations preserve dashboard text variables with `keep_vars = true`. Store sensitive values in Secrets.
+The web vault requires fresh master-password proof to trust or delete a device. Third-party clients that omit the proof may have those operations rejected. Offline unlock is opt-in and its encrypted local copy remains subject to offline password guessing. Rate limits trust only `CF-Connecting-IP`. Other deployments must supply it through a trusted ingress that overwrites client input. Website icon lookups are off by default (shipped `DISABLE_ICON_DOWNLOAD=1`; the code queries third-party icon services only when explicitly set to `0`). Both Wrangler configurations preserve dashboard text variables with `keep_vars = true`. Store sensitive values in Secrets.
 
 Cross-device login approvals and legacy RSA passkey unlock are deleted, not switchable. New direct unlock credentials created in the web vault store a PRF/XAES direct wrap plus an ML-KEM-1024+P-384 hybrid wrap; submitting legacy RSA wrap fields is rejected. Users with older passkeys can sign in with their master password and enable direct unlock again in the web vault. Offline unlock settings are unchanged. RSA remains only in the account key-pair fields required by the Bitwarden-compatible protocol.
 
@@ -357,7 +349,7 @@ See [section 5.3 of the deployment guide](./Bitkey-Beginners-Guide.md#53-choose-
 
 ## Require TLS 1.3
 
-Verify sign-in and sync on your Worker's custom domain. Under **SSL/TLS → Edge Certificates** in that zone, enable TLS 1.3 and set **Minimum TLS Version** to **TLS 1.3**. This affects all proxied hostnames in the zone and excludes older clients. Keep `workers.dev` and Version URLs disabled and check any other production routes. See [section 5.5 of the deployment guide](./Bitkey-Beginners-Guide.md#55-require-tls-13-on-a-custom-domain).
+Verify sign-in and sync on your Worker's custom domain. Under **SSL/TLS → Edge Certificates** in that zone, enable TLS 1.3 and set **Minimum TLS Version** to **TLS 1.3**. This affects all proxied hostnames in the zone and excludes older clients. Keep `workers.dev` and Version URLs disabled and check any other production routes. See [section 5.6 of the deployment guide](./Bitkey-Beginners-Guide.md#56-require-tls-13-on-a-custom-domain).
 
 ## Instance quotas
 
@@ -396,35 +388,36 @@ Android, iOS and desktop apps still need testing. Two-way edits, autofill, offli
 
 ## Visual quick deploy
 
-1. Fork the [Bitkey repository](https://github.com/linuxbt/bitkey) to your GitHub account
-2. Open [Cloudflare Workers & Pages](https://dash.cloudflare.com/?to=/:account/workers-and-pages/create)
-3. Choose **Continue with GitHub** and select your fork
-4. Set **build command** to `npm run build` and **deploy command** to `npm run deploy`
-   - KV is the default; `npm run deploy:kv` is an equivalent command. See the beginner guide for R2 setup.
-5. Configure the three permanent Secrets below. Follow [Worker URLs](#worker-urls) to add a custom domain or enable `workers.dev`.
-6. Open the active HTTPS URL and register using the `ADMIN_SETUP_KEY` you configured as a Worker variable. The key is never shown in deployment logs.
+This section is self-contained for a first deployment. The [beginner guide](./Bitkey-Beginners-Guide.md) has the same steps with screenshots-level detail.
 
-- If the site reports a missing `JWT_SECRET`, add it as a **Secret** in Workers settings. In production use a random string of at least 32 characters; do not use temporary or example values.
-- Before using 2.0, also configure an independent `ACCOUNT_ENCRYPTION_KEY` Secret as described in the [beginner guide](./Bitkey-Beginners-Guide.md#5-configure-runtime-secrets-and-sign-in).
-- Instance backups are encrypted to a hybrid ML-KEM-1024 + P-384 recovery key. Generate it once, register the public key in Administration settings, and keep the private recovery file offline as described in [backup recovery keys](#backup-recovery-keys).
+**CI note:** GitHub Actions in this repository are a gate only (no Cloudflare credentials, never deploys; see `.github/CI.md`). Cloudflare Workers Builds deploys automatically on push to the production branch without waiting for CI, so check CI is green on the commit before pushing or syncing your fork.
 
-- To hide the Web Vault, add a text variable named `HIDE_WEB_VAULT` with the value `1` under **Workers settings → Variables and Secrets**. While enabled, server-hosted frontend pages and static assets return `404 Not Found`, while the login, sync, attachment, icon, notification, and other server endpoints used by Bitwarden clients remain available; an already installed or cached PWA can continue using its local frontend. Delete the variable (or change it to anything other than `1`) to restore the server-hosted Web Vault.
+1. Fork the [Bitkey repository](https://github.com/linuxbt/bitkey) to your GitHub account (rename it if Cloudflare cannot see it; see FAQ).
+2. Open [Cloudflare Workers & Pages](https://dash.cloudflare.com/?to=/:account/workers-and-pages/create), choose **Continue with GitHub**, and select your fork. Use project name `bitkey`; create/select D1 `bitkey-db` and KV namespace `bitkey` if prompted. R2 is not required.
+3. Set **build command** `npm run build`, **deploy command** `npm run deploy` (KV default; `npm run deploy:kv` is equivalent), root directory `/`, production branch `main`. Deploy once so the Worker exists.
+4. Open the Worker → **Settings → Variables and Secrets** and add these **runtime Secrets** (type **Secret**, not build variables; generate each independently, never reuse your master password, keep offline copies):
+   - `JWT_SECRET` — strong random string, at least 32 characters (64 hex chars recommended).
+   - `ACCOUNT_ENCRYPTION_KEY` — 32 random bytes as standard Base64 (44 characters ending in `=`).
+   - `BACKUP_SETTINGS_ENCRYPTION_KEY` — third permanent Secret, another independent 32-byte standard-Base64 value; required before saving WebDAV/S3 backup settings, so set it now if remote backups are ever planned.
+   - `ADMIN_SETUP_KEY` — one-time first-administrator key you choose (strong random string); delete it after registration.
+   - `WEBAUTHN_ALLOWED_ORIGINS` — `https://<your-domain>` (no trailing slash), required for web-vault passkeys; or `WEBAUTHN_RP_ID` with the bare hostname.
+   - Only for remote backups: `BACKUP_ALLOWED_HOSTS` — comma-separated exact trusted hostnames (Secret type recommended).
+   Apply/deploy the configuration if the dashboard prompts.
+5. Give the Worker a URL: **Settings → Domains & Routes → Add → Custom Domain**, or set `workers_dev = true` in `wrangler.kv.toml` and redeploy (see [Worker URLs](#worker-urls)). Without one, a successful deployment has no public address.
+6. Verify **Bindings**: `DB` → D1 `bitkey-db`, `ATTACHMENTS_KV` → KV `bitkey` (Durable Objects and `ASSETS` come from the config). Then pin the D1/KV IDs in both Wrangler files (see CLI deploy note below).
+7. Open the HTTPS URL, register the first administrator with the `ADMIN_SETUP_KEY` value, sign in, and create/save/reopen a test item. Enable 2FA and store recovery codes.
+8. Before adding real data or enabling backup schedules: **Administration settings → Backup center → Backup Recovery Key** — generate the recovery key, download the private file offline, register the public key. Run one backup, then in **Backup signer key** export the signer public key, save it offline, and **Pin exported key**. Rehearse a decrypt-and-restore before relying on backups (see [backup recovery keys](#backup-recovery-keys)).
 
-- This hardened build never displays master-password hints on the login page or creator email addresses in public Send responses. Changing a master password or two-factor settings revokes remembered-device tokens, so remembered devices must complete two-factor verification again. Token requests require HTTPS, and custom WebAuthn origins reject HTTP and local/private address literals.
-- Send client password hashes now receive a random salt and a server-side KDF. Reads and background tasks migrate recognized records without changing links or passwords. Reset the password or recreate any Send disabled due to an unrecognized unsalted format. The first sync can take longer if many old Sends require conversion. Until migration finishes, unread legacy rows may still contain client hashes. Previously downloaded backups cannot be retroactively protected; change the password or recreate a Send if its old hash has leaked. Send access and download tokens are bound to the current password settings and stop working when those settings change. After this upgrade, previously issued short-lived Send tokens must be reacquired.
-- All request budgets use atomic D1 counters shared across locations. Imports retain a separate finite budget (2,000 requests/minute per user). This increases D1 writes and latency versus edge-cache counters, so monitor your D1 quota. Sensitive master-password checks share an account budget of 10 attempts per 2-minute fixed window; successful verification resets it. Production pages no longer allow inline scripts; inline styles remain necessary for the UI.
-- Complete initial administrator setup before sharing a new instance URL. Refresh rotation preserves an existing absolute lifetime. Concurrent stale-token retries receive a temporary error, and reuse after the grace period revokes that login.
+- If the site reports a missing `JWT_SECRET`, it was probably added as a build variable; runtime Secrets live under **Workers → Settings → Variables and Secrets**. Secrets persist across deployments; plain-text variables may not.
+- To hide the Web Vault, add text variable `HIDE_WEB_VAULT=1` under **Workers settings → Variables and Secrets**. Server-hosted frontend pages/assets then return `404`, while client APIs (login, sync, attachments, icons, notifications) keep working; an already cached PWA may keep its local frontend. Delete the variable (or set it to anything but `1`) to restore it.
+- Complete initial administrator setup before sharing a new instance URL: whoever registers first with the `ADMIN_SETUP_KEY` becomes administrator, and registration then locks permanently.
 
-- In this flow you hand code to Cloudflare to build and deploy. `wrangler.toml` or `wrangler.kv.toml` in the repo defines binding names; the Worker initializes the D1 schema on first request—no manual SQL upload.
-
-
-> [!TIP] 
+> [!TIP]
 > Default KV vs optional R2 (see the beginner guide for setup and migration):
 >   | Storage | Card required | Max single attachment / Send file | Free tier |
 >   |---|---|---|---|
 >   | R2 | Yes | 100 MiB (project default; platform limits also apply) | 10 GB |
 >   | KV | No | 25 MiB (Cloudflare limit) | 1 GB |
-
 
 ## FAQ
 
@@ -447,23 +440,44 @@ Android, iOS and desktop apps still need testing. Two-way edits, autofill, offli
 
 ## How to update
 
-- Manual: open your fork on GitHub; when the sync banner appears, click **Sync fork** → **Update branch**
-
-
-
+- First check GitHub Actions CI is green on the commit you will deploy (CodeQL/Semgrep/Scorecard gates, `npm run i18n:validate`, tests, Worker bundle dry-run; thresholds in `.github/CI.md`). CI never deploys and merging to `main` deploys nothing by itself — but Cloudflare Workers Builds deploys on push to the production branch without waiting for CI, so pushing/syncing first and checking later bypasses the gate. Triage a red scheduled CI run before the next deployment.
+- Manual: open your fork on GitHub; when the sync banner appears, review the changes, then click **Sync fork** → **Update branch**. Preserve your pinned resource IDs and any R2 configuration.
+- After deployment, verify bindings, sign-in, sync and an attachment upload; CI green does not prove your account's bindings or secrets are correct.
 
 ## CLI deploy
+
+Prerequisites: Node.js matching `engines` in `package.json`, a Cloudflare account, and this repository checked out. The sequence below is complete for a first deployment; secrets are set with Wrangler so nothing sensitive enters the repository.
 
 ```powershell
 git clone https://github.com/linuxbt/bitkey.git
 cd bitkey
-
 npm ci
 npx wrangler login
 
-# Default: KV mode
+# First deploy (KV default; creates/reuses D1 bitkey-db and KV bitkey).
+# workers_dev/preview_urls default to false: add a custom domain in the
+# dashboard afterwards, or set workers_dev = true in wrangler.kv.toml.
 npm run deploy
+```
 
+Then set the runtime Secrets (each command prompts for the value; generate independently and keep offline copies). `JWT_SECRET` is a strong random string of at least 32 characters; the two encryption keys are 32 random bytes in standard Base64 (44 characters ending in `=`):
+
+```powershell
+npx wrangler secret put JWT_SECRET -c wrangler.kv.toml
+npx wrangler secret put ACCOUNT_ENCRYPTION_KEY -c wrangler.kv.toml
+# Third permanent Secret; required before saving WebDAV/S3 backup settings:
+npx wrangler secret put BACKUP_SETTINGS_ENCRYPTION_KEY -c wrangler.kv.toml
+# One-time first-administrator key you choose; delete after registration:
+npx wrangler secret put ADMIN_SETUP_KEY -c wrangler.kv.toml
+# Web-vault passkeys (exact origin, no trailing slash):
+npx wrangler secret put WEBAUTHN_ALLOWED_ORIGINS -c wrangler.kv.toml
+# Only for remote backups, exact trusted hostnames, comma-separated:
+npx wrangler secret put BACKUP_ALLOWED_HOSTS -c wrangler.kv.toml
+```
+
+Redeploy (`npm run deploy`), verify the bindings and URL in the dashboard, register the first administrator with `ADMIN_SETUP_KEY`, then create/register the backup recovery key and pin the signer key in the admin UI before enabling backup schedules (see [backup recovery keys](#backup-recovery-keys)). Optional build features are enabled by setting `ENABLE_API_KEY` / `ENABLE_SEND` / `ENABLE_INVITES` to `1` in the shell running `npm run deploy` (see [optional build features](#optional-build-features)); direct `wrangler deploy` skips that flag handling.
+
+```powershell
 # Equivalent explicit KV command
 npm run deploy:kv
 
@@ -475,7 +489,6 @@ npm run dev:kv
 > **Required after the first successful deployment:** pin the fixed `database_id` and KV namespace `id` in **both** `wrangler.toml` and `wrangler.kv.toml` (placeholder lines are shipped in both files). Until then resources resolve by name: renaming the Worker provisions a brand-new empty KV namespace (attachments appear missing), and a second instance in the same account with the default names silently connects to the production database and KV namespace. A second instance needs its own Worker name, `database_name`/`database_id`, KV `id`, runtime secrets and recovery key — never copy pinned production IDs into it. See [section 9 of the deployment guide](./Bitkey-Beginners-Guide.md#9-pin-resource-ids-required-renaming-and-second-instances).
 
 ---
-
 
 ## License
 

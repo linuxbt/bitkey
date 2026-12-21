@@ -7,6 +7,8 @@ import {
   buildBackupArchive,
   assertBackupArchiveExportedAtConfirmed,
   inspectBackupArchiveFileNameChecksum,
+  isEncryptedV4BackupArchive,
+  ENCRYPTED_V4_RESTORE_GUIDANCE,
   isSafeBackupAttachmentBlobName,
   parseBackupArchive,
   verifyBackupArchiveFileNameChecksum,
@@ -395,7 +397,17 @@ export async function executeConfiguredBackup(
     error?: string | null;
   }) => Promise<void>) | null,
   auditMetadata?: Record<string, unknown> | null
-): Promise<{ fileName: string; fileSize: number; remotePath: string; provider: string }> {
+): Promise<{
+  fileName: string;
+  fileSize: number;
+  remotePath: string;
+  provider: string;
+  prunedFileCount: number;
+  prunedAttachmentBlobCount: number;
+  pruneFailedFileCount: number;
+  pruneFailedAttachmentBlobCount: number;
+  pruneError: string | null;
+}> {
   const maxArchiveUploadAttempts = 3;
   const touchLease = async () => {
     await keepAlive?.();
@@ -551,6 +563,8 @@ export async function executeConfiguredBackup(
     }
     let prunedFileCount = 0;
     let prunedAttachmentBlobCount = 0;
+    let pruneFailedFileCount = 0;
+    let pruneFailedAttachmentBlobCount = 0;
     let pruneErrorMessage: string | null = null;
     try {
       await touchLease();
@@ -570,9 +584,18 @@ export async function executeConfiguredBackup(
           archiveAttachmentRefs: indexPersisted && remoteAttachmentIndex
             ? remoteAttachmentIndex.archives
             : undefined,
+          // The orphan-blob scan walks one remote directory per cipher;
+          // renew the runner lease between its batches.
+          keepAlive: touchLease,
           onPruned: async (result) => {
             prunedAttachmentBlobCount = result.deletedAttachmentBlobNames.length;
-            if (result.attachmentPruneError) pruneErrorMessage = result.attachmentPruneError;
+            pruneFailedFileCount = result.failedArchiveNames.length;
+            pruneFailedAttachmentBlobCount = result.attachmentPruneFailedCount;
+            // Partial prune failures are reported, never folded into a
+            // clean success: the audit pruneError carries both counts.
+            const pruneErrors = [result.archivePruneError, result.attachmentPruneError]
+              .filter((message): message is string => !!message);
+            if (pruneErrors.length) pruneErrorMessage = pruneErrors.join(' | ');
             if (!remoteAttachmentIndex) return;
             for (const blobName of result.deletedAttachmentBlobNames) {
               remoteAttachmentIndex.blobs.delete(blobName);
@@ -612,6 +635,8 @@ export async function executeConfiguredBackup(
       uploadVerificationMethod,
       prunedFileCount,
       prunedAttachmentBlobCount,
+      pruneFailedFileCount,
+      pruneFailedAttachmentBlobCount,
       pruneError: pruneErrorMessage,
       ...(auditMetadata || {}),
     });
@@ -631,6 +656,11 @@ export async function executeConfiguredBackup(
       fileSize: archive.bytes.byteLength,
       remotePath: upload.remotePath,
       provider: upload.provider,
+      prunedFileCount,
+      prunedAttachmentBlobCount,
+      pruneFailedFileCount,
+      pruneFailedAttachmentBlobCount,
+      pruneError: pruneErrorMessage,
     };
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : 'Backup upload failed';
@@ -1499,9 +1529,18 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
     return errorResponse('Remote restore payload is invalid', 400);
   }
 
+  // Master password first, step-up later: our own remote backups are V4
+  // archives encrypted to the recovery key, which the server can never
+  // restore. Detecting that must happen BEFORE the single-use step-up
+  // proof (and the daily restore budget) is consumed, or every Restore
+  // click on a V4 archive burns both on a guaranteed failure. The
+  // integrity-inspection endpoint already downloads under master
+  // password alone, so this ordering discloses nothing new.
   const stepUpResult: TwoFactorStepUpResult = {};
-  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>, { stepUpResult });
-  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
+  const verificationError = await requireBackupUserVerification(
+    actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>,
+    { stepUp: false });
+  if (verificationError) return verificationError;
 
   try {
     const path = ensureRemoteRestoreCandidate(String(body.path || ''));
@@ -1514,8 +1553,14 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
     const settings = await loadBackupSettings(storage, env, 'UTC');
     const destination = requireBackupDestination(settings, body.destinationId || null);
     const remoteFile = await downloadRemoteBackupFile(destination, path, env.BACKUP_ALLOWED_HOSTS);
+    if (isEncryptedV4BackupArchive(remoteFile.bytes)) {
+      return errorResponse(ENCRYPTED_V4_RESTORE_GUIDANCE, 409);
+    }
     const confirmedExportedAt = await assertBackupArchiveExportedAtConfirmed(
       remoteFile.bytes, body.confirmedExportedAt);
+    const stepUpError = await requireStepUpProof(
+      actorUser, env, body as Record<string, unknown>, stepUpResult);
+    if (stepUpError) return attachRotatedRecoveryCode(stepUpError, stepUpResult);
     const denied = await enforceInstanceDailyLimit(env.DB, 'restores');
     if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
     const targetDeviceIdentifier = String(request.headers.get('X-NodeWarden-Acting-Device-Id') || '').trim() || null;
@@ -1839,7 +1884,8 @@ export async function handleRegisterBackupPublicKey(request: Request, env: Env, 
     }
     const result = await registerBackupPublicKey(env, publicKeyJson, actorUser.id);
     return attachRotatedRecoveryCode(
-      jsonResponse({ object: 'backup-public-key', keyId: result.keyId }), stepUpResult);
+      jsonResponse({ object: 'backup-public-key', keyId: result.keyId, reactivated: result.reactivated }),
+      stepUpResult);
   } catch (error) {
     return attachRotatedRecoveryCode(
       errorResponse(error instanceof Error ? error.message : 'Backup public key registration failed', 409),

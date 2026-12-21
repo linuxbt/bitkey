@@ -20,6 +20,7 @@ high-signal findings do.
 | OpenSSF Scorecard (`security-extra.yml`) | push to `main`, weekly schedule | Fails if the binary, high-signal checks `Dangerous-Workflow` or `Binary-Artifacts` regress. Posture checks (branch protection, code review, contributors, ...) stay advisory: gating a single-maintainer repository on them would keep `main` permanently red. Expand the gated list only for checks whose baseline is already clean. |
 | Gitleaks, OSV, `npm audit --audit-level=high`, actionlint, zizmor | push, pull request, weekly schedule, manual | Fail on findings as configured in the workflow. |
 | Type checks, `test:all`, web build, feature-flag matrix | push, pull request, weekly schedule, manual | Fail on any error. |
+| i18n validation (`npm run i18n:validate`, in the regression job) | push, pull request, weekly schedule, manual | Fails on missing/extra locale keys, placeholder mismatches, or a locale file with more than 40 strings left identical to English (intentionally-English protocol/log keys excluded). |
 | Worker bundle dry-run | push, pull request, weekly schedule, manual | `wrangler deploy --dry-run` for both `wrangler.kv.toml` (feature defines off) and `wrangler.toml` (defines on), via `scripts/worker.cjs` so the `ENABLE_*` define injection is compiled too. No upload, no credentials. |
 
 The weekly schedule (Mondays, UTC) rescans the default branch so new

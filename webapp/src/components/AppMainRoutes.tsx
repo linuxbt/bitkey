@@ -4,7 +4,7 @@ import { Link, Route, Switch } from 'wouter';
 import { ArrowUpDown, Cloud, FileClock, Globe2, LogOut, Settings as SettingsIcon, Shield, ShieldCheck, ShieldUser } from 'lucide-preact';
 import type { ImportAttachmentFile, ImportResultSummary } from '@/components/ImportPage';
 import LoadingState from '@/components/LoadingState';
-import type { AdminBackupImportResponse, AdminBackupRunResponse, AdminBackupSettings, BackupPublicKeyResponse, BackupSignerPublicKeyResponse, RemoteBackupBrowserResponse } from '@/lib/api/backup';
+import type { AdminBackupImportResponse, AdminBackupRunResponse, AdminBackupSettings, BackupPublicKeyResponse, BackupSignerPublicKeyResponse, BackupTrustedSignerKey, RemoteBackupBrowserResponse } from '@/lib/api/backup';
 import type { AuditLogFilters } from '@/lib/api/admin';
 import type { CiphersImportPayload } from '@/lib/api/vault';
 import { t } from '@/lib/i18n';
@@ -170,6 +170,9 @@ export interface AppMainRoutesProps {
   onRestoreRemoteBackupAllowingChecksumMismatch: (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean, stepUpCode?: string) => Promise<AdminBackupImportResponse>;
   onLoadBackupPublicKey: () => Promise<BackupPublicKeyResponse>;
   onExportBackupSignerPublicKey: () => Promise<BackupSignerPublicKeyResponse>;
+  onListPinnedBackupSignerKeys: () => Promise<BackupTrustedSignerKey[]>;
+  onPinBackupSignerKey: (keyId: string, publicKey: string, masterPassword: string, stepUpCode?: string) => Promise<void>;
+  onRemovePinnedBackupSignerKey: (keyId: string, masterPassword: string, stepUpCode?: string) => Promise<void>;
   onRegisterBackupPublicKey: (publicKeyJson: string, masterPassword: string, stepUpCode?: string) => Promise<BackupPublicKeyResponse>;
   onRetireBackupPublicKey: (keyId: string, masterPassword: string, stepUpCode?: string) => Promise<BackupPublicKeyResponse>;
 }
@@ -547,6 +550,9 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
                 onRunRemoteBackup={props.onRunRemoteBackup}
                 onLoadBackupPublicKey={props.onLoadBackupPublicKey}
                 onExportBackupSignerPublicKey={props.onExportBackupSignerPublicKey}
+                onListPinnedBackupSignerKeys={props.onListPinnedBackupSignerKeys}
+                onPinBackupSignerKey={props.onPinBackupSignerKey}
+                onRemovePinnedBackupSignerKey={props.onRemovePinnedBackupSignerKey}
                 onRegisterBackupPublicKey={props.onRegisterBackupPublicKey}
                 onRetireBackupPublicKey={props.onRetireBackupPublicKey}
                 onNotify={props.onNotify}

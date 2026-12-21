@@ -1055,6 +1055,41 @@ function getBackupSlotStartsForLocalDay(
 }
 
 /**
+ * Intervals longer than a day cannot use the daily-reset slot grid above:
+ * resetting at startTime every local day silently turned a 48h/72h/99h
+ * setting into a daily backup. Long intervals instead run on a fixed
+ * anchor grid — startTime (in the schedule timezone) on the anchor date,
+ * then every intervalHours — so 48h means every other day at startTime
+ * and 99h means every 99 hours, exactly as the UI summary states. The
+ * anchor is a fixed calendar date (not the last attempt), so manual runs
+ * and late ticks never drift the grid. Intervals of 24h or less keep the
+ * established daily-reset semantics unchanged.
+ */
+const LONG_INTERVAL_ANCHOR = { year: 2024, month: 1, day: 1 };
+
+function longIntervalSlotGrid(destination: BackupDestinationRecord): { anchorMs: number; intervalMs: number } | null {
+  const { intervalHours, startTime, timezone } = destination.schedule;
+  if (!Number.isFinite(intervalHours) || intervalHours <= 24) return null;
+  const parsedTime = normalizeStartTime(startTime).split(':').map((value) => Number(value));
+  if (parsedTime.length !== 2) return null;
+  const anchor = getUtcDateForLocalTime(
+    timezone,
+    LONG_INTERVAL_ANCHOR.year,
+    LONG_INTERVAL_ANCHOR.month,
+    LONG_INTERVAL_ANCHOR.day,
+    parsedTime[0],
+    parsedTime[1]
+  );
+  return { anchorMs: anchor.getTime(), intervalMs: intervalHours * 60 * 60 * 1000 };
+}
+
+/** Most recent long-interval slot start at or before `nowMs`. */
+function latestLongIntervalSlotMs(grid: { anchorMs: number; intervalMs: number }, nowMs: number): number {
+  const steps = Math.floor((nowMs - grid.anchorMs) / grid.intervalMs);
+  return grid.anchorMs + steps * grid.intervalMs;
+}
+
+/**
  * A schedule slot is consumed by the first attempt at or after its start,
  * whether that attempt succeeds or fails. executeConfiguredBackup records
  * lastAttemptAt before doing any work, so a failing destination is tried
@@ -1084,6 +1119,19 @@ export function hasBackupSlotBetween(
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return false;
 
   const lastConsumedMs = lastBackupSlotConsumedMs(destination);
+
+  const longGrid = longIntervalSlotGrid(destination);
+  if (longGrid) {
+    // First grid slot at or after the window start, then step by the
+    // interval. The window is bounded by the caller's attempt-to-now span;
+    // each step advances by more than a day, so this stays short.
+    let slotMs = latestLongIntervalSlotMs(longGrid, startMs);
+    if (slotMs < startMs) slotMs += longGrid.intervalMs;
+    for (; slotMs < endMs; slotMs += longGrid.intervalMs) {
+      if (lastConsumedMs < slotMs) return true;
+    }
+    return false;
+  }
 
   const dayCursor = new Date(startMs);
   dayCursor.setUTCHours(0, 0, 0, 0);
@@ -1138,6 +1186,13 @@ export function isBackupDueNow(
   if (!destination.schedule.enabled) return false;
   const nowMs = now.getTime();
   if (!Number.isFinite(nowMs)) return false;
+
+  const longGrid = longIntervalSlotGrid(destination);
+  if (longGrid) {
+    // Due only when the most recent anchor-grid slot is unconsumed: a
+    // 48h schedule that ran yesterday is not due again today.
+    return lastBackupSlotConsumedMs(destination) < latestLongIntervalSlotMs(longGrid, nowMs);
+  }
 
   // Slots repeat daily from startTime, so the most recent slot at or
   // before `now` is either one of today's or yesterday's last one.

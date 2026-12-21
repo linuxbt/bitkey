@@ -839,6 +839,20 @@ h4 {
   color: var(--muted);
 }
 
+.backup-recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.backup-pinned-signer-list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
 .backup-recovery-body {
   display: grid;
   gap: 14px;

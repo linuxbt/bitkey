@@ -46,6 +46,12 @@ export interface AdminBackupRunResponse {
     fileSize: number;
     provider: string;
     remotePath: string;
+    /** Retention-prune outcome; failures are reported, never hidden. */
+    prunedFileCount?: number;
+    prunedAttachmentBlobCount?: number;
+    pruneFailedFileCount?: number;
+    pruneFailedAttachmentBlobCount?: number;
+    pruneError?: string | null;
   };
   settings: AdminBackupSettings;
 }
@@ -62,7 +68,20 @@ export interface BackupFileIntegrityCheckResult {
   exportedAtAgeDays?: number | null;
   /** Old/missing/invalid/future export time: explicit rollback warning. */
   exportedAtStale?: boolean;
+  /**
+   * V4-encrypted archive (db.enc): encrypted to the recovery key, so the
+   * server can never restore it directly. Route to download + local
+   * decrypt instead of burning step-up proof and restore quota.
+   */
+  encryptedV4?: boolean;
+  serverRestorable?: boolean;
 }
+
+/** Shown instead of attempting a server-side restore of a V4 archive. */
+export const ENCRYPTED_V4_RESTORE_GUIDANCE =
+  'This is an encrypted Backup V4 archive: the server holds no recovery private key and cannot restore it directly. ' +
+  'Download the archive, decrypt it locally with the Bitkey recovery CLI and your recovery file, ' +
+  'then import the resulting plaintext restore archive.';
 
 // --- Cross-call hand-off state -------------------------------------------
 // BackupCenterPage props (wired in App.tsx) carry no slot for the restore
@@ -248,6 +267,10 @@ export interface BackupPublicKeyResponse {
   keyId: string;
   json?: string;
   retired?: string;
+  /** Remote schedules retirement turned off; they stay off until re-enabled. */
+  disabledScheduleCount?: number;
+  /** True when registration reactivated a previously retired key. */
+  reactivated?: boolean;
 }
 
 export async function registerBackupPublicKey(
@@ -265,8 +288,8 @@ export async function registerBackupPublicKey(
   pendingRecoveryKeyPop = null;
   if (!pop || pop.publicKeyJson !== publicKeyJson) {
     throw new Error(
-      'Recovery-key proof of possession is required: generate the key in the ' +
-      'recovery key panel and re-enter its passphrase to register it.'
+      'Recovery-key proof of possession is required: generate a key or import ' +
+      'an existing recovery file in the recovery key panel and enter its passphrase to register it.'
     );
   }
   const challengeResp = await authedFetch('/api/admin/backup/public-key/challenge', {
@@ -492,13 +515,18 @@ const BACKUP_EXPORTED_AT_STALE_DAYS = 7;
 function readLocalArchiveExportedAt(bytes: Uint8Array): {
   signedExportedAt: string | null;
   manifestExportedAt: string | null;
+  encryptedV4: boolean;
 } {
   let signedExportedAt: string | null = null;
   let manifestExportedAt: string | null = null;
+  let encryptedV4 = false;
   try {
     const files = unzipSync(bytes, {
-      filter: (file) => (file.name === 'manifest.json' || file.name === 'signature.json')
-        && Number(file.originalSize) <= 1024 * 1024,
+      filter: (file) => {
+        if (file.name === 'db.enc') encryptedV4 = true;
+        return (file.name === 'manifest.json' || file.name === 'signature.json')
+          && Number(file.originalSize) <= 1024 * 1024;
+      },
     });
     const decoder = new TextDecoder();
     if (files['manifest.json']) {
@@ -517,14 +545,19 @@ function readLocalArchiveExportedAt(bytes: Uint8Array): {
   } catch {
     // Unreadable archive: exportedAt stays null and stale, never guessed.
   }
-  return { signedExportedAt, manifestExportedAt };
+  return { signedExportedAt, manifestExportedAt, encryptedV4 };
 }
 
 export async function verifyBackupFileIntegrity(bytes: Uint8Array, fileName: string): Promise<BackupFileIntegrityCheckResult> {
   const expectedPrefix = extractBackupFileChecksumPrefix(fileName);
   const actualHash = await sha256Hex(bytes);
   const actualPrefix = actualHash.slice(0, BACKUP_FILE_HASH_PREFIX_LENGTH);
-  const { signedExportedAt, manifestExportedAt } = readLocalArchiveExportedAt(bytes);
+  const { signedExportedAt, manifestExportedAt, encryptedV4 } = readLocalArchiveExportedAt(bytes);
+  if (encryptedV4) {
+    // Fail here, before any password/step-up prompt: importing this file
+    // server-side can only fail. The V4 flow is local decrypt first.
+    throw new Error(ENCRYPTED_V4_RESTORE_GUIDANCE);
+  }
   const exportedAt = signedExportedAt || manifestExportedAt;
   const parsed = exportedAt ? Date.parse(exportedAt) : Number.NaN;
   const ageMs = Number.isFinite(parsed) ? Date.now() - parsed : null;
@@ -541,6 +574,8 @@ export async function verifyBackupFileIntegrity(bytes: Uint8Array, fileName: str
     exportedAtStale: ageMs === null
       || (exportedAtAgeDays ?? 0) > BACKUP_EXPORTED_AT_STALE_DAYS
       || ageMs < -24 * 60 * 60 * 1000,
+    encryptedV4,
+    serverRestorable: !encryptedV4,
   };
 }
 
@@ -573,6 +608,12 @@ export async function inspectRemoteBackupIntegrity(
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_remote_download_failed')));
   const body = await parseJson<RemoteBackupIntegrityResponse>(resp);
   if (!body?.integrity || !body?.fileName) throw new Error(t('txt_backup_remote_invalid_response'));
+  if (body.integrity.encryptedV4) {
+    // Our own remote backups are V4: stop the restore flow here, before
+    // the exportedAt confirmation and before any step-up proof or daily
+    // restore quota is consumed on a restore that cannot succeed.
+    throw new Error(ENCRYPTED_V4_RESTORE_GUIDANCE);
+  }
   return body;
 }
 

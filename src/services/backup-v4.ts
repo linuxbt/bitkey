@@ -152,26 +152,46 @@ export async function getActiveBackupPublicKey(env: Env): Promise<BackupPublicKe
   };
 }
 
+export interface RegisterBackupPublicKeyResult extends ImportPublicKeyResult {
+  /** True when a previously retired key was reactivated instead of inserted. */
+  reactivated: boolean;
+}
+
 /**
- * Register a new backup public key.
+ * Register a new backup public key, or reactivate a retired one.
  * The caller must have already completed re-authentication and consumed a
  * proof-of-possession challenge for this exact key
  * (issueBackupKeyPopChallenge / verifyAndConsumeBackupKeyPopChallenge);
  * the HTTP handler enforces both. Direct service callers are trusted
  * in-process code (tests, fixtures).
+ *
+ * Retirement is reversible: re-registering the exact public key of a
+ * retired row reactivates it (the Web Vault does this by importing the
+ * existing recovery file and answering the PoP challenge), provided no
+ * other key is active and no newer key has superseded it since it was
+ * retired. Once a successor has been registered, the old key stays
+ * retired for good: silently resurrecting a superseded recipient would
+ * redirect future backups to a key the rotation meant to replace.
  */
 export async function registerBackupPublicKey(
   env: Env,
   publicKeyJson: string,
   userId: string
-): Promise<ImportPublicKeyResult> {
+): Promise<RegisterBackupPublicKeyResult> {
   await ensureBackupPublicKeysTable(env);
   const { publicKey, ecdhPublicKey, formatVersion, keyId, kem } = await importPublicKey(publicKeyJson);
 
   const existing = await env.DB.prepare(
-    `SELECT key_id FROM ${BACKUP_PUBLIC_KEY_TABLE} WHERE key_id = ?`
-  ).bind(keyId).first<{ key_id: string }>();
-  if (existing) throw new Error('Backup public key already registered');
+    `SELECT key_id, public_key, ecdh_public_key, status, updated_at
+     FROM ${BACKUP_PUBLIC_KEY_TABLE} WHERE key_id = ?`
+  ).bind(keyId).first<{
+    key_id: string;
+    public_key: string;
+    ecdh_public_key: string;
+    status: 'active' | 'retired';
+    updated_at: string;
+  }>();
+  if (existing?.status === 'active') throw new Error('Backup public key already registered');
 
   // Only one active key at a time: a new key must follow the explicit
   // rotation/reset flow, never a silent overwrite.
@@ -181,23 +201,55 @@ export async function registerBackupPublicKey(
   }
 
   const now = new Date().toISOString();
-  try {
-    await env.DB.prepare(
-      `INSERT INTO ${BACKUP_PUBLIC_KEY_TABLE} (key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`
-    ).bind(keyId, kem, bytesToBase64Url(publicKey), bytesToBase64Url(ecdhPublicKey), formatVersion, now, now).run();
-  } catch (error) {
-    // The partial unique index rejects a concurrent second active insert. Surface
-    // it with the same clean error the pre-check above produces.
-    if (error instanceof Error && /UNIQUE constraint failed/i.test(error.message)) {
-      throw new Error('An active backup key already exists: retire or reset it first');
+  let reactivated = false;
+  if (existing) {
+    if (existing.public_key !== bytesToBase64Url(publicKey)
+      || (existing.ecdh_public_key || '') !== bytesToBase64Url(ecdhPublicKey)) {
+      throw new Error('Backup public key already registered with different key material');
     }
-    throw error;
+    const successor = await env.DB.prepare(
+      `SELECT key_id FROM ${BACKUP_PUBLIC_KEY_TABLE}
+       WHERE key_id != ? AND created_at >= ? LIMIT 1`
+    ).bind(keyId, existing.updated_at).first<{ key_id: string }>();
+    if (successor) {
+      throw new Error(
+        'This backup key was retired and superseded by a newer key; it cannot be reactivated'
+      );
+    }
+    try {
+      const result = await env.DB.prepare(
+        `UPDATE ${BACKUP_PUBLIC_KEY_TABLE} SET status = 'active', updated_at = ?
+         WHERE key_id = ? AND status = 'retired'`
+      ).bind(now, keyId).run();
+      if (!result.meta.changes) {
+        throw new Error('Backup public key already registered');
+      }
+    } catch (error) {
+      if (error instanceof Error && /UNIQUE constraint failed/i.test(error.message)) {
+        throw new Error('An active backup key already exists: retire or reset it first');
+      }
+      throw error;
+    }
+    reactivated = true;
+  } else {
+    try {
+      await env.DB.prepare(
+        `INSERT INTO ${BACKUP_PUBLIC_KEY_TABLE} (key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`
+      ).bind(keyId, kem, bytesToBase64Url(publicKey), bytesToBase64Url(ecdhPublicKey), formatVersion, now, now).run();
+    } catch (error) {
+      // The partial unique index rejects a concurrent second active insert. Surface
+      // it with the same clean error the pre-check above produces.
+      if (error instanceof Error && /UNIQUE constraint failed/i.test(error.message)) {
+        throw new Error('An active backup key already exists: retire or reset it first');
+      }
+      throw error;
+    }
   }
 
   await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
     actorUserId: userId,
-    action: 'backup_public_key_registered',
+    action: reactivated ? 'backup_public_key_reactivated' : 'backup_public_key_registered',
     category: 'security',
     level: 'security',
     targetType: 'backup_public_key',
@@ -205,7 +257,7 @@ export async function registerBackupPublicKey(
     metadata: { keyId, kem, publicKeyBytes: publicKey.length },
   });
 
-  return { publicKey, ecdhPublicKey, formatVersion, keyId, kem };
+  return { publicKey, ecdhPublicKey, formatVersion, keyId, kem, reactivated };
 }
 
 /**

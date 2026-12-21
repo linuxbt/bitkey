@@ -7,6 +7,7 @@ import { base64ToBytes, bytesToBase64, decryptStr, encryptLegacyBw, encryptStr, 
 import { looksLikeCipherString as isCipherString } from './app-support';
 import { validatePasswordProtectedExportKdfConfig, validatePasswordProtectedFileKdfConfig } from '../../../shared/kdf';
 import type { Cipher, Folder } from './types';
+import { sha256HexOfBytes } from './import-attachments';
 
 configureZipJs({ useWebWorkers: false });
 
@@ -39,6 +40,10 @@ export interface ExportDownloadPayload {
 
 export interface ZipAttachmentEntry {
   cipherId: string;
+  // Source attachment id: the unique identity of this file within its
+  // cipher, carried into NodeWarden records so import can deduplicate
+  // by identity instead of by file name.
+  attachmentId?: string | null;
   fileName: string;
   bytes: Uint8Array;
 }
@@ -46,7 +51,13 @@ export interface ZipAttachmentEntry {
 export interface NodeWardenAttachmentRecord {
   cipherId: string;
   cipherIndex: number | null;
+  attachmentId: string | null;
   fileName: string;
+  // Plaintext size and SHA-256 of the plaintext bytes: import verifies
+  // the hash before mounting, so a corrupted or swapped record is
+  // counted and skipped instead of landing on the item.
+  size: number;
+  sha256: string;
   data: string;
 }
 
@@ -526,6 +537,23 @@ const BITWARDEN_CSV_HEADERS = [
   'login_username',
   'login_password',
   'login_totp',
+  // Bitkey extension columns (ignored by other CSV importers). The
+  // stock Bitwarden columns cannot express archive/trash state, item
+  // types other than login/note, or custom fields losslessly: without
+  // these, re-importing our own CSV resurrected archived items as live
+  // ones and downgraded bank-account / drivers-license / passport
+  // items (types 6/7/8) to secure notes. archived_date/deleted_date
+  // carry the state, nodewarden_type the numeric item type, and
+  // nodewarden_data_json the exact custom fields plus the typed
+  // object (card/identity/sshKey/bankAccount/driversLicense/passport)
+  // as JSON, so values containing ': ' or newlines and field names
+  // that look like metadata (nodewardenType, card.number, ...) can no
+  // longer be split wrong or hijack the item type on re-import. The
+  // legacy `fields` column is still written for other importers.
+  'archived_date',
+  'deleted_date',
+  'nodewarden_type',
+  'nodewarden_data_json',
 ] as const;
 
 function bitwardenCsvType(type: number): 'login' | 'note' {
@@ -622,6 +650,45 @@ function buildBitwardenCsvFields(item: Record<string, unknown>, type: number): s
   return lines.join('\n');
 }
 
+// Exact custom fields + typed object as JSON for the
+// nodewarden_data_json column. Unlike the legacy `name: value` lines
+// in `fields`, this preserves empty values, field type/linkedId, and
+// values or names containing ': ' or newlines byte-for-byte, and a
+// custom field named e.g. nodewardenType stays a custom field.
+function buildBitwardenCsvNodeWardenData(item: Record<string, unknown>, type: number): string {
+  const fieldsRaw = Array.isArray(item.fields) ? item.fields : [];
+  const fields = fieldsRaw
+    .filter((field) => isRecord(field))
+    .map((field) => {
+      const row = field as Record<string, unknown>;
+      return {
+        name: row.name == null ? null : csvText(row.name),
+        value: row.value == null ? null : csvText(row.value),
+        type: normalizeNumber(row.type, 0),
+        linkedId: row.linkedId == null ? null : normalizeNumber(row.linkedId, 0),
+      };
+    });
+  let object: Record<string, unknown> | null = null;
+  if (type !== 1 && type !== 2) {
+    const sourceLabel = sourceTypeLabel(type);
+    const raw = item[sourceLabel];
+    if (isRecord(raw)) {
+      object = {};
+      const keys = BITWARDEN_CSV_OBJECT_FIELDS[sourceLabel];
+      if (keys) {
+        for (const key of keys) {
+          object[key] = raw[key] == null ? null : csvText(raw[key]);
+        }
+      } else {
+        for (const [key, value] of Object.entries(raw)) {
+          object[key] = value == null ? null : csvText(value);
+        }
+      }
+    }
+  }
+  return JSON.stringify({ v: 1, fields, object });
+}
+
 function buildFolderNameById(foldersRaw: unknown): Map<string, string> {
   const out = new Map<string, string>();
   const folders = Array.isArray(foldersRaw) ? foldersRaw : [];
@@ -663,6 +730,10 @@ function buildBitwardenCsvRows(bitwardenJsonDoc: Record<string, unknown>): strin
       isLogin ? csvText(login?.username) : '',
       isLogin ? csvText(login?.password) : '',
       isLogin ? csvText(login?.totp) : '',
+      csvText(itemRaw.archivedDate),
+      csvText(itemRaw.deletedDate),
+      String(type),
+      buildBitwardenCsvNodeWardenData(itemRaw, type),
     ]);
   }
   return rows;
@@ -885,10 +956,10 @@ export function buildExportFileName(format: ExportFormatId, zipEncrypted = false
   return `bitwarden_export_${stamp}.bin`;
 }
 
-export function buildNodeWardenAttachmentRecords(
+export async function buildNodeWardenAttachmentRecords(
   attachments: ZipAttachmentEntry[],
   cipherIndexById?: Map<string, number>
-): NodeWardenAttachmentRecord[] {
+): Promise<NodeWardenAttachmentRecord[]> {
   const out: NodeWardenAttachmentRecord[] = [];
   for (const attachment of attachments) {
     const cipherId = String(attachment.cipherId || '').trim();
@@ -897,7 +968,10 @@ export function buildNodeWardenAttachmentRecords(
     out.push({
       cipherId,
       cipherIndex: cipherIndexById?.get(cipherId) ?? null,
+      attachmentId: String(attachment.attachmentId || '').trim() || null,
       fileName,
+      size: attachment.bytes.byteLength,
+      sha256: await sha256HexOfBytes(attachment.bytes),
       data: bytesToBase64(attachment.bytes),
     });
   }

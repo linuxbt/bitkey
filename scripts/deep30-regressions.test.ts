@@ -164,8 +164,10 @@ test('encrypted ZIP requires ZIP password; recovery register requires download; 
   assert.match(hook, /bitwarden_encrypted_json_zip' && !String\(request\.zipPassword/);
   assert.match(hook, /scheduleClipboardClear\(shareUrl\)/);
   const panel = readFileSync(new URL('../webapp/src/components/backup-center/BackupRecoveryKeyPanel.tsx', import.meta.url), 'utf8');
-  assert.match(panel, /!downloaded \|\| !registerPassphrase\) return/);
-  assert.match(panel, /disabled=\{registering \|\| props\.disableWhileBusy \|\| !masterPassword\.trim\(\) \|\| !downloaded \|\| !registerPassphrase\}/);
+  // Registration is gated on the downloaded file verifying on read-back,
+  // not on the download click alone.
+  assert.match(panel, /!readBackVerified \|\| !registerPassphrase\) return/);
+  assert.match(panel, /disabled=\{registering \|\| props\.disableWhileBusy \|\| !masterPassword\.trim\(\) \|\| !readBackVerified \|\| !registerPassphrase\}/);
   const clipboard = readFileSync(new URL('../webapp/src/lib/clipboard.ts', import.meta.url), 'utf8');
   assert.match(clipboard, /CLIPBOARD_CLEAR_AFTER_MS = 60_000/);
   assert.match(clipboard, /current === text/);

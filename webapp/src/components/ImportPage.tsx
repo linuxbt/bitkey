@@ -22,6 +22,7 @@ import {
   normalizeBitwardenImport,
 } from '@/lib/import-formats-bitwarden';
 import { base64ToBytes, decryptLegacyStr, decryptStr, parseLegacyBw } from '@/lib/crypto';
+import { parseNodeWardenAttachmentArray } from '@/lib/import-attachments';
 import { t } from '@/lib/i18n';
 import type { Folder } from '@/lib/types';
 
@@ -30,6 +31,8 @@ configureZipJs({ useWebWorkers: false });
 export interface ImportAttachmentFile {
   sourceCipherId: string | null;
   sourceCipherIndex: number | null;
+  attachmentId?: string | null;
+  sha256?: string | null;
   fileName: string;
   bytes: Uint8Array;
 }
@@ -415,33 +418,6 @@ export async function readBitwardenZipPayload(
   }
 }
 
-function parseNodeWardenAttachmentArray(raw: unknown): { attachments: ImportAttachmentFile[]; skippedCount: number } {
-  if (!Array.isArray(raw)) return { attachments: [], skippedCount: 0 };
-  const out: ImportAttachmentFile[] = [];
-  let skippedCount = 0;
-  for (const entry of raw) {
-    if (!entry || typeof entry !== 'object') { skippedCount += 1; continue; }
-    const row = entry as Record<string, unknown>;
-    const fileName = String(row.fileName || '').trim() || 'attachment.bin';
-    const base64 = String(row.data || '').trim();
-    if (!base64) { skippedCount += 1; continue; }
-    try {
-      const bytes = base64ToBytes(base64);
-      const sourceCipherId = String(row.cipherId || '').trim() || null;
-      const indexRaw = Number(row.cipherIndex);
-      out.push({
-        sourceCipherId,
-        sourceCipherIndex: Number.isFinite(indexRaw) ? indexRaw : null,
-        fileName,
-        bytes,
-      });
-    } catch {
-      skippedCount += 1;
-    }
-  }
-  return { attachments: out, skippedCount };
-}
-
 // A file that yields zero items (wrong format selected, empty export, or
 // every entry skipped) must fail loudly instead of reporting a successful
 // import of nothing.
@@ -555,7 +531,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     parsed: unknown
   ): Promise<{ attachments: ImportAttachmentFile[]; skippedCount: number }> {
     if (!isRecord(parsed)) return { attachments: [], skippedCount: 0 };
-    const direct = parseNodeWardenAttachmentArray(parsed.nodewardenAttachments);
+    const direct = await parseNodeWardenAttachmentArray(parsed.nodewardenAttachments);
     if (direct.attachments.length || direct.skippedCount) return direct;
 
     const encryptedPayload = String(parsed.nodewardenAttachmentsEnc || '').trim();

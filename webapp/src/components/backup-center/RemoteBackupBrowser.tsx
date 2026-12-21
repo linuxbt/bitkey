@@ -51,6 +51,11 @@ export function RemoteBackupBrowser(props: RemoteBackupBrowserProps) {
       <div className="section-head">
         <h3>{t('txt_backup_remote_title')}</h3>
       </div>
+      <p className="backup-recovery-note">
+        Encrypted Backup V4 archives cannot be restored by the server (it holds no recovery
+        private key): Restore checks the archive first and, for V4, directs you to download it
+        and decrypt it locally with the recovery CLI instead of consuming verification or quota.
+      </p>
 
       {!props.destinationIsSaved ? (
         <div className="backup-browser-empty">{t('txt_backup_remote_save_first')}</div>

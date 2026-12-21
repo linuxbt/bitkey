@@ -79,6 +79,8 @@ The dashboard may suggest `npx wrangler deploy`. Change it to **`npm run deploy`
 
 If the wizard hides some settings, review them afterward under the Worker's **Settings > Builds**. After deployment, configure all runtime secrets in section 5 before registering an account or calling APIs.
 
+**CI gate vs. automatic deployment:** this repository's GitHub Actions are a gate only — they hold no Cloudflare credentials and never deploy (see `.github/CI.md`). Cloudflare Workers Builds, by contrast, deploys automatically on every push to the production branch, without waiting for CI. Before you push, sync your fork, or accept an upstream update, check that CI is green on that commit; a red CI run means do not deploy that commit yet.
+
 The deployment button starts a guided setup. You still need to authorize accounts, select resources and configure secrets. Personal API keys and Send are off by default. See [section 4.4](#44-optional-build-features) to enable either feature.
 
 ## 4. Option B: connect your own GitHub fork
@@ -149,6 +151,12 @@ These are **Worker runtime Secrets**, not variables under **Settings > Builds**.
 |---|---|
 | `JWT_SECRET` | A strong random string of at least 32 characters. Signs tokens and allows migration of old backup settings. |
 | `ACCOUNT_ENCRYPTION_KEY` | An independently generated 32-byte value in standard Base64: 44 characters ending in `=`. Encrypts stored 2FA secrets and recovery codes. |
+| `BACKUP_SETTINGS_ENCRYPTION_KEY` | Third permanent Secret, required before saving WebDAV/S3 backup settings: another independent 32-byte standard-Base64 value. Encrypts backup destination credentials. Set it now if you may ever use remote backups. |
+| `ADMIN_SETUP_KEY` | One-time first-administrator key you choose yourself (see below). Not permanent: delete it after registration. |
+| `WEBAUTHN_ALLOWED_ORIGINS` or `WEBAUTHN_RP_ID` | Required for web-vault passkeys (see below). |
+| `BACKUP_ALLOWED_HOSTS` | Required before remote (WebDAV/S3) backups: exact trusted hostnames (see below). |
+
+The **three permanent Secrets** are `JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY` and `BACKUP_SETTINGS_ENCRYPTION_KEY`. The first two are always required; the third is required as soon as remote backup settings are saved. Preserve all three for the life of the instance and keep offline copies.
 
 **No RSA compatibility switch**
 
@@ -196,72 +204,6 @@ Keep secure copies of the values and their names. Normal code updates do not req
 
 **For remote backups**, generate a separate 32-byte Base64 Secret named `BACKUP_SETTINGS_ENCRYPTION_KEY` using the same command. Keep the original `JWT_SECRET` until the [settings migration checks](./README.md#security-upgrade-and-backup-compatibility) pass.
 
-#### Create your backup recovery key
-
-> **Order checkpoint:** this step needs a signed-in administrator, so register the administrator first (section 5.4), then come back here. Do not enable remote backup schedules before the recovery key is registered and downloaded — the server refuses to enable them without an active key. After registering, re-enter the recovery passphrase when prompted: registration requires a proof-of-possession challenge answered with the private key, so a mistyped public key cannot silently strand every backup.
-
-Instance backups use ML-KEM-1024 encryption. The Worker only receives the backup **public** key; the private recovery key stays on your device.
-
-You can create the recovery key in either of two ways:
-
-**Method 1: In the admin web UI (recommended for beginners, no command line)**
-
-1. After deployment, sign in to the Bitkey admin console as an administrator.
-2. Open **Administration settings → Backup center → Backup Recovery Key** and click "Show Recovery Key".
-3. Set a recovery passphrase (at least 16 characters, including an uppercase letter, a lowercase letter, a digit, and a special character), confirm it, and click **Generate Recovery Key**.
-   - Everything runs locally in your browser. The private key is **never uploaded** to the server or Cloudflare.
-   - The private-key file (`backup-private-<keyId>.json`) is shown only once. **Download it immediately and store it offline.**
-4. Copy the public key JSON shown on the page, enter your master password in the **Register Public Key** section, and confirm.
-5. After registration the panel shows the active key ID.
-
-> ⚠ **Important**: keep the private-key file and the passphrase in separate places. You need both. The private key is shown once and cannot be recovered.
-
-**Method 2: CLI (for power users and developers)**
-
-1. In a private terminal with Node.js available, run this from the project folder:
-
-   ```powershell
-   npx tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
-   ```
-
-2. You will be asked for a passphrase that protects the recovery file. It must be at least 16 characters and include an uppercase letter, a lowercase letter, a digit and a special character. Use a long, unique passphrase and store it separately from the file.
-3. Keep `backup-private.bitkey` offline in a safe place. Anyone with this file and its passphrase can decrypt your backups. The CLI refuses to overwrite an existing recovery file in the output directory (overwriting it would destroy the only key for backups made to the old public key); use a new `--out-dir`, or pass `--force-overwrite` only when deliberately retiring the old key. On POSIX systems the private file is written owner-only (`0600`).
-4. After deployment, sign in as an administrator, open Administration settings, then Backup encryption, and paste the contents of `backup-public.json`. Only one key can be active. Retire the old key before registering a replacement.
-
-Both methods produce compatible recovery files (same `bitkey-recovery-private` format and Argon2id `argon2id-v1-64m-t3-p4` profile), so either file verifies against either workflow. Files created with the older `p1` profile must be regenerated.
-
-Until a public key is registered, instance exports fail with `No active backup public key`.
-
-#### Restore a remote backup (local decryption)
-
-A remote backup (WebDAV / S3) is a ML-KEM-1024 encrypted V4 archive. The server cannot decrypt it, so you must decrypt it on your own device with the recovery private key and then import the plaintext archive.
-
-1. Download the remote backup ZIP from **Backup center** in the admin console (named like `bitkey_backup_20261219_030000_xxxx.zip`), or take the same file directly from WebDAV / S3.
-2. Export the signer public key in the admin console (**Backup center → Backup signer key → Export signer public key**; run one backup first if it says no signer exists yet) and save the downloaded file as `backup-signer-public.json`. The same data is available from `GET /api/admin/backup/signer-public-key`. Signature verification is mandatory: without it a V4 archive cannot be decrypted. Keep it offline with the recovery private key and pin it to the instance via `POST /api/admin/backup/trusted-signer-keys` (see "Pin the signer public key" below).
-3. Run this from the project folder:
-
-   ~~~powershell
-   npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_xxx.zip --recovery-file .\backup-private.bitkey --out-dir .\restored --signer-key .\backup-signer-public.json
-   ~~~
-
-4. Enter the recovery passphrase. On success, `restored` contains `bitkey-restore-<timestamp>.zip`, written owner-only (`0600` on POSIX) because it is plaintext vault data.
-5. Back in the admin console, open **Backup center → Restore** and upload that plaintext ZIP. Delete the plaintext archive as soon as the restore completes; never commit it (`.gitignore` covers `bitkey-restore*.zip`, but that is a safety net, not storage).
-
-Archives without a signature, or without the pinned `--signer-key`, are rejected outright; legacy unsigned backups must be re-exported on the new version.
-
-The server verifies `signature.json` again when the plaintext ZIP is uploaded. Trust is OR logic with pins taking precedence: if any signer public keys are pinned, verification against **any one** pinned key is sufficient and this instance's own signer is not consulted — so a fresh instance that generated its own signer can still restore an archive signed by the pinned key, and a replaced Cloudflare-side signer cannot re-authorize forged archives while pins exist. With **no pins**, the archive must verify against this instance's own signer key. Unsigned or tampered archives are rejected before any row is written.
-
-**Pin the signer public key (recommended)**: store the offline copy of `backup-signer-public.json` in D1 via the admin API:
-
-```powershell
-# keyId and publicKey come from backup-signer-public.json
-Invoke-RestMethod -Method Post -Uri "https://your-domain/api/admin/backup/trusted-signer-keys" `
-  -Headers @{ Authorization = "Bearer <access-token>"; "Content-Type" = "application/json" } `
-  -Body (@{ keyId = "<keyId>"; publicKey = "<publicKey>"; masterPasswordHash = "<master-password-hash>" } | ConvertTo-Json)
-```
-
-Adding or removing a pin requires fresh proof: include `masterPasswordHash` (as above) or a `userVerificationToken` from a passkey step-up; both operations are audit-logged. `keyId` must be the 64-hex SHA-256 fingerprint of the public key, and `publicKey` must be a valid ML-DSA-87 public key (base64url, 2592 bytes); other ML-DSA parameter sets are rejected. `GET /api/admin/backup/trusted-signer-keys` lists pinned keys; `DELETE` on the same path with `{ "keyId": "...", "masterPasswordHash": "..." }` (or `userVerificationToken`) removes one.
-
 Under the Worker's **Settings → Variables and Secrets**, add the runtime variable `BACKUP_ALLOWED_HOSTS`. You can select `Text` or `Secret`. For either type, enter a comma-separated list of trusted final hostnames, such as `dav.example.com,vault.s3.example.com`. Include the bucket name for virtual-hosted S3.
 
 **For greater privacy, choose `Secret`** so the Cloudflare dashboard hides the allowlist after you save it. Bitkey administrators with access to backup settings can still see configured backup addresses.
@@ -299,25 +241,7 @@ Set one (or both) under **Settings → Variables and Secrets**, type **Secret** 
 
 Save and redeploy if prompted, then verify by registering a passkey in the web vault.
 
-#### Behavior notes (recent hardening)
-
-- Scheduled backups that miss their slot (cron delay, a long manual backup or restore holding the lease) now catch up on the next tick instead of being silently skipped; each slot is still attempted only once.
-- Imported passwords are preserved exactly, including leading/trailing spaces; an import that yields zero items, or skips some, now says so explicitly instead of reporting plain success. Check the skipped count before deleting the source file.
-- Locking or logging out in one browser tab locks the other tabs too. Offline unlock records and offline vault snapshots expire after 30 days; after that, sign in online once to renew.
-- Concurrent edits are version-checked: a stale edit that would roll back a newer change is rejected (409) — reload and retry.
-- Deleting an item is always a soft delete into the trash, including `DELETE` calls from official clients; permanent deletion is only possible for items already in the trash. Trashed items are purged automatically after 30 days — restore anything you still need before then.
-- Restoring a backup clears existing devices and pending invites (along with Sends, sessions and API keys): after a restore, sign in again on each device and re-issue any invitations.
-- Clients below the minimum supported version are refused; upgrade old Bitwarden clients before connecting them — do not work around the refusal by downgrading the server.
-- Export has a readiness gate: an export will not start until the vault data has finished loading/syncing and every item is ready to decrypt, so a partial vault is never exported as if it were complete. Wait for sync to finish and retry.
-- Locking the vault cancels in-flight asynchronous operations: results that arrive after lock are discarded and never written back or used to resurrect an unlocked state. Re-run the operation after unlocking.
-- Backup integrity: every archive manifest now carries each attachment's SHA-256 (bound by the archive signature), and a remote upload is downloaded back and hash-verified before older backups are pruned — a same-size corrupted upload can no longer replace the last good backup. This costs one extra full download per remote backup. Remote attachment blobs no longer referenced by any retained archive are pruned too (archives created before this change carry no reference record, so blob pruning starts once they rotate out).
-- Restoring also rolls back backup trust anchors: the instance signer, pinned signer keys and registered recovery public keys are cleared, because archives do not contain them. After a restore, re-register the recovery public key (exports fail closed until you do), re-pin the signer key, and re-enter backup destination credentials.
-- Backup destination paths containing `..` segments are rejected; use a dedicated folder/prefix inside the bucket.
-- Permanent deletion and trash purge are conditional: if an item was restored in the meantime, the delete is refused (409) instead of deleting the live item. Legacy auth-request rows are pruned automatically at startup/hourly.
-- An admin can delete their own account (master password + step-up + typing the account email). This is destruction, not a reset: the instance stays closed and first-admin registration never reopens; the sole admin cannot self-delete while other users exist. Changing account keys via setKeys now revokes sessions and trusted devices. Exports do not contain Sends or trash — Sends must be recreated after migration, and existing Send links keep working until deleted or expired.
-- Import fidelity: CSV passwords/TOTP are preserved byte-for-byte (formula neutralization applies only to non-secret columns; do not open CSV exports in a spreadsheet). Deleted/archived source items stay deleted/archived or are skipped with a count — they are not revived. A second password field is kept as a hidden custom field, history truncation and dropped passkey/history/attachment counts are reported, and long hidden fields stay hidden instead of moving into plaintext notes.
-- Locking in any tab wins even while another tab is mid-unlock; a 401 forced logout clears confirm dialogs, caches and offline records. The 30-day offline clock is renewed only by a full online validation, not by incremental patches.
-- CI is a gate, not a deployment pipeline: GitHub Actions holds no Cloudflare credentials and never deploys; merging to `main` does not deploy. Deploy manually only after CI is green (CodeQL/Semgrep/Scorecard gates, tests, Worker bundle dry-run) and keep the post-deploy binding/sign-in/sync checks. Scanners rescan weekly; triage a red scheduled run before the next deployment. Gate thresholds: `.github/CI.md`. Default deployment is Workers + D1 + KV; R2 is optional.
+**Order checkpoint:** everything above is configured before registration. Continue with 5.2 (bindings), 5.3 (URL) and 5.4 (register the administrator) in order. The backup recovery key needs a signed-in administrator, so it comes after registration, in 5.5 — do not skip it, and do not enable remote backup schedules before it is done.
 
 ### 5.2 Verify bindings
 
@@ -366,7 +290,98 @@ Before setup, only static assets, bootstrap data, registration and CORS prefligh
 
 Your master password unlocks the vault. It is separate from the server secrets and your backup recovery file; remember it and keep recovery information securely.
 
-### 5.5 Require TLS 1.3 on a custom domain
+### 5.5 Create your backup recovery key and pin the signer key
+
+> You should now be signed in as the administrator registered in 5.4. Do not enable remote backup schedules before the recovery key is registered and downloaded — the server refuses to enable them without an active key. Registration requires a proof-of-possession challenge answered locally with the private key (re-enter the recovery passphrase when prompted), so a mistyped public key cannot silently strand every backup.
+
+Instance backups use ML-KEM-1024 + P-384 hybrid encryption (Backup V4). The Worker only receives the backup **public** key; the private recovery key stays on your device.
+
+You can create the recovery key in either of two ways:
+
+**Method 1: In the admin web UI (recommended for beginners, no command line)**
+
+1. After deployment, sign in to the Bitkey admin console as an administrator.
+2. Open **Administration settings → Backup center → Backup Recovery Key** and click "Show Recovery Key".
+3. Set a recovery passphrase (at least 16 characters, including an uppercase letter, a lowercase letter, a digit, and a special character), confirm it, and click **Generate Recovery Key**.
+   - Everything runs locally in your browser. The private key is **never uploaded** to the server or Cloudflare.
+   - The private-key file (`backup-private-<keyId>.json`) is shown only once. **Download it immediately and store it offline.**
+4. Copy the public key JSON shown on the page, enter your master password in the **Register Public Key** section, and confirm.
+5. After registration the panel shows the active key ID.
+
+> ⚠ **Important**: keep the private-key file and the passphrase in separate places. You need both. The private key is shown once and cannot be recovered.
+
+**Method 2: CLI (for power users and developers)**
+
+1. In a private terminal with Node.js available, run this from the project folder:
+
+   ```powershell
+   npx tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
+   ```
+
+2. You will be asked for a passphrase that protects the recovery file. It must be at least 16 characters and include an uppercase letter, a lowercase letter, a digit and a special character. Use a long, unique passphrase and store it separately from the file.
+3. Keep `backup-private.bitkey` offline in a safe place. Anyone with this file and its passphrase can decrypt your backups. The CLI refuses to overwrite an existing recovery file in the output directory (overwriting it would destroy the only key for backups made to the old public key); use a new `--out-dir`, or pass `--force-overwrite` only when deliberately retiring the old key. On POSIX systems the private file is written owner-only (`0600`).
+4. After deployment, sign in as an administrator, open Administration settings, then Backup encryption, and paste the contents of `backup-public.json`. Only one key can be active. Retire the old key before registering a replacement.
+
+**Registering an existing recovery file:** if you already hold a recovery file (for example from the CLI, or from a previous instance), import it in the same **Backup Recovery Key** panel and enter its passphrase. The browser derives the public key and answers the proof-of-possession challenge locally; the private key and passphrase never leave your device. Pasting a bare public key without the recovery file cannot register — that is deliberate.
+
+**Retiring a key:** retiring the active recovery key turns off all remote backup schedules, and the panel warns you before you confirm. Existing backups stay restorable with the retired key's recovery file, but no new backup can run until a replacement key is registered and schedules are re-enabled. Keep the retired recovery file for as long as backups made to it exist.
+
+Both methods produce compatible recovery files (same `bitkey-recovery-private` format and Argon2id `argon2id-v1-64m-t3-p4` profile), so either file verifies against either workflow. Files created with the older `p1` profile must be regenerated.
+
+Until a public key is registered, instance exports fail with `No active backup public key`.
+
+#### Restore a remote backup (local decryption)
+
+A remote backup (WebDAV / S3) is a ML-KEM-1024 encrypted V4 archive. The server cannot decrypt it, so you must decrypt it on your own device with the recovery private key and then import the plaintext archive.
+
+1. Download the remote backup ZIP from **Backup center** in the admin console (named like `bitkey_backup_20261219_030000_xxxx.zip`), or take the same file directly from WebDAV / S3.
+2. Export the signer public key in the admin console (**Backup center → Backup signer key → Export signer public key**; run one backup first if it says no signer exists yet) and save the downloaded file as `backup-signer-public.json`. The same data is available from `GET /api/admin/backup/signer-public-key`. Signature verification is mandatory: without it a V4 archive cannot be decrypted. Keep it offline with the recovery private key and pin it to the instance in the same panel (see "Pin the signer public key" below).
+3. Run this from the project folder:
+
+   ~~~powershell
+   npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_xxx.zip --recovery-file .\backup-private.bitkey --out-dir .\restored --signer-key .\backup-signer-public.json
+   ~~~
+
+4. Enter the recovery passphrase. On success, `restored` contains `bitkey-restore-<timestamp>.zip`, written owner-only (`0600` on POSIX) because it is plaintext vault data.
+5. Back in the admin console, open **Backup center → Restore** and upload that plaintext ZIP. Delete the plaintext archive as soon as the restore completes; never commit it (`.gitignore` covers `bitkey-restore*.zip`, but that is a safety net, not storage).
+
+Archives without a signature, or without the pinned `--signer-key`, are rejected outright; legacy unsigned backups must be re-exported on the new version.
+
+The server verifies `signature.json` again when the plaintext ZIP is uploaded. Trust is OR logic with pins taking precedence: if any signer public keys are pinned, verification against **any one** pinned key is sufficient and this instance's own signer is not consulted — so a fresh instance that generated its own signer can still restore an archive signed by the pinned key, and a replaced Cloudflare-side signer cannot re-authorize forged archives while pins exist. With **no pins**, the archive must verify against this instance's own signer key. Unsigned or tampered archives are rejected before any row is written.
+
+**Pin the signer public key (recommended), in the web UI:** open **Administration settings → Backup center → Backup signer key**. Either export the signer public key there and choose **Pin exported key**, or paste the contents of the `backup-signer-public.json` you saved offline into the pin box and choose **Pin signer key**. Enter your master password (plus a step-up code if 2FA is on) to confirm. Pinned keys are listed in the same panel; **Remove pin** deletes one after the same proof. Pin the copy you saved offline when the backup was first configured, not one downloaded on restore day from a possibly compromised server. The equivalent admin API is `POST /api/admin/backup/trusted-signer-keys` with `{ keyId, publicKey, masterPasswordHash }`; the UI is the supported path and needs no access token or password hash handling.
+
+Adding or removing a pin requires fresh proof: include `masterPasswordHash` (as above) or a `userVerificationToken` from a passkey step-up; both operations are audit-logged. `keyId` must be the 64-hex SHA-256 fingerprint of the public key, and `publicKey` must be a valid ML-DSA-87 public key (base64url, 2592 bytes); other ML-DSA parameter sets are rejected. `GET /api/admin/backup/trusted-signer-keys` lists pinned keys; `DELETE` on the same path with `{ "keyId": "...", "masterPasswordHash": "..." }` (or `userVerificationToken`) removes one.
+
+#### Behavior notes (recent hardening)
+
+- Scheduled backups that miss their slot (cron delay, a long manual backup or restore holding the lease) now catch up on the next tick instead of being silently skipped; each slot is still attempted only once.
+- Imported passwords are preserved exactly, including leading/trailing spaces; an import that yields zero items, or skips some, now says so explicitly instead of reporting plain success. Check the skipped count before deleting the source file.
+- Locking or logging out in one browser tab locks the other tabs too. Offline unlock records and offline vault snapshots expire after 30 days; after that, sign in online once to renew.
+- Concurrent edits are version-checked: a stale edit that would roll back a newer change is rejected (409) — reload and retry.
+- Deleting an item is always a soft delete into the trash, including `DELETE` calls from official clients; permanent deletion is only possible for items already in the trash. Trashed items are purged automatically after 30 days — restore anything you still need before then.
+- Restoring a backup clears existing devices and pending invites (along with Sends, sessions and API keys): after a restore, sign in again on each device and re-issue any invitations.
+- Clients below the minimum supported version are refused; upgrade old Bitwarden clients before connecting them — do not work around the refusal by downgrading the server.
+- Export has a readiness gate: an export will not start until the vault data has finished loading/syncing and every item is ready to decrypt, so a partial vault is never exported as if it were complete. Wait for sync to finish and retry.
+- Locking the vault cancels in-flight asynchronous operations: results that arrive after lock are discarded and never written back or used to resurrect an unlocked state. Re-run the operation after unlocking.
+- Backup integrity: every archive manifest now carries each attachment's SHA-256 (bound by the archive signature), and a remote upload is downloaded back and hash-verified before older backups are pruned — a same-size corrupted upload can no longer replace the last good backup. This costs one extra full download per remote backup. Remote attachment blobs no longer referenced by any retained archive are pruned too (archives created before this change carry no reference record, so blob pruning starts once they rotate out).
+- Restoring also rolls back backup trust anchors: the instance signer, pinned signer keys and registered recovery public keys are cleared, because archives do not contain them. After a restore, re-register the recovery public key (exports fail closed until you do), re-pin the signer key, and re-enter backup destination credentials.
+- Backup destination paths containing `..` segments are rejected; use a dedicated folder/prefix inside the bucket.
+- Permanent deletion and trash purge are conditional: if an item was restored in the meantime, the delete is refused (409) instead of deleting the live item. Legacy auth-request rows are pruned automatically at startup/hourly.
+- An admin can delete their own account (master password + step-up + typing the account email). This is destruction, not a reset: the instance stays closed and first-admin registration never reopens; the sole admin cannot self-delete while other users exist. Changing account keys via setKeys now revokes sessions and trusted devices. Exports do not contain Sends or trash — Sends must be recreated after migration, and existing Send links keep working until deleted or expired.
+- Import fidelity: CSV passwords/TOTP are preserved byte-for-byte (formula neutralization applies only to non-secret columns; do not open CSV exports in a spreadsheet). Deleted/archived source items stay deleted/archived or are skipped with a count — they are not revived. A second password field is kept as a hidden custom field, history truncation and dropped passkey/history/attachment counts are reported, and long hidden fields stay hidden instead of moving into plaintext notes.
+- Locking in any tab wins even while another tab is mid-unlock; a 401 forced logout clears confirm dialogs, caches and offline records. The 30-day offline clock is renewed only by a full online validation, not by incremental patches.
+- CI is a gate, not a deployment pipeline: GitHub Actions holds no Cloudflare credentials and never deploys; merging to `main` does not deploy. Deploy manually only after CI is green (CodeQL/Semgrep/Scorecard gates, tests, Worker bundle dry-run) and keep the post-deploy binding/sign-in/sync checks. Scanners rescan weekly; triage a red scheduled run before the next deployment. Gate thresholds: `.github/CI.md`. Default deployment is Workers + D1 + KV; R2 is optional.
+- Recovery-file import registration: an existing recovery file can be imported in the Backup Recovery Key panel; the passphrase is entered locally to answer the proof-of-possession challenge, and the private key never leaves the device. A bare public key alone cannot be registered.
+- Download-back verification: after a remote backup upload, the archive is downloaded back and its hash verified before older backups are pruned, so a corrupted same-size upload cannot replace the last good backup (one extra full download per remote backup).
+- Retiring the active recovery key warns first and turns off all remote backup schedules; existing backups remain restorable, new backups wait for a replacement key.
+- V4 remote restore is local-decrypt-then-import: the server cannot decrypt a V4 archive. Download it, decrypt with the recovery CLI using the recovery file and the pinned signer key, then import the plaintext archive and delete it immediately.
+- Backup interval semantics: a schedule starts at the selected time in the selected timezone, repeats every chosen number of hours, and resets from that start time each day; missed slots catch up on the next tick, each slot attempted once.
+- CSV fidelity: CSV passwords/TOTP are preserved byte-for-byte and formula neutralization applies only to non-secret columns; do not open CSV exports in a spreadsheet.
+- bfcache lock re-read: returning to a tab via back/forward cache (or unfreeze/visibility change) re-reads the stored lock state, so a vault locked in another tab does not reappear unlocked from the cached page.
+- CI gate: GitHub Actions (including `npm run i18n:validate`) is a gate, not a deployment pipeline — it holds no Cloudflare credentials and merging to `main` deploys nothing. Cloudflare Workers Builds deploys on push to the production branch, which bypasses that gate unless you check it: before pushing or syncing your fork, confirm CI is green on the commit, and triage a red scheduled run before the next deployment (see `.github/CI.md`).
+
+### 5.6 Require TLS 1.3 on a custom domain
 
 1. Under **Settings → Domains & Routes → Add → Custom Domain**, bind a domain you control. Verify web and client sign-in and sync using its HTTPS root URL. Have your master password and second factor available. A domain change may require registering passkeys again and enabling offline unlock on the new origin.
 2. Open that site's **SSL/TLS → Edge Certificates** in Cloudflare. Turn on **TLS 1.3** and set **Minimum TLS Version** to **TLS 1.3**. The toggle alone still allows older versions. Zone-wide configuration is available on the Free plan and affects all proxied hostnames in that zone. Per-hostname settings require Advanced Certificate Manager and the hostname settings API.
@@ -395,7 +410,7 @@ https://vault.example.com
 
 Supported browsers can install the site as a PWA or add it to the home screen. Persistent offline unlock is opt-in. An encrypted offline copy can still be subjected to offline password guessing, so enable it only on a device you trust.
 
-For extra privacy, the runtime text variable `DISABLE_ICON_DOWNLOAD=1` stops external domain icon queries. The separate option `HIDE_WEB_VAULT=1` hides server-hosted frontend pages/assets while preserving client APIs; an already cached PWA may retain its local frontend.
+Website icon lookups are off by default (shipped `DISABLE_ICON_DOWNLOAD=1`); only an explicit `DISABLE_ICON_DOWNLOAD=0` sends vault website domains to third-party icon services. The separate option `HIDE_WEB_VAULT=1` hides server-hosted frontend pages/assets while preserving client APIs; an already cached PWA may retain its local frontend.
 
 ### 6.2 Connect an official Bitwarden client
 
@@ -507,10 +522,11 @@ Cloudflare deploys your repository's code. Upstream changes do not automatically
 
 ### 8.2 Confirm that an update deployed
 
-1. Commit and push your changes to `main`.
-2. Open the Worker's **Deployments** or **View build history** page.
-3. Match the commit message and hash to your push.
-4. Wait for both build and deployment to succeed, then check the site.
+1. First confirm GitHub Actions CI is green on the commit you are about to deploy (CodeQL/Semgrep/Scorecard gates, i18n validation, tests, Worker bundle dry-run; see `.github/CI.md`). Workers Builds deploys on push without waiting for CI, so pushing first and checking later bypasses the gate.
+2. Commit and push your changes to `main`.
+3. Open the Worker's **Deployments** or **View build history** page.
+4. Match the commit message and hash to your push.
+5. Wait for both build and deployment to succeed, then check the site.
 
 Queued, building and deploying are separate stages. A successful Git push alone does not show that the Worker is running that revision.
 
@@ -528,7 +544,7 @@ Run those commands from your repository directory. If deployment fails, inspect 
 1. Record the Git commit shown in Cloudflare's deployment history for the active deployment. If it includes updates after the `v1.0` tag, use that commit for rollback.
 2. Before upgrading, save matching D1 and KV/R2 snapshots plus resource IDs, bindings and runtime secrets outside the repository. Verify how to restore them. A vault JSON/CSV export is not a complete instance snapshot.
 3. To move from an earlier encryption format, bind fresh D1 and file storage and register a new administrator as described in section 5. Do not restore an old instance archive over this installation. For subsequent updates using the same format, keep all bindings and the permanent secrets.
-4. Deploy 2.0, then test login, offline unlock, 2FA, synchronization, attachments and Sends. Register a backup public key (see section 5.1), generate a format 4 backup and rehearse decrypting it with your recovery file. The archive excludes Sends, devices and sessions, so it is not by itself a complete rollback snapshot.
+4. Deploy 2.0, then test login, offline unlock, 2FA, synchronization, attachments and Sends. Register a backup public key (see section 5.5), generate a format 4 backup and rehearse decrypting it with your recovery file. The archive excludes Sends, devices and sessions, so it is not by itself a complete rollback snapshot.
 5. If a rollback is necessary, pause writes and prepare the matching old code, database, file storage and configuration. A Git revert or a Cloudflare code rollback does not undo data migration. Restoring an older snapshot loses changes made after that snapshot.
 
 Bitkey 2.0 cannot directly restore earlier vaults, even from 1.0 format 3 archives. Keep a trusted old recovery environment. Replacement restore clears existing Sends, devices, pending invites, sessions and other excluded runtime records. An administrator must reactivate restored backup schedules. Read [backup compatibility](./README.md#security-upgrade-and-backup-compatibility) before testing on real data.

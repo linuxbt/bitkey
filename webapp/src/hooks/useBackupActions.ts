@@ -5,7 +5,10 @@ import {
   deleteRemoteBackup,
   downloadRemoteBackup as fetchRemoteBackupPayload,
   exportBackupPublicKey,
+  addTrustedBackupSignerKey,
   exportBackupSignerPublicKey,
+  listTrustedBackupSignerKeys,
+  removeTrustedBackupSignerKey,
   getAdminBackupSettings,
   importAdminBackup,
   inspectRemoteBackupIntegrity,
@@ -135,6 +138,24 @@ export default function useBackupActions(options: UseBackupActionsOptions) {
           'application/json'
         );
         return signer;
+      },
+
+      async listPinnedBackupSignerKeys() {
+        return listTrustedBackupSignerKeys(authedFetch);
+      },
+
+      async pinBackupSignerKey(keyId: string, publicKey: string, masterPasswordHash: string, stepUpCode?: string) {
+        await addTrustedBackupSignerKey(authedFetch, keyId, publicKey, {
+          masterPasswordHash,
+          ...stepUpProofFromInput(stepUpCode),
+        });
+      },
+
+      async removePinnedBackupSignerKey(keyId: string, masterPasswordHash: string, stepUpCode?: string) {
+        await removeTrustedBackupSignerKey(authedFetch, keyId, {
+          masterPasswordHash,
+          ...stepUpProofFromInput(stepUpCode),
+        });
       },
 
       async registerBackupPublicKey(publicKeyJson: string, masterPasswordHash: string, stepUpCode?: string) {

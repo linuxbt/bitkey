@@ -12,6 +12,7 @@ import {
 } from 'lucide-preact';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { t } from '@/lib/i18n';
+import { cipherRequiresReprompt } from '@/lib/reprompt';
 import type { Cipher, CipherAttachment, CustomFieldType, VaultDraft, VaultDraftField, VaultDraftLoginUri } from '@/lib/types';
 import { firstCipherUri, hostFromUri, websiteIconUrl } from '@/lib/website-utils';
 import { normalizeEquivalentDomain } from '@shared/domain-normalize';
@@ -109,8 +110,25 @@ export function bankAccountListSubtitle(cipher: Cipher): string {
   return [bankName, accountType, last4 ? `*${last4}` : ''].filter(Boolean).join(', ') || cipherTypeLabel(6);
 }
 
+// List subtitles are visible without opening the item, so a reprompt item
+// must not leak its full document number there: the master-password gate
+// on the detail view would be pointless if the list already showed the
+// whole license/passport number. Masked to the same `*last4` shape the
+// card and bank-account subtitles use; the holder name is dropped too, so
+// nothing from inside the gated item shows in the list. Approval in the
+// detail view does not unmask the list — reveal happens in the detail
+// view, not in a row that stays on screen afterwards.
+export function maskedDocumentNumber(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  return trimmed.length > 4 ? `*${trimmed.slice(-4)}` : '****';
+}
+
 export function driversLicenseListSubtitle(cipher: Cipher): string {
   const licenseNumber = valueOrFallback(cipher.driversLicense?.decLicenseNumber ?? cipher.driversLicense?.licenseNumber).trim();
+  if (cipherRequiresReprompt(cipher)) {
+    return maskedDocumentNumber(licenseNumber) || cipherTypeLabel(7);
+  }
   const name = [
     valueOrFallback(cipher.driversLicense?.decFirstName ?? cipher.driversLicense?.firstName).trim(),
     valueOrFallback(cipher.driversLicense?.decLastName ?? cipher.driversLicense?.lastName).trim(),
@@ -120,11 +138,43 @@ export function driversLicenseListSubtitle(cipher: Cipher): string {
 
 export function passportListSubtitle(cipher: Cipher): string {
   const passportNumber = valueOrFallback(cipher.passport?.decPassportNumber ?? cipher.passport?.passportNumber).trim();
+  if (cipherRequiresReprompt(cipher)) {
+    return maskedDocumentNumber(passportNumber) || cipherTypeLabel(8);
+  }
   const name = [
     valueOrFallback(cipher.passport?.decGivenName ?? cipher.passport?.givenName).trim(),
     valueOrFallback(cipher.passport?.decSurname ?? cipher.passport?.surname).trim(),
   ].filter(Boolean).join(' ');
   return passportNumber || name || cipherTypeLabel(8);
+}
+
+// Plaintext search index for one cipher. For a reprompt item only the id
+// and the item name are indexed — both already visible in the list — so
+// the search box cannot be used as an oracle to probe the gated contents
+// (full bank-account / license / passport numbers, holder names, login
+// username/URI) without re-entering the master password. Non-reprompt
+// items keep the full index: their detail view opens without a gate, so
+// searching their fields reveals nothing the click would not.
+export function buildCipherSearchText(cipher: Cipher): string {
+  const cipherId = String(cipher.id || '').trim();
+  const name = String(cipher.decName || cipher.name || '');
+  if (cipherRequiresReprompt(cipher)) {
+    return `${cipherId}\n${cipherId.replace(/-/g, '')}\n${name}`.toLowerCase();
+  }
+  const username = String(cipher.login?.decUsername || '');
+  const uri = firstCipherUri(cipher);
+  const typedText = [
+    cipher.bankAccount?.decBankName,
+    cipher.bankAccount?.decNameOnAccount,
+    cipher.bankAccount?.decAccountNumber,
+    cipher.driversLicense?.decLicenseNumber,
+    cipher.driversLicense?.decFirstName,
+    cipher.driversLicense?.decLastName,
+    cipher.passport?.decPassportNumber,
+    cipher.passport?.decGivenName,
+    cipher.passport?.decSurname,
+  ].filter(Boolean).join('\n');
+  return `${cipherId}\n${cipherId.replace(/-/g, '')}\n${name}\n${username}\n${uri}\n${typedText}`.toLowerCase();
 }
 
 export function CardBrandIcon({ brand }: { brand?: string | null }) {

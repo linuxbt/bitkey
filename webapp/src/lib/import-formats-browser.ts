@@ -11,13 +11,20 @@ const NODEWARDEN_CSV_PREFIX_TYPES: Record<string, number> = {
   card: 3,
   identity: 4,
   sshkey: 5,
+  bankaccount: 6,
+  driverslicense: 7,
+  passport: 8,
 };
-const NODEWARDEN_CSV_TYPE_PREFIXES: Record<number, 'card' | 'identity' | 'sshKey'> = {
+type NodeWardenCsvObjectPrefix = 'card' | 'identity' | 'sshKey' | 'bankAccount' | 'driversLicense' | 'passport';
+const NODEWARDEN_CSV_TYPE_PREFIXES: Record<number, NodeWardenCsvObjectPrefix> = {
   3: 'card',
   4: 'identity',
   5: 'sshKey',
+  6: 'bankAccount',
+  7: 'driversLicense',
+  8: 'passport',
 };
-const NODEWARDEN_CSV_OBJECT_FIELDS: Record<'card' | 'identity' | 'sshKey', readonly string[]> = {
+const NODEWARDEN_CSV_OBJECT_FIELDS: Record<NodeWardenCsvObjectPrefix, readonly string[]> = {
   card: ['cardholderName', 'brand', 'number', 'expMonth', 'expYear', 'code'],
   identity: [
     'title',
@@ -40,17 +47,25 @@ const NODEWARDEN_CSV_OBJECT_FIELDS: Record<'card' | 'identity' | 'sshKey', reado
     'country',
   ],
   sshKey: ['privateKey', 'publicKey', 'keyFingerprint', 'fingerprint'],
+  bankAccount: ['bankName', 'nameOnAccount', 'accountType', 'accountNumber', 'routingNumber', 'branchNumber', 'pin', 'swiftCode', 'iban', 'bankContactPhone'],
+  driversLicense: ['firstName', 'middleName', 'lastName', 'dateOfBirth', 'licenseNumber', 'issuingCountry', 'issuingState', 'issueDate', 'expirationDate', 'issuingAuthority', 'licenseClass'],
+  passport: ['surname', 'givenName', 'dateOfBirth', 'sex', 'birthPlace', 'nationality', 'issuingCountry', 'passportNumber', 'passportType', 'nationalIdentificationNumber', 'issuingAuthority', 'issueDate', 'expirationDate'],
 };
 
-// Parse the `fields` CSV column into key-value pairs.
-// Lines without a `: ` delimiter are treated as continuations of the previous
-// line's value, preserving multiline content such as SSH private keys.
+// Parse the legacy `fields` CSV column into key-value pairs (exports
+// without the nodewarden_data_json column). The FIRST ': ' is the
+// delimiter: values commonly contain ': ' themselves and splitting on
+// the last one mangled both key and value. Lines without a ': '
+// delimiter are continuations of the previous line's value, preserving
+// multiline content such as SSH private keys. This encoding is
+// inherently ambiguous (a value line containing ': ' still splits);
+// current exports carry exact JSON in nodewarden_data_json instead.
 function parseBitwardenCsvFieldLines(rawFields: unknown): BitwardenCsvFieldLine[] {
   return String(rawFields || '')
     .split(/\r?\n/)
     .filter((line) => line.length > 0)
     .reduce<BitwardenCsvFieldLine[]>((acc, line) => {
-      const delim = line.lastIndexOf(': ');
+      const delim = line.indexOf(': ');
       if (delim < 0) {
         // Continuation line — append to the previous entry's value verbatim
         // (multiline secrets such as SSH keys keep their exact whitespace).
@@ -70,13 +85,36 @@ function parseBitwardenCsvFieldLines(rawFields: unknown): BitwardenCsvFieldLine[
     }, []);
 }
 
-function getNodeWardenCsvType(lines: BitwardenCsvFieldLine[]): number | null {
-  const typeLine = lines.find((line) => line.key === NODEWARDEN_CSV_TYPE_FIELD);
-  const normalized = txt(typeLine?.value).toLowerCase().replace(/[\s_-]+/g, '');
+const NODEWARDEN_CSV_ALL_PREFIXES = Object.values(NODEWARDEN_CSV_TYPE_PREFIXES);
+
+// Legacy exports appended the type metadata as a trailing block:
+// custom fields first, then one `nodewardenType: <label>` line, then
+// the typed-object lines. Only that exact trailing shape is honored.
+// A custom field that merely happens to be named nodewardenType (or
+// card.number etc.) anywhere else stays a custom field and cannot
+// hijack the item type; if metadata-like lines also appear among the
+// custom fields the block is ambiguous, so nothing is restored and
+// every line is preserved as a custom field instead.
+function getLegacyNodeWardenCsvType(
+  lines: BitwardenCsvFieldLine[]
+): { type: number; metadataStart: number } | null {
+  const typeIndexes = lines
+    .map((line, index) => (line.key === NODEWARDEN_CSV_TYPE_FIELD ? index : -1))
+    .filter((index) => index >= 0);
+  if (typeIndexes.length !== 1) return null;
+  const metadataStart = typeIndexes[0];
+  const normalized = txt(lines[metadataStart].value).toLowerCase().replace(/[\s_-]+/g, '');
   const type = NODEWARDEN_CSV_PREFIX_TYPES[normalized] ?? null;
   if (!type) return null;
   const prefix = NODEWARDEN_CSV_TYPE_PREFIXES[type];
-  return lines.some((line) => line.key.startsWith(`${prefix}.`)) ? type : null;
+  const objectLines = lines.slice(metadataStart + 1);
+  if (!objectLines.length) return null;
+  if (!objectLines.every((line) => line.key.startsWith(`${prefix}.`))) return null;
+  const customLines = lines.slice(0, metadataStart);
+  if (customLines.some((line) => NODEWARDEN_CSV_ALL_PREFIXES.some((p) => line.key.startsWith(`${p}.`)))) {
+    return null;
+  }
+  return { type, metadataStart };
 }
 
 function applyBitwardenCustomFields(cipher: Record<string, unknown>, lines: BitwardenCsvFieldLine[]): void {
@@ -85,7 +123,7 @@ function applyBitwardenCustomFields(cipher: Record<string, unknown>, lines: Bitw
   }
 }
 
-function restoreNodeWardenObject(lines: BitwardenCsvFieldLine[], prefix: 'card' | 'identity' | 'sshKey'): Record<string, unknown> {
+function restoreNodeWardenObject(lines: BitwardenCsvFieldLine[], prefix: NodeWardenCsvObjectPrefix): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   const fieldPrefix = `${prefix}.`;
   const allowedKeys = new Set(NODEWARDEN_CSV_OBJECT_FIELDS[prefix]);
@@ -98,16 +136,95 @@ function restoreNodeWardenObject(lines: BitwardenCsvFieldLine[], prefix: 'card' 
   return out;
 }
 
-function nodeWardenMetadataLines(lines: BitwardenCsvFieldLine[]): Set<BitwardenCsvFieldLine> {
-  return new Set(
-    lines.filter(
-      (line) =>
-        line.key === NODEWARDEN_CSV_TYPE_FIELD ||
-        line.key.startsWith('card.') ||
-        line.key.startsWith('identity.') ||
-        line.key.startsWith('sshKey.')
-    )
-  );
+function filterNodeWardenObject(raw: unknown, prefix: NodeWardenCsvObjectPrefix): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  const record = raw as Record<string, unknown>;
+  for (const key of NODEWARDEN_CSV_OBJECT_FIELDS[prefix]) {
+    const value = record[key];
+    out[key] = value == null ? null : String(value);
+  }
+  return out;
+}
+
+interface NodeWardenCsvData {
+  fields: Array<{ name: string | null; value: string | null; type: number; linkedId: number | null }>;
+  object: Record<string, unknown> | null;
+}
+
+// Parse the nodewarden_data_json column written by current exports.
+// Returns null when the column is absent/empty (legacy CSV) and
+// 'invalid' when it is present but unreadable: a corrupt extension
+// column must be skipped and counted, never silently reinterpreted
+// through the ambiguous legacy encoding.
+function parseNodeWardenCsvData(row: Record<string, string>): NodeWardenCsvData | null | 'invalid' {
+  const raw = typeof row.nodewarden_data_json === 'string' ? row.nodewarden_data_json.trim() : '';
+  const rawType = typeof row.nodewarden_type === 'string' ? row.nodewarden_type.trim() : '';
+  if (!raw && !rawType) return null;
+  if (!raw) return 'invalid';
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || parsed.v !== 1 || !Array.isArray(parsed.fields)) {
+      return 'invalid';
+    }
+    const fields = parsed.fields
+      .filter((field) => !!field && typeof field === 'object')
+      .map((field) => {
+        const record = field as Record<string, unknown>;
+        const typeRaw = Number(record.type ?? 0);
+        const linkedRaw = record.linkedId == null ? null : Number(record.linkedId);
+        return {
+          name: record.name == null ? null : String(record.name),
+          value: record.value == null ? null : String(record.value),
+          type: Number.isFinite(typeRaw) ? typeRaw : 0,
+          linkedId: linkedRaw != null && Number.isFinite(linkedRaw) ? linkedRaw : null,
+        };
+      });
+    const object = parsed.object && typeof parsed.object === 'object'
+      ? (parsed.object as Record<string, unknown>)
+      : null;
+    return { fields, object };
+  } catch {
+    return 'invalid';
+  }
+}
+
+// archived_date/deleted_date from our own export: empty means live, a
+// parseable date restores that state, anything else is invalid (the
+// row is skipped and counted rather than resurrected as a live item
+// when the server cannot parse the state date).
+function parseCsvStateDate(raw: unknown): string | null | 'invalid' {
+  const text = txt(raw);
+  if (!text) return null;
+  const date = new Date(text);
+  return Number.isNaN(date.getTime()) ? 'invalid' : date.toISOString();
+}
+
+function typedCsvCipher(
+  row: Record<string, string>,
+  type: number,
+  object: Record<string, unknown> | null,
+  fields: Array<Record<string, unknown>>
+): Record<string, unknown> {
+  const prefix = NODEWARDEN_CSV_TYPE_PREFIXES[type];
+  return {
+    type,
+    name: val(row.name, '--'),
+    notes: val(row.notes),
+    favorite: txt(row.favorite) === '1',
+    reprompt: Number(row.reprompt ?? 0) || 0,
+    key: null,
+    login: null,
+    card: prefix === 'card' ? object : null,
+    identity: prefix === 'identity' ? object : null,
+    secureNote: null,
+    fields,
+    passwordHistory: null,
+    sshKey: prefix === 'sshKey' ? object : null,
+    bankAccount: prefix === 'bankAccount' ? object : null,
+    driversLicense: prefix === 'driversLicense' ? object : null,
+    passport: prefix === 'passport' ? object : null,
+  };
 }
 
 export function parseChromeCsv(textRaw: string): CiphersImportPayload {
@@ -176,29 +293,103 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
-    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
+    const nodeWardenData = parseNodeWardenCsvData(row);
+    if (nodeWardenData === 'invalid') { skipImportItem(result); continue; }
+    // Rows carrying our extension columns restore archived/deleted
+    // state instead of being skipped; rows without them keep the
+    // third-party rule (deleted/archived entries are skipped and
+    // counted, never resurrected as live items).
+    let archivedDate: string | null = null;
+    let deletedDate: string | null = null;
+    if (nodeWardenData) {
+      const archived = parseCsvStateDate(row.archived_date);
+      const deleted = parseCsvStateDate(row.deleted_date);
+      if (archived === 'invalid' || deleted === 'invalid') { skipImportItem(result); continue; }
+      archivedDate = archived;
+      deletedDate = deleted;
+    } else if (isDeletedOrArchivedImportItem(row)) {
+      skipImportItem(result);
+      continue;
+    }
+    const attachState = (cipher: Record<string, unknown>): Record<string, unknown> => {
+      if (deletedDate) cipher.deletedDate = deletedDate;
+      else if (archivedDate) cipher.archivedDate = archivedDate;
+      return cipher;
+    };
     const type = txt(row.type).toLowerCase() || 'login';
+
+    if (nodeWardenData) {
+      // Current export: nodewarden_type + JSON fields/object are
+      // authoritative; the legacy `fields` column is ignored so its
+      // ambiguous lines cannot split values or hijack the type.
+      const numericType = Number(txt(row.nodewarden_type));
+      if (!Number.isInteger(numericType) || numericType < 1 || numericType > 8) {
+        // A type this vault cannot represent is skipped and counted,
+        // not silently downgraded to a note.
+        skipImportItem(result);
+        continue;
+      }
+      const exactFields = nodeWardenData.fields.map((field) => ({ ...field }));
+      if (numericType >= 3) {
+        const prefix = NODEWARDEN_CSV_TYPE_PREFIXES[numericType];
+        const cipher = attachState(typedCsvCipher(
+          row, numericType, filterNodeWardenObject(nodeWardenData.object, prefix), exactFields
+        ));
+        const idx = result.ciphers.push(cipher) - 1;
+        addFolder(result, row.folder, idx);
+        continue;
+      }
+      if (numericType === 2) {
+        const cipher = attachState({
+          type: 2,
+          name: val(row.name, '--'),
+          notes: val(row.notes),
+          favorite: txt(row.favorite) === '1',
+          reprompt: Number(row.reprompt ?? 0) || 0,
+          key: null,
+          login: null,
+          card: null,
+          identity: null,
+          secureNote: { type: 0 },
+          fields: exactFields,
+          passwordHistory: null,
+          sshKey: null,
+          bankAccount: null,
+          driversLicense: null,
+          passport: null,
+        });
+        const idx = result.ciphers.push(cipher) - 1;
+        addFolder(result, row.folder, idx);
+        continue;
+      }
+      const cipher = makeLoginCipher();
+      cipher.name = val(row.name, '--');
+      cipher.notes = val(row.notes);
+      cipher.favorite = txt(row.favorite) === '1';
+      cipher.reprompt = Number(row.reprompt ?? 0) || 0;
+      cipher.fields = exactFields;
+      const login = cipher.login as Record<string, unknown>;
+      login.username = val(row.login_username, val(row.username));
+      setLoginPassword(cipher, 'login_password', row.login_password);
+      setLoginPassword(cipher, 'password', row.password);
+      login.totp = val(row.login_totp, val(row.totp));
+      const uris = parseSerializedUris(row.login_uri || row.uri || '');
+      login.uris = uris.length ? uris.map((uri) => ({ uri, match: null })) : null;
+      const idx = result.ciphers.push(attachState(cipher)) - 1;
+      addFolder(result, row.folder, idx);
+      continue;
+    }
+
+    // Legacy CSV (no extension columns): typed items 3-8 restore from
+    // the trailing metadata block only.
     const fieldLines = parseBitwardenCsvFieldLines(row.fields);
-    const restoredNodeWardenType = type === 'note' ? getNodeWardenCsvType(fieldLines) : null;
-    if (restoredNodeWardenType === 3 || restoredNodeWardenType === 4 || restoredNodeWardenType === 5) {
-      const metadataLines = nodeWardenMetadataLines(fieldLines);
-      const customLines = fieldLines.filter((line) => !metadataLines.has(line));
-      const cipher: Record<string, unknown> = {
-        type: restoredNodeWardenType,
-        name: val(row.name, '--'),
-        notes: val(row.notes),
-        favorite: txt(row.favorite) === '1',
-        reprompt: Number(row.reprompt ?? 0) || 0,
-        key: null,
-        login: null,
-        card: restoredNodeWardenType === 3 ? restoreNodeWardenObject(fieldLines, 'card') : null,
-        identity: restoredNodeWardenType === 4 ? restoreNodeWardenObject(fieldLines, 'identity') : null,
-        secureNote: null,
-        fields: [],
-        passwordHistory: null,
-        sshKey: restoredNodeWardenType === 5 ? restoreNodeWardenObject(fieldLines, 'sshKey') : null,
-      };
-      applyBitwardenCustomFields(cipher, customLines);
+    const legacy = type === 'note' ? getLegacyNodeWardenCsvType(fieldLines) : null;
+    if (legacy) {
+      const prefix = NODEWARDEN_CSV_TYPE_PREFIXES[legacy.type];
+      const cipher = typedCsvCipher(
+        row, legacy.type, restoreNodeWardenObject(fieldLines.slice(legacy.metadataStart + 1), prefix), []
+      );
+      applyBitwardenCustomFields(cipher, fieldLines.slice(0, legacy.metadataStart));
       const idx = result.ciphers.push(cipher) - 1;
       addFolder(result, row.folder, idx);
       continue;

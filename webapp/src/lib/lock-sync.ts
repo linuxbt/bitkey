@@ -7,6 +7,14 @@
 // are sent over BroadcastChannel with a localStorage `storage` event
 // fallback for browsers without BroadcastChannel. Unlock is deliberately
 // never synchronized: vault keys must not cross tabs.
+//
+// A tab restored from the back/forward cache, or resumed after being
+// frozen/discarded in the background, may have missed both transports while
+// it was suspended — yet it comes back with the decrypted vault still in
+// memory. subscribeLockSync therefore re-reads the stored message on
+// `pageshow` and on `visibilitychange` to visible, and applies it if the
+// lock/logout happened after this tab subscribed (see
+// parseStoredLockSyncForResume for why older messages are ignored).
 
 export type LockSyncAction = 'lock' | 'logout';
 
@@ -84,6 +92,24 @@ export function createLockSyncReceiver(
   };
 }
 
+// Decides whether the message persisted in localStorage must be applied
+// when this tab resumes (bfcache restore / unfreeze / return to visible).
+//
+// Only a lock/logout broadcast *after* this tab subscribed can have been
+// missed by it. A message older than the subscription predates this page:
+// the user has since opened this tab and unlocked it deliberately, so
+// replaying that stale lock on every visibility change would lock a vault
+// nobody asked to lock. A message from after the subscription is fed
+// through the normal receiver, whose nonce dedupe makes the re-read a
+// no-op when the tab already received it live (including the case where it
+// locked, the user unlocked again, and the tab later toggles visibility).
+export function parseStoredLockSyncForResume(raw: unknown, subscribedAt: number): LockSyncMessage | null {
+  const message = parseLockSyncMessage(raw);
+  if (!message) return null;
+  if (!Number.isFinite(subscribedAt) || message.at < subscribedAt) return null;
+  return message;
+}
+
 export function broadcastLockSync(action: LockSyncAction): void {
   const message: LockSyncMessage = {
     type: action,
@@ -105,10 +131,37 @@ export function broadcastLockSync(action: LockSyncAction): void {
 
 export function subscribeLockSync(handler: (action: LockSyncAction) => void): () => void {
   const receive = createLockSyncReceiver(handler);
+  const subscribedAt = Date.now();
   const bc = getChannel();
   const onMessage = (event: MessageEvent) => receive(event.data);
   const onStorage = (event: StorageEvent) => {
     if (event.key === LOCK_SYNC_STORAGE_KEY && event.newValue) receive(event.newValue);
+  };
+  // bfcache restore (pageshow) and unfreeze/return-to-visible
+  // (visibilitychange) are the moments a suspended tab can discover it
+  // missed a cross-tab lock/logout while its decrypted vault sat in
+  // memory. Re-read the persisted message and apply it immediately, before
+  // the user can interact with the restored page. The receiver's own-tab
+  // filter and nonce dedupe keep this from re-locking a tab that already
+  // handled the message and was deliberately unlocked afterwards.
+  const recheckStoredLockSync = () => {
+    try {
+      const message = parseStoredLockSyncForResume(
+        localStorage.getItem(LOCK_SYNC_STORAGE_KEY),
+        subscribedAt
+      );
+      if (message) receive(message);
+    } catch {
+      // Storage unavailable; live transports above still apply.
+    }
+  };
+  const onPageShow = () => recheckStoredLockSync();
+  const onVisibilityChange = () => {
+    try {
+      if (document.visibilityState === 'visible') recheckStoredLockSync();
+    } catch {
+      // ignore: pageshow recheck still applies
+    }
   };
   try {
     bc?.addEventListener('message', onMessage);
@@ -117,8 +170,14 @@ export function subscribeLockSync(handler: (action: LockSyncAction) => void): ()
   }
   try {
     window.addEventListener('storage', onStorage);
+    window.addEventListener('pageshow', onPageShow);
   } catch {
     // ignore: BroadcastChannel still applies
+  }
+  try {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  } catch {
+    // ignore: pageshow recheck still applies
   }
   return () => {
     try {
@@ -128,6 +187,12 @@ export function subscribeLockSync(handler: (action: LockSyncAction) => void): ()
     }
     try {
       window.removeEventListener('storage', onStorage);
+      window.removeEventListener('pageshow', onPageShow);
+    } catch {
+      // ignore
+    }
+    try {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     } catch {
       // ignore
     }

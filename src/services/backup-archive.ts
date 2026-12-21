@@ -149,7 +149,23 @@ export interface BackupFileIntegrityCheckResult {
    * must warn explicitly and the user must confirm the exact timestamp.
    */
   exportedAtStale: boolean;
+  /**
+   * True when the archive carries the V4-encrypted database (db.enc):
+   * it is encrypted to the user's recovery public key and the server
+   * holds no private key, so a server-side restore can never succeed.
+   * The UI must route these to the download + local-decrypt flow instead
+   * of burning step-up proof and restore quota on a doomed restore.
+   */
+  encryptedV4: boolean;
+  /** False exactly when encryptedV4: only plaintext archives restore server-side. */
+  serverRestorable: boolean;
 }
+
+/** Guidance shown instead of attempting a server-side V4 restore. */
+export const ENCRYPTED_V4_RESTORE_GUIDANCE =
+  'This is an encrypted Backup V4 archive: the server holds no recovery private key and cannot restore it directly. ' +
+  'Download the archive, decrypt it locally with the Bitkey recovery CLI and your recovery file, ' +
+  'then import the resulting plaintext restore archive.';
 
 /** Archives older than this get an explicit stale-archive warning. */
 export const BACKUP_EXPORTED_AT_STALE_DAYS = 7;
@@ -239,15 +255,22 @@ export function extractBackupFileChecksumPrefix(fileName: string): string | null
 function readArchiveExportedAt(bytes: Uint8Array): {
   signedExportedAt: string | null;
   manifestExportedAt: string | null;
+  encryptedV4: boolean;
 } {
   let signedExportedAt: string | null = null;
   let manifestExportedAt: string | null = null;
+  let encryptedV4 = false;
   try {
     // Only the two small JSON entries are inflated; attachment/db entries
     // are skipped by the filter so inspection stays cheap on big archives.
+    // The filter still sees every entry name, which is how a V4 archive
+    // (db.enc instead of db.json) is detected without inflating it.
     const files = unzipSync(bytes, {
-      filter: (file) => (file.name === 'manifest.json' || file.name === 'signature.json')
-        && Number(file.originalSize) <= 1024 * 1024,
+      filter: (file) => {
+        if (file.name === 'db.enc') encryptedV4 = true;
+        return (file.name === 'manifest.json' || file.name === 'signature.json')
+          && Number(file.originalSize) <= 1024 * 1024;
+      },
     });
     const decoder = new TextDecoder();
     if (files['manifest.json']) {
@@ -267,7 +290,17 @@ function readArchiveExportedAt(bytes: Uint8Array): {
     // Not a readable archive: exportedAt stays null and stale=true so the
     // confirmation flow treats it as untrusted instead of guessing.
   }
-  return { signedExportedAt, manifestExportedAt };
+  return { signedExportedAt, manifestExportedAt, encryptedV4 };
+}
+
+/**
+ * True when the archive is a V4-encrypted backup (db.enc payload). Such
+ * archives are end-to-end encrypted to the recovery key; the server can
+ * never restore them, so callers check this before consuming step-up
+ * proof or restore quota.
+ */
+export function isEncryptedV4BackupArchive(bytes: Uint8Array): boolean {
+  return readArchiveExportedAt(bytes).encryptedV4;
 }
 
 export function describeBackupExportedAt(
@@ -307,13 +340,15 @@ export async function inspectBackupArchiveFileNameChecksum(
   const expectedPrefix = extractBackupFileChecksumPrefix(fileName);
   const actualHash = await sha256Hex(bytes);
   const actualPrefix = actualHash.slice(0, BACKUP_FILE_HASH_PREFIX_LENGTH);
-  const { signedExportedAt, manifestExportedAt } = readArchiveExportedAt(bytes);
+  const { signedExportedAt, manifestExportedAt, encryptedV4 } = readArchiveExportedAt(bytes);
   return {
     hasChecksumPrefix: !!expectedPrefix,
     expectedPrefix,
     actualPrefix,
     matches: !expectedPrefix || actualPrefix === expectedPrefix,
     ...describeBackupExportedAt(signedExportedAt, manifestExportedAt),
+    encryptedV4,
+    serverRestorable: !encryptedV4,
   };
 }
 

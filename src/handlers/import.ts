@@ -248,9 +248,14 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   }
   const existingFolderIds = new Set((await storage.getAllFolders(userId)).map((folder) => folder.id));
 
-  // Create ciphers
+  // Create ciphers. Every item is prechecked before anything is
+  // inserted: an item that is oversized or otherwise unimportable is
+  // skipped and counted (reported via the X-Import-Skipped-Items
+  // header and the cipherMap response body) instead of failing the
+  // whole batch, so the qualified items still import.
   const cipherRows: Cipher[] = [];
   const cipherMapRows: Array<{ index: number; sourceId: string | null; id: string }> = [];
+  const skippedCiphers: Array<{ index: number; sourceId: string | null; reason: string }> = [];
   for (let i = 0; i < ciphers.length; i++) {
     const c = ciphers[i] && typeof ciphers[i] === 'object' ? ciphers[i] : {} as CiphersImportRequest['ciphers'][number];
     const importedFolderId = normalizeOptionalId(readAliasedImportProp<string | null>(c, ['folderId', 'FolderId']));
@@ -279,7 +284,12 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
           now
         );
     if (c.name == null && !parseSealedCipherBlob(c.data, key)) {
-      return errorResponse(`Cipher ${i + 1}: Missing encrypted name or invalid sealed data.`, 400);
+      skippedCiphers.push({ index: i, sourceId, reason: 'Missing encrypted name or invalid sealed data.' });
+      continue;
+    }
+    if (!Number.isInteger(Number(c.type)) || Number(c.type) < 1 || Number(c.type) > 8) {
+      skippedCiphers.push({ index: i, sourceId, reason: `Unsupported cipher type ${String(c.type)}.` });
+      continue;
     }
 
     const cipher: Cipher = {
@@ -364,14 +374,32 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     delete cipher.Login;
     const compatibilityError = validateCipherEncryptedFieldsForCompatibility(cipher);
     if (compatibilityError) {
-      return errorResponse(`Cipher ${i + 1}: ${compatibilityError}`, 400);
+      skippedCiphers.push({ index: i, sourceId, reason: compatibilityError });
+      continue;
     }
     if (new TextEncoder().encode(JSON.stringify(cipher)).byteLength > LIMITS.request.cipherMaxTotalBytes) {
-      return errorResponse(`Cipher ${i + 1}: exceeds the maximum total size of ${LIMITS.request.cipherMaxTotalBytes} bytes`, 400);
+      skippedCiphers.push({
+        index: i,
+        sourceId,
+        reason: `Exceeds the maximum total size of ${LIMITS.request.cipherMaxTotalBytes} bytes.`,
+      });
+      continue;
     }
 
     cipherRows.push(cipher);
     cipherMapRows.push({ index: i, sourceId, id: cipher.id });
+  }
+
+  // A batch where every cipher was precheck-skipped imports nothing:
+  // fail loudly (and write no folders) instead of reporting success.
+  // Mixed batches import the qualified items and report the skips.
+  if (ciphers.length > 0 && cipherRows.length === 0 && skippedCiphers.length > 0) {
+    const first = skippedCiphers[0];
+    return errorResponse(
+      `Import failed: all ${skippedCiphers.length} item(s) were skipped as unimportable ` +
+      `(first: item ${first.index + 1}: ${first.reason})`,
+      400
+    );
   }
 
   // Validate every item before creating folders so a rejected retry leaves no duplicate folders.
@@ -448,11 +476,13 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   const replayHeaders = {
     'X-Import-Replayed-Items': String(replayedItems),
     'X-Import-Inserted-Items': String(missingItems),
+    'X-Import-Skipped-Items': String(skippedCiphers.length),
   };
   if (returnCipherMap) {
     const response = jsonResponse({
       object: 'import-result',
       cipherMap: cipherMapRows,
+      skipped: skippedCiphers,
     });
     for (const [name, value] of Object.entries(replayHeaders)) response.headers.set(name, value);
     return response;

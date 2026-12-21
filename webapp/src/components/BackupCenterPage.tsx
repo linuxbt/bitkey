@@ -10,6 +10,7 @@ import {
   type BackupDestinationType,
   type BackupPublicKeyResponse,
   type BackupSignerPublicKeyResponse,
+  type BackupTrustedSignerKey,
   type RemoteBackupBrowserResponse,
   setPendingRestoreConfirmation,
   verifyBackupFileIntegrity,
@@ -55,6 +56,9 @@ interface BackupCenterPageProps {
   onRestoreRemoteBackupAllowingChecksumMismatch: (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean, stepUpCode?: string) => Promise<AdminBackupImportResponse>;
   onLoadBackupPublicKey: () => Promise<BackupPublicKeyResponse>;
   onExportBackupSignerPublicKey: () => Promise<BackupSignerPublicKeyResponse>;
+  onListPinnedBackupSignerKeys: () => Promise<BackupTrustedSignerKey[]>;
+  onPinBackupSignerKey: (keyId: string, publicKey: string, masterPassword: string, stepUpCode?: string) => Promise<void>;
+  onRemovePinnedBackupSignerKey: (keyId: string, masterPassword: string, stepUpCode?: string) => Promise<void>;
   onRegisterBackupPublicKey: (publicKeyJson: string, masterPassword: string, stepUpCode?: string) => Promise<BackupPublicKeyResponse>;
   onRetireBackupPublicKey: (keyId: string, masterPassword: string, stepUpCode?: string) => Promise<BackupPublicKeyResponse>;
   onNotify: (type: 'success' | 'error' | 'warning', text: string) => void;
@@ -1134,7 +1138,11 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
 
       <BackupSignerKeyPanel
         disableWhileBusy={disableWhileBusy}
+        stepUpRequired={props.stepUpRequired}
         onExportSignerPublicKey={props.onExportBackupSignerPublicKey}
+        onListPinnedSignerKeys={props.onListPinnedBackupSignerKeys}
+        onPinSignerKey={props.onPinBackupSignerKey}
+        onRemovePinnedSignerKey={props.onRemovePinnedBackupSignerKey}
         onNotify={props.onNotify}
       />
 

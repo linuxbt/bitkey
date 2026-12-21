@@ -2358,6 +2358,15 @@ export default function App() {
     },
     onLoadBackupPublicKey: backupActions.loadBackupPublicKey,
     onExportBackupSignerPublicKey: backupActions.exportBackupSignerPublicKey,
+    onListPinnedBackupSignerKeys: backupActions.listPinnedBackupSignerKeys,
+    onPinBackupSignerKey: async (keyId: string, publicKey: string, masterPassword: string, stepUpCode?: string) => {
+      const hash = await deriveCurrentMasterPasswordHash(masterPassword);
+      return backupActions.pinBackupSignerKey(keyId, publicKey, hash, stepUpCode);
+    },
+    onRemovePinnedBackupSignerKey: async (keyId: string, masterPassword: string, stepUpCode?: string) => {
+      const hash = await deriveCurrentMasterPasswordHash(masterPassword);
+      return backupActions.removePinnedBackupSignerKey(keyId, hash, stepUpCode);
+    },
     onRegisterBackupPublicKey: async (publicKeyJson: string, masterPassword: string, stepUpCode?: string) => {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
       return backupActions.registerBackupPublicKey(publicKeyJson, hash, stepUpCode);

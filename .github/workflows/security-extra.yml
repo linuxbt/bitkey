@@ -99,6 +99,9 @@ jobs:
       # The web app runs Preact via preact/compat, so react's peer dependency
       # of @tanstack/react-query is intentionally unsatisfied.
       - run: npm ci --legacy-peer-deps
+      # Locale gate: key/placeholder parity across all 11 locales and no
+      # mostly-English locale file. Fails the job like the type checks.
+      - run: npm run i18n:validate
       - run: npx --no-install tsc --noEmit
       - run: npx --no-install tsc --noEmit -p webapp/tsconfig.json
       # test:all is glob-based (scripts/*.test.ts + scripts/*.test.mjs) so

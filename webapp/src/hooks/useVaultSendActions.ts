@@ -55,6 +55,7 @@ import {
   uploadCipherAttachment,
 } from '@/lib/api/vault';
 import { deriveLoginHash, getPreloginKdfConfig, verifyMasterPassword } from '@/lib/api/auth';
+import { consumeExistingAttachmentByContent, resolveImportAttachmentTarget } from '@/lib/import-attachments';
 import type { AuthedFetch } from '@/lib/api/shared';
 import { downloadBytesAsFile } from '@/lib/download';
 import { getLockGeneration, isLockGenerationCurrent } from '@/lib/lock-generation';
@@ -89,20 +90,6 @@ interface UseVaultSendActionsOptions {
   patchDecryptedCiphers: (updater: (prev: Cipher[]) => Cipher[]) => void;
   patchDecryptedFolders: (updater: (prev: VaultFolder[]) => VaultFolder[]) => void;
   patchDecryptedSends: (updater: (prev: Send[]) => Send[]) => void;
-}
-
-function extractImportIdMaps(cipherMap: ImportedCipherMapEntry[] | null) {
-  const byIndex = new Map<number, string>();
-  const bySourceId = new Map<string, string>();
-  for (const row of cipherMap || []) {
-    const idx = Number(row?.index);
-    const id = String(row?.id || '').trim();
-    if (!Number.isFinite(idx) || !id) continue;
-    byIndex.set(idx, id);
-    const sourceId = String(row?.sourceId || '').trim();
-    if (sourceId) bySourceId.set(sourceId, id);
-  }
-  return { byIndex, bySourceId };
 }
 
 function createOptimisticCipherId(): string {
@@ -433,7 +420,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
 
     const uploadImportedAttachments = async (
       attachments: ImportAttachmentFile[],
-      idMaps: { byIndex: Map<number, string>; bySourceId: Map<string, string> }
+      cipherMap: ImportedCipherMapEntry[] | null
     ): Promise<{ total: number; imported: number; failed: Array<{ fileName: string; reason: string }> }> => {
       if (!attachments.length) {
         return { total: 0, imported: 0, failed: [] };
@@ -443,44 +430,68 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
       const initialCiphers = (((await refetchCiphers()) as { data?: Cipher[] | undefined })?.data) || [];
       const cipherById = new Map(initialCiphers.map((cipher) => [String(cipher.id || ''), cipher]));
       // Retrying an import whose ciphers were deduplicated server-side
-      // must not re-upload attachments that already landed: consume one
-      // existing attachment name per bundled file and skip its upload.
-      const existingAttachmentNames = new Map<string, Map<string, number>>();
-      for (const cipher of initialCiphers) {
-        const names = new Map<string, number>();
-        for (const attachment of cipher.attachments || []) {
-          const existingName = String(attachment?.decFileName || '').trim();
-          if (existingName) names.set(existingName, (names.get(existingName) || 0) + 1);
-        }
-        existingAttachmentNames.set(String(cipher.id || ''), names);
-      }
+      // must not re-upload attachments that already landed. Presence is
+      // decided by content hash (existing files are downloaded and
+      // hashed), never by name alone: a same-named file with different
+      // content is uploaded, not silently counted as imported.
+      const consumedExistingIds = new Set<string>();
+      const existingHashCache = new Map<string, string | null>();
+      // The same source attachment record appearing twice in one
+      // bundle (same unique attachment id + target) is one file.
+      const handledAttachmentKeys = new Set<string>();
       const failed: Array<{ fileName: string; reason: string }> = [];
       let imported = 0;
 
       for (const attachment of attachments) {
-        const sourceId = String(attachment.sourceCipherId || '').trim();
-        const sourceIndex = Number(attachment.sourceCipherIndex);
-        const byId = sourceId ? idMaps.bySourceId.get(sourceId) : null;
-        const byIndex = Number.isFinite(sourceIndex) ? idMaps.byIndex.get(sourceIndex) : null;
-        const targetCipherId = byId || byIndex || null;
-        if (!targetCipherId) {
+        const name = String(attachment.fileName || '').trim() || 'attachment.bin';
+        // Index is the precise identity; source id only resolves when
+        // unique. A missing index never becomes index 0, and an
+        // ambiguous/mismatched target fails instead of guessing.
+        const resolution = resolveImportAttachmentTarget(attachment, cipherMap || []);
+        if (!resolution.targetCipherId) {
           failed.push({
-            fileName: String(attachment.fileName || '').trim() || 'attachment.bin',
+            fileName: name,
             reason: t('txt_import_attachment_target_not_found'),
           });
           continue;
         }
+        const targetCipherId = resolution.targetCipherId;
+        const attachmentId = String(attachment.attachmentId || '').trim();
+        if (attachmentId) {
+          const key = `${targetCipherId}\n${attachmentId}`;
+          if (handledAttachmentKeys.has(key)) {
+            imported += 1;
+            continue;
+          }
+          handledAttachmentKeys.add(key);
+        }
 
-        const name = String(attachment.fileName || '').trim() || 'attachment.bin';
-        const alreadyPresent = existingAttachmentNames.get(targetCipherId);
-        if (alreadyPresent && (alreadyPresent.get(name) || 0) > 0) {
-          alreadyPresent.set(name, (alreadyPresent.get(name) || 0) - 1);
+        const cipher = cipherById.get(targetCipherId) || null;
+        const existing = (cipher?.attachments || [])
+          .map((entry) => ({
+            id: String(entry?.id || '').trim(),
+            fileName: String(entry?.decFileName || '').trim(),
+            size: entry?.size == null || entry?.size === '' ? null : Number(entry.size),
+          }))
+          .filter((entry) => entry.id);
+        const alreadyPresentId = existing.length && cipher
+          ? await consumeExistingAttachmentByContent({
+              existing,
+              incomingFileName: name,
+              incomingBytes: attachment.bytes,
+              incomingSha256: attachment.sha256,
+              consumedIds: consumedExistingIds,
+              hashCache: existingHashCache,
+              download: async (existingId) =>
+                (await downloadCipherAttachmentDecrypted(importAuthedFetch, session, cipher, existingId)).bytes,
+            })
+          : null;
+        if (alreadyPresentId) {
           imported += 1;
           continue;
         }
         const fileBytes = Uint8Array.from(attachment.bytes);
         const file = new File([fileBytes], name, { type: 'application/octet-stream' });
-        const cipher = cipherById.get(targetCipherId) || null;
         try {
           setUploadingAttachmentName(name);
           setAttachmentUploadPercent(0);
@@ -1084,14 +1095,20 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           nextPayload.ciphers.push(cipherPayload);
         }
 
-        const importedCipherMap = await importCiphers(importAuthedFetch, nextPayload, {
-          returnCipherMap: attachments.length > 0,
+        // Always request the cipher map: the server precheck skips
+        // oversized/unimportable items and imports the rest, and the
+        // summary must count only what actually landed plus warn
+        // about the skipped remainder.
+        const importResult = await importCiphers(importAuthedFetch, nextPayload, {
+          returnCipherMap: true,
         });
         await Promise.all([refetchFolders(), refetchCiphers()]);
         const attachmentSummary = attachments.length
-          ? await uploadImportedAttachments(attachments, extractImportIdMaps(importedCipherMap))
+          ? await uploadImportedAttachments(attachments, importResult.cipherMap)
           : undefined;
-        return summarizeImportResult(payload.ciphers, mode === 'original' ? nextPayload.folders.length : 0, attachmentSummary, payload.skippedCount || 0, payload.droppedAttachmentCount || 0, payload.droppedPasskeyCount || 0, payload.droppedHistoryCount || 0);
+        const serverSkipped = new Set(importResult.skippedIndexes);
+        const importedCiphers = payload.ciphers.filter((_, index) => !serverSkipped.has(index));
+        return summarizeImportResult(importedCiphers, mode === 'original' ? nextPayload.folders.length : 0, attachmentSummary, (payload.skippedCount || 0) + importResult.skippedCount, payload.droppedAttachmentCount || 0, payload.droppedPasskeyCount || 0, payload.droppedHistoryCount || 0);
       },
 
       async importEncryptedRaw(
@@ -1113,18 +1130,19 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           for (const raw of nextPayload.ciphers) (raw as Record<string, unknown>).folderId = targetFolderId;
         }
 
-        const importedCipherMap = await importCiphers(importAuthedFetch, nextPayload, {
-          returnCipherMap: attachments.length > 0,
+        const importResult = await importCiphers(importAuthedFetch, nextPayload, {
+          returnCipherMap: true,
         });
         await Promise.all([refetchCiphers(), refetchFolders()]);
         const attachmentSummary = attachments.length
-          ? await uploadImportedAttachments(attachments, extractImportIdMaps(importedCipherMap))
+          ? await uploadImportedAttachments(attachments, importResult.cipherMap)
           : undefined;
+        const serverSkipped = new Set(importResult.skippedIndexes);
         return summarizeImportResult(
-          nextPayload.ciphers,
+          nextPayload.ciphers.filter((_, index) => !serverSkipped.has(index)),
           mode === 'original' ? nextPayload.folders.length : 0,
           attachmentSummary,
-          payload.skippedCount || 0,
+          (payload.skippedCount || 0) + importResult.skippedCount,
           payload.droppedAttachmentCount || 0,
           payload.droppedPasskeyCount || 0,
           payload.droppedHistoryCount || 0
@@ -1174,7 +1192,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         let plainJsonCache: string | null = null;
         let plainJsonDocCache: Record<string, unknown> | null = null;
         let encryptedJsonCache: string | null = null;
-        let nodeWardenAttachmentsCache: ReturnType<typeof buildNodeWardenAttachmentRecords> | null = null;
+        let nodeWardenAttachmentsCache: Awaited<ReturnType<typeof buildNodeWardenAttachmentRecords>> | null = null;
 
         const getPlainJson = async () => {
           if (!plainJsonCache) {
@@ -1265,7 +1283,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
                 }
               }
 
-              out.push({ cipherId, fileName, bytes: plainBytes });
+              out.push({ cipherId, attachmentId, fileName, bytes: plainBytes });
             }
           }
           return out;
@@ -1280,7 +1298,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
             const id = String(items[i]?.id || '').trim();
             if (id) cipherIndexById.set(id, i);
           }
-          nodeWardenAttachmentsCache = buildNodeWardenAttachmentRecords(attachments, cipherIndexById);
+          nodeWardenAttachmentsCache = await buildNodeWardenAttachmentRecords(attachments, cipherIndexById);
           return nodeWardenAttachmentsCache;
         };
 
