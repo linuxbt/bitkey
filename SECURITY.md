@@ -156,10 +156,10 @@ Recent audit remediation applied on the default branch. Each entry names the aff
 
 | ID | Area | Fix |
 | --- | --- | --- |
-| - | Semgrep `create-de-cipher-no-iv` (false positive) | The match was the API helper `createCipher()` from `webapp/src/lib/api/vault.ts` (a `POST /api/ciphers` wrapper), imported under an alias. No Node.js `crypto.createCipher` is used; the alias and the rule-triggering name were removed and the import now uses its real name. |
-| - | Semgrep `detect-non-literal-regexp` | XML tag patterns in `backup-uploader.ts` and the restore shadow-table patterns in `backup-import.ts` are built from allowlisted tag/table names only, always escaped with `escapeRegExp()` or drawn from the fixed `BACKUP_TABLES` list, and are bounded linear scans. No user-controlled input becomes a regex source; alerts are false positives. |
+| - | Semgrep `create-de-cipher-no-iv` (false positive) | The match was the API helper formerly named `createCipher()` in `webapp/src/lib/api/vault.ts` (a `POST /api/ciphers` wrapper). No Node.js `crypto.createCipher` is used; the helper was renamed to `createVaultCipher()` so the rule no longer matches. |
+| - | Semgrep `detect-non-literal-regexp` | XML tag patterns in `backup-uploader.ts` and the restore shadow-table patterns in `backup-import.ts` are now static literal regex tables keyed by the allowlisted tag/table names; no runtime string becomes a regex source, and the XML scan remains a bounded linear scan. |
 | - | CodeQL unused variable | Removed duplicate type/value imports in `src/crypto/backup-v4/index.ts` and renamed a local `offset` in `scripts/backup-bulk-boundaries.test.ts` so it no longer shadows an outer variable. |
-| - | CodeQL clear-text storage (false positive) | `saveSession()` persists only `email` and `authMode`; tokens, keys and passwords never reach `localStorage`. Recorded in `.github/codeql-exclusions.yml`. |
+| - | CodeQL clear-text storage (false positive) | `saveSession()` takes only `PersistedSessionState` (`email` + `authMode`); tokens, keys and passwords never reach `localStorage`. Suppressed inline with `codeql[js/clear-text-storage-of-sensitive-data]` and recorded in `.github/codeql-exclusions.yml`. |
 
 ### Audit follow-up (2026-12-20: review N-01 to N-06)
 

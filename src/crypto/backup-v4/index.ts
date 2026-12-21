@@ -28,10 +28,6 @@ import {
   deriveChunkKey,
 } from './hkdf.js';
 import {
-  encrypt,
-  decrypt,
-} from './xaes.js';
-import {
   encryptHybridPrivateKeyFile,
   decryptRecoveryPrivateKeys,
   type RecoveryFile,

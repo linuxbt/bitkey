@@ -108,20 +108,28 @@ async function getTableColumnNames(db: D1Database, table: BackupTableName): Prom
   return columns;
 }
 
-// Static patterns per allowlisted table keep regex sources literal, so no
-// runtime string (and therefore no user input) ever becomes a regex.
-const CREATE_TABLE_PATTERNS = Object.fromEntries(
-  BACKUP_TABLES.map((table) => [
-    table,
-    new RegExp(`^CREATE TABLE(?:\\s+IF NOT EXISTS)?\\s+(?:\"${table}\"|${table})(?=\\s*\\()`, 'i'),
-  ])
-) as Record<BackupTableName, RegExp>;
-const REFERENCE_PATTERNS = Object.fromEntries(
-  BACKUP_TABLES.map((table) => [
-    table,
-    new RegExp(`\\bREFERENCES\\s+(?:\"${table}\"|${table})(?=\\s*\\()`, 'gi'),
-  ])
-) as Record<BackupTableName, RegExp>;
+// Static literal patterns per allowlisted table: no runtime string (and
+// therefore no user input) ever becomes a regex source.
+const CREATE_TABLE_PATTERNS: Record<BackupTableName, RegExp> = {
+  config: /^CREATE TABLE(?:\s+IF NOT EXISTS)?\s+(?:"config"|config)(?=\s*\()/i,
+  users: /^CREATE TABLE(?:\s+IF NOT EXISTS)?\s+(?:"users"|users)(?=\s*\()/i,
+  domain_settings: /^CREATE TABLE(?:\s+IF NOT EXISTS)?\s+(?:"domain_settings"|domain_settings)(?=\s*\()/i,
+  user_revisions: /^CREATE TABLE(?:\s+IF NOT EXISTS)?\s+(?:"user_revisions"|user_revisions)(?=\s*\()/i,
+  webauthn_credentials: /^CREATE TABLE(?:\s+IF NOT EXISTS)?\s+(?:"webauthn_credentials"|webauthn_credentials)(?=\s*\()/i,
+  folders: /^CREATE TABLE(?:\s+IF NOT EXISTS)?\s+(?:"folders"|folders)(?=\s*\()/i,
+  ciphers: /^CREATE TABLE(?:\s+IF NOT EXISTS)?\s+(?:"ciphers"|ciphers)(?=\s*\()/i,
+  attachments: /^CREATE TABLE(?:\s+IF NOT EXISTS)?\s+(?:"attachments"|attachments)(?=\s*\()/i,
+};
+const REFERENCE_PATTERNS: Record<BackupTableName, RegExp> = {
+  config: /\bREFERENCES\s+(?:"config"|config)(?=\s*\()/gi,
+  users: /\bREFERENCES\s+(?:"users"|users)(?=\s*\()/gi,
+  domain_settings: /\bREFERENCES\s+(?:"domain_settings"|domain_settings)(?=\s*\()/gi,
+  user_revisions: /\bREFERENCES\s+(?:"user_revisions"|user_revisions)(?=\s*\()/gi,
+  webauthn_credentials: /\bREFERENCES\s+(?:"webauthn_credentials"|webauthn_credentials)(?=\s*\()/gi,
+  folders: /\bREFERENCES\s+(?:"folders"|folders)(?=\s*\()/gi,
+  ciphers: /\bREFERENCES\s+(?:"ciphers"|ciphers)(?=\s*\()/gi,
+  attachments: /\bREFERENCES\s+(?:"attachments"|attachments)(?=\s*\()/gi,
+};
 
 function buildShadowTableCreateSql(createSql: string, table: BackupTableName): string {
   let next = createSql.replace(CREATE_TABLE_PATTERNS[table], `CREATE TABLE "${shadowTableName(table)}"`);

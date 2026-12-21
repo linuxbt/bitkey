@@ -874,8 +874,19 @@ h4 {
   line-height: 1.5;
 }
 
+/* Overlay instead of a grid item: appearing/disappearing must not squeeze
+   or shift the backup window when switching to the cloud-backup tab. */
 .backup-key-gate-banner {
-  margin: 12px 0;
+  position: fixed;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  z-index: 60;
+  width: max-content;
+  max-width: min(560px, calc(100vw - 32px));
+  margin: 0;
+  box-shadow: var(--shadow-lg);
+  background: var(--panel);
 }
 
 .backup-recovery-block {

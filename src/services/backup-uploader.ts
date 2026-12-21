@@ -395,9 +395,22 @@ const XML_KNOWN_TAGS = new Set([
 // though the raw response is already capped.
 const XML_MAX_BLOCKS = 10_000;
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
+// Static literal patterns per allowlisted tag: no runtime string (and
+// therefore no user input) ever becomes a regex source.
+const XML_TAG_PATTERNS: Record<string, { open: RegExp; close: RegExp }> = {
+  response: { open: /<(?:[^:>\s]+:)?response(?=[\s>])/gi, close: /<\/(?:[^:>\s]+:)?response\s*>/gi },
+  href: { open: /<(?:[^:>\s]+:)?href(?=[\s>])/gi, close: /<\/(?:[^:>\s]+:)?href\s*>/gi },
+  resourcetype: { open: /<(?:[^:>\s]+:)?resourcetype(?=[\s>])/gi, close: /<\/(?:[^:>\s]+:)?resourcetype\s*>/gi },
+  getcontentlength: { open: /<(?:[^:>\s]+:)?getcontentlength(?=[\s>])/gi, close: /<\/(?:[^:>\s]+:)?getcontentlength\s*>/gi },
+  getlastmodified: { open: /<(?:[^:>\s]+:)?getlastmodified(?=[\s>])/gi, close: /<\/(?:[^:>\s]+:)?getlastmodified\s*>/gi },
+  commonprefixes: { open: /<(?:[^:>\s]+:)?commonprefixes(?=[\s>])/gi, close: /<\/(?:[^:>\s]+:)?commonprefixes\s*>/gi },
+  prefix: { open: /<(?:[^:>\s]+:)?prefix(?=[\s>])/gi, close: /<\/(?:[^:>\s]+:)?prefix\s*>/gi },
+  contents: { open: /<(?:[^:>\s]+:)?contents(?=[\s>])/gi, close: /<\/(?:[^:>\s]+:)?contents\s*>/gi },
+  key: { open: /<(?:[^:>\s]+:)?key(?=[\s>])/gi, close: /<\/(?:[^:>\s]+:)?key\s*>/gi },
+  size: { open: /<(?:[^:>\s]+:)?size(?=[\s>])/gi, close: /<\/(?:[^:>\s]+:)?size\s*>/gi },
+  lastmodified: { open: /<(?:[^:>\s]+:)?lastmodified(?=[\s>])/gi, close: /<\/(?:[^:>\s]+:)?lastmodified\s*>/gi },
+  nextcontinuationtoken: { open: /<(?:[^:>\s]+:)?nextcontinuationtoken(?=[\s>])/gi, close: /<\/(?:[^:>\s]+:)?nextcontinuationtoken\s*>/gi },
+};
 
 // Linear scan: find each opening tag, then the next matching closing tag.
 // No backtracking regex is involved, so unclosed tags cost O(n) each pass.
@@ -405,7 +418,7 @@ function extractXmlBlocks(xml: string, tagName: string): string[] {
   const tag = tagName.toLowerCase();
   if (!XML_KNOWN_TAGS.has(tag)) return [];
   const blocks: string[] = [];
-  const openPattern = new RegExp(`<(?:[^:>\\s]+:)?${escapeRegExp(tag)}(?=[\\s>])`, 'gi');
+  const openPattern = XML_TAG_PATTERNS[tag].open;
   let searchFrom = 0;
   while (blocks.length < XML_MAX_BLOCKS) {
     openPattern.lastIndex = searchFrom;
@@ -418,7 +431,7 @@ function extractXmlBlocks(xml: string, tagName: string): string[] {
       searchFrom = tagEnd + 1;
       continue;
     }
-    const closePattern = new RegExp(`</(?:[^:>\\s]+:)?${escapeRegExp(tag)}\\s*>`, 'gi');
+    const closePattern = XML_TAG_PATTERNS[tag].close;
     closePattern.lastIndex = tagEnd + 1;
     const close = closePattern.exec(xml);
     if (!close) break;

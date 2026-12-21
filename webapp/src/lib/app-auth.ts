@@ -331,7 +331,10 @@ export function readInitialAppBootstrapState(): InitialAppBootstrapState {
   setWebsiteIconsEnabled(websiteIconsEnabled);
   const session = loadSession();
   const hasInviteCode = !!readInviteCodeFromUrl();
-  const unauthenticatedPhase = hasInviteCode ? 'register' : 'login';
+  // Landing directly on /register (or refreshing there) is a manual choice:
+  // start in register so the async bootstrap cannot bounce back to login.
+  const onRegisterPath = typeof window !== 'undefined' && window.location.pathname === '/register';
+  const unauthenticatedPhase = hasInviteCode || onRegisterPath ? 'register' : 'login';
 
   return {
     defaultKdfIterations,

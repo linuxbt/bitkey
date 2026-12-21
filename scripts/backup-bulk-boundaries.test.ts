@@ -230,7 +230,7 @@ test('export excludes provider credentials and unknown config; restored settings
 });
 
 test('restore discards injected provider/unknown config and disables imported plaintext schedules', async (ctx) => {
-  const { env, storage, sqlite, privateKey, ecdhPrivateKey } = await fixture(ctx);
+  const { env, privateKey, ecdhPrivateKey } = await fixture(ctx);
   const archive = await buildBackupArchive(env, new Date(), { includeAttachments: false });
   const files = unzipSync(archive.bytes);
   const decrypted = await decryptBackup({ privateKey, ecdhPrivateKey, container: files['db.enc'] });

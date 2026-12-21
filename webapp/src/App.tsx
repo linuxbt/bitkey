@@ -271,6 +271,9 @@ export default function App() {
   const notificationRefreshTimerRef = useRef<number | null>(null);
   const domainRulesSaveSeqRef = useRef(0);
   const loginEmailRef = useRef(loginValues.email);
+  // Set when the user manually picks login/register before the async
+  // bootstrap resolves; bootstrap must not yank them to the other form.
+  const manualAuthPhaseRef = useRef<'login' | 'register' | null>(null);
   const loginHintRequestSeqRef = useRef(0);
   const { toasts, pushToast, removeToast } = useToastManager();
 
@@ -399,7 +402,7 @@ export default function App() {
   function setSession(next: SessionState | null) {
     sessionRef.current = next;
     setSessionState(next);
-    saveSession(next);
+    saveSession(next ? { email: next.email, authMode: next.authMode === 'token' ? 'token' : 'web-cookie' } : null);
   }
 
   function setLockTimeoutMinutes(next: LockTimeoutMinutes) {
@@ -477,8 +480,17 @@ export default function App() {
       setJwtWarning(boot.jwtWarning);
       setSession(boot.session);
       setProfile(boot.profile);
-      setPhase(boot.phase);
-      setUnlockPreparing(boot.phase === 'locked' && !boot.session?.email);
+      // First-deploy race: bootstrap resolves seconds after load and used to
+      // force its phase even if the user had already clicked "create
+      // account", bouncing them back to login mid-registration. A manual
+      // login/register choice wins over the unauthenticated bootstrap phase;
+      // session/locked and JWT-warning results still take precedence.
+      const manualAuthPhase = manualAuthPhaseRef.current;
+      const nextPhase = manualAuthPhase && !boot.session && !boot.jwtWarning && (boot.phase === 'login' || boot.phase === 'register')
+        ? manualAuthPhase
+        : boot.phase;
+      setPhase(nextPhase);
+      setUnlockPreparing(nextPhase === 'locked' && !boot.session?.email);
     })();
 
     return () => {
@@ -2236,6 +2248,7 @@ export default function App() {
           onSubmitRegister={(key) => void handleRegister(key)}
           onSubmitUnlock={() => void handleUnlock()}
           onGotoLogin={() => {
+            manualAuthPhaseRef.current = 'login';
             setPendingPasskeyPassword(null);
             setPasskeyPassword('');
             setPhase('login');
@@ -2249,6 +2262,7 @@ export default function App() {
             if (inviteCodeFromUrl) {
               setRegisterValues((prev) => ({ ...prev, inviteCode: inviteCodeFromUrl }));
             }
+            manualAuthPhaseRef.current = 'register';
             setPendingPasskeyPassword(null);
             setPasskeyPassword('');
             setPhase('register');

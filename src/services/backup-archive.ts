@@ -6,7 +6,7 @@ import { validateKdfConfig } from '../../shared/kdf';
 import { readAccountSignatures } from '../../shared/account-signatures';
 import { BACKUP_SETTINGS_CONFIG_KEY, isBackupConfigKey } from './backup-config';
 import { encryptBackupV4Database, getActiveBackupPublicKey, ensureBackupSignerKey } from './backup-v4';
-import { signBackupDigest, buildAttachmentsDigestInput, BACKUP_SIGNATURE_SCHEME, BACKUP_SIGNATURE_ALG } from '../crypto/backup-signing';
+import { signBackupDigest, buildAttachmentsDigestInput, BACKUP_SIGNATURE_SCHEME } from '../crypto/backup-signing';
 import { openAccountSecret } from './account-secret-crypto';
 import {
   getAttachmentObjectKey,

@@ -7,8 +7,6 @@ import { StorageService } from '../src/services/storage';
 import { AuthService } from '../src/services/auth';
 import { handleToken } from '../src/handlers/identity';
 import { handleRequest } from '../src/router';
-import { markAuthRequestAuthenticated } from '../src/services/storage-auth-request-repo';
-import { hashApiKey } from '../src/utils/api-key';
 import { handleCreateAuthRequest, handleGetAuthRequestResponse } from '../src/handlers/auth-requests';
 import { ensureStorageSchema } from '../src/services/storage-schema';
 import type { Env, User } from '../src/types';

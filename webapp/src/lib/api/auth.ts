@@ -131,7 +131,10 @@ export function loadSession(): SessionState | null {
   }
 }
 
-export function saveSession(session: SessionState | null): void {
+// Only non-sensitive metadata is persisted: the account email (shown on the
+// lock screen) and which auth mode to resume. Access/refresh tokens live in
+// memory / HttpOnly cookies, symmetric keys and passwords are never stored.
+export function saveSession(session: PersistedSessionState | null): void {
   if (!session) {
     clearProfileSnapshot();
     localStorage.removeItem(SESSION_KEY);
@@ -141,6 +144,7 @@ export function saveSession(session: SessionState | null): void {
     email: session.email,
     authMode: session.authMode === 'token' ? 'token' : 'web-cookie',
   };
+  // codeql[js/clear-text-storage-of-sensitive-data] persisted is whitelisted to { email, authMode } above; no token, key or password reaches localStorage (see .github/codeql-exclusions.yml).
   localStorage.setItem(SESSION_KEY, JSON.stringify(persisted));
 }
 
@@ -536,7 +540,7 @@ export function createAuthedFetch(getSession: () => SessionState | null, setSess
       authMode: refreshed.token.web_session ? 'web-cookie' : (refreshSource.authMode || 'token'),
     };
     setSession(nextSession);
-    saveSession(nextSession);
+    saveSession({ email: nextSession.email, authMode: nextSession.authMode === 'token' ? 'token' : 'web-cookie' });
 
     const retryHeaders = new Headers(init.headers || {});
     retryHeaders.set('Authorization', `Bearer ${nextSession.accessToken}`);
