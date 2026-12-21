@@ -5,7 +5,7 @@ import { unzipSync, zipSync } from 'fflate';
 import { sealAccountSecret, openAccountSecret, migrateAccountCredentials } from '../src/services/account-secret-crypto';
 import { verifyApiKey } from '../src/utils/api-key';
 import { buildBackupArchive } from '../src/services/backup-archive';
-import { encryptBackupV4Payload, registerBackupPublicKey, decryptBackupV4Container, ensureBackupSignerKey } from '../src/services/backup-v4';
+import { encryptBackupV4Payload, registerBackupPublicKey, decryptBackupV4Container, ensureBackupSignerKey, getBackupSignerPublicKeyExport } from '../src/services/backup-v4';
 import { decryptBackupArchive } from './bitkey-recovery.js';
 import { bytesToBase64Url } from '../src/crypto/backup-v4/base64.js';
 import {
@@ -263,4 +263,27 @@ test('V4 restore rejects a tampered outer manifest.json while db.enc is unchange
     decryptBackupArchive({ backupFile: zipSync({ 'manifest.json': outerManifest, 'db.enc': container }), recoveryFile: recoveryFileJson, passphrase }),
     /not signed/i,
   );
+});
+
+test('signer public key export is read-only and never creates a signer', async ctx => {
+  const sqlite = new DatabaseSync(':memory:'); ctx.after(() => sqlite.close());
+  const db: any = { prepare(sql: string) {
+    let values: any[] = []; const stmt = { bind(...args: any[]) { values = args; return stmt; },
+      async first() { return sqlite.prepare(sql).get(...values) ?? null; },
+      async all() { return { results: sqlite.prepare(sql).all(...values) }; },
+      async run() { return { meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; } }; return stmt;
+  } };
+  const env = { DB: db, ACCOUNT_ENCRYPTION_KEY: key, JWT_SECRET: 'test-jwt-secret-for-audit-only-0123456789' } as Env;
+  // No signer yet: export returns null and must not create the table or a key.
+  assert.equal(await getBackupSignerPublicKeyExport(env), null);
+  assert.equal(
+    sqlite.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'backup_signer_key'").get(),
+    undefined,
+  );
+  // After the explicit creation path runs, export returns the existing key.
+  const signerKey = await ensureBackupSignerKey(env);
+  const exported = await getBackupSignerPublicKeyExport(env);
+  assert.equal(exported?.keyId, signerKey.keyId);
+  assert.equal(exported?.publicKey, bytesToBase64Url(signerKey.publicKey));
+  assert.equal(exported?.alg, 'ML-DSA-87');
 });

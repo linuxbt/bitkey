@@ -789,6 +789,9 @@ h4 {
 
 .backup-grid {
   grid-template-columns: 260px 280px minmax(0, 1fr);
+  /* Clearance for the fixed recovery-key gate banner (~85px tall, 20px off
+     the bottom edge) so the last panel's actions can scroll above it. */
+  padding-bottom: 110px;
 }
 
 .backup-grid > .backup-recovery-panel {
@@ -890,6 +893,10 @@ h4 {
   margin: 0;
   box-shadow: var(--shadow-lg);
   background: var(--panel);
+  /* Purely informational (no interactive children): never swallow taps
+     meant for content underneath, e.g. the recovery-key generate button
+     on narrow screens where the banner spans nearly the full width. */
+  pointer-events: none;
 }
 
 @media (max-width: 1180px) {
@@ -1574,7 +1581,10 @@ input[type='file'].input::file-selector-button {
   .backup-grid {
     grid-template-columns: minmax(0, 1fr);
     gap: 8px;
-    padding: 0;
+    /* Keep the banner clearance from the base rule: on mobile the banner
+       sits above the tabbar and would otherwise cover the last panel's
+       actions at maximum scroll. */
+    padding: 0 0 110px;
   }
 
   .backup-operations-sidebar,

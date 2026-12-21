@@ -1610,19 +1610,12 @@ export async function handleGetBackupSignerPublicKey(request: Request, env: Env,
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
 
   try {
-    const { getBackupSignerPublicKeyExport, readExistingSignerPublicKey } = await import('../services/backup-v4');
-    const hadSignerKey = (await readExistingSignerPublicKey(env)) !== null;
+    // Read-only: a GET must not create the signer key. It is created on the
+    // explicit backup path (first archive creation); until then this 404s.
+    const { getBackupSignerPublicKeyExport } = await import('../services/backup-v4');
     const result = await getBackupSignerPublicKeyExport(env);
-    if (!hadSignerKey) {
-      await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
-        actorUserId: actorUser.id,
-        action: 'backup_signer_key_created',
-        category: 'security',
-        level: 'security',
-        targetType: 'backup_signer_key',
-        targetId: result.keyId,
-        metadata: { keyId: result.keyId, implicit: true },
-      });
+    if (!result) {
+      return errorResponse('Backup signer key has not been created yet; run a backup first', 404);
     }
     return jsonResponse({ object: 'backup-signer-key', ...result });
   } catch (error) {

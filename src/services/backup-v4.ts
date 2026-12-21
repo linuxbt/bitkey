@@ -435,10 +435,20 @@ export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> 
   return signer;
 }
 
-/** Public export only, for the admin to pin locally before restores. */
-export async function getBackupSignerPublicKeyExport(env: Env): Promise<{ keyId: string; publicKey: string; alg: BackupDsaAlg }> {
-  const signer = await ensureBackupSignerKey(env);
-  return { keyId: signer.keyId, publicKey: bytesToBase64Url(signer.publicKey), alg: signer.alg };
+/**
+ * Public export only, for the admin to pin locally before restores.
+ * Read-only: returns null when no signer exists yet instead of creating
+ * one — signer creation happens on the explicit backup path
+ * (ensureBackupSignerKey during archive creation), never as a side effect
+ * of a GET.
+ */
+export async function getBackupSignerPublicKeyExport(
+  env: Env
+): Promise<{ keyId: string; publicKey: string; alg: BackupDsaAlg } | null> {
+  const existing = await readExistingSignerPublicKey(env);
+  if (!existing) return null;
+  const alg = resolveStoredDsa(null, base64UrlToBytes(existing.publicKey).byteLength);
+  return { keyId: existing.keyId, publicKey: existing.publicKey, alg };
 }
 
 // Locally pinned signer public keys. A restore must match the instance signer
