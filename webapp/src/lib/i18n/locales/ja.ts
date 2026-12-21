@@ -4,7 +4,8 @@ const ja: Record<string, string> = {
   "txt_csv_formula_warning": "CSV は元の値を保持します。表計算ソフトは =、+、-、@ で始まる値を数式として実行する場合があります。パスワード管理ソフトにインポートするか暗号化 JSON を選び、表計算ソフトで開かないでください。",
   "txt_kdf_settings": "鍵導出（KDF）",
   "txt_offline_unlock_opt_in": "この端末でオフライン解除を有効にする",
-  "txt_offline_unlock_opt_in_help": "初期設定は無効です。パスワードで暗号化した保管庫キーを端末に保存します。ブラウザのデータが盗まれるとオフラインでパスワードを推測される可能性があります。信頼できる端末のみで有効にし、再ログインしてください。",
+  "txt_offline_unlock_opt_in_help": "初期設定は無効です。パスワードで暗号化した保管庫キーを端末に保存します。ブラウザのデータが盗まれるとオフラインでパスワードを推測される可能性があります。信頼できる端末のみで有効にし、再ログインしてください。オフライン解除は、最後のオンラインサインインから30日で期限切れになります。",
+  "txt_offline_unlock_expired": "オフライン解除の有効期限が切れました（30日）。インターネットに接続してオンラインでサインインし、再度有効にしてください。",
   "txt_api_key_shown_once": "このキーは一度だけ表示されます。今すぐ保存してください。後で新しいキーが必要な場合は再生成してください。以前のキーは無効になります。",
   "txt_kdf_algorithm": "鍵導出アルゴリズム",
   "txt_kdf_iterations": "反復回数",
@@ -1228,6 +1229,9 @@ const ja: Record<string, string> = {
   "txt_total": "合計",
   "txt_import_success": "インポートが完了しました",
   "txt_import_success_number_of_items": "合計 {count} 件のアイテムをインポートしました。",
+  "txt_import_no_items_found": "アイテムはインポートされませんでした。このファイルには 0 件のアイテムしかありません（{count} 件スキップ）。選択した形式がファイルと一致しているか確認してください。",
+  "txt_import_completed_with_warnings": "警告付きでインポートが完了しました",
+  "txt_import_skipped_warning": "警告：{count} 件のアイテムがスキップされ（空、未対応、削除/アーカイブ済み、または形式不正）、インポートされませんでした。",
   "txt_import_attachment_summary": "添付ファイル {total} 件中 {imported} 件をインポートしました。",
   "txt_import_failed_attachments_title": "{count} 件の添付ファイルをインポートできませんでした:",
   "txt_import_attachment_target_not_found": "対応するインポート済みアイテムが見つかりません。",
@@ -1609,4 +1613,4 @@ const ja: Record<string, string> = {
   "txt_backup_recovery_key_demo_unavailable": "デモモードでは復元キー管理を利用できません"
 };
 
-export default ja;
+export default ja;

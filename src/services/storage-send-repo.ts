@@ -36,13 +36,20 @@ async function protectLegacySend(db: D1Database, row: any): Promise<Send | null>
     const normalized = normalizeSendPasswordHash(send.passwordHash);
     // Keep a nonempty, unverifiable marker so re-enabling alone cannot remove password protection.
     const verifier = normalized ? await protectSendPasswordHash(normalized) : '$invalid$';
+    // Advance the CAS version too: this write changes password_hash (and
+    // possibly disabled), so a snapshot read before it must not be able
+    // to save over it. The returned Send carries the new version, so a
+    // handler that just read it can still CAS against it.
+    const parsedUpdatedAt = Date.parse(send.updatedAt);
+    const bumpedUpdatedAt = new Date(Math.max(Date.now(), Number.isFinite(parsedUpdatedAt) ? parsedUpdatedAt + 1 : 0)).toISOString();
     const updated = await db.prepare(
-      'UPDATE sends SET password_hash = ?, disabled = CASE WHEN ? THEN 1 ELSE disabled END ' +
+      'UPDATE sends SET password_hash = ?, disabled = CASE WHEN ? THEN 1 ELSE disabled END, updated_at = ? ' +
       'WHERE id = ? AND user_id = ? AND password_hash = ? ' +
       "AND COALESCE(password_salt, '') = '' AND (password_iterations IS NULL OR password_iterations = 0)"
-    ).bind(verifier, normalized ? 0 : 1, send.id, send.userId, send.passwordHash).run();
+    ).bind(verifier, normalized ? 0 : 1, bumpedUpdatedAt, send.id, send.userId, send.passwordHash).run();
     if (Number(updated.meta.changes) > 0) {
       send.passwordHash = verifier;
+      send.updatedAt = bumpedUpdatedAt;
       if (!normalized) {
         send.disabled = true;
         console.warn('Disabled one Send with an unrecognized legacy password format');
@@ -106,27 +113,36 @@ export async function saveSend(
   db: D1Database,
   safeBind: SafeBind,
   send: Send,
-  options: { mustExist?: boolean } = {}
+  options: { mustExist?: boolean; expectedUpdatedAt?: string } = {}
 ): Promise<boolean> {
+  if (options.mustExist && !options.expectedUpdatedAt) {
+    // Fail closed before any KDF work: without the version the handler
+    // read, a full-row write cannot tell a fresh edit from a stale
+    // snapshot that would roll back a rotated password or re-enable a
+    // just-disabled Send.
+    return false;
+  }
   if (send.passwordHash && !send.passwordHash.startsWith('$') && !send.passwordSalt && !send.passwordIterations) {
     send.passwordHash = await protectSendPasswordHash(send.passwordHash);
   }
   if (options.mustExist) {
-    // Update-only: a Send permanently deleted after the handler read it
-    // must not be resurrected. access_count only ever moves forward, so a
-    // stale full-row snapshot cannot reset it past maxAccessCount.
+    // Update-only CAS on the updated_at the handler read (binding the new
+    // timestamp instead made the guard always true). A Send permanently
+    // deleted after the read is not resurrected, and any intervening
+    // write fails the CAS. access_count only ever moves forward, so a
+    // snapshot cannot reset it past maxAccessCount either.
     const result = await safeBind(
       db.prepare(
         'UPDATE sends SET type=?, name=?, notes=?, data=?, key=?, password_hash=?, password_salt=?, password_iterations=?, auth_type=?, emails=?, ' +
         'max_access_count=?, access_count=MAX(access_count, ?), disabled=?, hide_email=?, updated_at=?, expiration_date=?, deletion_date=? ' +
-        'WHERE id=? AND user_id=? AND updated_at<=?'
+        'WHERE id=? AND user_id=? AND updated_at=?'
       ),
       Number(send.type) || 0, send.name, send.notes, send.data, send.key,
       send.passwordHash, send.passwordSalt, send.passwordIterations, send.authType, send.emails,
       send.maxAccessCount, send.accessCount, send.disabled ? 1 : 0,
       send.hideEmail === null || send.hideEmail === undefined ? null : send.hideEmail ? 1 : 0,
       send.updatedAt, send.expirationDate, send.deletionDate,
-      send.id, send.userId, send.updatedAt
+      send.id, send.userId, options.expectedUpdatedAt
     ).run();
     return result.meta.changes === 1;
   }
@@ -171,7 +187,10 @@ export async function incrementSendAccessCount(db: D1Database, sendId: string): 
   const now = new Date().toISOString();
   const result = await db
     .prepare(
-      'UPDATE sends SET access_count = access_count + 1, updated_at = ? ' +
+      // Never move updated_at backwards: owner writes may stamp it 1ms
+      // ahead of wall clock for monotonic CAS versions, and regressing it
+      // to a stale snapshot's version would let that snapshot's CAS pass.
+      "UPDATE sends SET access_count = access_count + 1, updated_at = MAX(COALESCE(updated_at, ''), ?) " +
       'WHERE id = ? ' +
       'AND disabled = 0 ' +
       'AND (max_access_count IS NULL OR access_count < max_access_count) ' +

@@ -62,6 +62,7 @@ import { t } from '@/lib/i18n';
 import { APP_NOTIFY_EVENT, type AppNotifyDetail } from '@/lib/app-notify';
 import { dispatchBackupProgress, type BackupProgressDetail } from '@/lib/backup-restore-progress';
 import { clearOfflineUnlockRecord } from '@/lib/offline-auth';
+import { broadcastLockSync, subscribeLockSync, type LockSyncAction } from '@/lib/lock-sync';
 import { clearPasswordSecurityCache } from '@/lib/password-security-cache';
 import { validateMasterPasswordBreached, validateMasterPasswordStrength } from '@/lib/password-security';
 import { decryptSends, decryptVaultCore } from '@/lib/vault-decrypt';
@@ -958,7 +959,7 @@ export default function App() {
     }
   }
 
-  function lockCurrentSession() {
+  function lockCurrentSession(options: { broadcast?: boolean } = {}) {
     const currentSession = sessionRef.current;
     if (!currentSession) return;
     sessionGenerationRef.current += 1;
@@ -970,7 +971,12 @@ export default function App() {
     setDecryptedFolders([]);
     setDecryptedCiphers([]);
     setDecryptedSends([]);
+    setCachedVaultCore(null);
+    // Drop cached queries as well: they can hold the profile (with its
+    // wrapped key) and decrypted vault data from before the lock.
+    queryClient.clear();
     clearPasswordSecurityCache();
+    if (options.broadcast !== false && !IS_DEMO_MODE) broadcastLockSync('lock');
     setUnlockPassword('');
     setPendingTotp(null);
     setPendingTotpMode(null);
@@ -986,13 +992,19 @@ export default function App() {
     lockCurrentSession();
   }
 
-  function logoutNow() {
+  function logoutNow(options: { broadcast?: boolean; revoke?: boolean } = {}) {
     sessionGenerationRef.current += 1;
     clearAuthFormState();
-    if (!IS_DEMO_MODE) {
+    if (!IS_DEMO_MODE && options.revoke !== false) {
       void revokeCurrentSession(sessionRef.current);
     }
+    if (options.broadcast !== false && !IS_DEMO_MODE) broadcastLockSync('logout');
     setConfirm(null);
+    setDecryptedFolders([]);
+    setDecryptedCiphers([]);
+    setDecryptedSends([]);
+    setCachedVaultCore(null);
+    queryClient.clear();
     setSession(null);
     clearProfileSnapshot();
     clearOfflineUnlockRecord();
@@ -1016,6 +1028,23 @@ export default function App() {
       },
     });
   }
+
+  // Another tab locking/logging out locks this tab too, clearing its
+  // in-memory vault keys and decrypted data. Remote logout does not revoke
+  // again (the originating tab already did) and never re-broadcasts.
+  const lockSyncHandlerRef = useRef<(action: LockSyncAction) => void>(() => {});
+  lockSyncHandlerRef.current = (action: LockSyncAction) => {
+    if (!sessionRef.current) return;
+    if (action === 'logout') {
+      logoutNow({ broadcast: false, revoke: false });
+    } else if (phase === 'app' || sessionRef.current.symEncKey || sessionRef.current.symMacKey) {
+      lockCurrentSession({ broadcast: false });
+    }
+  };
+  useEffect(() => {
+    if (IS_DEMO_MODE) return;
+    return subscribeLockSync((action) => lockSyncHandlerRef.current(action));
+  }, []);
 
   useEffect(() => {
     if (phase !== 'app' || lockTimeoutMinutes === 0) return;

@@ -208,3 +208,70 @@ export async function writeAuditEvent(storage: StorageService, event: AuditEvent
 export async function safeWriteAuditEvent(env: Env, event: AuditEventInput): Promise<void> {
   await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), event);
 }
+
+// High-volume, attacker-triggerable events (failed logins and the like)
+// are sampled per key: the first event in a window is written at once,
+// repeats inside the window are coalesced into a count carried by the
+// next written event, and a forced event (e.g. the failure that trips
+// a lockout) is always written. Sampling state is per-isolate memory,
+// so a coalesced count can be lost if the isolate dies before the next
+// event for that key; the first event of every window is never lost.
+// The key table is hard-capped so distinct keys cannot grow it without
+// bound. Callers key by action + target account (or a shared bucket for
+// unknown accounts), never by attacker-controlled free text.
+const AUDIT_SAMPLE_INTERVAL_MS = 60 * 1000;
+const AUDIT_SAMPLE_MAX_KEYS = 512;
+const auditSampleState = new Map<string, { lastWrittenAt: number; suppressed: number }>();
+
+export interface AuditSampleOptions {
+  intervalMs?: number;
+  nowMs?: number;
+  force?: boolean;
+}
+
+function pruneAuditSampleState(nowMs: number, intervalMs: number, keepKey: string): void {
+  if (auditSampleState.size <= AUDIT_SAMPLE_MAX_KEYS) return;
+  for (const [key, state] of auditSampleState) {
+    if (key !== keepKey && nowMs - state.lastWrittenAt >= intervalMs) {
+      auditSampleState.delete(key);
+    }
+  }
+  // Still over the cap: evict oldest first (Map keeps insertion order,
+  // refreshed on every write below).
+  for (const key of auditSampleState.keys()) {
+    if (auditSampleState.size <= AUDIT_SAMPLE_MAX_KEYS) break;
+    if (key !== keepKey) auditSampleState.delete(key);
+  }
+}
+
+export async function safeWriteAuditEventSampled(
+  env: Env,
+  event: AuditEventInput,
+  sampleKey: string,
+  options: AuditSampleOptions = {}
+): Promise<boolean> {
+  const intervalMs = options.intervalMs ?? AUDIT_SAMPLE_INTERVAL_MS;
+  const nowMs = options.nowMs ?? Date.now();
+  const state = auditSampleState.get(sampleKey);
+  if (!options.force && state && nowMs - state.lastWrittenAt < intervalMs) {
+    state.suppressed += 1;
+    return false;
+  }
+
+  const count = (state?.suppressed ?? 0) + 1;
+  // Claim the window synchronously, before awaiting the write, so a
+  // concurrent burst in this isolate coalesces instead of all writing.
+  auditSampleState.delete(sampleKey);
+  auditSampleState.set(sampleKey, { lastWrittenAt: nowMs, suppressed: 0 });
+  pruneAuditSampleState(nowMs, intervalMs, sampleKey);
+
+  await safeWriteAuditEvent(env, count > 1
+    ? { ...event, metadata: { ...(event.metadata || {}), count } }
+    : event);
+  return true;
+}
+
+// Test-only: forget sampling windows between cases.
+export function resetAuditSamplingForTests(): void {
+  auditSampleState.clear();
+}

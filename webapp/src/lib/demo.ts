@@ -1176,6 +1176,7 @@ export function createDemoCompletedLogin(emailInput: string = ''): CompletedLogi
 function createDemoImportResult() {
   return {
     totalItems: 0,
+    skippedCount: 0,
     folderCount: 0,
     typeCounts: [],
     attachmentCount: 0,

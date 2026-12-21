@@ -61,6 +61,11 @@ test('opt-in stores only encrypted offline data and an account-specific preferen
   assert.equal(record.profile, undefined);
   assert.equal(record.email, undefined);
   assert.equal(record.savedAt, undefined);
+  // Expiry is day-bucketed so it does not reveal the exact sign-in time,
+  // and it must fall inside the 30-day offline window.
+  assert.equal(record.expiresAt % (24 * 60 * 60 * 1000), 0);
+  assert.ok(record.expiresAt > Date.now() + 29 * 24 * 60 * 60 * 1000);
+  assert.ok(record.expiresAt <= Date.now() + 31 * 24 * 60 * 60 * 1000);
   for (const value of [email, args.profile.id, args.profile.name, '2.private', 'hint text', keys.symEncKey, bytesToBase64(masterKey)]) {
     assert.equal([...entries.values()].some(raw => raw.includes(value)), false);
   }

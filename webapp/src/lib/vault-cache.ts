@@ -19,6 +19,16 @@ interface VaultCoreCacheRecord {
   snapshot: VaultCoreSnapshot;
 }
 
+// The encrypted offline snapshot expires 30 days after it was saved, in
+// step with offline unlock: after that the vault must be fetched online
+// again instead of trusting an indefinitely old local copy.
+export const VAULT_SNAPSHOT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+
+export function isVaultSnapshotExpired(savedAt: unknown, now = Date.now()): boolean {
+  return typeof savedAt !== 'number' || !Number.isFinite(savedAt) ||
+    savedAt > now + 5 * 60 * 1000 || now - savedAt > VAULT_SNAPSHOT_MAX_AGE_MS;
+}
+
 const DB_NAME = 'nodewarden-web-cache';
 const DB_VERSION = 1;
 const VAULT_CORE_STORE = 'vault-core';
@@ -96,7 +106,7 @@ function withStore<T>(
 export async function loadCachedVaultCoreSnapshot(cacheKey: string): Promise<VaultCoreCacheRecord | null> {
   const normalized = String(cacheKey || '').trim();
   if (!normalized) return null;
-  return withStore('readonly', (store) => new Promise<VaultCoreCacheRecord | null>((resolve) => {
+  const record = await withStore('readonly', (store) => new Promise<VaultCoreCacheRecord | null>((resolve) => {
     const request = store.get(normalized);
     request.onsuccess = () => {
       const record = request.result as VaultCoreCacheRecord | undefined;
@@ -113,6 +123,11 @@ export async function loadCachedVaultCoreSnapshot(cacheKey: string): Promise<Vau
     };
     request.onerror = () => resolve(null);
   }));
+  if (record && isVaultSnapshotExpired(record.savedAt)) {
+    await clearCachedVaultCoreSnapshot(normalized);
+    return null;
+  }
+  return record;
 }
 
 export async function saveCachedVaultCoreSnapshot(

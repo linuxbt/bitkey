@@ -289,32 +289,20 @@ If registration is already complete, the key is ignored. If you lost the value b
 
 Since 2.2 the server no longer trusts the request's own origin: passkey ceremonies in the web vault verify against the configured origin list plus the official-client constants only. With neither variable set, browser passkeys in the web vault fail to verify (official Bitwarden clients, extensions and desktop are unaffected).
 
-Set one (or both) under **Settings → Variables and Secrets**:
+Set one (or both) under **Settings → Variables and Secrets**, type **Secret** (recommended, so the dashboard hides your domain; **Text** also works — the runtime reads both identically). Do not put your real domain in a public repository's `wrangler.toml`. If you already set it as Text it keeps working; to convert, delete the Text entry first, then re-add the same name as Secret (both types cannot share a name).
 
-**Option 1 (recommended): `WEBAUTHN_ALLOWED_ORIGINS`**
+**Option 1 (recommended): `WEBAUTHN_ALLOWED_ORIGINS`** — value: the exact origin(s) you open the web vault with, `https://<your-domain>` (protocol prefix, no trailing `/`), comma-separated for multiple domains. Non-HTTPS and private/loopback entries are ignored.
 
-1. Name: `WEBAUTHN_ALLOWED_ORIGINS`, type **Text**.
-2. Value: the exact origin(s) you open the web vault with, formatted `https://<your-domain>` (protocol prefix, no trailing `/`). Comma-separate multiple domains:
+**Option 2: `WEBAUTHN_RP_ID`** — value: the full host name without a protocol, e.g. `vault.example.com` (not a parent domain). The server derives `https://vault.example.com` and fixes the passkey RP ID to the same value.
 
-   ```text
-   https://vault.example.com
-   ```
+Save and redeploy if prompted, then verify by registering a passkey in the web vault.
 
-   or
+#### Behavior notes (recent hardening)
 
-   ```text
-   https://vault.example.com,https://bk.example.org
-   ```
-
-3. Non-HTTPS entries and private / loopback / reserved addresses (10.x, 192.168.x, 127.x, `localhost`, ...) are rejected and silently ignored, so list only public HTTPS domains.
-
-**Option 2: `WEBAUTHN_RP_ID`**
-
-1. Name: `WEBAUTHN_RP_ID`, type **Text**, value: the site domain without a protocol, e.g. `vault.example.com`.
-2. The server derives `https://vault.example.com` from it, adds that origin to the allow-list, and fixes the passkey RP ID to the same value.
-3. Use option 2 only when every domain you access the vault from ends with that domain; otherwise use option 1.
-
-Save and redeploy if the console prompts. Verify by registering a new passkey in the web vault's browser; success means the configuration is in effect.
+- Scheduled backups that miss their slot (cron delay, a long manual backup or restore holding the lease) now catch up on the next tick instead of being silently skipped; each slot is still attempted only once.
+- Imported passwords are preserved exactly, including leading/trailing spaces; an import that yields zero items, or skips some, now says so explicitly instead of reporting plain success. Check the skipped count before deleting the source file.
+- Locking or logging out in one browser tab locks the other tabs too. Offline unlock records and offline vault snapshots expire after 30 days; after that, sign in online once to renew.
+- Concurrent edits are version-checked: a stale edit that would roll back a newer change is rejected (409) — reload and retry.
 
 ### 5.2 Verify bindings
 

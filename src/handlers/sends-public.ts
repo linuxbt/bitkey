@@ -3,6 +3,7 @@ import { StorageService } from '../services/storage';
 import { RateLimitService, getClientIdentifier } from '../services/ratelimit';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { sanitizeDownloadContentType } from '../utils/content-type';
+import { contentDispositionAttachment } from '../utils/content-disposition';
 import { sendPasswordVersion } from '../services/send-password';
 import {
   createSendAccessToken,
@@ -93,14 +94,6 @@ async function settleSendPasswordFailure(budget: SendPasswordBudget): Promise<nu
 // budget; the IP reservation behavior is unchanged from before.
 async function refundSendPasswordGlobalBudget(budget: SendPasswordBudget): Promise<void> {
   await budget.rateLimit.refundAccountLoginAttempt(budget.globalKey);
-}
-
-function contentDispositionAttachment(fileName: string | null | undefined): string {
-  const fallback = 'send-file';
-  const value = String(fileName || fallback)
-    .replace(/[\r\n"]/g, '_')
-    .trim() || fallback;
-  return `attachment; filename="${value}"`;
 }
 
 export async function handleAccessSend(request: Request, env: Env, accessId: string): Promise<Response> {
@@ -383,7 +376,7 @@ export async function handleDownloadSendFile(
     headers: {
       'Content-Type': sanitizeDownloadContentType(object.contentType),
       'Content-Length': String(object.size),
-      'Content-Disposition': contentDispositionAttachment(fileName),
+      'Content-Disposition': contentDispositionAttachment(fileName, 'send-file'),
       'Cache-Control': 'private, no-cache',
       'X-Content-Type-Options': 'nosniff',
     },

@@ -3,7 +3,18 @@ import type { Attachment, Cipher } from '../types';
 type SafeBind = (stmt: D1PreparedStatement, ...values: any[]) => D1PreparedStatement;
 type SqlChunkSize = (fixedBindCount: number) => number;
 type GetCipher = (id: string) => Promise<Cipher | null>;
-type SaveCipher = (cipher: Cipher) => Promise<unknown>;
+type SaveCipher = (cipher: Cipher, expectedUpdatedAt: string) => Promise<boolean>;
+
+/**
+ * The attachment metadata a read-modify-write handler read before mutating
+ * it. Attachments have no updated_at column, so this triple is the CAS
+ * version for mustExist saves.
+ */
+export interface ExpectedAttachmentMetadata {
+  fileName: string;
+  sizeName: string;
+  key: string | null;
+}
 type UpdateRevisionDate = (userId: string) => Promise<string>;
 
 /**
@@ -148,20 +159,28 @@ export async function saveAttachment(
   db: D1Database,
   safeBind: SafeBind,
   attachment: Attachment,
-  options: { mustExist?: boolean; userId?: string } = {}
+  options: { mustExist?: boolean; userId?: string; expected?: ExpectedAttachmentMetadata } = {}
 ): Promise<boolean> {
   if (options.mustExist) {
     // Metadata-update path: never INSERT. If the attachment (or its cipher)
     // was deleted after the handler read it, resurrecting a completed row
     // with no blob would poison every later backup export. Size stays
     // server-authoritative and the row cannot move to another cipher here.
+    // CAS on the metadata the handler read (there is no updated_at column):
+    // a stale snapshot must not roll back a concurrent rename/rekey.
+    // Fail closed when the caller did not supply what it read. `IS ?`
+    // matches NULL keys as well as values in SQLite.
+    if (!options.expected || !options.userId) return false;
     const result = await safeBind(
       db.prepare(
         'UPDATE attachments SET file_name=?, size_name=?, key=? WHERE id=? AND cipher_id=? ' +
+        'AND file_name=? AND size_name=? AND key IS ? ' +
         'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ?)'
       ),
       attachment.fileName, attachment.sizeName, attachment.key,
-      attachment.id, attachment.cipherId, options.userId ?? ''
+      attachment.id, attachment.cipherId,
+      options.expected.fileName, options.expected.sizeName, options.expected.key,
+      options.userId
     ).run();
     return result.meta.changes === 1;
   }
@@ -308,8 +327,20 @@ export async function updateCipherRevisionDate(
 ): Promise<{ userId: string; revisionDate: string } | null> {
   const cipher = await getCipherById(cipherId);
   if (!cipher) return null;
-  cipher.updatedAt = new Date().toISOString();
-  await saveCipherRecord(cipher);
+  // Bump-only write, but still a full-row save: CAS on the version just
+  // read so a concurrent edit (e.g. password rotation) landing between
+  // the read and this save is never rolled back by the stale snapshot.
+  const expectedUpdatedAt = cipher.updatedAt;
+  const parsedExpected = Date.parse(expectedUpdatedAt);
+  cipher.updatedAt = new Date(Math.max(Date.now(), Number.isFinite(parsedExpected) ? parsedExpected + 1 : 0)).toISOString();
+  const saved = await saveCipherRecord(cipher, expectedUpdatedAt);
+  if (!saved) {
+    // Lost the race: the intervening write already advanced the cipher,
+    // so only the user revision still needs bumping. A hard-deleted
+    // cipher has nothing left to revise.
+    const current = await getCipherById(cipherId);
+    if (!current) return null;
+  }
   const revisionDate = await updateRevisionDate(cipher.userId);
   return { userId: cipher.userId, revisionDate };
 }

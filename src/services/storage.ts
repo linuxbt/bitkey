@@ -81,6 +81,7 @@ import {
   completeClaimedAttachmentUpload,
   saveAttachment as saveStoredAttachment,
   updateCipherRevisionDate as updateStoredCipherRevisionDate,
+  type ExpectedAttachmentMetadata,
 } from './storage-attachment-repo';
 import {
   bulkDeleteSends as deleteStoredSends,
@@ -504,7 +505,7 @@ export class StorageService {
     return findStoredCipherForUser(this.db, id, userId);
   }
 
-  async saveCipher(cipher: Cipher, options: { mustExist?: boolean } = {}): Promise<boolean> {
+  async saveCipher(cipher: Cipher, options: { mustExist?: boolean; expectedUpdatedAt?: string } = {}): Promise<boolean> {
     return saveStoredCipher(this.db, this.safeBind.bind(this), cipher, options);
   }
 
@@ -562,8 +563,8 @@ export class StorageService {
     return findStoredFolderForUser(this.db, id, userId);
   }
 
-  async saveFolder(folder: Folder): Promise<void> {
-    await saveStoredFolder(this.db, folder);
+  async saveFolder(folder: Folder, options: { mustExist?: boolean; expectedUpdatedAt?: string } = {}): Promise<boolean> {
+    return saveStoredFolder(this.db, folder, options);
   }
 
   async deleteFolder(id: string, userId: string): Promise<void> {
@@ -604,7 +605,10 @@ export class StorageService {
     return findStoredAttachmentForUser(this.db, id, userId);
   }
 
-  async saveAttachment(attachment: Attachment, options: { mustExist?: boolean; userId?: string } = {}): Promise<boolean> {
+  async saveAttachment(
+    attachment: Attachment,
+    options: { mustExist?: boolean; userId?: string; expected?: ExpectedAttachmentMetadata } = {}
+  ): Promise<boolean> {
     return saveStoredAttachment(this.db, this.safeBind.bind(this), attachment, options);
   }
 
@@ -659,7 +663,8 @@ export class StorageService {
   async updateCipherRevisionDate(cipherId: string): Promise<{ userId: string; revisionDate: string } | null> {
     return updateStoredCipherRevisionDate(
       this.getCipher.bind(this),
-      (cipher: Cipher) => this.saveCipher(cipher, { mustExist: true }),
+      (cipher: Cipher, expectedUpdatedAt: string) =>
+        this.saveCipher(cipher, { mustExist: true, expectedUpdatedAt }),
       this.updateRevisionDate.bind(this),
       cipherId
     );
@@ -723,7 +728,7 @@ export class StorageService {
     return findStoredSendForUser(this.db, id, userId);
   }
 
-  async saveSend(send: Send, options: { mustExist?: boolean } = {}): Promise<boolean> {
+  async saveSend(send: Send, options: { mustExist?: boolean; expectedUpdatedAt?: string } = {}): Promise<boolean> {
     return saveStoredSend(this.db, this.safeBind.bind(this), send, options);
   }
 

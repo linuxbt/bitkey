@@ -28,20 +28,40 @@ export async function getFolderForUser(db: D1Database, id: string, userId: strin
   return mapFolderRow(row);
 }
 
-export async function saveFolder(db: D1Database, folder: Folder): Promise<void> {
-  await db
+export async function saveFolder(
+  db: D1Database,
+  folder: Folder,
+  options: { mustExist?: boolean; expectedUpdatedAt?: string } = {}
+): Promise<boolean> {
+  if (options.mustExist) {
+    // Update-only CAS for the rename handler: binding the new timestamp
+    // (or upserting unconditionally) let a stale snapshot resurrect a
+    // deleted folder or roll back a newer rename. Fail closed when the
+    // caller did not supply the version it read.
+    if (!options.expectedUpdatedAt) return false;
+    const result = await db
+      .prepare('UPDATE folders SET name=?, updated_at=? WHERE id=? AND user_id=? AND updated_at=?')
+      .bind(folder.name, folder.updatedAt, folder.id, folder.userId, options.expectedUpdatedAt)
+      .run();
+    return result.meta.changes === 1;
+  }
+  const result = await db
     .prepare(
       'INSERT INTO folders(id, user_id, name, created_at, updated_at) VALUES(?, ?, ?, ?, ?) ' +
       'ON CONFLICT(id) DO UPDATE SET name=excluded.name, updated_at=excluded.updated_at WHERE user_id=excluded.user_id'
     )
     .bind(folder.id, folder.userId, folder.name, folder.createdAt, folder.updatedAt)
     .run();
+  return result.meta.changes === 1;
 }
 
 export async function deleteFolder(db: D1Database, id: string, userId: string): Promise<void> {
   await db.prepare('DELETE FROM folders WHERE id = ? AND user_id = ?').bind(id, userId).run();
 }
 
+// updated_at = MAX(now, updated_at + 1ms) here and in bulkDeleteFolders:
+// targeted cipher writes must strictly advance the CAS version so a
+// stale full-row snapshot cannot roll them back (see storage-cipher-repo).
 export async function clearFolderFromCiphers(
   db: D1Database,
   userId: string,
@@ -51,7 +71,7 @@ export async function clearFolderFromCiphers(
   await db
     .prepare(
       `UPDATE ciphers
-       SET folder_id = NULL, updated_at = ?,
+       SET folder_id = NULL, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
            data = json_remove(data, '$.folderId', '$.folder_id', '$.updatedAt', '$.revisionDate')
        WHERE user_id = ?
          AND (
@@ -85,7 +105,7 @@ export async function bulkDeleteFolders(
     statements.push(
       db.prepare(
         `UPDATE ciphers
-         SET folder_id = NULL, updated_at = ?,
+         SET folder_id = NULL, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
              data = json_remove(data, '$.folderId', '$.folder_id', '$.updatedAt', '$.revisionDate')
          WHERE user_id = ?
            AND (

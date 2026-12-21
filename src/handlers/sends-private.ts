@@ -38,6 +38,26 @@ import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events'
 
 const SEND_EMAIL_AUTH_UNSUPPORTED_MESSAGE = 'Send email verification is not supported by this server.';
 
+// Strictly newer than the version just read, so successive writes never
+// share an updated_at and exact-match CAS cannot pass on a same-ms race.
+function nextUpdatedAtAfter(expectedUpdatedAt: string): string {
+  const parsed = Date.parse(expectedUpdatedAt);
+  return new Date(Math.max(Date.now(), Number.isFinite(parsed) ? parsed + 1 : 0)).toISOString();
+}
+
+// A failed CAS means the row changed (409, retry on fresh state) or was
+// permanently deleted (404) after this handler read it.
+async function sendCasFailureResponse(
+  storage: StorageService,
+  sendId: string,
+  userId: string
+): Promise<Response> {
+  const current = await storage.getSendForUser(sendId, userId);
+  return current
+    ? errorResponse('The Send was changed by another request. Resync and try again.', 409)
+    : errorResponse('Send not found', 404);
+}
+
 async function writeSendAudit(
   storage: StorageService,
   request: Request,
@@ -512,6 +532,7 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   if (!send || send.userId !== userId) {
     return errorResponse('Send not found', 404);
   }
+  const expectedUpdatedAt = send.updatedAt;
 
   let body: unknown;
   try {
@@ -650,9 +671,9 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
     return errorResponse('Password is required for password auth', 400);
   }
 
-  send.updatedAt = new Date().toISOString();
-  if (!(await storage.saveSend(send, { mustExist: true }))) {
-    return errorResponse('Send not found', 404);
+  send.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);
+  if (!(await storage.saveSend(send, { mustExist: true, expectedUpdatedAt }))) {
+    return sendCasFailureResponse(storage, sendId, userId);
   }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
@@ -734,10 +755,11 @@ export async function handleRemoveSendPassword(request: Request, env: Env, userI
     return errorResponse('Send not found', 404);
   }
 
+  const expectedUpdatedAt = send.updatedAt;
   await setSendPassword(send, null);
-  send.updatedAt = new Date().toISOString();
-  if (!(await storage.saveSend(send, { mustExist: true }))) {
-    return errorResponse('Send not found', 404);
+  send.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);
+  if (!(await storage.saveSend(send, { mustExist: true, expectedUpdatedAt }))) {
+    return sendCasFailureResponse(storage, sendId, userId);
   }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
@@ -757,11 +779,12 @@ export async function handleRemoveSendAuth(request: Request, env: Env, userId: s
     return errorResponse('Send not found', 404);
   }
 
+  const expectedUpdatedAt = send.updatedAt;
   send.authType = SendAuthType.None;
   send.emails = null;
-  send.updatedAt = new Date().toISOString();
-  if (!(await storage.saveSend(send, { mustExist: true }))) {
-    return errorResponse('Send not found', 404);
+  send.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);
+  if (!(await storage.saveSend(send, { mustExist: true, expectedUpdatedAt }))) {
+    return sendCasFailureResponse(storage, sendId, userId);
   }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);

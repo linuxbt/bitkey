@@ -69,9 +69,10 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
   const itemsRaw = Array.isArray(parsed.items) ? parsed.items : [];
   const folders: Array<{ name: string }> = [];
   const folderIndexById = new Map<string, number>();
+  let skippedCount = 0;
   for (const folder of foldersRaw) {
     const name = txt(folder?.name);
-    if (!name) continue;
+    if (!name) { skippedCount += 1; continue; }
     const idx = folders.length;
     folders.push({ name });
     const id = txt(folder?.id);
@@ -138,7 +139,7 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
     }
   }
 
-  return { ciphers, folders, folderRelationships };
+  return { ciphers, folders, folderRelationships, skippedCount };
 }
 
 export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput): CiphersImportPayload {
@@ -149,6 +150,9 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
   }
 
   const folders = foldersRaw.map((f) => ({ name: String(f?.name ?? '') }));
+  // Unnamed folders cannot be recreated on import; count them so the
+  // summary warns instead of silently dropping them.
+  const skippedCount = folders.filter((f) => !txt(f.name)).length;
   const folderIndexByLegacyId = new Map<string, number>();
   for (let i = 0; i < foldersRaw.length; i++) {
     const folderId = txt(foldersRaw[i]?.id);
@@ -162,5 +166,5 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
     const folderIndex = folderIndexByLegacyId.get(folderId);
     if (folderIndex !== undefined) folderRelationships.push({ key: i, value: folderIndex });
   }
-  return { ciphers, folders, folderRelationships };
+  return { ciphers, folders, folderRelationships, skippedCount };
 }

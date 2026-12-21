@@ -131,24 +131,28 @@ export async function saveCipher(
   db: D1Database,
   safeBind: SafeBind,
   cipher: Cipher,
-  options: { mustExist?: boolean } = {}
+  options: { mustExist?: boolean; expectedUpdatedAt?: string } = {}
 ): Promise<boolean> {
   const folderId = normalizeOptionalId(cipher.folderId);
   const data = buildCipherData(cipher, folderId);
   assertCipherTotalSize(cipher, data);
   if (options.mustExist) {
-    // Update-only path for read-modify-write handlers: if the row was
-    // permanently deleted after the handler read it, this must not
-    // resurrect it via INSERT. The updated_at guard also stops a stale
-    // snapshot from overwriting a newer write (e.g. a soft delete).
+    // Update-only CAS for read-modify-write handlers. The guard must bind
+    // the updated_at the handler READ, not the new timestamp it is about
+    // to write: `updated_at <= newUpdatedAt` is always true for a stale
+    // snapshot, so a late partial update could roll back a just-rotated
+    // password or resurrect a soft-deleted cipher. Exact-match CAS makes
+    // any intervening write (or permanent delete) fail instead. Fail
+    // closed when the caller did not supply the version it read.
+    if (!options.expectedUpdatedAt) return false;
     const result = await safeBind(
       db.prepare(
         'UPDATE ciphers SET type=?, folder_id=?, name=?, notes=?, favorite=?, data=?, reprompt=?, key=?, updated_at=?, archived_at=?, deleted_at=? ' +
-        'WHERE id=? AND user_id=? AND updated_at<=?'
+        'WHERE id=? AND user_id=? AND updated_at=?'
       ),
       Number(cipher.type) || 1, folderId, cipher.name, cipher.notes, cipher.favorite ? 1 : 0,
       data, cipher.reprompt ?? 0, cipher.key, cipher.updatedAt,
-      cipher.archivedAt ?? null, cipher.deletedAt, cipher.id, cipher.userId, cipher.updatedAt
+      cipher.archivedAt ?? null, cipher.deletedAt, cipher.id, cipher.userId, options.expectedUpdatedAt
     ).run();
     return result.meta.changes === 1;
   }
@@ -209,6 +213,10 @@ export async function deleteCipher(db: D1Database, id: string, userId: string): 
   await db.prepare('DELETE FROM ciphers WHERE id = ? AND user_id = ?').bind(id, userId).run();
 }
 
+// Bulk/targeted cipher writes below stamp updated_at with
+// MAX(now, updated_at + 1ms): every intervening write must strictly
+// advance the CAS version, or a stale snapshot read at that version
+// could still pass exact-match CAS and roll the bulk change back.
 export async function bulkSoftDeleteCiphers(
   db: D1Database,
   sqlChunkSize: SqlChunkSize,
@@ -229,7 +237,7 @@ export async function bulkSoftDeleteCiphers(
     await db
       .prepare(
         `UPDATE ciphers
-         SET deleted_at = ?, updated_at = ?,
+         SET deleted_at = ?, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
              data = json_remove(data, '$.deletedAt', '$.deletedDate', '$.updatedAt', '$.revisionDate')
          WHERE user_id = ? AND id IN (${placeholders})`
       )
@@ -260,7 +268,7 @@ export async function bulkRestoreCiphers(
     await db
       .prepare(
         `UPDATE ciphers
-         SET deleted_at = NULL, updated_at = ?,
+         SET deleted_at = NULL, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
              data = json_remove(data, '$.deletedAt', '$.deletedDate', '$.updatedAt', '$.revisionDate')
          WHERE user_id = ? AND id IN (${placeholders})`
       )
@@ -376,7 +384,7 @@ export async function bulkMoveCiphers(
     await db
       .prepare(
         `UPDATE ciphers
-         SET folder_id = ?, updated_at = ?,
+         SET folder_id = ?, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
              data = json_remove(data, '$.folderId', '$.folder_id', '$.updatedAt', '$.revisionDate')
          WHERE user_id = ? AND id IN (${placeholders})`
       )
@@ -407,7 +415,7 @@ export async function bulkArchiveCiphers(
     await db
       .prepare(
         `UPDATE ciphers
-         SET archived_at = ?, updated_at = ?,
+         SET archived_at = ?, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
              data = json_remove(data, '$.archivedAt', '$.archivedDate', '$.updatedAt', '$.revisionDate')
          WHERE user_id = ? AND id IN (${placeholders})
            AND deleted_at IS NULL
@@ -441,7 +449,7 @@ export async function bulkUnarchiveCiphers(
     await db
       .prepare(
         `UPDATE ciphers
-         SET archived_at = NULL, updated_at = ?,
+         SET archived_at = NULL, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
              data = json_remove(data, '$.archivedAt', '$.archivedDate', '$.updatedAt', '$.revisionDate')
          WHERE user_id = ? AND id IN (${placeholders})`
       )

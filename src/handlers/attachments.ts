@@ -6,6 +6,7 @@ import { jsonResponse, errorResponse } from '../utils/response';
 import { buildDirectUploadUrl, getSafeJwtSecret, parseDirectUploadPayload } from '../utils/direct-upload';
 import { generateUUID } from '../utils/uuid';
 import { sanitizeDownloadContentType } from '../utils/content-type';
+import { contentDispositionAttachment } from '../utils/content-disposition';
 import {
   createAttachmentUploadToken,
   createFileDownloadToken,
@@ -56,14 +57,6 @@ function notifyCipherUpdateForRequest(
       : null,
     contextId: readActingDeviceIdentifier(request),
   });
-}
-
-function contentDispositionAttachment(fileName: string | null | undefined): string {
-  const fallback = 'attachment';
-  const value = String(fileName || fallback)
-    .replace(/[\r\n"]/g, '_')
-    .trim() || fallback;
-  return `attachment; filename="${value}"`;
 }
 
 async function writeAttachmentAudit(
@@ -377,6 +370,7 @@ export async function handleUpdateAttachmentMetadata(
   if (!attachment || attachment.cipherId !== cipherId) {
     return errorResponse('Attachment not found', 404);
   }
+  const expected = { fileName: attachment.fileName, sizeName: attachment.sizeName, key: attachment.key };
 
   let body: { fileName?: string | null; key?: string | null };
   try {
@@ -399,8 +393,11 @@ export async function handleUpdateAttachmentMetadata(
     attachment.key = key || null;
   }
 
-  if (!(await storage.saveAttachment(attachment, { mustExist: true, userId }))) {
-    return errorResponse('Attachment not found', 404);
+  if (!(await storage.saveAttachment(attachment, { mustExist: true, userId, expected }))) {
+    const current = await storage.getAttachmentForUser(attachmentId, userId);
+    return current && current.cipherId === cipherId
+      ? errorResponse('The attachment was changed by another request. Resync and try again.', 409)
+      : errorResponse('Attachment not found', 404);
   }
   const revisionInfo = await storage.updateCipherRevisionDate(cipherId);
   if (revisionInfo) {

@@ -63,19 +63,19 @@ test('mustExist saves do not resurrect permanently deleted cipher/send/attachmen
   const f = await fixture(ctx);
   assert.equal(await saveCipher(f.db, f.safeBind, cipher()), true);
   await deleteCipher(f.db, 'cipher-1', 'owner');
-  assert.equal(await saveCipher(f.db, f.safeBind, cipher({ updatedAt: '2026-01-02T00:00:00.000Z' }), { mustExist: true }), false);
+  assert.equal(await saveCipher(f.db, f.safeBind, cipher({ updatedAt: '2026-01-02T00:00:00.000Z' }), { mustExist: true, expectedUpdatedAt: '2026-01-01T00:00:00.000Z' }), false);
   assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS n FROM ciphers').get().n, 0);
 
   assert.equal(await saveSend(f.db, f.safeBind, send()), true);
   await deleteSend(f.db, 'send-1', 'owner');
-  assert.equal(await saveSend(f.db, f.safeBind, send({ updatedAt: '2026-01-02T00:00:00.000Z' }), { mustExist: true }), false);
+  assert.equal(await saveSend(f.db, f.safeBind, send({ updatedAt: '2026-01-02T00:00:00.000Z' }), { mustExist: true, expectedUpdatedAt: '2026-01-01T00:00:00.000Z' }), false);
   assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS n FROM sends').get().n, 0);
 
   await saveCipher(f.db, f.safeBind, cipher());
   const attachment: Attachment = { id: 'att-1', cipherId: 'cipher-1', fileName: 'enc', size: 3, sizeName: '3 B', key: 'k' };
   assert.equal(await saveAttachment(f.db, f.safeBind, attachment), true);
   await deleteAttachment(f.db, 'att-1');
-  assert.equal(await saveAttachment(f.db, f.safeBind, attachment, { mustExist: true, userId: 'owner' }), false);
+  assert.equal(await saveAttachment(f.db, f.safeBind, attachment, { mustExist: true, userId: 'owner', expected: { fileName: 'enc', sizeName: '3 B', key: 'k' } }), false);
   assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS n FROM attachments').get().n, 0);
 });
 
@@ -84,8 +84,10 @@ test('stale full-row saves cannot reset Send access_count or overwrite newer cip
   await saveSend(f.db, f.safeBind, send());
   assert.equal(await incrementSendAccessCount(f.db, 'send-1'), true);
   assert.equal(await incrementSendAccessCount(f.db, 'send-1'), true);
-  // Stale snapshot with accessCount 0 and a later updatedAt (owner edit race).
-  assert.equal(await saveSend(f.db, f.safeBind, send({ accessCount: 0, updatedAt: '2999-01-01T00:00:00.000Z' }), { mustExist: true }), true);
+  // Snapshot with accessCount 0 on the current version (owner edit race):
+  // CAS passes, but access_count only ever moves forward.
+  const currentUpdatedAt = f.sqlite.prepare("SELECT updated_at FROM sends WHERE id='send-1'").get().updated_at;
+  assert.equal(await saveSend(f.db, f.safeBind, send({ accessCount: 0, updatedAt: '2999-01-01T00:00:00.000Z' }), { mustExist: true, expectedUpdatedAt: currentUpdatedAt }), true);
   assert.equal(f.sqlite.prepare("SELECT access_count FROM sends WHERE id='send-1'").get().access_count, 2);
   assert.equal(await incrementSendAccessCount(f.db, 'send-1'), false);
 

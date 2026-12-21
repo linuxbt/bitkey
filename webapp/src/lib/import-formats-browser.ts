@@ -1,5 +1,5 @@
 import type { CiphersImportPayload } from '@/lib/api/vault';
-import { addFolder, cardBrand, makeLoginCipher, nameFromUrl, normalizeUri, parseCsv, parseSerializedUris, processKvp, txt, val } from '@/lib/import-format-shared';
+import { addFolder, cardBrand, makeLoginCipher, nameFromUrl, normalizeUri, parseCsv, parseSerializedUris, isSecretFieldName, processKvp, secretVal, skipImportItem, txt, val } from '@/lib/import-format-shared';
 
 type BitwardenCsvFieldLine = {
   key: string;
@@ -48,20 +48,21 @@ const NODEWARDEN_CSV_OBJECT_FIELDS: Record<'card' | 'identity' | 'sshKey', reado
 function parseBitwardenCsvFieldLines(rawFields: unknown): BitwardenCsvFieldLine[] {
   return String(rawFields || '')
     .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
+    .filter((line) => line.length > 0)
     .reduce<BitwardenCsvFieldLine[]>((acc, line) => {
       const delim = line.lastIndexOf(': ');
       if (delim < 0) {
-        // Continuation line — append to the previous entry's value.
+        // Continuation line — append to the previous entry's value verbatim
+        // (multiline secrets such as SSH keys keep their exact whitespace).
         if (acc.length > 0) {
           acc[acc.length - 1].value += '\n' + line;
         }
         return acc;
       }
-      // New key-value line.
+      // New key-value line. The value is kept verbatim: whitespace may be
+      // part of a password/secret custom field. Non-secret consumers trim.
       const key = txt(line.slice(0, delim));
-      const value = txt(line.slice(delim + 2));
+      const value = line.slice(delim + 2);
       if (key && value) {
         acc.push({ key, value });
       }
@@ -80,7 +81,7 @@ function getNodeWardenCsvType(lines: BitwardenCsvFieldLine[]): number | null {
 
 function applyBitwardenCustomFields(cipher: Record<string, unknown>, lines: BitwardenCsvFieldLine[]): void {
   for (const line of lines) {
-    processKvp(cipher, line.key, line.value, false);
+    processKvp(cipher, line.key, line.value, isSecretFieldName(line.key));
   }
 }
 
@@ -119,7 +120,7 @@ export function parseChromeCsv(textRaw: string): CiphersImportPayload {
     cipher.name = val(row.name, m?.[1] || '--');
     const login = cipher.login as Record<string, unknown>;
     login.username = val(row.username);
-    login.password = val(row.password);
+    login.password = secretVal(row.password);
     login.uris = uri ? [{ uri, match: null }] : null;
     cipher.notes = val(row.note);
     result.ciphers.push(cipher);
@@ -128,8 +129,10 @@ export function parseChromeCsv(textRaw: string): CiphersImportPayload {
 }
 
 export function parseFirefoxCsv(textRaw: string): CiphersImportPayload {
-  const rows = parseCsv(textRaw).filter((r) => txt(r.url) !== 'chrome://FirefoxAccounts');
+  const allRows = parseCsv(textRaw);
+  const rows = allRows.filter((r) => txt(r.url) !== 'chrome://FirefoxAccounts');
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
+  result.skippedCount = allRows.length - rows.length;
   for (const row of rows) {
     const cipher = makeLoginCipher();
     const raw = val(row.url, val(row.hostname, '') || '') || '';
@@ -141,7 +144,7 @@ export function parseFirefoxCsv(textRaw: string): CiphersImportPayload {
     cipher.name = val(name, '--');
     const login = cipher.login as Record<string, unknown>;
     login.username = val(row.username);
-    login.password = val(row.password);
+    login.password = secretVal(row.password);
     const uri = normalizeUri(raw);
     login.uris = uri ? [{ uri, match: null }] : null;
     result.ciphers.push(cipher);
@@ -157,7 +160,7 @@ export function parseSafariCsv(textRaw: string): CiphersImportPayload {
     cipher.name = val(row.Title, '--');
     const login = cipher.login as Record<string, unknown>;
     login.username = val(row.Username);
-    login.password = val(row.Password);
+    login.password = secretVal(row.Password);
     const uri = normalizeUri(row.Url || row.URL || '');
     login.uris = uri ? [{ uri, match: null }] : null;
     login.totp = val(row.OTPAuth);
@@ -226,7 +229,7 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
     applyBitwardenCustomFields(cipher, fieldLines);
     const login = cipher.login as Record<string, unknown>;
     login.username = val(row.login_username, val(row.username));
-    login.password = val(row.login_password, val(row.password));
+    login.password = secretVal(row.login_password, secretVal(row.password));
     login.totp = val(row.login_totp, val(row.totp));
     const uris = parseSerializedUris(row.login_uri || row.uri || '');
     login.uris = uris.length ? uris.map((uri) => ({ uri, match: null })) : null;
@@ -244,7 +247,7 @@ export function parseAviraCsv(textRaw: string): CiphersImportPayload {
     cipher.name = val(row.name, val(nameFromUrl(row.website), '--'));
     const login = cipher.login as Record<string, unknown>;
     login.uris = normalizeUri(row.website || '') ? [{ uri: normalizeUri(row.website || ''), match: null }] : null;
-    login.password = val(row.password);
+    login.password = secretVal(row.password);
     if (!txt(row.username) && txt(row.secondary_username)) {
       login.username = val(row.secondary_username);
     } else {
@@ -264,7 +267,7 @@ export function parseAvastCsv(textRaw: string): CiphersImportPayload {
     cipher.name = val(row.name, '--');
     const login = cipher.login as Record<string, unknown>;
     login.uris = normalizeUri(row.web || '') ? [{ uri: normalizeUri(row.web || ''), match: null }] : null;
-    login.password = val(row.password);
+    login.password = secretVal(row.password);
     login.username = val(row.login);
     result.ciphers.push(cipher);
   }
@@ -281,7 +284,7 @@ export function parseAvastJson(textRaw: string): CiphersImportPayload {
     const login = cipher.login as Record<string, unknown>;
     const uri = normalizeUri(value?.url || '');
     login.uris = uri ? [{ uri, match: null }] : null;
-    login.password = val(value?.pwd);
+    login.password = secretVal(value?.pwd);
     login.username = val(value?.loginName);
     result.ciphers.push(cipher);
   }

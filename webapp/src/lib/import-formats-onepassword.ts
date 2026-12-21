@@ -12,6 +12,8 @@ import {
   parseCsv,
   parseEpochMaybe,
   processKvp,
+  secretVal,
+  skipImportItem,
   setLoginUris,
   txt,
   val,
@@ -57,7 +59,7 @@ function isOnePasswordPasswordField(property: string): boolean {
 
 function readOnePasswordFieldValue(rawValue: unknown): { value: string; kind: string; raw: unknown } {
   if (!rawValue || typeof rawValue !== 'object' || Array.isArray(rawValue)) {
-    return { value: txt(rawValue), kind: '', raw: rawValue };
+    return { value: typeof rawValue === 'string' ? rawValue : txt(rawValue), kind: '', raw: rawValue };
   }
 
   const obj = rawValue as Record<string, unknown>;
@@ -73,7 +75,7 @@ function readOnePasswordFieldValue(rawValue: unknown): { value: string; kind: st
     return { value: txt((raw as Record<string, unknown>).email_address), kind, raw };
   }
   if (kind === 'address' || kind === 'sshKey') return { value: '', kind, raw };
-  return { value: txt(raw), kind, raw };
+  return { value: typeof raw === 'string' ? raw : txt(raw), kind, raw };
 }
 
 export function parseOnePasswordCsv(textRaw: string, isMac: boolean): CiphersImportPayload {
@@ -82,7 +84,7 @@ export function parseOnePasswordCsv(textRaw: string, isMac: boolean): CiphersImp
   const ignored = new Set(['ainfo', 'autosubmit', 'notesplain', 'ps', 'scope', 'tags', 'title', 'uuid', 'notes', 'type']);
   for (const row of rows) {
     const title = txt(row.title || row.Title);
-    if (!title) continue;
+    if (!title) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = title || '--';
     cipher.notes = `${txt(row.notesPlain)}\n${txt(row.notes)}`.trim() || null;
@@ -124,8 +126,9 @@ export function parseOnePasswordCsv(textRaw: string, isMac: boolean): CiphersImp
 
     let altUsername: string | null = null;
     for (const property of Object.keys(row)) {
-      const rawVal = txt(row[property]);
-      if (!rawVal) continue;
+      const exactVal = row[property] ?? '';
+      const rawVal = txt(exactVal);
+      if (!exactVal) continue;
       const lower = property.toLowerCase();
 
       if (Number(cipher.type) === 1) {
@@ -134,8 +137,8 @@ export function parseOnePasswordCsv(textRaw: string, isMac: boolean): CiphersImp
           login.username = rawVal;
           continue;
         }
-        if (!txt(login.password) && isOnePasswordPasswordField(lower)) {
-          login.password = rawVal;
+        if (isOnePasswordPasswordField(lower)) {
+          if (!login.password) login.password = secretVal(exactVal);
           continue;
         }
         if (isOnePasswordUriField(lower)) {
@@ -206,7 +209,7 @@ export function parseOnePasswordCsv(textRaw: string, isMac: boolean): CiphersImp
           processKvp(cipher, `1Password ${property}`, readable || rawVal, false);
         } else {
           const hidden = lower.includes('password') || lower.includes('key') || lower.includes('secret');
-          processKvp(cipher, property, rawVal, hidden);
+          processKvp(cipher, property, exactVal, hidden);
         }
       }
     }
@@ -228,11 +231,12 @@ function parseOnePasswordFieldsIntoCipher(
 ): void {
   for (const field of fields || []) {
     const raw = field?.[valueKey];
-    if (raw === null || raw === undefined || txt(raw) === '') continue;
+    if (raw === null || raw === undefined || raw === '') continue;
     const designation = txt(field?.[designationKey]).toLowerCase();
     const k = txt(field?.k).toLowerCase();
     const fieldName = txt(field?.[nameKey] ?? field?.t ?? field?.title) || 'no_name';
     let value = txt(raw);
+    const exactValue = typeof raw === 'string' ? raw : value;
     if (k === 'date') {
       const asDate = parseEpochMaybe(raw);
       value = asDate ? new Date(asDate).toUTCString() : value;
@@ -243,8 +247,8 @@ function parseOnePasswordFieldsIntoCipher(
         login.username = value;
         continue;
       }
-      if (!txt(login.password) && designation === 'password') {
-        login.password = value;
+      if (designation === 'password') {
+        if (!login.password) login.password = secretVal(exactValue);
         continue;
       }
       if (!txt(login.totp) && (designation.startsWith('totp_') || isTotpFieldName(designation) || isTotpFieldName(fieldName))) {
@@ -313,13 +317,13 @@ function parseOnePasswordFieldsIntoCipher(
         continue;
       }
     }
-    processKvp(cipher, fieldName, value, k === 'concealed');
+    processKvp(cipher, fieldName, exactValue, k === 'concealed');
   }
 }
 
 function parseOnePasswordPasswordHistory(cipher: Record<string, unknown>, history: any[]): void {
   const parsed = (history || [])
-    .map((h) => ({ password: val(h?.value), lastUsedDate: parseEpochMaybe(h?.time) }))
+    .map((h) => ({ password: secretVal(h?.value), lastUsedDate: parseEpochMaybe(h?.time) }))
     .filter((x) => !!x.password && !!x.lastUsedDate)
     .sort((a, b) => String(b.lastUsedDate).localeCompare(String(a.lastUsedDate)))
     .slice(0, 5);
@@ -336,9 +340,10 @@ export function parseOnePassword1Pif(textRaw: string): CiphersImportPayload {
     try {
       item = JSON.parse(trimmed);
     } catch {
+      skipImportItem(result);
       continue;
     }
-    if (item?.trashed === true) continue;
+    if (item?.trashed === true) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(item?.title || item?.overview?.title, '--');
     cipher.favorite = !!item?.openContents?.faveIndex;
@@ -378,7 +383,7 @@ export function parseOnePassword1Pif(textRaw: string): CiphersImportPayload {
     }
     if (Number(cipher.type) === 1) {
       setLoginUris(cipher.login as Record<string, unknown>, uris);
-      (cipher.login as Record<string, unknown>).password = val(details?.password);
+      (cipher.login as Record<string, unknown>).password = secretVal(details?.password);
     }
     cipher.notes = val(details?.notesPlain);
     parseOnePasswordPasswordHistory(cipher, details?.passwordHistory || []);
@@ -400,7 +405,7 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
     for (const vault of account?.vaults || []) {
       const vaultName = txt(vault?.attrs?.name);
       for (const item of vault?.items || []) {
-        if (txt(item?.state) === 'archived') continue;
+        if (txt(item?.state) === 'archived') { skipImportItem(result); continue; }
         const cipher = makeLoginCipher();
         const categoryType = onePasswordCategoryType(item?.categoryUuid);
         if (categoryType === 2) {
@@ -456,14 +461,15 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
             if (fallbackUrl) urls.push(fallbackUrl);
           }
           setLoginUris(cipher.login as Record<string, unknown>, urls);
-          if (txt(item?.categoryUuid) === '005' && !txt((cipher.login as Record<string, unknown>).password)) {
-            (cipher.login as Record<string, unknown>).password = val(item?.details?.password);
+          if (txt(item?.categoryUuid) === '005' && !(cipher.login as Record<string, unknown>).password) {
+            (cipher.login as Record<string, unknown>).password = secretVal(item?.details?.password);
           }
         }
 
         for (const loginField of item?.details?.loginFields || []) {
-          const lv = txt(loginField?.value);
-          if (!lv) continue;
+          const exactLv = typeof loginField?.value === 'string' ? loginField.value : txt(loginField?.value);
+          const lv = txt(exactLv);
+          if (!exactLv) continue;
           const designation = txt(loginField?.designation).toLowerCase();
           const fieldName = txt(loginField?.name);
           const fieldLabel = onePasswordCsvFieldLabel(fieldName || designation);
@@ -475,7 +481,7 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
               continue;
             }
             if (designation === 'password' || isOnePasswordPasswordField(fieldLabel)) {
-              login.password = lv;
+              if (!login.password) login.password = secretVal(exactLv);
               continue;
             }
             if (designation.includes('totp') || isTotpFieldName(fieldName) || isTotpFieldName(fieldType)) {
@@ -483,7 +489,7 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
               continue;
             }
           }
-          processKvp(cipher, fieldName || designation || 'field', lv, fieldType === 'P');
+          processKvp(cipher, fieldName || designation || 'field', exactLv, fieldType === 'P');
         }
 
         for (const section of item?.details?.sections || []) {
@@ -579,12 +585,12 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
                 login.username = fieldValue;
                 continue;
               }
-              if ((fieldId === 'password' || onePasswordCsvFieldLabel(fieldTitleLocal) === 'password') && !txt(login.password)) {
-                login.password = fieldValue;
+              if (fieldId === 'password' || onePasswordCsvFieldLabel(fieldTitleLocal) === 'password') {
+                if (!login.password) login.password = secretVal(fieldValue);
                 continue;
               }
-              if (txt(item?.categoryUuid) === '112' && onePasswordCsvFieldLabel(fieldTitleLocal) === 'credential' && !txt(login.password)) {
-                login.password = fieldValue;
+              if (txt(item?.categoryUuid) === '112' && onePasswordCsvFieldLabel(fieldTitleLocal) === 'credential') {
+                if (!login.password) login.password = secretVal(fieldValue);
                 continue;
               }
               if (txt(item?.categoryUuid) === '112' && onePasswordCsvFieldLabel(fieldTitleLocal) === 'hostname') {

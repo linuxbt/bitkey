@@ -9,6 +9,8 @@ import {
   parseCsv,
   parseCsvRows,
   processKvp,
+  secretVal,
+  skipImportItem,
   txt,
   val,
 } from '@/lib/import-format-shared';
@@ -21,7 +23,7 @@ export function parseArcCsv(textRaw: string): CiphersImportPayload {
     cipher.name = val(nameFromUrl(row.url), '--');
     const login = cipher.login as Record<string, unknown>;
     login.username = val(row.username);
-    login.password = val(row.password);
+    login.password = secretVal(row.password);
     const uri = normalizeUri(row.url || '');
     login.uris = uri ? [{ uri, match: null }] : null;
     cipher.notes = val(row.note);
@@ -34,23 +36,27 @@ export function parseAscendoCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsvRows(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
-    if (row.length < 2) continue;
+    if (row.length < 2) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(row[0], '--');
     cipher.notes = val(row[row.length - 1]);
     if (row.length > 2 && row.length % 2 === 0) {
       for (let i = 0; i < row.length - 2; i += 2) {
         const field = txt(row[i + 1]);
-        const fieldValue = txt(row[i + 2]);
-        if (!field || !fieldValue) continue;
+        const rawFieldValue = row[i + 2] ?? '';
+        const fieldValue = txt(rawFieldValue);
+        if (!field || !rawFieldValue) continue;
         const low = field.toLowerCase();
         const login = cipher.login as Record<string, unknown>;
-        if (!txt(login.password) && ['password', 'pass', 'passwd'].includes(low)) login.password = fieldValue;
+        if (['password', 'pass', 'passwd'].includes(low)) {
+          if (!login.password) login.password = secretVal(rawFieldValue);
+        }
+        else if (!fieldValue) continue;
         else if (!txt(login.username) && ['username', 'user', 'email', 'login', 'id'].includes(low)) login.username = fieldValue;
         else if ((!Array.isArray(login.uris) || !login.uris.length) && ['url', 'uri', 'website', 'web site', 'host', 'hostname'].includes(low)) {
           const uri = normalizeUri(fieldValue);
           login.uris = uri ? [{ uri, match: null }] : null;
-        } else processKvp(cipher, field, fieldValue, false);
+        } else processKvp(cipher, field, rawFieldValue, false);
       }
     }
     convertToNoteIfNeeded(cipher);
@@ -72,7 +78,7 @@ export function parseBlackberryCsv(textRaw: string): CiphersImportPayload {
       const login = cipher.login as Record<string, unknown>;
       const uri = normalizeUri(row.url || '');
       login.uris = uri ? [{ uri, match: null }] : null;
-      login.password = val(row.password);
+      login.password = secretVal(row.password);
       login.username = val(row.username);
     }
     convertToNoteIfNeeded(cipher);
@@ -91,7 +97,7 @@ export function parseBlurCsv(textRaw: string): CiphersImportPayload {
     const login = cipher.login as Record<string, unknown>;
     const uri = normalizeUri(row.domain || '');
     login.uris = uri ? [{ uri, match: null }] : null;
-    login.password = val(row.password);
+    login.password = secretVal(row.password);
     if (!txt(row.email) && txt(row.username)) login.username = val(row.username);
     else {
       login.username = val(row.email);
@@ -111,7 +117,7 @@ export function parseButtercupCsv(textRaw: string): CiphersImportPayload {
     cipher.name = val(row.title, '--');
     const login = cipher.login as Record<string, unknown>;
     login.username = val(row.username);
-    login.password = val(row.password);
+    login.password = secretVal(row.password);
     const uri = normalizeUri(row.URL || row.url || row.Url || '');
     login.uris = uri ? [{ uri, match: null }] : null;
     cipher.notes = val(row.note || row.Note || row.notes || row.Notes);
@@ -136,7 +142,7 @@ export function parseCodebookCsv(textRaw: string): CiphersImportPayload {
     cipher.notes = val(row.Note);
     const login = cipher.login as Record<string, unknown>;
     login.username = val(row.Username, val(row.Email));
-    login.password = val(row.Password);
+    login.password = secretVal(row.Password);
     login.totp = val(row.TOTP);
     const uri = normalizeUri(row.Website || '');
     login.uris = uri ? [{ uri, match: null }] : null;
@@ -165,7 +171,7 @@ export function parseEncryptrCsv(textRaw: string): CiphersImportPayload {
     if (type === 'Password') {
       const login = cipher.login as Record<string, unknown>;
       login.username = val(row.Username);
-      login.password = val(row.Password);
+      login.password = secretVal(row.Password);
       const uri = normalizeUri(row['Site URL'] || '');
       login.uris = uri ? [{ uri, match: null }] : null;
     } else if (type === 'Credit Card') {
@@ -200,13 +206,13 @@ export function parseKeePassXCsv(textRaw: string): CiphersImportPayload {
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   const standardColumns = new Set(['Group', 'Title', 'Username', 'Password', 'URL', 'Notes', 'TOTP']);
   for (const row of rows) {
-    if (!txt(row.Title)) continue;
+    if (!txt(row.Title)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.notes = val(row.Notes);
     cipher.name = val(row.Title, '--');
     const login = cipher.login as Record<string, unknown>;
     login.username = val(row.Username);
-    login.password = val(row.Password);
+    login.password = secretVal(row.Password);
     login.totp = val(row.TOTP);
     const uri = normalizeUri(row.URL || '');
     login.uris = uri ? [{ uri, match: null }] : null;
@@ -224,13 +230,13 @@ export function parseKeePassCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
-    if (!txt(row.Account)) continue;
+    if (!txt(row.Account)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(row.Account, '--');
     cipher.notes = val(row.Comments);
     const login = cipher.login as Record<string, unknown>;
     login.username = val(row['Login Name']);
-    login.password = val(row.Password);
+    login.password = secretVal(row.Password);
     const uri = normalizeUri(row['Web Site'] || '');
     login.uris = uri ? [{ uri, match: null }] : null;
     result.ciphers.push(cipher);
@@ -269,7 +275,7 @@ export function parseLastPassCsv(textRaw: string): CiphersImportPayload {
     cipher.notes = val(row.extra);
     const login = cipher.login as Record<string, unknown>;
     login.username = val(row.username);
-    login.password = val(row.password);
+    login.password = secretVal(row.password);
     login.totp = val(row.totp);
     const uri = normalizeUri(row.url || '');
     login.uris = uri ? [{ uri, match: null }] : null;
@@ -289,7 +295,7 @@ export function parseDashlaneCsv(textRaw: string): CiphersImportPayload {
       cipher.name = val(row.title, '--');
       const login = cipher.login as Record<string, unknown>;
       login.username = val(row.username);
-      login.password = val(row.password);
+      login.password = secretVal(row.password);
       login.totp = val(row.otpUrl || row.otpSecret);
       const uri = normalizeUri(row.url || '');
       login.uris = uri ? [{ uri, match: null }] : null;
@@ -314,7 +320,9 @@ export function parseDashlaneCsv(textRaw: string): CiphersImportPayload {
         passwordHistory: null,
         sshKey: null,
       });
+      continue;
     }
+    skipImportItem(result);
   }
   return result;
 }
@@ -325,13 +333,13 @@ export function parseDashlaneJson(textRaw: string): CiphersImportPayload {
   const auth = data.AUTHENTIFIANT;
   if (Array.isArray(auth)) {
     for (const item of auth) {
-      if (!item || typeof item !== 'object') continue;
+      if (!item || typeof item !== 'object') { skipImportItem(result); continue; }
       const row = item as Record<string, unknown>;
       const cipher = makeLoginCipher();
       cipher.name = val(row.title, '--');
       const login = cipher.login as Record<string, unknown>;
       login.username = val(row.login, val(row.secondaryLogin, val(row.email)));
-      login.password = val(row.password);
+      login.password = secretVal(row.password);
       const uri = normalizeUri(String(row.domain ?? ''));
       login.uris = uri ? [{ uri, match: null }] : null;
       cipher.notes = val(row.note);
@@ -374,12 +382,14 @@ export function parseKeePassXml(textRaw: string): CiphersImportPayload {
       for (const s of qd(entry, 'String')) {
         const key = txt(qd(s, 'Key')[0]?.textContent);
         const valueNode = qd(s, 'Value')[0];
-        const value = txt(valueNode?.textContent);
-        if (!value) continue;
+        const rawValue = valueNode?.textContent ?? '';
+        const value = txt(rawValue);
+        if (!rawValue) continue;
         const login = cipher.login as Record<string, unknown>;
-        if (key === 'Title') cipher.name = value;
+        if (key === 'Password') login.password = secretVal(rawValue);
+        else if (!value) continue;
+        else if (key === 'Title') cipher.name = value;
         else if (key === 'UserName') login.username = value;
-        else if (key === 'Password') login.password = value;
         else if (key === 'URL') {
           const uri = normalizeUri(value);
           login.uris = uri ? [{ uri, match: null }] : null;
@@ -388,7 +398,7 @@ export function parseKeePassXml(textRaw: string): CiphersImportPayload {
         else {
           const hidden = ['True', 'true', '1'].includes(valueNode?.getAttribute('ProtectInMemory') || '')
             || ['True', 'true', '1'].includes(valueNode?.getAttribute('Protected') || '');
-          processKvp(cipher, key, value, hidden);
+          processKvp(cipher, key, rawValue, hidden);
         }
       }
       const idx = result.ciphers.push(cipher) - 1;

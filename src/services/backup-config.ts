@@ -31,7 +31,6 @@ export function isBackupConfigKey(key: string): boolean {
   return key === 'registered' || key === 'audit.logs.settings.v1' || key === BACKUP_SETTINGS_CONFIG_KEY;
 }
 const BACKUP_RUNTIME_CONFIG_KEY = 'backup.runtime.v1';
-export const BACKUP_SCHEDULER_WINDOW_MINUTES = 5;
 export const REDACTED_BACKUP_SECRET = '********';
 const MAX_BACKUP_DESTINATIONS = 24;
 
@@ -1034,10 +1033,10 @@ function getBackupSlotStartsForLocalDay(
  * A schedule slot is consumed by the first attempt at or after its start,
  * whether that attempt succeeds or fails. executeConfiguredBackup records
  * lastAttemptAt before doing any work, so a failing destination is tried
- * once per slot instead of being retried on every scheduler tick inside
- * the due window (each retry re-exporting the whole vault under the
- * runner lease). The next slot is unaffected; a manual run is always
- * available after fixing the destination.
+ * once per slot instead of being retried on every scheduler tick (each
+ * retry re-exporting the whole vault under the runner lease). The next
+ * slot is unaffected; a manual run is always available after fixing the
+ * destination.
  */
 function lastBackupSlotConsumedMs(destination: BackupDestinationRecord): number {
   let consumedMs = Number.NEGATIVE_INFINITY;
@@ -1090,27 +1089,60 @@ export function hasBackupSlotBetween(
   return false;
 }
 
+/**
+ * Catch-up due check: a destination is due whenever the most recent slot
+ * at or before `now` has not been consumed yet, i.e. the last success /
+ * last attempt predates that slot. The due window therefore runs from a
+ * slot's start until the next slot starts, not for a fixed few minutes
+ * after it: a cron tick delayed past the old 5-minute window, or a tick
+ * that found the runner lease held by a long manual backup/restore, no
+ * longer silently drops the slot — the next tick that gets the lease
+ * still runs it, however late. One attempt per slot is preserved by the
+ * consumption record above: the (possibly late) attempt stamps
+ * lastAttemptAt at or after the slot start, so later ticks see the slot
+ * as consumed and do not busy-loop on a failing destination.
+ *
+ * A destination with no recorded attempt/success is due immediately
+ * (its most recent slot is unconsumed), so enabling a schedule runs a
+ * first backup at the next tick instead of waiting for the next slot.
+ */
 export function isBackupDueNow(
   destination: BackupDestinationRecord,
-  now: Date,
-  windowMinutes: number = BACKUP_SCHEDULER_WINDOW_MINUTES
+  now: Date
 ): boolean {
   if (!destination.schedule.enabled) return false;
-  const toleranceMs = Math.max(1, windowMinutes) * 60 * 1000;
-  const lastConsumedMs = lastBackupSlotConsumedMs(destination);
-  const localDateKey = getBackupLocalDateKey(now, destination.schedule.timezone);
-  const slotStarts = getBackupSlotStartsForLocalDay(
-    localDateKey,
-    destination.schedule.timezone,
-    destination.schedule.startTime,
-    destination.schedule.intervalHours
-  );
+  const nowMs = now.getTime();
+  if (!Number.isFinite(nowMs)) return false;
 
-  for (const slotStart of slotStarts) {
-    const slotStartMs = slotStart.getTime();
-    if (now.getTime() < slotStartMs || now.getTime() >= slotStartMs + toleranceMs) continue;
-    if (lastConsumedMs >= slotStartMs) return false;
-    return true;
+  // Slots repeat daily from startTime, so the most recent slot at or
+  // before `now` is either one of today's or yesterday's last one.
+  const todayKey = getBackupLocalDateKey(now, destination.schedule.timezone);
+  const parsedToday = parseLocalDateKey(todayKey);
+  if (!parsedToday) return false;
+  const yesterday = new Date(Date.UTC(parsedToday.year, parsedToday.month - 1, parsedToday.day));
+  yesterday.setUTCDate(yesterday.getUTCDate() - 1);
+  const yesterdayKey = [
+    String(yesterday.getUTCFullYear()).padStart(4, '0'),
+    String(yesterday.getUTCMonth() + 1).padStart(2, '0'),
+    String(yesterday.getUTCDate()).padStart(2, '0'),
+  ].join('-');
+
+  let latestSlotMs = Number.NEGATIVE_INFINITY;
+  for (const localDateKey of [yesterdayKey, todayKey]) {
+    const slotStarts = getBackupSlotStartsForLocalDay(
+      localDateKey,
+      destination.schedule.timezone,
+      destination.schedule.startTime,
+      destination.schedule.intervalHours
+    );
+    for (const slotStart of slotStarts) {
+      const slotStartMs = slotStart.getTime();
+      if (slotStartMs <= nowMs && slotStartMs > latestSlotMs) {
+        latestSlotMs = slotStartMs;
+      }
+    }
   }
-  return false;
+  if (!Number.isFinite(latestSlotMs)) return false;
+
+  return lastBackupSlotConsumedMs(destination) < latestSlotMs;
 }

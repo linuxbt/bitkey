@@ -133,6 +133,10 @@ export interface CiphersImportPayload {
   ciphers: Array<Record<string, unknown>>;
   folders: Array<{ name: string }>;
   folderRelationships: Array<{ key: number; value: number }>;
+  // Client-side only: source entries the import parser skipped (empty,
+  // unsupported, trashed/archived or malformed). Reported in the import
+  // summary as a warning; never sent to the server.
+  skippedCount?: number;
 }
 
 export interface ImportedCipherMapEntry {
@@ -154,10 +158,11 @@ export async function importCiphers(
   if (totalItems > IMPORT_ITEM_LIMIT) {
     throw new Error(`Import exceeds maximum of ${IMPORT_ITEM_LIMIT} items`);
   }
+  const { skippedCount: _skippedCount, ...wirePayload } = payload;
   const resp = await authedFetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    body: JSON.stringify(wirePayload),
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Import failed'));
   if (!returnCipherMap) return null;
@@ -508,7 +513,9 @@ function parseFieldType(v: number | string): 0 | 1 | 2 | 3 {
 
 async function encryptTextValue(value: string, enc: Uint8Array, mac: Uint8Array): Promise<string | null> {
   const s = String(value || '');
-  if (!s.trim()) return null;
+  // Never trim here: whitespace may be part of a password or secret field,
+  // and a spaces-only value is a real value, not an empty one.
+  if (!s) return null;
   return encryptStr(s, enc, mac);
 }
 
@@ -774,7 +781,7 @@ async function buildUpdatedPasswordHistory(
   const passwordChanged = currentPassword !== nextPassword;
   const history = await encryptPasswordHistory(existingHistory, enc, mac);
 
-  if (!passwordChanged || !currentPassword.trim()) {
+  if (!passwordChanged || !currentPassword) {
     return history;
   }
 

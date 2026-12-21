@@ -53,6 +53,7 @@ interface ImportPageProps {
 
 export interface ImportResultSummary {
   totalItems: number;
+  skippedCount: number;
   folderCount: number;
   typeCounts: Array<{ label: string; count: number }>;
   attachmentCount: number;
@@ -130,7 +131,7 @@ export async function decryptPasswordProtectedExport(parsed: BitwardenPasswordPr
   if (typeof validation !== 'string' || typeof parsed.data !== 'string' || !parsed.data.startsWith('2.')) {
     throw new Error(t('txt_import_invalid_password_protected_file'));
   }
-  if (!password.trim()) {
+  if (!password) {
     throw new Error(t('txt_import_file_password_required'));
   }
   try {
@@ -314,7 +315,7 @@ export async function readBitwardenZipPayload(
   file: File,
   passwordRaw: string
 ): Promise<{ jsonText: string; attachments: ImportAttachmentFile[] }> {
-  const password = String(passwordRaw || '').trim();
+  const password = String(passwordRaw || '');
   assertImportZipSize(file.size);
   const reader = new ZipReader(new BlobReader(file), { useWebWorkers: false });
   try {
@@ -389,15 +390,16 @@ export async function readBitwardenZipPayload(
   }
 }
 
-function parseNodeWardenAttachmentArray(raw: unknown): ImportAttachmentFile[] {
-  if (!Array.isArray(raw)) return [];
+function parseNodeWardenAttachmentArray(raw: unknown): { attachments: ImportAttachmentFile[]; skippedCount: number } {
+  if (!Array.isArray(raw)) return { attachments: [], skippedCount: 0 };
   const out: ImportAttachmentFile[] = [];
+  let skippedCount = 0;
   for (const entry of raw) {
-    if (!entry || typeof entry !== 'object') continue;
+    if (!entry || typeof entry !== 'object') { skippedCount += 1; continue; }
     const row = entry as Record<string, unknown>;
     const fileName = String(row.fileName || '').trim() || 'attachment.bin';
     const base64 = String(row.data || '').trim();
-    if (!base64) continue;
+    if (!base64) { skippedCount += 1; continue; }
     try {
       const bytes = base64ToBytes(base64);
       const sourceCipherId = String(row.cipherId || '').trim() || null;
@@ -409,10 +411,19 @@ function parseNodeWardenAttachmentArray(raw: unknown): ImportAttachmentFile[] {
         bytes,
       });
     } catch {
-      // skip malformed attachment row
+      skippedCount += 1;
     }
   }
-  return out;
+  return { attachments: out, skippedCount };
+}
+
+// A file that yields zero items (wrong format selected, empty export, or
+// every entry skipped) must fail loudly instead of reporting a successful
+// import of nothing.
+function assertImportPayloadNotEmpty(payload: CiphersImportPayload): void {
+  if (!payload.ciphers.length) {
+    throw new Error(t('txt_import_no_items_found', { count: String(payload.skippedCount || 0) }));
+  }
 }
 
 export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys, onNotify, folders, onExport }: ImportPageProps) {
@@ -444,7 +455,11 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
   const commonSources = IMPORT_SOURCES.filter((item) => commonSourceSet.has(item.id as ImportSourceId));
   const otherSources = IMPORT_SOURCES.filter((item) => !commonSourceSet.has(item.id as ImportSourceId));
 
-  async function runBitwardenJsonImport(parsed: unknown, attachments: ImportAttachmentFile[] = []): Promise<ImportResultSummary> {
+  async function runBitwardenJsonImport(
+    parsed: unknown,
+    attachments: ImportAttachmentFile[] = [],
+    extraSkippedCount = 0
+  ): Promise<ImportResultSummary> {
     if (isRecord(parsed) && parsed.encrypted === true) {
       const accountEncrypted = parsed as BitwardenJsonInput;
       if (!accountKeys?.encB64 || !accountKeys?.macB64) {
@@ -459,8 +474,11 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       } catch {
         throw new Error(t('txt_export_belongs_to_another_account'));
       }
+      const encryptedPayload = normalizeBitwardenEncryptedAccountImport(accountEncrypted);
+      encryptedPayload.skippedCount = (encryptedPayload.skippedCount || 0) + extraSkippedCount;
+      assertImportPayloadNotEmpty(encryptedPayload);
       return onImportEncryptedRaw(
-        normalizeBitwardenEncryptedAccountImport(accountEncrypted),
+        encryptedPayload,
         {
           folderMode,
           targetFolderId: folderMode === 'target' ? targetFolderId || null : null,
@@ -468,8 +486,11 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         attachments
       );
     }
+    const payload = normalizeBitwardenImport(parsed);
+    payload.skippedCount = (payload.skippedCount || 0) + extraSkippedCount;
+    assertImportPayloadNotEmpty(payload);
     return onImport(
-      normalizeBitwardenImport(parsed),
+      payload,
       {
         folderMode,
         targetFolderId: folderMode === 'target' ? targetFolderId || null : null,
@@ -478,13 +499,15 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     );
   }
 
-  async function extractNodeWardenAttachments(parsed: unknown): Promise<ImportAttachmentFile[]> {
-    if (!isRecord(parsed)) return [];
+  async function extractNodeWardenAttachments(
+    parsed: unknown
+  ): Promise<{ attachments: ImportAttachmentFile[]; skippedCount: number }> {
+    if (!isRecord(parsed)) return { attachments: [], skippedCount: 0 };
     const direct = parseNodeWardenAttachmentArray(parsed.nodewardenAttachments);
-    if (direct.length) return direct;
+    if (direct.attachments.length || direct.skippedCount) return direct;
 
     const encryptedPayload = String(parsed.nodewardenAttachmentsEnc || '').trim();
-    if (!encryptedPayload) return [];
+    if (!encryptedPayload) return { attachments: [], skippedCount: 0 };
     if (!accountKeys?.encB64 || !accountKeys?.macB64) {
       throw new Error(t('txt_vault_key_unavailable'));
     }
@@ -497,7 +520,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
 
   async function runNodeWardenJsonImport(parsed: unknown, extraAttachments: ImportAttachmentFile[] = []): Promise<ImportResultSummary> {
     const bundled = await extractNodeWardenAttachments(parsed);
-    return runBitwardenJsonImport(parsed, [...bundled, ...extraAttachments]);
+    return runBitwardenJsonImport(parsed, [...bundled.attachments, ...extraAttachments], bundled.skippedCount);
   }
 
   async function processPasswordProtectedImport(ctx: PendingPasswordImportContext): Promise<ImportResultSummary> {
@@ -574,8 +597,10 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             : await runBitwardenJsonImport(parsed);
         setImportSummary(summary);
       } else {
+        const payload = parseImportPayloadBySource(source, text);
+        assertImportPayloadNotEmpty(payload);
         const summary = await onImport(
-          parseImportPayloadBySource(source, text),
+          payload,
           {
             folderMode,
             targetFolderId: folderMode === 'target' ? targetFolderId || null : null,
@@ -660,8 +685,8 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
   const exportIsZip = exportFormat === 'bitwarden_json_zip' || exportFormat === 'bitwarden_encrypted_json_zip';
 
   async function runExportWithMasterPassword(masterPassword: string): Promise<boolean> {
-    const filePassword = exportPassword.trim();
-    const zipPass = zipPassword.trim();
+    const filePassword = exportPassword;
+    const zipPass = zipPassword;
     if (exportNeedsFilePassword && !filePassword) {
       onNotify('error', t('txt_import_file_password_required'));
       return false;
@@ -694,7 +719,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
 
   async function handleExportConfirmPassword() {
     if (isExporting) return;
-    const masterPassword = String(exportAuthPassword || '').trim();
+    const masterPassword = String(exportAuthPassword || '');
     if (!masterPassword) {
       onNotify('error', t('txt_master_password_is_required'));
       return;
@@ -964,7 +989,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             setImportSummary(null);
           }}
         >
-          <section className="dialog-card import-summary-dialog" role="dialog" aria-modal="true" aria-label={t('txt_import_success')}>
+          <section className="dialog-card import-summary-dialog" role="dialog" aria-modal="true" aria-label={importSummary.skippedCount > 0 ? t('txt_import_completed_with_warnings') : t('txt_import_success')}>
             <button
               type="button"
               className="import-summary-close"
@@ -973,8 +998,13 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             >
               X
             </button>
-            <h3 className="dialog-title">{t('txt_import_success')}</h3>
+            <h3 className="dialog-title">{importSummary.skippedCount > 0 ? t('txt_import_completed_with_warnings') : t('txt_import_success')}</h3>
             <div className="dialog-message">{t('txt_import_success_number_of_items', { count: importSummary.totalItems })}</div>
+            {importSummary.skippedCount > 0 && (
+              <div className="dialog-message import-summary-warning" role="alert">
+                {t('txt_import_skipped_warning', { count: String(importSummary.skippedCount) })}
+              </div>
+            )}
             {importSummary.attachmentCount > 0 && (
               <div className="dialog-message">
                 {t('txt_import_attachment_summary', {

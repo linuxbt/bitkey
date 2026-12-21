@@ -1,6 +1,6 @@
 import type { Cipher, Folder, Send } from '../types';
 import { getVaultRevisionDate } from './auth';
-import { clearCachedVaultCoreSnapshot, loadCachedVaultCoreSnapshot, saveCachedVaultCoreSnapshot, type VaultCoreSnapshot } from '../vault-cache';
+import { clearCachedVaultCoreSnapshot, isVaultSnapshotExpired, loadCachedVaultCoreSnapshot, saveCachedVaultCoreSnapshot, type VaultCoreSnapshot } from '../vault-cache';
 import { parseJson, type AuthedFetch } from './shared';
 
 interface VaultSyncResponse {
@@ -24,7 +24,19 @@ const pendingVaultCoreRequests = new Map<string, Promise<VaultCoreSnapshot>>();
 // without comparing promise identities (which static analyzers flag as a
 // missing await).
 const pendingVaultCoreGenerations = new Map<string, number>();
-const memoryVaultCoreCache = new Map<string, { revisionStamp: number; snapshot: VaultCoreSnapshot }>();
+const memoryVaultCoreCache = new Map<string, { revisionStamp: number; snapshot: VaultCoreSnapshot; savedAt: number }>();
+
+// In-memory snapshots expire on the same 30-day clock as the IndexedDB
+// record they came from; reading one must not extend its life.
+function freshMemorySnapshot(cacheKey: string) {
+  const entry = memoryVaultCoreCache.get(cacheKey);
+  if (!entry) return undefined;
+  if (isVaultSnapshotExpired(entry.savedAt)) {
+    memoryVaultCoreCache.delete(cacheKey);
+    return undefined;
+  }
+  return entry;
+}
 // Bumped on every incremental patch / invalidation so a full sync that was
 // already in flight cannot overwrite (or stamp) a newer patched snapshot
 // with the older state it fetched.
@@ -53,18 +65,19 @@ function normalizeCachedSnapshot(snapshot: Partial<VaultCoreSnapshot> | null | u
 export async function getCachedVaultCoreSnapshot(cacheKey: string): Promise<VaultCoreSnapshot | null> {
   const normalizedKey = String(cacheKey || '').trim();
   if (!normalizedKey) return null;
-  const memory = memoryVaultCoreCache.get(normalizedKey);
+  const memory = freshMemorySnapshot(normalizedKey);
   if (memory) return memory.snapshot;
   const cached = await loadCachedVaultCoreSnapshot(normalizedKey);
   // A patch may have landed while IndexedDB was being read; it is newer
   // than anything the cache record can offer.
-  const patchedMemory = memoryVaultCoreCache.get(normalizedKey);
+  const patchedMemory = freshMemorySnapshot(normalizedKey);
   if (patchedMemory) return patchedMemory.snapshot;
   if (!cached?.snapshot) return null;
   const snapshot = normalizeCachedSnapshot(cached.snapshot);
   memoryVaultCoreCache.set(normalizedKey, {
     revisionStamp: cached.revisionStamp,
     snapshot,
+    savedAt: cached.savedAt,
   });
   return snapshot;
 }
@@ -96,6 +109,7 @@ export async function saveIncrementalVaultCoreSnapshot(
   memoryVaultCoreCache.set(normalizedKey, {
     revisionStamp: DIRTY_REVISION_STAMP,
     snapshot: normalizedSnapshot,
+    savedAt: Date.now(),
   });
   await saveCachedVaultCoreSnapshot(normalizedKey, DIRTY_REVISION_STAMP, normalizedSnapshot, false);
 }
@@ -111,11 +125,12 @@ export async function loadVaultCoreSyncSnapshot(authedFetch: AuthedFetch, cacheK
     const generationAtStart = snapshotGenerations.get(normalizedKey) || 0;
     const generationUnchanged = () => (snapshotGenerations.get(normalizedKey) || 0) === generationAtStart;
     let cached = await loadCachedVaultCoreSnapshot(normalizedKey);
-    if (!memoryVaultCoreCache.has(normalizedKey) && cached?.snapshot) {
+    if (!freshMemorySnapshot(normalizedKey) && cached?.snapshot) {
       const snapshot = normalizeCachedSnapshot(cached.snapshot);
       memoryVaultCoreCache.set(normalizedKey, {
         revisionStamp: cached.revisionStamp,
         snapshot,
+        savedAt: cached.savedAt,
       });
     }
 
@@ -128,10 +143,10 @@ export async function loadVaultCoreSyncSnapshot(authedFetch: AuthedFetch, cacheK
       if (!generationUnchanged()) {
         // Patched while validating: keep the newer local snapshot dirty so
         // the next load revalidates instead of trusting either state.
-        const patchedMemory = memoryVaultCoreCache.get(normalizedKey);
+        const patchedMemory = freshMemorySnapshot(normalizedKey);
         if (patchedMemory?.snapshot) return patchedMemory.snapshot;
       }
-      const currentMemory = memoryVaultCoreCache.get(normalizedKey);
+      const currentMemory = freshMemorySnapshot(normalizedKey);
       if (currentMemory && currentMemory.revisionStamp > DIRTY_REVISION_STAMP && currentMemory.revisionStamp === revisionStamp) {
         return currentMemory.snapshot;
       }
@@ -144,6 +159,7 @@ export async function loadVaultCoreSyncSnapshot(authedFetch: AuthedFetch, cacheK
         memoryVaultCoreCache.set(normalizedKey, {
           revisionStamp,
           snapshot,
+          savedAt: cached.savedAt,
         });
         return snapshot;
       }
@@ -162,15 +178,15 @@ export async function loadVaultCoreSyncSnapshot(authedFetch: AuthedFetch, cacheK
         // A patch landed while the sync was in flight. The fetched state
         // may predate it, so neither overwrite nor stamp the patched
         // snapshot; it stays dirty and the next load revalidates.
-        const patchedMemory = memoryVaultCoreCache.get(normalizedKey);
+        const patchedMemory = freshMemorySnapshot(normalizedKey);
         if (patchedMemory?.snapshot) return patchedMemory.snapshot;
         return snapshot;
       }
-      memoryVaultCoreCache.set(normalizedKey, { revisionStamp, snapshot });
+      memoryVaultCoreCache.set(normalizedKey, { revisionStamp, snapshot, savedAt: Date.now() });
       void saveCachedVaultCoreSnapshot(normalizedKey, revisionStamp, snapshot, true);
       return snapshot;
     } catch (error) {
-      const fallbackMemory = memoryVaultCoreCache.get(normalizedKey);
+      const fallbackMemory = freshMemorySnapshot(normalizedKey);
       if (fallbackMemory?.snapshot) return fallbackMemory.snapshot;
       if (cached?.snapshot) return normalizeCachedSnapshot(cached.snapshot);
       throw error;

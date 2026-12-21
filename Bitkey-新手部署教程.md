@@ -229,6 +229,25 @@ try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') 
 
 如果实例已完成初始化，该密钥会被忽略。如果在注册前丢失了值，在 Variables and Secrets 中设置新的 `ADMIN_SETUP_KEY` 并重新部署即可。
 
+#### Web Vault Passkey 来源（`WEBAUTHN_ALLOWED_ORIGINS` 或 `WEBAUTHN_RP_ID`）
+
+2.2 起服务端不再信任请求自身的 origin：Web Vault 中的 Passkey 仪式只按配置的来源列表加官方客户端常量校验。两个变量都不设时，Web Vault 浏览器 Passkey 验不过（官方 Bitwarden 客户端、扩展、桌面端不受影响）。
+
+在 **Settings → Variables and Secrets** 中二选一（或都设），类型选 **Secret**（推荐，控制台不显示您的域名；选 **Text** 也能用，运行时读取无区别）。真实域名不要写进公开仓库的 `wrangler.toml`。已按 Text 设好的照样能用；要转换须先删 Text 条目，再同名加 Secret（同名不能两种类型共存）。
+
+**方式一（推荐）：`WEBAUTHN_ALLOWED_ORIGINS`**——值填打开 Web Vault 的确切来源，格式 `https://<您的域名>`（带协议、不带尾部 `/`），多个域名逗号分隔。非 HTTPS 与私有/回环地址会被忽略。
+
+**方式二：`WEBAUTHN_RP_ID`**——值填完整主机名、不带协议，如 `vault.example.com`（不要填父域名）。服务端由此推导 `https://vault.example.com` 并把 Passkey RP ID 固定为同一值。
+
+保存后如提示请重新部署，再在 Web Vault 注册一个 Passkey 验证生效。
+
+#### 行为说明（近期加固）
+
+- 定时备份错过时槽（cron 延迟、长手动备份或恢复占用租约）会在下一个 tick 补跑，不再静默跳过；每个时槽仍只尝试一次。
+- 导入密码原样保留，包括首尾空格；导入 0 条或有跳过时会明示，不再假报成功。删源文件前先看跳过计数。
+- 一个标签页锁定/登出，其他标签页同步锁定。离线解锁记录与离线快照 30 天过期，过期后联网在线登录一次续期。
+- 并发编辑带版本校验：会回滚新改动的陈旧编辑被拒绝（409），刷新后重试。
+
 #### 创建您的备份恢复密钥
 
 实例备份使用 ML-KEM-1024 加密。Worker 只接收备份**公钥**；私有恢复密钥留在您的设备上。
@@ -296,37 +315,6 @@ Invoke-RestMethod -Method Post -Uri "https://你的域名/api/admin/backup/trust
 ```
 
 `GET /api/admin/backup/trusted-signer-keys` 可查看已固定的公钥，`DELETE` 同一路径并传入 `{ "keyId": "...", "masterPasswordHash": "..." }`（或 `userVerificationToken`）可移除。添加和删除都需要主密码或通行密钥验证，并会写入审计日志。`keyId` 必须是 64 位十六进制指纹，`publicKey` 必须是合法的 ML-DSA 公钥（base64url；ML-DSA-87 为 2592 字节，兼容 44/65）。
-
-#### Web Vault 的 Passkey 来源（`WEBAUTHN_ALLOWED_ORIGINS` 或 `WEBAUTHN_RP_ID`）
-
-2.2 起，服务端不再信任请求自带的 origin：网页端（Web Vault）的 Passkey 注册与校验只接受「配置的来源列表 + 官方客户端常量」。两个变量都不设时，浏览器里的 Passkey 会验不过（官方 Bitwarden 客户端 / 扩展 / 桌面端不受影响）。
-
-在 **Settings → Variables and Secrets** 中二选一（或都设）：
-
-**方法一（推荐）：`WEBAUTHN_ALLOWED_ORIGINS`**
-
-1. 名称填 `WEBAUTHN_ALLOWED_ORIGINS`，类型选 **Text**。
-2. 值填你实际打开 Web Vault 的完整来源，格式为 `https://<你的域名>`（带协议前缀，末尾不加 `/`）。多个域名用英文逗号分隔，例如：
-
-   ```text
-   https://vault.example.com
-   ```
-
-   或
-
-   ```text
-   https://vault.example.com,https://bk.example.org
-   ```
-
-3. 非 HTTPS 以及内网 / 本机 / 保留网段（10.x、192.168.x、[IP_REDACTED]、localhost 等）的条目会被系统拒绝并静默忽略，填了也不生效，请只填公网 HTTPS 域名。
-
-**方法二：`WEBAUTHN_RP_ID`**
-
-1. 名称填 `WEBAUTHN_RP_ID`，类型选 **Text**，值填站点域名（不带协议），例如 `vault.example.com`。
-2. 系统会由此自动推导出 `https://vault.example.com` 并加入允许来源，同时把 Passkey 的 RP ID 固定为该值。
-3. 只有当你的所有访问域名都以该域为后缀时才用方法二；多域名或子域关系不成立时用方法一。
-
-保存后按页面提示重新部署。验证方式：在浏览器中打开 Web Vault，注册一个新的 Passkey，注册成功即配置生效。
 
 ### 5.2 检查绑定
 

@@ -143,12 +143,21 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
     return errorResponse('Invalid JSON', 400);
   }
 
+  const expectedUpdatedAt = folder.updatedAt;
   if (body.name) {
     folder.name = body.name;
   }
-  folder.updatedAt = new Date().toISOString();
+  // Strictly newer than the version read: exact-match CAS below then
+  // cannot pass on a same-ms race or resurrect a deleted folder.
+  const parsedExpected = Date.parse(expectedUpdatedAt);
+  folder.updatedAt = new Date(Math.max(Date.now(), Number.isFinite(parsedExpected) ? parsedExpected + 1 : 0)).toISOString();
 
-  await storage.saveFolder(folder);
+  if (!(await storage.saveFolder(folder, { mustExist: true, expectedUpdatedAt }))) {
+    const current = await storage.getFolderForUser(id, userId);
+    return current
+      ? errorResponse('The folder was changed by another request. Resync and try again.', 409)
+      : errorResponse('Folder not found', 404);
+  }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyUserFolderUpdate(env, {

@@ -644,7 +644,7 @@ export async function derivePasswordProtectedKey(kdf: PreloginKdfConfig, passwor
 
 export async function buildPasswordProtectedBitwardenJsonString(args: PasswordProtectedArgs): Promise<string> {
   const { password } = args;
-  if (!password?.trim()) throw new Error('File password is required');
+  if (!password) throw new Error('File password is required');
   const exportError = validatePasswordProtectedExportKdfConfig(args.kdf);
   if (exportError) throw new Error(exportError);
 
@@ -729,7 +729,7 @@ export async function encryptZipBytesWithPassword(
   zipBytes: Uint8Array,
   passwordRaw: string
 ): Promise<{ bytes: Uint8Array; encrypted: boolean }> {
-  const password = String(passwordRaw || '').trim();
+  const password = String(passwordRaw || '');
   if (!password) return { bytes: zipBytes, encrypted: false };
   const zipReader = new ZipReader(new Uint8ArrayReader(zipBytes), { useWebWorkers: false });
   const zipWriter = new ZipWriter(new Uint8ArrayWriter(), { useWebWorkers: false });

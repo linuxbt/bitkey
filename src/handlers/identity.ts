@@ -17,7 +17,7 @@ import {
   buildAccountKeys,
   buildUserDecryptionOptions,
 } from '../utils/user-decryption';
-import { auditRequestMetadata, safeWriteAuditEvent } from '../services/audit-events';
+import { auditRequestMetadata, safeWriteAuditEvent, safeWriteAuditEventSampled } from '../services/audit-events';
 import {
   assertAccountPasskeyCredential,
   assertTwoFactorPasskeyCredential,
@@ -355,14 +355,12 @@ async function twoFactorRequiredResponse(
   );
 }
 
-async function recordFailedLoginAndBuildResponse(
-  rateLimit: RateLimitService,
-  loginIdentifier: string,
+function failedLoginResponse(
+  result: { locked: boolean; retryAfterSeconds?: number },
   message: string
-): Promise<Response> {
-  // The account-budget slot was reserved before verification; a failure
-  // simply keeps it counted.
-  const result = await rateLimit.recordFailedLogin(loginIdentifier);
+): Response {
+  // The login and account-budget slots were reserved before
+  // verification; a failure simply keeps them counted.
   if (result.locked) {
     return identityErrorResponse(
       `Too many failed login attempts. Account locked for ${Math.ceil(result.retryAfterSeconds! / 60)} minutes.`,
@@ -418,13 +416,13 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
   const grantType = body.grant_type;
   const clientIdentifier = getClientIdentifier(request);
   if (!clientIdentifier && grantType !== 'refresh_token') {
-    await safeWriteAuditEvent(env, {
+    await safeWriteAuditEventSampled(env, {
       action: 'auth.client_ip.missing',
       category: 'auth',
       level: 'error',
       targetType: 'tokenEndpoint',
       metadata: { grantType, reason: 'client_ip_missing', ...auditRequestMetadata(request) },
-    });
+    }, 'auth.client_ip.missing:tokenEndpoint');
     return identityErrorResponse(
       'Authentication is temporarily unavailable',
       'temporarily_unavailable',
@@ -497,11 +495,16 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       valid = !!user && user.status === 'active' && passwordValid;
     }
     if (!valid || !user || validateKdfConfig(user)) {
-      await safeWriteAuditEvent(env, {
+      const failed = await rateLimit.recordFailedLogin(loginIdentifier);
+      const action = user && user.status !== 'active'
+        ? 'auth.login.failed.user_inactive'
+        : normalizedAuthRequestId ? 'auth.login.failed.bad_auth_request' : 'auth.login.failed.bad_password';
+      // Sampled: repeated failures against one account (or unknown
+      // accounts as one bucket) coalesce into a count instead of one
+      // D1 audit insert per guess; the locking failure always writes.
+      await safeWriteAuditEventSampled(env, {
         actorUserId: user?.id,
-        action: user && user.status !== 'active'
-          ? 'auth.login.failed.user_inactive'
-          : normalizedAuthRequestId ? 'auth.login.failed.bad_auth_request' : 'auth.login.failed.bad_password',
+        action,
         category: 'auth',
         level: 'warn',
         targetType: 'user',
@@ -511,12 +514,8 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
           deviceIdentifier: deviceInfo.deviceIdentifier,
           ...auditRequestMetadata(request),
         },
-      });
-      return recordFailedLoginAndBuildResponse(
-        rateLimit,
-        loginIdentifier,
-        'Username or password is incorrect. Try again'
-      );
+      }, `${action}:${user?.id ?? 'unknown'}`, { force: failed.locked });
+      return failedLoginResponse(failed, 'Username or password is incorrect. Try again');
     }
 
     // Optional 2FA: enabled by any supported per-user provider.
@@ -755,8 +754,8 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         scope: 'Authentication',
       });
     } catch (error) {
-      await rateLimit.recordFailedLogin(loginIdentifier);
-      await safeWriteAuditEvent(env, {
+      const failed = await rateLimit.recordFailedLogin(loginIdentifier);
+      await safeWriteAuditEventSampled(env, {
         actorUserId: null,
         action: 'auth.passkey.login.failed',
         category: 'auth',
@@ -768,7 +767,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
           reason: error instanceof Error ? error.message : 'assertion_failed',
           ...auditRequestMetadata(request),
         },
-      });
+      }, 'auth.passkey.login.failed:unknown', { force: failed.locked });
       return identityErrorResponse('Passkey is invalid. Try again', 'invalid_grant', 400);
     }
 
@@ -868,8 +867,8 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
     }
     if (user.status !== 'active') {
-      await rateLimit.recordFailedLogin(loginIdentifier);
-      await safeWriteAuditEvent(env, {
+      const failed = await rateLimit.recordFailedLogin(loginIdentifier);
+      await safeWriteAuditEventSampled(env, {
         actorUserId: user.id,
         action: 'auth.login.failed.user_inactive',
         category: 'auth',
@@ -881,13 +880,13 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
           deviceIdentifier: deviceInfo.deviceIdentifier,
           ...auditRequestMetadata(request),
         },
-      });
+      }, `auth.login.failed.user_inactive:${user.id}`, { force: failed.locked });
       return identityErrorResponse('Account is disabled', 'invalid_grant', 400);
     }
 
     if (!user.apiKey || !(await verifyApiKey(clientSecret, user.apiKey))) {
-      await rateLimit.recordFailedLogin(loginIdentifier);
-      await safeWriteAuditEvent(env, {
+      const failed = await rateLimit.recordFailedLogin(loginIdentifier);
+      await safeWriteAuditEventSampled(env, {
         actorUserId: user.id,
         action: 'auth.login.failed.bad_api_key',
         category: 'auth',
@@ -899,7 +898,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
           deviceIdentifier: deviceInfo.deviceIdentifier,
           ...auditRequestMetadata(request),
         },
-      });
+      }, `auth.login.failed.bad_api_key:${user.id}`, { force: failed.locked });
       return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
     }
 
@@ -1057,13 +1056,13 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         );
       }
     } catch (error) {
-      await safeWriteAuditEvent(env, {
+      await safeWriteAuditEventSampled(env, {
         action: 'auth.refresh.failed.rate_limit_unavailable',
         category: 'auth',
         level: 'error',
         targetType: 'refreshToken',
         metadata: { grantType, reason: 'rate_limit_unavailable', error: error instanceof Error ? error.message : String(error), ...auditRequestMetadata(request) },
-      });
+      }, 'auth.refresh.failed.rate_limit_unavailable:unknown');
       return identityErrorResponse(
         'Session refresh is temporarily unavailable',
         'temporarily_unavailable',
@@ -1073,26 +1072,26 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     }
 
     if (!clientIdentifier) {
-      await safeWriteAuditEvent(env, {
+      await safeWriteAuditEventSampled(env, {
         action: 'auth.client_ip.missing',
         category: 'auth',
         level: 'warn',
         targetType: 'refreshToken',
         metadata: { grantType, reason: 'client_ip_missing', webSession: shouldUseWebSession(request), ...auditRequestMetadata(request) },
-      });
+      }, 'auth.client_ip.missing:refreshToken');
     }
 
     let result: Awaited<ReturnType<AuthService['refreshAccessTokenDetailed']>>;
     try {
       result = await auth.refreshAccessTokenDetailed(presentedToken);
     } catch (error) {
-      await safeWriteAuditEvent(env, {
+      await safeWriteAuditEventSampled(env, {
         action: 'auth.refresh.failed.temporarily_unavailable',
         category: 'auth',
         level: 'error',
         targetType: 'refreshToken',
         metadata: { grantType, reason: 'storage_or_worker_error', error: error instanceof Error ? error.message : String(error), webSession: shouldUseWebSession(request), ...auditRequestMetadata(request) },
-      });
+      }, 'auth.refresh.failed.temporarily_unavailable:unknown');
       return identityErrorResponse(
         'Session refresh is temporarily unavailable',
         'temporarily_unavailable',
@@ -1105,7 +1104,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         // A parallel tab may already have received the replacement cookie.
         return identityErrorResponse('Session refresh in progress', 'temporarily_unavailable', 503, { 'Retry-After': '1' });
       }
-      await safeWriteAuditEvent(env, {
+      await safeWriteAuditEventSampled(env, {
         actorUserId: result.userId ?? null,
         action: `auth.refresh.failed.${result.reason}`,
         category: 'auth',
@@ -1118,7 +1117,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
           webSession: shouldUseWebSession(request),
           ...auditRequestMetadata(request),
         },
-      });
+      }, `auth.refresh.failed.${result.reason}:${result.userId ?? 'unknown'}`);
       const invalidResponse = identityErrorResponse('Invalid refresh token', 'invalid_grant', 400);
       return shouldUseWebSession(request)
         ? withWebRefreshCookie(request, invalidResponse, null)

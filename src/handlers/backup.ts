@@ -53,6 +53,7 @@ import { AuthService } from '../services/auth';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 import { getBlobObject } from '../services/blob-store';
 import { sanitizeDownloadContentType } from '../utils/content-type';
+import { contentDispositionAttachment } from '../utils/content-disposition';
 import { notifyUserBackupProgress, notifyUserBackupRestoreProgress } from '../durable/notifications-hub';
 import { enforceMultipartBodyLimit, getMultipartRequestMaxBytes } from '../utils/direct-upload';
 import { verifyPasskeyUserVerificationToken } from '../utils/user-verification-token';
@@ -185,14 +186,6 @@ function ensureBackupBlobName(value: string): string {
     throw new Error('Backup attachment blob is invalid');
   }
   return normalized;
-}
-
-function contentDispositionBackup(fileName: string | null | undefined): string {
-  const fallback = 'bitkey_backup.zip';
-  const value = String(fileName || fallback)
-    .replace(/[\\/\r\n"]/g, '_')
-    .trim() || fallback;
-  return `attachment; filename="${value}"`;
 }
 
 const REMOTE_ATTACHMENT_INDEX_PATH = 'attachments/.nodewarden-attachment-index.v1.json';
@@ -1187,7 +1180,7 @@ export async function handleDownloadAdminRemoteBackup(request: Request, env: Env
       status: 200,
       headers: {
         'Content-Type': remoteFile.contentType || 'application/zip',
-        'Content-Disposition': contentDispositionBackup(remoteFile.fileName),
+        'Content-Disposition': contentDispositionAttachment(remoteFile.fileName, 'bitkey_backup.zip'),
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
       },
@@ -1382,7 +1375,7 @@ export async function handleAdminExportBackup(request: Request, env: Env, actorU
     status: 200,
     headers: {
       'Content-Type': 'application/zip',
-      'Content-Disposition': contentDispositionBackup(archive.fileName),
+      'Content-Disposition': contentDispositionAttachment(archive.fileName, 'bitkey_backup.zip'),
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
     },

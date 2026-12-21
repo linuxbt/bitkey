@@ -133,7 +133,9 @@ test('legacy and unverified IndexedDB stamps are untrusted but the snapshot is p
     cacheKey: 'legacy-stamp',
     revisionStamp: 123,
     sendsEnabled: false,
-    savedAt: 1,
+    // Recent enough to be inside the 30-day offline snapshot window; an
+    // ancient savedAt now expires instead (see deep30b-import-lock tests).
+    savedAt: Date.now(),
     snapshot: snapshotOf('a'),
   });
   const legacy = await loadCachedVaultCoreSnapshot('legacy-stamp');

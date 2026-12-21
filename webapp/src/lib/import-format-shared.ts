@@ -12,6 +12,35 @@ export function val(v: unknown, fallback: string | null = null): string | null {
   return s ? s : fallback;
 }
 
+// Passwords (and other secrets) are never trimmed on import: leading or
+// trailing whitespace may be part of the credential, and silently stripping
+// it imports a different password than the source file contains. Only a
+// truly empty value counts as absent; a password of spaces is kept as-is.
+export function secretVal(v: unknown, fallback: string | null = null): string | null {
+  if (typeof v === 'string') return v.length ? v : fallback;
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+  return fallback;
+}
+
+export function hasSecretValue(v: unknown): boolean {
+  return typeof v === 'string' && v.length > 0;
+}
+
+const SECRET_FIELD_NAME_PATTERN =
+  /password|passphrase|passwd|passwort|pwd|secret|token|private_?key|totp|otp|credential/i;
+
+export function isSecretFieldName(raw: unknown): boolean {
+  const name = txt(raw);
+  return SECRET_FIELD_NAME_PATTERN.test(name) || /(^|[\s_-])pin([\s_-]|$)/i.test(name);
+}
+
+// Count a source entry the parser could not import (empty, unsupported,
+// trashed/archived or malformed) so the import summary can warn instead of
+// silently reporting success for a partially dropped file.
+export function skipImportItem(result: CiphersImportPayload): void {
+  result.skippedCount = (result.skippedCount || 0) + 1;
+}
+
 export function normalizeUri(raw: string): string | null {
   const s = txt(raw);
   if (!s) return null;
@@ -123,7 +152,7 @@ export function convertToNoteIfNeeded(cipher: Record<string, unknown>): void {
   const login = cipher.login as Record<string, unknown> | null;
   const hasLoginData =
     !!txt(login?.username) ||
-    !!txt(login?.password) ||
+    hasSecretValue(login?.password) ||
     !!txt(login?.totp) ||
     (Array.isArray(login?.uris) && login!.uris.length > 0);
   if (hasLoginData) return;
@@ -203,8 +232,9 @@ export function parseCsv(raw: string): CsvRow[] {
   }
   row.push(cell);
   rows.push(row);
-  const nonEmpty = rows.filter((r) => r.some((c) => txt(c)));
-  if (!nonEmpty.length) return [];
+  const headerIndex = rows.findIndex((r) => r.some((c) => txt(c)));
+  if (headerIndex < 0) return [];
+  const nonEmpty = rows.slice(headerIndex).filter((r) => r.some((c) => c.length > 0));
   const headers = nonEmpty[0].map((h, index) => txt(index === 0 ? h.replace(/^\uFEFF/, '') : h));
   const out: CsvRow[] = [];
   for (let i = 1; i < nonEmpty.length; i++) {
@@ -260,10 +290,11 @@ export function parseCsvRows(raw: string): string[][] {
 
 export function processKvp(cipher: Record<string, unknown>, key: string, value: string, hidden = false): void {
   const k = txt(key);
-  const v = txt(value);
+  const secret = hidden || isSecretFieldName(k);
+  const v = secret ? String(value ?? '') : txt(value);
   if (!v) return;
   const fields = Array.isArray(cipher.fields) ? (cipher.fields as Array<Record<string, unknown>>) : [];
-  if (fields.some((field) => txt(field.name) === k && txt(field.value) === v)) return;
+  if (fields.some((field) => txt(field.name) === k && field.value === v)) return;
   if (v.length > 200 || /\r\n|\r|\n/.test(v)) {
     const existing = txt(cipher.notes);
     const entry = `${k ? `${k}: ` : ''}${v}`;
@@ -271,7 +302,7 @@ export function processKvp(cipher: Record<string, unknown>, key: string, value: 
     cipher.notes = `${existing}${existing ? '\n' : ''}${entry}`;
     return;
   }
-  fields.push({ type: hidden ? 1 : 0, name: k, value: v, linkedId: null });
+  fields.push({ type: secret ? 1 : 0, name: k, value: v, linkedId: null });
   cipher.fields = fields;
 }
 

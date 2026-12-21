@@ -75,7 +75,8 @@ export function summarizeImportResult(
     total: number;
     imported: number;
     failed: Array<{ fileName: string; reason: string }>;
-  }
+  },
+  skippedCount = 0
 ): ImportResultSummary {
   const typeLabel = (type: number): string => {
     if (type === 1) return t('txt_login');
@@ -103,6 +104,7 @@ export function summarizeImportResult(
   }
   return {
     totalItems: ciphers.length,
+    skippedCount: Math.max(0, skippedCount || 0),
     folderCount: Math.max(0, folderCount),
     typeCounts,
     attachmentCount: Math.max(0, attachmentSummary?.total || 0),

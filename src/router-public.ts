@@ -40,6 +40,9 @@ import { buildConfigResponse } from './config-response';
 import { isInviteEnabled } from '../shared/features';
 
 type PublicRateLimiter = (category?: string, maxRequests?: number) => Promise<Response | null>;
+// Applies the unauthenticated body cap (streaming count, abort past the
+// cap). The router supplies it; direct callers in tests may omit it.
+type PublicBodyGate = (request: Request) => Promise<Request | Response>;
 type JwtUnsafeReason = 'missing' | 'too_short' | null;
 
 export interface WebBootstrapResponse {
@@ -296,8 +299,21 @@ export async function handlePublicRoute(
   env: Env,
   path: string,
   method: string,
-  enforcePublicRateLimit: PublicRateLimiter
+  enforcePublicRateLimit: PublicRateLimiter,
+  preparePublicBody?: PublicBodyGate
 ): Promise<Response | null> {
+  // Every public write endpoint goes through this gate: consume the IP
+  // rate-limit bucket first, only then read the body under the
+  // unauthenticated cap. Returns the (possibly rebuilt) request to hand
+  // to the handler, or the blocking response.
+  async function gatePublicBody(
+    category?: string,
+    maxRequests?: number
+  ): Promise<Request | Response> {
+    const blocked = await enforcePublicRateLimit(category, maxRequests);
+    if (blocked) return blocked;
+    return preparePublicBody ? preparePublicBody(request) : request;
+  }
   if (path === '/.well-known/appspecific/com.chrome.devtools.json' && method === 'GET') {
     return new Response('{}', {
       status: 200,
@@ -354,52 +370,43 @@ export async function handlePublicRoute(
 
   const publicAttachmentUploadMatch = path.match(/^\/api\/ciphers\/([a-f0-9-]+)\/attachment\/([a-f0-9-]+)$/i);
   if (publicAttachmentUploadMatch && (method === 'POST' || method === 'PUT') && new URL(request.url).searchParams.has('token')) {
-    const blocked = await enforcePublicRateLimit('public-upload');
-    if (blocked) return blocked;
-    return handlePublicUploadAttachment(request, env, publicAttachmentUploadMatch[1], publicAttachmentUploadMatch[2]);
+    const gated = await gatePublicBody('public-upload');
+    if (gated instanceof Response) return gated;
+    return handlePublicUploadAttachment(gated, env, publicAttachmentUploadMatch[1], publicAttachmentUploadMatch[2]);
   }
 
   const publicSendUploadMatch = path.match(/^\/api\/sends\/([^/]+)\/file\/([^/]+)\/?$/i);
   if (publicSendUploadMatch && (method === 'POST' || method === 'PUT') && new URL(request.url).searchParams.has('token')) {
-    const blocked = await enforcePublicRateLimit('public-upload');
-    if (blocked) return blocked;
-    return handlePublicUploadSendFile(request, env, publicSendUploadMatch[1], publicSendUploadMatch[2]);
+    const gated = await gatePublicBody('public-upload');
+    if (gated instanceof Response) return gated;
+    return handlePublicUploadSendFile(gated, env, publicSendUploadMatch[1], publicSendUploadMatch[2]);
   }
 
   const sendAccessMatch = path.match(/^\/api\/sends\/access\/([^/]+)$/i);
   if (sendAccessMatch && method === 'POST') {
-    const blocked = await enforcePublicRateLimit(
-      'send-access',
-      LIMITS.rateLimit.sendAccessRequestsPerMinute
-    );
-    if (blocked) return blocked;
-    return handleAccessSend(request, env, sendAccessMatch[1]);
+    const gated = await gatePublicBody('send-access', LIMITS.rateLimit.sendAccessRequestsPerMinute);
+    if (gated instanceof Response) return gated;
+    return handleAccessSend(gated, env, sendAccessMatch[1]);
   }
 
   if (path === '/api/sends/access' && method === 'POST') {
-    const blocked = await enforcePublicRateLimit(
-      'send-access',
-      LIMITS.rateLimit.sendAccessRequestsPerMinute
-    );
-    if (blocked) return blocked;
-    return handleAccessSendV2(request, env);
+    const gated = await gatePublicBody('send-access', LIMITS.rateLimit.sendAccessRequestsPerMinute);
+    if (gated instanceof Response) return gated;
+    return handleAccessSendV2(gated, env);
   }
 
   const sendAccessFileV2Match = path.match(/^\/api\/sends\/access\/file\/([^/]+)\/?$/i);
   if (sendAccessFileV2Match && method === 'POST') {
-    const blocked = await enforcePublicRateLimit(
-      'send-access',
-      LIMITS.rateLimit.sendAccessRequestsPerMinute
-    );
-    if (blocked) return blocked;
-    return handleAccessSendFileV2(request, env, sendAccessFileV2Match[1]);
+    const gated = await gatePublicBody('send-access', LIMITS.rateLimit.sendAccessRequestsPerMinute);
+    if (gated instanceof Response) return gated;
+    return handleAccessSendFileV2(gated, env, sendAccessFileV2Match[1]);
   }
 
   const sendAccessFileMatch = path.match(/^\/api\/sends\/([^/]+)\/access\/file\/([^/]+)\/?$/i);
   if (sendAccessFileMatch && method === 'POST') {
-    const blocked = await enforcePublicRateLimit();
-    if (blocked) return blocked;
-    return handleAccessSendFile(request, env, sendAccessFileMatch[1], sendAccessFileMatch[2]);
+    const gated = await gatePublicBody();
+    if (gated instanceof Response) return gated;
+    return handleAccessSendFile(gated, env, sendAccessFileMatch[1], sendAccessFileMatch[2]);
   }
 
   const sendDownloadMatch = path.match(/^\/api\/sends\/([^/]+)\/([^/]+)\/?$/i);
@@ -410,9 +417,9 @@ export async function handlePublicRoute(
   }
 
   if ((path === '/api/auth-requests' || path === '/api/auth-requests/' || path === '/auth-requests' || path === '/auth-requests/') && method === 'POST') {
-    const blocked = await enforcePublicRateLimit('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
-    if (blocked) return blocked;
-    return handleCreateAuthRequest(request, env);
+    const gated = await gatePublicBody('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
+    if (gated instanceof Response) return gated;
+    return handleCreateAuthRequest(gated, env);
   }
 
   const authRequestResponseMatch = path.match(/^\/(?:api\/)?auth-requests\/([a-f0-9-]+)\/response$/i);
@@ -423,9 +430,9 @@ export async function handlePublicRoute(
   }
 
   if (path === '/identity/connect/token' && method === 'POST') {
-    const blocked = await enforcePublicRateLimit('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
-    if (blocked) return blocked;
-    return handleToken(request, env);
+    const gated = await gatePublicBody('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
+    if (gated instanceof Response) return gated;
+    return handleToken(gated, env);
   }
 
   const clearDeviceTokenMatch = path.match(/^\/api\/devices\/identifier\/([^/]+)\/clear-token$/i);
@@ -434,15 +441,15 @@ export async function handlePublicRoute(
   }
 
   if ((path === '/identity/connect/revocation' || path === '/identity/connect/revoke') && method === 'POST') {
-    const blocked = await enforcePublicRateLimit('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
-    if (blocked) return blocked;
-    return handleRevocation(request, env);
+    const gated = await gatePublicBody('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
+    if (gated instanceof Response) return gated;
+    return handleRevocation(gated, env);
   }
 
   if ((path === '/identity/accounts/prelogin' || path === '/identity/accounts/prelogin/password') && method === 'POST') {
-    const blocked = await enforcePublicRateLimit('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
-    if (blocked) return blocked;
-    return handlePrelogin(request);
+    const gated = await gatePublicBody('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
+    if (gated instanceof Response) return gated;
+    return handlePrelogin(gated);
   }
 
   if (path === '/identity/accounts/webauthn/assertion-options' && method === 'GET') {
@@ -452,9 +459,9 @@ export async function handlePublicRoute(
   }
 
   if ((path === '/identity/accounts/recover-2fa' || path === '/api/accounts/recover-2fa') && method === 'POST') {
-    const blocked = await enforcePublicRateLimit('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
-    if (blocked) return blocked;
-    return handleRecoverTwoFactor(request, env);
+    const gated = await gatePublicBody('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
+    if (gated instanceof Response) return gated;
+    return handleRecoverTwoFactor(gated, env);
   }
 
   const publicMailBackedPaths = new Set([
@@ -489,7 +496,9 @@ export async function handlePublicRoute(
         headers: { 'Content-Type': 'application/json' },
       });
     }
-    return handleGetPasswordHint(request, env);
+    const gated = preparePublicBody ? await preparePublicBody(request) : request;
+    if (gated instanceof Response) return gated;
+    return handleGetPasswordHint(gated, env);
   }
 
   if ((path === '/config' || path === '/api/config') && method === 'GET') {
@@ -512,13 +521,15 @@ export async function handlePublicRoute(
         headers: { 'Content-Type': 'application/json' },
       });
     }
-    return handleRegister(request, env);
+    const gated = preparePublicBody ? await preparePublicBody(request) : request;
+    if (gated instanceof Response) return gated;
+    return handleRegister(gated, env);
   }
 
   if (path === '/notifications/hub/negotiate' && method === 'POST') {
-    const blocked = await enforcePublicRateLimit('public-read', LIMITS.rateLimit.publicReadRequestsPerMinute);
-    if (blocked) return blocked;
-    return handleNotificationsNegotiate(request, env);
+    const gated = await gatePublicBody('public-read', LIMITS.rateLimit.publicReadRequestsPerMinute);
+    if (gated instanceof Response) return gated;
+    return handleNotificationsNegotiate(gated, env);
   }
 
   if (path === '/notifications/hub' && method === 'GET') {

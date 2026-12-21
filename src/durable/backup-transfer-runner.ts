@@ -1,7 +1,6 @@
 import type { Env } from '../types';
 import type { BackupDestinationRecord } from '../services/backup-config';
 import {
-  BACKUP_SCHEDULER_WINDOW_MINUTES,
   requireBackupDestination,
   hasBackupSlotBetween,
   isBackupDueNow,
@@ -217,11 +216,12 @@ export class BackupTransferRunner {
     try {
       await this.touchJob(token);
       const storage = new StorageService(this.env.DB, this.env.ACCOUNT_ENCRYPTION_KEY);
-      let scanStartMs = Date.now();
       // One attempt per destination per slot within this invocation too.
       // The persisted lastAttemptAt normally enforces that on rescan, but
       // a failure before the attempt is recorded (e.g. settings load)
-      // would otherwise spin this loop for the whole due window. A slot
+      // would otherwise spin this loop: with catch-up due semantics the
+      // missed slot stays due until the next slot, so the in-invocation
+      // attempt record is what stops the rescan from retrying it. A slot
       // that starts after the attempt began is a new slot and still runs.
       const attemptedAtMsByDestination = new Map<string, number>();
 
@@ -234,15 +234,13 @@ export class BackupTransferRunner {
           if (attemptedAtMs !== undefined) {
             return hasBackupSlotBetween(destination, new Date(attemptedAtMs), now);
           }
-          return isBackupDueNow(destination, now, BACKUP_SCHEDULER_WINDOW_MINUTES)
-            || hasBackupSlotBetween(destination, new Date(scanStartMs), now);
+          return isBackupDueNow(destination, now);
         });
 
         if (!dueDestinations.length) {
           break;
         }
 
-        scanStartMs = now.getTime();
         for (const destination of dueDestinations) {
           await this.touchJob(token);
           attemptedAtMsByDestination.set(destination.id, Date.now());

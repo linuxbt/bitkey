@@ -1045,7 +1045,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         const attachmentSummary = attachments.length
           ? await uploadImportedAttachments(attachments, extractImportIdMaps(importedCipherMap))
           : undefined;
-        return summarizeImportResult(payload.ciphers, mode === 'original' ? nextPayload.folders.length : 0, attachmentSummary);
+        return summarizeImportResult(payload.ciphers, mode === 'original' ? nextPayload.folders.length : 0, attachmentSummary, payload.skippedCount || 0);
       },
 
       async importEncryptedRaw(
@@ -1076,13 +1076,14 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         return summarizeImportResult(
           nextPayload.ciphers,
           mode === 'original' ? nextPayload.folders.length : 0,
-          attachmentSummary
+          attachmentSummary,
+          payload.skippedCount || 0
         );
       },
 
       async exportVault(request: ExportRequest) {
         if (!session?.symEncKey || !session?.symMacKey) throw new Error(t('txt_vault_key_unavailable'));
-        const masterPassword = String(request.masterPassword || '').trim();
+        const masterPassword = String(request.masterPassword || '');
         if (!masterPassword) throw new Error(t('txt_master_password_is_required'));
         const email = String(profile?.email || session.email || '').trim().toLowerCase();
         if (!email) throw new Error(t('txt_profile_unavailable'));
@@ -1284,7 +1285,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           // names; data.json encryption does not cover them. An "encrypted"
           // ZIP export without a ZIP password would silently ship plaintext
           // attachments, so the ZIP password is mandatory for that format.
-          if (format === 'bitwarden_encrypted_json_zip' && !String(request.zipPassword || '').trim()) {
+          if (format === 'bitwarden_encrypted_json_zip' && !String(request.zipPassword || '')) {
             throw new Error(t('txt_encrypted_zip_password_required'));
           }
           let dataJson = await getPlainJson();

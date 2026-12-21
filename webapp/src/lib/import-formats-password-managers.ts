@@ -8,6 +8,8 @@ import {
   parseCsv,
   parseCsvRows,
   processKvp,
+  secretVal,
+  skipImportItem,
   splitFullName,
   txt,
   val,
@@ -18,10 +20,12 @@ export function parseEnpassCsv(textRaw: string): CiphersImportPayload {
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   let first = true;
   for (const r of rows) {
-    if (r.length < 2 || (first && (r[0] === 'Title' || r[0] === 'title'))) {
+    if (first && (r[0] === 'Title' || r[0] === 'title')) {
       first = false;
       continue;
     }
+    first = false;
+    if (r.length < 2) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(r[0], '--');
     cipher.notes = val(r[r.length - 1]);
@@ -40,8 +44,9 @@ export function parseEnpassCsv(textRaw: string): CiphersImportPayload {
     if (r.length > 2 && r.length % 2 === 0) {
       for (let i = 0; i < r.length - 2; i += 2) {
         const fieldName = txt(r[i + 1]);
-        const fieldValue = txt(r[i + 2]);
-        if (!fieldValue) continue;
+        const rawFieldValue = r[i + 2] ?? '';
+        const fieldValue = txt(rawFieldValue);
+        if (!rawFieldValue) continue;
         const low = fieldName.toLowerCase();
         if (cipher.type === 1) {
           const login = cipher.login as Record<string, unknown>;
@@ -54,8 +59,8 @@ export function parseEnpassCsv(textRaw: string): CiphersImportPayload {
             login.username = fieldValue;
             continue;
           }
-          if (low === 'password' && !txt(login.password)) {
-            login.password = fieldValue;
+          if (low === 'password') {
+            if (!login.password) login.password = secretVal(rawFieldValue);
             continue;
           }
           if (low === 'totp' && !txt(login.totp)) {
@@ -87,7 +92,7 @@ export function parseEnpassCsv(textRaw: string): CiphersImportPayload {
           }
           if (low === 'type') continue;
         }
-        processKvp(cipher, fieldName, fieldValue, false);
+        processKvp(cipher, fieldName, rawFieldValue, false);
       }
     }
     result.ciphers.push(cipher);
@@ -137,26 +142,29 @@ export function parseEnpassJson(textRaw: string): CiphersImportPayload {
             card.expMonth = m[1];
             card.expYear = m[2].length === 2 ? `20${m[2]}` : m[2];
           } else {
-            processKvp(cipher, txt(field?.label), v, Number(field?.sensitive || 0) === 1);
+            processKvp(cipher, txt(field?.label), typeof field?.value === 'string' ? field.value : v, Number(field?.sensitive || 0) === 1);
           }
         } else {
-          processKvp(cipher, txt(field?.label), v, Number(field?.sensitive || 0) === 1);
+          processKvp(cipher, txt(field?.label), typeof field?.value === 'string' ? field.value : v, Number(field?.sensitive || 0) === 1);
         }
       }
       cipher.card = card;
     } else if (
       templateType.startsWith('login.') ||
       templateType.startsWith('password.') ||
-      fields.some((f: any) => txt(f?.type) === 'password' && txt(f?.value))
+      fields.some((f: any) => txt(f?.type) === 'password' && typeof f?.value === 'string' && f.value.length > 0)
     ) {
       const login = cipher.login as Record<string, unknown>;
       const urls: string[] = [];
       for (const field of fields) {
         const t = txt(field?.type);
         const v = txt(field?.value);
-        if (!v || t === 'section') continue;
-        if ((t === 'username' || t === 'email') && !txt(login.username)) login.username = v;
-        else if (t === 'password' && !txt(login.password)) login.password = v;
+        if (t === 'section') continue;
+        if (t === 'password') {
+          if (!login.password) login.password = secretVal(field?.value);
+        }
+        else if (!v) continue;
+        else if ((t === 'username' || t === 'email') && !txt(login.username)) login.username = v;
         else if (t === 'totp' && !txt(login.totp)) login.totp = v;
         else if (t === 'url') {
           const n = normalizeUri(v);
@@ -167,7 +175,7 @@ export function parseEnpassJson(textRaw: string): CiphersImportPayload {
           const n = normalizeUri(cleaned) || cleaned;
           urls.push(n);
         } else {
-          processKvp(cipher, txt(field?.label), v, Number(field?.sensitive || 0) === 1);
+          processKvp(cipher, txt(field?.label), typeof field?.value === 'string' ? field.value : v, Number(field?.sensitive || 0) === 1);
         }
       }
       login.uris = urls.length ? urls.map((u) => ({ uri: u, match: null })) : null;
@@ -177,8 +185,9 @@ export function parseEnpassJson(textRaw: string): CiphersImportPayload {
       cipher.secureNote = { type: 0 };
       for (const field of fields) {
         const v = txt(field?.value);
-        if (!v || txt(field?.type) === 'section') continue;
-        processKvp(cipher, txt(field?.label), v, Number(field?.sensitive || 0) === 1);
+        if ((typeof field?.value !== 'string' || field.value.length === 0) && !v) continue;
+        if (txt(field?.type) === 'section') continue;
+        processKvp(cipher, txt(field?.label), typeof field?.value === 'string' ? field.value : v, Number(field?.sensitive || 0) === 1);
       }
     }
 
@@ -193,12 +202,12 @@ export function parseKeeperCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsvRows(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
-    if (row.length < 6) continue;
+    if (row.length < 6) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(row[1], '--');
     const login = cipher.login as Record<string, unknown>;
     login.username = val(row[2]);
-    login.password = val(row[3]);
+    login.password = secretVal(row[3]);
     const uri = normalizeUri(row[4] || '');
     login.uris = uri ? [{ uri, match: null }] : null;
     cipher.notes = val(row[5]);
@@ -208,7 +217,7 @@ export function parseKeeperCsv(textRaw: string): CiphersImportPayload {
         const v = txt(row[i + 1]);
         if (!k) continue;
         if (k === 'TFC:Keeper') (cipher.login as Record<string, unknown>).totp = val(v);
-        else processKvp(cipher, k, v, false);
+        else processKvp(cipher, k, row[i + 1] ?? '', false);
       }
     }
     const idx = result.ciphers.push(cipher) - 1;
@@ -226,7 +235,7 @@ export function parseKeeperJson(textRaw: string): CiphersImportPayload {
     cipher.name = val(record.title, '--');
     const login = cipher.login as Record<string, unknown>;
     login.username = val(record.login);
-    login.password = val(record.password);
+    login.password = secretVal(record.password);
     const uri = normalizeUri(record.login_url || '');
     login.uris = uri ? [{ uri, match: null }] : null;
     cipher.notes = val(record.notes);
@@ -253,12 +262,12 @@ export function parseLogMeOnceCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsvRows(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
-    if (row.length < 4) continue;
+    if (row.length < 4) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(row[0], '--');
     const login = cipher.login as Record<string, unknown>;
     login.username = val(row[2]);
-    login.password = val(row[3]);
+    login.password = secretVal(row[3]);
     const uri = normalizeUri(row[1] || '');
     login.uris = uri ? [{ uri, match: null }] : null;
     result.ciphers.push(cipher);
@@ -275,7 +284,7 @@ export function parseMeldiumCsv(textRaw: string): CiphersImportPayload {
     cipher.notes = val(row.Notes);
     const login = cipher.login as Record<string, unknown>;
     login.username = val(row.UserName);
-    login.password = val(row.Password);
+    login.password = secretVal(row.Password);
     const uri = normalizeUri(row.Url || '');
     login.uris = uri ? [{ uri, match: null }] : null;
     result.ciphers.push(cipher);
@@ -292,7 +301,7 @@ export function parseProtonPassJson(textRaw: string): CiphersImportPayload {
     const vaultName = txt((vault as Record<string, unknown>).name);
     const items = Array.isArray((vault as Record<string, unknown>).items) ? ((vault as Record<string, unknown>).items as any[]) : [];
     for (const item of items) {
-      if (Number(item?.state) === 2) continue;
+      if (Number(item?.state) === 2) { skipImportItem(result); continue; }
       const itemType = txt(item?.data?.type);
       const cipher = makeLoginCipher();
       cipher.name = val(item?.data?.metadata?.name, '--');
@@ -312,11 +321,13 @@ export function parseProtonPassJson(textRaw: string): CiphersImportPayload {
         const email = val(content?.itemEmail);
         login.username = username || email;
         if (username && email) processKvp(cipher, 'email', email, false);
-        login.password = val(content?.password);
+        login.password = secretVal(content?.password);
         login.totp = val(content?.totpUri);
         for (const extra of item?.data?.extraFields || []) {
           const t = txt(extra?.type);
-          const fieldValue = t === 'totp' ? val(extra?.data?.totpUri) : val(extra?.data?.content);
+          const fieldValue = t === 'totp'
+            ? val(extra?.data?.totpUri)
+            : typeof extra?.data?.content === 'string' ? extra.data.content : val(extra?.data?.content);
           processKvp(cipher, txt(extra?.fieldName), fieldValue || '', t !== 'text');
         }
       } else if (itemType === 'note') {
@@ -336,7 +347,7 @@ export function parseProtonPassJson(textRaw: string): CiphersImportPayload {
           expMonth: month,
           expYear: year,
         };
-        if (txt(content?.pin)) processKvp(cipher, 'PIN', txt(content.pin), true);
+        if (content?.pin != null && String(content.pin) !== '') processKvp(cipher, 'PIN', String(content.pin), true);
       } else if (itemType === 'identity') {
         const content = item?.data?.content || {};
         const name = splitFullName(val(content?.fullName));
@@ -388,23 +399,24 @@ export function parseProtonPassJson(textRaw: string): CiphersImportPayload {
           if (key === 'extraSections' && Array.isArray(content[key])) {
             for (const section of content[key]) {
               for (const extra of section?.sectionFields || []) {
-                processKvp(cipher, txt(extra?.fieldName), txt(extra?.data?.content), txt(extra?.type) === 'hidden');
+                processKvp(cipher, txt(extra?.fieldName), typeof extra?.data?.content === 'string' ? extra.data.content : txt(extra?.data?.content), txt(extra?.type) === 'hidden');
               }
             }
             continue;
           }
           if (Array.isArray(content[key])) {
             for (const extra of content[key]) {
-              processKvp(cipher, txt(extra?.fieldName), txt(extra?.data?.content), txt(extra?.type) === 'hidden');
+              processKvp(cipher, txt(extra?.fieldName), typeof extra?.data?.content === 'string' ? extra.data.content : txt(extra?.data?.content), txt(extra?.type) === 'hidden');
             }
             continue;
           }
-          processKvp(cipher, key, txt(content[key]), false);
+          processKvp(cipher, key, typeof content[key] === 'string' ? content[key] : txt(content[key]), false);
         }
         for (const extra of item?.data?.extraFields || []) {
-          processKvp(cipher, txt(extra?.fieldName), txt(extra?.data?.content), txt(extra?.type) === 'hidden');
+          processKvp(cipher, txt(extra?.fieldName), typeof extra?.data?.content === 'string' ? extra.data.content : txt(extra?.data?.content), txt(extra?.type) === 'hidden');
         }
       } else {
+        skipImportItem(result);
         continue;
       }
 

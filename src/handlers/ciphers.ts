@@ -56,6 +56,26 @@ function normalizeOptionalId(value: unknown): string | null {
   return normalized ? normalized : null;
 }
 
+// Strictly newer than the version just read, so successive writes never
+// share an updated_at and exact-match CAS cannot pass on a same-ms race.
+function nextUpdatedAtAfter(expectedUpdatedAt: string): string {
+  const parsed = Date.parse(expectedUpdatedAt);
+  return new Date(Math.max(Date.now(), Number.isFinite(parsed) ? parsed + 1 : 0)).toISOString();
+}
+
+// A failed CAS means the row changed (409, retry on fresh state) or was
+// permanently deleted (404) after this handler read it.
+async function cipherCasFailureResponse(
+  storage: StorageService,
+  id: string,
+  userId: string
+): Promise<Response> {
+  const current = await storage.getCipherForUser(id, userId);
+  return current
+    ? errorResponse('The cipher was changed by another request. Resync and try again.', 409)
+    : errorResponse('Cipher not found', 404);
+}
+
 function normalizeResponseFolderId(folderId: unknown, validFolderIds?: ReadonlySet<string>): string | null {
   const normalized = normalizeOptionalId(folderId);
   if (!normalized) return null;
@@ -699,6 +719,7 @@ async function syncIncomingAttachmentMetadata(
   for (const item of incoming) {
     const attachment = currentById.get(item.id);
     if (!attachment) continue;
+    const expected = { fileName: attachment.fileName, sizeName: attachment.sizeName, key: attachment.key };
 
     let changed = false;
     if (item.hasFileName) {
@@ -724,7 +745,9 @@ async function syncIncomingAttachmentMetadata(
     void item.hasFileSize;
 
     if (changed) {
-      await storage.saveAttachment(attachment, { mustExist: true, userId });
+      // CAS: if the metadata changed concurrently, that newer write wins
+      // and this stale sync is skipped instead of rolling it back.
+      await storage.saveAttachment(attachment, { mustExist: true, userId, expected });
     }
   }
 }
@@ -1171,11 +1194,12 @@ export async function handleDeleteCipher(request: Request, env: Env, userId: str
   }
 
   // Soft delete
-  cipher.deletedAt = new Date().toISOString();
+  const expectedUpdatedAt = cipher.updatedAt;
+  cipher.deletedAt = nextUpdatedAtAfter(expectedUpdatedAt);
   cipher.updatedAt = cipher.deletedAt;
   syncCipherComputedAliases(cipher);
-  if (!(await storage.saveCipher(cipher, { mustExist: true }))) {
-    return errorResponse('Cipher not found', 404);
+  if (!(await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt }))) {
+    return cipherCasFailureResponse(storage, id, userId);
   }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
@@ -1256,11 +1280,12 @@ export async function handleRestoreCipher(request: Request, env: Env, userId: st
     return errorResponse('Cipher not found', 404);
   }
 
+  const expectedUpdatedAt = cipher.updatedAt;
   cipher.deletedAt = null;
-  cipher.updatedAt = new Date().toISOString();
+  cipher.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);
   syncCipherComputedAliases(cipher);
-  if (!(await storage.saveCipher(cipher, { mustExist: true }))) {
-    return errorResponse('Cipher not found', 404);
+  if (!(await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt }))) {
+    return cipherCasFailureResponse(storage, id, userId);
   }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
@@ -1279,6 +1304,7 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
   if (!cipher || cipher.userId !== userId) {
     return errorResponse('Cipher not found', 404);
   }
+  const expectedUpdatedAt = cipher.updatedAt;
 
   let body: { folderId?: string | null; favorite?: boolean };
   try {
@@ -1298,11 +1324,11 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
   if (body.favorite !== undefined) {
     cipher.favorite = body.favorite;
   }
-  cipher.updatedAt = new Date().toISOString();
+  cipher.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);
   syncCipherComputedAliases(cipher);
 
-  if (!(await storage.saveCipher(cipher, { mustExist: true }))) {
-    return errorResponse('Cipher not found', 404);
+  if (!(await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt }))) {
+    return cipherCasFailureResponse(storage, id, userId);
   }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
@@ -1377,11 +1403,12 @@ export async function handleArchiveCipher(request: Request, env: Env, userId: st
     return errorResponse('Cannot archive a deleted cipher', 400);
   }
 
-  cipher.archivedAt = new Date().toISOString();
+  const expectedUpdatedAt = cipher.updatedAt;
+  cipher.archivedAt = nextUpdatedAtAfter(expectedUpdatedAt);
   cipher.updatedAt = cipher.archivedAt;
   normalizeCipherForStorage(cipher);
-  if (!(await storage.saveCipher(cipher, { mustExist: true }))) {
-    return errorResponse('Cipher not found', 404);
+  if (!(await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt }))) {
+    return cipherCasFailureResponse(storage, id, userId);
   }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
@@ -1402,11 +1429,12 @@ export async function handleUnarchiveCipher(request: Request, env: Env, userId: 
     return errorResponse('Cipher not found', 404);
   }
 
+  const expectedUpdatedAt = cipher.updatedAt;
   cipher.archivedAt = null;
-  cipher.updatedAt = new Date().toISOString();
+  cipher.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);
   normalizeCipherForStorage(cipher);
-  if (!(await storage.saveCipher(cipher, { mustExist: true }))) {
-    return errorResponse('Cipher not found', 404);
+  if (!(await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt }))) {
+    return cipherCasFailureResponse(storage, id, userId);
   }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);

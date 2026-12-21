@@ -22,6 +22,7 @@ import { readInviteCodeFromUrl } from '@/lib/app-support';
 import { t, translateServerError } from '@/lib/i18n';
 import {
   getOfflineUnlockKdfConfig,
+  hasOfflineUnlockExpired,
   hasOfflineUnlockRecord,
   kdfIterationsFromLogin,
   saveOfflineUnlockRecord,
@@ -733,13 +734,24 @@ export async function performUnlock(
   const normalizedEmail = (profile?.email || session.email).trim().toLowerCase();
   const offlineKdf = getOfflineUnlockKdfConfig(normalizedEmail);
   const hasOfflineUnlock = !!offlineKdf;
+  // Expired offline material was deleted; say so instead of blaming the
+  // password, and require an online sign-in to re-enable offline unlock.
+  const offlineExpired = !hasOfflineUnlock && hasOfflineUnlockExpired(normalizedEmail);
+  if (offlineExpired && browserReportsOffline()) {
+    return { kind: 'error', message: t('txt_offline_unlock_expired') };
+  }
   let derived;
   if (offlineKdf && browserReportsOffline()) {
     derived = await deriveLoginHashLocally(normalizedEmail, password, offlineKdf);
   } else {
     try { derived = await deriveLoginHash(normalizedEmail, password, fallbackIterations); }
     catch (error) {
-      if (!offlineKdf) throw error;
+      if (!offlineKdf) {
+        if (offlineExpired && !(await probeNodeWardenService())) {
+          return { kind: 'error', message: t('txt_offline_unlock_expired') };
+        }
+        throw error;
+      }
       derived = await deriveLoginHashLocally(normalizedEmail, password, offlineKdf);
     }
   }
@@ -758,7 +770,9 @@ export async function performUnlock(
     } catch {
       return {
         kind: 'error',
-        message: t('txt_unlock_failed_master_password_is_incorrect'),
+        message: hasOfflineUnlockExpired(normalizedEmail)
+          ? t('txt_offline_unlock_expired')
+          : t('txt_unlock_failed_master_password_is_incorrect'),
       };
     }
   };
@@ -778,7 +792,9 @@ export async function performUnlock(
     }
     return {
       kind: 'error',
-      message: t('txt_unlock_failed_master_password_is_incorrect'),
+      message: offlineExpired && !(await probeNodeWardenService())
+        ? t('txt_offline_unlock_expired')
+        : t('txt_unlock_failed_master_password_is_incorrect'),
     };
   }
 

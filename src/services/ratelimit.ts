@@ -11,6 +11,20 @@ const CONFIG = {
   API_WINDOW_SECONDS: LIMITS.rateLimit.apiWindowSeconds,
 };
 
+// A login check reserves its slot by incrementing the failure row itself
+// (one atomic upsert), instead of writing both a verification-budget
+// bucket and, on failure, the failure row. The reservation key encodes
+// the row key so existing refund callers release exactly their own slot.
+const LOGIN_ATTEMPT_RESERVATION_PREFIX = 'login-attempt:';
+// Failure history that has been idle this long is forgiven on the next
+// check, so a success no longer needs to wipe the row (which would also
+// erase concurrent attempts). This grants an attacker nothing: reaching
+// the cap and waiting out the much shorter lockout already resets it.
+const LOGIN_ATTEMPT_STALE_RESET_MS = 60 * 60 * 1000;
+// Hard cap on rows one probabilistic cleanup run may delete, so a huge
+// backlog cannot turn a single request into an unbounded DELETE.
+const CLEANUP_MAX_ROWS_PER_RUN = 500;
+
 export class RateLimitService {
   private static loginIpTableReady = false;
   private static strictBudgetTableReady = false;
@@ -23,6 +37,13 @@ export class RateLimitService {
   private static readonly STRICT_BUDGET_CLEANUP_INTERVAL_MS = LIMITS.rateLimit.loginIpCleanupIntervalMs;
 
   constructor(private db: D1Database) {}
+
+  // Test-only: forget cleanup scheduling so probabilistic cleanup can be
+  // exercised deterministically in a fresh state.
+  static resetCleanupStateForTests(): void {
+    RateLimitService.lastLoginIpCleanupAt = 0;
+    RateLimitService.lastStrictBudgetCleanupAt = 0;
+  }
 
   private shouldRunCleanup(lastRunAt: number, intervalMs: number): boolean {
     const now = Date.now();
@@ -38,9 +59,12 @@ export class RateLimitService {
     const cutoff = nowMs - RateLimitService.LOGIN_IP_RETENTION_MS;
     await this.db
       .prepare(
-        'DELETE FROM login_attempts_ip WHERE updated_at < ? AND (locked_until IS NULL OR locked_until < ?)'
+        'DELETE FROM login_attempts_ip WHERE ip IN (' +
+        'SELECT ip FROM login_attempts_ip ' +
+        'WHERE updated_at < ? AND (locked_until IS NULL OR locked_until < ?) ' +
+        'ORDER BY updated_at LIMIT ?)'
       )
-      .bind(cutoff, nowMs)
+      .bind(cutoff, nowMs, CLEANUP_MAX_ROWS_PER_RUN)
       .run();
     RateLimitService.lastLoginIpCleanupAt = nowMs;
   }
@@ -87,89 +111,106 @@ export class RateLimitService {
       return;
     }
 
-    await this.db.prepare('DELETE FROM rate_limit_buckets WHERE expires_at < ?').bind(nowMs).run();
+    await this.db
+      .prepare(
+        'DELETE FROM rate_limit_buckets WHERE bucket_key IN (' +
+        'SELECT bucket_key FROM rate_limit_buckets WHERE expires_at < ? ' +
+        'ORDER BY expires_at LIMIT ?)'
+      )
+      .bind(nowMs, CLEANUP_MAX_ROWS_PER_RUN)
+      .run();
     RateLimitService.lastStrictBudgetCleanupAt = nowMs;
   }
 
+  // Reserve one verification slot by incrementing the failure row
+  // itself, atomically, before password/2FA verification. A concurrent
+  // burst therefore cannot pass a read-only check before failures land,
+  // and a failed attempt needs no second write to record it: keeping
+  // the slot is the record. Success and 2FA-challenge paths refund
+  // exactly their own slot via the reservation key. Reaching the cap
+  // sets the lock in the same upsert; the attempt that reaches it is
+  // still verified, later ones are refused until the lock expires.
   async checkLoginAttempt(ip: string): Promise<{
     allowed: boolean;
     remainingAttempts: number;
     reservationKey?: string;
     retryAfterSeconds?: number;
   }> {
-    // Reserve before password/2FA verification so simultaneous guesses cannot
-    // all pass the read-only lockout check before failures are recorded.
-    const reservation = await this.consumeStrictBudgetWithWindow(
-      `login-verification:${ip}`, CONFIG.LOGIN_MAX_ATTEMPTS, CONFIG.LOGIN_LOCKOUT_MINUTES * 60
-    );
-    if (!reservation.allowed) {
-      return { allowed: false, remainingAttempts: 0, retryAfterSeconds: reservation.retryAfterSeconds };
-    }
     await this.ensureLoginIpTable();
 
     const key = ip.trim() || 'unknown';
     const now = Date.now();
+    const max = CONFIG.LOGIN_MAX_ATTEMPTS;
+    const lockMs = CONFIG.LOGIN_LOCKOUT_MINUTES * 60 * 1000;
     await this.maybeCleanupLoginAttemptsIp(now);
 
+    // Reset when a previous lock has expired, when an implicit lock
+    // (cap reached without a stored lock, e.g. a legacy row) has aged
+    // past the lockout, or when the failure history is stale.
+    const reset =
+      '(locked_until IS NOT NULL AND locked_until <= ?) OR ' +
+      '(locked_until IS NULL AND ((attempts >= ? AND ? - updated_at >= ?) OR ? - updated_at >= ?))';
     const row = await this.db
-      .prepare('SELECT attempts, locked_until FROM login_attempts_ip WHERE ip = ?')
-      .bind(key)
-      .first<{ attempts: number; locked_until: number | null }>();
+      .prepare(
+        'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at) VALUES(?, 1, NULL, ?) ' +
+        'ON CONFLICT(ip) DO UPDATE SET ' +
+        `attempts = CASE WHEN ${reset} THEN 1 ELSE attempts + 1 END, ` +
+        `locked_until = CASE WHEN ${reset} THEN NULL WHEN attempts + 1 >= ? THEN ? ELSE locked_until END, ` +
+        'updated_at = excluded.updated_at ' +
+        `WHERE (${reset}) OR (locked_until IS NULL AND attempts < ?) ` +
+        'RETURNING attempts'
+      )
+      .bind(
+        key, now,
+        now, max, now, lockMs, now, LOGIN_ATTEMPT_STALE_RESET_MS,
+        now, max, now, lockMs, now, LOGIN_ATTEMPT_STALE_RESET_MS, max, now + lockMs,
+        now, max, now, lockMs, now, LOGIN_ATTEMPT_STALE_RESET_MS, max
+      )
+      .first<{ attempts: number }>();
 
-    if (!row) {
-      return { allowed: true, remainingAttempts: CONFIG.LOGIN_MAX_ATTEMPTS, reservationKey: reservation.bucketKey };
-    }
-
-    if (row.locked_until && row.locked_until > now) {
+    if (row) {
       return {
-        allowed: false,
-        remainingAttempts: 0,
-        retryAfterSeconds: Math.ceil((row.locked_until - now) / 1000),
+        allowed: true,
+        remainingAttempts: Math.max(0, max - (row.attempts || 0)),
+        reservationKey: `${LOGIN_ATTEMPT_RESERVATION_PREFIX}${key}`,
       };
     }
 
-    if (row.locked_until && row.locked_until <= now) {
-      await this.db.prepare('DELETE FROM login_attempts_ip WHERE ip = ?').bind(key).run();
-      return { allowed: true, remainingAttempts: CONFIG.LOGIN_MAX_ATTEMPTS, reservationKey: reservation.bucketKey };
+    const existing = await this.db
+      .prepare('SELECT attempts, locked_until, updated_at FROM login_attempts_ip WHERE ip = ?')
+      .bind(key)
+      .first<{ attempts: number; locked_until: number | null; updated_at: number }>();
+    let retryAfterSeconds = CONFIG.LOGIN_LOCKOUT_MINUTES * 60;
+    if (existing?.locked_until && existing.locked_until > now) {
+      retryAfterSeconds = Math.ceil((existing.locked_until - now) / 1000);
+    } else if (existing && (existing.attempts || 0) >= max) {
+      retryAfterSeconds = Math.max(1, Math.ceil((existing.updated_at + lockMs - now) / 1000));
     }
-
-    const remainingAttempts = Math.max(0, CONFIG.LOGIN_MAX_ATTEMPTS - (row.attempts || 0));
-    return { allowed: remainingAttempts > 0, remainingAttempts, reservationKey: reservation.bucketKey, ...(remainingAttempts === 0 ? { retryAfterSeconds: CONFIG.LOGIN_LOCKOUT_MINUTES * 60 } : {}) };
+    return { allowed: false, remainingAttempts: 0, retryAfterSeconds };
   }
 
+  // The failure was already counted by checkLoginAttempt's reservation,
+  // so recording it is read-only: report whether that slot tripped the
+  // lock. Callers must check (reserve) before verifying, as all current
+  // login, recovery and Send-password paths do.
   async recordFailedLogin(ip: string): Promise<{ locked: boolean; retryAfterSeconds?: number }> {
     await this.ensureLoginIpTable();
 
     const key = ip.trim() || 'unknown';
     const now = Date.now();
-    await this.maybeCleanupLoginAttemptsIp(now);
-
-    // D1 in Workers forbids raw BEGIN/COMMIT statements.
-    // Use a single atomic UPSERT to increment attempts.
-    // This is concurrency-safe because the row is keyed by IP.
-    await this.db
-      .prepare(
-        'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at) VALUES(?, 1, NULL, ?) ' +
-        'ON CONFLICT(ip) DO UPDATE SET attempts = attempts + 1, updated_at = excluded.updated_at'
-      )
-      .bind(key, now)
-      .run();
-
     const row = await this.db
-      .prepare('SELECT attempts FROM login_attempts_ip WHERE ip = ?')
+      .prepare('SELECT attempts, locked_until, updated_at FROM login_attempts_ip WHERE ip = ?')
       .bind(key)
-      .first<{ attempts: number }>();
+      .first<{ attempts: number; locked_until: number | null; updated_at: number }>();
 
-    const attempts = row?.attempts || 1;
-    if (attempts >= CONFIG.LOGIN_MAX_ATTEMPTS) {
-      const lockedUntil = now + CONFIG.LOGIN_LOCKOUT_MINUTES * 60 * 1000;
-      await this.db
-        .prepare('UPDATE login_attempts_ip SET locked_until = ?, updated_at = ? WHERE ip = ?')
-        .bind(lockedUntil, now, key)
-        .run();
-      return { locked: true, retryAfterSeconds: CONFIG.LOGIN_LOCKOUT_MINUTES * 60 };
+    if (row?.locked_until && row.locked_until > now) {
+      return { locked: true, retryAfterSeconds: Math.ceil((row.locked_until - now) / 1000) };
     }
-
+    // Implicit lock: cap reached but no stored lock timestamp.
+    const lockMs = CONFIG.LOGIN_LOCKOUT_MINUTES * 60 * 1000;
+    if (row && (row.attempts || 0) >= CONFIG.LOGIN_MAX_ATTEMPTS && now - row.updated_at < lockMs) {
+      return { locked: true, retryAfterSeconds: Math.max(1, Math.ceil((row.updated_at + lockMs - now) / 1000)) };
+    }
     return { locked: false };
   }
 
@@ -233,15 +274,42 @@ export class RateLimitService {
       .run();
   }
 
-  async clearLoginAttempts(ip: string, reservationKey?: string): Promise<void> {
+  // Release one reserved slot without touching concurrent attempts or
+  // retained failures. Dropping below the cap also clears a lock this
+  // slot may have tripped (e.g. a correct password that only needs a
+  // 2FA challenge). updated_at is left alone so stale-history decay is
+  // measured from the last counted attempt.
+  private async releaseLoginAttemptSlot(key: string): Promise<void> {
     await this.ensureLoginIpTable();
+    await this.db
+      .prepare(
+        'UPDATE login_attempts_ip SET attempts = MAX(0, attempts - 1), ' +
+        'locked_until = CASE WHEN attempts - 1 < ? THEN NULL ELSE locked_until END ' +
+        'WHERE ip = ?'
+      )
+      .bind(CONFIG.LOGIN_MAX_ATTEMPTS, key)
+      .run();
+  }
+
+  // Successful verification refunds its own reserved slot. It no longer
+  // deletes the row: concurrent attempts stay counted, and retained
+  // failures decay via the stale-history reset in checkLoginAttempt.
+  async clearLoginAttempts(ip: string, reservationKey?: string): Promise<void> {
     const key = ip.trim() || 'unknown';
-    await this.db.prepare('DELETE FROM login_attempts_ip WHERE ip = ?').bind(key).run();
-    await this.refundLoginReservation(reservationKey);
+    await this.releaseLoginAttemptSlot(key);
+    // A legacy bucket reservation key (not produced anymore) is still
+    // released so an in-flight upgrade cannot strand a bucket slot.
+    if (reservationKey && !reservationKey.startsWith(LOGIN_ATTEMPT_RESERVATION_PREFIX)) {
+      await this.refundLoginReservation(reservationKey);
+    }
   }
 
   async refundLoginReservation(reservationKey?: string): Promise<void> {
     if (!reservationKey) return;
+    if (reservationKey.startsWith(LOGIN_ATTEMPT_RESERVATION_PREFIX)) {
+      await this.releaseLoginAttemptSlot(reservationKey.slice(LOGIN_ATTEMPT_RESERVATION_PREFIX.length));
+      return;
+    }
     await this.ensureStrictBudgetTable();
     // Only release this request's original window, preserving concurrent slots.
     await this.db.prepare('UPDATE rate_limit_buckets SET count = MAX(0, count - 1) WHERE bucket_key = ?')

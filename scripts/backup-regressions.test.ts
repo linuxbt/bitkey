@@ -105,34 +105,34 @@ test('a failed scheduled attempt consumes its slot; the next slot still runs', (
   }) as any;
 
   const slotDay = '2026-12-21T03:00:00.000Z';
-  // No attempt yet: due inside the window.
-  assert.equal(isBackupDueNow(destination({}), new Date('2026-12-21T03:02:00Z'), 5), true);
+  // No attempt yet: due from the slot start until the next slot.
+  assert.equal(isBackupDueNow(destination({}), new Date('2026-12-21T03:02:00Z')), true);
   // Attempt before the slot does not consume it.
   assert.equal(isBackupDueNow(
     destination({ lastAttemptAt: '2026-12-21T02:59:00.000Z' }),
-    new Date('2026-12-21T03:02:00Z'), 5
+    new Date('2026-12-21T03:02:00Z')
   ), true);
   // Failed attempt at/after the slot start consumes the whole slot:
-  // no retry on later scheduler ticks inside the window.
+  // no retry on later scheduler ticks for the same slot.
   const failed = destination({
     lastAttemptAt: '2026-12-21T03:01:00.000Z',
     lastErrorAt: '2026-12-21T03:01:30.000Z',
     lastErrorMessage: 'boom',
   });
-  assert.equal(isBackupDueNow(failed, new Date('2026-12-21T03:02:00Z'), 5), false);
-  assert.equal(isBackupDueNow(failed, new Date('2026-12-21T03:04:59Z'), 5), false);
+  assert.equal(isBackupDueNow(failed, new Date('2026-12-21T03:02:00Z')), false);
+  assert.equal(isBackupDueNow(failed, new Date('2026-12-21T03:04:59Z')), false);
   assert.equal(hasBackupSlotBetween(failed, new Date(slotDay), new Date('2026-12-21T03:05:00Z')), false);
   // The next day's slot is unaffected.
-  assert.equal(isBackupDueNow(failed, new Date('2026-12-22T03:01:00Z'), 5), true);
+  assert.equal(isBackupDueNow(failed, new Date('2026-12-22T03:01:00Z')), true);
   assert.equal(hasBackupSlotBetween(failed, new Date('2026-12-22T02:00:00Z'), new Date('2026-12-22T03:30:00Z')), true);
   // Success still consumes its slot, and an hourly schedule's next slot runs.
   assert.equal(isBackupDueNow(
     destination({ lastSuccessAt: '2026-12-21T03:01:00.000Z' }),
-    new Date('2026-12-21T03:02:00Z'), 5
+    new Date('2026-12-21T03:02:00Z')
   ), false);
   assert.equal(isBackupDueNow(
     destination({ lastAttemptAt: '2026-12-21T03:01:00.000Z', lastErrorAt: '2026-12-21T03:01:30.000Z' }, 1),
-    new Date('2026-12-21T04:01:00Z'), 5
+    new Date('2026-12-21T04:01:00Z')
   ), true);
 });
 

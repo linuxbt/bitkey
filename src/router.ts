@@ -52,6 +52,36 @@ function isVaultWrite(path: string, method: string): boolean {
 
 const BODY_LIMIT_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
+// Unauthenticated bodies are credentials, keys and small JSON/form
+// payloads (register carries the largest: wrapped keys and signatures,
+// still only a few KiB). They get a far smaller cap than the
+// authenticated JSON limit so an anonymous caller cannot make the
+// worker buffer megabytes before any rate limit applies.
+export const UNAUTHENTICATED_MAX_BODY_BYTES = 256 * 1024;
+
+// Paths whose body is unauthenticated even when a stale Authorization
+// header rides along. This only selects the Content-Length precheck
+// cap; the public-route gate enforces the same cap before reading the
+// body regardless, so a path missing here is still capped, just after
+// its IP rate-limit bucket is consumed.
+const UNAUTHENTICATED_BODY_PATH_PREFIXES = [
+  '/identity/',
+  '/api/sends/access',
+  '/api/auth-requests',
+  '/auth-requests',
+  '/notifications/hub/negotiate',
+];
+const UNAUTHENTICATED_BODY_PATHS = new Set([
+  '/api/accounts/register',
+  '/api/accounts/password-hint',
+  '/api/accounts/recover-2fa',
+]);
+
+function isUnauthenticatedBodyPath(path: string): boolean {
+  return UNAUTHENTICATED_BODY_PATHS.has(path) ||
+    UNAUTHENTICATED_BODY_PATH_PREFIXES.some((prefix) => path.startsWith(prefix));
+}
+
 function isLargeUploadPath(path: string): boolean {
   return (
     /^\/api\/ciphers\/[a-f0-9-]+\/attachment\/[a-f0-9-]+$/i.test(path) ||
@@ -60,25 +90,48 @@ function isLargeUploadPath(path: string): boolean {
   );
 }
 
+function parseContentLength(request: Request): number | null {
+  const raw = request.headers.get('Content-Length');
+  if (!raw || !/^\d+$/.test(raw.trim())) return null;
+  return Number(raw.trim());
+}
+
+// Reject an oversized declared body before reading a byte and before
+// any D1-backed rate-limit bucket is consumed.
+function precheckContentLength(request: Request, path: string, method: string): Response | null {
+  if (!BODY_LIMIT_METHODS.has(method) || isLargeUploadPath(path)) return null;
+  const contentLength = parseContentLength(request);
+  if (contentLength === null) return null;
+  const cap = !request.headers.has('Authorization') || isUnauthenticatedBodyPath(path)
+    ? UNAUTHENTICATED_MAX_BODY_BYTES
+    : LIMITS.request.maxBodyBytes;
+  return contentLength > cap ? errorResponse('Request body too large', 413) : null;
+}
+
+// Enforce a body cap. A declared Content-Length within the cap is
+// trusted (the HTTP layer delivers exactly that many bytes) and the
+// body is left unread for the handler. Chunked or undeclared bodies
+// are counted as they stream and aborted the moment they pass the
+// cap, buffering at most the cap. Callers must apply their rate limit
+// (public IP bucket, or authenticated user bucket) before this, so
+// buffering is never the first thing an untrusted request can force.
 async function enforceRequestBodyLimit(
   request: Request,
   path: string,
-  method: string
+  method: string,
+  maxBodyBytes: number
 ): Promise<Request | Response> {
-  if (!BODY_LIMIT_METHODS.has(method) || isLargeUploadPath(path) || !request.body) {
+  if (!BODY_LIMIT_METHODS.has(method) || isLargeUploadPath(path)) {
     return request;
   }
 
-  const contentLengthRaw = request.headers.get('Content-Length');
-  if (contentLengthRaw) {
-    const contentLength = Number(contentLengthRaw);
-    if (Number.isFinite(contentLength) && contentLength > LIMITS.request.maxBodyBytes) {
-      return errorResponse('Request body too large', 413);
-    }
-    if (Number.isFinite(contentLength) && contentLength >= 0) {
-      return request;
-    }
+  const contentLength = parseContentLength(request);
+  if (contentLength !== null) {
+    return contentLength > maxBodyBytes
+      ? errorResponse('Request body too large', 413)
+      : request;
   }
+  if (!request.body) return request;
 
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -88,7 +141,7 @@ async function enforceRequestBodyLimit(
     if (done) break;
     if (!value) continue;
     total += value.byteLength;
-    if (total > LIMITS.request.maxBodyBytes) {
+    if (total > maxBodyBytes) {
       try {
         await reader.cancel();
       } catch {
@@ -197,18 +250,27 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
   }
 
   try {
-    const bodyLimitResult = await enforceRequestBodyLimit(request, path, method);
-    if (bodyLimitResult instanceof Response) {
-      return bodyLimitResult;
-    }
-    request = bodyLimitResult;
+    const contentLengthBlocked = precheckContentLength(request, path, method);
+    if (contentLengthBlocked) return contentLengthBlocked;
 
     const secretIssue = jwtSecretUnsafeReason(env);
     if (secretIssue && !canServeWithUnsafeJwtSecret(path, method)) {
       return errorResponse('Server configuration error: JWT_SECRET is not set or too weak', 500);
     }
 
-    const publicResponse = await handlePublicRoute(request, env, path, method, enforcePublicRateLimit);
+    // Public routes consume their IP rate-limit bucket first and only
+    // then read the body under the unauthenticated cap. Non-public
+    // requests keep their body unread until the access token verifies
+    // and the per-user bucket is consumed, so neither an anonymous nor
+    // a forged-token caller can force body buffering.
+    const publicResponse = await handlePublicRoute(
+      request,
+      env,
+      path,
+      method,
+      enforcePublicRateLimit,
+      (publicRequest) => enforceRequestBodyLimit(publicRequest, path, method, UNAUTHENTICATED_MAX_BODY_BYTES)
+    );
     if (publicResponse) return publicResponse;
 
     const auth = new AuthService(env);
@@ -260,6 +322,11 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       const denied = await enforceInstanceDailyLimit(env.DB, 'vaultWrites');
       if (denied) return denied;
     }
+    const bodyLimitResult = await enforceRequestBodyLimit(request, path, method, LIMITS.request.maxBodyBytes);
+    if (bodyLimitResult instanceof Response) {
+      return bodyLimitResult;
+    }
+    request = bodyLimitResult;
     const authenticatedResponse = await handleAuthenticatedRoute(request, env, userId, currentUser, path, method);
     if (authenticatedResponse) return authenticatedResponse;
 
