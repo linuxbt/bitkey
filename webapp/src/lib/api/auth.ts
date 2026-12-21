@@ -144,7 +144,11 @@ export function saveSession(session: PersistedSessionState | null): void {
     email: session.email,
     authMode: session.authMode === 'token' ? 'token' : 'web-cookie',
   };
-  // codeql[js/clear-text-storage-of-sensitive-data] persisted is whitelisted to { email, authMode } above; no token, key or password reaches localStorage (see .github/codeql-exclusions.yml).
+  // Reviewed false positive: persisted is whitelisted to { email, authMode }
+  // above; no token, key or password reaches localStorage (see
+  // .github/codeql-exclusions.yml). The suppression directive below must
+  // stand alone on its own line or the analyzer ignores it.
+  // codeql[js/clear-text-storage-of-sensitive-data]
   localStorage.setItem(SESSION_KEY, JSON.stringify(persisted));
 }
 

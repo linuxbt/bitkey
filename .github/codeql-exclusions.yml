@@ -1,7 +1,12 @@
 # CodeQL exclusions for this repository.
 #
-# Each entry is a reviewed false positive, not a silent suppression. Keep the
-# reason next to the entry and re-check it whenever the excluded file changes.
+# Documentation only: CodeQL does not read this file. Each entry below is a
+# reviewed false positive suppressed in source with a standalone
+# `// codeql[<rule-id>]` directive immediately before the sink (the directive
+# must stand alone on its line; trailing rationale text makes the analyzer
+# ignore it). The rule itself stays enabled repo-wide, so new findings of
+# the same rule elsewhere still alert. Keep the reason next to the entry and
+# re-check it whenever the excluded file changes.
 rules:
   # saveSession() persists only { email, authMode } (see PersistedSessionState);
   # access/refresh tokens, symmetric keys and passwords never reach
