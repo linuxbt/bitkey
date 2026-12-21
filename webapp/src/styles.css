@@ -874,6 +874,10 @@ h4 {
   line-height: 1.5;
 }
 
+.backup-key-gate-banner {
+  margin: 12px 0;
+}
+
 .backup-recovery-block {
   display: grid;
   gap: 8px;

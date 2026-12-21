@@ -15,6 +15,7 @@ import { BackupIncludeAttachmentsField } from './BackupIncludeAttachmentsField';
 const INTERVAL_HOUR_PRESETS = [1, 6, 12, 24];
 
 interface BackupDestinationDetailProps {
+  remoteBackupBlocked?: boolean;
   selectedRecommendedProvider: RecommendedProvider | null;
   selectedDestination: BackupDestinationRecord | null;
   selectedDestinationIsSaved: boolean;
@@ -239,10 +240,10 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
               <Save size={14} className="btn-icon" />
               {props.savingSettings ? t('txt_backup_saving') : t('txt_backup_save_settings')}
             </button>
-            <button type="button" className="btn btn-secondary small" disabled={props.loadingSettings || props.disableWhileBusy} onClick={props.onToggleSchedule}>
+            <button type="button" className="btn btn-secondary small" disabled={props.loadingSettings || props.disableWhileBusy || (!!props.remoteBackupBlocked && !props.selectedDestination.schedule.enabled)} onClick={props.onToggleSchedule}>
               {props.selectedDestination.schedule.enabled ? t('txt_backup_disable_action') : t('txt_backup_enable_action')}
             </button>
-            <button type="button" className="btn btn-secondary small" disabled={props.disableWhileBusy || !props.canRunSelectedDestination} onClick={props.onRunRemoteBackup}>
+            <button type="button" className="btn btn-secondary small" disabled={props.disableWhileBusy || !props.canRunSelectedDestination || !!props.remoteBackupBlocked} onClick={props.onRunRemoteBackup}>
               <CloudUpload size={14} className="btn-icon" />
               {props.runningRemoteBackup ? t('txt_backup_running_now') : t('txt_backup_run_manual')}
             </button>

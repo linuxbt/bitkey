@@ -227,6 +227,9 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
   const [remoteBrowserPageByKey, setRemoteBrowserPageByKey] = useState<Record<string, number>>(persistedRemoteState.pageByKey);
   const [remoteBrowserRefreshedAt, setRemoteBrowserRefreshedAt] = useState<Record<string, number>>(persistedRemoteState.refreshedAt || {});
   const [showAddChooser, setShowAddChooser] = useState(false);
+  // 'unknown' until the recovery-key check settles; only a confirmed
+  // missing key blocks enabling remote backup (server enforces the same).
+  const [recoveryKeyState, setRecoveryKeyState] = useState<'unknown' | 'active' | 'none'>('unknown');
 
   const visibleDestinations = getVisibleDestinations(settings);
   const selectedDestination = getDestinationById(settings, selectedDestinationId);
@@ -247,7 +250,8 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
   const selectedRecommendedProvider = RECOMMENDED_PROVIDERS.find((provider) => provider.id === selectedProviderId) || null;
   const recommendedWebDavProviders = RECOMMENDED_PROVIDERS.filter((provider) => provider.protocol === 'webdav');
   const recommendedS3Providers = RECOMMENDED_PROVIDERS.filter((provider) => provider.protocol === 's3');
-  const canRunSelectedDestination = !!selectedDestination && selectedDestinationIsSaved;
+  const remoteBackupBlocked = recoveryKeyState === 'none';
+  const canRunSelectedDestination = !!selectedDestination && selectedDestinationIsSaved && !remoteBackupBlocked;
   const canBrowseSelectedDestination = !!savedSelectedDestination;
   const backupPasswordPromptTitle =
     pendingBackupVerification?.action === 'export'
@@ -310,6 +314,23 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
     return () => {
       cancelled = true;
     };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void props.onLoadBackupPublicKey()
+      .then((response) => {
+        if (!cancelled) setRecoveryKeyState(response.keyId ? 'active' : 'none');
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        const message = error instanceof Error ? error.message : '';
+        if (/no active backup public key/i.test(message)) setRecoveryKeyState('none');
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -712,6 +733,8 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
 
   function handleToggleSelectedSchedule() {
     if (!selectedDestination) return;
+    // Turning a schedule off stays allowed; turning one on needs a key.
+    if (remoteBackupBlocked && !selectedDestination.schedule.enabled) return;
     updateSelectedDestination((destination) => ({
       ...destination,
       schedule: {
@@ -722,7 +745,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
   }
 
   async function handleRunRemoteBackup() {
-    if (!selectedDestination || runningRemoteBackup) return;
+    if (!selectedDestination || runningRemoteBackup || remoteBackupBlocked) return;
     openBackupPasswordPrompt({ action: 'runRemoteBackup' });
   }
 
@@ -990,7 +1013,15 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
         onAddDestination={handleAddDestination}
       />
 
+      {remoteBackupBlocked ? (
+        <div className="backup-recovery-warning backup-key-gate-banner" role="alert">
+          <strong>{t('txt_backup_recovery_key_required_title')}</strong>
+          <p>{t('txt_backup_recovery_key_required_body')}</p>
+        </div>
+      ) : null}
+
       <BackupDestinationDetail
+        remoteBackupBlocked={remoteBackupBlocked}
         selectedRecommendedProvider={selectedRecommendedProvider}
         selectedDestination={selectedDestination}
         selectedDestinationIsSaved={selectedDestinationIsSaved}
@@ -1038,8 +1069,16 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
       <BackupRecoveryKeyPanel
         disableWhileBusy={disableWhileBusy}
         onLoadPublicKey={props.onLoadBackupPublicKey}
-        onRegisterPublicKey={props.onRegisterBackupPublicKey}
-        onRetirePublicKey={props.onRetireBackupPublicKey}
+        onRegisterPublicKey={async (publicKeyJson, masterPassword, stepUpCode) => {
+          const response = await props.onRegisterBackupPublicKey(publicKeyJson, masterPassword, stepUpCode);
+          setRecoveryKeyState('active');
+          return response;
+        }}
+        onRetirePublicKey={async (keyId, masterPassword, stepUpCode) => {
+          const response = await props.onRetireBackupPublicKey(keyId, masterPassword, stepUpCode);
+          setRecoveryKeyState('none');
+          return response;
+        }}
         stepUpRequired={props.stepUpRequired}
         onNotify={props.onNotify}
       />

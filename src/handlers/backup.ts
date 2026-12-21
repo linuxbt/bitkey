@@ -18,12 +18,17 @@ import {
   getBackupLocalDateKey,
   getDefaultBackupSettings,
   loadBackupSettings,
+  loadBackupSettingsSnapshot,
   normalizeBackupSettingsInput,
   redactBackupSettingsSecrets,
+  BACKUP_SETTINGS_CONFIG_KEY,
+  BackupSettingsConflictError,
   BackupSettingsUnreadableError,
   requireBackupDestination,
   saveBackupSettings,
+  saveBackupSettingsCas,
   updateBackupDestinationRuntime,
+  withBackupSettingsLock,
 } from '../services/backup-config';
 import {
   type BackupImportExecutionResult,
@@ -974,6 +979,71 @@ export async function handleGetAdminBackupSettings(request: Request, env: Env, a
   }
 }
 
+/**
+ * Remote backup must not be enabled before a hybrid recovery key exists:
+ * without an active ML-KEM-1024+P-384 public key every scheduled run would
+ * fail closed at encryption time, so reject enabling up front instead.
+ * Saves with no enabled schedule (viewing, deleting a destination, or
+ * turning a schedule off) are never blocked by this gate.
+ */
+export async function remoteBackupEnableGateError(
+  env: Env,
+  destinations: ReadonlyArray<{ schedule: { enabled: boolean } }>
+): Promise<string | null> {
+  if (!destinations.some((destination) => destination.schedule.enabled)) return null;
+  const { getActiveBackupPublicKey } = await import('../services/backup-v4');
+  const activeKey = await getActiveBackupPublicKey(env);
+  if (activeKey?.ecdhPublicKey) return null;
+  return 'Set up a hybrid backup recovery key before enabling remote backup';
+}
+
+/**
+ * Retiring the recovery key must not leave enabled remote schedules behind:
+ * without an active hybrid key every run would fail closed, so disable all
+ * schedules as part of retirement. Returns the previous settings so the
+ * caller can roll back if retirement itself fails. Unreadable settings
+ * cannot run anyway, so they do not block retirement.
+ */
+export interface DisabledRemoteBackupSchedules {
+  previous: BackupSettings | null;
+  disabledCount: number;
+  /** Envelope before disabling / after disabling, for CAS rollback. */
+  previousRaw: string | null;
+  disabledRaw: string | null;
+}
+
+export async function disableAllRemoteBackupSchedules(env: Env): Promise<DisabledRemoteBackupSchedules> {
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // CAS with reload-retry: a concurrent settings save is never overwritten,
+  // and the disable is recomputed from the newest settings each attempt.
+  for (let attempt = 0; attempt < 5; attempt++) {
+    let snapshot;
+    try {
+      snapshot = await loadBackupSettingsSnapshot(storage, env, 'UTC');
+    } catch (error) {
+      if (error instanceof BackupSettingsUnreadableError) {
+        return { previous: null, disabledCount: 0, previousRaw: null, disabledRaw: null };
+      }
+      throw error;
+    }
+    const previous = snapshot.settings;
+    const disabledCount = previous.destinations.filter((d) => d.schedule.enabled).length;
+    if (!disabledCount) return { previous, disabledCount: 0, previousRaw: snapshot.raw, disabledRaw: null };
+    const next: BackupSettings = {
+      ...previous,
+      destinations: previous.destinations.map((d) => ({ ...d, schedule: { ...d.schedule, enabled: false } })),
+    };
+    try {
+      const disabledRaw = await saveBackupSettingsCas(storage, env, next, snapshot.raw);
+      return { previous, disabledCount, previousRaw: snapshot.raw, disabledRaw };
+    } catch (error) {
+      if (error instanceof BackupSettingsConflictError && attempt < 4) continue;
+      throw error;
+    }
+  }
+  throw new BackupSettingsConflictError();
+}
+
 export async function handleUpdateAdminBackupSettings(request: Request, env: Env, actorUser: User): Promise<Response> {
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
 
@@ -988,29 +1058,47 @@ export async function handleUpdateAdminBackupSettings(request: Request, env: Env
   if (verificationError) return verificationError;
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  let previous;
+  // Serialize load + enable-gate + save against recovery-key retirement, and
+  // CAS the write on the loaded envelope: a concurrent save or retirement
+  // can neither be overwritten (lost update) nor slip between the gate check
+  // and the write to leave an enabled schedule with no active key.
+  let next: BackupSettings;
   try {
-    previous = await loadBackupSettings(storage, env, 'UTC');
+    next = await withBackupSettingsLock(env, async () => {
+      let previous: BackupSettings;
+      let expectedRaw: string | null;
+      try {
+        const snapshot = await loadBackupSettingsSnapshot(storage, env, 'UTC');
+        previous = snapshot.settings;
+        expectedRaw = snapshot.raw;
+      } catch (error) {
+        if (!(error instanceof BackupSettingsUnreadableError)) throw error;
+        // Stored settings cannot be decrypted (settings key lost/rotated).
+        // Saving freshly re-entered credentials overwrites them; no redacted
+        // secret can be carried over, so every credential must be supplied
+        // again. The unreadable envelope is still the CAS expectation.
+        previous = { destinations: [] };
+        expectedRaw = await storage.getConfigValue(BACKUP_SETTINGS_CONFIG_KEY);
+      }
+      let normalized: BackupSettings;
+      try {
+        normalized = normalizeBackupSettingsInput(body, previous, env.BACKUP_ALLOWED_HOSTS);
+      } catch (error) {
+        throw Object.assign(
+          new Error(error instanceof Error ? error.message : 'Backup settings are invalid'),
+          { backupSettingsInvalid: true }
+        );
+      }
+      const gateError = await remoteBackupEnableGateError(env, normalized.destinations);
+      if (gateError) throw new BackupSettingsConflictError(gateError);
+      await saveBackupSettingsCas(storage, env, normalized, expectedRaw);
+      return normalized;
+    });
   } catch (error) {
-    if (!(error instanceof BackupSettingsUnreadableError)) {
-      return errorResponse(error instanceof Error ? error.message : 'Backup settings could not be loaded', 409);
+    if (error instanceof BackupSettingsConflictError) return errorResponse(error.message, 409);
+    if ((error as { backupSettingsInvalid?: boolean })?.backupSettingsInvalid) {
+      return errorResponse(error instanceof Error ? error.message : 'Backup settings are invalid', 400);
     }
-    // Stored settings cannot be decrypted (settings key lost/rotated). Saving
-    // freshly re-entered credentials overwrites them; no redacted secret can
-    // be carried over, so every credential must be supplied again.
-    previous = { destinations: [] };
-  }
-
-  let next;
-  try {
-    next = normalizeBackupSettingsInput(body, previous, env.BACKUP_ALLOWED_HOSTS);
-  } catch (error) {
-    return errorResponse(error instanceof Error ? error.message : 'Backup settings are invalid', 400);
-  }
-
-  try {
-    await saveBackupSettings(storage, env, next);
-  } catch (error) {
     return errorResponse(error instanceof Error ? error.message : 'Backup settings could not be saved', 409);
   }
   await writeAuditLog(storage, actorUser.id, 'admin.backup.settings.update', 'backup', null, {
@@ -1473,10 +1561,34 @@ export async function handleRetireBackupPublicKey(request: Request, env: Env, ac
     return errorResponse('keyId is required', 400);
   }
 
+  // Serialize against settings saves (see withBackupSettingsLock) and
+  // validate the keyId is the current active key BEFORE disabling any
+  // schedule, so a wrong/stale keyId never touches the plans.
   try {
-    const { retireBackupPublicKey } = await import('../services/backup-v4');
-    await retireBackupPublicKey(env, keyId, actorUser.id);
-    return jsonResponse({ object: 'backup-public-key', retired: keyId });
+    const disabledCount = await withBackupSettingsLock(env, async () => {
+      const { getActiveBackupPublicKey, retireBackupPublicKey } = await import('../services/backup-v4');
+      const active = await getActiveBackupPublicKey(env);
+      if (!active || active.keyId !== keyId) {
+        throw new Error('No active backup public key found to retire');
+      }
+      const disabled = await disableAllRemoteBackupSchedules(env);
+      try {
+        await retireBackupPublicKey(env, keyId, actorUser.id);
+      } catch (error) {
+        if (disabled.previous && disabled.disabledCount && disabled.disabledRaw) {
+          // CAS rollback: restore only if nobody else changed the settings
+          // since the disable; never overwrite a concurrent save.
+          try {
+            await saveBackupSettingsCas(
+              new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), env, disabled.previous, disabled.disabledRaw
+            );
+          } catch { /* keep original retirement error; schedules stay disabled (fail-safe) */ }
+        }
+        throw error;
+      }
+      return disabled.disabledCount;
+    });
+    return jsonResponse({ object: 'backup-public-key', retired: keyId, disabledScheduleCount: disabledCount });
   } catch (error) {
     return errorResponse(error instanceof Error ? error.message : 'Backup public key retirement failed', 409);
   }

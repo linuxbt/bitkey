@@ -709,9 +709,87 @@ async function replaceBackupSettings(db: D1Database, previous: string, encrypted
   if (!updated.meta.changes) throw new Error('Backup settings changed during migration, retry');
 }
 
-async function readBackupSettings(storage: StorageService, env: Env, fallbackTimezone: string): Promise<BackupSettings> {
+/** A concurrent save/retire won the race; the caller should retry. */
+export class BackupSettingsConflictError extends Error {
+  constructor(message: string = 'Backup settings changed concurrently, retry') {
+    super(message);
+  }
+}
+
+export interface BackupSettingsSnapshot {
+  settings: BackupSettings;
+  /** Exact stored envelope the settings were read from (null when absent). */
+  raw: string | null;
+}
+
+export const BACKUP_SETTINGS_LOCK_KEY = 'backup.settings.lock.v1';
+const BACKUP_SETTINGS_LOCK_LEASE_MS = 30_000;
+const BACKUP_SETTINGS_LOCK_WAIT_MS = 10_000;
+
+/**
+ * Serialize backup-settings saves against recovery-key retirement.
+ *
+ * The enable gate (\"no enabled schedule without an active hybrid key\") spans
+ * two tables — the settings row in `config` and `backup_public_keys` — so a
+ * compare-and-swap on the settings row alone cannot close the race where a
+ * save passes the gate, retirement then disables schedules and retires the
+ * key, and the save lands last re-enabling a schedule with no key. Holding
+ * this D1-backed mutex across gate-check + save and across
+ * validate + disable + retire makes the two operations atomic with respect
+ * to each other. The lease only matters if a holder dies mid-operation;
+ * normal holders finish in well under a second.
+ */
+export async function withBackupSettingsLock<T>(env: Env, fn: () => Promise<T>): Promise<T> {
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL)').run();
+  const token = crypto.randomUUID();
+  const deadline = Date.now() + BACKUP_SETTINGS_LOCK_WAIT_MS;
+  for (;;) {
+    const value = JSON.stringify({ token, expiresAt: Date.now() + BACKUP_SETTINGS_LOCK_LEASE_MS });
+    const inserted = await env.DB.prepare(
+      'INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING'
+    ).bind(BACKUP_SETTINGS_LOCK_KEY, value).run();
+    if (inserted.meta.changes) break;
+    const row = await env.DB.prepare('SELECT value FROM config WHERE key = ?')
+      .bind(BACKUP_SETTINGS_LOCK_KEY).first<{ value: string }>();
+    if (row) {
+      let expiresAt = 0;
+      try { expiresAt = Number(JSON.parse(row.value)?.expiresAt) || 0; } catch { /* steal malformed lock */ }
+      if (expiresAt <= Date.now()) {
+        const stolen = await env.DB.prepare('UPDATE config SET value = ? WHERE key = ? AND value = ?')
+          .bind(value, BACKUP_SETTINGS_LOCK_KEY, row.value).run();
+        if (stolen.meta.changes) break;
+      }
+    }
+    if (Date.now() >= deadline) {
+      throw new BackupSettingsConflictError('Backup settings are busy with a concurrent update, retry');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25 + Math.floor(Math.random() * 50)));
+  }
+  try {
+    return await fn();
+  } finally {
+    // Release only our own lease; if it expired and was stolen, the row now
+    // carries another token and this delete matches nothing.
+    const row = await env.DB.prepare('SELECT value FROM config WHERE key = ?')
+      .bind(BACKUP_SETTINGS_LOCK_KEY).first<{ value: string }>().catch(() => null);
+    if (row) {
+      try {
+        if (JSON.parse(row.value)?.token === token) {
+          await env.DB.prepare('DELETE FROM config WHERE key = ? AND value = ?')
+            .bind(BACKUP_SETTINGS_LOCK_KEY, row.value).run();
+        }
+      } catch { /* lease expiry cleans up */ }
+    }
+  }
+}
+
+async function readBackupSettingsSnapshot(
+  storage: StorageService,
+  env: Env,
+  fallbackTimezone: string
+): Promise<BackupSettingsSnapshot> {
   const raw = await storage.getConfigValue(BACKUP_SETTINGS_CONFIG_KEY);
-  if (!raw) return getDefaultBackupSettings(fallbackTimezone);
+  if (!raw) return { settings: getDefaultBackupSettings(fallbackTimezone), raw: null };
 
   const envelope = parseBackupSettingsEnvelope(raw);
   let plaintext = raw;
@@ -726,25 +804,68 @@ async function readBackupSettings(storage: StorageService, env: Env, fallbackTim
     }
   }
   const settings = parseBackupSettings(plaintext, fallbackTimezone);
+  let currentRaw = raw;
   if (!envelope || envelope.version === 2 || envelope.hasLegacyPortableField) {
     // Migrate plaintext/v2 settings and drop any legacy portable field.
     // The compare-and-swap write never overwrites a concurrent edit.
     const upgraded = await encryptBackupSettingsEnvelope(plaintext, env);
     if (await decryptBackupSettingsRuntime(upgraded, env) !== plaintext) throw new Error('Backup settings migration failed');
     await replaceBackupSettings(env.DB, raw, upgraded);
+    currentRaw = upgraded;
   }
-  return settings;
+  return { settings, raw: currentRaw };
 }
 
 export async function loadBackupSettings(storage: StorageService, env: Env, fallbackTimezone: string = 'UTC'): Promise<BackupSettings> {
-  const settings = await readBackupSettings(storage, env, fallbackTimezone);
+  const { settings } = await readBackupSettingsSnapshot(storage, env, fallbackTimezone);
   return mergeRuntimeStates(settings, await loadBackupRuntimeStates(storage));
+}
+
+/** Load settings together with the exact stored envelope, for CAS saves. */
+export async function loadBackupSettingsSnapshot(
+  storage: StorageService,
+  env: Env,
+  fallbackTimezone: string = 'UTC'
+): Promise<BackupSettingsSnapshot> {
+  const snapshot = await readBackupSettingsSnapshot(storage, env, fallbackTimezone);
+  return {
+    raw: snapshot.raw,
+    settings: mergeRuntimeStates(snapshot.settings, await loadBackupRuntimeStates(storage)),
+  };
 }
 
 export async function saveBackupSettings(storage: StorageService, env: Env, settings: BackupSettings): Promise<void> {
   const encrypted = await encryptBackupSettingsEnvelope(serializeBackupSettings(settings), env);
   await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, encrypted);
   await saveBackupRuntimeStates(storage, settings);
+}
+
+/**
+ * Compare-and-swap save: writes only if the stored envelope is still
+ * `expectedRaw` (null means the row must still be absent), so a concurrent
+ * save or schedule-disable can never be silently overwritten (lost update).
+ * Throws BackupSettingsConflictError when another writer won. Returns the
+ * new stored envelope. Runtime states live in their own row and are
+ * deliberately not rewritten here, so a settings save cannot clobber a
+ * backup run's concurrent runtime update.
+ */
+export async function saveBackupSettingsCas(
+  storage: StorageService,
+  env: Env,
+  settings: BackupSettings,
+  expectedRaw: string | null
+): Promise<string> {
+  void storage;
+  const encrypted = await encryptBackupSettingsEnvelope(serializeBackupSettings(settings), env);
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL)').run();
+  const result = expectedRaw === null
+    ? await env.DB.prepare(
+        'INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING'
+      ).bind(BACKUP_SETTINGS_CONFIG_KEY, encrypted).run()
+    : await env.DB.prepare('UPDATE config SET value = ? WHERE key = ? AND value = ?')
+        .bind(encrypted, BACKUP_SETTINGS_CONFIG_KEY, expectedRaw).run();
+  if (!result.meta.changes) throw new BackupSettingsConflictError();
+  return encrypted;
 }
 
 export async function saveBackupRuntimeStates(storage: StorageService, settings: BackupSettings): Promise<void> {

@@ -7,10 +7,11 @@ import { ensureStorageSchema } from '../src/services/storage-schema';
 import { StorageService } from '../src/services/storage';
 import { buildBackupArchive, parseBackupArchive } from '../src/services/backup-archive';
 import { importBackupArchiveBytes } from '../src/services/backup-import';
-import { BACKUP_SETTINGS_CONFIG_KEY, BackupSettingsUnreadableError, normalizeImportedBackupSettingsValue, loadBackupSettings, saveBackupSettings } from '../src/services/backup-config';
+import { BACKUP_SETTINGS_CONFIG_KEY, BackupSettingsConflictError, BackupSettingsUnreadableError, normalizeImportedBackupSettingsValue, loadBackupSettings, loadBackupSettingsSnapshot, saveBackupSettings, saveBackupSettingsCas, withBackupSettingsLock } from '../src/services/backup-config';
+import { createPasswordVerifier } from '../src/services/password-verifier';
 import { encryptBackupSettingsEnvelope, decryptBackupSettingsRuntime } from '../src/services/backup-settings-crypto';
 import { parseBulkIds } from '../src/utils/bulk-ids';
-import { registerBackupPublicKey } from '../src/services/backup-v4';
+import { getActiveBackupPublicKey, registerBackupPublicKey } from '../src/services/backup-v4';
 import { exportPublicKey, decryptBackup } from '../src/crypto/backup-v4/index.js';
 import { generateHybridKeyPair } from '../src/utils/hybrid-kem.js';
 import { putBlobObject } from '../src/services/blob-store';
@@ -320,4 +321,128 @@ test('Web bulk APIs already split large vault operations into bounded requests w
     }, ids);
     assert.deepEqual(received, ids);
   }
+});
+
+test('remote backup cannot be enabled without an active hybrid recovery key', async (ctx) => {
+  const { remoteBackupEnableGateError } = await import('../src/handlers/backup');
+  const sqlite = new DatabaseSync(':memory:');
+  ctx.after(() => sqlite.close());
+  const db: any = {
+    prepare(sql: string) {
+      let values: any[] = [];
+      const statement = {
+        bind(...args: any[]) { values = args; return statement; },
+        async run() { return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; },
+        async first() { return sqlite.prepare(sql).get(...values) ?? null; },
+        async all() { return { success: true, results: sqlite.prepare(sql).all(...values) }; },
+      };
+      return statement;
+    },
+  };
+  const env = { DB: db } as Env;
+  const enabled = [{ schedule: { enabled: true } }];
+  const disabled = [{ schedule: { enabled: false } }];
+
+  // No recovery key registered: enabling is rejected, disabling/deleting is not.
+  assert.match(await remoteBackupEnableGateError(env, enabled) || '', /recovery key/i);
+  assert.equal(await remoteBackupEnableGateError(env, disabled), null);
+  assert.equal(await remoteBackupEnableGateError(env, []), null);
+
+  // Once a hybrid recovery key is active, enabling is allowed.
+  const pair = await generateHybridKeyPair();
+  await registerBackupPublicKey(
+    env,
+    (await exportPublicKey({ publicKey: pair.mlkemPublicKey, ecdhPublicKey: pair.ecdhPublicKey })).json,
+    'admin'
+  );
+  assert.equal(await remoteBackupEnableGateError(env, enabled), null);
+});
+
+test('retiring the recovery key disables all remote backup schedules', async ctx => {
+  const { env, storage } = await fixture(ctx);
+  const { disableAllRemoteBackupSchedules } = await import('../src/handlers/backup');
+  await saveBackupSettings(storage, env, backupSettings());
+  assert.equal((await loadBackupSettings(storage, env)).destinations[0].schedule.enabled, true);
+  const result = await disableAllRemoteBackupSchedules(env);
+  assert.equal(result.disabledCount, 1);
+  assert.equal(result.previous?.destinations[0].schedule.enabled, true);
+  assert.equal((await loadBackupSettings(storage, env)).destinations[0].schedule.enabled, false);
+  // Idempotent: nothing enabled left to disable.
+  assert.equal((await disableAllRemoteBackupSchedules(env)).disabledCount, 0);
+});
+
+test('backup settings CAS rejects stale writers and the settings lock serializes holders', async ctx => {
+  const { env, storage } = await fixture(ctx);
+  await saveBackupSettings(storage, env, backupSettings());
+  const snapshot = await loadBackupSettingsSnapshot(storage, env);
+  const renamed = backupSettings();
+  renamed.destinations[0].name = 'renamed';
+  await saveBackupSettingsCas(storage, env, renamed, snapshot.raw);
+  // The same stale snapshot can no longer overwrite the newer settings.
+  await assert.rejects(
+    saveBackupSettingsCas(storage, env, backupSettings(), snapshot.raw),
+    BackupSettingsConflictError
+  );
+  assert.equal((await loadBackupSettings(storage, env)).destinations[0].name, 'renamed');
+
+  const order: string[] = [];
+  await Promise.all([
+    withBackupSettingsLock(env, async () => {
+      order.push('a-start');
+      await new Promise(resolve => setTimeout(resolve, 30));
+      order.push('a-end');
+    }),
+    withBackupSettingsLock(env, async () => { order.push('b'); }),
+  ]);
+  assert.deepEqual(order, ['a-start', 'a-end', 'b']);
+});
+
+async function backupAdminUser() {
+  // Each fixture gets a fresh in-memory DB; clear the limiter's static
+  // table-ready flags so it recreates its tables there.
+  const { RateLimitService } = await import('../src/services/ratelimit');
+  (RateLimitService as any).strictBudgetTableReady = false;
+  (RateLimitService as any).loginIpTableReady = false;
+  return {
+    id: 'admin', email: 'admin@example.test', role: 'admin', status: 'active',
+    masterPasswordHash: await createPasswordVerifier('client-hash'),
+    totpSecret: null, totpRecoveryCode: null, yubiKeyPublicIds: null,
+  } as any;
+}
+
+test('concurrent retire and enable-save never leave an enabled schedule without a key', async ctx => {
+  const { env, storage } = await fixture(ctx);
+  env.BACKUP_ALLOWED_HOSTS = 'backup.example.test';
+  await saveBackupSettings(storage, env, backupSettings());
+  const active = await getActiveBackupPublicKey(env);
+  assert.ok(active?.keyId);
+  const admin = await backupAdminUser();
+  const { handleRetireBackupPublicKey, handleUpdateAdminBackupSettings } = await import('../src/handlers/backup');
+  const retire = () => handleRetireBackupPublicKey(new Request('https://vault.example.test/api/admin/backup/public-key/retire', {
+    method: 'POST', body: JSON.stringify({ keyId: active.keyId, masterPasswordHash: 'client-hash' }),
+  }), env, admin);
+  const enable = () => handleUpdateAdminBackupSettings(new Request('https://vault.example.test/api/admin/backup/settings', {
+    method: 'PUT',
+    body: JSON.stringify({ masterPasswordHash: 'client-hash', destinations: backupSettings().destinations }),
+  }), env, admin);
+  const [retireResponse, enableResponse] = await Promise.all([retire(), enable()]);
+  assert.equal(retireResponse.status, 200);
+  // Either the save landed first (then retirement disabled it) or retirement
+  // landed first (then the enable gate rejected the save with 409).
+  assert.ok(enableResponse.status === 200 || enableResponse.status === 409);
+  assert.equal(await getActiveBackupPublicKey(env), null);
+  assert.equal((await loadBackupSettings(storage, env)).destinations[0].schedule.enabled, false);
+});
+
+test('retiring a wrong keyId does not disable schedules', async ctx => {
+  const { env, storage } = await fixture(ctx);
+  await saveBackupSettings(storage, env, backupSettings());
+  const admin = await backupAdminUser();
+  const { handleRetireBackupPublicKey } = await import('../src/handlers/backup');
+  const response = await handleRetireBackupPublicKey(new Request('https://vault.example.test/api/admin/backup/public-key/retire', {
+    method: 'POST', body: JSON.stringify({ keyId: 'not-the-active-key', masterPasswordHash: 'client-hash' }),
+  }), env, admin);
+  assert.equal(response.status, 409);
+  assert.equal((await loadBackupSettings(storage, env)).destinations[0].schedule.enabled, true);
+  assert.ok((await getActiveBackupPublicKey(env))?.keyId);
 });
