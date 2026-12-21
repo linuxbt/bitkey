@@ -7,11 +7,29 @@ type SaveCipher = (cipher: Cipher) => Promise<void>;
 type UpdateRevisionDate = (userId: string) => Promise<string>;
 
 /**
+ * Attachment upload state (attachments.upload_pending):
+ * - 0 completed: blob write confirmed; exported by backup.
+ * - 1 pending: metadata created, bytes never claimed; skipped by backup
+ *   export and deleted by the TTL cleanup below.
+ * - 2 claimed: an upload request won the claim and may be writing the blob
+ *   right now. Claiming must NOT mark the row completed: if the process
+ *   dies between claim and blob write, a completed row with no file would
+ *   poison every later backup export (missing-blob failure). Claimed rows
+ *   are reconciled by backup export instead — blob present promotes the
+ *   row to completed, blob missing skips it like pending (and deletes it
+ *   once the claim is older than the TTL).
+ */
+export const ATTACHMENT_UPLOAD_COMPLETED = 0;
+export const ATTACHMENT_UPLOAD_PENDING = 1;
+export const ATTACHMENT_UPLOAD_CLAIMED = 2;
+
+/**
  * How long an attachment metadata row may stay upload_pending (created,
  * bytes never claimed) before it is treated as abandoned and deleted.
  * Pending rows are skipped by backup export, so this only bounds how long
  * the dead row (and its quota reservation) lingers. Completed uploads
- * (upload_pending = 0) are never touched by the cleanup.
+ * (upload_pending = 0) and claimed uploads (2, reconciled against the blob
+ * store by backup export) are never touched by the cleanup.
  */
 export const PENDING_ATTACHMENT_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -79,18 +97,51 @@ export async function createAttachmentForUpload(db: D1Database, attachment: Atta
 }
 
 export async function claimAttachmentUpload(db: D1Database, attachment: Attachment, userId: string): Promise<boolean> {
+  // Two-phase claim: winning the claim only moves pending (1) -> claimed (2)
+  // and stamps the claim time. It deliberately does not mark the upload
+  // completed (0) before the blob write — process death after the claim
+  // must leave a row backup export can skip, not a completed row with no
+  // file. Completion is confirmed against the blob store by backup export
+  // (completeClaimedAttachmentUpload).
   const result = await db.prepare(
-    'UPDATE attachments SET upload_pending = 0, upload_pending_since = NULL WHERE id = ? AND cipher_id = ? AND size = ? AND upload_pending = 1 ' +
+    'UPDATE attachments SET upload_pending = 2, upload_pending_since = ? WHERE id = ? AND cipher_id = ? AND size = ? AND upload_pending = 1 ' +
     'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ?)'
-  ).bind(attachment.id, attachment.cipherId, attachment.size, userId).run();
+  ).bind(Date.now(), attachment.id, attachment.cipherId, attachment.size, userId).run();
   return result.meta.changes === 1;
 }
 
 export async function retryAttachmentUpload(db: D1Database, attachment: Attachment, userId: string): Promise<void> {
+  // Release a claim back to pending so the client can retry the upload.
+  // upload_pending = 0 is accepted for rows claimed by the pre-two-phase
+  // code path during a rolling deploy.
   await db.prepare(
-    'UPDATE attachments SET upload_pending = 1, upload_pending_since = ? WHERE id = ? AND cipher_id = ? AND size = ? AND upload_pending = 0 ' +
+    'UPDATE attachments SET upload_pending = 1, upload_pending_since = ? WHERE id = ? AND cipher_id = ? AND size = ? AND upload_pending IN (0, 2) ' +
     'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ?)'
   ).bind(Date.now(), attachment.id, attachment.cipherId, attachment.size, userId).run();
+}
+
+/**
+ * Promote a claimed row to completed. Backup export calls this only after
+ * verifying the blob exists with the declared size, so a claimed row whose
+ * process died before the blob write is never promoted.
+ */
+export async function completeClaimedAttachmentUpload(db: D1Database, attachmentId: string): Promise<boolean> {
+  const result = await db.prepare(
+    'UPDATE attachments SET upload_pending = 0, upload_pending_since = NULL WHERE id = ? AND upload_pending = 2'
+  ).bind(attachmentId).run();
+  return result.meta.changes === 1;
+}
+
+/**
+ * Delete a claimed row whose blob never arrived and whose claim is older
+ * than the cutoff. The state+timestamp guard means a row claimed (or
+ * re-claimed) after the export snapshot is never deleted here.
+ */
+export async function deleteExpiredClaimedAttachment(db: D1Database, attachmentId: string, cutoffMs: number): Promise<boolean> {
+  const result = await db.prepare(
+    'DELETE FROM attachments WHERE id = ? AND upload_pending = 2 AND upload_pending_since IS NOT NULL AND upload_pending_since <= ?'
+  ).bind(attachmentId, cutoffMs).run();
+  return result.meta.changes === 1;
 }
 
 export async function saveAttachment(db: D1Database, safeBind: SafeBind, attachment: Attachment): Promise<void> {

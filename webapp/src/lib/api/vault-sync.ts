@@ -9,12 +9,30 @@ interface VaultSyncResponse {
   sends?: Send[];
 }
 
+// Revision-stamp continuity rule: a snapshot may only carry the server's
+// revision stamp when a full /api/sync proved it complete at that revision.
+// Incremental patches (a local mutation or a single-resource notification
+// applied on top of a possibly stale base) prove nothing about changes that
+// may have been missed while disconnected or in another tab, so they are
+// always stored dirty (stamp 0). A dirty stamp never equals the server
+// revision, which forces the next load to revalidate with a full sync
+// instead of legitimizing a stale snapshot forever.
+const DIRTY_REVISION_STAMP = 0;
+
 const pendingVaultCoreRequests = new Map<string, Promise<VaultCoreSnapshot>>();
 // Generation tokens let the finally block clear only its own in-flight request
 // without comparing promise identities (which static analyzers flag as a
 // missing await).
 const pendingVaultCoreGenerations = new Map<string, number>();
 const memoryVaultCoreCache = new Map<string, { revisionStamp: number; snapshot: VaultCoreSnapshot }>();
+// Bumped on every incremental patch / invalidation so a full sync that was
+// already in flight cannot overwrite (or stamp) a newer patched snapshot
+// with the older state it fetched.
+const snapshotGenerations = new Map<string, number>();
+
+function bumpSnapshotGeneration(cacheKey: string): void {
+  snapshotGenerations.set(cacheKey, (snapshotGenerations.get(cacheKey) || 0) + 1);
+}
 
 function normalizeSnapshot(body: VaultSyncResponse | null | undefined): VaultCoreSnapshot {
   return {
@@ -38,6 +56,10 @@ export async function getCachedVaultCoreSnapshot(cacheKey: string): Promise<Vaul
   const memory = memoryVaultCoreCache.get(normalizedKey);
   if (memory) return memory.snapshot;
   const cached = await loadCachedVaultCoreSnapshot(normalizedKey);
+  // A patch may have landed while IndexedDB was being read; it is newer
+  // than anything the cache record can offer.
+  const patchedMemory = memoryVaultCoreCache.get(normalizedKey);
+  if (patchedMemory) return patchedMemory.snapshot;
   if (!cached?.snapshot) return null;
   const snapshot = normalizeCachedSnapshot(cached.snapshot);
   memoryVaultCoreCache.set(normalizedKey, {
@@ -50,33 +72,32 @@ export async function getCachedVaultCoreSnapshot(cacheKey: string): Promise<Vaul
 export async function invalidateVaultCoreSyncSnapshot(cacheKey: string): Promise<void> {
   const normalizedKey = String(cacheKey || '').trim();
   if (!normalizedKey) return;
+  bumpSnapshotGeneration(normalizedKey);
   pendingVaultCoreRequests.delete(normalizedKey);
   pendingVaultCoreGenerations.delete(normalizedKey);
   memoryVaultCoreCache.delete(normalizedKey);
   await clearCachedVaultCoreSnapshot(normalizedKey);
 }
 
-export async function saveVaultCoreSyncSnapshot(
+// Store a snapshot produced by an incremental patch. Deliberately takes no
+// revision stamp: the patched resource's revision (or the server's latest
+// revision) must never be stamped onto a snapshot whose completeness has
+// not been proven, or missed changes would be hidden behind an equal stamp
+// and no later load would ever sync again.
+export async function saveIncrementalVaultCoreSnapshot(
   cacheKey: string,
-  snapshot: VaultCoreSnapshot,
-  revisionStamp?: number | null
+  snapshot: VaultCoreSnapshot
 ): Promise<void> {
   const normalizedKey = String(cacheKey || '').trim();
   if (!normalizedKey) return;
 
+  bumpSnapshotGeneration(normalizedKey);
   const normalizedSnapshot = normalizeCachedSnapshot(snapshot);
-  const currentMemory = memoryVaultCoreCache.get(normalizedKey);
-  let nextRevisionStamp = Number(revisionStamp);
-  if (!Number.isFinite(nextRevisionStamp) || nextRevisionStamp <= 0) {
-    const cached = await loadCachedVaultCoreSnapshot(normalizedKey);
-    nextRevisionStamp = currentMemory?.revisionStamp || cached?.revisionStamp || Date.now();
-  }
-
   memoryVaultCoreCache.set(normalizedKey, {
-    revisionStamp: nextRevisionStamp,
+    revisionStamp: DIRTY_REVISION_STAMP,
     snapshot: normalizedSnapshot,
   });
-  await saveCachedVaultCoreSnapshot(normalizedKey, nextRevisionStamp, normalizedSnapshot);
+  await saveCachedVaultCoreSnapshot(normalizedKey, DIRTY_REVISION_STAMP, normalizedSnapshot, false);
 }
 
 export async function loadVaultCoreSyncSnapshot(authedFetch: AuthedFetch, cacheKey: string): Promise<VaultCoreSnapshot> {
@@ -87,9 +108,10 @@ export async function loadVaultCoreSyncSnapshot(authedFetch: AuthedFetch, cacheK
   if (existing) return existing;
 
   const request = (async () => {
-    const memory = memoryVaultCoreCache.get(normalizedKey);
+    const generationAtStart = snapshotGenerations.get(normalizedKey) || 0;
+    const generationUnchanged = () => (snapshotGenerations.get(normalizedKey) || 0) === generationAtStart;
     let cached = await loadCachedVaultCoreSnapshot(normalizedKey);
-    if (!memory && cached?.snapshot) {
+    if (!memoryVaultCoreCache.has(normalizedKey) && cached?.snapshot) {
       const snapshot = normalizeCachedSnapshot(cached.snapshot);
       memoryVaultCoreCache.set(normalizedKey, {
         revisionStamp: cached.revisionStamp,
@@ -98,16 +120,26 @@ export async function loadVaultCoreSyncSnapshot(authedFetch: AuthedFetch, cacheK
     }
 
     try {
+      // The revision is read before /api/sync on purpose: the fetched
+      // snapshot is then complete at (at least) this revision, so stamping
+      // it is conservative. A change landing mid-sync only makes the stamp
+      // older than the server, which forces one more sync next load.
       const revisionStamp = await getVaultRevisionDate(authedFetch);
+      if (!generationUnchanged()) {
+        // Patched while validating: keep the newer local snapshot dirty so
+        // the next load revalidates instead of trusting either state.
+        const patchedMemory = memoryVaultCoreCache.get(normalizedKey);
+        if (patchedMemory?.snapshot) return patchedMemory.snapshot;
+      }
       const currentMemory = memoryVaultCoreCache.get(normalizedKey);
-      if (currentMemory?.revisionStamp === revisionStamp) {
+      if (currentMemory && currentMemory.revisionStamp > DIRTY_REVISION_STAMP && currentMemory.revisionStamp === revisionStamp) {
         return currentMemory.snapshot;
       }
 
       if (!cached) {
         cached = await loadCachedVaultCoreSnapshot(normalizedKey);
       }
-      if (cached?.revisionStamp === revisionStamp && cached.snapshot) {
+      if (generationUnchanged() && cached && cached.revisionStamp > DIRTY_REVISION_STAMP && cached.revisionStamp === revisionStamp && cached.snapshot) {
         const snapshot = normalizeCachedSnapshot(cached.snapshot);
         memoryVaultCoreCache.set(normalizedKey, {
           revisionStamp,
@@ -126,8 +158,16 @@ export async function loadVaultCoreSyncSnapshot(authedFetch: AuthedFetch, cacheK
       if (!resp.ok) throw new Error('Failed to load vault');
       const body = await parseJson<VaultSyncResponse>(resp);
       const snapshot = normalizeSnapshot(body);
+      if (!generationUnchanged()) {
+        // A patch landed while the sync was in flight. The fetched state
+        // may predate it, so neither overwrite nor stamp the patched
+        // snapshot; it stays dirty and the next load revalidates.
+        const patchedMemory = memoryVaultCoreCache.get(normalizedKey);
+        if (patchedMemory?.snapshot) return patchedMemory.snapshot;
+        return snapshot;
+      }
       memoryVaultCoreCache.set(normalizedKey, { revisionStamp, snapshot });
-      void saveCachedVaultCoreSnapshot(normalizedKey, revisionStamp, snapshot);
+      void saveCachedVaultCoreSnapshot(normalizedKey, revisionStamp, snapshot, true);
       return snapshot;
     } catch (error) {
       const fallbackMemory = memoryVaultCoreCache.get(normalizedKey);

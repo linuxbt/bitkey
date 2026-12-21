@@ -13,9 +13,16 @@ import {
 } from '../src/services/backup-import';
 import { hasBackupSlotBetween, isBackupDueNow } from '../src/services/backup-config';
 import {
+  ATTACHMENT_UPLOAD_CLAIMED,
+  ATTACHMENT_UPLOAD_COMPLETED,
+  ATTACHMENT_UPLOAD_PENDING,
+  claimAttachmentUpload,
   cleanupExpiredPendingAttachments,
+  retryAttachmentUpload,
   PENDING_ATTACHMENT_TTL_MS,
 } from '../src/services/storage-attachment-repo';
+import { pruneRemoteBackupArchives, setBackupDnsResolverForTests } from '../src/services/backup-uploader';
+import { createBackupDestinationRecord } from '../shared/backup-schema';
 import { registerBackupPublicKey } from '../src/services/backup-v4';
 import { exportPublicKey, decryptBackup } from '../src/crypto/backup-v4/index.js';
 import { generateHybridKeyPair } from '../src/utils/hybrid-kem.js';
@@ -30,7 +37,7 @@ async function fixture(ctx: test.TestContext) {
       let values: any[] = [];
       const statement = {
         bind(...args: any[]) { values = args; return statement; },
-        async run() { return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; },
+        async run() { if (/^\s*SELECT\b/i.test(sql)) return { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } }; return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; },
         async first() { return sqlite.prepare(sql).get(...values) ?? null; },
         async all() { return { success: true, results: sqlite.prepare(sql).all(...values) }; },
       };
@@ -251,4 +258,102 @@ test('an expired restore quiesce lease cannot be silently renewed', async ctx =>
   const renewedExpiry = Number(readLease().split(':').pop());
   assert.ok(renewedExpiry > liveExpiry);
   assert.equal(await isRestoreQuiesceActive(f.env.DB), true);
+});
+
+test('attachment claim is two-phase: death before blob write cannot poison backup export', async ctx => {
+  const f = await fixture(ctx);
+  insertUserAndCipher(f.sqlite);
+  const nowMs = Date.now();
+  const insert = f.sqlite.prepare(
+    'INSERT INTO attachments (id,cipher_id,file_name,size,size_name,key,upload_pending,upload_pending_since) VALUES (?,?,?,?,?,?,?,?)'
+  );
+  const stateOf = (id: string) => (f.sqlite.prepare('SELECT upload_pending FROM attachments WHERE id = ?').get(id) as any)?.upload_pending;
+
+  // Claim moves pending -> claimed, never straight to completed, and the
+  // claim is a CAS: a second claim on the same row loses.
+  insert.run('a-claimed-blob', 'c1', 'a.bin', 5, '5', '7.AA==', ATTACHMENT_UPLOAD_PENDING, nowMs);
+  const attA = { id: 'a-claimed-blob', cipherId: 'c1', fileName: 'a.bin', size: 5, sizeName: '5', key: '7.AA==' } as any;
+  assert.equal(await claimAttachmentUpload(f.env.DB, attA, 'u1'), true);
+  assert.equal(stateOf('a-claimed-blob'), ATTACHMENT_UPLOAD_CLAIMED);
+  assert.equal(await claimAttachmentUpload(f.env.DB, attA, 'u1'), false);
+
+  // Retry releases the claim back to pending; claiming again works.
+  await retryAttachmentUpload(f.env.DB, attA, 'u1');
+  assert.equal(stateOf('a-claimed-blob'), ATTACHMENT_UPLOAD_PENDING);
+  assert.equal(await claimAttachmentUpload(f.env.DB, attA, 'u1'), true);
+  await putBlobObject(f.env, 'c1/a-claimed-blob', new TextEncoder().encode('aaaaa'), { size: 5 });
+
+  // Claimed but blob never arrived (process died after claim): fresh claim
+  // is skipped, expired claim is deleted; neither fails the export.
+  insert.run('b-claimed-noblob-fresh', 'c1', 'b.bin', 5, '5', '7.AA==', ATTACHMENT_UPLOAD_CLAIMED, nowMs);
+  insert.run('c-claimed-noblob-expired', 'c1', 'c.bin', 5, '5', '7.AA==', ATTACHMENT_UPLOAD_CLAIMED, nowMs - PENDING_ATTACHMENT_TTL_MS - 1000);
+  // Claimed with a size-mismatched blob is not promoted either.
+  insert.run('d-claimed-wrong-size', 'c1', 'd.bin', 5, '5', '7.AA==', ATTACHMENT_UPLOAD_CLAIMED, nowMs);
+  await putBlobObject(f.env, 'c1/d-claimed-wrong-size', new TextEncoder().encode('ddd'), { size: 3 });
+
+  const archive = await buildBackupArchive(f.env, new Date(), { includeAttachments: true });
+  const { files, db } = await decryptDbJson(f, archive.bytes);
+  assert.deepEqual(db.attachments.map((row: any) => row.id), ['a-claimed-blob']);
+  assert.ok(files['attachments/c1/a-claimed-blob.bin']);
+  assert.equal(archive.manifest.skippedPendingAttachments, 3);
+  // Verified claimed row is promoted; expired blob-less claim is gone;
+  // fresh/wrong-size claims stay claimed for a later reconciliation.
+  assert.equal(stateOf('a-claimed-blob'), ATTACHMENT_UPLOAD_COMPLETED);
+  assert.equal(stateOf('c-claimed-noblob-expired'), undefined);
+  assert.equal(stateOf('b-claimed-noblob-fresh'), ATTACHMENT_UPLOAD_CLAIMED);
+  assert.equal(stateOf('d-claimed-wrong-size'), ATTACHMENT_UPLOAD_CLAIMED);
+});
+
+test('backup export reads all eight tables in one D1 batch snapshot', async ctx => {
+  const f = await fixture(ctx);
+  insertUserAndCipher(f.sqlite);
+  const batchCalls: number[] = [];
+  const originalBatch = f.env.DB.batch.bind(f.env.DB);
+  f.env.DB.batch = async (statements: any[]) => {
+    batchCalls.push(statements.length);
+    return originalBatch(statements);
+  };
+  const archive = await buildBackupArchive(f.env, new Date(), { includeAttachments: false });
+  assert.equal(archive.manifest.tableCounts.users, 1);
+  assert.equal(archive.manifest.tableCounts.ciphers, 1);
+  // Exactly one batch, carrying all eight export-table SELECTs.
+  assert.deepEqual(batchCalls, [8]);
+});
+
+test('retention pruning deletes only bitkey_backup_*.zip, never unrelated zips', async ctx => {
+  setBackupDnsResolverForTests(async () => [{ address: '8.8.8.8', family: 4 }]);
+  ctx.after(() => setBackupDnsResolverForTests(null));
+  const entries: Array<[string, string]> = [
+    ['bitkey_backup_20261221_030000_abc12.zip', 'Mon, 21 Dec 2026 03:00:00 GMT'],
+    ['bitkey_backup_20261220_030000_def34.zip', 'Sun, 20 Dec 2026 03:00:00 GMT'],
+    ['bitkey_backup_20261219_030000_98765.zip', 'Sat, 19 Dec 2026 03:00:00 GMT'],
+    ['family-photos.zip', 'Fri, 18 Dec 2026 03:00:00 GMT'],
+    ['BITKEY_BACKUP_20261218_030000_11111.ZIP', 'Thu, 17 Dec 2026 03:00:00 GMT'],
+    ['bitkey_backup_notes.txt', 'Wed, 16 Dec 2026 03:00:00 GMT'],
+  ];
+  const deleted: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (input: unknown, init: RequestInit) => {
+    const url = String(input);
+    if (init.method === 'PROPFIND') {
+      const responses = entries.map(([name, modified]) =>
+        `<response><href>/${name}</href><propstat><prop><resourcetype/><getcontentlength>10</getcontentlength><getlastmodified>${modified}</getlastmodified></prop></propstat></response>`
+      ).join('');
+      return new Response(`<?xml version="1.0"?><multistatus xmlns="DAV:">${responses}</multistatus>`, { status: 207 });
+    }
+    if (init.method === 'DELETE') {
+      deleted.push(decodeURIComponent(new URL(url).pathname.slice(1)));
+      return new Response(null, { status: 204 });
+    }
+    return new Response(null, { status: 405 });
+  });
+  const record = createBackupDestinationRecord('webdav', 0);
+  record.destination = { baseUrl: 'https://backup.example.test', username: 'user', password: 'test', remotePath: '' };
+  // Retention 2 over 4 matching archives deletes the 2 oldest matching
+  // ones; family-photos.zip and the .txt are never candidates.
+  const pruned = await pruneRemoteBackupArchives(record, 2, 'backup.example.test', 'bitkey_backup_20261221_030000_abc12.zip');
+  assert.equal(pruned, 2);
+  assert.deepEqual(deleted.sort(), [
+    'BITKEY_BACKUP_20261218_030000_11111.ZIP',
+    'bitkey_backup_20261219_030000_98765.zip',
+  ]);
 });

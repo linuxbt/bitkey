@@ -111,6 +111,9 @@ test('device permanent trust and single-device deletion require fresh password p
   ctx.mock.method(StorageService.prototype, 'deleteTrustedTwoFactorTokensByDevice', async () => 0);
   ctx.mock.method(StorageService.prototype, 'deleteRefreshTokensByDevice', async () => 0);
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
+  // No second factor enrolled: permanent trust's step-up check passes on
+  // the master password alone (with a factor it also needs proof of it).
+  ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 0);
   for (const handler of [handleTrustDevicePermanently, handleDeleteDevice]) {
     const submit = (masterPasswordHash?: string) => handler(new Request('https://localhost/api/devices/device', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ masterPasswordHash }),

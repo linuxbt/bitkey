@@ -24,9 +24,15 @@ run_worker_first = true
 [triggers]
 crons = [ "*/5 * * * *" ]
 
+# IMPORTANT (after the first successful deployment): pin the fixed resource
+# IDs below in BOTH wrangler.toml and wrangler.kv.toml. Without database_id,
+# D1 is resolved by database_name alone: a second instance deployed in the
+# same Cloudflare account with the default name silently connects to the
+# production database. Uncomment and fill in your existing database's ID:
 [[d1_databases]]
 binding = "DB"
 database_name = "bitkey-db"
+# database_id = "REPLACE_WITH_YOUR_EXISTING_DATABASE_ID"
 
 [[durable_objects.bindings]]
 name = "NOTIFICATIONS_HUB"
@@ -36,8 +42,13 @@ class_name = "NotificationsHub"
 name = "BACKUP_TRANSFER_RUNNER"
 class_name = "BackupTransferRunner"
 
+# Without a pinned id, the deploy script resolves KV by the Worker name:
+# renaming the Worker then provisions a brand-new EMPTY namespace (existing
+# attachments stay in the old one), while a second instance reusing the
+# default name reuses the production namespace. Pin your existing ID:
 [[kv_namespaces]]
 binding = "ATTACHMENTS_KV"
+# id = "REPLACE_WITH_YOUR_EXISTING_KV_NAMESPACE_ID"
 
 [[migrations]]
 tag = "v1-notifications-hub"

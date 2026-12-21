@@ -223,7 +223,7 @@ You can create the recovery key in either of two ways:
    ```
 
 2. You will be asked for a passphrase that protects the recovery file. It must be at least 16 characters and include an uppercase letter, a lowercase letter, a digit and a special character. Use a long, unique passphrase and store it separately from the file.
-3. Keep `backup-private.bitkey` offline in a safe place. Anyone with this file and its passphrase can decrypt your backups.
+3. Keep `backup-private.bitkey` offline in a safe place. Anyone with this file and its passphrase can decrypt your backups. The CLI refuses to overwrite an existing recovery file in the output directory (overwriting it would destroy the only key for backups made to the old public key); use a new `--out-dir`, or pass `--force-overwrite` only when deliberately retiring the old key. On POSIX systems the private file is written owner-only (`0600`).
 4. After deployment, sign in as an administrator, open Administration settings, then Backup encryption, and paste the contents of `backup-public.json`. Only one key can be active. Retire the old key before registering a replacement.
 
 Both methods produce compatible recovery files (same `bitkey-recovery-private` format and Argon2id `argon2id-v1-64m-t3-p4` profile), so either file verifies against either workflow. Files created with the older `p1` profile must be regenerated.
@@ -242,8 +242,8 @@ A remote backup (WebDAV / S3) is a ML-KEM-1024 encrypted V4 archive. The server 
    npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_xxx.zip --recovery-file .\backup-private.bitkey --out-dir .\restored --signer-key .\backup-signer-public.json
    ~~~
 
-4. Enter the recovery passphrase. On success, `restored` contains `bitkey-restore-<timestamp>.zip`.
-5. Back in the admin console, open **Backup center → Restore** and upload that plaintext ZIP.
+4. Enter the recovery passphrase. On success, `restored` contains `bitkey-restore-<timestamp>.zip`, written owner-only (`0600` on POSIX) because it is plaintext vault data.
+5. Back in the admin console, open **Backup center → Restore** and upload that plaintext ZIP. Delete the plaintext archive as soon as the restore completes; never commit it (`.gitignore` covers `bitkey-restore*.zip`, but that is a safety net, not storage).
 
 Archives without a signature, or without the pinned `--signer-key`, are rejected outright; legacy unsigned backups must be re-exported on the new version.
 
@@ -499,9 +499,9 @@ Bitkey 2.0 cannot directly restore earlier vaults, even from 1.0 format 3 archiv
 
 For Git commands that end at an `(END)` screen, press **`q`** to leave the pager. To inspect staged changes without the pager, use `git --no-pager diff --cached --stat`.
 
-## 9. Pin resources to avoid deploying against an empty database
+## 9. Pin resource IDs (required), renaming, and second instances
 
-After the first successful deployment, record the D1 Database ID and KV Namespace ID. In both Wrangler configuration files, edit the existing binding blocks to include the actual IDs:
+The shipped configuration resolves resources **by name**: D1 by `database_name`, and KV by the Worker `name` (via `scripts/ensure-kv.cjs`). Name resolution is only a first-deployment bootstrap. **After the first successful deployment, pinning the fixed IDs is a required step, not an optional hardening tip.** Record the D1 Database ID and KV Namespace ID from the Cloudflare dashboard, then edit the existing binding blocks in **both** `wrangler.toml` and `wrangler.kv.toml` to include the actual IDs (uncomment the placeholder lines shipped in those files):
 
 ```toml
 [[d1_databases]]
@@ -514,9 +514,25 @@ binding = "ATTACHMENTS_KV"
 id = "REPLACE_WITH_YOUR_EXISTING_KV_NAMESPACE_ID"
 ```
 
-Replace the existing blocks; do not append duplicate bindings. Confirm that both IDs belong to the resources already holding your data. When the KV ID is pinned, the deployment script uses it instead of selecting a namespace by name.
+Replace the existing blocks; do not append duplicate bindings. Confirm that both IDs belong to the resources already holding your data, and commit the pinned files to your fork so every later build uses them. When the KV ID is pinned, the deployment script uses it instead of selecting a namespace by name; when it is not, the script prints a warning whenever it reuses or creates a namespace by name — read that warning before assuming the deploy hit the right data.
 
-Resource IDs identify resources and do not grant account access. API tokens, passwords and runtime secret values must remain private.
+Resource IDs identify resources and do not grant account access, so they are safe to commit. API tokens, passwords and runtime secret values must remain private.
+
+### 9.1 Renaming the Worker or resources
+
+Renaming is where unpinned, name-based resolution bites:
+
+- **Renaming the Worker without a pinned KV `id` provisions a brand-new, empty KV namespace** named after the new Worker name. The deploy succeeds and the vault opens, but every attachment appears missing — the files are still in the old namespace, which is now orphaned. Pin the existing KV `id` (and `database_id`) **before** renaming, or re-pin the old namespace's ID and redeploy to reattach it.
+- Renaming `database_name` without `database_id` similarly points the Worker at a different (new or someone else's) database instead of the one holding your vault.
+- Changing only the dashboard name is not enough either: the next Git build reapplies `name` from the Wrangler files. Change the name in both files, with the IDs already pinned.
+
+### 9.2 Deploying a second instance in the same account
+
+A second instance (test, staging, a family member's vault) in the same Cloudflare account must **not** reuse the production names or IDs:
+
+- With the default names (`bitkey` / `bitkey-db`) and no pinned IDs, the second deploy resolves D1 by `database_name` and KV by Worker name — **it silently connects to the production database and production attachment namespace.** Writes, restores and admin actions from the "test" instance then hit live data.
+- Copying a production configuration that already has pinned IDs is just as dangerous: the copy points at production by ID. Never copy pinned production IDs into another instance.
+- Give the second instance its own Worker `name`, its own `database_name` **and** `database_id`, and its own KV namespace `id`, in both Wrangler files; use separate runtime secrets (`JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY`, `BACKUP_SETTINGS_ENCRYPTION_KEY`, `ADMIN_SETUP_KEY`) and a separate backup recovery key. Verify the bindings page shows the new resources before registering its first administrator.
 
 ## 10. Troubleshooting
 

@@ -479,6 +479,12 @@ function normalizeDestinationRecord(
     withPreservedDestinationSecret(type, input.destination, previous),
     !schedule.enabled
   );
+  // New S3 destinations default to a dedicated prefix so retention pruning
+  // never scans a shared bucket root. Existing destinations keep their
+  // stored rootPath (including empty) so old backups stay discoverable.
+  if (!previous && type === 's3' && 'rootPath' in destination && !destination.rootPath) {
+    destination.rootPath = 'bitkey';
+  }
   if (previous?.type === type) {
     const source = isPlainObject(input.destination) ? input.destination : {};
     const preserved = 'endpoint' in destination

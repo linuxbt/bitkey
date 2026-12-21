@@ -256,7 +256,7 @@ try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') 
    ~~~
 
 2. 系统会要求您输入一个保护恢复文件的通行短语。至少 16 字符，且同时包含大写字母、小写字母、数字和特殊字符。请使用长且唯一的短语，并与文件分开保存。
-3. 将 `backup-private.bitkey` 离线存放在安全位置。任何拥有此文件及其通行短语的人都可以解密您的备份。
+3. 将 `backup-private.bitkey` 离线存放在安全位置。任何拥有此文件及其通行短语的人都可以解密您的备份。CLI 会拒绝覆盖输出目录中已存在的恢复文件（覆盖掉就等于销毁旧公钥对应备份的唯一解密钥匙）；请换一个新的 `--out-dir`，只有明确要退役旧钥匙时才加 `--force-overwrite`。POSIX 系统上私钥文件以仅所有者可读写（`0600`）落盘。
 4. 部署后，以管理员身份登录，打开管理设置，然后选择备份加密，粘贴 `backup-public.json` 的内容。同一时间只能有一个激活的密钥。在注册新密钥前，请先停用旧密钥。
 
 两种方法生成的恢复文件格式完全兼容（均为 `bitkey-recovery-private` 格式、Argon2id `argon2id-v1-64m-t3-p4` 参数），可相互验证。此前的 `p1` 参数文件需要重新生成恢复密钥。
@@ -275,8 +275,8 @@ try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') 
    npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_xxx.zip --recovery-file .\backup-private.bitkey --out-dir .\restored --signer-key .\backup-signer-public.json
    ~~~
 
-4. 输入恢复通行短语。成功后 `restored` 目录会生成 `bitkey-restore-<时间戳>.zip`。
-5. 回到管理后台 **备份中心 → 还原**，上传这个明文 ZIP 完成还原。
+4. 输入恢复通行短语。成功后 `restored` 目录会生成 `bitkey-restore-<时间戳>.zip`；它是明文保险库数据，POSIX 系统上以仅所有者可读写（`0600`）落盘。
+5. 回到管理后台 **备份中心 → 还原**，上传这个明文 ZIP 完成还原。还原一完成就删掉明文包，绝不要提交到仓库（`.gitignore` 已覆盖 `bitkey-restore*.zip`，但那只是兜底，不是存放方式）。
 
 没有签名或没有提供 `--signer-key` 的归档会被直接拒绝；旧版无签名备份必须先在新版本上重新导出。
 
@@ -544,9 +544,9 @@ git push origin main
 
 2.0 无法直接恢复旧密码库，即使 1.0 的备份也使用格式 3。需要回退时请保留旧版恢复环境，避免在唯一的生产数据库上来回切换。具体兼容性见 [README](./README_ZH.md#本次安全升级与备份兼容性)。
 
-## 9. 防止后续部署连错数据
+## 9. 固定资源 ID（必做）、改名与第二实例
 
-初次部署成功后，可在 Cloudflare 中记录 D1 Database ID 和 KV Namespace ID，并在自己的两个 Wrangler 配置中显式固定：
+仓库自带的配置是**按名称解析资源**的：D1 按 `database_name` 找，KV 由 `scripts/ensure-kv.cjs` 按 Worker 的 `name` 找。按名称解析只适用于首次部署。**首次部署成功后，把固定 ID 写进配置是必做步骤，不是可选的加固建议。** 在 Cloudflare 控制台记录 D1 Database ID 和 KV Namespace ID，然后修改 `wrangler.toml` 与 `wrangler.kv.toml` **两个文件**中已有的绑定块（取消文件中预留占位行的注释并填入真实 ID）：
 
 ~~~toml
 [[d1_databases]]
@@ -559,9 +559,25 @@ binding = "ATTACHMENTS_KV"
 id = "替换为你现有KV命名空间的真实ID"
 ~~~
 
-这是修改原来的对应块，不是再追加一套重复绑定。两个文件都保持一致。资源 ID 是定位资源的标识，不能代替账号授权；真实 JWT_SECRET、API Token、密码则必须保密。
+这是修改原来的对应块，不是再追加一套重复绑定；两个文件保持一致，并把固定后的文件提交到自己的 Fork，让之后每次构建都用固定 ID。发布前检查 ID 对应的确实是当前在用的数据，避免误指向空实例。已有 KV ID 时项目脚本直接使用它，不再按名称选择；没有固定 ID 时，脚本每次按名称复用或新建命名空间都会打印警告——看到警告先核对，别默认这次部署连的是对的数据。
 
-发布前检查 ID 对应的确实是当前在用的数据，避免误指向空实例。已有 ID 时项目 KV 脚本直接使用它，不会再根据名称选择资源。
+资源 ID 是定位资源的标识，不能代替账号授权，可以放心提交到仓库；真实 JWT_SECRET、API Token、密码则必须保密。
+
+### 9.1 改名（Worker 或资源改名）
+
+改名正是未固定 ID、按名称解析最容易出事的地方：
+
+- **没有固定 KV `id` 就改 Worker 名，部署脚本会按新名字新建一个空的 KV 命名空间。** 部署会成功、保险库能打开，但所有附件看起来全没了——文件还在旧命名空间里，只是被晾在一边。改名前先固定现有 KV `id`（和 `database_id`）；已经中招的，把旧命名空间的 ID 固定回去重新部署即可重新挂上。
+- 只改 `database_name` 而不写 `database_id`，同样会让 Worker 连到另一个（新建的或别人的）数据库，而不是存着你保险库的那个。
+- 只在控制台改名也不够：下一次 Git 构建会用 Wrangler 文件里的 `name` 覆盖。两个文件一起改，且改之前 ID 已固定。
+
+### 9.2 在同一账号部署第二实例
+
+测试、预发、给家人单独开一个实例等第二实例，只要在同一个 Cloudflare 账号里，就**不能**复用生产的名字或 ID：
+
+- 用默认名（`bitkey` / `bitkey-db`）且不固定 ID 时，第二实例按 `database_name` 解析 D1、按 Worker 名解析 KV——**会悄悄连上生产数据库和生产附件命名空间**。之后在“测试”实例里的写入、还原、管理操作，动的都是线上真实数据。
+- 把已经固定好生产 ID 的配置整份复制过去同样危险：复制品按 ID 直连生产。生产 ID 绝不能抄进另一个实例。
+- 第二实例要有自己独立的 Worker `name`、独立的 `database_name` **和** `database_id`、独立的 KV 命名空间 `id`（两个 Wrangler 文件都改），运行时密钥（`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY`）和备份恢复密钥也全部独立。注册它的第一个管理员之前，先在 Bindings 页面核对指向的确实是新资源。
 
 ## 10. 常见问题
 

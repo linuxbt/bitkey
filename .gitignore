@@ -94,3 +94,22 @@ nodewarden_backup*.zip
 nodewarden_remote_backup*.zip
 *_backup_*.zip
 bitwarden_export*.json
+
+# Environment files for every environment (keep only the template committable)
+.env.*
+!.env.example
+.dev.vars.*
+!.dev.vars.example
+
+# Plaintext restore archives from the recovery CLI (decrypted vault data)
+bitkey-restore*.zip
+*.restore.zip
+
+# Vault / instance exports in any format (JSON, CSV, ZIP)
+bitwarden_export*
+bitkey_export*
+bitkey-backup*.zip
+vault-export*
+*_export_*.json
+*_export_*.csv
+*_export_*.zip

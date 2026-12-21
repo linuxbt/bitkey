@@ -143,6 +143,25 @@ function jwtSecretUnsafeReason(env: Env): 'missing' | 'too_short' | null {
   return null;
 }
 
+// The four server secrets must be independent: reusing one value across
+// roles collapses their separation (a leaked setup key would double as the
+// JWT signing secret, and so on). Initial registration stays disabled
+// while any two configured values are equal, and the setup key itself
+// needs the same minimum length as the JWT secret — it is the only thing
+// standing between the internet and the first admin account.
+function serverSecretsUnsafeReason(env: Env): 'setup_key_too_short' | 'secrets_not_distinct' | null {
+  const setupKey = typeof env.ADMIN_SETUP_KEY === 'string' ? env.ADMIN_SETUP_KEY.trim() : '';
+  if (setupKey && setupKey.length < LIMITS.auth.jwtSecretMinLength) return 'setup_key_too_short';
+  const configured = [
+    env.JWT_SECRET,
+    env.ACCOUNT_ENCRYPTION_KEY,
+    env.BACKUP_SETTINGS_ENCRYPTION_KEY,
+    env.ADMIN_SETUP_KEY,
+  ].map((value) => (typeof value === 'string' ? value.trim() : '')).filter(Boolean);
+  if (new Set(configured).size !== configured.length) return 'secrets_not_distinct';
+  return null;
+}
+
 async function verifyUserSecret(
   auth: AuthService,
   user: User,
@@ -326,6 +345,13 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     const configuredKey = typeof env.ADMIN_SETUP_KEY === 'string' ? env.ADMIN_SETUP_KEY.trim() : '';
     if (!configuredKey) {
       return errorResponse('Initial registration is disabled until the deployer sets ADMIN_SETUP_KEY', 403);
+    }
+    const secretsUnsafe = serverSecretsUnsafeReason(env);
+    if (secretsUnsafe === 'setup_key_too_short') {
+      return errorResponse(`ADMIN_SETUP_KEY must be at least ${LIMITS.auth.jwtSecretMinLength} characters`, 403);
+    }
+    if (secretsUnsafe === 'secrets_not_distinct') {
+      return errorResponse('JWT_SECRET, ACCOUNT_ENCRYPTION_KEY, BACKUP_SETTINGS_ENCRYPTION_KEY and ADMIN_SETUP_KEY must all be distinct values', 403);
     }
     const submittedKey = typeof body.adminSetupKey === 'string' ? body.adminSetupKey.trim() : '';
     if (!submittedKey || !constantTimeEquals(await hashApiKey(submittedKey), await hashApiKey(configuredKey))) {
@@ -1304,6 +1330,7 @@ export async function handleDisableTwoFactorProvider(request: Request, env: Env,
     return errorResponse('Two-factor step-up verification failed.', 400);
   }
 
+  let webAuthnCredentials: Awaited<ReturnType<typeof storage.getAccountPasskeyCredentialsByUserId>> = [];
   if (type === TWO_FACTOR_PROVIDER_AUTHENTICATOR) {
     user.totpSecret = null;
   } else if (type === TWO_FACTOR_PROVIDER_YUBIKEY) {
@@ -1314,15 +1341,18 @@ export async function handleDisableTwoFactorProvider(request: Request, env: Env,
     user.yubikeyKey5 = null;
     user.yubikeyNfc = false;
   } else {
-    const credentials = await storage.getAccountPasskeyCredentialsByUserId(user.id, 'twoFactor');
-    for (const credential of credentials) {
-      await storage.deleteAccountPasskeyCredential(user.id, credential.id, 'twoFactor');
-    }
+    webAuthnCredentials = await storage.getAccountPasskeyCredentialsByUserId(user.id, 'twoFactor');
   }
   user.securityStamp = generateUUID();
   user.apiKey = null;
   user.updatedAt = new Date().toISOString();
+  // Rotate the stamp (CAS save) before deleting credential rows: a write
+  // conflict leaves the factor fully intact instead of deleted-but-not-
+  // revoked. Credential deletion is idempotent, so a retry converges.
   await storage.saveUser(user);
+  for (const credential of webAuthnCredentials) {
+    await storage.deleteAccountPasskeyCredential(user.id, credential.id, 'twoFactor');
+  }
   await storage.deleteRefreshTokensByUserId(user.id);
   await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
   await writeAuditEvent(storage, {
@@ -1542,14 +1572,20 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
   }
 
   const user = await storage.getUser(email);
+  // Public recovery attempts use the IP budget above, not the signed-in user's
+  // sensitive-operation budget, which an unauthenticated caller could exhaust.
+  // Missing/inactive accounts verify against a null verifier, which pays the
+  // same dummy KDF cost as a real check (mirroring the login path), so the
+  // response time does not reveal whether the account exists.
+  const validPassword = await auth.verifyPassword(
+    masterPasswordHash,
+    user && user.status === 'active' ? user.masterPasswordHash : null,
+    user?.email ?? email
+  );
   if (!user || user.status !== 'active') {
     await rateLimit.recordFailedLogin(recoverLimitKey);
     return errorResponse('Invalid credentials or recovery code', 400);
   }
-
-  // Public recovery attempts use the IP budget above, not the signed-in user's
-  // sensitive-operation budget, which an unauthenticated caller could exhaust.
-  const validPassword = await auth.verifyPassword(masterPasswordHash, user.masterPasswordHash, user.email);
   if (!validPassword) {
     await rateLimit.recordFailedLogin(recoverLimitKey);
     return errorResponse('Invalid credentials or recovery code', 400);
@@ -1568,20 +1604,25 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
   user.yubikeyKey5 = null;
   user.yubikeyNfc = false;
   const webAuthnCredentials = await storage.getAccountPasskeyCredentialsByUserId(user.id, 'twoFactor');
-  for (const credential of webAuthnCredentials) {
-    await storage.deleteAccountPasskeyCredential(user.id, credential.id, 'twoFactor');
-  }
   // Recovery must also evict login-purpose passkeys: one planted before
   // factors were enabled would otherwise keep bypassing password + 2FA.
   const loginPasskeys = await storage.getAccountPasskeyCredentialsByUserId(user.id, 'login');
-  for (const credential of loginPasskeys) {
-    await storage.deleteAccountPasskeyCredential(user.id, credential.id, 'login');
-  }
   user.totpRecoveryCode = createRecoveryCode();
   user.securityStamp = generateUUID();
   user.apiKey = null;
   user.updatedAt = new Date().toISOString();
+  // Rotate the stamp (CAS save) before touching the credential table: a
+  // write conflict leaves every factor untouched instead of a half-recovered
+  // account whose sessions were never revoked. If a deletion below fails,
+  // the account is left fail-closed (stamp rotated, user-row factors
+  // cleared) rather than with live sessions over stripped factors.
   await storage.saveUser(user);
+  for (const credential of webAuthnCredentials) {
+    await storage.deleteAccountPasskeyCredential(user.id, credential.id, 'twoFactor');
+  }
+  for (const credential of loginPasskeys) {
+    await storage.deleteAccountPasskeyCredential(user.id, credential.id, 'login');
+  }
   await storage.deleteRefreshTokensByUserId(user.id);
   await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
   await rateLimit.clearLoginAttempts(recoverLimitKey, recoverAttemptCheck.reservationKey);

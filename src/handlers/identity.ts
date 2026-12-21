@@ -25,7 +25,7 @@ import {
   buildTwoFactorPasskeyAssertionOptions,
 } from './account-passkeys';
 import { createPasskeyUserVerificationToken } from '../utils/user-verification-token';
-import { verifyApiKey } from '../utils/api-key';
+import { constantTimeEquals, verifyApiKey } from '../utils/api-key';
 import { isYubiKeyEnabled, userYubiKeyPublicIds, verifyYubicoOtp, yubiKeyPublicIdFromOtp } from '../utils/yubico-otp';
 import { getYubicoCredentials, initializeYubicoCredentialsOnce } from '../services/yubico-config';
 
@@ -180,6 +180,31 @@ function readBodyValue(body: Record<string, string>, names: string[]): string | 
 async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+// Remember tokens are bound to the security stamp at issuance: the token
+// carries a truncated hash tag of the stamp, and validation compares it
+// against the user's current stamp before the stored-token lookup. Any
+// stamp rotation (password/factor change, recovery, restore) therefore
+// invalidates outstanding remember tokens even if a rotation path missed
+// deleting the stored rows. The tag is a hash, so the stamp itself is not
+// disclosed, and the random part still has to match the stored digest, so
+// the tag cannot be forged onto a token the server never issued. Tokens
+// issued before this binding carry no tag and are rejected, forcing one
+// fresh 2FA challenge.
+async function rememberTokenStampTag(securityStamp: string): Promise<string> {
+  return (await sha256Hex(`bitkey-remember-stamp:${securityStamp}`)).slice(0, 32);
+}
+
+async function createRememberToken(securityStamp: string): Promise<string> {
+  return `${createRefreshToken()}.${await rememberTokenStampTag(securityStamp)}`;
+}
+
+async function rememberTokenMatchesStamp(token: string, securityStamp: string): Promise<boolean> {
+  const separator = token.lastIndexOf('.');
+  if (separator <= 0) return false;
+  const tag = token.slice(separator + 1);
+  return constantTimeEquals(tag, await rememberTokenStampTag(securityStamp));
 }
 
 async function loginRateLimitKey(clientIdentifier: string, grantType: string, subject: string): Promise<string> {
@@ -518,7 +543,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       }
 
       if (usingRememberProvider) {
-        if (deviceInfo.deviceIdentifier) {
+        if (deviceInfo.deviceIdentifier && await rememberTokenMatchesStamp(normalizedTwoFactorToken, user.securityStamp)) {
           const trustedUserId = await storage.getTrustedTwoFactorDeviceTokenUserId(
             normalizedTwoFactorToken,
             deviceInfo.deviceIdentifier,
@@ -598,6 +623,15 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         user.yubikeyKey4 = null;
         user.yubikeyKey5 = null;
         user.yubikeyNfc = false;
+        user.totpRecoveryCode = createRecoveryCode();
+        user.apiKey = null;
+        user.securityStamp = generateUUID();
+        user.updatedAt = new Date().toISOString();
+        // Rotate the stamp (CAS save) before touching the credential table:
+        // a write conflict then leaves every factor untouched instead of a
+        // half-recovered account whose sessions were never revoked. The
+        // deletions below are idempotent, so a retry can finish the job.
+        await storage.saveUser(user);
         for (const credential of effectiveWebAuthnCredentials) {
           await storage.deleteAccountPasskeyCredential(user.id, credential.id, 'twoFactor');
         }
@@ -607,11 +641,6 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         for (const credential of loginPasskeys) {
           await storage.deleteAccountPasskeyCredential(user.id, credential.id, 'login');
         }
-        user.totpRecoveryCode = createRecoveryCode();
-        user.apiKey = null;
-        user.securityStamp = generateUUID();
-        user.updatedAt = new Date().toISOString();
-        await storage.saveUser(user);
         await storage.deleteRefreshTokensByUserId(user.id);
         await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
         rememberRequested = false;
@@ -622,7 +651,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
 
       // Upstream behavior: do not issue a new remember token when auth itself used remember provider.
       if (rememberRequested && !passedByRememberToken && deviceInfo.deviceIdentifier) {
-        trustedTwoFactorTokenToReturn = createRefreshToken();
+        trustedTwoFactorTokenToReturn = await createRememberToken(user.securityStamp);
         await storage.saveTrustedTwoFactorDeviceToken(
           trustedTwoFactorTokenToReturn,
           user.id,

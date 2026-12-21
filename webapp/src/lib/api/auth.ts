@@ -1203,10 +1203,12 @@ export async function revokeAuthorizedDeviceTrust(
 export async function trustAuthorizedDevicePermanently(
   authedFetch: AuthedFetch,
   deviceIdentifier: string,
-  masterPasswordHash: string
+  masterPasswordHash: string,
+  stepUpCode?: string
 ): Promise<void> {
   const resp = await authedFetch(`/api/devices/authorized/${encodeURIComponent(deviceIdentifier)}/permanent`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ masterPasswordHash }),
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ masterPasswordHash, ...stepUpProofFromInput(stepUpCode) }),
   });
   if (!resp.ok) throw new Error(t('txt_trust_device_permanently_failed'));
 }

@@ -305,7 +305,7 @@ npx tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
 
 You are prompted for a hidden passphrase (at least 16 characters with uppercase, lowercase, digit and special character) and write:
 
-- `backup-private.bitkey`: the passphrase-protected recovery file. Store it offline. Anyone with this file and its passphrase can decrypt your backups.
+- `backup-private.bitkey`: the passphrase-protected recovery file, written owner-only (`0600` on POSIX). Store it offline. Anyone with this file and its passphrase can decrypt your backups. `keygen` refuses to overwrite an existing recovery file in the output directory; use a new `--out-dir`, or pass `--force-overwrite` only when deliberately retiring the old key.
 - `backup-public.json`: the public key to import into Bitkey.
 - `fingerprint.txt`: the hybrid key ID (SHA-256 over length-prefixed ML-KEM-1024 and P-384 public keys).
 
@@ -328,7 +328,7 @@ First export the backup signer public key. Every V4 archive is signed with ML-DS
 npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_YYYYMMDD_HHMMSS_abcde.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --signer-key .\BitkeyRecovery\backup-signer-public.json --out-dir .\restored
 ```
 
-Import the produced `bitkey-restore-*.zip` under Administration settings, Backup, Restore backup. The server never sees the recovery private key, and decrypted archives should be deleted after the restore.
+Import the produced `bitkey-restore-*.zip` under Administration settings, Backup, Restore backup. The server never sees the recovery private key. The decrypted archive is plaintext vault data: the CLI writes it owner-only (`0600` on POSIX), and it must be deleted as soon as the restore completes.
 
 Initialization migrates plaintext 2FA secrets/recovery codes to authenticated encryption and existing API keys to hashes. Missing account encryption keys block migration instead of discarding credentials. Existing API keys work only when enabled and cannot be read back. Newly created keys are shown once. Password/related 2FA changes invalidate API keys, and key rotation revokes sessions. Legacy refresh sessions lacking security stamps or absolute expiry require login again.
 
@@ -471,6 +471,8 @@ npm run deploy:kv
 npm run dev
 npm run dev:kv
 ```
+
+> **Required after the first successful deployment:** pin the fixed `database_id` and KV namespace `id` in **both** `wrangler.toml` and `wrangler.kv.toml` (placeholder lines are shipped in both files). Until then resources resolve by name: renaming the Worker provisions a brand-new empty KV namespace (attachments appear missing), and a second instance in the same account with the default names silently connects to the production database and KV namespace. A second instance needs its own Worker name, `database_name`/`database_id`, KV `id`, runtime secrets and recovery key — never copy pinned production IDs into it. See [section 9 of the deployment guide](./Bitkey-Beginners-Guide.md#9-pin-resource-ids-required-renaming-and-second-instances).
 
 ---
 

@@ -7,11 +7,13 @@
  *
  * Usage (run in the repository, or from a packaged release):
  *   npx tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
+ *     (refuses to overwrite an existing recovery file; pass --force-overwrite
+ *      only when you deliberately retire the old key)
  *   npx tsx scripts/bitkey-recovery.ts verify --recovery-file .\backup-private.bitkey
  *   npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\backup.zip --recovery-file .\backup-private.bitkey --out-dir .\restored
  */
 import { createHash } from 'node:crypto';
-import { closeSync, fstatSync, mkdirSync, openSync, readSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { unzipSync, zipSync } from 'fflate';
 import {
@@ -32,6 +34,8 @@ function sha256Hex(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+const BOOLEAN_FLAGS = new Set(['force-overwrite']);
+
 function parseArgs(argv: string[]): { command: string; options: Map<string, string> } {
   const [command = '', ...rest] = argv;
   const options = new Map<string, string>();
@@ -39,6 +43,10 @@ function parseArgs(argv: string[]): { command: string; options: Map<string, stri
     const arg = rest[i];
     if (!arg.startsWith('--')) throw new Error(`Unexpected argument: ${arg}`);
     const name = arg.slice(2);
+    if (BOOLEAN_FLAGS.has(name)) {
+      options.set(name, 'true');
+      continue;
+    }
     const value = rest[i + 1];
     if (value === undefined || value.startsWith('--')) throw new Error(`Missing value for --${name}`);
     options.set(name, value);
@@ -50,6 +58,28 @@ function parseArgs(argv: string[]): { command: string; options: Map<string, stri
 export interface KeygenOptions {
   outDir: string;
   passphrase: string;
+  /**
+   * Deliberately replace an existing recovery file in outDir. Without this,
+   * keygen refuses to touch a directory that already holds one: overwriting
+   * backup-private.bitkey destroys the only key that can decrypt backups
+   * made to the previously registered public key.
+   */
+  forceOverwrite?: boolean;
+}
+
+const KEYGEN_FILES = ['backup-private.bitkey', 'backup-public.json', 'fingerprint.txt'] as const;
+
+function assertKeygenTargetsAbsent(outDir: string, forceOverwrite: boolean): void {
+  if (forceOverwrite) return;
+  const existing = KEYGEN_FILES.filter((name) => existsSync(join(outDir, name)));
+  if (existing.length > 0) {
+    throw new Error(
+      `Refusing to overwrite existing recovery file(s) in ${outDir}: ${existing.join(', ')}. ` +
+        'Overwriting backup-private.bitkey would destroy the only key that can decrypt backups ' +
+        'made to the previously registered public key. Use a new --out-dir, or pass ' +
+        '--force-overwrite only if you deliberately retire the old key.'
+    );
+  }
 }
 
 export interface KeygenOutput {
@@ -63,6 +93,7 @@ export interface KeygenOutput {
  * file and the public JSON that gets imported into Bitkey.
  */
 export async function keygen(options: KeygenOptions): Promise<KeygenOutput> {
+  assertKeygenTargetsAbsent(options.outDir, options.forceOverwrite === true);
   const passphraseError = validateRecoveryPassphrase(options.passphrase);
   if (passphraseError) throw new Error(passphraseError);
   const pair = await generateHybridKeyPair();
@@ -80,10 +111,17 @@ export async function keygen(options: KeygenOptions): Promise<KeygenOutput> {
       publicKey: pair.mlkemPublicKey,
       ecdhPublicKey: pair.ecdhPublicKey,
     });
-    mkdirSync(options.outDir, { recursive: true });
-    writeFileSync(join(options.outDir, 'backup-private.bitkey'), serializeRecoveryFile(recoveryFile), { mode: 0o600 });
-    writeFileSync(join(options.outDir, 'backup-public.json'), exported.json);
-    writeFileSync(join(options.outDir, 'fingerprint.txt'), keyId + '\n');
+    mkdirSync(options.outDir, { recursive: true, mode: 0o700 });
+    // 'wx' makes the no-overwrite check atomic with the write itself; mode
+    // only applies at creation, so chmod afterwards also tightens a
+    // pre-existing file replaced under --force-overwrite. (POSIX modes are
+    // largely ignored on Windows; keep the directory itself private there.)
+    const flag = options.forceOverwrite ? 'w' : 'wx';
+    const privatePath = join(options.outDir, 'backup-private.bitkey');
+    writeFileSync(privatePath, serializeRecoveryFile(recoveryFile), { mode: 0o600, flag });
+    chmodSync(privatePath, 0o600);
+    writeFileSync(join(options.outDir, 'backup-public.json'), exported.json, { flag });
+    writeFileSync(join(options.outDir, 'fingerprint.txt'), keyId + '\n', { flag });
     return { publicKeyJson: exported.json, fingerprint: keyId, recoveryFile: serializeRecoveryFile(recoveryFile) };
   } finally {
     pair.mlkemSecretKey.fill(0);
@@ -455,10 +493,14 @@ async function main(): Promise<void> {
   if (command === 'keygen') {
     const outDir = options.get('out-dir');
     if (!outDir) throw new Error('--out-dir is required');
+    const forceOverwrite = options.get('force-overwrite') === 'true';
+    // Fail before prompting: never ask for a passphrase for a keygen that
+    // would refuse to write (or, worse, silently clobber the old key).
+    assertKeygenTargetsAbsent(outDir, forceOverwrite);
     const passphrase = await readHidden('Recovery passphrase (hidden): ');
     const confirm = await readHidden('Confirm passphrase: ');
     if (passphrase !== confirm) throw new Error('Passphrases do not match');
-    const result = await keygen({ outDir, passphrase });
+    const result = await keygen({ outDir, passphrase, forceOverwrite });
     console.log(`Recovery key written to ${outDir}`);
     console.log(`Fingerprint: ${result.fingerprint}`);
     console.log('Import backup-public.json in Bitkey and store backup-private.bitkey offline.');
@@ -495,16 +537,20 @@ async function main(): Promise<void> {
       passphrase,
       signerKeyJson,
     });
-    mkdirSync(outDir, { recursive: true });
+    mkdirSync(outDir, { recursive: true, mode: 0o700 });
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const outFile = join(outDir, `bitkey-restore-${stamp}.zip`);
-    writeFileSync(outFile, result.restoreArchive);
-    console.log(`Decrypted restore archive written to ${outFile}`);
-    console.log('Import it in Bitkey: Administration settings, Backup, Restore backup.');
+    // The restore archive is plaintext vault data: owner-only from creation
+    // ('wx' also refuses to clobber an earlier restore), chmod as a belt
+    // over the creation mode. Delete it after the restore completes.
+    writeFileSync(outFile, result.restoreArchive, { mode: 0o600, flag: 'wx' });
+    chmodSync(outFile, 0o600);
+    console.log(`Decrypted restore archive written to ${outFile} (mode 0600; plaintext vault data)`);
+    console.log('Import it in Bitkey: Administration settings, Backup, Restore backup, then delete the archive.');
     return;
   }
   console.log('Commands: keygen | verify | export-public | decrypt');
-  console.log('Run with --help-style options: keygen --out-dir DIR, verify --recovery-file FILE,');
+  console.log('Run with --help-style options: keygen --out-dir DIR [--force-overwrite], verify --recovery-file FILE,');
   console.log('export-public --recovery-file FILE --out-file FILE,');
   console.log('decrypt --backup-file FILE --recovery-file FILE --out-dir DIR --signer-key FILE');
 }

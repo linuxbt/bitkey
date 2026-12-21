@@ -143,7 +143,7 @@ async function fixture(ctx: TestContext) {
   };
   await ensureStorageSchema(db);
   sqlite.exec('CREATE TABLE IF NOT EXISTS rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)');
-  const env = { DB: db, JWT_SECRET: 'kdf-regression-test-secret-with-more-than-32-chars', ADMIN_SETUP_KEY: 'kdf-test-setup-key' } as Env;
+  const env = { DB: db, JWT_SECRET: 'kdf-regression-test-secret-with-more-than-32-chars', ADMIN_SETUP_KEY: 'kdf-test-setup-key-with-32-plus-chars' } as Env;
   const storage = new StorageService(db);
   const auth = new AuthService(env);
   const derived = await deriveLoginHashLocally(email, password, argon);

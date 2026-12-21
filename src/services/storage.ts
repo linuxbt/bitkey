@@ -77,6 +77,7 @@ import {
   getAttachmentsByCipherIds as listStoredAttachmentsByCipherIds,
   getAttachmentsByUserId as listStoredAttachmentsByUserId,
   retryAttachmentUpload,
+  completeClaimedAttachmentUpload,
   saveAttachment as saveStoredAttachment,
   updateCipherRevisionDate as updateStoredCipherRevisionDate,
 } from './storage-attachment-repo';
@@ -609,6 +610,10 @@ export class StorageService {
 
   async retryAttachmentUpload(attachment: Attachment, userId: string): Promise<void> {
     await retryAttachmentUpload(this.db, attachment, userId);
+  }
+
+  async completeClaimedAttachmentUpload(attachmentId: string): Promise<boolean> {
+    return completeClaimedAttachmentUpload(this.db, attachmentId);
   }
 
   async deleteAttachment(id: string): Promise<void> {

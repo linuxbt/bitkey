@@ -5,20 +5,35 @@ import { AuthService } from '../services/auth';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 import { registerMobilePushDevice, unregisterMobilePushDevice } from '../services/push-relay';
 import { StorageService } from '../services/storage';
+import { verifyExistingTwoFactorStepUp } from '../services/two-factor-step-up';
 import { errorResponse, jsonResponse } from '../utils/response';
 import { readAuthRequestDeviceInfo } from '../utils/device';
 import { generateUUID } from '../utils/uuid';
 
 const PERMANENT_TRUST_EXPIRES_AT_MS = Date.UTC(2099, 11, 31, 23, 59, 59);
 
-async function verifyDeviceSecurityChange(request: Request, env: Env, userId: string): Promise<Response | string> {
+async function verifyDeviceSecurityChange(
+  request: Request,
+  env: Env,
+  userId: string,
+  requireStepUp = false
+): Promise<Response | string> {
   const body = await readJsonBody(request);
   const masterPasswordHash = typeof body?.masterPasswordHash === 'string' ? body.masterPasswordHash.trim() : '';
   if (!masterPasswordHash) return errorResponse('masterPasswordHash is required', 400);
-  const user = await new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY).getUserById(userId);
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  const user = await storage.getUserById(userId);
   if (!user || user.status !== 'active') return errorResponse('User not found', 404);
   if (!await new AuthService(env).verifyPassword(masterPasswordHash, user.masterPasswordHash, user.email, user.id)) {
     return errorResponse('Invalid password', 400);
+  }
+  // Permanent trust turns a 30-day remember token into a never-expiring
+  // 2FA bypass for that device, so it takes the same step-up bar as factor
+  // management: with a factor enrolled, the master password alone (e.g.
+  // leaked hash + stolen session) must not be enough to mint it. The proof
+  // rides in the same body (currentTotpToken / recoveryCode).
+  if (requireStepUp && !await verifyExistingTwoFactorStepUp(env, storage, user, body ?? {})) {
+    return errorResponse('Two-factor step-up verification failed.', 400);
   }
   return user.securityStamp;
 }
@@ -370,7 +385,7 @@ export async function handleTrustDevicePermanently(
 ): Promise<Response> {
   const normalized = String(deviceIdentifier || '').trim();
   if (!normalized) return errorResponse('Invalid device identifier', 400);
-  const verification = await verifyDeviceSecurityChange(request, env, userId);
+  const verification = await verifyDeviceSecurityChange(request, env, userId, true);
   if (verification instanceof Response) return verification;
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);

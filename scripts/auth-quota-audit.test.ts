@@ -89,6 +89,7 @@ test('deleting a login passkey rotates the stamp and clears sessions', async ctx
   } as User;
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
   ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 0);
+  ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialById', async () => ({ purpose: 'login' }));
   ctx.mock.method(StorageService.prototype, 'deleteAccountPasskeyCredential', async () => true);
   const save = ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
   const refresh = ctx.mock.method(StorageService.prototype, 'deleteRefreshTokensByUserId', async () => 2);
@@ -106,13 +107,14 @@ test('deleting a login passkey rotates the stamp and clears sessions', async ctx
   assert.equal(trusted.mock.callCount(), 1);
 });
 
-test('deleting a missing login passkey does not revoke sessions', async ctx => {
+test('deleting a missing login passkey is idempotent and does not revoke sessions', async ctx => {
   const user = {
     id: 'owner', email: 'owner@example.test', status: 'active',
     securityStamp: 'old-stamp', masterPasswordHash: 'stored',
   } as User;
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
   ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 0);
+  ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialById', async () => null);
   ctx.mock.method(StorageService.prototype, 'deleteAccountPasskeyCredential', async () => false);
   const refresh = ctx.mock.method(StorageService.prototype, 'deleteRefreshTokensByUserId', async () => 0);
   const response = await handleDeleteAccountPasskeyCredential(
@@ -120,7 +122,7 @@ test('deleting a missing login passkey does not revoke sessions', async ctx => {
       method: 'DELETE', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ masterPasswordHash: 'proof' }),
     }), {} as Env, user.id, 'nope', user);
-  assert.equal(response.status, 404);
+  assert.equal(response.status, 200);
   assert.equal(user.securityStamp, 'old-stamp');
   assert.equal(refresh.mock.callCount(), 0);
 });

@@ -171,3 +171,11 @@ Recent audit remediation applied on the default branch. Each entry names the aff
 | N-04 | External attachment integrity | Exported manifests record a SHA-256 for each external attachment blob (covered by the archive signature), and remote restores reject blob bytes whose hash does not match the signed manifest. |
 | N-05 | Restore error mapping | Signature failures during import now return 400 instead of 500. |
 | N-06 | Signer hygiene | `sealSignerPrivateKeyForTest` is inert unless a test-only flag is set, and the public-key read migrates old signer table layouts before querying `singleton`. |
+
+### Operations / documentation / CLI hardening (2026-12-21)
+
+| ID | Area | Fix |
+| --- | --- | --- |
+| M-3 | Resource resolution by name | The shipped Wrangler configs resolve D1 by `database_name` and KV by Worker name, which is only safe as a first-deployment bootstrap: renaming the Worker provisioned a new empty KV namespace (attachments orphaned), and a second instance with default names silently attached to the production database and KV. Both configs now carry commented `database_id` / KV `id` placeholders with an explicit warning, `scripts/ensure-kv.cjs` prints a warning whenever it reuses or creates a namespace by name, and the deployment guides (section 9, EN/ZH) plus both READMEs make pinning the fixed IDs after first deployment a required step, with dedicated rename and second-instance sections. |
+| - | Recovery CLI file handling | `keygen` refuses to overwrite an existing recovery file (explicit `--force-overwrite` required, checked before the passphrase prompt and atomically via `wx` writes), so regenerating a key cannot silently destroy the only key for existing backups. The private recovery file and the decrypted plaintext restore archive are written owner-only (`0600`, plus `chmod` after write; new output directories `0700`) on POSIX. |
+| - | Repository hygiene | `.gitignore` now also covers `.env.*` / `.dev.vars.*` (templates excepted), plaintext restore archives (`bitkey-restore*.zip`, `*.restore.zip`) and vault/instance exports in JSON/CSV/ZIP form, on top of the existing `*.bitkey` and `bitkey_backup*.zip` rules. |

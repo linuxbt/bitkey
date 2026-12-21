@@ -26,7 +26,7 @@ function sqliteD1(sqlite: DatabaseSync) {
       let values: any[] = [];
       const statement: any = {
         bind(...args: any[]) { values = args; return statement; },
-        async run() { return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; },
+        async run() { if (/^\s*SELECT\b/i.test(sql)) return { success: true, results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } }; return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; },
         async first() { return sqlite.prepare(sql).get(...values) ?? null; },
         async all() { return { success: true, results: sqlite.prepare(sql).all(...values) }; },
       };

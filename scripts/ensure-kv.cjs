@@ -6,6 +6,14 @@
  * by name. The template ships without an id so fresh accounts can provision one
  * on first deploy. In non-interactive builds, wrangler may try to create the
  * same namespace again on later builds and fail with code 10014.
+ *
+ * Name-based resolution is only a first-deploy bootstrap. After the first
+ * successful deployment, pin `database_id` and the KV `id` in BOTH
+ * wrangler.toml and wrangler.kv.toml (see section 9 of the deployment
+ * guides): renaming the Worker without a pinned id provisions a brand-new
+ * EMPTY namespace (attachments stay behind in the old one), and a second
+ * instance reusing the default names silently reuses the production KV
+ * namespace (and, via database_name, the production D1 database).
  */
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -17,6 +25,8 @@ const WRANGLER_CLI = path.resolve(__dirname, '../node_modules/wrangler/bin/wrang
 
 const wrangler = (args) =>
   execFileSync(process.execPath, [WRANGLER_CLI, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
+
+const warn = (message) => (typeof console.warn === 'function' ? console.warn(message) : console.log(message));
 
 function bindingBlockHasId(toml) {
   const blocks = toml.match(/\[\[kv_namespaces\]\][^[]*/g) || [];
@@ -36,6 +46,15 @@ function resolveId(title) {
     list.find((namespace) => namespace.title === `${title}-${BINDING.toLowerCase().replace(/_/g, '-')}`);
   if (hit) {
     console.log(`[ensure-kv] reusing existing namespace "${hit.title}" (${hit.id})`);
+    warn(
+      '[ensure-kv] WARNING: KV was resolved by NAME because no id is pinned in wrangler.kv.toml.\n' +
+        '[ensure-kv] If this deploy is a SECOND instance, it is about to share the existing\n' +
+        '[ensure-kv] (production?) namespace above. Stop and give the new instance its own\n' +
+        '[ensure-kv] Worker name, database_name/database_id and KV id first.\n' +
+        '[ensure-kv] Otherwise pin this id (and database_id) in BOTH wrangler.toml and\n' +
+        '[ensure-kv] wrangler.kv.toml after deploying, so later renames cannot detach\n' +
+        '[ensure-kv] the Worker from its attachments. See guide section 9.'
+    );
     return hit.id;
   }
 
@@ -43,6 +62,13 @@ function resolveId(title) {
   const id = (out.match(/id\s*=\s*"([0-9a-fA-F]{32})"/) || [])[1];
   if (!id) throw new Error(`[ensure-kv] could not parse new namespace id from:\n${out}`);
   console.log(`[ensure-kv] created namespace "${title}" (${id})`);
+  warn(
+    '[ensure-kv] WARNING: a brand-new EMPTY KV namespace was created. That is expected on\n' +
+      '[ensure-kv] a first deployment. If you RENAMED an existing Worker, your attachments\n' +
+      '[ensure-kv] are still in the old namespace and will appear missing: pin the old\n' +
+      '[ensure-kv] namespace id in BOTH wrangler.toml and wrangler.kv.toml and redeploy\n' +
+      '[ensure-kv] instead of using this empty one. See guide section 9.'
+  );
   return id;
 }
 

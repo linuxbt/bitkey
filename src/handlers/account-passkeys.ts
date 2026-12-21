@@ -525,6 +525,17 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
 
   const now = new Date().toISOString();
   const transports = normalizeTransports(registrationResponse.response.transports);
+  if (!user.totpRecoveryCode) {
+    user.totpRecoveryCode = createRecoveryCode();
+  }
+  user.securityStamp = generateUUID();
+  user.apiKey = null;
+  user.updatedAt = now;
+  // Rotate the stamp (CAS save) before inserting the credential row: a
+  // write conflict then leaves no planted factor behind, and if the insert
+  // fails the account is merely signed out everywhere (fail-closed) with
+  // no half-enrolled factor.
+  await storage.saveUser(user);
   await storage.saveAccountPasskeyCredential({
     id: generateUUID(),
     userId,
@@ -545,13 +556,6 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
     updatedAt: now,
   });
 
-  if (!user.totpRecoveryCode) {
-    user.totpRecoveryCode = createRecoveryCode();
-  }
-  user.securityStamp = generateUUID();
-  user.apiKey = null;
-  user.updatedAt = now;
-  await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(userId);
   await storage.deleteTrustedTwoFactorTokensByUserId(userId);
 
@@ -594,12 +598,15 @@ export async function handleDeleteTwoFactorWebAuthn(request: Request, env: Env, 
     return errorResponse('Two-factor step-up verification failed.', 400);
   }
 
-  const deleted = await storage.deleteAccountPasskeyCredential(userId, credential.id, 'twoFactor');
-  if (!deleted) return errorResponse('Unable to delete WebAuthn credential.', 400);
   user.securityStamp = generateUUID();
   user.apiKey = null;
   user.updatedAt = new Date().toISOString();
+  // Rotate the stamp (CAS save) before deleting the credential row: a write
+  // conflict leaves the factor fully intact instead of deleted-but-not-
+  // revoked. Deletion is idempotent — a concurrent delete that already
+  // removed the row still counts as success.
   await storage.saveUser(user);
+  await storage.deleteAccountPasskeyCredential(userId, credential.id, 'twoFactor');
   await storage.deleteRefreshTokensByUserId(userId);
   await storage.deleteTrustedTwoFactorTokensByUserId(userId);
 
@@ -894,16 +901,25 @@ export async function handleDeleteAccountPasskeyCredential(request: Request, env
     return errorResponse('Two-factor step-up verification failed.', 400);
   }
 
-  const deleted = await storage.deleteAccountPasskeyCredential(userId, credentialId);
-  if (!deleted) return errorResponse('Passkey not found', 404);
+  // Idempotent delete: an already-removed credential is success, not an
+  // error, so retries and concurrent deletes converge. Nothing to revoke
+  // in that case — the delete that removed it already rotated the stamp.
+  const existing = await storage.getAccountPasskeyCredentialById(userId, credentialId);
+  if (!existing || existing.purpose !== 'login') {
+    return jsonResponse({ success: true });
+  }
 
   // Removing a login credential revokes existing sessions, aligned with
   // the 2FA-factor paths: rotate the security stamp (kills access tokens)
   // and clear refresh + trusted-device tokens, so a session established
-  // through the deleted passkey cannot outlive it.
+  // through the deleted passkey cannot outlive it. The stamp rotation
+  // (CAS save) goes first: a write conflict leaves the credential fully
+  // intact instead of deleted-but-not-revoked, and the row deletion that
+  // follows is idempotent.
   user.securityStamp = generateUUID();
   user.updatedAt = new Date().toISOString();
   await storage.saveUser(user);
+  await storage.deleteAccountPasskeyCredential(userId, credentialId);
   await storage.deleteRefreshTokensByUserId(userId);
   await storage.deleteTrustedTwoFactorTokensByUserId(userId);
 

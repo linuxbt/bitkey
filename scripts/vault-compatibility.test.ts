@@ -325,7 +325,7 @@ test('changing the Send build flag refreshes the vault cache without losing offl
 
   const snapshot = { ciphers: [{ id }], folders: [], sends: [{ id: otherId }] } as any;
   flags.__BITKEY_ENABLE_SEND__ = true;
-  await saveCachedVaultCoreSnapshot(owner, 123, snapshot);
+  await saveCachedVaultCoreSnapshot(owner, 123, snapshot, true);
   assert.equal((await loadCachedVaultCoreSnapshot(owner))?.revisionStamp, 123);
   assert.deepEqual(record.snapshot.sends, snapshot.sends);
   flags.__BITKEY_ENABLE_SEND__ = false;
@@ -333,7 +333,7 @@ test('changing the Send build flag refreshes the vault cache without losing offl
   assert.equal(disabled?.revisionStamp, 0);
   assert.deepEqual(disabled?.snapshot.ciphers, snapshot.ciphers);
   assert.deepEqual(disabled?.snapshot.sends, []);
-  await saveCachedVaultCoreSnapshot(owner, 123, snapshot);
+  await saveCachedVaultCoreSnapshot(owner, 123, snapshot, true);
   assert.deepEqual(record.snapshot.sends, []);
   assert.equal((await loadCachedVaultCoreSnapshot(owner))?.revisionStamp, 123);
   flags.__BITKEY_ENABLE_SEND__ = true;

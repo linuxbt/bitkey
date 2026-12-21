@@ -21,7 +21,6 @@ import {
   saveProfileSnapshot,
   revokeCurrentSession,
   getTwoFactorProviderStatus,
-  getVaultRevisionDate,
   saveSession,
   stripProfileSecrets,
   stepUpProofFromInput,
@@ -30,7 +29,8 @@ import { clearAuditLogs, getAuditLogSettings, listAdminInvites, listAdminUsers, 
 import { getDomainRules, saveDomainRules } from '@/lib/api/domains';
 import { getSendById, getSends } from '@/lib/api/send';
 import { getCipherById, getFolderById, repairCipherKeyMismatches, repairCipherUriChecksums } from '@/lib/api/vault';
-import { getCachedVaultCoreSnapshot, invalidateVaultCoreSyncSnapshot, loadVaultCoreSyncSnapshot, saveVaultCoreSyncSnapshot } from '@/lib/api/vault-sync';
+import { getCachedVaultCoreSnapshot, invalidateVaultCoreSyncSnapshot, loadVaultCoreSyncSnapshot, saveIncrementalVaultCoreSnapshot } from '@/lib/api/vault-sync';
+import { isOwnNotificationContext } from '@/lib/notification-context';
 import {
   parseSignalRTextFrames,
   readInviteCodeFromUrl,
@@ -1480,14 +1480,11 @@ export default function App() {
     return items.filter((item) => String(item.id || '').trim() !== normalizedId);
   }
 
-  function revisionStampFromIso(value: unknown): number | null {
-    const stamp = new Date(String(value || '').trim()).getTime();
-    return Number.isFinite(stamp) && stamp > 0 ? stamp : null;
-  }
-
+  // Incremental patches are stored dirty (no revision stamp): they cannot
+  // prove the snapshot includes changes missed while disconnected or in
+  // another tab, so the next load must revalidate with a full sync.
   function patchVaultCoreSnapshot(
-    updater: (snapshot: VaultCoreSnapshot) => VaultCoreSnapshot,
-    options?: { revisionStamp?: number | null }
+    updater: (snapshot: VaultCoreSnapshot) => VaultCoreSnapshot
   ): void {
     if (!vaultCacheKey) return;
     let nextSnapshot: VaultCoreSnapshot | null = null;
@@ -1498,48 +1495,35 @@ export default function App() {
     });
     if (nextSnapshot) {
       setCachedVaultCore(nextSnapshot);
-      void saveVaultCoreSyncSnapshot(vaultCacheKey, nextSnapshot, options?.revisionStamp ?? null);
+      void saveIncrementalVaultCoreSnapshot(vaultCacheKey, nextSnapshot);
     }
   }
 
-  async function refreshVaultCoreRevisionStamp(): Promise<void> {
-    if (!vaultCacheKey || !session?.accessToken) return;
-    try {
-      const revisionStamp = await getVaultRevisionDate(authedFetch);
-      const currentSnapshot = normalizeVaultCoreSnapshot(
-        queryClient.getQueryData<VaultCoreSnapshot>(['vault-core', vaultCacheKey]) || cachedVaultCore
-      );
-      await saveVaultCoreSyncSnapshot(vaultCacheKey, currentSnapshot, revisionStamp);
-    } catch {
-      // A stale revision stamp only affects the next cache validation; the local resource patch remains valid.
-    }
-  }
-
-  function upsertEncryptedCipher(cipher: Cipher, revisionStamp?: number | null): void {
+  function upsertEncryptedCipher(cipher: Cipher): void {
     patchVaultCoreSnapshot((snapshot) => ({
       ...snapshot,
       ciphers: upsertById(snapshot.ciphers, cipher),
-    }), { revisionStamp: revisionStamp ?? revisionStampFromIso(cipher.revisionDate) });
+    }));
   }
 
-  function deleteCipherLocally(cipherId: string, revisionStamp?: number | null): void {
+  function deleteCipherLocally(cipherId: string): void {
     const id = String(cipherId || '').trim();
     if (!id) return;
     patchVaultCoreSnapshot((snapshot) => ({
       ...snapshot,
       ciphers: removeById(snapshot.ciphers, id),
-    }), { revisionStamp });
+    }));
     setDecryptedCiphers((current) => removeById(current, id));
   }
 
-  function upsertEncryptedFolder(folder: VaultFolder, revisionStamp?: number | null): void {
+  function upsertEncryptedFolder(folder: VaultFolder): void {
     patchVaultCoreSnapshot((snapshot) => ({
       ...snapshot,
       folders: upsertById(snapshot.folders, folder),
-    }), { revisionStamp: revisionStamp ?? revisionStampFromIso(folder.revisionDate) });
+    }));
   }
 
-  function deleteFolderLocally(folderId: string, revisionStamp?: number | null): void {
+  function deleteFolderLocally(folderId: string): void {
     const id = String(folderId || '').trim();
     if (!id) return;
     patchVaultCoreSnapshot((snapshot) => ({
@@ -1548,38 +1532,38 @@ export default function App() {
       ciphers: snapshot.ciphers.map((cipher) => (
         String(cipher.folderId || '').trim() === id ? { ...cipher, folderId: null } : cipher
       )),
-    }), { revisionStamp });
+    }));
     setDecryptedFolders((current) => removeById(current, id));
     setDecryptedCiphers((current) => current.map((cipher) => (
       String(cipher.folderId || '').trim() === id ? { ...cipher, folderId: null } : cipher
     )));
   }
 
-  function upsertEncryptedSend(send: Send, revisionStamp?: number | null): void {
+  function upsertEncryptedSend(send: Send): void {
     patchVaultCoreSnapshot((snapshot) => ({
       ...snapshot,
       sends: upsertById(snapshot.sends, send),
-    }), { revisionStamp: revisionStamp ?? revisionStampFromIso(send.revisionDate) });
+    }));
     queryClient.setQueryData(sendsQueryKey, (previous?: Send[]) => upsertById(Array.isArray(previous) ? previous : [], send));
   }
 
-  function deleteSendLocally(sendId: string, revisionStamp?: number | null): void {
+  function deleteSendLocally(sendId: string): void {
     const id = String(sendId || '').trim();
     if (!id) return;
     patchVaultCoreSnapshot((snapshot) => ({
       ...snapshot,
       sends: removeById(snapshot.sends, id),
-    }), { revisionStamp });
+    }));
     queryClient.setQueryData(sendsQueryKey, (previous?: Send[]) => removeById(Array.isArray(previous) ? previous : [], id));
     setDecryptedSends((current) => removeById(current, id));
   }
 
-  async function upsertCipherFromNotification(cipherId: string, revisionStamp?: number | null): Promise<void> {
+  async function upsertCipherFromNotification(cipherId: string): Promise<void> {
     const id = String(cipherId || '').trim();
     if (!id || !session?.symEncKey || !session?.symMacKey) return;
     try {
       const encrypted = await getCipherById(authedFetch, id);
-      upsertEncryptedCipher(encrypted, revisionStamp);
+      upsertEncryptedCipher(encrypted);
       const result = await decryptVaultCore({
         folders: [],
         ciphers: [encrypted],
@@ -1597,12 +1581,12 @@ export default function App() {
     }
   }
 
-  async function upsertFolderFromNotification(folderId: string, revisionStamp?: number | null): Promise<void> {
+  async function upsertFolderFromNotification(folderId: string): Promise<void> {
     const id = String(folderId || '').trim();
     if (!id || !session?.symEncKey || !session?.symMacKey) return;
     try {
       const encrypted = await getFolderById(authedFetch, id);
-      upsertEncryptedFolder(encrypted, revisionStamp);
+      upsertEncryptedFolder(encrypted);
       const result = await decryptVaultCore({
         folders: [encrypted],
         ciphers: [],
@@ -1620,12 +1604,12 @@ export default function App() {
     }
   }
 
-  async function upsertSendFromNotification(sendId: string, revisionStamp?: number | null): Promise<void> {
+  async function upsertSendFromNotification(sendId: string): Promise<void> {
     const id = String(sendId || '').trim();
     if (!id || !session?.symEncKey || !session?.symMacKey) return;
     try {
       const encrypted = await getSendById(authedFetch, id);
-      upsertEncryptedSend(encrypted, revisionStamp);
+      upsertEncryptedSend(encrypted);
       const sends = await decryptSends({
         sends: [encrypted],
         symEncKeyB64: session.symEncKey,
@@ -1651,6 +1635,12 @@ export default function App() {
     let socket: WebSocket | null = null;
     let reconnectTimer: number | null = null;
     let reconnectAttempts = 0;
+
+    const handleOnline = () => {
+      if (disposed) return;
+      void silentRefreshVaultRef.current();
+    };
+    window.addEventListener('online', handleOnline);
 
     const clearReconnectTimer = () => {
       if (reconnectTimer !== null) {
@@ -1704,6 +1694,10 @@ export default function App() {
       socket.addEventListener('open', () => {
         reconnectAttempts = 0;
         void refreshAuthorizedDevicesRef.current();
+        // (Re)connect resync: notifications missed while disconnected are
+        // gone for good, so revalidate the snapshot against the server
+        // revision (full sync when dirty or behind) instead of trusting it.
+        void silentRefreshVaultRef.current();
         try {
           socket?.send(`{"protocol":"json","version":1}${SIGNALR_RECORD_SEPARATOR}`);
         } catch {
@@ -1733,12 +1727,6 @@ export default function App() {
           const payload = message?.Payload;
           const payloadRecord = payload && typeof payload === 'object' ? payload as Record<string, unknown> : null;
           const resourceId = String(payloadRecord?.Id || payloadRecord?.id || '').trim();
-          const revisionStamp = revisionStampFromIso(
-            payloadRecord?.RevisionDate
-            || payloadRecord?.revisionDate
-            || message?.Date
-            || message?.date
-          );
           if (updateType === SIGNALR_UPDATE_TYPE_LOG_OUT) {
             logoutNow();
             return;
@@ -1751,7 +1739,7 @@ export default function App() {
             if (isBackupProgressDetail(payload)) dispatchBackupProgress(payload);
             continue;
           }
-          if (contextId && contextId === getCurrentDeviceIdentifier()) continue;
+          if (isOwnNotificationContext(contextId)) continue;
           if (updateType === SIGNALR_UPDATE_TYPE_SYNC_CIPHERS || updateType === SIGNALR_UPDATE_TYPE_SYNC_VAULT) {
             if (notificationRefreshTimerRef.current !== null) {
               window.clearTimeout(notificationRefreshTimerRef.current);
@@ -1763,28 +1751,28 @@ export default function App() {
             continue;
           }
           if ((updateType === SIGNALR_UPDATE_TYPE_SYNC_CIPHER_CREATE || updateType === SIGNALR_UPDATE_TYPE_SYNC_CIPHER_UPDATE) && resourceId) {
-            void upsertCipherFromNotification(resourceId, revisionStamp);
+            void upsertCipherFromNotification(resourceId);
             continue;
           }
           if (updateType === SIGNALR_UPDATE_TYPE_SYNC_CIPHER_DELETE && resourceId) {
-            deleteCipherLocally(resourceId, revisionStamp);
+            deleteCipherLocally(resourceId);
             continue;
           }
           if ((updateType === SIGNALR_UPDATE_TYPE_SYNC_FOLDER_CREATE || updateType === SIGNALR_UPDATE_TYPE_SYNC_FOLDER_UPDATE) && resourceId) {
-            void upsertFolderFromNotification(resourceId, revisionStamp);
+            void upsertFolderFromNotification(resourceId);
             continue;
           }
           if (updateType === SIGNALR_UPDATE_TYPE_SYNC_FOLDER_DELETE && resourceId) {
-            deleteFolderLocally(resourceId, revisionStamp);
+            deleteFolderLocally(resourceId);
             continue;
           }
           if (!__BITKEY_ENABLE_SEND__) continue;
           if ((updateType === SIGNALR_UPDATE_TYPE_SYNC_SEND_CREATE || updateType === SIGNALR_UPDATE_TYPE_SYNC_SEND_UPDATE) && resourceId) {
-            void upsertSendFromNotification(resourceId, revisionStamp);
+            void upsertSendFromNotification(resourceId);
             continue;
           }
           if (updateType === SIGNALR_UPDATE_TYPE_SYNC_SEND_DELETE && resourceId) {
-            deleteSendLocally(resourceId, revisionStamp);
+            deleteSendLocally(resourceId);
             continue;
           }
         }
@@ -1810,6 +1798,7 @@ export default function App() {
 
     return () => {
       disposed = true;
+      window.removeEventListener('online', handleOnline);
       if (notificationRefreshTimerRef.current !== null) {
         window.clearTimeout(notificationRefreshTimerRef.current);
         notificationRefreshTimerRef.current = null;
@@ -1871,7 +1860,6 @@ export default function App() {
     patchDecryptedCiphers: setDecryptedCiphers,
     patchDecryptedFolders: setDecryptedFolders,
     patchDecryptedSends: setDecryptedSends,
-    refreshVaultRevisionStamp: refreshVaultCoreRevisionStamp,
   });
   const accountSecurityActions = useAccountSecurityActions({
     authedFetch,

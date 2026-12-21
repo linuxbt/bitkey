@@ -51,7 +51,7 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
     let values: any[] = []; const stmt = { bind(...args: any[]) { values = args; return stmt; },
       async first() { return sqlite.prepare(sql).get(...values) ?? null; },
       async all() { return { results: sqlite.prepare(sql).all(...values) }; },
-      async run() { return { meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; } }; return stmt;
+      async run() { if (/^\s*SELECT\b/i.test(sql)) return { results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } }; return { meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; } }; return stmt;
   }, async batch(statements: any[]) {
     sqlite.exec('BEGIN');
     try {
@@ -271,7 +271,7 @@ test('signer public key export is read-only and never creates a signer', async c
     let values: any[] = []; const stmt = { bind(...args: any[]) { values = args; return stmt; },
       async first() { return sqlite.prepare(sql).get(...values) ?? null; },
       async all() { return { results: sqlite.prepare(sql).all(...values) }; },
-      async run() { return { meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; } }; return stmt;
+      async run() { if (/^\s*SELECT\b/i.test(sql)) return { results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } }; return { meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; } }; return stmt;
   } };
   const env = { DB: db, ACCOUNT_ENCRYPTION_KEY: key, JWT_SECRET: 'test-jwt-secret-for-audit-only-0123456789' } as Env;
   // No signer yet: export returns null and must not create the table or a key.

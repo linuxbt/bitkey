@@ -289,8 +289,14 @@ export interface RemoteBackupFilePutOptions {
   contentType?: string;
 }
 
+// Retention pruning may only delete archives this instance created, named
+// bitkey_backup_<timestamp>[_<hash>].zip by buildBackupArchive. A shared
+// destination (bucket root, synced folder) can hold unrelated .zip files;
+// matching every .zip would let retention delete other people's archives.
+// Restore/delete-by-selection stays any-.zip (ensureRemoteRestoreCandidate)
+// because there the user explicitly picks the file.
 function isBackupArchiveName(name: string): boolean {
-  return /\.zip$/i.test(String(name || '').trim());
+  return /^bitkey_backup_.+\.zip$/i.test(String(name || '').trim());
 }
 
 function encodePathSegments(path: string): string {

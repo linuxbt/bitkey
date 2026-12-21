@@ -1,5 +1,5 @@
 import type { Env } from '../types';
-import { KV_MAX_OBJECT_BYTES, deleteBlobObject, getAttachmentObjectKey, getBlobObject, getBlobStorageKind, putBlobObject } from './blob-store';
+import { KV_MAX_OBJECT_BYTES, deleteBlobObject, getAttachmentObjectKey, getBlobObject, getBlobStorageKind, getSendFileObjectKey, putBlobObject } from './blob-store';
 import { BACKUP_SETTINGS_CONFIG_KEY, isBackupConfigKey, normalizeImportedBackupSettingsValue } from './backup-config';
 import {
   type BackupManifestAttachmentBlob,
@@ -22,8 +22,12 @@ import { assertPlaintextRestoreSignature } from './backup-v4';
 //   shadow-table count validation, insert column lists, and frontend import
 //   count types together.
 // - Do not import users.api_key, even if an older backup contains it.
-// - Do not import, clear, or replace runtime authentication state such as
-//   devices, sessions, auth requests, or remembered 2FA device tokens.
+// - Do not import runtime authentication state such as devices, sessions,
+//   or auth requests. Sends and remembered 2FA device tokens are not
+//   imported either, and a whole-instance restore clears the live ones in
+//   the swap batch: restored users get fresh security stamps, so a
+//   pre-restore send link or device trust must not survive into the
+//   restored instance.
 type SqlRow = Record<string, string | number | null>;
 type BackupTableName =
   | 'config'
@@ -327,6 +331,13 @@ function buildResetImportTargetStatements(db: D1Database): D1PreparedStatement[]
     'DELETE FROM webauthn_credentials',
     'DELETE FROM domain_settings',
     'DELETE FROM user_revisions',
+    // Sends and remembered-device trust belong to the pre-restore
+    // instance: clearing them in the same swap batch keeps a public send
+    // link or a 30-day/permanent device trust from outliving the restore
+    // (restored users carry fresh security stamps, and sends are never
+    // part of a backup).
+    'DELETE FROM sends',
+    'DELETE FROM trusted_two_factor_device_tokens',
     'DELETE FROM users',
     'DELETE FROM config',
   ].map((sql) => db.prepare(sql));
@@ -345,6 +356,21 @@ async function collectCurrentBlobKeys(db: D1Database): Promise<Set<string>> {
     const attachmentId = String(row.id || '').trim();
     if (!cipherId || !attachmentId) continue;
     keys.add(getAttachmentObjectKey(cipherId, attachmentId));
+  }
+  // File-send blobs are cleared with their send rows in the swap; collect
+  // their keys here so the post-swap orphan cleanup removes the objects
+  // too instead of leaving pre-restore send files in blob storage.
+  const sendRows = await queryRows(db, 'SELECT id, data FROM sends WHERE type = 1');
+  for (const row of sendRows) {
+    const sendId = String(row.id || '').trim();
+    if (!sendId) continue;
+    try {
+      const data = JSON.parse(String(row.data || '')) as { id?: unknown };
+      const fileId = typeof data.id === 'string' ? data.id.trim() : '';
+      if (fileId) keys.add(getSendFileObjectKey(sendId, fileId));
+    } catch {
+      // Unparseable send data has no reachable file blob to clean up.
+    }
   }
   return keys;
 }

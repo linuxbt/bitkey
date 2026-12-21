@@ -10,6 +10,10 @@ export interface VaultCoreSnapshot {
 interface VaultCoreCacheRecord {
   cacheKey: string;
   revisionStamp: number;
+  // Only a full /api/sync may set this. Records written before this flag
+  // existed may carry a stamp that an incremental patch legitimized, so a
+  // missing flag means the stamp is untrusted and must revalidate.
+  stampVerified?: boolean;
   sendsEnabled?: boolean;
   savedAt: number;
   snapshot: VaultCoreSnapshot;
@@ -98,9 +102,12 @@ export async function loadCachedVaultCoreSnapshot(cacheKey: string): Promise<Vau
       const record = request.result as VaultCoreCacheRecord | undefined;
       if (!record) return resolve(null);
       // A rebuild changes Send availability without advancing the server's vault revision.
+      // An unverified stamp (incremental patch or pre-flag legacy record)
+      // is reported dirty so the next load revalidates with a full sync;
+      // the snapshot itself is still returned for offline display.
       resolve({
         ...record,
-        revisionStamp: record.sendsEnabled === isSendEnabled() ? record.revisionStamp : 0,
+        revisionStamp: record.stampVerified === true && record.sendsEnabled === isSendEnabled() ? record.revisionStamp : 0,
         snapshot: sanitizeSnapshotForCache(record.snapshot),
       });
     };
@@ -111,14 +118,18 @@ export async function loadCachedVaultCoreSnapshot(cacheKey: string): Promise<Vau
 export async function saveCachedVaultCoreSnapshot(
   cacheKey: string,
   revisionStamp: number,
-  snapshot: VaultCoreSnapshot
+  snapshot: VaultCoreSnapshot,
+  stampVerified: boolean
 ): Promise<void> {
   const normalized = String(cacheKey || '').trim();
   if (!normalized) return;
   await withStore('readwrite', (store) => new Promise<void>((resolve) => {
     const record: VaultCoreCacheRecord = {
       cacheKey: normalized,
-      revisionStamp,
+      // Defense in depth: an unverified snapshot can never persist a
+      // positive stamp, whatever the caller passed.
+      revisionStamp: stampVerified ? revisionStamp : 0,
+      stampVerified,
       sendsEnabled: isSendEnabled(),
       savedAt: Date.now(),
       snapshot: sanitizeSnapshotForCache(snapshot),

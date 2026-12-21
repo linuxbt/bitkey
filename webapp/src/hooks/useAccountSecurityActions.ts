@@ -482,13 +482,14 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
           message: t('txt_trust_device_permanently_for_name', { name: device.name }),
           danger: false,
           requireMasterPassword: true,
-          onConfirm: (masterPassword) => {
+          requireStepUpCode: true,
+          onConfirm: (masterPassword, stepUpCode) => {
             onSetConfirm(null);
             void (async () => {
               try {
                 if (!profile || !masterPassword) throw new Error(t('txt_master_password_is_required'));
                 const derived = await deriveLoginHash(profile.email, masterPassword, defaultKdfIterations);
-                await trustAuthorizedDevicePermanently(authedFetch, device.identifier, derived.hash);
+                await trustAuthorizedDevicePermanently(authedFetch, device.identifier, derived.hash, stepUpCode);
                 await refetchAuthorizedDevices();
                 onNotify('success', t('txt_device_trusted_permanently'));
               } catch (error) {

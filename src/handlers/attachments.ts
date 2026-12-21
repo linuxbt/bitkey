@@ -160,6 +160,10 @@ async function processAttachmentUpload(
     return errorResponse('Attachment storage write failed', 500);
   }
 
+  // Blob write succeeded: promote the claimed row to completed now instead
+  // of leaving it claimed until the next backup export reconciles it.
+  await storage.completeClaimedAttachmentUpload(attachment.id).catch(() => false);
+
   // The metadata response already supplied the cipher revision used by the
   // client. Uploading the bytes completes that attachment without editing it.
   const revisionDate = await storage.updateRevisionDate(cipher.userId);

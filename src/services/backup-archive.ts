@@ -13,7 +13,14 @@ import {
   getBlobObject,
   getBlobStorageKind,
 } from './blob-store';
-import { cleanupExpiredPendingAttachments } from './storage-attachment-repo';
+import {
+  ATTACHMENT_UPLOAD_CLAIMED,
+  ATTACHMENT_UPLOAD_COMPLETED,
+  PENDING_ATTACHMENT_TTL_MS,
+  cleanupExpiredPendingAttachments,
+  completeClaimedAttachmentUpload,
+  deleteExpiredClaimedAttachment,
+} from './storage-attachment-repo';
 
 // CONTRACT:
 // This file defines the exported instance-backup archive shape. Keep it in lock
@@ -36,6 +43,16 @@ import { cleanupExpiredPendingAttachments } from './storage-attachment-repo';
 // - Attachments still upload_pending (metadata created, bytes never
 //   claimed) are skipped with a warning instead of failing the export on
 //   their missing blob; expired pending rows are cleaned up first.
+//   Claimed rows (upload_pending = 2, claim won but blob write unconfirmed)
+//   are reconciled against the blob store: blob present at the declared
+//   size promotes the row to completed and exports it, blob missing skips
+//   it like pending and deletes it once the claim outlives the TTL. A
+//   process death between claim and blob write therefore cannot poison
+//   the export with a completed row that has no file.
+// - The eight export tables are read in one D1 batch (single transaction),
+//   so the archive is a consistent snapshot instead of eight reads that
+//   concurrent writes can tear apart (e.g. an attachment whose cipher was
+//   deleted between the two reads).
 type SqlRow = Record<string, string | number | null>;
 
 const BACKUP_FORMAT_VERSION = 4;
@@ -125,9 +142,15 @@ export interface BackupArchiveBuildProgressEvent {
 
 export type BackupArchiveBuildProgressReporter = (event: BackupArchiveBuildProgressEvent) => Promise<void>;
 
-async function queryRows(db: D1Database, sql: string, ...values: unknown[]): Promise<SqlRow[]> {
-  const result = await db.prepare(sql).bind(...values).all<SqlRow>();
-  return (result.results || []).map((row) => ({ ...row }));
+/**
+ * Read every export table in a single D1 batch. D1 executes a batch as one
+ * transaction, so all statements observe the same snapshot; separate
+ * queries could interleave with concurrent writes and produce a torn
+ * archive (rows referencing parents that no longer exist, or vice versa).
+ */
+async function queryExportSnapshot(db: D1Database, statements: string[]): Promise<SqlRow[][]> {
+  const results = await db.batch<SqlRow>(statements.map((sql) => db.prepare(sql)));
+  return results.map((result) => (result.results || []).map((row) => ({ ...row })));
 }
 
 function sanitizeConfigRowsForExport(rows: SqlRow[]): SqlRow[] {
@@ -550,15 +573,15 @@ export async function buildBackupArchive(
   if (expiredPending > 0) {
     console.warn('Backup export removed expired pending attachment rows', { count: expiredPending });
   }
-  const [configRows, userRows, domainSettingsRows, revisionRows, folderRows, cipherRows, attachmentRows, accountPasskeyRows] = await Promise.all([
-    queryRows(env.DB, 'SELECT key, value FROM config ORDER BY key ASC'),
-    queryRows(env.DB, 'SELECT id, email, name, master_password_hint, master_password_hash, key, private_key, public_key, account_signatures, kdf_type, kdf_iterations, kdf_memory, kdf_parallelism, security_stamp, role, status, verify_devices, totp_secret, totp_recovery_code, yubikey_key1, yubikey_key2, yubikey_key3, yubikey_key4, yubikey_key5, yubikey_nfc, created_at, updated_at FROM users ORDER BY created_at ASC'),
-    queryRows(env.DB, 'SELECT user_id, equivalent_domains, custom_equivalent_domains, excluded_global_equivalent_domains, updated_at FROM domain_settings ORDER BY user_id ASC'),
-    queryRows(env.DB, 'SELECT user_id, revision_date FROM user_revisions ORDER BY user_id ASC'),
-    queryRows(env.DB, 'SELECT id, user_id, name, created_at, updated_at FROM folders ORDER BY created_at ASC'),
-    queryRows(env.DB, 'SELECT id, user_id, type, folder_id, name, notes, favorite, data, reprompt, key, created_at, updated_at, archived_at, deleted_at FROM ciphers ORDER BY created_at ASC'),
-    queryRows(env.DB, 'SELECT id, cipher_id, file_name, size, size_name, key, upload_pending FROM attachments ORDER BY cipher_id ASC, id ASC'),
-    queryRows(env.DB, 'SELECT id, user_id, purpose, name, public_key, credential_id, counter, type, aa_guid, transports, encrypted_user_key, encrypted_public_key, encrypted_private_key, encrypted_direct_user_key, mlkem_public_key, mlkem_encrypted_private_key, mlkem_encrypted_user_key, supports_prf, created_at, updated_at FROM webauthn_credentials ORDER BY created_at ASC'),
+  const [configRows, userRows, domainSettingsRows, revisionRows, folderRows, cipherRows, attachmentRows, accountPasskeyRows] = await queryExportSnapshot(env.DB, [
+    'SELECT key, value FROM config ORDER BY key ASC',
+    'SELECT id, email, name, master_password_hint, master_password_hash, key, private_key, public_key, account_signatures, kdf_type, kdf_iterations, kdf_memory, kdf_parallelism, security_stamp, role, status, verify_devices, totp_secret, totp_recovery_code, yubikey_key1, yubikey_key2, yubikey_key3, yubikey_key4, yubikey_key5, yubikey_nfc, created_at, updated_at FROM users ORDER BY created_at ASC',
+    'SELECT user_id, equivalent_domains, custom_equivalent_domains, excluded_global_equivalent_domains, updated_at FROM domain_settings ORDER BY user_id ASC',
+    'SELECT user_id, revision_date FROM user_revisions ORDER BY user_id ASC',
+    'SELECT id, user_id, name, created_at, updated_at FROM folders ORDER BY created_at ASC',
+    'SELECT id, user_id, type, folder_id, name, notes, favorite, data, reprompt, key, created_at, updated_at, archived_at, deleted_at FROM ciphers ORDER BY created_at ASC',
+    'SELECT id, cipher_id, file_name, size, size_name, key, upload_pending, upload_pending_since FROM attachments ORDER BY cipher_id ASC, id ASC',
+    'SELECT id, user_id, purpose, name, public_key, credential_id, counter, type, aa_guid, transports, encrypted_user_key, encrypted_public_key, encrypted_private_key, encrypted_direct_user_key, mlkem_public_key, mlkem_encrypted_private_key, mlkem_encrypted_user_key, supports_prf, created_at, updated_at FROM webauthn_credentials ORDER BY created_at ASC',
   ]);
   const exportedConfigRows = sanitizeConfigRowsForExport(configRows);
   // The authenticated backup has its own key. Do not require the source
@@ -571,20 +594,55 @@ export async function buildBackupArchive(
   // Pending rows have no blob by definition; exporting them would fail
   // the whole archive on the missing blob below (and a restore could not
   // use them anyway). Skip them, warn, and count them in the manifest.
-  // A completed row whose blob is missing still fails closed.
-  const completedAttachmentRows = attachmentRows
-    .filter((row) => !Number(row.upload_pending || 0))
-    .map((row) => {
-      const { upload_pending: _uploadPending, ...exported } = row;
-      return exported;
-    });
-  const skippedPendingAttachments = attachmentRows.length - completedAttachmentRows.length;
+  // Claimed rows (claim won, blob write unconfirmed — the process may have
+  // died before writing) are reconciled against the blob store: a blob at
+  // the declared size promotes the row to completed and exports it; a
+  // missing or size-mismatched blob skips it like pending and deletes it
+  // once the claim is older than the pending TTL. A completed row whose
+  // blob is missing still fails closed below.
+  const completedAttachmentRows: SqlRow[] = [];
+  const skippedAttachmentIds: string[] = [];
+  for (const row of attachmentRows) {
+    const state = Number(row.upload_pending || 0);
+    const { upload_pending: _uploadPending, upload_pending_since: _uploadPendingSince, ...exported } = row;
+    if (state === ATTACHMENT_UPLOAD_COMPLETED) {
+      completedAttachmentRows.push(exported);
+      continue;
+    }
+    if (state === ATTACHMENT_UPLOAD_CLAIMED && includeAttachments) {
+      const cipherId = String(row.cipher_id || '').trim();
+      const attachmentId = String(row.id || '').trim();
+      const object = cipherId && attachmentId
+        ? await getBlobObject(env, getAttachmentObjectKey(cipherId, attachmentId))
+        : null;
+      if (object && object.size === (Number(row.size) || 0)) {
+        await object.body?.cancel().catch(() => undefined);
+        // Housekeeping only: if promotion fails the row stays claimed and
+        // the next export re-verifies it; this archive already checked the
+        // blob, so it may include the row either way.
+        await completeClaimedAttachmentUpload(env.DB, attachmentId).catch((error) => {
+          console.warn('Backup export could not promote claimed attachment row', { attachmentId, error: String(error) });
+        });
+        completedAttachmentRows.push(exported);
+        continue;
+      }
+      await object?.body?.cancel().catch(() => undefined);
+      const claimedSince = Number(row.upload_pending_since || 0);
+      if (claimedSince > 0 && claimedSince <= date.getTime() - PENDING_ATTACHMENT_TTL_MS) {
+        const deleted = await deleteExpiredClaimedAttachment(env.DB, attachmentId, date.getTime() - PENDING_ATTACHMENT_TTL_MS)
+          .catch(() => false);
+        if (deleted) {
+          console.warn('Backup export removed claimed attachment row whose blob never arrived', { attachmentId });
+        }
+      }
+    }
+    skippedAttachmentIds.push(String(row.id || ''));
+  }
+  const skippedPendingAttachments = skippedAttachmentIds.length;
   if (skippedPendingAttachments > 0) {
     console.warn('Backup export skipped pending attachment rows with no uploaded blob', {
       count: skippedPendingAttachments,
-      attachmentIds: attachmentRows
-        .filter((row) => Number(row.upload_pending || 0))
-        .map((row) => String(row.id || '')),
+      attachmentIds: skippedAttachmentIds,
     });
   }
   const exportedAttachmentRows = includeAttachments ? completedAttachmentRows : [];
