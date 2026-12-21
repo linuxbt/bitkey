@@ -377,7 +377,7 @@ function parseHttpDate(value: string): string | null {
   return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null;
 }
 
-const XML_KNOWN_TAGS = new Set([
+const XML_KNOWN_TAG_LIST = [
   'response',
   'href',
   'resourcetype',
@@ -390,14 +390,18 @@ const XML_KNOWN_TAGS = new Set([
   'size',
   'lastmodified',
   'nextcontinuationtoken',
-]);
+] as const;
+type XmlKnownTag = (typeof XML_KNOWN_TAG_LIST)[number];
+const XML_KNOWN_TAGS: ReadonlySet<string> = new Set(XML_KNOWN_TAG_LIST);
 // Bounded so a hostile server cannot force unbounded work or memory even
 // though the raw response is already capped.
 const XML_MAX_BLOCKS = 10_000;
 
 // Static literal patterns per allowlisted tag: no runtime string (and
-// therefore no user input) ever becomes a regex source.
-const XML_TAG_PATTERNS: Record<string, { open: RegExp; close: RegExp }> = {
+// therefore no user input) ever becomes a regex source. Keyed by the tag
+// union so adding a tag to XML_KNOWN_TAG_LIST without a pattern (or vice
+// versa) is a compile error.
+const XML_TAG_PATTERNS: Record<XmlKnownTag, { open: RegExp; close: RegExp }> = {
   response: { open: /<(?:[^:>\s]+:)?response(?=[\s>])/gi, close: /<\/(?:[^:>\s]+:)?response\s*>/gi },
   href: { open: /<(?:[^:>\s]+:)?href(?=[\s>])/gi, close: /<\/(?:[^:>\s]+:)?href\s*>/gi },
   resourcetype: { open: /<(?:[^:>\s]+:)?resourcetype(?=[\s>])/gi, close: /<\/(?:[^:>\s]+:)?resourcetype\s*>/gi },
@@ -417,8 +421,9 @@ const XML_TAG_PATTERNS: Record<string, { open: RegExp; close: RegExp }> = {
 function extractXmlBlocks(xml: string, tagName: string): string[] {
   const tag = tagName.toLowerCase();
   if (!XML_KNOWN_TAGS.has(tag)) return [];
+  const patterns = XML_TAG_PATTERNS[tag as XmlKnownTag];
   const blocks: string[] = [];
-  const openPattern = XML_TAG_PATTERNS[tag].open;
+  const openPattern = patterns.open;
   let searchFrom = 0;
   while (blocks.length < XML_MAX_BLOCKS) {
     openPattern.lastIndex = searchFrom;
@@ -431,7 +436,7 @@ function extractXmlBlocks(xml: string, tagName: string): string[] {
       searchFrom = tagEnd + 1;
       continue;
     }
-    const closePattern = XML_TAG_PATTERNS[tag].close;
+    const closePattern = patterns.close;
     closePattern.lastIndex = tagEnd + 1;
     const close = closePattern.exec(xml);
     if (!close) break;

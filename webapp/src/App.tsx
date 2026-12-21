@@ -486,6 +486,10 @@ export default function App() {
       // login/register choice wins over the unauthenticated bootstrap phase;
       // session/locked and JWT-warning results still take precedence.
       const manualAuthPhase = manualAuthPhaseRef.current;
+      // Consume the manual choice exactly once: leaving it set would let a
+      // stale 'register' bounce a user who already finished registering
+      // (and was moved to login) back to the register form.
+      manualAuthPhaseRef.current = null;
       const nextPhase = manualAuthPhase && !boot.session && !boot.jwtWarning && (boot.phase === 'login' || boot.phase === 'register')
         ? manualAuthPhase
         : boot.phase;
@@ -822,6 +826,10 @@ export default function App() {
       setRegistrationInviteRequired(true);
       clearAuthFormState();
       setLoginValues({ email: registerValues.email.toLowerCase(), password: '' });
+      // Registration finished: the latest chosen auth phase is now login.
+      // If the async bootstrap has not resolved yet, it must apply this
+      // instead of the earlier manual 'register' and bounce back here.
+      manualAuthPhaseRef.current = 'login';
       setPhase('login');
       navigate('/login');
       pushToast('success', t('txt_registration_succeeded_please_sign_in'));

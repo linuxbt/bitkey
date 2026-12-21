@@ -875,18 +875,29 @@ h4 {
 }
 
 /* Overlay instead of a grid item: appearing/disappearing must not squeeze
-   or shift the backup window when switching to the cloud-backup tab. */
+   or shift the backup window when switching to the cloud-backup tab.
+   z-index 50 keeps it above page content and the mobile FAB (45) but below
+   the mobile sidebar mask (54) / drawer (55), dialogs (1200) and toasts
+   (1400), so it never covers navigation chrome or modal UI. */
 .backup-key-gate-banner {
   position: fixed;
   left: 50%;
-  bottom: 20px;
+  bottom: calc(20px + env(safe-area-inset-bottom));
   transform: translateX(-50%);
-  z-index: 60;
+  z-index: 50;
   width: max-content;
   max-width: min(560px, calc(100vw - 32px));
   margin: 0;
   box-shadow: var(--shadow-lg);
   background: var(--panel);
+}
+
+@media (max-width: 1180px) {
+  /* The mobile tabbar occupies the bottom edge in this breakpoint; lift the
+     (non-dismissible) banner above it instead of covering the tabs. */
+  .backup-key-gate-banner {
+    bottom: calc(var(--mobile-tabbar-height, 70px) + env(safe-area-inset-bottom) + 12px);
+  }
 }
 
 .backup-recovery-block {
