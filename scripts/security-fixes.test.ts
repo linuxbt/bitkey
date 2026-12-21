@@ -135,6 +135,7 @@ test('disabling a 2FA provider revokes remembered 2FA devices', async (ctx) => {
   ctx.mock.method(StorageService.prototype, 'deleteRefreshTokensByUserId', async () => 0);
   const revoke = ctx.mock.method(StorageService.prototype, 'deleteTrustedTwoFactorTokensByUserId', async () => 1);
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
+  ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 0);
   user.totpRecoveryCode = 'ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567';
 
   const response = await handleDisableTwoFactorProvider(new Request('https://vault.example.test/api/two-factor/disable', {
@@ -433,6 +434,7 @@ test('registering a login passkey while a factor exists requires step-up at atte
   const user = baseUser({ totpRecoveryCode: STEP_UP_RECOVERY });
   ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialsByUserId', async () => []);
   ctx.mock.method(StorageService.prototype, 'saveAccountPasskeyChallenge', async () => {});
+  ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
   const submit = (extra: Record<string, unknown>) => handleGetAccountPasskeyAttestationOptions(
     new Request('https://vault.example.test/api/webauthn/attestation-options', {
@@ -440,7 +442,11 @@ test('registering a login passkey while a factor exists requires step-up at atte
       body: JSON.stringify({ masterPasswordHash: 'proof', ...extra }),
     }), { JWT_SECRET, DB: db } as unknown as Env, user.id, user);
   assert.equal((await submit({})).status, 400);
-  assert.equal((await submit({ recoveryCode: STEP_UP_RECOVERY })).status, 200);
+  const issued = await submit({ recoveryCode: STEP_UP_RECOVERY });
+  assert.equal(issued.status, 200);
+  // One-time recovery-code step-up: replacement rides the response header.
+  const rotated = issued.headers.get('X-NodeWarden-New-Recovery-Code');
+  assert.ok(rotated && rotated !== STEP_UP_RECOVERY);
 });
 
 test('key replacement and API-key view/rotate require step-up when a factor exists', async (ctx) => {
@@ -448,6 +454,7 @@ test('key replacement and API-key view/rotate require step-up when a factor exis
   const user = baseUser({ totpRecoveryCode: STEP_UP_RECOVERY });
   ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
   ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
+  ctx.mock.method(StorageService.prototype, 'updateRevisionDate', async () => new Date().toISOString());
   ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 0);
   ctx.mock.method(StorageService.prototype, 'consumeTotpLoginCounter', async () => true);
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
@@ -476,6 +483,7 @@ test('backup and admin operations require step-up beyond the master password', a
   const admin = baseUser({ role: 'admin', totpRecoveryCode: STEP_UP_RECOVERY });
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
   ctx.mock.method(StorageService.prototype, 'consumeTotpLoginCounter', async () => true);
+  ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
   let invites = 0;
   ctx.mock.method(StorageService.prototype, 'createInvite', async () => { invites += 1; });
 
@@ -486,8 +494,13 @@ test('backup and admin operations require step-up beyond the master password', a
   // Session + master password alone must not mint an invite.
   assert.equal((await invite({ masterPasswordHash: 'hash' })).status, 400);
   assert.equal(invites, 0);
-  assert.equal((await invite({ masterPasswordHash: 'hash', recoveryCode: STEP_UP_RECOVERY })).status, 201);
+  const created = await invite({ masterPasswordHash: 'hash', recoveryCode: STEP_UP_RECOVERY });
+  assert.equal(created.status, 201);
   assert.equal(invites, 1);
+  // Recovery-code step-up is one-time now that admin wires the sink: the
+  // replacement rides the response header and is the only valid code.
+  const rotatedAfterInvite = created.headers.get('X-NodeWarden-New-Recovery-Code');
+  assert.ok(rotatedAfterInvite && rotatedAfterInvite !== STEP_UP_RECOVERY);
 
   // Backup public-key replacement (the TOTP-exfiltration chain) is gated too:
   // without step-up it is refused before the key payload is even parsed.
@@ -498,7 +511,7 @@ test('backup and admin operations require step-up beyond the master password', a
   const blocked = await register({ masterPasswordHash: 'hash', publicKeyJson: '{}' });
   assert.equal(blocked.status, 400);
   assert.match(await blocked.text(), /step-up/);
-  const passed = await register({ masterPasswordHash: 'hash', recoveryCode: STEP_UP_RECOVERY, publicKeyJson: '' });
+  const passed = await register({ masterPasswordHash: 'hash', recoveryCode: rotatedAfterInvite, publicKeyJson: '' });
   assert.equal(passed.status, 400);
   assert.match(await passed.text(), /publicKeyJson is required/);
 });
@@ -512,6 +525,7 @@ test('invite list is masked, delete resolves the opaque id, audit settings and Y
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
   ctx.mock.method(StorageService.prototype, 'consumeTotpLoginCounter', async () => true);
   ctx.mock.method(StorageService.prototype, 'getUserById', async () => admin);
+  ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
   ctx.mock.method(StorageService.prototype, 'setConfigValue', async () => {});
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogs', async () => 0);
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogsToMax', async () => 0);
@@ -537,8 +551,11 @@ test('invite list is masked, delete resolves the opaque id, audit settings and Y
     }), env, admin, listed.id);
   assert.equal((await del({ masterPasswordHash: 'hash' })).status, 400);
   assert.equal(deletedCode, '');
-  assert.equal((await del({ masterPasswordHash: 'hash', recoveryCode: STEP_UP_RECOVERY })).status, 204);
+  const deleted = await del({ masterPasswordHash: 'hash', recoveryCode: STEP_UP_RECOVERY });
+  assert.equal(deleted.status, 204);
   assert.equal(deletedCode, code);
+  const rotatedAfterDelete = deleted.headers.get('X-NodeWarden-New-Recovery-Code');
+  assert.ok(rotatedAfterDelete && rotatedAfterDelete !== STEP_UP_RECOVERY);
 
   const saveSettings = (body: Record<string, unknown>) => handleAdminUpdateAuditLogSettings(
     new Request('https://vault.example.test/api/admin/logs/settings', {
@@ -546,7 +563,10 @@ test('invite list is masked, delete resolves the opaque id, audit settings and Y
     }), env, admin);
   assert.equal((await saveSettings({ retentionDays: 7 })).status, 400);
   assert.equal((await saveSettings({ retentionDays: 7, masterPasswordHash: 'hash' })).status, 400);
-  assert.equal((await saveSettings({ retentionDays: 7, masterPasswordHash: 'hash', recoveryCode: STEP_UP_RECOVERY })).status, 200);
+  const savedSettings = await saveSettings({ retentionDays: 7, masterPasswordHash: 'hash', recoveryCode: rotatedAfterDelete });
+  assert.equal(savedSettings.status, 200);
+  const rotatedAfterSettings = savedSettings.headers.get('X-NodeWarden-New-Recovery-Code');
+  assert.ok(rotatedAfterSettings && rotatedAfterSettings !== rotatedAfterDelete);
 
   const post = (handler: any, body: Record<string, unknown>) => handler(
     new Request('https://vault.example.test/api/two-factor/x', {
@@ -555,13 +575,26 @@ test('invite list is masked, delete resolves the opaque id, audit settings and Y
     }), env, admin.id);
   // Yubico credential read/write/bootstrap: master password alone is refused.
   assert.equal((await post(handleGetTwoFactorYubiKey, {})).status, 400);
-  assert.equal((await post(handleGetTwoFactorYubiKey, { recoveryCode: STEP_UP_RECOVERY })).status, 200);
+  // Recovery-code step-up is one-time: each use rotates the code and the
+  // replacement rides the response header for the next call.
+  const getYubiKey = await post(handleGetTwoFactorYubiKey, { recoveryCode: rotatedAfterSettings });
+  assert.equal(getYubiKey.status, 200);
+  const rotated1 = getYubiKey.headers.get('X-NodeWarden-New-Recovery-Code');
+  assert.ok(rotated1 && rotated1 !== rotatedAfterSettings);
   assert.equal((await post(handlePutTwoFactorYubiKeyConfig, { yubicoClientId: '1', yubicoSecretKey: 's' })).status, 400);
-  assert.equal((await post(handlePutTwoFactorYubiKeyConfig,
-    { yubicoClientId: '1', yubicoSecretKey: 's', recoveryCode: STEP_UP_RECOVERY })).status, 200);
+  const putConfig = await post(handlePutTwoFactorYubiKeyConfig,
+    { yubicoClientId: '1', yubicoSecretKey: 's', recoveryCode: rotated1 });
+  assert.equal(putConfig.status, 200);
+  const rotated2 = putConfig.headers.get('X-NodeWarden-New-Recovery-Code');
+  assert.ok(rotated2 && rotated2 !== rotated1);
   const bootstrapBlocked = await post(handleBootstrapTwoFactorYubiKeyConfig, { otp: 'invalid' });
   assert.match(await bootstrapBlocked.text(), /step-up/);
   const bootstrapPassed = await post(handleBootstrapTwoFactorYubiKeyConfig,
-    { otp: 'invalid', recoveryCode: STEP_UP_RECOVERY });
+    { otp: 'invalid', recoveryCode: rotated2 });
   assert.match(await bootstrapPassed.text(), /Invalid YubiKey OTP/);
+  // Step-up consumed rotated2 before the OTP check failed: the replacement
+  // must ride the header or the recovery path is silently destroyed.
+  const rotated3 = bootstrapPassed.headers.get('X-NodeWarden-New-Recovery-Code');
+  assert.ok(rotated3 && rotated3 !== rotated2);
+  assert.equal(admin.totpRecoveryCode, rotated3);
 });

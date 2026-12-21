@@ -402,6 +402,10 @@ export interface VaultDraft {
   passportIssueDate: string;
   passportExpirationDate: string;
   customFields: VaultDraftField[];
+  // Plaintext password history carried in by an import (decPassword set so
+  // the payload builder encrypts it instead of passing it through). Absent
+  // for ordinary edits, where the stored cipher history is preserved.
+  passwordHistory?: CipherPasswordHistoryEntry[];
 }
 
 export interface ListResponse<T> {

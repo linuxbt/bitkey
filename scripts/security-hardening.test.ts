@@ -300,6 +300,11 @@ test('the instance write budget spans users, preserves cleanup and keeps imports
   (globalThis as any).__BITKEY_ENABLE_SEND__ = true;
   ctx.after(() => { delete (globalThis as any).__BITKEY_ENABLE_SEND__; });
   const { db, sqlite } = database(ctx);
+  // Import idempotency looks up existing folder/cipher rows before charging
+  // the daily budget (a pure replay is not charged again), so the import
+  // leg needs those tables even though the budget denial is the assertion.
+  sqlite.exec('CREATE TABLE folders(id TEXT PRIMARY KEY, user_id TEXT, name TEXT, created_at TEXT, updated_at TEXT)');
+  sqlite.exec('CREATE TABLE ciphers(id TEXT PRIMARY KEY, user_id TEXT)');
   ctx.mock.method(console, 'warn', () => {});
   let user = { id: 'one', status: 'active' } as User;
   ctx.mock.method(AuthService.prototype, 'verifyAccessTokenWithUser', async () => ({ payload: { sub: user.id }, user }));

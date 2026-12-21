@@ -2,7 +2,11 @@ import type { Env } from '../types';
 import { AuthService } from '../services/auth';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 import { StorageService } from '../services/storage';
-import { verifyExistingTwoFactorStepUp } from '../services/two-factor-step-up';
+import {
+  attachRotatedRecoveryCode,
+  verifyExistingTwoFactorStepUp,
+  type TwoFactorStepUpResult,
+} from '../services/two-factor-step-up';
 import {
   buildDomainsResponse,
   customRulesToActiveEquivalentDomains,
@@ -11,6 +15,8 @@ import {
   normalizeExcludedGlobalTypes,
 } from '../services/domain-rules';
 import { errorResponse, jsonResponse } from '../utils/response';
+import { notifyUserVaultSync } from '../durable/notifications-hub';
+import { readActingDeviceIdentifier } from '../utils/device';
 
 // CONTRACT:
 // This route accepts both camelCase and PascalCase Bitwarden-compatible payloads.
@@ -72,8 +78,9 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
     return errorResponse(`Invalid password. ${DOMAIN_RULES_WEB_VAULT_GUIDANCE}`, 400);
   }
   // Exact wording: errorResponse appends the Web Vault guidance for it.
-  if (!await verifyExistingTwoFactorStepUp(env, storage, user, payload)) {
-    return errorResponse('Two-factor step-up verification failed.', 400);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, payload, stepUpResult)) {
+    return attachRotatedRecoveryCode(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult);
   }
   const current = await storage.getUserDomainSettings(userId);
   const equivalentDomainsRaw = firstPresent(payload, [
@@ -102,6 +109,12 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
     : normalizeExcludedGlobalTypes(excludedGlobalEquivalentDomainsRaw);
 
   await storage.saveUserDomainSettings(userId, equivalentDomains, customEquivalentDomains, excludedGlobalEquivalentDomains);
+  // Domain rules ride the sync payload, so a change (including revoking
+  // an equivalent domain) must advance the revision and nudge connected
+  // clients; otherwise iOS keeps autofilling under the old rules until
+  // some unrelated vault change happens to bump the revision.
+  const revisionDate = await storage.updateRevisionDate(userId);
+  notifyUserVaultSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
   await writeAuditEvent(storage, {
     actorUserId: userId,
     action: 'account.domain_rules.update',
@@ -119,11 +132,11 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
 
   const settings = await storage.getUserDomainSettings(userId);
   if (!settings) {
-    return errorResponse('Domain settings unavailable', 500);
+    return attachRotatedRecoveryCode(errorResponse('Domain settings unavailable', 500), stepUpResult);
   }
-  return jsonResponse(buildDomainsResponse(
+  return attachRotatedRecoveryCode(jsonResponse(buildDomainsResponse(
     settings.equivalentDomains,
     settings.customEquivalentDomains,
     settings.excludedGlobalEquivalentDomains
-  ));
+  )), stepUpResult);
 }

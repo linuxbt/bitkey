@@ -74,12 +74,12 @@ export interface AppMainRoutesProps {
   onThemePreferenceChange: (preference: 'system' | 'light' | 'dark') => void;
   onImport: (
     payload: CiphersImportPayload,
-    options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null },
+    options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null; idempotencyKey?: string },
     attachments?: ImportAttachmentFile[]
   ) => Promise<ImportResultSummary>;
   onImportEncryptedRaw: (
     payload: CiphersImportPayload,
-    options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null },
+    options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null; idempotencyKey?: string },
     attachments?: ImportAttachmentFile[]
   ) => Promise<ImportResultSummary>;
   onExport: (request: ExportRequest) => Promise<void>;
@@ -217,7 +217,13 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
             </div>
           )}
           <Suspense fallback={<RouteContentFallback />}>
-            <PasswordSecurityPage ciphers={props.decryptedCiphers} loading={props.ciphersLoading} />
+            <PasswordSecurityPage
+              ciphers={props.decryptedCiphers}
+              loading={props.ciphersLoading}
+              emailForReprompt={props.profile?.email || props.session?.email || ''}
+              onVerifyMasterPassword={props.onVerifyMasterPassword}
+              onNotify={props.onNotify}
+            />
           </Suspense>
         </div>
       </Route>
@@ -245,7 +251,13 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
       </Route>}
       <Route path="/vault/totp">
         <Suspense fallback={<RouteContentFallback />}>
-          <TotpCodesPage ciphers={props.decryptedCiphers} loading={props.ciphersLoading} onNotify={props.onNotify} />
+          <TotpCodesPage
+            ciphers={props.decryptedCiphers}
+            loading={props.ciphersLoading}
+            emailForReprompt={props.profile?.email || props.session?.email || ''}
+            onVerifyMasterPassword={props.onVerifyMasterPassword}
+            onNotify={props.onNotify}
+          />
         </Suspense>
       </Route>
       <Route path="/vault">

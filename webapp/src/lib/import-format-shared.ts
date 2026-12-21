@@ -41,6 +41,58 @@ export function skipImportItem(result: CiphersImportPayload): void {
   result.skippedCount = (result.skippedCount || 0) + 1;
 }
 
+// Third-party import formats carry attachment references (and sometimes
+// the file bytes) that this importer cannot upload: only Bitwarden /
+// NodeWarden bundles have a byte-carrying attachment path. Count those
+// references so the import summary warns that the attachments were not
+// imported and must be migrated manually, instead of silently dropping
+// them. Keys are matched narrowly (attachment/file collections and
+// 1Password document/file field values) to avoid counting ordinary
+// custom fields that merely mention files.
+const DROPPED_ATTACHMENT_ARRAY_KEYS = new Set([
+  'attachments',
+  'fileattachments',
+  'file_attachments',
+  'attachedfiles',
+  'attached_files',
+]);
+
+export function countDroppedAttachmentsInValue(value: unknown, depth = 0): number {
+  if (!value || typeof value !== 'object' || depth > 12) return 0;
+  if (Array.isArray(value)) {
+    return value.reduce((sum, entry) => sum + countDroppedAttachmentsInValue(entry, depth + 1), 0);
+  }
+  let count = 0;
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    const normalizedKey = key.toLowerCase();
+    if (DROPPED_ATTACHMENT_ARRAY_KEYS.has(normalizedKey) && Array.isArray(entry)) {
+      count += entry.filter((item) => item && typeof item === 'object').length;
+      continue;
+    }
+    // 1Password document items / file fields: { documentAttributes: {...} }
+    // and section field values shaped { file: { fileName, ... } }.
+    if (normalizedKey === 'documentattributes' && entry && typeof entry === 'object') {
+      count += 1;
+      continue;
+    }
+    if (
+      normalizedKey === 'file' &&
+      entry &&
+      typeof entry === 'object' &&
+      ('fileName' in (entry as Record<string, unknown>) || 'filename' in (entry as Record<string, unknown>))
+    ) {
+      count += 1;
+      continue;
+    }
+    count += countDroppedAttachmentsInValue(entry, depth + 1);
+  }
+  return count;
+}
+
+export function noteDroppedAttachments(result: CiphersImportPayload, count: number): void {
+  if (count > 0) result.droppedAttachmentCount = (result.droppedAttachmentCount || 0) + count;
+}
+
 export function normalizeUri(raw: string): string | null {
   const s = txt(raw);
   if (!s) return null;

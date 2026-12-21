@@ -6,7 +6,11 @@ import { jsonResponse, errorResponse } from '../utils/response';
 import { deleteBlobObject, getAttachmentObjectKey, getSendFileObjectKey } from '../services/blob-store';
 import { auditRequestMetadata, getAuditLogSettings, normalizeAuditLogSettings, saveAuditLogSettings, writeAuditEvent } from '../services/audit-events';
 import { notifyUserLogout } from '../durable/notifications-hub';
-import { verifyExistingTwoFactorStepUp } from '../services/two-factor-step-up';
+import {
+  attachRotatedRecoveryCode,
+  verifyExistingTwoFactorStepUp,
+  type TwoFactorStepUpResult,
+} from '../services/two-factor-step-up';
 
 function isAdmin(user: User): boolean {
   return user.role === 'admin' && user.status === 'active';
@@ -16,7 +20,8 @@ async function requireMasterPasswordHash(
   env: Env,
   actorUser: User,
   masterPasswordHash: unknown,
-  body: Record<string, unknown> = {}
+  body: Record<string, unknown> = {},
+  stepUpResult?: TwoFactorStepUpResult
 ): Promise<Response | null> {
   const normalized = String(masterPasswordHash || '').trim();
   if (!normalized) {
@@ -30,7 +35,7 @@ async function requireMasterPasswordHash(
   // Same step-up bar as factor management: admin user/invite/log actions
   // must not be reachable with session + master password alone.
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  if (!await verifyExistingTwoFactorStepUp(env, storage, actorUser, body)) {
+  if (!await verifyExistingTwoFactorStepUp(env, storage, actorUser, body, stepUpResult)) {
     return errorResponse('Two-factor step-up verification is required', 400);
   }
   return null;
@@ -220,15 +225,16 @@ export async function handleAdminUpdateAuditLogSettings(
   const bodyRecord = body && typeof body === 'object' && !Array.isArray(body)
     ? body as Record<string, unknown>
     : {};
-  const verificationError = await requireMasterPasswordHash(env, actorUser, bodyRecord.masterPasswordHash, bodyRecord);
-  if (verificationError) return verificationError;
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const verificationError = await requireMasterPasswordHash(env, actorUser, bodyRecord.masterPasswordHash, bodyRecord, stepUpResult);
+  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const settings = await saveAuditLogSettings(storage, normalizeAuditLogSettings(body));
   await writeAuditLog(storage, actorUser.id, 'admin.audit.settings.update', 'auditLog', null, { ...settings }, request);
-  return jsonResponse({
+  return attachRotatedRecoveryCode(jsonResponse({
     object: 'auditLogSettings',
     ...settings,
-  });
+  }), stepUpResult);
 }
 
 // DELETE /api/admin/logs
@@ -241,14 +247,15 @@ export async function handleAdminClearAuditLogs(
     return errorResponse('Forbidden', 403);
   }
   const body = await readJsonBody(request);
-  const verificationError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body);
-  if (verificationError) return verificationError;
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const verificationError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
+  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const deleted = await storage.clearAuditLogs();
   await writeAuditLog(storage, actorUser.id, 'admin.audit.clear', 'auditLog', null, {
     deleted,
   }, request);
-  return jsonResponse({ object: 'auditLogClear', deleted });
+  return attachRotatedRecoveryCode(jsonResponse({ object: 'auditLogClear', deleted }), stepUpResult);
 }
 
 // POST /api/admin/invites
@@ -263,8 +270,9 @@ export async function handleAdminCreateInvite(
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const body = await readJsonBody(request);
-  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body);
-  if (passwordError) return passwordError;
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
+  if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
 
   const expiresInHours = Number.isFinite(Number(body.expiresInHours))
     ? Math.max(1, Math.min(24 * 30, Math.floor(Number(body.expiresInHours))))
@@ -286,7 +294,7 @@ export async function handleAdminCreateInvite(
     expiresInHours,
   }, request);
 
-  return jsonResponse(await toInviteResponse(request, invite, true), 201);
+  return attachRotatedRecoveryCode(jsonResponse(await toInviteResponse(request, invite, true), 201), stepUpResult);
 }
 
 // GET /api/admin/invites
@@ -322,8 +330,9 @@ export async function handleAdminDeleteInvite(
   }
 
   const body = await readJsonBody(request);
-  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body);
-  if (passwordError) return passwordError;
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
+  if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   // The list endpoint only exposes the opaque invite id; resolve it (or a
@@ -338,13 +347,13 @@ export async function handleAdminDeleteInvite(
   }
   const deleted = target ? await storage.deleteInvite(target.code) : false;
   if (!deleted || !target) {
-    return errorResponse('Invite not found', 404);
+    return attachRotatedRecoveryCode(errorResponse('Invite not found', 404), stepUpResult);
   }
 
   await writeAuditLog(storage, actorUser.id, 'admin.invite.delete', 'invite', null, {
     inviteId: await inviteId(target.code),
   }, request);
-  return new Response(null, { status: 204 });
+  return attachRotatedRecoveryCode(new Response(null, { status: 204 }), stepUpResult);
 }
 
 // DELETE /api/admin/invites
@@ -358,8 +367,9 @@ export async function handleAdminDeleteAllInvites(
   }
 
   const body = await readJsonBody(request);
-  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body);
-  if (passwordError) return passwordError;
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
+  if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const url = new URL(request.url);
@@ -369,7 +379,7 @@ export async function handleAdminDeleteAllInvites(
       deleted,
     }, request);
 
-    return jsonResponse({ deleted }, 200);
+    return attachRotatedRecoveryCode(jsonResponse({ deleted }, 200), stepUpResult);
   }
 
   const deleted = await storage.deleteAllInvites();
@@ -377,7 +387,7 @@ export async function handleAdminDeleteAllInvites(
     deleted,
   }, request);
 
-  return jsonResponse({ deleted }, 200);
+  return attachRotatedRecoveryCode(jsonResponse({ deleted }, 200), stepUpResult);
 }
 
 // PUT /api/admin/users/:id/status
@@ -392,21 +402,22 @@ export async function handleAdminSetUserStatus(
   }
 
   const body = await readJsonBody(request);
-  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body);
-  if (passwordError) return passwordError;
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
+  if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
 
   const nextStatus = body.status === 'banned' ? 'banned' : body.status === 'active' ? 'active' : null;
   if (!nextStatus) {
-    return errorResponse('status must be active or banned', 400);
+    return attachRotatedRecoveryCode(errorResponse('status must be active or banned', 400), stepUpResult);
   }
   if (targetUserId === actorUser.id && nextStatus !== 'active') {
-    return errorResponse('You cannot ban yourself', 400);
+    return attachRotatedRecoveryCode(errorResponse('You cannot ban yourself', 400), stepUpResult);
   }
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const target = await storage.getUserById(targetUserId);
   if (!target) {
-    return errorResponse('User not found', 404);
+    return attachRotatedRecoveryCode(errorResponse('User not found', 404), stepUpResult);
   }
 
   target.status = nextStatus;
@@ -427,13 +438,13 @@ export async function handleAdminSetUserStatus(
     status: nextStatus,
   }, request);
 
-  return jsonResponse({
+  return attachRotatedRecoveryCode(jsonResponse({
     id: target.id,
     email: target.email,
     role: target.role,
     status: target.status,
     object: 'user',
-  });
+  }), stepUpResult);
 }
 
 // DELETE /api/admin/users/:id
@@ -451,13 +462,14 @@ export async function handleAdminDeleteUser(
   }
 
   const body = await readJsonBody(request);
-  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body);
-  if (passwordError) return passwordError;
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
+  if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const target = await storage.getUserById(targetUserId);
   if (!target) {
-    return errorResponse('User not found', 404);
+    return attachRotatedRecoveryCode(errorResponse('User not found', 404), stepUpResult);
   }
 
   // Clean up R2 files before DB cascade deletes the metadata rows.
@@ -489,5 +501,5 @@ export async function handleAdminDeleteUser(
     targetEmail: target.email,
   }, request);
 
-  return new Response(null, { status: 204 });
+  return attachRotatedRecoveryCode(new Response(null, { status: 204 }), stepUpResult);
 }

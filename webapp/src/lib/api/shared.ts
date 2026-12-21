@@ -1,7 +1,23 @@
 import { t, translateServerError } from '../i18n';
+import { dispatchAppNotify } from '../app-notify';
 import type { SessionState, TokenError } from '../types';
 
 export type AuthedFetch = (input: string, init?: RequestInit) => Promise<Response>;
+
+// A recovery code presented as step-up proof is one-time: the server
+// rotates it and returns the replacement in this header on success and
+// failure responses alike. authedFetch captures it on every response
+// (including retries) and warns immediately, so no call site can drop it.
+// Dedupe by value: the same response may pass several capture points, and
+// a replayed request cannot rotate the same code twice.
+let lastNotifiedRotatedRecoveryCode: string | null = null;
+
+export function captureRotatedRecoveryCode(resp: Response): void {
+  const code = resp.headers.get('X-NodeWarden-New-Recovery-Code');
+  if (!code || code === lastNotifiedRotatedRecoveryCode) return;
+  lastNotifiedRotatedRecoveryCode = code;
+  dispatchAppNotify('warning', t('txt_backup_recovery_code_rotated', { code }));
+}
 export type SessionSetter = (next: SessionState | null) => void;
 
 export const BULK_API_CHUNK_SIZE = 200;

@@ -10,6 +10,12 @@ export interface Env {
   HIDE_WEB_VAULT?: string;
   // Set to "1" to avoid sending vault website domains to icon providers.
   DISABLE_ICON_DOWNLOAD?: string;
+  // Mobile push relay is opt-in: only "1" enables it. When enabled, the
+  // server registers an installation with Bitwarden's push service and
+  // sends device push tokens / sync notifications through it. Unset (the
+  // default) means no Bitwarden contact and no mobile push delivery;
+  // login, sync and autofill are unaffected.
+  ENABLE_PUSH_RELAY?: string;
   // Prefer R2 when available. Optional to support KV-only deployments.
   ATTACHMENTS?: R2Bucket;
   // Optional fallback for attachment/send file storage (no credit card required).

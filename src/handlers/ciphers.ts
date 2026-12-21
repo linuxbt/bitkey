@@ -23,7 +23,7 @@ import {
 } from '../durable/notifications-hub';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { generateUUID } from '../utils/uuid';
-import { deleteAllAttachmentsForCipher, deleteAllAttachmentsForCiphers } from './attachments';
+import { deleteBlobObject, getAttachmentObjectKey } from '../services/blob-store';
 import { parsePagination, encodeContinuationToken } from '../utils/pagination';
 import { readActingDeviceIdentifier } from '../utils/device';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
@@ -226,7 +226,7 @@ async function writeCipherAudit(
   });
 }
 
-function isValidEncString(value: unknown): value is string {
+export function isValidEncString(value: unknown): value is string {
   if (typeof value !== 'string') return false;
   const trimmed = value.trim();
   const dot = trimmed.indexOf('.');
@@ -279,6 +279,36 @@ function sanitizeEncryptedObject<T extends Record<string, any>>(
   }
   return next as T;
 }
+
+const CARD_ENCRYPTED_KEYS = [
+  'cardholderName',
+  'brand',
+  'number',
+  'expMonth',
+  'expYear',
+  'code',
+] as const;
+
+const IDENTITY_ENCRYPTED_KEYS = [
+  'title',
+  'firstName',
+  'middleName',
+  'lastName',
+  'address1',
+  'address2',
+  'address3',
+  'city',
+  'state',
+  'postalCode',
+  'country',
+  'company',
+  'email',
+  'phone',
+  'ssn',
+  'username',
+  'passportNumber',
+  'licenseNumber',
+] as const;
 
 const BANK_ACCOUNT_ENCRYPTED_KEYS = [
   'bankName',
@@ -478,16 +508,26 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
     if (fingerprint != null && !optionalEncStringWithin(fingerprint, 10000)) return 'SSH key fingerprint must be an encrypted string.';
   }
 
-  const typedEncryptedObjects: Array<[string, any, readonly string[]]> = [
-    ['Bank account', (cipher as any).bankAccount, BANK_ACCOUNT_ENCRYPTED_KEYS],
-    ['Drivers license', (cipher as any).driversLicense, DRIVERS_LICENSE_ENCRYPTED_KEYS],
-    ['Passport', (cipher as any).passport, PASSPORT_ENCRYPTED_KEYS],
+  // Card/identity fields were previously only masked on the way out, so a
+  // plaintext card number or SSN was stored as-is. Reject anything that is
+  // not an EncString before it reaches storage (null/'' stay valid: that
+  // is how official clients send cleared fields). PascalCase aliases are
+  // checked too, since the opaque passthrough would otherwise store them.
+  const typedEncryptedObjects: Array<[string, any, readonly string[], number]> = [
+    ['Card', (cipher as any).card, CARD_ENCRYPTED_KEYS, 1000],
+    ['Identity', (cipher as any).identity, IDENTITY_ENCRYPTED_KEYS, 10000],
+    ['Bank account', (cipher as any).bankAccount, BANK_ACCOUNT_ENCRYPTED_KEYS, 10000],
+    ['Drivers license', (cipher as any).driversLicense, DRIVERS_LICENSE_ENCRYPTED_KEYS, 10000],
+    ['Passport', (cipher as any).passport, PASSPORT_ENCRYPTED_KEYS, 10000],
   ];
-  for (const [label, source, keys] of typedEncryptedObjects) {
+  for (const [label, source, keys, maxLength] of typedEncryptedObjects) {
     if (!source || typeof source !== 'object') continue;
     for (const key of keys) {
-      if (source[key] != null && !optionalEncStringWithin(source[key], 10000)) {
-        return `${label} ${key} must be an encrypted string.`;
+      const alias = key.charAt(0).toUpperCase() + key.slice(1);
+      for (const candidate of [source[key], source[alias]]) {
+        if (candidate != null && candidate !== '' && !optionalEncStringWithin(candidate, maxLength)) {
+          return `${label} ${key} must be an encrypted string.`;
+        }
       }
     }
   }
@@ -704,6 +744,23 @@ function readIncomingAttachmentMetadata(source: any): IncomingAttachmentMetadata
   }
 
   return [...merged.values()];
+}
+
+// Embedded attachment metadata must already be encrypted: a plaintext
+// fileName/key is rejected outright instead of being silently dropped
+// (fileName) or stored as a nulled key. Official clients round-trip the
+// EncStrings from sync, so this only fires on hand-crafted payloads.
+function validateIncomingAttachmentMetadata(cipherData: any): string | null {
+  for (const item of readIncomingAttachmentMetadata(cipherData)) {
+    if (item.hasFileName && item.fileName != null && item.fileName !== ''
+      && !isValidEncString(item.fileName)) {
+      return 'Attachment fileName must be an encrypted string.';
+    }
+    if (item.hasKey && item.key != null && item.key !== '' && !isValidEncString(item.key)) {
+      return 'Attachment key must be an encrypted string.';
+    }
+  }
+  return null;
 }
 
 async function syncIncomingAttachmentMetadata(
@@ -1045,6 +1102,8 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
   normalizeCipherForStorage(cipher);
   const compatibilityError = validateCipherEncryptedFieldsForCompatibility(cipher);
   if (compatibilityError) return errorResponse(compatibilityError, 400);
+  const attachmentMetadataError = validateIncomingAttachmentMetadata(cipherData);
+  if (attachmentMetadataError) return errorResponse(attachmentMetadataError, 400);
 
   // Prevent referencing a folder owned by another user.
   if (cipher.folderId) {
@@ -1161,6 +1220,8 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   normalizeCipherForStorage(cipher);
   const compatibilityError = validateCipherEncryptedFieldsForCompatibility(cipher);
   if (compatibilityError) return errorResponse(compatibilityError, 400);
+  const attachmentMetadataError = validateIncomingAttachmentMetadata(cipherData);
+  if (attachmentMetadataError) return errorResponse(attachmentMetadataError, 400);
 
   // Prevent referencing a folder owned by another user.
   if (cipher.folderId) {
@@ -1215,6 +1276,55 @@ export async function handleDeleteCipher(request: Request, env: Env, userId: str
   );
 }
 
+// Permanent delete removes rows before blobs: if the row delete fails,
+// the cipher and its attachments are still fully intact and the delete
+// can be retried. The reverse order could strand a live cipher whose
+// attachment blobs are already gone. Blob keys are captured first
+// because deleting the cipher row cascades to attachment rows.
+interface CapturedAttachmentBlobs {
+  attachmentIds: string[];
+  blobKeys: string[];
+}
+
+async function captureAttachmentBlobs(
+  storage: StorageService,
+  cipherIds: string[]
+): Promise<CapturedAttachmentBlobs> {
+  const byCipher = await storage.getAttachmentsByCipherIds(cipherIds);
+  const attachmentIds: string[] = [];
+  const blobKeys: string[] = [];
+  for (const [cipherId, attachments] of byCipher.entries()) {
+    for (const attachment of attachments) {
+      attachmentIds.push(attachment.id);
+      blobKeys.push(getAttachmentObjectKey(cipherId, attachment.id));
+    }
+  }
+  return { attachmentIds, blobKeys };
+}
+
+async function deleteCapturedAttachmentBlobs(
+  env: Env,
+  storage: StorageService,
+  captured: CapturedAttachmentBlobs
+): Promise<void> {
+  if (!captured.blobKeys.length) return;
+  // Attachment rows normally cascade with the cipher row; delete any
+  // survivors explicitly so no row points at a removed blob.
+  await storage.bulkDeleteAttachmentsByIds(captured.attachmentIds);
+  let failures = 0;
+  const concurrency = Math.max(1, LIMITS.performance.attachmentDeleteConcurrency);
+  for (let i = 0; i < captured.blobKeys.length; i += concurrency) {
+    const chunk = captured.blobKeys.slice(i, i + concurrency);
+    const results = await Promise.allSettled(chunk.map((key) => deleteBlobObject(env, key)));
+    failures += results.filter((result) => result.status === 'rejected').length;
+  }
+  if (failures) {
+    // Rows are already gone; an orphaned blob is recoverable by storage
+    // cleanup, failing the request now would only misreport the delete.
+    console.warn(`Permanent cipher delete left ${failures} orphaned attachment blob(s)`);
+  }
+}
+
 // DELETE /api/ciphers/:id (compat mode)
 // Bitwarden clients may call DELETE on a trashed item to purge it permanently.
 // For compatibility:
@@ -1229,8 +1339,9 @@ export async function handleDeleteCipherCompat(request: Request, env: Env, userI
   }
 
   if (cipher.deletedAt) {
-    await deleteAllAttachmentsForCipher(env, id);
+    const captured = await captureAttachmentBlobs(storage, [id]);
     await storage.deleteCipher(id, userId);
+    await deleteCapturedAttachmentBlobs(env, storage, captured);
     const revisionDate = await storage.updateRevisionDate(userId);
     notifyVaultSyncForRequest(request, env, userId, revisionDate);
     notifyCipherDeleteForRequest(request, env, cipher, revisionDate);
@@ -1255,10 +1366,9 @@ export async function handlePermanentDeleteCipher(request: Request, env: Env, us
     return errorResponse('Cipher not found', 404);
   }
 
-  // Delete all attachments first
-  await deleteAllAttachmentsForCipher(env, id);
-
+  const captured = await captureAttachmentBlobs(storage, [id]);
   await storage.deleteCipher(id, userId);
+  await deleteCapturedAttachmentBlobs(env, storage, captured);
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherDeleteForRequest(request, env, cipher, revisionDate);
@@ -1574,9 +1684,9 @@ export async function handleBulkPermanentDeleteCiphers(request: Request, env: En
     return new Response(null, { status: 204 });
   }
 
-  await deleteAllAttachmentsForCiphers(env, ownedIds);
-
+  const captured = await captureAttachmentBlobs(storage, ownedIds);
   const revisionDate = await storage.bulkDeleteCiphers(ownedIds, userId);
+  await deleteCapturedAttachmentBlobs(env, storage, captured);
   if (revisionDate) {
     notifyVaultSyncForRequest(request, env, userId, revisionDate);
     notifyUserCiphersSync(env, userId, revisionDate, readActingDeviceIdentifier(request));

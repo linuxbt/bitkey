@@ -3,8 +3,43 @@ import type { StorageService } from './storage';
 import { RateLimitService } from './ratelimit';
 import { writeAuditEvent } from './audit-events';
 import { findMatchingTotpCounter, isTotpEnabled } from '../utils/totp';
-import { recoveryCodeEquals } from '../utils/recovery-code';
+import { createRecoveryCode, recoveryCodeEquals } from '../utils/recovery-code';
 import { isYubiKeyEnabled } from '../utils/yubico-otp';
+
+// Recovery-code step-up is one-time: a code presented as step-up proof is
+// rotated immediately after it verifies, so a copy captured from one request
+// (log, proxy, shoulder-surf) cannot be replayed for the next sensitive
+// operation. Rotation only happens when the caller passes a result sink:
+// the caller MUST surface sink.newRecoveryCode to the user (response field
+// or the X-NodeWarden-New-Recovery-Code header via
+// attachRotatedRecoveryCode). Rotating without surfacing the replacement
+// would silently destroy the user's only recovery path, so rotation is
+// opt-in per caller via the sink. Every handler that runs step-up
+// (accounts, backup, admin, devices, domains, account-passkeys) wires it
+// and attaches the header to success and failure responses alike.
+
+export interface TwoFactorStepUpResult {
+  /** Set when a recovery code was consumed and rotated; show it to the user. */
+  newRecoveryCode?: string;
+}
+
+export const ROTATED_RECOVERY_CODE_HEADER = 'X-NodeWarden-New-Recovery-Code';
+
+/** Attach a rotated recovery code to any response (JSON or binary). */
+export function attachRotatedRecoveryCode(
+  response: Response,
+  result: TwoFactorStepUpResult | undefined
+): Response {
+  if (!result?.newRecoveryCode) return response;
+  const headers = new Headers(response.headers);
+  headers.set(ROTATED_RECOVERY_CODE_HEADER, result.newRecoveryCode);
+  headers.set('Cache-Control', 'no-store');
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
 
 // Step-up for factor management: when a second factor already exists, the
 // master password alone must not be enough to add/replace/delete a factor,
@@ -75,20 +110,22 @@ export async function verifyPasskeyRegistrationStepUpRecheck(
   storage: StorageService,
   user: User,
   body: Record<string, unknown>,
-  issuanceFactorState: string | null | undefined
+  issuanceFactorState: string | null | undefined,
+  result?: TwoFactorStepUpResult
 ): Promise<boolean> {
   if (issuanceFactorState) {
     const current = await twoFactorStateFingerprint(storage, user);
     if (current === issuanceFactorState) return true;
   }
-  return verifyExistingTwoFactorStepUp(env, storage, user, body);
+  return verifyExistingTwoFactorStepUp(env, storage, user, body, result);
 }
 
 export async function verifyExistingTwoFactorStepUp(
   env: Env,
   storage: StorageService,
   user: User,
-  body: Record<string, unknown>
+  body: Record<string, unknown>,
+  result?: TwoFactorStepUpResult
 ): Promise<boolean> {
   const totpEnabled = isTotpEnabled(user.totpSecret);
   const yubiKeyEnabled = isYubiKeyEnabled(user);
@@ -128,9 +165,40 @@ export async function verifyExistingTwoFactorStepUp(
         && await storage.consumeTotpLoginCounter(user.id, matchedCounter);
     }
   }
+  let verifiedViaRecoveryCode = false;
   if (!verified) {
     const recoveryCode = readBodyString(body, ['recoveryCode', 'RecoveryCode']);
-    verified = !!recoveryCode.trim() && recoveryCodeEquals(recoveryCode, user.totpRecoveryCode);
+    verifiedViaRecoveryCode = !!recoveryCode.trim()
+      && recoveryCodeEquals(recoveryCode, user.totpRecoveryCode);
+    verified = verifiedViaRecoveryCode;
+  }
+
+  if (verified && verifiedViaRecoveryCode && result) {
+    // One-time use: rotate before the protected operation runs so the
+    // presented code is dead even if that operation later fails. The new
+    // code is persisted first; only then is it handed to the caller sink.
+    // A persistence failure fails the step-up closed rather than leaving
+    // the presented code reusable.
+    const previousCode = user.totpRecoveryCode;
+    const nextCode = createRecoveryCode();
+    user.totpRecoveryCode = nextCode;
+    user.updatedAt = new Date().toISOString();
+    try {
+      await storage.saveUser(user);
+    } catch {
+      user.totpRecoveryCode = previousCode;
+      return false;
+    }
+    result.newRecoveryCode = nextCode;
+    await writeAuditEvent(storage, {
+      actorUserId: user.id,
+      action: 'account.two_factor.recovery_code.rotated',
+      category: 'security',
+      level: 'security',
+      targetType: 'user',
+      targetId: user.id,
+      metadata: { reason: 'step_up_one_time_use' },
+    });
   }
 
   try {

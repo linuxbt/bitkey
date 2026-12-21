@@ -1,5 +1,6 @@
 import type { CiphersImportPayload } from '@/lib/api/vault';
 import type { ImportSourceId } from '@/lib/import-format-sources';
+import { countDroppedAttachmentsInValue, noteDroppedAttachments } from '@/lib/import-format-shared';
 import {
   parseArcCsv,
   parseAscendoCsv,
@@ -104,6 +105,45 @@ const IMPORT_SOURCE_PARSERS: Record<ImportSourceId, (textRaw: string) => Ciphers
   passwordboss_json: parsePasswordBossJson,
 };
 
+// Count attachment references in the raw source that the parser cannot
+// carry over, so the import summary can warn instead of silently
+// dropping them. JSON sources are scanned structurally; 1Password 1pif
+// is one JSON object per line; KeePass XML stores entry attachments as
+// <Binary> elements (the <Meta><Binaries> pool alone is not an entry
+// attachment, so only binaries inside entries are counted by requiring
+// a preceding </String> or <Entry> context is too fragile — instead the
+// pool is subtracted).
+function countSourceDroppedAttachments(source: ImportSourceId, textRaw: string): number {
+  if (source === 'keepass_xml') {
+    const binaries = (textRaw.match(/<Binary[\s>]/g) || []).length;
+    const poolMatch = textRaw.match(/<Binaries>([\s\S]*?)<\/Binaries>/);
+    const poolBinaries = poolMatch ? (poolMatch[1].match(/<Binary[\s>]/g) || []).length : 0;
+    return Math.max(0, binaries - poolBinaries);
+  }
+  if (source === 'onepassword_1pif') {
+    let count = 0;
+    for (const line of textRaw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('{')) continue;
+      try {
+        count += countDroppedAttachmentsInValue(JSON.parse(trimmed));
+      } catch {
+        // Malformed lines are already counted as skipped by the parser.
+      }
+    }
+    return count;
+  }
+  const trimmed = textRaw.trim();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return 0;
+  try {
+    return countDroppedAttachmentsInValue(JSON.parse(trimmed));
+  } catch {
+    return 0;
+  }
+}
+
 export function parseImportPayloadBySource(source: ImportSourceId, textRaw: string): CiphersImportPayload {
-  return IMPORT_SOURCE_PARSERS[source](textRaw);
+  const payload = IMPORT_SOURCE_PARSERS[source](textRaw);
+  noteDroppedAttachments(payload, countSourceDroppedAttachments(source, textRaw));
+  return payload;
 }

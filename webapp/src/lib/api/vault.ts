@@ -137,6 +137,16 @@ export interface CiphersImportPayload {
   // unsupported, trashed/archived or malformed). Reported in the import
   // summary as a warning; never sent to the server.
   skippedCount?: number;
+  // Client-side only: attachments present in the source file that this
+  // import format cannot carry (no file bytes). Reported in the import
+  // summary as a warning so they are migrated manually instead of being
+  // silently dropped; never sent to the server.
+  droppedAttachmentCount?: number;
+  // Sent as the Idempotency-Key header, never in the body. The import
+  // page mints one key per selected file + import options and reuses it
+  // when the same import is retried after a failure, so the server can
+  // deduplicate the retry instead of doubling folders and ciphers.
+  idempotencyKey?: string;
 }
 
 export interface ImportedCipherMapEntry {
@@ -158,10 +168,18 @@ export async function importCiphers(
   if (totalItems > IMPORT_ITEM_LIMIT) {
     throw new Error(`Import exceeds maximum of ${IMPORT_ITEM_LIMIT} items`);
   }
-  const { skippedCount: _skippedCount, ...wirePayload } = payload;
+  const {
+    skippedCount: _skippedCount,
+    droppedAttachmentCount: _droppedAttachmentCount,
+    idempotencyKey,
+    ...wirePayload
+  } = payload;
   const resp = await authedFetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
+    },
     body: JSON.stringify(wirePayload),
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Import failed'));
@@ -775,7 +793,13 @@ async function buildUpdatedPasswordHistory(
   enc: Uint8Array,
   mac: Uint8Array
 ): Promise<CipherPasswordHistoryEntry[] | null> {
-  const existingHistory = Array.isArray(cipher?.passwordHistory) ? cipher.passwordHistory : [];
+  // Imports carry plaintext history on the draft (no stored cipher yet);
+  // ordinary edits keep the stored cipher history.
+  const existingHistory = Array.isArray(cipher?.passwordHistory)
+    ? cipher.passwordHistory
+    : Array.isArray(draft.passwordHistory)
+      ? draft.passwordHistory
+      : [];
   const currentPassword = String(cipher?.login?.decPassword || '');
   const nextPassword = String(draft.loginPassword || '');
   const passwordChanged = currentPassword !== nextPassword;
@@ -1308,7 +1332,7 @@ async function buildCipherPayload(
     driversLicense: null,
     passport: null,
     fields: await encryptCustomFields(draft.customFields || [], keys.enc, keys.mac),
-    passwordHistory: await encryptPasswordHistory(cipher?.passwordHistory, keys.enc, keys.mac),
+    passwordHistory: await encryptPasswordHistory(cipher?.passwordHistory ?? draft.passwordHistory, keys.enc, keys.mac),
   };
 
   if (cipher?.id) {

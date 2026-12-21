@@ -1,6 +1,6 @@
 import { User, Cipher, Folder, Attachment, Device, Invite, AuditLog, Send, TrustedDeviceTokenSummary, RefreshTokenRecord, CustomEquivalentDomain, AccountPasskeyChallenge, AccountPasskeyChallengeScope, AccountPasskeyCredential } from '../types';
 import { LIMITS } from '../config/limits';
-import { ensurePushInstallationCredentials } from './push-relay';
+import { migratePushInstallationCredentials } from './push-relay';
 import { ensureStorageSchema } from './storage-schema';
 import { migrateAccountCredentials } from './account-secret-crypto';
 import {
@@ -262,7 +262,11 @@ export class StorageService {
       await ensureStorageSchema(this.db);
       await saveConfigValue(this.db, STORAGE_SCHEMA_VERSION_KEY, STORAGE_SCHEMA_VERSION);
     }
-    await ensurePushInstallationCredentials(this.db);
+    // Local-only sealing of any pre-existing plaintext push installation
+    // credentials. Registration with Bitwarden happens only when the
+    // push relay is explicitly enabled (ENABLE_PUSH_RELAY=1), on first
+    // push use — never unconditionally at startup.
+    await migratePushInstallationCredentials(this.db, this.accountEncryptionKey);
     await migrateAccountCredentials(this.db, this.accountEncryptionKey);
 
     StorageService.schemaVerified = true;

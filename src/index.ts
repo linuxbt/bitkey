@@ -7,6 +7,7 @@ import { migrateLegacySendPasswords } from './services/storage-send-repo';
 import { migrateLegacyMasterPasswords } from './services/storage-user-repo';
 import { applyCors, jsonResponse } from './utils/response';
 import { runScheduledBackupIfDue } from './handlers/backup';
+import { purgeAllExpiredSends } from './handlers/sends-shared';
 import {
   isBackendRequestPath,
   isWebVaultHidden,
@@ -154,6 +155,11 @@ export default {
     continuePasswordMigration(env, ctx);
     ctx.waitUntil(runScheduledBackupIfDue(env).catch((error) => {
       console.error('Scheduled backup failed:', error);
+    }));
+    // Expired Sends (deletion date passed) are purged lazily on access;
+    // the scheduled sweep drains ones nobody touches again.
+    ctx.waitUntil(purgeAllExpiredSends(env).catch((error) => {
+      console.error('Scheduled expired-send purge failed:', error);
     }));
   },
 };

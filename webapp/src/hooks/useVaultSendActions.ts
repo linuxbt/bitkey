@@ -427,6 +427,18 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
 
       const initialCiphers = (((await refetchCiphers()) as { data?: Cipher[] | undefined })?.data) || [];
       const cipherById = new Map(initialCiphers.map((cipher) => [String(cipher.id || ''), cipher]));
+      // Retrying an import whose ciphers were deduplicated server-side
+      // must not re-upload attachments that already landed: consume one
+      // existing attachment name per bundled file and skip its upload.
+      const existingAttachmentNames = new Map<string, Map<string, number>>();
+      for (const cipher of initialCiphers) {
+        const names = new Map<string, number>();
+        for (const attachment of cipher.attachments || []) {
+          const existingName = String(attachment?.decFileName || '').trim();
+          if (existingName) names.set(existingName, (names.get(existingName) || 0) + 1);
+        }
+        existingAttachmentNames.set(String(cipher.id || ''), names);
+      }
       const failed: Array<{ fileName: string; reason: string }> = [];
       let imported = 0;
 
@@ -445,6 +457,12 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         }
 
         const name = String(attachment.fileName || '').trim() || 'attachment.bin';
+        const alreadyPresent = existingAttachmentNames.get(targetCipherId);
+        if (alreadyPresent && (alreadyPresent.get(name) || 0) > 0) {
+          alreadyPresent.set(name, (alreadyPresent.get(name) || 0) - 1);
+          imported += 1;
+          continue;
+        }
         const fileBytes = Uint8Array.from(attachment.bytes);
         const file = new File([fileBytes], name, { type: 'application/octet-stream' });
         const cipher = cipherById.get(targetCipherId) || null;
@@ -976,7 +994,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
 
       async importVault(
         payload: CiphersImportPayload,
-        options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null },
+        options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null; idempotencyKey?: string },
         attachments: ImportAttachmentFile[] = []
       ): Promise<ImportResultSummary> {
         if (!session?.symEncKey || !session?.symMacKey) throw new Error(t('txt_vault_key_unavailable'));
@@ -984,7 +1002,12 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
 
         const mode = options.folderMode || 'original';
         const targetFolderId = (options.targetFolderId || '').trim() || null;
-        const nextPayload: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
+        const nextPayload: CiphersImportPayload = {
+          ciphers: [],
+          folders: [],
+          folderRelationships: [],
+          idempotencyKey: options.idempotencyKey,
+        };
 
         if (mode === 'original') {
           const folderIndexByLegacyId = new Map<string, number>();
@@ -1045,12 +1068,12 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         const attachmentSummary = attachments.length
           ? await uploadImportedAttachments(attachments, extractImportIdMaps(importedCipherMap))
           : undefined;
-        return summarizeImportResult(payload.ciphers, mode === 'original' ? nextPayload.folders.length : 0, attachmentSummary, payload.skippedCount || 0);
+        return summarizeImportResult(payload.ciphers, mode === 'original' ? nextPayload.folders.length : 0, attachmentSummary, payload.skippedCount || 0, payload.droppedAttachmentCount || 0);
       },
 
       async importEncryptedRaw(
         payload: CiphersImportPayload,
-        options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null },
+        options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null; idempotencyKey?: string },
         attachments: ImportAttachmentFile[] = []
       ): Promise<ImportResultSummary> {
         const mode = options.folderMode || 'original';
@@ -1059,6 +1082,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           ciphers: payload.ciphers.map((raw) => ({ ...(raw as Record<string, unknown>) })),
           folders: mode === 'original' ? payload.folders : [],
           folderRelationships: mode === 'original' ? payload.folderRelationships : [],
+          idempotencyKey: options.idempotencyKey,
         };
         if (mode === 'none') {
           for (const raw of nextPayload.ciphers) (raw as Record<string, unknown>).folderId = null;
@@ -1077,7 +1101,8 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           nextPayload.ciphers,
           mode === 'original' ? nextPayload.folders.length : 0,
           attachmentSummary,
-          payload.skippedCount || 0
+          payload.skippedCount || 0,
+          payload.droppedAttachmentCount || 0
         );
       },
 

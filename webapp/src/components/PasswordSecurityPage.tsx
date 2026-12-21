@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'preact/hooks';
 import { AlertTriangle, CheckCircle2, ExternalLink, Eye, EyeOff, RefreshCw, ScanSearch, ShieldAlert, ShieldCheck, Unplug } from 'lucide-preact';
 import { Link } from 'wouter';
 import { maskSecret } from '@/components/vault/vault-page-helpers';
+import { RepromptDialog, useRepromptGate } from '@/components/RepromptGate';
 import { getPasswordSecurityState, readPasswordSecurityState, startPasswordSecurityScan, subscribePasswordSecurityState } from '@/lib/password-security-cache';
 import { t } from '@/lib/i18n';
 import type { Cipher } from '@/lib/types';
@@ -9,6 +10,9 @@ import type { Cipher } from '@/lib/types';
 interface PasswordSecurityPageProps {
   ciphers: Cipher[];
   loading: boolean;
+  emailForReprompt: string;
+  onVerifyMasterPassword: (email: string, password: string) => Promise<void>;
+  onNotify: (type: 'success' | 'error', text: string) => void;
 }
 
 type PasswordSecurityFilter = 'exposed' | 'reused' | 'weak' | 'all';
@@ -31,6 +35,11 @@ export default function PasswordSecurityPage(props: PasswordSecurityPageProps) {
   const [securityState, setSecurityState] = useState(() => getPasswordSecurityState(fingerprint));
   const [filter, setFilter] = useState<PasswordSecurityFilter>('all');
   const [revealedPasswordIds, setRevealedPasswordIds] = useState<Set<string>>(() => new Set());
+  const reprompt = useRepromptGate({
+    emailForReprompt: props.emailForReprompt,
+    onVerifyMasterPassword: props.onVerifyMasterPassword,
+    onNotify: props.onNotify,
+  });
   useEffect(() => {
     setSecurityState(getPasswordSecurityState(fingerprint));
     setFilter('all');
@@ -54,20 +63,36 @@ export default function PasswordSecurityPage(props: PasswordSecurityPageProps) {
     if (filter === 'reused') return report.items.filter((item) => item.reusedCount > 1);
     return report.items.filter((item) => item.weak);
   }, [filter, report]);
-  const allPasswordsVisible = !!report?.items.length && report.items.every((item) => revealedPasswordIds.has(item.cipherId));
+  // Reprompt ciphers stay masked until individually re-verified, exactly
+  // like the vault detail view; "show all" never bulk-approves them.
+  const revealableItems = (report?.items || []).filter((item) => {
+    const cipher = ciphersById.get(item.cipherId);
+    return !!cipher && reprompt.isSatisfied(cipher);
+  });
+  const allPasswordsVisible = !!revealableItems.length && revealableItems.every((item) => revealedPasswordIds.has(item.cipherId));
+
+  const revealPassword = (cipherId: string) => {
+    setRevealedPasswordIds((current) => new Set(current).add(cipherId));
+  };
 
   const togglePasswordVisibility = (cipherId: string) => {
-    setRevealedPasswordIds((current) => {
-      const next = new Set(current);
-      if (next.has(cipherId)) next.delete(cipherId);
-      else next.add(cipherId);
-      return next;
-    });
+    if (revealedPasswordIds.has(cipherId)) {
+      setRevealedPasswordIds((current) => {
+        const next = new Set(current);
+        next.delete(cipherId);
+        return next;
+      });
+      return;
+    }
+    const cipher = ciphersById.get(cipherId);
+    if (!cipher) return;
+    if (!reprompt.ensureReprompt(cipher, () => revealPassword(cipherId))) return;
+    revealPassword(cipherId);
   };
 
   const toggleAllPasswordVisibility = () => {
     if (!report) return;
-    setRevealedPasswordIds(allPasswordsVisible ? new Set() : new Set(report.items.map((item) => item.cipherId)));
+    setRevealedPasswordIds(allPasswordsVisible ? new Set() : new Set(revealableItems.map((item) => item.cipherId)));
   };
 
   const scan = () => {
@@ -131,7 +156,7 @@ export default function PasswordSecurityPage(props: PasswordSecurityPageProps) {
                 const cipher = ciphersById.get(item.cipherId);
                 const name = String(cipher?.decName || cipher?.name || '');
                 const password = String(cipher?.login?.decPassword || '');
-                const passwordVisible = revealedPasswordIds.has(item.cipherId);
+                const passwordVisible = revealedPasswordIds.has(item.cipherId) && !!cipher && reprompt.isSatisfied(cipher);
                 return <article className="password-security-item" key={item.cipherId}>
                   <div className="password-security-item-main">
                     <div className="password-security-item-header">
@@ -160,6 +185,7 @@ export default function PasswordSecurityPage(props: PasswordSecurityPageProps) {
           )}
         </section>
       )}
+      <RepromptDialog {...reprompt.repromptDialogProps} />
     </section>
   );
 }

@@ -16,6 +16,13 @@ export interface AppConfirmState {
   requireMasterPassword?: boolean;
   /** When true, dialog also shows a TOTP/recovery-code step-up field. */
   requireStepUpCode?: boolean;
+  /**
+   * Only for benign dialogs that are opened from the login/lock screens
+   * themselves (password hint). Every other confirm is an authenticated
+   * action: it must never render or execute once the vault is locked or
+   * logged out, even if its state somehow survives the transition.
+   */
+  allowWhenLocked?: boolean;
   onConfirm: (masterPassword?: string, stepUpCode?: string) => void;
   onCancel?: () => void;
 }
@@ -24,6 +31,8 @@ interface AppGlobalOverlaysProps {
   toasts: ToastMessage[];
   onCloseToast: (id: string) => void;
   confirm: AppConfirmState | null;
+  /** True outside the unlocked app phase (login/register/locked). */
+  confirmLocked?: boolean;
   onCancelConfirm: () => void;
   pendingTotpOpen: boolean;
   pendingTotpProviderType?: number;
@@ -78,8 +87,14 @@ export default function AppGlobalOverlays(props: AppGlobalOverlaysProps) {
   const alternateProviders = availableProviders.filter((provider) => provider !== props.pendingTotpProviderType);
   const isYubiKeyOtp = props.pendingTotpProviderType === TWO_FACTOR_PROVIDER_YUBIKEY;
   const isWebAuthn = props.pendingTotpProviderType === TWO_FACTOR_PROVIDER_WEBAUTHN;
-  const requireMasterPassword = !!props.confirm?.requireMasterPassword;
-  const requireStepUpCode = !!props.confirm?.requireStepUpCode;
+  // A confirm created while unlocked (e.g. change master password, whose
+  // closure captures the entered passwords) must not stay executable on
+  // the lock screen after an auto-lock, cross-tab lock or logout.
+  const visibleConfirm = props.confirm && (!props.confirmLocked || props.confirm.allowWhenLocked)
+    ? props.confirm
+    : null;
+  const requireMasterPassword = !!visibleConfirm?.requireMasterPassword;
+  const requireStepUpCode = !!visibleConfirm?.requireStepUpCode;
 
   useEffect(() => {
     setMethodChooserOpen(false);
@@ -88,23 +103,24 @@ export default function AppGlobalOverlays(props: AppGlobalOverlaysProps) {
   useEffect(() => {
     setConfirmPassword('');
     setConfirmStepUpCode('');
-  }, [props.confirm?.title, props.confirm?.message, requireMasterPassword]);
+  }, [visibleConfirm?.title, visibleConfirm?.message, requireMasterPassword, props.confirmLocked]);
 
   return (
     <>
       <ConfirmDialog
-        open={!!props.confirm}
-        title={props.confirm?.title || ''}
-        message={props.confirm?.message || ''}
-        danger={props.confirm?.danger}
-        showIcon={props.confirm?.showIcon}
-        confirmText={props.confirm?.confirmText}
-        cancelText={props.confirm?.cancelText}
-        hideCancel={props.confirm?.hideCancel}
+        open={!!visibleConfirm}
+        title={visibleConfirm?.title || ''}
+        message={visibleConfirm?.message || ''}
+        danger={visibleConfirm?.danger}
+        showIcon={visibleConfirm?.showIcon}
+        confirmText={visibleConfirm?.confirmText}
+        cancelText={visibleConfirm?.cancelText}
+        hideCancel={visibleConfirm?.hideCancel}
         confirmDisabled={requireMasterPassword && !confirmPassword.trim()}
         onConfirm={() => {
+          if (!visibleConfirm) return;
           if (requireMasterPassword && !confirmPassword.trim()) return;
-          props.confirm?.onConfirm(
+          visibleConfirm?.onConfirm(
             requireMasterPassword ? confirmPassword : undefined,
             requireStepUpCode ? confirmStepUpCode : undefined
           );
@@ -114,7 +130,7 @@ export default function AppGlobalOverlays(props: AppGlobalOverlaysProps) {
         onCancel={() => {
           setConfirmPassword('');
           setConfirmStepUpCode('');
-          (props.confirm?.onCancel || props.onCancelConfirm)();
+          (visibleConfirm?.onCancel || props.onCancelConfirm)();
         }}
       >
         {requireMasterPassword && (

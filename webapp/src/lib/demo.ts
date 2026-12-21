@@ -1182,6 +1182,7 @@ function createDemoImportResult() {
     attachmentCount: 0,
     importedAttachmentCount: 0,
     failedAttachments: [],
+    droppedAttachmentCount: 0,
   };
 }
 

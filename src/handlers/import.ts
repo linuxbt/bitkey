@@ -4,7 +4,6 @@ import { StorageService } from '../services/storage';
 import { enforceInstanceDailyLimit } from '../services/ratelimit';
 import { errorResponse, jsonResponse } from '../utils/response';
 import { readActingDeviceIdentifier } from '../utils/device';
-import { generateUUID } from '../utils/uuid';
 import { LIMITS } from '../config/limits';
 import { parseSealedCipherBlob } from '../../shared/cipher-blob';
 import { normalizeCipherLoginForStorage, normalizeCipherSshKeyForCompatibility, validateCipherEncryptedFieldsForCompatibility } from './ciphers';
@@ -110,6 +109,63 @@ async function runBatchInChunks(db: D1Database, statements: D1PreparedStatement[
   }
 }
 
+// Import idempotency: folder/cipher ids are derived deterministically
+// from (userId, idempotency seed, kind, index) instead of
+// random UUIDs, and inserts use ON CONFLICT(id) DO NOTHING. A retry of
+// the same import after a partial failure (chunked batches are not one
+// transaction) therefore re-inserts only the missing rows instead of
+// doubling everything that already committed, and rows the user has
+// since edited are never overwritten by the retry.
+//
+// The seed is the client's Idempotency-Key header when present (the web
+// vault mints one per selected file + import options and reuses it on
+// retry, which also covers plaintext imports whose re-encrypted payload
+// differs every attempt). Without a header (official Bitwarden clients)
+// the seed is a hash of the request body: their payload is already
+// encrypted and byte-stable across retries, so the same export
+// re-submitted is a no-op rather than a duplicate copy.
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function deterministicImportId(
+  userId: string,
+  seed: string,
+  kind: 'folder' | 'cipher',
+  index: number
+): Promise<string> {
+  // Item content is deliberately not part of the derivation: a plaintext
+  // import is re-encrypted with fresh IVs on every attempt, so content
+  // would change the ids and defeat the client's idempotency key.
+  const hex = await sha256Hex(`bitkey-import:v1\n${userId}\n${seed}\n${kind}\n${index}`);
+  const bytes = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x50; // version 5 (name-based)
+  bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant
+  const h = Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+async function findExistingImportRows(
+  db: D1Database,
+  table: 'folders' | 'ciphers',
+  ids: string[]
+): Promise<Map<string, string>> {
+  const owners = new Map<string, string>();
+  for (let i = 0; i < ids.length; i += 100) {
+    const chunk = ids.slice(i, i + 100);
+    if (!chunk.length) continue;
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = await db
+      .prepare(`SELECT id, user_id FROM ${table} WHERE id IN (${placeholders})`)
+      .bind(...chunk)
+      .all<{ id: string; user_id: string }>();
+    for (const row of rows.results || []) owners.set(row.id, row.user_id);
+  }
+  return owners;
+}
+
 // POST /api/ciphers/import - Bitwarden client import endpoint
 export async function handleCiphersImport(request: Request, env: Env, userId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
@@ -131,14 +187,13 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     return errorResponse(`Import exceeds maximum of ${LIMITS.performance.importItemLimit} items`, 400);
   }
 
-  // Reserve the whole request before any folder or cipher batch can commit.
-  const denied = await enforceInstanceDailyLimit(env.DB, 'imports');
-  if (denied) return denied;
-  const items = folders.length + ciphers.length;
-  if (items) {
-    const overLimit = await enforceInstanceDailyLimit(env.DB, 'importItems', items);
-    if (overLimit) return overLimit;
+  const idempotencyKeyHeader = (request.headers.get('Idempotency-Key') || '').trim();
+  if (idempotencyKeyHeader.length > 200 || /[^\x21-\x7e]/.test(idempotencyKeyHeader)) {
+    return errorResponse('Invalid Idempotency-Key header', 400);
   }
+  const idempotencySeed = idempotencyKeyHeader
+    ? `key:${idempotencyKeyHeader}`
+    : `body:${await sha256Hex(JSON.stringify({ folders, ciphers, folderRelationships }))}`;
 
   const now = new Date().toISOString();
   const batchChunkSize = LIMITS.performance.bulkMoveChunkSize;
@@ -149,7 +204,7 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   
   for (let i = 0; i < folders.length; i++) {
     const importedFolder = folders[i] && typeof folders[i] === 'object' ? folders[i] : null;
-    const folderId = generateUUID();
+    const folderId = await deterministicImportId(userId, idempotencySeed, 'folder', i);
     folderIdMap.set(i, folderId);
 
     const folder: Folder = {
@@ -200,7 +255,7 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
 
     const cipher: Cipher = {
       ...c,
-      id: generateUUID(),
+      id: await deterministicImportId(userId, idempotencySeed, 'cipher', i),
       userId: userId,
       type: c.type as CipherType,
       folderId: folderId,
@@ -287,27 +342,51 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   }
 
   // Validate every item before creating folders so a rejected retry leaves no duplicate folders.
-  if (folderRows.length > 0) {
-    const folderStatements = folderRows.map(folder =>
+  // Rows already present from an earlier attempt of this same import are
+  // skipped (never overwritten); only missing rows are inserted and only
+  // they count against the daily import budget, so a pure replay is not
+  // charged again and cannot be blocked by the quota it already used.
+  const [existingFolderOwners, existingCipherOwners] = await Promise.all([
+    findExistingImportRows(env.DB, 'folders', folderRows.map((folder) => folder.id)),
+    findExistingImportRows(env.DB, 'ciphers', cipherRows.map((cipher) => cipher.id)),
+  ]);
+  for (const owners of [existingFolderOwners, existingCipherOwners]) {
+    for (const ownerId of owners.values()) {
+      if (ownerId !== userId) return errorResponse('Import idempotency conflict', 409);
+    }
+  }
+  const missingFolders = folderRows.filter((folder) => !existingFolderOwners.has(folder.id));
+  const missingCiphers = cipherRows.filter((cipher) => !existingCipherOwners.has(cipher.id));
+  const missingItems = missingFolders.length + missingCiphers.length;
+  const replayedItems = folderRows.length + cipherRows.length - missingItems;
+  if (missingItems > 0) {
+    // Reserve the whole request before any folder or cipher batch can commit.
+    const denied = await enforceInstanceDailyLimit(env.DB, 'imports');
+    if (denied) return denied;
+    const overLimit = await enforceInstanceDailyLimit(env.DB, 'importItems', missingItems);
+    if (overLimit) return overLimit;
+  }
+
+  if (missingFolders.length > 0) {
+    const folderStatements = missingFolders.map(folder =>
       env.DB
         .prepare(
           'INSERT INTO folders(id, user_id, name, created_at, updated_at) VALUES(?, ?, ?, ?, ?) ' +
-          'ON CONFLICT(id) DO UPDATE SET user_id=excluded.user_id, name=excluded.name, updated_at=excluded.updated_at'
+          'ON CONFLICT(id) DO NOTHING'
         )
         .bind(folder.id, folder.userId, folder.name, folder.createdAt, folder.updatedAt)
     );
     await runBatchInChunks(env.DB, folderStatements, batchChunkSize);
   }
 
-  if (cipherRows.length > 0) {
-    const cipherStatements = cipherRows.map(cipher => {
+  if (missingCiphers.length > 0) {
+    const cipherStatements = missingCiphers.map(cipher => {
       const data = JSON.stringify(cipher);
       return env.DB
         .prepare(
           'INSERT INTO ciphers(id, user_id, type, folder_id, name, notes, favorite, data, reprompt, key, created_at, updated_at, archived_at, deleted_at) ' +
           'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
-          'ON CONFLICT(id) DO UPDATE SET ' +
-          'user_id=excluded.user_id, type=excluded.type, folder_id=excluded.folder_id, name=excluded.name, notes=excluded.notes, favorite=excluded.favorite, data=excluded.data, reprompt=excluded.reprompt, key=excluded.key, updated_at=excluded.updated_at, archived_at=excluded.archived_at, deleted_at=excluded.deleted_at'
+          'ON CONFLICT(id) DO NOTHING'
         )
         .bind(
           cipher.id,
@@ -333,12 +412,18 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyUserVaultSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
 
+  const replayHeaders = {
+    'X-Import-Replayed-Items': String(replayedItems),
+    'X-Import-Inserted-Items': String(missingItems),
+  };
   if (returnCipherMap) {
-    return jsonResponse({
+    const response = jsonResponse({
       object: 'import-result',
       cipherMap: cipherMapRows,
     });
+    for (const [name, value] of Object.entries(replayHeaders)) response.headers.set(name, value);
+    return response;
   }
 
-  return new Response(null, { status: 200 });
+  return new Response(null, { status: 200, headers: replayHeaders });
 }

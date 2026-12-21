@@ -212,13 +212,30 @@ test('YubiKey setup requires possession of a new key while allowing existing pub
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
   const env = { DB: { prepare: () => ({ bind: () => ({ all: async () => ({ results: [] }) }) }) } } as unknown as Env;
-  const submit = (key1: string) => handlePutTwoFactorYubiKey(new Request('https://vault.test/api/two-factor/yubikey', {
-    method: 'PUT', body: JSON.stringify({ masterPasswordHash: 'proof', key1, recoveryCode: 'recovery' }),
+  const submit = (key1: string, recoveryCode = 'recovery') => handlePutTwoFactorYubiKey(new Request('https://vault.test/api/two-factor/yubikey', {
+    method: 'PUT', body: JSON.stringify({ masterPasswordHash: 'proof', key1, recoveryCode }),
   }), env, user.id);
-  assert.equal((await submit('dddddddddddd')).status, 400);
-  assert.equal(save.mock.callCount(), 0);
-  assert.equal((await submit(user.yubikeyKey1!)).status, 200);
+  // A new public ID without a full OTP is rejected and not enrolled. The
+  // single save is the one-time recovery-code rotation from step-up, and
+  // the replacement must be surfaced on the failure response.
+  const rejected = await submit('dddddddddddd');
+  assert.equal(rejected.status, 400);
   assert.equal(save.mock.callCount(), 1);
+  assert.equal(user.yubikeyKey1, 'cccccccccccc');
+  const rotated = rejected.headers.get('X-NodeWarden-New-Recovery-Code');
+  assert.ok(rotated && rotated !== 'recovery');
+  assert.equal(user.totpRecoveryCode, rotated);
+  // The consumed code cannot be replayed for the retry.
+  assert.equal((await submit(user.yubikeyKey1!)).status, 400);
+  assert.equal(save.mock.callCount(), 1);
+  // An existing public ID may be resubmitted with the rotated code; that
+  // step-up rotates again (save 2) before the enrollment save (save 3).
+  const accepted = await submit(user.yubikeyKey1!, rotated);
+  assert.equal(accepted.status, 200);
+  assert.equal(save.mock.callCount(), 3);
+  const rotatedAgain = accepted.headers.get('X-NodeWarden-New-Recovery-Code');
+  assert.ok(rotatedAgain && rotatedAgain !== rotated);
+  assert.equal(user.totpRecoveryCode, rotatedAgain);
 });
 
 test('an administrator with fresh proof and OTP can configure global Yubico credentials', async ctx => {

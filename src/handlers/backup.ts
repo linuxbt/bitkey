@@ -5,6 +5,7 @@ import {
   type BackupArchiveBundle,
   MAX_BACKUP_ARCHIVE_BYTES,
   buildBackupArchive,
+  assertBackupArchiveExportedAtConfirmed,
   inspectBackupArchiveFileNameChecksum,
   isSafeBackupAttachmentBlobName,
   parseBackupArchive,
@@ -57,7 +58,11 @@ import { contentDispositionAttachment } from '../utils/content-disposition';
 import { notifyUserBackupProgress, notifyUserBackupRestoreProgress } from '../durable/notifications-hub';
 import { enforceMultipartBodyLimit, getMultipartRequestMaxBytes } from '../utils/direct-upload';
 import { verifyPasskeyUserVerificationToken } from '../utils/user-verification-token';
-import { verifyExistingTwoFactorStepUp } from '../services/two-factor-step-up';
+import {
+  attachRotatedRecoveryCode,
+  verifyExistingTwoFactorStepUp,
+  type TwoFactorStepUpResult,
+} from '../services/two-factor-step-up';
 import { unzipSync } from 'fflate';
 import { UnzipFileInfo } from 'fflate';
 
@@ -73,10 +78,11 @@ function isAdmin(user: User): boolean {
 async function requireStepUpProof(
   actorUser: User,
   env: Env,
-  body: Record<string, unknown>
+  body: Record<string, unknown>,
+  stepUpResult?: TwoFactorStepUpResult
 ): Promise<Response | null> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  if (!await verifyExistingTwoFactorStepUp(env, storage, actorUser, body)) {
+  if (!await verifyExistingTwoFactorStepUp(env, storage, actorUser, body, stepUpResult)) {
     return errorResponse('Two-factor step-up verification is required', 400);
   }
   return null;
@@ -87,7 +93,7 @@ async function requireBackupUserVerification(
   masterPasswordHash: string,
   env: Env,
   body: Record<string, unknown> = {},
-  options: { stepUp?: boolean } = {}
+  options: { stepUp?: boolean; stepUpResult?: TwoFactorStepUpResult } = {}
 ): Promise<Response | null> {
   const normalized = String(masterPasswordHash || '').trim();
   if (!normalized) {
@@ -98,7 +104,7 @@ async function requireBackupUserVerification(
   if (!valid) {
     return errorResponse('Invalid password', 400);
   }
-  return options.stepUp === false ? null : requireStepUpProof(actorUser, env, body);
+  return options.stepUp === false ? null : requireStepUpProof(actorUser, env, body, options.stepUpResult);
 }
 
 async function consumeVerificationJti(db: D1Database, jti: string, userId: string): Promise<boolean> {
@@ -119,11 +125,12 @@ async function consumeVerificationJti(db: D1Database, jti: string, userId: strin
 async function requireBackupRepairVerification(
   actorUser: User,
   body: { masterPasswordHash?: string; userVerificationToken?: string } & Record<string, unknown>,
-  env: Env
+  env: Env,
+  stepUpResult?: TwoFactorStepUpResult
 ): Promise<Response | null> {
   const masterPasswordHash = String(body.masterPasswordHash || '').trim();
   if (masterPasswordHash) {
-    return requireBackupUserVerification(actorUser, masterPasswordHash, env, body);
+    return requireBackupUserVerification(actorUser, masterPasswordHash, env, body, { stepUpResult });
   }
 
   const userVerificationToken = String(body.userVerificationToken || '').trim();
@@ -134,7 +141,7 @@ async function requireBackupRepairVerification(
   if (!valid) {
     return errorResponse('Invalid user verification token', 400);
   }
-  return requireStepUpProof(actorUser, env, body);
+  return requireStepUpProof(actorUser, env, body, stepUpResult);
 }
 
 async function writeAuditLog(
@@ -1042,8 +1049,9 @@ export async function handleUpdateAdminBackupSettings(request: Request, env: Env
     return errorResponse('Backup settings payload is invalid', 400);
   }
 
-  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>);
-  if (verificationError) return verificationError;
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>, { stepUpResult });
+  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   // Serialize load + enable-gate + save against recovery-key retirement, and
@@ -1083,21 +1091,22 @@ export async function handleUpdateAdminBackupSettings(request: Request, env: Env
       return normalized;
     });
   } catch (error) {
-    if (error instanceof BackupSettingsConflictError) return errorResponse(error.message, 409);
+    if (error instanceof BackupSettingsConflictError) return attachRotatedRecoveryCode(errorResponse(error.message, 409), stepUpResult);
     if ((error as { backupSettingsInvalid?: boolean })?.backupSettingsInvalid) {
-      return errorResponse(error instanceof Error ? error.message : 'Backup settings are invalid', 400);
+      return attachRotatedRecoveryCode(errorResponse(error instanceof Error ? error.message : 'Backup settings are invalid', 400), stepUpResult);
     }
-    return errorResponse(error instanceof Error ? error.message : 'Backup settings could not be saved', 409);
+    return attachRotatedRecoveryCode(errorResponse(error instanceof Error ? error.message : 'Backup settings could not be saved', 409), stepUpResult);
   }
   await writeAuditLog(storage, actorUser.id, 'admin.backup.settings.update', 'backup', null, {
     destinationCount: next.destinations.length,
     scheduledDestinationCount: next.destinations.filter((destination) => destination.schedule.enabled).length,
   }, request);
-  return jsonResponse(redactBackupSettingsSecrets(next));
+  return attachRotatedRecoveryCode(jsonResponse(redactBackupSettingsSecrets(next)), stepUpResult);
 }
 
 export async function handleRunAdminConfiguredBackup(request: Request, env: Env, actorUser: User): Promise<Response> {
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
+  const stepUpResult: TwoFactorStepUpResult = {};
 
   try {
     let body: { destinationId?: string; masterPasswordHash?: string } | null = null;
@@ -1109,8 +1118,8 @@ export async function handleRunAdminConfiguredBackup(request: Request, env: Env,
       return errorResponse('Backup run payload is invalid', 400);
     }
 
-    const verificationError = await requireBackupUserVerification(actorUser, String(body?.masterPasswordHash || ''), env, (body || {}) as Record<string, unknown>);
-    if (verificationError) return verificationError;
+    const verificationError = await requireBackupUserVerification(actorUser, String(body?.masterPasswordHash || ''), env, (body || {}) as Record<string, unknown>, { stepUpResult });
+    if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
 
     const outcome = await runConfiguredBackupInDurableObject(env, {
       actorUserId: actorUser.id,
@@ -1120,9 +1129,9 @@ export async function handleRunAdminConfiguredBackup(request: Request, env: Env,
       trigger: 'manual',
     });
     if (!outcome) {
-      return errorResponse('Another backup run is already in progress', 409);
+      return attachRotatedRecoveryCode(errorResponse('Another backup run is already in progress', 409), stepUpResult);
     }
-    return jsonResponse({
+    return attachRotatedRecoveryCode(jsonResponse({
       object: 'backup-run',
       result: {
         fileName: outcome.result.fileName,
@@ -1131,9 +1140,9 @@ export async function handleRunAdminConfiguredBackup(request: Request, env: Env,
         remotePath: outcome.result.remotePath,
       },
       settings: redactBackupSettingsSecrets(outcome.settings),
-    });
+    }), stepUpResult);
   } catch (error) {
-    return errorResponse(error instanceof Error ? error.message : 'Backup run failed', 500);
+    return attachRotatedRecoveryCode(errorResponse(error instanceof Error ? error.message : 'Backup run failed', 500), stepUpResult);
   }
 }
 
@@ -1167,8 +1176,9 @@ export async function handleDownloadAdminRemoteBackup(request: Request, env: Env
     return errorResponse('Remote backup download payload is invalid', 400);
   }
 
-  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>);
-  if (verificationError) return verificationError;
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>, { stepUpResult });
+  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   try {
@@ -1176,7 +1186,7 @@ export async function handleDownloadAdminRemoteBackup(request: Request, env: Env
     const path = ensureRemoteRestoreCandidate(String(body.path || ''));
     const destination = requireBackupDestination(settings, body.destinationId || null);
     const remoteFile = await downloadRemoteBackupFile(destination, path, env.BACKUP_ALLOWED_HOSTS);
-    return new Response(remoteFile.bytes, {
+    return attachRotatedRecoveryCode(new Response(remoteFile.bytes, {
       status: 200,
       headers: {
         'Content-Type': remoteFile.contentType || 'application/zip',
@@ -1184,9 +1194,9 @@ export async function handleDownloadAdminRemoteBackup(request: Request, env: Env
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
       },
-    });
+    }), stepUpResult);
   } catch (error) {
-    return errorResponse(error instanceof Error ? error.message : 'Remote backup download failed', 409);
+    return attachRotatedRecoveryCode(errorResponse(error instanceof Error ? error.message : 'Remote backup download failed', 409), stepUpResult);
   }
 }
 
@@ -1238,8 +1248,9 @@ export async function handleDeleteAdminRemoteBackup(request: Request, env: Env, 
     return errorResponse('Remote backup delete payload is invalid', 400);
   }
 
-  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>);
-  if (verificationError) return verificationError;
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>, { stepUpResult });
+  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   try {
@@ -1251,9 +1262,9 @@ export async function handleDeleteAdminRemoteBackup(request: Request, env: Env, 
       ...getBackupDestinationSummary(destination),
       remotePath: path,
     }, request);
-    return jsonResponse({ object: 'backup-remote-delete', deleted: true, path });
+    return attachRotatedRecoveryCode(jsonResponse({ object: 'backup-remote-delete', deleted: true, path }), stepUpResult);
   } catch (error) {
-    return errorResponse(error instanceof Error ? error.message : 'Remote backup delete failed', 409);
+    return attachRotatedRecoveryCode(errorResponse(error instanceof Error ? error.message : 'Remote backup delete failed', 409), stepUpResult);
   }
 }
 
@@ -1265,6 +1276,7 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
     path?: string;
     replaceExisting?: boolean;
     allowChecksumMismatch?: boolean;
+    confirmedExportedAt?: string;
     masterPasswordHash?: string;
   };
   try {
@@ -1273,13 +1285,24 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
     return errorResponse('Remote restore payload is invalid', 400);
   }
 
-  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>);
-  if (verificationError) return verificationError;
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>, { stepUpResult });
+  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
 
   try {
     const path = ensureRemoteRestoreCandidate(String(body.path || ''));
+    // Replay guard: the admin must have been shown this archive's
+    // exportedAt (remote integrity inspection) and confirmed that exact
+    // timestamp. Verify against the archive bytes here, before the daily
+    // restore budget is consumed and before the durable runner re-fetches
+    // it; a swapped or stale archive fails the confirmation match.
+    const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+    const settings = await loadBackupSettings(storage, env, 'UTC');
+    const destination = requireBackupDestination(settings, body.destinationId || null);
+    const remoteFile = await downloadRemoteBackupFile(destination, path, env.BACKUP_ALLOWED_HOSTS);
+    await assertBackupArchiveExportedAtConfirmed(remoteFile.bytes, body.confirmedExportedAt);
     const denied = await enforceInstanceDailyLimit(env.DB, 'restores');
-    if (denied) return denied;
+    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
     const targetDeviceIdentifier = String(request.headers.get('X-NodeWarden-Acting-Device-Id') || '').trim() || null;
     const imported = await restoreRemoteBackupInDurableObject(env, {
       actorUserId: actorUser.id,
@@ -1291,12 +1314,14 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
       targetDeviceIdentifier,
     });
     if (!imported) {
-      return errorResponse('Another backup or restore run is already in progress', 409);
+      return attachRotatedRecoveryCode(
+        errorResponse('Another backup or restore run is already in progress', 409), stepUpResult);
     }
-    return jsonResponse(imported);
+    return attachRotatedRecoveryCode(jsonResponse(imported), stepUpResult);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Remote backup restore failed';
-    return errorResponse(message, toImportStatusCode(message));
+    const status = message.includes('Restore confirmation') ? 409 : toImportStatusCode(message);
+    return attachRotatedRecoveryCode(errorResponse(message, status), stepUpResult);
   }
 }
 
@@ -1313,8 +1338,9 @@ export async function handleAdminExportBackup(request: Request, env: Env, actorU
   } catch {
     return errorResponse('Backup export payload is invalid', 400);
   }
-  const verificationError = await requireBackupUserVerification(actorUser, String(body?.masterPasswordHash || ''), env, (body || {}) as Record<string, unknown>);
-  if (verificationError) return verificationError;
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const verificationError = await requireBackupUserVerification(actorUser, String(body?.masterPasswordHash || ''), env, (body || {}) as Record<string, unknown>, { stepUpResult });
+  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
   let archive: BackupArchiveBundle;
   try {
     const progress = async (event: {
@@ -1360,7 +1386,7 @@ export async function handleAdminExportBackup(request: Request, env: Env, actorU
       },
       targetDeviceIdentifier
     );
-    return errorResponse(message, message.includes('blob missing') ? 409 : 500);
+    return attachRotatedRecoveryCode(errorResponse(message, message.includes('blob missing') ? 409 : 500), stepUpResult);
   }
 
   await writeAuditLog(storage, actorUser.id, 'admin.backup.export', 'backup', null, {
@@ -1371,7 +1397,7 @@ export async function handleAdminExportBackup(request: Request, env: Env, actorU
     includesAttachments: archive.manifest.includes.attachments,
   }, request);
 
-  return new Response(archive.bytes, {
+  return attachRotatedRecoveryCode(new Response(archive.bytes, {
     status: 200,
     headers: {
       'Content-Type': 'application/zip',
@@ -1379,11 +1405,12 @@ export async function handleAdminExportBackup(request: Request, env: Env, actorU
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
     },
-  });
+  }), stepUpResult);
 }
 
 export async function handleDownloadAdminBackupAttachment(request: Request, env: Env, actorUser: User): Promise<Response> {
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
+  const stepUpResult: TwoFactorStepUpResult = {};
 
   try {
     // Read the request body only. Accepting these fields from the query string
@@ -1400,16 +1427,17 @@ export async function handleDownloadAdminBackupAttachment(request: Request, env:
       actorUser,
       String(input.masterPasswordHash || ''),
       env,
-      input as Record<string, unknown>
+      input as Record<string, unknown>,
+      { stepUpResult }
     );
-    if (verificationError) return verificationError;
+    if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
 
     const blobName = ensureBackupBlobName(String(input.blobName || ''));
     const object = await getBlobObject(env, blobName);
     if (!object) {
-      return errorResponse('Backup attachment blob not found', 404);
+      return attachRotatedRecoveryCode(errorResponse('Backup attachment blob not found', 404), stepUpResult);
     }
-    return new Response(object.body, {
+    return attachRotatedRecoveryCode(new Response(object.body, {
       status: 200,
       headers: {
         // The stored type was chosen by whoever uploaded the attachment; never
@@ -1419,9 +1447,9 @@ export async function handleDownloadAdminBackupAttachment(request: Request, env:
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
       },
-    });
+    }), stepUpResult);
   } catch (error) {
-    return errorResponse(error instanceof Error ? error.message : 'Backup attachment download failed', 400);
+    return attachRotatedRecoveryCode(errorResponse(error instanceof Error ? error.message : 'Backup attachment download failed', 400), stepUpResult);
   }
 }
 
@@ -1442,6 +1470,7 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
   // would land in logs/history/Referer; see the download handler above).
   // Form-field proof is no longer accepted: the only caller is the bundled
   // web vault, updated in the same change.
+  const stepUpResult: TwoFactorStepUpResult = {};
   const verificationError = await requireBackupUserVerification(
     actorUser,
     String(request.headers.get('X-NodeWarden-Master-Password-Hash') || ''),
@@ -1449,30 +1478,33 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
     {
       currentTotpToken: String(request.headers.get('X-NodeWarden-Current-Totp-Token') || ''),
       recoveryCode: String(request.headers.get('X-NodeWarden-Recovery-Code') || ''),
-    }
+    },
+    { stepUpResult }
   );
-  if (verificationError) return verificationError;
+  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
 
   // Bound the body before formData parsing; without Content-Length this
   // stream-counts and aborts at the cap instead of buffering unboundedly.
   const limited = await enforceMultipartBodyLimit(request, getMultipartRequestMaxBytes(MAX_BACKUP_ARCHIVE_BYTES));
   if (limited === 'too-large') {
-    return errorResponse(`Backup file too large. Maximum size is ${Math.floor(MAX_BACKUP_ARCHIVE_BYTES / (1024 * 1024))}MB`, 413);
+    return attachRotatedRecoveryCode(
+      errorResponse(`Backup file too large. Maximum size is ${Math.floor(MAX_BACKUP_ARCHIVE_BYTES / (1024 * 1024))}MB`, 413), stepUpResult);
   }
 
   let formData: FormData;
   try {
     formData = await limited.formData();
   } catch {
-    return errorResponse('Content-Type must be multipart/form-data', 400);
+    return attachRotatedRecoveryCode(errorResponse('Content-Type must be multipart/form-data', 400), stepUpResult);
   }
 
   const file = formData.get('file');
   if (!file || typeof file !== 'object' || !('arrayBuffer' in file)) {
-    return errorResponse('Backup file is required', 400);
+    return attachRotatedRecoveryCode(errorResponse('Backup file is required', 400), stepUpResult);
   }
   if ('size' in file && typeof (file as File).size === 'number' && (file as File).size > MAX_BACKUP_ARCHIVE_BYTES) {
-    return errorResponse(`Backup file too large. Maximum size is ${Math.floor(MAX_BACKUP_ARCHIVE_BYTES / (1024 * 1024))}MB`, 413);
+    return attachRotatedRecoveryCode(
+      errorResponse(`Backup file too large. Maximum size is ${Math.floor(MAX_BACKUP_ARCHIVE_BYTES / (1024 * 1024))}MB`, 413), stepUpResult);
   }
 
   const replaceExisting = String(formData.get('replaceExisting') || '').trim() === '1';
@@ -1481,17 +1513,22 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
   try {
     archiveBytes = new Uint8Array(await (file as { arrayBuffer(): Promise<ArrayBuffer> }).arrayBuffer());
   } catch {
-    return errorResponse('Unable to read backup file', 400);
+    return attachRotatedRecoveryCode(errorResponse('Unable to read backup file', 400), stepUpResult);
   }
 
   try {
     const fileName = 'name' in file ? String((file as File).name || '') : '';
     const checksumOk = await verifyBackupArchiveFileNameChecksum(archiveBytes, fileName);
+    // Replay guard (see remote restore): confirmedExportedAt must echo the
+    // timestamp shown in the restore confirmation dialog for this file.
+    await assertBackupArchiveExportedAtConfirmed(
+      archiveBytes, String(formData.get('confirmedExportedAt') || ''));
     if (!checksumOk && !allowChecksumMismatch) {
-      return errorResponse('Backup file checksum does not match its filename', 400);
+      return attachRotatedRecoveryCode(
+        errorResponse('Backup file checksum does not match its filename', 400), stepUpResult);
     }
     const denied = await enforceInstanceDailyLimit(env.DB, 'restores');
-    if (denied) return denied;
+    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
     const id = env.BACKUP_TRANSFER_RUNNER.idFromName('configured-backup-runner');
     const response = await env.BACKUP_TRANSFER_RUNNER.get(id).fetch('https://backup-transfer/internal/restore-local-backup', {
       method: 'POST',
@@ -1504,10 +1541,11 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
       },
       body: archiveBytes,
     });
-    return response;
+    return attachRotatedRecoveryCode(response, stepUpResult);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Backup import failed';
-    return errorResponse(message, toImportStatusCode(message));
+    const status = message.includes('Restore confirmation') ? 409 : toImportStatusCode(message);
+    return attachRotatedRecoveryCode(errorResponse(message, status), stepUpResult);
   }
 }
 
@@ -1524,27 +1562,126 @@ export async function seedDefaultBackupSettings(env: Env): Promise<void> {
 export async function handleRegisterBackupPublicKey(request: Request, env: Env, actorUser: User): Promise<Response> {
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
 
-  let body: { publicKeyJson: string; masterPasswordHash?: string; userVerificationToken?: string } | null = null;
+  let body: {
+    publicKeyJson: string;
+    masterPasswordHash?: string;
+    userVerificationToken?: string;
+    popChallengeId?: string;
+    popResponse?: string;
+  } | null = null;
   try {
-    body = await request.json<{ publicKeyJson: string; masterPasswordHash?: string; userVerificationToken?: string }>();
+    body = await request.json();
   } catch {
     return errorResponse('Backup public key payload is invalid', 400);
   }
 
-  const verificationError = await requireBackupRepairVerification(actorUser, body || {}, env);
-  if (verificationError) return verificationError;
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const verificationError = await requireBackupRepairVerification(actorUser, body || {}, env, stepUpResult);
+  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
 
   const publicKeyJson = String(body?.publicKeyJson || '').trim();
   if (!publicKeyJson) {
-    return errorResponse('publicKeyJson is required', 400);
+    return attachRotatedRecoveryCode(errorResponse('publicKeyJson is required', 400), stepUpResult);
   }
 
   try {
-    const { registerBackupPublicKey } = await import('../services/backup-v4');
+    const {
+      registerBackupPublicKey,
+      verifyAndConsumeBackupKeyPopChallenge,
+    } = await import('../services/backup-v4');
+    // Proof of possession is mandatory: without decrypting a fresh
+    // challenge with the matching recovery private key, registration is
+    // refused, so a wrong/foreign public key can never silently become
+    // the backup recipient.
+    const popVerified = await verifyAndConsumeBackupKeyPopChallenge(env, {
+      challengeId: String(body?.popChallengeId || ''),
+      userId: actorUser.id,
+      publicKeyJson,
+      response: String(body?.popResponse || ''),
+    });
+    if (!popVerified) {
+      return attachRotatedRecoveryCode(errorResponse(
+        'Backup public key proof of possession failed: request a challenge ' +
+        '(POST /api/admin/backup/public-key/challenge) and answer it with the recovery private key',
+        400
+      ), stepUpResult);
+    }
     const result = await registerBackupPublicKey(env, publicKeyJson, actorUser.id);
-    return jsonResponse({ object: 'backup-public-key', keyId: result.keyId });
+    return attachRotatedRecoveryCode(
+      jsonResponse({ object: 'backup-public-key', keyId: result.keyId }), stepUpResult);
   } catch (error) {
-    return errorResponse(error instanceof Error ? error.message : 'Backup public key registration failed', 409);
+    return attachRotatedRecoveryCode(
+      errorResponse(error instanceof Error ? error.message : 'Backup public key registration failed', 409),
+      stepUpResult);
+  }
+}
+
+/**
+ * Issue a registration proof-of-possession challenge for a candidate
+ * recovery public key. Master password is required, step-up is not: the
+ * response is only a random value encrypted to the candidate key (nothing
+ * sensitive is disclosed, and TOTP counters are single-use, so step-up is
+ * enforced once, on the registration itself).
+ */
+export async function handleBackupPublicKeyPopChallenge(request: Request, env: Env, actorUser: User): Promise<Response> {
+  if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
+
+  let body: { publicKeyJson?: string; masterPasswordHash?: string } | null = null;
+  try {
+    body = await request.json();
+  } catch {
+    return errorResponse('Backup public key challenge payload is invalid', 400);
+  }
+  const verificationError = await requireBackupUserVerification(
+    actorUser, String(body?.masterPasswordHash || ''), env,
+    (body || {}) as Record<string, unknown>, { stepUp: false });
+  if (verificationError) return verificationError;
+
+  const publicKeyJson = String(body?.publicKeyJson || '').trim();
+  if (!publicKeyJson) return errorResponse('publicKeyJson is required', 400);
+  try {
+    const { issueBackupKeyPopChallenge } = await import('../services/backup-v4');
+    const challenge = await issueBackupKeyPopChallenge(env, publicKeyJson, actorUser.id);
+    return jsonResponse({ object: 'backup-public-key-pop-challenge', ...challenge });
+  } catch (error) {
+    return errorResponse(
+      error instanceof Error ? error.message : 'Backup public key challenge failed', 409);
+  }
+}
+
+/**
+ * Reset the Worker-held backup signer key (master password + step-up).
+ * Escape hatch for the sealing-secret deadlock after ACCOUNT_ENCRYPTION_KEY
+ * / JWT_SECRET rotation; see resetBackupSignerKey.
+ */
+export async function handleResetBackupSignerKey(request: Request, env: Env, actorUser: User): Promise<Response> {
+  if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
+
+  let body: {
+    masterPasswordHash?: string;
+    userVerificationToken?: string;
+    pinPreviousSigner?: boolean;
+  } | null = null;
+  try {
+    body = await request.json();
+  } catch {
+    return errorResponse('Backup signer reset payload is invalid', 400);
+  }
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const verificationError = await requireBackupRepairVerification(actorUser, body || {}, env, stepUpResult);
+  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
+
+  try {
+    const { resetBackupSignerKey } = await import('../services/backup-v4');
+    const result = await resetBackupSignerKey(env, actorUser.id, {
+      pinPreviousSigner: body?.pinPreviousSigner === true,
+    });
+    return attachRotatedRecoveryCode(
+      jsonResponse({ object: 'backup-signer-key', ...result }), stepUpResult);
+  } catch (error) {
+    return attachRotatedRecoveryCode(
+      errorResponse(error instanceof Error ? error.message : 'Backup signer key reset failed', 409),
+      stepUpResult);
   }
 }
 
@@ -1558,12 +1695,13 @@ export async function handleRetireBackupPublicKey(request: Request, env: Env, ac
     return errorResponse('Backup public key retire payload is invalid', 400);
   }
 
-  const verificationError = await requireBackupRepairVerification(actorUser, body || {}, env);
-  if (verificationError) return verificationError;
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const verificationError = await requireBackupRepairVerification(actorUser, body || {}, env, stepUpResult);
+  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
 
   const keyId = String(body?.keyId || '').trim();
   if (!keyId) {
-    return errorResponse('keyId is required', 400);
+    return attachRotatedRecoveryCode(errorResponse('keyId is required', 400), stepUpResult);
   }
 
   // Serialize against settings saves (see withBackupSettingsLock) and
@@ -1593,9 +1731,13 @@ export async function handleRetireBackupPublicKey(request: Request, env: Env, ac
       }
       return disabled.disabledCount;
     });
-    return jsonResponse({ object: 'backup-public-key', retired: keyId, disabledScheduleCount: disabledCount });
+    return attachRotatedRecoveryCode(
+      jsonResponse({ object: 'backup-public-key', retired: keyId, disabledScheduleCount: disabledCount }),
+      stepUpResult);
   } catch (error) {
-    return errorResponse(error instanceof Error ? error.message : 'Backup public key retirement failed', 409);
+    return attachRotatedRecoveryCode(
+      errorResponse(error instanceof Error ? error.message : 'Backup public key retirement failed', 409),
+      stepUpResult);
   }
 }
 
@@ -1647,8 +1789,9 @@ export async function handleAddTrustedBackupSignerKey(request: Request, env: Env
   } catch {
     return errorResponse('Invalid JSON body', 400);
   }
-  const verificationError = await requireBackupRepairVerification(actorUser, body, env);
-  if (verificationError) return verificationError;
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const verificationError = await requireBackupRepairVerification(actorUser, body, env, stepUpResult);
+  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
   try {
     const { addTrustedBackupSignerKey } = await import('../services/backup-v4');
     const keyId = String(body?.keyId || '').trim();
@@ -1662,13 +1805,17 @@ export async function handleAddTrustedBackupSignerKey(request: Request, env: Env
       targetId: keyId,
       metadata: { keyId },
     });
-    return jsonResponse({ object: 'backup-trusted-signer-key', keyId });
+    return attachRotatedRecoveryCode(
+      jsonResponse({ object: 'backup-trusted-signer-key', keyId }), stepUpResult);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Trusted signer key registration failed';
     if (message.includes('UNIQUE constraint failed')) {
-      return errorResponse('A trusted signer key with this key id already exists', 409);
+      return attachRotatedRecoveryCode(
+        errorResponse('A trusted signer key with this key id already exists', 409), stepUpResult);
     }
-    return errorResponse(message, /required|must be|not valid/.test(message) ? 400 : 409);
+    return attachRotatedRecoveryCode(
+      errorResponse(message, /required|must be|not valid|does not match/.test(message) ? 400 : 409),
+      stepUpResult);
   }
 }
 
@@ -1682,8 +1829,9 @@ export async function handleDeleteTrustedBackupSignerKey(request: Request, env: 
   }
   const keyId = String(body?.keyId || '').trim();
   if (!keyId) return errorResponse('keyId is required', 400);
-  const verificationError = await requireBackupRepairVerification(actorUser, body, env);
-  if (verificationError) return verificationError;
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const verificationError = await requireBackupRepairVerification(actorUser, body, env, stepUpResult);
+  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
   try {
     const { removeTrustedBackupSignerKey } = await import('../services/backup-v4');
     const removed = await removeTrustedBackupSignerKey(env, keyId);
@@ -1698,8 +1846,11 @@ export async function handleDeleteTrustedBackupSignerKey(request: Request, env: 
         metadata: { keyId },
       });
     }
-    return jsonResponse({ object: 'backup-trusted-signer-key', keyId, deleted: true });
+    return attachRotatedRecoveryCode(
+      jsonResponse({ object: 'backup-trusted-signer-key', keyId, deleted: true }), stepUpResult);
   } catch (error) {
-    return errorResponse(error instanceof Error ? error.message : 'Trusted signer key deletion failed', 409);
+    return attachRotatedRecoveryCode(
+      errorResponse(error instanceof Error ? error.message : 'Trusted signer key deletion failed', 409),
+      stepUpResult);
   }
 }

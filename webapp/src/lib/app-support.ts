@@ -76,7 +76,8 @@ export function summarizeImportResult(
     imported: number;
     failed: Array<{ fileName: string; reason: string }>;
   },
-  skippedCount = 0
+  skippedCount = 0,
+  droppedAttachmentCount = 0
 ): ImportResultSummary {
   const typeLabel = (type: number): string => {
     if (type === 1) return t('txt_login');
@@ -110,6 +111,7 @@ export function summarizeImportResult(
     attachmentCount: Math.max(0, attachmentSummary?.total || 0),
     importedAttachmentCount: Math.max(0, attachmentSummary?.imported || 0),
     failedAttachments: attachmentSummary?.failed || [],
+    droppedAttachmentCount: Math.max(0, droppedAttachmentCount || 0),
   };
 }
 
@@ -199,6 +201,30 @@ export function importCipherToDraft(cipher: Record<string, unknown>, folderId: s
   draft.favorite = !!cipher.favorite;
   draft.reprompt = Number(cipher.reprompt || 0) === 1;
   draft.folderId = folderId || '';
+
+  // Carry plaintext password history through the draft so the payload
+  // builder encrypts and stores it; dropping it here silently lost the
+  // history of every plaintext (Bitwarden JSON / 1Password) import.
+  // Passwords keep exact whitespace; decPassword marks them as plaintext
+  // so a history password that happens to look like a cipher string is
+  // still encrypted instead of passed through as ciphertext. Capped at
+  // the server maximum (cipherMaxPasswordHistory) so one oversized
+  // history cannot fail the whole import.
+  const historyRaw = Array.isArray(cipher.passwordHistory) ? cipher.passwordHistory : [];
+  const passwordHistory = historyRaw
+    .map((entry) => {
+      const row = (entry || {}) as Record<string, unknown>;
+      const password = typeof row.password === 'string' ? row.password : '';
+      if (!password) return null;
+      return {
+        password,
+        decPassword: password,
+        lastUsedDate: asText(row.lastUsedDate) || null,
+      };
+    })
+    .filter((entry): entry is { password: string; decPassword: string; lastUsedDate: string | null } => !!entry)
+    .slice(0, 100);
+  if (passwordHistory.length) draft.passwordHistory = passwordHistory;
 
   const customFieldsRaw = Array.isArray(cipher.fields) ? cipher.fields : [];
   draft.customFields = customFieldsRaw

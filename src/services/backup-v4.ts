@@ -123,8 +123,11 @@ export async function getActiveBackupPublicKey(env: Env): Promise<BackupPublicKe
 
 /**
  * Register a new backup public key.
- * The caller must have already completed re-authentication and, when a key is
- * already active, a proof of possession against it (see verifyBackupPublicKey).
+ * The caller must have already completed re-authentication and consumed a
+ * proof-of-possession challenge for this exact key
+ * (issueBackupKeyPopChallenge / verifyAndConsumeBackupKeyPopChallenge);
+ * the HTTP handler enforces both. Direct service callers are trusted
+ * in-process code (tests, fixtures).
  */
 export async function registerBackupPublicKey(
   env: Env,
@@ -294,11 +297,26 @@ async function openSignerPrivateKey(
   const key = legacy
     ? await deriveSignerKeyEncryptionKey(env.JWT_SECRET, 'bitkey.backup-signer.private-key.v1')
     : await deriveSignerKeyEncryptionKey(env.ACCOUNT_ENCRYPTION_KEY, 'bitkey.backup-signer.private-key.v2');
-  const plaintext = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: base64UrlToBytes(ivPart) },
-    key,
-    base64UrlToBytes(ciphertextPart)
-  );
+  let plaintext: ArrayBuffer;
+  try {
+    plaintext = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: base64UrlToBytes(ivPart) },
+      key,
+      base64UrlToBytes(ciphertextPart)
+    );
+  } catch {
+    // Deterministic authentication failure: the sealing secret changed
+    // (ACCOUNT_ENCRYPTION_KEY rotated for v2 envelopes, JWT_SECRET for
+    // legacy v1). Name the recovery path instead of surfacing a raw
+    // WebCrypto error that leaves backups deadlocked with no remedy.
+    throw new Error(
+      'Backup signer private key cannot be unsealed: the sealing secret ' +
+      '(ACCOUNT_ENCRYPTION_KEY, or JWT_SECRET for a legacy envelope) has changed. ' +
+      'Restore the previous secret, or reset the signer key via ' +
+      'POST /api/admin/backup/signer-key/reset (master password + step-up) ' +
+      'and pin the previous signer public key if old archives must still restore.'
+    );
+  }
   return { privateKey: new Uint8Array(plaintext), needsRewrap: legacy };
 }
 
@@ -442,6 +460,100 @@ export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> 
  * (ensureBackupSignerKey during archive creation), never as a side effect
  * of a GET.
  */
+export interface BackupSignerResetResult {
+  keyId: string;
+  publicKey: string;
+  alg: BackupDsaAlg;
+  previousKeyId: string | null;
+  previousPublicKey: string | null;
+  pinnedPreviousSigner: boolean;
+}
+
+/**
+ * Reset (replace) the Worker-held signer key. This is the escape hatch for
+ * the sealing-key deadlock: after ACCOUNT_ENCRYPTION_KEY (or, for a legacy
+ * envelope, JWT_SECRET) rotation the stored private key can no longer be
+ * unsealed and every backup fails. The caller must already have verified
+ * master password + step-up. A fresh ML-DSA-87 signer is generated and
+ * sealed under the current secret; the previous public key is returned so
+ * the admin can pin it (pinPreviousSigner) and keep restoring archives the
+ * old signer produced. Pinning is explicit and off by default: if the reset
+ * is because the old signer may be compromised, its signatures must stop
+ * being trusted. The replacement is CAS-guarded on the previous keyId so a
+ * concurrent reset cannot silently interleave.
+ */
+export async function resetBackupSignerKey(
+  env: Env,
+  userId: string,
+  options: { pinPreviousSigner?: boolean } = {}
+): Promise<BackupSignerResetResult> {
+  await ensureSignerTableLayout(env);
+  const existing = await env.DB.prepare(
+    `SELECT key_id, public_key FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
+  ).first<{ key_id: string; public_key: string }>();
+  const previousKeyId = String(existing?.key_id || '').trim() || null;
+  const previousPublicKey = String(existing?.public_key || '').trim() || null;
+
+  const signer = await generateBackupSignerKey();
+  const sealed = await sealSignerPrivateKey(env, signer.privateKey);
+  const now = new Date().toISOString();
+  let changes: number;
+  if (existing) {
+    const update = await env.DB.prepare(
+      `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET key_id = ?, alg = ?, public_key = ?, private_key = ?, created_at = ?
+       WHERE singleton = 1 AND key_id = ?`
+    ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, now,
+      String(existing.key_id || '')).run();
+    changes = Number(update.meta?.changes ?? 0);
+  } else {
+    const insert = await env.DB.prepare(
+      `INSERT OR IGNORE INTO ${BACKUP_SIGNER_KEY_TABLE} (singleton, key_id, alg, public_key, private_key, created_at)
+       VALUES (1, ?, ?, ?, ?, ?)`
+    ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, now).run();
+    changes = Number(insert.meta?.changes ?? 0);
+  }
+  if (changes !== 1) {
+    throw new Error('Backup signer key changed concurrently; retry the reset');
+  }
+
+  let pinnedPreviousSigner = false;
+  if (options.pinPreviousSigner && previousKeyId && previousPublicKey
+      && previousKeyId !== signer.keyId) {
+    try {
+      await addTrustedBackupSignerKey(env, previousKeyId, previousPublicKey);
+      pinnedPreviousSigner = true;
+    } catch (error) {
+      // Already pinned is fine; anything else must not hide that the reset
+      // itself succeeded, so surface it in the audit trail below.
+      if (!(error instanceof Error && /UNIQUE constraint failed/i.test(error.message))) {
+        throw new Error(
+          `Signer key was reset to ${signer.keyId}, but pinning the previous signer failed: ${
+            error instanceof Error ? error.message : String(error)}`
+        );
+      }
+      pinnedPreviousSigner = true;
+    }
+  }
+
+  await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
+    actorUserId: userId,
+    action: 'backup_signer_key_reset',
+    category: 'security',
+    level: 'security',
+    targetType: 'backup_signer_key',
+    targetId: signer.keyId,
+    metadata: { keyId: signer.keyId, previousKeyId, pinnedPreviousSigner },
+  });
+  return {
+    keyId: signer.keyId,
+    publicKey: bytesToBase64Url(signer.publicKey),
+    alg: signer.alg,
+    previousKeyId,
+    previousPublicKey,
+    pinnedPreviousSigner,
+  };
+}
+
 export async function getBackupSignerPublicKeyExport(
   env: Env
 ): Promise<{ keyId: string; publicKey: string; alg: BackupDsaAlg } | null> {
@@ -506,10 +618,18 @@ export async function addTrustedBackupSignerKey(
     const allowed = Object.entries(BACKUP_DSA_PARAMS).map(([alg, p]) => `${alg}=${p.publicKeyBytes}`).join(', ');
     throw new Error(`Signer public key must be one of: ${allowed} bytes`);
   }
+  // The keyId is defined as the SHA-256 fingerprint of the public key and
+  // is recomputed server-side: a pin whose keyId does not bind to its key
+  // could never verify (verification matches on keyId first) and would
+  // silently lock restores out, so reject it at registration time.
+  const fingerprint = await sha256Hex(publicKeyBytes);
+  if (fingerprint !== normalizedKeyId.toLowerCase()) {
+    throw new Error('Signer key id does not match the SHA-256 fingerprint of the public key');
+  }
   await ensureTrustedSignerKeysTable(env);
   await env.DB.prepare(
     `INSERT INTO ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} (key_id, public_key, created_at) VALUES (?, ?, ?)`
-  ).bind(normalizedKeyId, normalizedPublicKey, new Date().toISOString()).run();
+  ).bind(fingerprint, normalizedPublicKey, new Date().toISOString()).run();
 }
 
 export async function removeTrustedBackupSignerKey(env: Env, keyId: string): Promise<number> {
@@ -602,14 +722,17 @@ export async function assertPlaintextRestoreSignature(
     archiveManifestHash: await sha256Hex(manifestBytes),
     attachmentsHash: await sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput(attachmentEntries))),
   };
-  const verifyAgainst = (key: { keyId: string; publicKey: string }): boolean => {
-    if (key.keyId !== signatureKeyId) return false;
+  const verifyAgainst = async (key: { keyId: string; publicKey: string }): Promise<boolean> => {
+    if (key.keyId.toLowerCase() !== signatureKeyId.toLowerCase()) return false;
     let publicKeyBytes: Uint8Array;
     try {
       publicKeyBytes = base64UrlToBytes(String(key.publicKey || ''));
     } catch {
       return false;
     }
+    // keyId must be the fingerprint of the key it names, including for
+    // rows pinned before registration enforced the binding.
+    if (await sha256Hex(publicKeyBytes) !== key.keyId.toLowerCase()) return false;
     return verifyBackupSignature(publicKeyBytes, signatureBytesValue, signedFields, resolveSignatureDsa(signature.alg));
   };
 
@@ -624,12 +747,16 @@ export async function assertPlaintextRestoreSignature(
   if (pinnedKeys.length) {
     // Pinned keys are the admin-held offline trust anchor: any one match is
     // sufficient, regardless of this instance's own signer.
-    if (!pinnedKeys.some(verifyAgainst)) {
+    let pinnedVerified = false;
+    for (const pinnedKey of pinnedKeys) {
+      if (await verifyAgainst(pinnedKey)) { pinnedVerified = true; break; }
+    }
+    if (!pinnedVerified) {
       throw new Error('Backup signature does not match any pinned signer key; the archive may be forged or tampered with');
     }
     return;
   }
-  if (!ownSigner || !verifyAgainst(ownSigner)) {
+  if (!ownSigner || !await verifyAgainst(ownSigner)) {
     throw new Error('Backup signature does not match this instance signer key; the archive may be forged or tampered with');
   }
 }
@@ -800,6 +927,104 @@ export async function verifyBackupKeyChallenge(
   const dbBytes = await decryptBackupV4Container(container, { recoveryFile, passphrase });
   const actual = Array.from(dbBytes, (b) => b.toString(16).padStart(2, '0')).join('');
   return actual === expectedChallenge;
+}
+
+/**
+ * Registration proof of possession, wired: issuing a challenge encrypts a
+ * random 32-byte value to the candidate public key (createBackupKeyChallenge);
+ * only the holder of the matching recovery private key can decrypt and
+ * return it. The server stores only the SHA-256 of the challenge, bound to
+ * the admin user and the candidate keyId, for 10 minutes, single-use.
+ * Registration without a consumed challenge is refused by the handler, so
+ * a mistyped or attacker-supplied public key can never be silently
+ * registered (backups would be encrypted to a key nobody holds).
+ */
+const BACKUP_KEY_POP_CHALLENGE_TABLE = 'backup_key_pop_challenges';
+const BACKUP_KEY_POP_CHALLENGE_TTL_MS = 10 * 60 * 1000;
+
+async function ensureBackupKeyPopChallengeTable(env: Env): Promise<void> {
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS ${BACKUP_KEY_POP_CHALLENGE_TABLE} (
+      challenge_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      key_id TEXT NOT NULL,
+      challenge_hash TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      created_at TEXT NOT NULL
+    )`
+  ).run();
+}
+
+export interface BackupKeyPopChallenge {
+  challengeId: string;
+  keyId: string;
+  /** base64url V4 container encrypting the challenge to the candidate key. */
+  container: string;
+  expiresAt: string;
+}
+
+export async function issueBackupKeyPopChallenge(
+  env: Env,
+  publicKeyJson: string,
+  userId: string
+): Promise<BackupKeyPopChallenge> {
+  const { keyId } = await importPublicKey(publicKeyJson);
+  const { challenge, container } = await createBackupKeyChallenge(publicKeyJson);
+  await ensureBackupKeyPopChallengeTable(env);
+  const now = Date.now();
+  // Prune expired challenges and supersede any earlier challenge for the
+  // same user+key so at most one live challenge exists per registration.
+  await env.DB.prepare(
+    `DELETE FROM ${BACKUP_KEY_POP_CHALLENGE_TABLE} WHERE expires_at <= ? OR (user_id = ? AND key_id = ?)`
+  ).bind(now, userId, keyId).run();
+  const challengeId = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    (b) => b.toString(16).padStart(2, '0')).join('');
+  const challengeBytes = new Uint8Array(challenge.length / 2);
+  for (let i = 0; i < challengeBytes.length; i += 1) {
+    challengeBytes[i] = Number.parseInt(challenge.slice(i * 2, i * 2 + 2), 16);
+  }
+  await env.DB.prepare(
+    `INSERT INTO ${BACKUP_KEY_POP_CHALLENGE_TABLE} (challenge_id, user_id, key_id, challenge_hash, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).bind(challengeId, userId, keyId, await sha256Hex(challengeBytes),
+    now + BACKUP_KEY_POP_CHALLENGE_TTL_MS, new Date(now).toISOString()).run();
+  return {
+    challengeId,
+    keyId,
+    container: bytesToBase64Url(container),
+    expiresAt: new Date(now + BACKUP_KEY_POP_CHALLENGE_TTL_MS).toISOString(),
+  };
+}
+
+/**
+ * Verify and atomically consume a PoP response. The response is the hex
+ * challenge value the client recovered by decrypting the container with
+ * the recovery private key. Consumption is a single conditional DELETE,
+ * so a response can never be replayed for a second registration.
+ */
+export async function verifyAndConsumeBackupKeyPopChallenge(
+  env: Env,
+  input: { challengeId: string; userId: string; publicKeyJson: string; response: string }
+): Promise<boolean> {
+  const challengeId = String(input.challengeId || '').trim();
+  const response = String(input.response || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{32}$/.test(challengeId) || !/^[0-9a-f]{64}$/.test(response)) return false;
+  let keyId: string;
+  try {
+    keyId = (await importPublicKey(input.publicKeyJson)).keyId;
+  } catch {
+    return false;
+  }
+  const responseBytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i += 1) {
+    responseBytes[i] = Number.parseInt(response.slice(i * 2, i * 2 + 2), 16);
+  }
+  await ensureBackupKeyPopChallengeTable(env);
+  const result = await env.DB.prepare(
+    `DELETE FROM ${BACKUP_KEY_POP_CHALLENGE_TABLE}
+     WHERE challenge_id = ? AND user_id = ? AND key_id = ? AND challenge_hash = ? AND expires_at > ?`
+  ).bind(challengeId, input.userId, keyId, await sha256Hex(responseBytes), Date.now()).run();
+  return Number(result.meta?.changes ?? 0) === 1;
 }
 
 /**

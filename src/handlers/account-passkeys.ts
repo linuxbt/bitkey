@@ -30,7 +30,13 @@ import {
 } from '../utils/account-passkeys';
 import { auditRequestMetadata, safeWriteAuditEvent } from '../services/audit-events';
 import { createRecoveryCode } from '../utils/recovery-code';
-import { twoFactorStateFingerprint, verifyExistingTwoFactorStepUp, verifyPasskeyRegistrationStepUpRecheck } from '../services/two-factor-step-up';
+import {
+  attachRotatedRecoveryCode,
+  twoFactorStateFingerprint,
+  verifyExistingTwoFactorStepUp,
+  verifyPasskeyRegistrationStepUpRecheck,
+  type TwoFactorStepUpResult,
+} from '../services/two-factor-step-up';
 import { notifyUserLogout } from '../durable/notifications-hub';
 
 const MAX_ACCOUNT_PASSKEYS = 5;
@@ -436,8 +442,9 @@ export async function handleGetTwoFactorWebAuthnChallenge(request: Request, env:
   // that factor. Enforced here, at challenge issuance, and re-checked at
   // completion against the factor state bound into the challenge.
   // First factor is not blocked.
-  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body)) {
-    return errorResponse('Two-factor step-up verification failed.', 400);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body, stepUpResult)) {
+    return attachRotatedRecoveryCode(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult);
   }
 
   const { rpId, rpName } = getAccountPasskeyRpConfig(request, env);
@@ -460,7 +467,7 @@ export async function handleGetTwoFactorWebAuthnChallenge(request: Request, env:
     },
   });
   await saveChallenge(storage, 'TwoFactorCreate', options.challenge, userId, await twoFactorStateFingerprint(storage, user));
-  return jsonResponse(options);
+  return attachRotatedRecoveryCode(jsonResponse(options), stepUpResult);
 }
 
 // Step-up is proven at challenge issuance and re-checked at completion
@@ -497,8 +504,9 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
     return errorResponse('Passkey challenge has expired or was already used', 400);
   }
   const freshUser = await storage.getUserById(userId) ?? user;
-  if (!await verifyPasskeyRegistrationStepUpRecheck(env, storage, freshUser, body, consumed.factorState)) {
-    return errorResponse('Two-factor step-up verification failed.', 400);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!await verifyPasskeyRegistrationStepUpRecheck(env, storage, freshUser, body, consumed.factorState, stepUpResult)) {
+    return attachRotatedRecoveryCode(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult);
   }
 
   const { origins, rpId } = getAccountPasskeyRpConfig(request, env);
@@ -513,30 +521,33 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
       requireUserVerification: false,
     });
   } catch {
-    return errorResponse('Passkey registration could not be verified', 400);
+    return attachRotatedRecoveryCode(errorResponse('Passkey registration could not be verified', 400), stepUpResult);
   }
   if (!verification.verified) {
-    return errorResponse('Passkey registration could not be verified', 400);
+    return attachRotatedRecoveryCode(errorResponse('Passkey registration could not be verified', 400), stepUpResult);
   }
 
   const existing = await storage.getAccountPasskeyCredentialByCredentialId(verification.registrationInfo.credential.id);
   if (existing) {
-    return errorResponse('Passkey is already registered', 409);
+    return attachRotatedRecoveryCode(errorResponse('Passkey is already registered', 409), stepUpResult);
   }
 
   const now = new Date().toISOString();
   const transports = normalizeTransports(registrationResponse.response.transports);
-  if (!user.totpRecoveryCode) {
-    user.totpRecoveryCode = createRecoveryCode();
+  // Mutate freshUser, not the pre-step-up `user` snapshot: a recovery-code
+  // rotation was saved through freshUser, so saving the stale object would
+  // CAS-conflict (and, absent CAS, resurrect the presented code).
+  if (!freshUser.totpRecoveryCode) {
+    freshUser.totpRecoveryCode = createRecoveryCode();
   }
-  user.securityStamp = generateUUID();
-  user.apiKey = null;
-  user.updatedAt = now;
+  freshUser.securityStamp = generateUUID();
+  freshUser.apiKey = null;
+  freshUser.updatedAt = now;
   // Rotate the stamp (CAS save) before inserting the credential row: a
   // write conflict then leaves no planted factor behind, and if the insert
   // fails the account is merely signed out everywhere (fail-closed) with
   // no half-enrolled factor.
-  await storage.saveUser(user);
+  await storage.saveUser(freshUser);
   await storage.saveAccountPasskeyCredential({
     id: generateUUID(),
     userId,
@@ -572,7 +583,7 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
   });
 
   const credentials = await storage.getAccountPasskeyCredentialsByUserId(userId, 'twoFactor');
-  return jsonResponse(twoFactorWebAuthnResponse(credentials));
+  return attachRotatedRecoveryCode(jsonResponse(twoFactorWebAuthnResponse(credentials)), stepUpResult);
 }
 
 export async function handleDeleteTwoFactorWebAuthn(request: Request, env: Env, userId: string, user: User): Promise<Response> {
@@ -596,8 +607,9 @@ export async function handleDeleteTwoFactorWebAuthn(request: Request, env: Env, 
   if (!credential) {
     return errorResponse('Unable to delete WebAuthn credential.', 400);
   }
-  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body)) {
-    return errorResponse('Two-factor step-up verification failed.', 400);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body, stepUpResult)) {
+    return attachRotatedRecoveryCode(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult);
   }
 
   user.securityStamp = generateUUID();
@@ -623,7 +635,7 @@ export async function handleDeleteTwoFactorWebAuthn(request: Request, env: Env, 
     metadata: auditRequestMetadata(request),
   });
 
-  return jsonResponse(twoFactorWebAuthnResponse(await storage.getAccountPasskeyCredentialsByUserId(userId, 'twoFactor')));
+  return attachRotatedRecoveryCode(jsonResponse(twoFactorWebAuthnResponse(await storage.getAccountPasskeyCredentialsByUserId(userId, 'twoFactor'))), stepUpResult);
 }
 
 export async function handleGetAccountPasskeyAttestationOptions(request: Request, env: Env, userId: string, user: User): Promise<Response> {
@@ -631,6 +643,7 @@ export async function handleGetAccountPasskeyAttestationOptions(request: Request
   if (!body) return errorResponse('Invalid request payload', 400);
 
   let stage = 'verify_master_password';
+  const stepUpResult: TwoFactorStepUpResult = {};
   try {
     if (!(await verifyUserSecret(env, user, body))) {
       return errorResponse('Master password verification failed', 400);
@@ -650,8 +663,8 @@ export async function handleGetAccountPasskeyAttestationOptions(request: Request
     // pre-enrollment challenge plant a login passkey. No second factor
     // enrolled: not blocked.
     stage = 'verify_step_up';
-    if (!await verifyExistingTwoFactorStepUp(env, storage, user, body)) {
-      return errorResponse('Two-factor step-up verification failed.', 400);
+    if (!await verifyExistingTwoFactorStepUp(env, storage, user, body, stepUpResult)) {
+      return attachRotatedRecoveryCode(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult);
     }
 
     const { rpId, rpName } = getAccountPasskeyRpConfig(request, env);
@@ -687,10 +700,10 @@ export async function handleGetAccountPasskeyAttestationOptions(request: Request
       userId,
       rpId,
     });
-    return jsonResponse({ options, token, object: 'webauthnCredentialCreateOptions', Object: 'webauthnCredentialCreateOptions' });
+    return attachRotatedRecoveryCode(jsonResponse({ options, token, object: 'webauthnCredentialCreateOptions', Object: 'webauthnCredentialCreateOptions' }), stepUpResult);
   } catch (error) {
     logAccountPasskeyHandlerError(stage, error, { userId });
-    return errorResponse(`Passkey setup failed while ${passkeySetupStageMessage(stage)}`, 500);
+    return attachRotatedRecoveryCode(errorResponse(`Passkey setup failed while ${passkeySetupStageMessage(stage)}`, 500), stepUpResult);
   }
 }
 
@@ -752,25 +765,26 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
   if (!freshUser) {
     return errorResponse('Passkey challenge token is invalid or expired', 400);
   }
-  if (!await verifyPasskeyRegistrationStepUpRecheck(env, storage, freshUser, body, consumed.factorState)) {
-    return errorResponse('Two-factor step-up verification failed.', 400);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!await verifyPasskeyRegistrationStepUpRecheck(env, storage, freshUser, body, consumed.factorState, stepUpResult)) {
+    return attachRotatedRecoveryCode(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult);
   }
 
   const currentCount = await storage.countAccountPasskeyCredentialsByUserId(userId);
   if (currentCount >= MAX_ACCOUNT_PASSKEYS) {
-    return errorResponse('Maximum passkey count reached', 400);
+    return attachRotatedRecoveryCode(errorResponse('Maximum passkey count reached', 400), stepUpResult);
   }
 
   let prfKeySet: ReturnType<typeof readPrfKeySet>;
   try {
     prfKeySet = readPrfKeySet(body);
   } catch {
-    return errorResponse('Invalid encrypted passkey key set', 400);
+    return attachRotatedRecoveryCode(errorResponse('Invalid encrypted passkey key set', 400), stepUpResult);
   }
 
   const registrationResponse = normalizeRegistrationResponse(body.deviceResponse);
   if (!registrationResponse) {
-    return errorResponse('Invalid passkey registration response', 400);
+    return attachRotatedRecoveryCode(errorResponse('Invalid passkey registration response', 400), stepUpResult);
   }
 
   const { origins } = getAccountPasskeyRpConfig(request, env);
@@ -785,15 +799,15 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
       requireUserVerification: true,
     });
   } catch {
-    return errorResponse('Passkey registration could not be verified', 400);
+    return attachRotatedRecoveryCode(errorResponse('Passkey registration could not be verified', 400), stepUpResult);
   }
   if (!verification.verified) {
-    return errorResponse('Passkey registration could not be verified', 400);
+    return attachRotatedRecoveryCode(errorResponse('Passkey registration could not be verified', 400), stepUpResult);
   }
 
   const existing = await storage.getAccountPasskeyCredentialByCredentialId(verification.registrationInfo.credential.id);
   if (existing) {
-    return errorResponse('Passkey is already registered', 409);
+    return attachRotatedRecoveryCode(errorResponse('Passkey is already registered', 409), stepUpResult);
   }
 
   const now = new Date().toISOString();
@@ -836,7 +850,7 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
     },
   });
 
-  return jsonResponse(accountPasskeyCredentialToResponse(credential));
+  return attachRotatedRecoveryCode(jsonResponse(accountPasskeyCredentialToResponse(credential)), stepUpResult);
 }
 
 export async function handleUpdateAccountPasskeyEncryption(request: Request, env: Env, userId: string): Promise<Response> {
@@ -900,8 +914,9 @@ export async function handleDeleteAccountPasskeyCredential(request: Request, env
   // Deleting a login passkey while a second factor exists needs proof of
   // that factor, not just the master password.
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body)) {
-    return errorResponse('Two-factor step-up verification failed.', 400);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body, stepUpResult)) {
+    return attachRotatedRecoveryCode(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult);
   }
 
   // Idempotent delete: an already-removed credential is success, not an
@@ -909,7 +924,7 @@ export async function handleDeleteAccountPasskeyCredential(request: Request, env
   // in that case — the delete that removed it already rotated the stamp.
   const existing = await storage.getAccountPasskeyCredentialById(userId, credentialId);
   if (!existing || existing.purpose !== 'login') {
-    return jsonResponse({ success: true });
+    return attachRotatedRecoveryCode(jsonResponse({ success: true }), stepUpResult);
   }
 
   // Removing a login credential revokes existing sessions, aligned with
@@ -936,7 +951,7 @@ export async function handleDeleteAccountPasskeyCredential(request: Request, env
     targetId: credentialId,
     metadata: auditRequestMetadata(request),
   });
-  return jsonResponse({ success: true });
+  return attachRotatedRecoveryCode(jsonResponse({ success: true }), stepUpResult);
 }
 
 export function buildAccountPasskeyTokenUserDecryptionOption(credential: AccountPasskeyCredential, bitkeyWeb: boolean) {

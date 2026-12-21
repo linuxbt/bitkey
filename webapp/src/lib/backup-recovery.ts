@@ -13,6 +13,8 @@ import {
   BACKUP_KEM_PARAMS,
   BACKUP_V4,
   computeHybridKeyId,
+  decryptBackup,
+  decryptRecoveryPrivateKeys,
   exportPublicKey,
   getPublicKey,
   HYBRID_PRIVATE_KEY_ENCODING,
@@ -214,5 +216,35 @@ export async function verifyBackupRecoveryFile(
     }
   } finally {
     plaintext.fill(0);
+  }
+}
+
+/**
+ * Answer a registration proof-of-possession challenge: decrypt the
+ * server-issued container locally with the recovery private key and
+ * return the recovered challenge as hex. The private key is wiped before
+ * returning and never leaves the browser.
+ */
+export async function answerBackupKeyChallenge(
+  recoveryFileJson: string,
+  passphrase: string,
+  containerBase64Url: string
+): Promise<string> {
+  const parsed = parseRecoveryFile(recoveryFileJson);
+  const keys = await decryptRecoveryPrivateKeys(parsed, passphrase);
+  try {
+    const decrypted = await decryptBackup({
+      privateKey: keys.mlkemPrivateKey,
+      ecdhPrivateKey: keys.ecdhPrivateKey,
+      container: base64UrlToBytes(containerBase64Url),
+    });
+    const challenge = decrypted.chunks[0];
+    if (!challenge || challenge.length !== 32) {
+      throw new Error('Invalid proof-of-possession challenge container');
+    }
+    return Array.from(challenge, (b) => b.toString(16).padStart(2, '0')).join('');
+  } finally {
+    keys.mlkemPrivateKey.fill(0);
+    keys.ecdhPrivateKey.fill(0);
   }
 }

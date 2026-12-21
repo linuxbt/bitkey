@@ -5,21 +5,46 @@ import { AuthService } from '../services/auth';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 import { registerMobilePushDevice, unregisterMobilePushDevice } from '../services/push-relay';
 import { StorageService } from '../services/storage';
-import { verifyExistingTwoFactorStepUp } from '../services/two-factor-step-up';
+import {
+  attachRotatedRecoveryCode,
+  verifyExistingTwoFactorStepUp,
+  type TwoFactorStepUpResult,
+} from '../services/two-factor-step-up';
 import { errorResponse, jsonResponse } from '../utils/response';
 import { readAuthRequestDeviceInfo } from '../utils/device';
 import { generateUUID } from '../utils/uuid';
 
 const PERMANENT_TRUST_EXPIRES_AT_MS = Date.UTC(2099, 11, 31, 23, 59, 59);
 
+// Internal header set by the router from the verified access token's `did`
+// claim (client-supplied copies are stripped there). Keep in sync with
+// ACTING_DEVICE_HEADER in src/router.ts. This — never a client-supplied
+// Device-Identifier header — is the acting device trust changes bind to.
+const ACTING_DEVICE_HEADER = 'X-NodeWarden-Acting-Device-Id';
+
+function actingDeviceIdentifier(request: Request): string {
+  return normalizeIdentifier(request.headers.get(ACTING_DEVICE_HEADER));
+}
+
 async function verifyDeviceSecurityChange(
   request: Request,
   env: Env,
   userId: string,
-  requireStepUp = false
+  requireStepUp = false,
+  stepUpResult?: TwoFactorStepUpResult
 ): Promise<Response | string> {
-  const body = await readJsonBody(request);
-  const masterPasswordHash = typeof body?.masterPasswordHash === 'string' ? body.masterPasswordHash.trim() : '';
+  return verifyDeviceSecurityChangeBody(await readJsonBody(request), env, userId, requireStepUp, stepUpResult);
+}
+
+async function verifyDeviceSecurityChangeBody(
+  body: any,
+  env: Env,
+  userId: string,
+  requireStepUp = false,
+  stepUpResult?: TwoFactorStepUpResult
+): Promise<Response | string> {
+  const rawMasterPasswordHash = body?.masterPasswordHash ?? body?.MasterPasswordHash;
+  const masterPasswordHash = typeof rawMasterPasswordHash === 'string' ? rawMasterPasswordHash.trim() : '';
   if (!masterPasswordHash) return errorResponse('masterPasswordHash is required', 400);
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const user = await storage.getUserById(userId);
@@ -32,7 +57,7 @@ async function verifyDeviceSecurityChange(
   // management: with a factor enrolled, the master password alone (e.g.
   // leaked hash + stolen session) must not be enough to mint it. The proof
   // rides in the same body (currentTotpToken / recoveryCode).
-  if (requireStepUp && !await verifyExistingTwoFactorStepUp(env, storage, user, body ?? {})) {
+  if (requireStepUp && !await verifyExistingTwoFactorStepUp(env, storage, user, body ?? {}, stepUpResult)) {
     return errorResponse('Two-factor step-up verification failed.', 400);
   }
   return user.securityStamp;
@@ -119,25 +144,70 @@ function buildProtectedDeviceResponse(device: Device): ProtectedDeviceWireRespon
   return response as ProtectedDeviceWireResponse;
 }
 
-function parseKeysBody(body: any, fallback?: Device): {
+type DeviceTrustKeys = {
   encryptedUserKey?: string | null;
   encryptedPublicKey?: string | null;
   encryptedPrivateKey?: string | null;
-} {
-  return {
-    encryptedUserKey:
-      Object.prototype.hasOwnProperty.call(body || {}, 'encryptedUserKey')
-        ? body?.encryptedUserKey ?? null
-        : fallback?.encryptedUserKey ?? null,
-    encryptedPublicKey:
-      Object.prototype.hasOwnProperty.call(body || {}, 'encryptedPublicKey')
-        ? body?.encryptedPublicKey ?? null
-        : fallback?.encryptedPublicKey ?? null,
-    encryptedPrivateKey:
-      Object.prototype.hasOwnProperty.call(body || {}, 'encryptedPrivateKey')
-        ? body?.encryptedPrivateKey ?? null
-        : fallback?.encryptedPrivateKey ?? null,
-  };
+};
+
+const TRUST_KEY_FIELDS = ['encryptedUserKey', 'encryptedPublicKey', 'encryptedPrivateKey'] as const;
+
+function normalizeTrustKeyValue(value: unknown): string | null {
+  return typeof value === 'string' && value !== '' ? value : null;
+}
+
+function parseKeysBody(body: any, fallback?: Device): DeviceTrustKeys {
+  const parsed: DeviceTrustKeys = {};
+  for (const field of TRUST_KEY_FIELDS) {
+    const pascalField = field[0].toUpperCase() + field.slice(1);
+    if (Object.prototype.hasOwnProperty.call(body || {}, field)) {
+      parsed[field] = normalizeTrustKeyValue(body?.[field]);
+    } else if (Object.prototype.hasOwnProperty.call(body || {}, pascalField)) {
+      parsed[field] = normalizeTrustKeyValue(body?.[pascalField]);
+    } else {
+      parsed[field] = fallback?.[field] ?? null;
+    }
+  }
+  return parsed;
+}
+
+// A trust-material change is any field whose stored value would actually
+// move. Byte-identical re-submission (the idempotent re-register / re-sync
+// official clients do after login) is not a change and stays session-only,
+// so login, sync and autofill are unaffected; minting, replacing or
+// clearing trust material is a security change.
+function trustKeysChanged(existing: Device | null | undefined, next: DeviceTrustKeys, nullKeepsExisting = false): boolean {
+  return TRUST_KEY_FIELDS.some((field) => {
+    const nextValue = normalizeTrustKeyValue(next[field]);
+    if (nullKeepsExisting && nextValue === null) return false;
+    return nextValue !== normalizeTrustKeyValue(existing?.[field]);
+  });
+}
+
+// Gate for trust-material changes: bound to the acting device (the device
+// the access token was issued to) and, at the same water level as permanent
+// trust, fresh master-password proof plus existing-factor step-up. A stolen
+// session alone can therefore neither plant trust material on the acting
+// device nor overwrite another device's. `selfTargets` must each be the
+// acting device; `otherTargets` (update-trust re-wrap for other devices)
+// may differ but still need the password + step-up proof and a session
+// bound to some acting device. Returns an error Response, or null to allow.
+async function gateTrustMaterialChange(
+  request: Request,
+  env: Env,
+  userId: string,
+  body: any,
+  selfTargets: string[],
+  otherTargets: string[] = [],
+  stepUpResult?: TwoFactorStepUpResult
+): Promise<Response | null> {
+  const acting = actingDeviceIdentifier(request);
+  if (!acting || selfTargets.some((target) => target !== acting)) {
+    return errorResponse('Device trust changes must come from the acting device', 403);
+  }
+  void otherTargets;
+  const verification = await verifyDeviceSecurityChangeBody(body, env, userId, true, stepUpResult);
+  return verification instanceof Response ? verification : null;
 }
 
 async function readJsonBody(request: Request): Promise<any> {
@@ -169,9 +239,22 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
   if (!identifier || type == null) return errorResponse('Device identifier and type are required', 400);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  await storage.upsertDevice(userId, identifier, name, type, undefined, parseKeysBody(body));
-
+  const existing = await storage.getDevice(userId, identifier);
+  const keys = parseKeysBody(body);
   const pushToken = String(body.pushToken ?? body.PushToken ?? '').trim();
+  // upsertDevice COALESCEs null key fields (keeps stored material), so only
+  // a non-null differing field moves trust material here.
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (trustKeysChanged(existing, keys, true)) {
+    const denied = await gateTrustMaterialChange(request, env, userId, body, [identifier], [], stepUpResult);
+    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+  } else if (pushToken && pushToken !== String(existing?.pushToken || '') && actingDeviceIdentifier(request) !== identifier) {
+    // A push token may only be (re)pointed by the device it belongs to;
+    // a session must not redirect another device's push delivery.
+    return attachRotatedRecoveryCode(errorResponse('Push token updates must come from the acting device', 403), stepUpResult);
+  }
+  await storage.upsertDevice(userId, identifier, name, type, undefined, keys);
+
   if (pushToken) {
     const device = await storage.getDevice(userId, identifier);
     const pushUuid = device?.pushUuid || generateUUID();
@@ -188,7 +271,7 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
   }
 
   const device = await storage.getDevice(userId, identifier);
-  if (!device) return errorResponse('Device registration failed', 500);
+  if (!device) return attachRotatedRecoveryCode(errorResponse('Device registration failed', 500), stepUpResult);
   await writeAuditEvent(storage, {
     actorUserId: userId,
     action: 'device.register',
@@ -198,7 +281,7 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
     targetId: identifier,
     metadata: auditRequestMetadata(request),
   });
-  return jsonResponse(buildDeviceResponse(device));
+  return attachRotatedRecoveryCode(jsonResponse(buildDeviceResponse(device)), stepUpResult);
 }
 
 // POST /api/devices/lost-trust
@@ -385,12 +468,13 @@ export async function handleTrustDevicePermanently(
 ): Promise<Response> {
   const normalized = String(deviceIdentifier || '').trim();
   if (!normalized) return errorResponse('Invalid device identifier', 400);
-  const verification = await verifyDeviceSecurityChange(request, env, userId, true);
-  if (verification instanceof Response) return verification;
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const verification = await verifyDeviceSecurityChange(request, env, userId, true, stepUpResult);
+  if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const updated = await storage.updateTrustedTwoFactorTokensExpiryByDevice(userId, normalized, PERMANENT_TRUST_EXPIRES_AT_MS, verification);
-  if (!updated) return errorResponse('No active client trust eligible for extension', 409);
+  if (!updated) return attachRotatedRecoveryCode(errorResponse('No active client trust eligible for extension', 409), stepUpResult);
   await writeAuditEvent(storage, {
     actorUserId: userId,
     action: 'device.trust.permanent',
@@ -401,11 +485,11 @@ export async function handleTrustDevicePermanently(
     metadata: { updated, ...auditRequestMetadata(request) },
   });
 
-  return jsonResponse({
+  return attachRotatedRecoveryCode(jsonResponse({
     success: true,
     updated,
     trustedUntil: new Date(PERMANENT_TRUST_EXPIRES_AT_MS).toISOString(),
-  });
+  }), stepUpResult);
 }
 
 // DELETE /api/devices/:deviceIdentifier
@@ -534,13 +618,32 @@ export async function handleUpdateDeviceKeys(
     return errorResponse('Device not found', 404);
   }
 
-  const updated = await storage.updateDeviceKeys(userId, normalized, parseKeysBody(body, device));
+  const keys = parseKeysBody(body, device);
+  const changed = trustKeysChanged(device, keys);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (changed) {
+    const denied = await gateTrustMaterialChange(request, env, userId, body, [normalized], [], stepUpResult);
+    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+  }
+
+  const updated = await storage.updateDeviceKeys(userId, normalized, keys);
   if (!updated) {
-    return errorResponse('Device not found', 404);
+    return attachRotatedRecoveryCode(errorResponse('Device not found', 404), stepUpResult);
+  }
+  if (changed) {
+    await writeAuditEvent(storage, {
+      actorUserId: userId,
+      action: 'device.trust.keys.update',
+      category: 'device',
+      level: 'security',
+      targetType: 'device',
+      targetId: normalized,
+      metadata: auditRequestMetadata(request),
+    });
   }
 
   const nextDevice = await storage.getDevice(userId, normalized);
-  return jsonResponse(buildDeviceResponse(nextDevice || device));
+  return attachRotatedRecoveryCode(jsonResponse(buildDeviceResponse(nextDevice || device)), stepUpResult);
 }
 
 // POST /api/devices/update-trust
@@ -551,35 +654,67 @@ export async function handleUpdateDeviceTrust(
 ): Promise<Response> {
   const body = await readJsonBody(request);
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const currentDeviceIdentifier =
+  // The current device is the acting device from the verified token, never
+  // the client-supplied Device-Identifier header (which a stolen session
+  // could point at any device). A mismatching client header is rejected
+  // rather than silently retargeted.
+  const acting = actingDeviceIdentifier(request);
+  const claimedCurrent =
     normalizeIdentifier(request.headers.get('Device-Identifier')) ||
     normalizeIdentifier(request.headers.get('X-Device-Identifier'));
+  if (body?.currentDevice && claimedCurrent && acting && claimedCurrent !== acting) {
+    return errorResponse('Device trust changes must come from the acting device', 403);
+  }
 
   const updates: Array<{
     deviceIdentifier: string;
-    keys: {
-      encryptedUserKey?: string | null;
-      encryptedPublicKey?: string | null;
-      encryptedPrivateKey?: string | null;
-    };
+    keys: DeviceTrustKeys;
+    changed: boolean;
+    self: boolean;
   }> = [];
 
-  if (currentDeviceIdentifier && body?.currentDevice) {
+  const collect = async (deviceIdentifier: string, source: any, self: boolean) => {
+    const existing = await storage.getDevice(userId, deviceIdentifier);
+    const keys = parseKeysBody(source, existing || undefined);
     updates.push({
-      deviceIdentifier: currentDeviceIdentifier,
-      keys: parseKeysBody(body.currentDevice, await storage.getDevice(userId, currentDeviceIdentifier) || undefined),
+      deviceIdentifier,
+      keys,
+      // Unknown devices have no row to write; they neither count as a
+      // change nor get material planted.
+      changed: !!existing && trustKeysChanged(existing, keys),
+      self,
     });
+  };
+
+  if (body?.currentDevice) {
+    if (acting) {
+      await collect(acting, body.currentDevice, true);
+    } else if (TRUST_KEY_FIELDS.some((field) => normalizeTrustKeyValue(parseKeysBody(body.currentDevice)[field]))) {
+      return errorResponse('Device trust changes must come from the acting device', 403);
+    }
   }
 
   if (Array.isArray(body?.otherDevices)) {
     for (const item of body.otherDevices) {
-      const deviceIdentifier = normalizeIdentifier(item?.deviceId);
+      const deviceIdentifier = normalizeIdentifier(item?.deviceId ?? item?.DeviceId);
       if (!deviceIdentifier) continue;
-      updates.push({
-        deviceIdentifier,
-        keys: parseKeysBody(item, await storage.getDevice(userId, deviceIdentifier) || undefined),
-      });
+      await collect(deviceIdentifier, item, deviceIdentifier === acting);
     }
+  }
+
+  const changedUpdates = updates.filter((update) => update.changed);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (changedUpdates.length) {
+    const denied = await gateTrustMaterialChange(
+      request,
+      env,
+      userId,
+      body,
+      changedUpdates.filter((update) => update.self).map((update) => update.deviceIdentifier),
+      changedUpdates.filter((update) => !update.self).map((update) => update.deviceIdentifier),
+      stepUpResult
+    );
+    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
   }
 
   let updatedCount = 0;
@@ -587,8 +722,22 @@ export async function handleUpdateDeviceTrust(
     const ok = await storage.updateDeviceKeys(userId, update.deviceIdentifier, update.keys);
     if (ok) updatedCount++;
   }
+  if (changedUpdates.length) {
+    await writeAuditEvent(storage, {
+      actorUserId: userId,
+      action: 'device.trust.update',
+      category: 'device',
+      level: 'security',
+      targetType: 'user',
+      targetId: userId,
+      metadata: {
+        changedDevices: changedUpdates.map((update) => update.deviceIdentifier),
+        ...auditRequestMetadata(request),
+      },
+    });
+  }
 
-  return jsonResponse({ success: true, updated: updatedCount });
+  return attachRotatedRecoveryCode(jsonResponse({ success: true, updated: updatedCount }), stepUpResult);
 }
 
 // POST /api/devices/untrust
@@ -644,15 +793,21 @@ export async function handleDeactivateDevice(
   userId: string,
   deviceIdentifier: string
 ): Promise<Response> {
-  void request;
   const normalized = normalizeIdentifier(deviceIdentifier);
   if (!normalized) return errorResponse('Invalid device identifier', 400);
+  // Deactivate deletes the device row, its refresh tokens and its trusted
+  // tokens — exactly what handleDeleteDevice does — so it takes the same
+  // master-password gate (and security-stamp CAS) instead of being a
+  // session-only bypass around it. Clients that omit the proof are
+  // rejected; local logout is unaffected.
+  const verification = await verifyDeviceSecurityChange(request, env, userId);
+  if (verification instanceof Response) return verification;
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const device = await storage.getDevice(userId, normalized);
-  await storage.deleteTrustedTwoFactorTokensByDevice(userId, normalized);
-  await storage.deleteRefreshTokensByDevice(userId, normalized);
-  const deleted = await storage.deleteDevice(userId, normalized);
+  await storage.deleteTrustedTwoFactorTokensByDevice(userId, normalized, verification);
+  await storage.deleteRefreshTokensByDevice(userId, normalized, verification);
+  const deleted = await storage.deleteDevice(userId, normalized, verification);
   if (deleted) {
     await unregisterMobilePushDevice(env, device?.pushUuid);
     notifyUserLogout(env, userId, normalized);
@@ -683,6 +838,10 @@ export async function handleUpdateDeviceToken(
   const body = await readJsonBody(request);
   const pushToken = String(body?.pushToken ?? body?.PushToken ?? '').trim();
   if (!pushToken) return errorResponse('Invalid push token', 400);
+  // Only the device itself may (re)point its push token.
+  if (actingDeviceIdentifier(request) !== normalized) {
+    return errorResponse('Push token updates must come from the acting device', 403);
+  }
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const device = await storage.getDevice(userId, normalized);

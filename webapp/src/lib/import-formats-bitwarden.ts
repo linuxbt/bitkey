@@ -43,7 +43,23 @@ export interface BitwardenCipherInput {
   bankAccount?: Record<string, unknown> | null;
   driversLicense?: Record<string, unknown> | null;
   passport?: Record<string, unknown> | null;
+  attachments?: Array<Record<string, unknown>> | null;
   [key: string]: unknown;
+}
+
+// Attachment metadata in a plain/encrypted JSON export carries no file
+// bytes. Unless the same import also bundles the bytes (Bitwarden ZIP /
+// NodeWarden attachments, subtracted by the caller), these attachments
+// are not imported and must be counted so the summary can warn instead
+// of silently dropping them.
+function countAttachmentMetadata(items: BitwardenCipherInput[]): number {
+  let count = 0;
+  for (const item of items) {
+    if (Array.isArray(item?.attachments)) {
+      count += item.attachments.filter((entry) => entry && typeof entry === 'object').length;
+    }
+  }
+  return count;
 }
 
 export interface BitwardenJsonInput {
@@ -139,7 +155,13 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
     }
   }
 
-  return { ciphers, folders, folderRelationships, skippedCount };
+  return {
+    ciphers,
+    folders,
+    folderRelationships,
+    skippedCount,
+    droppedAttachmentCount: countAttachmentMetadata(itemsRaw),
+  };
 }
 
 export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput): CiphersImportPayload {
@@ -166,5 +188,11 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
     const folderIndex = folderIndexByLegacyId.get(folderId);
     if (folderIndex !== undefined) folderRelationships.push({ key: i, value: folderIndex });
   }
-  return { ciphers, folders, folderRelationships, skippedCount };
+  return {
+    ciphers,
+    folders,
+    folderRelationships,
+    skippedCount,
+    droppedAttachmentCount: countAttachmentMetadata(itemsRaw),
+  };
 }

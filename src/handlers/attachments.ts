@@ -13,7 +13,7 @@ import {
   verifyAttachmentUploadToken,
   verifyFileDownloadToken,
 } from '../utils/jwt';
-import { applyCipherEmbeddedAttachmentMetadata, cipherToResponse } from './ciphers';
+import { applyCipherEmbeddedAttachmentMetadata, cipherToResponse, isValidEncString } from './ciphers';
 import { LIMITS } from '../config/limits';
 import { readActingDeviceIdentifier } from '../utils/device';
 import {
@@ -196,6 +196,15 @@ export async function handleCreateAttachment(
 
   if (!body.fileName || !body.key) {
     return errorResponse('fileName and key are required', 400);
+  }
+  // Attachment metadata is client-encrypted; a plaintext fileName or key
+  // must never reach storage (it was previously stored and only masked
+  // out of cipher responses).
+  if (!isValidEncString(body.fileName)) {
+    return errorResponse('fileName must be an encrypted string', 400);
+  }
+  if (!isValidEncString(body.key)) {
+    return errorResponse('key must be an encrypted string', 400);
   }
 
   const fileSize = body.fileSize || 0;
@@ -386,10 +395,16 @@ export async function handleUpdateAttachmentMetadata(
   if (Object.prototype.hasOwnProperty.call(body, 'fileName')) {
     const fileName = String(body.fileName || '').trim();
     if (!fileName) return errorResponse('fileName is required', 400);
+    if (!isValidEncString(fileName)) {
+      return errorResponse('fileName must be an encrypted string', 400);
+    }
     attachment.fileName = fileName;
   }
   if (Object.prototype.hasOwnProperty.call(body, 'key')) {
     const key = body.key == null ? null : String(body.key || '').trim();
+    if (key && !isValidEncString(key)) {
+      return errorResponse('key must be an encrypted string', 400);
+    }
     attachment.key = key || null;
   }
 

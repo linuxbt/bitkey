@@ -31,7 +31,7 @@ location:'/login',
     broadcastLockSync:(action:string)=>{(state.lockBroadcasts??=[]).push(action)},queryClient:{clear:()=>{state.queryCacheCleared=true}},
     performPasswordLogin:async()=>({kind:'totp',pendingTotp:{passwordHash:'derived-only'}}) };
   for (const name of ['LoginValues','RegisterValues','RecoverValues','UnlockPassword','PasskeyPassword','DisableTotpPassword','TotpCode',
-    'PendingPasskeyPassword','PendingTotp','PendingTotpMode','LoginHintState','DisableTotpOpen','Confirm','Session','Profile','UnlockPreparing',
+    'PendingPasskeyPassword','PendingTotp','PendingTotpMode','LoginHintState','DisableTotpOpen','DisableTotpStepUpCode','Confirm','Session','Profile','UnlockPreparing',
     'LockedSessionRefreshError','Phase','DecryptedFolders','DecryptedCiphers','DecryptedSends','CachedVaultCore','RememberDevice','PendingAuthAction']) {
     const key=name[0].toLowerCase()+name.slice(1);
     context['set'+name]=(value:any)=>{state[key]=typeof value==='function'?value(state[key]):value;if(key==='session')context.sessionRef.current=state[key];};

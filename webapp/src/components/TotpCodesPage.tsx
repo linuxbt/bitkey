@@ -1,16 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { Clipboard, Globe } from 'lucide-preact';
+import { Clipboard, Eye, Globe } from 'lucide-preact';
 import { copyTextToClipboard as copyTextWithFeedback } from '@/lib/clipboard';
 import { calcTotpNow, type TotpCodeResult } from '@/lib/crypto';
 import { t } from '@/lib/i18n';
 import type { Cipher } from '@/lib/types';
 import LoadingState from '@/components/LoadingState';
+import { RepromptDialog, useRepromptGate } from '@/components/RepromptGate';
+import { cipherRequiresReprompt } from '@/lib/reprompt';
 import WebsiteIcon from '@/components/vault/WebsiteIcon';
 import { formatTotp, isCipherVisibleInNormalVault } from '@/components/vault/vault-page-helpers';
 
 interface TotpCodesPageProps {
   ciphers: Cipher[];
   loading: boolean;
+  emailForReprompt: string;
+  onVerifyMasterPassword: (email: string, password: string) => Promise<void>;
   onNotify: (type: 'success' | 'error', text: string) => void;
 }
 
@@ -25,7 +29,10 @@ function TotpListIcon({ cipher }: { cipher: Cipher }) {
 interface TotpRowProps {
   cipher: Cipher;
   live: TotpCodeResult | null;
-  onCopy: (value: string) => void;
+  /** False while a master-password reprompt for this cipher is outstanding. */
+  repromptSatisfied: boolean;
+  onCopy: (cipher: Cipher) => void;
+  onUnlock: (cipher: Cipher) => void;
 }
 
 function TotpRow(props: TotpRowProps) {
@@ -46,7 +53,7 @@ function TotpRow(props: TotpRowProps) {
         </div>
       </div>
       <div className="totp-code-main">
-        <strong>{props.live ? formatTotp(props.live.code) : t('txt_text_3')}</strong>
+        <strong>{!props.repromptSatisfied ? '••• •••' : props.live ? formatTotp(props.live.code) : t('txt_text_3')}</strong>
         <div
           className="totp-timer"
           title={t('txt_refresh_in_seconds_s', { seconds: props.live ? props.live.remain : 0 })}
@@ -70,9 +77,15 @@ function TotpRow(props: TotpRowProps) {
           </svg>
           <span className="totp-timer-value">{props.live ? props.live.remain : 0}</span>
         </div>
-        <button type="button" className="btn btn-secondary small totp-copy-btn" onClick={() => props.onCopy(props.live?.code || '')} aria-label={t('txt_copy')}>
-          <Clipboard size={14} className="btn-icon" />
-        </button>
+        {props.repromptSatisfied ? (
+          <button type="button" className="btn btn-secondary small totp-copy-btn" onClick={() => props.onCopy(props.cipher)} aria-label={t('txt_copy')}>
+            <Clipboard size={14} className="btn-icon" />
+          </button>
+        ) : (
+          <button type="button" className="btn btn-secondary small totp-copy-btn" onClick={() => props.onUnlock(props.cipher)} aria-label={t('txt_unlock_details')} title={t('txt_master_password_reprompt_2')}>
+            <Eye size={14} className="btn-icon" />
+          </button>
+        )}
       </div>
     </div>
   );
@@ -82,9 +95,26 @@ export default function TotpCodesPage(props: TotpCodesPageProps) {
   const [totpCodes, setTotpCodes] = useState<Record<string, TotpCodeResult | null>>({});
   const [columnCount, setColumnCount] = useState(1);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const reprompt = useRepromptGate({
+    emailForReprompt: props.emailForReprompt,
+    onVerifyMasterPassword: props.onVerifyMasterPassword,
+    onNotify: props.onNotify,
+  });
 
-  async function copyToClipboard(value: string): Promise<void> {
-    await copyTextWithFeedback(value, { successMessage: t('txt_code_copied') });
+  async function doCopyCode(cipher: Cipher): Promise<void> {
+    // Right after approval the refresh effect may not have run yet, so
+    // fall back to computing the current code directly.
+    const code = totpCodes[cipher.id]?.code
+      || (await calcTotpNow(cipher.login?.decTotp || '').catch(() => null))?.code
+      || '';
+    if (code) await copyTextWithFeedback(code, { successMessage: t('txt_code_copied') });
+  }
+
+  function copyCode(cipher: Cipher): void {
+    // Copy is gated exactly like display: an unapproved reprompt cipher
+    // prompts first and only copies after successful verification.
+    if (!reprompt.ensureReprompt(cipher, () => void doCopyCode(cipher))) return;
+    void doCopyCode(cipher);
   }
 
   const nameCollator = useMemo(
@@ -104,8 +134,14 @@ export default function TotpCodesPage(props: TotpCodesPageProps) {
     [props.ciphers, nameCollator]
   );
 
+  const approvedCipherIds = reprompt.approvedCipherIds;
   useEffect(() => {
-    if (!totpItems.length) {
+    // Codes for reprompt ciphers are not even computed before approval,
+    // so no live code sits in state/DOM behind the mask.
+    const visibleItems = totpItems.filter(
+      (cipher) => !cipherRequiresReprompt(cipher) || approvedCipherIds.has(cipher.id)
+    );
+    if (!visibleItems.length) {
       setTotpCodes({});
       return;
     }
@@ -116,9 +152,9 @@ export default function TotpCodesPage(props: TotpCodesPageProps) {
     const refreshCodes = async () => {
       const runId = ++activeRun;
       const nextCodes: Record<string, TotpCodeResult | null> = {};
-      for (let start = 0; start < totpItems.length; start += TOTP_REFRESH_BATCH_SIZE) {
+      for (let start = 0; start < visibleItems.length; start += TOTP_REFRESH_BATCH_SIZE) {
         if (stopped || runId !== activeRun) return;
-        const batch = totpItems.slice(start, start + TOTP_REFRESH_BATCH_SIZE);
+        const batch = visibleItems.slice(start, start + TOTP_REFRESH_BATCH_SIZE);
         const entries = await Promise.all(
           batch.map(async (cipher) => {
             try {
@@ -130,7 +166,7 @@ export default function TotpCodesPage(props: TotpCodesPageProps) {
           })
         );
         for (const [id, code] of entries) nextCodes[id] = code;
-        if (start + TOTP_REFRESH_BATCH_SIZE < totpItems.length) {
+        if (start + TOTP_REFRESH_BATCH_SIZE < visibleItems.length) {
           await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
         }
       }
@@ -167,7 +203,7 @@ export default function TotpCodesPage(props: TotpCodesPageProps) {
       stopped = true;
       window.clearInterval(timer);
     };
-  }, [totpItems]);
+  }, [totpItems, approvedCipherIds]);
 
   useEffect(() => {
     const element = listRef.current;
@@ -208,11 +244,14 @@ export default function TotpCodesPage(props: TotpCodesPageProps) {
               key={cipher.id}
               cipher={cipher}
               live={totpCodes[cipher.id] || null}
-              onCopy={(value) => void copyToClipboard(value)}
+              repromptSatisfied={reprompt.isSatisfied(cipher)}
+              onCopy={copyCode}
+              onUnlock={(target) => reprompt.ensureReprompt(target)}
             />
           ))}
         </div>
       </div>
+      <RepromptDialog {...reprompt.repromptDialogProps} />
     </div>
   );
 }

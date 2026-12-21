@@ -1,4 +1,4 @@
-﻿import { useState } from 'preact/hooks';
+﻿import { useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { strFromU8, unzipSync, type UnzipFileInfo } from 'fflate';
 import { BlobReader, ZipReader, configure as configureZipJs } from '@zip.js/zip.js';
@@ -37,12 +37,12 @@ export interface ImportAttachmentFile {
 interface ImportPageProps {
   onImport: (
     payload: CiphersImportPayload,
-    options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null },
+    options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null; idempotencyKey?: string },
     attachments?: ImportAttachmentFile[]
   ) => Promise<ImportResultSummary>;
   onImportEncryptedRaw: (
     payload: CiphersImportPayload,
-    options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null },
+    options: { folderMode: 'original' | 'none' | 'target'; targetFolderId: string | null; idempotencyKey?: string },
     attachments?: ImportAttachmentFile[]
   ) => Promise<ImportResultSummary>;
   accountKeys?: { encB64: string; macB64: string } | null;
@@ -59,6 +59,9 @@ export interface ImportResultSummary {
   attachmentCount: number;
   importedAttachmentCount: number;
   failedAttachments: Array<{ fileName: string; reason: string }>;
+  // Attachments present in the source that this format cannot carry;
+  // warned in the summary so they are migrated manually.
+  droppedAttachmentCount: number;
 }
 
 interface BitwardenPasswordProtectedInput extends BitwardenJsonInput {
@@ -200,7 +203,10 @@ function isImportTextZipCandidate(source: ImportSourceId, name: string): boolean
   return lower.endsWith('/protonpass.json') || lower === 'protonpass.json' || lower.endsWith('/export.json') || lower === 'export.json' || lower.endsWith('.json');
 }
 
-function createImportTextZipFilter(source: ImportSourceId): (file: UnzipFileInfo) => boolean {
+function createImportTextZipFilter(
+  source: ImportSourceId,
+  onDroppedAttachmentEntry?: () => void
+): (file: UnzipFileInfo) => boolean {
   let entryCount = 0;
   let totalTextBytes = 0;
   return (entry: UnzipFileInfo): boolean => {
@@ -210,7 +216,16 @@ function createImportTextZipFilter(source: ImportSourceId): (file: UnzipFileInfo
     }
     const name = zipEntryName(entry.name);
     assertSafeZipEntryName(name);
-    if (!isImportTextZipCandidate(source, name)) return false;
+    if (!isImportTextZipCandidate(source, name)) {
+      // 1Password/ProtonPass bundles keep attachment bytes under files/
+      // (or attachments/); this importer only reads the text payload, so
+      // count those entries for the dropped-attachment warning instead
+      // of silently discarding them.
+      if (/(^|\/)(files|attachments)\//i.test(name) && !name.endsWith('/')) {
+        onDroppedAttachmentEntry?.();
+      }
+      return false;
+    }
 
     const originalSize = Number(entry.originalSize);
     if (!Number.isFinite(originalSize) || originalSize < 0) {
@@ -225,9 +240,12 @@ function createImportTextZipFilter(source: ImportSourceId): (file: UnzipFileInfo
   };
 }
 
-function readZipText(bytes: Uint8Array, source: ImportSourceId): string {
+function readZipText(bytes: Uint8Array, source: ImportSourceId): { text: string; droppedAttachmentCount: number } {
   assertImportZipSize(bytes.byteLength);
-  const unzippedRaw = unzipSync(bytes, { filter: createImportTextZipFilter(source) });
+  let droppedAttachmentCount = 0;
+  const unzippedRaw = unzipSync(bytes, {
+    filter: createImportTextZipFilter(source, () => { droppedAttachmentCount += 1; }),
+  });
   const unzipped: Record<string, Uint8Array> = {};
   for (const [rawName, entryBytes] of Object.entries(unzippedRaw)) {
     const name = zipEntryName(rawName);
@@ -241,24 +259,27 @@ function readZipText(bytes: Uint8Array, source: ImportSourceId): string {
   const preferred = source === 'onepassword_1pux' ? ['export.data', 'export.json'] : ['protonpass.json', 'export.json'];
   for (const p of preferred) {
     const hit = fileNames.find((n) => n.toLowerCase().endsWith(p.toLowerCase()));
-    if (hit) return strFromU8(unzipped[hit]);
+    if (hit) return { text: strFromU8(unzipped[hit]), droppedAttachmentCount };
   }
 
   const firstJson = fileNames.find((n) => n.toLowerCase().endsWith('.json') || n.toLowerCase().endsWith('.data'));
-  if (firstJson) return strFromU8(unzipped[firstJson]);
+  if (firstJson) return { text: strFromU8(unzipped[firstJson]), droppedAttachmentCount };
   throw new Error(t('txt_import_no_json_found_in_zip'));
 }
 
-async function readImportText(file: File, source: ImportSourceId): Promise<string> {
+async function readImportText(
+  file: File,
+  source: ImportSourceId
+): Promise<{ text: string; droppedAttachmentCount: number }> {
   if (source !== 'onepassword_1pux' && source !== 'protonpass_json') {
     assertImportTextFileSize(file.size);
-    return file.text();
+    return { text: await file.text(), droppedAttachmentCount: 0 };
   }
   assertImportZipSize(file.size);
   const bytes = new Uint8Array(await file.arrayBuffer());
   if (isZipPayload(bytes)) return readZipText(bytes, source);
   assertImportTextFileSize(bytes.byteLength);
-  return new TextDecoder().decode(bytes);
+  return { text: new TextDecoder().decode(bytes), droppedAttachmentCount: 0 };
 }
 
 interface PendingPasswordImportContext {
@@ -449,6 +470,22 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
   const [exportAuthDialogOpen, setExportAuthDialogOpen] = useState(false);
   const [exportAuthPassword, setExportAuthPassword] = useState('');
   const [importSummary, setImportSummary] = useState<ImportResultSummary | null>(null);
+  // One idempotency key per selected file + source + folder options.
+  // Retrying the same import after a failure reuses the key so the
+  // server deduplicates rows that already committed; selecting the file
+  // again (a new File object) mints a fresh key, so an intentional
+  // re-import still creates a new copy.
+  const importAttemptRef = useRef<{ file: File; scope: string; key: string } | null>(null);
+  function currentImportIdempotencyKey(): string {
+    const scope = `${source}|${folderMode}|${folderMode === 'target' ? targetFolderId : ''}`;
+    const current = importAttemptRef.current;
+    if (file && current && current.file === file && current.scope === scope) return current.key;
+    const key = typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `import-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+    if (file) importAttemptRef.current = { file, scope, key };
+    return key;
+  }
 
   useDialogLifecycle(!!importSummary, importSummary ? () => setImportSummary(null) : null);
   const commonSourceSet = new Set<ImportSourceId>(COMMON_IMPORT_SOURCE_IDS);
@@ -476,24 +513,36 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       }
       const encryptedPayload = normalizeBitwardenEncryptedAccountImport(accountEncrypted);
       encryptedPayload.skippedCount = (encryptedPayload.skippedCount || 0) + extraSkippedCount;
+      // Attachment metadata only counts as dropped when the bytes are
+      // not bundled with this import (ZIP / NodeWarden attachments).
+      encryptedPayload.droppedAttachmentCount = Math.max(
+        0,
+        (encryptedPayload.droppedAttachmentCount || 0) - attachments.length
+      );
       assertImportPayloadNotEmpty(encryptedPayload);
       return onImportEncryptedRaw(
         encryptedPayload,
         {
           folderMode,
           targetFolderId: folderMode === 'target' ? targetFolderId || null : null,
+          idempotencyKey: currentImportIdempotencyKey(),
         },
         attachments
       );
     }
     const payload = normalizeBitwardenImport(parsed);
     payload.skippedCount = (payload.skippedCount || 0) + extraSkippedCount;
+    payload.droppedAttachmentCount = Math.max(
+      0,
+      (payload.droppedAttachmentCount || 0) - attachments.length
+    );
     assertImportPayloadNotEmpty(payload);
     return onImport(
       payload,
       {
         folderMode,
         targetFolderId: folderMode === 'target' ? targetFolderId || null : null,
+        idempotencyKey: currentImportIdempotencyKey(),
       },
       attachments
     );
@@ -573,7 +622,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         }
       }
 
-      const text = await readImportText(file, source);
+      const { text, droppedAttachmentCount: zipDroppedAttachmentCount } = await readImportText(file, source);
       if (source === 'bitwarden_json' || source === 'nodewarden_json') {
         let parsed: unknown;
         try {
@@ -598,12 +647,21 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         setImportSummary(summary);
       } else {
         const payload = parseImportPayloadBySource(source, text);
+        // Attachment bytes inside a 1pux/ProtonPass zip bundle are
+        // counted on top of the references found in the text payload;
+        // take the larger count so one attachment is not double-counted
+        // when both its reference and its file entry are present.
+        payload.droppedAttachmentCount = Math.max(
+          payload.droppedAttachmentCount || 0,
+          zipDroppedAttachmentCount
+        );
         assertImportPayloadNotEmpty(payload);
         const summary = await onImport(
           payload,
           {
             folderMode,
             targetFolderId: folderMode === 'target' ? targetFolderId || null : null,
+            idempotencyKey: currentImportIdempotencyKey(),
           },
           []
         );
@@ -989,7 +1047,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             setImportSummary(null);
           }}
         >
-          <section className="dialog-card import-summary-dialog" role="dialog" aria-modal="true" aria-label={importSummary.skippedCount > 0 ? t('txt_import_completed_with_warnings') : t('txt_import_success')}>
+          <section className="dialog-card import-summary-dialog" role="dialog" aria-modal="true" aria-label={importSummary.skippedCount > 0 || importSummary.droppedAttachmentCount > 0 ? t('txt_import_completed_with_warnings') : t('txt_import_success')}>
             <button
               type="button"
               className="import-summary-close"
@@ -998,11 +1056,16 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             >
               X
             </button>
-            <h3 className="dialog-title">{importSummary.skippedCount > 0 ? t('txt_import_completed_with_warnings') : t('txt_import_success')}</h3>
+            <h3 className="dialog-title">{importSummary.skippedCount > 0 || importSummary.droppedAttachmentCount > 0 ? t('txt_import_completed_with_warnings') : t('txt_import_success')}</h3>
             <div className="dialog-message">{t('txt_import_success_number_of_items', { count: importSummary.totalItems })}</div>
             {importSummary.skippedCount > 0 && (
               <div className="dialog-message import-summary-warning" role="alert">
                 {t('txt_import_skipped_warning', { count: String(importSummary.skippedCount) })}
+              </div>
+            )}
+            {importSummary.droppedAttachmentCount > 0 && (
+              <div className="dialog-message import-summary-warning" role="alert">
+                {t('txt_import_dropped_attachments_warning', { count: String(importSummary.droppedAttachmentCount) })}
               </div>
             )}
             {importSummary.attachmentCount > 0 && (

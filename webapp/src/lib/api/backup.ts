@@ -19,6 +19,8 @@ import {
 import { readResponseBytesWithProgress } from '../download';
 import type { TwoFactorStepUpProof } from './auth';
 import { toBufferSource } from '../crypto';
+import { unzipSync } from 'fflate';
+import { answerBackupKeyChallenge } from '../backup-recovery';
 
 export type {
   BackupDestinationConfig,
@@ -53,6 +55,50 @@ export interface BackupFileIntegrityCheckResult {
   expectedPrefix: string | null;
   actualPrefix: string;
   matches: boolean;
+  /** Signed archive export time shown in the restore confirmation. */
+  exportedAt?: string | null;
+  signedExportedAt?: string | null;
+  manifestExportedAt?: string | null;
+  exportedAtAgeDays?: number | null;
+  /** Old/missing/invalid/future export time: explicit rollback warning. */
+  exportedAtStale?: boolean;
+}
+
+// --- Cross-call hand-off state -------------------------------------------
+// BackupCenterPage props (wired in App.tsx) carry no slot for the restore
+// confirmation timestamp or the recovery-key PoP material, so those
+// values pass through this module instead. (A rotated recovery code is
+// captured and surfaced centrally by authedFetch.) Each
+// value is bound to its target (file name / remote path / public key) and
+// consumed exactly once by the matching API call.
+
+let pendingRestoreConfirmation: { target: string; exportedAt: string } | null = null;
+
+/** Record the exportedAt the admin confirmed for this file/path. */
+export function setPendingRestoreConfirmation(target: string, exportedAt: string): void {
+  pendingRestoreConfirmation = { target, exportedAt };
+}
+
+function takePendingRestoreConfirmation(target: string): string | null {
+  if (!pendingRestoreConfirmation || pendingRestoreConfirmation.target !== target) return null;
+  const { exportedAt } = pendingRestoreConfirmation;
+  pendingRestoreConfirmation = null;
+  return exportedAt;
+}
+
+let pendingRecoveryKeyPop: {
+  publicKeyJson: string;
+  recoveryFileJson: string;
+  passphrase: string;
+} | null = null;
+
+/** Hand the just-generated recovery material to the registration call. */
+export function setPendingRecoveryKeyPop(material: {
+  publicKeyJson: string;
+  recoveryFileJson: string;
+  passphrase: string;
+}): void {
+  pendingRecoveryKeyPop = material;
 }
 
 export interface RemoteBackupIntegrityResponse {
@@ -211,10 +257,43 @@ export async function registerBackupPublicKey(
   userVerificationToken?: string,
   stepUp: TwoFactorStepUpProof = {}
 ): Promise<BackupPublicKeyResponse> {
+  // Proof of possession is mandatory server-side: fetch a challenge
+  // encrypted to the candidate key and answer it by decrypting locally
+  // with the recovery private key. The private key and passphrase never
+  // leave the browser.
+  const pop = pendingRecoveryKeyPop;
+  pendingRecoveryKeyPop = null;
+  if (!pop || pop.publicKeyJson !== publicKeyJson) {
+    throw new Error(
+      'Recovery-key proof of possession is required: generate the key in the ' +
+      'recovery key panel and re-enter its passphrase to register it.'
+    );
+  }
+  const challengeResp = await authedFetch('/api/admin/backup/public-key/challenge', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ publicKeyJson, masterPasswordHash }),
+  });
+  if (!challengeResp.ok) {
+    throw new Error(await parseErrorMessage(challengeResp, 'Backup public key challenge failed'));
+  }
+  const challenge = await parseJson<{ challengeId?: string; container?: string }>(challengeResp);
+  if (!challenge?.challengeId || !challenge?.container) {
+    throw new Error('Invalid backup public key challenge response');
+  }
+  const popResponse = await answerBackupKeyChallenge(
+    pop.recoveryFileJson, pop.passphrase, challenge.container);
   const resp = await authedFetch('/api/admin/backup/public-key', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ publicKeyJson, masterPasswordHash, userVerificationToken, ...stepUp }),
+    body: JSON.stringify({
+      publicKeyJson,
+      masterPasswordHash,
+      userVerificationToken,
+      popChallengeId: challenge.challengeId,
+      popResponse,
+      ...stepUp,
+    }),
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Backup public key registration failed'));
   const body = await parseJson<BackupPublicKeyResponse>(resp);
@@ -272,6 +351,37 @@ export interface BackupTrustedSignerKey {
   keyId: string;
   publicKey: string;
   createdAt: string;
+}
+
+export interface BackupSignerResetResponse {
+  object: 'backup-signer-key';
+  keyId: string;
+  publicKey: string;
+  alg?: string;
+  previousKeyId: string | null;
+  previousPublicKey: string | null;
+  pinnedPreviousSigner: boolean;
+}
+
+/**
+ * Reset the Worker-held signer key after a sealing-secret rotation
+ * (master password + step-up). Optionally pin the previous signer so
+ * archives it signed still restore.
+ */
+export async function resetBackupSignerKey(
+  authedFetch: AuthedFetch,
+  verification: BackupUserVerificationPayload = {},
+  pinPreviousSigner: boolean = false
+): Promise<BackupSignerResetResponse> {
+  const resp = await authedFetch('/api/admin/backup/signer-key/reset', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...verification, pinPreviousSigner }),
+  });
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Backup signer key reset failed'));
+  const body = await parseJson<BackupSignerResetResponse>(resp);
+  if (!body || body.object !== 'backup-signer-key') throw new Error('Invalid backup signer key response');
+  return body;
 }
 
 export async function listTrustedBackupSignerKeys(
@@ -377,15 +487,60 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
   return Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+const BACKUP_EXPORTED_AT_STALE_DAYS = 7;
+
+function readLocalArchiveExportedAt(bytes: Uint8Array): {
+  signedExportedAt: string | null;
+  manifestExportedAt: string | null;
+} {
+  let signedExportedAt: string | null = null;
+  let manifestExportedAt: string | null = null;
+  try {
+    const files = unzipSync(bytes, {
+      filter: (file) => (file.name === 'manifest.json' || file.name === 'signature.json')
+        && Number(file.originalSize) <= 1024 * 1024,
+    });
+    const decoder = new TextDecoder();
+    if (files['manifest.json']) {
+      const manifest = JSON.parse(decoder.decode(files['manifest.json'])) as { exportedAt?: unknown };
+      if (typeof manifest?.exportedAt === 'string' && manifest.exportedAt.trim()) {
+        manifestExportedAt = manifest.exportedAt.trim();
+      }
+    }
+    if (files['signature.json']) {
+      const signature = JSON.parse(decoder.decode(files['signature.json'])) as {
+        signedFields?: { exportedAt?: unknown };
+      };
+      const value = signature?.signedFields?.exportedAt;
+      if (typeof value === 'string' && value.trim()) signedExportedAt = value.trim();
+    }
+  } catch {
+    // Unreadable archive: exportedAt stays null and stale, never guessed.
+  }
+  return { signedExportedAt, manifestExportedAt };
+}
+
 export async function verifyBackupFileIntegrity(bytes: Uint8Array, fileName: string): Promise<BackupFileIntegrityCheckResult> {
   const expectedPrefix = extractBackupFileChecksumPrefix(fileName);
   const actualHash = await sha256Hex(bytes);
   const actualPrefix = actualHash.slice(0, BACKUP_FILE_HASH_PREFIX_LENGTH);
+  const { signedExportedAt, manifestExportedAt } = readLocalArchiveExportedAt(bytes);
+  const exportedAt = signedExportedAt || manifestExportedAt;
+  const parsed = exportedAt ? Date.parse(exportedAt) : Number.NaN;
+  const ageMs = Number.isFinite(parsed) ? Date.now() - parsed : null;
+  const exportedAtAgeDays = ageMs === null ? null : Math.floor(ageMs / (24 * 60 * 60 * 1000));
   return {
     hasChecksumPrefix: !!expectedPrefix,
     expectedPrefix,
     actualPrefix,
     matches: !expectedPrefix || expectedPrefix === actualPrefix,
+    exportedAt,
+    signedExportedAt,
+    manifestExportedAt,
+    exportedAtAgeDays,
+    exportedAtStale: ageMs === null
+      || (exportedAtAgeDays ?? 0) > BACKUP_EXPORTED_AT_STALE_DAYS
+      || ageMs < -24 * 60 * 60 * 1000,
   };
 }
 
@@ -430,10 +585,14 @@ export async function restoreRemoteBackup(
   allowChecksumMismatch: boolean = false,
   stepUp: TwoFactorStepUpProof = {}
 ): Promise<AdminBackupImportResponse> {
+  const confirmedExportedAt = takePendingRestoreConfirmation(path);
   const resp = await authedFetch('/api/admin/backup/remote/restore', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ destinationId, path, replaceExisting, allowChecksumMismatch, masterPasswordHash, ...stepUp }),
+    body: JSON.stringify({
+      destinationId, path, replaceExisting, allowChecksumMismatch,
+      confirmedExportedAt, masterPasswordHash, ...stepUp,
+    }),
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_remote_restore_failed')));
   const body = await parseJson<AdminBackupImportResponse>(resp);
@@ -456,6 +615,10 @@ export async function importAdminBackup(
   }
   if (allowChecksumMismatch) {
     formData.set('allowChecksumMismatch', '1');
+  }
+  const confirmedExportedAt = takePendingRestoreConfirmation(file.name || '');
+  if (confirmedExportedAt) {
+    formData.set('confirmedExportedAt', confirmedExportedAt);
   }
 
   // Verification proof rides in headers, not the multipart form, so the

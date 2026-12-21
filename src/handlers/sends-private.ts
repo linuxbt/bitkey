@@ -29,6 +29,8 @@ import {
   parseSendAuthType,
   parseSendType,
   parseStoredSendData,
+  purgeExpiredSend,
+  purgeExpiredSendsForUser,
   sanitizeSendData,
   sendToResponse,
   setSendPassword,
@@ -140,6 +142,7 @@ async function processSendFileUpload(
 
 export async function handleGetSends(request: Request, env: Env, userId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  await purgeExpiredSendsForUser(env, storage, userId, request);
   const url = new URL(request.url);
   const pagination = parsePagination(url);
 
@@ -163,11 +166,10 @@ export async function handleGetSends(request: Request, env: Env, userId: string)
 }
 
 export async function handleGetSend(request: Request, env: Env, userId: string, sendId: string): Promise<Response> {
-  void request;
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, userId);
 
-  if (!send || send.userId !== userId) {
+  if (!send || send.userId !== userId || await purgeExpiredSend(env, storage, send, request)) {
     return errorResponse('Send not found', 404);
   }
 
@@ -529,7 +531,9 @@ export async function handlePublicUploadSendFile(
 export async function handleUpdateSend(request: Request, env: Env, userId: string, sendId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, userId);
-  if (!send || send.userId !== userId) {
+  // Past its deletion date the Send is purged, not editable: pushing the
+  // date out again must not resurrect it.
+  if (!send || send.userId !== userId || await purgeExpiredSend(env, storage, send, request)) {
     return errorResponse('Send not found', 404);
   }
   const expectedUpdatedAt = send.updatedAt;
@@ -689,15 +693,12 @@ export async function handleDeleteSend(request: Request, env: Env, userId: strin
     return errorResponse('Send not found', 404);
   }
 
-  if (send.type === SendType.File) {
-    const data = parseStoredSendData(send);
-    const fileId = typeof data.id === 'string' ? data.id : null;
-    if (fileId) {
-      await deleteBlobObject(env, getSendFileObjectKey(send.id, fileId));
-    }
-  }
-
+  const fileData = send.type === SendType.File ? parseStoredSendData(send) : null;
+  const fileId = fileData && typeof fileData.id === 'string' ? fileData.id : null;
   await storage.deleteSend(sendId, userId);
+  if (fileId) {
+    await deleteBlobObject(env, getSendFileObjectKey(send.id, fileId));
+  }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifySendDeleteForRequest(request, env, sendId, userId, revisionDate);
@@ -724,16 +725,16 @@ export async function handleBulkDeleteSends(request: Request, env: Env, userId: 
   }
 
   const sends = await storage.getSendsByIds(body.ids, userId);
-  for (const send of sends) {
-    if (send.type !== SendType.File) continue;
+  const blobKeys = sends.flatMap((send) => {
+    if (send.type !== SendType.File) return [];
     const data = parseStoredSendData(send);
-    const fileId = typeof data.id === 'string' ? data.id : null;
-    if (fileId) {
-      await deleteBlobObject(env, getSendFileObjectKey(send.id, fileId));
-    }
-  }
+    return typeof data.id === 'string' ? [getSendFileObjectKey(send.id, data.id)] : [];
+  });
 
   const revisionDate = await storage.bulkDeleteSends(body.ids, userId);
+  for (const blobKey of blobKeys) {
+    await deleteBlobObject(env, blobKey);
+  }
   if (revisionDate) {
     notifyVaultSyncForRequest(request, env, userId, revisionDate);
     for (const send of sends) {
@@ -751,7 +752,7 @@ export async function handleBulkDeleteSends(request: Request, env: Env, userId: 
 export async function handleRemoveSendPassword(request: Request, env: Env, userId: string, sendId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, userId);
-  if (!send || send.userId !== userId) {
+  if (!send || send.userId !== userId || await purgeExpiredSend(env, storage, send, request)) {
     return errorResponse('Send not found', 404);
   }
 
@@ -775,7 +776,7 @@ export async function handleRemoveSendPassword(request: Request, env: Env, userI
 export async function handleRemoveSendAuth(request: Request, env: Env, userId: string, sendId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, userId);
-  if (!send || send.userId !== userId) {
+  if (!send || send.userId !== userId || await purgeExpiredSend(env, storage, send, request)) {
     return errorResponse('Send not found', 404);
   }
 

@@ -10,6 +10,7 @@ import {
   type BackupDestinationType,
   type BackupPublicKeyResponse,
   type RemoteBackupBrowserResponse,
+  setPendingRestoreConfirmation,
   verifyBackupFileIntegrity,
 } from '@/lib/api/backup';
 import {
@@ -160,6 +161,18 @@ function buildIntegrityWarningMessage(entry: PendingRestoreIntegrity): string {
   });
 }
 
+function buildExportedAtMessage(result: BackupFileIntegrityCheckResult | null | undefined): string {
+  if (!result) return '';
+  if (!result.exportedAt) return t('txt_backup_restore_exported_at_unknown');
+  if (result.exportedAtStale) {
+    return t('txt_backup_restore_exported_at_stale', {
+      exportedAt: result.exportedAt,
+      days: String(result.exportedAtAgeDays ?? '?'),
+    });
+  }
+  return t('txt_backup_restore_exported_at', { exportedAt: result.exportedAt });
+}
+
 function getBackupProgressPhases(
   operation: BackupProgressOperation,
   source: 'local' | 'remote' | null,
@@ -216,6 +229,14 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
   const [backupPasswordError, setBackupPasswordError] = useState('');
   const [backupPasswordSubmitting, setBackupPasswordSubmitting] = useState(false);
   const [pendingRestoreIntegrity, setPendingRestoreIntegrity] = useState<PendingRestoreIntegrity | null>(null);
+  const [pendingLocalIntegrity, setPendingLocalIntegrity] = useState<BackupFileIntegrityCheckResult | null>(null);
+  const [pendingExportedAtConfirm, setPendingExportedAtConfirm] = useState<{
+    path: string;
+    replaceExisting: boolean;
+    allowChecksumMismatch: boolean;
+    integrity: BackupFileIntegrityCheckResult;
+  } | null>(null);
+  const confirmedExportedAtRef = useRef<{ path: string; exportedAt: string } | null>(null);
   const [pendingRemoteRestorePath, setPendingRemoteRestorePath] = useState('');
   const [pendingRemoteDeletePath, setPendingRemoteDeletePath] = useState('');
   const [savedSettings, setSavedSettings] = useState<AdminBackupSettings | null>(null);
@@ -484,6 +505,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
 
   function resetSelectedFile() {
     setSelectedFile(null);
+    setPendingLocalIntegrity(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
   }
 
@@ -670,6 +692,11 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
         source: 'local',
         delayMs: replaceExisting ? 480 : 1400,
       });
+      // The confirmation dialog already showed this exportedAt; echo it
+      // to the server, which refuses a missing/mismatched confirmation.
+      if (integrity.exportedAt) {
+        setPendingRestoreConfirmation(selectedFile.name, integrity.exportedAt);
+      }
       const result = allowChecksumMismatch
         ? await props.onImportAllowingChecksumMismatch(masterPassword, selectedFile, replaceExisting, stepUpCode)
         : await props.onImport(masterPassword, selectedFile, replaceExisting, stepUpCode);
@@ -830,6 +857,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
 
     try {
       const integrity = await inspectLocalBackupFile(nextFile);
+      setPendingLocalIntegrity(integrity);
       if (!integrity.matches) {
         setPendingRestoreIntegrity({
           source: 'local',
@@ -902,6 +930,24 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
         );
         setConfirmIntegrityWarningOpen(true);
         return true;
+      }
+      // Replay guard: show the archive exportedAt (with a stale-archive
+      // warning) and require explicit confirmation before restoring.
+      // The server re-checks the confirmed timestamp against the archive.
+      const confirmed = confirmedExportedAtRef.current;
+      if (!confirmed || confirmed.path !== path
+        || confirmed.exportedAt !== (integrity.result.exportedAt || '')) {
+        setPendingExportedAtConfirm({
+          path,
+          replaceExisting,
+          allowChecksumMismatch,
+          integrity: integrity.result,
+        });
+        return true;
+      }
+      confirmedExportedAtRef.current = null;
+      if (integrity.result.exportedAt) {
+        setPendingRestoreConfirmation(path, integrity.result.exportedAt);
       }
       startRestoreProgress('backup-restore', path.split('/').pop() || path, {
         source: 'remote',
@@ -1180,7 +1226,9 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
       <ConfirmDialog
         open={confirmLocalRestoreOpen}
         title={t('txt_backup_import')}
-        message={selectedFile ? t('txt_backup_selected_file_name', { name: selectedFile.name }) : t('txt_backup_restore_note')}
+        message={selectedFile
+          ? `${t('txt_backup_selected_file_name', { name: selectedFile.name })} ${buildExportedAtMessage(pendingLocalIntegrity)}`
+          : t('txt_backup_restore_note')}
         confirmText={t('txt_backup_import')}
         cancelText={t('txt_cancel')}
         confirmDisabled={importing}
@@ -1245,7 +1293,9 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
       <ConfirmDialog
         open={confirmIntegrityWarningOpen}
         title={t('txt_backup_restore_checksum_warning_title')}
-        message={pendingRestoreIntegrity ? buildIntegrityWarningMessage(pendingRestoreIntegrity) : t('txt_backup_restore_checksum_warning_message_fallback')}
+        message={pendingRestoreIntegrity
+          ? `${buildIntegrityWarningMessage(pendingRestoreIntegrity)} ${buildExportedAtMessage(pendingRestoreIntegrity.result)}`
+          : t('txt_backup_restore_checksum_warning_message_fallback')}
         variant="warning"
         confirmText={t('txt_backup_restore_checksum_warning_confirm')}
         cancelText={t('txt_cancel')}
@@ -1267,6 +1317,32 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
           setPendingRemoteRestorePath('');
           setConfirmLocalRestoreOpen(false);
           resetSelectedFile();
+        }}
+      />
+
+      <ConfirmDialog
+        open={!!pendingExportedAtConfirm}
+        title={t('txt_backup_restore_exported_at_title')}
+        message={pendingExportedAtConfirm ? buildExportedAtMessage(pendingExportedAtConfirm.integrity) : ''}
+        variant={pendingExportedAtConfirm?.integrity.exportedAtStale ? 'warning' : undefined}
+        confirmText={t('txt_backup_restore_exported_at_confirm')}
+        cancelText={t('txt_cancel')}
+        danger
+        onConfirm={() => {
+          if (!pendingExportedAtConfirm) return;
+          const pending = pendingExportedAtConfirm;
+          setPendingExportedAtConfirm(null);
+          confirmedExportedAtRef.current = {
+            path: pending.path,
+            exportedAt: pending.integrity.exportedAt || '',
+          };
+          void runRemoteRestore(
+            pending.path, pending.replaceExisting, pending.allowChecksumMismatch, pending.integrity);
+        }}
+        onCancel={() => {
+          setPendingExportedAtConfirm(null);
+          confirmedExportedAtRef.current = null;
+          setPendingRemoteRestorePath('');
         }}
       />
 

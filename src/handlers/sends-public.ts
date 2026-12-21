@@ -26,6 +26,7 @@ import {
   notifySendUpdateForRequest,
   notifyVaultSyncForRequest,
   parseStoredSendData,
+  purgeExpiredSend,
   resolveSendFromIdOrAccessId,
   sendPasswordGlobalLimitKey,
   sendPasswordLimitKey,
@@ -104,7 +105,7 @@ export async function handleAccessSend(request: Request, env: Env, accessId: str
   }
 
   const send = await storage.getSend(sendId);
-  if (!send || !isSendAvailable(send)) {
+  if (!send || await purgeExpiredSend(env, storage, send, request) || !isSendAvailable(send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
 
@@ -174,7 +175,8 @@ export async function handleAccessSendFile(
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await resolveSendFromIdOrAccessId(storage, idOrAccessId);
-  if (!send || !isSendAvailable(send) || send.type !== SendType.File) {
+  if (!send || await purgeExpiredSend(env, storage, send, request)
+    || !isSendAvailable(send) || send.type !== SendType.File) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
 
@@ -259,7 +261,7 @@ export async function handleAccessSendV2(request: Request, env: Env): Promise<Re
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSend(claims.sub);
-  if (!send || !isSendAvailable(send)) {
+  if (!send || await purgeExpiredSend(env, storage, send, request) || !isSendAvailable(send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
   if (claims.passwordVersion !== await sendPasswordVersion(send)) return errorResponse('Send authorization changed', 401);
@@ -295,7 +297,8 @@ export async function handleAccessSendFileV2(request: Request, env: Env, fileId:
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSend(claims.sub);
-  if (!send || !isSendAvailable(send) || send.type !== SendType.File) {
+  if (!send || await purgeExpiredSend(env, storage, send, request)
+    || !isSendAvailable(send) || send.type !== SendType.File) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
   if (claims.passwordVersion !== await sendPasswordVersion(send)) return errorResponse('Send authorization changed', 401);
@@ -351,7 +354,13 @@ export async function handleDownloadSendFile(
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSend(sendId);
-  if (!send || !isSendAvailable(send) || send.type !== SendType.File) {
+  // The access count was already consumed when the download token was
+  // issued; re-checking maxAccessCount here made every file Send allow
+  // one fewer download than configured (maxAccessCount=1 could never
+  // download). Expiration/deletion/disabled are still enforced, and
+  // the token itself is single-use.
+  if (!send || await purgeExpiredSend(env, storage, send, request)
+    || !isSendAvailable(send, { ignoreMaxAccessCount: true }) || send.type !== SendType.File) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
   if (claims.passwordVersion !== await sendPasswordVersion(send)) return errorResponse('Send authorization changed', 401);
@@ -399,7 +408,7 @@ export async function issueSendAccessToken(
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await resolveSendFromIdOrAccessId(storage, sendIdOrAccessId);
 
-  if (!send || !isSendAvailable(send)) {
+  if (!send || await purgeExpiredSend(env, storage, send) || !isSendAvailable(send)) {
     return {
       error: jsonResponse(
         {

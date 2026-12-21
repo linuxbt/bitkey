@@ -10,6 +10,7 @@ import { jsonResponse, errorResponse } from '../utils/response';
 import { readActingDeviceIdentifier } from '../utils/device';
 import { LIMITS } from '../config/limits';
 import { protectSendPasswordHash, verifyProtectedSendPasswordHash } from '../services/send-password';
+import { deleteBlobObject, getSendFileObjectKey } from '../services/blob-store';
 
 export const SEND_INACCESSIBLE_MSG = 'Send does not exist or is no longer available';
 const SEND_PASSWORD_ITERATIONS = 100_000;
@@ -203,10 +204,14 @@ function normalizeSendDataSizeField(data: Record<string, unknown>): Record<strin
   return normalized;
 }
 
-export function isSendAvailable(send: Send): boolean {
+export function isSendAvailable(
+  send: Send,
+  options: { ignoreMaxAccessCount?: boolean } = {}
+): boolean {
   const now = Date.now();
 
-  if (send.maxAccessCount !== null && send.accessCount >= send.maxAccessCount) {
+  if (!options.ignoreMaxAccessCount
+    && send.maxAccessCount !== null && send.accessCount >= send.maxAccessCount) {
     return false;
   }
 
@@ -227,6 +232,78 @@ export function isSendAvailable(send: Send): boolean {
   }
 
   return true;
+}
+
+// The deletion date is the Send's hard end of life (expirationDate only
+// stops access; the owner may still edit that). Once it passes, the row
+// and any file blob are purged and the Send can no longer be edited
+// back to life by pushing the date out again.
+export function isSendDeletionDue(send: Send, nowMs: number = Date.now()): boolean {
+  const deletionMs = new Date(send.deletionDate).getTime();
+  return !Number.isNaN(deletionMs) && nowMs >= deletionMs;
+}
+
+async function deleteSendFileBlob(env: Env, send: Send): Promise<void> {
+  if (send.type !== SendType.File) return;
+  const data = parseStoredSendData(send);
+  const fileId = typeof data.id === 'string' ? data.id : null;
+  if (!fileId) return;
+  try {
+    await deleteBlobObject(env, getSendFileObjectKey(send.id, fileId));
+  } catch {
+    // Row is already gone; an orphaned blob is a storage-cleanup matter,
+    // not a reason to report the purge as failed.
+    console.warn('Send purge left an orphaned file blob');
+  }
+}
+
+// Row first, blob second: a failed row delete leaves the Send intact
+// for a retry instead of stranding a live row without its file.
+export async function purgeExpiredSend(
+  env: Env,
+  storage: StorageService,
+  send: Send,
+  request?: Request
+): Promise<boolean> {
+  if (!isSendDeletionDue(send)) return false;
+  await storage.deleteSend(send.id, send.userId);
+  await deleteSendFileBlob(env, send);
+  const revisionDate = await storage.updateRevisionDate(send.userId);
+  const contextId = request ? readActingDeviceIdentifier(request) : null;
+  notifyUserVaultSync(env, send.userId, revisionDate, contextId);
+  notifyUserSendDelete(env, { userId: send.userId, sendId: send.id, revisionDate, contextId });
+  return true;
+}
+
+export async function purgeExpiredSendsForUser(
+  env: Env,
+  storage: StorageService,
+  userId: string,
+  request?: Request
+): Promise<number> {
+  const sends = await storage.getAllSends(userId);
+  let purged = 0;
+  for (const send of sends) {
+    if (await purgeExpiredSend(env, storage, send, request)) purged++;
+  }
+  return purged;
+}
+
+// Instance-wide sweep for the scheduled trigger; bounded per call so a
+// backlog drains over successive runs instead of one long invocation.
+export async function purgeAllExpiredSends(env: Env, limit: number = 100): Promise<number> {
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  const now = new Date().toISOString();
+  const rows = await env.DB
+    .prepare('SELECT id FROM sends WHERE deletion_date <= ? ORDER BY deletion_date ASC LIMIT ?')
+    .bind(now, Math.max(1, Math.min(limit, 500)))
+    .all<{ id: string }>();
+  let purged = 0;
+  for (const row of rows.results || []) {
+    const send = await storage.getSend(row.id);
+    if (send && await purgeExpiredSend(env, storage, send)) purged++;
+  }
+  return purged;
 }
 
 async function deriveSendPasswordHash(password: string, salt: Uint8Array, iterations: number): Promise<Uint8Array> {

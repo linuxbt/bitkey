@@ -151,6 +151,9 @@ test('permanent device trust requires master password plus step-up', async (ctx)
   mockRateLimits(ctx);
   ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
+  // Recovery-code step-up is one-time: the presented code is rotated and
+  // persisted before the protected operation runs.
+  const save = ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
   const update = ctx.mock.method(StorageService.prototype, 'updateTrustedTwoFactorTokensExpiryByDevice', async () => 1);
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
 
@@ -168,6 +171,16 @@ test('permanent device trust requires master password plus step-up', async (ctx)
 
   const withStepUp = await trust({ masterPasswordHash: 'test-verifier', recoveryCode });
   assert.equal(withStepUp.status, 200);
+  assert.equal(update.mock.callCount(), 1);
+  // The consumed recovery code was rotated, persisted and surfaced.
+  assert.equal(save.mock.callCount(), 1);
+  const rotated = withStepUp.headers.get('X-NodeWarden-New-Recovery-Code');
+  assert.ok(rotated && rotated !== recoveryCode);
+  assert.equal(user.totpRecoveryCode, rotated);
+
+  // The presented code is dead: replaying it no longer passes step-up.
+  const replay = await trust({ masterPasswordHash: 'test-verifier', recoveryCode });
+  assert.equal(replay.status, 400);
   assert.equal(update.mock.callCount(), 1);
 });
 
@@ -242,8 +255,15 @@ test('disabling the WebAuthn provider saves the rotated stamp before deleting cr
     body: JSON.stringify({ type: 7, masterPasswordHash: 'test-verifier', recoveryCode }),
   }), env, user.id);
   assert.equal(response.status, 200);
-  assert.deepEqual(order, ['saveUser', 'deleteCredential', 'deleteCredential']);
+  // First save persists the one-time recovery-code rotation from step-up;
+  // second save rotates the security stamp. Both precede credential
+  // deletion, so a conflict at either leaves the factor intact.
+  assert.deepEqual(order, ['saveUser', 'saveUser', 'deleteCredential', 'deleteCredential']);
   assert.notEqual(user.securityStamp, 'stamp-before');
+  // WebAuthn was the last factor, so the recovery code dies with it and
+  // no rotated replacement is surfaced.
+  assert.equal(user.totpRecoveryCode, null);
+  assert.equal(response.headers.get('X-NodeWarden-New-Recovery-Code'), null);
 });
 
 test('recover-2fa pays dummy KDF work for missing and inactive accounts', async (ctx) => {

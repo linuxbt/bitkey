@@ -65,6 +65,28 @@ export const MAX_BACKUP_ARCHIVE_BYTES = 64 * 1024 * 1024;
 const MAX_BACKUP_ARCHIVE_ENTRY_COUNT = 10_000;
 const MAX_BACKUP_EXTRACTED_BYTES = 64 * 1024 * 1024;
 const MAX_BACKUP_DB_JSON_BYTES = 32 * 1024 * 1024;
+// db.enc is db.json inside a V4 container, not db.json plus a token tag:
+// fixed header 1889 B (magic/suite/keyId slots, ML-KEM-1024 ciphertext
+// 1568 B, P-384 ephemeral SPKI 120 B) + manifest block (8 B framing +
+// 16 B tag + 24 B nonce + manifest JSON with one SHA-256 per chunk) +
+// per-chunk framing (8 + 16 + 24 B). Measured overhead is ~3.5 KiB; the
+// old cap (db.json limit + 28 B) rejected near-limit backups this same
+// code had just exported. The allowance below is a formula over the
+// chunk count at the db.json limit plus a generous manifest budget, and
+// the export path checks the produced db.enc against the same cap, so
+// export and restore can never disagree.
+const BACKUP_V4_HEADER_BYTES = 1889;
+const BACKUP_V4_BLOCK_FRAMING_BYTES = 8 + 16 + 24;
+const BACKUP_V4_MANIFEST_ALLOWANCE_BYTES = 8192;
+const BACKUP_V4_CHUNK_BYTES = 4 * 1024 * 1024;
+export function backupV4ContainerOverheadBytes(dbJsonBytes: number): number {
+  const chunkCount = Math.max(1, Math.ceil(dbJsonBytes / BACKUP_V4_CHUNK_BYTES));
+  return BACKUP_V4_HEADER_BYTES + BACKUP_V4_MANIFEST_ALLOWANCE_BYTES
+    + BACKUP_V4_BLOCK_FRAMING_BYTES * (chunkCount + 1);
+}
+export const MAX_BACKUP_DB_ENC_BYTES =
+  MAX_BACKUP_DB_JSON_BYTES + backupV4ContainerOverheadBytes(MAX_BACKUP_DB_JSON_BYTES);
+export { MAX_BACKUP_DB_JSON_BYTES };
 const MAX_BACKUP_PATH_SEGMENT_LENGTH = 128;
 
 export interface BackupManifest {
@@ -122,7 +144,26 @@ export interface BackupFileIntegrityCheckResult {
   expectedPrefix: string | null;
   actualPrefix: string;
   matches: boolean;
+  /**
+   * Archive export time the restore confirmation must echo back. The
+   * signed value wins; the unsigned manifest value is reported separately
+   * so a mismatch is visible instead of silently trusted.
+   */
+  exportedAt: string | null;
+  signedExportedAt: string | null;
+  manifestExportedAt: string | null;
+  /** Whole days between exportedAt and now; null when unknown/invalid. */
+  exportedAtAgeDays: number | null;
+  /**
+   * True when the archive is old (or its export time is missing, invalid,
+   * or in the future): restoring it rolls the instance back, so the UI
+   * must warn explicitly and the user must confirm the exact timestamp.
+   */
+  exportedAtStale: boolean;
 }
+
+/** Archives older than this get an explicit stale-archive warning. */
+export const BACKUP_EXPORTED_AT_STALE_DAYS = 7;
 
 export interface BuildBackupArchiveOptions {
   includeAttachments?: boolean;
@@ -206,6 +247,70 @@ export function extractBackupFileChecksumPrefix(fileName: string): string | null
   return match ? match[1].toLowerCase() : null;
 }
 
+function readArchiveExportedAt(bytes: Uint8Array): {
+  signedExportedAt: string | null;
+  manifestExportedAt: string | null;
+} {
+  let signedExportedAt: string | null = null;
+  let manifestExportedAt: string | null = null;
+  try {
+    // Only the two small JSON entries are inflated; attachment/db entries
+    // are skipped by the filter so inspection stays cheap on big archives.
+    const files = unzipSync(bytes, {
+      filter: (file) => (file.name === 'manifest.json' || file.name === 'signature.json')
+        && Number(file.originalSize) <= 1024 * 1024,
+    });
+    const decoder = new TextDecoder();
+    if (files['manifest.json']) {
+      const manifest = JSON.parse(decoder.decode(files['manifest.json'])) as { exportedAt?: unknown };
+      if (typeof manifest?.exportedAt === 'string' && manifest.exportedAt.trim()) {
+        manifestExportedAt = manifest.exportedAt.trim();
+      }
+    }
+    if (files['signature.json']) {
+      const signature = JSON.parse(decoder.decode(files['signature.json'])) as {
+        signedFields?: { exportedAt?: unknown };
+      };
+      const value = signature?.signedFields?.exportedAt;
+      if (typeof value === 'string' && value.trim()) signedExportedAt = value.trim();
+    }
+  } catch {
+    // Not a readable archive: exportedAt stays null and stale=true so the
+    // confirmation flow treats it as untrusted instead of guessing.
+  }
+  return { signedExportedAt, manifestExportedAt };
+}
+
+export function describeBackupExportedAt(
+  signedExportedAt: string | null,
+  manifestExportedAt: string | null,
+  now: Date = new Date()
+): Pick<BackupFileIntegrityCheckResult,
+  'exportedAt' | 'signedExportedAt' | 'manifestExportedAt' | 'exportedAtAgeDays' | 'exportedAtStale'> {
+  const exportedAt = signedExportedAt || manifestExportedAt;
+  const parsed = exportedAt ? Date.parse(exportedAt) : Number.NaN;
+  if (!exportedAt || !Number.isFinite(parsed)) {
+    return {
+      exportedAt: exportedAt || null,
+      signedExportedAt,
+      manifestExportedAt,
+      exportedAtAgeDays: null,
+      exportedAtStale: true,
+    };
+  }
+  const ageMs = now.getTime() - parsed;
+  const ageDays = Math.floor(ageMs / (24 * 60 * 60 * 1000));
+  return {
+    exportedAt,
+    signedExportedAt,
+    manifestExportedAt,
+    exportedAtAgeDays: ageDays,
+    // A future timestamp is as untrustworthy as an old one (clock skew or
+    // a forged manifest); allow one day of skew before warning.
+    exportedAtStale: ageDays > BACKUP_EXPORTED_AT_STALE_DAYS || ageMs < -24 * 60 * 60 * 1000,
+  };
+}
+
 export async function inspectBackupArchiveFileNameChecksum(
   bytes: Uint8Array,
   fileName: string
@@ -213,12 +318,43 @@ export async function inspectBackupArchiveFileNameChecksum(
   const expectedPrefix = extractBackupFileChecksumPrefix(fileName);
   const actualHash = await sha256Hex(bytes);
   const actualPrefix = actualHash.slice(0, BACKUP_FILE_HASH_PREFIX_LENGTH);
+  const { signedExportedAt, manifestExportedAt } = readArchiveExportedAt(bytes);
   return {
     hasChecksumPrefix: !!expectedPrefix,
     expectedPrefix,
     actualPrefix,
     matches: !expectedPrefix || actualPrefix === expectedPrefix,
+    ...describeBackupExportedAt(signedExportedAt, manifestExportedAt),
   };
+}
+
+/**
+ * Replay guard for restores: a validly signed OLD archive is still a
+ * rollback. The restore request must echo the exact exportedAt the admin
+ * was shown at inspect/confirm time; anything else (missing, stale UI
+ * state, archive swapped after inspection) is refused before any import.
+ */
+export async function assertBackupArchiveExportedAtConfirmed(
+  bytes: Uint8Array,
+  confirmedExportedAt: string | null | undefined
+): Promise<string> {
+  const { signedExportedAt, manifestExportedAt } = readArchiveExportedAt(bytes);
+  const { exportedAt } = describeBackupExportedAt(signedExportedAt, manifestExportedAt);
+  const confirmed = String(confirmedExportedAt || '').trim();
+  if (!exportedAt) {
+    throw new Error('Backup archive has no readable exportedAt timestamp; restore confirmation is required');
+  }
+  if (!confirmed) {
+    throw new Error(
+      `Restore confirmation is required: confirm the archive exportedAt (${exportedAt}) before restoring`
+    );
+  }
+  if (confirmed !== exportedAt) {
+    throw new Error(
+      `Restore confirmation does not match this archive: confirmed ${confirmed}, archive exportedAt is ${exportedAt}`
+    );
+  }
+  return exportedAt;
 }
 
 export async function verifyBackupArchiveFileNameChecksum(bytes: Uint8Array, fileName: string): Promise<boolean> {
@@ -286,7 +422,7 @@ function createBackupUnzipFilter(): (file: UnzipFileInfo) => boolean {
     if (!Number.isFinite(originalSize) || originalSize < 0) {
       throw new Error(`Backup archive contains an invalid file size: ${file.name}`);
     }
-    if (file.name === 'db.enc' && originalSize > MAX_BACKUP_DB_JSON_BYTES + 28) {
+    if (file.name === 'db.enc' && originalSize > MAX_BACKUP_DB_ENC_BYTES) {
       throw new Error('Backup archive database payload is too large');
     }
     totalOriginalBytes += originalSize;
@@ -368,7 +504,10 @@ export async function parseBackupArchive(
     validateBackupEntryName(entry);
     const entryBytes = zipped[entry];
     totalExtractedBytes += entryBytes.byteLength;
-    if (entry === 'db.enc' && entryBytes.byteLength > MAX_BACKUP_DB_JSON_BYTES + 28) {
+    if (entry === 'db.enc' && entryBytes.byteLength > MAX_BACKUP_DB_ENC_BYTES) {
+      throw new Error('Backup archive database payload is too large');
+    }
+    if (entry === 'db.json' && entryBytes.byteLength > MAX_BACKUP_DB_JSON_BYTES) {
       throw new Error('Backup archive database payload is too large');
     }
     if (totalExtractedBytes > MAX_BACKUP_EXTRACTED_BYTES) {
@@ -740,6 +879,13 @@ export async function buildBackupArchive(
   const dbJsonBytes = files['db.json'];
   files['db.enc'] = await encryptBackupV4Database(dbJsonBytes, files['manifest.json'], activeKeyRecord);
   delete files['db.json'];
+  if (files['db.enc'].byteLength > MAX_BACKUP_DB_ENC_BYTES) {
+    // Same cap the restore parser enforces: never ship an archive this
+    // instance would refuse to read back.
+    throw new Error(
+      `Encrypted backup database exceeds the restore limit (${files['db.enc'].byteLength} bytes); reduce vault size before exporting`
+    );
+  }
 
   // Attachment bytes must be inside the archive before it is signed: the
   // signature covers every attachments/ entry, and the server never ships a

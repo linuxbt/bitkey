@@ -2,7 +2,11 @@ import { Env, User } from '../types';
 import { StorageService } from '../services/storage';
 import { AuthService } from '../services/auth';
 import { RateLimitService, enforceInstanceDailyLimit, getClientIdentifier } from '../services/ratelimit';
-import { verifyExistingTwoFactorStepUp } from '../services/two-factor-step-up';
+import {
+  attachRotatedRecoveryCode,
+  verifyExistingTwoFactorStepUp,
+  type TwoFactorStepUpResult,
+} from '../services/two-factor-step-up';
 import { INSTANCE_ACCOUNT_QUOTA_ERROR } from '../services/storage-quota';
 import { auditRequestMetadata, writeAuditEvent, safeWriteAuditEvent } from '../services/audit-events';
 import { jsonResponse, errorResponse } from '../utils/response';
@@ -16,7 +20,8 @@ import { findMatchingTotpCounter, isTotpEnabled } from '../utils/totp';
 import { createRecoveryCode, recoveryCodeEquals } from '../utils/recovery-code';
 import { buildAccountKeys } from '../utils/user-decryption';
 import { buildProfileResponse } from '../utils/profile-response';
-import { notifyUserLogout } from '../durable/notifications-hub';
+import { notifyUserLogout, notifyUserVaultSync } from '../durable/notifications-hub';
+import { readActingDeviceIdentifier } from '../utils/device';
 import { isYubiKeyEnabled, isYubiKeyPublicId, requestYubicoApiCredentials, verifyYubicoOtp, yubiKeyPublicIdFromOtp, userYubiKeyPublicIds } from '../utils/yubico-otp';
 import {
   getYubicoCredentials,
@@ -130,6 +135,45 @@ async function verifyTotpUserVerificationToken(env: Env, user: User, key: string
 
 function normalizeRecoveryCodeInput(input: string): string {
   return String(input || '').toUpperCase().replace(/[^A-Z2-7]/g, '');
+}
+
+// Recovery-code lifecycle:
+// - A code exists only while a second factor exists. It is minted fresh
+//   when the FIRST factor is enabled (never inherited from a pre-minted or
+//   previously-disabled state), cleared when the LAST factor is disabled,
+//   and cannot be pre-minted while no factor is enrolled.
+// - Using it as step-up proof rotates it (see two-factor-step-up); the
+//   replacement is surfaced via the newRecoveryCode field / header.
+async function hasAnyTwoFactor(storage: StorageService, user: User): Promise<boolean> {
+  if (isTotpEnabled(user.totpSecret) || isYubiKeyEnabled(user)) return true;
+  return await storage.countAccountPasskeyCredentialsByUserId(user.id, 'twoFactor') > 0;
+}
+
+/** Mint a fresh code when enabling the first factor or when none exists. */
+function mintRecoveryCodeForEnable(user: User, hadFactorBefore: boolean): boolean {
+  if (hadFactorBefore && user.totpRecoveryCode) return false;
+  user.totpRecoveryCode = createRecoveryCode();
+  return true;
+}
+
+function rotatedRecoveryCodeField(
+  stepUpResult: TwoFactorStepUpResult,
+  user: User
+): { newRecoveryCode: string } | Record<string, never> {
+  return stepUpResult.newRecoveryCode && user.totpRecoveryCode === stepUpResult.newRecoveryCode
+    ? { newRecoveryCode: stepUpResult.newRecoveryCode }
+    : {};
+}
+
+/** Attach the rotated-code header only while that code is still current. */
+function attachRotatedIfCurrent(
+  response: Response,
+  stepUpResult: TwoFactorStepUpResult,
+  user: User
+): Response {
+  return user.totpRecoveryCode && user.totpRecoveryCode === stepUpResult.newRecoveryCode
+    ? attachRotatedRecoveryCode(response, stepUpResult)
+    : response;
 }
 
 function normalizeMasterPasswordHint(input: string | null | undefined): string | null {
@@ -662,15 +706,16 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
   // Replacing the wrapped user key / account key pair is as sensitive
   // as factor management: with a second factor enrolled, the master
   // password alone must not be enough (garbage keys lock the vault).
-  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>)) {
-    return errorResponse('Two-factor step-up verification failed.', 400);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>, stepUpResult)) {
+    return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
 
   if (body.key && !looksLikeWrappedUserKey(body.key)) {
-    return errorResponse('key is not a valid encrypted string', 400);
+    return attachRotatedIfCurrent(errorResponse('key is not a valid encrypted string', 400), stepUpResult, user);
   }
   if (body.encryptedPrivateKey && !looksLikeXaesEncString(body.encryptedPrivateKey)) {
-    return errorResponse('encryptedPrivateKey is not a valid encrypted string', 400);
+    return attachRotatedIfCurrent(errorResponse('encryptedPrivateKey is not a valid encrypted string', 400), stepUpResult, user);
   }
 
   // Bind the one-time completion to the original, already authenticated key pair.
@@ -678,14 +723,14 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
     const signatures = readAccountSignatures(body.signatures);
     if (!signatures || body.key !== undefined || !user.privateKey?.startsWith('7.') || !user.publicKey ||
         body.encryptedPrivateKey !== user.privateKey || body.publicKey !== user.publicKey) {
-      return errorResponse('Invalid account signature enrollment', 400);
+      return attachRotatedIfCurrent(errorResponse('Invalid account signature enrollment', 400), stepUpResult, user);
     }
-    if (user.accountSignatures) return errorResponse('Account signatures already exist', 409);
+    if (user.accountSignatures) return attachRotatedIfCurrent(errorResponse('Account signatures already exist', 409), stepUpResult, user);
     user.accountSignatures = signatures;
   }
   if (user.accountSignatures && ((body.publicKey && body.publicKey !== user.publicKey) ||
       (body.encryptedPrivateKey && body.encryptedPrivateKey !== user.privateKey))) {
-    return errorResponse('Cannot replace a signed key pair independently', 400);
+    return attachRotatedIfCurrent(errorResponse('Cannot replace a signed key pair independently', 400), stepUpResult, user);
   }
 
   if (body.key) user.key = body.key;
@@ -694,7 +739,13 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
   user.updatedAt = new Date().toISOString();
 
   await storage.saveUser(user);
-  if (body.signatures !== undefined) await storage.updateRevisionDate(userId);
+  // Wrapped-key material rides the sync payload; any key change must
+  // advance the revision (not only signature enrollment) so other
+  // clients pick up the new keys instead of syncing against stale ones.
+  if (body.key || body.encryptedPrivateKey || body.publicKey || body.signatures !== undefined) {
+    const revisionDate = await storage.updateRevisionDate(userId);
+    notifyUserVaultSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
+  }
   await writeAuditEvent(storage, {
     actorUserId: user.id,
     action: 'account.keys.update',
@@ -710,7 +761,7 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
     },
   });
 
-  return jsonResponse(keysResponse(user));
+  return attachRotatedIfCurrent(jsonResponse(keysResponse(user)), stepUpResult, user);
 }
 
 // POST/PUT /api/accounts/password
@@ -751,16 +802,17 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
   // Changing the master password rotates the security stamp and clears
   // every session: with a second factor enrolled, require proof of it
   // so a leaked password hash + session cannot lock the owner out.
-  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>)) {
-    return errorResponse('Two-factor step-up verification failed.', 400);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>, stepUpResult)) {
+    return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
   const kdfError = validateKdfConfig(user);
-  if (kdfError) return errorResponse(kdfError, 400);
+  if (kdfError) return attachRotatedIfCurrent(errorResponse(kdfError, 400), stepUpResult, user);
 
   const hasAuthenticationData = isRecord(body.authenticationData);
   const hasUnlockData = isRecord(body.unlockData);
   if (hasAuthenticationData !== hasUnlockData) {
-    return errorResponse('authenticationData and unlockData must be provided together', 400);
+    return attachRotatedIfCurrent(errorResponse('authenticationData and unlockData must be provided together', 400), stepUpResult, user);
   }
 
   const legacyMasterPasswordHash = typeof body.newMasterPasswordHash === 'string'
@@ -778,7 +830,7 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
     newMasterPasswordHash = readNestedString(body, ['authenticationData', 'masterPasswordAuthenticationHash']).trim();
     nextKey = readNestedString(body, ['unlockData', 'masterKeyWrappedUserKey']).trim();
     if (!newMasterPasswordHash || !nextKey) {
-      return errorResponse('authenticationData and unlockData are incomplete', 400);
+      return attachRotatedIfCurrent(errorResponse('authenticationData and unlockData are incomplete', 400), stepUpResult, user);
     }
 
     const authKdf = readNestedNumber(body, ['authenticationData', 'kdf', 'kdfType']);
@@ -794,7 +846,7 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
     const expectedSalt = user.email.trim().toLowerCase();
 
     if (authKdf === undefined || authIterations === undefined || unlockKdf === undefined || unlockIterations === undefined) {
-      return errorResponse('authenticationData and unlockData must include KDF settings', 400);
+      return attachRotatedIfCurrent(errorResponse('authenticationData and unlockData must include KDF settings', 400), stepUpResult, user);
     }
     if (
       authKdf !== unlockKdf ||
@@ -802,21 +854,21 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
       authMemory !== unlockMemory ||
       authParallelism !== unlockParallelism
     ) {
-      return errorResponse('authenticationData and unlockData must use the same KDF settings', 400);
+      return attachRotatedIfCurrent(errorResponse('authenticationData and unlockData must use the same KDF settings', 400), stepUpResult, user);
     }
     if (!authSalt || authSalt !== unlockSalt || authSalt !== expectedSalt) {
-      return errorResponse('Invalid master password salt', 400);
+      return attachRotatedIfCurrent(errorResponse('Invalid master password salt', 400), stepUpResult, user);
     }
     if (
       authKdf !== user.kdfType ||
       authIterations !== user.kdfIterations ||
       (authKdf === 1 && (authMemory !== user.kdfMemory || authParallelism !== user.kdfParallelism))
     ) {
-      return errorResponse('KDF settings cannot be changed with the password endpoint', 400);
+      return attachRotatedIfCurrent(errorResponse('KDF settings cannot be changed with the password endpoint', 400), stepUpResult, user);
     }
   } else {
     if (!legacyMasterPasswordHash || !legacyKey) {
-      return errorResponse('newMasterPasswordHash and key must be provided together', 400);
+      return attachRotatedIfCurrent(errorResponse('newMasterPasswordHash and key must be provided together', 400), stepUpResult, user);
     }
     newMasterPasswordHash = legacyMasterPasswordHash;
     nextKey = legacyKey;
@@ -826,13 +878,13 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
   const nextPublicKey = body.newPublicKey || body.publicKey;
   if (user.accountSignatures && ((nextPublicKey && nextPublicKey !== user.publicKey) ||
       (nextPrivateKey && nextPrivateKey !== user.privateKey))) {
-    return errorResponse('Cannot replace a signed key pair independently', 400);
+    return attachRotatedIfCurrent(errorResponse('Cannot replace a signed key pair independently', 400), stepUpResult, user);
   }
   if (!looksLikeWrappedUserKey(nextKey)) {
-    return errorResponse('new key is not a valid encrypted string', 400);
+    return attachRotatedIfCurrent(errorResponse('new key is not a valid encrypted string', 400), stepUpResult, user);
   }
   if (nextPrivateKey && !looksLikeXaesEncString(nextPrivateKey)) {
-    return errorResponse('new encryptedPrivateKey is not a valid encrypted string', 400);
+    return attachRotatedIfCurrent(errorResponse('new encryptedPrivateKey is not a valid encrypted string', 400), stepUpResult, user);
   }
 
   if (
@@ -841,12 +893,12 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
     (typeof body.kdfMemory === 'number' && body.kdfMemory !== user.kdfMemory) ||
     (typeof body.kdfParallelism === 'number' && body.kdfParallelism !== user.kdfParallelism)
   ) {
-    return errorResponse('KDF settings cannot be changed with the password endpoint', 400);
+    return attachRotatedIfCurrent(errorResponse('KDF settings cannot be changed with the password endpoint', 400), stepUpResult, user);
   }
   const shouldUpdateHint = typeof body.masterPasswordHint === 'string' || body.masterPasswordHint === null;
   const nextMasterPasswordHint = shouldUpdateHint ? normalizeMasterPasswordHint(body.masterPasswordHint) : undefined;
   if (nextMasterPasswordHint && nextMasterPasswordHint.length > 120) {
-    return errorResponse('masterPasswordHint must be 120 characters or fewer', 400);
+    return attachRotatedIfCurrent(errorResponse('masterPasswordHint must be 120 characters or fewer', 400), stepUpResult, user);
   }
 
   user.masterPasswordHash = await auth.hashPasswordServer(newMasterPasswordHash);
@@ -873,7 +925,7 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
     metadata: { email: user.email, ...auditRequestMetadata(request) },
   });
 
-  return new Response(null, { status: 200 });
+  return attachRotatedIfCurrent(new Response(null, { status: 200 }), stepUpResult, user);
 }
 
 // GET /api/accounts/totp
@@ -992,13 +1044,17 @@ export async function handleGetTwoFactorAuthenticator(request: Request, env: Env
   const secret = readBodyString(body, ['masterPasswordHash', 'MasterPasswordHash', 'otp', 'OTP', 'secret', 'Secret']);
   const verified = await verifyUserSecret(auth, user, secret);
   if (!verified) return errorResponse('User verification failed.', 400);
-  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body)) {
-    return errorResponse('Two-factor step-up verification failed.', 400);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body, stepUpResult)) {
+    return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
 
   const key = normalizeTotpSecret(user.totpSecret || '') || randomBase32Secret();
   const userVerificationToken = await createTotpUserVerificationToken(env, user, key);
-  return jsonResponse(twoFactorAuthenticatorResponse(!!user.totpSecret, key, userVerificationToken));
+  return attachRotatedIfCurrent(jsonResponse({
+    ...twoFactorAuthenticatorResponse(!!user.totpSecret, key, userVerificationToken),
+    ...rotatedRecoveryCodeField(stepUpResult, user),
+  }), stepUpResult, user);
 }
 
 // POST /api/two-factor/get-yubikey
@@ -1020,11 +1076,15 @@ export async function handleGetTwoFactorYubiKey(request: Request, env: Env, user
   if (!verified) return errorResponse('User verification failed.', 400);
   // The response carries the Yubico clientId/secretKey for admins, so it
   // takes the same step-up bar as the rest of factor management.
-  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body)) {
-    return errorResponse('Two-factor step-up verification failed.', 400);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body, stepUpResult)) {
+    return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
 
-  return jsonResponse(await yubiKeySettingsResponse(storage, env, user));
+  return attachRotatedIfCurrent(jsonResponse({
+    ...await yubiKeySettingsResponse(storage, env, user),
+    ...rotatedRecoveryCodeField(stepUpResult, user),
+  }), stepUpResult, user);
 }
 
 // POST /api/two-factor/get-device-verification-settings
@@ -1108,12 +1168,11 @@ export async function handlePutTwoFactorAuthenticator(request: Request, env: Env
     return errorResponse('Invalid token.', 400);
   }
 
+  const hadFactorBefore = await hasAnyTwoFactor(storage, user);
   user.totpSecret = key;
   user.securityStamp = generateUUID();
   user.apiKey = null;
-  if (!user.totpRecoveryCode) {
-    user.totpRecoveryCode = createRecoveryCode();
-  }
+  const mintedRecoveryCode = mintRecoveryCodeForEnable(user, hadFactorBefore);
   user.updatedAt = new Date().toISOString();
   await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(user.id);
@@ -1129,7 +1188,10 @@ export async function handlePutTwoFactorAuthenticator(request: Request, env: Env
     metadata: auditRequestMetadata(request),
   });
 
-  return jsonResponse(twoFactorAuthenticatorResponse(true, key));
+  return jsonResponse({
+    ...twoFactorAuthenticatorResponse(true, key),
+    ...(mintedRecoveryCode ? { recoveryCode: user.totpRecoveryCode } : {}),
+  });
 }
 
 // PUT/POST /api/two-factor/yubikey
@@ -1152,9 +1214,14 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
   // Replacing the whole YubiKey set (or first-enabling it while another
   // factor exists) needs proof of the existing factor, not just the
   // master password. First enable with no factor is not blocked.
-  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body)) {
-    return errorResponse('Two-factor step-up verification failed.', 400);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body, stepUpResult)) {
+    return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
+  const hadFactorBefore = await hasAnyTwoFactor(storage, user);
+  // Step-up may have consumed and rotated the recovery code; every error
+  // return below must surface the replacement (attachRotatedIfCurrent) or
+  // a validation failure would silently destroy the user's recovery path.
 
   const keys = [
     readBodyString(body, ['key1', 'Key1']),
@@ -1173,27 +1240,27 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
       continue;
     }
     const publicId = yubiKeyPublicIdFromOtp(trimmed);
-    if (!publicId) return errorResponse('Invalid YubiKey OTP.', 400);
+    if (!publicId) return attachRotatedIfCurrent(errorResponse('Invalid YubiKey OTP.', 400), stepUpResult, user);
     if (isYubiKeyPublicId(trimmed)) {
       if (!userYubiKeyPublicIds(user).includes(publicId)) {
-        return errorResponse('A full YubiKey OTP is required to register a new key.', 400);
+        return attachRotatedIfCurrent(errorResponse('A full YubiKey OTP is required to register a new key.', 400), stepUpResult, user);
       }
       publicIds.push(publicId);
       continue;
     }
     if (!credentials) {
-      if (user.role !== 'admin') return errorResponse('An administrator must configure Yubico validation credentials.', 403);
+      if (user.role !== 'admin') return attachRotatedIfCurrent(errorResponse('An administrator must configure Yubico validation credentials.', 403), stepUpResult, user);
       const initialized = await initializeYubicoCredentialsOnce(env.DB, user.email, trimmed);
-      if (!initialized) return errorResponse('Unable to initialize Yubico validation credentials.', 400);
+      if (!initialized) return attachRotatedIfCurrent(errorResponse('Unable to initialize Yubico validation credentials.', 400), stepUpResult, user);
       credentials = initialized.credentials;
       if (initialized.created) apiKeyBootstrapOtpIndex = publicIds.length;
     }
     if (apiKeyBootstrapOtpIndex !== publicIds.length && !await verifyYubicoOtp(env, trimmed, credentials)) {
-      return errorResponse('Invalid YubiKey OTP.', 400);
+      return attachRotatedIfCurrent(errorResponse('Invalid YubiKey OTP.', 400), stepUpResult, user);
     }
     publicIds.push(publicId);
   }
-  if (!publicIds.some(Boolean)) return errorResponse('At least one YubiKey OTP is required.', 400);
+  if (!publicIds.some(Boolean)) return attachRotatedIfCurrent(errorResponse('At least one YubiKey OTP is required.', 400), stepUpResult, user);
 
   user.yubikeyKey1 = publicIds[0] ?? null;
   user.yubikeyKey2 = publicIds[1] ?? null;
@@ -1203,9 +1270,7 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
   user.yubikeyNfc = !!(body.nfc ?? body.Nfc);
   user.securityStamp = generateUUID();
   user.apiKey = null;
-  if (!user.totpRecoveryCode) {
-    user.totpRecoveryCode = createRecoveryCode();
-  }
+  const mintedRecoveryCode = mintRecoveryCodeForEnable(user, hadFactorBefore);
   user.updatedAt = new Date().toISOString();
   await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(user.id);
@@ -1221,7 +1286,11 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
     metadata: auditRequestMetadata(request),
   });
 
-  return jsonResponse(await yubiKeySettingsResponse(storage, env, user));
+  return attachRotatedIfCurrent(jsonResponse({
+    ...await yubiKeySettingsResponse(storage, env, user),
+    ...(mintedRecoveryCode ? { recoveryCode: user.totpRecoveryCode } : {}),
+    ...rotatedRecoveryCodeField(stepUpResult, user),
+  }), stepUpResult, user);
 }
 
 // PUT/POST /api/two-factor/yubikey/config
@@ -1242,13 +1311,14 @@ export async function handlePutTwoFactorYubiKeyConfig(request: Request, env: Env
   const secret = readBodyString(body, ['masterPasswordHash', 'MasterPasswordHash', 'otp', 'OTP', 'secret', 'Secret']);
   const verified = await verifyUserSecret(auth, user, secret);
   if (!verified) return errorResponse('User verification failed.', 400);
-  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body)) {
-    return errorResponse('Two-factor step-up verification failed.', 400);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body, stepUpResult)) {
+    return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
 
   const clientId = readBodyString(body, ['yubicoClientId', 'YubicoClientId', 'clientId', 'ClientId']).trim();
   const secretKey = readBodyString(body, ['yubicoSecretKey', 'YubicoSecretKey', 'secretKey', 'SecretKey']).trim();
-  if (!clientId || !secretKey) return errorResponse('Yubico Client ID and Secret Key are required.', 400);
+  if (!clientId || !secretKey) return attachRotatedIfCurrent(errorResponse('Yubico Client ID and Secret Key are required.', 400), stepUpResult, user);
 
   await replaceYubicoCredentials(env.DB, { clientId, secretKey });
   await writeAuditEvent(storage, {
@@ -1261,7 +1331,10 @@ export async function handlePutTwoFactorYubiKeyConfig(request: Request, env: Env
     metadata: auditRequestMetadata(request),
   });
 
-  return jsonResponse(await yubiKeySettingsResponse(storage, env, user));
+  return attachRotatedIfCurrent(jsonResponse({
+    ...await yubiKeySettingsResponse(storage, env, user),
+    ...rotatedRecoveryCodeField(stepUpResult, user),
+  }), stepUpResult, user);
 }
 
 // POST /api/two-factor/yubikey/bootstrap
@@ -1282,15 +1355,16 @@ export async function handleBootstrapTwoFactorYubiKeyConfig(request: Request, en
   const secret = readBodyString(body, ['masterPasswordHash', 'MasterPasswordHash', 'secret', 'Secret']);
   const verified = await verifyUserSecret(auth, user, secret);
   if (!verified) return errorResponse('User verification failed.', 400);
-  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body)) {
-    return errorResponse('Two-factor step-up verification failed.', 400);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body, stepUpResult)) {
+    return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
 
   const otp = readBodyString(body, ['otp', 'OTP', 'token', 'Token']).trim();
-  if (!yubiKeyPublicIdFromOtp(otp)) return errorResponse('Invalid YubiKey OTP.', 400);
+  if (!yubiKeyPublicIdFromOtp(otp)) return attachRotatedIfCurrent(errorResponse('Invalid YubiKey OTP.', 400), stepUpResult, user);
   const credentials = await requestYubicoApiCredentials(user.email, otp);
   if (!credentials?.clientId || !credentials.secretKey) {
-    return errorResponse('Unable to initialize Yubico validation credentials.', 400);
+    return attachRotatedIfCurrent(errorResponse('Unable to initialize Yubico validation credentials.', 400), stepUpResult, user);
   }
   await replaceYubicoCredentials(env.DB, credentials);
 
@@ -1304,7 +1378,10 @@ export async function handleBootstrapTwoFactorYubiKeyConfig(request: Request, en
     metadata: auditRequestMetadata(request),
   });
 
-  return jsonResponse(await yubiKeySettingsResponse(storage, env, user));
+  return attachRotatedIfCurrent(jsonResponse({
+    ...await yubiKeySettingsResponse(storage, env, user),
+    ...rotatedRecoveryCodeField(stepUpResult, user),
+  }), stepUpResult, user);
 }
 
 // DELETE /api/two-factor/authenticator and PUT/POST /api/two-factor/disable
@@ -1330,8 +1407,9 @@ export async function handleDisableTwoFactorProvider(request: Request, env: Env,
   const secret = readBodyString(body, ['masterPasswordHash', 'MasterPasswordHash', 'otp', 'OTP', 'secret', 'Secret']);
   const verified = await verifyUserSecret(auth, user, secret);
   if (!verified) return errorResponse('User verification failed.', 400);
-  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body)) {
-    return errorResponse('Two-factor step-up verification failed.', 400);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body, stepUpResult)) {
+    return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
 
   let webAuthnCredentials: Awaited<ReturnType<typeof storage.getAccountPasskeyCredentialsByUserId>> = [];
@@ -1347,6 +1425,14 @@ export async function handleDisableTwoFactorProvider(request: Request, env: Env,
   } else {
     webAuthnCredentials = await storage.getAccountPasskeyCredentialsByUserId(user.id, 'twoFactor');
   }
+  // The recovery code dies with the last factor: re-enabling later must
+  // mint a fresh code, never resurrect the one from before the disable.
+  const passkeyFactorRemains = type === TWO_FACTOR_PROVIDER_WEBAUTHN
+    ? false
+    : await storage.countAccountPasskeyCredentialsByUserId(user.id, 'twoFactor') > 0;
+  const recoveryCodeCleared = !isTotpEnabled(user.totpSecret)
+    && !isYubiKeyEnabled(user) && !passkeyFactorRemains;
+  if (recoveryCodeCleared) user.totpRecoveryCode = null;
   user.securityStamp = generateUUID();
   user.apiKey = null;
   user.updatedAt = new Date().toISOString();
@@ -1374,7 +1460,11 @@ export async function handleDisableTwoFactorProvider(request: Request, env: Env,
     metadata: auditRequestMetadata(request),
   });
 
-  return jsonResponse(twoFactorProviderResponse(type, false));
+  return attachRotatedIfCurrent(jsonResponse({
+    ...twoFactorProviderResponse(type, false),
+    recoveryCodeCleared,
+    ...rotatedRecoveryCodeField(stepUpResult, user),
+  }), stepUpResult, user);
 }
 
 // PUT /api/accounts/totp
@@ -1400,6 +1490,8 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
   }
 
   if (body.enabled === true) {
+    const stepUpResult: TwoFactorStepUpResult = {};
+    const hadFactorBefore = await hasAnyTwoFactor(storage, user);
     const normalizedSecret = normalizeTotpSecret(body.secret || '');
     const masterPasswordHash = readBodyString(body, ['masterPasswordHash', 'MasterPasswordHash']);
     const userVerificationToken = readBodyString(body, ['userVerificationToken', 'UserVerificationToken']);
@@ -1431,20 +1523,18 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
       // same secret is exempt (the token below already proves possession
       // of it, and a step-up code would consume the same counter), and
       // first enable with no factor passes inside the step-up check.
-      if (!await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>)) {
-        return errorResponse('Two-factor step-up verification failed.', 400);
+      if (!await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>, stepUpResult)) {
+        return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
       }
     }
     const matchedCounter = await findMatchingTotpCounter(normalizedSecret, body.token);
     if (matchedCounter == null || !await storage.consumeTotpLoginCounter(user.id, matchedCounter)) {
-      return errorResponse('Invalid TOTP token', 400);
+      return attachRotatedIfCurrent(errorResponse('Invalid TOTP token', 400), stepUpResult, user);
     }
     user.totpSecret = normalizedSecret;
     user.securityStamp = generateUUID();
     user.apiKey = null;
-    if (!user.totpRecoveryCode) {
-      user.totpRecoveryCode = createRecoveryCode();
-    }
+    mintRecoveryCodeForEnable(user, hadFactorBefore);
     user.updatedAt = new Date().toISOString();
     await storage.saveUser(user);
     await storage.deleteRefreshTokensByUserId(user.id);
@@ -1459,7 +1549,12 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
       targetId: user.id,
       metadata: auditRequestMetadata(request),
     });
-    return jsonResponse({ enabled: true, recoveryCode: user.totpRecoveryCode, object: 'twoFactor' });
+    return attachRotatedIfCurrent(jsonResponse({
+      enabled: true,
+      recoveryCode: user.totpRecoveryCode,
+      object: 'twoFactor',
+      ...rotatedRecoveryCodeField(stepUpResult, user),
+    }), stepUpResult, user);
   }
 
   if (body.enabled === false) {
@@ -1468,11 +1563,15 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
     }
     const valid = await auth.verifyPassword(body.masterPasswordHash, user.masterPasswordHash, user.email, user.id);
     if (!valid) return errorResponse('Invalid password', 400);
-    if (!await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>)) {
-      return errorResponse('Two-factor step-up verification failed.', 400);
+    const stepUpResult: TwoFactorStepUpResult = {};
+    if (!await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>, stepUpResult)) {
+      return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
     }
 
     user.totpSecret = null;
+    const recoveryCodeCleared = !isYubiKeyEnabled(user)
+      && await storage.countAccountPasskeyCredentialsByUserId(user.id, 'twoFactor') === 0;
+    if (recoveryCodeCleared) user.totpRecoveryCode = null;
     user.securityStamp = generateUUID();
     user.apiKey = null;
     user.updatedAt = new Date().toISOString();
@@ -1489,7 +1588,12 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
       targetId: user.id,
       metadata: auditRequestMetadata(request),
     });
-    return jsonResponse({ enabled: false, object: 'twoFactor' });
+    return attachRotatedIfCurrent(jsonResponse({
+      enabled: false,
+      object: 'twoFactor',
+      recoveryCodeCleared,
+      ...rotatedRecoveryCodeField(stepUpResult, user),
+    }), stepUpResult, user);
   }
 
   return errorResponse('enabled must be true or false', 400);
@@ -1519,22 +1623,33 @@ export async function handleGetTotpRecoveryCode(request: Request, env: Env, user
   if (!currentHash) return errorResponse('masterPasswordHash is required', 400);
   const valid = await auth.verifyPassword(currentHash, user.masterPasswordHash, user.email, user.id);
   if (!valid) return errorResponse('Invalid password', 400);
-  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>)) {
-    return errorResponse('Two-factor step-up verification failed.', 400);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>, stepUpResult)) {
+    return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
 
+  // No pre-minting: a recovery code must not exist before any factor is
+  // enrolled (it would be inherited, possibly exposed, by the first
+  // factor enabled later). Enabling the first factor mints a fresh one.
+  if (!await hasAnyTwoFactor(storage, user)) {
+    return attachRotatedIfCurrent(errorResponse(
+      'Enable a two-factor provider before requesting a recovery code', 400), stepUpResult, user);
+  }
   if (!user.totpRecoveryCode) {
     user.totpRecoveryCode = createRecoveryCode();
     user.updatedAt = new Date().toISOString();
     await storage.saveUser(user);
   }
 
-  return jsonResponse({
+  // When step-up consumed the recovery code, user.totpRecoveryCode is
+  // already the rotated replacement: that is the code returned here.
+  return attachRotatedIfCurrent(jsonResponse({
     Code: user.totpRecoveryCode,
     code: user.totpRecoveryCode,
     Object: 'twoFactorRecover',
     object: 'twoFactorRecover',
-  });
+    ...rotatedRecoveryCodeField(stepUpResult, user),
+  }), stepUpResult, user);
 }
 
 // POST /identity/accounts/recover-2fa
@@ -1759,8 +1874,9 @@ async function apiKey(request: Request, env: Env, userId: string, rotate: boolea
   if (!valid) return errorResponse('Invalid password', 400);
   // Viewing/rotating the API key mints a credential that logs in
   // without 2FA: same step-up bar as factor management.
-  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>)) {
-    return errorResponse('Two-factor step-up verification failed.', 400);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>, stepUpResult)) {
+    return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
 
   let auditAction = 'account.api_key.view';
@@ -1788,12 +1904,13 @@ async function apiKey(request: Request, env: Env, userId: string, rotate: boolea
     metadata: auditRequestMetadata(request),
   });
 
-  return jsonResponse({
+  return attachRotatedIfCurrent(jsonResponse({
     apiKey: generatedKey,
     hasApiKey: !!user.apiKey,
     revisionDate: user.updatedAt,
     object: 'apiKey',
-  });
+    ...rotatedRecoveryCodeField(stepUpResult, user),
+  }), stepUpResult, user);
 }
 
 // Generate a random alphanumeric string of the given length using crypto.getRandomValues.

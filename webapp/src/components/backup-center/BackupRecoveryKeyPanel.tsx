@@ -6,7 +6,10 @@ import {
   generateBackupRecoveryKey,
   type BackupRecoveryKeyMaterial,
 } from '@/lib/backup-recovery';
-import type { BackupPublicKeyResponse } from '@/lib/api/backup';
+import {
+  setPendingRecoveryKeyPop,
+  type BackupPublicKeyResponse,
+} from '@/lib/api/backup';
 import { downloadTextAsFile } from '@/lib/download';
 
 interface BackupRecoveryKeyPanelProps {
@@ -29,6 +32,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
   const [generating, setGenerating] = useState(false);
   const [material, setMaterial] = useState<BackupRecoveryKeyMaterial | null>(null);
   const [masterPassword, setMasterPassword] = useState('');
+  const [registerPassphrase, setRegisterPassphrase] = useState('');
   const [stepUpCode, setStepUpCode] = useState('');
   const [registering, setRegistering] = useState(false);
   const [retiring, setRetiring] = useState(false);
@@ -94,15 +98,24 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
 
   async function handleRegister() {
     // Never register a recovery key whose private file was not downloaded:
-    // backups would be encrypted to a key nobody holds.
-    if (!material || registering || !masterPassword.trim() || !downloaded) return;
+    // backups would be encrypted to a key nobody holds. Registration also
+    // requires proof of possession: the recovery passphrase is re-entered
+    // so the browser can decrypt the server challenge with the private
+    // key locally (it never leaves this device).
+    if (!material || registering || !masterPassword.trim() || !downloaded || !registerPassphrase) return;
     setRegistering(true);
     setError('');
     try {
+      setPendingRecoveryKeyPop({
+        publicKeyJson: material.publicKeyJson,
+        recoveryFileJson: material.recoveryFileJson,
+        passphrase: registerPassphrase,
+      });
       const response = await props.onRegisterPublicKey(material.publicKeyJson, masterPassword, stepUpCode);
       setActiveKey(response);
       setActiveKeyUnavailable(false);
       setMasterPassword('');
+      setRegisterPassphrase('');
       setStepUpCode('');
       props.onNotify('success', t('txt_backup_recovery_key_registered'));
     } catch (err) {
@@ -132,6 +145,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
   function resetEverything() {
     setMaterial(null);
     setMasterPassword('');
+    setRegisterPassphrase('');
     setStepUpCode('');
     setError('');
     setDownloaded(false);
@@ -236,6 +250,17 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                     onInput={(event) => setMasterPassword((event.currentTarget as HTMLInputElement).value)}
                   />
                 </label>
+                <label className="field">
+                  <span className="field-label">{t('txt_backup_recovery_key_passphrase_reenter')}</span>
+                  <input
+                    type="password"
+                    autoComplete="current-password"
+                    value={registerPassphrase}
+                    disabled={registering}
+                    onInput={(event) => setRegisterPassphrase((event.currentTarget as HTMLInputElement).value)}
+                  />
+                  <span className="field-help">{t('txt_backup_recovery_key_passphrase_reenter_help')}</span>
+                </label>
                 {props.stepUpRequired ? (
                   <label className="field">
                     <span className="field-label">{`${t('txt_verification_code')} / ${t('txt_recovery_code')}`}</span>
@@ -253,7 +278,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={registering || props.disableWhileBusy || !masterPassword.trim() || !downloaded}
+                  disabled={registering || props.disableWhileBusy || !masterPassword.trim() || !downloaded || !registerPassphrase}
                   onClick={() => void handleRegister()}
                 >
                   {registering ? t('txt_backup_recovery_key_registering') : t('txt_backup_recovery_key_register')}

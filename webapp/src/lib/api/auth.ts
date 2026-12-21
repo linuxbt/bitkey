@@ -26,7 +26,7 @@ import type {
 } from '../types';
 import type { AccountPasskeyAssertion, AccountPasskeyPrfKeySet } from '../account-passkeys';
 import { recordNodeWardenReachable, recordNodeWardenUnreachable } from '../network-status';
-import { parseJson, type AuthedFetch, type SessionSetter } from './shared';
+import { captureRotatedRecoveryCode, parseJson, type AuthedFetch, type SessionSetter } from './shared';
 
 const SESSION_KEY = 'nodewarden.web.session.v4';
 const LEGACY_PROFILE_SNAPSHOT_KEY = 'nodewarden.web.profile-snapshot.v1';
@@ -515,6 +515,7 @@ export function createAuthedFetch(
         try {
           const response = await fetch(input, { ...init, headers });
           recordNodeWardenReachable();
+          captureRotatedRecoveryCode(response);
           if (response.status !== 429 && (response.status < 500 || response.status >= 600)) {
             return response;
           }

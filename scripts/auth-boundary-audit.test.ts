@@ -192,6 +192,7 @@ test('equivalent domain write requires master password proof', async ctx => {
     equivalentDomains: [], customEquivalentDomains: [], excludedGlobalEquivalentDomains: [],
   }));
   const save = ctx.mock.method(StorageService.prototype, 'saveUserDomainSettings', async () => {});
+  ctx.mock.method(StorageService.prototype, 'updateRevisionDate', async () => new Date().toISOString());
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async (hash: string) => hash === 'good-hash');
   const env = { DB: db } as Env;
   const put = (body: unknown) => handleUpdateDomains(new Request('https://vault.test/api/settings/domains', {

@@ -851,6 +851,8 @@ export default function App() {
       showIcon: false,
       confirmText: t('txt_close'),
       hideCancel: true,
+      // Benign dialog opened from the login/lock screen itself.
+      allowWhenLocked: true,
       onConfirm: () => setConfirm(null),
     });
   }
@@ -977,6 +979,13 @@ export default function App() {
     queryClient.clear();
     clearPasswordSecurityCache();
     if (options.broadcast !== false && !IS_DEMO_MODE) broadcastLockSync('lock');
+    // Drop any pending confirm (its closure may capture entered passwords,
+    // e.g. change-master-password) and the disable-TOTP dialog so neither
+    // stays executable on the lock screen or reappears after unlock.
+    setConfirm(null);
+    setDisableTotpOpen(false);
+    setDisableTotpPassword('');
+    setDisableTotpStepUpCode('');
     setUnlockPassword('');
     setPendingTotp(null);
     setPendingTotpMode(null);
@@ -1000,6 +1009,9 @@ export default function App() {
     }
     if (options.broadcast !== false && !IS_DEMO_MODE) broadcastLockSync('logout');
     setConfirm(null);
+    setDisableTotpOpen(false);
+    setDisableTotpPassword('');
+    setDisableTotpStepUpCode('');
     setDecryptedFolders([]);
     setDecryptedCiphers([]);
     setDecryptedSends([]);
@@ -1123,6 +1135,7 @@ export default function App() {
         toasts={toasts}
         onCloseToast={removeToast}
         confirm={null}
+        confirmLocked
         onCancelConfirm={() => {}}
         pendingTotpOpen={false}
         pendingTotpProviderType={0}
@@ -2328,6 +2341,7 @@ export default function App() {
           toasts={toasts}
           onCloseToast={removeToast}
           confirm={confirm}
+          confirmLocked
           onCancelConfirm={() => setConfirm(null)}
           pendingTotpOpen={!!pendingTotp}
           pendingTotpProviderType={pendingTotp?.providerType ?? 0}
