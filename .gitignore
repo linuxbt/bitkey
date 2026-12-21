@@ -109,10 +109,22 @@ bitkey-restore*.zip
 bitwarden_export*
 bitkey_export*
 bitkey-backup*.zip
-# Data exports only. Source modules named vault-export* (e.g.
-# webapp/src/lib/vault-export-readiness.ts) must stay trackable.
 vault-export*
-!**/src/**/vault-export*
+# ...but never source files whose names happen to match the export patterns
+# above (e.g. webapp/src/lib/vault-export-readiness.ts was silently ignored,
+# which broke the deployed build when the file never got committed).
+!src/**/bitwarden_export*.ts
+!src/**/bitkey_export*.ts
+!src/**/vault-export*.ts
+!webapp/src/**/bitwarden_export*.ts
+!webapp/src/**/bitwarden_export*.tsx
+!webapp/src/**/bitkey_export*.ts
+!webapp/src/**/bitkey_export*.tsx
+!webapp/src/**/vault-export*.ts
+!webapp/src/**/vault-export*.tsx
+!scripts/**/bitwarden_export*.ts
+!scripts/**/bitkey_export*.ts
+!scripts/**/vault-export*.ts
 *_export_*.json
 *_export_*.csv
 *_export_*.zip
