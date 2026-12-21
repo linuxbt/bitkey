@@ -1,6 +1,5 @@
 // Complete German locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const de: Record<string, string> = {
-  "txt_csv_formula_ack": "Formelähnliche Werte in diesem CSV-Export zulassen",
   "txt_csv_formula_warning": "CSV bewahrt die Originalwerte. Tabellenprogramme können Werte mit =, +, - oder @ als Formeln ausführen. Importieren Sie die Datei in einen Passwortmanager oder wählen Sie verschlüsseltes JSON; öffnen Sie sie nicht als Tabelle.",
   "txt_kdf_settings": "Schlüsselableitung (KDF)",
   "txt_offline_unlock_opt_in": "Offline-Entsperrung auf diesem Gerät aktivieren",
@@ -1188,6 +1187,8 @@ const de: Record<string, string> = {
   "txt_import_completed_with_warnings": "Import mit Warnungen abgeschlossen",
   "txt_import_skipped_warning": "Warnung: {count} Element(e) wurden übersprungen (leer, nicht unterstützt, gelöscht/archiviert oder fehlerhaft) und nicht importiert.",
   "txt_import_dropped_attachments_warning": "Warnung: {count} Anhang/Anhänge in der Quelldatei wurden nicht importiert, da dieses Format keine Anhangdateien übertragen kann. Migrieren Sie sie manuell aus dem Quell-Tresor.",
+  "txt_import_dropped_passkeys_warning": "Warnung: {count} Passkey(s) in der Quelldatei wurden nicht importiert, da dieses Format keine Passkeys übertragen kann. Erstellen Sie sie aus dem Quell-Tresor neu.",
+  "txt_import_dropped_history_warning": "Warnung: {count} Einträge des Passwortverlaufs in der Quelldatei wurden nicht importiert (nicht unterstütztes Format oder über dem Tresorlimit).",
   "txt_import_attachment_summary": "{imported} von {total} Anhang/Anhänge importiert.",
   "txt_import_failed_attachments_title": "{count} Anhang/Anhänge wurden nicht importiert:",
   "txt_import_attachment_target_not_found": "Passender importierter Eintrag nicht gefunden.",
@@ -1506,6 +1507,15 @@ Object.assign(de, { "txt_password_security_show_all": "Alle anzeigen", "txt_pass
   "txt_master_password_missing_classes": "Das Master-Passwort muss Großbuchstaben, Kleinbuchstaben, Zahlen und ein Sonderzeichen enthalten",
   "txt_master_password_breached": "Dieses Master-Passwort ist in einem bekannten Datenschutzverstoß aufgetreten. Bitte wählen Sie ein sicheres, nicht geleaktes Passwort",
   "txt_backup_recovery_key_title": "Backup-Wiederherstellungsschlüssel",
+  "txt_backup_signer_key_title": "Öffentlicher Backup-Signaturschlüssel",
+  "txt_backup_signer_key_intro": "Exportieren Sie den öffentlichen Schlüssel, der Backup-Archive signiert, und bewahren Sie ihn offline auf. Durch das Anheften (Pinning) kann eine spätere Wiederherstellung prüfen, ob Archive wirklich von dieser Instanz stammen.",
+  "txt_backup_signer_key_export": "Signaturschlüssel exportieren",
+  "txt_backup_signer_key_exporting": "Exportieren...",
+  "txt_backup_signer_key_exported": "Öffentlicher Signaturschlüssel exportiert (Schlüssel-ID: {keyId}). Bewahren Sie die Datei offline auf.",
+  "txt_backup_signer_key_not_created": "Es gibt noch keinen Signaturschlüssel. Führen Sie zuerst ein Backup aus — das erste Backup erstellt ihn — und exportieren Sie ihn dann hier.",
+  "txt_backup_signer_key_export_failed": "Export des öffentlichen Signaturschlüssels fehlgeschlagen",
+  "txt_export_sends_trash_warning": "Exporte enthalten keine Sends und keine Elemente im Papierkorb; sie werden mit dieser Datei nicht migriert. Stellen Sie Papierkorb-Elemente vorher wieder her, wenn Sie sie brauchen, und erstellen Sie Sends auf der neuen Instanz neu.",
+  "txt_backup_sends_not_included_warning": "Backups enthalten keine Sends, und das Wiederherstellen eines Backups entfernt vorhandene Sends. Sends werden nicht migriert; erstellen Sie sie nach einer Wiederherstellung neu.",
   "txt_backup_recovery_key_intro": "Erzeugen Sie ein Wiederherstellungsschlüsselpaar lokal im Browser. Der private Schlüssel wird mit Ihrer Passphrase verschlüsselt und nur einmal angezeigt. Der öffentliche Schlüssel wird auf dem Server registriert, um entfernte Backups zu verschlüsseln.",
   "txt_backup_recovery_key_local_only": "Alles geschieht in Ihrem Browser. Der private Schlüssel verlässt dieses Gerät nie.",
   "txt_backup_recovery_key_passphrase": "Wiederherstellungs-Passphrase",
@@ -1546,6 +1556,10 @@ Object.assign(de, { "txt_password_security_show_all": "Alle anzeigen", "txt_pass
   "txt_backup_recovery_key_open": "Wiederherstellungsschlüssel anzeigen",
   "txt_backup_recovery_key_close": "Wiederherstellungsschlüssel ausblenden",
   "txt_backup_recovery_key_demo_unavailable": "Die Verwaltung von Wiederherstellungsschlüsseln ist im Demo-Modus nicht verfügbar",
+  "txt_backup_recovery_key_required_title": "Zuerst einen Backup-Wiederherstellungsschlüssel einrichten",
+  "txt_backup_recovery_key_required_body": "Remote-Backup bleibt deaktiviert, bis unten ein aktiver hybrider Wiederherstellungsschlüssel registriert ist. Ohne ihn lassen sich Backups nicht wiederherstellen.",
+  "txt_delete_own_admin_account_warning": "Das Löschen Ihres eigenen Admin-Kontos zerstört dieses Konto und alle Daten dauerhaft. Die Instanz bleibt danach geschlossen. Geben Sie Ihre E-Mail zur Bestätigung ein.",
+  "txt_type_your_email_to_confirm": "E-Mail zur Bestätigung eingeben",
 });
 
 export default de;

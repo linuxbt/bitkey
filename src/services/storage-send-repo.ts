@@ -266,6 +266,14 @@ export async function getAllSends(db: D1Database, userId: string): Promise<Send[
   return protectLegacySends(db, res.results || []);
 }
 
+export async function countSends(db: D1Database, userId: string): Promise<number> {
+  const row = await db
+    .prepare('SELECT COUNT(*) AS count FROM sends WHERE user_id = ?')
+    .bind(userId)
+    .first<{ count: number }>();
+  return Number(row?.count || 0);
+}
+
 export async function getSendsPage(db: D1Database, userId: string, limit: number, offset: number): Promise<Send[]> {
   const res = await db
     .prepare(

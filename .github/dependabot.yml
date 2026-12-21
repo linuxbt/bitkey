@@ -33,7 +33,10 @@ updates:
       timezone: "Asia/Shanghai"
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 0
+    # Must stay above 0: a limit of 0 disables Dependabot version-update
+    # PRs entirely, so pinned action SHAs would silently go stale. Updates
+    # are grouped below, so this normally means a single PR.
+    open-pull-requests-limit: 5
     groups:
       github-actions:
         patterns:

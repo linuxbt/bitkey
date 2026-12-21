@@ -199,7 +199,24 @@ const REMOTE_ATTACHMENT_INDEX_PATH = 'attachments/.nodewarden-attachment-index.v
 
 interface RemoteAttachmentIndexPayload {
   version: 1;
-  blobs: Record<string, { sizeBytes: number; updatedAt: string }>;
+  blobs: Record<string, { sizeBytes: number; sha256Hex?: string; updatedAt: string }>;
+  /**
+   * Attachment blob names referenced by each uploaded archive, keyed by
+   * archive file name. Retention pruning uses this to tell orphaned
+   * external blobs from blobs a retained archive still references.
+   * Archives uploaded before this field existed have no entry, which
+   * disables blob pruning until they rotate out (fail-safe).
+   */
+  archives?: Record<string, string[]>;
+}
+
+interface RemoteAttachmentIndex {
+  blobs: Map<string, { sizeBytes: number; sha256Hex?: string }>;
+  archives: Map<string, string[]>;
+}
+
+function emptyRemoteAttachmentIndex(): RemoteAttachmentIndex {
+  return { blobs: new Map(), archives: new Map() };
 }
 
 const REMOTE_ATTACHMENT_SYNC_EXTERNAL_SUBREQUEST_LIMIT = 50;
@@ -233,18 +250,31 @@ function getRemoteAttachmentSyncBatchSize(destination: BackupDestinationRecord):
   ));
 }
 
-async function loadRemoteAttachmentIndex(session: RemoteBackupTransferSession): Promise<Map<string, number>> {
+async function loadRemoteAttachmentIndex(session: RemoteBackupTransferSession): Promise<RemoteAttachmentIndex> {
   try {
     const file = await session.download(REMOTE_ATTACHMENT_INDEX_PATH);
     const payload = JSON.parse(new TextDecoder().decode(file.bytes)) as RemoteAttachmentIndexPayload;
     if (payload?.version !== 1 || !payload.blobs || typeof payload.blobs !== 'object') {
-      return new Map<string, number>();
+      return emptyRemoteAttachmentIndex();
     }
-    return new Map(
+    const blobs = new Map<string, { sizeBytes: number; sha256Hex?: string }>(
       Object.entries(payload.blobs)
         .filter(([key, value]) => !!String(key || '').trim() && Number.isFinite(Number(value?.sizeBytes || 0)))
-        .map(([key, value]) => [key, Number(value.sizeBytes || 0)])
+        .map(([key, value]) => [key, {
+          sizeBytes: Number(value.sizeBytes || 0),
+          // Legacy index entries carry no hash: they are treated as stale
+          // and re-uploaded once so the hash gets recorded.
+          sha256Hex: typeof value?.sha256Hex === 'string' && /^[0-9a-f]{64}$/i.test(value.sha256Hex)
+            ? value.sha256Hex.toLowerCase()
+            : undefined,
+        }])
     );
+    const archives = new Map<string, string[]>(
+      Object.entries(payload.archives || {})
+        .filter(([key, value]) => !!String(key || '').trim() && Array.isArray(value))
+        .map(([key, value]) => [key, value.filter((blobName) => typeof blobName === 'string')])
+    );
+    return { blobs, archives };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const normalized = message.toLowerCase();
@@ -260,7 +290,7 @@ async function loadRemoteAttachmentIndex(session: RemoteBackupTransferSession): 
       || normalized.includes('does not exist')
       || normalized.includes('please select a backup file')
     ) {
-      return new Map<string, number>();
+      return emptyRemoteAttachmentIndex();
     }
     throw error;
   }
@@ -268,19 +298,21 @@ async function loadRemoteAttachmentIndex(session: RemoteBackupTransferSession): 
 
 async function saveRemoteAttachmentIndex(
   session: RemoteBackupTransferSession,
-  index: Map<string, number>
+  index: RemoteAttachmentIndex
 ): Promise<void> {
   const payload: RemoteAttachmentIndexPayload = {
     version: 1,
     blobs: Object.fromEntries(
-      Array.from(index.entries()).map(([blobName, sizeBytes]) => [
+      Array.from(index.blobs.entries()).map(([blobName, entry]) => [
         blobName,
         {
-          sizeBytes,
+          sizeBytes: entry.sizeBytes,
+          ...(entry.sha256Hex ? { sha256Hex: entry.sha256Hex } : {}),
           updatedAt: new Date().toISOString(),
         },
       ])
     ),
+    archives: Object.fromEntries(index.archives.entries()),
   };
   const bytes = new TextEncoder().encode(JSON.stringify(payload));
   await session.putFile(REMOTE_ATTACHMENT_INDEX_PATH, bytes, {
@@ -320,26 +352,27 @@ async function uploadRemoteAttachmentChunk(
   }
 }
 
-async function verifyUploadedBackupArchive(
+/**
+ * Read-back verification of an uploaded archive. Size/metadata alone is
+ * not proof: a truncated-then-padded or same-size corrupted object would
+ * pass a stat check, and retention pruning (which deletes older backups)
+ * must only run after the new archive is known-good. Always download the
+ * object and compare its full SHA-256 and size against the local bytes.
+ */
+export async function verifyUploadedBackupArchive(
   session: RemoteBackupTransferSession,
   archive: BackupArchiveBundle
-): Promise<'metadata' | 'download'> {
-  try {
-    const stat = await session.stat(archive.fileName);
-    if (stat?.size === archive.bytes.byteLength) {
-      return 'metadata';
-    }
-  } catch {
-    // Fall through to a full read-back verification when lightweight metadata is unavailable.
-  }
-
+): Promise<'download'> {
   const remoteFile = await session.download(archive.fileName);
-  const checksumOk = await verifyBackupArchiveFileNameChecksum(remoteFile.bytes, archive.fileName);
-  if (!checksumOk) {
-    throw new Error('Remote backup ZIP checksum verification failed');
-  }
   if (remoteFile.bytes.byteLength !== archive.bytes.byteLength) {
     throw new Error('Remote backup ZIP size verification failed');
+  }
+  const [remoteHash, localHash] = await Promise.all([
+    sha256HexOfBytes(remoteFile.bytes),
+    sha256HexOfBytes(archive.bytes),
+  ]);
+  if (remoteHash !== localHash) {
+    throw new Error('Remote backup ZIP checksum verification failed');
   }
   return 'download';
 }
@@ -418,11 +451,33 @@ export async function executeConfiguredBackup(
         : 'txt_backup_remote_run_progress_sync_attachments_skipped_detail',
     });
     const remoteSession = createRemoteBackupTransferSession(destination, env.BACKUP_ALLOWED_HOSTS);
-    if (destination.includeAttachments) {
+    // The attachment index is loaded even when this destination excludes
+    // attachments: retention pruning needs the per-archive blob references
+    // to reclaim orphaned external blobs of older retained archives. A
+    // load failure only disables blob pruning, never the backup itself.
+    let remoteAttachmentIndex: RemoteAttachmentIndex | null = null;
+    try {
       await touchLease();
-      const remoteAttachmentIndex = await loadRemoteAttachmentIndex(remoteSession);
+      remoteAttachmentIndex = await loadRemoteAttachmentIndex(remoteSession);
+    } catch (error) {
+      if (destination.includeAttachments) throw error;
+      console.warn('Remote attachment index unavailable; orphan blob cleanup skipped', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    if (destination.includeAttachments && remoteAttachmentIndex) {
+      const index = remoteAttachmentIndex;
+      // Hash, not just size: a same-size replacement blob on the
+      // destination must be re-uploaded, and legacy index entries without
+      // a recorded hash are refreshed once.
       const pendingAttachments = (archive.manifest.attachmentBlobs || [])
-        .filter((attachment) => remoteAttachmentIndex.get(attachment.blobName) !== attachment.sizeBytes);
+        .filter((attachment) => {
+          const entry = index.blobs.get(attachment.blobName);
+          return !entry
+            || entry.sizeBytes !== attachment.sizeBytes
+            || !attachment.sha256Hex
+            || entry.sha256Hex !== attachment.sha256Hex.toLowerCase();
+        });
       const attachmentSyncBatchSize = getRemoteAttachmentSyncBatchSize(destination);
       for (let i = 0; i < pendingAttachments.length; i += attachmentSyncBatchSize) {
         await touchLease();
@@ -431,16 +486,15 @@ export async function executeConfiguredBackup(
           .map((attachment) => ({ blobName: attachment.blobName }));
         await uploadRemoteAttachmentChunk(env, destination, chunk);
       }
-      if (pendingAttachments.length) {
-        for (const attachment of pendingAttachments) {
-          remoteAttachmentIndex.set(attachment.blobName, attachment.sizeBytes);
-        }
-        await touchLease();
-        await saveRemoteAttachmentIndex(remoteSession, remoteAttachmentIndex);
+      for (const attachment of pendingAttachments) {
+        index.blobs.set(attachment.blobName, {
+          sizeBytes: attachment.sizeBytes,
+          sha256Hex: attachment.sha256Hex?.toLowerCase(),
+        });
       }
     }
     let upload: Awaited<ReturnType<typeof uploadBackupArchive>> | null = null;
-    let uploadVerificationMethod: 'metadata' | 'download' | null = null;
+    let uploadVerificationMethod: 'download' | null = null;
     for (let attempt = 1; attempt <= maxArchiveUploadAttempts; attempt++) {
       await touchLease();
       await progress?.({
@@ -460,6 +514,8 @@ export async function executeConfiguredBackup(
           stageTitle: 'txt_backup_remote_run_progress_verify_title',
           stageDetail: 'txt_backup_remote_run_progress_verify_detail',
         });
+        // Full read-back (size + SHA-256) must pass before retention
+        // pruning below may delete any older backup.
         uploadVerificationMethod = await verifyUploadedBackupArchive(remoteSession, archive);
         break;
       } catch (error) {
@@ -473,7 +529,28 @@ export async function executeConfiguredBackup(
     if (!upload) {
       throw new Error('Backup archive upload failed');
     }
+    // Record this archive's blob references in the index before pruning so
+    // orphan cleanup can tell its blobs apart from truly orphaned ones.
+    // If the index cannot be persisted, archive pruning still runs but
+    // blob pruning is skipped (references would be incomplete).
+    let indexPersisted = false;
+    if (remoteAttachmentIndex) {
+      remoteAttachmentIndex.archives.set(
+        archive.fileName,
+        (archive.manifest.attachmentBlobs || []).map((attachment) => attachment.blobName)
+      );
+      try {
+        await touchLease();
+        await saveRemoteAttachmentIndex(remoteSession, remoteAttachmentIndex);
+        indexPersisted = true;
+      } catch (error) {
+        console.warn('Remote attachment index could not be saved; orphan blob cleanup skipped', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
     let prunedFileCount = 0;
+    let prunedAttachmentBlobCount = 0;
     let pruneErrorMessage: string | null = null;
     try {
       await touchLease();
@@ -484,7 +561,31 @@ export async function executeConfiguredBackup(
         stageTitle: 'txt_backup_remote_run_progress_cleanup_title',
         stageDetail: 'txt_backup_remote_run_progress_cleanup_detail',
       });
-      prunedFileCount = await pruneRemoteBackupArchives(destination, destination.schedule.retentionCount, env.BACKUP_ALLOWED_HOSTS, archive.fileName);
+      prunedFileCount = await pruneRemoteBackupArchives(
+        destination,
+        destination.schedule.retentionCount,
+        env.BACKUP_ALLOWED_HOSTS,
+        archive.fileName,
+        {
+          archiveAttachmentRefs: indexPersisted && remoteAttachmentIndex
+            ? remoteAttachmentIndex.archives
+            : undefined,
+          onPruned: async (result) => {
+            prunedAttachmentBlobCount = result.deletedAttachmentBlobNames.length;
+            if (result.attachmentPruneError) pruneErrorMessage = result.attachmentPruneError;
+            if (!remoteAttachmentIndex) return;
+            for (const blobName of result.deletedAttachmentBlobNames) {
+              remoteAttachmentIndex.blobs.delete(blobName);
+            }
+            const retained = new Set(result.retainedArchiveNames);
+            for (const fileName of Array.from(remoteAttachmentIndex.archives.keys())) {
+              if (!retained.has(fileName)) remoteAttachmentIndex.archives.delete(fileName);
+            }
+            await touchLease();
+            await saveRemoteAttachmentIndex(remoteSession, remoteAttachmentIndex);
+          },
+        }
+      );
     } catch (error) {
       pruneErrorMessage = error instanceof Error ? error.message : 'Old backup cleanup failed';
     }
@@ -510,6 +611,7 @@ export async function executeConfiguredBackup(
       uploadVerificationAttempts: maxArchiveUploadAttempts,
       uploadVerificationMethod,
       prunedFileCount,
+      prunedAttachmentBlobCount,
       pruneError: pruneErrorMessage,
       ...(auditMetadata || {}),
     });

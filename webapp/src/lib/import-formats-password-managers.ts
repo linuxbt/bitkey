@@ -2,6 +2,7 @@ import type { CiphersImportPayload } from '@/lib/api/vault';
 import {
   addFolder,
   cardBrand,
+  isDeletedOrArchivedImportItem,
   makeLoginCipher,
   normalizeUri,
   parseCardExpiry,
@@ -9,6 +10,7 @@ import {
   parseCsvRows,
   processKvp,
   secretVal,
+  setLoginPassword,
   skipImportItem,
   splitFullName,
   txt,
@@ -60,7 +62,7 @@ export function parseEnpassCsv(textRaw: string): CiphersImportPayload {
             continue;
           }
           if (low === 'password') {
-            if (!login.password) login.password = secretVal(rawFieldValue);
+            setLoginPassword(cipher, fieldName, rawFieldValue);
             continue;
           }
           if (low === 'totp' && !txt(login.totp)) {
@@ -109,6 +111,7 @@ export function parseEnpassJson(textRaw: string): CiphersImportPayload {
   }
 
   for (const item of parsed.items || []) {
+    if (isDeletedOrArchivedImportItem(item)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(item?.title, '--');
     cipher.favorite = Number(item?.favorite || 0) > 0;
@@ -161,7 +164,7 @@ export function parseEnpassJson(textRaw: string): CiphersImportPayload {
         const v = txt(field?.value);
         if (t === 'section') continue;
         if (t === 'password') {
-          if (!login.password) login.password = secretVal(field?.value);
+          setLoginPassword(cipher, txt(field?.label) || 'password', field?.value);
         }
         else if (!v) continue;
         else if ((t === 'username' || t === 'email') && !txt(login.username)) login.username = v;
@@ -231,6 +234,7 @@ export function parseKeeperJson(textRaw: string): CiphersImportPayload {
   const records = Array.isArray(parsed.records) ? parsed.records : [];
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const record of records) {
+    if (isDeletedOrArchivedImportItem(record)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(record.title, '--');
     const login = cipher.login as Record<string, unknown>;
@@ -279,6 +283,7 @@ export function parseMeldiumCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
+    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(row.DisplayName, '--');
     cipher.notes = val(row.Notes);
@@ -301,7 +306,7 @@ export function parseProtonPassJson(textRaw: string): CiphersImportPayload {
     const vaultName = txt((vault as Record<string, unknown>).name);
     const items = Array.isArray((vault as Record<string, unknown>).items) ? ((vault as Record<string, unknown>).items as any[]) : [];
     for (const item of items) {
-      if (Number(item?.state) === 2) { skipImportItem(result); continue; }
+      if (Number(item?.state) === 2 || isDeletedOrArchivedImportItem(item)) { skipImportItem(result); continue; }
       const itemType = txt(item?.data?.type);
       const cipher = makeLoginCipher();
       cipher.name = val(item?.data?.metadata?.name, '--');

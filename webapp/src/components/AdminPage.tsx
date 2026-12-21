@@ -16,7 +16,7 @@ interface AdminPageProps {
   onDeleteInvalidInvites: () => Promise<void>;
   onDeleteAllInvites: () => Promise<void>;
   onToggleUserStatus: (userId: string, currentStatus: 'active' | 'banned') => Promise<void>;
-  onDeleteUser: (userId: string) => Promise<void>;
+  onDeleteUser: (userId: string, userEmail?: string) => Promise<void>;
   onDeleteInvite: (code: string) => Promise<void>;
 }
 
@@ -101,8 +101,8 @@ export default function AdminPage(props: AdminPageProps) {
                       {user.status === 'active' ? <UserX size={14} className="btn-icon" /> : <UserCheck size={14} className="btn-icon" />}
                       {user.status === 'active' ? t('txt_ban') : t('txt_unban')}
                     </button>
-                    {user.role !== 'admin' && (
-                      <button type="button" className="btn btn-danger" onClick={() => void props.onDeleteUser(user.id)}>
+                    {(user.role !== 'admin' || user.id === props.currentUserId) && (
+                      <button type="button" className="btn btn-danger" onClick={() => void props.onDeleteUser(user.id, user.email)}>
                         <Trash2 size={14} className="btn-icon" />
                         {t('txt_delete')}
                       </button>

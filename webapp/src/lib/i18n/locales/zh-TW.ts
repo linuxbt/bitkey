@@ -1,7 +1,6 @@
 // Complete Taiwan Traditional Chinese (zh-TW) locale. Keep keys and placeholders unchanged.
 const zhTW: Record<string, string> = {
-  "txt_csv_formula_ack": "我仍要匯出可能被試算表執行的內容",
-  "txt_csv_formula_warning": "CSV 會保留原始保管庫內容。試算表軟體可能將以 =、+、- 或 @ 開頭的內容當作公式執行。請匯入密碼管理器，或改用加密 JSON，不要用試算表開啟此檔案。",
+  "txt_csv_formula_warning": "CSV 會原樣保留密碼和 TOTP 金鑰以便重新匯入不變，其他疑似公式的儲存格會加定位字元前綴。試算表軟體仍可能將以 =、+、- 或 @ 開頭的密碼/TOTP 當作公式執行，且 CSV 無法攜帶 Passkey、密碼歷史和附件。請匯入密碼管理器，或改用加密 JSON，不要用試算表開啟此檔案。",
   "txt_kdf_settings": "金鑰衍生（KDF）",
   "txt_offline_unlock_opt_in": "在此裝置啟用離線解鎖",
   "txt_offline_unlock_opt_in_help": "預設關閉。啟用後會在本機儲存以主密碼加密的保管庫金鑰，瀏覽器資料外洩後可能被離線猜測密碼。請僅在可信任裝置啟用，並重新登入以生效。離線解鎖在上次線上登入 30 天後過期。",
@@ -1241,6 +1240,8 @@ const zhTW: Record<string, string> = {
   "txt_import_completed_with_warnings": "匯入完成，但有警告",
   "txt_import_skipped_warning": "警告：{count} 個項目被略過（為空、不受支援、已刪除/已封存或格式損壞），未被匯入。",
   "txt_import_dropped_attachments_warning": "警告：來源檔案中有 {count} 個附件未匯入，因為此格式無法攜帶附件檔案。請從來源保險庫手動遷移這些附件。",
+  "txt_import_dropped_passkeys_warning": "警告：來源檔案中有 {count} 個 Passkey 未匯入，因為此格式無法攜帶 Passkey。請在來源保險庫中重新建立。",
+  "txt_import_dropped_history_warning": "警告：來源檔案中有 {count} 條密碼歷史未匯入（格式不受支援或超過保險庫上限）。",
   "txt_import_attachment_summary": "附件已匯入 {imported}/{total} 個。",
   "txt_import_failed_attachments_title": "以下 {count} 個附件未匯入：",
   "txt_import_attachment_target_not_found": "沒有找到對應的匯入項目。",
@@ -1583,6 +1584,15 @@ const zhTW: Record<string, string> = {
   "txt_master_password_missing_classes": "主密碼必須同時包含大寫字母、小寫字母、數字與特殊符號",
   "txt_master_password_breached": "該主密碼出現在已知資料外洩中，請更換未外洩的強密碼",
   "txt_backup_recovery_key_title": "備份復原金鑰",
+  "txt_backup_signer_key_title": "備份簽署公鑰",
+  "txt_backup_signer_key_intro": "匯出為備份封存檔簽署的公鑰並離線保存。固定（pin）這把公鑰後，日後還原時可驗證封存檔確實來自本執行個體。",
+  "txt_backup_signer_key_export": "匯出簽署公鑰",
+  "txt_backup_signer_key_exporting": "匯出中…",
+  "txt_backup_signer_key_exported": "簽署公鑰已匯出（金鑰 ID：{keyId}）。請離線保存該檔案。",
+  "txt_backup_signer_key_not_created": "簽署金鑰尚未建立。請先執行一次備份——首次備份會建立它——然後再來這裡匯出。",
+  "txt_backup_signer_key_export_failed": "匯出簽署公鑰失敗",
+  "txt_export_sends_trash_warning": "匯出不包含 Sends（傳送）和回收筒中的項目，它們不會隨此檔案遷移。如需保留，請先從回收筒還原項目，並在新執行個體上重新建立 Sends。",
+  "txt_backup_sends_not_included_warning": "備份不包含 Sends，還原備份還會刪除現有的 Sends。Sends 不會遷移，還原後需重新建立。",
   "txt_backup_recovery_key_intro": "在瀏覽器本機產生復原金鑰對。私鑰使用您的通行短語加密，且只顯示一次。公鑰會註冊到伺服器，用於加密遠端備份。",
   "txt_backup_recovery_key_local_only": "所有操作都在瀏覽器本機完成，私鑰不會離開此裝置。",
   "txt_backup_recovery_key_passphrase": "復原通行短語",
@@ -1624,7 +1634,9 @@ const zhTW: Record<string, string> = {
   "txt_backup_recovery_key_start_over": "重新開始",
   "txt_backup_recovery_key_open": "顯示復原金鑰",
   "txt_backup_recovery_key_close": "隱藏復原金鑰",
-  "txt_backup_recovery_key_demo_unavailable": "示範模式下無法使用復原金鑰管理"
+  "txt_backup_recovery_key_demo_unavailable": "示範模式下無法使用復原金鑰管理",
+  "txt_delete_own_admin_account_warning": "刪除自己的管理員帳號將永久銷毀該帳號及全部資料，之後實例保持關閉、不能重新開放首管理員註冊。請輸入您的電子郵件確認。",
+  "txt_type_your_email_to_confirm": "輸入您的電子郵件以確認",
 };
 
 export default zhTW;

@@ -51,6 +51,8 @@ import {
 import {
   bulkArchiveCiphers as archiveStoredCiphers,
   bulkDeleteCiphers as deleteStoredCiphers,
+  type BulkDeleteTrashedResult,
+  type DeleteCipherOptions,
   bulkMoveCiphers as moveStoredCiphers,
   bulkRestoreCiphers as restoreStoredCiphers,
   bulkSoftDeleteCiphers as softDeleteStoredCiphers,
@@ -85,6 +87,7 @@ import {
 } from './storage-attachment-repo';
 import {
   bulkDeleteSends as deleteStoredSends,
+  countSends as countStoredSends,
   deleteSend as deleteStoredSend,
   getAllSends as listStoredSends,
   getSend as findStoredSend,
@@ -175,6 +178,8 @@ export class StorageService {
   private static attachmentTokenTableReady = false;
   private static schemaVerified = false;
   private static lastRefreshTokenCleanupAt = 0;
+  private static lastAuthRequestPruneAt = 0;
+  private static readonly AUTH_REQUEST_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
   private static lastAttachmentTokenCleanupAt = 0;
   private static lastTotpReplayCleanupAt = 0;
   private static readonly MAX_D1_SQL_VARIABLES = 100;
@@ -250,8 +255,32 @@ export class StorageService {
   // - Run only once per isolate.
   // - Execute idempotent schema SQL on first request in each isolate.
   // - Keep statements idempotent so updates are safe.
+  // Login-approval auth requests are permanently disabled (the RSA key
+  // exchange they needed was deleted), but legacy rows can still sit in
+  // the table. Prune expired ones at startup and at most hourly after
+  // that: initializeDatabase runs on every fetch and on the scheduled
+  // sweep, so this is both the startup and the periodic wiring.
+  // Best-effort: a prune failure must never take the vault down.
+  private async maybePruneExpiredAuthRequests(force = false): Promise<void> {
+    const now = Date.now();
+    if (!force && now - StorageService.lastAuthRequestPruneAt < StorageService.AUTH_REQUEST_PRUNE_INTERVAL_MS) {
+      return;
+    }
+    // Claim the slot before awaiting so concurrent isolates/requests in
+    // this isolate do not stampede the same DELETE.
+    StorageService.lastAuthRequestPruneAt = now;
+    try {
+      await pruneStoredExpiredAuthRequests(this.db, now);
+    } catch (error) {
+      console.error('Failed to prune expired auth requests:', error);
+    }
+  }
+
   async initializeDatabase(): Promise<void> {
-    if (StorageService.schemaVerified) return;
+    if (StorageService.schemaVerified) {
+      await this.maybePruneExpiredAuthRequests();
+      return;
+    }
 
     await this.db.prepare('CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL)').run();
     const schemaVersion = await getStoredConfigValue(this.db, STORAGE_SCHEMA_VERSION_KEY);
@@ -268,6 +297,9 @@ export class StorageService {
     // push use — never unconditionally at startup.
     await migratePushInstallationCredentials(this.db, this.accountEncryptionKey);
     await migrateAccountCredentials(this.db, this.accountEncryptionKey);
+    // Schema (and the auth_requests table) exists by now; clear any
+    // legacy login-approval rows left from before the feature removal.
+    await this.maybePruneExpiredAuthRequests(true);
 
     StorageService.schemaVerified = true;
   }
@@ -324,8 +356,8 @@ export class StorageService {
     return createFirstStoredUser(this.db, this.safeBind.bind(this), user, this.accountEncryptionKey);
   }
 
-  async deleteUserById(id: string): Promise<boolean> {
-    return deleteStoredUserById(this.db, id);
+  async deleteUserById(id: string, options: { requireAdminContinuity?: boolean } = {}): Promise<boolean> {
+    return deleteStoredUserById(this.db, id, options);
   }
 
   // Single-batch two-factor recovery; see storage-user-repo. The passkey
@@ -517,8 +549,8 @@ export class StorageService {
     return updateStoredCipherIfUnchanged(this.db, this.safeBind.bind(this), cipher, expectedUpdatedAt);
   }
 
-  async deleteCipher(id: string, userId: string): Promise<void> {
-    await deleteStoredCipher(this.db, id, userId);
+  async deleteCipher(id: string, userId: string, options: DeleteCipherOptions = {}): Promise<boolean> {
+    return deleteStoredCipher(this.db, id, userId, options);
   }
 
   async bulkSoftDeleteCiphers(ids: string[], userId: string): Promise<string | null> {
@@ -537,8 +569,14 @@ export class StorageService {
     return unarchiveStoredCiphers(this.db, this.sqlChunkSize.bind(this), this.updateRevisionDate.bind(this), ids, userId);
   }
 
-  async bulkDeleteCiphers(ids: string[], userId: string): Promise<string | null> {
-    return deleteStoredCiphers(this.db, this.sqlChunkSize.bind(this), this.updateRevisionDate.bind(this), ids, userId);
+  async bulkDeleteCiphers(
+    ids: string[],
+    userId: string,
+    options: { trashedBefore?: string } = {}
+  ): Promise<BulkDeleteTrashedResult> {
+    return deleteStoredCiphers(
+      this.db, this.sqlChunkSize.bind(this), this.updateRevisionDate.bind(this), ids, userId, options
+    );
   }
 
   async getAllCiphers(userId: string): Promise<Cipher[]> {
@@ -759,6 +797,10 @@ export class StorageService {
 
   async getAllSends(userId: string): Promise<Send[]> {
     return listStoredSends(this.db, userId);
+  }
+
+  async countSends(userId: string): Promise<number> {
+    return countStoredSends(this.db, userId);
   }
 
   async getSendsPage(userId: string, limit: number, offset: number): Promise<Send[]> {

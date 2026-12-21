@@ -16,6 +16,8 @@ export interface AppConfirmState {
   requireMasterPassword?: boolean;
   /** When true, dialog also shows a TOTP/recovery-code step-up field. */
   requireStepUpCode?: boolean;
+  /** When set, dialog shows an email field that must match this value. */
+  requireConfirmEmail?: string;
   /**
    * Only for benign dialogs that are opened from the login/lock screens
    * themselves (password hint). Every other confirm is an authenticated
@@ -23,7 +25,7 @@ export interface AppConfirmState {
    * logged out, even if its state somehow survives the transition.
    */
   allowWhenLocked?: boolean;
-  onConfirm: (masterPassword?: string, stepUpCode?: string) => void;
+  onConfirm: (masterPassword?: string, stepUpCode?: string, confirmEmail?: string) => void;
   onCancel?: () => void;
 }
 
@@ -80,6 +82,7 @@ export default function AppGlobalOverlays(props: AppGlobalOverlaysProps) {
   const [methodChooserOpen, setMethodChooserOpen] = useState(false);
   const [confirmPassword, setConfirmPassword] = useState('');
   const [confirmStepUpCode, setConfirmStepUpCode] = useState('');
+  const [confirmEmail, setConfirmEmail] = useState('');
   const availableProviders = useMemo(
     () => uniqueSupportedProviders(props.pendingTotpAvailableProviders),
     [props.pendingTotpAvailableProviders]
@@ -95,6 +98,8 @@ export default function AppGlobalOverlays(props: AppGlobalOverlaysProps) {
     : null;
   const requireMasterPassword = !!visibleConfirm?.requireMasterPassword;
   const requireStepUpCode = !!visibleConfirm?.requireStepUpCode;
+  const requireConfirmEmail = visibleConfirm?.requireConfirmEmail;
+  const confirmEmailOk = !requireConfirmEmail || confirmEmail.trim().toLowerCase() === requireConfirmEmail;
 
   useEffect(() => {
     setMethodChooserOpen(false);
@@ -103,6 +108,7 @@ export default function AppGlobalOverlays(props: AppGlobalOverlaysProps) {
   useEffect(() => {
     setConfirmPassword('');
     setConfirmStepUpCode('');
+    setConfirmEmail('');
   }, [visibleConfirm?.title, visibleConfirm?.message, requireMasterPassword, props.confirmLocked]);
 
   return (
@@ -116,20 +122,24 @@ export default function AppGlobalOverlays(props: AppGlobalOverlaysProps) {
         confirmText={visibleConfirm?.confirmText}
         cancelText={visibleConfirm?.cancelText}
         hideCancel={visibleConfirm?.hideCancel}
-        confirmDisabled={requireMasterPassword && !confirmPassword.trim()}
+        confirmDisabled={(requireMasterPassword && !confirmPassword.trim()) || !confirmEmailOk}
         onConfirm={() => {
           if (!visibleConfirm) return;
           if (requireMasterPassword && !confirmPassword.trim()) return;
+          if (!confirmEmailOk) return;
           visibleConfirm?.onConfirm(
             requireMasterPassword ? confirmPassword : undefined,
-            requireStepUpCode ? confirmStepUpCode : undefined
+            requireStepUpCode ? confirmStepUpCode : undefined,
+            requireConfirmEmail ? confirmEmail.trim().toLowerCase() : undefined
           );
           setConfirmPassword('');
           setConfirmStepUpCode('');
+          setConfirmEmail('');
         }}
         onCancel={() => {
           setConfirmPassword('');
           setConfirmStepUpCode('');
+          setConfirmEmail('');
           (visibleConfirm?.onCancel || props.onCancelConfirm)();
         }}
       >
@@ -142,6 +152,18 @@ export default function AppGlobalOverlays(props: AppGlobalOverlaysProps) {
               autoComplete="current-password"
               value={confirmPassword}
               onInput={(e) => setConfirmPassword((e.currentTarget as HTMLInputElement).value)}
+            />
+          </label>
+        )}
+        {requireConfirmEmail && (
+          <label className="field">
+            <span>{t('txt_type_your_email_to_confirm')}</span>
+            <input
+              className="input"
+              type="email"
+              autoComplete="off"
+              value={confirmEmail}
+              onInput={(e) => setConfirmEmail((e.currentTarget as HTMLInputElement).value)}
             />
           </label>
         )}

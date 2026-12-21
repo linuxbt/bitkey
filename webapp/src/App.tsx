@@ -268,6 +268,19 @@ export default function App() {
   // in-flight async work started before the lock — a 401 refresh, a
   // notification upsert, an export — cannot resurrect the session, decrypted
   // vault data, or a plaintext download after the vault is locked.
+  // A cross-tab lock/logout that arrived while an unlock/login was in
+  // flight. It is applied immediately (and bumps the lock generation, so
+  // the in-flight attempt's completion is dropped as stale), and recorded
+  // here so the dropped completion can re-apply it: performUnlock may
+  // have re-saved the offline-unlock record after the remote logout
+  // cleared it, and only re-running the cleanup keeps that from
+  // resurrecting offline unlock after logout.
+  const pendingRemoteLockRef = useRef<LockSyncAction | null>(null);
+  // 401 forced logout (refresh failure) must run the exact logoutNow
+  // cleanup — confirm, disable-TOTP dialog, decrypted data, query cache —
+  // not just drop the session. logoutNow is declared below authedFetch,
+  // so the callback reaches it through this ref, refreshed every render.
+  const forcedLogoutRef = useRef<() => void>(() => {});
   const lockedSessionRetryAttemptRef = useRef(0);
   const silentRefreshVaultRef = useRef<() => Promise<void>>(async () => {});
   const refreshAuthorizedDevicesRef = useRef<() => Promise<void>>(async () => {});
@@ -426,12 +439,18 @@ export default function App() {
       createAuthedFetch(
         () => sessionRef.current,
         (next) => {
-          if (!next) bumpLockGeneration();
-          setSession(next);
           if (!next) {
-            setProfile(null);
-            setPhase('login');
+            // Forced logout on 401/refresh failure: same full cleanup as
+            // a manual logout (confirm + disable-TOTP dialogs, decrypted
+            // vault, query/password-security caches, offline record),
+            // minus revoke (the session is already dead) and broadcast.
+            // Previously this only nulled session/profile/phase, leaving
+            // a confirm closure (possibly capturing entered passwords)
+            // and decrypted data alive on the login screen.
+            forcedLogoutRef.current();
+            return;
           }
+          setSession(next);
         },
         { getSessionGeneration: getLockGeneration }
       ),
@@ -479,9 +498,13 @@ export default function App() {
     }
 
     let mounted = true;
+    const generationAtStart = getLockGeneration();
     (async () => {
       const boot = await bootstrapAppSession(initialBootstrap);
       if (!mounted) return;
+      // A cross-tab lock/logout (or forced logout) landed while bootstrap
+      // was in flight; its result must not resurrect the session/phase.
+      if (!isLockGenerationCurrent(generationAtStart)) return;
       if (sessionRef.current?.symEncKey || sessionRef.current?.symMacKey) return;
       setDefaultKdfIterations(boot.defaultKdfIterations);
       setRegistrationInviteRequired(boot.registrationInviteRequired);
@@ -515,9 +538,13 @@ export default function App() {
     if (IS_DEMO_MODE) return;
     let cancelled = false;
     let retryTimerId: number | null = null;
+    const generationAtStart = getLockGeneration();
     void (async () => {
       const result = await hydrateLockedSession(session, profile);
       if (cancelled) return;
+      // Remote lock/logout during hydration wins over the hydrated
+      // session (the phase-change cleanup may not have run yet).
+      if (!isLockGenerationCurrent(generationAtStart)) return;
       if (result.kind === 'expired') {
         setSession(null);
         setProfile(null);
@@ -586,7 +613,33 @@ export default function App() {
     setLoginHintState({ email: '', loading: false, hint: null });
   }
 
-  async function finalizeLogin(login: CompletedLogin) {
+  // Every unlock/login attempt captures the lock generation at start. A
+  // cross-tab lock/logout (or a 401 forced logout) during the attempt
+  // bumps the generation; the attempt's completion is then stale and must
+  // be dropped instead of resurrecting an unlocked vault the other tab
+  // just locked. Starting a fresh attempt clears the recorded remote
+  // action: the user is present and explicitly unlocking again.
+  function beginAuthAttempt(): number {
+    pendingRemoteLockRef.current = null;
+    return getLockGeneration();
+  }
+
+  function dropStaleAuthAttempt(generation: number): boolean {
+    if (isLockGenerationCurrent(generation)) return false;
+    const pending = pendingRemoteLockRef.current;
+    pendingRemoteLockRef.current = null;
+    // Re-apply the remote action: the dropped attempt may have re-saved
+    // offline-unlock material after the remote logout cleared it.
+    if (pending === 'logout') {
+      logoutNow({ broadcast: false, revoke: false });
+    } else if (pending === 'lock' && sessionRef.current) {
+      lockCurrentSession({ broadcast: false });
+    }
+    return true;
+  }
+
+  async function finalizeLogin(login: CompletedLogin, generation?: number) {
+    if (generation !== undefined && dropStaleAuthAttempt(generation)) return;
     clearAuthFormState();
     setSession(login.session);
     setProfile(login.profile);
@@ -629,12 +682,14 @@ export default function App() {
       return;
     }
     setPendingAuthAction('login');
+    const generation = beginAuthAttempt();
     try {
       const result = await performPasswordLogin(loginValues.email, loginValues.password, defaultKdfIterations);
       if (result.kind === 'success') {
-        await finalizeLogin(result.login);
+        await finalizeLogin(result.login, generation);
         return;
       }
+      if (dropStaleAuthAttempt(generation)) return;
       if (result.kind === 'totp') {
         setLoginValues((prev) => ({ ...prev, password: '' }));
         setUnlockPassword('');
@@ -646,7 +701,9 @@ export default function App() {
       }
       pushToast('error', result.message || t('txt_login_failed'));
     } catch (error) {
-      pushToast('error', error instanceof Error ? error.message : t('txt_login_failed'));
+      if (!dropStaleAuthAttempt(generation)) {
+        pushToast('error', error instanceof Error ? error.message : t('txt_login_failed'));
+      }
     } finally {
       setPendingAuthAction(null);
     }
@@ -659,12 +716,14 @@ export default function App() {
       return;
     }
     setPendingAuthAction('passkey');
+    const generation = beginAuthAttempt();
     try {
       const result = await performPasskeyLogin(defaultKdfIterations);
       if (result.kind === 'success') {
-        await finalizeLogin(result.login);
+        await finalizeLogin(result.login, generation);
         return;
       }
+      if (dropStaleAuthAttempt(generation)) return;
       if (result.kind === 'password') {
         setPendingPasskeyPassword(result.pendingPasskeyPassword);
         setLoginValues({ email: result.pendingPasskeyPassword.email, password: '' });
@@ -674,7 +733,9 @@ export default function App() {
       }
       pushToast('error', result.message || t('txt_login_failed'));
     } catch (error) {
-      pushToast('error', error instanceof Error ? error.message : t('txt_login_failed'));
+      if (!dropStaleAuthAttempt(generation)) {
+        pushToast('error', error instanceof Error ? error.message : t('txt_login_failed'));
+      }
     } finally {
       setPendingAuthAction(null);
     }
@@ -689,19 +750,23 @@ export default function App() {
       return;
     }
     setPendingAuthAction('passkey');
+    const generation = beginAuthAttempt();
     try {
       const result = await performPasskeyLogin(defaultKdfIterations, expectedEmail);
       if (result.kind === 'success') {
-        await finalizeLogin(result.login);
+        await finalizeLogin(result.login, generation);
         return;
       }
+      if (dropStaleAuthAttempt(generation)) return;
       if (result.kind === 'password') {
         pushToast('error', t('txt_account_passkey_direct_unlock_unavailable_error'));
         return;
       }
       pushToast('error', result.message || t('txt_unlock_failed_master_password_is_incorrect'));
     } catch (error) {
-      pushToast('error', error instanceof Error ? error.message : t('txt_unlock_failed_master_password_is_incorrect'));
+      if (!dropStaleAuthAttempt(generation)) {
+        pushToast('error', error instanceof Error ? error.message : t('txt_unlock_failed_master_password_is_incorrect'));
+      }
     } finally {
       setPendingAuthAction(null);
     }
@@ -714,11 +779,14 @@ export default function App() {
       return;
     }
     setPendingAuthAction('login');
+    const generation = beginAuthAttempt();
     try {
       const login = await completePasskeyPasswordLogin(pendingPasskeyPassword, passkeyPassword);
-      await finalizeLogin(login);
+      await finalizeLogin(login, generation);
     } catch (error) {
-      pushToast('error', error instanceof Error ? error.message : t('txt_unlock_failed_master_password_is_incorrect'));
+      if (!dropStaleAuthAttempt(generation)) {
+        pushToast('error', error instanceof Error ? error.message : t('txt_unlock_failed_master_password_is_incorrect'));
+      }
     } finally {
       setPendingAuthAction(null);
     }
@@ -748,14 +816,17 @@ export default function App() {
       return;
     }
     setTotpSubmitting(true);
+    const generation = beginAuthAttempt();
     try {
       const token = isPasskeyTwoFactor
         ? await assertTwoFactorPasskey(pendingTotp.providerData)
         : totpCode;
       const login = await performTotpLogin(pendingTotp, token, rememberDevice);
-      await finalizeLogin(login);
+      await finalizeLogin(login, generation);
     } catch (error) {
-      pushToast('error', error instanceof Error ? error.message : pendingTotp.providerType === 3 ? t('txt_yubikey_verify_failed') : isPasskeyTwoFactor ? t('txt_passkey_verification_failed') : t('txt_totp_verify_failed'));
+      if (!dropStaleAuthAttempt(generation)) {
+        pushToast('error', error instanceof Error ? error.message : pendingTotp.providerType === 3 ? t('txt_yubikey_verify_failed') : isPasskeyTwoFactor ? t('txt_passkey_verification_failed') : t('txt_totp_verify_failed'));
+      }
     } finally {
       setTotpSubmitting(false);
     }
@@ -769,10 +840,12 @@ export default function App() {
       pushToast('error', t('txt_email_password_and_recovery_code_are_required'));
       return;
     }
+    const generation = beginAuthAttempt();
     try {
       const recovered = await performRecoverTwoFactorLogin(email, password, recoveryCode, defaultKdfIterations);
       if (recovered.login) {
-        await finalizeLogin(recovered.login);
+        await finalizeLogin(recovered.login, generation);
+        if (dropStaleAuthAttempt(generation)) return;
         if (recovered.newRecoveryCode) {
           pushToast('success', t('txt_text_2fa_recovered_new_recovery_code_code', { code: recovered.newRecoveryCode }));
         } else {
@@ -780,10 +853,13 @@ export default function App() {
         }
         return;
       }
+      if (dropStaleAuthAttempt(generation)) return;
       pushToast('error', t('txt_recovered_but_auto_login_failed_please_sign_in'));
       navigate('/login');
     } catch (error) {
-      pushToast('error', error instanceof Error ? error.message : t('txt_recover_2fa_failed'));
+      if (!dropStaleAuthAttempt(generation)) {
+        pushToast('error', error instanceof Error ? error.message : t('txt_recover_2fa_failed'));
+      }
     }
   }
 
@@ -940,12 +1016,16 @@ export default function App() {
       return;
     }
     setPendingAuthAction('unlock');
+    const generation = beginAuthAttempt();
     try {
       const result = await performUnlock(session, profile, unlockPassword, defaultKdfIterations);
       if (result.kind === 'success') {
-        await finalizeLogin(result.login);
+        await finalizeLogin(result.login, generation);
         return;
       }
+      // Cross-tab lock/logout during unlock: do not surface a TOTP prompt
+      // (or an error toast) on the lock/login screen it just produced.
+      if (dropStaleAuthAttempt(generation)) return;
       if (result.kind === 'totp') {
         setLoginValues((prev) => ({ ...prev, password: '' }));
         setUnlockPassword('');
@@ -957,7 +1037,9 @@ export default function App() {
       }
       pushToast('error', result.message || t('txt_unlock_failed_master_password_is_incorrect'));
     } catch {
-      pushToast('error', t('txt_unlock_failed_master_password_is_incorrect'));
+      if (!dropStaleAuthAttempt(generation)) {
+        pushToast('error', t('txt_unlock_failed_master_password_is_incorrect'));
+      }
     } finally {
       setPendingAuthAction(null);
     }
@@ -1032,6 +1114,11 @@ export default function App() {
     navigate('/login');
   }
 
+  // 401 forced logout runs this exact cleanup (see authedFetch above).
+  forcedLogoutRef.current = () => {
+    logoutNow({ broadcast: false, revoke: false });
+  };
+
   function handleLogout() {
     setConfirm({
       title: t('txt_log_out'),
@@ -1046,12 +1133,27 @@ export default function App() {
   // Another tab locking/logging out locks this tab too, clearing its
   // in-memory vault keys and decrypted data. Remote logout does not revoke
   // again (the originating tab already did) and never re-broadcasts.
+  //
+  // The action is never discarded — in particular not while an unlock is
+  // in flight in this tab (phase 'locked', no vault keys yet), which the
+  // old phase/keys condition silently dropped, letting the unlock finish
+  // and resurrect the vault the other tab had just locked. Applying it
+  // bumps the lock generation, so the in-flight attempt's completion is
+  // dropped as stale (see beginAuthAttempt/dropStaleAuthAttempt), and the
+  // action is recorded as pending so that dropped completion re-applies
+  // the cleanup over any offline material it re-saved meanwhile. With no
+  // session at all (login in flight) there is nothing to lock, but the
+  // generation bump + pending record still invalidate the attempt.
   const lockSyncHandlerRef = useRef<(action: LockSyncAction) => void>(() => {});
   lockSyncHandlerRef.current = (action: LockSyncAction) => {
-    if (!sessionRef.current) return;
+    pendingRemoteLockRef.current = action;
+    if (!sessionRef.current) {
+      bumpLockGeneration();
+      return;
+    }
     if (action === 'logout') {
       logoutNow({ broadcast: false, revoke: false });
-    } else if (phase === 'app' || sessionRef.current.symEncKey || sessionRef.current.symMacKey) {
+    } else {
       lockCurrentSession({ broadcast: false });
     }
   };
@@ -2255,6 +2357,7 @@ export default function App() {
       return backupActions.restoreRemoteBackupAllowingChecksumMismatch(hash, destinationId, path, replaceExisting, stepUpCode);
     },
     onLoadBackupPublicKey: backupActions.loadBackupPublicKey,
+    onExportBackupSignerPublicKey: backupActions.exportBackupSignerPublicKey,
     onRegisterBackupPublicKey: async (publicKeyJson: string, masterPassword: string, stepUpCode?: string) => {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
       return backupActions.registerBackupPublicKey(publicKeyJson, hash, stepUpCode);

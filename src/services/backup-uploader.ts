@@ -4,6 +4,7 @@ import {
   type S3BackupDestination as S3Config,
   type WebDavBackupDestination as WebDavConfig,
   allowedBackupOrigin,
+  assertSafeBackupRootPath,
   s3BucketBaseUrl,
 } from './backup-config';
 import { LIMITS } from '../config/limits';
@@ -537,10 +538,15 @@ function ensureDestinationConfigReady(destination: BackupDestinationRecord): voi
     if (!String(config.baseUrl || '').trim()) throw new Error('WebDAV server URL is required');
     if (!String(config.username || '').trim()) throw new Error('WebDAV username is required');
     if (!String(config.password || '')) throw new Error('WebDAV password is required');
+    // Defense in depth for destinations that bypassed settings
+    // normalization (legacy stored values, direct callers): a '..' segment
+    // must never reach URL joining.
+    assertSafeBackupRootPath(String(config.remotePath || ''), 'WebDAV remote path');
     return;
   }
   if (destination.type === 's3') {
     const config = destination.destination as S3Config;
+    assertSafeBackupRootPath(String(config.rootPath || ''), 'S3 root path');
     if (!String(config.endpoint || '').trim()) throw new Error('S3 endpoint is required');
     if (!String(config.bucket || '').trim()) throw new Error('S3 bucket is required');
     if (!String(config.accessKeyId || '').trim()) throw new Error('S3 access key is required');
@@ -1130,11 +1136,65 @@ function compareBackupItemsByRecency(a: RemoteBackupItem, b: RemoteBackupItem, p
   return b.name.localeCompare(a.name, 'en');
 }
 
+export interface PruneRemoteBackupArchivesOptions {
+  /**
+   * Attachment blob names referenced by each archive, keyed by archive
+   * file name (maintained in the remote attachment index). Orphan blob
+   * cleanup only runs when EVERY retained archive has an entry here:
+   * a retained archive whose references are unknown (exported before the
+   * index tracked them) may still need its external blobs, so deleting
+   * "unreferenced" blobs then could break its restore.
+   */
+  archiveAttachmentRefs?: ReadonlyMap<string, readonly string[]>;
+  /** Called with the outcome so the caller can persist index updates. */
+  onPruned?: (result: {
+    prunedArchiveNames: string[];
+    retainedArchiveNames: string[];
+    deletedAttachmentBlobNames: string[];
+    attachmentPruneError: string | null;
+  }) => Promise<void>;
+}
+
+function isSafeRemoteAttachmentBlobName(value: string): boolean {
+  const parts = String(value || '').split('/');
+  return parts.length === 2
+    && parts.every((part) => part !== '.' && part !== '..' && /^[A-Za-z0-9._-]+$/.test(part));
+}
+
+/**
+ * Delete external attachment blobs (attachments/<cipherId>/<attachmentId>)
+ * that no retained archive references. Only the exact two-segment blob
+ * shape this instance uploads is a candidate; the index file and any
+ * unknown shape are left alone. Returns the deleted blob names.
+ */
+async function pruneOrphanedRemoteAttachmentBlobs(
+  adapter: ConfiguredDestinationAdapter,
+  referencedBlobNames: ReadonlySet<string>
+): Promise<string[]> {
+  const deleted: string[] = [];
+  const top = await adapter.list(adapter.config, 'attachments');
+  for (const item of top.items) {
+    if (!item.isDirectory) continue;
+    if (!/^[A-Za-z0-9._-]+$/.test(item.name) || item.name === '.' || item.name === '..') continue;
+    const listing = await adapter.list(adapter.config, `attachments/${item.name}`);
+    for (const entry of listing.items) {
+      if (entry.isDirectory) continue;
+      const blobName = `${item.name}/${entry.name}`;
+      if (!isSafeRemoteAttachmentBlobName(blobName)) continue;
+      if (referencedBlobNames.has(blobName)) continue;
+      await adapter.deleteFile(adapter.config, `attachments/${blobName}`);
+      deleted.push(blobName);
+    }
+  }
+  return deleted;
+}
+
 export async function pruneRemoteBackupArchives(
   destination: BackupDestinationRecord,
   retentionCount: number | null,
   allowedHosts: string | undefined,
-  preferredFileName?: string
+  preferredFileName?: string,
+  options: PruneRemoteBackupArchivesOptions = {}
 ): Promise<number> {
   if (retentionCount === null) return 0;
   const adapter = resolveConfiguredDestinationAdapter(destination, allowedHosts);
@@ -1142,11 +1202,43 @@ export async function pruneRemoteBackupArchives(
   const backupFiles = listing.items
     .filter((item) => !item.isDirectory && isBackupArchiveName(item.name))
     .sort((a, b) => compareBackupItemsByRecency(a, b, preferredFileName));
-  if (backupFiles.length <= retentionCount) return 0;
-  for (const item of backupFiles.slice(retentionCount)) {
+  const retained = backupFiles.slice(0, retentionCount);
+  const excess = backupFiles.slice(retentionCount);
+  for (const item of excess) {
     await adapter.deleteFile(adapter.config, item.path);
   }
-  return backupFiles.length - retentionCount;
+
+  // Retention must also reclaim the external attachment blobs of pruned
+  // archives (and of attachments deleted from the vault): without this
+  // they accumulate on the destination forever. Runs even when no archive
+  // was excess, since a blob can become orphaned while every archive is
+  // still retained.
+  let deletedAttachmentBlobNames: string[] = [];
+  let attachmentPruneError: string | null = null;
+  const refs = options.archiveAttachmentRefs;
+  if (refs && retained.every((item) => refs.has(item.name))) {
+    const referenced = new Set<string>();
+    for (const item of retained) {
+      for (const blobName of refs.get(item.name) || []) {
+        if (isSafeRemoteAttachmentBlobName(blobName)) referenced.add(blobName);
+      }
+    }
+    try {
+      deletedAttachmentBlobNames = await pruneOrphanedRemoteAttachmentBlobs(adapter, referenced);
+    } catch (error) {
+      // Archive pruning already committed; surface the blob failure to the
+      // caller (audit) instead of failing the whole backup run.
+      attachmentPruneError = error instanceof Error ? error.message : 'Remote attachment blob cleanup failed';
+      console.warn('Remote attachment blob prune failed', { error: attachmentPruneError });
+    }
+  }
+  await options.onPruned?.({
+    prunedArchiveNames: excess.map((item) => item.name),
+    retainedArchiveNames: retained.map((item) => item.name),
+    deletedAttachmentBlobNames,
+    attachmentPruneError,
+  });
+  return excess.length;
 }
 
 export function ensureRemoteRestoreCandidate(relativePath: string): string {

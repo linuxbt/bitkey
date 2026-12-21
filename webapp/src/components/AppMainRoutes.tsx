@@ -4,7 +4,7 @@ import { Link, Route, Switch } from 'wouter';
 import { ArrowUpDown, Cloud, FileClock, Globe2, LogOut, Settings as SettingsIcon, Shield, ShieldCheck, ShieldUser } from 'lucide-preact';
 import type { ImportAttachmentFile, ImportResultSummary } from '@/components/ImportPage';
 import LoadingState from '@/components/LoadingState';
-import type { AdminBackupImportResponse, AdminBackupRunResponse, AdminBackupSettings, BackupPublicKeyResponse, RemoteBackupBrowserResponse } from '@/lib/api/backup';
+import type { AdminBackupImportResponse, AdminBackupRunResponse, AdminBackupSettings, BackupPublicKeyResponse, BackupSignerPublicKeyResponse, RemoteBackupBrowserResponse } from '@/lib/api/backup';
 import type { AuditLogFilters } from '@/lib/api/admin';
 import type { CiphersImportPayload } from '@/lib/api/vault';
 import { t } from '@/lib/i18n';
@@ -150,7 +150,7 @@ export interface AppMainRoutesProps {
   onDeleteInvalidInvites: () => Promise<void>;
   onDeleteAllInvites: () => Promise<void>;
   onToggleUserStatus: (userId: string, status: 'active' | 'banned') => Promise<void>;
-  onDeleteUser: (userId: string) => Promise<void>;
+  onDeleteUser: (userId: string, userEmail?: string) => Promise<void>;
   onDeleteInvite: (code: string) => Promise<void>;
   onLoadAuditLogs: (filters: AuditLogFilters) => Promise<AuditLogListResult>;
   onLoadAuditLogSettings: () => Promise<AuditLogSettings>;
@@ -169,6 +169,7 @@ export interface AppMainRoutesProps {
   onRestoreRemoteBackup: (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean, stepUpCode?: string) => Promise<AdminBackupImportResponse>;
   onRestoreRemoteBackupAllowingChecksumMismatch: (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean, stepUpCode?: string) => Promise<AdminBackupImportResponse>;
   onLoadBackupPublicKey: () => Promise<BackupPublicKeyResponse>;
+  onExportBackupSignerPublicKey: () => Promise<BackupSignerPublicKeyResponse>;
   onRegisterBackupPublicKey: (publicKeyJson: string, masterPassword: string, stepUpCode?: string) => Promise<BackupPublicKeyResponse>;
   onRetireBackupPublicKey: (keyId: string, masterPassword: string, stepUpCode?: string) => Promise<BackupPublicKeyResponse>;
 }
@@ -545,6 +546,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
                 onSaveSettings={props.onSaveBackupSettings}
                 onRunRemoteBackup={props.onRunRemoteBackup}
                 onLoadBackupPublicKey={props.onLoadBackupPublicKey}
+                onExportBackupSignerPublicKey={props.onExportBackupSignerPublicKey}
                 onRegisterBackupPublicKey={props.onRegisterBackupPublicKey}
                 onRetireBackupPublicKey={props.onRetireBackupPublicKey}
                 onNotify={props.onNotify}

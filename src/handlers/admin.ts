@@ -448,6 +448,17 @@ export async function handleAdminSetUserStatus(
 }
 
 // DELETE /api/admin/users/:id
+// Deleting another user is the ordinary admin action. Deleting
+// YOURSELF is the single-user escape hatch (wipe the instance / retire
+// a compromised admin account) and carries a stronger bar on top of
+// the master-password + step-up gate every admin action already has:
+// an explicit confirmSelfDelete flag plus typing the account email.
+// Lockout guard: a sole admin may not self-delete while other users
+// remain (that would orphan the instance with no administrator);
+// delete the other users first, or have another active admin in
+// place. When the last account goes the instance stays closed: the
+// registration flag is a permanent lock (see storage-user-repo), so
+// self-deletion can never reopen first-admin registration.
 export async function handleAdminDeleteUser(
   request: Request,
   env: Env,
@@ -457,14 +468,22 @@ export async function handleAdminDeleteUser(
   if (!isAdmin(actorUser)) {
     return errorResponse('Forbidden', 403);
   }
-  if (targetUserId === actorUser.id) {
-    return errorResponse('You cannot delete yourself', 400);
-  }
+  const isSelfDelete = targetUserId === actorUser.id;
 
   const body = await readJsonBody(request);
   const stepUpResult: TwoFactorStepUpResult = {};
   const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
   if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
+
+  if (isSelfDelete) {
+    const confirmEmail = typeof body.confirmEmail === 'string' ? body.confirmEmail.trim().toLowerCase() : '';
+    if (body.confirmSelfDelete !== true || confirmEmail !== actorUser.email.trim().toLowerCase()) {
+      return attachRotatedRecoveryCode(errorResponse(
+        'Self-deletion requires confirmSelfDelete: true and confirmEmail matching your account email',
+        400
+      ), stepUpResult);
+    }
+  }
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const target = await storage.getUserById(targetUserId);
@@ -472,15 +491,32 @@ export async function handleAdminDeleteUser(
     return attachRotatedRecoveryCode(errorResponse('User not found', 404), stepUpResult);
   }
 
-  // Clean up R2 files before DB cascade deletes the metadata rows.
-  // 1. Attachment files (keyed by cipherId/attachmentId)
+  if (isSelfDelete) {
+    // Fast-fail the lockout case before touching anything; the DELETE
+    // itself re-checks the same condition atomically
+    // (requireAdminContinuity), so this read is advisory only.
+    const users = await storage.getAllUsers();
+    const others = users.filter((user) => user.id !== actorUser.id);
+    const otherActiveAdmin = others.some((user) => user.role === 'admin' && user.status === 'active');
+    if (others.length > 0 && !otherActiveAdmin) {
+      return attachRotatedRecoveryCode(errorResponse(
+        'You are the only administrator: delete the other users first, or promote another active admin, before deleting yourself',
+        409
+      ), stepUpResult);
+    }
+  }
+
+  // Capture blob keys first, delete the user row, then remove blobs:
+  // if the row delete is refused (continuity guard) or fails, the
+  // account and its files are still fully intact and retryable. The
+  // reverse order could strand a live account with its files gone.
+  const blobKeys: string[] = [];
   const attachmentMap = await storage.getAttachmentsByUserId(target.id);
   for (const [cipherId, attachments] of attachmentMap) {
     for (const att of attachments) {
-      await deleteBlobObject(env, getAttachmentObjectKey(cipherId, att.id));
+      blobKeys.push(getAttachmentObjectKey(cipherId, att.id));
     }
   }
-  // 2. Send files (keyed by sends/sendId/fileId)
   const sends = await storage.getAllSends(target.id);
   for (const send of sends) {
     if (send.type === 1) { // SendType.File
@@ -488,17 +524,41 @@ export async function handleAdminDeleteUser(
         const parsed = JSON.parse(send.data) as Record<string, unknown>;
         const fileId = typeof parsed.id === 'string' ? parsed.id : null;
         if (fileId) {
-          await deleteBlobObject(env, getSendFileObjectKey(send.id, fileId));
+          blobKeys.push(getSendFileObjectKey(send.id, fileId));
         }
       } catch { /* non-file send or bad data, skip */ }
     }
   }
 
-  await storage.deleteRefreshTokensByUserId(target.id);
-  await storage.deleteUserById(target.id);
+  // Refresh tokens cascade with the user row; deleting them first
+  // would log the account out even if the guard below refuses.
+  const deleted = await storage.deleteUserById(target.id, {
+    requireAdminContinuity: isSelfDelete,
+  });
+  if (!deleted) {
+    return attachRotatedRecoveryCode(errorResponse(
+      isSelfDelete
+        ? 'Self-deletion refused: the instance would be left without an administrator'
+        : 'User not found',
+      isSelfDelete ? 409 : 404
+    ), stepUpResult);
+  }
+  for (const key of blobKeys) {
+    try {
+      await deleteBlobObject(env, key);
+    } catch {
+      // Row is gone; an orphaned blob is recoverable by storage
+      // cleanup, failing now would only misreport the delete.
+      console.warn('Admin user delete left an orphaned blob');
+    }
+  }
   notifyUserLogout(env, target.id);
-  await writeAuditLog(storage, actorUser.id, 'admin.user.delete', 'user', target.id, {
+  // After a self-delete the actor row no longer exists, so the audit
+  // entry must not reference it (FK); the email in metadata is the
+  // record of who wiped the account.
+  await writeAuditLog(storage, isSelfDelete ? null : actorUser.id, 'admin.user.delete', 'user', target.id, {
     targetEmail: target.email,
+    selfDelete: isSelfDelete,
   }, request);
 
   return attachRotatedRecoveryCode(new Response(null, { status: 204 }), stepUpResult);

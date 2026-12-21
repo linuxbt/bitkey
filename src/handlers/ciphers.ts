@@ -1339,18 +1339,32 @@ interface CapturedAttachmentBlobs {
   blobKeys: string[];
 }
 
-async function captureAttachmentBlobs(
+async function captureAttachmentBlobsByCipher(
   storage: StorageService,
   cipherIds: string[]
-): Promise<CapturedAttachmentBlobs> {
+): Promise<Map<string, CapturedAttachmentBlobs>> {
   const byCipher = await storage.getAttachmentsByCipherIds(cipherIds);
+  const captured = new Map<string, CapturedAttachmentBlobs>();
+  for (const [cipherId, attachments] of byCipher.entries()) {
+    captured.set(cipherId, {
+      attachmentIds: attachments.map((attachment) => attachment.id),
+      blobKeys: attachments.map((attachment) => getAttachmentObjectKey(cipherId, attachment.id)),
+    });
+  }
+  return captured;
+}
+
+function mergeCapturedAttachmentBlobs(
+  byCipher: Map<string, CapturedAttachmentBlobs>,
+  cipherIds: string[]
+): CapturedAttachmentBlobs {
   const attachmentIds: string[] = [];
   const blobKeys: string[] = [];
-  for (const [cipherId, attachments] of byCipher.entries()) {
-    for (const attachment of attachments) {
-      attachmentIds.push(attachment.id);
-      blobKeys.push(getAttachmentObjectKey(cipherId, attachment.id));
-    }
+  for (const cipherId of cipherIds) {
+    const captured = byCipher.get(cipherId);
+    if (!captured) continue;
+    attachmentIds.push(...captured.attachmentIds);
+    blobKeys.push(...captured.blobKeys);
   }
   return { attachmentIds, blobKeys };
 }
@@ -1408,9 +1422,19 @@ export async function handlePermanentDeleteCipher(request: Request, env: Env, us
     return errorResponse('Cipher must be in the trash before permanent deletion', 400);
   }
 
-  const captured = await captureAttachmentBlobs(storage, [id]);
-  await storage.deleteCipher(id, userId);
-  await deleteCapturedAttachmentBlobs(env, storage, captured);
+  const capturedByCipher = await captureAttachmentBlobsByCipher(storage, [id]);
+  // Conditional delete: the trashed predicate (pinned to the exact
+  // deletedAt read above) is re-evaluated inside the DELETE, so a
+  // restore racing this request wins and the live cipher — and its
+  // attachment blobs — survive untouched.
+  const deleted = await storage.deleteCipher(id, userId, {
+    onlyTrashed: true,
+    expectedDeletedAt: cipher.deletedAt,
+  });
+  if (!deleted) {
+    return errorResponse('Cipher is no longer in the trash', 409);
+  }
+  await deleteCapturedAttachmentBlobs(env, storage, mergeCapturedAttachmentBlobs(capturedByCipher, [id]));
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherDeleteForRequest(request, env, cipher, revisionDate);
@@ -1726,14 +1750,17 @@ export async function handleBulkPermanentDeleteCiphers(request: Request, env: En
     return new Response(null, { status: 204 });
   }
 
-  const captured = await captureAttachmentBlobs(storage, ownedIds);
-  const revisionDate = await storage.bulkDeleteCiphers(ownedIds, userId);
-  await deleteCapturedAttachmentBlobs(env, storage, captured);
+  const capturedByCipher = await captureAttachmentBlobsByCipher(storage, ownedIds);
+  // Conditional delete re-checks the trash state inside the DELETE;
+  // ciphers restored after the read above are excluded from
+  // deletedIds, so their rows and attachment blobs both survive.
+  const { deletedIds, revisionDate } = await storage.bulkDeleteCiphers(ownedIds, userId);
+  await deleteCapturedAttachmentBlobs(env, storage, mergeCapturedAttachmentBlobs(capturedByCipher, deletedIds));
   if (revisionDate) {
     notifyVaultSyncForRequest(request, env, userId, revisionDate);
     notifyUserCiphersSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
     await writeCipherAudit(storage, request, userId, 'cipher.delete.permanent.bulk', {
-      count: ownedIds.length,
+      count: deletedIds.length,
       requestedCount: ids.length,
     });
   }
@@ -1760,11 +1787,16 @@ export async function purgeExpiredTrash(env: Env, now: Date = new Date()): Promi
   }
   let purged = 0;
   for (const [userId, ids] of byUser) {
-    const captured = await captureAttachmentBlobs(storage, ids);
-    const revisionDate = await storage.bulkDeleteCiphers(ids, userId);
-    await deleteCapturedAttachmentBlobs(env, storage, captured);
+    const capturedByCipher = await captureAttachmentBlobsByCipher(storage, ids);
+    // The cutoff is re-evaluated inside the DELETE: an item restored
+    // (or restored and re-trashed) after the sweep's SELECT no longer
+    // matches and is left alone, blobs included.
+    const { deletedIds, revisionDate } = await storage.bulkDeleteCiphers(ids, userId, {
+      trashedBefore: cutoff,
+    });
+    await deleteCapturedAttachmentBlobs(env, storage, mergeCapturedAttachmentBlobs(capturedByCipher, deletedIds));
     if (revisionDate) notifyUserCiphersSync(env, userId, revisionDate, null);
-    purged += ids.length;
+    purged += deletedIds.length;
   }
   return purged;
 }

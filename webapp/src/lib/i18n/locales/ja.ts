@@ -1,6 +1,5 @@
 // Complete Japanese locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const ja: Record<string, string> = {
-  "txt_csv_formula_ack": "この CSV で数式のような値を許可する",
   "txt_csv_formula_warning": "CSV は元の値を保持します。表計算ソフトは =、+、-、@ で始まる値を数式として実行する場合があります。パスワード管理ソフトにインポートするか暗号化 JSON を選び、表計算ソフトで開かないでください。",
   "txt_kdf_settings": "鍵導出（KDF）",
   "txt_offline_unlock_opt_in": "この端末でオフライン解除を有効にする",
@@ -1241,6 +1240,8 @@ const ja: Record<string, string> = {
   "txt_import_completed_with_warnings": "警告付きでインポートが完了しました",
   "txt_import_skipped_warning": "警告：{count} 件のアイテムがスキップされ（空、未対応、削除/アーカイブ済み、または形式不正）、インポートされませんでした。",
   "txt_import_dropped_attachments_warning": "警告：この形式では添付ファイルを運べないため、ソースファイル内の添付 {count} 件はインポートされませんでした。ソースの保管庫から手動で移行してください。",
+  "txt_import_dropped_passkeys_warning": "警告: ソースファイル内の {count} 件のパスキーは、この形式では保持できないためインポートされませんでした。ソースの保管庫から再作成してください。",
+  "txt_import_dropped_history_warning": "警告: ソースファイル内の {count} 件のパスワード履歴はインポートされませんでした（未対応の形式、または保管庫の上限超過）。",
   "txt_import_attachment_summary": "添付ファイル {total} 件中 {imported} 件をインポートしました。",
   "txt_import_failed_attachments_title": "{count} 件の添付ファイルをインポートできませんでした:",
   "txt_import_attachment_target_not_found": "対応するインポート済みアイテムが見つかりません。",
@@ -1583,6 +1584,15 @@ const ja: Record<string, string> = {
   "txt_master_password_missing_classes": "マスターパスワードには大文字、小文字、数字、特殊文字をすべて含めてください",
   "txt_master_password_breached": "このマスターパスワードは既知の情報漏洩に含まれています。漏洩していない強力なパスワードを選んでください",
   "txt_backup_recovery_key_title": "バックアップ復元キー",
+  "txt_backup_signer_key_title": "バックアップ署名公開鍵",
+  "txt_backup_signer_key_intro": "バックアップアーカイブに署名する公開鍵をエクスポートし、オフラインで保管してください。ピン留めしておくと、将来の復元時にアーカイブが本当にこのインスタンス由来か検証できます。",
+  "txt_backup_signer_key_export": "署名公開鍵をエクスポート",
+  "txt_backup_signer_key_exporting": "エクスポート中…",
+  "txt_backup_signer_key_exported": "署名公開鍵をエクスポートしました（鍵ID：{keyId}）。ファイルはオフラインで保管してください。",
+  "txt_backup_signer_key_not_created": "署名鍵はまだ作成されていません。まずバックアップを実行してください（初回バックアップで作成されます）。その後ここからエクスポートできます。",
+  "txt_backup_signer_key_export_failed": "署名公開鍵のエクスポートに失敗しました",
+  "txt_export_sends_trash_warning": "エクスポートにはSendsとゴミ箱の項目が含まれないため、このファイルでは移行されません。必要な場合は先にゴミ箱から復元し、Sendsは新しいインスタンスで再作成してください。",
+  "txt_backup_sends_not_included_warning": "バックアップにはSendsが含まれず、バックアップを復元すると既存のSendsは削除されます。Sendsは移行されないため、復元後に再作成してください。",
   "txt_backup_recovery_key_intro": "ブラウザ内で復元キーペアを生成します。秘密鍵はパスフレーズで暗号化され、一度だけ表示されます。公開鍵はサーバーに登録され、リモートバックアップの暗号化に使われます。",
   "txt_backup_recovery_key_local_only": "すべてブラウザ内で完結します。秘密鍵がこの端末から出ることはありません。",
   "txt_backup_recovery_key_passphrase": "復元パスフレーズ",
@@ -1622,7 +1632,11 @@ const ja: Record<string, string> = {
   "txt_backup_recovery_key_start_over": "やり直す",
   "txt_backup_recovery_key_open": "復元キーを表示",
   "txt_backup_recovery_key_close": "復元キーを隠す",
-  "txt_backup_recovery_key_demo_unavailable": "デモモードでは復元キー管理を利用できません"
+  "txt_backup_recovery_key_demo_unavailable": "デモモードでは復元キー管理を利用できません",
+  "txt_backup_recovery_key_required_title": "まずバックアップ復旧キーを設定してください",
+  "txt_backup_recovery_key_required_body": "下で有効なハイブリッド復旧キーを登録するまで、リモートバックアップは無効のままです。キーがないとバックアップを復元できません。",
+  "txt_delete_own_admin_account_warning": "自分の管理者アカウントを削除すると、アカウントと全データが完全に破棄され、インスタンスは閉じたままになります。確認のためメールアドレスを入力してください。",
+  "txt_type_your_email_to_confirm": "確認のためメールアドレスを入力",
 };
 
 export default ja;

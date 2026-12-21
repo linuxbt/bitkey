@@ -198,6 +198,8 @@ Keep secure copies of the values and their names. Normal code updates do not req
 
 #### Create your backup recovery key
 
+> **Order checkpoint:** this step needs a signed-in administrator, so register the administrator first (section 5.4), then come back here. Do not enable remote backup schedules before the recovery key is registered and downloaded — the server refuses to enable them without an active key. After registering, re-enter the recovery passphrase when prompted: registration requires a proof-of-possession challenge answered with the private key, so a mistyped public key cannot silently strand every backup.
+
 Instance backups use ML-KEM-1024 encryption. The Worker only receives the backup **public** key; the private recovery key stays on your device.
 
 You can create the recovery key in either of two ways:
@@ -235,7 +237,7 @@ Until a public key is registered, instance exports fail with `No active backup p
 A remote backup (WebDAV / S3) is a ML-KEM-1024 encrypted V4 archive. The server cannot decrypt it, so you must decrypt it on your own device with the recovery private key and then import the plaintext archive.
 
 1. Download the remote backup ZIP from **Backup center** in the admin console (named like `bitkey_backup_20261219_030000_xxxx.zip`), or take the same file directly from WebDAV / S3.
-2. Export the signer public key from `GET /api/admin/backup/signer-public-key` and save it as `backup-signer-public.json`. Signature verification is mandatory: without it a V4 archive cannot be decrypted. Keep it offline with the recovery private key and pin it to the instance via `POST /api/admin/backup/trusted-signer-keys` (see "Pin the signer public key" below).
+2. Export the signer public key in the admin console (**Backup center → Backup signer key → Export signer public key**; run one backup first if it says no signer exists yet) and save the downloaded file as `backup-signer-public.json`. The same data is available from `GET /api/admin/backup/signer-public-key`. Signature verification is mandatory: without it a V4 archive cannot be decrypted. Keep it offline with the recovery private key and pin it to the instance via `POST /api/admin/backup/trusted-signer-keys` (see "Pin the signer public key" below).
 3. Run this from the project folder:
 
    ~~~powershell
@@ -308,6 +310,14 @@ Save and redeploy if prompted, then verify by registering a passkey in the web v
 - Clients below the minimum supported version are refused; upgrade old Bitwarden clients before connecting them — do not work around the refusal by downgrading the server.
 - Export has a readiness gate: an export will not start until the vault data has finished loading/syncing and every item is ready to decrypt, so a partial vault is never exported as if it were complete. Wait for sync to finish and retry.
 - Locking the vault cancels in-flight asynchronous operations: results that arrive after lock are discarded and never written back or used to resurrect an unlocked state. Re-run the operation after unlocking.
+- Backup integrity: every archive manifest now carries each attachment's SHA-256 (bound by the archive signature), and a remote upload is downloaded back and hash-verified before older backups are pruned — a same-size corrupted upload can no longer replace the last good backup. This costs one extra full download per remote backup. Remote attachment blobs no longer referenced by any retained archive are pruned too (archives created before this change carry no reference record, so blob pruning starts once they rotate out).
+- Restoring also rolls back backup trust anchors: the instance signer, pinned signer keys and registered recovery public keys are cleared, because archives do not contain them. After a restore, re-register the recovery public key (exports fail closed until you do), re-pin the signer key, and re-enter backup destination credentials.
+- Backup destination paths containing `..` segments are rejected; use a dedicated folder/prefix inside the bucket.
+- Permanent deletion and trash purge are conditional: if an item was restored in the meantime, the delete is refused (409) instead of deleting the live item. Legacy auth-request rows are pruned automatically at startup/hourly.
+- An admin can delete their own account (master password + step-up + typing the account email). This is destruction, not a reset: the instance stays closed and first-admin registration never reopens; the sole admin cannot self-delete while other users exist. Changing account keys via setKeys now revokes sessions and trusted devices. Exports do not contain Sends or trash — Sends must be recreated after migration, and existing Send links keep working until deleted or expired.
+- Import fidelity: CSV passwords/TOTP are preserved byte-for-byte (formula neutralization applies only to non-secret columns; do not open CSV exports in a spreadsheet). Deleted/archived source items stay deleted/archived or are skipped with a count — they are not revived. A second password field is kept as a hidden custom field, history truncation and dropped passkey/history/attachment counts are reported, and long hidden fields stay hidden instead of moving into plaintext notes.
+- Locking in any tab wins even while another tab is mid-unlock; a 401 forced logout clears confirm dialogs, caches and offline records. The 30-day offline clock is renewed only by a full online validation, not by incremental patches.
+- CI is a gate, not a deployment pipeline: GitHub Actions holds no Cloudflare credentials and never deploys; merging to `main` does not deploy. Deploy manually only after CI is green (CodeQL/Semgrep/Scorecard gates, tests, Worker bundle dry-run) and keep the post-deploy binding/sign-in/sync checks. Scanners rescan weekly; triage a red scheduled run before the next deployment. Gate thresholds: `.github/CI.md`. Default deployment is Workers + D1 + KV; R2 is optional.
 
 ### 5.2 Verify bindings
 
@@ -322,6 +332,8 @@ Check the Worker's **Bindings** page:
 | `ASSETS` | Static assets | The built web application |
 
 The deployment configuration defines the Durable Objects and static assets; do not create KV namespaces with those names. The application initializes the database schema on its first API request. You do not need to upload SQL manually.
+
+**Pin the resource IDs now** (section 9): write the D1/KV IDs into your Wrangler files before first real use, so a rename or second instance can never silently attach to the production database.
 
 If you already have data, make sure `DB` and file storage still point to those resources. Do not replace a populated database with an empty one to clear a deployment error.
 

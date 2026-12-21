@@ -134,7 +134,13 @@ export async function saveCachedVaultCoreSnapshot(
   cacheKey: string,
   revisionStamp: number,
   snapshot: VaultCoreSnapshot,
-  stampVerified: boolean
+  stampVerified: boolean,
+  // The 30-day clock (savedAt) is only (re)started by a full sync or a full
+  // revision validation — the same online proof that renews offline
+  // unlock. Incremental patches pass the base snapshot's savedAt through
+  // unchanged so patching one item cannot extend the whole snapshot's
+  // offline life; 0 means "no proven base" and stays expired.
+  savedAt: number = Date.now()
 ): Promise<void> {
   const normalized = String(cacheKey || '').trim();
   if (!normalized) return;
@@ -146,7 +152,7 @@ export async function saveCachedVaultCoreSnapshot(
       revisionStamp: stampVerified ? revisionStamp : 0,
       stampVerified,
       sendsEnabled: isSendEnabled(),
-      savedAt: Date.now(),
+      savedAt: typeof savedAt === 'number' && Number.isFinite(savedAt) && savedAt >= 0 ? savedAt : 0,
       snapshot: sanitizeSnapshotForCache(snapshot),
     };
     const request = store.put(record);

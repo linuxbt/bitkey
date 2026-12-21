@@ -25,7 +25,6 @@ export type EncryptedJsonMode = 'account' | 'password';
 
 export interface ExportRequest {
   format: ExportFormatId;
-  allowCsvFormulas?: boolean;
   encryptedJsonMode?: EncryptedJsonMode;
   filePassword?: string;
   zipPassword?: string;
@@ -86,23 +85,31 @@ function csvText(value: unknown): string {
   }
 }
 
-function escapeCsvCell(value: unknown): string {
+// Neutralize spreadsheet formulas (= + - @ and full-width variants) by
+// prefixing a tab, so opening the CSV cannot execute attacker-controlled
+// cells. Secret cells (login password / TOTP) are exempt: prefixing them
+// changed the credential itself, so re-importing the CSV silently
+// imported a different password. They are written exact, and the export
+// warning tells the user not to open the file as a spreadsheet.
+function escapeCsvCell(value: unknown, preserveExact = false): string {
   let text = csvText(value);
-  // Neutralize spreadsheet formulas (= + - @ and full-width variants) by
-  // prefixing a tab, so opening the CSV cannot execute attacker-controlled cells.
-  if (/^[\s\p{Cc}\p{Cf}]*[=+\-@＝＋－＠]/u.test(text)) {
+  if (!preserveExact && /^[\s\p{Cc}\p{Cf}]*[=+\-@＝＋－＠]/u.test(text)) {
     text = `\t${text}`;
   }
   if (!/[",\r\n]/.test(text)) return text;
   return `"${text.replace(/"/g, '""')}"`;
 }
 
+// Column indexes in BITWARDEN_CSV_HEADERS whose values are secrets and
+// must round-trip byte-exact: login_password and login_totp.
+const CSV_EXACT_SECRET_COLUMNS = new Set([9, 10]);
+
 function buildCsvString(rows: string[][]): string {
-  return `${rows.map((row) => row.map(escapeCsvCell).join(',')).join('\r\n')}\r\n`;
+  return `${rows.map((row) => row.map((cell, index) => escapeCsvCell(cell, CSV_EXACT_SECRET_COLUMNS.has(index))).join(',')).join('\r\n')}\r\n`;
 }
 
 function buildSingleRowCsvString(values: string[]): string {
-  return values.map(escapeCsvCell).join(',');
+  return values.map((value) => escapeCsvCell(value)).join(',');
 }
 
 function normalizeString(value: unknown): string | null {
@@ -227,10 +234,16 @@ function mapCipherCommonMetadata(cipher: Cipher): Record<string, unknown> {
     folderId: normalizeString(cipher.folderId),
     creationDate: normalizeString(cipher.creationDate),
     revisionDate: normalizeString(cipher.revisionDate),
+    // Carry trash/archive state so re-importing this export does not
+    // resurrect archived (or deleted) items as normal vault items.
+    deletedDate: normalizeString(cipher.deletedDate),
+    archivedDate: normalizeString(cipher.archivedDate),
     collectionIds: null,
   };
   if ((out.creationDate as string | null) === null) delete out.creationDate;
   if ((out.revisionDate as string | null) === null) delete out.revisionDate;
+  if ((out.deletedDate as string | null) === null) delete out.deletedDate;
+  if ((out.archivedDate as string | null) === null) delete out.archivedDate;
   if ((out.folderId as string | null) === null) delete out.folderId;
   return out;
 }

@@ -587,7 +587,21 @@ export async function handleGetProfile(request: Request, env: Env, userId: strin
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
   const hasTwoFactorPasskey = await storage.countAccountPasskeyCredentialsByUserId(userId, 'twoFactor') > 0;
-  return jsonResponse(buildProfileResponse(user, hasTwoFactorPasskey));
+  // Sends are not part of a vault export: a user migrating by export
+  // would silently lose them. Surface the count and an explicit
+  // warning on the profile so clients can warn before export/migration
+  // (the export itself is client-side). Extra fields are ignored by
+  // official clients.
+  // Best-effort: the warning must never take the profile down (e.g. a
+  // pre-Sends schema that has not run initialization yet).
+  const sendsCount = await storage.countSends(userId).catch(() => 0);
+  return jsonResponse({
+    ...buildProfileResponse(user, hasTwoFactorPasskey),
+    sendsCount,
+    sendsMigrationWarning: sendsCount > 0
+      ? 'Sends are not included in vault exports. Recreate your Sends after migrating, or they will be lost.'
+      : null,
+  });
 }
 
 // PUT /api/accounts/profile
@@ -711,14 +725,36 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
     return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
 
+  // Validate the whole rotation before mutating anything: a
+  // half-rotated account (new private key with the old public key, or
+  // vice versa) cannot decrypt or verify anything, so the key pair is
+  // accepted only as a unit. Present-but-empty/non-string fields are
+  // rejected instead of being silently ignored.
+  for (const field of ['key', 'encryptedPrivateKey', 'publicKey'] as const) {
+    const value = body[field];
+    if (value !== undefined && (typeof value !== 'string' || !value.trim())) {
+      return attachRotatedIfCurrent(errorResponse(`${field} must be a nonempty string`, 400), stepUpResult, user);
+    }
+  }
   if (body.key && !looksLikeWrappedUserKey(body.key)) {
     return attachRotatedIfCurrent(errorResponse('key is not a valid encrypted string', 400), stepUpResult, user);
   }
   if (body.encryptedPrivateKey && !looksLikeXaesEncString(body.encryptedPrivateKey)) {
     return attachRotatedIfCurrent(errorResponse('encryptedPrivateKey is not a valid encrypted string', 400), stepUpResult, user);
   }
+  if (body.publicKey && (!/^[A-Za-z0-9+/]+={0,2}$/.test(body.publicKey) || body.publicKey.length < 64 || body.publicKey.length > 4096)) {
+    return attachRotatedIfCurrent(errorResponse('publicKey is not a valid base64 public key', 400), stepUpResult, user);
+  }
+  const hasPrivateKey = body.encryptedPrivateKey !== undefined;
+  const hasPublicKey = body.publicKey !== undefined;
+  if (hasPrivateKey !== hasPublicKey) {
+    return attachRotatedIfCurrent(errorResponse(
+      'encryptedPrivateKey and publicKey must be provided together', 400
+    ), stepUpResult, user);
+  }
 
   // Bind the one-time completion to the original, already authenticated key pair.
+  let nextAccountSignatures = user.accountSignatures;
   if (body.signatures !== undefined) {
     const signatures = readAccountSignatures(body.signatures);
     if (!signatures || body.key !== undefined || !user.privateKey?.startsWith('7.') || !user.publicKey ||
@@ -726,19 +762,42 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
       return attachRotatedIfCurrent(errorResponse('Invalid account signature enrollment', 400), stepUpResult, user);
     }
     if (user.accountSignatures) return attachRotatedIfCurrent(errorResponse('Account signatures already exist', 409), stepUpResult, user);
-    user.accountSignatures = signatures;
+    nextAccountSignatures = signatures;
   }
   if (user.accountSignatures && ((body.publicKey && body.publicKey !== user.publicKey) ||
       (body.encryptedPrivateKey && body.encryptedPrivateKey !== user.privateKey))) {
     return attachRotatedIfCurrent(errorResponse('Cannot replace a signed key pair independently', 400), stepUpResult, user);
   }
 
-  if (body.key) user.key = body.key;
-  if (body.encryptedPrivateKey) user.privateKey = body.encryptedPrivateKey;
-  if (body.publicKey) user.publicKey = body.publicKey;
+  const nextKey = body.key ?? user.key;
+  const nextPrivateKey = body.encryptedPrivateKey ?? user.privateKey;
+  const nextPublicKey = body.publicKey ?? user.publicKey;
+  const keyMaterialChanged =
+    nextKey !== user.key || nextPrivateKey !== user.privateKey || nextPublicKey !== user.publicKey;
+
+  user.key = nextKey;
+  user.privateKey = nextPrivateKey;
+  user.publicKey = nextPublicKey;
+  user.accountSignatures = nextAccountSignatures;
+  if (keyMaterialChanged) {
+    // A key rotation must not leave pre-rotation sessions alive: they
+    // hold tokens minted against the old wrapped key. Rotate the
+    // security stamp in the same CAS-guarded saveUser write (a
+    // concurrent account change aborts the whole rotation with 409
+    // instead of half-applying), then clear refresh/trusted tokens
+    // below, mirroring a password change. Signature enrollment alone
+    // changes no key material and keeps sessions.
+    user.securityStamp = generateUUID();
+    user.apiKey = null;
+  }
   user.updatedAt = new Date().toISOString();
 
   await storage.saveUser(user);
+  if (keyMaterialChanged) {
+    await storage.deleteRefreshTokensByUserId(user.id);
+    await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
+    notifyUserLogout(env, user.id);
+  }
   // Wrapped-key material rides the sync payload; any key change must
   // advance the revision (not only signature enrollment) so other
   // clients pick up the new keys instead of syncing against stale ones.
@@ -757,6 +816,7 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
       updatedKey: !!body.key,
       updatedPrivateKey: !!body.encryptedPrivateKey,
       updatedPublicKey: !!body.publicKey,
+      sessionsRevoked: keyMaterialChanged,
       ...auditRequestMetadata(request),
     },
   });

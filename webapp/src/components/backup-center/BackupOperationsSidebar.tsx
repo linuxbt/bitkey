@@ -65,6 +65,7 @@ export function BackupOperationsSidebar(props: BackupOperationsSidebarProps) {
           <FileUp size={14} className="btn-icon" />
           {props.importing ? t('txt_backup_restoring') : t('txt_backup_import')}
         </button>
+        <p className="backup-inline-note" role="note">{t('txt_backup_sends_not_included_warning')}</p>
       </div>
 
       <details

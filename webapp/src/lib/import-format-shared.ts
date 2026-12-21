@@ -93,6 +93,57 @@ export function noteDroppedAttachments(result: CiphersImportPayload, count: numb
   if (count > 0) result.droppedAttachmentCount = (result.droppedAttachmentCount || 0) + count;
 }
 
+// Passkeys / password-history entries present in a source file that the
+// parser cannot carry over (or that exceed the vault caps) are counted
+// the same way as dropped attachments, so the import summary warns
+// instead of silently reporting a complete migration.
+export function noteDroppedPasskeys(result: CiphersImportPayload, count: number): void {
+  if (count > 0) result.droppedPasskeyCount = (result.droppedPasskeyCount || 0) + count;
+}
+
+export function noteDroppedHistory(result: CiphersImportPayload, count: number): void {
+  if (count > 0) result.droppedHistoryCount = (result.droppedHistoryCount || 0) + count;
+}
+
+function importFlagIsSet(value: unknown): boolean {
+  if (value === true) return true;
+  if (typeof value === 'number') return value === 1;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    return normalized === 'true' || normalized === 'yes' || normalized === '1';
+  }
+  return false;
+}
+
+function importDateIsSet(value: unknown): boolean {
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0;
+  if (typeof value !== 'string') return false;
+  const normalized = value.trim().toLowerCase();
+  return !!normalized && normalized !== 'null' && normalized !== 'false' && normalized !== '0';
+}
+
+// True when a source entry is marked deleted/trashed/archived in any of
+// the shapes third-party exports use (Bitwarden deletedDate/archivedDate,
+// boolean trashed/archived flags, state/status strings, CSV columns).
+// Such entries must never be resurrected as normal vault items: parsers
+// either preserve the state (Bitwarden formats) or skip the entry and
+// count it in skippedCount so the summary warns.
+export function isDeletedOrArchivedImportItem(item: unknown): boolean {
+  if (!item || typeof item !== 'object') return false;
+  const record = item as Record<string, unknown>;
+  for (const key of ['deletedDate', 'archivedDate', 'deletedAt', 'archivedAt', 'deleted_date', 'archived_date']) {
+    if (importDateIsSet(record[key])) return true;
+  }
+  for (const key of ['deleted', 'trashed', 'archived', 'isDeleted', 'isTrashed', 'isArchived', 'inTrash', 'in_trash']) {
+    if (importFlagIsSet(record[key])) return true;
+  }
+  for (const key of ['state', 'status']) {
+    const normalized = txt(record[key]).toLowerCase();
+    if (['archived', 'trashed', 'deleted', 'trash'].includes(normalized)) return true;
+  }
+  return false;
+}
+
 export function normalizeUri(raw: string): string | null {
   const s = txt(raw);
   if (!s) return null;
@@ -341,21 +392,35 @@ export function parseCsvRows(raw: string): string[][] {
 }
 
 export function processKvp(cipher: Record<string, unknown>, key: string, value: string, hidden = false): void {
-  const k = txt(key);
+  const k = txt(key) || 'field';
   const secret = hidden || isSecretFieldName(k);
   const v = secret ? String(value ?? '') : txt(value);
   if (!v) return;
   const fields = Array.isArray(cipher.fields) ? (cipher.fields as Array<Record<string, unknown>>) : [];
   if (fields.some((field) => txt(field.name) === k && field.value === v)) return;
-  if (v.length > 200 || /\r\n|\r|\n/.test(v)) {
-    const existing = txt(cipher.notes);
-    const entry = `${k ? `${k}: ` : ''}${v}`;
-    if (existing.split('\n').some((line) => line === entry)) return;
-    cipher.notes = `${existing}${existing ? '\n' : ''}${entry}`;
-    return;
-  }
+  // Long or multiline values stay custom fields, keeping their hidden
+  // type. Downgrading them into the (plaintext-rendered) notes exposed
+  // secrets such as private keys and recovery codes outside the masked
+  // field UI, and notes have no larger server cap than field values.
   fields.push({ type: secret ? 1 : 0, name: k, value: v, linkedId: null });
   cipher.fields = fields;
+}
+
+// Set the login password, preserving any additional distinct password
+// field as a hidden custom field instead of silently dropping it (many
+// exports carry a second password/passphrase field). An identical repeat
+// is deduplicated by processKvp. Works for non-login ciphers too, where
+// the password is kept as a hidden field.
+export function setLoginPassword(cipher: Record<string, unknown>, label: string, value: unknown): void {
+  const password = secretVal(value);
+  if (!password) return;
+  const login = cipher.login as Record<string, unknown> | null;
+  if (login && typeof login === 'object' && !hasSecretValue(login.password)) {
+    login.password = password;
+    return;
+  }
+  if (login && typeof login === 'object' && login.password === password) return;
+  processKvp(cipher, txt(label) || 'Additional password', password, true);
 }
 
 export function makeLoginCipher(): Record<string, unknown> {

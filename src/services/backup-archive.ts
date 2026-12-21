@@ -829,6 +829,38 @@ export async function buildBackupArchive(
   }
   for (const warning of sizeWarnings) console.warn('Backup export size warning', { warning });
 
+  // Fetch attachment bytes BEFORE the manifest is serialized: the manifest
+  // carries each external blob's SHA-256 (the remote-restore path verifies
+  // downloaded blobs against it, since external blobs are not covered by
+  // the ZIP signature), and db.enc + the archive signature bind the exact
+  // manifest bytes. Serializing first and filling sha256Hex in afterwards
+  // would ship a manifest without the hashes it claims to carry.
+  const attachmentFiles: Record<string, Uint8Array> = {};
+  if (includeAttachments && attachmentBlobs.length) {
+    await options.progress?.({
+      step: 'fetch_attachments',
+      fileName: '',
+      stageTitle: 'txt_backup_archive_progress_fetch_attachments_title',
+      stageDetail: 'txt_backup_archive_progress_fetch_attachments_detail',
+      includeAttachments,
+    });
+    for (const blob of attachmentBlobs) {
+      if (!isSafeBackupAttachmentBlobName(blob.blobName)) {
+        throw new Error('Backup archive contains an invalid attachment blob name');
+      }
+      const object = await getBlobObject(env, blob.blobName);
+      if (!object) {
+        throw new Error(`Backup attachment blob is missing: ${blob.blobName}`);
+      }
+      const bytes = new Uint8Array(await new Response(object.body).arrayBuffer());
+      if (bytes.byteLength !== blob.sizeBytes) {
+        throw new Error(`Backup attachment size does not match metadata: ${blob.blobName}`);
+      }
+      blob.sha256Hex = await sha256Hex(bytes);
+      attachmentFiles[`attachments/${blob.blobName}.bin`] = bytes;
+    }
+  }
+
   const manifestBase = {
     formatVersion: BACKUP_FORMAT_VERSION,
     exportedAt: date.toISOString(),
@@ -860,6 +892,7 @@ export async function buildBackupArchive(
   const files: Record<string, Uint8Array> = {
     'manifest.json': encoder.encode(JSON.stringify(manifestBase, null, BACKUP_JSON_INDENT)),
     'db.json': encoder.encode(dbJsonText),
+    ...attachmentFiles,
   };
   const activeKeyRecord = await getActiveBackupPublicKey(env);
   if (!activeKeyRecord) {
@@ -876,42 +909,16 @@ export async function buildBackupArchive(
     );
   }
 
-  // Attachment bytes must be inside the archive before it is signed: the
-  // signature covers every attachments/ entry, and the server never ships a
-  // signed archive that the client would have to re-zip afterwards.
-  if (includeAttachments && attachmentBlobs.length) {
-    await options.progress?.({
-      step: 'fetch_attachments',
-      fileName: '',
-      stageTitle: 'txt_backup_archive_progress_fetch_attachments_title',
-      stageDetail: 'txt_backup_archive_progress_fetch_attachments_detail',
-      includeAttachments,
-    });
-    // The restore limit applies to the whole extracted archive (db.enc,
-    // manifest and signature included), so the budget must start from what is
-    // already in `files`, not from the attachment total alone.
-    const fixedBytes = Object.values(files).reduce((sum, entry) => sum + entry.byteLength, 0);
-    const declaredBytes = attachmentBlobs.reduce((sum, item) => sum + item.sizeBytes, 0);
-    if (fixedBytes + declaredBytes > MAX_BACKUP_EXTRACTED_BYTES) {
-      throw new Error(
-        `Backup archive exceeds the extracted size limit with attachments. The current limit is ${Math.floor(MAX_BACKUP_EXTRACTED_BYTES / (1024 * 1024))} MiB`
-      );
-    }
-    for (const blob of attachmentBlobs) {
-      if (!isSafeBackupAttachmentBlobName(blob.blobName)) {
-        throw new Error('Backup archive contains an invalid attachment blob name');
-      }
-      const object = await getBlobObject(env, blob.blobName);
-      if (!object) {
-        throw new Error(`Backup attachment blob is missing: ${blob.blobName}`);
-      }
-      const bytes = new Uint8Array(await new Response(object.body).arrayBuffer());
-      if (bytes.byteLength !== blob.sizeBytes) {
-        throw new Error(`Backup attachment size does not match metadata: ${blob.blobName}`);
-      }
-      blob.sha256Hex = await sha256Hex(bytes);
-      files[`attachments/${blob.blobName}.bin`] = bytes;
-    }
+  // Attachment bytes are already inside the archive (fetched above, before
+  // the manifest was serialized) so the signature below covers every
+  // attachments/ entry; the server never ships a signed archive that the
+  // client would have to re-zip afterwards. The restore limit applies to
+  // the whole extracted archive, so check the assembled total here too.
+  const assembledBytes = Object.values(files).reduce((sum, entry) => sum + entry.byteLength, 0);
+  if (assembledBytes > MAX_BACKUP_EXTRACTED_BYTES) {
+    throw new Error(
+      `Backup archive exceeds the extracted size limit with attachments. The current limit is ${Math.floor(MAX_BACKUP_EXTRACTED_BYTES / (1024 * 1024))} MiB`
+    );
   }
 
   // Sign the archive (Worker-held signer, Option A) so a restore can authenticate

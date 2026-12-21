@@ -142,6 +142,11 @@ export interface CiphersImportPayload {
   // summary as a warning so they are migrated manually instead of being
   // silently dropped; never sent to the server.
   droppedAttachmentCount?: number;
+  // Client-side only: passkeys / password-history entries in the source
+  // file that this import cannot carry (or that exceed vault caps).
+  // Warned in the import summary; never sent to the server.
+  droppedPasskeyCount?: number;
+  droppedHistoryCount?: number;
   // Sent as the Idempotency-Key header, never in the body. The import
   // page mints one key per selected file + import options and reuses it
   // when the same import is retried after a failure, so the server can
@@ -171,6 +176,8 @@ export async function importCiphers(
   const {
     skippedCount: _skippedCount,
     droppedAttachmentCount: _droppedAttachmentCount,
+    droppedPasskeyCount: _droppedPasskeyCount,
+    droppedHistoryCount: _droppedHistoryCount,
     idempotencyKey,
     ...wirePayload
   } = payload;

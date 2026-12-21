@@ -1,0 +1,62 @@
+# CI gates and deployment linkage
+
+CI is a gate, not a deployment pipeline. No workflow in this repository
+holds Cloudflare credentials, and no workflow deploys the Worker. Merging
+to `main` does not deploy anything; deployment stays a manual step taken
+after CI is green, following the deployment guide. The only build proof
+CI produces for the Worker itself is a credential-free bundle dry-run.
+
+## What blocks, and at what threshold
+
+Uploading SARIF to the Security tab never fails a job by itself, so each
+scanner below has an explicit gate step that exits non-zero. Thresholds
+are set so reviewed, dismissed findings do not re-block, while new
+high-signal findings do.
+
+| Check | Trigger | Gate |
+| --- | --- | --- |
+| CodeQL (`codeql.yml`) | push, pull request, weekly schedule, manual | Fails on unsuppressed results whose rule `security-severity` is >= 7.0 (high/critical); rules without a score gate on `level=error`. Quality-only findings stay advisory. |
+| Semgrep CE (`security-extra.yml`) | push, pull request, weekly schedule, manual | Fails on unsuppressed ERROR-level findings. WARNING/INFO stay advisory. |
+| OpenSSF Scorecard (`security-extra.yml`) | push to `main`, weekly schedule | Fails if the binary, high-signal checks `Dangerous-Workflow` or `Binary-Artifacts` regress. Posture checks (branch protection, code review, contributors, ...) stay advisory: gating a single-maintainer repository on them would keep `main` permanently red. Expand the gated list only for checks whose baseline is already clean. |
+| Gitleaks, OSV, `npm audit --audit-level=high`, actionlint, zizmor | push, pull request, weekly schedule, manual | Fail on findings as configured in the workflow. |
+| Type checks, `test:all`, web build, feature-flag matrix | push, pull request, weekly schedule, manual | Fail on any error. |
+| Worker bundle dry-run | push, pull request, weekly schedule, manual | `wrangler deploy --dry-run` for both `wrangler.kv.toml` (feature defines off) and `wrangler.toml` (defines on), via `scripts/worker.cjs` so the `ENABLE_*` define injection is compiled too. No upload, no credentials. |
+
+The weekly schedule (Mondays, UTC) rescans the default branch so new
+advisories and scanner rules are evaluated against unchanged code, not
+only when someone pushes. A red scheduled run means "triage before the
+next deployment", even if the last push was green.
+
+## Dismissing a finding without weakening the gate
+
+- CodeQL: suppress in source with a standalone `// codeql[<rule-id>]`
+  directive immediately before the sink and register the reason in
+  `.github/codeql-exclusions.yml`. The gate skips SARIF results carrying
+  `suppressions[]`, and the dismiss-alerts step closes the alert on the
+  default branch. Dismissing only in the GitHub UI is not enough: the
+  gate cannot see UI dismissals and will fail until the suppression
+  lives in source.
+- Semgrep: suppress in source with `// nosemgrep: <rule-id>` and a
+  reason next to it. Suppressed findings stay out of the SARIF results.
+- Scorecard: there is no per-finding dismissal for the gated checks; a
+  regression there is fixed, not dismissed. Advisory checks are triaged
+  in the Security tab.
+
+## Deployment linkage
+
+1. Merge only with green CI. Recommended required status checks for
+   branch protection are the pull-request jobs: CodeQL Analyze (both
+   languages), Semgrep CE Scan, Gitleaks, OSV, npm audit, actionlint,
+   zizmor, the type-check/regression job, both feature-flag legs and
+   both Worker dry-run legs. Do not require OpenSSF Scorecard on pull
+   requests: it only runs on `main` and the schedule, where its gate
+   blocks those runs instead.
+2. Deploy manually after merging, per the deployment guide. CI green
+   proves the Worker bundles and the gates pass; it does not prove the
+   target Cloudflare account, bindings or secrets are correct, so keep
+   the guide's post-deploy checks (bindings page, first sign-in, sync,
+   attachment upload) as part of every deployment.
+3. Never add Cloudflare credentials or a real `wrangler deploy` step to
+   these workflows to "automate" deployment. If deployment automation is
+   ever wanted, it belongs in a separate, manually dispatched workflow
+   with its own review, not in the gate workflows.

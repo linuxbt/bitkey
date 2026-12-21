@@ -70,11 +70,11 @@ export async function setUserStatus(
   if (!resp.ok) throw new Error('Update user status failed');
 }
 
-export async function deleteUser(authedFetch: AuthedFetch, userId: string, masterPasswordHash: string, stepUp: TwoFactorStepUpProof = {}): Promise<void> {
+export async function deleteUser(authedFetch: AuthedFetch, userId: string, masterPasswordHash: string, stepUp: TwoFactorStepUpProof = {}, selfConfirm?: { confirmSelfDelete: true; confirmEmail: string }): Promise<void> {
   const resp = await authedFetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
     method: 'DELETE',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ masterPasswordHash, ...stepUp }),
+    body: JSON.stringify({ masterPasswordHash, ...stepUp, ...(selfConfirm || {}) }),
   });
   if (!resp.ok) throw new Error('Delete user failed');
 }

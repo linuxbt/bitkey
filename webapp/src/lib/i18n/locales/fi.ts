@@ -1,6 +1,5 @@
 // Complete Finnish locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const fi: Record<string, string> = {
-  "txt_csv_formula_ack": "Salli kaavan kaltaiset arvot tässä CSV-viennissä",
   "txt_csv_formula_warning": "CSV säilyttää alkuperäiset arvot. Taulukkolaskenta voi suorittaa merkeillä =, +, - tai @ alkavat arvot kaavoina. Tuo tiedosto salasananhallintaan tai valitse salattu JSON; älä avaa sitä laskentataulukkona.",
   "txt_kdf_settings": "Avaimen johtaminen (KDF)",
   "txt_offline_unlock_opt_in": "Ota offline-avaus käyttöön tällä laitteella",
@@ -1188,6 +1187,8 @@ const fi: Record<string, string> = {
   "txt_import_completed_with_warnings": "Tuonti valmistui varoituksin",
   "txt_import_skipped_warning": "Varoitus: {count} nimikettä ohitettiin (tyhjiä, ei tuettuja, poistettuja/arkistoituja tai viallisia), eikä niitä tuotu.",
   "txt_import_dropped_attachments_warning": "Varoitus: {count} lähdetiedoston liitettä ei tuotu, koska tämä muoto ei voi sisältää liitetiedostoja. Siirrä ne manuaalisesti lähdeholvista.",
+  "txt_import_dropped_passkeys_warning": "Varoitus: {count} lähdetiedoston passkey-avainta ei tuotu, koska tämä muoto ei voi sisältää passkey-avaimia. Luo ne uudelleen lähdeholvista.",
+  "txt_import_dropped_history_warning": "Varoitus: {count} lähdetiedoston salasanahistorian merkintää ei tuotu (ei tuettu muoto tai holvin rajan yli).",
   "txt_import_attachment_summary": "Tuotiin {imported} / {total} liite(ttä).",
   "txt_import_failed_attachments_title": "{count} liitettä ei tuotu:",
   "txt_import_attachment_target_not_found": "Vastaavaa tuotua nimikettä ei löytynyt.",
@@ -1506,6 +1507,15 @@ Object.assign(fi, { "txt_password_security_show_all": "Show all", "txt_password_
   "txt_master_password_missing_classes": "Salasanan on sisällettävä isoja ja pieniä kirjaimia, numeroita ja erikoismerkkejä",
   "txt_master_password_breached": "Tämä pääasanasana on tullut tunnetussa tietovuodossa vastaan. Valitse vahva, vuotamaton salasana",
   "txt_backup_recovery_key_title": "Varmuuskopion palautusavain",
+  "txt_backup_signer_key_title": "Varmuuskopion allekirjoitusavain (julkinen)",
+  "txt_backup_signer_key_intro": "Vie julkinen avain, jolla varmuuskopioarkistot allekirjoitetaan, ja säilytä se offline. Kiinnittämällä (pinning) sen tuleva palautus voi varmistaa, että arkistot ovat todella tästä instanssista.",
+  "txt_backup_signer_key_export": "Vie allekirjoitusavain",
+  "txt_backup_signer_key_exporting": "Viedään...",
+  "txt_backup_signer_key_exported": "Julkinen allekirjoitusavain viety (avain-ID: {keyId}). Säilytä tiedosto offline.",
+  "txt_backup_signer_key_not_created": "Allekirjoitusavainta ei vielä ole. Aja ensin varmuuskopio — ensimmäinen varmuuskopio luo sen — ja vie se sitten täältä.",
+  "txt_backup_signer_key_export_failed": "Julkisen allekirjoitusavaimen vienti epäonnistui",
+  "txt_export_sends_trash_warning": "Vienti ei sisällä Sendsejä eikä roskakorin kohteita, joten ne eivät siirry tämän tiedoston mukana. Palauta roskakorin kohteet ensin, jos tarvitset niitä, ja luo Sendsit uudelleen uudessa instanssissa.",
+  "txt_backup_sends_not_included_warning": "Varmuuskopiot eivät sisällä Sendsejä, ja varmuuskopion palauttaminen poistaa olemassa olevat Sendsit. Sendsit eivät siirry; luo ne uudelleen palautuksen jälkeen.",
   "txt_backup_recovery_key_intro": "Luo palautusavainpari selaimessa. Yksityisavain salataan salalauseellasi ja näytetään vain kerran. Julkinen avain rekisteröidään palvelimelle etävarmuuskopioiden salaamista varten.",
   "txt_backup_recovery_key_local_only": "Kaikki tapahtuu selaimessasi. Yksityisavain ei poistu tältä laitteelta.",
   "txt_backup_recovery_key_passphrase": "Palautuksen salalause",
@@ -1546,6 +1556,10 @@ Object.assign(fi, { "txt_password_security_show_all": "Show all", "txt_password_
   "txt_backup_recovery_key_open": "Näytä palautusavain",
   "txt_backup_recovery_key_close": "Piilota palautusavain",
   "txt_backup_recovery_key_demo_unavailable": "Palautusavainten hallinta ei ole käytettävissä demotilassa",
+  "txt_backup_recovery_key_required_title": "Määritä ensin varmuuskopion palautusavain",
+  "txt_backup_recovery_key_required_body": "Etävarmuuskopiointi pysyy pois käytöstä, kunnes aktiivinen hybridipalautusavain on rekisteröity alla. Ilman sitä varmuuskopioita ei voi palauttaa.",
+  "txt_delete_own_admin_account_warning": "Oman järjestelmänvalvojatilin poistaminen tuhoaa tilin ja kaikki sen tiedot pysyvästi. Instanssi pysyy suljettuna. Kirjoita sähköpostisi vahvistaaksesi.",
+  "txt_type_your_email_to_confirm": "Kirjoita sähköpostisi vahvistaaksesi",
 });
 
 export default fi;

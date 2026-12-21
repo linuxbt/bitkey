@@ -1,9 +1,19 @@
+# CI gate, not a deployment pipeline: this workflow holds no Cloudflare
+# credentials and never deploys. A green run is a prerequisite for merging
+# and for a manual deployment; merging does not deploy anything. See
+# .github/CI.md for the gate thresholds and the deploy linkage.
 name: "CodeQL Advanced"
 
 on:
   push:
     branches:
       - "**"
+  pull_request:
+  # Weekly rescan of the default branch so newly published queries and
+  # rules are evaluated against unchanged code, not only on push.
+  schedule:
+    - cron: "37 5 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -67,3 +77,61 @@ jobs:
           sarif-file: sarif-results/javascript-typescript.sarif
         env:
           GITHUB_TOKEN: ${{ github.token }}
+
+      # Gate: uploading SARIF alone never fails the job, so fail explicitly
+      # on unsuppressed high/critical security results (rule
+      # security-severity >= 7.0; rules without a security-severity score
+      # gate on level=error). Quality-only findings stay advisory in the
+      # Security tab. Results suppressed in source (// codeql[<rule-id>],
+      # registered in .github/codeql-exclusions.yml) carry SARIF
+      # suppressions[] and do not trip the gate; an alert dismissed only in
+      # the GitHub UI must be converted to a source suppression, otherwise
+      # it will (deliberately) fail here. Runs after the dismiss step so
+      # dismissal still happens on a failing run.
+      - name: Fail on high/critical CodeQL findings
+        if: always() && steps.analyze.outcome == 'success'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob, json, sys
+          files = sorted(glob.glob("sarif-results/*.sarif"))
+          if not files:
+              print("::error::No CodeQL SARIF output found; failing closed.")
+              sys.exit(1)
+          failures = []
+          for path in files:
+              with open(path, encoding="utf-8") as fh:
+                  sarif = json.load(fh)
+              for run in sarif.get("runs", []):
+                  rules = run.get("tool", {}).get("driver", {}).get("rules", [])
+                  by_id = {r.get("id"): r for r in rules}
+                  for result in run.get("results", []):
+                      if result.get("suppressions"):
+                          continue
+                      rule = by_id.get(result.get("ruleId"), {})
+                      props = rule.get("properties", {})
+                      try:
+                          severity = float(props.get("security-severity"))
+                      except (TypeError, ValueError):
+                          severity = None
+                      level = result.get("level") or rule.get(
+                          "defaultConfiguration", {}).get("level", "warning")
+                      if (severity is not None and severity >= 7.0) or (
+                              severity is None and level == "error"):
+                          loc = ""
+                          try:
+                              phys = result["locations"][0]["physicalLocation"]
+                              loc = "%s:%s" % (
+                                  phys["artifactLocation"]["uri"],
+                                  phys.get("region", {}).get("startLine", "?"))
+                          except (KeyError, IndexError, TypeError):
+                              pass
+                          failures.append("%s (%s) %s" % (
+                              result.get("ruleId"), severity, loc))
+          if failures:
+              print("::error::Unsuppressed high/critical CodeQL findings:")
+              for failure in failures:
+                  print("  " + failure)
+              sys.exit(1)
+          print("CodeQL gate: no unsuppressed high/critical findings.")
+          PY

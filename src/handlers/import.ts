@@ -96,6 +96,25 @@ function readAliasedImportProp<T = unknown>(source: any, aliases: string[]): T |
   return undefined;
 }
 
+// Imported trash/archive state (Bitwarden deletedDate/archivedDate, or
+// deletedAt/archivedAt aliases) is preserved in the deleted_at /
+// archived_at columns instead of resurrecting the item as a normal
+// vault entry. Unparseable values are ignored; a boolean true marker
+// without a date uses the import time.
+function normalizeImportedStateDate(value: unknown, now: string): string | null {
+  if (value === true) return now;
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    const date = new Date(value >= 1_000_000_000_000 ? value : value * 1000);
+    return Number.isNaN(date.getTime()) ? null : date.toISOString();
+  }
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'false' || trimmed === '0') return null;
+  if (trimmed.toLowerCase() === 'true') return now;
+  const date = new Date(trimmed);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
 function normalizeOptionalId(value: unknown): string | null {
   if (value == null) return null;
   const normalized = String(value).trim();
@@ -249,6 +268,16 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     const fields = readAliasedImportProp<any[] | null>(c, ['fields', 'Fields']);
     const passwordHistory = readAliasedImportProp<any[] | null>(c, ['passwordHistory', 'PasswordHistory']);
     const key = readAliasedImportProp<string | null>(c, ['key', 'Key']);
+    const deletedAt = normalizeImportedStateDate(
+      readAliasedImportProp(c, ['deletedDate', 'DeletedDate', 'deletedAt', 'DeletedAt', 'deleted', 'trashed']),
+      now
+    );
+    const archivedAt = deletedAt
+      ? null
+      : normalizeImportedStateDate(
+          readAliasedImportProp(c, ['archivedDate', 'ArchivedDate', 'archivedAt', 'ArchivedAt', 'archived']),
+          now
+        );
     if (c.name == null && !parseSealedCipherBlob(c.data, key)) {
       return errorResponse(`Cipher ${i + 1}: Missing encrypted name or invalid sealed data.`, 400);
     }
@@ -325,8 +354,12 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       key: key ?? null,
       createdAt: now,
       updatedAt: now,
-      archivedAt: null,
-      deletedAt: null,
+      archivedAt,
+      deletedAt,
+      // Keep the Bitwarden-shaped dates in the stored payload consistent
+      // with the columns, whatever alias the client sent.
+      deletedDate: deletedAt,
+      archivedDate: archivedAt,
     };
     delete cipher.Login;
     const compatibilityError = validateCipherEncryptedFieldsForCompatibility(cipher);

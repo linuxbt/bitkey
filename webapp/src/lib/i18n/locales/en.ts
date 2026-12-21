@@ -1,7 +1,6 @@
 // Complete English locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const en: Record<string, string> = {
-  "txt_csv_formula_ack": "Allow formula-like values in this CSV export",
-  "txt_csv_formula_warning": "CSV preserves exact vault values. Spreadsheet apps may execute values beginning with =, +, - or @ as formulas. Import into a password manager or choose encrypted JSON; do not open this file as a spreadsheet.",
+  "txt_csv_formula_warning": "CSV keeps passwords and TOTP secrets exact so re-import does not change them; other formula-like cells are tab-prefixed. Spreadsheet apps may still execute password/TOTP values beginning with =, +, - or @ as formulas, and CSV cannot carry passkeys, password history or attachments. Import into a password manager or choose encrypted JSON; do not open this file as a spreadsheet.",
   "txt_kdf_settings": "Key derivation (KDF)",
   "txt_offline_unlock_opt_in": "Enable offline unlock on this device",
   "txt_offline_unlock_opt_in_help": "Off by default. This stores a password-encrypted vault key locally, which permits offline password guessing if the browser data is stolen. Enable only on a trusted device; sign in again to activate. Offline unlock expires 30 days after your last online sign-in.",
@@ -1248,6 +1247,8 @@ const en: Record<string, string> = {
   "txt_import_completed_with_warnings": "Import completed with warnings",
   "txt_import_skipped_warning": "Warning: {count} item(s) were skipped (empty, unsupported, trashed/archived, or malformed) and were not imported.",
   "txt_import_dropped_attachments_warning": "Warning: {count} attachment(s) in the source file were not imported because this format cannot carry attachment files. Migrate them manually from the source vault.",
+  "txt_import_dropped_passkeys_warning": "Warning: {count} passkey(s) in the source file were not imported because this format cannot carry passkeys. Re-create them from the source vault.",
+  "txt_import_dropped_history_warning": "Warning: {count} password-history entr(ies) in the source file were not imported (unsupported format or over the vault limit).",
   "txt_import_attachment_summary": "Imported {imported} of {total} attachment(s).",
   "txt_import_failed_attachments_title": "{count} attachment(s) were not imported:",
   "txt_import_attachment_target_not_found": "Matching imported item not found.",
@@ -1586,6 +1587,15 @@ Object.assign(en, {
   "txt_password_not_found_in_breaches": "Not found in the breach database",
   "txt_password_security_check_failed": "The breach check could not be completed.",
   "txt_backup_recovery_key_title": "Backup Recovery Key",
+  "txt_backup_signer_key_title": "Backup Signer Public Key",
+  "txt_backup_signer_key_intro": "Export the public key that signs backup archives and keep it offline. Pinning it lets a future restore verify archives really came from this instance.",
+  "txt_backup_signer_key_export": "Export Signer Public Key",
+  "txt_backup_signer_key_exporting": "Exporting...",
+  "txt_backup_signer_key_exported": "Signer public key exported (key ID: {keyId}). Keep the file offline.",
+  "txt_backup_signer_key_not_created": "No signer key exists yet. Run a backup first — the first backup creates it — then export it here.",
+  "txt_backup_signer_key_export_failed": "Failed to export the signer public key",
+  "txt_export_sends_trash_warning": "Exports do not include Sends or items in the trash, so they will not migrate with this file. Restore trashed items first if you need them, and recreate Sends on the new instance.",
+  "txt_backup_sends_not_included_warning": "Backups do not include Sends, and restoring a backup removes existing Sends. Sends do not migrate; recreate them after a restore.",
   "txt_backup_recovery_key_intro": "Generate a recovery key pair locally in your browser. The private key is encrypted with your passphrase and shown only once. The public key is registered with the server to encrypt remote backups.",
   "txt_backup_recovery_key_local_only": "Everything happens in your browser. The private key never leaves this device.",
   "txt_backup_recovery_key_passphrase": "Recovery Passphrase",
@@ -1627,7 +1637,9 @@ Object.assign(en, {
   "txt_backup_recovery_key_start_over": "Start Over",
   "txt_backup_recovery_key_open": "Show Recovery Key",
   "txt_backup_recovery_key_close": "Hide Recovery Key",
-  "txt_backup_recovery_key_demo_unavailable": "Recovery key management is not available in demo mode"
+  "txt_backup_recovery_key_demo_unavailable": "Recovery key management is not available in demo mode",
+  "txt_delete_own_admin_account_warning": "Deleting your own admin account permanently destroys this account and all its data. The instance stays closed afterwards and cannot reopen first-admin registration. Type your email to confirm.",
+  "txt_type_your_email_to_confirm": "Type your email to confirm",
 });
 
 export default en;

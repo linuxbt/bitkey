@@ -1,6 +1,5 @@
 // Complete Swedish locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const sv: Record<string, string> = {
-  "txt_csv_formula_ack": "Tillåt formelliknande värden i den här CSV-exporten",
   "txt_csv_formula_warning": "CSV bevarar originalvärdena. Kalkylprogram kan köra värden som börjar med =, +, - eller @ som formler. Importera i en lösenordshanterare eller välj krypterad JSON; öppna inte filen som ett kalkylblad.",
   "txt_kdf_settings": "Nyckelhärledning (KDF)",
   "txt_offline_unlock_opt_in": "Aktivera offlineupplåsning på den här enheten",
@@ -1188,6 +1187,8 @@ const sv: Record<string, string> = {
   "txt_import_completed_with_warnings": "Importen slutfördes med varningar",
   "txt_import_skipped_warning": "Varning: {count} objekt hoppades över (tomma, saknar stöd, borttagna/arkiverade eller felaktiga) och importerades inte.",
   "txt_import_dropped_attachments_warning": "Varning: {count} bilaga/bilagor i källfilen importerades inte eftersom detta format inte kan bära bilagefiler. Migrera dem manuellt från källvalvet.",
+  "txt_import_dropped_passkeys_warning": "Varning: {count} passkey(s) i källfilen importerades inte eftersom det här formatet inte kan innehålla passkeys. Skapa dem på nytt från källvalvet.",
+  "txt_import_dropped_history_warning": "Varning: {count} poster i lösenordshistoriken i källfilen importerades inte (format som inte stöds eller över valvets gräns).",
   "txt_import_attachment_summary": "Importerade {imported} av {total} bilaga/bilagor.",
   "txt_import_failed_attachments_title": "{count} bilaga/bilagor importerades inte:",
   "txt_import_attachment_target_not_found": "Matchande importerat objekt hittades inte.",
@@ -1506,6 +1507,15 @@ Object.assign(sv, { "txt_password_security_show_all": "Show all", "txt_password_
   "txt_master_password_missing_classes": "Huvudlösenordet måste innehålla versaler, gemener, siffror och ett specialtecken",
   "txt_master_password_breached": "Detta huvudlösenord finns i en känd dataläcka. Välj ett starkt lösenord som inte har läckt",
   "txt_backup_recovery_key_title": "Återställningsnyckel för säkerhetskopior",
+  "txt_backup_signer_key_title": "Offentlig signeringsnyckel för säkerhetskopior",
+  "txt_backup_signer_key_intro": "Exportera den offentliga nyckeln som signerar säkerhetskopiearkiv och förvara den offline. Genom att fästa den (pinning) kan en framtida återställning verifiera att arkiven verkligen kommer från den här instansen.",
+  "txt_backup_signer_key_export": "Exportera offentlig signeringsnyckel",
+  "txt_backup_signer_key_exporting": "Exporterar...",
+  "txt_backup_signer_key_exported": "Offentlig signeringsnyckel exporterad (nyckel-ID: {keyId}). Förvara filen offline.",
+  "txt_backup_signer_key_not_created": "Det finns ännu ingen signeringsnyckel. Kör en säkerhetskopia först — den första skapar den — och exportera den sedan här.",
+  "txt_backup_signer_key_export_failed": "Det gick inte att exportera den offentliga signeringsnyckeln",
+  "txt_export_sends_trash_warning": "Exporter innehåller varken Sends eller objekt i papperskorgen, så de migrerar inte med den här filen. Återställ papperskorgsobjekt först om du behöver dem och skapa Sends på nytt i den nya instansen.",
+  "txt_backup_sends_not_included_warning": "Säkerhetskopior innehåller inte Sends, och att återställa en säkerhetskopia tar bort befintliga Sends. Sends migrerar inte; skapa dem på nytt efter en återställning.",
   "txt_backup_recovery_key_intro": "Generera ett återställningsnyckelpar lokalt i webbläsaren. Den privata nyckeln krypteras med din lösenfras och visas endast en gång. Den publika nyckeln registreras på servern för att kryptera fjärrsäkerhetskopior.",
   "txt_backup_recovery_key_local_only": "Allt sker i din webbläsare. Den privata nyckeln lämnar aldrig den här enheten.",
   "txt_backup_recovery_key_passphrase": "Återställningslösenfras",
@@ -1546,6 +1556,10 @@ Object.assign(sv, { "txt_password_security_show_all": "Show all", "txt_password_
   "txt_backup_recovery_key_open": "Visa återställningsnyckel",
   "txt_backup_recovery_key_close": "Dölj återställningsnyckel",
   "txt_backup_recovery_key_demo_unavailable": "Hantering av återställningsnycklar är inte tillgänglig i demoläge",
+  "txt_backup_recovery_key_required_title": "Ställ först in en återställningsnyckel för säkerhetskopior",
+  "txt_backup_recovery_key_required_body": "Fjärrsäkerhetskopiering förblir inaktiverad tills en aktiv hybridåterställningsnyckel registreras nedan. Utan den går säkerhetskopior inte att återställa.",
+  "txt_delete_own_admin_account_warning": "Att radera ditt eget adminkonto förstör kontot och all data permanent. Instansen förblir stängd. Skriv din e-post för att bekräfta.",
+  "txt_type_your_email_to_confirm": "Skriv din e-post för att bekräfta",
 });
 
 export default sv;

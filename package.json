@@ -26,7 +26,7 @@
     "test:user-write-race": "tsx --import ./scripts/offline-workers-loader.mjs --test scripts/user-write-race.test.ts",
     "test:kdf": "tsx --tsconfig webapp/tsconfig.json --import ./scripts/offline-workers-loader.mjs --test scripts/kdf.test.ts",
     "test:security-hardening": "tsx --import ./scripts/offline-workers-loader.mjs --test scripts/security-hardening.test.ts",
-    "test:audit-boundaries": "tsx --tsconfig webapp/tsconfig.json --import ./scripts/offline-workers-loader.mjs --test scripts/*audit.test.ts scripts/auth-credential-boundaries.test.ts scripts/backup-bulk-boundaries.test.ts scripts/frontend-security-actions.test.ts scripts/storage-quota.test.ts scripts/offline-unlock-privacy.test.ts scripts/backup-regressions.test.ts scripts/deep30-regressions.test.ts scripts/deep30b-backup-filename.test.ts scripts/deep30b-cas.test.ts scripts/deep30b-dos.test.ts scripts/deep30b-import-lock.test.ts scripts/deep60-data-sync.test.ts scripts/deep60-frontend.test.ts scripts/deep60-import-export.test.ts scripts/deep60-recovery.test.ts scripts/deep60-session-push.test.ts",
+    "test:audit-boundaries": "tsx --tsconfig webapp/tsconfig.json --import ./scripts/offline-workers-loader.mjs --test scripts/*audit.test.ts scripts/auth-credential-boundaries.test.ts scripts/backup-bulk-boundaries.test.ts scripts/frontend-security-actions.test.ts scripts/storage-quota.test.ts scripts/offline-unlock-privacy.test.ts scripts/backup-regressions.test.ts scripts/deep30-regressions.test.ts scripts/deep30b-backup-filename.test.ts scripts/deep30b-cas.test.ts scripts/deep30b-dos.test.ts scripts/deep30b-import-lock.test.ts scripts/deep60-data-sync.test.ts scripts/deep60-frontend.test.ts scripts/deep60-import-export.test.ts scripts/deep60-recovery.test.ts scripts/deep60-session-push.test.ts scripts/deep60c-ci.test.ts",
     "test:folder-tree": "tsx --test scripts/folder-tree.test.ts",
     "test:fuzz": "tsx --tsconfig webapp/tsconfig.json --import ./scripts/offline-workers-loader.mjs --test scripts/fuzz-parsers.test.ts",
     "test:web-crypto": "tsx --test scripts/web-crypto-availability.test.ts",
@@ -53,13 +53,22 @@
   "cloudflare": {
     "bindings": {
       "JWT_SECRET": {
-        "description": "Use a strong random string (32+ characters recommended)"
+        "description": "Set as a Cloudflare Secret (not plain Text). Strong random string, 32+ characters recommended; preserve it permanently"
       },
       "ACCOUNT_ENCRYPTION_KEY": {
-        "description": "Independent random 32-byte key encoded as standard Base64; preserve to read 2FA data"
+        "description": "Set as a Cloudflare Secret (not plain Text). Independent random 32-byte key encoded as standard Base64; preserve it to read 2FA data"
       },
       "BACKUP_SETTINGS_ENCRYPTION_KEY": {
-        "description": "Independent random 32-byte key in standard Base64 for WebDAV/S3 credentials"
+        "description": "Set as a Cloudflare Secret (not plain Text). Independent random 32-byte key in standard Base64 for WebDAV/S3 credentials"
+      },
+      "ADMIN_SETUP_KEY": {
+        "description": "One-time first-administrator setup key you choose yourself. Set as a Cloudflare Secret (not plain Text) before first registration; it can be deleted after the first admin account is created"
+      },
+      "WEBAUTHN_ALLOWED_ORIGINS": {
+        "description": "Recommended for Web Vault Passkeys: exact HTTPS origin(s), comma-separated, no trailing slash (e.g. https://vault.example.com). Set as a Cloudflare Secret; alternative to WEBAUTHN_RP_ID"
+      },
+      "WEBAUTHN_RP_ID": {
+        "description": "Alternative to WEBAUTHN_ALLOWED_ORIGINS: full hostname only, no scheme (e.g. vault.example.com, not a parent domain). Set as a Cloudflare Secret"
       },
       "BACKUP_ALLOWED_HOSTS": {
         "description": "Comma-separated exact HTTPS hostnames for remote backups, including virtual-hosted S3 buckets"
@@ -67,11 +76,11 @@
       "DB": {
         "description": "D1 database for storing vault data"
       },
-      "ATTACHMENTS": {
-        "description": "R2 bucket for storing file attachments"
-      },
       "ATTACHMENTS_KV": {
-        "description": "Optional KV namespace fallback for attachment/send-file storage"
+        "description": "Default KV namespace for attachment/send-file storage. R2 is not required for the default deployment"
+      },
+      "ATTACHMENTS": {
+        "description": "Optional R2 bucket for attachment/send-file storage. Not required: the default deployment stores files in KV (ATTACHMENTS_KV) and does not need R2 enabled; bind this only if you deliberately switch to R2"
       }
     }
   },

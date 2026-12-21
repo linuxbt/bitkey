@@ -1,3 +1,8 @@
+# CI gates, not a deployment pipeline: no job here holds Cloudflare
+# credentials or deploys. Green CI is a prerequisite for merging and for a
+# manual deployment; merging does not deploy anything, and the Worker
+# dry-run below only proves the bundle builds. See .github/CI.md for the
+# gate thresholds, the weekly schedule and the deploy linkage.
 name: "Extra Security Scan"
 
 on:
@@ -5,6 +10,13 @@ on:
   push:
     branches:
       - "**"
+  # Weekly rescan of the default branch so new advisories, scanner rules
+  # and Scorecard regressions surface on unchanged code, not only on push.
+  # Scheduled runs execute on the default branch, so the Scorecard job's
+  # main-only condition still passes.
+  schedule:
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -132,6 +144,54 @@ jobs:
       - run: npm run test:all
       - run: npm run build
 
+  # Package the Worker itself, not just the web app: wrangler deploy
+  # --dry-run bundles src/index.ts, resolves every binding declared in the
+  # config and injects the ENABLE_* build defines through
+  # scripts/worker.cjs, then exits without uploading. It needs no
+  # Cloudflare credentials and must never gain any: real deployment stays
+  # a manual step after green CI (see .github/CI.md). Both shipped
+  # configs are exercised, with the feature defines off in one leg and on
+  # in the other so both define-injection paths are compiled.
+  worker-dry-run:
+    name: Worker bundle dry-run (${{ matrix.config }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - config: wrangler.kv.toml
+            enable_send: "0"
+            enable_api_key: "0"
+            enable_invites: "0"
+          - config: wrangler.toml
+            enable_send: "1"
+            enable_api_key: "1"
+            enable_invites: "1"
+    env:
+      ENABLE_SEND: ${{ matrix.enable_send }}
+      ENABLE_API_KEY: ${{ matrix.enable_api_key }}
+      ENABLE_INVITES: ${{ matrix.enable_invites }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: "22.23.4"
+          cache: npm
+      - run: npm ci --legacy-peer-deps
+      - name: Bundle Worker (dry-run, no upload, no credentials)
+        shell: bash
+        env:
+          CONFIG: ${{ matrix.config }}
+        run: |
+          node scripts/worker.cjs deploy --dry-run \
+            -c "$CONFIG" --outdir "$RUNNER_TEMP/worker-dry-run"
+
   semgrep:
     name: Semgrep CE Scan
     runs-on: ubuntu-latest
@@ -161,6 +221,49 @@ jobs:
         with:
           sarif_file: semgrep.sarif
           category: semgrep
+
+      # Gate: `semgrep scan` exits 0 on findings unless told otherwise, so
+      # fail explicitly on unsuppressed ERROR-level results. WARNING/INFO
+      # findings stay advisory in the Security tab (p/default is noisy at
+      # those levels); reviewed false positives are suppressed in source
+      # with `// nosemgrep: <rule-id>` plus a reason, which keeps them out
+      # of the SARIF results and therefore out of this gate. Runs after
+      # the SARIF upload so findings are visible even on a failing run.
+      - name: Fail on ERROR-level Semgrep findings
+        if: always() && hashFiles('semgrep.sarif') != ''
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          with open("semgrep.sarif", encoding="utf-8") as fh:
+              sarif = json.load(fh)
+          failures = []
+          for run in sarif.get("runs", []):
+              rules = run.get("tool", {}).get("driver", {}).get("rules", [])
+              by_id = {r.get("id"): r for r in rules}
+              for result in run.get("results", []):
+                  if result.get("suppressions"):
+                      continue
+                  rule = by_id.get(result.get("ruleId"), {})
+                  level = result.get("level") or rule.get(
+                      "defaultConfiguration", {}).get("level", "warning")
+                  if level == "error":
+                      loc = ""
+                      try:
+                          phys = result["locations"][0]["physicalLocation"]
+                          loc = "%s:%s" % (
+                              phys["artifactLocation"]["uri"],
+                              phys.get("region", {}).get("startLine", "?"))
+                      except (KeyError, IndexError, TypeError):
+                          pass
+                      failures.append("%s %s" % (result.get("ruleId"), loc))
+          if failures:
+              print("::error::Unsuppressed ERROR-level Semgrep findings:")
+              for failure in failures:
+                  print("  " + failure)
+              sys.exit(1)
+          print("Semgrep gate: no unsuppressed ERROR-level findings.")
+          PY
 
   actionlint:
     name: GitHub Actions Syntax Scan
@@ -205,6 +308,10 @@ jobs:
           min-severity: medium
           min-confidence: medium
 
+  # Scorecard evaluates repository posture on the default branch, so it
+  # runs on pushes to main and on the weekly schedule (which executes on
+  # the default branch), not on pull requests. Do not add it as a required
+  # PR status check; its gate below blocks main/scheduled runs instead.
   scorecard:
     name: OpenSSF Scorecard
     runs-on: ubuntu-latest
@@ -228,7 +335,42 @@ jobs:
           publish_results: false
 
       - name: Upload Scorecard SARIF
+        if: always() && hashFiles('scorecard.sarif') != ''
         uses: github/codeql-action/upload-sarif@411bbbe57033eedfc1a82d68c01345aa96c737d7
         with:
           sarif_file: scorecard.sarif
           category: openssf-scorecard
+
+      # Gate: most Scorecard checks measure project posture (branch
+      # protection, code review, contributors, ...) that a single-
+      # maintainer repository cannot all satisfy, so gating on the
+      # aggregate score would keep main permanently red and train everyone
+      # to ignore it. Instead, fail on the binary, high-signal checks that
+      # must stay clean: a dangerous workflow pattern or a committed
+      # binary artifact is always a regression, never a posture tradeoff.
+      # Expand this list only for checks whose baseline is already clean,
+      # one check per change, so the gate never starts out red.
+      - name: Fail on gated Scorecard checks
+        if: always() && hashFiles('scorecard.sarif') != ''
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          GATED = {"Dangerous-Workflow", "Binary-Artifacts"}
+          with open("scorecard.sarif", encoding="utf-8") as fh:
+              sarif = json.load(fh)
+          failures = []
+          for run in sarif.get("runs", []):
+              for result in run.get("results", []):
+                  if result.get("suppressions"):
+                      continue
+                  if result.get("ruleId") in GATED:
+                      message = result.get("message", {}).get("text", "")
+                      failures.append("%s: %s" % (result.get("ruleId"), message))
+          if failures:
+              print("::error::Gated OpenSSF Scorecard checks regressed:")
+              for failure in failures:
+                  print("  " + failure)
+              sys.exit(1)
+          print("Scorecard gate: gated checks clean.")
+          PY

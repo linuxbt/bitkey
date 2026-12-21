@@ -297,7 +297,26 @@ export async function applyTwoFactorRecovery(
   secretSnapshots.set(user, { totpSecret: null, totpRecoveryCode: user.totpRecoveryCode ?? null });
 }
 
-export async function deleteUserById(db: D1Database, id: string): Promise<boolean> {
-  const result = await db.prepare('DELETE FROM users WHERE id = ?').bind(id).run();
+export async function deleteUserById(
+  db: D1Database,
+  id: string,
+  options: { requireAdminContinuity?: boolean } = {}
+): Promise<boolean> {
+  // Admin self-delete guard, evaluated inside the DELETE: the row only
+  // goes if the instance is left either empty (single-user wipe) or
+  // with another active admin. A concurrent registration or admin
+  // removal between the handler's check and this statement therefore
+  // cannot orphan the instance without an administrator.
+  const guard = options.requireAdminContinuity
+    ? ' AND (NOT EXISTS (SELECT 1 FROM users WHERE id <> ?) ' +
+      "OR EXISTS (SELECT 1 FROM users WHERE id <> ? AND role = 'admin' AND status = 'active'))"
+    : '';
+  // NOTE: the config 'registered' flag deliberately survives deleting
+  // the last user. It is a permanent lock: an emptied instance must
+  // not reopen first-admin registration to whoever holds (or leaks)
+  // the setup key. Reusing the deployment means a fresh database.
+  const result = options.requireAdminContinuity
+    ? await db.prepare(`DELETE FROM users WHERE id = ?${guard}`).bind(id, id, id).run()
+    : await db.prepare('DELETE FROM users WHERE id = ?').bind(id).run();
   return (result.meta.changes ?? 0) > 0;
 }

@@ -204,5 +204,5 @@ test('lock/logout bump generation and notification upserts drop post-lock result
   const hook = read('webapp/src/hooks/useVaultSendActions.ts');
   assert.match(hook, /if \(!isLockGenerationCurrent\(generation\)\) throw new Error\(t\('txt_download_cancelled_locked'\)\);\s+const fileName/);
   const backup = read('webapp/src/hooks/useBackupActions.ts');
-  assert.equal(backup.match(/isLockGenerationCurrent\(generation\)/g)?.length, 2);
+  assert.equal(backup.match(/isLockGenerationCurrent\(generation\)/g)?.length, 3);
 });

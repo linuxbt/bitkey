@@ -97,6 +97,13 @@ export async function invalidateVaultCoreSyncSnapshot(cacheKey: string): Promise
 // revision) must never be stamped onto a snapshot whose completeness has
 // not been proven, or missed changes would be hidden behind an equal stamp
 // and no later load would ever sync again.
+//
+// The 30-day offline clock is likewise not renewed here: a patch proves
+// nothing about the rest of the snapshot, so it inherits the base
+// snapshot's savedAt unchanged (the same rule as offline unlock, which
+// only an online sign-in renews). With no proven base at all the patch is
+// stored already-expired (savedAt 0) instead of starting a fresh 30 days
+// for an unproven snapshot; the next full sync/validation re-stamps it.
 export async function saveIncrementalVaultCoreSnapshot(
   cacheKey: string,
   snapshot: VaultCoreSnapshot
@@ -105,13 +112,56 @@ export async function saveIncrementalVaultCoreSnapshot(
   if (!normalizedKey) return;
 
   bumpSnapshotGeneration(normalizedKey);
+  let baseSavedAt = memoryVaultCoreCache.get(normalizedKey)?.savedAt;
+  if (baseSavedAt === undefined) {
+    const cached = await loadCachedVaultCoreSnapshot(normalizedKey);
+    baseSavedAt = cached?.savedAt;
+    // A patch or full sync may have landed while IndexedDB was read; never
+    // extend the clock beyond the earliest base either state rests on.
+    const landed = memoryVaultCoreCache.get(normalizedKey);
+    if (landed) {
+      baseSavedAt = baseSavedAt === undefined ? landed.savedAt : Math.min(baseSavedAt, landed.savedAt);
+    }
+  }
+  const savedAt = typeof baseSavedAt === 'number' && Number.isFinite(baseSavedAt) && baseSavedAt >= 0
+    ? baseSavedAt
+    : 0;
   const normalizedSnapshot = normalizeCachedSnapshot(snapshot);
   memoryVaultCoreCache.set(normalizedKey, {
     revisionStamp: DIRTY_REVISION_STAMP,
     snapshot: normalizedSnapshot,
-    savedAt: Date.now(),
+    savedAt,
   });
-  await saveCachedVaultCoreSnapshot(normalizedKey, DIRTY_REVISION_STAMP, normalizedSnapshot, false);
+  await saveCachedVaultCoreSnapshot(normalizedKey, DIRTY_REVISION_STAMP, normalizedSnapshot, false, savedAt);
+}
+
+// A snapshot proven complete at the server's current revision — by a full
+// /api/sync or by a full revision validation against it — restarts the
+// 30-day offline clock, in memory and in IndexedDB alike. This is the only
+// renewal path, matching offline unlock's "online proof within 30 days".
+function storeValidatedSnapshot(cacheKey: string, revisionStamp: number, snapshot: VaultCoreSnapshot): void {
+  const savedAt = Date.now();
+  memoryVaultCoreCache.set(cacheKey, { revisionStamp, snapshot, savedAt });
+  void saveCachedVaultCoreSnapshot(cacheKey, revisionStamp, snapshot, true, savedAt);
+}
+
+// Renewal on validation is throttled to once a day: rewriting the whole
+// snapshot to IndexedDB on every load would cost far more than the <1 day
+// of clock precision it buys (offline unlock likewise buckets its expiry
+// to a day boundary).
+const SNAPSHOT_RENEWAL_MIN_AGE_MS = 24 * 60 * 60 * 1000;
+
+function renewValidatedSnapshot(
+  cacheKey: string,
+  revisionStamp: number,
+  snapshot: VaultCoreSnapshot,
+  previousSavedAt: number
+): void {
+  if (Date.now() - previousSavedAt < SNAPSHOT_RENEWAL_MIN_AGE_MS) {
+    memoryVaultCoreCache.set(cacheKey, { revisionStamp, snapshot, savedAt: previousSavedAt });
+    return;
+  }
+  storeValidatedSnapshot(cacheKey, revisionStamp, snapshot);
 }
 
 // Strict mode (export): the caller needs proof the snapshot is complete at
@@ -164,6 +214,13 @@ export async function loadVaultCoreSyncSnapshot(
       }
       const currentMemory = freshMemorySnapshot(normalizedKey);
       if (currentMemory && currentMemory.revisionStamp > DIRTY_REVISION_STAMP && currentMemory.revisionStamp === revisionStamp) {
+        // Full validation: the snapshot is proven complete at the current
+        // revision as of now, so the 30-day clock renews (previously the
+        // original savedAt was kept and a daily-validated snapshot still
+        // expired 30 days after its first save).
+        if (generationUnchanged()) {
+          renewValidatedSnapshot(normalizedKey, revisionStamp, currentMemory.snapshot, currentMemory.savedAt);
+        }
         return currentMemory.snapshot;
       }
 
@@ -172,11 +229,7 @@ export async function loadVaultCoreSyncSnapshot(
       }
       if (generationUnchanged() && cached && cached.revisionStamp > DIRTY_REVISION_STAMP && cached.revisionStamp === revisionStamp && cached.snapshot) {
         const snapshot = normalizeCachedSnapshot(cached.snapshot);
-        memoryVaultCoreCache.set(normalizedKey, {
-          revisionStamp,
-          snapshot,
-          savedAt: cached.savedAt,
-        });
+        renewValidatedSnapshot(normalizedKey, revisionStamp, snapshot, cached.savedAt);
         return snapshot;
       }
 
@@ -199,8 +252,7 @@ export async function loadVaultCoreSyncSnapshot(
         if (patchedMemory?.snapshot) return patchedMemory.snapshot;
         return snapshot;
       }
-      memoryVaultCoreCache.set(normalizedKey, { revisionStamp, snapshot, savedAt: Date.now() });
-      void saveCachedVaultCoreSnapshot(normalizedKey, revisionStamp, snapshot, true);
+      storeValidatedSnapshot(normalizedKey, revisionStamp, snapshot);
       return snapshot;
     } catch (error) {
       if (strict) throw error;

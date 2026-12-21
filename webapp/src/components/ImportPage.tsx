@@ -62,6 +62,10 @@ export interface ImportResultSummary {
   // Attachments present in the source that this format cannot carry;
   // warned in the summary so they are migrated manually.
   droppedAttachmentCount: number;
+  // Passkeys / password-history entries in the source that this import
+  // cannot carry; warned in the summary so they are not silently lost.
+  droppedPasskeyCount: number;
+  droppedHistoryCount: number;
 }
 
 interface BitwardenPasswordProtectedInput extends BitwardenJsonInput {
@@ -462,7 +466,6 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
   const [folderMode, setFolderMode] = useState<'original' | 'none' | 'target'>('original');
   const [targetFolderId, setTargetFolderId] = useState('');
   const [exportFormat, setExportFormat] = useState<ExportFormatId>('bitwarden_json');
-  const [allowCsvFormulas, setAllowCsvFormulas] = useState(false);
   const [encryptedJsonMode, setEncryptedJsonMode] = useState<EncryptedJsonMode>('account');
   const [exportPassword, setExportPassword] = useState('');
   const [zipPassword, setZipPassword] = useState('');
@@ -758,7 +761,6 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     try {
       await onExport({
         format: exportFormat,
-        allowCsvFormulas: allowCsvFormulas,
         encryptedJsonMode: exportNeedsMode ? encryptedJsonMode : undefined,
         filePassword: (exportNeedsFilePassword ? exportPassword : undefined),
         zipPassword: exportIsZip ? zipPass : '',
@@ -791,7 +793,6 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
 
   function handleExport() {
     setExportAuthPassword('');
-    setAllowCsvFormulas(false);
     setExportAuthDialogOpen(true);
   }
 
@@ -882,6 +883,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       <section className="card import-export-panel">
         <h3>{t('txt_export')}</h3>
         <p className="backup-inline-note">{t('txt_export_vault_data_hint')}</p>
+        <p className="backup-inline-note" role="note">{t('txt_export_sends_trash_warning')}</p>
         <div className="field-grid">
           <label className="field field-span-2">
             <span>{t('txt_format')}</span>
@@ -890,8 +892,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
               value={exportFormat}
               onChange={(e) => {
                 const next = (e.currentTarget as HTMLSelectElement).value as ExportFormatId;
-              setAllowCsvFormulas(false);
-                setExportFormat(next);
+                          setExportFormat(next);
               }}
             >
               {EXPORT_FORMATS.map((item) => (
@@ -969,6 +970,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           setExportAuthPassword('');
         }}
       >
+        <p className="backup-inline-note" role="note">{t('txt_export_sends_trash_warning')}</p>
         {exportFormat === 'bitwarden_csv' && (
           <p className="backup-inline-note">{t('txt_csv_formula_warning')}</p>
         )}
@@ -1047,7 +1049,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             setImportSummary(null);
           }}
         >
-          <section className="dialog-card import-summary-dialog" role="dialog" aria-modal="true" aria-label={importSummary.skippedCount > 0 || importSummary.droppedAttachmentCount > 0 ? t('txt_import_completed_with_warnings') : t('txt_import_success')}>
+          <section className="dialog-card import-summary-dialog" role="dialog" aria-modal="true" aria-label={importSummary.skippedCount > 0 || importSummary.droppedAttachmentCount > 0 || importSummary.droppedPasskeyCount > 0 || importSummary.droppedHistoryCount > 0 ? t('txt_import_completed_with_warnings') : t('txt_import_success')}>
             <button
               type="button"
               className="import-summary-close"
@@ -1056,7 +1058,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             >
               X
             </button>
-            <h3 className="dialog-title">{importSummary.skippedCount > 0 || importSummary.droppedAttachmentCount > 0 ? t('txt_import_completed_with_warnings') : t('txt_import_success')}</h3>
+            <h3 className="dialog-title">{importSummary.skippedCount > 0 || importSummary.droppedAttachmentCount > 0 || importSummary.droppedPasskeyCount > 0 || importSummary.droppedHistoryCount > 0 ? t('txt_import_completed_with_warnings') : t('txt_import_success')}</h3>
             <div className="dialog-message">{t('txt_import_success_number_of_items', { count: importSummary.totalItems })}</div>
             {importSummary.skippedCount > 0 && (
               <div className="dialog-message import-summary-warning" role="alert">
@@ -1066,6 +1068,16 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             {importSummary.droppedAttachmentCount > 0 && (
               <div className="dialog-message import-summary-warning" role="alert">
                 {t('txt_import_dropped_attachments_warning', { count: String(importSummary.droppedAttachmentCount) })}
+              </div>
+            )}
+            {importSummary.droppedPasskeyCount > 0 && (
+              <div className="dialog-message import-summary-warning" role="alert">
+                {t('txt_import_dropped_passkeys_warning', { count: String(importSummary.droppedPasskeyCount) })}
+              </div>
+            )}
+            {importSummary.droppedHistoryCount > 0 && (
+              <div className="dialog-message import-summary-warning" role="alert">
+                {t('txt_import_dropped_history_warning', { count: String(importSummary.droppedHistoryCount) })}
               </div>
             )}
             {importSummary.attachmentCount > 0 && (

@@ -77,7 +77,9 @@ export function summarizeImportResult(
     failed: Array<{ fileName: string; reason: string }>;
   },
   skippedCount = 0,
-  droppedAttachmentCount = 0
+  droppedAttachmentCount = 0,
+  droppedPasskeyCount = 0,
+  droppedHistoryCount = 0
 ): ImportResultSummary {
   const typeLabel = (type: number): string => {
     if (type === 1) return t('txt_login');
@@ -112,6 +114,8 @@ export function summarizeImportResult(
     importedAttachmentCount: Math.max(0, attachmentSummary?.imported || 0),
     failedAttachments: attachmentSummary?.failed || [],
     droppedAttachmentCount: Math.max(0, droppedAttachmentCount || 0),
+    droppedPasskeyCount: Math.max(0, droppedPasskeyCount || 0),
+    droppedHistoryCount: Math.max(0, droppedHistoryCount || 0),
   };
 }
 

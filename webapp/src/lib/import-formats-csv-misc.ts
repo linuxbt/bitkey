@@ -3,6 +3,7 @@ import {
   addFolder,
   cardBrand,
   convertToNoteIfNeeded,
+  isDeletedOrArchivedImportItem,
   makeLoginCipher,
   nameFromUrl,
   normalizeUri,
@@ -10,6 +11,7 @@ import {
   parseCsvRows,
   processKvp,
   secretVal,
+  setLoginPassword,
   skipImportItem,
   txt,
   val,
@@ -19,6 +21,7 @@ export function parseArcCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
+    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(nameFromUrl(row.url), '--');
     const login = cipher.login as Record<string, unknown>;
@@ -49,7 +52,7 @@ export function parseAscendoCsv(textRaw: string): CiphersImportPayload {
         const low = field.toLowerCase();
         const login = cipher.login as Record<string, unknown>;
         if (['password', 'pass', 'passwd'].includes(low)) {
-          if (!login.password) login.password = secretVal(rawFieldValue);
+          setLoginPassword(cipher, field, rawFieldValue);
         }
         else if (!fieldValue) continue;
         else if (!txt(login.username) && ['username', 'user', 'email', 'login', 'id'].includes(low)) login.username = fieldValue;
@@ -69,6 +72,7 @@ export function parseBlackberryCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
+    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     if (txt(row.grouping) === 'list') continue;
     const cipher = makeLoginCipher();
     cipher.favorite = txt(row.fav) === '1';
@@ -91,6 +95,7 @@ export function parseBlurCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
+    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const label = txt(row.label) === 'null' ? '' : txt(row.label);
     const cipher = makeLoginCipher();
     cipher.name = val(label, val(nameFromUrl(row.domain), '--'));
@@ -113,6 +118,7 @@ export function parseButtercupCsv(textRaw: string): CiphersImportPayload {
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   const official = new Set(['!group_id', '!group_name', '!type', 'title', 'username', 'password', 'url', 'note', 'id']);
   for (const row of rows) {
+    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(row.title, '--');
     const login = cipher.login as Record<string, unknown>;
@@ -136,6 +142,7 @@ export function parseCodebookCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
+    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.favorite = txt(row.Favorite).toLowerCase() === 'true';
     cipher.name = val(row.Entry, '--');
@@ -162,6 +169,7 @@ export function parseEncryptrCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
+    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(row.Label, '--');
     cipher.notes = val(row.Notes);
@@ -206,6 +214,7 @@ export function parseKeePassXCsv(textRaw: string): CiphersImportPayload {
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   const standardColumns = new Set(['Group', 'Title', 'Username', 'Password', 'URL', 'Notes', 'TOTP']);
   for (const row of rows) {
+    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     if (!txt(row.Title)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.notes = val(row.Notes);
@@ -220,6 +229,7 @@ export function parseKeePassXCsv(textRaw: string): CiphersImportPayload {
       if (standardColumns.has(key)) continue;
       processKvp(cipher, key, value, false);
     }
+    if (/(^|\/)(recycle bin|trash)$/i.test(txt(row.Group).replace(/^Root\//, ''))) { skipImportItem(result); continue; }
     const idx = result.ciphers.push(cipher) - 1;
     addFolder(result, txt(row.Group).replace(/^Root\//, ''), idx);
   }
@@ -230,6 +240,7 @@ export function parseKeePassCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
+    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     if (!txt(row.Account)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(row.Account, '--');
@@ -248,6 +259,7 @@ export function parseLastPassCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
+    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const isSecureNote = txt(row.url) === 'http://sn';
     if (isSecureNote) {
       const idx =
@@ -289,6 +301,7 @@ export function parseDashlaneCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
+    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const keys = Object.keys(row);
     if (keys[0] === 'username') {
       const cipher = makeLoginCipher();
@@ -334,12 +347,19 @@ export function parseDashlaneJson(textRaw: string): CiphersImportPayload {
   if (Array.isArray(auth)) {
     for (const item of auth) {
       if (!item || typeof item !== 'object') { skipImportItem(result); continue; }
+      if (isDeletedOrArchivedImportItem(item)) { skipImportItem(result); continue; }
       const row = item as Record<string, unknown>;
       const cipher = makeLoginCipher();
       cipher.name = val(row.title, '--');
       const login = cipher.login as Record<string, unknown>;
       login.username = val(row.login, val(row.secondaryLogin, val(row.email)));
-      login.password = secretVal(row.password);
+      if (txt(row.login) && txt(row.secondaryLogin) && txt(row.secondaryLogin) !== txt(row.login)) {
+        processKvp(cipher, 'secondaryLogin', String(row.secondaryLogin), false);
+      }
+      if (txt(row.email) && txt(row.email) !== txt(login.username)) {
+        processKvp(cipher, 'email', String(row.email), false);
+      }
+      setLoginPassword(cipher, 'password', row.password);
       const uri = normalizeUri(String(row.domain ?? ''));
       login.uris = uri ? [{ uri, match: null }] : null;
       cipher.notes = val(row.note);
@@ -355,6 +375,11 @@ export function parseKeePassXml(textRaw: string): CiphersImportPayload {
   const rootGroup = doc.querySelector('KeePassFile > Root > Group');
   if (!rootGroup) throw new Error('Invalid KeePass XML structure');
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
+  // Entries in the Recycle Bin group are deleted entries; importing
+  // them as normal items would resurrect them. The bin is identified
+  // by the UUID KeePass records in Meta (name alone could be a user
+  // folder). DeletedObjects/history are counted by the dispatcher.
+  const recycleBinUuid = txt(doc.querySelector('KeePassFile > Meta > RecycleBinUUID')?.textContent);
 
   function qd(parent: Element, selector: string): Element[] {
     return Array.from(parent.querySelectorAll(selector)).filter((x) => x.parentNode === parent);
@@ -369,15 +394,18 @@ export function parseKeePassXml(textRaw: string): CiphersImportPayload {
     return i;
   }
 
-  function walk(group: Element, isRoot: boolean, prefix: string): void {
+  function walk(group: Element, isRoot: boolean, prefix: string, inRecycleBin = false): void {
+    const groupUuid = txt(group.querySelector(':scope > UUID')?.textContent);
+    const isRecycleBin = inRecycleBin || (!!recycleBinUuid && groupUuid === recycleBinUuid);
     let current = prefix;
     let folder = -1;
-    if (!isRoot) {
+    if (!isRoot && !isRecycleBin) {
       const name = txt(qd(group, 'Name')[0]?.textContent) || '-';
       current = current ? `${current}/${name}` : name;
       folder = ensureFolder(current);
     }
     for (const entry of qd(group, 'Entry')) {
+      if (isRecycleBin) { skipImportItem(result); continue; }
       const cipher = makeLoginCipher();
       for (const s of qd(entry, 'String')) {
         const key = txt(qd(s, 'Key')[0]?.textContent);
@@ -386,7 +414,7 @@ export function parseKeePassXml(textRaw: string): CiphersImportPayload {
         const value = txt(rawValue);
         if (!rawValue) continue;
         const login = cipher.login as Record<string, unknown>;
-        if (key === 'Password') login.password = secretVal(rawValue);
+        if (key === 'Password') setLoginPassword(cipher, key, rawValue);
         else if (!value) continue;
         else if (key === 'Title') cipher.name = value;
         else if (key === 'UserName') login.username = value;
@@ -404,7 +432,7 @@ export function parseKeePassXml(textRaw: string): CiphersImportPayload {
       const idx = result.ciphers.push(cipher) - 1;
       if (!isRoot && folder >= 0) result.folderRelationships.push({ key: idx, value: folder });
     }
-    for (const child of qd(group, 'Group')) walk(child, false, current);
+    for (const child of qd(group, 'Group')) walk(child, false, current, isRecycleBin);
   }
 
   walk(rootGroup, true, '');

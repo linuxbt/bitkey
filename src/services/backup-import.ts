@@ -257,14 +257,40 @@ async function releaseRestoreQuiesce(db: D1Database, quiesce: RestoreQuiesce): P
     .catch(() => undefined);
 }
 
+/**
+ * The shadow config row carrying the quiesce lease across the swap is
+ * written when the import payload is prepared — potentially long before
+ * staging finishes. Refresh both the live lease and the shadow row right
+ * before the swap so the swapped-in lease starts with a full window;
+ * otherwise promotion runs after the gate has already expired and
+ * concurrent writes can land on the restored instance mid-promotion.
+ */
+async function refreshRestoreQuiesceForSwap(db: D1Database, quiesce: RestoreQuiesce): Promise<void> {
+  await renewRestoreQuiesce(db, quiesce, true);
+  const value = restoreQuiesceValue(quiesce.token, Date.now() + RESTORE_QUIESCE_LEASE_MS);
+  const updated = await db
+    .prepare(`UPDATE ${shadowTableName('config')} SET value = ? WHERE key = ?`)
+    .bind(value, RESTORE_QUIESCE_CONFIG_KEY)
+    .run();
+  if (Number(updated.meta.changes || 0) <= 0) {
+    await db
+      .prepare(`INSERT INTO ${shadowTableName('config')} (key, value) VALUES (?, ?)`)
+      .bind(RESTORE_QUIESCE_CONFIG_KEY, value)
+      .run();
+  }
+}
+
 interface StagedBlob {
   stagedKey: string;
   liveKey: string;
   size: number;
 }
 
-async function promoteStagedBlobs(env: Env, stagedBlobs: StagedBlob[]): Promise<void> {
+async function promoteStagedBlobs(env: Env, stagedBlobs: StagedBlob[], quiesce?: RestoreQuiesce): Promise<void> {
   for (const staged of stagedBlobs) {
+    // Promotion can outlive one lease window on many/large attachments;
+    // keep the write gate up for the whole promotion, not just staging.
+    if (quiesce) await renewRestoreQuiesce(env.DB, quiesce);
     const object = await getBlobObject(env, staged.stagedKey);
     if (!object?.body) {
       throw new Error(`Staged attachment blob is missing: ${staged.stagedKey}`);
@@ -305,8 +331,35 @@ async function validateShadowTableCounts(
   }));
 }
 
+// Backup trust anchors live outside the exported tables, so an archive
+// carries no signer/pin/recovery-public-key state to roll back to. A
+// whole-instance restore must therefore clear the live ones in the swap
+// batch: otherwise a signer, pinned signer, or recovery public key set
+// after the archive was taken (e.g. by whoever the restore is rolling
+// back from) silently survives into the restored instance. After the
+// restore the admin re-registers the recovery public key and re-pins /
+// regenerates the signer explicitly — fail-closed instead of inherited.
+const BACKUP_TRUST_ANCHOR_TABLES = [
+  'backup_signer_key',
+  'backup_trusted_signer_keys',
+  'backup_public_keys',
+] as const;
+
 async function swapShadowTablesIntoPlace(db: D1Database): Promise<void> {
   const statements: D1PreparedStatement[] = [];
+  // The anchor tables are created lazily and may not exist on a fresh
+  // instance; only delete from the ones present so the batch cannot fail
+  // on a missing table.
+  const existing = await db
+    .prepare(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${BACKUP_TRUST_ANCHOR_TABLES.map(() => '?').join(', ')})`
+    )
+    .bind(...BACKUP_TRUST_ANCHOR_TABLES)
+    .all<{ name: string }>();
+  const existingNames = new Set((existing.results || []).map((row) => String(row.name || '')));
+  for (const table of BACKUP_TRUST_ANCHOR_TABLES) {
+    if (existingNames.has(table)) statements.push(db.prepare(`DELETE FROM ${table}`));
+  }
   // Commit by replacing live table contents from validated shadow tables.
   // This avoids D1 schema-rename edge cases while keeping current data intact
   // until the final batch succeeds.
@@ -721,11 +774,20 @@ function buildAttachmentBlobLookup(manifest: BackupPayload['manifest']): Map<str
     const attachmentId = String(item.attachmentId || '').trim();
     const blobName = String(item.blobName || '').trim();
     if (!cipherId || !attachmentId || !isSafeBackupAttachmentBlobName(blobName)) continue;
+    // Archives exported before the manifest carried blob hashes have no
+    // sha256Hex: those external blobs can only be size-checked (legacy
+    // compatibility). A present-but-malformed hash is never silently
+    // downgraded to size-only — that would defeat the signed binding.
+    const sha256Hex = item.sha256Hex == null ? undefined : String(item.sha256Hex).trim().toLowerCase();
+    if (sha256Hex !== undefined && !/^[0-9a-f]{64}$/.test(sha256Hex)) {
+      throw new Error(`Backup manifest attachment blob hash is invalid: ${blobName}`);
+    }
     lookup.set(`${cipherId}/${attachmentId}`, {
       ...item,
       cipherId,
       attachmentId,
       blobName,
+      sha256Hex,
     });
   }
   return lookup;
@@ -1048,16 +1110,25 @@ export async function importBackupArchiveBytes(
       stageDetail: 'txt_backup_restore_progress_local_finalize_detail',
       replaceExisting,
     });
-    await renewRestoreQuiesce(env.DB, quiesce, true);
+    await refreshRestoreQuiesceForSwap(env.DB, quiesce);
     await swapShadowTablesIntoPlace(env.DB);
     swapped = true;
     // Live keys are only overwritten now that the restored database is in
-    // place; until promotion finishes the quiesce gate stays up.
-    await promoteStagedBlobs(env, stagedBlobs);
+    // place; until promotion finishes the quiesce gate stays up. Renew
+    // against the swapped-in lease row, then keep renewing through
+    // promotion so the gate cannot lapse mid-promotion.
+    await renewRestoreQuiesce(env.DB, quiesce, true);
+    await promoteStagedBlobs(env, stagedBlobs, quiesce);
     await deleteStagedBlobs(env, stagedBlobs);
     stagedBlobs = [];
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
-    if (replaceExisting && previousBlobKeys.size) {
+    // Orphan cleanup deletes blobs, so it only runs while the quiesce
+    // lease is still ours; a lost lease means writes have resumed and a
+    // "stale" key may belong to a fresh upload.
+    const leaseAliveForCleanup = await renewRestoreQuiesce(env.DB, quiesce)
+      .then(() => true)
+      .catch(() => false);
+    if (leaseAliveForCleanup && replaceExisting && previousBlobKeys.size) {
       const nextBlobKeys = await collectCurrentBlobKeys(env.DB).catch(() => null);
       if (nextBlobKeys) {
         await cleanupOrphanedBlobFiles(env, previousBlobKeys, nextBlobKeys).catch(() => undefined);
@@ -1220,15 +1291,22 @@ export async function importRemoteBackupArchiveBytes(
       stageDetail: 'txt_backup_restore_progress_remote_finalize_detail',
       replaceExisting,
     });
-    await renewRestoreQuiesce(env.DB, quiesce, true);
+    await refreshRestoreQuiesceForSwap(env.DB, quiesce);
     await swapShadowTablesIntoPlace(env.DB);
     swapped = true;
-    await promoteStagedBlobs(env, stagedBlobs);
+    await renewRestoreQuiesce(env.DB, quiesce, true);
+    await promoteStagedBlobs(env, stagedBlobs, quiesce);
     await deleteStagedBlobs(env, stagedBlobs);
     stagedBlobs = [];
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
 
-    if (replaceExisting && previousBlobKeys.size) {
+    // Orphan cleanup deletes blobs, so it only runs while the quiesce
+    // lease is still ours; a lost lease means writes have resumed and a
+    // "stale" key may belong to a fresh upload.
+    const leaseAliveForCleanup = await renewRestoreQuiesce(env.DB, quiesce)
+      .then(() => true)
+      .catch(() => false);
+    if (leaseAliveForCleanup && replaceExisting && previousBlobKeys.size) {
       const nextBlobKeys = await collectCurrentBlobKeys(env.DB).catch(() => null);
       if (nextBlobKeys) {
         await cleanupOrphanedBlobFiles(env, previousBlobKeys, nextBlobKeys).catch(() => undefined);

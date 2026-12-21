@@ -1,6 +1,5 @@
 // Localización completa en español. Mantener claves y marcadores de posición sin cambios.
 const es: Record<string, string> = {
-  "txt_csv_formula_ack": "Permitir valores con apariencia de fórmula en este CSV",
   "txt_csv_formula_warning": "CSV conserva los valores originales. Las hojas de cálculo pueden ejecutar como fórmulas los valores que comienzan por =, +, - o @. Importe en un gestor de contraseñas o elija JSON cifrado; no abra el archivo en una hoja de cálculo.",
   "txt_kdf_settings": "Derivación de claves (KDF)",
   "txt_offline_unlock_opt_in": "Activar desbloqueo sin conexión en este dispositivo",
@@ -1188,6 +1187,8 @@ const es: Record<string, string> = {
   "txt_import_completed_with_warnings": "Importación completada con advertencias",
   "txt_import_skipped_warning": "Advertencia: se omitieron {count} elemento(s) (vacíos, no compatibles, eliminados/archivados o dañados) y no se importaron.",
   "txt_import_dropped_attachments_warning": "Advertencia: {count} adjunto(s) del archivo de origen no se importaron porque este formato no puede transportar archivos adjuntos. Migrelos manualmente desde la bóveda de origen.",
+  "txt_import_dropped_passkeys_warning": "Advertencia: {count} passkey(s) del archivo de origen no se importaron porque este formato no puede contener passkeys. Vuelva a crearlas desde la bóveda de origen.",
+  "txt_import_dropped_history_warning": "Advertencia: {count} entrada(s) del historial de contraseñas del archivo de origen no se importaron (formato no compatible o por encima del límite de la bóveda).",
   "txt_import_attachment_summary": "Importados {imported} de {total} adjunto(s).",
   "txt_import_failed_attachments_title": "{count} adjunto(s) no fueron importados:",
   "txt_import_attachment_target_not_found": "Elemento importado correspondiente no encontrado.",
@@ -1506,6 +1507,15 @@ Object.assign(es, { "txt_password_security_show_all": "Show all", "txt_password_
   "txt_master_password_missing_classes": "La contraseña maestra debe incluir mayúsculas, minúsculas, números y un carácter especial",
   "txt_master_password_breached": "Esta contraseña maestra aparece en una filtración conocida. Elija una contraseña segura que no haya sido filtrada",
   "txt_backup_recovery_key_title": "Clave de recuperación de copias",
+  "txt_backup_signer_key_title": "Clave pública de firma de copias",
+  "txt_backup_signer_key_intro": "Exporta la clave pública que firma los archivos de copia y guárdala sin conexión. Al fijarla (pinning), una restauración futura podrá verificar que los archivos proceden realmente de esta instancia.",
+  "txt_backup_signer_key_export": "Exportar clave pública de firma",
+  "txt_backup_signer_key_exporting": "Exportando...",
+  "txt_backup_signer_key_exported": "Clave pública de firma exportada (ID de clave: {keyId}). Guarda el archivo sin conexión.",
+  "txt_backup_signer_key_not_created": "Aún no existe una clave de firma. Ejecuta primero una copia de seguridad —la primera la crea— y luego expórtala aquí.",
+  "txt_backup_signer_key_export_failed": "No se pudo exportar la clave pública de firma",
+  "txt_export_sends_trash_warning": "Las exportaciones no incluyen Sends ni elementos de la papelera, por lo que no migrarán con este archivo. Restaura antes los elementos de la papelera si los necesitas y vuelve a crear los Sends en la nueva instancia.",
+  "txt_backup_sends_not_included_warning": "Las copias no incluyen Sends, y restaurar una copia elimina los Sends existentes. Los Sends no migran; vuelve a crearlos después de restaurar.",
   "txt_backup_recovery_key_intro": "Genere un par de claves de recuperación localmente en el navegador. La clave privada se cifra con su frase de paso y se muestra una sola vez. La clave pública se registra en el servidor para cifrar las copias remotas.",
   "txt_backup_recovery_key_local_only": "Todo ocurre en su navegador. La clave privada nunca sale de este dispositivo.",
   "txt_backup_recovery_key_passphrase": "Frase de paso de recuperación",
@@ -1546,6 +1556,10 @@ Object.assign(es, { "txt_password_security_show_all": "Show all", "txt_password_
   "txt_backup_recovery_key_open": "Mostrar clave de recuperación",
   "txt_backup_recovery_key_close": "Ocultar clave de recuperación",
   "txt_backup_recovery_key_demo_unavailable": "La gestión de claves de recuperación no está disponible en modo demo",
+  "txt_backup_recovery_key_required_title": "Configura primero una clave de recuperación de copia",
+  "txt_backup_recovery_key_required_body": "La copia remota permanece desactivada hasta registrar abajo una clave de recuperación híbrida activa. Sin ella, las copias no se podrían restaurar.",
+  "txt_delete_own_admin_account_warning": "Eliminar tu propia cuenta de administrador destruye permanentemente esta cuenta y todos sus datos. La instancia permanecerá cerrada. Escribe tu correo para confirmar.",
+  "txt_type_your_email_to_confirm": "Escribe tu correo para confirmar",
 });
 
 export default es;

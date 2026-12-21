@@ -1183,6 +1183,8 @@ function createDemoImportResult() {
     importedAttachmentCount: 0,
     failedAttachments: [],
     droppedAttachmentCount: 0,
+    droppedPasskeyCount: 0,
+    droppedHistoryCount: 0,
   };
 }
 
@@ -1628,6 +1630,9 @@ export function createDemoMainRoutesProps(base: AppMainRoutesProps, notify: Noti
       return createDemoImportBackupResult();
     },
     onLoadBackupPublicKey: async () => ({ object: 'backup-public-key' as const, keyId: '' }),
+    onExportBackupSignerPublicKey: async () => {
+      throw new Error(t('txt_demo_readonly_message'));
+    },
     onRegisterBackupPublicKey: async () => {
       notify('warning', t('txt_backup_recovery_key_demo_unavailable'));
       return { object: 'backup-public-key' as const, keyId: 'demo-key' };

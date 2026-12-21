@@ -1,6 +1,5 @@
 // Complete Italian locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const it: Record<string, string> = {
-  "txt_csv_formula_ack": "Consenti valori simili a formule in questo CSV",
   "txt_csv_formula_warning": "CSV conserva i valori originali. I fogli di calcolo possono eseguire come formule i valori che iniziano con =, +, - o @. Importa in un gestore di password o scegli JSON cifrato; non aprire il file in un foglio di calcolo.",
   "txt_kdf_settings": "Derivazione della chiave (KDF)",
   "txt_offline_unlock_opt_in": "Abilita lo sblocco offline su questo dispositivo",
@@ -1188,6 +1187,8 @@ const it: Record<string, string> = {
   "txt_import_completed_with_warnings": "Importazione completata con avvisi",
   "txt_import_skipped_warning": "Avviso: {count} elemento/i sono stati saltati (vuoti, non supportati, eliminati/archiviati o malformati) e non sono stati importati.",
   "txt_import_dropped_attachments_warning": "Avviso: {count} allegato/i nel file di origine non sono stati importati perché questo formato non può trasportare file allegati. Migrali manualmente dalla cassaforte di origine.",
+  "txt_import_dropped_passkeys_warning": "Avviso: {count} passkey nel file di origine non sono state importate perché questo formato non può contenere passkey. Ricreale dalla cassaforte di origine.",
+  "txt_import_dropped_history_warning": "Avviso: {count} voci della cronologia delle password nel file di origine non sono state importate (formato non supportato o oltre il limite della cassaforte).",
   "txt_import_attachment_summary": "Importato(i) {imported} su {total} allegato(i).",
   "txt_import_failed_attachments_title": "{count} allegato(i) non importato(i):",
   "txt_import_attachment_target_not_found": "L'elemento importato corrispondente non è stato trovato.",
@@ -1506,6 +1507,15 @@ Object.assign(it, { "txt_password_security_show_all": "Show all", "txt_password_
   "txt_master_password_missing_classes": "La password master deve includere lettere maiuscole, minuscole, numeri e un carattere speciale",
   "txt_master_password_breached": "Questa password master appare in una violazione di dati nota. Scegli una password sicura non compromessa",
   "txt_backup_recovery_key_title": "Chiave di recupero backup",
+  "txt_backup_signer_key_title": "Chiave pubblica di firma dei backup",
+  "txt_backup_signer_key_intro": "Esporta la chiave pubblica che firma gli archivi di backup e conservala offline. Fissandola (pinning), un ripristino futuro potrà verificare che gli archivi provengano davvero da questa istanza.",
+  "txt_backup_signer_key_export": "Esporta chiave pubblica di firma",
+  "txt_backup_signer_key_exporting": "Esportazione...",
+  "txt_backup_signer_key_exported": "Chiave pubblica di firma esportata (ID chiave: {keyId}). Conserva il file offline.",
+  "txt_backup_signer_key_not_created": "Non esiste ancora una chiave di firma. Esegui prima un backup — il primo la crea — poi esportala qui.",
+  "txt_backup_signer_key_export_failed": "Esportazione della chiave pubblica di firma non riuscita",
+  "txt_export_sends_trash_warning": "Le esportazioni non includono i Sends né gli elementi nel cestino, quindi non migreranno con questo file. Ripristina prima gli elementi del cestino se ti servono e ricrea i Sends sulla nuova istanza.",
+  "txt_backup_sends_not_included_warning": "I backup non includono i Sends e il ripristino di un backup rimuove i Sends esistenti. I Sends non migrano; ricreali dopo un ripristino.",
   "txt_backup_recovery_key_intro": "Genera una coppia di chiavi di recupero localmente nel browser. La chiave privata viene cifrata con la tua passphrase e mostrata una sola volta. La chiave pubblica viene registrata sul server per cifrare i backup remoti.",
   "txt_backup_recovery_key_local_only": "Tutto avviene nel tuo browser. La chiave privata non lascia mai questo dispositivo.",
   "txt_backup_recovery_key_passphrase": "Passphrase di recupero",
@@ -1546,6 +1556,10 @@ Object.assign(it, { "txt_password_security_show_all": "Show all", "txt_password_
   "txt_backup_recovery_key_open": "Mostra chiave di recupero",
   "txt_backup_recovery_key_close": "Nascondi chiave di recupero",
   "txt_backup_recovery_key_demo_unavailable": "La gestione delle chiavi di recupero non è disponibile in modalità demo",
+  "txt_backup_recovery_key_required_title": "Configura prima una chiave di recupero del backup",
+  "txt_backup_recovery_key_required_body": "Il backup remoto resta disattivato finché sotto non viene registrata una chiave di recupero ibrida attiva. Senza di essa i backup non potrebbero essere ripristinati.",
+  "txt_delete_own_admin_account_warning": "Eliminare il proprio account amministratore distrugge definitivamente questo account e tutti i suoi dati. L'istanza resterà chiusa. Inserisci la tua email per confermare.",
+  "txt_type_your_email_to_confirm": "Inserisci la tua email per confermare",
 });
 
 export default it;

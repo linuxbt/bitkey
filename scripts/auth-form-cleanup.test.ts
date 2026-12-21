@@ -7,7 +7,7 @@ import ts from 'typescript';
 // Execute the actual App event handlers with in-memory state setters. No copied cleanup implementation.
 const source = readFileSync(new URL('../webapp/src/App.tsx', import.meta.url), 'utf8');
 const ast = ts.createSourceFile('App.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const names = new Set(['clearAuthFormState', 'finalizeLogin', 'logoutNow', 'lockCurrentSession', 'handleLogin']);
+const names = new Set(['clearAuthFormState', 'finalizeLogin', 'logoutNow', 'lockCurrentSession', 'handleLogin', 'beginAuthAttempt', 'dropStaleAuthAttempt']);
 const declarations: string[] = [];
 function visit(node: ts.Node) {
   if (ts.isFunctionDeclaration(node) && node.name && names.has(node.name.text)) declarations.push(node.getText(ast));
@@ -24,7 +24,7 @@ function app() {
     phase:'app',profile:{email:'user@example.test'},session:{accessToken:'test-token',symEncKey:'test-key'},
     loginHintState:{email:'user@example.test',loading:true,hint:'hint'},disableTotpOpen:true };
   const context: any = { ...state, IS_DEMO_MODE:false, pendingAuthAction:null, defaultKdfIterations:600000,
-    sessionRef:{current:state.session},bumpLockGeneration:()=>{state.lockGeneration=(state.lockGeneration||0)+1},loginEmailRef:{current:state.loginValues.email},loginHintRequestSeqRef:{current:1},
+    sessionRef:{current:state.session},pendingRemoteLockRef:{current:null},getLockGeneration:()=>state.lockGeneration||0,isLockGenerationCurrent:(g:number)=>g===(state.lockGeneration||0),bumpLockGeneration:()=>{state.lockGeneration=(state.lockGeneration||0)+1},loginEmailRef:{current:state.loginValues.email},loginHintRequestSeqRef:{current:1},
 location:'/login',
     revokeCurrentSession:async()=>{},clearProfileSnapshot:()=>{},clearOfflineUnlockRecord:()=>{},clearRememberTwoFactorToken:()=>{state.rememberTokenCleared=true},clearPasswordSecurityCache:()=>{},
     stripProfileSecrets:(value:any)=>value,navigate:(value:string)=>{state.path=value},pushToast:()=>{},t:(value:string)=>value,

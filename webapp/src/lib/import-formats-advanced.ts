@@ -4,12 +4,14 @@ import {
   cardBrand,
   type CsvRow,
   convertToNoteIfNeeded,
+  isDeletedOrArchivedImportItem,
   makeLoginCipher,
   normalizeUri,
   parseCsv,
   parseCsvRows,
   processKvp,
   secretVal,
+  setLoginPassword,
   skipImportItem,
   txt,
   val,
@@ -105,6 +107,7 @@ export function parseMykiCsv(textRaw: string): CiphersImportPayload {
   }
 
   for (const row of rows) {
+    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(row.nickname, '--');
     cipher.notes = val(txt(row.additionalInfo).replace(/\s+$/g, ''));
@@ -204,6 +207,7 @@ export function parseNetwrixCsv(textRaw: string): CiphersImportPayload {
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   const mapped = new Set(['Organisationseinheit', 'Informationen', 'Beschreibung', 'Benutzername', 'Passwort', 'Internetseite', 'One-Time Passwort']);
   for (const row of rows) {
+    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.notes = val(txt(row.Informationen).replace(/\s+$/g, ''));
     cipher.name = val(row.Beschreibung, '--');
@@ -227,13 +231,15 @@ export function parseRoboFormCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
+    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     const folder = txt(row.Folder).startsWith('/') ? txt(row.Folder).slice(1) : txt(row.Folder);
     cipher.notes = val(row.Note);
     cipher.name = val(row.Name, '--');
     const login = cipher.login as Record<string, unknown>;
     login.username = val(row.Login);
-    login.password = secretVal(row.Pwd, secretVal(row.Password));
+    setLoginPassword(cipher, 'Pwd', row.Pwd);
+    setLoginPassword(cipher, 'Password', row.Password);
     const uri = normalizeUri(row.Url || row.URL || '');
     login.uris = uri ? [{ uri, match: null }] : null;
     if (row.Rf_fields) processKvp(cipher, 'Rf_fields', row.Rf_fields, true);
@@ -250,6 +256,7 @@ export function parseZohoVaultCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
+    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     if (!txt(row['Password Name']) && !txt(row['Secret Name'])) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.favorite = txt(row.Favorite) === '1';
@@ -273,7 +280,7 @@ export function parseZohoVaultCsv(textRaw: string): CiphersImportPayload {
         if (!key || key === 'SecretType') continue;
         const low = key.toLowerCase();
         if (['password', 'pass', 'passwd'].includes(low)) {
-          if (!login.password) login.password = secretVal(rawValue);
+          setLoginPassword(cipher, key, rawValue);
         } else if (!value) continue;
         else if (!txt(login.username) && ['username', 'user', 'email', 'login', 'id'].includes(low)) login.username = value;
         else processKvp(cipher, key, rawValue, false);
@@ -293,6 +300,7 @@ export function parseNordpassCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const r of rows) {
+    if (isDeletedOrArchivedImportItem(r)) { skipImportItem(result); continue; }
     const t = txt(r.type);
     if (!t) { skipImportItem(result); continue; }
     if (t === 'password') {
@@ -417,6 +425,7 @@ export function parsePassmanJson(textRaw: string): CiphersImportPayload {
   const rows = JSON.parse(textRaw) as any[];
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const c of rows || []) {
+    if (isDeletedOrArchivedImportItem(c)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(c.label, '--');
     const login = cipher.login as Record<string, unknown>;
@@ -445,6 +454,7 @@ export function parsePasskyJson(textRaw: string): CiphersImportPayload {
   const list = Array.isArray(parsed.passwords) ? parsed.passwords : [];
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const p of list) {
+    if (isDeletedOrArchivedImportItem(p)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(p.website, '--');
     const login = cipher.login as Record<string, unknown>;
@@ -464,6 +474,7 @@ export function parsePsonoJson(textRaw: string): CiphersImportPayload {
 
   function parseItem(item: any, folderName: string | null) {
     if (!item || typeof item !== 'object') { skipImportItem(result); return; }
+    if (isDeletedOrArchivedImportItem(item)) { skipImportItem(result); return; }
     const type = txt(item.type);
     const cipher = makeLoginCipher();
     if (type === 'website_password') {
@@ -549,6 +560,7 @@ export function parsePasswordBossJson(textRaw: string): CiphersImportPayload {
     if (f?.id && f?.name) folderNameById.set(String(f.id), String(f.name));
   }
   for (const item of parsed.items || []) {
+    if (isDeletedOrArchivedImportItem(item)) { skipImportItem(result); continue; }
     const ids = item?.identifiers || {};
     const isCard = txt(item?.type) === 'CreditCard';
     const base = isCard

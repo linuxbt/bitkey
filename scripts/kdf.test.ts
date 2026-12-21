@@ -528,12 +528,14 @@ test('custom Argon2id parameters are rejected even above the old minimum', async
   assert.equal((await f.storage.getUser(email))!.kdfMemory, 64);
 });
 
-test('CSV export always neutralizes formula-like vault cells while preserving their text', () => {
-  const doc = { items: [{ type: 1, name: 'Safe title', login: { username: 'user', password: '\t =1+1' } }] };
+test('CSV export neutralizes formula-like non-secret cells and preserves passwords verbatim', () => {
+  const doc = { items: [{ type: 1, name: '=1+1', login: { username: 'user', password: '\t =1+1' } }] };
   assert.equal(hasBitwardenCsvFormulaRisk(doc), true);
   const csv = buildBitwardenCsvString(doc);
-  // A tab prefix prevents spreadsheet formula execution; the original text stays intact.
-  assert.match(csv, /\t\t =1\+1/);
+  // Non-secret cells get a tab prefix; the password cell stays byte-identical.
+  assert.match(csv, /\t=1\+1/);
+  assert.match(csv, /\t =1\+1/);
+  assert.ok(!csv.includes('\t\t =1+1'));
   // No cell may start directly with a formula character after an optional quote.
   assert.ok(!csv.split('\r\n').some((line) =>
     line.split(',').some((cell) => /^"?[=+\-@＝＋－＠]/u.test(cell))))

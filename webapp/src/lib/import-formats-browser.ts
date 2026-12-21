@@ -1,5 +1,5 @@
 import type { CiphersImportPayload } from '@/lib/api/vault';
-import { addFolder, cardBrand, makeLoginCipher, nameFromUrl, normalizeUri, parseCsv, parseSerializedUris, isSecretFieldName, processKvp, secretVal, skipImportItem, txt, val } from '@/lib/import-format-shared';
+import { addFolder, cardBrand, isDeletedOrArchivedImportItem, makeLoginCipher, nameFromUrl, normalizeUri, parseCsv, parseSerializedUris, isSecretFieldName, processKvp, secretVal, setLoginPassword, skipImportItem, txt, val } from '@/lib/import-format-shared';
 
 type BitwardenCsvFieldLine = {
   key: string;
@@ -114,6 +114,7 @@ export function parseChromeCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
+    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     const m = txt(row.url).match(/^android:\/\/.*@([^/]+)\//);
     const uri = m ? `androidapp://${m[1]}` : normalizeUri(row.url || '');
@@ -130,7 +131,7 @@ export function parseChromeCsv(textRaw: string): CiphersImportPayload {
 
 export function parseFirefoxCsv(textRaw: string): CiphersImportPayload {
   const allRows = parseCsv(textRaw);
-  const rows = allRows.filter((r) => txt(r.url) !== 'chrome://FirefoxAccounts');
+  const rows = allRows.filter((r) => txt(r.url) !== 'chrome://FirefoxAccounts' && !isDeletedOrArchivedImportItem(r));
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   result.skippedCount = allRows.length - rows.length;
   for (const row of rows) {
@@ -156,6 +157,7 @@ export function parseSafariCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
+    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(row.Title, '--');
     const login = cipher.login as Record<string, unknown>;
@@ -174,6 +176,7 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
+    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const type = txt(row.type).toLowerCase() || 'login';
     const fieldLines = parseBitwardenCsvFieldLines(row.fields);
     const restoredNodeWardenType = type === 'note' ? getNodeWardenCsvType(fieldLines) : null;
@@ -229,7 +232,8 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
     applyBitwardenCustomFields(cipher, fieldLines);
     const login = cipher.login as Record<string, unknown>;
     login.username = val(row.login_username, val(row.username));
-    login.password = secretVal(row.login_password, secretVal(row.password));
+    setLoginPassword(cipher, 'login_password', row.login_password);
+    setLoginPassword(cipher, 'password', row.password);
     login.totp = val(row.login_totp, val(row.totp));
     const uris = parseSerializedUris(row.login_uri || row.uri || '');
     login.uris = uris.length ? uris.map((uri) => ({ uri, match: null })) : null;
@@ -243,6 +247,7 @@ export function parseAviraCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
+    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(row.name, val(nameFromUrl(row.website), '--'));
     const login = cipher.login as Record<string, unknown>;
@@ -263,6 +268,7 @@ export function parseAvastCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
+    if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(row.name, '--');
     const login = cipher.login as Record<string, unknown>;
@@ -278,6 +284,7 @@ export function parseAvastJson(textRaw: string): CiphersImportPayload {
   const parsed = JSON.parse(textRaw) as { logins?: any[]; notes?: any[]; cards?: any[] };
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const value of parsed.logins || []) {
+    if (isDeletedOrArchivedImportItem(value)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(value?.custName, '--');
     cipher.notes = val(value?.note);
@@ -289,6 +296,7 @@ export function parseAvastJson(textRaw: string): CiphersImportPayload {
     result.ciphers.push(cipher);
   }
   for (const value of parsed.notes || []) {
+    if (isDeletedOrArchivedImportItem(value)) { skipImportItem(result); continue; }
     result.ciphers.push({
       type: 2,
       name: val(value?.label, '--'),
@@ -306,6 +314,7 @@ export function parseAvastJson(textRaw: string): CiphersImportPayload {
     });
   }
   for (const value of parsed.cards || []) {
+    if (isDeletedOrArchivedImportItem(value)) { skipImportItem(result); continue; }
     result.ciphers.push({
       type: 3,
       name: val(value?.custName, '--'),

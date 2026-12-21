@@ -9,6 +9,7 @@ import {
   type BackupDestinationRecord,
   type BackupDestinationType,
   type BackupPublicKeyResponse,
+  type BackupSignerPublicKeyResponse,
   type RemoteBackupBrowserResponse,
   setPendingRestoreConfirmation,
   verifyBackupFileIntegrity,
@@ -35,6 +36,7 @@ import { BackupDestinationDetail } from './backup-center/BackupDestinationDetail
 import { BackupDestinationSidebar } from './backup-center/BackupDestinationSidebar';
 import { BackupOperationsSidebar } from './backup-center/BackupOperationsSidebar';
 import { BackupRecoveryKeyPanel } from './backup-center/BackupRecoveryKeyPanel';
+import { BackupSignerKeyPanel } from './backup-center/BackupSignerKeyPanel';
 
 interface BackupCenterPageProps {
   currentUserId: string | null;
@@ -52,6 +54,7 @@ interface BackupCenterPageProps {
   onRestoreRemoteBackup: (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean, stepUpCode?: string) => Promise<AdminBackupImportResponse>;
   onRestoreRemoteBackupAllowingChecksumMismatch: (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean, stepUpCode?: string) => Promise<AdminBackupImportResponse>;
   onLoadBackupPublicKey: () => Promise<BackupPublicKeyResponse>;
+  onExportBackupSignerPublicKey: () => Promise<BackupSignerPublicKeyResponse>;
   onRegisterBackupPublicKey: (publicKeyJson: string, masterPassword: string, stepUpCode?: string) => Promise<BackupPublicKeyResponse>;
   onRetireBackupPublicKey: (keyId: string, masterPassword: string, stepUpCode?: string) => Promise<BackupPublicKeyResponse>;
   onNotify: (type: 'success' | 'error' | 'warning', text: string) => void;
@@ -1126,6 +1129,12 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
           return response;
         }}
         stepUpRequired={props.stepUpRequired}
+        onNotify={props.onNotify}
+      />
+
+      <BackupSignerKeyPanel
+        disableWhileBusy={disableWhileBusy}
+        onExportSignerPublicKey={props.onExportBackupSignerPublicKey}
         onNotify={props.onNotify}
       />
 

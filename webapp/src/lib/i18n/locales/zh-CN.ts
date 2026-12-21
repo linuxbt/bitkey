@@ -1,7 +1,6 @@
 // Complete Simplified Chinese locale. Keep keys and placeholders unchanged.
 const zhCN: Record<string, string> = {
-  "txt_csv_formula_ack": "我仍要导出可能被电子表格执行的内容",
-  "txt_csv_formula_warning": "CSV 会保留原始密码库内容。电子表格软件可能将以 =、+、- 或 @ 开头的内容当作公式执行。请导入密码管理器，或改用加密 JSON，不要用电子表格打开此文件。",
+  "txt_csv_formula_warning": "CSV 会原样保留密码和 TOTP 密钥以便重新导入不变，其他疑似公式的单元格会加制表符前缀。电子表格软件仍可能将以 =、+、- 或 @ 开头的密码/TOTP 当作公式执行，且 CSV 无法携带 Passkey、密码历史和附件。请导入密码管理器，或改用加密 JSON，不要用电子表格打开此文件。",
   "txt_kdf_settings": "密钥派生（KDF）",
   "txt_offline_unlock_opt_in": "在此设备启用离线解锁",
   "txt_offline_unlock_opt_in_help": "默认关闭。启用后会在本地保存由主密码加密的密码库密钥，浏览器数据泄露后可能被离线猜测密码。请仅在可信设备启用，并重新登录以生效。离线解锁在上次在线登录 30 天后过期。",
@@ -1191,6 +1190,8 @@ const zhCN: Record<string, string> = {
   "txt_import_completed_with_warnings": "导入完成，但有警告",
   "txt_import_skipped_warning": "警告：{count} 个项目被跳过（为空、不受支持、已删除/已归档或格式损坏），未被导入。",
   "txt_import_dropped_attachments_warning": "警告：源文件中有 {count} 个附件未导入，因为此格式无法携带附件文件。请从源保险库手动迁移这些附件。",
+  "txt_import_dropped_passkeys_warning": "警告：源文件中有 {count} 个 Passkey 未导入，因为此格式无法携带 Passkey。请在源保险库中重新创建。",
+  "txt_import_dropped_history_warning": "警告：源文件中有 {count} 条密码历史未导入（格式不受支持或超过保险库上限）。",
   "txt_import_attachment_summary": "附件已导入 {imported}/{total} 个。",
   "txt_import_failed_attachments_title": "以下 {count} 个附件未导入：",
   "txt_import_attachment_target_not_found": "没有找到对应的导入项目。",
@@ -1536,6 +1537,15 @@ Object.assign(zhCN, {
   "txt_master_password_missing_classes": "主密码必须同时包含大写字母、小写字母、数字和特殊字符",
   "txt_master_password_breached": "该主密码出现在已知数据泄露中，请换一个未泄露的强密码",
   "txt_backup_recovery_key_title": "备份恢复密钥",
+  "txt_backup_signer_key_title": "备份签名公钥",
+  "txt_backup_signer_key_intro": "导出为备份归档签名的公钥并离线保存。固定（pin）这把公钥后，将来恢复时可验证归档确实来自本实例。",
+  "txt_backup_signer_key_export": "导出签名公钥",
+  "txt_backup_signer_key_exporting": "导出中…",
+  "txt_backup_signer_key_exported": "签名公钥已导出（密钥 ID：{keyId}）。请离线保存该文件。",
+  "txt_backup_signer_key_not_created": "签名密钥尚未创建。请先运行一次备份——首次备份会创建它——然后再来这里导出。",
+  "txt_backup_signer_key_export_failed": "导出签名公钥失败",
+  "txt_export_sends_trash_warning": "导出不包含 Sends（发送）和回收站中的条目，它们不会随此文件迁移。如需保留，请先从回收站恢复条目，并在新实例上重新创建 Sends。",
+  "txt_backup_sends_not_included_warning": "备份不包含 Sends，恢复备份还会删除现有的 Sends。Sends 不会迁移，恢复后需重新创建。",
   "txt_backup_recovery_key_intro": "在浏览器本地生成恢复密钥对。私钥使用您的通行短语加密，并且只显示一次。公钥注册到服务器，用于加密远程备份。",
   "txt_backup_recovery_key_local_only": "全部操作都在浏览器本地完成，私钥不会离开此设备。",
   "txt_backup_recovery_key_passphrase": "恢复通行短语",
@@ -1578,6 +1588,8 @@ Object.assign(zhCN, {
   "txt_backup_recovery_key_open": "显示恢复密钥",
   "txt_backup_recovery_key_close": "隐藏恢复密钥",
   "txt_backup_recovery_key_demo_unavailable": "演示模式下不可用恢复密钥管理",
+  "txt_delete_own_admin_account_warning": "删除自己的管理员账号将永久销毁该账号及全部数据，之后实例保持关闭、不能重新开放首管理员注册。请输入您的邮箱确认。",
+  "txt_type_your_email_to_confirm": "输入您的邮箱以确认",
 });
 
 export default zhCN;

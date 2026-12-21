@@ -1,6 +1,5 @@
 // Complete French locale. Translate the values in this file to add a new language. Keep keys and placeholders unchanged.
 const fr: Record<string, string> = {
-  "txt_csv_formula_ack": "Autoriser les valeurs ressemblant à des formules dans ce CSV",
   "txt_csv_formula_warning": "Le CSV conserve les valeurs exactes. Un tableur peut exécuter les valeurs commençant par =, +, - ou @ comme des formules. Importez dans un gestionnaire de mots de passe ou choisissez JSON chiffré ; n'ouvrez pas ce fichier dans un tableur.",
   "txt_kdf_settings": "Dérivation de clé (KDF)",
   "txt_offline_unlock_opt_in": "Activer le déverrouillage hors ligne sur cet appareil",
@@ -1188,6 +1187,8 @@ const fr: Record<string, string> = {
   "txt_import_completed_with_warnings": "Importation terminée avec des avertissements",
   "txt_import_skipped_warning": "Avertissement : {count} élément(s) ont été ignorés (vides, non pris en charge, supprimés/archivés ou mal formés) et n’ont pas été importés.",
   "txt_import_dropped_attachments_warning": "Avertissement : {count} pièce(s) jointe(s) du fichier source n’ont pas été importées car ce format ne peut pas transporter de fichiers joints. Migrez-les manuellement depuis le coffre source.",
+  "txt_import_dropped_passkeys_warning": "Avertissement : {count} passkey(s) du fichier source n'ont pas été importées car ce format ne peut pas contenir de passkeys. Recréez-les depuis le coffre source.",
+  "txt_import_dropped_history_warning": "Avertissement : {count} entrée(s) d'historique de mots de passe du fichier source n'ont pas été importées (format non pris en charge ou au-delà de la limite du coffre).",
   "txt_import_attachment_summary": "{imported} pièce(s) jointe(s) importée(s) sur {total}.",
   "txt_import_failed_attachments_title": "{count} pièce(s) jointe(s) n'ont pas été importée(s) :",
   "txt_import_attachment_target_not_found": "L'élément importé correspondant est introuvable.",
@@ -1506,6 +1507,15 @@ Object.assign(fr, { "txt_password_security_show_all": "Tout afficher", "txt_pass
   "txt_master_password_missing_classes": "Le mot de passe principal doit inclure une majuscule, une minuscule, un chiffre et un caractère spécial",
   "txt_master_password_breached": "Ce mot de passe principal figure dans une fuite de données connue. Choisissez un mot de passe fort qui n'a pas fui",
   "txt_backup_recovery_key_title": "Clé de récupération de sauvegarde",
+  "txt_backup_signer_key_title": "Clé publique de signature des sauvegardes",
+  "txt_backup_signer_key_intro": "Exportez la clé publique qui signe les archives de sauvegarde et conservez-la hors ligne. En l'épinglant (pinning), une restauration future pourra vérifier que les archives proviennent bien de cette instance.",
+  "txt_backup_signer_key_export": "Exporter la clé publique de signature",
+  "txt_backup_signer_key_exporting": "Exportation...",
+  "txt_backup_signer_key_exported": "Clé publique de signature exportée (ID de clé : {keyId}). Conservez le fichier hors ligne.",
+  "txt_backup_signer_key_not_created": "Aucune clé de signature n'existe encore. Lancez d'abord une sauvegarde — la première la crée — puis exportez-la ici.",
+  "txt_backup_signer_key_export_failed": "Échec de l'exportation de la clé publique de signature",
+  "txt_export_sends_trash_warning": "Les exportations n'incluent ni les Sends ni les éléments de la corbeille ; ils ne migreront pas avec ce fichier. Restaurez d'abord les éléments de la corbeille si vous en avez besoin et recréez les Sends sur la nouvelle instance.",
+  "txt_backup_sends_not_included_warning": "Les sauvegardes n'incluent pas les Sends, et restaurer une sauvegarde supprime les Sends existants. Les Sends ne migrent pas ; recréez-les après une restauration.",
   "txt_backup_recovery_key_intro": "Générez une paire de clés de récupération localement dans votre navigateur. La clé privée est chiffrée avec votre phrase secrète et affichée une seule fois. La clé publique est enregistrée sur le serveur pour chiffrer les sauvegardes distantes.",
   "txt_backup_recovery_key_local_only": "Tout se passe dans votre navigateur. La clé privée ne quitte jamais cet appareil.",
   "txt_backup_recovery_key_passphrase": "Phrase secrète de récupération",
@@ -1546,6 +1556,10 @@ Object.assign(fr, { "txt_password_security_show_all": "Tout afficher", "txt_pass
   "txt_backup_recovery_key_open": "Afficher la clé de récupération",
   "txt_backup_recovery_key_close": "Masquer la clé de récupération",
   "txt_backup_recovery_key_demo_unavailable": "La gestion des clés de récupération n'est pas disponible en mode démo",
+  "txt_backup_recovery_key_required_title": "Configurez d'abord une clé de récupération de sauvegarde",
+  "txt_backup_recovery_key_required_body": "La sauvegarde distante reste désactivée jusqu'à l'enregistrement ci-dessous d'une clé de récupération hybride active. Sans elle, les sauvegardes ne pourraient pas être restaurées.",
+  "txt_delete_own_admin_account_warning": "Supprimer votre propre compte administrateur détruit définitivement ce compte et toutes ses données. L'instance restera fermée. Saisissez votre e-mail pour confirmer.",
+  "txt_type_your_email_to_confirm": "Saisissez votre e-mail pour confirmer",
 });
 
 export default fr;

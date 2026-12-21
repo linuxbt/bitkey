@@ -1077,6 +1077,10 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           const cipherPayload = await buildCipherImportPayload(session, draft);
           const sourceId = String(raw.id || '').trim();
           if (sourceId) cipherPayload.id = sourceId;
+          for (const stateKey of ['deletedDate', 'archivedDate'] as const) {
+            const stateValue = raw[stateKey];
+            if (typeof stateValue === 'string' && stateValue.trim()) cipherPayload[stateKey] = stateValue;
+          }
           nextPayload.ciphers.push(cipherPayload);
         }
 
@@ -1087,7 +1091,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         const attachmentSummary = attachments.length
           ? await uploadImportedAttachments(attachments, extractImportIdMaps(importedCipherMap))
           : undefined;
-        return summarizeImportResult(payload.ciphers, mode === 'original' ? nextPayload.folders.length : 0, attachmentSummary, payload.skippedCount || 0, payload.droppedAttachmentCount || 0);
+        return summarizeImportResult(payload.ciphers, mode === 'original' ? nextPayload.folders.length : 0, attachmentSummary, payload.skippedCount || 0, payload.droppedAttachmentCount || 0, payload.droppedPasskeyCount || 0, payload.droppedHistoryCount || 0);
       },
 
       async importEncryptedRaw(
@@ -1121,7 +1125,9 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           mode === 'original' ? nextPayload.folders.length : 0,
           attachmentSummary,
           payload.skippedCount || 0,
-          payload.droppedAttachmentCount || 0
+          payload.droppedAttachmentCount || 0,
+          payload.droppedPasskeyCount || 0,
+          payload.droppedHistoryCount || 0
         );
       },
 

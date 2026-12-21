@@ -168,19 +168,23 @@ export default function useAdminActions(options: UseAdminActionsOptions) {
         });
       },
 
-      async deleteUser(userId: string) {
+      async deleteUser(userId: string, userEmail?: string) {
+        const isSelf = !!userEmail && userEmail.trim().toLowerCase() === String(email || '').trim().toLowerCase();
         onSetConfirm({
           title: t('txt_delete_user'),
-          message: `${t('txt_delete_this_user_and_all_user_data')}\n${t('txt_enter_master_password_to_continue')}`,
+          message: isSelf
+            ? `${t('txt_delete_own_admin_account_warning')}\n${t('txt_enter_master_password_to_continue')}`
+            : `${t('txt_delete_this_user_and_all_user_data')}\n${t('txt_enter_master_password_to_continue')}`,
           danger: true,
           requireMasterPassword: true,
           requireStepUpCode: !!stepUpRequired,
-          onConfirm: (masterPassword, stepUpCode) => {
+          requireConfirmEmail: isSelf ? String(email || '').trim().toLowerCase() : undefined,
+          onConfirm: (masterPassword, stepUpCode, confirmEmail) => {
             onSetConfirm(null);
             void (async () => {
               try {
                 const hash = await withMasterPasswordHash(masterPassword);
-                await deleteUser(authedFetch, userId, hash, stepUpProofFromInput(stepUpCode));
+                await deleteUser(authedFetch, userId, hash, stepUpProofFromInput(stepUpCode), isSelf ? { confirmSelfDelete: true, confirmEmail: String(confirmEmail || '') } : undefined);
                 await refetchUsers();
                 onNotify('success', t('txt_user_deleted'));
               } catch (error) {

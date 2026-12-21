@@ -44,6 +44,8 @@ export interface BitwardenCipherInput {
   driversLicense?: Record<string, unknown> | null;
   passport?: Record<string, unknown> | null;
   attachments?: Array<Record<string, unknown>> | null;
+  deletedDate?: string | null;
+  archivedDate?: string | null;
   [key: string]: unknown;
 }
 
@@ -98,7 +100,18 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
   const ciphers: Array<Record<string, unknown>> = [];
   const folderRelationships: Array<{ key: number; value: number }> = [];
   let hasAnyExplicitFolderLink = false;
+  let droppedPasskeyCount = 0;
+  let droppedHistoryCount = 0;
   for (const item of itemsRaw) {
+    // Vault caps (cipherMaxFido2Credentials / cipherMaxPasswordHistory):
+    // excess entries are counted for the summary warning instead of
+    // being silently truncated downstream or failing the whole import.
+    const fidoRaw = Array.isArray(item?.login?.fido2Credentials) ? item.login.fido2Credentials : null;
+    if (fidoRaw && fidoRaw.length > 50) droppedPasskeyCount += fidoRaw.length - 50;
+    const historyRaw = Array.isArray(item?.passwordHistory)
+      ? item.passwordHistory.filter((x) => !!x?.password)
+      : null;
+    if (historyRaw && historyRaw.length > 100) droppedHistoryCount += historyRaw.length - 100;
     ciphers.push({
       ...(item && typeof item === 'object' ? item as Record<string, unknown> : {}),
       id: item?.id ?? null,
@@ -113,7 +126,7 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
             username: item.login.username ?? null,
             password: item.login.password ?? null,
             totp: item.login.totp ?? null,
-            fido2Credentials: Array.isArray(item.login.fido2Credentials) ? item.login.fido2Credentials : null,
+            fido2Credentials: fidoRaw ? fidoRaw.slice(0, 50) : null,
             uris: Array.isArray(item.login.uris)
               ? item.login.uris.map((u) => ({ ...u, uri: u?.uri ?? null, uriChecksum: u?.uriChecksum ?? null, match: u?.match ?? null }))
               : null,
@@ -130,11 +143,16 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
             linkedId: f?.linkedId ?? null,
           }))
         : null,
-      passwordHistory: Array.isArray(item?.passwordHistory)
-        ? item.passwordHistory
+      passwordHistory: historyRaw
+        ? historyRaw
+            .slice(0, 100)
             .map((x) => ({ password: x?.password ?? null, lastUsedDate: x?.lastUsedDate ?? null }))
-            .filter((x) => !!x.password)
         : null,
+      // Preserve trash/archive state: the import pipeline carries these
+      // to the server, which stores the item deleted/archived instead
+      // of resurrecting it as a normal item.
+      deletedDate: txt(item?.deletedDate) || null,
+      archivedDate: txt(item?.archivedDate) || null,
       sshKey: item?.sshKey ?? null,
       bankAccount: item?.bankAccount ?? null,
       driversLicense: item?.driversLicense ?? null,
@@ -161,6 +179,8 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
     folderRelationships,
     skippedCount,
     droppedAttachmentCount: countAttachmentMetadata(itemsRaw),
+    droppedPasskeyCount,
+    droppedHistoryCount,
   };
 }
 
@@ -180,7 +200,21 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
     const folderId = txt(foldersRaw[i]?.id);
     if (folderId) folderIndexByLegacyId.set(folderId, i);
   }
-  const ciphers = itemsRaw.map((x) => ({ ...(x as Record<string, unknown>) }));
+  let droppedPasskeyCount = 0;
+  let droppedHistoryCount = 0;
+  const ciphers = itemsRaw.map((x) => {
+    const cipher = { ...(x as Record<string, unknown>) };
+    const login = cipher.login as Record<string, unknown> | null;
+    if (login && Array.isArray(login.fido2Credentials) && login.fido2Credentials.length > 50) {
+      droppedPasskeyCount += login.fido2Credentials.length - 50;
+      cipher.login = { ...login, fido2Credentials: login.fido2Credentials.slice(0, 50) };
+    }
+    if (Array.isArray(cipher.passwordHistory) && cipher.passwordHistory.length > 100) {
+      droppedHistoryCount += cipher.passwordHistory.length - 100;
+      cipher.passwordHistory = cipher.passwordHistory.slice(0, 100);
+    }
+    return cipher;
+  });
   const folderRelationships: Array<{ key: number; value: number }> = [];
   for (let i = 0; i < itemsRaw.length; i++) {
     const folderId = txt(itemsRaw[i]?.folderId);
@@ -194,5 +228,7 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
     folderRelationships,
     skippedCount,
     droppedAttachmentCount: countAttachmentMetadata(itemsRaw),
+    droppedPasskeyCount,
+    droppedHistoryCount,
   };
 }

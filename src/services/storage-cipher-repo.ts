@@ -209,8 +209,42 @@ function sanitizeIds(ids: string[]): string[] {
   return Array.from(new Set(ids.map((id) => String(id || '').trim()).filter(Boolean)));
 }
 
-export async function deleteCipher(db: D1Database, id: string, userId: string): Promise<void> {
-  await db.prepare('DELETE FROM ciphers WHERE id = ? AND user_id = ?').bind(id, userId).run();
+// Trashed-state predicate shared by every permanent-delete path. The
+// deleted_at column is authoritative for modern writes; the JSON keys
+// cover legacy rows trashed before the column existed. A restore clears
+// all three, so a permanent delete that loses the race against a
+// restore matches nothing instead of deleting a live cipher.
+const TRASHED_CIPHER_PREDICATE =
+  "(deleted_at IS NOT NULL OR json_extract(data, '$.deletedAt') IS NOT NULL " +
+  "OR json_extract(data, '$.deletedDate') IS NOT NULL)";
+const TRASHED_AT_EXPRESSION =
+  "COALESCE(deleted_at, json_extract(data, '$.deletedAt'), json_extract(data, '$.deletedDate'))";
+
+export interface DeleteCipherOptions {
+  /** Only delete while the cipher is still in the trash. */
+  onlyTrashed?: boolean;
+  /** Only delete the exact trash entry the caller read (restore +
+   *  re-trash between read and delete must not be swept up). */
+  expectedDeletedAt?: string;
+}
+
+export async function deleteCipher(
+  db: D1Database,
+  id: string,
+  userId: string,
+  options: DeleteCipherOptions = {}
+): Promise<boolean> {
+  let sql = 'DELETE FROM ciphers WHERE id = ? AND user_id = ?';
+  const binds: unknown[] = [id, userId];
+  if (options.onlyTrashed || options.expectedDeletedAt) {
+    sql += ` AND ${TRASHED_CIPHER_PREDICATE}`;
+  }
+  if (options.expectedDeletedAt) {
+    sql += ` AND ${TRASHED_AT_EXPRESSION} = ?`;
+    binds.push(options.expectedDeletedAt);
+  }
+  const result = await db.prepare(sql).bind(...binds).run();
+  return (result.meta.changes ?? 0) > 0;
 }
 
 // Bulk/targeted cipher writes below stamp updated_at with
@@ -279,25 +313,51 @@ export async function bulkRestoreCiphers(
   return updateRevisionDate(userId);
 }
 
+export interface BulkDeleteTrashedResult {
+  /** Ids actually deleted; restored-mid-flight ciphers are excluded so
+   *  callers only remove attachment blobs for rows that are gone. */
+  deletedIds: string[];
+  revisionDate: string | null;
+}
+
+// Bulk permanent delete is always conditional: the trashed predicate is
+// evaluated inside the DELETE itself (RETURNING reports what really
+// went), so a restore racing the caller's earlier read can never lose
+// a live cipher. `trashedBefore` additionally pins the retention
+// cutoff for the trash purge: an item restored and re-trashed after
+// the sweep read it carries a fresh deleted_at and survives.
 export async function bulkDeleteCiphers(
   db: D1Database,
   sqlChunkSize: SqlChunkSize,
   updateRevisionDate: UpdateRevisionDate,
   ids: string[],
-  userId: string
-): Promise<string | null> {
-  if (ids.length === 0) return null;
+  userId: string,
+  options: { trashedBefore?: string } = {}
+): Promise<BulkDeleteTrashedResult> {
   const uniqueIds = sanitizeIds(ids);
-  if (!uniqueIds.length) return null;
+  if (!uniqueIds.length) return { deletedIds: [], revisionDate: null };
 
-  const chunkSize = sqlChunkSize(1);
+  const deletedIds: string[] = [];
+  const chunkSize = sqlChunkSize(options.trashedBefore ? 2 : 1);
   for (let i = 0; i < uniqueIds.length; i += chunkSize) {
     const chunk = uniqueIds.slice(i, i + chunkSize);
     const placeholders = chunk.map(() => '?').join(',');
-    await db.prepare(`DELETE FROM ciphers WHERE user_id = ? AND id IN (${placeholders})`).bind(userId, ...chunk).run();
+    let sql =
+      `DELETE FROM ciphers WHERE user_id = ? AND id IN (${placeholders}) AND ${TRASHED_CIPHER_PREDICATE}`;
+    const binds: unknown[] = [userId, ...chunk];
+    if (options.trashedBefore) {
+      sql += ` AND ${TRASHED_AT_EXPRESSION} < ?`;
+      binds.push(options.trashedBefore);
+    }
+    sql += ' RETURNING id';
+    const res = await db.prepare(sql).bind(...binds).all<{ id: string }>();
+    for (const row of res.results ?? []) deletedIds.push(row.id);
   }
 
-  return updateRevisionDate(userId);
+  return {
+    deletedIds,
+    revisionDate: deletedIds.length ? await updateRevisionDate(userId) : null,
+  };
 }
 
 export async function getAllCiphers(db: D1Database, userId: string): Promise<Cipher[]> {

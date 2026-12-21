@@ -5,6 +5,7 @@ import {
   deleteRemoteBackup,
   downloadRemoteBackup as fetchRemoteBackupPayload,
   exportBackupPublicKey,
+  exportBackupSignerPublicKey,
   getAdminBackupSettings,
   importAdminBackup,
   inspectRemoteBackupIntegrity,
@@ -15,7 +16,7 @@ import {
   runAdminBackupNow,
   saveAdminBackupSettings,
 } from '@/lib/api/backup';
-import { downloadBytesAsFile } from '@/lib/download';
+import { downloadBytesAsFile, downloadTextAsFile } from '@/lib/download';
 import { getLockGeneration, isLockGenerationCurrent } from '@/lib/lock-generation';
 import { t } from '@/lib/i18n';
 import { dispatchBackupProgress } from '@/lib/backup-restore-progress';
@@ -117,6 +118,23 @@ export default function useBackupActions(options: UseBackupActionsOptions) {
 
       async loadBackupPublicKey() {
         return exportBackupPublicKey(authedFetch);
+      },
+
+      // Export the backup signer public key as a JSON file to pin offline
+      // for restore verification. Read-only on the server: until the
+      // first backup creates the signer key this rejects with a
+      // "run a backup first" error, which the panel localizes. The
+      // download is generation-gated like the other backup downloads.
+      async exportBackupSignerPublicKey() {
+        const generation = getLockGeneration();
+        const signer = await exportBackupSignerPublicKey(authedFetch);
+        if (!isLockGenerationCurrent(generation)) throw new Error(t('txt_download_cancelled_locked'));
+        downloadTextAsFile(
+          `${JSON.stringify(signer, null, 2)}\n`,
+          `bitkey-backup-signer-public-key-${signer.keyId.slice(0, 8)}.json`,
+          'application/json'
+        );
+        return signer;
       },
 
       async registerBackupPublicKey(publicKeyJson: string, masterPasswordHash: string, stepUpCode?: string) {

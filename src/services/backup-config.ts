@@ -70,8 +70,33 @@ function asTrimmedString(value: unknown): string {
   return String(value ?? '').trim();
 }
 
-function normalizePath(value: unknown): string {
-  return asTrimmedString(value).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+/**
+ * A backup root path is joined onto the destination base URL / object key.
+ * A '.' or '..' segment (raw or percent-encoded) lets URL normalization
+ * collapse the joined path outside the configured prefix — for S3 that
+ * escapes the intended rootPath prefix, for WebDAV it walks above the
+ * configured remote directory — so reject it at configuration time
+ * instead of silently normalizing it away.
+ */
+export function assertSafeBackupRootPath(value: string, label: string): void {
+  for (const segment of String(value || '').replace(/\\/g, '/').split('/')) {
+    if (!segment) continue;
+    let decoded = segment;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      throw new Error(`${label} contains an invalid path segment`);
+    }
+    if (decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) {
+      throw new Error(`${label} must not contain '.' or '..' path segments`);
+    }
+  }
+}
+
+function normalizePath(value: unknown, label: string): string {
+  const normalized = asTrimmedString(value).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  assertSafeBackupRootPath(normalized, label);
+  return normalized;
 }
 
 function normalizeHostnameForPolicy(hostname: string): string {
@@ -315,7 +340,7 @@ function normalizeS3Destination(value: unknown, allowIncomplete = false): S3Back
   const accessKeyId = asTrimmedString(source.accessKeyId);
   const secretAccessKey = asTrimmedString(source.secretAccessKey);
   const region = asTrimmedString(source.region) || 'auto';
-  const rootPath = normalizePath(source.rootPath);
+  const rootPath = normalizePath(source.rootPath, 'S3 root path');
 
   if (!allowIncomplete || endpoint) {
     if (!endpoint) throw new Error('S3 endpoint is required');
@@ -347,7 +372,7 @@ function normalizeWebDavDestination(value: unknown, allowIncomplete = false): We
   const baseUrl = asTrimmedString(source.baseUrl);
   const username = asTrimmedString(source.username);
   const password = String(source.password ?? '');
-  const remotePath = normalizePath(source.remotePath);
+  const remotePath = normalizePath(source.remotePath, 'WebDAV remote path');
 
   if (!allowIncomplete || baseUrl) {
     if (!baseUrl) throw new Error('WebDAV server URL is required');
