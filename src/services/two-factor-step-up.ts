@@ -37,6 +37,52 @@ async function stepUpBudgetKey(userId: string): Promise<string> {
   return `account:stepup:${hex}`;
 }
 
+// Fingerprint of everything that counts as an existing second factor.
+// Registration challenges bind this at issuance (after step-up proof) and
+// completion compares it against the then-current state: if a factor was
+// enrolled, replaced, or removed during the challenge window, the issuance
+// proof no longer covers the current factor set. Only the hash is stored.
+export async function twoFactorStateFingerprint(
+  storage: StorageService,
+  user: User
+): Promise<string> {
+  const twoFactorPasskeys = await storage.getAccountPasskeyCredentialsByUserId(user.id, 'twoFactor');
+  const state = JSON.stringify([
+    user.totpSecret || '',
+    user.totpRecoveryCode || '',
+    user.yubikeyKey1 || '',
+    user.yubikeyKey2 || '',
+    user.yubikeyKey3 || '',
+    user.yubikeyKey4 || '',
+    user.yubikeyKey5 || '',
+    user.yubikeyNfc ? 1 : 0,
+    twoFactorPasskeys.map((credential) => credential.credentialId).sort(),
+  ]);
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(state));
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+// Completion-time re-check for passkey registration. Unchanged factor
+// state: the issuance step-up proof stands (re-presenting the same TOTP
+// code would fail replay consumption anyway). Changed or unknown
+// (pre-upgrade challenge) state: require fresh step-up proof against the
+// current factor set in the completion body; with no factor enrolled
+// verifyExistingTwoFactorStepUp passes, so first-factor registration and
+// factor removal during the window are not blocked.
+export async function verifyPasskeyRegistrationStepUpRecheck(
+  env: Env,
+  storage: StorageService,
+  user: User,
+  body: Record<string, unknown>,
+  issuanceFactorState: string | null | undefined
+): Promise<boolean> {
+  if (issuanceFactorState) {
+    const current = await twoFactorStateFingerprint(storage, user);
+    if (current === issuanceFactorState) return true;
+  }
+  return verifyExistingTwoFactorStepUp(env, storage, user, body);
+}
+
 export async function verifyExistingTwoFactorStepUp(
   env: Env,
   storage: StorageService,

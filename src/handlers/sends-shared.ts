@@ -448,6 +448,14 @@ export function sendPasswordLimitKey(clientIdentifier: string, sendId: string): 
   return `${clientIdentifier}:${SEND_PASSWORD_LIMIT_SCOPE}:${String(sendId || '').trim() || 'unknown-send'}`;
 }
 
+// Cross-IP per-Send budget key: the IP+Send lockout above can be diluted by
+// rotating source IPs, so password guesses also reserve a slot in the same
+// atomic hourly budget mechanism as account logins (30/hour hard cap),
+// keyed by the Send alone.
+export function sendPasswordGlobalLimitKey(sendId: string): string {
+  return `send:password:${String(sendId || '').trim() || 'unknown-send'}`;
+}
+
 function sendPasswordLockMessage(retryAfterSeconds: number): string {
   return `Too many failed send password attempts. Try again in ${Math.ceil(retryAfterSeconds / 60)} minutes.`;
 }

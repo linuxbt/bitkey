@@ -30,7 +30,7 @@ import {
 } from '../utils/account-passkeys';
 import { auditRequestMetadata, safeWriteAuditEvent } from '../services/audit-events';
 import { createRecoveryCode } from '../utils/recovery-code';
-import { verifyExistingTwoFactorStepUp } from '../services/two-factor-step-up';
+import { twoFactorStateFingerprint, verifyExistingTwoFactorStepUp, verifyPasskeyRegistrationStepUpRecheck } from '../services/two-factor-step-up';
 
 const MAX_ACCOUNT_PASSKEYS = 5;
 const MAX_TWO_FACTOR_PASSKEYS = 5;
@@ -201,7 +201,8 @@ async function saveChallenge(
   storage: StorageService,
   scope: AccountPasskeyChallengeScope,
   challenge: string,
-  userId: string | null
+  userId: string | null,
+  factorState?: string | null
 ): Promise<void> {
   const now = Date.now();
   await storage.saveAccountPasskeyChallenge({
@@ -211,6 +212,7 @@ async function saveChallenge(
     expiresAt: now + accountPasskeyTokenTtlMs(scope),
     usedAt: null,
     createdAt: now,
+    factorState: factorState ?? null,
   });
 }
 
@@ -430,9 +432,9 @@ export async function handleGetTwoFactorWebAuthnChallenge(request: Request, env:
     return errorResponse('Maximum WebAuthn credential count reached.', 400);
   }
   // Adding a 2FA passkey while a factor already exists needs proof of
-  // that factor. Enforced here, at challenge issuance: the challenge is
-  // single-use and user-bound, and handlePutTwoFactorWebAuthn cannot
-  // register without consuming one. First factor is not blocked.
+  // that factor. Enforced here, at challenge issuance, and re-checked at
+  // completion against the factor state bound into the challenge.
+  // First factor is not blocked.
   if (!await verifyExistingTwoFactorStepUp(env, storage, user, body)) {
     return errorResponse('Two-factor step-up verification failed.', 400);
   }
@@ -456,13 +458,13 @@ export async function handleGetTwoFactorWebAuthnChallenge(request: Request, env:
       userVerification: 'discouraged',
     },
   });
-  await saveChallenge(storage, 'TwoFactorCreate', options.challenge, userId);
+  await saveChallenge(storage, 'TwoFactorCreate', options.challenge, userId, await twoFactorStateFingerprint(storage, user));
   return jsonResponse(options);
 }
 
-// No step-up check here: registration requires consuming the single-use
-// challenge that handleGetTwoFactorWebAuthnChallenge only issues after
-// master-password + step-up verification.
+// Step-up is proven at challenge issuance and re-checked at completion
+// against the factor state bound into the challenge: a factor enrolled
+// during the challenge window requires fresh proof in this body.
 export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, userId: string, user: User): Promise<Response> {
   const body = await readJsonBody(request);
   if (!body) return errorResponse('Invalid request payload', 400);
@@ -492,6 +494,10 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
   );
   if (!consumed) {
     return errorResponse('Passkey challenge has expired or was already used', 400);
+  }
+  const freshUser = await storage.getUserById(userId) ?? user;
+  if (!await verifyPasskeyRegistrationStepUpRecheck(env, storage, freshUser, body, consumed.factorState)) {
+    return errorResponse('Two-factor step-up verification failed.', 400);
   }
 
   const { origins, rpId } = getAccountPasskeyRpConfig(request, env);
@@ -628,10 +634,11 @@ export async function handleGetAccountPasskeyAttestationOptions(request: Request
     }
     // Registering a login passkey while a second factor exists needs
     // proof of that factor: a planted login passkey would otherwise
-    // bypass 2FA entirely. Enforced here, at attestation issuance: the
-    // challenge token is single-use and user-bound, and
-    // handleCreateAccountPasskeyCredential cannot register without it.
-    // No second factor enrolled: not blocked.
+    // bypass 2FA entirely. Enforced here, at attestation issuance, and
+    // re-checked at completion against the factor state bound into the
+    // challenge, so enrolling a factor during the window does not let a
+    // pre-enrollment challenge plant a login passkey. No second factor
+    // enrolled: not blocked.
     stage = 'verify_step_up';
     if (!await verifyExistingTwoFactorStepUp(env, storage, user, body)) {
       return errorResponse('Two-factor step-up verification failed.', 400);
@@ -662,7 +669,7 @@ export async function handleGetAccountPasskeyAttestationOptions(request: Request
       prf: {},
     };
     stage = 'save_challenge';
-    await saveChallenge(storage, 'CreateCredential', options.challenge, userId);
+    await saveChallenge(storage, 'CreateCredential', options.challenge, userId, await twoFactorStateFingerprint(storage, user));
     stage = 'create_token';
     const token = await createAccountPasskeyToken(env, {
       scope: 'CreateCredential',
@@ -713,9 +720,9 @@ export async function handleGetAccountPasskeyUpdateAssertionOptions(request: Req
   return jsonResponse({ options, token, object: 'webAuthnLoginAssertionOptions', Object: 'webAuthnLoginAssertionOptions' });
 }
 
-// No step-up check here: creation requires consuming the single-use
-// challenge token that handleGetAccountPasskeyAttestationOptions only
-// issues after master-password + step-up verification.
+// Step-up is proven at attestation issuance and re-checked here against
+// the factor state bound into the challenge: a factor enrolled during
+// the challenge window requires fresh proof in this body.
 export async function handleCreateAccountPasskeyCredential(request: Request, env: Env, userId: string): Promise<Response> {
   const body = await readJsonBody(request);
   if (!body) return errorResponse('Invalid request payload', 400);
@@ -730,6 +737,13 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
   const consumed = await storage.consumeAccountPasskeyChallenge(challengeHash, 'CreateCredential', userId, Date.now());
   if (!consumed) {
     return errorResponse('Passkey challenge has expired or was already used', 400);
+  }
+  const freshUser = await storage.getUserById(userId);
+  if (!freshUser) {
+    return errorResponse('Passkey challenge token is invalid or expired', 400);
+  }
+  if (!await verifyPasskeyRegistrationStepUpRecheck(env, storage, freshUser, body, consumed.factorState)) {
+    return errorResponse('Two-factor step-up verification failed.', 400);
   }
 
   const currentCount = await storage.countAccountPasskeyCredentialsByUserId(userId);

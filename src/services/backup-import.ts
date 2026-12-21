@@ -1,5 +1,5 @@
 import type { Env } from '../types';
-import { KV_MAX_OBJECT_BYTES, deleteBlobObject, getAttachmentObjectKey, getBlobStorageKind, putBlobObject } from './blob-store';
+import { KV_MAX_OBJECT_BYTES, deleteBlobObject, getAttachmentObjectKey, getBlobObject, getBlobStorageKind, putBlobObject } from './blob-store';
 import { BACKUP_SETTINGS_CONFIG_KEY, isBackupConfigKey, normalizeImportedBackupSettingsValue } from './backup-config';
 import {
   type BackupManifestAttachmentBlob,
@@ -155,6 +155,109 @@ async function resetRestoreArtifacts(db: D1Database): Promise<void> {
   }
 }
 
+// Restore quiesce: while a whole-instance restore runs, the router rejects
+// mutating API/identity requests (503) so a phone still syncing cannot have
+// its edits silently swallowed by the table swap, and attachment blobs are
+// staged under a restore-only prefix and only promoted to their live keys
+// after the swap commits — a failure before the swap therefore leaves the
+// live database and live blobs mutually consistent instead of silently
+// mismatched. The lease row lives in config; the shadow config carries it
+// across the swap (see prepareImportedConfigRows) so the gate never drops
+// mid-restore, and it is deleted when promotion finishes. If the worker
+// dies mid-restore the lease simply expires and writes resume.
+export const RESTORE_QUIESCE_CONFIG_KEY = 'restore.quiesce.v1';
+const RESTORE_QUIESCE_LEASE_MS = 10 * 60 * 1000;
+const RESTORE_QUIESCE_RENEW_AFTER_MS = 2 * 60 * 1000;
+
+export interface RestoreQuiesce {
+  token: string;
+  stagingPrefix: string;
+  lastRenewedAt: number;
+}
+
+function restoreQuiesceValue(token: string, expiresAt: number): string {
+  return `${token}:${expiresAt}`;
+}
+
+export async function isRestoreQuiesceActive(db: D1Database): Promise<boolean> {
+  try {
+    const row = await db
+      .prepare('SELECT value FROM config WHERE key = ?')
+      .bind(RESTORE_QUIESCE_CONFIG_KEY)
+      .first<{ value: string }>();
+    if (!row?.value) return false;
+    const expiresAt = Number(String(row.value).split(':').pop());
+    return Number.isFinite(expiresAt) && expiresAt > Date.now();
+  } catch {
+    // Config table not initialized yet: no restore can be running.
+    return false;
+  }
+}
+
+async function acquireRestoreQuiesce(db: D1Database): Promise<RestoreQuiesce> {
+  const token = crypto.randomUUID();
+  const now = Date.now();
+  const row = await db
+    .prepare(
+      'INSERT INTO config(key, value) VALUES(?, ?) ' +
+        'ON CONFLICT(key) DO UPDATE SET value = excluded.value ' +
+        "WHERE CAST(substr(config.value, instr(config.value, ':') + 1) AS INTEGER) <= ? " +
+        'RETURNING value'
+    )
+    .bind(RESTORE_QUIESCE_CONFIG_KEY, restoreQuiesceValue(token, now + RESTORE_QUIESCE_LEASE_MS), now)
+    .first<{ value: string }>();
+  if (!row || !String(row.value).startsWith(`${token}:`)) {
+    throw new Error('Another instance restore is already in progress');
+  }
+  return { token, stagingPrefix: `restore-staging/${token}/`, lastRenewedAt: now };
+}
+
+async function renewRestoreQuiesce(db: D1Database, quiesce: RestoreQuiesce, force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && now - quiesce.lastRenewedAt < RESTORE_QUIESCE_RENEW_AFTER_MS) return;
+  const result = await db
+    .prepare('UPDATE config SET value = ? WHERE key = ? AND value LIKE ?')
+    .bind(restoreQuiesceValue(quiesce.token, now + RESTORE_QUIESCE_LEASE_MS), RESTORE_QUIESCE_CONFIG_KEY, `${quiesce.token}:%`)
+    .run();
+  if (Number(result.meta.changes || 0) <= 0) {
+    throw new Error('Restore quiesce lease was lost; aborting restore');
+  }
+  quiesce.lastRenewedAt = now;
+}
+
+async function releaseRestoreQuiesce(db: D1Database, quiesce: RestoreQuiesce): Promise<void> {
+  await db
+    .prepare('DELETE FROM config WHERE key = ? AND value LIKE ?')
+    .bind(RESTORE_QUIESCE_CONFIG_KEY, `${quiesce.token}:%`)
+    .run()
+    .catch(() => undefined);
+}
+
+interface StagedBlob {
+  stagedKey: string;
+  liveKey: string;
+  size: number;
+}
+
+async function promoteStagedBlobs(env: Env, stagedBlobs: StagedBlob[]): Promise<void> {
+  for (const staged of stagedBlobs) {
+    const object = await getBlobObject(env, staged.stagedKey);
+    if (!object?.body) {
+      throw new Error(`Staged attachment blob is missing: ${staged.stagedKey}`);
+    }
+    await putBlobObject(env, staged.liveKey, object.body, {
+      size: staged.size,
+      contentType: 'application/octet-stream',
+    });
+  }
+}
+
+async function deleteStagedBlobs(env: Env, stagedBlobs: StagedBlob[]): Promise<void> {
+  for (const staged of stagedBlobs) {
+    await deleteBlobObject(env, staged.stagedKey).catch(() => undefined);
+  }
+}
+
 async function createShadowTables(db: D1Database): Promise<void> {
   const createStatements: D1PreparedStatement[] = [];
   for (const table of BACKUP_TABLES) {
@@ -261,6 +364,7 @@ interface PreparedBackupImportPayload {
 interface AttachmentRestoreResult {
   imported: number;
   restoredAttachments: SqlRow[];
+  stagedBlobs: StagedBlob[];
   skipped: BackupImportSkipSummary;
 }
 
@@ -312,7 +416,8 @@ function upsertConfigRow(rows: SqlRow[], key: string, value: string): SqlRow[] {
 async function prepareImportedConfigRows(
   env: Env,
   configRows: SqlRow[],
-  userRows: SqlRow[]
+  userRows: SqlRow[],
+  quiesce?: RestoreQuiesce
 ): Promise<SqlRow[]> {
   let nextConfigRows = cloneRows(configRows || []).filter(
     (row) => isBackupConfigKey(String(row.key || ''))
@@ -331,6 +436,15 @@ async function prepareImportedConfigRows(
     nextConfigRows = upsertConfigRow(nextConfigRows, BACKUP_SETTINGS_CONFIG_KEY, normalizedBackupSettings);
   }
   nextConfigRows = upsertConfigRow(nextConfigRows, 'registered', 'true');
+  if (quiesce) {
+    // Carry the quiesce lease across the table swap so the write gate stays
+    // up until staged blobs are promoted; released explicitly afterwards.
+    nextConfigRows = upsertConfigRow(
+      nextConfigRows,
+      RESTORE_QUIESCE_CONFIG_KEY,
+      restoreQuiesceValue(quiesce.token, Date.now() + RESTORE_QUIESCE_LEASE_MS)
+    );
+  }
   return nextConfigRows;
 }
 
@@ -354,10 +468,10 @@ function assertImportedUserFieldsAreKnown(payloadUsers: SqlRow[]): void {
   }
 }
 
-async function importPreparedBackupRows(db: D1Database, payload: BackupPayload['db'], env: Env): Promise<BackupPayload['db']> {
+async function importPreparedBackupRows(db: D1Database, payload: BackupPayload['db'], env: Env, quiesce?: RestoreQuiesce): Promise<BackupPayload['db']> {
   assertImportedUserFieldsAreKnown(payload.users || []);
   const preparedDb: BackupPayload['db'] = {
-    config: await prepareImportedConfigRows(env, payload.config || [], payload.users || []),
+    config: await prepareImportedConfigRows(env, payload.config || [], payload.users || [], quiesce),
     users: cloneRows(payload.users || []).map((row) => ({
       ...row,
       security_stamp: crypto.randomUUID(),
@@ -492,8 +606,9 @@ async function runInsertBatch(db: D1Database, table: string, statements: D1Prepa
   }
 }
 
-async function restoreBlobFiles(env: Env, db: BackupPayload['db'], files: Record<string, Uint8Array>): Promise<AttachmentRestoreResult> {
+async function restoreBlobFiles(env: Env, db: BackupPayload['db'], files: Record<string, Uint8Array>, quiesce: RestoreQuiesce): Promise<AttachmentRestoreResult> {
   const restoredAttachments: SqlRow[] = [];
+  const stagedBlobs: StagedBlob[] = [];
   const skippedItems: BackupImportSkipSummary['items'] = [];
 
   for (const row of db.attachments || []) {
@@ -511,12 +626,17 @@ async function restoreBlobFiles(env: Env, db: BackupPayload['db'], files: Record
       continue;
     }
     try {
-      await putBlobObject(env, getAttachmentObjectKey(cipherId, attachmentId), bytes, {
+      await renewRestoreQuiesce(env.DB, quiesce);
+      const liveKey = getAttachmentObjectKey(cipherId, attachmentId);
+      const stagedKey = `${quiesce.stagingPrefix}${liveKey}`;
+      await putBlobObject(env, stagedKey, bytes, {
         size: bytes.byteLength,
         contentType: 'application/octet-stream',
       });
+      stagedBlobs.push({ stagedKey, liveKey, size: bytes.byteLength });
       restoredAttachments.push(row);
-    } catch {
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('quiesce lease was lost')) throw error;
       skippedItems.push({
         kind: 'attachment',
         path: key,
@@ -528,6 +648,7 @@ async function restoreBlobFiles(env: Env, db: BackupPayload['db'], files: Record
   return {
     imported: restoredAttachments.length,
     restoredAttachments,
+    stagedBlobs,
     skipped: {
       reason: skippedItems.length ? ATTACHMENT_RESTORE_FAILED_REASON : null,
       attachments: skippedItems.length,
@@ -628,14 +749,17 @@ async function restoreRemoteAttachmentFiles(
   env: Env,
   payload: BackupPayload,
   files: Record<string, Uint8Array>,
-  source: RemoteAttachmentSource
+  source: RemoteAttachmentSource,
+  quiesce: RestoreQuiesce
 ): Promise<{
   imported: number;
   skipped: BackupImportSkipSummary;
   restoredAttachments: SqlRow[];
+  stagedBlobs: StagedBlob[];
 }> {
   const manifestLookup = buildAttachmentBlobLookup(payload.manifest);
   const restoredAttachments: SqlRow[] = [];
+  const stagedBlobs: StagedBlob[] = [];
   const skippedItems: BackupImportSkipSummary['items'] = [];
 
   for (const row of payload.db.attachments || []) {
@@ -675,12 +799,17 @@ async function restoreRemoteAttachmentFiles(
       }
     }
     try {
-      await putBlobObject(env, getAttachmentObjectKey(cipherId, attachmentId), bytes, {
+      await renewRestoreQuiesce(env.DB, quiesce);
+      const liveKey = getAttachmentObjectKey(cipherId, attachmentId);
+      const stagedKey = `${quiesce.stagingPrefix}${liveKey}`;
+      await putBlobObject(env, stagedKey, bytes, {
         size: bytes.byteLength,
         contentType: 'application/octet-stream',
       });
+      stagedBlobs.push({ stagedKey, liveKey, size: bytes.byteLength });
       restoredAttachments.push(row);
-    } catch {
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('quiesce lease was lost')) throw error;
       skippedItems.push({
         kind: 'attachment',
         path: ref ? `attachments/${ref.blobName}` : inlinePath,
@@ -692,6 +821,7 @@ async function restoreRemoteAttachmentFiles(
   return {
     imported: restoredAttachments.length,
     restoredAttachments,
+    stagedBlobs,
     skipped: {
       reason: skippedItems.length ? ATTACHMENT_RESTORE_FAILED_REASON : null,
       attachments: skippedItems.length,
@@ -780,10 +910,15 @@ export async function importBackupArchiveBytes(
   progress?: BackupRestoreProgressReporter,
   fileName: string = 'bitkey_backup.zip'
 ): Promise<BackupImportExecutionResult> {
+  const quiesce = await acquireRestoreQuiesce(env.DB);
+  let stagedBlobs: StagedBlob[] = [];
+  let swapped = false;
+  try {
   const parsed = await parseBackupArchive(archiveBytes, env);
   validateBackupPayloadContents(parsed.payload, parsed.files);
   await assertPlaintextRestoreSignature(env, parsed.files);
   const prepared = prepareImportPayloadForTarget(env, parsed.payload, parsed.files);
+  await renewRestoreQuiesce(env.DB, quiesce, true);
 
   try {
     await ensureImportTargetIsFresh(env.DB);
@@ -813,7 +948,7 @@ export async function importBackupArchiveBytes(
       stageDetail: 'txt_backup_restore_progress_local_data_detail',
       replaceExisting,
     });
-    const db = await importPreparedBackupRows(env.DB, prepared.payload.db, env);
+    const db = await importPreparedBackupRows(env.DB, prepared.payload.db, env, quiesce);
     await validateShadowTableCounts(env.DB, {
       config: (db.config || []).length,
       users: (db.users || []).length,
@@ -833,7 +968,8 @@ export async function importBackupArchiveBytes(
       stageDetail: 'txt_backup_restore_progress_local_files_detail',
       replaceExisting,
     });
-    const restored = await restoreBlobFiles(env, db, parsed.files);
+    const restored = await restoreBlobFiles(env, db, parsed.files, quiesce);
+    stagedBlobs = restored.stagedBlobs;
     const restoredAttachmentKeys = new Set((restored.restoredAttachments || []).map(attachmentRowKey));
     const failedRestoreRows = (db.attachments || []).filter((row) => !restoredAttachmentKeys.has(attachmentRowKey(row)));
     await removeAttachmentRows(env.DB, failedRestoreRows, true).catch(() => undefined);
@@ -855,7 +991,14 @@ export async function importBackupArchiveBytes(
       stageDetail: 'txt_backup_restore_progress_local_finalize_detail',
       replaceExisting,
     });
+    await renewRestoreQuiesce(env.DB, quiesce, true);
     await swapShadowTablesIntoPlace(env.DB);
+    swapped = true;
+    // Live keys are only overwritten now that the restored database is in
+    // place; until promotion finishes the quiesce gate stays up.
+    await promoteStagedBlobs(env, stagedBlobs);
+    await deleteStagedBlobs(env, stagedBlobs);
+    stagedBlobs = [];
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
     if (replaceExisting && previousBlobKeys.size) {
       const nextBlobKeys = await collectCurrentBlobKeys(env.DB).catch(() => null);
@@ -879,7 +1022,8 @@ export async function importBackupArchiveBytes(
       result: {
         object: 'instance-backup-import',
         imported: {
-          config: (db.config || []).length,
+          // Excludes the quiesce lease row carried across the swap.
+          config: Math.max(0, (db.config || []).length - 1),
           users: (db.users || []).length,
           domainSettings: (db.domain_settings || []).length,
           userRevisions: (db.user_revisions || []).length,
@@ -909,7 +1053,22 @@ export async function importBackupArchiveBytes(
       error: error instanceof Error ? error.message : String(error),
     });
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
-    throw error;
+    if (!swapped) {
+      // Live database and live blobs were never touched; drop the staging
+      // copies so a failed restore leaves no residue.
+      await deleteStagedBlobs(env, stagedBlobs);
+      throw error;
+    }
+    // The database swap committed but promotion did not finish: keep the
+    // staged blobs (the only copy of the restored attachments) and say so
+    // explicitly instead of leaving a silent mismatch. Re-running the
+    // restore completes it.
+    throw new Error(
+      `Restore database was swapped in but attachment promotion failed; staged blobs kept under ${quiesce.stagingPrefix} — re-run the restore to finish: ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+  } finally {
+    await releaseRestoreQuiesce(env.DB, quiesce);
   }
 }
 
@@ -922,10 +1081,15 @@ export async function importRemoteBackupArchiveBytes(
   progress?: BackupRestoreProgressReporter,
   fileName: string = 'bitkey_backup.zip'
 ): Promise<BackupImportExecutionResult> {
+  const quiesce = await acquireRestoreQuiesce(env.DB);
+  let stagedBlobs: StagedBlob[] = [];
+  let swapped = false;
+  try {
   const parsed = await parseBackupArchive(archiveBytes, env, { allowExternalAttachmentBlobs: true });
   const preparedRemote = await prepareRemoteAttachmentPayload(env, parsed.payload, parsed.files, source);
   validateBackupPayloadContents(preparedRemote.payload, parsed.files, { allowExternalAttachmentBlobs: true });
   await assertPlaintextRestoreSignature(env, parsed.files);
+  await renewRestoreQuiesce(env.DB, quiesce, true);
 
   try {
     await ensureImportTargetIsFresh(env.DB);
@@ -955,7 +1119,7 @@ export async function importRemoteBackupArchiveBytes(
       stageDetail: 'txt_backup_restore_progress_remote_data_detail',
       replaceExisting,
     });
-    const db = await importPreparedBackupRows(env.DB, preparedRemote.payload.db, env);
+    const db = await importPreparedBackupRows(env.DB, preparedRemote.payload.db, env, quiesce);
     await validateShadowTableCounts(env.DB, {
       config: (db.config || []).length,
       users: (db.users || []).length,
@@ -975,7 +1139,8 @@ export async function importRemoteBackupArchiveBytes(
       stageDetail: 'txt_backup_restore_progress_remote_files_detail',
       replaceExisting,
     });
-    const restored = await restoreRemoteAttachmentFiles(env, preparedRemote.payload, parsed.files, source);
+    const restored = await restoreRemoteAttachmentFiles(env, preparedRemote.payload, parsed.files, source, quiesce);
+    stagedBlobs = restored.stagedBlobs;
     const restoredAttachmentKeys = new Set((restored.restoredAttachments || []).map(attachmentRowKey));
     const failedRestoreRows = (db.attachments || []).filter((row) => !restoredAttachmentKeys.has(attachmentRowKey(row)));
     await removeAttachmentRows(env.DB, failedRestoreRows, true).catch(() => undefined);
@@ -997,7 +1162,12 @@ export async function importRemoteBackupArchiveBytes(
       stageDetail: 'txt_backup_restore_progress_remote_finalize_detail',
       replaceExisting,
     });
+    await renewRestoreQuiesce(env.DB, quiesce, true);
     await swapShadowTablesIntoPlace(env.DB);
+    swapped = true;
+    await promoteStagedBlobs(env, stagedBlobs);
+    await deleteStagedBlobs(env, stagedBlobs);
+    stagedBlobs = [];
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
 
     if (replaceExisting && previousBlobKeys.size) {
@@ -1027,7 +1197,8 @@ export async function importRemoteBackupArchiveBytes(
       result: {
         object: 'instance-backup-import',
         imported: {
-          config: (db.config || []).length,
+          // Excludes the quiesce lease row carried across the swap.
+          config: Math.max(0, (db.config || []).length - 1),
           users: (db.users || []).length,
           domainSettings: (db.domain_settings || []).length,
           userRevisions: (db.user_revisions || []).length,
@@ -1057,6 +1228,15 @@ export async function importRemoteBackupArchiveBytes(
       error: error instanceof Error ? error.message : String(error),
     });
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
-    throw error;
+    if (!swapped) {
+      await deleteStagedBlobs(env, stagedBlobs);
+      throw error;
+    }
+    throw new Error(
+      `Restore database was swapped in but attachment promotion failed; staged blobs kept under ${quiesce.stagingPrefix} — re-run the restore to finish: ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+  } finally {
+    await releaseRestoreQuiesce(env.DB, quiesce);
   }
 }

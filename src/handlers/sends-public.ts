@@ -26,6 +26,7 @@ import {
   notifyVaultSyncForRequest,
   parseStoredSendData,
   resolveSendFromIdOrAccessId,
+  sendPasswordGlobalLimitKey,
   sendPasswordLimitKey,
   sendPasswordLockedErrorResponse,
   sendPasswordLockedOAuthResponse,
@@ -34,6 +35,65 @@ import {
   verifySendPassword,
   verifySendPasswordHashB64,
 } from './sends-shared';
+
+// Send password guesses reserve two budgets before verification: the
+// IP+Send lockout and a cross-IP per-Send hourly budget (same atomic
+// reservation mechanism as account logins, 30/hour), so rotating source
+// IPs cannot multiply the guess budget. Success refunds both; a wrong
+// password keeps both counted. No progressive delay here — the hard cap
+// is the control, and holding public requests open only costs workers.
+interface SendPasswordBudget {
+  rateLimit: RateLimitService;
+  ipKey: string | null;
+  ipReservationKey?: string;
+  globalKey: string;
+}
+
+async function reserveSendPasswordBudget(
+  env: Env,
+  sendId: string,
+  clientIdentifier: string | null,
+  existingRateLimit?: RateLimitService
+): Promise<{ budget: SendPasswordBudget } | { retryAfterSeconds: number }> {
+  const rateLimit = existingRateLimit ?? new RateLimitService(env.DB);
+  let ipKey: string | null = null;
+  let ipReservationKey: string | undefined;
+  if (clientIdentifier) {
+    ipKey = sendPasswordLimitKey(clientIdentifier, sendId);
+    const ipCheck = await rateLimit.checkLoginAttempt(ipKey);
+    ipReservationKey = ipCheck.reservationKey;
+    if (!ipCheck.allowed) {
+      return { retryAfterSeconds: ipCheck.retryAfterSeconds || 60 };
+    }
+  }
+  const globalKey = sendPasswordGlobalLimitKey(sendId);
+  const globalCheck = await rateLimit.reserveAccountLoginAttempt(globalKey);
+  if (!globalCheck.allowed) {
+    await rateLimit.refundLoginReservation(ipReservationKey);
+    return { retryAfterSeconds: globalCheck.retryAfterSeconds || 60 };
+  }
+  return { budget: { rateLimit, ipKey, ipReservationKey, globalKey } };
+}
+
+async function settleSendPasswordSuccess(budget: SendPasswordBudget): Promise<void> {
+  if (budget.ipKey) {
+    await budget.rateLimit.clearLoginAttempts(budget.ipKey, budget.ipReservationKey);
+  }
+  await budget.rateLimit.refundAccountLoginAttempt(budget.globalKey);
+}
+
+// Returns retry-after seconds when the IP lockout just tripped.
+async function settleSendPasswordFailure(budget: SendPasswordBudget): Promise<number | null> {
+  if (!budget.ipKey) return null;
+  const failed = await budget.rateLimit.recordFailedLogin(budget.ipKey);
+  return failed.locked ? failed.retryAfterSeconds || 60 : null;
+}
+
+// Non-password failures (e.g. missing password) must not burn the global
+// budget; the IP reservation behavior is unchanged from before.
+async function refundSendPasswordGlobalBudget(budget: SendPasswordBudget): Promise<void> {
+  await budget.rateLimit.refundAccountLoginAttempt(budget.globalKey);
+}
 
 function contentDispositionAttachment(fileName: string | null | undefined): string {
   const fallback = 'send-file';
@@ -62,36 +122,36 @@ export async function handleAccessSend(request: Request, env: Env, accessId: str
     body = {};
   }
 
-  let sendPasswordLimitIpKey: string | null = null;
-  let sendPasswordRateLimit: RateLimitService | null = null;
-  let sendPasswordReservationKey: string | undefined;
+  let sendPasswordBudget: SendPasswordBudget | null = null;
   if (send.passwordHash) {
     const clientIdentifier = getClientIdentifier(request);
     if (!clientIdentifier) {
       return errorResponse('Client IP is required', 403);
     }
-    sendPasswordLimitIpKey = sendPasswordLimitKey(clientIdentifier, send.id);
-    sendPasswordRateLimit = new RateLimitService(env.DB);
-    const sendPasswordCheck = await sendPasswordRateLimit.checkLoginAttempt(sendPasswordLimitIpKey);
-    sendPasswordReservationKey = sendPasswordCheck.reservationKey;
-    if (!sendPasswordCheck.allowed) {
-      return sendPasswordLockedErrorResponse(sendPasswordCheck.retryAfterSeconds || 60);
+    const reserved = await reserveSendPasswordBudget(env, send.id, clientIdentifier);
+    if ('retryAfterSeconds' in reserved) {
+      return sendPasswordLockedErrorResponse(reserved.retryAfterSeconds);
     }
+    sendPasswordBudget = reserved.budget;
   }
 
   const validation = await validatePublicSendAccess(send, body);
   if (!validation.ok) {
-    if (validation.reason === 'invalid_password' && sendPasswordRateLimit && sendPasswordLimitIpKey) {
-      const failed = await sendPasswordRateLimit.recordFailedLogin(sendPasswordLimitIpKey);
-      if (failed.locked) {
-        return sendPasswordLockedErrorResponse(failed.retryAfterSeconds || 60);
+    if (sendPasswordBudget) {
+      if (validation.reason === 'invalid_password') {
+        const lockedRetryAfter = await settleSendPasswordFailure(sendPasswordBudget);
+        if (lockedRetryAfter) {
+          return sendPasswordLockedErrorResponse(lockedRetryAfter);
+        }
+      } else {
+        await refundSendPasswordGlobalBudget(sendPasswordBudget);
       }
     }
     return validation.response;
   }
 
-  if (send.passwordHash && sendPasswordRateLimit && sendPasswordLimitIpKey) {
-    await sendPasswordRateLimit.clearLoginAttempts(sendPasswordLimitIpKey, sendPasswordReservationKey);
+  if (sendPasswordBudget) {
+    await settleSendPasswordSuccess(sendPasswordBudget);
   }
 
   if (send.type === SendType.Text) {
@@ -138,36 +198,36 @@ export async function handleAccessSendFile(
     body = {};
   }
 
-  let sendPasswordLimitIpKey: string | null = null;
-  let sendPasswordRateLimit: RateLimitService | null = null;
-  let sendPasswordReservationKey: string | undefined;
+  let sendPasswordBudget: SendPasswordBudget | null = null;
   if (send.passwordHash) {
     const clientIdentifier = getClientIdentifier(request);
     if (!clientIdentifier) {
       return errorResponse('Client IP is required', 403);
     }
-    sendPasswordLimitIpKey = sendPasswordLimitKey(clientIdentifier, send.id);
-    sendPasswordRateLimit = new RateLimitService(env.DB);
-    const sendPasswordCheck = await sendPasswordRateLimit.checkLoginAttempt(sendPasswordLimitIpKey);
-    sendPasswordReservationKey = sendPasswordCheck.reservationKey;
-    if (!sendPasswordCheck.allowed) {
-      return sendPasswordLockedErrorResponse(sendPasswordCheck.retryAfterSeconds || 60);
+    const reserved = await reserveSendPasswordBudget(env, send.id, clientIdentifier);
+    if ('retryAfterSeconds' in reserved) {
+      return sendPasswordLockedErrorResponse(reserved.retryAfterSeconds);
     }
+    sendPasswordBudget = reserved.budget;
   }
 
   const validation = await validatePublicSendAccess(send, body);
   if (!validation.ok) {
-    if (validation.reason === 'invalid_password' && sendPasswordRateLimit && sendPasswordLimitIpKey) {
-      const failed = await sendPasswordRateLimit.recordFailedLogin(sendPasswordLimitIpKey);
-      if (failed.locked) {
-        return sendPasswordLockedErrorResponse(failed.retryAfterSeconds || 60);
+    if (sendPasswordBudget) {
+      if (validation.reason === 'invalid_password') {
+        const lockedRetryAfter = await settleSendPasswordFailure(sendPasswordBudget);
+        if (lockedRetryAfter) {
+          return sendPasswordLockedErrorResponse(lockedRetryAfter);
+        }
+      } else {
+        await refundSendPasswordGlobalBudget(sendPasswordBudget);
       }
     }
     return validation.response;
   }
 
-  if (send.passwordHash && sendPasswordRateLimit && sendPasswordLimitIpKey) {
-    await sendPasswordRateLimit.clearLoginAttempts(sendPasswordLimitIpKey, sendPasswordReservationKey);
+  if (sendPasswordBudget) {
+    await settleSendPasswordSuccess(sendPasswordBudget);
   }
 
   const updated = await storage.incrementSendAccessCount(send.id);
@@ -381,20 +441,21 @@ export async function issueSendAccessToken(
     };
   }
 
-  const sendPasswordLimitIpKey =
-    rateLimit && clientIdentifier ? sendPasswordLimitKey(clientIdentifier, send.id) : null;
-
   if (send.passwordHash) {
-    let sendPasswordReservationKey: string | undefined;
-    if (rateLimit && sendPasswordLimitIpKey) {
-      const sendPasswordCheck = await rateLimit.checkLoginAttempt(sendPasswordLimitIpKey);
-      sendPasswordReservationKey = sendPasswordCheck.reservationKey;
-      if (!sendPasswordCheck.allowed) {
-        return {
-          error: sendPasswordLockedOAuthResponse(sendPasswordCheck.retryAfterSeconds || 60),
-        };
-      }
+    // The cross-IP per-Send budget applies even when no client identifier
+    // is available for the IP+Send lockout.
+    const reserved = await reserveSendPasswordBudget(
+      env,
+      send.id,
+      rateLimit && clientIdentifier ? clientIdentifier : null,
+      rateLimit
+    );
+    if ('retryAfterSeconds' in reserved) {
+      return {
+        error: sendPasswordLockedOAuthResponse(reserved.retryAfterSeconds),
+      };
     }
+    const sendPasswordBudget = reserved.budget;
 
     let ok = false;
     if (passwordHashB64) {
@@ -404,13 +465,11 @@ export async function issueSendAccessToken(
     }
 
     if (!ok) {
-      if (rateLimit && sendPasswordLimitIpKey) {
-        const failed = await rateLimit.recordFailedLogin(sendPasswordLimitIpKey);
-        if (failed.locked) {
-          return {
-            error: sendPasswordLockedOAuthResponse(failed.retryAfterSeconds || 60),
-          };
-        }
+      const lockedRetryAfter = await settleSendPasswordFailure(sendPasswordBudget);
+      if (lockedRetryAfter) {
+        return {
+          error: sendPasswordLockedOAuthResponse(lockedRetryAfter),
+        };
       }
       return {
         error: jsonResponse(
@@ -428,9 +487,7 @@ export async function issueSendAccessToken(
       };
     }
 
-    if (rateLimit && sendPasswordLimitIpKey) {
-      await rateLimit.clearLoginAttempts(sendPasswordLimitIpKey, sendPasswordReservationKey);
-    }
+    await settleSendPasswordSuccess(sendPasswordBudget);
   }
 
   const token = await createSendAccessToken(send.id, jwt.secret, await sendPasswordVersion(send));

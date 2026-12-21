@@ -35,6 +35,7 @@ import {
   type BackupRestoreProgressReporter,
   importBackupArchiveBytes,
   importRemoteBackupArchiveBytes,
+  isRestoreQuiesceActive,
 } from '../services/backup-import';
 import {
   type RemoteBackupTransferSession,
@@ -963,6 +964,8 @@ export async function runImportAndAudit(
 }
 
 export async function runScheduledBackupIfDue(env: Env): Promise<void> {
+  // Never snapshot a half-swapped instance; the next cron tick retries.
+  if (await isRestoreQuiesceActive(env.DB)) return;
   await runScheduledBackupsInDurableObject(env);
 }
 

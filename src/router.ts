@@ -5,6 +5,7 @@ import { UserWriteConflictError } from './services/storage-user-repo';
 import { RateLimitService, enforceInstanceDailyLimit, getClientIdentifier } from './services/ratelimit';
 import { handleCors, errorResponse } from './utils/response';
 import { LIMITS } from './config/limits';
+import { isRestoreQuiesceActive } from './services/backup-import';
 import { handleAuthenticatedRoute } from './router-authenticated';
 import { handlePublicRoute } from './router-public';
 import { INSTANCE_FILE_QUOTA_ERROR, STORAGE_QUOTA_ERROR } from './services/storage-quota';
@@ -166,6 +167,21 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
 
   if (method === 'OPTIONS') {
     return handleCors(request, env);
+  }
+  // Restore quiesce: while a whole-instance restore swaps the database,
+  // mutating requests are refused with 503 instead of being silently
+  // swallowed by the swap. Reads stay available; the restore endpoints
+  // themselves are exempt.
+  if (
+    (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') &&
+    (/^\/api\//i.test(path) || /^\/identity\//i.test(path)) &&
+    path !== '/api/admin/backup/import' &&
+    path !== '/api/admin/backup/remote/restore' &&
+    await isRestoreQuiesceActive(env.DB)
+  ) {
+    const response = errorResponse('Instance restore in progress; retry shortly', 503);
+    response.headers.set('Retry-After', '60');
+    return response;
   }
   if (!isSendEnabled() && /^\/api\/sends(?:\/|$)/i.test(path)) {
     return errorResponse('Not found', 404);

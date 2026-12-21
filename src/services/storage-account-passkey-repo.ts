@@ -34,6 +34,7 @@ const ACCOUNT_PASSKEY_CHALLENGE_COLUMNS = [
   'expires_at',
   'used_at',
   'created_at',
+  'factor_state',
 ] as const;
 
 async function tableColumns(db: D1Database, tableName: 'webauthn_credentials' | 'webauthn_challenges'): Promise<Set<string>> {
@@ -72,17 +73,21 @@ async function ensureAccountPasskeySchema(db: D1Database): Promise<void> {
   await db
     .prepare(
       'CREATE TABLE IF NOT EXISTS webauthn_challenges (' +
-        'challenge_hash TEXT PRIMARY KEY, scope TEXT NOT NULL, user_id TEXT, expires_at INTEGER NOT NULL, used_at INTEGER, created_at INTEGER NOT NULL)'
+        'challenge_hash TEXT PRIMARY KEY, scope TEXT NOT NULL, user_id TEXT, expires_at INTEGER NOT NULL, used_at INTEGER, created_at INTEGER NOT NULL, factor_state TEXT)'
     )
     .run();
-  const challengeColumns = await tableColumns(db, 'webauthn_challenges');
+  let challengeColumns = await tableColumns(db, 'webauthn_challenges');
+  if (!challengeColumns.has('factor_state')) {
+    await db.prepare('ALTER TABLE webauthn_challenges ADD COLUMN factor_state TEXT').run();
+    challengeColumns = await tableColumns(db, 'webauthn_challenges');
+  }
   const challengeSchemaComplete = ACCOUNT_PASSKEY_CHALLENGE_COLUMNS.every((column) => challengeColumns.has(column));
   if (!challengeSchemaComplete) {
     await db.prepare('DROP TABLE IF EXISTS webauthn_challenges').run();
     await db
       .prepare(
         'CREATE TABLE webauthn_challenges (' +
-          'challenge_hash TEXT PRIMARY KEY, scope TEXT NOT NULL, user_id TEXT, expires_at INTEGER NOT NULL, used_at INTEGER, created_at INTEGER NOT NULL)'
+          'challenge_hash TEXT PRIMARY KEY, scope TEXT NOT NULL, user_id TEXT, expires_at INTEGER NOT NULL, used_at INTEGER, created_at INTEGER NOT NULL, factor_state TEXT)'
       )
       .run();
   }
@@ -156,6 +161,7 @@ function mapChallengeRow(row: {
   expires_at: number;
   used_at: number | null;
   created_at: number;
+  factor_state?: string | null;
 }): AccountPasskeyChallenge {
   return {
     challengeHash: row.challenge_hash,
@@ -164,6 +170,7 @@ function mapChallengeRow(row: {
     expiresAt: Number(row.expires_at || 0),
     usedAt: row.used_at == null ? null : Number(row.used_at),
     createdAt: Number(row.created_at || 0),
+    factorState: row.factor_state ?? null,
   };
 }
 
@@ -321,8 +328,8 @@ export async function saveAccountPasskeyChallenge(
   await db.prepare('DELETE FROM webauthn_challenges WHERE expires_at < ? OR used_at IS NOT NULL').bind(Date.now()).run();
   await db
     .prepare(
-      'INSERT INTO webauthn_challenges(challenge_hash, scope, user_id, expires_at, used_at, created_at) VALUES(?, ?, ?, ?, ?, ?) ' +
-        'ON CONFLICT(challenge_hash) DO UPDATE SET scope=excluded.scope, user_id=excluded.user_id, expires_at=excluded.expires_at, used_at=excluded.used_at, created_at=excluded.created_at'
+      'INSERT INTO webauthn_challenges(challenge_hash, scope, user_id, expires_at, used_at, created_at, factor_state) VALUES(?, ?, ?, ?, ?, ?, ?) ' +
+        'ON CONFLICT(challenge_hash) DO UPDATE SET scope=excluded.scope, user_id=excluded.user_id, expires_at=excluded.expires_at, used_at=excluded.used_at, created_at=excluded.created_at, factor_state=excluded.factor_state'
     )
     .bind(
       challenge.challengeHash,
@@ -330,7 +337,8 @@ export async function saveAccountPasskeyChallenge(
       challenge.userId,
       challenge.expiresAt,
       challenge.usedAt,
-      challenge.createdAt
+      challenge.createdAt,
+      challenge.factorState ?? null
     )
     .run();
 }

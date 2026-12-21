@@ -351,6 +351,10 @@ export interface AccountPasskeyChallenge {
   expiresAt: number;
   usedAt: number | null;
   createdAt: number;
+  // Hash of the account's second-factor state at challenge issuance
+  // (registration scopes only); completion re-checks it so a factor
+  // enrolled during the challenge window cannot be bypassed.
+  factorState?: string | null;
 }
 
 export interface DevicePendingAuthRequest {
