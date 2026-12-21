@@ -1,6 +1,7 @@
 import type { Env, User } from '../types';
 import type { StorageService } from './storage';
 import { RateLimitService } from './ratelimit';
+import { writeAuditEvent } from './audit-events';
 import { findMatchingTotpCounter, isTotpEnabled } from '../utils/totp';
 import { recoveryCodeEquals } from '../utils/recovery-code';
 import { isYubiKeyEnabled } from '../utils/yubico-otp';
@@ -140,6 +141,20 @@ export async function verifyExistingTwoFactorStepUp(
     }
   } catch {
     // Limiter unavailable: the proof result above still stands.
+  }
+  if (!verified) {
+    // Audit every failed proof (bounded by the hourly budget above, so
+    // this cannot become an unbounded D1-write amplifier; budget-exhausted
+    // rejections return earlier and are not logged per attempt).
+    await writeAuditEvent(storage, {
+      actorUserId: user.id,
+      action: 'account.two_factor.step_up.failed',
+      category: 'security',
+      level: 'warn',
+      targetType: 'user',
+      targetId: user.id,
+      metadata: { reason: 'proof_failed' },
+    });
   }
   return verified;
 }

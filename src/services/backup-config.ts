@@ -1024,6 +1024,25 @@ function getBackupSlotStartsForLocalDay(
   return slots;
 }
 
+/**
+ * A schedule slot is consumed by the first attempt at or after its start,
+ * whether that attempt succeeds or fails. executeConfiguredBackup records
+ * lastAttemptAt before doing any work, so a failing destination is tried
+ * once per slot instead of being retried on every scheduler tick inside
+ * the due window (each retry re-exporting the whole vault under the
+ * runner lease). The next slot is unaffected; a manual run is always
+ * available after fixing the destination.
+ */
+function lastBackupSlotConsumedMs(destination: BackupDestinationRecord): number {
+  let consumedMs = Number.NEGATIVE_INFINITY;
+  for (const value of [destination.runtime.lastSuccessAt, destination.runtime.lastAttemptAt]) {
+    if (!value) continue;
+    const parsedMs = new Date(value).getTime();
+    if (Number.isFinite(parsedMs)) consumedMs = Math.max(consumedMs, parsedMs);
+  }
+  return consumedMs;
+}
+
 export function hasBackupSlotBetween(
   destination: BackupDestinationRecord,
   startInclusive: Date,
@@ -1034,10 +1053,7 @@ export function hasBackupSlotBetween(
   const endMs = endExclusive.getTime();
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return false;
 
-  const lastSuccessAt = destination.runtime.lastSuccessAt ? new Date(destination.runtime.lastSuccessAt) : null;
-  const lastSuccessMs = lastSuccessAt && Number.isFinite(lastSuccessAt.getTime())
-    ? lastSuccessAt.getTime()
-    : Number.NEGATIVE_INFINITY;
+  const lastConsumedMs = lastBackupSlotConsumedMs(destination);
 
   const dayCursor = new Date(startMs);
   dayCursor.setUTCHours(0, 0, 0, 0);
@@ -1058,7 +1074,7 @@ export function hasBackupSlotBetween(
       for (const slotStart of slotStarts) {
         const slotStartMs = slotStart.getTime();
         if (slotStartMs < startMs || slotStartMs >= endMs) continue;
-        if (lastSuccessMs >= slotStartMs) continue;
+        if (lastConsumedMs >= slotStartMs) continue;
         return true;
       }
     }
@@ -1075,10 +1091,7 @@ export function isBackupDueNow(
 ): boolean {
   if (!destination.schedule.enabled) return false;
   const toleranceMs = Math.max(1, windowMinutes) * 60 * 1000;
-  const lastSuccessAt = destination.runtime.lastSuccessAt ? new Date(destination.runtime.lastSuccessAt) : null;
-  const lastSuccessMs = lastSuccessAt && Number.isFinite(lastSuccessAt.getTime())
-    ? lastSuccessAt.getTime()
-    : Number.NEGATIVE_INFINITY;
+  const lastConsumedMs = lastBackupSlotConsumedMs(destination);
   const localDateKey = getBackupLocalDateKey(now, destination.schedule.timezone);
   const slotStarts = getBackupSlotStartsForLocalDay(
     localDateKey,
@@ -1090,7 +1103,7 @@ export function isBackupDueNow(
   for (const slotStart of slotStarts) {
     const slotStartMs = slotStart.getTime();
     if (now.getTime() < slotStartMs || now.getTime() >= slotStartMs + toleranceMs) continue;
-    if (lastSuccessMs >= slotStartMs) return false;
+    if (lastConsumedMs >= slotStartMs) return false;
     return true;
   }
   return false;

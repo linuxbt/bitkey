@@ -6,6 +6,29 @@ type GetCipher = (id: string) => Promise<Cipher | null>;
 type SaveCipher = (cipher: Cipher) => Promise<void>;
 type UpdateRevisionDate = (userId: string) => Promise<string>;
 
+/**
+ * How long an attachment metadata row may stay upload_pending (created,
+ * bytes never claimed) before it is treated as abandoned and deleted.
+ * Pending rows are skipped by backup export, so this only bounds how long
+ * the dead row (and its quota reservation) lingers. Completed uploads
+ * (upload_pending = 0) are never touched by the cleanup.
+ */
+export const PENDING_ATTACHMENT_TTL_MS = 24 * 60 * 60 * 1000;
+
+export async function cleanupExpiredPendingAttachments(
+  db: D1Database,
+  nowMs: number = Date.now(),
+  ttlMs: number = PENDING_ATTACHMENT_TTL_MS
+): Promise<number> {
+  // Rows with a NULL timestamp predate the column; the schema bootstrap
+  // backfills them, and until then they are kept rather than guessed at.
+  const result = await db
+    .prepare('DELETE FROM attachments WHERE upload_pending = 1 AND upload_pending_since IS NOT NULL AND upload_pending_since <= ?')
+    .bind(nowMs - ttlMs)
+    .run();
+  return Number(result.meta.changes || 0);
+}
+
 export async function getAttachment(db: D1Database, id: string): Promise<Attachment | null> {
   const row = await db
     .prepare('SELECT id, cipher_id, file_name, size, size_name, key FROM attachments WHERE id = ?')
@@ -48,16 +71,16 @@ export async function createAttachmentForUpload(db: D1Database, attachment: Atta
   // The per-cipher attachment count is enforced in the same statement so
   // concurrent creates cannot race past the quota.
   const result = await db.prepare(
-    'INSERT INTO attachments(id, cipher_id, file_name, size, size_name, key, upload_pending) ' +
-    'SELECT ?, c.id, ?, ?, ?, ?, 1 FROM ciphers c WHERE c.id = ? AND c.user_id = ? ' +
+    'INSERT INTO attachments(id, cipher_id, file_name, size, size_name, key, upload_pending, upload_pending_since) ' +
+    'SELECT ?, c.id, ?, ?, ?, ?, 1, ? FROM ciphers c WHERE c.id = ? AND c.user_id = ? ' +
     'AND (SELECT COUNT(*) FROM attachments a WHERE a.cipher_id = c.id) < ? RETURNING id'
-  ).bind(attachment.id, attachment.fileName, attachment.size, attachment.sizeName, attachment.key, attachment.cipherId, userId, maxPerCipher).first<{ id: string }>();
+  ).bind(attachment.id, attachment.fileName, attachment.size, attachment.sizeName, attachment.key, Date.now(), attachment.cipherId, userId, maxPerCipher).first<{ id: string }>();
   return result?.id === attachment.id;
 }
 
 export async function claimAttachmentUpload(db: D1Database, attachment: Attachment, userId: string): Promise<boolean> {
   const result = await db.prepare(
-    'UPDATE attachments SET upload_pending = 0 WHERE id = ? AND cipher_id = ? AND size = ? AND upload_pending = 1 ' +
+    'UPDATE attachments SET upload_pending = 0, upload_pending_since = NULL WHERE id = ? AND cipher_id = ? AND size = ? AND upload_pending = 1 ' +
     'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ?)'
   ).bind(attachment.id, attachment.cipherId, attachment.size, userId).run();
   return result.meta.changes === 1;
@@ -65,9 +88,9 @@ export async function claimAttachmentUpload(db: D1Database, attachment: Attachme
 
 export async function retryAttachmentUpload(db: D1Database, attachment: Attachment, userId: string): Promise<void> {
   await db.prepare(
-    'UPDATE attachments SET upload_pending = 1 WHERE id = ? AND cipher_id = ? AND size = ? AND upload_pending = 0 ' +
+    'UPDATE attachments SET upload_pending = 1, upload_pending_since = ? WHERE id = ? AND cipher_id = ? AND size = ? AND upload_pending = 0 ' +
     'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ?)'
-  ).bind(attachment.id, attachment.cipherId, attachment.size, userId).run();
+  ).bind(Date.now(), attachment.id, attachment.cipherId, attachment.size, userId).run();
 }
 
 export async function saveAttachment(db: D1Database, safeBind: SafeBind, attachment: Attachment): Promise<void> {

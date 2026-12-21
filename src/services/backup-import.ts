@@ -212,12 +212,19 @@ async function acquireRestoreQuiesce(db: D1Database): Promise<RestoreQuiesce> {
   return { token, stagingPrefix: `restore-staging/${token}/`, lastRenewedAt: now };
 }
 
-async function renewRestoreQuiesce(db: D1Database, quiesce: RestoreQuiesce, force = false): Promise<void> {
+export async function renewRestoreQuiesce(db: D1Database, quiesce: RestoreQuiesce, force = false): Promise<void> {
   const now = Date.now();
   if (!force && now - quiesce.lastRenewedAt < RESTORE_QUIESCE_RENEW_AFTER_MS) return;
+  // The expiry predicate matters: once the lease has lapsed the write
+  // gate is open again, so silently extending it would let this restore
+  // swap tables over writes that landed after expiry. An expired lease
+  // is lost, even if nobody else has claimed it yet.
   const result = await db
-    .prepare('UPDATE config SET value = ? WHERE key = ? AND value LIKE ?')
-    .bind(restoreQuiesceValue(quiesce.token, now + RESTORE_QUIESCE_LEASE_MS), RESTORE_QUIESCE_CONFIG_KEY, `${quiesce.token}:%`)
+    .prepare(
+      'UPDATE config SET value = ? WHERE key = ? AND value LIKE ? ' +
+        "AND CAST(substr(value, instr(value, ':') + 1) AS INTEGER) > ?"
+    )
+    .bind(restoreQuiesceValue(quiesce.token, now + RESTORE_QUIESCE_LEASE_MS), RESTORE_QUIESCE_CONFIG_KEY, `${quiesce.token}:%`, now)
     .run();
   if (Number(result.meta.changes || 0) <= 0) {
     throw new Error('Restore quiesce lease was lost; aborting restore');
@@ -876,7 +883,7 @@ async function importBackupRows(db: D1Database, payload: BackupPayload['db'], us
     buildInsertStatements(
       db,
       tableName('webauthn_credentials'),
-      ['id', 'user_id', 'purpose', 'name', 'public_key', 'credential_id', 'counter', 'type', 'aa_guid', 'transports', 'encrypted_user_key', 'encrypted_public_key', 'encrypted_private_key', 'encrypted_direct_user_key', 'supports_prf', 'created_at', 'updated_at'],
+      ['id', 'user_id', 'purpose', 'name', 'public_key', 'credential_id', 'counter', 'type', 'aa_guid', 'transports', 'encrypted_user_key', 'encrypted_public_key', 'encrypted_private_key', 'encrypted_direct_user_key', 'mlkem_public_key', 'mlkem_encrypted_private_key', 'mlkem_encrypted_user_key', 'supports_prf', 'created_at', 'updated_at'],
       payload.webauthn_credentials || []
     )
   );

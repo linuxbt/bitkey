@@ -262,6 +262,9 @@ export default function App() {
   const [vaultDecryptError, setVaultDecryptError] = useState('');
   const [sendsDecryptDone, setSendsDecryptDone] = useState(false);
   const sessionRef = useRef<SessionState | null>(initialBootstrap.session);
+  // Bumped on lock/logout so an in-flight 401 refresh started before the
+  // lock/logout cannot resurrect the session with its pre-lock vault keys.
+  const sessionGenerationRef = useRef(0);
   const lockedSessionRetryAttemptRef = useRef(0);
   const silentRefreshVaultRef = useRef<() => Promise<void>>(async () => {});
   const refreshAuthorizedDevicesRef = useRef<() => Promise<void>>(async () => {});
@@ -418,16 +421,18 @@ export default function App() {
   const authedFetch = useMemo(
     () =>
       createAuthedFetch(
-        () => session,
+        () => sessionRef.current,
         (next) => {
+          if (!next) sessionGenerationRef.current += 1;
           setSession(next);
           if (!next) {
             setProfile(null);
             setPhase('login');
           }
-        }
+        },
+        { getSessionGeneration: () => sessionGenerationRef.current }
       ),
-    [session]
+    []
   );
   const importAuthedFetch = useMemo(
     () => async (input: string, init?: RequestInit) => {
@@ -956,6 +961,7 @@ export default function App() {
   function lockCurrentSession() {
     const currentSession = sessionRef.current;
     if (!currentSession) return;
+    sessionGenerationRef.current += 1;
     const nextSession = { ...currentSession };
     delete nextSession.symEncKey;
     delete nextSession.symMacKey;
@@ -981,6 +987,7 @@ export default function App() {
   }
 
   function logoutNow() {
+    sessionGenerationRef.current += 1;
     clearAuthFormState();
     if (!IS_DEMO_MODE) {
       void revokeCurrentSession(sessionRef.current);
@@ -1015,7 +1022,7 @@ export default function App() {
     if (typeof window === 'undefined') return;
 
     let timerId: number | null = null;
-    let lastActivityAt = 0;
+    let lastActivityAt = Date.now();
     const timeoutMs = lockTimeoutMinutes * 60 * 1000;
 
     const clearTimer = () => {
@@ -1033,11 +1040,11 @@ export default function App() {
         lockCurrentSession();
       }
     };
-    const scheduleTimeout = () => {
+    const scheduleTimeout = (delayMs: number = timeoutMs) => {
       clearTimer();
       timerId = window.setTimeout(() => {
         runTimeoutAction();
-      }, timeoutMs);
+      }, delayMs);
     };
     const markActivity = () => {
       const now = Date.now();
@@ -1045,8 +1052,21 @@ export default function App() {
       lastActivityAt = now;
       scheduleTimeout();
     };
+    // Returning to the tab/window is not activity: background timers are
+    // throttled or suspended, so first check how long the user was away.
+    // Past the timeout, lock/log out immediately instead of granting a
+    // fresh full timeout; otherwise keep only the remaining time.
+    const handleReturn = () => {
+      const elapsedMs = Date.now() - lastActivityAt;
+      if (elapsedMs >= timeoutMs) {
+        clearTimer();
+        runTimeoutAction();
+        return;
+      }
+      scheduleTimeout(timeoutMs - elapsedMs);
+    };
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') markActivity();
+      if (document.visibilityState === 'visible') handleReturn();
     };
 
     scheduleTimeout();
@@ -1054,6 +1074,7 @@ export default function App() {
     window.addEventListener('keydown', markActivity);
     window.addEventListener('scroll', markActivity, { passive: true });
     window.addEventListener('touchstart', markActivity, { passive: true });
+    window.addEventListener('focus', handleReturn);
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
@@ -1062,6 +1083,7 @@ export default function App() {
       window.removeEventListener('keydown', markActivity);
       window.removeEventListener('scroll', markActivity);
       window.removeEventListener('touchstart', markActivity);
+      window.removeEventListener('focus', handleReturn);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [phase, lockTimeoutMinutes, sessionTimeoutAction]);

@@ -46,7 +46,7 @@ export function parseContentDispositionFileName(response: Response, fallback: st
 
 export async function parseErrorMessage(resp: Response, fallback: string): Promise<string> {
   const body = await parseJson<TokenError>(resp);
-  return translateServerError(body?.error_description || body?.error, fallback);
+  return translateServerError(body?.error_description || body?.message || body?.error, fallback);
 }
 
 export function createApiError(message: string, status?: number): Error & { status?: number } {

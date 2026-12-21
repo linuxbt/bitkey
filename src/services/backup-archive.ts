@@ -13,6 +13,7 @@ import {
   getBlobObject,
   getBlobStorageKind,
 } from './blob-store';
+import { cleanupExpiredPendingAttachments } from './storage-attachment-repo';
 
 // CONTRACT:
 // This file defines the exported instance-backup archive shape. Keep it in lock
@@ -28,6 +29,13 @@ import {
 // - users.user_key_id is not exported; clients backfill it again after a restore.
 // - backup.settings.v1 is never exported: provider credentials stay on this
 //   instance and are re-entered manually after a restore.
+// - Account passkey rows include the ML-KEM hybrid columns
+//   (mlkem_public_key, mlkem_encrypted_private_key,
+//   mlkem_encrypted_user_key); without them a restored passkey loses its
+//   post-quantum unlock path.
+// - Attachments still upload_pending (metadata created, bytes never
+//   claimed) are skipped with a warning instead of failing the export on
+//   their missing blob; expired pending rows are cleaned up first.
 type SqlRow = Record<string, string | number | null>;
 
 const BACKUP_FORMAT_VERSION = 4;
@@ -57,6 +65,8 @@ export interface BackupManifest {
     largestObjectBytes: number;
   };
   attachmentBlobs?: BackupManifestAttachmentBlob[];
+  /** Attachment rows skipped because their upload never completed. */
+  skippedPendingAttachments?: number;
 }
 
 export interface BackupManifestAttachmentBlob {
@@ -534,6 +544,12 @@ export async function buildBackupArchive(
     includeAttachments,
   });
   const encoder = new TextEncoder();
+  // Abandoned pending uploads must not poison every later backup: drop
+  // the expired ones, skip (and report) the rest below.
+  const expiredPending = await cleanupExpiredPendingAttachments(env.DB, date.getTime());
+  if (expiredPending > 0) {
+    console.warn('Backup export removed expired pending attachment rows', { count: expiredPending });
+  }
   const [configRows, userRows, domainSettingsRows, revisionRows, folderRows, cipherRows, attachmentRows, accountPasskeyRows] = await Promise.all([
     queryRows(env.DB, 'SELECT key, value FROM config ORDER BY key ASC'),
     queryRows(env.DB, 'SELECT id, email, name, master_password_hint, master_password_hash, key, private_key, public_key, account_signatures, kdf_type, kdf_iterations, kdf_memory, kdf_parallelism, security_stamp, role, status, verify_devices, totp_secret, totp_recovery_code, yubikey_key1, yubikey_key2, yubikey_key3, yubikey_key4, yubikey_key5, yubikey_nfc, created_at, updated_at FROM users ORDER BY created_at ASC'),
@@ -541,8 +557,8 @@ export async function buildBackupArchive(
     queryRows(env.DB, 'SELECT user_id, revision_date FROM user_revisions ORDER BY user_id ASC'),
     queryRows(env.DB, 'SELECT id, user_id, name, created_at, updated_at FROM folders ORDER BY created_at ASC'),
     queryRows(env.DB, 'SELECT id, user_id, type, folder_id, name, notes, favorite, data, reprompt, key, created_at, updated_at, archived_at, deleted_at FROM ciphers ORDER BY created_at ASC'),
-    queryRows(env.DB, 'SELECT id, cipher_id, file_name, size, size_name, key FROM attachments ORDER BY cipher_id ASC, id ASC'),
-    queryRows(env.DB, 'SELECT id, user_id, purpose, name, public_key, credential_id, counter, type, aa_guid, transports, encrypted_user_key, encrypted_public_key, encrypted_private_key, encrypted_direct_user_key, supports_prf, created_at, updated_at FROM webauthn_credentials ORDER BY created_at ASC'),
+    queryRows(env.DB, 'SELECT id, cipher_id, file_name, size, size_name, key, upload_pending FROM attachments ORDER BY cipher_id ASC, id ASC'),
+    queryRows(env.DB, 'SELECT id, user_id, purpose, name, public_key, credential_id, counter, type, aa_guid, transports, encrypted_user_key, encrypted_public_key, encrypted_private_key, encrypted_direct_user_key, mlkem_public_key, mlkem_encrypted_private_key, mlkem_encrypted_user_key, supports_prf, created_at, updated_at FROM webauthn_credentials ORDER BY created_at ASC'),
   ]);
   const exportedConfigRows = sanitizeConfigRowsForExport(configRows);
   // The authenticated backup has its own key. Do not require the source
@@ -552,7 +568,26 @@ export async function buildBackupArchive(
       row[field] = await openAccountSecret(row[field] as string | null, env.ACCOUNT_ENCRYPTION_KEY, String(row.id), field);
     }
   }
-  const exportedAttachmentRows = includeAttachments ? attachmentRows : [];
+  // Pending rows have no blob by definition; exporting them would fail
+  // the whole archive on the missing blob below (and a restore could not
+  // use them anyway). Skip them, warn, and count them in the manifest.
+  // A completed row whose blob is missing still fails closed.
+  const completedAttachmentRows = attachmentRows
+    .filter((row) => !Number(row.upload_pending || 0))
+    .map((row) => {
+      const { upload_pending: _uploadPending, ...exported } = row;
+      return exported;
+    });
+  const skippedPendingAttachments = attachmentRows.length - completedAttachmentRows.length;
+  if (skippedPendingAttachments > 0) {
+    console.warn('Backup export skipped pending attachment rows with no uploaded blob', {
+      count: skippedPendingAttachments,
+      attachmentIds: attachmentRows
+        .filter((row) => Number(row.upload_pending || 0))
+        .map((row) => String(row.id || '')),
+    });
+  }
+  const exportedAttachmentRows = includeAttachments ? completedAttachmentRows : [];
   const attachmentBlobs: BackupManifestAttachmentBlob[] = exportedAttachmentRows.map((row) => {
     const cipherId = String(row.cipher_id || '').trim();
     const attachmentId = String(row.id || '').trim();
@@ -588,6 +623,7 @@ export async function buildBackupArchive(
       largestObjectBytes: attachmentBlobs.reduce((max, item) => Math.max(max, item.sizeBytes), 0),
     },
     attachmentBlobs: includeAttachments ? attachmentBlobs : [],
+    skippedPendingAttachments: includeAttachments ? skippedPendingAttachments : 0,
   } satisfies BackupManifest;
 
   const files: Record<string, Uint8Array> = {

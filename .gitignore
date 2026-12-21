@@ -77,3 +77,20 @@ opencode.jsonc
 /restore-drill/
 *.restore.json
 *.backup.zip
+
+# Recovery private keys and backup packages (never commit: they decrypt the vault)
+*.key
+*.pem
+*.p12
+*.pfx
+*.bitkey
+backup-private*.json
+backup-private*.bitkey
+*recovery-key*.json
+*recovery-private*.json
+recovery-codes*.txt
+bitkey_backup*.zip
+nodewarden_backup*.zip
+nodewarden_remote_backup*.zip
+*_backup_*.zip
+bitwarden_export*.json

@@ -79,7 +79,7 @@ async function fixture(ctx: TestContext) {
       reprompt INTEGER, key TEXT, created_at TEXT, updated_at TEXT,
       archived_at TEXT, deleted_at TEXT);
     CREATE TABLE attachments(id TEXT PRIMARY KEY, cipher_id TEXT,
-      file_name TEXT, size INTEGER, size_name TEXT, key TEXT, upload_pending INTEGER NOT NULL DEFAULT 0);
+      file_name TEXT, size INTEGER, size_name TEXT, key TEXT, upload_pending INTEGER NOT NULL DEFAULT 0, upload_pending_since INTEGER);
     CREATE TABLE folders(id TEXT PRIMARY KEY, user_id TEXT, name TEXT,
       created_at TEXT, updated_at TEXT);
     CREATE TABLE devices(user_id TEXT, push_token TEXT);

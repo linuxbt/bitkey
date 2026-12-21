@@ -178,10 +178,26 @@ export function jsonResponse(data: any, status: number = 200, headers: Record<st
   });
 }
 
-// Error response helper
-export function errorResponse(message: string, status: number = 400): Response {
+// Step-up rejections reach official Bitwarden clients, which cannot supply
+// the extra proof; tell the user where the action can be completed instead
+// of leaving a bare verification failure.
+const STEP_UP_WEB_VAULT_GUIDANCE =
+  'Use the Web Vault to complete this action with your two-factor code or recovery code.';
+
+export function withStepUpWebVaultGuidance(message: string): string {
+  if (!/^Two-factor step-up verification (failed\.|is required\.?)$/.test(message.trim())) return message;
+  const base = message.trim().endsWith('.') ? message.trim() : `${message.trim()}.`;
+  return `${base} ${STEP_UP_WEB_VAULT_GUIDANCE}`;
+}
+
+// Error response helper. Official Bitwarden clients read the top-level
+// `message` field; `error`/`error_description`/`ErrorModel` are kept for
+// existing Web Vault and protocol consumers.
+export function errorResponse(rawMessage: string, status: number = 400): Response {
+  const message = withStepUpWebVaultGuidance(rawMessage);
   return jsonResponse(
     {
+      message,
       error: message,
       error_description: message,
       ErrorModel: {
@@ -199,13 +215,15 @@ export function unsupportedResponse(message: string = 'This feature is not suppo
 
 // Identity endpoint error response (for /identity/connect/token)
 export function identityErrorResponse(
-  message: string,
+  rawMessage: string,
   error: string = 'invalid_grant',
   status: number = 400,
   headers: Record<string, string> = {}
 ): Response {
+  const message = withStepUpWebVaultGuidance(rawMessage);
   return jsonResponse(
     {
+      message,
       error: error,
       error_description: message,
       ErrorModel: {

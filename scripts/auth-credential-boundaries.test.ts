@@ -87,8 +87,8 @@ test('anonymous recovery guessing cannot consume the authenticated master-passwo
   }), env);
   for (let attempt = 0; attempt < 10; attempt++) assert.equal((await submit()).status, 400);
   assert.equal((await submit()).status, 429);
-  const buckets = sqlite.prepare("SELECT bucket_key FROM rate_limit_buckets WHERE bucket_key LIKE 'master-password:%'").all();
-  assert.deepEqual(buckets, []);
+  const accountRows = sqlite.prepare("SELECT ip FROM login_attempts_ip WHERE ip LIKE 'account:login:%'").all();
+  assert.deepEqual(accountRows, []);
   assert.equal(await auth.verifyPassword('correct-client-hash', storedHash, user.email, user.id), true);
 });
 

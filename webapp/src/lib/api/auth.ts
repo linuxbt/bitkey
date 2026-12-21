@@ -482,10 +482,34 @@ export async function getPasswordHint(email: string): Promise<{ masterPasswordHi
   return { masterPasswordHint: body.masterPasswordHint ?? null };
 }
 
-export function createAuthedFetch(getSession: () => SessionState | null, setSession: SessionSetter) {
+export interface AuthedFetchOptions {
+  // Monotonic counter the owner bumps on lock/logout. A 401 refresh that
+  // started before the bump must not resurrect the locked/logged-out
+  // session (its refresh source still carries the pre-lock vault keys).
+  getSessionGeneration?: () => number;
+}
+
+export function createAuthedFetch(
+  getSession: () => SessionState | null,
+  setSession: SessionSetter,
+  options: AuthedFetchOptions = {}
+) {
   return async function authedFetch(input: string, init: RequestInit = {}): Promise<Response> {
+    // Only idempotent methods may be replayed after a network error, 429 or
+    // 5xx: the server may already have applied a POST/PATCH whose response
+    // was lost, and replaying it could duplicate the write.
+    const method = String(init.method || 'GET').toUpperCase();
+    const idempotent = method === 'GET' || method === 'HEAD' || method === 'PUT' || method === 'DELETE';
+    const session = getSession();
+    if (!session?.accessToken) throw new Error(t('txt_offline_vault_readonly'));
+    const generationAtStart = options.getSessionGeneration?.();
+    const sessionStillCurrent = (): boolean => {
+      if (generationAtStart !== undefined && options.getSessionGeneration?.() !== generationAtStart) return false;
+      const current = getSession();
+      return Boolean(current?.accessToken) && current?.email === session.email;
+    };
     const retryableRequest = async (headers: Headers): Promise<Response> => {
-      const maxAttempts = 3;
+      const maxAttempts = idempotent ? 3 : 1;
       let lastError: unknown;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         try {
@@ -506,18 +530,19 @@ export function createAuthedFetch(getSession: () => SessionState | null, setSess
           }
         }
         const delayMs = 250 * (2 ** attempt) + Math.floor(Math.random() * 120);
-        await new Promise((resolve) => window.setTimeout(resolve, delayMs));
+        await new Promise((resolve) => globalThis.setTimeout(resolve, delayMs));
       }
       throw lastError instanceof Error ? lastError : new Error('Request failed');
     };
 
-    const session = getSession();
-    if (!session?.accessToken) throw new Error(t('txt_offline_vault_readonly'));
     const headers = new Headers(init.headers || {});
     headers.set('Authorization', `Bearer ${session.accessToken}`);
 
     let resp = await retryableRequest(headers);
     if (resp.status !== 401 || (!session.refreshToken && session.authMode !== 'web-cookie')) return resp;
+    // Locked or logged out while the request was in flight: do not refresh
+    // (that would resurrect the session) and do not replay the request.
+    if (!sessionStillCurrent()) throw new Error(t('txt_session_refresh_failed'));
 
     const latest = getSession();
     if (latest?.accessToken && latest.accessToken !== session.accessToken) {
@@ -533,9 +558,12 @@ export function createAuthedFetch(getSession: () => SessionState | null, setSess
       if (refreshed.transient) {
         throw new Error(refreshed.error || t('txt_session_refresh_failed'));
       }
-      setSession(null);
+      // Only clear the session if it is still the one that failed to
+      // refresh; a lock/logout/re-login in the meantime owns it now.
+      if (sessionStillCurrent()) setSession(null);
       throw new Error(t('txt_session_refresh_failed'));
     }
+    if (!sessionStillCurrent()) throw new Error(t('txt_session_refresh_failed'));
 
     const nextSession: SessionState = {
       ...refreshSource,

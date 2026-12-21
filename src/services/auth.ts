@@ -47,16 +47,30 @@ export class AuthService {
   }
 
   async verifyPassword(inputHash: string, storedHash: string | null, email: string, userId?: string): Promise<boolean> {
-    // Authenticated sensitive operations share a failure budget across devices
-    // and handlers. Reserve before hashing so simultaneous guesses are bounded.
+    // Authenticated master-password checks are a guessing oracle for a
+    // stolen session, so they draw on the same cross-IP per-account budget
+    // as password login (30 retained failures/hour, progressive delay)
+    // instead of a separate 10-per-2-minutes bucket (300/hour). The bucket
+    // key matches identity's accountRateLimitKey('password', email), so
+    // login and authenticated guessing share one ceiling. Reserve before
+    // hashing so simultaneous guesses are bounded; success refunds only
+    // this attempt's reservation. Callers without userId (login itself,
+    // public recovery) already reserve their own budgets.
     const limiter = userId ? new RateLimitService(this.env.DB) : null;
-    const key = `master-password:${userId}`;
-    const windowSeconds = LIMITS.rateLimit.loginLockoutMinutes * 60;
-    if (limiter && !(await limiter.consumeStrictBudgetWithWindow(key, LIMITS.rateLimit.loginMaxAttempts, windowSeconds)).allowed) {
-      return false;
+    let budgetKey: string | null = null;
+    if (limiter) {
+      const subject = String(email || '').trim().toLowerCase() || 'unknown';
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`password:${subject}`));
+      const subjectHash = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+      budgetKey = `account:login:password:${subjectHash}`;
+      const budget = await limiter.reserveAccountLoginAttempt(budgetKey);
+      if (!budget.allowed) return false;
+      if (budget.delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, budget.delayMs));
+      }
     }
     const valid = await verifyPasswordVerifier(inputHash, storedHash, email);
-    if (valid && limiter) await limiter.clearBudgetWithWindow(key, windowSeconds);
+    if (valid && limiter && budgetKey) await limiter.refundAccountLoginAttempt(budgetKey);
     return valid;
   }
 

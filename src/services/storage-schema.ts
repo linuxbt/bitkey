@@ -61,10 +61,14 @@ const SCHEMA_STATEMENTS: readonly string[] = [
 
   'CREATE TABLE IF NOT EXISTS attachments (' +
   'id TEXT PRIMARY KEY, cipher_id TEXT NOT NULL, file_name TEXT NOT NULL, size INTEGER NOT NULL, ' +
-  'size_name TEXT NOT NULL, key TEXT, upload_pending INTEGER NOT NULL DEFAULT 0, ' +
+  'size_name TEXT NOT NULL, key TEXT, upload_pending INTEGER NOT NULL DEFAULT 0, upload_pending_since INTEGER, ' +
   'FOREIGN KEY (cipher_id) REFERENCES ciphers(id) ON DELETE CASCADE)',
   // Only newly issued uploads are writable. Existing and restored files stay closed.
   'ALTER TABLE attachments ADD COLUMN upload_pending INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE attachments ADD COLUMN upload_pending_since INTEGER',
+  // Pending rows that predate the timestamp start their TTL at upgrade
+  // time instead of being treated as infinitely old (or never expiring).
+  "UPDATE attachments SET upload_pending_since = CAST(strftime('%s','now') AS INTEGER) * 1000 WHERE upload_pending = 1 AND upload_pending_since IS NULL",
   'CREATE INDEX IF NOT EXISTS idx_attachments_cipher ON attachments(cipher_id)',
 
   'CREATE TABLE IF NOT EXISTS sends (' +
@@ -168,17 +172,22 @@ const SCHEMA_STATEMENTS: readonly string[] = [
 
   'CREATE TABLE IF NOT EXISTS webauthn_credentials (' +
   'id TEXT PRIMARY KEY, user_id TEXT NOT NULL, purpose TEXT NOT NULL DEFAULT \'login\', name TEXT NOT NULL, public_key TEXT NOT NULL, credential_id TEXT NOT NULL, counter INTEGER NOT NULL DEFAULT 0, ' +
-  'type TEXT, aa_guid TEXT, transports TEXT, encrypted_user_key TEXT, encrypted_public_key TEXT, encrypted_private_key TEXT, encrypted_direct_user_key TEXT, supports_prf INTEGER NOT NULL DEFAULT 0, ' +
+  'type TEXT, aa_guid TEXT, transports TEXT, encrypted_user_key TEXT, encrypted_public_key TEXT, encrypted_private_key TEXT, encrypted_direct_user_key TEXT, ' +
+  'mlkem_public_key TEXT, mlkem_encrypted_private_key TEXT, mlkem_encrypted_user_key TEXT, supports_prf INTEGER NOT NULL DEFAULT 0, ' +
   'created_at TEXT NOT NULL, updated_at TEXT NOT NULL, ' +
   'FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)',
   'ALTER TABLE webauthn_credentials ADD COLUMN purpose TEXT NOT NULL DEFAULT \'login\'',
   'ALTER TABLE webauthn_credentials ADD COLUMN encrypted_direct_user_key TEXT',
+  'ALTER TABLE webauthn_credentials ADD COLUMN mlkem_public_key TEXT',
+  'ALTER TABLE webauthn_credentials ADD COLUMN mlkem_encrypted_private_key TEXT',
+  'ALTER TABLE webauthn_credentials ADD COLUMN mlkem_encrypted_user_key TEXT',
   'CREATE UNIQUE INDEX IF NOT EXISTS idx_webauthn_credentials_credential_id ON webauthn_credentials(credential_id)',
   'CREATE INDEX IF NOT EXISTS idx_webauthn_credentials_user ON webauthn_credentials(user_id)',
   'CREATE INDEX IF NOT EXISTS idx_webauthn_credentials_user_updated ON webauthn_credentials(user_id, updated_at)',
 
   'CREATE TABLE IF NOT EXISTS webauthn_challenges (' +
   'challenge_hash TEXT PRIMARY KEY, scope TEXT NOT NULL, user_id TEXT, expires_at INTEGER NOT NULL, used_at INTEGER, created_at INTEGER NOT NULL, factor_state TEXT)',
+  'ALTER TABLE webauthn_challenges ADD COLUMN factor_state TEXT',
   'CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_expires ON webauthn_challenges(expires_at)',
   'CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_user_scope ON webauthn_challenges(user_id, scope)',
 

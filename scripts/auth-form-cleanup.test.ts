@@ -24,7 +24,7 @@ function app() {
     phase:'app',profile:{email:'user@example.test'},session:{accessToken:'test-token',symEncKey:'test-key'},
     loginHintState:{email:'user@example.test',loading:true,hint:'hint'},disableTotpOpen:true };
   const context: any = { ...state, IS_DEMO_MODE:false, pendingAuthAction:null, defaultKdfIterations:600000,
-    sessionRef:{current:state.session},loginEmailRef:{current:state.loginValues.email},loginHintRequestSeqRef:{current:1},
+    sessionRef:{current:state.session},sessionGenerationRef:{current:0},loginEmailRef:{current:state.loginValues.email},loginHintRequestSeqRef:{current:1},
 location:'/login',
     revokeCurrentSession:async()=>{},clearProfileSnapshot:()=>{},clearOfflineUnlockRecord:()=>{},clearRememberTwoFactorToken:()=>{state.rememberTokenCleared=true},clearPasswordSecurityCache:()=>{},
     stripProfileSecrets:(value:any)=>value,navigate:(value:string)=>{state.path=value},pushToast:()=>{},t:(value:string)=>value,

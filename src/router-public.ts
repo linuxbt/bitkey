@@ -315,29 +315,33 @@ export async function handlePublicRoute(
   }
 
   if (path === '/fill-assist/manifest.json' && method === 'GET') {
-    const blocked = await enforcePublicRateLimit('public-read', LIMITS.rateLimit.publicReadRequestsPerMinute);
-    if (blocked) return blocked;
+    // Static cacheable body: no D1-backed rate bucket (each bucket hit is
+    // a D1 write an unauthenticated caller could force at will).
     return handleFillAssistManifest();
   }
 
   if ((path === '/v1/assetlinks:check' || path === '/api/v1/assetlinks:check') && method === 'GET') {
-    const blocked = await enforcePublicRateLimit('public-read', LIMITS.rateLimit.publicReadRequestsPerMinute);
-    if (blocked) return blocked;
+    // Static cacheable body: no D1-backed rate bucket (each bucket hit is
+    // a D1 write an unauthenticated caller could force at will).
     return handleDigitalAssetLinkCheck();
   }
 
   const fillAssistFormsMatch = path.match(/^\/fill-assist\/([^/]+)$/i);
   if (fillAssistFormsMatch && method === 'GET') {
-    const blocked = await enforcePublicRateLimit('public-read', LIMITS.rateLimit.publicReadRequestsPerMinute);
-    if (blocked) return blocked;
+    // Static cacheable body: no D1-backed rate bucket (see manifest above).
     return handleFillAssistForms(fillAssistFormsMatch[1]);
   }
 
   const iconMatch = path.match(/^\/icons\/([^/]+)\/icon\.png$/i);
   if (iconMatch && method === 'GET') {
+    const fallbackMode = new URL(request.url).searchParams.get('fallback') === '404' ? 'not-found' : 'default';
+    // Proxy disabled: answer with the local fallback immediately, without
+    // consuming a D1-backed rate-limit bucket (no D1 write per request).
+    if (!isWebsiteIconProxyEnabled(env)) {
+      return fallbackMode === 'not-found' ? handleMissingWebsiteIcon() : handleNwFavicon();
+    }
     const blocked = await enforcePublicRateLimit('public-icon', LIMITS.rateLimit.publicIconRequestsPerMinute);
     if (blocked) return blocked;
-    const fallbackMode = new URL(request.url).searchParams.get('fallback') === '404' ? 'not-found' : 'default';
     return handleWebsiteIcon(env, iconMatch[1], fallbackMode);
   }
 
@@ -489,16 +493,14 @@ export async function handlePublicRoute(
   }
 
   if ((path === '/config' || path === '/api/config') && method === 'GET') {
-    const blocked = await enforcePublicRateLimit('public-read', LIMITS.rateLimit.publicReadRequestsPerMinute);
-    if (blocked) return blocked;
+    // Static per-origin body: no D1-backed rate bucket; short public cache
+    // lets the edge absorb unauthenticated hammering instead of D1 writes.
     const origin = new URL(request.url).origin;
-    return jsonResponse(buildConfigResponse(origin), 200, { 'Cache-Control': 'no-store' });
+    return jsonResponse(buildConfigResponse(origin), 200, { 'Cache-Control': 'public, max-age=300' });
   }
 
   if (path === '/api/version' && method === 'GET') {
-    const blocked = await enforcePublicRateLimit('public-read', LIMITS.rateLimit.publicReadRequestsPerMinute);
-    if (blocked) return blocked;
-    return jsonResponse(LIMITS.compatibility.bitwardenServerVersion);
+    return jsonResponse(LIMITS.compatibility.bitwardenServerVersion, 200, { 'Cache-Control': 'public, max-age=3600' });
   }
 
   if (path === '/api/accounts/register' && method === 'POST') {

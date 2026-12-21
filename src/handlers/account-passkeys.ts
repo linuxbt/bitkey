@@ -897,11 +897,21 @@ export async function handleDeleteAccountPasskeyCredential(request: Request, env
   const deleted = await storage.deleteAccountPasskeyCredential(userId, credentialId);
   if (!deleted) return errorResponse('Passkey not found', 404);
 
+  // Removing a login credential revokes existing sessions, aligned with
+  // the 2FA-factor paths: rotate the security stamp (kills access tokens)
+  // and clear refresh + trusted-device tokens, so a session established
+  // through the deleted passkey cannot outlive it.
+  user.securityStamp = generateUUID();
+  user.updatedAt = new Date().toISOString();
+  await storage.saveUser(user);
+  await storage.deleteRefreshTokensByUserId(userId);
+  await storage.deleteTrustedTwoFactorTokensByUserId(userId);
+
   await safeWriteAuditEvent(env, {
     actorUserId: userId,
     action: 'account.passkey.delete',
     category: 'security',
-    level: 'info',
+    level: 'security',
     targetType: 'accountPasskey',
     targetId: credentialId,
     metadata: auditRequestMetadata(request),

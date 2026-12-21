@@ -462,6 +462,7 @@ export interface TokenSuccess {
 }
 
 export interface TokenError {
+  message?: string;
   error?: string;
   error_description?: string;
   TwoFactorProviders?: unknown;

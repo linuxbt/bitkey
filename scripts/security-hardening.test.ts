@@ -18,6 +18,7 @@ import type { Env, Send, User } from '../src/types';
 function database(ctx: test.TestContext) {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec('CREATE TABLE rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)');
+  sqlite.exec('CREATE TABLE login_attempts_ip(ip TEXT PRIMARY KEY, attempts INTEGER NOT NULL, locked_until INTEGER, updated_at INTEGER NOT NULL)');
   ctx.after(() => sqlite.close());
   const prepare = (sql: string, values: any[] = []): any => ({
     bind: (...args: any[]) => prepare(sql, args),
@@ -26,6 +27,13 @@ function database(ctx: test.TestContext) {
     all: async () => ({ results: sqlite.prepare(sql).all(...values) }),
   });
   return { sqlite, db: { prepare } as unknown as D1Database };
+}
+
+
+function mockSendBudget(ctx: test.TestContext) {
+  ctx.mock.method(RateLimitService.prototype, 'reserveAccountLoginAttempt', async () => ({ allowed: true }));
+  ctx.mock.method(RateLimitService.prototype, 'refundAccountLoginAttempt', async () => {});
+  ctx.mock.method(RateLimitService.prototype, 'refundLoginReservation', async () => {});
 }
 
 const clientHash = Buffer.alloc(32, 7).toString('base64');
@@ -37,6 +45,7 @@ const send = (): Send => ({
 } as Send);
 
 test('unversioned master and Send records fail closed before migration', async ctx => {
+  mockSendBudget(ctx);
   const env = { ['JWT_SECRET']: crypto.randomUUID() } as Env;
   const auth = new AuthService(env);
   for (const value of [clientHash, 'unknown', '$unknown$format', '$s2$invalid']) {
@@ -141,6 +150,7 @@ test('personal API keys and Send grants require independent build flags', async 
 });
 
 test('OAuth Send access preserves leading and trailing password spaces', async ctx => {
+  mockSendBudget(ctx);
   (globalThis as any).__BITKEY_ENABLE_SEND__ = true;
   ctx.after(() => { delete (globalThis as any).__BITKEY_ENABLE_SEND__; });
   const current = { ...send(), id: '00112233-4455-6677-8899-aabbccddeeff' };
@@ -230,19 +240,24 @@ test('legacy Send rows migrate without changing their passwords or unrelated row
 
 test('secondary master-password verification limits guesses per account across callers', async (ctx) => {
   ctx.mock.method(Date, 'now', () => 1_800_000_000_000);
-  const { db } = database(ctx);
+  const { db, sqlite } = database(ctx);
   const auth = new AuthService({ DB: db } as Env);
   const stored = await auth.hashPasswordServer('correct');
-  for (let i = 0; i < LIMITS.rateLimit.loginMaxAttempts; i++) {
-    assert.equal(await auth.verifyPassword('wrong', stored, 'owner@example.test', 'owner'), false);
-  }
+  // Authenticated checks share the cross-IP account login budget
+  // (30 retained failures/hour), keyed like identity's password login.
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('password:owner@example.test'));
+  const key = 'account:login:password:' +
+    [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+  sqlite.prepare('INSERT INTO login_attempts_ip VALUES(?, ?, NULL, ?)')
+    .run(key, LIMITS.rateLimit.accountLoginMaxAttemptsPerHour - 1, Date.now());
+  assert.equal(await auth.verifyPassword('wrong', stored, 'owner@example.test', 'owner'), false);
   assert.equal(await new AuthService({ DB: db } as Env).verifyPassword('correct', stored, 'owner@example.test', 'owner'), false);
   assert.equal(await auth.verifyPassword('correct', stored, 'other@example.test', 'other'), true);
   // Successful legitimate operations do not exhaust the failure budget.
-  for (let i = 0; i < LIMITS.rateLimit.loginMaxAttempts + 1; i++) {
+  for (let i = 0; i < LIMITS.rateLimit.accountLoginMaxAttemptsPerHour + 1; i++) {
     assert.equal(await auth.verifyPassword('correct', stored, 'other@example.test', 'other'), true);
   }
-  // Password login retains its separately enforced IP/identifier lockout.
+  // Password login itself reserves the budget in identity, not here.
   assert.equal(await auth.verifyPassword('correct', stored, 'owner@example.test'), true);
 });
 
@@ -254,9 +269,10 @@ test('simultaneous secondary guesses are bounded and the account recovers after 
   const stored = await auth.hashPasswordServer('correct');
   const checks = await Promise.all(Array.from({ length: 40 }, () => auth.verifyPassword('wrong', stored, 'owner@example.test', 'owner')));
   assert.equal(checks.some(Boolean), false);
-  assert.equal(sqlite.prepare('SELECT count FROM rate_limit_buckets').get()!.count, LIMITS.rateLimit.loginMaxAttempts);
+  assert.equal(sqlite.prepare('SELECT attempts FROM login_attempts_ip').get()!.attempts,
+    LIMITS.rateLimit.accountLoginMaxAttemptsPerHour);
   assert.equal(await auth.verifyPassword('correct', stored, 'owner@example.test', 'owner'), false);
-  now += LIMITS.rateLimit.loginLockoutMinutes * 60_000;
+  now += 61 * 60_000;
   assert.equal(await auth.verifyPassword('correct', stored, 'owner@example.test', 'owner'), true);
 });
 
@@ -323,6 +339,7 @@ test('an import header grants a bounded import budget and cannot skip rate limit
 });
 
 test('Send create, owner edit, public access and OAuth access preserve normal passwords', async (ctx) => {
+  mockSendBudget(ctx);
   let current: Send;
   ctx.mock.method(StorageService.prototype, 'saveSend', async (value: Send) => { current = structuredClone(value); });
   ctx.mock.method(StorageService.prototype, 'getSend', async () => structuredClone(current));
@@ -394,6 +411,7 @@ test('passkey user verification token is single-use and rejects replays', async 
 });
 
 test('changing Send passwords revokes existing access and file download tokens', async (ctx) => {
+  mockSendBudget(ctx);
   const current = { ...send(), id: '00112233-4455-6677-8899-aabbccddeeff', type: 1, data: JSON.stringify({ id: 'file', fileName: 'encrypted' }) };
   await setSendPassword(current, clientHash);
   ctx.mock.method(StorageService.prototype, 'getSend', async () => structuredClone(current));

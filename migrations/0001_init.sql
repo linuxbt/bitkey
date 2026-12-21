@@ -98,6 +98,7 @@ CREATE TABLE IF NOT EXISTS attachments (
   size_name TEXT NOT NULL,
   key TEXT,
   upload_pending INTEGER NOT NULL DEFAULT 0,
+  upload_pending_since INTEGER,
   FOREIGN KEY (cipher_id) REFERENCES ciphers(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_attachments_cipher ON attachments(cipher_id);
@@ -273,6 +274,9 @@ CREATE TABLE IF NOT EXISTS webauthn_credentials (
   encrypted_public_key TEXT,
   encrypted_private_key TEXT,
   encrypted_direct_user_key TEXT,
+  mlkem_public_key TEXT,
+  mlkem_encrypted_private_key TEXT,
+  mlkem_encrypted_user_key TEXT,
   supports_prf INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -291,7 +295,8 @@ CREATE TABLE IF NOT EXISTS webauthn_challenges (
   user_id TEXT,
   expires_at INTEGER NOT NULL,
   used_at INTEGER,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  factor_state TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_expires
   ON webauthn_challenges(expires_at);

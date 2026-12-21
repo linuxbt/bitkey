@@ -218,15 +218,25 @@ export class BackupTransferRunner {
       await this.touchJob(token);
       const storage = new StorageService(this.env.DB, this.env.ACCOUNT_ENCRYPTION_KEY);
       let scanStartMs = Date.now();
+      // One attempt per destination per slot within this invocation too.
+      // The persisted lastAttemptAt normally enforces that on rescan, but
+      // a failure before the attempt is recorded (e.g. settings load)
+      // would otherwise spin this loop for the whole due window. A slot
+      // that starts after the attempt began is a new slot and still runs.
+      const attemptedAtMsByDestination = new Map<string, number>();
 
       while (true) {
         await this.touchJob(token);
         const settings = await loadBackupSettings(storage, this.env, 'UTC');
         const now = new Date();
-        const dueDestinations = settings.destinations.filter((destination) =>
-          isBackupDueNow(destination, now, BACKUP_SCHEDULER_WINDOW_MINUTES)
-          || hasBackupSlotBetween(destination, new Date(scanStartMs), now)
-        );
+        const dueDestinations = settings.destinations.filter((destination) => {
+          const attemptedAtMs = attemptedAtMsByDestination.get(destination.id);
+          if (attemptedAtMs !== undefined) {
+            return hasBackupSlotBetween(destination, new Date(attemptedAtMs), now);
+          }
+          return isBackupDueNow(destination, now, BACKUP_SCHEDULER_WINDOW_MINUTES)
+            || hasBackupSlotBetween(destination, new Date(scanStartMs), now);
+        });
 
         if (!dueDestinations.length) {
           break;
@@ -235,6 +245,7 @@ export class BackupTransferRunner {
         scanStartMs = now.getTime();
         for (const destination of dueDestinations) {
           await this.touchJob(token);
+          attemptedAtMsByDestination.set(destination.id, Date.now());
           try {
             await executeConfiguredBackup(
               this.env,
