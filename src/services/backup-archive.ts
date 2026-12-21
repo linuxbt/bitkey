@@ -84,6 +84,8 @@ export interface BackupManifest {
   attachmentBlobs?: BackupManifestAttachmentBlob[];
   /** Attachment rows skipped because their upload never completed. */
   skippedPendingAttachments?: number;
+  /** Export-time warnings, e.g. archive size approaching the restore limit. */
+  sizeWarnings?: string[];
 }
 
 export interface BackupManifestAttachmentBlob {
@@ -657,6 +659,48 @@ export async function buildBackupArchive(
     };
   });
 
+  // Export must never produce an archive the restore path would reject:
+  // enforce the same db.json / extracted-total limits here, and warn at
+  // 80% so the operator learns about it before backups start failing.
+  const dbJsonText = JSON.stringify({
+    config: exportedConfigRows,
+    users: userRows,
+    domain_settings: domainSettingsRows,
+    user_revisions: revisionRows,
+    folders: folderRows,
+    ciphers: cipherRows,
+    attachments: exportedAttachmentRows,
+    webauthn_credentials: accountPasskeyRows,
+  }, null, BACKUP_JSON_INDENT);
+  const dbJsonByteLength = encoder.encode(dbJsonText).byteLength;
+  if (dbJsonByteLength > MAX_BACKUP_DB_JSON_BYTES) {
+    throw new Error(
+      `Backup database is too large to restore (${Math.ceil(dbJsonByteLength / (1024 * 1024))} MiB). ` +
+      `The current restore limit is ${Math.floor(MAX_BACKUP_DB_JSON_BYTES / (1024 * 1024))} MiB; reduce vault size before exporting`
+    );
+  }
+  const declaredAttachmentBytes = includeAttachments
+    ? attachmentBlobs.reduce((sum, item) => sum + item.sizeBytes, 0)
+    : 0;
+  // db.enc is db.json plus a small container overhead; manifest/signature
+  // add a few KiB. Estimate conservatively so the hard check below and the
+  // final extracted-total check agree.
+  const estimatedExtractedBytes = dbJsonByteLength + 64 * 1024 + declaredAttachmentBytes;
+  if (estimatedExtractedBytes > MAX_BACKUP_EXTRACTED_BYTES) {
+    throw new Error(
+      `Backup archive exceeds the extracted size limit. The current restore limit is ${Math.floor(MAX_BACKUP_EXTRACTED_BYTES / (1024 * 1024))} MiB; ` +
+      'export without attachments or reduce attachment size'
+    );
+  }
+  const sizeWarnings: string[] = [];
+  if (dbJsonByteLength > MAX_BACKUP_DB_JSON_BYTES * 0.8) {
+    sizeWarnings.push(`Backup database is at ${Math.round((dbJsonByteLength / MAX_BACKUP_DB_JSON_BYTES) * 100)}% of the ${Math.floor(MAX_BACKUP_DB_JSON_BYTES / (1024 * 1024))} MiB restore limit`);
+  }
+  if (estimatedExtractedBytes > MAX_BACKUP_EXTRACTED_BYTES * 0.8) {
+    sizeWarnings.push(`Backup archive is at ${Math.round((estimatedExtractedBytes / MAX_BACKUP_EXTRACTED_BYTES) * 100)}% of the ${Math.floor(MAX_BACKUP_EXTRACTED_BYTES / (1024 * 1024))} MiB restore limit`);
+  }
+  for (const warning of sizeWarnings) console.warn('Backup export size warning', { warning });
+
   const manifestBase = {
     formatVersion: BACKUP_FORMAT_VERSION,
     exportedAt: date.toISOString(),
@@ -682,20 +726,12 @@ export async function buildBackupArchive(
     },
     attachmentBlobs: includeAttachments ? attachmentBlobs : [],
     skippedPendingAttachments: includeAttachments ? skippedPendingAttachments : 0,
+    ...(sizeWarnings.length ? { sizeWarnings } : {}),
   } satisfies BackupManifest;
 
   const files: Record<string, Uint8Array> = {
     'manifest.json': encoder.encode(JSON.stringify(manifestBase, null, BACKUP_JSON_INDENT)),
-    'db.json': encoder.encode(JSON.stringify({
-      config: exportedConfigRows,
-      users: userRows,
-      domain_settings: domainSettingsRows,
-      user_revisions: revisionRows,
-      folders: folderRows,
-      ciphers: cipherRows,
-      attachments: exportedAttachmentRows,
-      webauthn_credentials: accountPasskeyRows,
-    }, null, BACKUP_JSON_INDENT)),
+    'db.json': encoder.encode(dbJsonText),
   };
   const activeKeyRecord = await getActiveBackupPublicKey(env);
   if (!activeKeyRecord) {
@@ -778,7 +814,18 @@ export async function buildBackupArchive(
       : 'txt_backup_archive_progress_package_detail',
     includeAttachments,
   });
+  const extractedBytes = Object.values(files).reduce((sum, entry) => sum + entry.byteLength, 0);
+  if (extractedBytes > MAX_BACKUP_EXTRACTED_BYTES) {
+    throw new Error(
+      `Backup archive exceeds the extracted size limit. The current restore limit is ${Math.floor(MAX_BACKUP_EXTRACTED_BYTES / (1024 * 1024))} MiB`
+    );
+  }
   const bytes = zipSync(createZipEntries(files));
+  if (bytes.byteLength > MAX_BACKUP_ARCHIVE_BYTES) {
+    throw new Error(
+      `Backup archive is too large to restore. The current restore limit is ${Math.floor(MAX_BACKUP_ARCHIVE_BYTES / (1024 * 1024))} MiB`
+    );
+  }
   const fileHashPrefix = (await sha256Hex(bytes)).slice(0, BACKUP_FILE_HASH_PREFIX_LENGTH);
   const backupTimeZone = options.timeZone || 'UTC';
   const fileName = buildBackupFileNameInTimeZone(date, fileHashPrefix, backupTimeZone);

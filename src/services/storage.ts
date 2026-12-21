@@ -504,8 +504,8 @@ export class StorageService {
     return findStoredCipherForUser(this.db, id, userId);
   }
 
-  async saveCipher(cipher: Cipher): Promise<void> {
-    await saveStoredCipher(this.db, this.safeBind.bind(this), cipher);
+  async saveCipher(cipher: Cipher, options: { mustExist?: boolean } = {}): Promise<boolean> {
+    return saveStoredCipher(this.db, this.safeBind.bind(this), cipher, options);
   }
 
   async updateCipherIfUnchanged(cipher: Cipher, expectedUpdatedAt: string): Promise<boolean> {
@@ -604,8 +604,8 @@ export class StorageService {
     return findStoredAttachmentForUser(this.db, id, userId);
   }
 
-  async saveAttachment(attachment: Attachment): Promise<void> {
-    await saveStoredAttachment(this.db, this.safeBind.bind(this), attachment);
+  async saveAttachment(attachment: Attachment, options: { mustExist?: boolean; userId?: string } = {}): Promise<boolean> {
+    return saveStoredAttachment(this.db, this.safeBind.bind(this), attachment, options);
   }
 
   async createAttachmentForUpload(attachment: Attachment, userId: string, maxPerCipher: number): Promise<boolean> {
@@ -659,7 +659,7 @@ export class StorageService {
   async updateCipherRevisionDate(cipherId: string): Promise<{ userId: string; revisionDate: string } | null> {
     return updateStoredCipherRevisionDate(
       this.getCipher.bind(this),
-      this.saveCipher.bind(this),
+      (cipher: Cipher) => this.saveCipher(cipher, { mustExist: true }),
       this.updateRevisionDate.bind(this),
       cipherId
     );
@@ -723,8 +723,8 @@ export class StorageService {
     return findStoredSendForUser(this.db, id, userId);
   }
 
-  async saveSend(send: Send): Promise<void> {
-    await saveStoredSend(this.db, this.safeBind.bind(this), send);
+  async saveSend(send: Send, options: { mustExist?: boolean } = {}): Promise<boolean> {
+    return saveStoredSend(this.db, this.safeBind.bind(this), send, options);
   }
 
   /**

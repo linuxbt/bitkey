@@ -341,7 +341,7 @@ test('an import header grants a bounded import budget and cannot skip rate limit
 test('Send create, owner edit, public access and OAuth access preserve normal passwords', async (ctx) => {
   mockSendBudget(ctx);
   let current: Send;
-  ctx.mock.method(StorageService.prototype, 'saveSend', async (value: Send) => { current = structuredClone(value); });
+  ctx.mock.method(StorageService.prototype, 'saveSend', async (value: Send) => { current = structuredClone(value); return true; });
   ctx.mock.method(StorageService.prototype, 'getSend', async () => structuredClone(current));
   ctx.mock.method(StorageService.prototype, 'getSendForUser', async () => structuredClone(current));
   ctx.mock.method(StorageService.prototype, 'updateRevisionDate', async () => new Date().toISOString());

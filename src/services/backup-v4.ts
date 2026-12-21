@@ -451,9 +451,11 @@ export async function getBackupSignerPublicKeyExport(
   return { keyId: existing.keyId, publicKey: existing.publicKey, alg };
 }
 
-// Locally pinned signer public keys. A restore must match the instance signer
-// AND every pinned key, so an admin-held offline copy remains an independent
-// check even if the Cloudflare-side signer is later replaced.
+// Locally pinned signer public keys. When pins exist, matching ANY pinned
+// key is sufficient (OR logic): a fresh instance that generated its own
+// signer before the old archive is restored must not be locked out when the
+// admin correctly pinned the archive's signer offline. With no pins, the
+// instance signer itself must verify.
 const BACKUP_TRUSTED_SIGNER_KEYS_TABLE = 'backup_trusted_signer_keys';
 
 async function ensureTrustedSignerKeysTable(env: Env): Promise<void> {
@@ -540,11 +542,15 @@ export async function readExistingSignerPublicKey(env: Env): Promise<{ keyId: st
 /**
  * Verify signature.json for an already decrypted plaintext restore archive.
  *
- * The archive must carry a signature from this instance's Worker-held signer
- * (so a forged archive written directly to remote storage is rejected), and
- * when the admin pinned signer keys offline the archive must also verify
- * against at least one pinned key (so a replaced Cloudflare-side signer cannot
- * silently re-authorize forged archives). Fails closed.
+ * Trust is OR across the two sources, with pins taking precedence when
+ * configured: if the admin pinned signer keys offline, verifying against
+ * any one pinned key is sufficient — even when this instance has since
+ * generated a different signer (the fresh-instance restore trap). If no
+ * pins exist, the archive must verify against this instance's Worker-held
+ * signer, so a forged archive written directly to remote storage is
+ * rejected. A replaced Cloudflare-side signer cannot re-authorize forged
+ * archives while pins are configured, because pins are then the only
+ * accepted source. Fails closed.
  */
 export async function assertPlaintextRestoreSignature(
   env: Env,
@@ -615,11 +621,16 @@ export async function assertPlaintextRestoreSignature(
   if (!ownSigner && !pinnedKeys.length) {
     throw new Error('No trusted backup signer key is configured; pin the signer public key before restoring');
   }
-  if (ownSigner && !verifyAgainst(ownSigner)) {
-    throw new Error('Backup signature does not match this instance signer key; the archive may be forged or tampered with');
+  if (pinnedKeys.length) {
+    // Pinned keys are the admin-held offline trust anchor: any one match is
+    // sufficient, regardless of this instance's own signer.
+    if (!pinnedKeys.some(verifyAgainst)) {
+      throw new Error('Backup signature does not match any pinned signer key; the archive may be forged or tampered with');
+    }
+    return;
   }
-  if (pinnedKeys.length && !pinnedKeys.some(verifyAgainst)) {
-    throw new Error('Backup signature does not match any pinned signer key; the archive may be forged or tampered with');
+  if (!ownSigner || !verifyAgainst(ownSigner)) {
+    throw new Error('Backup signature does not match this instance signer key; the archive may be forged or tampered with');
   }
 }
 

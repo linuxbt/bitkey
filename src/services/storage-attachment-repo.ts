@@ -3,7 +3,7 @@ import type { Attachment, Cipher } from '../types';
 type SafeBind = (stmt: D1PreparedStatement, ...values: any[]) => D1PreparedStatement;
 type SqlChunkSize = (fixedBindCount: number) => number;
 type GetCipher = (id: string) => Promise<Cipher | null>;
-type SaveCipher = (cipher: Cipher) => Promise<void>;
+type SaveCipher = (cipher: Cipher) => Promise<unknown>;
 type UpdateRevisionDate = (userId: string) => Promise<string>;
 
 /**
@@ -144,7 +144,27 @@ export async function deleteExpiredClaimedAttachment(db: D1Database, attachmentI
   return result.meta.changes === 1;
 }
 
-export async function saveAttachment(db: D1Database, safeBind: SafeBind, attachment: Attachment): Promise<void> {
+export async function saveAttachment(
+  db: D1Database,
+  safeBind: SafeBind,
+  attachment: Attachment,
+  options: { mustExist?: boolean; userId?: string } = {}
+): Promise<boolean> {
+  if (options.mustExist) {
+    // Metadata-update path: never INSERT. If the attachment (or its cipher)
+    // was deleted after the handler read it, resurrecting a completed row
+    // with no blob would poison every later backup export. Size stays
+    // server-authoritative and the row cannot move to another cipher here.
+    const result = await safeBind(
+      db.prepare(
+        'UPDATE attachments SET file_name=?, size_name=?, key=? WHERE id=? AND cipher_id=? ' +
+        'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ?)'
+      ),
+      attachment.fileName, attachment.sizeName, attachment.key,
+      attachment.id, attachment.cipherId, options.userId ?? ''
+    ).run();
+    return result.meta.changes === 1;
+  }
   const stmt = db.prepare(
     'INSERT INTO attachments(id, cipher_id, file_name, size, size_name, key) VALUES(?, ?, ?, ?, ?, ?) ' +
     'ON CONFLICT(id) DO UPDATE SET cipher_id=excluded.cipher_id, file_name=excluded.file_name, size=excluded.size, size_name=excluded.size_name, key=excluded.key ' +
@@ -153,7 +173,8 @@ export async function saveAttachment(db: D1Database, safeBind: SafeBind, attachm
     'WHERE current_cipher.id = attachments.cipher_id AND current_cipher.user_id = next_cipher.user_id' +
     ')'
   );
-  await safeBind(stmt, attachment.id, attachment.cipherId, attachment.fileName, attachment.size, attachment.sizeName, attachment.key).run();
+  const result = await safeBind(stmt, attachment.id, attachment.cipherId, attachment.fileName, attachment.size, attachment.sizeName, attachment.key).run();
+  return result.meta.changes === 1;
 }
 
 export async function deleteAttachment(db: D1Database, id: string): Promise<void> {

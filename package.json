@@ -26,7 +26,7 @@
     "test:user-write-race": "tsx --import ./scripts/offline-workers-loader.mjs --test scripts/user-write-race.test.ts",
     "test:kdf": "tsx --tsconfig webapp/tsconfig.json --import ./scripts/offline-workers-loader.mjs --test scripts/kdf.test.ts",
     "test:security-hardening": "tsx --import ./scripts/offline-workers-loader.mjs --test scripts/security-hardening.test.ts",
-    "test:audit-boundaries": "tsx --tsconfig webapp/tsconfig.json --import ./scripts/offline-workers-loader.mjs --test scripts/*audit.test.ts scripts/auth-credential-boundaries.test.ts scripts/backup-bulk-boundaries.test.ts scripts/frontend-security-actions.test.ts scripts/storage-quota.test.ts scripts/offline-unlock-privacy.test.ts scripts/backup-regressions.test.ts",
+    "test:audit-boundaries": "tsx --tsconfig webapp/tsconfig.json --import ./scripts/offline-workers-loader.mjs --test scripts/*audit.test.ts scripts/auth-credential-boundaries.test.ts scripts/backup-bulk-boundaries.test.ts scripts/frontend-security-actions.test.ts scripts/storage-quota.test.ts scripts/offline-unlock-privacy.test.ts scripts/backup-regressions.test.ts scripts/deep30-regressions.test.ts",
     "test:folder-tree": "tsx --test scripts/folder-tree.test.ts",
     "test:fuzz": "tsx --tsconfig webapp/tsconfig.json --import ./scripts/offline-workers-loader.mjs --test scripts/fuzz-parsers.test.ts",
     "test:web-crypto": "tsx --test scripts/web-crypto-availability.test.ts",

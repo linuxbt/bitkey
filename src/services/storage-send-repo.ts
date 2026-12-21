@@ -102,9 +102,33 @@ export async function getSendForUser(db: D1Database, id: string, userId: string)
   return protectLegacySend(db, row);
 }
 
-export async function saveSend(db: D1Database, safeBind: SafeBind, send: Send): Promise<void> {
+export async function saveSend(
+  db: D1Database,
+  safeBind: SafeBind,
+  send: Send,
+  options: { mustExist?: boolean } = {}
+): Promise<boolean> {
   if (send.passwordHash && !send.passwordHash.startsWith('$') && !send.passwordSalt && !send.passwordIterations) {
     send.passwordHash = await protectSendPasswordHash(send.passwordHash);
+  }
+  if (options.mustExist) {
+    // Update-only: a Send permanently deleted after the handler read it
+    // must not be resurrected. access_count only ever moves forward, so a
+    // stale full-row snapshot cannot reset it past maxAccessCount.
+    const result = await safeBind(
+      db.prepare(
+        'UPDATE sends SET type=?, name=?, notes=?, data=?, key=?, password_hash=?, password_salt=?, password_iterations=?, auth_type=?, emails=?, ' +
+        'max_access_count=?, access_count=MAX(access_count, ?), disabled=?, hide_email=?, updated_at=?, expiration_date=?, deletion_date=? ' +
+        'WHERE id=? AND user_id=? AND updated_at<=?'
+      ),
+      Number(send.type) || 0, send.name, send.notes, send.data, send.key,
+      send.passwordHash, send.passwordSalt, send.passwordIterations, send.authType, send.emails,
+      send.maxAccessCount, send.accessCount, send.disabled ? 1 : 0,
+      send.hideEmail === null || send.hideEmail === undefined ? null : send.hideEmail ? 1 : 0,
+      send.updatedAt, send.expirationDate, send.deletionDate,
+      send.id, send.userId, send.updatedAt
+    ).run();
+    return result.meta.changes === 1;
   }
   const stmt = db.prepare(
     'INSERT INTO sends(id, user_id, type, name, notes, data, key, password_hash, password_salt, password_iterations, auth_type, emails, max_access_count, access_count, disabled, hide_email, created_at, updated_at, expiration_date, deletion_date) ' +
@@ -112,12 +136,12 @@ export async function saveSend(db: D1Database, safeBind: SafeBind, send: Send): 
     'ON CONFLICT(id) DO UPDATE SET ' +
     'type=excluded.type, name=excluded.name, notes=excluded.notes, data=excluded.data, key=excluded.key, ' +
     'password_hash=excluded.password_hash, password_salt=excluded.password_salt, password_iterations=excluded.password_iterations, auth_type=excluded.auth_type, emails=excluded.emails, ' +
-    'max_access_count=excluded.max_access_count, access_count=excluded.access_count, disabled=excluded.disabled, hide_email=excluded.hide_email, ' +
+    'max_access_count=excluded.max_access_count, access_count=MAX(access_count, excluded.access_count), disabled=excluded.disabled, hide_email=excluded.hide_email, ' +
     'updated_at=excluded.updated_at, expiration_date=excluded.expiration_date, deletion_date=excluded.deletion_date ' +
-    'WHERE user_id=excluded.user_id'
+    'WHERE user_id=excluded.user_id AND updated_at<=excluded.updated_at'
   );
 
-  await safeBind(
+  const result = await safeBind(
     stmt,
     send.id,
     send.userId,
@@ -140,6 +164,7 @@ export async function saveSend(db: D1Database, safeBind: SafeBind, send: Send): 
     send.expirationDate,
     send.deletionDate
   ).run();
+  return result.meta.changes === 1;
 }
 
 export async function incrementSendAccessCount(db: D1Database, sendId: string): Promise<boolean> {

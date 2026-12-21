@@ -1,4 +1,5 @@
 import type { Cipher } from '../types';
+import { LIMITS } from '../config/limits';
 
 function normalizeOptionalId(value: unknown): string | null {
   if (value == null) return null;
@@ -117,17 +118,48 @@ export async function getCipherForUser(db: D1Database, id: string, userId: strin
   return parseCipherRow(row);
 }
 
-export async function saveCipher(db: D1Database, safeBind: SafeBind, cipher: Cipher): Promise<void> {
+export function assertCipherTotalSize(cipher: Cipher, data: string): void {
+  const total = new TextEncoder().encode(
+    data + String(cipher.name || '') + String(cipher.notes || '') + String(cipher.key || '')
+  ).byteLength;
+  if (total > LIMITS.request.cipherMaxTotalBytes) {
+    throw new Error(`Cipher exceeds the maximum total size of ${LIMITS.request.cipherMaxTotalBytes} bytes`);
+  }
+}
+
+export async function saveCipher(
+  db: D1Database,
+  safeBind: SafeBind,
+  cipher: Cipher,
+  options: { mustExist?: boolean } = {}
+): Promise<boolean> {
   const folderId = normalizeOptionalId(cipher.folderId);
   const data = buildCipherData(cipher, folderId);
+  assertCipherTotalSize(cipher, data);
+  if (options.mustExist) {
+    // Update-only path for read-modify-write handlers: if the row was
+    // permanently deleted after the handler read it, this must not
+    // resurrect it via INSERT. The updated_at guard also stops a stale
+    // snapshot from overwriting a newer write (e.g. a soft delete).
+    const result = await safeBind(
+      db.prepare(
+        'UPDATE ciphers SET type=?, folder_id=?, name=?, notes=?, favorite=?, data=?, reprompt=?, key=?, updated_at=?, archived_at=?, deleted_at=? ' +
+        'WHERE id=? AND user_id=? AND updated_at<=?'
+      ),
+      Number(cipher.type) || 1, folderId, cipher.name, cipher.notes, cipher.favorite ? 1 : 0,
+      data, cipher.reprompt ?? 0, cipher.key, cipher.updatedAt,
+      cipher.archivedAt ?? null, cipher.deletedAt, cipher.id, cipher.userId, cipher.updatedAt
+    ).run();
+    return result.meta.changes === 1;
+  }
   const stmt = db.prepare(
     'INSERT INTO ciphers(id, user_id, type, folder_id, name, notes, favorite, data, reprompt, key, created_at, updated_at, archived_at, deleted_at) ' +
     'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
     'ON CONFLICT(id) DO UPDATE SET ' +
     'type=excluded.type, folder_id=excluded.folder_id, name=excluded.name, notes=excluded.notes, favorite=excluded.favorite, data=excluded.data, reprompt=excluded.reprompt, key=excluded.key, updated_at=excluded.updated_at, archived_at=excluded.archived_at, deleted_at=excluded.deleted_at ' +
-    'WHERE user_id=excluded.user_id'
+    'WHERE user_id=excluded.user_id AND updated_at<=excluded.updated_at'
   );
-  await safeBind(
+  const result = await safeBind(
     stmt,
     cipher.id,
     cipher.userId,
@@ -144,6 +176,7 @@ export async function saveCipher(db: D1Database, safeBind: SafeBind, cipher: Cip
     cipher.archivedAt ?? null,
     cipher.deletedAt
   ).run();
+  return result.meta.changes === 1;
 }
 
 // A single conditional UPDATE prevents a competing save or deletion between
@@ -155,6 +188,7 @@ export async function updateCipherIfUnchanged(
   expectedUpdatedAt: string
 ): Promise<boolean> {
   const folderId = normalizeOptionalId(cipher.folderId);
+  assertCipherTotalSize(cipher, buildCipherData(cipher, folderId));
   const result = await safeBind(
     db.prepare(
       'UPDATE ciphers SET type=?, folder_id=?, name=?, notes=?, favorite=?, data=?, reprompt=?, key=?, updated_at=?, archived_at=?, deleted_at=? ' +

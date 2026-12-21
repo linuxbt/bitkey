@@ -666,6 +666,10 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       onNotify('error', t('txt_import_file_password_required'));
       return false;
     }
+    if (exportFormat === 'bitwarden_encrypted_json_zip' && !zipPass) {
+      onNotify('error', t('txt_encrypted_zip_password_required'));
+      return false;
+    }
 
     setIsExporting(true);
     try {
@@ -843,13 +847,16 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
 
           {exportIsZip && (
             <label className="field field-span-2">
-              <span>{t('txt_zip_password_optional')}</span>
+              <span>{exportFormat === 'bitwarden_encrypted_json_zip' ? t('txt_zip_password') : t('txt_zip_password_optional')}</span>
               <input
                 className="input"
                 type="password"
                 value={zipPassword}
                 onInput={(e) => setZipPassword((e.currentTarget as HTMLInputElement).value)}
               />
+              {exportFormat === 'bitwarden_encrypted_json_zip' && (
+                <small className="field-help">{t('txt_encrypted_zip_attachments_warning')}</small>
+              )}
             </label>
           )}
         </div>

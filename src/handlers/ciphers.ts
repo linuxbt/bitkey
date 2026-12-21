@@ -689,7 +689,8 @@ function readIncomingAttachmentMetadata(source: any): IncomingAttachmentMetadata
 async function syncIncomingAttachmentMetadata(
   storage: StorageService,
   cipherId: string,
-  cipherData: any
+  cipherData: any,
+  userId: string
 ): Promise<void> {
   const incoming = readIncomingAttachmentMetadata(cipherData);
   if (!incoming.length) return;
@@ -723,7 +724,7 @@ async function syncIncomingAttachmentMetadata(
     void item.hasFileSize;
 
     if (changed) {
-      await storage.saveAttachment(attachment);
+      await storage.saveAttachment(attachment, { mustExist: true, userId });
     }
   }
 }
@@ -1148,7 +1149,7 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
     return errorResponse('The client copy of this cipher is out of date. Resync the client and try again.', 400);
   }
   // Rejected updates must not modify attachment metadata either.
-  await syncIncomingAttachmentMetadata(storage, cipher.id, cipherData);
+  await syncIncomingAttachmentMetadata(storage, cipher.id, cipherData, userId);
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
@@ -1173,7 +1174,9 @@ export async function handleDeleteCipher(request: Request, env: Env, userId: str
   cipher.deletedAt = new Date().toISOString();
   cipher.updatedAt = cipher.deletedAt;
   syncCipherComputedAliases(cipher);
-  await storage.saveCipher(cipher);
+  if (!(await storage.saveCipher(cipher, { mustExist: true }))) {
+    return errorResponse('Cipher not found', 404);
+  }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherDeleteForRequest(request, env, cipher, revisionDate);
@@ -1256,7 +1259,9 @@ export async function handleRestoreCipher(request: Request, env: Env, userId: st
   cipher.deletedAt = null;
   cipher.updatedAt = new Date().toISOString();
   syncCipherComputedAliases(cipher);
-  await storage.saveCipher(cipher);
+  if (!(await storage.saveCipher(cipher, { mustExist: true }))) {
+    return errorResponse('Cipher not found', 404);
+  }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
@@ -1296,7 +1301,9 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
   cipher.updatedAt = new Date().toISOString();
   syncCipherComputedAliases(cipher);
 
-  await storage.saveCipher(cipher);
+  if (!(await storage.saveCipher(cipher, { mustExist: true }))) {
+    return errorResponse('Cipher not found', 404);
+  }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
@@ -1373,7 +1380,9 @@ export async function handleArchiveCipher(request: Request, env: Env, userId: st
   cipher.archivedAt = new Date().toISOString();
   cipher.updatedAt = cipher.archivedAt;
   normalizeCipherForStorage(cipher);
-  await storage.saveCipher(cipher);
+  if (!(await storage.saveCipher(cipher, { mustExist: true }))) {
+    return errorResponse('Cipher not found', 404);
+  }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
@@ -1396,7 +1405,9 @@ export async function handleUnarchiveCipher(request: Request, env: Env, userId: 
   cipher.archivedAt = null;
   cipher.updatedAt = new Date().toISOString();
   normalizeCipherForStorage(cipher);
-  await storage.saveCipher(cipher);
+  if (!(await storage.saveCipher(cipher, { mustExist: true }))) {
+    return errorResponse('Cipher not found', 404);
+  }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
 

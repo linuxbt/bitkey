@@ -1,5 +1,5 @@
 import { KeyRound, ShieldCheck } from 'lucide-preact';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { t } from '@/lib/i18n';
 import {
   BACKUP_RECOVERY_MIN_PASSPHRASE_LENGTH,
@@ -35,7 +35,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
   const [activeKey, setActiveKey] = useState<BackupPublicKeyResponse | null>(null);
   const [activeKeyUnavailable, setActiveKeyUnavailable] = useState(false);
   const [error, setError] = useState('');
-  const downloadedRef = useRef(false);
+  const [downloaded, setDownloaded] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -63,7 +63,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
     if (!canGenerate) return;
     setGenerating(true);
     setError('');
-    downloadedRef.current = false;
+    setDownloaded(false);
     try {
       const next = await generateBackupRecoveryKey(passphrase);
       setMaterial(next);
@@ -78,7 +78,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
 
   function handleDownload() {
     if (!material) return;
-    downloadedRef.current = true;
+    setDownloaded(true);
     downloadTextAsFile(material.recoveryFileJson, `backup-private-${material.keyId.slice(0, 8)}.json`, 'application/json');
   }
 
@@ -93,7 +93,9 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
   }
 
   async function handleRegister() {
-    if (!material || registering || !masterPassword.trim()) return;
+    // Never register a recovery key whose private file was not downloaded:
+    // backups would be encrypted to a key nobody holds.
+    if (!material || registering || !masterPassword.trim() || !downloaded) return;
     setRegistering(true);
     setError('');
     try {
@@ -132,7 +134,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
     setMasterPassword('');
     setStepUpCode('');
     setError('');
-    downloadedRef.current = false;
+    setDownloaded(false);
   }
 
   return (
@@ -207,7 +209,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                 <button type="button" className="btn btn-primary" onClick={handleDownload}>
                   {t('txt_backup_recovery_key_download_private')}
                 </button>
-                {downloadedRef.current ? (
+                {downloaded ? (
                   <p className="backup-recovery-downloaded">{t('txt_backup_recovery_key_downloaded_once')}</p>
                 ) : null}
               </div>
@@ -245,10 +247,13 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                     />
                   </label>
                 ) : null}
+                {!downloaded ? (
+                  <p className="field-error">{t('txt_backup_recovery_key_download_first')}</p>
+                ) : null}
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={registering || props.disableWhileBusy || !masterPassword.trim()}
+                  disabled={registering || props.disableWhileBusy || !masterPassword.trim() || !downloaded}
                   onClick={() => void handleRegister()}
                 >
                   {registering ? t('txt_backup_recovery_key_registering') : t('txt_backup_recovery_key_register')}

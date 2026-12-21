@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'preact/hooks';
+import { scheduleClipboardClear } from '@/lib/clipboard';
 import { cipherFieldMetadata } from '@/lib/cipher-fields';
 import type { ImportAttachmentFile, ImportResultSummary } from '@/components/ImportPage';
 import type { ExportRequest, ZipAttachmentEntry } from '@/lib/export-formats';
@@ -901,6 +902,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
             const keyPart = await buildSendShareKey(created.key, session.symEncKey, session.symMacKey);
             const shareUrl = buildPublicSendUrl(window.location.origin, created.accessId, keyPart);
             await navigator.clipboard.writeText(shareUrl);
+            scheduleClipboardClear(shareUrl);
           }
           onNotify('success', t('txt_send_created'));
         } catch (error) {
@@ -927,6 +929,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
             const keyPart = await buildSendShareKey(updated.key, session.symEncKey, session.symMacKey);
             const shareUrl = buildPublicSendUrl(window.location.origin, updated.accessId, keyPart);
             await navigator.clipboard.writeText(shareUrl);
+            scheduleClipboardClear(shareUrl);
           }
           onNotify('success', t('txt_send_updated'));
         } catch (error) {
@@ -1277,6 +1280,13 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
             };
           }
         } else if (format === 'bitwarden_json_zip' || format === 'bitwarden_encrypted_json_zip') {
+          // Attachments enter the ZIP as decrypted plain files with plain
+          // names; data.json encryption does not cover them. An "encrypted"
+          // ZIP export without a ZIP password would silently ship plaintext
+          // attachments, so the ZIP password is mandatory for that format.
+          if (format === 'bitwarden_encrypted_json_zip' && !String(request.zipPassword || '').trim()) {
+            throw new Error(t('txt_encrypted_zip_password_required'));
+          }
           let dataJson = await getPlainJson();
           if (format === 'bitwarden_encrypted_json_zip') {
             if (request.encryptedJsonMode === 'password') {

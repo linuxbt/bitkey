@@ -278,6 +278,9 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     if (compatibilityError) {
       return errorResponse(`Cipher ${i + 1}: ${compatibilityError}`, 400);
     }
+    if (new TextEncoder().encode(JSON.stringify(cipher)).byteLength > LIMITS.request.cipherMaxTotalBytes) {
+      return errorResponse(`Cipher ${i + 1}: exceeds the maximum total size of ${LIMITS.request.cipherMaxTotalBytes} bytes`, 400);
+    }
 
     cipherRows.push(cipher);
     cipherMapRows.push({ index: i, sourceId, id: cipher.id });

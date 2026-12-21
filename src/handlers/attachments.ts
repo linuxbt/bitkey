@@ -399,7 +399,9 @@ export async function handleUpdateAttachmentMetadata(
     attachment.key = key || null;
   }
 
-  await storage.saveAttachment(attachment);
+  if (!(await storage.saveAttachment(attachment, { mustExist: true, userId }))) {
+    return errorResponse('Attachment not found', 404);
+  }
   const revisionInfo = await storage.updateCipherRevisionDate(cipherId);
   if (revisionInfo) {
     notifyVaultSyncForRequest(request, env, revisionInfo.userId, revisionInfo.revisionDate);

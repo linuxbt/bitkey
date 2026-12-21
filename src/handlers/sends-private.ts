@@ -651,7 +651,9 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   }
 
   send.updatedAt = new Date().toISOString();
-  await storage.saveSend(send);
+  if (!(await storage.saveSend(send, { mustExist: true }))) {
+    return errorResponse('Send not found', 404);
+  }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifySendUpdateForRequest(request, env, send.id, userId, revisionDate);
@@ -734,7 +736,9 @@ export async function handleRemoveSendPassword(request: Request, env: Env, userI
 
   await setSendPassword(send, null);
   send.updatedAt = new Date().toISOString();
-  await storage.saveSend(send);
+  if (!(await storage.saveSend(send, { mustExist: true }))) {
+    return errorResponse('Send not found', 404);
+  }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifySendUpdateForRequest(request, env, send.id, userId, revisionDate);
@@ -756,7 +760,9 @@ export async function handleRemoveSendAuth(request: Request, env: Env, userId: s
   send.authType = SendAuthType.None;
   send.emails = null;
   send.updatedAt = new Date().toISOString();
-  await storage.saveSend(send);
+  if (!(await storage.saveSend(send, { mustExist: true }))) {
+    return errorResponse('Send not found', 404);
+  }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifySendUpdateForRequest(request, env, send.id, userId, revisionDate);

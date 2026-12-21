@@ -189,6 +189,10 @@
     cipherMaxFields: 200,
     cipherMaxPasswordHistory: 100,
     cipherMaxAttachments: 100,
+    // Total serialized size cap for one cipher (data + name/notes/key).
+    // Unknown/opaque fields are stored verbatim, so without a total cap a
+    // single item could carry megabytes of junk into sync and backups.
+    cipherMaxTotalBytes: 1024 * 1024,
   },
   compatibility: {
     // Single source of truth for /config.version and /api/version.
