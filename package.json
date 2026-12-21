@@ -10,8 +10,8 @@
     "node": "^22.23.4 || ^24.22.1 || ^26.12.1"
   },
   "scripts": {
-    "dev": "node scripts/worker.cjs dev -c wrangler.toml",
-    "dev:kv": "node scripts/worker.cjs dev -c wrangler.kv.toml",
+    "dev": "node scripts/worker.cjs dev -c wrangler.toml --local-protocol https",
+    "dev:kv": "node scripts/worker.cjs dev -c wrangler.kv.toml --local-protocol https",
     "dev:demo": "vite --config webapp/vite.config.ts --mode demo --host 127.0.0.1 --port 5174",
     "build": "vite build --config webapp/vite.config.ts",
     "build:demo": "vite build --config webapp/vite.config.ts --mode demo && node scripts/pages-spa-redirects.cjs",
@@ -41,7 +41,10 @@
     "test:all": "tsx --tsconfig webapp/tsconfig.json --import ./scripts/offline-workers-loader.mjs --test \"scripts/*.test.ts\" && node --test \"scripts/*.test.mjs\"",
     "deploy": "npm run deploy:kv",
     "deploy:kv": "node scripts/ensure-kv.cjs && node scripts/worker.cjs deploy -c wrangler.kv.toml",
-    "deploy:demo": "npm run build:demo && wrangler pages deploy dist --project-name nw-demo"
+    "deploy:demo": "npm run build:demo && wrangler pages deploy dist --project-name nw-demo",
+    "validate:supply-chain": "node scripts/validate-supply-chain.mjs",
+    "dev:local": "node scripts/worker.cjs dev -c wrangler.my.toml --local-protocol https",
+    "deploy:local": "node scripts/ensure-kv.cjs wrangler.my.toml && node scripts/worker.cjs deploy -c wrangler.my.toml"
   },
   "keywords": [
     "bitwarden",

@@ -147,6 +147,12 @@ export interface CiphersImportPayload {
   // Warned in the import summary; never sent to the server.
   droppedPasskeyCount?: number;
   droppedHistoryCount?: number;
+  // Client-side only: entries in source sections this importer does not
+  // support at all (e.g. Dashlane JSON sections other than
+  // AUTHENTIFIANT). Counted and named in the import summary instead of
+  // being silently discarded; never sent to the server.
+  unsupportedSectionCount?: number;
+  unsupportedSections?: string[];
   // Sent as the Idempotency-Key header, never in the body. The import
   // page mints one key per selected file + import options and reuses it
   // when the same import is retried after a failure, so the server can
@@ -168,6 +174,9 @@ export interface ImportCiphersResult {
   // count and attachments targeting them fail explicitly.
   skippedCount: number;
   skippedIndexes: number[];
+  // Per-item server skip reasons (payload index + reason), shown in the
+  // import summary so the user knows what to fix instead of only a count.
+  skippedItems: Array<{ index: number; reason: string }>;
 }
 
 const IMPORT_ITEM_LIMIT = 5000;
@@ -188,6 +197,8 @@ export async function importCiphers(
     droppedAttachmentCount: _droppedAttachmentCount,
     droppedPasskeyCount: _droppedPasskeyCount,
     droppedHistoryCount: _droppedHistoryCount,
+    unsupportedSectionCount: _unsupportedSectionCount,
+    unsupportedSections: _unsupportedSections,
     idempotencyKey,
     ...wirePayload
   } = payload;
@@ -202,18 +213,22 @@ export async function importCiphers(
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Import failed'));
   const headerSkipped = Number(resp.headers.get('X-Import-Skipped-Items'));
   const skippedCount = Number.isInteger(headerSkipped) && headerSkipped > 0 ? headerSkipped : 0;
-  if (!returnCipherMap) return { cipherMap: null, skippedCount, skippedIndexes: [] };
+  if (!returnCipherMap) return { cipherMap: null, skippedCount, skippedIndexes: [], skippedItems: [] };
 
   const body =
     (await parseJson<{
       cipherMap?: Array<{ index?: number; sourceId?: string | null; id?: string }>;
-      skipped?: Array<{ index?: number }>;
+      skipped?: Array<{ index?: number; reason?: string }>;
     }>(resp)) || {};
-  const skippedIndexes = (Array.isArray(body.skipped) ? body.skipped : [])
-    .map((row) => Number(row?.index))
-    .filter((index) => Number.isInteger(index) && index >= 0);
+  const skippedItems = (Array.isArray(body.skipped) ? body.skipped : [])
+    .map((row) => ({
+      index: Number(row?.index),
+      reason: String(row?.reason || '').trim(),
+    }))
+    .filter((row) => Number.isInteger(row.index) && row.index >= 0);
+  const skippedIndexes = skippedItems.map((row) => row.index);
   if (!Array.isArray(body.cipherMap)) {
-    return { cipherMap: [], skippedCount: Math.max(skippedCount, skippedIndexes.length), skippedIndexes };
+    return { cipherMap: [], skippedCount: Math.max(skippedCount, skippedIndexes.length), skippedIndexes, skippedItems };
   }
 
   const responses: ImportedCipherMapEntry[] = [];
@@ -232,6 +247,7 @@ export async function importCiphers(
     cipherMap: responses,
     skippedCount: Math.max(skippedCount, skippedIndexes.length),
     skippedIndexes,
+    skippedItems,
   };
 }
 

@@ -5,12 +5,19 @@
  * requires this CLI (or the Web Vault recovery page), because the recovery
  * private key never leaves the user's device.
  *
- * Usage (run in the repository, or from a packaged release):
- *   npx tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
+ * Usage (run in a repository checkout after `npm ci`; --no-install keeps
+ * npx on the pinned local tsx instead of fetching an unpinned copy):
+ *   npm ci
+ *   npx --no-install tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
  *     (refuses to overwrite an existing recovery file; pass --force-overwrite
  *      only when you deliberately retire the old key)
- *   npx tsx scripts/bitkey-recovery.ts verify --recovery-file .\backup-private.bitkey
- *   npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\backup.zip --recovery-file .\backup-private.bitkey --out-dir .\restored
+ *   npx --no-install tsx scripts/bitkey-recovery.ts verify --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey
+ *   npx --no-install tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_xxx.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --signer-key $HOME\BitkeyRecovery\backup-signer-public.json --out-dir .\restored
+ *
+ * Registration imports the recovery file itself (Backup center ->
+ * Backup Recovery Key -> Register an existing recovery key, select
+ * backup-private.bitkey and enter its passphrase); a bare public key
+ * (backup-public.json) cannot register and must not be pasted anywhere.
  */
 import { createHash } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readSync, writeFileSync } from 'node:fs';
@@ -453,12 +460,42 @@ function assertZipCentralDirectoryBounds(zip: Uint8Array): void {
   }
 }
 
+// Non-TTY stdin (piped passphrase) is read line by line with a shared
+// buffer: keygen asks twice (passphrase + confirm), and consuming all of
+// stdin on the first prompt made the confirm always mismatch.
+let stdinLineBuffer: string | null = null;
+async function readStdinLine(): Promise<string> {
+  const { stdin } = process;
+  stdin.setEncoding('utf8');
+  for (;;) {
+    if (stdinLineBuffer !== null) {
+      const newline = stdinLineBuffer.indexOf('\n');
+      if (newline >= 0) {
+        const line = stdinLineBuffer.slice(0, newline).replace(/\r$/, '');
+        stdinLineBuffer = stdinLineBuffer.slice(newline + 1);
+        return line;
+      }
+    }
+    const chunk = await new Promise<string | null>((resolve) => {
+      const onData = (data: string) => { cleanup(); resolve(data); };
+      const onEnd = () => { cleanup(); resolve(null); };
+      const cleanup = () => { stdin.off('data', onData); stdin.off('end', onEnd); };
+      stdin.once('data', onData);
+      stdin.once('end', onEnd);
+    });
+    if (chunk === null) {
+      const rest = (stdinLineBuffer ?? '').replace(/\r$/, '');
+      stdinLineBuffer = '';
+      return rest;
+    }
+    stdinLineBuffer = (stdinLineBuffer ?? '') + chunk;
+  }
+}
+
 async function readHidden(prompt: string): Promise<string> {
   const { stdin, stdout } = process;
   if (!stdin.isTTY) {
-    const chunks: Buffer[] = [];
-    for await (const chunk of stdin) chunks.push(chunk as Buffer);
-    return Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, '');
+    return readStdinLine();
   }
   stdout.write(prompt);
   return new Promise<string>((resolve, reject) => {
@@ -509,7 +546,7 @@ async function main(): Promise<void> {
     const result = await keygen({ outDir, passphrase, forceOverwrite });
     console.log(`Recovery key written to ${outDir}`);
     console.log(`Fingerprint: ${result.fingerprint}`);
-    console.log('Import backup-public.json in Bitkey and store backup-private.bitkey offline.');
+    console.log('Register backup-private.bitkey in Bitkey (Backup center -> Backup Recovery Key -> Register an existing recovery key; select the file and enter its passphrase) and store it offline. backup-public.json is for fingerprint reference only.');
     return;
   }
   if (command === 'verify' || command === 'export-public') {

@@ -2,6 +2,7 @@ import { useRef, useState } from 'preact/hooks';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { t } from '@/lib/i18n';
 import { isCipherRepromptSatisfied, type RepromptCipherRef } from '@/lib/reprompt';
+import { getLockGeneration, isLockGenerationCurrent } from '@/lib/lock-generation';
 
 /**
  * Shared master-password reprompt gate (see lib/reprompt for the rule).
@@ -50,8 +51,18 @@ export function useRepromptGate(options: RepromptGateOptions) {
       return;
     }
     setRepromptBusy(true);
+    // Lock-generation gate: if the vault locked while verification was
+    // in flight, the queued reveal/copy action must not run behind the
+    // lock screen and no approval may be recorded.
+    const generation = getLockGeneration();
     try {
       await options.onVerifyMasterPassword(options.emailForReprompt, repromptPassword);
+      if (!isLockGenerationCurrent(generation)) {
+        pendingActionRef.current = null;
+        setPendingCipherId(null);
+        setRepromptPassword('');
+        return;
+      }
       setApprovedCipherIds((current) => {
         const next = new Set(current);
         next.add(cipherId);
@@ -63,6 +74,12 @@ export function useRepromptGate(options: RepromptGateOptions) {
       setRepromptPassword('');
       action?.();
     } catch (error) {
+      if (!isLockGenerationCurrent(generation)) {
+        pendingActionRef.current = null;
+        setPendingCipherId(null);
+        setRepromptPassword('');
+        return;
+      }
       options.onNotify('error', error instanceof Error ? error.message : t('txt_unlock_failed'));
     } finally {
       setRepromptBusy(false);

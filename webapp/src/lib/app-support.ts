@@ -79,7 +79,10 @@ export function summarizeImportResult(
   skippedCount = 0,
   droppedAttachmentCount = 0,
   droppedPasskeyCount = 0,
-  droppedHistoryCount = 0
+  droppedHistoryCount = 0,
+  serverSkippedItems: Array<{ index: number; reason: string }> = [],
+  unsupportedSectionCount = 0,
+  unsupportedSections: string[] = []
 ): ImportResultSummary {
   const typeLabel = (type: number): string => {
     if (type === 1) return t('txt_login');
@@ -116,6 +119,9 @@ export function summarizeImportResult(
     droppedAttachmentCount: Math.max(0, droppedAttachmentCount || 0),
     droppedPasskeyCount: Math.max(0, droppedPasskeyCount || 0),
     droppedHistoryCount: Math.max(0, droppedHistoryCount || 0),
+    serverSkippedItems: Array.isArray(serverSkippedItems) ? serverSkippedItems : [],
+    unsupportedSectionCount: Math.max(0, unsupportedSectionCount || 0),
+    unsupportedSections: Array.isArray(unsupportedSections) ? unsupportedSections : [],
   };
 }
 

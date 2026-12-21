@@ -5,9 +5,9 @@ node_modules/
 .wrangler/
 .dev.vars
 wrangler.my.toml
-RELEASE_NOTES.md
+/RELEASE_NOTES.md
 tests/selfcheck.ts
-problem.md
+/problem.md
 
 # Build output
 dist/
@@ -18,7 +18,7 @@ build/
 .idea/
 *.swp
 *.swo
-docs/
+/docs/
 
 # OS
 .DS_Store
@@ -43,11 +43,11 @@ tmp/
 .tmp/
 .tmp-bitwarden-clients/
 
-nodewarden-wiki/
-nodewarden.wiki/
-wiki/
-AGENTS.md
-settings.json
+/nodewarden-wiki/
+/nodewarden.wiki/
+/wiki/
+/AGENTS.md
+/settings.json
 .claude/
 NodeWarden-compat/
 .codex-upstream/
@@ -105,26 +105,55 @@ bitwarden_export*.json
 bitkey-restore*.zip
 *.restore.zip
 
-# Vault / instance exports in any format (JSON, CSV, ZIP)
-bitwarden_export*
-bitkey_export*
+# Vault / instance exports: data files only (extension-scoped, any depth).
+# The previous blanket name patterns (bitwarden_export*, vault-export*, ...)
+# also matched source files such as shared/vault-export.ts, silently
+# dropping them from commits. Exports are JSON/CSV/ZIP/TXT, never .ts/.tsx.
+bitwarden_export*.json
+bitwarden_export*.csv
+bitwarden_export*.zip
+bitwarden_export*.txt
+bitkey_export*.json
+bitkey_export*.csv
+bitkey_export*.zip
+bitkey_export*.txt
 bitkey-backup*.zip
-vault-export*
-# ...but never source files whose names happen to match the export patterns
-# above (e.g. webapp/src/lib/vault-export-readiness.ts was silently ignored,
-# which broke the deployed build when the file never got committed).
-!src/**/bitwarden_export*.ts
-!src/**/bitkey_export*.ts
-!src/**/vault-export*.ts
-!webapp/src/**/bitwarden_export*.ts
-!webapp/src/**/bitwarden_export*.tsx
-!webapp/src/**/bitkey_export*.ts
-!webapp/src/**/bitkey_export*.tsx
-!webapp/src/**/vault-export*.ts
-!webapp/src/**/vault-export*.tsx
-!scripts/**/bitwarden_export*.ts
-!scripts/**/bitkey_export*.ts
-!scripts/**/vault-export*.ts
+vault-export*.json
+vault-export*.csv
+vault-export*.zip
+vault-export*.txt
 *_export_*.json
 *_export_*.csv
 *_export_*.zip
+
+# Plaintext backup-destination credentials / settings dumps (WebDAV/S3
+# passwords re-entered after a restore must never be committed). Scoped to
+# data extensions so source modules like scripts/backup-settings.ts and
+# webapp/src/lib/backup-credentials.ts stay committable.
+*backup*credential*.json
+*backup*credential*.txt
+*backup*credential*.env
+*backup*credential*.ini
+*backup*credential*.yaml
+*backup*credential*.yml
+*backup-settings*.json
+*backup-settings*.txt
+*backup-destination*.json
+*webdav*credential*
+*s3*credential*.json
+*s3*credential*.txt
+vault-credentials*.json
+vault-credentials*.txt
+bitkey-credentials*.json
+backup-private*
+
+# Belt and braces: source trees are never exports/credentials, whatever a
+# future pattern above matches. Anchored per source root (incl. shared/).
+!src/**/*.ts
+!src/**/*.tsx
+!webapp/src/**/*.ts
+!webapp/src/**/*.tsx
+!scripts/**/*.ts
+!scripts/**/*.mjs
+!scripts/**/*.cjs
+!shared/**/*.ts

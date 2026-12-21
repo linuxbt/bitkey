@@ -92,7 +92,7 @@
     loginIpCleanupIntervalMs: 10 * 60 * 1000,
     // Retention window for login IP records.
     // 登录 IP 记录保留时长。
-    loginIpRetentionMs: 30 * 24 * 60 * 60 * 1000,
+    loginIpRetentionMs: 7 * 24 * 60 * 60 * 1000,
   },
   cleanup: {
     // Minimum interval between refresh-token cleanup runs.
@@ -125,6 +125,14 @@
     maxInstanceFileBytes: 768 * 1024 * 1024,
     maxInstanceFileObjects: 3000,
     maxInstanceUsers: 50,
+    // Vault row data (ciphers/folders/sends/domain settings) per user.
+    // Kept below the 32 MiB backup db.json restore limit so a legal vault
+    // can always be backed up and restored.
+    maxUserVaultDataBytes: 24 * 1024 * 1024,
+    // Any single vault row (data+name+notes+key) cap.
+    maxVaultRowBytes: 1024 * 1024,
+    // Hard row caps for unauthenticated temporary tables.
+    maxUnauthenticatedTempRows: 100000,
   },
   send: {
     // Max file size allowed for Send file uploads.

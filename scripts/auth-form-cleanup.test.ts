@@ -26,7 +26,7 @@ function app() {
   const context: any = { ...state, IS_DEMO_MODE:false, pendingAuthAction:null, defaultKdfIterations:600000,
     sessionRef:{current:state.session},pendingRemoteLockRef:{current:null},getLockGeneration:()=>state.lockGeneration||0,isLockGenerationCurrent:(g:number)=>g===(state.lockGeneration||0),bumpLockGeneration:()=>{state.lockGeneration=(state.lockGeneration||0)+1},loginEmailRef:{current:state.loginValues.email},loginHintRequestSeqRef:{current:1},
 location:'/login',
-    revokeCurrentSession:async()=>{},clearProfileSnapshot:()=>{},clearOfflineUnlockRecord:()=>{},clearRememberTwoFactorToken:()=>{state.rememberTokenCleared=true},clearPasswordSecurityCache:()=>{},
+    revokeCurrentSession:async()=>{},clearProfileSnapshot:()=>{},clearOfflineUnlockRecord:()=>{},clearRememberTwoFactorToken:()=>{state.rememberTokenCleared=true},clearPasswordSecurityCache:()=>{},clearCopiedClipboardNow:()=>{state.clipboardCleared=true},
     stripProfileSecrets:(value:any)=>value,navigate:(value:string)=>{state.path=value},pushToast:()=>{},t:(value:string)=>value,
     broadcastLockSync:(action:string)=>{(state.lockBroadcasts??=[]).push(action)},queryClient:{clear:()=>{state.queryCacheCleared=true}},
     performPasswordLogin:async()=>({kind:'totp',pendingTotp:{passwordHash:'derived-only'}}) };

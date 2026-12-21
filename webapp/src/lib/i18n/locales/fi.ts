@@ -1575,6 +1575,18 @@ Object.assign(fi, { "txt_password_security_show_all": "Näytä kaikki", "txt_pas
   "txt_backup_recovery_key_required_body": "Etävarmuuskopiointi pysyy pois käytöstä, kunnes aktiivinen hybridipalautusavain on rekisteröity alla. Ilman sitä varmuuskopioita ei voi palauttaa.",
   "txt_delete_own_admin_account_warning": "Oman järjestelmänvalvojatilin poistaminen tuhoaa tilin ja kaikki sen tiedot pysyvästi. Instanssi pysyy suljettuna. Kirjoita sähköpostisi vahvistaaksesi.",
   "txt_type_your_email_to_confirm": "Kirjoita sähköpostisi vahvistaaksesi",
+  "txt_offline_no_vault_snapshot": "Offline-avaus onnistui, mutta tällä laitteella ei ole paikallista holvin tilannekuvaa näytettäväksi. Yhdistä internetiin synkronoidaksesi holvisi.",
+  "txt_reconnected_vault_online": "Yhteys palautettu. Holvi-istuntosi on palautettu ja synkronointi jatkuu.",
+  "txt_export_password_too_weak": "Vientisalasana on liian heikko: käytä vähintään 12 merkkiä, sekoita merkkityyppejä (tai pidempää salalausetta), ilman yleisiä sanoja tai sarjoja.",
+  "txt_export_password_strength_hint": "Vähintään 12 merkkiä, sekoitettuja merkkityyppejä tai pidempi salalause. Tämä salasana suojaa koko vientitiedostoa.",
+  "txt_export_passwords_do_not_match": "Vientisalasanat eivät täsmää. Syötä sama salasana kahdesti.",
+  "txt_confirm_file_password": "Vahvista tiedostosalasana",
+  "txt_confirm_zip_password": "Vahvista ZIP-salasana",
+  "txt_export_plaintext_warning": "Varoitus: tämä vienti EI ole salattu. Kuka tahansa tiedoston saanut voi lukea kaikki sen salasanat. Suosi salattua vientiä.",
+  "txt_import_csv_header_mismatch": "Tämä tiedosto ei vastaa valittua muotoa ({format}). Odotetut sarakkeet kuten: {expected}. Löydetty: {found}. Valitse tiedostoa vastaava muoto ja yritä uudelleen.",
+  "txt_import_unsupported_sections_warning": "Varoitus: {count} kohdetta tukemattomissa osioissa ({sections}) ei tuotu. Siirrä ne manuaalisesti.",
+  "txt_import_server_skipped_title": "Palvelimen ohittamat ({count}):",
+  "txt_import_server_skipped_more": "...ja {count} muuta ohitettua kohdetta.",
 });
 
 export default fi;

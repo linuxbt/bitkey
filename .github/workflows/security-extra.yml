@@ -96,6 +96,13 @@ jobs:
         with:
           node-version: "22.23.4"
           cache: npm
+      # Supply-chain gate BEFORE install: every lockfile tarball must
+      # resolve to registry.npmjs.org with sha512 integrity, the global
+      # equivalent-domain rules must be structurally sane, and .gitignore
+      # must ignore plaintext backup credentials/exports without killing
+      # source files. Runs on node+git only, so a poisoned lockfile is
+      # rejected before npm ci can fetch from it.
+      - run: node scripts/validate-supply-chain.mjs
       # The web app runs Preact via preact/compat, so react's peer dependency
       # of @tanstack/react-query is intentionally unsatisfied.
       - run: npm ci --legacy-peer-deps

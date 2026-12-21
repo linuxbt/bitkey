@@ -147,11 +147,9 @@ test('spaces-only passwords survive import encryption', async () => {
 });
 
 test('wrong-format and partially dropped imports report skipped counts', () => {
-  // Chrome file parsed as Dashlane: every row is unrecognized.
-  const wrong = parseImportPayloadBySource('dashlane_csv',
-    'name,url,username,password\nSite,https://x.test,alice,secret\n');
-  assert.equal(wrong.ciphers.length, 0);
-  assert.equal(wrong.skippedCount, 1);
+  // Chrome file parsed as Dashlane: header validation rejects it outright.
+  assert.throws(() => parseImportPayloadBySource('dashlane_csv',
+    'name,url,username,password\nSite,https://x.test,alice,secret\n'), /does not match the selected format/);
 
   const keepassx = parseImportPayloadBySource('keepassx_csv',
     'Group,Title,Username,Password,URL,Notes,TOTP\nRoot,Site,alice,secret,https://x.test,,\nRoot,,alice,secret,,,\n');

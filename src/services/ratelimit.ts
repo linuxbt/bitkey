@@ -47,8 +47,9 @@ export class RateLimitService {
 
   private shouldRunCleanup(lastRunAt: number, intervalMs: number): boolean {
     const now = Date.now();
-    if (now - lastRunAt < intervalMs) return false;
-    return Math.random() < RateLimitService.PERIODIC_CLEANUP_PROBABILITY;
+    // Deterministic interval gate (no probability): cleanup is guaranteed
+    // to run once the interval elapses on the next relevant request.
+    return now - lastRunAt >= intervalMs;
   }
 
   private async maybeCleanupLoginAttemptsIp(nowMs: number): Promise<void> {
@@ -66,6 +67,11 @@ export class RateLimitService {
       )
       .bind(cutoff, nowMs, CLEANUP_MAX_ROWS_PER_RUN)
       .run();
+    // Hard cap: trim oldest unlocked rows beyond the temp-table ceiling.
+    await this.db.prepare(
+      'DELETE FROM login_attempts_ip WHERE ip IN (SELECT ip FROM login_attempts_ip ' +
+      'WHERE locked_until IS NULL OR locked_until < ? ORDER BY updated_at DESC LIMIT -1 OFFSET ?)'
+    ).bind(nowMs, LIMITS.storage.maxUnauthenticatedTempRows).run();
     RateLimitService.lastLoginIpCleanupAt = nowMs;
   }
 

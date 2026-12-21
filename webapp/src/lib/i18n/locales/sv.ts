@@ -1575,6 +1575,18 @@ Object.assign(sv, { "txt_password_security_show_all": "Visa alla", "txt_password
   "txt_backup_recovery_key_required_body": "Fjärrsäkerhetskopiering förblir inaktiverad tills en aktiv hybridåterställningsnyckel registreras nedan. Utan den går säkerhetskopior inte att återställa.",
   "txt_delete_own_admin_account_warning": "Att radera ditt eget adminkonto förstör kontot och all data permanent. Instansen förblir stängd. Skriv din e-post för att bekräfta.",
   "txt_type_your_email_to_confirm": "Skriv din e-post för att bekräfta",
+  "txt_offline_no_vault_snapshot": "Offline-upplåsningen lyckades, men det finns ingen lokal valvögonblicksbild på den här enheten att visa. Anslut till internet för att synkronisera ditt valv.",
+  "txt_reconnected_vault_online": "Online igen. Din valvsession har återställts och synkroniseringen har återupptagits.",
+  "txt_export_password_too_weak": "Exportlösenordet är för svagt: använd minst 12 tecken, blanda teckentyper (eller en längre lösenfras), utan vanliga ord eller sekvenser.",
+  "txt_export_password_strength_hint": "Minst 12 tecken, blandade teckentyper eller en längre lösenfras. Det här lösenordet skyddar hela exportfilen.",
+  "txt_export_passwords_do_not_match": "Exportlösenorden matchar inte. Ange samma lösenord två gånger.",
+  "txt_confirm_file_password": "Bekräfta fillösenord",
+  "txt_confirm_zip_password": "Bekräfta ZIP-lösenord",
+  "txt_export_plaintext_warning": "Varning: den här exporten är INTE krypterad. Alla med filen kan läsa alla lösenord i den. Föredra en krypterad export.",
+  "txt_import_csv_header_mismatch": "Den här filen matchar inte det valda formatet ({format}). Förväntade kolumner som: {expected}. Hittade: {found}. Välj formatet som matchar filen och försök igen.",
+  "txt_import_unsupported_sections_warning": "Varning: {count} objekt i avsnitt som inte stöds ({sections}) importerades inte. Migrera dem manuellt.",
+  "txt_import_server_skipped_title": "Hoppades över av servern ({count}):",
+  "txt_import_server_skipped_more": "...och {count} till överhoppade objekt.",
 });
 
 export default sv;

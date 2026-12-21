@@ -139,11 +139,12 @@ Cloudflare 项目名应与 Wrangler 配置里的 name 一致。若改 Worker 名
 2. 构建命令保持 `npm run build`，部署命令保持 `npm run deploy`。保存后，触发一次新的生产构建和部署。直接运行 `wrangler deploy` 会跳过项目的 Worker 开关处理。
 3. 刷新网页密码库，按启用的功能检查账户设置中的密钥选项卡或导航栏中的 Send 入口。
 
-本地 PowerShell 部署可参照下面的例子，仅开启 Send。如需同时开启个人 API key，将第一行的值改为 `1`。
+本地 PowerShell 部署可参照下面的例子，仅开启 Send（邀请注册保持默认关闭）。如需同时开启个人 API key，将第一行的值改为 `1`；如需邀请注册，将 `ENABLE_INVITES` 改为 `1`。
 
 ```powershell
 $env:ENABLE_API_KEY = '0'
 $env:ENABLE_SEND = '1'
+$env:ENABLE_INVITES = '0'
 npm run deploy
 ```
 
@@ -291,7 +292,7 @@ preview_urls = false
 3. 填写邮箱和主密码，在 `ADMIN_SETUP_KEY` 输入框中粘贴您在第 5.1 节配置的密钥，完成注册。
 4. 登录后确认可以创建、保存、再次打开一个测试条目。
 
-首次注册前，网页静态资源、初始化信息、注册入口及跨域预检可用，其余 API 返回 403。首次注册成功时，系统在同一个 D1 事务中创建管理员并写入永久初始化标记。即使之后删除了所有用户，该锁定也不会解除，重新部署同样不会重新开启。后续用户需要邀请码。
+首次注册前，网页静态资源、初始化信息、注册入口及跨域预检可用，其余 API 返回 403。首次注册成功时，系统在同一个 D1 事务中创建管理员并写入永久初始化标记。即使之后删除了所有用户，该锁定也不会解除，重新部署同样不会重新开启。后续用户仅在构建时开启邀请注册（`ENABLE_INVITES=1`，默认关闭）时才能凭邀请码注册；关闭时注册返回 403，也没有邀请面板。
 
 主密码用于解密保险库，请自己牢记。不要把“服务器密钥 JWT_SECRET”和“账户主密码”当成同一个东西。
 
@@ -309,23 +310,25 @@ preview_urls = false
 2. 进入 **管理设置 → 备份中心 → 备份恢复密钥** 面板（点击“显示恢复密钥”展开）。
 3. 设置恢复通行短语（至少 16 字符，且同时包含大写字母、小写字母、数字和特殊字符），确认后点击 **生成恢复密钥**。
    - 整个过程在浏览器本地完成，私钥**绝不上传**到服务器或 Cloudflare。
-   - 生成的私钥文件（`backup-private-<keyId>.json`）只显示一次，**请立即下载并离线保存**。
-4. 复制页面显示的公钥 JSON，在 **注册公钥** 区域输入主密码并确认。
+   - 生成的私钥文件（`backup-private-<keyId前8位>.json`）只显示一次，**请立即下载并离线保存**。
+4. 在面板中**重新选择刚下载的文件**并**重输恢复通行短语**：注册以这次回读校验为门禁，持有证明挑战由重选的文件回答、不用内存中的材料——下载静默失败时不会把没人持有的钥匙注册进去。然后在 **注册公钥** 区域输入主密码（开启 2FA 时再加 step-up 验证码）确认。没有粘贴公钥注册的路径。
 5. 注册成功后，面板会显示当前激活的密钥 ID。
 
 > ⚠ **重要**：私钥文件和通行短语请分开保存，两者缺一不可。私钥文件只显示一次，无法找回。
 
 **方法二：CLI 本地创建（适合密码极客/开发者）**
 
-1. 在安装了 Node.js 的私有终端中，从项目文件夹运行：
+1. 在私有终端中，从本仓库检出目录运行（Node.js 版本须符合 `package.json` 的 `engines`）。先 `npm ci` 安装锁定版依赖，再用 `npx --no-install` 使用本地 `tsx`，避免从注册表拉取未锁定版本：
 
    ~~~powershell
-   npx tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
+   npm ci
+   npx --no-install tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
+   npx --no-install tsx scripts/bitkey-recovery.ts verify --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey
    ~~~
 
 2. 系统会要求您输入一个保护恢复文件的通行短语。至少 16 字符，且同时包含大写字母、小写字母、数字和特殊字符。请使用长且唯一的短语，并与文件分开保存。
 3. 将 `backup-private.bitkey` 离线存放在安全位置。任何拥有此文件及其通行短语的人都可以解密您的备份。CLI 会拒绝覆盖输出目录中已存在的恢复文件（覆盖掉就等于销毁旧公钥对应备份的唯一解密钥匙）；请换一个新的 `--out-dir`，只有明确要退役旧钥匙时才加 `--force-overwrite`。POSIX 系统上私钥文件以仅所有者可读写（`0600`）落盘。
-4. 部署后，以管理员身份登录，打开管理设置，然后选择备份加密，粘贴 `backup-public.json` 的内容。同一时间只能有一个激活的密钥。在注册新密钥前，请先停用旧密钥。
+4. 部署后，以管理员身份登录，打开**管理设置 → 备份中心 → 备份恢复密钥 → 注册已有恢复密钥**，选择 `$HOME\BitkeyRecovery\backup-private.bitkey`，输入其通行短语在本地验证，再输入主密码（开启 2FA 时加 step-up 验证码）确认。**不要**把 `backup-public.json` 粘贴到任何地方：只有公钥无法注册，这是设计。同一时间只能有一个激活的密钥。在注册新密钥前，请先停用旧密钥。
 
 **导入已有恢复文件注册**：如果您已有恢复文件（例如 CLI 生成的、或旧实例的），在同一**备份恢复密钥**面板导入该文件并输入其通行短语。浏览器在本地导出公钥并回答持有证明挑战，私钥与通行短语不离开设备。只粘贴公钥、没有恢复文件无法注册——这是有意设计。
 
@@ -340,11 +343,12 @@ preview_urls = false
 远程备份（WebDAV / S3）里下载到的 ZIP 是 ML-KEM-1024 加密的 V4 归档，服务器无法解密，必须在自己的设备上用恢复私钥解密后再导入。
 
 1. 在管理后台 **备份中心** 下载远程备份 ZIP（文件名形如 `bitkey_backup_20261219_030000_xxxx.zip`），或直接在 WebDAV / S3 里取同名文件。
-2. 在管理后台 **备份中心 → 备份签名密钥 → 导出签名公钥** 下载签名公钥 JSON 并保存为 `backup-signer-public.json`（若提示尚无 signer，先跑一次备份）。同一数据也可从 `GET /api/admin/backup/signer-public-key` 取得。签名校验是强制的，没有它无法解密 V4 归档。建议把它和恢复私钥一起离线保存，并在同一面板固定到实例（见下方“固定签名公钥”）。
+2. 在管理后台 **备份中心 → 备份签名密钥 → 导出签名公钥** 下载签名公钥 JSON 并保存为 `$HOME\BitkeyRecovery\backup-signer-public.json`（与恢复文件同目录）（若提示尚无 signer，先跑一次备份）。同一数据也可从 `GET /api/admin/backup/signer-public-key` 取得。签名校验是强制的，没有它无法解密 V4 归档。建议把它和恢复私钥一起离线保存，并在同一面板固定到实例（见下方“固定签名公钥”）。
 3. 在项目文件夹运行：
 
    ~~~powershell
-   npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_xxx.zip --recovery-file .\backup-private.bitkey --out-dir .\restored --signer-key .\backup-signer-public.json
+   npm ci
+   npx --no-install tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_xxx.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --signer-key $HOME\BitkeyRecovery\backup-signer-public.json --out-dir .\restored
    ~~~
 
 4. 输入恢复通行短语。成功后 `restored` 目录会生成 `bitkey-restore-<时间戳>.zip`；它是明文保险库数据，POSIX 系统上以仅所有者可读写（`0600`）落盘。
@@ -389,6 +393,11 @@ preview_urls = false
 - CSV 保真：CSV 密码/TOTP 逐字节保留，公式中和只对非秘密列；不要用电子表格打开 CSV 导出。
 - bfcache 锁定回读：通过前进/后退缓存回到标签页（或解冻/重新可见）时会回读已存的锁定状态，在其他标签页锁定的保险库不会以未锁定状态从缓存页复活。
 - CI 门禁：GitHub Actions（含 `npm run i18n:validate`）是门禁、不是部署流水线——不持有 Cloudflare 凭据，合并到 main 不部署。Cloudflare Workers Builds 则在推送生产分支时自动部署、不等 CI：推送或同步 fork 前先确认该提交 CI 全绿，定时任务变红须在下次部署前处理（见 `.github/CI.md`）。
+- 前端离线锁定：锁定保险库（手动、超时、或在其他标签页锁定）同时锁住离线副本——已锁定的保险库不能在离线状态下免主密码重新打开，锁定状态在刷新与前进/后退缓存恢复后依然有效。离线解锁记录仍在上次全量在线校验 30 天后过期，过期后联网在线登录一次续期；登出会彻底清除离线记录。
+- 导出默认加密：保险库导出默认是口令加密导出；明文 JSON/CSV 必须显式选择并确认警告。任何明文导出都等同保险库本身——离线保存、用完即删（`.gitignore` 覆盖常见导出文件名，但那只是兜底，不是存放方式）。
+- 配额预扣与预检：每日写入/上传/导入/恢复额度在执行前预扣（失败的请求也可能计数），超限返回 `429` 与 `Retry-After`；批量导入/恢复在写入前先把整批对账户与实例配额做预检。按提示的重试时间等待，不要反复猛刷；删除不需要的附件/文件 Send 可释放文件容量。
+- 恢复预检：注册恢复密钥时先在本地验证重选的恢复文件与通行短语、通过后才发送任何数据；还原归档时先预检签名、manifest 与配额、全部通过才开始写入——预检失败不改变任何现有数据。按报错原因处理（文件/短语不对、签名公钥未 pin、配额不足）后重试，不要靠关闭校验绕过预检。
+- prune 登记：远程备份清理只删除已登记为被替代、且替代上传已下载回读并校验哈希通过的归档/blob；未登记或仍被引用的 blob 会保留。遗留 auth-request 行在启动/每小时清理，回收站条目 30 天后清理——还需要的请在此之前恢复。
 
 ### 5.6 在自定义域名上强制 TLS 1.3
 
@@ -445,11 +454,11 @@ https://vault.example.com
 
 不要填 GitHub 仓库地址、Cloudflare 控制台地址，也不要自行追加 /login、/vault 或 /api。一般只设置 Server URL，其他高级接口地址留给客户端根据根地址生成。
 
-跨设备登录审批已删除。仅有旧 RSA 解锁材料的 Passkey 暂时不能直解锁；请先用主密码登录，再从新版 Bitkey 网页的账户设置重新启用 Passkey 直解锁。
+跨设备登录审批已删除，无开关可恢复。旧 `/api/auth-requests` 路径只剩兼容官方客户端的存根：创建/批准/查询返回 403，列表接口返回空列表，客户端里“在其他设备上批准”必然失败——请在每台设备上用主密码或账号 Passkey 登录。仅有旧 RSA 解锁材料的 Passkey 暂时不能直解锁；请先用主密码登录，再从新版 Bitkey 网页的账户设置重新启用 Passkey 直解锁。
 
 Bitwarden 官方云上的账户与自建 Bitkey 的账户分别保存。两边即使填写相同邮箱，也不是同一个保险库。
 
-需要邀请码时，先到 Bitkey 网页完成注册，再返回客户端登录。
+邀请注册默认关闭（构建时 `ENABLE_INVITES=1` 才开启）；开启且需要邀请码时，先到 Bitkey 网页完成注册，再返回客户端登录。
 
 ## 7. 可选：改用 R2 存储附件
 
@@ -596,7 +605,10 @@ git push origin main
 
 ## 9. 固定资源 ID（必做）、改名与第二实例
 
-仓库自带的配置是**按名称解析资源**的：D1 按 `database_name` 找，KV 由 `scripts/ensure-kv.cjs` 按 Worker 的 `name` 找。按名称解析只适用于首次部署。**首次部署成功后，把固定 ID 写进配置是必做步骤，不是可选的加固建议。** 在 Cloudflare 控制台记录 D1 Database ID 和 KV Namespace ID，然后修改 `wrangler.toml` 与 `wrangler.kv.toml` **两个文件**中已有的绑定块（取消文件中预留占位行的注释并填入真实 ID）：
+仓库自带的配置是**按名称解析资源**的：D1 按 `database_name` 找，KV 由 `scripts/ensure-kv.cjs` 按 Worker 的 `name` 找。按名称解析只适用于首次部署。**首次部署成功后，把固定 ID 写进配置是必做步骤，不是可选的加固建议**——但要写进**本地、被 gitignore 的配置**，不是受跟踪的模板：生产资源 ID 指向你的真实数据库与命名空间，没人应该被迫把它提交进（可能公开的）fork 才能安全部署。
+
+1. 复制模板：PowerShell 用 `Copy-Item wrangler.kv.toml wrangler.my.toml`，POSIX 用 `cp wrangler.kv.toml wrangler.my.toml`。`wrangler.my.toml` 已在 `.gitignore` 中。
+2. 在 Cloudflare 控制台记录 D1 Database ID 和 KV Namespace ID，修改 `wrangler.my.toml` 中已有的绑定块（取消模板预留占位行的注释并填入真实 ID）：
 
 ~~~toml
 [[d1_databases]]
@@ -609,25 +621,27 @@ binding = "ATTACHMENTS_KV"
 id = "替换为你现有KV命名空间的真实ID"
 ~~~
 
-这是修改原来的对应块，不是再追加一套重复绑定；两个文件保持一致，并把固定后的文件提交到自己的 Fork，让之后每次构建都用固定 ID。发布前检查 ID 对应的确实是当前在用的数据，避免误指向空实例。已有 KV ID 时项目脚本直接使用它，不再按名称选择；没有固定 ID 时，脚本每次按名称复用或新建命名空间都会打印警告——看到警告先核对，别默认这次部署连的是对的数据。
+3. 用 `npm run deploy:local` 部署（先对 `wrangler.my.toml` 跑 `ensure-kv`，再以 `-c wrangler.my.toml` 部署）；本地开发用同一文件的 `npm run dev:local`。把 `wrangler.my.toml` 与其他恢复材料一起离线备份——它故意不进 git。
 
-资源 ID 是定位资源的标识，不能代替账号授权，可以放心提交到仓库；真实 JWT_SECRET、API Token、密码则必须保密。
+这是修改原来的对应块，不是再追加一套重复绑定；发布前检查 ID 对应的确实是当前在用的数据。已有 KV ID 时项目脚本直接使用它，不再按名称选择；没有固定 ID 时，脚本每次按名称复用或新建命名空间都会打印警告——看到警告先核对，别默认这次部署连的是对的数据。若 `ensure-kv` 把解析出的 ID 写进了受跟踪的 `wrangler.kv.toml`（普通 `npm run deploy` 路径），把 ID 移到 `wrangler.my.toml` 并还原模板，不要提交它。
+
+资源 ID 是定位资源的标识，不能代替账号授权，提交进**私有** fork 不算凭据泄露——但从来不是必需的。若你用 Cloudflare Workers Builds（Git 集成）部署，构建只能看到仓库：要么把固定 ID 放在私有 fork 的模板里，要么把该 Worker 改为本地 `npm run deploy:local` 部署。不要把生产 ID 发到公开 fork。
 
 ### 9.1 改名（Worker 或资源改名）
 
 改名正是未固定 ID、按名称解析最容易出事的地方：
 
-- **没有固定 KV `id` 就改 Worker 名，部署脚本会按新名字新建一个空的 KV 命名空间。** 部署会成功、保险库能打开，但所有附件看起来全没了——文件还在旧命名空间里，只是被晾在一边。改名前先固定现有 KV `id`（和 `database_id`）；已经中招的，把旧命名空间的 ID 固定回去重新部署即可重新挂上。
+- **没有固定 KV `id` 就改 Worker 名，部署脚本会按新名字新建一个空的 KV 命名空间。** 部署会成功、保险库能打开，但所有附件看起来全没了——文件还在旧命名空间里，只是被晾在一边。改名前先在 `wrangler.my.toml` 固定现有 KV `id`（和 `database_id`）；已经中招的，把旧命名空间的 ID 固定回去重新部署即可重新挂上。
 - 只改 `database_name` 而不写 `database_id`，同样会让 Worker 连到另一个（新建的或别人的）数据库，而不是存着你保险库的那个。
-- 只在控制台改名也不够：下一次 Git 构建会用 Wrangler 文件里的 `name` 覆盖。两个文件一起改，且改之前 ID 已固定。
+- 只在控制台改名也不够：下一次部署会用部署所用 Wrangler 文件里的 `name` 覆盖。在 `wrangler.my.toml` 里改名（用 Git 构建的还要同步模板），且改之前 ID 已固定。
 
 ### 9.2 在同一账号部署第二实例
 
 测试、预发、给家人单独开一个实例等第二实例，只要在同一个 Cloudflare 账号里，就**不能**复用生产的名字或 ID：
 
 - 用默认名（`bitkey` / `bitkey-db`）且不固定 ID 时，第二实例按 `database_name` 解析 D1、按 Worker 名解析 KV——**会悄悄连上生产数据库和生产附件命名空间**。之后在“测试”实例里的写入、还原、管理操作，动的都是线上真实数据。
-- 把已经固定好生产 ID 的配置整份复制过去同样危险：复制品按 ID 直连生产。生产 ID 绝不能抄进另一个实例。
-- 第二实例要有自己独立的 Worker `name`、独立的 `database_name` **和** `database_id`、独立的 KV 命名空间 `id`（两个 Wrangler 文件都改），运行时密钥（`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY`）和备份恢复密钥也全部独立。注册它的第一个管理员之前，先在 Bindings 页面核对指向的确实是新资源。
+- 把已经固定好生产 ID 的配置整份复制过去同样危险：复制品按 ID 直连生产。绝不要把 `wrangler.my.toml`（或固定的生产 ID）抄进另一个实例；第二实例从干净模板另起一个本地文件名。
+- 第二实例要有自己独立的 Worker `name`、独立的 `database_name` **和** `database_id`、独立的 KV 命名空间 `id`（写在它自己的本地配置里），运行时密钥（`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY`）和备份恢复密钥也全部独立。注册它的第一个管理员之前，先在 Bindings 页面核对指向的确实是新资源。
 
 ## 10. 常见问题
 
@@ -657,7 +671,7 @@ id = "替换为你现有KV命名空间的真实ID"
 
 ### 后续注册为什么要求邀请码
 
-首次管理员注册成功后会永久锁定初始化。数据库保留初始化标记，重新部署 Worker 不会清空 D1，也不会重新开启首次注册。后续用户需要邀请码。
+首次管理员注册成功后会永久锁定初始化。数据库保留初始化标记，重新部署 Worker 不会清空 D1，也不会重新开启首次注册。若已开启邀请注册（`ENABLE_INVITES=1`，默认关闭），后续用户凭管理员发放的邀请码注册；未开启时注册一律 403，这是默认状态，不是故障。
 
 ### GitHub 提示 main 分支未保护
 

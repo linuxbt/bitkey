@@ -1652,6 +1652,18 @@ const zhTW: Record<string, string> = {
   "txt_backup_recovery_key_demo_unavailable": "示範模式下無法使用復原金鑰管理",
   "txt_delete_own_admin_account_warning": "刪除自己的管理員帳號將永久銷毀該帳號及全部資料，之後實例保持關閉、不能重新開放首管理員註冊。請輸入您的電子郵件確認。",
   "txt_type_your_email_to_confirm": "輸入您的電子郵件以確認",
+  "txt_offline_no_vault_snapshot": "離線解鎖成功，但此裝置上沒有可顯示的本機保險庫快照。連網後即可同步保險庫。",
+  "txt_reconnected_vault_online": "已恢復連網，保險庫工作階段已恢復並繼續同步。",
+  "txt_export_password_too_weak": "匯出密碼太弱：至少 12 個字元，混合字元類型（或使用更長的密碼片語），且不要包含常見詞或連續序列。",
+  "txt_export_password_strength_hint": "至少 12 個字元，混合字元類型或使用更長的密碼片語。此密碼保護整個匯出檔案。",
+  "txt_export_passwords_do_not_match": "兩次輸入的匯出密碼不一致，請重新輸入。",
+  "txt_confirm_file_password": "確認檔案密碼",
+  "txt_confirm_zip_password": "確認 ZIP 密碼",
+  "txt_export_plaintext_warning": "警告：此匯出未加密。任何拿到檔案的人都能讀出其中所有密碼。建議改用加密匯出。",
+  "txt_import_csv_header_mismatch": "此檔案與所選格式（{format}）不匹配。期望的欄如：{expected}。實際欄：{found}。請選擇與檔案一致的格式後重試。",
+  "txt_import_unsupported_sections_warning": "警告：不受支援的分區（{sections}）中有 {count} 個項目未匯入，請手動遷移。",
+  "txt_import_server_skipped_title": "被伺服器略過（{count}）：",
+  "txt_import_server_skipped_more": "……另有 {count} 個被略過的項目。",
 };
 
 export default zhTW;

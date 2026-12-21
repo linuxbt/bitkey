@@ -1605,6 +1605,18 @@ Object.assign(zhCN, {
   "txt_backup_recovery_key_demo_unavailable": "演示模式下不可用恢复密钥管理",
   "txt_delete_own_admin_account_warning": "删除自己的管理员账号将永久销毁该账号及全部数据，之后实例保持关闭、不能重新开放首管理员注册。请输入您的邮箱确认。",
   "txt_type_your_email_to_confirm": "输入您的邮箱以确认",
+  "txt_offline_no_vault_snapshot": "离线解锁成功，但此设备上没有可显示的本地保险库快照。联网后即可同步保险库。",
+  "txt_reconnected_vault_online": "已恢复联网，保险库会话已恢复并继续同步。",
+  "txt_export_password_too_weak": "导出密码太弱：至少 12 个字符，混合字符类型（或使用更长的密码短语），且不要包含常见词或连续序列。",
+  "txt_export_password_strength_hint": "至少 12 个字符，混合字符类型或使用更长的密码短语。此密码保护整个导出文件。",
+  "txt_export_passwords_do_not_match": "两次输入的导出密码不一致，请重新输入。",
+  "txt_confirm_file_password": "确认文件密码",
+  "txt_confirm_zip_password": "确认 ZIP 密码",
+  "txt_export_plaintext_warning": "警告：此导出未加密。任何拿到文件的人都能读出其中所有密码。建议改用加密导出。",
+  "txt_import_csv_header_mismatch": "此文件与所选格式（{format}）不匹配。期望的列如：{expected}。实际列：{found}。请选择与文件一致的格式后重试。",
+  "txt_import_unsupported_sections_warning": "警告：不受支持的分区（{sections}）中有 {count} 个条目未导入，请手动迁移。",
+  "txt_import_server_skipped_title": "被服务器跳过（{count}）：",
+  "txt_import_server_skipped_more": "……另有 {count} 个被跳过的条目。",
 });
 
 export default zhCN;

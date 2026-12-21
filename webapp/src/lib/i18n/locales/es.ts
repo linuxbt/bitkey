@@ -1575,6 +1575,18 @@ Object.assign(es, { "txt_password_security_show_all": "Mostrar todo", "txt_passw
   "txt_backup_recovery_key_required_body": "La copia remota permanece desactivada hasta registrar abajo una clave de recuperación híbrida activa. Sin ella, las copias no se podrían restaurar.",
   "txt_delete_own_admin_account_warning": "Eliminar tu propia cuenta de administrador destruye permanentemente esta cuenta y todos sus datos. La instancia permanecerá cerrada. Escribe tu correo para confirmar.",
   "txt_type_your_email_to_confirm": "Escribe tu correo para confirmar",
+  "txt_offline_no_vault_snapshot": "Desbloqueo sin conexión correcto, pero no hay una copia local de la bóveda en este dispositivo para mostrar. Conéctese a internet para sincronizar su bóveda.",
+  "txt_reconnected_vault_online": "Conexión restablecida. Su sesión de la bóveda se ha restaurado y la sincronización ha continuado.",
+  "txt_export_password_too_weak": "La contraseña de exportación es demasiado débil: use al menos 12 caracteres, mezclando tipos de caracteres (o una frase más larga), sin palabras comunes ni secuencias.",
+  "txt_export_password_strength_hint": "Al menos 12 caracteres, mezclando tipos de caracteres o una frase más larga. Esta contraseña protege todo el archivo de exportación.",
+  "txt_export_passwords_do_not_match": "Las contraseñas de exportación no coinciden. Introduzca la misma contraseña dos veces.",
+  "txt_confirm_file_password": "Confirmar contraseña del archivo",
+  "txt_confirm_zip_password": "Confirmar contraseña ZIP",
+  "txt_export_plaintext_warning": "Advertencia: esta exportación NO está cifrada. Cualquiera con el archivo puede leer todas las contraseñas que contiene. Prefiera una exportación cifrada.",
+  "txt_import_csv_header_mismatch": "Este archivo no coincide con el formato seleccionado ({format}). Columnas esperadas como: {expected}. Encontradas: {found}. Seleccione el formato que coincida con el archivo e inténtelo de nuevo.",
+  "txt_import_unsupported_sections_warning": "Advertencia: {count} elemento(s) en secciones no compatibles ({sections}) no se importaron. Mígrelos manualmente.",
+  "txt_import_server_skipped_title": "Omitidos por el servidor ({count}):",
+  "txt_import_server_skipped_more": "...y {count} elemento(s) omitido(s) más.",
 });
 
 export default es;

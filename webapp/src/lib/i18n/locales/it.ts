@@ -1575,6 +1575,18 @@ Object.assign(it, { "txt_password_security_show_all": "Mostra tutto", "txt_passw
   "txt_backup_recovery_key_required_body": "Il backup remoto resta disattivato finché sotto non viene registrata una chiave di recupero ibrida attiva. Senza di essa i backup non potrebbero essere ripristinati.",
   "txt_delete_own_admin_account_warning": "Eliminare il proprio account amministratore distrugge definitivamente questo account e tutti i suoi dati. L'istanza resterà chiusa. Inserisci la tua email per confermare.",
   "txt_type_your_email_to_confirm": "Inserisci la tua email per confermare",
+  "txt_offline_no_vault_snapshot": "Sblocco offline riuscito, ma su questo dispositivo non è presente un’istantanea locale della cassaforte da mostrare. Connettiti a internet per sincronizzare la cassaforte.",
+  "txt_reconnected_vault_online": "Di nuovo online. La sessione della cassaforte è stata ripristinata e la sincronizzazione è ripresa.",
+  "txt_export_password_too_weak": "Password di esportazione troppo debole: usa almeno 12 caratteri, mescolando i tipi di carattere (o una frase più lunga), senza parole comuni o sequenze.",
+  "txt_export_password_strength_hint": "Almeno 12 caratteri, tipi di carattere misti o una frase più lunga. Questa password protegge l’intero file di esportazione.",
+  "txt_export_passwords_do_not_match": "Le password di esportazione non coincidono. Inserisci la stessa password due volte.",
+  "txt_confirm_file_password": "Conferma password file",
+  "txt_confirm_zip_password": "Conferma password ZIP",
+  "txt_export_plaintext_warning": "Avviso: questa esportazione NON è cifrata. Chiunque abbia il file può leggere tutte le password contenute. Preferisci un’esportazione cifrata.",
+  "txt_import_csv_header_mismatch": "Questo file non corrisponde al formato selezionato ({format}). Colonne attese come: {expected}. Trovate: {found}. Seleziona il formato corrispondente al file e riprova.",
+  "txt_import_unsupported_sections_warning": "Avviso: {count} elemento/i in sezioni non supportate ({sections}) non sono stati importati. Migrali manualmente.",
+  "txt_import_server_skipped_title": "Saltati dal server ({count}):",
+  "txt_import_server_skipped_more": "...e altri {count} elemento/i saltato/i.",
 });
 
 export default it;

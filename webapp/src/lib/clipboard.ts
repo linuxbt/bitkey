@@ -1,5 +1,6 @@
 import { dispatchAppNotify } from '@/lib/app-notify';
 import { t } from '@/lib/i18n';
+import { getLockGeneration, isLockGenerationCurrent } from '@/lib/lock-generation';
 
 interface CopyTextOptions {
   successMessage?: string;
@@ -14,28 +15,155 @@ interface CopyTextOptions {
 
 export const CLIPBOARD_CLEAR_AFTER_MS = 60_000;
 
+// The last secret we put on the clipboard and have not yet confirmed
+// cleared. Kept so the clear can be retried when the first attempt is
+// denied (unfocused document, missing clipboard-read permission) and so
+// lock/logout/page-hide can clear it immediately instead of waiting for
+// the timer.
+let pendingSecret: string | null = null;
 let clearTimer: ReturnType<typeof setTimeout> | null = null;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let retryListenersArmed = false;
+
+function clipboardAvailable(): boolean {
+  return typeof navigator !== 'undefined' && !!navigator.clipboard;
+}
+
+function stopTimers(): void {
+  if (clearTimer) clearTimeout(clearTimer);
+  if (retryTimer) clearTimeout(retryTimer);
+  clearTimer = null;
+  retryTimer = null;
+}
+
+function disarmRetryListeners(): void {
+  if (!retryListenersArmed) return;
+  retryListenersArmed = false;
+  try {
+    window.removeEventListener('focus', onRetrySignal);
+    document.removeEventListener('visibilitychange', onRetrySignal);
+  } catch {
+    // Non-browser environment; timers still apply.
+  }
+}
+
+function onRetrySignal(): void {
+  try {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+  } catch {
+    // Fall through and attempt the clear anyway.
+  }
+  void attemptPendingClear();
+}
+
+// When the timed clear cannot read the clipboard (permission denied or
+// document unfocused), keep the pending secret and retry on the next
+// focus/visibility return — when readText is allowed again — plus a slow
+// timer retry. Giving up silently would leave the secret on the
+// clipboard indefinitely.
+function armRetry(): void {
+  if (!pendingSecret) return;
+  if (!retryListenersArmed) {
+    retryListenersArmed = true;
+    try {
+      window.addEventListener('focus', onRetrySignal);
+      document.addEventListener('visibilitychange', onRetrySignal);
+    } catch {
+      retryListenersArmed = false;
+    }
+  }
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    void attemptPendingClear();
+  }, 15_000);
+}
+
+function settlePending(): void {
+  pendingSecret = null;
+  stopTimers();
+  disarmRetryListeners();
+}
+
+/**
+ * Try to clear the pending secret. Only clears when the clipboard still
+ * holds exactly what we copied, so a later user copy is never clobbered;
+ * if the clipboard now holds something else the pending secret is gone
+ * and we stop tracking it. Returns false when the clipboard could not be
+ * read, in which case the clear stays pending and is retried.
+ */
+async function attemptPendingClear(): Promise<boolean> {
+  const text = pendingSecret;
+  if (!text) return true;
+  if (!clipboardAvailable()) {
+    armRetry();
+    return false;
+  }
+  try {
+    const current = await navigator.clipboard.readText();
+    if (pendingSecret !== text) return true; // A newer copy superseded it.
+    if (current === text) await navigator.clipboard.writeText('');
+    settlePending();
+    return true;
+  } catch {
+    if (pendingSecret === text) armRetry();
+    return false;
+  }
+}
+
+/**
+ * Clear a copied secret right now (vault lock, logout, page hide).
+ * Unlike the timed clear this overwrites unconditionally when a secret
+ * is still pending: at lock time the user expects the secret gone, and
+ * readText may be unavailable exactly when the page is going away. The
+ * only thing it can clobber is a copy made within the clear window
+ * after the secret, which is the safer side of the trade-off.
+ */
+export async function clearCopiedClipboardNow(): Promise<void> {
+  const text = pendingSecret;
+  if (!text) return;
+  settlePending();
+  if (!clipboardAvailable()) return;
+  try {
+    await navigator.clipboard.writeText('');
+  } catch {
+    // Best effort: the page may already be unloading. Re-arm as pending
+    // so a later focus (bfcache restore) retries the checked clear.
+    if (!pendingSecret) {
+      pendingSecret = text;
+      armRetry();
+    }
+  }
+}
+
+let pageHideListenerArmed = false;
+function armPageHideClear(): void {
+  if (pageHideListenerArmed || typeof window === 'undefined') return;
+  pageHideListenerArmed = true;
+  // Closing/hiding the page must not leave the copied secret behind for
+  // the next user of the machine. pagehide is the last reliable hook;
+  // beforeunload covers older engines.
+  window.addEventListener('pagehide', () => void clearCopiedClipboardNow());
+  window.addEventListener('beforeunload', () => void clearCopiedClipboardNow());
+}
 
 /**
  * Schedule clearing a copied secret from the clipboard. Only clears when
  * the clipboard still holds exactly what we copied, so a later user copy
- * is never clobbered. readText may be denied (permissions/focus); in that
- * case we leave the clipboard alone rather than guessing.
+ * is never clobbered. If the clipboard cannot be read when the timer
+ * fires, the clear stays pending and retries on focus/visibility return
+ * instead of being abandoned.
  */
 export function scheduleClipboardClear(text: string, clearAfterMs: number = CLIPBOARD_CLEAR_AFTER_MS): void {
-  if (clearTimer) clearTimeout(clearTimer);
-  clearTimer = null;
-  if (!text || clearAfterMs <= 0 || typeof navigator === 'undefined' || !navigator.clipboard) return;
+  stopTimers();
+  disarmRetryListeners();
+  pendingSecret = null;
+  if (!text || clearAfterMs <= 0 || !clipboardAvailable()) return;
+  pendingSecret = text;
+  armPageHideClear();
   clearTimer = setTimeout(() => {
     clearTimer = null;
-    void (async () => {
-      try {
-        const current = await navigator.clipboard.readText();
-        if (current === text) await navigator.clipboard.writeText('');
-      } catch {
-        // Clipboard read denied; do not clear blindly.
-      }
-    })();
+    void attemptPendingClear();
   }, clearAfterMs);
 }
 
@@ -48,14 +176,12 @@ export async function copyTextToClipboard(value: string, options: CopyTextOption
     return false;
   }
 
+  // Lock-generation gate: a copy that resolves after the vault was
+  // locked/logged out must not land its secret on the clipboard behind
+  // the lock screen (the lock-time clear already ran by then).
+  const generation = getLockGeneration();
   try {
     await navigator.clipboard.writeText(text);
-    scheduleClipboardClear(text, options.clearAfterMs ?? CLIPBOARD_CLEAR_AFTER_MS);
-    options.onSuccess?.();
-    if (options.notify !== false) {
-      dispatchAppNotify('success', options.successMessage || t('txt_copied'));
-    }
-    return true;
   } catch {
     options.onError?.();
     if (options.notify !== false) {
@@ -63,4 +189,17 @@ export async function copyTextToClipboard(value: string, options: CopyTextOption
     }
     return false;
   }
+  if (!isLockGenerationCurrent(generation)) {
+    // We just wrote it, so clear it again right away rather than
+    // reporting a successful copy of a secret into a locked vault.
+    pendingSecret = text;
+    await clearCopiedClipboardNow();
+    return false;
+  }
+  scheduleClipboardClear(text, options.clearAfterMs ?? CLIPBOARD_CLEAR_AFTER_MS);
+  options.onSuccess?.();
+  if (options.notify !== false) {
+    dispatchAppNotify('success', options.successMessage || t('txt_copied'));
+  }
+  return true;
 }

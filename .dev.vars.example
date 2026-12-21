@@ -1,0 +1,35 @@
+# Local development secrets for `npm run dev` / `npm run dev:kv`.
+#
+# Copy this file to `.dev.vars` (gitignored) and replace every value
+# with a locally generated throwaway one (the shipped dummies only make
+# a first local boot possible; they are public and protect nothing):
+#   PowerShell: Copy-Item .dev.vars.example .dev.vars
+#   POSIX:      cp .dev.vars.example .dev.vars
+#
+# NEVER copy production values into .dev.vars, and never commit .dev.vars.
+# Production uses Cloudflare Secrets (Settings > Variables and Secrets);
+# this file is only read by `wrangler dev` on your own machine.
+
+# Strong random string, at least 32 characters (local-only value).
+JWT_SECRET=replace-with-a-local-random-string-at-least-32-chars
+
+# Independent random 32-byte value in standard Base64 (44 chars, ends "=").
+# Encrypts stored 2FA secrets/recovery codes in the local database.
+ACCOUNT_ENCRYPTION_KEY=TE9DQUwtREVWLU9OTFktYWNjb3VudC1rZXktMDAwMDA=
+
+# Third independent 32-byte standard-Base64 value. Required before saving
+# WebDAV/S3 backup destination settings locally.
+BACKUP_SETTINGS_ENCRYPTION_KEY=TE9DQUwtREVWLU9OTFktYmFja3VwLWtleS0wMDAwMDA=
+
+# One-time first-administrator setup key you choose yourself. Paste it into
+# the registration form on first local sign-up; delete the line afterwards.
+ADMIN_SETUP_KEY=replace-with-a-local-one-time-setup-key
+
+# Web-vault passkeys on localhost (exact origin, no trailing slash).
+# Matches the default dev address (https via --local-protocol https);
+# adjust if you pass --port.
+WEBAUTHN_ALLOWED_ORIGINS=https://localhost:8787
+
+# Only for testing remote (WebDAV/S3) backups locally: comma-separated
+# exact trusted hostnames. Leave commented out otherwise.
+# BACKUP_ALLOWED_HOSTS=backup.example.com

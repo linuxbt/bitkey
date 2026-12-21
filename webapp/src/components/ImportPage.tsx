@@ -24,6 +24,7 @@ import {
 import { base64ToBytes, decryptLegacyStr, decryptStr, parseLegacyBw } from '@/lib/crypto';
 import { parseNodeWardenAttachmentArray } from '@/lib/import-attachments';
 import { t } from '@/lib/i18n';
+import { validateExportPasswordStrength } from '@/lib/password-security';
 import type { Folder } from '@/lib/types';
 
 configureZipJs({ useWebWorkers: false });
@@ -69,6 +70,11 @@ export interface ImportResultSummary {
   // cannot carry; warned in the summary so they are not silently lost.
   droppedPasskeyCount: number;
   droppedHistoryCount: number;
+  // Items the server skipped, with its per-item reason.
+  serverSkippedItems: Array<{ index: number; reason: string }>;
+  // Source sections the importer does not support (count + section names).
+  unsupportedSectionCount: number;
+  unsupportedSections: string[];
 }
 
 interface BitwardenPasswordProtectedInput extends BitwardenJsonInput {
@@ -423,7 +429,9 @@ export async function readBitwardenZipPayload(
 // import of nothing.
 function assertImportPayloadNotEmpty(payload: CiphersImportPayload): void {
   if (!payload.ciphers.length) {
-    throw new Error(t('txt_import_no_items_found', { count: String(payload.skippedCount || 0) }));
+    throw new Error(t('txt_import_no_items_found', {
+      count: String((payload.skippedCount || 0) + (payload.unsupportedSectionCount || 0)),
+    }));
   }
 }
 
@@ -441,10 +449,15 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
   const [isZipPasswordSubmitting, setIsZipPasswordSubmitting] = useState(false);
   const [folderMode, setFolderMode] = useState<'original' | 'none' | 'target'>('original');
   const [targetFolderId, setTargetFolderId] = useState('');
-  const [exportFormat, setExportFormat] = useState<ExportFormatId>('bitwarden_json');
-  const [encryptedJsonMode, setEncryptedJsonMode] = useState<EncryptedJsonMode>('account');
+  // Default to an encrypted, password-protected export: a plaintext
+  // default made the easiest path the one that writes every secret to
+  // disk unprotected. Plaintext formats remain selectable explicitly.
+  const [exportFormat, setExportFormat] = useState<ExportFormatId>('bitwarden_encrypted_json');
+  const [encryptedJsonMode, setEncryptedJsonMode] = useState<EncryptedJsonMode>('password');
   const [exportPassword, setExportPassword] = useState('');
+  const [exportPasswordConfirm, setExportPasswordConfirm] = useState('');
   const [zipPassword, setZipPassword] = useState('');
+  const [zipPasswordConfirm, setZipPasswordConfirm] = useState('');
   const [isExporting, setIsExporting] = useState(false);
   const [exportAuthDialogOpen, setExportAuthDialogOpen] = useState(false);
   const [exportAuthPassword, setExportAuthPassword] = useState('');
@@ -732,6 +745,29 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       onNotify('error', t('txt_encrypted_zip_password_required'));
       return false;
     }
+    // Strength floor + confirmation: a typo'd or weak file/ZIP password
+    // either locks the user out of their only backup or leaves the
+    // whole vault open to offline guessing.
+    if (exportNeedsFilePassword) {
+      if (validateExportPasswordStrength(filePassword)) {
+        onNotify('error', t('txt_export_password_too_weak'));
+        return false;
+      }
+      if (filePassword !== exportPasswordConfirm) {
+        onNotify('error', t('txt_export_passwords_do_not_match'));
+        return false;
+      }
+    }
+    if (zipPass) {
+      if (validateExportPasswordStrength(zipPass)) {
+        onNotify('error', t('txt_export_password_too_weak'));
+        return false;
+      }
+      if (zipPass !== zipPasswordConfirm) {
+        onNotify('error', t('txt_export_passwords_do_not_match'));
+        return false;
+      }
+    }
 
     setIsExporting(true);
     try {
@@ -743,6 +779,10 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         masterPassword,
       });
       onNotify('success', t('txt_export_completed'));
+      setExportPassword('');
+      setExportPasswordConfirm('');
+      setZipPassword('');
+      setZipPasswordConfirm('');
       return true;
     } catch (error) {
       const message = error instanceof Error ? error.message : t('txt_export_failed');
@@ -768,9 +808,35 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
   }
 
   function handleExport() {
+    if (exportNeedsFilePassword && validateExportPasswordStrength(exportPassword)) {
+      onNotify('error', exportPassword ? t('txt_export_password_too_weak') : t('txt_import_file_password_required'));
+      return;
+    }
+    if (exportNeedsFilePassword && exportPassword !== exportPasswordConfirm) {
+      onNotify('error', t('txt_export_passwords_do_not_match'));
+      return;
+    }
+    if (exportFormat === 'bitwarden_encrypted_json_zip' && !zipPassword) {
+      onNotify('error', t('txt_encrypted_zip_password_required'));
+      return;
+    }
+    if (zipPassword && validateExportPasswordStrength(zipPassword)) {
+      onNotify('error', t('txt_export_password_too_weak'));
+      return;
+    }
+    if (zipPassword && zipPassword !== zipPasswordConfirm) {
+      onNotify('error', t('txt_export_passwords_do_not_match'));
+      return;
+    }
     setExportAuthPassword('');
     setExportAuthDialogOpen(true);
   }
+
+  const exportIsPlaintext =
+    exportFormat === 'bitwarden_json' ||
+    exportFormat === 'bitwarden_csv' ||
+    exportFormat === 'nodewarden_json' ||
+    (exportFormat === 'bitwarden_json_zip' && !zipPassword);
 
   return (
     <div className="import-export-page">
@@ -899,8 +965,22 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
               <input
                 className="input"
                 type="password"
+                autoComplete="new-password"
                 value={exportPassword}
                 onInput={(e) => setExportPassword((e.currentTarget as HTMLInputElement).value)}
+              />
+              <small className="field-help">{t('txt_export_password_strength_hint')}</small>
+            </label>
+          )}
+          {exportNeedsFilePassword && (
+            <label className="field field-span-2">
+              <span>{t('txt_confirm_file_password')}</span>
+              <input
+                className="input"
+                type="password"
+                autoComplete="new-password"
+                value={exportPasswordConfirm}
+                onInput={(e) => setExportPasswordConfirm((e.currentTarget as HTMLInputElement).value)}
               />
             </label>
           )}
@@ -917,7 +997,25 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
               {exportFormat === 'bitwarden_encrypted_json_zip' && (
                 <small className="field-help">{t('txt_encrypted_zip_attachments_warning')}</small>
               )}
+              {!!zipPassword && (
+                <small className="field-help">{t('txt_export_password_strength_hint')}</small>
+              )}
             </label>
+          )}
+          {exportIsZip && !!zipPassword && (
+            <label className="field field-span-2">
+              <span>{t('txt_confirm_zip_password')}</span>
+              <input
+                className="input"
+                type="password"
+                autoComplete="new-password"
+                value={zipPasswordConfirm}
+                onInput={(e) => setZipPasswordConfirm((e.currentTarget as HTMLInputElement).value)}
+              />
+            </label>
+          )}
+          {exportIsPlaintext && (
+            <p className="backup-inline-note field-span-2" role="alert">{t('txt_export_plaintext_warning')}</p>
           )}
         </div>
 
@@ -949,6 +1047,9 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         <p className="backup-inline-note" role="note">{t('txt_export_sends_trash_warning')}</p>
         {exportFormat === 'bitwarden_csv' && (
           <p className="backup-inline-note">{t('txt_csv_formula_warning')}</p>
+        )}
+        {exportIsPlaintext && (
+          <p className="backup-inline-note" role="alert">{t('txt_export_plaintext_warning')}</p>
         )}
         <label className="field">
           <span>{t('txt_master_password')}</span>
@@ -1025,7 +1126,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             setImportSummary(null);
           }}
         >
-          <section className="dialog-card import-summary-dialog" role="dialog" aria-modal="true" aria-label={importSummary.skippedCount > 0 || importSummary.droppedAttachmentCount > 0 || importSummary.droppedPasskeyCount > 0 || importSummary.droppedHistoryCount > 0 ? t('txt_import_completed_with_warnings') : t('txt_import_success')}>
+          <section className="dialog-card import-summary-dialog" role="dialog" aria-modal="true" aria-label={importSummary.skippedCount > 0 || importSummary.droppedAttachmentCount > 0 || importSummary.droppedPasskeyCount > 0 || importSummary.droppedHistoryCount > 0 || importSummary.unsupportedSectionCount > 0 || importSummary.serverSkippedItems.length > 0 ? t('txt_import_completed_with_warnings') : t('txt_import_success')}>
             <button
               type="button"
               className="import-summary-close"
@@ -1034,7 +1135,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             >
               X
             </button>
-            <h3 className="dialog-title">{importSummary.skippedCount > 0 || importSummary.droppedAttachmentCount > 0 || importSummary.droppedPasskeyCount > 0 || importSummary.droppedHistoryCount > 0 ? t('txt_import_completed_with_warnings') : t('txt_import_success')}</h3>
+            <h3 className="dialog-title">{importSummary.skippedCount > 0 || importSummary.droppedAttachmentCount > 0 || importSummary.droppedPasskeyCount > 0 || importSummary.droppedHistoryCount > 0 || importSummary.unsupportedSectionCount > 0 || importSummary.serverSkippedItems.length > 0 ? t('txt_import_completed_with_warnings') : t('txt_import_success')}</h3>
             <div className="dialog-message">{t('txt_import_success_number_of_items', { count: importSummary.totalItems })}</div>
             {importSummary.skippedCount > 0 && (
               <div className="dialog-message import-summary-warning" role="alert">
@@ -1054,6 +1155,34 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             {importSummary.droppedHistoryCount > 0 && (
               <div className="dialog-message import-summary-warning" role="alert">
                 {t('txt_import_dropped_history_warning', { count: String(importSummary.droppedHistoryCount) })}
+              </div>
+            )}
+            {importSummary.unsupportedSectionCount > 0 && (
+              <div className="dialog-message import-summary-warning" role="alert">
+                {t('txt_import_unsupported_sections_warning', {
+                  count: String(importSummary.unsupportedSectionCount),
+                  sections: importSummary.unsupportedSections.join(', '),
+                })}
+              </div>
+            )}
+            {importSummary.serverSkippedItems.length > 0 && (
+              <div className="import-summary-failed-list">
+                <div className="import-summary-failed-title">
+                  {t('txt_import_server_skipped_title', { count: String(importSummary.serverSkippedItems.length) })}
+                </div>
+                <ul>
+                  {importSummary.serverSkippedItems.slice(0, 50).map((row) => (
+                    <li key={row.index}>
+                      <strong>{`#${row.index + 1}`}</strong>
+                      {row.reason ? `: ${row.reason}` : ''}
+                    </li>
+                  ))}
+                </ul>
+                {importSummary.serverSkippedItems.length > 50 && (
+                  <div className="dialog-message">
+                    {t('txt_import_server_skipped_more', { count: String(importSummary.serverSkippedItems.length - 50) })}
+                  </div>
+                )}
               </div>
             )}
             {importSummary.attachmentCount > 0 && (

@@ -19,6 +19,7 @@ import {
   getProfile,
   loadProfileSnapshot,
   saveProfileSnapshot,
+  refreshAccessToken,
   revokeCurrentSession,
   getTwoFactorProviderStatus,
   saveSession,
@@ -63,6 +64,8 @@ import { APP_NOTIFY_EVENT, type AppNotifyDetail } from '@/lib/app-notify';
 import { dispatchBackupProgress, type BackupProgressDetail } from '@/lib/backup-restore-progress';
 import { clearOfflineUnlockRecord } from '@/lib/offline-auth';
 import { broadcastLockSync, subscribeLockSync, type LockSyncAction } from '@/lib/lock-sync';
+import { clearCopiedClipboardNow } from '@/lib/clipboard';
+import { browserReportsOffline, setCurrentNetworkStatus } from '@/lib/network-status';
 import { bumpLockGeneration, getLockGeneration, isLockGenerationCurrent } from '@/lib/lock-generation';
 import { clearPasswordSecurityCache } from '@/lib/password-security-cache';
 import { validateMasterPasswordBreached, validateMasterPasswordStrength } from '@/lib/password-security';
@@ -160,6 +163,10 @@ type SessionTimeoutAction = 'lock' | 'logout';
 
 const LOCK_TIMEOUT_STORAGE_KEY = 'nodewarden.lock.timeout-minutes.v1';
 const SESSION_TIMEOUT_ACTION_STORAGE_KEY = 'nodewarden.session.timeout-action.v1';
+// Last user activity in ANY tab, shared so an idle background tab does
+// not auto-lock (and broadcast the lock to) a tab the user is actively
+// using. Carries only a timestamp, throttled writes.
+const LAST_ACTIVITY_STORAGE_KEY = 'nodewarden.lock.last-activity.v1';
 const LOCK_TIMEOUT_VALUES = new Set<LockTimeoutMinutes>([0, 1, 5, 15, 30]);
 function readThemePreference(): ThemePreference {
   if (typeof window === 'undefined') return 'system';
@@ -260,6 +267,9 @@ export default function App() {
   const [demoAuthorizedDevices, setDemoAuthorizedDevices] = useState<AuthorizedDevice[]>(() => DEMO_AUTHORIZED_DEVICES.map((device) => ({ ...device })));
   const [demoBackupSettings, setDemoBackupSettings] = useState<AdminBackupSettings>(() => createDemoBackupSettings());
   const [cachedVaultCore, setCachedVaultCore] = useState<VaultCoreSnapshot | null>(null);
+  // Which vaultCacheKey the IndexedDB snapshot load has completed for,
+  // so 'no snapshot' is distinguishable from 'snapshot still loading'.
+  const [cachedVaultCoreLoadedKey, setCachedVaultCoreLoadedKey] = useState('');
   const [vaultInitialDecryptDone, setVaultInitialDecryptDone] = useState(false);
   const [vaultDecryptError, setVaultDecryptError] = useState('');
   const [sendsDecryptDone, setSendsDecryptDone] = useState(false);
@@ -283,6 +293,8 @@ export default function App() {
   const forcedLogoutRef = useRef<() => void>(() => {});
   const lockedSessionRetryAttemptRef = useRef(0);
   const silentRefreshVaultRef = useRef<() => Promise<void>>(async () => {});
+  const offlineHealInFlightRef = useRef(false);
+  const vaultCoreQueryErrorRef = useRef(false);
   const refreshAuthorizedDevicesRef = useRef<() => Promise<void>>(async () => {});
   const uriChecksumRepairAttemptRef = useRef<string>('');
   const pendingVaultCoreQueryRefreshRef = useRef<Promise<{ data?: VaultCoreSnapshot } | unknown> | null>(null);
@@ -410,6 +422,25 @@ export default function App() {
     if (typeof window === 'undefined') return;
     window.localStorage.setItem(SESSION_TIMEOUT_ACTION_STORAGE_KEY, sessionTimeoutAction);
   }, [sessionTimeoutAction]);
+
+  // Lock settings changed in another tab apply here too: without this a
+  // tab kept its stale timeout (and auto-locked on the old schedule)
+  // until reload. The write effects above re-store the same value,
+  // which is a no-op for the originating tab.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === LOCK_TIMEOUT_STORAGE_KEY) {
+        const next = readLockTimeoutMinutes();
+        setLockTimeoutMinutesState((prev) => (prev === next ? prev : next));
+      } else if (event.key === SESSION_TIMEOUT_ACTION_STORAGE_KEY) {
+        const next = readSessionTimeoutAction();
+        setSessionTimeoutActionState((prev) => (prev === next ? prev : next));
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
 
   function handleToggleTheme() {
     setThemePreference((prev) => {
@@ -1049,6 +1080,8 @@ export default function App() {
     const currentSession = sessionRef.current;
     if (!currentSession) return;
     bumpLockGeneration();
+    // A copied secret must not outlive the lock on the clipboard.
+    void clearCopiedClipboardNow();
     const nextSession = { ...currentSession };
     delete nextSession.symEncKey;
     delete nextSession.symMacKey;
@@ -1087,6 +1120,7 @@ export default function App() {
 
   function logoutNow(options: { broadcast?: boolean; revoke?: boolean } = {}) {
     bumpLockGeneration();
+    void clearCopiedClipboardNow();
     clearAuthFormState();
     if (!IS_DEMO_MODE && options.revoke !== false) {
       void revokeCurrentSession(sessionRef.current);
@@ -1168,7 +1202,34 @@ export default function App() {
 
     let timerId: number | null = null;
     let lastActivityAt = Date.now();
+    let lastSharedWriteAt = 0;
     const timeoutMs = lockTimeoutMinutes * 60 * 1000;
+
+    // Activity is shared across tabs: this tab may be idle in the
+    // background while the user is actively using the vault in another
+    // tab. Auto-locking from here would broadcast a lock to that active
+    // tab and kill the session mid-use, so the deadline is always
+    // computed from the newest activity in any tab.
+    const readSharedActivityAt = (): number => {
+      try {
+        const value = Number(window.localStorage.getItem(LAST_ACTIVITY_STORAGE_KEY));
+        if (!Number.isFinite(value) || value <= 0) return 0;
+        // Clamp clock skew / tampered future values to now.
+        return Math.min(value, Date.now());
+      } catch {
+        return 0;
+      }
+    };
+    const writeSharedActivityAt = (now: number) => {
+      if (now - lastSharedWriteAt < 5000) return;
+      lastSharedWriteAt = now;
+      try {
+        window.localStorage.setItem(LAST_ACTIVITY_STORAGE_KEY, String(now));
+      } catch {
+        // Storage unavailable: this tab still locks on its own activity.
+      }
+    };
+    const newestActivityAt = (): number => Math.max(lastActivityAt, readSharedActivityAt());
 
     const clearTimer = () => {
       if (timerId !== null) {
@@ -1188,6 +1249,14 @@ export default function App() {
     const scheduleTimeout = (delayMs: number = timeoutMs) => {
       clearTimer();
       timerId = window.setTimeout(() => {
+        timerId = null;
+        // Another tab may have been active after this timer was armed;
+        // only lock when every tab has been idle for the full timeout.
+        const elapsedMs = Date.now() - newestActivityAt();
+        if (elapsedMs < timeoutMs) {
+          scheduleTimeout(timeoutMs - elapsedMs);
+          return;
+        }
         runTimeoutAction();
       }, delayMs);
     };
@@ -1195,13 +1264,16 @@ export default function App() {
       const now = Date.now();
       if (now - lastActivityAt < 1000) return;
       lastActivityAt = now;
+      writeSharedActivityAt(now);
       scheduleTimeout();
     };
     // Returning to the tab/window is not activity: background timers are
-    // throttled or suspended, so first check how long the user was away.
-    // Past the timeout, lock/log out immediately instead of granting a
-    // fresh full timeout; otherwise keep only the remaining time.
+    // throttled or suspended, so first check how long the user was away
+    // (in every tab). Past the timeout, lock/log out immediately instead
+    // of granting a fresh full timeout; otherwise keep only the
+    // remaining time.
     const handleReturn = () => {
+      const lastActivityAt = newestActivityAt();
       const elapsedMs = Date.now() - lastActivityAt;
       if (elapsedMs >= timeoutMs) {
         clearTimer();
@@ -1213,13 +1285,24 @@ export default function App() {
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') handleReturn();
     };
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== LAST_ACTIVITY_STORAGE_KEY) return;
+      const sharedAt = readSharedActivityAt();
+      if (sharedAt > lastActivityAt) {
+        lastActivityAt = sharedAt;
+        scheduleTimeout(Math.max(0, timeoutMs - (Date.now() - sharedAt)));
+      }
+    };
 
+    // Entering the unlocked app in this tab is itself activity.
+    writeSharedActivityAt(lastActivityAt);
     scheduleTimeout();
     window.addEventListener('pointerdown', markActivity, { passive: true });
     window.addEventListener('keydown', markActivity);
     window.addEventListener('scroll', markActivity, { passive: true });
     window.addEventListener('touchstart', markActivity, { passive: true });
     window.addEventListener('focus', handleReturn);
+    window.addEventListener('storage', handleStorage);
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
@@ -1229,6 +1312,7 @@ export default function App() {
       window.removeEventListener('scroll', markActivity);
       window.removeEventListener('touchstart', markActivity);
       window.removeEventListener('focus', handleReturn);
+      window.removeEventListener('storage', handleStorage);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [phase, lockTimeoutMinutes, sessionTimeoutAction]);
@@ -1299,12 +1383,19 @@ export default function App() {
     let cancelled = false;
     if (phase !== 'app' || !session?.symEncKey || !session?.symMacKey || !vaultCacheKey) {
       setCachedVaultCore(null);
+      setCachedVaultCoreLoadedKey('');
       return;
     }
     void (async () => {
-      const snapshot = await getCachedVaultCoreSnapshot(vaultCacheKey);
+      let snapshot: VaultCoreSnapshot | null = null;
+      try {
+        snapshot = await getCachedVaultCoreSnapshot(vaultCacheKey);
+      } catch {
+        snapshot = null;
+      }
       if (!cancelled) {
         setCachedVaultCore(snapshot);
+        setCachedVaultCoreLoadedKey(vaultCacheKey);
       }
     })();
     return () => {
@@ -1332,6 +1423,21 @@ export default function App() {
     staleTime: 30_000,
   });
   const encryptedVaultCore = vaultCoreQuery.data || cachedVaultCore;
+  vaultCoreQueryErrorRef.current = vaultCoreQuery.isError;
+
+  // Offline unlock with no local snapshot (never synced on this device,
+  // snapshot expired, or IndexedDB cleared): there is nothing to decrypt
+  // and no access token to fetch with, so finish loading with an
+  // explicit error instead of spinning forever. Reconnecting heals the
+  // session (below), after which the sync query loads the vault.
+  useEffect(() => {
+    if (IS_DEMO_MODE) return;
+    if (phase !== 'app' || session?.accessToken) return;
+    if (!session?.symEncKey || !session?.symMacKey || !vaultCacheKey) return;
+    if (cachedVaultCoreLoadedKey !== vaultCacheKey || cachedVaultCore || vaultCoreQuery.data) return;
+    setVaultDecryptError(t('txt_offline_no_vault_snapshot'));
+    setVaultInitialDecryptDone(true);
+  }, [phase, session?.accessToken, session?.symEncKey, session?.symMacKey, vaultCacheKey, cachedVaultCoreLoadedKey, cachedVaultCore, vaultCoreQuery.data]);
   const encryptedFolders = encryptedVaultCore?.folders;
   const encryptedCiphers = encryptedVaultCore?.ciphers;
   const encryptedSendsFromSync = __BITKEY_ENABLE_SEND__ ? encryptedVaultCore?.sends : undefined;
@@ -1601,6 +1707,103 @@ export default function App() {
   }
 
   silentRefreshVaultRef.current = refreshVaultSilently;
+
+  // Reconnect self-healing. Two stuck states recover here without a
+  // manual lock/unlock cycle:
+  // 1. Offline-unlocked session (vault keys, no access token): when the
+  //    network returns, refresh the access token from the web-session
+  //    cookie / refresh token. That re-enables the sync query and
+  //    writes. A permanent refresh failure (session revoked/expired)
+  //    leaves the read-only offline vault alone — no forced logout.
+  // 2. Online session whose initial sync failed (e.g. loaded while
+  //    offline with no snapshot): refetch on reconnect. The
+  //    notification socket's online handler only exists after the first
+  //    decrypt, so it cannot cover this state.
+  useEffect(() => {
+    if (IS_DEMO_MODE || phase !== 'app') return;
+    let disposed = false;
+    let retryTimer: number | null = null;
+    let retryDelayMs = 5_000;
+
+    const clearRetry = () => {
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+    const scheduleRetry = () => {
+      if (disposed || browserReportsOffline()) return;
+      clearRetry();
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        void heal();
+      }, retryDelayMs);
+      retryDelayMs = Math.min(60_000, retryDelayMs * 2);
+    };
+
+    const heal = async (): Promise<void> => {
+      if (disposed || browserReportsOffline()) return;
+      const current = sessionRef.current;
+      if (!current?.symEncKey || !current?.symMacKey) return;
+      if (current.accessToken) {
+        if (vaultCoreQueryErrorRef.current) {
+          void silentRefreshVaultRef.current();
+        }
+        return;
+      }
+      if (current.authMode !== 'web-cookie' && !current.refreshToken) return;
+      if (offlineHealInFlightRef.current) return;
+      offlineHealInFlightRef.current = true;
+      const generation = getLockGeneration();
+      try {
+        const result = await refreshAccessToken(current);
+        if (disposed || !isLockGenerationCurrent(generation)) return;
+        const latest = sessionRef.current;
+        // Locked, logged out, switched account or already healed while
+        // the refresh was in flight: the result must not resurrect or
+        // overwrite that newer session state.
+        if (!latest || latest.accessToken || latest.email !== current.email ||
+            latest.symEncKey !== current.symEncKey || latest.symMacKey !== current.symMacKey) return;
+        if (!result.ok) {
+          if (result.transient) scheduleRetry();
+          return;
+        }
+        retryDelayMs = 5_000;
+        setCurrentNetworkStatus('online');
+        setSession({
+          ...latest,
+          accessToken: result.token.access_token,
+          refreshToken: result.token.refresh_token || latest.refreshToken,
+          authMode: result.token.web_session ? 'web-cookie' : (latest.authMode || 'token'),
+        });
+        pushToast('success', t('txt_reconnected_vault_online'));
+      } catch {
+        scheduleRetry();
+      } finally {
+        offlineHealInFlightRef.current = false;
+      }
+    };
+
+    const handleOnline = () => {
+      retryDelayMs = 5_000;
+      void heal();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') void heal();
+    };
+    window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibility);
+    // The network may already be back (online event fired while locked,
+    // or the unlock probe failed transiently): try once on entering the
+    // offline-unlocked app instead of waiting for the next event.
+    if (!sessionRef.current?.accessToken) void heal();
+    return () => {
+      disposed = true;
+      clearRetry();
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [phase, session?.accessToken, session?.email]);
 
   function normalizeVaultCoreSnapshot(snapshot?: Partial<VaultCoreSnapshot> | null): VaultCoreSnapshot {
     return {

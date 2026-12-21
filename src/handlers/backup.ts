@@ -128,11 +128,12 @@ async function requireBackupRepairVerification(
   actorUser: User,
   body: { masterPasswordHash?: string; userVerificationToken?: string } & Record<string, unknown>,
   env: Env,
-  stepUpResult?: TwoFactorStepUpResult
+  stepUpResult?: TwoFactorStepUpResult,
+  options: { stepUp?: boolean } = {}
 ): Promise<Response | null> {
   const masterPasswordHash = String(body.masterPasswordHash || '').trim();
   if (masterPasswordHash) {
-    return requireBackupUserVerification(actorUser, masterPasswordHash, env, body, { stepUpResult });
+    return requireBackupUserVerification(actorUser, masterPasswordHash, env, body, { stepUpResult, stepUp: options.stepUp });
   }
 
   const userVerificationToken = String(body.userVerificationToken || '').trim();
@@ -143,7 +144,7 @@ async function requireBackupRepairVerification(
   if (!valid) {
     return errorResponse('Invalid user verification token', 400);
   }
-  return requireStepUpProof(actorUser, env, body, stepUpResult);
+  return options.stepUp === false ? null : requireStepUpProof(actorUser, env, body, stepUpResult);
 }
 
 async function writeAuditLog(
@@ -407,6 +408,7 @@ export async function executeConfiguredBackup(
   pruneFailedFileCount: number;
   pruneFailedAttachmentBlobCount: number;
   pruneError: string | null;
+  sizeWarnings?: string[];
 }> {
   const maxArchiveUploadAttempts = 3;
   const touchLease = async () => {
@@ -584,6 +586,10 @@ export async function executeConfiguredBackup(
           archiveAttachmentRefs: indexPersisted && remoteAttachmentIndex
             ? remoteAttachmentIndex.archives
             : undefined,
+          registeredArchiveNames: new Set([
+            ...(remoteAttachmentIndex ? remoteAttachmentIndex.archives.keys() : []),
+            archive.fileName,
+          ]),
           // The orphan-blob scan walks one remote directory per cipher;
           // renew the runner lease between its batches.
           keepAlive: touchLease,
@@ -638,6 +644,7 @@ export async function executeConfiguredBackup(
       pruneFailedFileCount,
       pruneFailedAttachmentBlobCount,
       pruneError: pruneErrorMessage,
+      sizeWarnings: archive.manifest.sizeWarnings || [],
       ...(auditMetadata || {}),
     });
 
@@ -661,6 +668,7 @@ export async function executeConfiguredBackup(
       pruneFailedFileCount,
       pruneFailedAttachmentBlobCount,
       pruneError: pruneErrorMessage,
+      sizeWarnings: archive.manifest.sizeWarnings || [],
     };
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : 'Backup upload failed';
@@ -1851,14 +1859,26 @@ export async function handleRegisterBackupPublicKey(request: Request, env: Env, 
     return errorResponse('Backup public key payload is invalid', 400);
   }
 
-  const stepUpResult: TwoFactorStepUpResult = {};
-  const verificationError = await requireBackupRepairVerification(actorUser, body || {}, env, stepUpResult);
-  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
-
   const publicKeyJson = String(body?.publicKeyJson || '').trim();
-  if (!publicKeyJson) {
-    return attachRotatedRecoveryCode(errorResponse('publicKeyJson is required', 400), stepUpResult);
+  if (!publicKeyJson) return errorResponse('publicKeyJson is required', 400);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const identityError = await requireBackupRepairVerification(actorUser, body || {}, env, stepUpResult, { stepUp: false });
+  if (identityError) return attachRotatedRecoveryCode(identityError, stepUpResult);
+  // Eligibility precheck after identity, BEFORE step-up/PoP, so a doomed
+  // registration (active key already exists) burns neither. Parse errors
+  // are deferred until after step-up (key payload is not parsed for
+  // unauthenticated-by-step-up callers beyond eligibility state).
+  try {
+    const { assertBackupKeyRegistrationEligible } = await import('../services/backup-v4');
+    await assertBackupKeyRegistrationEligible(env, publicKeyJson);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '';
+    if (/already registered|active backup key|superseded/.test(message)) {
+      return attachRotatedRecoveryCode(errorResponse(message, 409), stepUpResult);
+    }
   }
+  const verificationError = await requireStepUpProof(actorUser, env, (body || {}) as Record<string, unknown>, stepUpResult);
+  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
 
   try {
     const {
@@ -1909,13 +1929,18 @@ export async function handleBackupPublicKeyPopChallenge(request: Request, env: E
   } catch {
     return errorResponse('Backup public key challenge payload is invalid', 400);
   }
+  const publicKeyJson = String(body?.publicKeyJson || '').trim();
+  if (!publicKeyJson) return errorResponse('publicKeyJson is required', 400);
   const verificationError = await requireBackupUserVerification(
     actorUser, String(body?.masterPasswordHash || ''), env,
     (body || {}) as Record<string, unknown>, { stepUp: false });
   if (verificationError) return verificationError;
-
-  const publicKeyJson = String(body?.publicKeyJson || '').trim();
-  if (!publicKeyJson) return errorResponse('publicKeyJson is required', 400);
+  try {
+    const { assertBackupKeyRegistrationEligible } = await import('../services/backup-v4');
+    await assertBackupKeyRegistrationEligible(env, publicKeyJson);
+  } catch (error) {
+    return errorResponse(error instanceof Error ? error.message : 'Backup public key registration is not eligible', 409);
+  }
   try {
     const { issueBackupKeyPopChallenge } = await import('../services/backup-v4');
     const challenge = await issueBackupKeyPopChallenge(env, publicKeyJson, actorUser.id);

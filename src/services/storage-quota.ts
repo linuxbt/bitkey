@@ -3,6 +3,7 @@ import { LIMITS } from '../config/limits';
 export const STORAGE_QUOTA_ERROR = 'User file storage quota exceeded or invalid file size';
 export const INSTANCE_FILE_QUOTA_ERROR = 'Instance file storage quota exceeded';
 export const INSTANCE_ACCOUNT_QUOTA_ERROR = 'Instance account quota exceeded';
+export const VAULT_DATA_QUOTA_ERROR = 'Vault data quota exceeded';
 
 // Metadata reserves capacity before upload. Triggers also cover imports and
 // restores atomically; deleting metadata automatically returns its capacity.
@@ -47,10 +48,52 @@ export const STORAGE_QUOTA_TRIGGERS = [
     '(SELECT COUNT(*) FROM attachments) + (SELECT COUNT(*) FROM sends WHERE type = 1)',
 ];
 
+
+// Vault row-data quota: total per user across ciphers/folders/sends/domain
+// settings, plus a single-row cap. length(CAST(x AS BLOB)) counts bytes.
+// Updates that shrink a row are always allowed so over-limit legacy vaults
+// can clean up.
+const B = (col: string) => `length(CAST(COALESCE(${col}, '') AS BLOB))`;
+const vaultRowBytes: Record<string, string> = {
+  ciphers: `(${B('NEW.data')}+${B('NEW.name')}+${B('NEW.notes')}+${B('NEW.key')})`,
+  folders: `(${B('NEW.name')})`,
+  sends: `(${B('NEW.data')}+${B('NEW.name')}+${B('NEW.notes')}+${B('NEW.key')})`,
+  domain_settings: `(${B('NEW.equivalent_domains')}+${B('NEW.custom_equivalent_domains')}+${B('NEW.excluded_global_equivalent_domains')})`,
+};
+const vaultOldRowBytes: Record<string, string> = {
+  ciphers: `(${B('OLD.data')}+${B('OLD.name')}+${B('OLD.notes')}+${B('OLD.key')})`,
+  folders: `(${B('OLD.name')})`,
+  sends: `(${B('OLD.data')}+${B('OLD.name')}+${B('OLD.notes')}+${B('OLD.key')})`,
+  domain_settings: `(${B('OLD.equivalent_domains')}+${B('OLD.custom_equivalent_domains')}+${B('OLD.excluded_global_equivalent_domains')})`,
+};
+function vaultTotalExcluding(table: string, userExpr: string): string {
+  const parts = [
+    `(SELECT COALESCE(SUM(length(CAST(COALESCE(data,'') AS BLOB))+length(CAST(COALESCE(name,'') AS BLOB))+length(CAST(COALESCE(notes,'') AS BLOB))+length(CAST(COALESCE(key,'') AS BLOB))),0) FROM ciphers WHERE user_id=${userExpr}${table==='ciphers'?' AND id<>NEW.id':''})`,
+    `(SELECT COALESCE(SUM(length(CAST(COALESCE(name,'') AS BLOB))),0) FROM folders WHERE user_id=${userExpr}${table==='folders'?' AND id<>NEW.id':''})`,
+    `(SELECT COALESCE(SUM(length(CAST(COALESCE(data,'') AS BLOB))+length(CAST(COALESCE(name,'') AS BLOB))+length(CAST(COALESCE(notes,'') AS BLOB))+length(CAST(COALESCE(key,'') AS BLOB))),0) FROM sends WHERE user_id=${userExpr}${table==='sends'?' AND id<>NEW.id':''})`,
+    `(SELECT COALESCE(SUM(length(CAST(COALESCE(equivalent_domains,'') AS BLOB))+length(CAST(COALESCE(custom_equivalent_domains,'') AS BLOB))+length(CAST(COALESCE(excluded_global_equivalent_domains,'') AS BLOB))),0) FROM domain_settings WHERE user_id=${userExpr}${table==='domain_settings'?' AND user_id<>NEW.user_id':''})`,
+  ];
+  return '(' + parts.join('+') + ')';
+}
+export const VAULT_DATA_QUOTA_TRIGGERS = Object.keys(vaultRowBytes).flatMap(table =>
+  ['INSERT','UPDATE'].map(event => {
+    const shrinkGuard = event === 'UPDATE' ? ` AND ${vaultRowBytes[table]} > ${vaultOldRowBytes[table]}` : '';
+    return `CREATE TRIGGER IF NOT EXISTS quota_vault_${table}_${event.toLowerCase()} BEFORE ${event} ON ${table} BEGIN SELECT CASE WHEN (${vaultRowBytes[table]} > ${LIMITS.storage.maxVaultRowBytes} OR ${vaultTotalExcluding(table,'NEW.user_id')} + ${vaultRowBytes[table]} > ${LIMITS.storage.maxUserVaultDataBytes})${shrinkGuard} THEN RAISE(ABORT, '${VAULT_DATA_QUOTA_ERROR}') END; END`;
+  }));
+
 export function validateBackupFileQuota(db: { users?: unknown[]; ciphers: Record<string, any>[]; attachments: Record<string, any>[] }): void {
   if ((db.users?.length ?? 0) > LIMITS.storage.maxInstanceUsers) throw new Error(INSTANCE_ACCOUNT_QUOTA_ERROR);
   if (db.attachments.length > LIMITS.storage.maxInstanceFileObjects) throw new Error(INSTANCE_FILE_QUOTA_ERROR);
   let bytes = 0;
+  const vaultTotals = new Map<string, number>();
+  for (const cipher of db.ciphers) {
+    const rowBytes = ['data','name','notes','key'].reduce((n,k)=>n+new TextEncoder().encode(String(cipher[k] ?? '')).length,0);
+    if (rowBytes > LIMITS.storage.maxVaultRowBytes) throw new Error(VAULT_DATA_QUOTA_ERROR);
+    const owner = String(cipher.user_id ?? '');
+    const total = (vaultTotals.get(owner) || 0) + rowBytes;
+    if (total > LIMITS.storage.maxUserVaultDataBytes) throw new Error(VAULT_DATA_QUOTA_ERROR);
+    vaultTotals.set(owner, total);
+  }
   const owners = new Map(db.ciphers.map(row => [String(row.id), String(row.user_id)]));
   const totals = new Map<string, { bytes: number; objects: number }>();
   for (const attachment of db.attachments) {

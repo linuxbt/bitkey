@@ -147,6 +147,9 @@ test('backup export enforces restore size limits and warns at 80%', async (ctx) 
   const f = await fixture(ctx);
   const pair = await generateHybridKeyPair();
   await registerBackupPublicKey(f.env, (await exportPublicKey({ publicKey: pair.mlkemPublicKey, ecdhPublicKey: pair.ecdhPublicKey })).json, 'owner');
+  // Legacy oversize vault predating the vault-data quota triggers.
+  f.sqlite.exec('DROP TRIGGER IF EXISTS quota_vault_ciphers_insert');
+  f.sqlite.exec('DROP TRIGGER IF EXISTS quota_vault_ciphers_update');
   const insertBigCipher = (bytes: number) => {
     f.sqlite.prepare("DELETE FROM ciphers WHERE id='big'").run();
     f.sqlite.prepare("INSERT INTO ciphers(id,user_id,type,data,created_at,updated_at) VALUES('big','owner',1,?,'now','now')")
@@ -162,7 +165,7 @@ test('backup export enforces restore size limits and warns at 80%', async (ctx) 
 test('encrypted ZIP requires ZIP password; recovery register requires download; clipboard auto-clears', () => {
   const hook = readFileSync(new URL('../webapp/src/hooks/useVaultSendActions.ts', import.meta.url), 'utf8');
   assert.match(hook, /bitwarden_encrypted_json_zip' && !String\(request\.zipPassword/);
-  assert.match(hook, /scheduleClipboardClear\(shareUrl\)/);
+  assert.match(hook, /copyTextToClipboard\(shareUrl,/);
   const panel = readFileSync(new URL('../webapp/src/components/backup-center/BackupRecoveryKeyPanel.tsx', import.meta.url), 'utf8');
   // Registration is gated on the downloaded file verifying on read-back,
   // not on the download click alone.

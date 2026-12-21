@@ -9,7 +9,7 @@
 // - If the new table stores persistent data, update the backup export/import
 //   contract in src/services/backup-archive.ts and backup-import.ts.
 // - Keep statements idempotent; D1 may execute them again on later requests.
-import { STORAGE_QUOTA_TRIGGERS } from './storage-quota';
+import { STORAGE_QUOTA_TRIGGERS, VAULT_DATA_QUOTA_TRIGGERS } from './storage-quota';
 
 const SCHEMA_STATEMENTS: readonly string[] = [
   'CREATE TABLE IF NOT EXISTS users (' +
@@ -235,7 +235,7 @@ export async function ensureStorageSchema(db: D1Database): Promise<void> {
   for (const stmt of SCHEMA_STATEMENTS) {
     await executeSchemaStatement(db, stmt);
   }
-  for (const stmt of STORAGE_QUOTA_TRIGGERS) {
+  for (const stmt of [...STORAGE_QUOTA_TRIGGERS, ...VAULT_DATA_QUOTA_TRIGGERS]) {
     await executeSchemaStatement(db, stmt);
   }
   await ensureAdminUserExists(db);

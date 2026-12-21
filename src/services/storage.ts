@@ -237,8 +237,7 @@ export class StorageService {
 
   private shouldRunPeriodicCleanup(lastRunAt: number, intervalMs: number): boolean {
     const now = Date.now();
-    if (now - lastRunAt < intervalMs) return false;
-    return Math.random() < StorageService.PERIODIC_CLEANUP_PROBABILITY;
+    return now - lastRunAt >= intervalMs;
   }
 
   private async maybeCleanupExpiredRefreshTokens(nowMs: number): Promise<void> {

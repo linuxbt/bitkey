@@ -1185,6 +1185,9 @@ function createDemoImportResult() {
     droppedAttachmentCount: 0,
     droppedPasskeyCount: 0,
     droppedHistoryCount: 0,
+    serverSkippedItems: [],
+    unsupportedSectionCount: 0,
+    unsupportedSections: [],
   };
 }
 

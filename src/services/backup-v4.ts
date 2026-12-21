@@ -152,6 +152,27 @@ export async function getActiveBackupPublicKey(env: Env): Promise<BackupPublicKe
   };
 }
 
+/** Read-only eligibility precheck: throws the same errors registration
+ * would, before any step-up/PoP is consumed. Registration re-checks. */
+export async function assertBackupKeyRegistrationEligible(env: Env, publicKeyJson: string): Promise<void> {
+  await ensureBackupPublicKeysTable(env);
+  const { publicKey, ecdhPublicKey, keyId } = await importPublicKey(publicKeyJson);
+  const existing = await env.DB.prepare(
+    `SELECT key_id, public_key, ecdh_public_key, status, updated_at FROM ${BACKUP_PUBLIC_KEY_TABLE} WHERE key_id = ?`
+  ).bind(keyId).first<{public_key:string;ecdh_public_key:string;status:string;updated_at:string}>();
+  if (existing?.status === 'active') throw new Error('Backup public key already registered');
+  if (await getActiveBackupPublicKey(env)) throw new Error('An active backup key already exists: retire or reset it first');
+  if (existing) {
+    if (existing.public_key !== bytesToBase64Url(publicKey) || (existing.ecdh_public_key || '') !== bytesToBase64Url(ecdhPublicKey)) {
+      throw new Error('Backup public key already registered with different key material');
+    }
+    const successor = await env.DB.prepare(
+      `SELECT key_id FROM ${BACKUP_PUBLIC_KEY_TABLE} WHERE key_id != ? AND created_at >= ? LIMIT 1`
+    ).bind(keyId, existing.updated_at).first();
+    if (successor) throw new Error('This backup key was retired and superseded by a newer key; it cannot be reactivated');
+  }
+}
+
 export interface RegisterBackupPublicKeyResult extends ImportPublicKeyResult {
   /** True when a previously retired key was reactivated instead of inserted. */
   reactivated: boolean;

@@ -7,6 +7,21 @@ Workers/D1 storage, attachment storage, imports/exports, and scheduled backups.
 Small changes can affect official clients, backups, migrations, or locale files,
 so please keep changes focused and check the related parts of the project.
 
+## Local Development
+
+```powershell
+npm ci
+Copy-Item .dev.vars.example .dev.vars   # POSIX: cp .dev.vars.example .dev.vars
+# Replace every dummy value in .dev.vars with a local throwaway one.
+npm run dev:kv
+```
+
+Open `https://localhost:8787` (dev scripts use `--local-protocol https`; accept the self-signed-certificate warning for localhost) and register the first administrator with the
+`ADMIN_SETUP_KEY` from `.dev.vars`. `.dev.vars` is gitignored; never put
+production values in it. Before opening a PR, also run
+`npm run validate:supply-chain` (lockfile sources, global-domain rules,
+`.gitignore` anchors) — CI runs it before `npm ci`.
+
 ## Before Opening an Issue
 
 For bug reports, include enough detail for someone else to reproduce the problem:

@@ -1575,6 +1575,18 @@ Object.assign(fr, { "txt_password_security_show_all": "Tout afficher", "txt_pass
   "txt_backup_recovery_key_required_body": "La sauvegarde distante reste désactivée jusqu'à l'enregistrement ci-dessous d'une clé de récupération hybride active. Sans elle, les sauvegardes ne pourraient pas être restaurées.",
   "txt_delete_own_admin_account_warning": "Supprimer votre propre compte administrateur détruit définitivement ce compte et toutes ses données. L'instance restera fermée. Saisissez votre e-mail pour confirmer.",
   "txt_type_your_email_to_confirm": "Saisissez votre e-mail pour confirmer",
+  "txt_offline_no_vault_snapshot": "Déverrouillage hors ligne réussi, mais aucun instantané local du coffre n'est disponible sur cet appareil. Connectez-vous à internet pour synchroniser votre coffre.",
+  "txt_reconnected_vault_online": "Connexion rétablie. Votre session de coffre a été restaurée et la synchronisation a repris.",
+  "txt_export_password_too_weak": "Mot de passe d'export trop faible : au moins 12 caractères, en mélangeant les types de caractères (ou une phrase plus longue), sans mots courants ni séquences.",
+  "txt_export_password_strength_hint": "Au moins 12 caractères, types de caractères mélangés ou phrase plus longue. Ce mot de passe protège tout le fichier d'export.",
+  "txt_export_passwords_do_not_match": "Les mots de passe d'export ne correspondent pas. Saisissez le même mot de passe deux fois.",
+  "txt_confirm_file_password": "Confirmer le mot de passe du fichier",
+  "txt_confirm_zip_password": "Confirmer le mot de passe ZIP",
+  "txt_export_plaintext_warning": "Avertissement : cet export n'est PAS chiffré. Toute personne disposant du fichier peut lire tous les mots de passe qu'il contient. Préférez un export chiffré.",
+  "txt_import_csv_header_mismatch": "Ce fichier ne correspond pas au format sélectionné ({format}). Colonnes attendues comme : {expected}. Trouvées : {found}. Sélectionnez le format correspondant au fichier et réessayez.",
+  "txt_import_unsupported_sections_warning": "Avertissement : {count} élément(s) dans des sections non prises en charge ({sections}) n'ont pas été importés. Migrez-les manuellement.",
+  "txt_import_server_skipped_title": "Ignorés par le serveur ({count}) :",
+  "txt_import_server_skipped_more": "...et {count} autre(s) élément(s) ignoré(s).",
 });
 
 export default fr;

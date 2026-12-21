@@ -1575,6 +1575,18 @@ Object.assign(de, { "txt_password_security_show_all": "Alle anzeigen", "txt_pass
   "txt_backup_recovery_key_required_body": "Remote-Backup bleibt deaktiviert, bis unten ein aktiver hybrider Wiederherstellungsschlüssel registriert ist. Ohne ihn lassen sich Backups nicht wiederherstellen.",
   "txt_delete_own_admin_account_warning": "Das Löschen Ihres eigenen Admin-Kontos zerstört dieses Konto und alle Daten dauerhaft. Die Instanz bleibt danach geschlossen. Geben Sie Ihre E-Mail zur Bestätigung ein.",
   "txt_type_your_email_to_confirm": "E-Mail zur Bestätigung eingeben",
+  "txt_offline_no_vault_snapshot": "Offline-Entsperrung erfolgreich, aber auf diesem Gerät gibt es keinen lokalen Tresor-Snapshot zur Anzeige. Verbinden Sie sich mit dem Internet, um Ihren Tresor zu synchronisieren.",
+  "txt_reconnected_vault_online": "Wieder online. Ihre Tresorsitzung wurde wiederhergestellt und die Synchronisierung fortgesetzt.",
+  "txt_export_password_too_weak": "Exportpasswort zu schwach: mindestens 12 Zeichen, gemischte Zeichentypen (oder eine längere Passphrase), ohne gängige Wörter oder Folgen.",
+  "txt_export_password_strength_hint": "Mindestens 12 Zeichen, gemischte Zeichentypen oder eine längere Passphrase. Dieses Passwort schützt die gesamte Exportdatei.",
+  "txt_export_passwords_do_not_match": "Die Exportpasswörter stimmen nicht überein. Geben Sie dasselbe Passwort zweimal ein.",
+  "txt_confirm_file_password": "Dateipasswort bestätigen",
+  "txt_confirm_zip_password": "ZIP-Passwort bestätigen",
+  "txt_export_plaintext_warning": "Warnung: Dieser Export ist NICHT verschlüsselt. Jeder mit der Datei kann alle darin enthaltenen Passwörter lesen. Bevorzugen Sie einen verschlüsselten Export.",
+  "txt_import_csv_header_mismatch": "Diese Datei passt nicht zum ausgewählten Format ({format}). Erwartete Spalten wie: {expected}. Gefunden: {found}. Wählen Sie das passende Format und versuchen Sie es erneut.",
+  "txt_import_unsupported_sections_warning": "Warnung: {count} Einträge in nicht unterstützten Abschnitten ({sections}) wurden nicht importiert. Migrieren Sie sie manuell.",
+  "txt_import_server_skipped_title": "Vom Server übersprungen ({count}):",
+  "txt_import_server_skipped_more": "...und {count} weitere übersprungene Einträge.",
 });
 
 export default de;

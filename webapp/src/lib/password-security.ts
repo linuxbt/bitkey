@@ -145,6 +145,28 @@ const MASTER_PASSWORD_COMMON_FRAGMENTS = [
   'football', 'baseball', 'sunshine', 'princess', 'trustno1', 'hunter2', 'master', 'secret',
 ];
 
+// Export file / ZIP password floor. These passwords protect the whole
+// vault against offline guessing, so a short or predictable one defeats
+// the export encryption. Length can compensate for character classes
+// (a long passphrase is fine); common fragments, sequences and
+// low-variety passwords are rejected at any length.
+export const EXPORT_PASSWORD_MIN_LENGTH = 12;
+
+export function validateExportPasswordStrength(password: string): string | null {
+  const value = String(password || '');
+  if (value.length < EXPORT_PASSWORD_MIN_LENGTH) return 'txt_export_password_too_weak';
+  const classes = [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter((pattern) => pattern.test(value)).length;
+  if (value.length < 16 && classes < 3) return 'txt_export_password_too_weak';
+  if (value.length < 20 && classes < 2) return 'txt_export_password_too_weak';
+  if (new Set(value).size < 6) return 'txt_export_password_too_weak';
+  if (/^(.)\1+$/.test(value) || hasSimpleSequence(value)) return 'txt_export_password_too_weak';
+  const normalized = value.toLowerCase();
+  if (MASTER_PASSWORD_COMMON_FRAGMENTS.some((fragment) => normalized.includes(fragment))) {
+    return 'txt_export_password_too_weak';
+  }
+  return null;
+}
+
 export function validateMasterPasswordStrength(password: string, username: string = ''): string | null {
   const value = String(password || '');
   if (value.length < MASTER_PASSWORD_MIN_LENGTH) {

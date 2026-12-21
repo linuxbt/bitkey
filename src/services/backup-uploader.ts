@@ -1160,6 +1160,11 @@ export interface PruneRemoteBackupArchivesOptions {
    * "unreferenced" blobs then could break its restore.
    */
   archiveAttachmentRefs?: ReadonlyMap<string, readonly string[]>;
+  /** Archive names this instance registered (uploaded+verified). When
+   * provided, prune only ever deletes registered archives: a forged
+   * same-pattern file with a future timestamp cannot push real history
+   * into the excess set. Unregistered files are ignored entirely. */
+  registeredArchiveNames?: ReadonlySet<string>;
   /**
    * Lease renewal hook, awaited between scan/delete batches. The orphan
    * scan walks one remote directory per cipher, so on a large vault it
@@ -1257,7 +1262,10 @@ export async function pruneRemoteBackupArchives(
   const adapter = resolveConfiguredDestinationAdapter(destination, allowedHosts);
   const listing = await adapter.list(adapter.config, '');
   const backupFiles = listing.items
-    .filter((item) => !item.isDirectory && isBackupArchiveName(item.name))
+    .filter((item) => !item.isDirectory && isBackupArchiveName(item.name)
+      && (!options.registeredArchiveNames
+        || options.registeredArchiveNames.has(item.name)
+        || item.name === preferredFileName))
     .sort((a, b) => compareBackupItemsByRecency(a, b, preferredFileName));
   const retained = backupFiles.slice(0, retentionCount);
   const excess = backupFiles.slice(retentionCount);

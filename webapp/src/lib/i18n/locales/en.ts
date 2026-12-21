@@ -1655,6 +1655,18 @@ Object.assign(en, {
   "txt_backup_recovery_key_demo_unavailable": "Recovery key management is not available in demo mode",
   "txt_delete_own_admin_account_warning": "Deleting your own admin account permanently destroys this account and all its data. The instance stays closed afterwards and cannot reopen first-admin registration. Type your email to confirm.",
   "txt_type_your_email_to_confirm": "Type your email to confirm",
+  "txt_offline_no_vault_snapshot": "Offline unlock succeeded, but there is no local vault snapshot on this device to display. Connect to the internet to sync your vault.",
+  "txt_reconnected_vault_online": "Back online. Your vault session has been restored and syncing resumed.",
+  "txt_export_password_too_weak": "Export password is too weak: use at least 12 characters, mixing character types (or a longer passphrase), without common words or sequences.",
+  "txt_export_password_strength_hint": "At least 12 characters, mixing character types or a longer passphrase. This password protects the whole export file.",
+  "txt_export_passwords_do_not_match": "The export passwords do not match. Enter the same password twice.",
+  "txt_confirm_file_password": "Confirm file password",
+  "txt_confirm_zip_password": "Confirm ZIP password",
+  "txt_export_plaintext_warning": "Warning: this export is NOT encrypted. Anyone with the file can read every password in it. Prefer an encrypted export.",
+  "txt_import_csv_header_mismatch": "This file does not match the selected format ({format}). Expected columns like: {expected}. Found: {found}. Select the format that matches the file and try again.",
+  "txt_import_unsupported_sections_warning": "Warning: {count} item(s) in unsupported sections ({sections}) were not imported. Migrate them manually.",
+  "txt_import_server_skipped_title": "Skipped by the server ({count}):",
+  "txt_import_server_skipped_more": "...and {count} more skipped item(s).",
 });
 
 export default en;

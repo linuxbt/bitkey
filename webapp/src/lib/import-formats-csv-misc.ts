@@ -343,6 +343,24 @@ export function parseDashlaneCsv(textRaw: string): CiphersImportPayload {
 export function parseDashlaneJson(textRaw: string): CiphersImportPayload {
   const data = JSON.parse(textRaw) as Record<string, unknown>;
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
+  // Dashlane exports carry more than logins (SECURENOTE, CREDITCARD,
+  // IDENTITY, ADDRESS, ...). Only AUTHENTIFIANT is imported; every other
+  // non-empty section is counted and named so the import summary warns
+  // instead of silently discarding those entries. Scalar metadata fields
+  // are not items and are ignored.
+  for (const [section, value] of Object.entries(data || {})) {
+    if (section === 'AUTHENTIFIANT') continue;
+    let count = 0;
+    if (Array.isArray(value)) {
+      count = value.filter((entry) => entry && typeof entry === 'object' && Object.keys(entry as object).length > 0).length;
+    } else if (value && typeof value === 'object' && Object.keys(value as object).length > 0) {
+      count = 1;
+    }
+    if (count > 0) {
+      result.unsupportedSectionCount = (result.unsupportedSectionCount || 0) + count;
+      result.unsupportedSections = [...(result.unsupportedSections || []), section];
+    }
+  }
   const auth = data.AUTHENTIFIANT;
   if (Array.isArray(auth)) {
     for (const item of auth) {

@@ -1652,6 +1652,18 @@ const ja: Record<string, string> = {
   "txt_backup_recovery_key_required_body": "下で有効なハイブリッド復旧キーを登録するまで、リモートバックアップは無効のままです。キーがないとバックアップを復元できません。",
   "txt_delete_own_admin_account_warning": "自分の管理者アカウントを削除すると、アカウントと全データが完全に破棄され、インスタンスは閉じたままになります。確認のためメールアドレスを入力してください。",
   "txt_type_your_email_to_confirm": "確認のためメールアドレスを入力",
+  "txt_offline_no_vault_snapshot": "オフライン解除に成功しましたが、このデバイスには表示できるローカルの保管庫スナップショットがありません。インターネットに接続して保管庫を同期してください。",
+  "txt_reconnected_vault_online": "オンラインに復帰しました。保管庫セッションが復元され、同期が再開されました。",
+  "txt_export_password_too_weak": "エクスポートパスワードが弱すぎます。12文字以上で文字種を混ぜるか（または長いパスフレーズ）、一般的な単語や連続した並びを避けてください。",
+  "txt_export_password_strength_hint": "12文字以上、文字種を混ぜるか長いパスフレーズにしてください。このパスワードがエクスポートファイル全体を保護します。",
+  "txt_export_passwords_do_not_match": "エクスポートパスワードが一致しません。同じパスワードを2回入力してください。",
+  "txt_confirm_file_password": "ファイルパスワードの確認",
+  "txt_confirm_zip_password": "ZIPパスワードの確認",
+  "txt_export_plaintext_warning": "警告：このエクスポートは暗号化されていません。ファイルを持つ人は中のすべてのパスワードを読めます。暗号化エクスポートを推奨します。",
+  "txt_import_csv_header_mismatch": "このファイルは選択した形式（{format}）と一致しません。期待される列：{expected}。実際の列：{found}。ファイルに合った形式を選んで再試行してください。",
+  "txt_import_unsupported_sections_warning": "警告：未対応セクション（{sections}）の {count} 件はインポートされませんでした。手動で移行してください。",
+  "txt_import_server_skipped_title": "サーバーにスキップされた項目（{count}）：",
+  "txt_import_server_skipped_more": "…他に {count} 件のスキップされた項目があります。",
 };
 
 export default ja;

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'preact/hooks';
-import { scheduleClipboardClear } from '@/lib/clipboard';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { cipherFieldMetadata } from '@/lib/cipher-fields';
 import type { ImportAttachmentFile, ImportResultSummary } from '@/components/ImportPage';
 import type { ExportRequest, ZipAttachmentEntry } from '@/lib/export-formats';
@@ -54,7 +54,10 @@ import {
   unarchiveCipher,
   uploadCipherAttachment,
 } from '@/lib/api/vault';
-import { deriveLoginHash, getPreloginKdfConfig, verifyMasterPassword } from '@/lib/api/auth';
+import { deriveLoginHash, deriveLoginHashLocally, getPreloginKdfConfig, unlockVaultKey, verifyMasterPassword } from '@/lib/api/auth';
+import { getOfflineUnlockKdfConfig, unlockOfflineVaultWithMasterKey } from '@/lib/offline-auth';
+import { browserReportsOffline } from '@/lib/network-status';
+import { validateExportPasswordStrength } from '@/lib/password-security';
 import { consumeExistingAttachmentByContent, resolveImportAttachmentTarget } from '@/lib/import-attachments';
 import type { AuthedFetch } from '@/lib/api/shared';
 import { downloadBytesAsFile } from '@/lib/download';
@@ -926,8 +929,55 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
       },
 
       async verifyMasterPassword(email: string, password: string) {
-        const derived = await deriveLoginHash(email, password, defaultKdfIterations);
-        await verifyMasterPassword(authedFetch, derived.hash);
+        // Local verification: derive the master key and check that it
+        // unwraps exactly the vault keys this unlocked session already
+        // holds. Used when the vault was unlocked offline (no access
+        // token, so the server endpoint is unreachable by construction)
+        // and as a fallback when the network drops mid-verification.
+        // A server rejection is authoritative and never falls back.
+        const verifyLocally = async (masterKey?: Uint8Array): Promise<boolean> => {
+          const normalizedEmail = String(email || '').trim().toLowerCase();
+          if (!session?.symEncKey || !session?.symMacKey) return false;
+          if (!normalizedEmail || normalizedEmail !== String(session.email || '').trim().toLowerCase()) return false;
+          try {
+            let key = masterKey;
+            if (!key) {
+              const offlineKdf = getOfflineUnlockKdfConfig(normalizedEmail);
+              const derived = offlineKdf
+                ? await deriveLoginHashLocally(normalizedEmail, password, offlineKdf)
+                : await deriveLoginHashLocally(normalizedEmail, password, defaultKdfIterations);
+              key = derived.masterKey;
+            }
+            const profileKey = String(profile?.key || '').trim();
+            if (profileKey) {
+              const unwrapped = await unlockVaultKey(profileKey, key);
+              return unwrapped.symEncKey === session.symEncKey && unwrapped.symMacKey === session.symMacKey;
+            }
+            const offline = await unlockOfflineVaultWithMasterKey(session, profile, key);
+            return offline.session.symEncKey === session.symEncKey && offline.session.symMacKey === session.symMacKey;
+          } catch {
+            return false;
+          }
+        };
+        if (!session?.accessToken || browserReportsOffline()) {
+          if (await verifyLocally()) return;
+          throw new Error(t('txt_master_password_verify_failed'));
+        }
+        let derived;
+        try {
+          derived = await deriveLoginHash(email, password, defaultKdfIterations);
+        } catch (error) {
+          if (await verifyLocally()) return;
+          throw error;
+        }
+        try {
+          await verifyMasterPassword(authedFetch, derived.hash);
+        } catch (error) {
+          // fetch network failures surface as TypeError; an HTTP
+          // rejection from the server is a plain Error and stands.
+          if (error instanceof TypeError && (await verifyLocally(derived.masterKey))) return;
+          throw error;
+        }
       },
 
       async createSend(draft: SendDraft, autoCopyLink: boolean) {
@@ -949,8 +999,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           if (autoCopyLink && created.key && session.symEncKey && session.symMacKey) {
             const keyPart = await buildSendShareKey(created.key, session.symEncKey, session.symMacKey);
             const shareUrl = buildPublicSendUrl(window.location.origin, created.accessId, keyPart);
-            await navigator.clipboard.writeText(shareUrl);
-            scheduleClipboardClear(shareUrl);
+            await copyTextToClipboard(shareUrl, { notify: false });
           }
           onNotify('success', t('txt_send_created'));
         } catch (error) {
@@ -976,8 +1025,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           if (autoCopyLink && updated.key && session.symEncKey && session.symMacKey) {
             const keyPart = await buildSendShareKey(updated.key, session.symEncKey, session.symMacKey);
             const shareUrl = buildPublicSendUrl(window.location.origin, updated.accessId, keyPart);
-            await navigator.clipboard.writeText(shareUrl);
-            scheduleClipboardClear(shareUrl);
+            await copyTextToClipboard(shareUrl, { notify: false });
           }
           onNotify('success', t('txt_send_updated'));
         } catch (error) {
@@ -1108,7 +1156,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           : undefined;
         const serverSkipped = new Set(importResult.skippedIndexes);
         const importedCiphers = payload.ciphers.filter((_, index) => !serverSkipped.has(index));
-        return summarizeImportResult(importedCiphers, mode === 'original' ? nextPayload.folders.length : 0, attachmentSummary, (payload.skippedCount || 0) + importResult.skippedCount, payload.droppedAttachmentCount || 0, payload.droppedPasskeyCount || 0, payload.droppedHistoryCount || 0);
+        return summarizeImportResult(importedCiphers, mode === 'original' ? nextPayload.folders.length : 0, attachmentSummary, (payload.skippedCount || 0) + importResult.skippedCount, payload.droppedAttachmentCount || 0, payload.droppedPasskeyCount || 0, payload.droppedHistoryCount || 0, importResult.skippedItems, payload.unsupportedSectionCount || 0, payload.unsupportedSections || []);
       },
 
       async importEncryptedRaw(
@@ -1145,7 +1193,10 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           (payload.skippedCount || 0) + importResult.skippedCount,
           payload.droppedAttachmentCount || 0,
           payload.droppedPasskeyCount || 0,
-          payload.droppedHistoryCount || 0
+          payload.droppedHistoryCount || 0,
+          importResult.skippedItems,
+          payload.unsupportedSectionCount || 0,
+          payload.unsupportedSections || []
         );
       },
 
@@ -1171,6 +1222,16 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         if (blockReason) throw new Error(t('txt_vault_not_ready'));
         const masterPassword = String(request.masterPassword || '');
         if (!masterPassword) throw new Error(t('txt_master_password_is_required'));
+        // File/ZIP passwords protect the whole vault against offline
+        // guessing; enforce the strength floor here as well as in the
+        // export form so no caller can mint a weak-password export.
+        if (request.encryptedJsonMode === 'password' && validateExportPasswordStrength(String(request.filePassword || ''))) {
+          throw new Error(t('txt_export_password_too_weak'));
+        }
+        if ((request.format === 'bitwarden_json_zip' || request.format === 'bitwarden_encrypted_json_zip') &&
+            String(request.zipPassword || '') && validateExportPasswordStrength(String(request.zipPassword || ''))) {
+          throw new Error(t('txt_export_password_too_weak'));
+        }
         const email = String(profile?.email || session.email || '').trim().toLowerCase();
         if (!email) throw new Error(t('txt_profile_unavailable'));
         const verifyDerived = await deriveLoginHash(email, masterPassword, defaultKdfIterations);

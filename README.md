@@ -61,7 +61,7 @@ Instance backups now use **ML-KEM-1024 + P-384 hybrid KEM + XAES-256-GCM** end-t
 - **V-05** JWT checks cover issuer, audience, purpose, issue time and lifetime. Clients may need to refresh sessions or sign in again. Regenerate temporary upload and download links.
 - **V-06** Opening backup settings as an administrator migrates v2 connection settings to v3 using an independent key. Since Backup V4, archives are encrypted to your ML-KEM-1024 + P-384 hybrid recovery key (see [backup recovery keys](#backup-recovery-keys)).
 - **V-07** Both Wrangler configurations now set `compatibility_date` to `2026-07-01`.
-- **Anonymous login approval requests** are limited to 60 per instance and one per email and device pair in each fixed one-minute window. The instance-wide budget is consumed only after the target account is confirmed valid, so requests for nonexistent accounts cannot exhaust it.
+- **Cross-device login approval (auth requests) is deleted.** The old `/api/auth-requests` paths remain only as compatibility stubs: create/approve/fetch return 403, list endpoints return an empty list, and legacy rows are pruned at startup/hourly. Sign in on each device with the master password or an account passkey.
 - **Send password attempts** are limited: the `send_access` OAuth grant and the `/api/sends/access/*` endpoints each have dedicated per-IP budgets (15 and 10 requests per minute respectively), so a leaked Send link cannot be brute-forced.
 - **Remote backup destinations** are resolved before each transfer and rejected if the hostname points at a private, loopback, link-local or metadata address, so a DNS change cannot bypass the allowlist.
 - **Master password policy** The web vault now requires at least 16 characters with upper case, lower case, numbers and a special character when registering or changing the master password. Common and predictable passwords (for example `Admin...` or `123456...`) are rejected. Registration and password changes also check against the public Pwned Passwords k-anonymity range API (only the first 5 hex digits of a SHA-1 leave the browser) and refuse passwords known to have leaked. All checks run in the browser; the plaintext password is never sent to the server.
@@ -204,7 +204,7 @@ This describes the upstream code integrated into this branch and the current imp
 ### Remaining constraints
 
 - Third-party clients that require a successful public device lookup may fail to sign in. Test the client version you plan to deploy.
-- The first account in an empty database requires the deployer-configured `ADMIN_SETUP_KEY` Worker variable. Setup is permanently marked in D1; later accounts need invitations.
+- The first account in an empty database requires the deployer-configured `ADMIN_SETUP_KEY` Worker variable. Setup is permanently marked in D1; later accounts can only register via invite codes when `ENABLE_INVITES=1` was set at build time (off by default — with it off, registration returns 403).
 - Refresh tokens rotate on each refresh. Reusing a spent token during the 10-second concurrency grace period returns a retryable error; later replay revokes only that login's token family.
 - Unconverted legacy Send records retain the old storage risk until migration completes. Previously leaked or downloaded backups cannot be retroactively protected.
 - D1-backed limits add writes and latency; monitor quotas. KV and R2 have platform limits, and switching storage does not automatically migrate existing files.
@@ -285,39 +285,41 @@ Backup V4 encrypts to a hybrid ML-KEM-1024 + P-384 recipient key. Generate the k
 
 Bitkey's own crypto surfaces use only the highest NIST category: ML-KEM-1024 (hybrid with P-384) + ML-DSA-87. There is no downgrade configuration; backup signatures declaring any other algorithm are rejected. Bitwarden's official client protocol (RSA account keys, COSE ML-DSA-44 account signatures) is defined by the clients and is a separate surface.
 
-**Beginner path (admin web UI):** sign in as an administrator, open **Administration settings → Backup center → Backup Recovery Key**, set a recovery passphrase (at least 16 characters with uppercase, lowercase, digit and special character) and generate the key. Everything runs locally in the browser: the private key is never uploaded, is shown only once, and must be downloaded and stored offline. Then paste the displayed public key into the registration section and confirm with your master password. The registered key is stored server-side in D1 (`backup_public_keys`), not in a Cloudflare Secret, so it can be rotated and retired from the UI.
+**Beginner path (admin web UI):** sign in as an administrator, open **Administration settings → Backup center → Backup Recovery Key**, set a recovery passphrase (at least 16 characters with uppercase, lowercase, digit and special character) and generate the key. Everything runs locally in the browser: the private key is never uploaded, is shown only once, and must be downloaded and stored offline. Then re-select the downloaded `backup-private-<first-8-of-keyId>.json` file in the panel, re-enter the recovery passphrase (registration is gated on this read-back check and the proof-of-possession challenge is answered from the re-selected file), and confirm with your master password. There is no paste-a-public-key registration path. The registered key is stored server-side in D1 (`backup_public_keys`), not in a Cloudflare Secret, so it can be rotated and retired from the UI.
 
 The CLI below is the equivalent power-user path and produces the same compatible recovery-file format.
 
-**Generate (repo checkout, PowerShell or any shell with Node.js):**
+**Generate (repo checkout, PowerShell or any shell with Node.js matching `engines`):** install the pinned dependencies first, then use the local `tsx` (`--no-install` prevents fetching an unpinned copy from the registry):
 
 ```powershell
-npx tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
+npm ci
+npx --no-install tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
 ```
 
 You are prompted for a hidden passphrase (at least 16 characters with uppercase, lowercase, digit and special character) and write:
 
 - `backup-private.bitkey`: the passphrase-protected recovery file, written owner-only (`0600` on POSIX). Store it offline. Anyone with this file and its passphrase can decrypt your backups. `keygen` refuses to overwrite an existing recovery file in the output directory; use a new `--out-dir`, or pass `--force-overwrite` only when deliberately retiring the old key.
-- `backup-public.json`: the public key to import into Bitkey.
+- `backup-public.json`: the public key, for reference/fingerprint checking only — registration imports the recovery file, never a pasted public key.
 - `fingerprint.txt`: the hybrid key ID (SHA-256 over length-prefixed ML-KEM-1024 and P-384 public keys).
 
-**Register:** in the web vault, open Administration settings → Backup center → Backup Recovery Key and import the recovery file (or paste `backup-public.json` and answer the proof-of-possession challenge when prompted; a bare public key alone cannot register). Only one key can be active. Retire the old key before registering a replacement — retiring warns first and turns off all remote backup schedules, while existing backups stay restorable.
+**Register:** in the web vault, open Administration settings → Backup center → Backup Recovery Key → Register an existing recovery key, select `$HOME\BitkeyRecovery\backup-private.bitkey`, enter its passphrase to verify it locally, then confirm with your master password (plus a step-up code if 2FA is on). A bare public key alone cannot register — do not paste `backup-public.json` anywhere. Only one key can be active. Retire the old key before registering a replacement — retiring warns first and turns off all remote backup schedules, while existing backups stay restorable.
 
 **Verify a copy:**
 
 ```powershell
-npx tsx scripts/bitkey-recovery.ts verify --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey
+npx --no-install tsx scripts/bitkey-recovery.ts verify --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey
 ```
 
 **Restore a downloaded V4 archive:**
 
 First export the backup signer public key. Every V4 archive is signed with ML-DSA-87, and the recovery CLI refuses to decrypt one without the pinned signer key:
 
-1. In the web vault, open **Administration settings → Backup center → Backup signer key** and export the signer public key (`GET /api/admin/backup/signer-public-key`), then choose **Pin exported key** in the same panel — or paste the offline-saved `backup-signer-public.json` into the pin box and choose **Pin signer key** — confirming with your master password (plus a step-up code if 2FA is on). Save the file offline together with its key ID.
+1. In the web vault, open **Administration settings → Backup center → Backup signer key** and export the signer public key (`GET /api/admin/backup/signer-public-key`), then choose **Pin exported key** in the same panel — or paste the offline-saved `backup-signer-public.json` into the pin box and choose **Pin signer key** — confirming with your master password (plus a step-up code if 2FA is on). Save the file as `$HOME\BitkeyRecovery\backup-signer-public.json`, offline together with its key ID and the recovery file.
 2. Use the copy you saved when the backup was first configured, not one downloaded on the day of the restore from the possibly compromised server.
 
 ```powershell
-npx tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_YYYYMMDD_HHMMSS_abcde.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --signer-key .\BitkeyRecovery\backup-signer-public.json --out-dir .\restored
+npm ci
+npx --no-install tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_YYYYMMDD_HHMMSS_abcde.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --signer-key $HOME\BitkeyRecovery\backup-signer-public.json --out-dir .\restored
 ```
 
 Import the produced `bitkey-restore-*.zip` under Administration settings, Backup, Restore backup. The server never sees the recovery private key. The decrypted archive is plaintext vault data: the CLI writes it owner-only (`0600` on POSIX), and it must be deleted as soon as the restore completes.
@@ -359,7 +361,7 @@ All accounts on the same D1 database share these defaults. Per-user limits still
 | --- | --- |
 | Accounts | 50, including administrators and disabled accounts |
 | Attachments and file Sends combined | 768 MiB and 3,000 objects, subject to 256 MiB and 1,000 objects per user |
-| Invited registrations | 20 per day, separate from initial administrator setup |
+| Invited registrations (only with `ENABLE_INVITES=1`; off by default) | 20 per day, separate from initial administrator setup |
 | Regular vault item, folder and Send writes | 10,000 requests per day |
 | Attachment and file Send uploads | 800 per day combined |
 | Bulk vault imports | 100 requests and 20,000 folders and items combined per day |
@@ -404,7 +406,7 @@ This section is self-contained for a first deployment. The [beginner guide](./Bi
    - Only for remote backups: `BACKUP_ALLOWED_HOSTS` — comma-separated exact trusted hostnames (Secret type recommended).
    Apply/deploy the configuration if the dashboard prompts.
 5. Give the Worker a URL: **Settings → Domains & Routes → Add → Custom Domain**, or set `workers_dev = true` in `wrangler.kv.toml` and redeploy (see [Worker URLs](#worker-urls)). Without one, a successful deployment has no public address.
-6. Verify **Bindings**: `DB` → D1 `bitkey-db`, `ATTACHMENTS_KV` → KV `bitkey` (Durable Objects and `ASSETS` come from the config). Then pin the D1/KV IDs in both Wrangler files (see CLI deploy note below).
+6. Verify **Bindings**: `DB` → D1 `bitkey-db`, `ATTACHMENTS_KV` → KV `bitkey` (Durable Objects and `ASSETS` come from the config). Then pin the D1/KV IDs in your local gitignored `wrangler.my.toml` (see CLI deploy note below).
 7. Open the HTTPS URL, register the first administrator with the `ADMIN_SETUP_KEY` value, sign in, and create/save/reopen a test item. Enable 2FA and store recovery codes.
 8. Before adding real data or enabling backup schedules: **Administration settings → Backup center → Backup Recovery Key** — generate the recovery key, download the private file offline, register the public key. Run one backup, then in **Backup signer key** export the signer public key, save it offline, and **Pin exported key**. Rehearse a decrypt-and-restore before relying on backups (see [backup recovery keys](#backup-recovery-keys)).
 
@@ -425,7 +427,7 @@ This section is self-contained for a first deployment. The [beginner guide](./Bi
   This is usually related to how the GitHub fork is identified or how Cloudflare handles repository authorization and synchronization. If the fork keeps a repository name, description, or other information that is very similar to the upstream project, it may be more likely to trigger related restrictions or issues. It is recommended to rename the repository to something different from the upstream project when creating the fork, and change the repository description as well. For example, you can rename it to `2233warden`. If you have already created the fork, you can rename the repository and update its description in the GitHub repository settings, then try connecting it to Cloudflare again.
 
 - **I deleted my deployment and redeployed it. Why does registration require an invite code again?**  
-  Deleting the Worker or redeploying it does not automatically delete the persistent data that was already created. The users, invite codes, and related configuration stored in the D1 database and KV namespace are still there, so the newly deployed Worker continues to read the existing data and enforce the invite-code requirement.  
+  Deleting the Worker or redeploying it does not automatically delete the persistent data that was already created. The users, invite codes, and related configuration stored in the D1 database and KV namespace are still there, so the newly deployed Worker continues to read the existing data. Invite-code registration itself is off by default (`ENABLE_INVITES=1` at build time enables it); with it off, later registration returns 403, and with it on, an administrator-issued invite code is required.  
   If you want to start completely from scratch, you need to delete the corresponding **D1 database and KV namespace** as well.
 
 - **I configured `JWT_SECRET`, but the page still says it is missing. Why?**  
@@ -441,7 +443,7 @@ This section is self-contained for a first deployment. The [beginner guide](./Bi
 ## How to update
 
 - First check GitHub Actions CI is green on the commit you will deploy (CodeQL/Semgrep/Scorecard gates, `npm run i18n:validate`, tests, Worker bundle dry-run; thresholds in `.github/CI.md`). CI never deploys and merging to `main` deploys nothing by itself — but Cloudflare Workers Builds deploys on push to the production branch without waiting for CI, so pushing/syncing first and checking later bypasses the gate. Triage a red scheduled CI run before the next deployment.
-- Manual: open your fork on GitHub; when the sync banner appears, review the changes, then click **Sync fork** → **Update branch**. Preserve your pinned resource IDs and any R2 configuration.
+- Manual: open your fork on GitHub; when the sync banner appears, review the changes, then click **Sync fork** → **Update branch**. Preserve your local `wrangler.my.toml` with its pinned resource IDs (it is gitignored, so syncing the fork does not touch it) and any R2 configuration.
 - After deployment, verify bindings, sign-in, sync and an attachment upload; CI green does not prove your account's bindings or secrets are correct.
 
 ## CLI deploy
@@ -480,13 +482,22 @@ Redeploy (`npm run deploy`), verify the bindings and URL in the dashboard, regis
 ```powershell
 # Equivalent explicit KV command
 npm run deploy:kv
+```
 
-# Local development
-npm run dev
+### Local development
+
+Local development runs the Worker with simulated D1/KV via Wrangler; no Cloudflare account is needed. Secrets come from a gitignored `.dev.vars` file (production uses Cloudflare Secrets instead — never copy production values into it):
+
+```powershell
+npm ci
+Copy-Item .dev.vars.example .dev.vars   # POSIX: cp .dev.vars.example .dev.vars
+# Edit .dev.vars: replace every dummy value with a local throwaway one.
 npm run dev:kv
 ```
 
-> **Required after the first successful deployment:** pin the fixed `database_id` and KV namespace `id` in **both** `wrangler.toml` and `wrangler.kv.toml` (placeholder lines are shipped in both files). Until then resources resolve by name: renaming the Worker provisions a brand-new empty KV namespace (attachments appear missing), and a second instance in the same account with the default names silently connects to the production database and KV namespace. A second instance needs its own Worker name, `database_name`/`database_id`, KV `id`, runtime secrets and recovery key — never copy pinned production IDs into it. See [section 9 of the deployment guide](./Bitkey-Beginners-Guide.md#9-pin-resource-ids-required-renaming-and-second-instances).
+Then open `https://localhost:8787` (the dev scripts pass `--local-protocol https` because the Worker refuses plain HTTP; accept the browser's self-signed-certificate warning for localhost), register the first administrator with the `ADMIN_SETUP_KEY` from `.dev.vars`, and sign in. `npm run dev` is the same against `wrangler.toml`; `npm run dev:local` uses your gitignored `wrangler.my.toml` (see the pinning note below). Feature flags work as in deployment, e.g. `$env:ENABLE_SEND = '1'; npm run dev:kv` (invite registration likewise needs `ENABLE_INVITES=1`; it is off by default).
+
+> **Required after the first successful deployment:** pin the fixed `database_id` and KV namespace `id` in a **local, gitignored** config — copy `wrangler.kv.toml` to `wrangler.my.toml`, fill in the placeholder ID lines there, and deploy with `npm run deploy:local`. Production IDs must not be forced into the tracked templates or a public fork. Until pinned, resources resolve by name: renaming the Worker provisions a brand-new empty KV namespace (attachments appear missing), and a second instance in the same account with the default names silently connects to the production database and KV namespace. A second instance needs its own Worker name, `database_name`/`database_id`, KV `id`, runtime secrets and recovery key — never copy pinned production IDs (or `wrangler.my.toml`) into it. Git-integration (Workers Builds) deployments only see the repository, so they need the IDs in a private fork's templates or a switch to local deploys. See [section 9 of the deployment guide](./Bitkey-Beginners-Guide.md#9-pin-resource-ids-required-renaming-and-second-instances).
 
 ---
 

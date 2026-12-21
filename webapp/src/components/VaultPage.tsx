@@ -952,8 +952,16 @@ const folderName = useCallback((id: string | null | undefined): string => {
       return;
     }
     setBusy(true);
+    const generation = getLockGeneration();
     try {
       await props.onVerifyMasterPassword(props.emailForReprompt, repromptPassword);
+      // Locked while verifying: do not record approval behind the lock
+      // screen, where it would still be set after the next unlock.
+      if (!isLockGenerationCurrent(generation)) {
+        setRepromptOpen(false);
+        setRepromptPassword('');
+        return;
+      }
       setRepromptApprovedCipherId(selectedCipher.id);
       setRepromptOpen(false);
       setRepromptPassword('');

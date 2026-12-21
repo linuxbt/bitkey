@@ -37,6 +37,19 @@ All notable changes to Bitkey are recorded here. Version history before
   CI.
 - Dependabot version updates for GitHub Actions are re-enabled
   (`open-pull-requests-limit` restored above 0, grouped).
+- Supply-chain validation (`scripts/validate-supply-chain.mjs`) runs in
+  CI before `npm ci`: lockfile tarballs must resolve to
+  registry.npmjs.org with sha512 integrity, global equivalent-domain
+  rules must be structurally sane, and `.gitignore` anchors must ignore
+  plaintext backup credentials/exports without ignoring source files.
+- The global-domain sync resolves the upstream ref to an immutable
+  commit SHA, validates every upstream rule, refuses implausibly large
+  changes, and runs the regression suite before opening its PR (a
+  token-created PR does not trigger pull_request workflows).
+- Production D1/KV IDs are pinned in the local, gitignored
+  `wrangler.my.toml` (`npm run deploy:local` / `dev:local`), not forced
+  into the tracked Wrangler templates. A `.dev.vars.example` template
+  documents local development secrets.
 
 ### Deployment
 
