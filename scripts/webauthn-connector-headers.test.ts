@@ -43,6 +43,18 @@ test('only the iframe connector drops anti-framing headers', () => {
   }
 });
 
+test('connector pages load external scripts only, so script-src self does not kill them', async () => {
+  for (const name of ['webauthn-connector', 'webauthn-fallback-connector', 'webauthn-mobile-connector']) {
+    const html = await readFile(new URL(`../webapp/public/${name}.html`, import.meta.url), 'utf8');
+    // No inline <script> block: the CSP above is script-src 'self' with no
+    // 'unsafe-inline', so an inline block would never execute.
+    assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>/, name);
+    assert.match(html, new RegExp(`<script type="module" src="/${name}\\.js"></script>`), name);
+    const script = await readFile(new URL(`../webapp/public/${name}.js`, import.meta.url), 'utf8');
+    assert.ok(script.trim().length > 0, name);
+  }
+});
+
 test('official Bitwarden desktop origin receives credentialed CORS', () => {
   assert.ok(getConfiguredWebAuthnAllowedOrigins(env).includes('bw-desktop-file://bundle'));
   const preflight = handleCors(new Request('https://vault.example.test/api/sync', {

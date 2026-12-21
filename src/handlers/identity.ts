@@ -28,6 +28,7 @@ import { createPasskeyUserVerificationToken } from '../utils/user-verification-t
 import { constantTimeEquals, verifyApiKey } from '../utils/api-key';
 import { isYubiKeyEnabled, userYubiKeyPublicIds, verifyYubicoOtp, yubiKeyPublicIdFromOtp } from '../utils/yubico-otp';
 import { getYubicoCredentials, initializeYubicoCredentialsOnce } from '../services/yubico-config';
+import { notifyUserLogout } from '../durable/notifications-hub';
 
 const TWO_FACTOR_REMEMBER_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const TWO_FACTOR_PROVIDER_AUTHENTICATOR = 0;
@@ -616,6 +617,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         if (!recoveryCodeEquals(normalizedTwoFactorToken, user.totpRecoveryCode)) {
           return recordFailedTwoFactorAndBuildResponse(rateLimit, loginIdentifier);
         }
+        const previousSecurityStamp = user.securityStamp;
         user.totpSecret = null;
         user.yubikeyKey1 = null;
         user.yubikeyKey2 = null;
@@ -627,22 +629,14 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         user.apiKey = null;
         user.securityStamp = generateUUID();
         user.updatedAt = new Date().toISOString();
-        // Rotate the stamp (CAS save) before touching the credential table:
-        // a write conflict then leaves every factor untouched instead of a
-        // half-recovered account whose sessions were never revoked. The
-        // deletions below are idempotent, so a retry can finish the job.
-        await storage.saveUser(user);
-        for (const credential of effectiveWebAuthnCredentials) {
-          await storage.deleteAccountPasskeyCredential(user.id, credential.id, 'twoFactor');
-        }
-        // Recovery must also evict login-purpose passkeys: one planted before
-        // factors were enabled would otherwise keep bypassing password + 2FA.
-        const loginPasskeys = await storage.getAccountPasskeyCredentialsByUserId(user.id, 'login');
-        for (const credential of loginPasskeys) {
-          await storage.deleteAccountPasskeyCredential(user.id, credential.id, 'login');
-        }
-        await storage.deleteRefreshTokensByUserId(user.id);
-        await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
+        // One D1 batch: rotate recovery code/stamp and clear user-row
+        // factors first, then delete passkey credentials (both purposes —
+        // a planted login-purpose passkey would otherwise keep bypassing
+        // password + 2FA), refresh and trusted-device tokens. CAS on the
+        // previous stamp makes a concurrent change abort the whole batch
+        // instead of leaving a half-recovered account.
+        await storage.applyTwoFactorRecovery(user, previousSecurityStamp);
+        notifyUserLogout(env, user.id);
         rememberRequested = false;
       } else {
         // Unsupported provider for this server profile behaves as an invalid 2FA attempt.

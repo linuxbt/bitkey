@@ -16,6 +16,7 @@ import { findMatchingTotpCounter, isTotpEnabled } from '../utils/totp';
 import { createRecoveryCode, recoveryCodeEquals } from '../utils/recovery-code';
 import { buildAccountKeys } from '../utils/user-decryption';
 import { buildProfileResponse } from '../utils/profile-response';
+import { notifyUserLogout } from '../durable/notifications-hub';
 import { isYubiKeyEnabled, isYubiKeyPublicId, requestYubicoApiCredentials, verifyYubicoOtp, yubiKeyPublicIdFromOtp, userYubiKeyPublicIds } from '../utils/yubico-otp';
 import {
   getYubicoCredentials,
@@ -861,6 +862,7 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
   await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(user.id);
   await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
+  notifyUserLogout(env, user.id);
   await writeAuditEvent(storage, {
     actorUserId: user.id,
     action: 'user.password.change',
@@ -1116,6 +1118,7 @@ export async function handlePutTwoFactorAuthenticator(request: Request, env: Env
   await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(user.id);
   await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
+  notifyUserLogout(env, user.id);
   await writeAuditEvent(storage, {
     actorUserId: user.id,
     action: 'account.totp.enable',
@@ -1207,6 +1210,7 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
   await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(user.id);
   await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
+  notifyUserLogout(env, user.id);
   await writeAuditEvent(storage, {
     actorUserId: user.id,
     action: 'account.yubikey.enable',
@@ -1355,6 +1359,7 @@ export async function handleDisableTwoFactorProvider(request: Request, env: Env,
   }
   await storage.deleteRefreshTokensByUserId(user.id);
   await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
+  notifyUserLogout(env, user.id);
   await writeAuditEvent(storage, {
     actorUserId: user.id,
     action: type === TWO_FACTOR_PROVIDER_AUTHENTICATOR
@@ -1444,6 +1449,7 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
     await storage.saveUser(user);
     await storage.deleteRefreshTokensByUserId(user.id);
     await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
+    notifyUserLogout(env, user.id);
     await writeAuditEvent(storage, {
       actorUserId: user.id,
       action: 'account.totp.enable',
@@ -1473,6 +1479,7 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
     await storage.saveUser(user);
     await storage.deleteRefreshTokensByUserId(user.id);
     await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
+    notifyUserLogout(env, user.id);
     await writeAuditEvent(storage, {
       actorUserId: user.id,
       action: 'account.totp.disable',
@@ -1596,6 +1603,7 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
     return errorResponse('Invalid credentials or recovery code', 400);
   }
 
+  const previousSecurityStamp = user.securityStamp;
   user.totpSecret = null;
   user.yubikeyKey1 = null;
   user.yubikeyKey2 = null;
@@ -1603,28 +1611,17 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
   user.yubikeyKey4 = null;
   user.yubikeyKey5 = null;
   user.yubikeyNfc = false;
-  const webAuthnCredentials = await storage.getAccountPasskeyCredentialsByUserId(user.id, 'twoFactor');
-  // Recovery must also evict login-purpose passkeys: one planted before
-  // factors were enabled would otherwise keep bypassing password + 2FA.
-  const loginPasskeys = await storage.getAccountPasskeyCredentialsByUserId(user.id, 'login');
   user.totpRecoveryCode = createRecoveryCode();
   user.securityStamp = generateUUID();
   user.apiKey = null;
   user.updatedAt = new Date().toISOString();
-  // Rotate the stamp (CAS save) before touching the credential table: a
-  // write conflict leaves every factor untouched instead of a half-recovered
-  // account whose sessions were never revoked. If a deletion below fails,
-  // the account is left fail-closed (stamp rotated, user-row factors
-  // cleared) rather than with live sessions over stripped factors.
-  await storage.saveUser(user);
-  for (const credential of webAuthnCredentials) {
-    await storage.deleteAccountPasskeyCredential(user.id, credential.id, 'twoFactor');
-  }
-  for (const credential of loginPasskeys) {
-    await storage.deleteAccountPasskeyCredential(user.id, credential.id, 'login');
-  }
-  await storage.deleteRefreshTokensByUserId(user.id);
-  await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
+  // One D1 batch: rotate recovery code/stamp and clear user-row factors
+  // first, then delete passkey credentials (both purposes — a login-purpose
+  // passkey planted before factors were enabled would otherwise keep
+  // bypassing password + 2FA), refresh and trusted-device tokens. CAS on
+  // the previous stamp makes a concurrent change abort the whole batch.
+  await storage.applyTwoFactorRecovery(user, previousSecurityStamp);
+  notifyUserLogout(env, user.id);
   await rateLimit.clearLoginAttempts(recoverLimitKey, recoverAttemptCheck.reservationKey);
   await safeWriteAuditEvent(env, {
     actorUserId: user.id,
@@ -1777,6 +1774,7 @@ async function apiKey(request: Request, env: Env, userId: string, rotate: boolea
     if (rotate) {
       await storage.deleteRefreshTokensByUserId(user.id);
       await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
+      notifyUserLogout(env, user.id);
     }
     auditAction = rotate ? 'account.api_key.rotate' : 'account.api_key.create';
   }

@@ -16,16 +16,56 @@ for (const entry of ['account recovery', 'recovery-code login'] as const) {
     const sqlite = new DatabaseSync(':memory:');
     ctx.after(() => sqlite.close());
     sqlite.exec(`
+      CREATE TABLE users(id TEXT PRIMARY KEY, security_stamp TEXT, status TEXT, totp_secret TEXT,
+        totp_recovery_code TEXT, yubikey_key1 TEXT, yubikey_key2 TEXT, yubikey_key3 TEXT,
+        yubikey_key4 TEXT, yubikey_key5 TEXT, yubikey_nfc INTEGER, api_key TEXT, updated_at TEXT);
+      INSERT INTO users VALUES('owner', 'before-recovery', 'active', 'sealed', 'sealed',
+        'k1', NULL, NULL, NULL, NULL, 1, 'api-key', 'before');
+      CREATE TABLE webauthn_credentials(id TEXT PRIMARY KEY, user_id TEXT, purpose TEXT, credential_id TEXT, created_at TEXT);
+      INSERT INTO webauthn_credentials VALUES
+        ('login-passkey', 'owner', 'login', 'cred-login', '2026-01-01'),
+        ('twoFactor-passkey', 'owner', 'twoFactor', 'cred-two-factor', '2026-01-01'),
+        ('other-passkey', 'other', 'login', 'cred-other', '2026-01-01');
+      CREATE TABLE refresh_tokens(token TEXT, user_id TEXT);
+      INSERT INTO refresh_tokens VALUES('refresh-owner', 'owner'), ('refresh-other', 'other');
+      CREATE TABLE devices(user_id TEXT, device_identifier TEXT, push_token TEXT, push_uuid TEXT);
       CREATE TABLE trusted_two_factor_device_tokens(token TEXT, user_id TEXT, device_identifier TEXT, expires_at INTEGER);
       INSERT INTO trusted_two_factor_device_tokens VALUES
         ('token-a', 'owner', 'device-a', 9999999999999),
         ('token-b', 'owner', 'device-b', 9999999999999),
         ('token-c', 'other', 'device-a', 9999999999999);
     `);
+    const statement = (sql: string, args: unknown[] = []): any => ({
+      bind: (...values: unknown[]) => statement(sql, values),
+      run: async () => ({ meta: { changes: sqlite.prepare(sql).run(...args as any[]).changes } }),
+      first: async () => sqlite.prepare(sql).get(...args as any[]) ?? null,
+      all: async () => ({ results: sqlite.prepare(sql).all(...args as any[]) }),
+    });
+    const logoutNotifications: string[] = [];
     const env = {
-      DB: { prepare: (sql: string) => ({ bind: (userId: string) => ({
-        run: async () => ({ meta: { changes: sqlite.prepare(sql).run(userId).changes } }),
-      }) }) },
+      DB: {
+        prepare: (sql: string) => statement(sql),
+        batch: async (statements: any[]) => {
+          sqlite.exec('BEGIN');
+          try {
+            const results = [];
+            for (const stmt of statements) results.push(await stmt.run());
+            sqlite.exec('COMMIT');
+            return results;
+          } catch (error) {
+            sqlite.exec('ROLLBACK');
+            throw error;
+          }
+        },
+      },
+      ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
+      NOTIFICATIONS_HUB: {
+        idFromName: (name: string) => name,
+        get: () => ({ fetch: async (_url: string, init: any) => {
+          logoutNotifications.push(JSON.parse(init.body).updateType);
+          return new Response(null, { status: 204 });
+        } }),
+      },
     } as unknown as Env;
     const user = {
       ...ACCOUNT_KDF,
@@ -33,13 +73,6 @@ for (const entry of ['account recovery', 'recovery-code login'] as const) {
       masterPasswordHash: 'stored-test-verifier', totpSecret: 'JBSWY3DPEHPK3PXP', totpRecoveryCode: recoveryCode,
     } as User;
     ctx.mock.method(StorageService.prototype, 'getUser', async () => user);
-    ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialsByUserId',
-      async (_userId: string, purpose: string) => [{ id: `${purpose}-passkey` }]);
-    const deletedPasskeys: string[] = [];
-    ctx.mock.method(StorageService.prototype, 'deleteAccountPasskeyCredential',
-      async (_userId: string, id: string, purpose: string) => { deletedPasskeys.push(`${purpose}:${id}`); return true; });
-    ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
-    ctx.mock.method(StorageService.prototype, 'deleteRefreshTokensByUserId', async () => 0);
     ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
     ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
     ctx.mock.method(RateLimitService.prototype, 'checkLoginAttempt', async () => ({ allowed: true }));
@@ -76,8 +109,23 @@ for (const entry of ['account recovery', 'recovery-code login'] as const) {
     assert.notEqual(user.securityStamp, 'before-recovery');
     assert.equal(user.totpSecret, null);
     assert.equal(rememberDevice.mock.callCount(), 0);
-    // Recovery evicts login-purpose passkeys too, not just two-factor ones.
-    assert.deepEqual(deletedPasskeys.sort(), ['login:login-passkey', 'twoFactor:twoFactor-passkey']);
+    // Recovery evicts login-purpose passkeys too, not just two-factor ones,
+    // in the same batch that rotates the stamp; other users are untouched.
+    assert.deepEqual(
+      sqlite.prepare('SELECT id FROM webauthn_credentials ORDER BY id').all().map((row: any) => row.id),
+      ['other-passkey']);
+    assert.deepEqual(
+      sqlite.prepare('SELECT token FROM refresh_tokens ORDER BY token').all().map((row: any) => row.token),
+      ['refresh-other']);
+    const row = sqlite.prepare('SELECT * FROM users WHERE id = ?').get('owner') as any;
+    assert.equal(row.security_stamp, user.securityStamp);
+    assert.equal(row.totp_secret, null);
+    assert.equal(row.yubikey_key1, null);
+    assert.equal(row.api_key, null);
+    assert.match(row.totp_recovery_code, /^aesgcm:v1:/);
+    // Revocation closes live notification sockets, not just tokens.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(logoutNotifications, [11]);
     if (login) assert.equal(Object.hasOwn(await response.json() as object, 'TwoFactorToken'), false);
   });
 }

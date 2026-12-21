@@ -1,6 +1,7 @@
 import { DurableObject, waitUntil } from 'cloudflare:workers';
 import type { Env } from '../types';
 import { notifyMobilePush } from '../services/push-relay';
+import { hashNotificationStamp } from '../utils/notification-stamp';
 
 const SIGNALR_RECORD_SEPARATOR = 0x1e;
 const SIGNALR_HANDSHAKE_ACK = new Uint8Array([0x7b, 0x7d, SIGNALR_RECORD_SEPARATOR]);
@@ -19,6 +20,14 @@ const SIGNALR_UPDATE_TYPE_SYNC_SEND_DELETE = 14;
 const SIGNALR_UPDATE_TYPE_BACKUP_RESTORE_PROGRESS = 102;
 const WEBSOCKET_CONNECTION_TOKEN_PREFIX = 'ws-token:';
 const WEBSOCKET_CONNECTION_TOKEN_TTL_MS = 60 * 1000;
+// A socket is bound to the security stamp (and device session stamp) that
+// authenticated it. Logout notifications close sockets immediately, but a
+// missed notification must not leave a revoked session receiving sync
+// traffic forever: re-verify the binding against D1 on this cadence and
+// force a reconnect (fresh negotiate + access-token check) at max lifetime,
+// aligned with the 2h access-token TTL.
+const WEBSOCKET_RECHECK_INTERVAL_MS = 5 * 60 * 1000;
+const WEBSOCKET_MAX_LIFETIME_MS = 2 * 60 * 60 * 1000;
 
 type HubProtocol = 'json' | 'messagepack';
 interface WsAttachment {
@@ -26,13 +35,21 @@ interface WsAttachment {
   handshakeComplete: boolean;
   protocol: HubProtocol;
   deviceIdentifier: string | null;
+  // Hashes only: the raw stamps never enter DO storage or internal URLs.
+  securityStampHash: string | null;
+  deviceSessionStampHash: string | null;
+  connectedAt: number;
+  lastCheckedAt: number;
 }
 
 interface WebSocketConnectionToken {
   userId: string;
   deviceIdentifier: string | null;
+  securityStampHash: string;
+  deviceSessionStampHash: string | null;
   expiresAt: number;
 }
+
 
 function concatBytes(chunks: Uint8Array[]): Uint8Array {
   const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
@@ -214,23 +231,25 @@ export class NotificationsHub extends DurableObject<Env> {
         token?: string;
         userId?: string;
         deviceIdentifier?: string | null;
+        securityStampHash?: string;
+        deviceSessionStampHash?: string | null;
         expiresAt?: number;
       } | null;
       const token = String(body?.token || '').trim();
       const userId = String(body?.userId || '').trim();
+      const securityStampHash = String(body?.securityStampHash || '').trim();
       const expiresAt = Number(body?.expiresAt || 0);
-      if (!token || !userId || expiresAt <= Date.now() || expiresAt > Date.now() + WEBSOCKET_CONNECTION_TOKEN_TTL_MS) {
+      if (!token || !userId || !securityStampHash || expiresAt <= Date.now() || expiresAt > Date.now() + WEBSOCKET_CONNECTION_TOKEN_TTL_MS) {
         return new Response('Invalid websocket connection token', { status: 400 });
       }
       await this.ctx.storage.put(`${WEBSOCKET_CONNECTION_TOKEN_PREFIX}${token}`, {
         userId,
         deviceIdentifier: String(body?.deviceIdentifier || '').trim() || null,
+        securityStampHash,
+        deviceSessionStampHash: String(body?.deviceSessionStampHash || '').trim() || null,
         expiresAt,
       } satisfies WebSocketConnectionToken);
-      const currentAlarm = await this.ctx.storage.getAlarm();
-      if (currentAlarm === null || expiresAt < currentAlarm) {
-        await this.ctx.storage.setAlarm(expiresAt);
-      }
+      await this.scheduleAlarm();
       return new Response(null, { status: 204 });
     }
 
@@ -300,11 +319,21 @@ export class NotificationsHub extends DurableObject<Env> {
 
     const requestUserId = String(url.searchParams.get('nw_uid') || '').trim();
     const requestDeviceIdentifier = String(url.searchParams.get('nw_did') || '').trim() || null;
+    const requestSecurityStampHash = String(url.searchParams.get('nw_sstamp') || '').trim();
+    const requestDeviceSessionStampHash = String(url.searchParams.get('nw_dstamp') || '').trim() || null;
     if (!requestUserId) {
       return new Response('Unauthorized', { status: 401 });
     }
     if (this.ctx.getWebSockets().length >= 32) {
       return new Response('Too many notification connections', { status: 429 });
+    }
+    if (!requestSecurityStampHash) {
+      return new Response('Unauthorized', { status: 401 });
+    }
+    // Re-verify the binding at accept time, not just at negotiate: a ticket
+    // issued before a revocation must not open a socket after it.
+    if (!await this.isStampBindingCurrent(requestUserId, requestSecurityStampHash, requestDeviceIdentifier, requestDeviceSessionStampHash)) {
+      return new Response('Unauthorized', { status: 401 });
     }
 
     const pair = new WebSocketPair();
@@ -317,12 +346,18 @@ export class NotificationsHub extends DurableObject<Env> {
     }
     this.ctx.acceptWebSocket(server, tags);
 
+    const now = Date.now();
     server.serializeAttachment({
       userId: requestUserId,
       handshakeComplete: false,
       protocol: 'messagepack',
       deviceIdentifier: requestDeviceIdentifier,
+      securityStampHash: requestSecurityStampHash,
+      deviceSessionStampHash: requestDeviceSessionStampHash,
+      connectedAt: now,
+      lastCheckedAt: now,
     } satisfies WsAttachment);
+    await this.scheduleAlarm();
 
     return new Response(null, {
       status: 101,
@@ -336,19 +371,97 @@ export class NotificationsHub extends DurableObject<Env> {
       prefix: WEBSOCKET_CONNECTION_TOKEN_PREFIX,
     });
     const expiredKeys: string[] = [];
-    let nextExpiration: number | null = null;
-
     for (const [key, token] of tokens) {
-      if (token.expiresAt <= now) {
-        expiredKeys.push(key);
-      } else if (nextExpiration === null || token.expiresAt < nextExpiration) {
-        nextExpiration = token.expiresAt;
-      }
+      if (token.expiresAt <= now) expiredKeys.push(key);
     }
-
     // Negotiated tickets that never reach an upgrade must not remain in DO storage indefinitely.
     if (expiredKeys.length > 0) await this.ctx.storage.delete(expiredKeys);
-    if (nextExpiration !== null) await this.ctx.storage.setAlarm(nextExpiration);
+
+    await this.recheckSockets(now);
+    await this.scheduleAlarm();
+  }
+
+  // True only while the account is active and still carries the exact
+  // security stamp (and device session stamp, when bound) the socket
+  // authenticated with. Any doubt — missing row, banned, deleted device,
+  // D1 error — fails closed.
+  private async isStampBindingCurrent(
+    userId: string,
+    securityStampHash: string,
+    deviceIdentifier: string | null,
+    deviceSessionStampHash: string | null
+  ): Promise<boolean> {
+    try {
+      const user = await this.env.DB
+        .prepare('SELECT security_stamp, status FROM users WHERE id = ?')
+        .bind(userId)
+        .first<{ security_stamp: string; status: string }>();
+      if (!user || user.status !== 'active') return false;
+      if (await hashNotificationStamp(user.security_stamp) !== securityStampHash) return false;
+      if (deviceIdentifier) {
+        if (!deviceSessionStampHash) return false;
+        const device = await this.env.DB
+          .prepare('SELECT session_stamp, banned FROM devices WHERE user_id = ? AND device_identifier = ?')
+          .bind(userId, deviceIdentifier)
+          .first<{ session_stamp: string | null; banned: number }>();
+        if (!device || device.banned || !device.session_stamp) return false;
+        if (await hashNotificationStamp(device.session_stamp) !== deviceSessionStampHash) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async recheckSockets(now: number): Promise<void> {
+    for (const ws of this.ctx.getWebSockets()) {
+      const attachment = ws.deserializeAttachment() as WsAttachment | null;
+      // Sockets accepted before stamp binding existed have no binding to
+      // verify; close them and let the client renegotiate.
+      const expired = !attachment?.userId || !attachment.securityStampHash
+        || !Number.isFinite(attachment.connectedAt)
+        || now - attachment.connectedAt >= WEBSOCKET_MAX_LIFETIME_MS;
+      const current = !expired && await this.isStampBindingCurrent(
+        attachment.userId as string,
+        attachment.securityStampHash as string,
+        attachment.deviceIdentifier,
+        attachment.deviceSessionStampHash
+      );
+      if (!current) {
+        try { ws.close(1008, 'Session revoked'); } catch { /* socket already closed */ }
+        continue;
+      }
+      attachment.lastCheckedAt = now;
+      try { ws.serializeAttachment(attachment); } catch { /* socket already closed */ }
+    }
+  }
+
+  // One alarm serves both ticket cleanup and socket rechecks: wake at the
+  // earliest pending ticket expiry, socket recheck, or socket max lifetime.
+  private async scheduleAlarm(): Promise<void> {
+    const now = Date.now();
+    let next: number | null = null;
+    const consider = (at: number) => {
+      if (Number.isFinite(at) && (next === null || at < next)) next = at;
+    };
+    const tokens = await this.ctx.storage.list<WebSocketConnectionToken>({
+      prefix: WEBSOCKET_CONNECTION_TOKEN_PREFIX,
+    });
+    for (const token of tokens.values()) consider(token.expiresAt);
+    for (const ws of this.ctx.getWebSockets()) {
+      const attachment = ws.deserializeAttachment() as WsAttachment | null;
+      if (!attachment || !Number.isFinite(attachment.connectedAt)) {
+        consider(now + WEBSOCKET_RECHECK_INTERVAL_MS);
+        continue;
+      }
+      consider(attachment.connectedAt + WEBSOCKET_MAX_LIFETIME_MS);
+      consider((attachment.lastCheckedAt || attachment.connectedAt) + WEBSOCKET_RECHECK_INTERVAL_MS);
+    }
+    if (next === null) {
+      await this.ctx.storage.deleteAlarm();
+    } else {
+      await this.ctx.storage.setAlarm(Math.max(next, now + 1000));
+    }
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer | ArrayBufferView): Promise<void> {
@@ -359,6 +472,11 @@ export class NotificationsHub extends DurableObject<Env> {
     }
     const attachment = ws.deserializeAttachment() as WsAttachment | null;
     if (!attachment) return;
+    if (!attachment.securityStampHash || !Number.isFinite(attachment.connectedAt)
+      || Date.now() - attachment.connectedAt >= WEBSOCKET_MAX_LIFETIME_MS) {
+      ws.close(1008, 'Session revoked');
+      return;
+    }
 
     if (!attachment.handshakeComplete) {
       const text = decodeIncomingMessage(message);
@@ -404,6 +522,8 @@ export class NotificationsHub extends DurableObject<Env> {
     for (const ws of this.ctx.getWebSockets()) {
       const attachment = ws.deserializeAttachment() as WsAttachment | null;
       if (!attachment?.handshakeComplete || !attachment.deviceIdentifier) continue;
+      if (!attachment.securityStampHash || !Number.isFinite(attachment.connectedAt)
+        || Date.now() - attachment.connectedAt >= WEBSOCKET_MAX_LIFETIME_MS) continue;
       out.add(attachment.deviceIdentifier);
     }
     return Array.from(out);
@@ -423,6 +543,14 @@ export class NotificationsHub extends DurableObject<Env> {
 
     for (const ws of sockets) {
       const attachment = ws.deserializeAttachment() as WsAttachment | null;
+      // Pre-binding or over-lifetime sockets get no further sync traffic;
+      // closing here also bounds sockets that survived a deploy with no
+      // alarm scheduled.
+      if (attachment && (!attachment.securityStampHash || !Number.isFinite(attachment.connectedAt)
+        || Date.now() - attachment.connectedAt >= WEBSOCKET_MAX_LIFETIME_MS)) {
+        try { ws.close(1008, 'Session revoked'); } catch { /* socket already closed */ }
+        continue;
+      }
       if (!attachment?.handshakeComplete) {
         if (updateType === SIGNALR_UPDATE_TYPE_LOG_OUT) {
           try { ws.close(1008, 'Session revoked'); } catch { /* socket already closed */ }

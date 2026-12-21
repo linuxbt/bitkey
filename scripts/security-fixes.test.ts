@@ -263,7 +263,7 @@ test('HSTS is sent on HTTPS responses only', () => {
 });
 
 test('notification hub ignores client-supplied internal routing parameters', async (ctx) => {
-  ctx.mock.method(AuthService.prototype, 'verifyAccessToken', async () => ({ sub: 'owner' }));
+  ctx.mock.method(AuthService.prototype, 'verifyAccessToken', async () => ({ sub: 'owner', sstamp: 'owner-stamp' }));
   let forwarded: URL | null = null;
   const env = {
     JWT_SECRET,
@@ -278,14 +278,19 @@ test('notification hub ignores client-supplied internal routing parameters', asy
     },
   } as unknown as Env;
   await handleNotificationsHub(new Request(
-    'https://vault.example.test/notifications/hub?nw_uid=victim&nw_did=victim-device&nw_auth_request_id=x',
+    'https://vault.example.test/notifications/hub?nw_uid=victim&nw_did=victim-device&nw_sstamp=victim-stamp&nw_dstamp=victim-device-stamp&nw_auth_request_id=x',
     { headers: { Upgrade: 'websocket', Authorization: 'Bearer token' } }
   ), env);
   assert.ok(forwarded);
   const url = forwarded as URL;
   assert.equal(url.searchParams.get('nw_uid'), 'owner');
   assert.equal(url.searchParams.has('nw_did'), false);
+  assert.equal(url.searchParams.has('nw_dstamp'), false);
   assert.equal(url.searchParams.has('nw_auth_request_id'), false);
+  // The forwarded stamp binding is the hash of the verified session stamp,
+  // never the client-supplied value or the raw stamp.
+  assert.match(url.searchParams.get('nw_sstamp') || '', /^[0-9a-f]{64}$/);
+  assert.notEqual(url.searchParams.get('nw_sstamp'), 'owner-stamp');
 });
 
 test('auth-request routes stay refused even with a spoofed acting-device header', async (ctx) => {

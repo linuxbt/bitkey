@@ -1,5 +1,8 @@
 import type { Env } from '../types';
+import { AuthService } from '../services/auth';
+import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 import { StorageService } from '../services/storage';
+import { verifyExistingTwoFactorStepUp } from '../services/two-factor-step-up';
 import {
   buildDomainsResponse,
   customRulesToActiveEquivalentDomains,
@@ -42,9 +45,36 @@ export async function handleGetDomains(env: Env, userId: string): Promise<Respon
   ));
 }
 
+// Equivalent-domain rules decide which sites a credential autofills on, so
+// rewriting them is a security-sensitive change: a stolen session alone
+// (or session + leaked masterPasswordHash when a factor is enrolled) must
+// not be able to point a bank login at an attacker domain. Writes require
+// the master password plus, when a second factor exists, step-up proof of
+// it (currentTotpToken / recoveryCode in the same body; with no factor
+// enrolled step-up passes and the master password stands alone). Official
+// Bitwarden clients have no input surface for this proof, so rejections
+// point at the Web Vault. Reads (GET) stay session-only.
+const DOMAIN_RULES_WEB_VAULT_GUIDANCE =
+  'Use the Web Vault to change domain rules with your master password and, if enabled, your two-factor code or recovery code.';
+
 export async function handleUpdateDomains(request: Request, env: Env, userId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const payload = await readPayload(request);
+
+  const user = await storage.getUserById(userId);
+  if (!user || user.status !== 'active') return errorResponse('User not found', 404);
+  const masterPasswordHashRaw = firstPresent(payload, ['masterPasswordHash', 'MasterPasswordHash']);
+  const masterPasswordHash = typeof masterPasswordHashRaw === 'string' ? masterPasswordHashRaw.trim() : '';
+  if (!masterPasswordHash) {
+    return errorResponse(`masterPasswordHash is required. ${DOMAIN_RULES_WEB_VAULT_GUIDANCE}`, 400);
+  }
+  if (!await new AuthService(env).verifyPassword(masterPasswordHash, user.masterPasswordHash, user.email, user.id)) {
+    return errorResponse(`Invalid password. ${DOMAIN_RULES_WEB_VAULT_GUIDANCE}`, 400);
+  }
+  // Exact wording: errorResponse appends the Web Vault guidance for it.
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, payload)) {
+    return errorResponse('Two-factor step-up verification failed.', 400);
+  }
   const current = await storage.getUserDomainSettings(userId);
   const equivalentDomainsRaw = firstPresent(payload, [
     'equivalentDomains',
@@ -72,6 +102,20 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
     : normalizeExcludedGlobalTypes(excludedGlobalEquivalentDomainsRaw);
 
   await storage.saveUserDomainSettings(userId, equivalentDomains, customEquivalentDomains, excludedGlobalEquivalentDomains);
+  await writeAuditEvent(storage, {
+    actorUserId: userId,
+    action: 'account.domain_rules.update',
+    category: 'security',
+    level: 'info',
+    targetType: 'user',
+    targetId: userId,
+    metadata: {
+      count: customEquivalentDomains.length,
+      changed: JSON.stringify([customEquivalentDomains, excludedGlobalEquivalentDomains])
+        !== JSON.stringify([current.customEquivalentDomains, current.excludedGlobalEquivalentDomains]),
+      ...auditRequestMetadata(request),
+    },
+  });
 
   const settings = await storage.getUserDomainSettings(userId);
   if (!settings) {

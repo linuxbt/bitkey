@@ -54,7 +54,7 @@ import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events'
 import { getBlobObject } from '../services/blob-store';
 import { sanitizeDownloadContentType } from '../utils/content-type';
 import { notifyUserBackupProgress, notifyUserBackupRestoreProgress } from '../durable/notifications-hub';
-import { getMultipartRequestMaxBytes } from '../utils/direct-upload';
+import { enforceMultipartBodyLimit, getMultipartRequestMaxBytes } from '../utils/direct-upload';
 import { verifyPasskeyUserVerificationToken } from '../utils/user-verification-token';
 import { verifyExistingTwoFactorStepUp } from '../services/two-factor-step-up';
 import { unzipSync } from 'fflate';
@@ -62,14 +62,6 @@ import { UnzipFileInfo } from 'fflate';
 
 function isAdmin(user: User): boolean {
   return user.role === 'admin' && user.status === 'active';
-}
-
-function parseRequestContentLength(request: Request): number | null {
-  const raw = request.headers.get('content-length');
-  if (!raw) return null;
-  const value = Number(raw);
-  if (!Number.isFinite(value) || value < 0) return null;
-  return Math.floor(value);
 }
 
 // Backup/admin operations can export an archive whose db.json carries the
@@ -1447,14 +1439,37 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
   if (!contentType.includes('multipart/form-data')) {
     return errorResponse('Content-Type must be multipart/form-data', 400);
   }
-  const declaredSize = parseRequestContentLength(request);
-  if (declaredSize !== null && declaredSize > getMultipartRequestMaxBytes(MAX_BACKUP_ARCHIVE_BYTES)) {
+
+  // Verify master password + step-up BEFORE reading any of the body.
+  // Verification fields used to ride inside the multipart form, which forced
+  // buffering/parsing the whole archive (up to the 64MiB cap) before an
+  // unverified admin session could be rejected — and field order inside a
+  // multipart body is attacker-controlled, so no in-form ordering can fix
+  // that. The proof now travels in headers (never the query string, where it
+  // would land in logs/history/Referer; see the download handler above).
+  // Form-field proof is no longer accepted: the only caller is the bundled
+  // web vault, updated in the same change.
+  const verificationError = await requireBackupUserVerification(
+    actorUser,
+    String(request.headers.get('X-NodeWarden-Master-Password-Hash') || ''),
+    env,
+    {
+      currentTotpToken: String(request.headers.get('X-NodeWarden-Current-Totp-Token') || ''),
+      recoveryCode: String(request.headers.get('X-NodeWarden-Recovery-Code') || ''),
+    }
+  );
+  if (verificationError) return verificationError;
+
+  // Bound the body before formData parsing; without Content-Length this
+  // stream-counts and aborts at the cap instead of buffering unboundedly.
+  const limited = await enforceMultipartBodyLimit(request, getMultipartRequestMaxBytes(MAX_BACKUP_ARCHIVE_BYTES));
+  if (limited === 'too-large') {
     return errorResponse(`Backup file too large. Maximum size is ${Math.floor(MAX_BACKUP_ARCHIVE_BYTES / (1024 * 1024))}MB`, 413);
   }
 
   let formData: FormData;
   try {
-    formData = await request.formData();
+    formData = await limited.formData();
   } catch {
     return errorResponse('Content-Type must be multipart/form-data', 400);
   }
@@ -1466,12 +1481,6 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
   if ('size' in file && typeof (file as File).size === 'number' && (file as File).size > MAX_BACKUP_ARCHIVE_BYTES) {
     return errorResponse(`Backup file too large. Maximum size is ${Math.floor(MAX_BACKUP_ARCHIVE_BYTES / (1024 * 1024))}MB`, 413);
   }
-
-  const verificationError = await requireBackupUserVerification(actorUser, String(formData.get('masterPasswordHash') || ''), env, {
-    currentTotpToken: String(formData.get('currentTotpToken') || ''),
-    recoveryCode: String(formData.get('recoveryCode') || ''),
-  });
-  if (verificationError) return verificationError;
 
   const replaceExisting = String(formData.get('replaceExisting') || '').trim() === '1';
   const allowChecksumMismatch = String(formData.get('allowChecksumMismatch') || '').trim() === '1';

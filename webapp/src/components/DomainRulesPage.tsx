@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Check, ChevronDown, ChevronUp, ExternalLink, Pencil, Plus, RefreshCw, Save, Trash2, X } from 'lucide-preact';
+import ConfirmDialog from '@/components/ConfirmDialog';
 import LoadingState from '@/components/LoadingState';
 import { t } from '@/lib/i18n';
 import type { CustomEquivalentDomain, DomainRules } from '@/lib/types';
@@ -12,7 +13,10 @@ interface DomainRulesPageProps {
   loading: boolean;
   error: string;
   onRefresh: () => void;
-  onSave: (customEquivalentDomains: CustomEquivalentDomain[], excludedGlobalEquivalentDomains: number[]) => Promise<void>;
+  // Saving requires master-password verification plus step-up proof when a
+  // second factor is enrolled (stepUpCode: current TOTP code or recovery
+  // code; blank passes when no factor exists).
+  onSave: (customEquivalentDomains: CustomEquivalentDomain[], excludedGlobalEquivalentDomains: number[], masterPassword: string, stepUpCode?: string) => Promise<void>;
   onNotify: (type: 'success' | 'error' | 'warning', text: string) => void;
 }
 
@@ -142,6 +146,9 @@ export default function DomainRulesPage(props: DomainRulesPageProps) {
   const [expandedGlobalRules, setExpandedGlobalRules] = useState<Set<number>>(new Set());
   const [saving, setSaving] = useState(false);
   const [filter, setFilter] = useState('');
+  const [saveConfirmOpen, setSaveConfirmOpen] = useState(false);
+  const [saveMasterPassword, setSaveMasterPassword] = useState('');
+  const [saveStepUpCode, setSaveStepUpCode] = useState('');
 
   useEffect(() => {
     setCustomRules(toEditableCustomRules(props.rules));
@@ -262,29 +269,67 @@ export default function DomainRulesPage(props: DomainRulesPageProps) {
     });
   }
 
-  async function save(): Promise<void> {
+  function validatedSavePayload(): {
+    customEquivalentDomains: CustomEquivalentDomain[];
+    excludedGlobalEquivalentDomains: number[];
+  } | null {
     const normalizedCustomRules = customRules.map((rule) => ({
       ...rule,
       domains: normalizeDomainList(rule.domains),
     }));
     if (normalizedCustomRules.some((rule) => rule.domains.some((domain) => !isValidDomainName(domain)))) {
       props.onNotify('warning', t('txt_domain_rule_invalid_domains'));
-      return;
+      return null;
     }
     if (normalizedCustomRules.some((rule) => rule.domains.length < 2)) {
       props.onNotify('warning', t('txt_domain_rule_needs_two_domains'));
+      return null;
+    }
+    return {
+      customEquivalentDomains: normalizedCustomRules,
+      excludedGlobalEquivalentDomains: (props.rules?.globalEquivalentDomains || [])
+        .filter((entry) => excludedTypes.has(entry.type))
+        .map((entry) => entry.type),
+    };
+  }
+
+  function save(): void {
+    if (!validatedSavePayload()) return;
+    setSaveMasterPassword('');
+    setSaveStepUpCode('');
+    setSaveConfirmOpen(true);
+  }
+
+  function closeSaveConfirm(): void {
+    if (saving) return;
+    setSaveConfirmOpen(false);
+    setSaveMasterPassword('');
+    setSaveStepUpCode('');
+  }
+
+  async function confirmSave(): Promise<void> {
+    const payload = validatedSavePayload();
+    if (!payload) {
+      closeSaveConfirm();
       return;
     }
-
-    const excludedGlobalEquivalentDomains = (props.rules?.globalEquivalentDomains || [])
-      .filter((entry) => excludedTypes.has(entry.type))
-      .map((entry) => entry.type);
-
+    if (!saveMasterPassword) {
+      props.onNotify('warning', t('txt_master_password_is_required'));
+      return;
+    }
+    const masterPassword = saveMasterPassword;
+    const stepUpCode = saveStepUpCode;
     setSaving(true);
     try {
-      await props.onSave(normalizedCustomRules, excludedGlobalEquivalentDomains);
+      await props.onSave(payload.customEquivalentDomains, payload.excludedGlobalEquivalentDomains, masterPassword, stepUpCode);
+      setSaveConfirmOpen(false);
+      setSaveMasterPassword('');
+      setSaveStepUpCode('');
       props.onNotify('success', t('txt_domain_rules_saved'));
     } catch (error) {
+      // A presented TOTP code is consumed even on failure; require a fresh
+      // one for the retry, keep the dialog open.
+      setSaveStepUpCode('');
       props.onNotify('error', error instanceof Error ? error.message : t('txt_domain_rules_save_failed'));
     } finally {
       setSaving(false);
@@ -342,7 +387,7 @@ export default function DomainRulesPage(props: DomainRulesPageProps) {
           <p>{t('txt_domain_rules_description')}</p>
         </div>
         <div className="actions">
-          <button type="button" className="btn btn-primary" disabled={saving} onClick={() => void save()}>
+          <button type="button" className="btn btn-primary" disabled={saving} onClick={save}>
             <Save size={14} className="btn-icon" />
             {saving ? t('txt_saving') : t('txt_save')}
           </button>
@@ -524,6 +569,41 @@ export default function DomainRulesPage(props: DomainRulesPageProps) {
           </div>
         </section>
       </div>
+
+      <ConfirmDialog
+        open={saveConfirmOpen}
+        title={t('nav_domain_rules')}
+        message={t('txt_enter_master_password_to_continue')}
+        confirmText={t('txt_save')}
+        cancelText={t('txt_cancel')}
+        confirmDisabled={saving || !saveMasterPassword}
+        cancelDisabled={saving}
+        onConfirm={() => void confirmSave()}
+        onCancel={closeSaveConfirm}
+      >
+        <label className="field">
+          <span>{t('txt_master_password')}</span>
+          <input
+            className="input"
+            type="password"
+            autoComplete="current-password"
+            value={saveMasterPassword}
+            disabled={saving}
+            onInput={(event) => setSaveMasterPassword((event.currentTarget as HTMLInputElement).value)}
+          />
+        </label>
+        <label className="field">
+          <span>{`${t('txt_verification_code')} / ${t('txt_recovery_code')}`}</span>
+          <input
+            className="input"
+            type="password"
+            autoComplete="one-time-code"
+            value={saveStepUpCode}
+            disabled={saving}
+            onInput={(event) => setSaveStepUpCode((event.currentTarget as HTMLInputElement).value)}
+          />
+        </label>
+      </ConfirmDialog>
     </div>
   );
 }

@@ -48,6 +48,71 @@ function parseContentLength(request: Request): number | null {
   return Math.floor(value);
 }
 
+/**
+ * Bound a multipart request body to `maxBytes` before any formData parsing.
+ *
+ * With a valid Content-Length the runtime's HTTP framing already bounds the
+ * body stream to the declared length, so a declared size within the cap
+ * passes through untouched (no extra buffering) and an over-cap declaration
+ * is rejected without reading the body at all.
+ *
+ * Without Content-Length (chunked transfer encoding, or an unparsable
+ * header) nothing bounds the stream: formData() would buffer the entire
+ * body before the caller could check the file size. Instead the stream is
+ * counted chunk by chunk and aborted the moment the cumulative total
+ * exceeds the cap, so at most `maxBytes` is ever held and the rest of an
+ * oversized upload is never read. Within the cap the buffered bytes are
+ * handed back as a reconstructed request for formData parsing.
+ *
+ * Returns the request to parse, or 'too-large' when the cap is exceeded.
+ */
+export async function enforceMultipartBodyLimit(
+  request: Request,
+  maxBytes: number
+): Promise<Request | 'too-large'> {
+  const declaredSize = parseContentLength(request);
+  if (declaredSize !== null) {
+    return declaredSize > maxBytes ? 'too-large' : request;
+  }
+  if (!request.body) {
+    return request;
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore cancellation races after the oversized body is rejected.
+      }
+      return 'too-large';
+    }
+    chunks.push(value);
+  }
+
+  const body = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const headers = new Headers(request.headers);
+  headers.set('content-length', String(total));
+  return new Request(request.url, {
+    method: request.method,
+    headers,
+    body,
+    redirect: request.redirect,
+  });
+}
+
 export async function parseDirectUploadPayload(
   request: Request,
   options: ParseDirectUploadOptions
@@ -65,11 +130,16 @@ export async function parseDirectUploadPayload(
   const contentType = request.headers.get('content-type') || '';
 
   if (contentType.includes('multipart/form-data')) {
-    const declaredSize = parseContentLength(request);
-    if (declaredSize !== null && declaredSize > getMultipartRequestMaxBytes(maxFileSize)) {
+    const limited = await enforceMultipartBodyLimit(request, getMultipartRequestMaxBytes(maxFileSize));
+    if (limited === 'too-large') {
       return errorResponse(tooLargeMessage, 413);
     }
-    const formData = await request.formData();
+    let formData: FormData;
+    try {
+      formData = await limited.formData();
+    } catch {
+      return errorResponse(missingBodyMessage, 400);
+    }
     const file = formData.get('data') as File | null;
     if (!file) {
       return errorResponse(missingBodyMessage, 400);

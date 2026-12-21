@@ -182,3 +182,44 @@ test('ordinary YubiKey login cannot bootstrap global validation credentials', as
   assert.equal(response.status, 400);
   assert.equal(fetch.mock.callCount(), 0);
 });
+
+test('equivalent domain write requires master password proof', async ctx => {
+  const { sqlite, db } = database(); ctx.after(() => sqlite.close());
+  const { handleUpdateDomains } = await import('../src/handlers/domains');
+  const user = { id: 'domain-owner', email: 'd@example.test', status: 'active', masterPasswordHash: 'stored' } as User;
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
+  ctx.mock.method(StorageService.prototype, 'getUserDomainSettings', async () => ({
+    equivalentDomains: [], customEquivalentDomains: [], excludedGlobalEquivalentDomains: [],
+  }));
+  const save = ctx.mock.method(StorageService.prototype, 'saveUserDomainSettings', async () => {});
+  ctx.mock.method(AuthService.prototype, 'verifyPassword', async (hash: string) => hash === 'good-hash');
+  const env = { DB: db } as Env;
+  const put = (body: unknown) => handleUpdateDomains(new Request('https://vault.test/api/settings/domains', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  }), env, user.id);
+  assert.equal((await put({ equivalentDomains: [['youtube.com', 'attacker.com']] })).status, 400);
+  assert.equal((await put({ equivalentDomains: [['a.com', 'b.com']], masterPasswordHash: 'bad' })).status, 400);
+  assert.equal(save.mock.callCount(), 0);
+  assert.equal((await put({ equivalentDomains: [['a.com', 'b.com']], masterPasswordHash: 'good-hash' })).status, 200);
+  assert.equal(save.mock.callCount(), 1);
+});
+
+test('chunked multipart body is cut off at the limit without full buffering', async () => {
+  const { enforceMultipartBodyLimit } = await import('../src/utils/direct-upload');
+  let pulled = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      pulled += 1;
+      if (pulled > 100) { controller.close(); return; }
+      controller.enqueue(new Uint8Array(1024));
+    },
+  });
+  const request = new Request('https://vault.test/upload', {
+    method: 'POST', headers: { 'Content-Type': 'multipart/form-data; boundary=x' }, body: stream,
+    // @ts-expect-error Node fetch streaming body requires duplex
+    duplex: 'half',
+  });
+  const result = await enforceMultipartBodyLimit(request, 4096);
+  assert.equal(result, 'too-large');
+  assert.ok(pulled < 50, `pulled ${pulled} chunks before cutoff`);
+});

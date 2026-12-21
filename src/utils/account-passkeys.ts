@@ -12,7 +12,7 @@ import type {
   WebAuthnPrfDecryptionOption,
 } from '../types';
 import { base64UrlToBytes, bytesToBase64Url } from './passkey';
-import { getConfiguredWebAuthnAllowedOrigins } from './origins';
+import { getConfiguredWebAuthnAllowedOrigins, isAllowedWebAuthnOrigin } from './origins';
 
 const ACCOUNT_PASSKEY_TOKEN_TYPE = 'nodewarden.account-passkey.challenge.v1';
 const ACCOUNT_PASSKEY_TOKEN_TTL_MS = 17 * 60 * 1000;
@@ -162,8 +162,18 @@ export function getAccountPasskeyRpConfig(request: Request, env: Env): { rpId: s
   const configuredRpId = String(env.WEBAUTHN_RP_ID || '').trim();
   const rpId = configuredRpId || url.hostname;
   const rpName = String(env.WEBAUTHN_RP_NAME || '').trim() || DEFAULT_RP_NAME;
-  const configuredOrigins = getConfiguredWebAuthnAllowedOrigins(env);
-  const origins = new Set<string>([url.origin, ...configuredOrigins]);
+  // Expected origins come only from configuration plus the canonical
+  // official-client constants — never from the request. Trusting
+  // url.origin would let any hostname that reaches this Worker (alternate
+  // domain, Host-header routing) mint or satisfy passkey ceremonies for
+  // itself. Operators must list their web-vault origin in
+  // WEBAUTHN_ALLOWED_ORIGINS (or set WEBAUTHN_RP_ID, whose https origin is
+  // derived here) for browser passkeys to verify.
+  const origins = new Set<string>(getConfiguredWebAuthnAllowedOrigins(env));
+  if (configuredRpId) {
+    const rpOrigin = `https://${configuredRpId}`;
+    if (isAllowedWebAuthnOrigin(rpOrigin)) origins.add(rpOrigin);
+  }
   return { rpId, rpName, origins: Array.from(origins) };
 }
 

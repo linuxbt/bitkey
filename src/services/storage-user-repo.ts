@@ -246,6 +246,57 @@ export async function createFirstUser(db: D1Database, safeBind: SafeBind, user: 
   return (result.meta.changes ?? 0) > 0;
 }
 
+// Two-factor recovery as one D1 batch (implicit transaction): rotate the
+// recovery code and security stamp and clear every user-row factor first,
+// then delete passkey credentials (both purposes), refresh tokens and
+// trusted-device tokens. The user UPDATE is CAS-guarded on the previous
+// stamp, and every DELETE is guarded on the new stamp being in place, so a
+// concurrent credential change makes the whole batch a no-op instead of a
+// half-recovered account. The caller mutates `user` to the recovered state
+// (new recovery code/stamp included) and passes the previous stamp.
+export async function applyTwoFactorRecovery(
+  db: D1Database,
+  user: User,
+  previousSecurityStamp: string,
+  secret?: string
+): Promise<void> {
+  const sealedRecoveryCode = await sealAccountSecret(
+    user.totpRecoveryCode, secret, user.id, 'totp_recovery_code'
+  );
+  const guard = 'EXISTS (SELECT 1 FROM users WHERE id = ? AND security_stamp = ?)';
+  const [result] = await db.batch([
+    db.prepare(
+      'UPDATE users SET totp_secret = NULL, totp_recovery_code = ?, ' +
+      'yubikey_key1 = NULL, yubikey_key2 = NULL, yubikey_key3 = NULL, ' +
+      'yubikey_key4 = NULL, yubikey_key5 = NULL, yubikey_nfc = 0, ' +
+      'api_key = NULL, security_stamp = ?, updated_at = ? ' +
+      "WHERE id = ? AND security_stamp = ? AND status = 'active'"
+    ).bind(sealedRecoveryCode, user.securityStamp, user.updatedAt, user.id, previousSecurityStamp),
+    db.prepare(`DELETE FROM webauthn_credentials WHERE user_id = ? AND ${guard}`)
+      .bind(user.id, user.id, user.securityStamp),
+    db.prepare(`DELETE FROM refresh_tokens WHERE user_id = ? AND ${guard}`)
+      .bind(user.id, user.id, user.securityStamp),
+    db.prepare(`DELETE FROM trusted_two_factor_device_tokens WHERE user_id = ? AND ${guard}`)
+      .bind(user.id, user.id, user.securityStamp),
+  ]);
+  if (!result.meta.changes) throw new UserWriteConflictError();
+  // Keep the saveUser CAS snapshot in step with the row just written.
+  const snapshot = userSnapshots.get(user);
+  if (snapshot) {
+    const written: Record<string, unknown> = {
+      totp_secret: null,
+      totp_recovery_code: sealedRecoveryCode,
+      yubikey_key1: null, yubikey_key2: null, yubikey_key3: null,
+      yubikey_key4: null, yubikey_key5: null, yubikey_nfc: 0,
+      api_key: null, security_stamp: user.securityStamp, updated_at: user.updatedAt,
+    };
+    for (const [column, value] of Object.entries(written)) {
+      snapshot[USER_WRITE_COLUMNS.indexOf(column)] = value;
+    }
+  }
+  secretSnapshots.set(user, { totpSecret: null, totpRecoveryCode: user.totpRecoveryCode ?? null });
+}
+
 export async function deleteUserById(db: D1Database, id: string): Promise<boolean> {
   const result = await db.prepare('DELETE FROM users WHERE id = ?').bind(id).run();
   return (result.meta.changes ?? 0) > 0;

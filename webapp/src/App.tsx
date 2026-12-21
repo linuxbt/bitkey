@@ -1259,7 +1259,7 @@ export default function App() {
     const derived = await deriveLoginHash(email, normalizedPassword, defaultKdfIterations);
     return derived.hash;
   }
-  function handleSaveDomainRules(customEquivalentDomains: CustomEquivalentDomain[], excludedGlobalEquivalentDomains: number[]): Promise<void> {
+  async function handleSaveDomainRules(customEquivalentDomains: CustomEquivalentDomain[], excludedGlobalEquivalentDomains: number[], masterPassword: string, stepUpCode?: string): Promise<void> {
     const equivalentDomains = customEquivalentDomains.filter((rule) => !rule.excluded).map((rule) => rule.domains);
     const excludedGlobalTypes = new Set(excludedGlobalEquivalentDomains);
     const currentRules = queryClient.getQueryData<DomainRules>(domainRulesQueryKey) || domainRulesQuery.data;
@@ -1275,21 +1275,21 @@ export default function App() {
     const saveSeq = ++domainRulesSaveSeqRef.current;
     queryClient.setQueryData(domainRulesQueryKey, optimisticRules);
 
-    void saveDomainRules(authedFetch, {
-      customEquivalentDomains,
-      equivalentDomains,
-      excludedGlobalEquivalentDomains,
-    }).then((updated) => {
+    try {
+      const updated = await saveDomainRules(authedFetch, {
+        customEquivalentDomains,
+        equivalentDomains,
+        excludedGlobalEquivalentDomains,
+        masterPasswordHash: await deriveCurrentMasterPasswordHash(masterPassword),
+        ...stepUpProofFromInput(stepUpCode),
+      });
       if (domainRulesSaveSeqRef.current !== saveSeq) return;
       queryClient.setQueryData(domainRulesQueryKey, updated);
       void queryClient.invalidateQueries({ queryKey: ['vault-core', vaultCacheKey] });
-    }).catch((error) => {
-      if (domainRulesSaveSeqRef.current !== saveSeq) return;
-      pushToast('error', error instanceof Error ? error.message : t('txt_domain_rules_save_failed'));
-      void domainRulesQuery.refetch();
-    });
-
-    return Promise.resolve();
+    } catch (error) {
+      if (domainRulesSaveSeqRef.current === saveSeq) void domainRulesQuery.refetch();
+      throw error;
+    }
   }
   useQuery({
     queryKey: ['admin-backup-settings', vaultCacheKey],

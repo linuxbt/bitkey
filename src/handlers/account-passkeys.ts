@@ -31,6 +31,7 @@ import {
 import { auditRequestMetadata, safeWriteAuditEvent } from '../services/audit-events';
 import { createRecoveryCode } from '../utils/recovery-code';
 import { twoFactorStateFingerprint, verifyExistingTwoFactorStepUp, verifyPasskeyRegistrationStepUpRecheck } from '../services/two-factor-step-up';
+import { notifyUserLogout } from '../durable/notifications-hub';
 
 const MAX_ACCOUNT_PASSKEYS = 5;
 const MAX_TWO_FACTOR_PASSKEYS = 5;
@@ -558,6 +559,7 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
 
   await storage.deleteRefreshTokensByUserId(userId);
   await storage.deleteTrustedTwoFactorTokensByUserId(userId);
+  notifyUserLogout(env, userId);
 
   await safeWriteAuditEvent(env, {
     actorUserId: userId,
@@ -609,6 +611,7 @@ export async function handleDeleteTwoFactorWebAuthn(request: Request, env: Env, 
   await storage.deleteAccountPasskeyCredential(userId, credential.id, 'twoFactor');
   await storage.deleteRefreshTokensByUserId(userId);
   await storage.deleteTrustedTwoFactorTokensByUserId(userId);
+  notifyUserLogout(env, userId);
 
   await safeWriteAuditEvent(env, {
     actorUserId: userId,
@@ -922,6 +925,7 @@ export async function handleDeleteAccountPasskeyCredential(request: Request, env
   await storage.deleteAccountPasskeyCredential(userId, credentialId);
   await storage.deleteRefreshTokensByUserId(userId);
   await storage.deleteTrustedTwoFactorTokensByUserId(userId);
+  notifyUserLogout(env, userId);
 
   await safeWriteAuditEvent(env, {
     actorUserId: userId,

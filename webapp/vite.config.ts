@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
 import preact from '@preact/preset-vite';
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig, type Plugin } from 'vite';
@@ -52,19 +53,30 @@ function isCacheableResponse(response) {
   return response && response.ok && (response.type === 'basic' || response.type === 'default');
 }
 
-async function refreshNavigationCache(request) {
-  const cache = await caches.open(APP_SHELL_CACHE);
+async function networkFirstNavigation(request) {
+  let response;
   try {
-    const response = await fetch(request);
-    if (isCacheableResponse(response)) {
-      await cache.put('/', response.clone());
-      await cache.put('/index.html', response.clone());
-      await warmStaticDependencies(response.clone());
-    }
-    return response;
+    response = await fetch(request);
   } catch {
-    return null;
+    // Offline: the cached shell is the only option.
+    return { response: await cachedAppShell(request), warming: Promise.resolve() };
   }
+  // A manual-redirect navigation surfaces redirects as an opaque response;
+  // hand it back untouched so the browser follows it.
+  if (response.type === 'opaqueredirect') {
+    return { response, warming: Promise.resolve() };
+  }
+  let warming = Promise.resolve();
+  if (isCacheableResponse(response)) {
+    const cache = await caches.open(APP_SHELL_CACHE);
+    await cache.put('/', response.clone());
+    await cache.put('/index.html', response.clone());
+    warming = warmStaticDependencies(response.clone());
+  }
+  if (response.ok) return { response, warming };
+  // Server error (e.g. mid-deploy): prefer the last known-good shell.
+  const cached = await cachedAppShell(request, false);
+  return { response: cached || response, warming };
 }
 
 async function warmStaticDependencies(response) {
@@ -88,19 +100,19 @@ async function warmStaticDependencies(response) {
   }
 }
 
-async function appShellNavigation(request) {
+async function cachedAppShell(request, withOfflineFallback = true) {
   const cache = await caches.open(APP_SHELL_CACHE);
   const url = new URL(request.url);
-  return (
+  const cached =
     (await cache.match(request, { ignoreSearch: true }))
     || (await cache.match(url.pathname, { ignoreSearch: true }))
     || (await cache.match('/'))
-    || (await cache.match('/index.html'))
-    || new Response(OFFLINE_FALLBACK_HTML, {
-      status: 200,
-      headers: { 'Content-Type': 'text/html; charset=UTF-8' },
-    })
-  );
+    || (await cache.match('/index.html'));
+  if (cached || !withOfflineFallback) return cached || null;
+  return new Response(OFFLINE_FALLBACK_HTML, {
+    status: 200,
+    headers: { 'Content-Type': 'text/html; charset=UTF-8' },
+  });
 }
 
 async function connectorNavigation(request) {
@@ -161,10 +173,13 @@ self.addEventListener('fetch', (event) => {
   }
 
   if (request.mode === 'navigate') {
-    event.respondWith(appShellNavigation(request));
-    if (navigator.onLine !== false) {
-      event.waitUntil(refreshNavigationCache(request));
-    }
+    // Network-first: a fresh shell (and its hashed assets) wins whenever the
+    // server is reachable, so a deploy takes effect on the next navigation
+    // instead of one stale load later. The cached shell is only the
+    // offline / server-error fallback.
+    const navigation = networkFirstNavigation(request);
+    event.respondWith(navigation.then((result) => result.response));
+    event.waitUntil(navigation.then((result) => result.warming).catch(() => {}));
     return;
   }
 
@@ -175,13 +190,42 @@ self.addEventListener('fetch', (event) => {
 `;
 }
 
-function buildCacheVersion(isDemo: boolean, urls: string[], html: string): string {
-  const digest = createHash('sha256')
-    .update(`${isDemo ? 'demo' : 'app'}\n${urls.join('\n')}`)
-    .update(html)
-    .digest('hex')
-    .slice(0, 16);
-  return `${isDemo ? 'demo' : 'app'}-${digest}`;
+function hashPublicDirContents(hash: ReturnType<typeof createHash>, dir: string, prefix = ''): void {
+  const entries = readdirSync(dir, { withFileTypes: true })
+    .sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      hashPublicDirContents(hash, path.join(dir, entry.name), relative);
+    } else if (entry.isFile()) {
+      hash.update(`\npublic:${relative}\n`);
+      hash.update(readFileSync(path.join(dir, entry.name)));
+    }
+  }
+}
+
+type BundleContents = Record<
+  string,
+  { type: 'chunk'; code: string } | { type: 'asset'; source: string | Uint8Array }
+>;
+
+function buildCacheVersion(isDemo: boolean, urls: string[], bundle: BundleContents): string {
+  const hash = createHash('sha256');
+  hash.update(`${isDemo ? 'demo' : 'app'}\n${urls.join('\n')}`);
+  // Hash actual file contents, not just names: unhashed files (public/ files
+  // copied verbatim, index.html, connector pages and scripts) must bump the
+  // cache version when their bytes change, or cache-first serving would keep
+  // the stale copy indefinitely.
+  for (const fileName of Object.keys(bundle).sort()) {
+    if (fileName === 'sw.js') continue;
+    const output = bundle[fileName];
+    hash.update(`\nbundle:${fileName}\n`);
+    hash.update(output.type === 'chunk' ? output.code : output.source);
+  }
+  hashPublicDirContents(hash, path.resolve(rootDir, 'public'));
+  // A service-worker strategy change must also purge the old caches.
+  hash.update(buildServiceWorkerSource(urls, ''));
+  return `${isDemo ? 'demo' : 'app'}-${hash.digest('hex').slice(0, 16)}`;
 }
 
 function pwaServiceWorkerPlugin(isDemo: boolean): Plugin {
@@ -202,6 +246,15 @@ function pwaServiceWorkerPlugin(isDemo: boolean): Plugin {
         '/icon-192.png',
         '/icon-512.png',
         '/logo-64.png',
+        // Connector pages and their external scripts: precached so the
+        // offline fallback in connectorNavigation has a current copy, and
+        // refreshed whenever their contents bump the cache version.
+        '/webauthn-connector.html',
+        '/webauthn-connector.js',
+        '/webauthn-fallback-connector.html',
+        '/webauthn-fallback-connector.js',
+        '/webauthn-mobile-connector.html',
+        '/webauthn-mobile-connector.js',
       ]);
       const buildUrls = new Set<string>(urls);
 
@@ -213,8 +266,7 @@ function pwaServiceWorkerPlugin(isDemo: boolean): Plugin {
       }
 
       const sortedUrls = Array.from(buildUrls).sort();
-      const index = bundle['index.html'];
-      const version = buildCacheVersion(isDemo, sortedUrls, index?.type === 'asset' ? String(index.source) : '');
+      const version = buildCacheVersion(isDemo, sortedUrls, bundle);
       this.emitFile({
         type: 'asset',
         fileName: 'sw.js',

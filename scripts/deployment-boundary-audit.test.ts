@@ -126,3 +126,63 @@ test('PWA activation removes old runtime caches and never serves their connector
   assert.equal((await response).status, 503);
   assert.ok(opened.every(name => name.startsWith('nodewarden-pwa-new-release-')));
 });
+
+test('PWA navigation is network-first with the cached shell as offline fallback', async () => {
+  const source = ts.createSourceFile('vite.config.ts', readFileSync('webapp/vite.config.ts', 'utf8'), ts.ScriptTarget.Latest, true);
+  const declaration = source.statements.find(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === 'buildServiceWorkerSource');
+  assert.ok(declaration);
+  const generator = ts.transpileModule(declaration.getText(source), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  const swSource = vm.runInNewContext(generator + '\nbuildServiceWorkerSource([], "new-release")');
+  const listeners: Record<string, (event: any) => void> = {};
+  const stores = new Map<string, Map<string, string>>();
+  const cacheFor = (name: string) => {
+    if (!stores.has(name)) stores.set(name, new Map());
+    const store = stores.get(name)!;
+    const keyOf = (request: any) => typeof request === 'string' ? request : new URL(request.url).pathname;
+    return {
+      match: async (request: any) => store.has(keyOf(request)) ? new Response(store.get(keyOf(request))) : undefined,
+      put: async (request: any, response: Response) => { store.set(keyOf(request), await response.text()); },
+      add: async (url: string) => { store.set(url, `precached:${url}`); },
+      keys: async () => [...store.keys()].map(url => ({ url })),
+      delete: async (request: any) => store.delete(keyOf(request)),
+    };
+  };
+  stores.set('nodewarden-pwa-new-release-shell', new Map([['/', 'stale shell'], ['/index.html', 'stale shell']]));
+  let fetchImpl: () => Promise<Response> = async () => new Response(
+    '<html><script src="/assets/app-fresh.js"></script>fresh shell</html>',
+    { headers: { 'Content-Type': 'text/html' } },
+  );
+  vm.runInNewContext(swSource, {
+    self: { addEventListener: (name: string, handler: (event: any) => void) => { listeners[name] = handler; }, location: { origin: 'https://vault.test' }, clients: { claim: async () => {} }, skipWaiting: async () => {} },
+    caches: { keys: async () => [...stores.keys()], delete: async (name: string) => stores.delete(name), open: async (name: string) => cacheFor(name) },
+    URL, Response, fetch: () => fetchImpl(),
+  });
+  const navigate = async () => {
+    let response!: Promise<Response>;
+    let settled!: Promise<unknown>;
+    listeners.fetch({
+      request: { url: 'https://vault.test/vault', method: 'GET', mode: 'navigate' },
+      respondWith: (promise: Promise<Response>) => { response = promise; },
+      waitUntil: (promise: Promise<unknown>) => { settled = promise; },
+    });
+    const result = await response;
+    await settled;
+    return result;
+  };
+  // Online: the fresh shell wins over the cached one and replaces it.
+  assert.match(await (await navigate()).text(), /fresh shell/);
+  assert.match(stores.get('nodewarden-pwa-new-release-shell')!.get('/')!, /fresh shell/);
+  // Offline: the last known-good shell is served instead of an error page.
+  fetchImpl = async () => { throw new Error('offline'); };
+  assert.match(await (await navigate()).text(), /fresh shell/);
+  // Server error: same fallback, the 500 is not shown while a shell exists.
+  fetchImpl = async () => new Response('deploying', { status: 500 });
+  assert.match(await (await navigate()).text(), /fresh shell/);
+});
+
+test('PWA cache version hashes bundle and public file contents', () => {
+  const config = readFileSync('webapp/vite.config.ts', 'utf8');
+  assert.match(config, /output\.type === 'chunk' \? output\.code : output\.source/);
+  assert.match(config, /hashPublicDirContents\(hash, path\.resolve\(rootDir, 'public'\)\)/);
+  assert.match(config, /'\/webauthn-fallback-connector\.js'/);
+});

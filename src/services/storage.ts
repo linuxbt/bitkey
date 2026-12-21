@@ -19,6 +19,7 @@ import {
   saveUser as saveStoredUser,
   setUserKeyId as setStoredUserKeyId,
   upgradePasswordVerifier as upgradeStoredPasswordVerifier,
+  applyTwoFactorRecovery as applyStoredTwoFactorRecovery,
 } from './storage-user-repo';
 import {
   type AuditLogListOptions,
@@ -320,6 +321,13 @@ export class StorageService {
 
   async deleteUserById(id: string): Promise<boolean> {
     return deleteStoredUserById(this.db, id);
+  }
+
+  // Single-batch two-factor recovery; see storage-user-repo. The passkey
+  // read first only ensures the credentials table exists on old databases.
+  async applyTwoFactorRecovery(user: User, previousSecurityStamp: string): Promise<void> {
+    await this.getAccountPasskeyCredentialsByUserId(user.id, 'twoFactor');
+    await applyStoredTwoFactorRecovery(this.db, user, previousSecurityStamp, this.accountEncryptionKey);
   }
 
   async createInvite(invite: Invite): Promise<void> {

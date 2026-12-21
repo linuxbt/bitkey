@@ -22,6 +22,7 @@ function buildSyncCacheRequest(
   request: Request,
   userId: string,
   revisionDate: string,
+  securityStampHash: string,
   accountPasskeyCacheTag: string,
   hasTwoFactorPasskey: boolean,
   excludeDomains: boolean,
@@ -30,7 +31,7 @@ function buildSyncCacheRequest(
 ): Request {
   const url = new URL(request.url);
   const cacheUrl = new URL(
-    `/__nodewarden/cache/sync/${encodeURIComponent(userId)}/${encodeURIComponent(revisionDate)}/${encodeURIComponent(accountPasskeyCacheTag)}/${hasTwoFactorPasskey ? '1' : '0'}/${excludeDomains ? '1' : '0'}/${excludeSends ? '1' : '0'}/${preserveRepairableUris ? '1' : '0'}`,
+    `/__nodewarden/cache/sync/${encodeURIComponent(userId)}/${encodeURIComponent(revisionDate)}/${encodeURIComponent(securityStampHash)}/${encodeURIComponent(accountPasskeyCacheTag)}/${hasTwoFactorPasskey ? '1' : '0'}/${excludeDomains ? '1' : '0'}/${excludeSends ? '1' : '0'}/${preserveRepairableUris ? '1' : '0'}`,
     url.origin
   );
   return new Request(cacheUrl.toString(), { method: 'GET' });
@@ -74,7 +75,17 @@ export async function handleSync(request: Request, env: Env, userId: string): Pr
       credential.supportsPrf ? '1' : '0',
     ].join(':'))
     .join(',');
-  const cacheRequest = buildSyncCacheRequest(request, userId, revisionDate, accountPasskeyCacheTag, hasTwoFactorPasskey, excludeDomains, excludeSends, preserveRepairableUris);
+  // The stamp segment keeps a pre-rotation body (old wrapped key, old
+  // two-factor state, old profile stamp) from being served after a
+  // password/factor change that did not move the revision date. Hash only:
+  // the raw stamp must not sit in a cache key.
+  const stampDigest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(`bitkey-sync-stamp:${user.securityStamp || ''}`)
+  );
+  const securityStampHash = [...new Uint8Array(stampDigest)]
+    .map((byte) => byte.toString(16).padStart(2, '0')).join('').slice(0, 32);
+  const cacheRequest = buildSyncCacheRequest(request, userId, revisionDate, securityStampHash, accountPasskeyCacheTag, hasTwoFactorPasskey, excludeDomains, excludeSends, preserveRepairableUris);
   const cachedResponse = await readSyncCache(cacheRequest);
   if (cachedResponse) {
     return cachedResponse;

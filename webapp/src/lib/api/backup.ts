@@ -451,9 +451,6 @@ export async function importAdminBackup(
 ): Promise<AdminBackupImportResponse> {
   const formData = new FormData();
   formData.set('file', file, file.name || 'bitkey_backup.zip');
-  formData.set('masterPasswordHash', masterPasswordHash);
-  if (stepUp.currentTotpToken) formData.set('currentTotpToken', stepUp.currentTotpToken);
-  if (stepUp.recoveryCode) formData.set('recoveryCode', stepUp.recoveryCode);
   if (replaceExisting) {
     formData.set('replaceExisting', '1');
   }
@@ -461,8 +458,18 @@ export async function importAdminBackup(
     formData.set('allowChecksumMismatch', '1');
   }
 
+  // Verification proof rides in headers, not the multipart form, so the
+  // server can check master password + step-up before buffering/parsing
+  // the archive body.
+  const headers: Record<string, string> = {
+    'X-NodeWarden-Master-Password-Hash': masterPasswordHash,
+  };
+  if (stepUp.currentTotpToken) headers['X-NodeWarden-Current-Totp-Token'] = stepUp.currentTotpToken;
+  if (stepUp.recoveryCode) headers['X-NodeWarden-Recovery-Code'] = stepUp.recoveryCode;
+
   const resp = await authedFetch('/api/admin/backup/import', {
     method: 'POST',
+    headers,
     body: formData,
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_import_failed')));

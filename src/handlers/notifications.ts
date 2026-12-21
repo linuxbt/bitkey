@@ -6,6 +6,7 @@ import {
   createWebSocketConnectionToken,
   verifyWebSocketConnectionToken,
 } from '../utils/websocket-connection-token';
+import { hashNotificationStamp } from '../utils/notification-stamp';
 
 const WEBSOCKET_CONNECTION_TOKEN_TTL_MS = 60 * 1000;
 
@@ -18,7 +19,7 @@ function extractAccessToken(request: Request): string | null {
 // The Durable Object trusts the nw_* routing parameters, so client-supplied
 // copies must never be forwarded. Only the values derived from verified
 // credentials are added back by the callers below.
-const INTERNAL_HUB_PARAMS = ['nw_uid', 'nw_did', 'nw_auth_request_id'];
+const INTERNAL_HUB_PARAMS = ['nw_uid', 'nw_did', 'nw_sstamp', 'nw_dstamp', 'nw_auth_request_id'];
 
 function buildForwardedHubUrl(request: Request): URL {
   const forwardedUrl = new URL(request.url);
@@ -48,6 +49,10 @@ async function issueWebSocketConnectionToken(payload: JWTPayload, env: Env): Pro
       token,
       userId: payload.sub,
       deviceIdentifier: payload.did || null,
+      // Bind the ticket to the session that negotiated it; the hub
+      // re-verifies these hashes against D1 at upgrade and periodically.
+      securityStampHash: await hashNotificationStamp(payload.sstamp),
+      deviceSessionStampHash: payload.dstamp ? await hashNotificationStamp(payload.dstamp) : null,
       expiresAt,
     }),
   });
@@ -74,22 +79,38 @@ async function consumeWebSocketConnectionToken(request: Request, env: Env): Prom
   const connection = (await response.json().catch(() => null)) as {
     userId?: string;
     deviceIdentifier?: string | null;
+    securityStampHash?: string;
+    deviceSessionStampHash?: string | null;
   } | null;
   if (connection?.userId !== claims.userId) return null;
+  const securityStampHash = String(connection.securityStampHash || '').trim();
+  if (!securityStampHash) return null;
 
   return {
     sub: claims.userId,
     did: String(connection.deviceIdentifier || '').trim() || undefined,
+    // Hashes, not raw stamps; forwarded to the hub as nw_sstamp/nw_dstamp.
+    sstamp: securityStampHash,
+    dstamp: String(connection.deviceSessionStampHash || '').trim() || undefined,
   } as JWTPayload;
 }
 
+// Returns a payload whose sstamp/dstamp are stamp hashes on both paths:
+// the ticket record stores hashes, and the Authorization path hashes the
+// verified JWT claims here so raw stamps never reach the hub.
 async function authenticateNotificationsHub(request: Request, env: Env): Promise<JWTPayload | null> {
   // Never accept an access JWT from the URL: URLs are routinely retained by logs,
   // browser history, proxies, monitoring, and error tracking systems.
-  if (request.headers.has('Authorization')) {
-    return authenticateAccessToken(request, env);
+  if (!request.headers.has('Authorization')) {
+    return consumeWebSocketConnectionToken(request, env);
   }
-  return consumeWebSocketConnectionToken(request, env);
+  const payload = await authenticateAccessToken(request, env);
+  if (!payload?.sub || !payload.sstamp) return null;
+  return {
+    ...payload,
+    sstamp: await hashNotificationStamp(payload.sstamp),
+    dstamp: payload.dstamp ? await hashNotificationStamp(payload.dstamp) : undefined,
+  };
 }
 
 export async function handleNotificationsNegotiate(request: Request, env: Env): Promise<Response> {
@@ -119,15 +140,19 @@ export async function handleNotificationsHub(request: Request, env: Env): Promis
     return errorResponse('Expected websocket', 426);
   }
   const payload = await authenticateNotificationsHub(request, env);
-  if (!payload?.sub) return errorResponse('Unauthorized', 401);
+  if (!payload?.sub || !payload.sstamp) return errorResponse('Unauthorized', 401);
 
   const userId = payload.sub;
   const id = env.NOTIFICATIONS_HUB.idFromName(userId);
   const stub = env.NOTIFICATIONS_HUB.get(id);
   const forwardedUrl = buildForwardedHubUrl(request);
   forwardedUrl.searchParams.set('nw_uid', userId);
+  forwardedUrl.searchParams.set('nw_sstamp', payload.sstamp);
   if (payload.did) {
     forwardedUrl.searchParams.set('nw_did', payload.did);
+    if (payload.dstamp) {
+      forwardedUrl.searchParams.set('nw_dstamp', payload.dstamp);
+    }
   }
   return stub.fetch(new Request(forwardedUrl.toString(), request));
 }

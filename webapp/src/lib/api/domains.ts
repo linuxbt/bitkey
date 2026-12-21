@@ -1,5 +1,6 @@
 import { t } from '@/lib/i18n';
 import type { DomainRules } from '@/lib/types';
+import type { TwoFactorStepUpProof } from './auth';
 import { parseErrorMessage, parseJson, type AuthedFetch } from './shared';
 
 function normalizeDomainsResponse(body: Partial<DomainRules> & Record<string, unknown>): DomainRules {
@@ -39,13 +40,17 @@ export async function getDomainRules(authedFetch: AuthedFetch): Promise<DomainRu
   return normalizeDomainsResponse(body);
 }
 
+// Domain-rule writes are security-sensitive (they steer autofill), so the
+// server requires the master password plus step-up proof when a second
+// factor is enrolled; both ride in the PUT body.
 export async function saveDomainRules(
   authedFetch: AuthedFetch,
   payload: {
     customEquivalentDomains: DomainRules['customEquivalentDomains'];
     equivalentDomains: string[][];
     excludedGlobalEquivalentDomains: number[];
-  }
+    masterPasswordHash: string;
+  } & TwoFactorStepUpProof
 ): Promise<DomainRules> {
   const resp = await authedFetch('/api/settings/domains', {
     method: 'PUT',
