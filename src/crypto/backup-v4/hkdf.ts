@@ -17,6 +17,8 @@ export async function computeHeaderBinding(header: {
   backupId: Uint8Array;
   kdfSalt: Uint8Array;
   kemCiphertext: Uint8Array;
+  /** Ephemeral P-384 SPKI from the hybrid container header. */
+  ecdhCiphertext: Uint8Array;
   chunkSize: number;
   chunkCount: number;
 }): Promise<Uint8Array> {
@@ -43,8 +45,11 @@ export async function computeHeaderBinding(header: {
   // kdfSalt (32 bytes)
   parts.push(header.kdfSalt);
 
-  // kemCiphertext (1088 bytes)
+  // kemCiphertext (1568 bytes for ML-KEM-1024)
   parts.push(header.kemCiphertext);
+
+  // ecdhCiphertext (120 bytes ephemeral P-384 SPKI)
+  parts.push(header.ecdhCiphertext);
 
   // chunkSize (4 bytes, big-endian)
   parts.push(new Uint8Array([

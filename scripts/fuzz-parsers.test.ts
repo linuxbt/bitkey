@@ -6,7 +6,8 @@ import { buildBackupArchive } from '../src/services/backup-archive';
 import { createHash } from 'node:crypto';
 import { ensureStorageSchema } from '../src/services/storage-schema';
 import { registerBackupPublicKey } from '../src/services/backup-v4';
-import { decryptBackup, generateKeyPair, exportPublicKey, decodeContainer } from '../src/crypto/backup-v4/index.js';
+import { decryptBackup, exportPublicKey, decodeContainer } from '../src/crypto/backup-v4/index.js';
+import { generateHybridKeyPair } from '../src/utils/hybrid-kem.js';
 import { unzipSync } from 'fflate';
 import {
   validatePasswordProtectedFileKdfConfig,
@@ -43,17 +44,20 @@ function sqliteD1(sqlite: DatabaseSync) {
   };
 }
 
-async function backupEnv(ctx: test.TestContext, seedRows: (sqlite: DatabaseSync) => void = () => {}): Promise<{ env: Env; privateKey: Uint8Array }> {
+async function backupEnv(ctx: test.TestContext, seedRows: (sqlite: DatabaseSync) => void = () => {}): Promise<{ env: Env; privateKey: Uint8Array; ecdhPrivateKey: Uint8Array }> {
   const sqlite = new DatabaseSync(':memory:');
   ctx.after(() => sqlite.close());
   const db: any = sqliteD1(sqlite);
   await ensureStorageSchema(db);
   seedRows(sqlite);
   const env = { DB: db, ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 5).toString('base64') } as unknown as Env;
-  const { publicKey, privateKey } = await generateKeyPair('ML-KEM-1024');
-  const exported = await exportPublicKey({ publicKey });
+  const pair = await generateHybridKeyPair();
+  const exported = await exportPublicKey({
+    publicKey: pair.mlkemPublicKey,
+    ecdhPublicKey: pair.ecdhPublicKey,
+  });
   await registerBackupPublicKey(env, exported.json, 'u0');
-  return { env, privateKey };
+  return { env, privateKey: pair.mlkemSecretKey, ecdhPrivateKey: pair.ecdhPrivateKey };
 }
 
 test('new export PBKDF2 validator rejects below 600000 while imports stay lenient', async () => {
@@ -160,10 +164,10 @@ test('backup archive round-trips every generated table-count combination', async
         folders: fc.integer({ min: 0, max: 15 }),
       }),
       async (counts) => {
-        const { env, privateKey } = await backupEnv(ctx, (sqlite) => seed(sqlite, counts));
+        const { env, privateKey, ecdhPrivateKey } = await backupEnv(ctx, (sqlite) => seed(sqlite, counts));
         const archive = await buildBackupArchive(env, new Date(0), { includeAttachments: false });
         const files = unzipSync(archive.bytes);
-        const decrypted = await decryptBackup({ privateKey, container: files['db.enc'] });
+        const decrypted = await decryptBackup({ privateKey, ecdhPrivateKey, container: files['db.enc'] });
         assert.equal(
           decrypted.manifest.archiveManifestHash,
           createHash('sha256').update(files['manifest.json']).digest('hex'),

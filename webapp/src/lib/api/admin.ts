@@ -1,5 +1,6 @@
 import type { AdminInvite, AdminUser, AuditLogCategory, AuditLogEntry, AuditLogLevel, AuditLogListResult, AuditLogSettings, ListResponse } from '../types';
 import { parseJson, type AuthedFetch } from './shared';
+import type { TwoFactorStepUpProof } from './auth';
 
 export async function listAdminUsers(authedFetch: AuthedFetch): Promise<AdminUser[]> {
   const resp = await authedFetch('/api/admin/users');
@@ -15,38 +16,41 @@ export async function listAdminInvites(authedFetch: AuthedFetch): Promise<AdminI
   return body?.data || [];
 }
 
-export async function createInvite(authedFetch: AuthedFetch, hours: number, masterPasswordHash: string): Promise<void> {
+export async function createInvite(authedFetch: AuthedFetch, hours: number, masterPasswordHash: string, stepUp: TwoFactorStepUpProof = {}): Promise<AdminInvite | null> {
   const resp = await authedFetch('/api/admin/invites', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ expiresInHours: hours, masterPasswordHash }),
+    body: JSON.stringify({ expiresInHours: hours, masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) throw new Error('Create invite failed');
+  // The create response is the one place the invite code/link is revealed;
+  // the list endpoint only returns a masked code and an opaque id.
+  return parseJson<AdminInvite>(resp);
 }
 
-export async function deleteInvite(authedFetch: AuthedFetch, code: string, masterPasswordHash: string): Promise<void> {
+export async function deleteInvite(authedFetch: AuthedFetch, code: string, masterPasswordHash: string, stepUp: TwoFactorStepUpProof = {}): Promise<void> {
   const resp = await authedFetch(`/api/admin/invites/${encodeURIComponent(code)}`, {
     method: 'DELETE',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ masterPasswordHash }),
+    body: JSON.stringify({ masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) throw new Error('Delete invite failed');
 }
 
-export async function deleteInvalidInvites(authedFetch: AuthedFetch, masterPasswordHash: string): Promise<void> {
+export async function deleteInvalidInvites(authedFetch: AuthedFetch, masterPasswordHash: string, stepUp: TwoFactorStepUpProof = {}): Promise<void> {
   const resp = await authedFetch('/api/admin/invites?scope=invalid', {
     method: 'DELETE',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ masterPasswordHash }),
+    body: JSON.stringify({ masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) throw new Error('Delete invalid invites failed');
 }
 
-export async function deleteAllInvites(authedFetch: AuthedFetch, masterPasswordHash: string): Promise<void> {
+export async function deleteAllInvites(authedFetch: AuthedFetch, masterPasswordHash: string, stepUp: TwoFactorStepUpProof = {}): Promise<void> {
   const resp = await authedFetch('/api/admin/invites', {
     method: 'DELETE',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ masterPasswordHash }),
+    body: JSON.stringify({ masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) throw new Error('Delete all invites failed');
 }
@@ -55,21 +59,22 @@ export async function setUserStatus(
   authedFetch: AuthedFetch,
   userId: string,
   status: 'active' | 'banned',
-  masterPasswordHash: string
+  masterPasswordHash: string,
+  stepUp: TwoFactorStepUpProof = {}
 ): Promise<void> {
   const resp = await authedFetch(`/api/admin/users/${encodeURIComponent(userId)}/status`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ status, masterPasswordHash }),
+    body: JSON.stringify({ status, masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) throw new Error('Update user status failed');
 }
 
-export async function deleteUser(authedFetch: AuthedFetch, userId: string, masterPasswordHash: string): Promise<void> {
+export async function deleteUser(authedFetch: AuthedFetch, userId: string, masterPasswordHash: string, stepUp: TwoFactorStepUpProof = {}): Promise<void> {
   const resp = await authedFetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
     method: 'DELETE',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ masterPasswordHash }),
+    body: JSON.stringify({ masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) throw new Error('Delete user failed');
 }
@@ -116,11 +121,11 @@ export async function getAuditLogSettings(authedFetch: AuthedFetch): Promise<Aud
   };
 }
 
-export async function saveAuditLogSettings(authedFetch: AuthedFetch, settings: AuditLogSettings): Promise<AuditLogSettings> {
+export async function saveAuditLogSettings(authedFetch: AuthedFetch, settings: AuditLogSettings, masterPasswordHash: string, stepUp: TwoFactorStepUpProof = {}): Promise<AuditLogSettings> {
   const resp = await authedFetch('/api/admin/logs/settings', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(settings),
+    body: JSON.stringify({ ...settings, masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) throw new Error('Failed to save audit log settings');
   const body = await parseJson<AuditLogSettings & { object?: string }>(resp);
@@ -130,9 +135,9 @@ export async function saveAuditLogSettings(authedFetch: AuthedFetch, settings: A
   };
 }
 
-export async function clearAuditLogs(authedFetch: AuthedFetch, masterPasswordHash: string): Promise<number> {
+export async function clearAuditLogs(authedFetch: AuthedFetch, masterPasswordHash: string, stepUp: TwoFactorStepUpProof = {}): Promise<number> {
   const resp = await authedFetch('/api/admin/logs', { method: 'DELETE',
-    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ masterPasswordHash }) });
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ masterPasswordHash, ...stepUp }) });
   if (!resp.ok) throw new Error('Failed to clear audit logs');
   const body = await parseJson<{ deleted?: number }>(resp);
   return Number(body?.deleted || 0);

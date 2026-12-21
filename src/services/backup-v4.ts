@@ -1,9 +1,11 @@
 /*
  * Bitkey Backup V4 service.
  *
- * The Worker only ever holds the ML-KEM-768 public key. Backup payloads are
- * encrypted to that key (KEM-DEM), so a stolen backup object or a read-only
- * copy of D1/KV/R2 cannot be decrypted without the user's recovery file.
+ * The Worker only ever holds the hybrid recipient public keys
+ * (ML-KEM-1024 + P-384). New backup payloads are encrypted to both legs
+ * (hybrid KEM-DEM), so a stolen backup object or a read-only copy of
+ * D1/KV/R2 cannot be decrypted without the user's recovery file. Pure
+ * ML-KEM backup keys/containers are not accepted.
  */
 import type { Env } from '../types';
 import { StorageService } from './storage';
@@ -11,7 +13,6 @@ import {
   generateBackupSignerKey,
   buildAttachmentsDigestInput,
   verifyBackupSignature,
-  backupDsaFromEnv,
   normalizeBackupDsa,
   resolveSignatureDsa,
   BACKUP_DSA_PARAMS,
@@ -22,24 +23,20 @@ import {
 } from '../crypto/backup-signing.js';
 import {
   BACKUP_V4,
-  backupKemFromEnv,
   encryptBackup,
   decryptBackup,
   generateRecoveryKey,
   verifyRecoveryFile,
   importPublicKey,
   exportPublicKey,
-  computeKeyId,
-  decryptPrivateKeyFile,
+  decryptRecoveryPrivateKeys,
   parseRecoveryFile,
   type V4Manifest,
   type GenerateRecoveryResult,
   type VerifyRecoveryResult,
   type ImportPublicKeyResult,
   type ExportPublicKeyResult,
-  type BackupKemId,
 } from '../crypto/backup-v4/index.js';
-import { normalizeBackupKem } from '../crypto/backup-v4/suite.js';
 import { base64UrlToBytes, bytesToBase64Url } from '../crypto/backup-v4/base64.js';
 import { writeAuditEvent } from './audit-events';
 
@@ -49,7 +46,8 @@ const MAX_MANIFEST_JSON_BYTES = 16 * 1024 * 1024;
 export interface BackupPublicKeyRecord {
   keyId: string;
   kem: string;
-  publicKey: string; // base64url
+  publicKey: string; // base64url ML-KEM public key
+  ecdhPublicKey: string; // base64url P-384 SPKI
   formatVersion: number;
   status: 'active' | 'retired';
   createdAt: string;
@@ -68,9 +66,18 @@ export async function ensureBackupPublicKeysTable(env: Env): Promise<void> {
       format_version INTEGER NOT NULL,
       status TEXT NOT NULL DEFAULT 'active',
       created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      updated_at TEXT NOT NULL,
+      ecdh_public_key TEXT NOT NULL DEFAULT ''
     )
   `).run();
+  // Additive migration for deployments created before the hybrid backup KEM.
+  const columns = await env.DB.prepare(`PRAGMA table_info(${BACKUP_PUBLIC_KEY_TABLE})`)
+    .all<{ name: string }>();
+  if (!(columns.results || []).some((column) => column.name === 'ecdh_public_key')) {
+    await env.DB.prepare(
+      `ALTER TABLE ${BACKUP_PUBLIC_KEY_TABLE} ADD COLUMN ecdh_public_key TEXT NOT NULL DEFAULT ''`
+    ).run();
+  }
   await env.DB.prepare(
     `CREATE INDEX IF NOT EXISTS idx_backup_public_keys_status ON ${BACKUP_PUBLIC_KEY_TABLE}(status)`
   ).run();
@@ -89,12 +96,13 @@ export async function ensureBackupPublicKeysTable(env: Env): Promise<void> {
 export async function getActiveBackupPublicKey(env: Env): Promise<BackupPublicKeyRecord | null> {
   await ensureBackupPublicKeysTable(env);
   const row = await env.DB.prepare(
-    `SELECT key_id, kem, public_key, format_version, status, created_at, updated_at
+    `SELECT key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at
      FROM ${BACKUP_PUBLIC_KEY_TABLE} WHERE status = 'active' ORDER BY created_at DESC LIMIT 1`
   ).first<{
     key_id: string;
     kem: string;
     public_key: string;
+    ecdh_public_key: string;
     format_version: number;
     status: 'active' | 'retired';
     created_at: string;
@@ -105,6 +113,7 @@ export async function getActiveBackupPublicKey(env: Env): Promise<BackupPublicKe
     keyId: row.key_id,
     kem: row.kem,
     publicKey: row.public_key,
+    ecdhPublicKey: row.ecdh_public_key || '',
     formatVersion: row.format_version,
     status: row.status,
     createdAt: row.created_at,
@@ -123,7 +132,7 @@ export async function registerBackupPublicKey(
   userId: string
 ): Promise<ImportPublicKeyResult> {
   await ensureBackupPublicKeysTable(env);
-  const { publicKey, keyId, kem } = await importPublicKey(publicKeyJson);
+  const { publicKey, ecdhPublicKey, formatVersion, keyId, kem } = await importPublicKey(publicKeyJson);
 
   const existing = await env.DB.prepare(
     `SELECT key_id FROM ${BACKUP_PUBLIC_KEY_TABLE} WHERE key_id = ?`
@@ -140,9 +149,9 @@ export async function registerBackupPublicKey(
   const now = new Date().toISOString();
   try {
     await env.DB.prepare(
-      `INSERT INTO ${BACKUP_PUBLIC_KEY_TABLE} (key_id, kem, public_key, format_version, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'active', ?, ?)`
-    ).bind(keyId, kem, bytesToBase64Url(publicKey), BACKUP_V4.formatVersion, now, now).run();
+      `INSERT INTO ${BACKUP_PUBLIC_KEY_TABLE} (key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`
+    ).bind(keyId, kem, bytesToBase64Url(publicKey), bytesToBase64Url(ecdhPublicKey), formatVersion, now, now).run();
   } catch (error) {
     // The partial unique index rejects a concurrent second active insert. Surface
     // it with the same clean error the pre-check above produces.
@@ -162,7 +171,7 @@ export async function registerBackupPublicKey(
     metadata: { keyId, kem, publicKeyBytes: publicKey.length },
   });
 
-  return { publicKey, keyId, kem };
+  return { publicKey, ecdhPublicKey, formatVersion, keyId, kem };
 }
 
 /**
@@ -213,7 +222,13 @@ export async function verifyBackupRecoveryFile(
 export async function getBackupPublicKeyExport(env: Env): Promise<ExportPublicKeyResult> {
   const record = await getActiveBackupPublicKey(env);
   if (!record) throw new Error('No active backup public key registered');
-  return exportPublicKey({ publicKey: base64UrlToBytes(record.publicKey) });
+  if (!record.ecdhPublicKey) {
+    throw new Error('Active backup key is not a hybrid ML-KEM-1024+P-384 key');
+  }
+  return exportPublicKey({
+    publicKey: base64UrlToBytes(record.publicKey),
+    ecdhPublicKey: base64UrlToBytes(record.ecdhPublicKey),
+  });
 }
 
 /**
@@ -315,9 +330,13 @@ function dsaForPublicKeyLength(length: number): BackupDsaAlg | null {
   return null;
 }
 
-/** Use the stored algorithm when it is valid, else infer it from the key size. */
+/** Only ML-DSA-87 signers exist; a stored key of any other size/alg fails closed. */
 function resolveStoredDsa(stored: unknown, publicKeyBytes: number): BackupDsaAlg {
-  return normalizeBackupDsa(stored) ?? dsaForPublicKeyLength(publicKeyBytes) ?? 'ML-DSA-44';
+  const alg = normalizeBackupDsa(stored) ?? dsaForPublicKeyLength(publicKeyBytes);
+  if (alg !== 'ML-DSA-87') {
+    throw new Error('Stored backup signer key is not ML-DSA-87; refusing to use a downgraded signer');
+  }
+  return alg;
 }
 
 /**
@@ -358,7 +377,7 @@ async function ensureSignerTableLayout(env: Env): Promise<void> {
   await env.DB.prepare(createSignerTableSql(BACKUP_SIGNER_KEY_TABLE_V2)).run();
   if (isMlDsaUnsigned) {
     // Copy ML-DSA rows as the singleton. Legacy ECDSA rows are intentionally
-    // not copied: they cannot verify ML-DSA-44 signatures.
+    // not copied: they cannot verify ML-DSA-87 signatures.
     await env.DB.prepare(`
       INSERT OR IGNORE INTO ${BACKUP_SIGNER_KEY_TABLE_V2} (singleton, key_id, alg, public_key, private_key, created_at)
       SELECT 1, key_id, '', public_key, private_key, created_at FROM ${BACKUP_SIGNER_KEY_TABLE} LIMIT 1
@@ -395,10 +414,7 @@ export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> 
       privateKey: opened.privateKey,
     };
   }
-  const signer = await generateBackupSignerKey(backupDsaFromEnv({
-    BITKEY_PQ_SUITE: (env as Env & { BITKEY_PQ_SUITE?: string }).BITKEY_PQ_SUITE,
-    BITKEY_PQ_SIGNATURE: (env as Env & { BITKEY_PQ_SIGNATURE?: string }).BITKEY_PQ_SIGNATURE,
-  }));
+  const signer = await generateBackupSignerKey();
   const update = await env.DB.prepare(
     `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET key_id = ?, alg = ?, public_key = ?, private_key = ?, created_at = ? WHERE singleton = 1 AND key_id = ''`
   ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), await sealSignerPrivateKey(env, signer.privateKey), new Date().toISOString()).run();
@@ -607,8 +623,18 @@ export async function encryptBackupV4Database(
   manifestJson: Uint8Array,
   activeKey: BackupPublicKeyRecord
 ): Promise<Uint8Array> {
-  const kem = normalizeBackupKem(activeKey.kem) ?? undefined;
-  return encryptBackupV4Payload(dbJson, manifestJson, base64UrlToBytes(activeKey.publicKey), kem);
+  if (!activeKey.ecdhPublicKey) {
+    throw new Error(
+      'Active backup key is not a hybrid ML-KEM-1024+P-384 key: ' +
+      'register a hybrid recovery key first'
+    );
+  }
+  return encryptBackupV4Payload(
+    dbJson,
+    manifestJson,
+    base64UrlToBytes(activeKey.publicKey),
+    base64UrlToBytes(activeKey.ecdhPublicKey)
+  );
 }
 
 /**
@@ -619,7 +645,7 @@ export async function encryptBackupV4Payload(
   dbJson: Uint8Array,
   manifestJson: Uint8Array,
   publicKey: Uint8Array,
-  kem?: BackupKemId
+  ecdhPublicKey: Uint8Array
 ): Promise<Uint8Array> {
   if (manifestJson.length > MAX_MANIFEST_JSON_BYTES) throw new Error('Backup manifest is too large');
   let archiveManifest: Record<string, unknown>;
@@ -653,7 +679,7 @@ export async function encryptBackupV4Payload(
     chunks: { count: chunks.length, size: chunkSize, hashes },
     archiveManifestHash: await sha256Hex(manifestJson),
   };
-  return encryptBackup({ publicKey, manifest, chunks, kem });
+  return encryptBackup({ publicKey, ecdhPublicKey, manifest, chunks });
 }
 
 /**
@@ -680,9 +706,13 @@ export async function decryptBackupV4Container(
     throw new Error('Not a Bitkey Backup V4 container');
   }
   const parsed = parseRecoveryFile(recovery.recoveryFile);
-  const privateKey = await decryptPrivateKeyFile(parsed, recovery.passphrase);
+  const keys = await decryptRecoveryPrivateKeys(parsed, recovery.passphrase);
   try {
-    const decrypted = await decryptBackup({ privateKey, container });
+    const decrypted = await decryptBackup({
+      privateKey: keys.mlkemPrivateKey,
+      ecdhPrivateKey: keys.ecdhPrivateKey,
+      container,
+    });
     if (expectedArchiveManifestHash !== undefined && decrypted.manifest.archiveManifestHash !== expectedArchiveManifestHash) {
       throw new Error('Backup manifest does not match the archive it is bundled with');
     }
@@ -705,7 +735,8 @@ export async function decryptBackupV4Container(
     }
     return dbBytes;
   } finally {
-    privateKey.fill(0);
+    keys.mlkemPrivateKey.fill(0);
+    keys.ecdhPrivateKey.fill(0);
   }
 }
 
@@ -720,7 +751,7 @@ export interface BackupKeyChallengeResult {
  * return the challenge by decapsulating with the matching recovery private key.
  */
 export async function createBackupKeyChallenge(publicKeyJson: string): Promise<BackupKeyChallengeResult> {
-  const { publicKey } = await importPublicKey(publicKeyJson);
+  const { publicKey, ecdhPublicKey } = await importPublicKey(publicKeyJson);
   const challengeBytes = crypto.getRandomValues(new Uint8Array(32));
   const challenge = Array.from(challengeBytes, (b) => b.toString(16).padStart(2, '0')).join('');
   const manifest = {
@@ -731,7 +762,7 @@ export async function createBackupKeyChallenge(publicKeyJson: string): Promise<B
     chunks: { count: 1, size: BACKUP_V4.defaultChunkSize, hashes: [await sha256Hex(challengeBytes)] },
     archiveManifestHash: await sha256Hex(challengeBytes),
   };
-  const container = await encryptBackup({ publicKey, manifest, chunks: [challengeBytes] });
+  const container = await encryptBackup({ publicKey, ecdhPublicKey, manifest, chunks: [challengeBytes] });
   return { challenge, container };
 }
 
@@ -765,5 +796,6 @@ export function isBackupV4Container(bytes: Uint8Array): boolean {
 export async function fingerprintActiveBackupKey(env: Env): Promise<string | null> {
   const record = await getActiveBackupPublicKey(env);
   if (!record) return null;
-  return computeKeyId(base64UrlToBytes(record.publicKey));
+  // The stored keyId is the hybrid fingerprint over both legs.
+  return record.keyId;
 }

@@ -1,7 +1,8 @@
 import { useMemo } from 'preact/hooks';
 import { createInvite, deleteAllInvites, deleteInvalidInvites, deleteInvite, deleteUser, setUserStatus } from '@/lib/api/admin';
-import { deriveLoginHash } from '@/lib/api/auth';
+import { deriveLoginHash, stepUpProofFromInput } from '@/lib/api/auth';
 import { t } from '@/lib/i18n';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import type { AppConfirmState } from '@/components/AppGlobalOverlays';
 import type { AuthedFetch } from '@/lib/api/shared';
 
@@ -15,6 +16,7 @@ interface UseAdminActionsOptions {
   onSetConfirm: (next: AppConfirmState | null) => void;
   refetchUsers: () => Promise<unknown>;
   refetchInvites: () => Promise<unknown>;
+  stepUpRequired?: boolean;
 }
 
 export default function useAdminActions(options: UseAdminActionsOptions) {
@@ -26,6 +28,7 @@ export default function useAdminActions(options: UseAdminActionsOptions) {
     onSetConfirm,
     refetchUsers,
     refetchInvites,
+    stepUpRequired,
   } = options;
 
   async function withMasterPasswordHash(masterPassword: string | undefined): Promise<string> {
@@ -50,14 +53,20 @@ export default function useAdminActions(options: UseAdminActionsOptions) {
           title: t('txt_create_timed_invite'),
           message: t('txt_enter_master_password_to_continue'),
           requireMasterPassword: true,
-          onConfirm: (masterPassword) => {
+          requireStepUpCode: !!stepUpRequired,
+          onConfirm: (masterPassword, stepUpCode) => {
             onSetConfirm(null);
             void (async () => {
               try {
                 const hash = await withMasterPasswordHash(masterPassword);
-                await createInvite(authedFetch, hours, hash);
+                const invite = await createInvite(authedFetch, hours, hash, stepUpProofFromInput(stepUpCode));
                 await refetchInvites();
-                onNotify('success', t('txt_invite_created'));
+                // The link is revealed only here; the list shows a masked code.
+                if (invite?.inviteLink) {
+                  await copyTextToClipboard(invite.inviteLink, { successMessage: t('txt_link_copied') });
+                } else {
+                  onNotify('success', t('txt_invite_created'));
+                }
               } catch (error) {
                 onNotify('error', error instanceof Error ? error.message : t('txt_create_invite_failed'));
               }
@@ -73,12 +82,13 @@ export default function useAdminActions(options: UseAdminActionsOptions) {
           message: t('txt_enter_master_password_to_continue'),
           danger: nextStatus === 'banned',
           requireMasterPassword: true,
-          onConfirm: (masterPassword) => {
+          requireStepUpCode: !!stepUpRequired,
+          onConfirm: (masterPassword, stepUpCode) => {
             onSetConfirm(null);
             void (async () => {
               try {
                 const hash = await withMasterPasswordHash(masterPassword);
-                await setUserStatus(authedFetch, userId, nextStatus, hash);
+                await setUserStatus(authedFetch, userId, nextStatus, hash, stepUpProofFromInput(stepUpCode));
                 await refetchUsers();
                 onNotify('success', t('txt_user_status_updated'));
               } catch (error) {
@@ -95,12 +105,13 @@ export default function useAdminActions(options: UseAdminActionsOptions) {
           message: `${t('txt_delete_invite_confirm_message')}\n${t('txt_enter_master_password_to_continue')}`,
           danger: true,
           requireMasterPassword: true,
-          onConfirm: (masterPassword) => {
+          requireStepUpCode: !!stepUpRequired,
+          onConfirm: (masterPassword, stepUpCode) => {
             onSetConfirm(null);
             void (async () => {
               try {
                 const hash = await withMasterPasswordHash(masterPassword);
-                await deleteInvite(authedFetch, code, hash);
+                await deleteInvite(authedFetch, code, hash, stepUpProofFromInput(stepUpCode));
                 await refetchInvites();
                 onNotify('success', t('txt_invite_deleted'));
               } catch (error) {
@@ -117,12 +128,13 @@ export default function useAdminActions(options: UseAdminActionsOptions) {
           message: `${t('txt_delete_invalid_invites_confirm_message')}\n${t('txt_enter_master_password_to_continue')}`,
           danger: true,
           requireMasterPassword: true,
-          onConfirm: (masterPassword) => {
+          requireStepUpCode: !!stepUpRequired,
+          onConfirm: (masterPassword, stepUpCode) => {
             onSetConfirm(null);
             void (async () => {
               try {
                 const hash = await withMasterPasswordHash(masterPassword);
-                await deleteInvalidInvites(authedFetch, hash);
+                await deleteInvalidInvites(authedFetch, hash, stepUpProofFromInput(stepUpCode));
                 await refetchInvites();
                 onNotify('success', t('txt_invalid_invites_deleted'));
               } catch (error) {
@@ -139,12 +151,13 @@ export default function useAdminActions(options: UseAdminActionsOptions) {
           message: `${t('txt_delete_all_invite_codes_active_inactive')}\n${t('txt_enter_master_password_to_continue')}`,
           danger: true,
           requireMasterPassword: true,
-          onConfirm: (masterPassword) => {
+          requireStepUpCode: !!stepUpRequired,
+          onConfirm: (masterPassword, stepUpCode) => {
             onSetConfirm(null);
             void (async () => {
               try {
                 const hash = await withMasterPasswordHash(masterPassword);
-                await deleteAllInvites(authedFetch, hash);
+                await deleteAllInvites(authedFetch, hash, stepUpProofFromInput(stepUpCode));
                 await refetchInvites();
                 onNotify('success', t('txt_all_invites_deleted'));
               } catch (error) {
@@ -161,12 +174,13 @@ export default function useAdminActions(options: UseAdminActionsOptions) {
           message: `${t('txt_delete_this_user_and_all_user_data')}\n${t('txt_enter_master_password_to_continue')}`,
           danger: true,
           requireMasterPassword: true,
-          onConfirm: (masterPassword) => {
+          requireStepUpCode: !!stepUpRequired,
+          onConfirm: (masterPassword, stepUpCode) => {
             onSetConfirm(null);
             void (async () => {
               try {
                 const hash = await withMasterPasswordHash(masterPassword);
-                await deleteUser(authedFetch, userId, hash);
+                await deleteUser(authedFetch, userId, hash, stepUpProofFromInput(stepUpCode));
                 await refetchUsers();
                 onNotify('success', t('txt_user_deleted'));
               } catch (error) {
@@ -177,6 +191,6 @@ export default function useAdminActions(options: UseAdminActionsOptions) {
         });
       },
     }),
-    [authedFetch, defaultKdfIterations, email, onNotify, onSetConfirm, refetchInvites, refetchUsers]
+    [authedFetch, defaultKdfIterations, email, onNotify, onSetConfirm, refetchInvites, refetchUsers, stepUpRequired]
   );
 }

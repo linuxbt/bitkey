@@ -9,7 +9,6 @@ import { handleToken } from '../src/handlers/identity';
 import { handleRequest } from '../src/router';
 import { markAuthRequestAuthenticated } from '../src/services/storage-auth-request-repo';
 import { hashApiKey } from '../src/utils/api-key';
-import { createAuthRequest, getAuthRequestById } from '../src/services/storage-auth-request-repo';
 import { handleCreateAuthRequest, handleGetAuthRequestResponse } from '../src/handlers/auth-requests';
 import { ensureStorageSchema } from '../src/services/storage-schema';
 import type { Env, User } from '../src/types';
@@ -91,75 +90,29 @@ test('anonymous device checks never disclose an email association and owners can
   assert.deepEqual(data.map(device => device.identifier), ['known']);
 });
 
-test('auth-request access codes are hashed at rest and only the exact code opens a response', async ctx => {
-  const { sqlite, db } = database(); ctx.after(() => sqlite.close());
-  await ensureStorageSchema(db);
-  sqlite.prepare("INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,security_stamp,created_at,updated_at) VALUES('owner','owner@example.test','hash','key',0,600000,'stamp','now','now')").run();
-  await createAuthRequest(db, { id: 'request', userId: 'owner', type: 0, organizationId: null,
-    requestDeviceIdentifier: 'device', requestDeviceType: 14, requestIpAddress: null, requestCountryName: null,
-    responseDeviceIdentifier: null, accessCode: 'exact-secret', publicKey: 'public', key: null,
-    masterPasswordHash: null, approved: null, creationDate: new Date().toISOString(), responseDate: null, authenticationDate: null });
-  const raw = sqlite.prepare('SELECT access_code FROM auth_requests').get()!.access_code;
-  assert.match(String(raw), /^sha256:/);
-  ctx.mock.method(StorageService.prototype, 'getAuthRequestById', (id: string) => getAuthRequestById(db, id));
-  for (const code of ['', 'wrong', 'exact-secret', String(raw)]) {
-    const response = await handleGetAuthRequestResponse(new Request('https://vault.test/api/auth-requests/request/response?code=' + encodeURIComponent(code)), { DB: db } as Env, 'request');
-    assert.equal(response.status, code === 'exact-secret' ? 200 : 404);
-    assert.equal(response.headers.get('Cache-Control'), 'no-store');
-  }
+test('login approval auth requests are deleted and always refused', async () => {
+  const create = await handleCreateAuthRequest(new Request('https://vault.test/api/auth-requests', {
+    method: 'POST', body: JSON.stringify({ email: 'owner@example.test', publicKey: 'public', accessCode: 'code', deviceIdentifier: 'device' }),
+  }), {} as Env);
+  assert.equal(create.status, 403);
+  const response = await handleGetAuthRequestResponse(
+    new Request('https://vault.test/api/auth-requests/request/response?code=exact-secret'), {} as Env, 'request');
+  assert.equal(response.status, 403);
 });
 
-test('auth-request harassment budget follows the email across IP, device and minute changes', async ctx => {
+test('concurrent account-budget reservations cannot burst past the hourly cap', async ctx => {
   const { sqlite, db } = database(); ctx.after(() => sqlite.close());
-  await ensureStorageSchema(db);
-  let now = 1800000000000;
-  ctx.mock.method(Date, 'now', () => now);
-  ctx.mock.method(StorageService.prototype, 'getUser', async () => ({ id: 'owner', status: 'active' }) as User);
-  ctx.mock.method(StorageService.prototype, 'getDevice', async () => ({ userId: 'owner' }) as never);
-  ctx.mock.method(StorageService.prototype, 'pruneExpiredAuthRequests', async () => 0);
-  const save = ctx.mock.method(StorageService.prototype, 'createAuthRequest', async () => {});
-  const env = { DB: db, NOTIFICATIONS_HUB: { idFromName: () => 'notification', get: () => ({ fetch: async () => new Response() }) } } as unknown as Env;
-  const submit = (index: number) => handleCreateAuthRequest(new Request('https://vault.test/api/auth-requests', {
-    method: 'POST', headers: { 'CF-Connecting-IP': `203.0.113.${index + 1}` },
-    body: JSON.stringify({ email: 'owner@example.test', publicKey: 'public', accessCode: 'code', deviceIdentifier: 'device-' + index }),
-  }), env);
-  for (let index = 0; index < 5; index++) assert.equal((await submit(index)).status, 200);
-  now += 60000;
-  assert.equal((await submit(5)).status, 429);
-  assert.equal(save.mock.callCount(), 5);
-  now += 600000;
-  assert.equal((await submit(6)).status, 200);
-});
-
-test('anonymous approval requests suppress duplicate notifications and share a global budget', async ctx => {
-  const { sqlite, db } = database(); ctx.after(() => sqlite.close());
-  await ensureStorageSchema(db);
-  let now = 1800000000000;
-  ctx.mock.method(Date, 'now', () => now);
-  ctx.mock.method(StorageService.prototype, 'getUser', async () => ({ id: 'owner', status: 'active' }) as User);
-  ctx.mock.method(StorageService.prototype, 'getDevice', async (_userId: string, deviceIdentifier: string) => (deviceIdentifier === 'same' ? ({ userId: 'owner', deviceIdentifier }) as never : null));
-  ctx.mock.method(StorageService.prototype, 'pruneExpiredAuthRequests', async () => 0);
-  const save = ctx.mock.method(StorageService.prototype, 'createAuthRequest', async () => {});
-  const warn = ctx.mock.method(console, 'warn', () => {});
-  const notify = ctx.mock.fn(async () => new Response());
-  const env = { DB: db, NOTIFICATIONS_HUB: { idFromName: () => 'notification', get: () => ({ fetch: notify }) } } as unknown as Env;
-  const submit = (index: number, device = 'same') => handleCreateAuthRequest(new Request('https://vault.test/api/auth-requests', {
-    method: 'POST', headers: { 'CF-Connecting-IP': `203.0.113.${index}` },
-    body: JSON.stringify({ email: 'owner@example.test', publicKey: 'public', accessCode: 'code', deviceIdentifier: device }),
-  }), env);
-  const responses = await Promise.all([submit(1), submit(2)]);
-  assert.deepEqual(responses.map(r => r.status).sort(), [200, 429]);
-  assert.equal(save.mock.callCount(), 1);
-  assert.equal(notify.mock.callCount(), 1);
-  now += 60000;
-  const max = LIMITS.rateLimit.authRequestGlobalPerMinute;
-  await new RateLimitService(db).consumeStrictBudgetWithWindow('auth-request:global', max, 60, max - 1);
-  assert.equal((await submit(3)).status, 200);
-  // Unknown devices are silently ignored (200) and never consume the global budget.
-  assert.equal((await submit(4, 'other')).status, 200);
-  assert.equal(save.mock.callCount(), 2);
-  assert.equal(warn.mock.callCount(), 1);
-  assert.doesNotMatch(JSON.stringify(warn.mock.calls[0].arguments), /owner|example.test/);
+  const limiter = new RateLimitService(db);
+  const max = LIMITS.rateLimit.accountLoginMaxAttemptsPerHour;
+  const results = await Promise.all(Array.from({ length: max + 20 }, () => limiter.reserveAccountLoginAttempt('account:burst')));
+  assert.equal(results.filter(r => r.allowed).length, max);
+  assert.equal(results.filter(r => !r.allowed).length, 20);
+  // Success refunds exactly one slot, reopening exactly one reservation.
+  await limiter.refundAccountLoginAttempt('account:burst');
+  assert.equal((await limiter.reserveAccountLoginAttempt('account:burst')).allowed, true);
+  assert.equal((await limiter.reserveAccountLoginAttempt('account:burst')).allowed, false);
+  // A different account keeps its own budget.
+  assert.equal((await limiter.reserveAccountLoginAttempt('account:other')).allowed, true);
 });
 
 test('concurrent login checks reserve the verification budget before failures are recorded', async ctx => {
@@ -194,32 +147,22 @@ test('successful verifications refund reservations without clearing concurrent a
   assert.equal((await limiter.checkLoginAttempt('successful-login')).allowed, false);
 });
 
-test('only one concurrent approved login request redemption issues tokens', async ctx => {
+test('approved login request redemption no longer issues tokens', async ctx => {
   const { sqlite, db } = database(); ctx.after(() => sqlite.close());
-  sqlite.exec("CREATE TABLE auth_requests(id TEXT PRIMARY KEY, authentication_date TEXT); INSERT INTO auth_requests VALUES('request-1', NULL)");
   const user = { id: 'owner', email: 'owner@example.test', status: 'active', securityStamp: 'stamp',
     kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4 } as User;
-  const accessCode = await hashApiKey('access-code');
   ctx.mock.method(StorageService.prototype, 'getUser', async () => user);
-  ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialsByUserId', async () => []);
-  ctx.mock.method(StorageService.prototype, 'getAuthRequestByIdForUser', async () => ({
-    id: 'request-1', userId: user.id, type: 0, approved: true, responseDate: new Date().toISOString(),
-    creationDate: new Date().toISOString(), authenticationDate: null, key: '2.a|b|c', accessCode,
-  }));
-  ctx.mock.method(StorageService.prototype, 'markAuthRequestAuthenticated', async (id: string) => markAuthRequestAuthenticated(db, id));
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogs', async () => 0);
   ctx.mock.method(AuthService.prototype, 'performDummyPasswordWork', async () => {});
   const access = ctx.mock.method(AuthService.prototype, 'generateAccessToken', async () => 'access-token');
-  const refresh = ctx.mock.method(AuthService.prototype, 'generateRefreshToken', async () => 'refresh-token');
   const submit = () => handleToken(new Request('https://localhost/identity/connect/token', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ grant_type: 'password', username: user.email, password: 'access-code', authRequest: 'request-1' }),
   }), { DB: db } as Env);
   const responses = await Promise.all([submit(), submit()]);
-  assert.deepEqual(responses.map(response => response.status).sort(), [200, 400]);
-  assert.equal(access.mock.callCount(), 1);
-  assert.equal(refresh.mock.callCount(), 1);
+  assert.deepEqual(responses.map(response => response.status).sort(), [400, 400]);
+  assert.equal(access.mock.callCount(), 0);
 });
 
 test('ordinary YubiKey login cannot bootstrap global validation credentials', async ctx => {

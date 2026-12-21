@@ -429,8 +429,6 @@ const ja: Record<string, string> = {
   "txt_backup_error_settings_load_failed": "バックアップ設定を読み込めませんでした。",
   "txt_backup_error_settings_need_reactivation": "復元後、バックアップ設定を管理者が再有効化する必要があります。",
   "txt_backup_error_settings_payload_invalid": "バックアップ設定のリクエストが無効です。",
-  "txt_backup_error_settings_repair_payload_invalid": "バックアップ設定の修復リクエストが無効です。",
-  "txt_backup_error_settings_repair_state_load_failed": "バックアップ設定の修復状態を読み込めませんでした。",
   "txt_backup_error_start_time_format": "バックアップの開始時刻は HH:mm 形式で入力してください。",
   "txt_backup_error_timezone_invalid": "バックアップのタイムゾーンが無効です。",
   "txt_backup_error_webdav_delete_failed_status": "WebDAV での削除に失敗しました: HTTP {status}。",

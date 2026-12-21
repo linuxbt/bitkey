@@ -1,14 +1,17 @@
 /*
  * Bitkey Backup V4 - Cryptographic suite definitions
- * KEM: ML-KEM-768 or ML-KEM-1024 (FIPS 203)
+ * KEM: ML-KEM-1024 (FIPS 203) + P-384 ECDH hybrid, combined with the same
+ *   CFRG-style HKDF combiner as hybrid-kem v3. Pure ML-KEM backup formats
+ *   are not read or written.
  * KDF: HKDF-SHA256 (RFC 5869)
  * AEAD: XAES-256-GCM (C2SP v1.0.1)
  * Local KDF: Argon2id (RFC 9106)
  *
- * Archives are self-describing: the suite id in the container header names the
- * KEM, so decryption never depends on the deployment's current configuration.
+ * Archives are self-describing: the format version + suite id in the container
+ * header name the KEM construction, so decryption never depends on the
+ * deployment's current configuration.
  */
-export type BackupKemId = 'ML-KEM-768' | 'ML-KEM-1024';
+export type BackupKemId = 'ML-KEM-1024';
 
 export const BACKUP_KEM_PARAMS: Readonly<Record<BackupKemId, {
   publicKeyBytes: number;
@@ -17,13 +20,6 @@ export const BACKUP_KEM_PARAMS: Readonly<Record<BackupKemId, {
   publicKeyEncoding: string;
   privateKeyEncoding: string;
 }>> = Object.freeze({
-  'ML-KEM-768': Object.freeze({
-    publicKeyBytes: 1184,
-    privateKeyBytes: 2400,
-    ciphertextBytes: 1088,
-    publicKeyEncoding: 'FIPS203-ML-KEM-768-ek',
-    privateKeyEncoding: 'FIPS203-ML-KEM-768-dk',
-  }),
   'ML-KEM-1024': Object.freeze({
     publicKeyBytes: 1568,
     privateKeyBytes: 3168,
@@ -35,30 +31,21 @@ export const BACKUP_KEM_PARAMS: Readonly<Record<BackupKemId, {
 
 export const DEFAULT_BACKUP_KEM: BackupKemId = 'ML-KEM-1024';
 
-export function normalizeBackupKem(kem: unknown): BackupKemId | null {
-  const value = String(kem || '').trim().toUpperCase();
-  if (value === 'ML-KEM-768' || value === 'MLKEM768') return 'ML-KEM-768';
-  if (value === 'ML-KEM-1024' || value === 'MLKEM1024') return 'ML-KEM-1024';
-  return null;
-}
+export const BACKUP_HYBRID_FORMAT_VERSION = 2;
 
-/**
- * Resolve the backup KEM from configuration. `BITKEY_PQ_SUITE=balanced`
- * selects ML-KEM-768, `maximum` (or unset) selects ML-KEM-1024. An explicit
- * `BITKEY_PQ_KEM` value wins when present.
- */
-export function backupKemFromEnv(
-  env: { BITKEY_PQ_SUITE?: string; BITKEY_PQ_KEM?: string } = {}
-): BackupKemId {
-  const explicit = normalizeBackupKem(env.BITKEY_PQ_KEM);
-  if (explicit) return explicit;
-  if (String(env.BITKEY_PQ_SUITE || '').trim().toLowerCase() === 'balanced') return 'ML-KEM-768';
-  return DEFAULT_BACKUP_KEM;
-}
+/** Classical leg of the hybrid backup KEM. */
+export const BACKUP_CLASSICAL = Object.freeze({
+  alg: 'P-384',
+  publicKeyBytes: 120, // SPKI
+  privateKeyBytes: 185, // PKCS#8
+  ciphertextBytes: 120, // ephemeral SPKI
+  publicKeyEncoding: 'SPKI-P-384',
+  privateKeyEncoding: 'PKCS8-P-384',
+});
 
 const BACKUP_V4_COMMON = Object.freeze({
   format: 'bitkey-backup-v4',
-  formatVersion: 1,
+  formatVersion: BACKUP_HYBRID_FORMAT_VERSION,
   kdf: 'HKDF-SHA256',
   aead: 'XAES-256-GCM',
   kemSharedSecretBytes: 32,
@@ -97,13 +84,12 @@ export function backupSuiteFor(kem: BackupKemId) {
   });
 }
 
-/** Default suite (ML-KEM-1024 unless the deployment opts into balanced). */
+/** The only backup suite: ML-KEM-1024 + P-384 hybrid. */
 export const BACKUP_V4 = backupSuiteFor(DEFAULT_BACKUP_KEM);
 export type BackupV4Suite = ReturnType<typeof backupSuiteFor>;
 
 export function assertValidSuiteId(kem: string, aead: string): BackupKemId {
-  const resolved = normalizeBackupKem(kem);
-  if (!resolved) throw new Error(`Unsupported KEM: ${kem}`);
+  if (kem !== 'ML-KEM-1024') throw new Error(`Unsupported KEM: ${kem}`);
   if (aead !== BACKUP_V4.aead) throw new Error(`Unsupported AEAD: ${aead}`);
-  return resolved;
+  return 'ML-KEM-1024';
 }

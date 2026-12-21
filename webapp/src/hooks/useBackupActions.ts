@@ -18,6 +18,7 @@ import {
 import { downloadBytesAsFile } from '@/lib/download';
 import { dispatchBackupProgress } from '@/lib/backup-restore-progress';
 import type { AuthedFetch } from '@/lib/api/shared';
+import { stepUpProofFromInput } from '@/lib/api/auth';
 
 interface UseBackupActionsOptions {
   authedFetch: AuthedFetch;
@@ -30,14 +31,15 @@ export default function useBackupActions(options: UseBackupActionsOptions) {
 
   return useMemo(
     () => ({
-      async exportBackup(masterPasswordHash: string, includeAttachments: boolean = false) {
+      async exportBackup(masterPasswordHash: string, includeAttachments: boolean = false, stepUpCode?: string) {
         const payload = await buildCompleteAdminBackupExport(
           authedFetch,
           masterPasswordHash,
           includeAttachments,
           async (event: BackupExportClientProgressEvent) => {
             dispatchBackupProgress(event);
-          }
+          },
+          stepUpProofFromInput(stepUpCode)
         );
         downloadBytesAsFile(payload.bytes, payload.fileName, payload.mimeType);
         dispatchBackupProgress({
@@ -52,14 +54,14 @@ export default function useBackupActions(options: UseBackupActionsOptions) {
         });
       },
 
-      async importBackup(masterPasswordHash: string, file: File, replaceExisting: boolean = false) {
-        const result = await importAdminBackup(authedFetch, masterPasswordHash, file, replaceExisting);
+      async importBackup(masterPasswordHash: string, file: File, replaceExisting: boolean = false, stepUpCode?: string) {
+        const result = await importAdminBackup(authedFetch, masterPasswordHash, file, replaceExisting, false, stepUpProofFromInput(stepUpCode));
         onImported?.();
         return result;
       },
 
-      async importBackupAllowingChecksumMismatch(masterPasswordHash: string, file: File, replaceExisting: boolean = false) {
-        const result = await importAdminBackup(authedFetch, masterPasswordHash, file, replaceExisting, true);
+      async importBackupAllowingChecksumMismatch(masterPasswordHash: string, file: File, replaceExisting: boolean = false, stepUpCode?: string) {
+        const result = await importAdminBackup(authedFetch, masterPasswordHash, file, replaceExisting, true, stepUpProofFromInput(stepUpCode));
         onImported?.();
         return result;
       },
@@ -68,20 +70,20 @@ export default function useBackupActions(options: UseBackupActionsOptions) {
         return getAdminBackupSettings(authedFetch);
       },
 
-      async saveSettings(masterPasswordHash: string, settings: Parameters<typeof saveAdminBackupSettings>[2]) {
-        return saveAdminBackupSettings(authedFetch, masterPasswordHash, settings);
+      async saveSettings(masterPasswordHash: string, settings: Parameters<typeof saveAdminBackupSettings>[2], stepUpCode?: string) {
+        return saveAdminBackupSettings(authedFetch, masterPasswordHash, settings, stepUpProofFromInput(stepUpCode));
       },
 
-      async runRemoteBackup(masterPasswordHash: string, destinationId?: string | null) {
-        return runAdminBackupNow(authedFetch, masterPasswordHash, destinationId);
+      async runRemoteBackup(masterPasswordHash: string, destinationId?: string | null, stepUpCode?: string) {
+        return runAdminBackupNow(authedFetch, masterPasswordHash, destinationId, stepUpProofFromInput(stepUpCode));
       },
 
       async listRemoteBackups(destinationId: string, path: string) {
         return listRemoteBackups(authedFetch, destinationId, path);
       },
 
-      async downloadRemoteBackup(masterPasswordHash: string, destinationId: string, path: string, onProgress?: (percent: number | null) => void) {
-        const payload = await fetchRemoteBackupPayload(authedFetch, masterPasswordHash, destinationId, path, onProgress);
+      async downloadRemoteBackup(masterPasswordHash: string, destinationId: string, path: string, onProgress?: (percent: number | null) => void, stepUpCode?: string) {
+        const payload = await fetchRemoteBackupPayload(authedFetch, masterPasswordHash, destinationId, path, onProgress, stepUpProofFromInput(stepUpCode));
         downloadBytesAsFile(payload.bytes, payload.fileName, payload.mimeType);
       },
 
@@ -89,18 +91,18 @@ export default function useBackupActions(options: UseBackupActionsOptions) {
         return inspectRemoteBackupIntegrity(authedFetch, masterPasswordHash, destinationId, path);
       },
 
-      async deleteRemoteBackup(masterPasswordHash: string, destinationId: string, path: string) {
-        await deleteRemoteBackup(authedFetch, masterPasswordHash, destinationId, path);
+      async deleteRemoteBackup(masterPasswordHash: string, destinationId: string, path: string, stepUpCode?: string) {
+        await deleteRemoteBackup(authedFetch, masterPasswordHash, destinationId, path, stepUpProofFromInput(stepUpCode));
       },
 
-      async restoreRemoteBackup(masterPasswordHash: string, destinationId: string, path: string, replaceExisting: boolean = false) {
-        const result = await restoreRemoteBackupRequest(authedFetch, masterPasswordHash, destinationId, path, replaceExisting);
+      async restoreRemoteBackup(masterPasswordHash: string, destinationId: string, path: string, replaceExisting: boolean = false, stepUpCode?: string) {
+        const result = await restoreRemoteBackupRequest(authedFetch, masterPasswordHash, destinationId, path, replaceExisting, false, stepUpProofFromInput(stepUpCode));
         onRestored?.();
         return result;
       },
 
-      async restoreRemoteBackupAllowingChecksumMismatch(masterPasswordHash: string, destinationId: string, path: string, replaceExisting: boolean = false) {
-        const result = await restoreRemoteBackupRequest(authedFetch, masterPasswordHash, destinationId, path, replaceExisting, true);
+      async restoreRemoteBackupAllowingChecksumMismatch(masterPasswordHash: string, destinationId: string, path: string, replaceExisting: boolean = false, stepUpCode?: string) {
+        const result = await restoreRemoteBackupRequest(authedFetch, masterPasswordHash, destinationId, path, replaceExisting, true, stepUpProofFromInput(stepUpCode));
         onRestored?.();
         return result;
       },
@@ -109,12 +111,12 @@ export default function useBackupActions(options: UseBackupActionsOptions) {
         return exportBackupPublicKey(authedFetch);
       },
 
-      async registerBackupPublicKey(publicKeyJson: string, masterPasswordHash: string) {
-        return registerBackupPublicKey(authedFetch, publicKeyJson, masterPasswordHash);
+      async registerBackupPublicKey(publicKeyJson: string, masterPasswordHash: string, stepUpCode?: string) {
+        return registerBackupPublicKey(authedFetch, publicKeyJson, masterPasswordHash, undefined, stepUpProofFromInput(stepUpCode));
       },
 
-      async retireBackupPublicKey(keyId: string, masterPasswordHash: string) {
-        return retireBackupPublicKey(authedFetch, keyId, masterPasswordHash);
+      async retireBackupPublicKey(keyId: string, masterPasswordHash: string, stepUpCode?: string) {
+        return retireBackupPublicKey(authedFetch, keyId, masterPasswordHash, undefined, stepUpProofFromInput(stepUpCode));
       },
     }),
     [authedFetch, onImported, onRestored]

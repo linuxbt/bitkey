@@ -1,12 +1,10 @@
-import type { Env, User } from '../types';
+import type { Env } from '../types';
 import { StorageService } from './storage';
 import {
-  type BackupSettingsPortableEnvelope,
   BackupSettingsKeyError,
   decryptBackupSettingsRuntime,
   encryptBackupSettingsEnvelope,
   parseBackupSettingsEnvelope,
-  upgradeBackupSettingsRuntime,
 } from './backup-settings-crypto';
 import {
   BACKUP_DEFAULT_INTERVAL_HOURS,
@@ -53,10 +51,13 @@ export interface BackupSettingsInput {
   destinations?: unknown;
 }
 
-export interface BackupSettingsRepairState {
-  needsRepair: boolean;
-  portable: BackupSettingsPortableEnvelope | null;
-}
+/**
+ * Stored settings exist but cannot be decrypted with the current
+ * BACKUP_SETTINGS_ENCRYPTION_KEY (key lost/rotated, or a legacy portable-only
+ * value). There is no recovery layer: an administrator re-enters the provider
+ * credentials, which overwrites the unreadable value.
+ */
+export class BackupSettingsUnreadableError extends Error {}
 
 function defaultScheduleConfig(timezone: string = 'UTC'): BackupScheduleConfig {
   return { ...createDefaultBackupScheduleConfig(assertValidTimeZone(timezone)) };
@@ -708,11 +709,9 @@ async function replaceBackupSettings(db: D1Database, previous: string, encrypted
   if (!updated.meta.changes) throw new Error('Backup settings changed during migration, retry');
 }
 
-async function readBackupSettings(storage: StorageService, env: Env, fallbackTimezone: string): Promise<
-  { settings: BackupSettings } | { portable: BackupSettingsPortableEnvelope; raw: string }
-> {
+async function readBackupSettings(storage: StorageService, env: Env, fallbackTimezone: string): Promise<BackupSettings> {
   const raw = await storage.getConfigValue(BACKUP_SETTINGS_CONFIG_KEY);
-  if (!raw) return { settings: getDefaultBackupSettings(fallbackTimezone) };
+  if (!raw) return getDefaultBackupSettings(fallbackTimezone);
 
   const envelope = parseBackupSettingsEnvelope(raw);
   let plaintext = raw;
@@ -721,30 +720,29 @@ async function readBackupSettings(storage: StorageService, env: Env, fallbackTim
       plaintext = await decryptBackupSettingsRuntime(raw, env);
     } catch (error) {
       if (error instanceof BackupSettingsKeyError) throw error;
-      return { portable: envelope.portable, raw };
+      throw new BackupSettingsUnreadableError(
+        'Backup settings cannot be decrypted with the current BACKUP_SETTINGS_ENCRYPTION_KEY; re-enter the provider credentials to overwrite them'
+      );
     }
   }
   const settings = parseBackupSettings(plaintext, fallbackTimezone);
-  if (!envelope || envelope.version === 2) {
-    // Retain existing portable recovery wraps and never overwrite a concurrent edit.
-    const upgraded = envelope
-      ? await upgradeBackupSettingsRuntime(plaintext, envelope.portable, env)
-      : await encryptBackupSettingsEnvelope(plaintext, env, await storage.getAllUsers());
+  if (!envelope || envelope.version === 2 || envelope.hasLegacyPortableField) {
+    // Migrate plaintext/v2 settings and drop any legacy portable field.
+    // The compare-and-swap write never overwrites a concurrent edit.
+    const upgraded = await encryptBackupSettingsEnvelope(plaintext, env);
     if (await decryptBackupSettingsRuntime(upgraded, env) !== plaintext) throw new Error('Backup settings migration failed');
     await replaceBackupSettings(env.DB, raw, upgraded);
   }
-  return { settings };
+  return settings;
 }
 
 export async function loadBackupSettings(storage: StorageService, env: Env, fallbackTimezone: string = 'UTC'): Promise<BackupSettings> {
-  const result = await readBackupSettings(storage, env, fallbackTimezone);
-  if ('portable' in result) throw new Error('Backup settings need administrator reactivation after restore');
-  return mergeRuntimeStates(result.settings, await loadBackupRuntimeStates(storage));
+  const settings = await readBackupSettings(storage, env, fallbackTimezone);
+  return mergeRuntimeStates(settings, await loadBackupRuntimeStates(storage));
 }
 
 export async function saveBackupSettings(storage: StorageService, env: Env, settings: BackupSettings): Promise<void> {
-  const users = await storage.getAllUsers();
-  const encrypted = await encryptBackupSettingsEnvelope(serializeBackupSettings(settings), env, users);
+  const encrypted = await encryptBackupSettingsEnvelope(serializeBackupSettings(settings), env);
   await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, encrypted);
   await saveBackupRuntimeStates(storage, settings);
 }
@@ -772,7 +770,6 @@ export async function updateBackupDestinationRuntime(
 export async function normalizeImportedBackupSettingsValue(
   raw: string | null,
   env: Env,
-  users: Pick<User, 'id' | 'publicKey' | 'role' | 'status'>[],
   fallbackTimezone: string = 'UTC',
   disableSchedules: boolean = false
 ): Promise<string | null> {
@@ -781,40 +778,24 @@ export async function normalizeImportedBackupSettingsValue(
     if (disableSchedules) {
       for (const destination of settings.destinations) destination.schedule.enabled = false;
     }
-    return encryptBackupSettingsEnvelope(serializeBackupSettings(settings), env, users);
+    return encryptBackupSettingsEnvelope(serializeBackupSettings(settings), env);
   };
   const envelope = parseBackupSettingsEnvelope(raw);
   if (envelope) {
-    if (!envelope.runtime.ciphertext && !envelope.runtime.iv) return raw;
     let decrypted: string;
     try {
       decrypted = await decryptBackupSettingsRuntime(raw, env);
     } catch (error) {
       if (error instanceof BackupSettingsKeyError) throw error;
-      // Keep imported portable recovery data intact until an admin signs in and repairs it.
-      if (disableSchedules) return JSON.stringify({ ...envelope, portableOnly: true, runtime: { iv: '', ciphertext: '' } });
-      return raw;
+      // Settings encrypted under another instance's key (including legacy
+      // portable-only values) cannot be recovered here; drop them so the
+      // administrator re-enters provider credentials after restore.
+      return null;
     }
     return encryptSettings(parseBackupSettings(decrypted, fallbackTimezone));
   }
   const settings = parseBackupSettings(raw, fallbackTimezone);
   return encryptSettings(settings);
-}
-
-export async function getBackupSettingsRepairState(storage: StorageService, env: Env, fallbackTimezone: string = 'UTC'): Promise<BackupSettingsRepairState> {
-  const result = await readBackupSettings(storage, env, fallbackTimezone);
-  return 'portable' in result
-    ? { needsRepair: true, portable: result.portable }
-    : { needsRepair: false, portable: null };
-}
-
-export async function repairBackupSettings(storage: StorageService, env: Env, settings: BackupSettings): Promise<void> {
-  const current = await readBackupSettings(storage, env, 'UTC');
-  if ('settings' in current) throw new Error('Backup settings no longer need repair');
-  for (const destination of settings.destinations) destination.schedule.enabled = false;
-  const encrypted = await encryptBackupSettingsEnvelope(serializeBackupSettings(settings), env, await storage.getAllUsers());
-  await replaceBackupSettings(env.DB, current.raw, encrypted);
-  await saveBackupRuntimeStates(storage, settings);
 }
 
 export function findBackupDestination(

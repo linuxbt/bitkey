@@ -1,23 +1,20 @@
 /*
- * ML-KEM adapter for Backup V4 (ML-KEM-768 and ML-KEM-1024)
- * Uses @noble/post-quantum. The KEM is selected per key/archive, never from
- * global configuration, so old archives stay decryptable.
+ * ML-KEM-1024 adapter for Backup V4. Uses @noble/post-quantum.
  */
-import { ml_kem768, ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
+import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 import {
   BACKUP_KEM_PARAMS,
   type BackupKemId,
 } from './suite.js';
 
-type MlKemImpl = typeof ml_kem768;
+type MlKemImpl = typeof ml_kem1024;
 
 const KEMS: Record<BackupKemId, MlKemImpl> = {
-  'ML-KEM-768': ml_kem768,
   'ML-KEM-1024': ml_kem1024,
 };
 
 // Verify the library's constants match our expectations for every suite.
-// FIPS 203: ML-KEM-768 ek=1184, dk=2400, ct=1088; ML-KEM-1024 ek=1568, dk=3168, ct=1568.
+// FIPS 203 ML-KEM-1024: ek=1568, dk=3168, ct=1568.
 for (const kem of Object.keys(BACKUP_KEM_PARAMS) as BackupKemId[]) {
   const params = BACKUP_KEM_PARAMS[kem];
   const impl = KEMS[kem];
@@ -32,18 +29,13 @@ for (const kem of Object.keys(BACKUP_KEM_PARAMS) as BackupKemId[]) {
   }
 }
 
-export function kemFor(kem: BackupKemId): MlKemImpl {
+function kemFor(kem: BackupKemId): MlKemImpl {
   return KEMS[kem];
 }
 
 export interface MlkemKeyPair {
   publicKey: Uint8Array;
   privateKey: Uint8Array;
-}
-
-export interface MlkemEncapsulation {
-  ciphertext: Uint8Array;
-  sharedSecret: Uint8Array;
 }
 
 /**
@@ -65,27 +57,8 @@ export async function getPublicKey(kem: BackupKemId, privateKey: Uint8Array): Pr
   return kemFor(kem).getPublicKey(privateKey);
 }
 
-/** Encapsulate a shared secret to a public key. */
-export async function encapsulate(kem: BackupKemId, publicKey: Uint8Array): Promise<MlkemEncapsulation> {
-  const { cipherText, sharedSecret } = kemFor(kem).encapsulate(publicKey);
-  return { ciphertext: cipherText, sharedSecret };
-}
 
-/** Decapsulate a ciphertext with a private key. */
-export async function decapsulate(kem: BackupKemId, ciphertext: Uint8Array, privateKey: Uint8Array): Promise<Uint8Array> {
-  const impl = kemFor(kem);
-  const decap = impl.decapsulate.bind(impl);
-  return decap(ciphertext, privateKey);
-}
 
-/** Compute the public key fingerprint (SHA-256 of raw public key) as hex. */
-export async function computeKeyId(publicKey: Uint8Array): Promise<string> {
-  const data = publicKey.buffer.slice(publicKey.byteOffset, publicKey.byteOffset + publicKey.byteLength) as ArrayBuffer;
-  const hash = await crypto.subtle.digest('SHA-256', data);
-  return Array.from(new Uint8Array(hash))
-    .map(b => b.toString(16).padStart(2, '0'))
-    .join('');
-}
 
 /** Validate a public key for the given suite. */
 export function validatePublicKey(kem: BackupKemId, publicKey: Uint8Array): boolean {
@@ -97,12 +70,30 @@ export function validatePrivateKey(kem: BackupKemId, privateKey: Uint8Array): bo
   return privateKey instanceof Uint8Array && privateKey.length === BACKUP_KEM_PARAMS[kem].privateKeyBytes;
 }
 
-/** Validate a ciphertext for the given suite. */
-export function validateCiphertext(kem: BackupKemId, ciphertext: Uint8Array): boolean {
-  return ciphertext instanceof Uint8Array && ciphertext.length === BACKUP_KEM_PARAMS[kem].ciphertextBytes;
-}
 
-/** Validate a shared secret. */
-export function validateSharedSecret(sharedSecret: Uint8Array): boolean {
-  return sharedSecret instanceof Uint8Array && sharedSecret.length === 32;
+
+/**
+ * Hybrid recipient fingerprint: SHA-256 over length-prefixed
+ * ML-KEM public key || P-384 SPKI public key, so the keyId binds both legs
+ * and a swapped classical public key is detectable against the fingerprint.
+ */
+export async function computeHybridKeyId(
+  mlkemPublicKey: Uint8Array,
+  ecdhPublicKey: Uint8Array
+): Promise<string> {
+  const parts = [mlkemPublicKey, ecdhPublicKey];
+  const total = parts.reduce((sum, part) => sum + 4 + part.length, 0);
+  const combined = new Uint8Array(total);
+  const view = new DataView(combined.buffer);
+  let offset = 0;
+  for (const part of parts) {
+    view.setUint32(offset, part.length, false);
+    offset += 4;
+    combined.set(part, offset);
+    offset += part.length;
+  }
+  const hash = await crypto.subtle.digest('SHA-256', combined);
+  return Array.from(new Uint8Array(hash))
+    .map(b => b.toString(16).padStart(2, '0'))
+    .join('');
 }

@@ -37,21 +37,22 @@ import { BackupRecoveryKeyPanel } from './backup-center/BackupRecoveryKeyPanel';
 
 interface BackupCenterPageProps {
   currentUserId: string | null;
-  onExport: (masterPassword: string, includeAttachments?: boolean) => Promise<void>;
-  onImport: (masterPassword: string, file: File, replaceExisting?: boolean) => Promise<AdminBackupImportResponse>;
-  onImportAllowingChecksumMismatch: (masterPassword: string, file: File, replaceExisting?: boolean) => Promise<AdminBackupImportResponse>;
+  stepUpRequired?: boolean;
+  onExport: (masterPassword: string, includeAttachments?: boolean, stepUpCode?: string) => Promise<void>;
+  onImport: (masterPassword: string, file: File, replaceExisting?: boolean, stepUpCode?: string) => Promise<AdminBackupImportResponse>;
+  onImportAllowingChecksumMismatch: (masterPassword: string, file: File, replaceExisting?: boolean, stepUpCode?: string) => Promise<AdminBackupImportResponse>;
   onLoadSettings: () => Promise<AdminBackupSettings>;
-  onSaveSettings: (masterPassword: string, settings: AdminBackupSettings) => Promise<AdminBackupSettings>;
-  onRunRemoteBackup: (masterPassword: string, destinationId?: string | null) => Promise<AdminBackupRunResponse>;
+  onSaveSettings: (masterPassword: string, settings: AdminBackupSettings, stepUpCode?: string) => Promise<AdminBackupSettings>;
+  onRunRemoteBackup: (masterPassword: string, destinationId?: string | null, stepUpCode?: string) => Promise<AdminBackupRunResponse>;
   onListRemoteBackups: (destinationId: string, path: string) => Promise<RemoteBackupBrowserResponse>;
-  onDownloadRemoteBackup: (masterPassword: string, destinationId: string, path: string, onProgress?: (percent: number | null) => void) => Promise<void>;
+  onDownloadRemoteBackup: (masterPassword: string, destinationId: string, path: string, onProgress?: (percent: number | null) => void, stepUpCode?: string) => Promise<void>;
   onInspectRemoteBackup: (masterPassword: string, destinationId: string, path: string) => Promise<{ object: 'backup-remote-integrity'; destinationId: string; path: string; fileName: string; integrity: BackupFileIntegrityCheckResult }>;
-  onDeleteRemoteBackup: (masterPassword: string, destinationId: string, path: string) => Promise<void>;
-  onRestoreRemoteBackup: (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean) => Promise<AdminBackupImportResponse>;
-  onRestoreRemoteBackupAllowingChecksumMismatch: (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean) => Promise<AdminBackupImportResponse>;
+  onDeleteRemoteBackup: (masterPassword: string, destinationId: string, path: string, stepUpCode?: string) => Promise<void>;
+  onRestoreRemoteBackup: (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean, stepUpCode?: string) => Promise<AdminBackupImportResponse>;
+  onRestoreRemoteBackupAllowingChecksumMismatch: (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean, stepUpCode?: string) => Promise<AdminBackupImportResponse>;
   onLoadBackupPublicKey: () => Promise<BackupPublicKeyResponse>;
-  onRegisterBackupPublicKey: (publicKeyJson: string, masterPassword: string) => Promise<BackupPublicKeyResponse>;
-  onRetireBackupPublicKey: (keyId: string, masterPassword: string) => Promise<BackupPublicKeyResponse>;
+  onRegisterBackupPublicKey: (publicKeyJson: string, masterPassword: string, stepUpCode?: string) => Promise<BackupPublicKeyResponse>;
+  onRetireBackupPublicKey: (keyId: string, masterPassword: string, stepUpCode?: string) => Promise<BackupPublicKeyResponse>;
   onNotify: (type: 'success' | 'error' | 'warning', text: string) => void;
 }
 
@@ -211,6 +212,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
   const [confirmRemoteDeleteOpen, setConfirmRemoteDeleteOpen] = useState(false);
   const [pendingBackupVerification, setPendingBackupVerification] = useState<PendingBackupVerification | null>(null);
   const [backupPasswordValue, setBackupPasswordValue] = useState('');
+  const [backupStepUpCode, setBackupStepUpCode] = useState('');
   const [backupPasswordError, setBackupPasswordError] = useState('');
   const [backupPasswordSubmitting, setBackupPasswordSubmitting] = useState(false);
   const [pendingRestoreIntegrity, setPendingRestoreIntegrity] = useState<PendingRestoreIntegrity | null>(null);
@@ -265,6 +267,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
   function openBackupPasswordPrompt(request: PendingBackupVerification): void {
     setPendingBackupVerification(request);
     setBackupPasswordValue('');
+    setBackupStepUpCode('');
     setBackupPasswordError('');
   }
 
@@ -548,11 +551,11 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
     setConfirmDeleteDestinationOpen(false);
   }
 
-  async function executeDeleteDestination(masterPassword: string, destinationIdToDelete: string, payload: AdminBackupSettings): Promise<boolean> {
+  async function executeDeleteDestination(masterPassword: string, destinationIdToDelete: string, payload: AdminBackupSettings, stepUpCode?: string): Promise<boolean> {
     setSavingSettings(true);
     setLocalError('');
     try {
-      const saved = await props.onSaveSettings(masterPassword, payload);
+      const saved = await props.onSaveSettings(masterPassword, payload, stepUpCode);
       const nextDraftDestinations = settings.destinations.filter((destination) => destination.id !== destinationIdToDelete);
       const nextSelected = getFirstVisibleDestinationId({ destinations: nextDraftDestinations }) || getFirstVisibleDestinationId(saved);
       setSavedSettings(saved);
@@ -583,12 +586,12 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
     openBackupPasswordPrompt({ action: 'export' });
   }
 
-  async function executeExport(masterPassword: string): Promise<boolean> {
+  async function executeExport(masterPassword: string, stepUpCode?: string): Promise<boolean> {
     setLocalError('');
     setExporting(true);
     try {
       startRestoreProgress('backup-export', t('txt_backup_export'), { source: 'local', includeAttachments: exportIncludeAttachments });
-      await props.onExport(masterPassword, exportIncludeAttachments);
+      await props.onExport(masterPassword, exportIncludeAttachments, stepUpCode);
       props.onNotify('success', t('txt_backup_export_success'));
       return true;
     } catch (error) {
@@ -624,7 +627,8 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
     masterPassword: string,
     replaceExisting: boolean,
     allowChecksumMismatch: boolean = false,
-    knownIntegrity?: BackupFileIntegrityCheckResult
+    knownIntegrity?: BackupFileIntegrityCheckResult,
+    stepUpCode?: string
   ): Promise<boolean> {
     if (importing) return false;
     if (!selectedFile) {
@@ -646,8 +650,8 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
         delayMs: replaceExisting ? 480 : 1400,
       });
       const result = allowChecksumMismatch
-        ? await props.onImportAllowingChecksumMismatch(masterPassword, selectedFile, replaceExisting)
-        : await props.onImport(masterPassword, selectedFile, replaceExisting);
+        ? await props.onImportAllowingChecksumMismatch(masterPassword, selectedFile, replaceExisting, stepUpCode)
+        : await props.onImport(masterPassword, selectedFile, replaceExisting, stepUpCode);
       props.onNotify('success', `${buildIntegrityStatusMessage(integrity)} ${t('txt_backup_restore_success_relogin')}`);
       const skippedMessage = buildSkippedImportMessage(result);
       if (skippedMessage) props.onNotify('warning', skippedMessage);
@@ -676,13 +680,13 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
     openBackupPasswordPrompt({ action: 'saveSettings' });
   }
 
-  async function executeSaveSettings(masterPassword: string): Promise<boolean> {
+  async function executeSaveSettings(masterPassword: string, stepUpCode?: string): Promise<boolean> {
     const payload = buildSettingsPayloadForSelectedDestination();
     const destinationIdToInvalidate = selectedDestinationId;
     setSavingSettings(true);
     setLocalError('');
     try {
-      const saved = await props.onSaveSettings(masterPassword, payload);
+      const saved = await props.onSaveSettings(masterPassword, payload, stepUpCode);
       const nextSelected =
         (selectedDestinationId && saved.destinations.some((destination) => destination.id === selectedDestinationId) && selectedDestinationId)
         || getFirstVisibleDestinationId(saved)
@@ -722,7 +726,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
     openBackupPasswordPrompt({ action: 'runRemoteBackup' });
   }
 
-  async function executeRunRemoteBackup(masterPassword: string): Promise<boolean> {
+  async function executeRunRemoteBackup(masterPassword: string, stepUpCode?: string): Promise<boolean> {
     if (!selectedDestination) return false;
     setRunningRemoteBackup(true);
     setLocalError('');
@@ -731,7 +735,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
         source: 'remote',
         includeAttachments: !!selectedDestination.includeAttachments,
       });
-      const result = await props.onRunRemoteBackup(masterPassword, selectedDestination.id);
+      const result = await props.onRunRemoteBackup(masterPassword, selectedDestination.id, stepUpCode);
       setSavedSettings(result.settings);
       setSettings(result.settings);
       setSelectedDestinationId(selectedDestination.id);
@@ -751,13 +755,13 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
     openBackupPasswordPrompt({ action: 'downloadRemote', path });
   }
 
-  async function executeDownloadRemote(masterPassword: string, path: string): Promise<boolean> {
+  async function executeDownloadRemote(masterPassword: string, path: string, stepUpCode?: string): Promise<boolean> {
     if (!savedSelectedDestination) return false;
     setDownloadingRemotePath(path);
     setDownloadingRemotePercent(null);
     setLocalError('');
     try {
-      await props.onDownloadRemoteBackup(masterPassword, savedSelectedDestination.id, path, setDownloadingRemotePercent);
+      await props.onDownloadRemoteBackup(masterPassword, savedSelectedDestination.id, path, setDownloadingRemotePercent, stepUpCode);
       return true;
     } catch (error) {
       showActionError(error, t('txt_backup_remote_download_failed'));
@@ -775,12 +779,12 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
     setConfirmRemoteDeleteOpen(false);
   }
 
-  async function executeDeleteRemote(masterPassword: string, destinationId: string, path: string): Promise<boolean> {
+  async function executeDeleteRemote(masterPassword: string, destinationId: string, path: string, stepUpCode?: string): Promise<boolean> {
     if (deletingRemotePath) return false;
     setDeletingRemotePath(path);
     setLocalError('');
     try {
-      await props.onDeleteRemoteBackup(masterPassword, destinationId, path);
+      await props.onDeleteRemoteBackup(masterPassword, destinationId, path, stepUpCode);
       setConfirmRemoteDeleteOpen(false);
       setPendingRemoteDeletePath('');
       await loadRemoteBrowser(destinationId, remoteBrowserPathByDestination[destinationId] || '', { force: true });
@@ -849,7 +853,8 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
     path: string,
     replaceExisting: boolean,
     allowChecksumMismatch: boolean = false,
-    knownIntegrity?: BackupFileIntegrityCheckResult
+    knownIntegrity?: BackupFileIntegrityCheckResult,
+    stepUpCode?: string
   ): Promise<boolean> {
     if (restoringRemotePath) return false;
     if (!savedSelectedDestination) return false;
@@ -880,8 +885,8 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
         delayMs: replaceExisting ? 480 : 1400,
       });
       const result = allowChecksumMismatch
-        ? await props.onRestoreRemoteBackupAllowingChecksumMismatch(masterPassword, savedSelectedDestination.id, path, replaceExisting)
-        : await props.onRestoreRemoteBackup(masterPassword, savedSelectedDestination.id, path, replaceExisting);
+        ? await props.onRestoreRemoteBackupAllowingChecksumMismatch(masterPassword, savedSelectedDestination.id, path, replaceExisting, stepUpCode)
+        : await props.onRestoreRemoteBackup(masterPassword, savedSelectedDestination.id, path, replaceExisting, stepUpCode);
       setConfirmRemoteReplaceOpen(false);
       setPendingRemoteRestorePath('');
       props.onNotify('success', `${buildIntegrityStatusMessage(integrity.result, { remote: true })} ${t('txt_backup_restore_success_relogin')}`);
@@ -917,21 +922,21 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
     let succeeded = false;
     try {
       if (request.action === 'export') {
-        succeeded = await executeExport(masterPassword);
+        succeeded = await executeExport(masterPassword, backupStepUpCode);
       } else if (request.action === 'saveSettings') {
-        succeeded = await executeSaveSettings(masterPassword);
+        succeeded = await executeSaveSettings(masterPassword, backupStepUpCode);
       } else if (request.action === 'deleteDestination') {
-        succeeded = await executeDeleteDestination(masterPassword, request.destinationId, request.settings);
+        succeeded = await executeDeleteDestination(masterPassword, request.destinationId, request.settings, backupStepUpCode);
       } else if (request.action === 'import') {
-        succeeded = await executeLocalRestore(masterPassword, request.replaceExisting, request.allowChecksumMismatch, request.knownIntegrity);
+        succeeded = await executeLocalRestore(masterPassword, request.replaceExisting, request.allowChecksumMismatch, request.knownIntegrity, backupStepUpCode);
       } else if (request.action === 'runRemoteBackup') {
-        succeeded = await executeRunRemoteBackup(masterPassword);
+        succeeded = await executeRunRemoteBackup(masterPassword, backupStepUpCode);
       } else if (request.action === 'downloadRemote') {
-        succeeded = await executeDownloadRemote(masterPassword, request.path);
+        succeeded = await executeDownloadRemote(masterPassword, request.path, backupStepUpCode);
       } else if (request.action === 'deleteRemote') {
-        succeeded = await executeDeleteRemote(masterPassword, request.destinationId, request.path);
+        succeeded = await executeDeleteRemote(masterPassword, request.destinationId, request.path, backupStepUpCode);
       } else if (request.action === 'restoreRemote') {
-        succeeded = await executeRemoteRestore(masterPassword, request.path, request.replaceExisting, request.allowChecksumMismatch, request.knownIntegrity);
+        succeeded = await executeRemoteRestore(masterPassword, request.path, request.replaceExisting, request.allowChecksumMismatch, request.knownIntegrity, backupStepUpCode);
       }
     } finally {
       setBackupPasswordSubmitting(false);
@@ -939,6 +944,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
     if (succeeded) {
       setPendingBackupVerification(null);
       setBackupPasswordValue('');
+      setBackupStepUpCode('');
       setBackupPasswordError('');
     }
   }
@@ -1034,6 +1040,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
         onLoadPublicKey={props.onLoadBackupPublicKey}
         onRegisterPublicKey={props.onRegisterBackupPublicKey}
         onRetirePublicKey={props.onRetireBackupPublicKey}
+        stepUpRequired={props.stepUpRequired}
         onNotify={props.onNotify}
       />
 
@@ -1094,6 +1101,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
           if (backupPasswordSubmitting) return;
           setPendingBackupVerification(null);
           setBackupPasswordValue('');
+          setBackupStepUpCode('');
           setBackupPasswordError('');
         }}
       >
@@ -1116,6 +1124,18 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
             <div id="backup-master-password-error" className="local-error" role="alert">{backupPasswordError}</div>
           ) : null}
         </label>
+        {props.stepUpRequired ? (
+          <label className="field">
+            <span>{`${t('txt_verification_code')} / ${t('txt_recovery_code')}`}</span>
+            <input
+              className="input"
+              type="password"
+              autoComplete="one-time-code"
+              value={backupStepUpCode}
+              onInput={(event) => setBackupStepUpCode((event.currentTarget as HTMLInputElement).value)}
+            />
+          </label>
+        ) : null}
       </ConfirmDialog>
 
       <ConfirmDialog

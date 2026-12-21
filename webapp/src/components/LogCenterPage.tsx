@@ -8,8 +8,9 @@ import type { AuditLogCategory, AuditLogEntry, AuditLogLevel, AuditLogListResult
 interface LogCenterPageProps {
   onLoadLogs: (filters: AuditLogFilters) => Promise<AuditLogListResult>;
   onLoadSettings: () => Promise<AuditLogSettings>;
-  onSaveSettings: (settings: AuditLogSettings) => Promise<AuditLogSettings>;
-  onClearLogs: (masterPassword: string) => Promise<number>;
+  onSaveSettings: (settings: AuditLogSettings, masterPassword: string, stepUpCode?: string) => Promise<AuditLogSettings>;
+  onClearLogs: (masterPassword: string, stepUpCode?: string) => Promise<number>;
+  stepUpRequired?: boolean;
   onNotify: (type: 'success' | 'error' | 'warning', text: string) => void;
   mobileLayout?: boolean;
   onMobileBack?: () => void;
@@ -199,6 +200,9 @@ export default function LogCenterPage(props: LogCenterPageProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [clearPassword, setClearPassword] = useState('');
+  const [clearStepUpCode, setClearStepUpCode] = useState('');
+  const [settingsPassword, setSettingsPassword] = useState('');
+  const [settingsStepUpCode, setSettingsStepUpCode] = useState('');
   const [retentionMode, setRetentionMode] = useState<RetentionMode>('days');
   const [settings, setSettings] = useState<AuditLogSettings>({ retentionDays: 90, maxEntries: null });
   const [error, setError] = useState('');
@@ -272,7 +276,11 @@ export default function LogCenterPage(props: LogCenterPageProps) {
   async function saveSettings(): Promise<void> {
     setSettingsSaving(true);
     try {
-      const next = await props.onSaveSettings(settings);
+      const proofInput = settingsPassword;
+      const stepUpInput = settingsStepUpCode;
+      setSettingsPassword('');
+      setSettingsStepUpCode('');
+      const next = await props.onSaveSettings(settings, proofInput, stepUpInput);
       setSettings(next);
       setRetentionMode(inferRetentionMode(next));
       setSettingsOpen(false);
@@ -290,8 +298,10 @@ export default function LogCenterPage(props: LogCenterPageProps) {
     setSettingsSaving(true);
     try {
       const proofInput = clearPassword;
+      const stepUpInput = clearStepUpCode;
       setClearPassword('');
-      await props.onClearLogs(proofInput);
+      setClearStepUpCode('');
+      await props.onClearLogs(proofInput, stepUpInput);
       setLogs([]);
       setTotal(0);
       setHasMore(false);
@@ -448,7 +458,7 @@ export default function LogCenterPage(props: LogCenterPageProps) {
                   >
                     {RETENTION_OPTIONS.map((option) => <option key={option.value} value={option.value}>{t(option.labelKey)}</option>)}
                   </select>
-                  <button type="button" className="btn btn-primary log-settings-save-btn" disabled={settingsLoading || settingsSaving} onClick={() => void saveSettings()}>
+                  <button type="button" className="btn btn-primary log-settings-save-btn" disabled={settingsLoading || settingsSaving || !settingsPassword} onClick={() => void saveSettings()}>
                     <Save size={14} className="btn-icon" />
                     {t('txt_save')}
                   </button>
@@ -470,13 +480,25 @@ export default function LogCenterPage(props: LogCenterPageProps) {
                   >
                     {MAX_ENTRY_OPTIONS.map((option) => <option key={option.value} value={option.value}>{t(option.labelKey)}</option>)}
                   </select>
-                  <button type="button" className="btn btn-primary log-settings-save-btn" disabled={settingsLoading || settingsSaving} onClick={() => void saveSettings()}>
+                  <button type="button" className="btn btn-primary log-settings-save-btn" disabled={settingsLoading || settingsSaving || !settingsPassword} onClick={() => void saveSettings()}>
                     <Save size={14} className="btn-icon" />
                     {t('txt_save')}
                   </button>
                 </div>
               </div>
             )}
+            <label className="field">
+              <span>{t('txt_master_password')}</span>
+              <input className="input" type="password" autoComplete="current-password" value={settingsPassword}
+                disabled={settingsSaving} onInput={(event) => setSettingsPassword(event.currentTarget.value)} />
+            </label>
+            {props.stepUpRequired ? (
+              <label className="field">
+                <span>{`${t('txt_verification_code')} / ${t('txt_recovery_code')}`}</span>
+                <input className="input" type="password" autoComplete="one-time-code" value={settingsStepUpCode}
+                  disabled={settingsSaving} onInput={(event) => setSettingsStepUpCode(event.currentTarget.value)} />
+              </label>
+            ) : null}
             <div className="log-settings-danger">
               {clearConfirmOpen ? (
                 <>
@@ -486,8 +508,15 @@ export default function LogCenterPage(props: LogCenterPageProps) {
                     <input className="input" type="password" autoComplete="current-password" value={clearPassword}
                       disabled={settingsSaving} onInput={(event) => setClearPassword(event.currentTarget.value)} />
                   </label>
+                  {props.stepUpRequired ? (
+                    <label className="field">
+                      <span>{`${t('txt_verification_code')} / ${t('txt_recovery_code')}`}</span>
+                      <input className="input" type="password" autoComplete="one-time-code" value={clearStepUpCode}
+                        disabled={settingsSaving} onInput={(event) => setClearStepUpCode(event.currentTarget.value)} />
+                    </label>
+                  ) : null}
                   <div className="actions log-clear-confirm-actions">
-                    <button type="button" className="btn btn-secondary" disabled={settingsSaving} onClick={() => { setClearConfirmOpen(false); setClearPassword(''); }}>
+                    <button type="button" className="btn btn-secondary" disabled={settingsSaving} onClick={() => { setClearConfirmOpen(false); setClearPassword(''); setClearStepUpCode(''); }}>
                       {t('txt_cancel')}
                     </button>
                     <button type="button" className="btn btn-danger" disabled={settingsSaving || !clearPassword} onClick={() => void clearLogs()}>

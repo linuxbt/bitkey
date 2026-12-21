@@ -27,7 +27,6 @@ import {
 import { handlePublicDownloadAttachment } from './handlers/attachments';
 import { handlePublicUploadAttachment } from './handlers/attachments';
 import {
-  handleAnonymousNotificationsHub,
   handleNotificationsHub,
   handleNotificationsNegotiate,
 } from './handlers/notifications';
@@ -526,10 +525,5 @@ export async function handlePublicRoute(
     return handleNotificationsHub(request, env);
   }
 
-  if (path === '/notifications/anonymous-hub' && method === 'GET') {
-    const blocked = await enforcePublicRateLimit('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
-    if (blocked) return blocked;
-    return handleAnonymousNotificationsHub(request, env);
-  }
   return null;
 }

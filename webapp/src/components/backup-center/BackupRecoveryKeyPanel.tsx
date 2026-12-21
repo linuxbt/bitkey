@@ -12,8 +12,9 @@ import { downloadTextAsFile } from '@/lib/download';
 interface BackupRecoveryKeyPanelProps {
   disableWhileBusy: boolean;
   onLoadPublicKey: () => Promise<BackupPublicKeyResponse>;
-  onRegisterPublicKey: (publicKeyJson: string, masterPassword: string) => Promise<BackupPublicKeyResponse>;
-  onRetirePublicKey: (keyId: string, masterPassword: string) => Promise<BackupPublicKeyResponse>;
+  onRegisterPublicKey: (publicKeyJson: string, masterPassword: string, stepUpCode?: string) => Promise<BackupPublicKeyResponse>;
+  onRetirePublicKey: (keyId: string, masterPassword: string, stepUpCode?: string) => Promise<BackupPublicKeyResponse>;
+  stepUpRequired?: boolean;
   onNotify: (type: 'success' | 'error' | 'warning', text: string) => void;
 }
 
@@ -28,6 +29,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
   const [generating, setGenerating] = useState(false);
   const [material, setMaterial] = useState<BackupRecoveryKeyMaterial | null>(null);
   const [masterPassword, setMasterPassword] = useState('');
+  const [stepUpCode, setStepUpCode] = useState('');
   const [registering, setRegistering] = useState(false);
   const [retiring, setRetiring] = useState(false);
   const [activeKey, setActiveKey] = useState<BackupPublicKeyResponse | null>(null);
@@ -95,10 +97,11 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
     setRegistering(true);
     setError('');
     try {
-      const response = await props.onRegisterPublicKey(material.publicKeyJson, masterPassword);
+      const response = await props.onRegisterPublicKey(material.publicKeyJson, masterPassword, stepUpCode);
       setActiveKey(response);
       setActiveKeyUnavailable(false);
       setMasterPassword('');
+      setStepUpCode('');
       props.onNotify('success', t('txt_backup_recovery_key_registered'));
     } catch (err) {
       setError(errorMessage(err, t('txt_backup_recovery_key_register_failed')));
@@ -112,9 +115,10 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
     setRetiring(true);
     setError('');
     try {
-      await props.onRetirePublicKey(activeKey.keyId, masterPassword);
+      await props.onRetirePublicKey(activeKey.keyId, masterPassword, stepUpCode);
       setActiveKey(null);
       setMasterPassword('');
+      setStepUpCode('');
       props.onNotify('success', t('txt_backup_recovery_key_retired'));
     } catch (err) {
       setError(errorMessage(err, t('txt_backup_recovery_key_retire_failed')));
@@ -126,6 +130,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
   function resetEverything() {
     setMaterial(null);
     setMasterPassword('');
+    setStepUpCode('');
     setError('');
     downloadedRef.current = false;
   }
@@ -229,6 +234,17 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                     onInput={(event) => setMasterPassword((event.currentTarget as HTMLInputElement).value)}
                   />
                 </label>
+                {props.stepUpRequired ? (
+                  <label className="field">
+                    <span className="field-label">{`${t('txt_verification_code')} / ${t('txt_recovery_code')}`}</span>
+                    <input
+                      type="password"
+                      autoComplete="one-time-code"
+                      value={stepUpCode}
+                      onInput={(event) => setStepUpCode((event.currentTarget as HTMLInputElement).value)}
+                    />
+                  </label>
+                ) : null}
                 <button
                   type="button"
                   className="btn btn-primary"
@@ -259,6 +275,17 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                   onInput={(event) => setMasterPassword((event.currentTarget as HTMLInputElement).value)}
                 />
               </label>
+              {props.stepUpRequired ? (
+                <label className="field">
+                  <span className="field-label">{`${t('txt_verification_code')} / ${t('txt_recovery_code')}`}</span>
+                  <input
+                    type="password"
+                    autoComplete="one-time-code"
+                    value={stepUpCode}
+                    onInput={(event) => setStepUpCode((event.currentTarget as HTMLInputElement).value)}
+                  />
+                </label>
+              ) : null}
               <button
                 type="button"
                 className="btn btn-danger"

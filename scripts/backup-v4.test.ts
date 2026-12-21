@@ -1,5 +1,5 @@
 /*
- * Backup V4 crypto tests: ML-KEM-768 encapsulation, HKDF derivation,
+ * Backup V4 crypto tests: ML-KEM-1024 encapsulation, HKDF derivation,
  * XAES-256-GCM round-trips, recovery files and full container round-trips.
  */
 import { test } from 'node:test';
@@ -8,13 +8,13 @@ import {
   BACKUP_V4,
   BACKUP_KEM_PARAMS,
   generateKeyPair,
-  encapsulate,
-  decapsulate,
-  computeKeyId,
+  computeHybridKeyId,
   encryptBackup,
   decryptBackup,
-  encryptPrivateKeyFile,
-  decryptPrivateKeyFile,
+  encryptHybridPrivateKeyFile,
+  generateRecoveryKey,
+  verifyRecoveryFile,
+  decryptRecoveryPrivateKeys,
   exportPublicKey,
   importPublicKey,
   encrypt,
@@ -24,12 +24,14 @@ import {
   V4_SUITE_ID,
   type V4Manifest,
 } from '../src/crypto/backup-v4/index.js';
+import { generateHybridKeyPair } from '../src/utils/hybrid-kem.js';
 import {
   BACKUP_SIGNATURE_SCHEME,
   buildAttachmentsDigestInput,
   generateBackupSignerKey,
   signBackupDigest,
   verifyBackupSignature,
+  resolveSignatureDsa,
 } from '../src/crypto/backup-signing.js';
 
 function makeManifest(overrides: Partial<V4Manifest> = {}): V4Manifest {
@@ -48,19 +50,11 @@ function makeManifest(overrides: Partial<V4Manifest> = {}): V4Manifest {
   };
 }
 
-for (const kem of ['ML-KEM-1024', 'ML-KEM-768'] as const) {
-  test(`${kem} keygen/encaps/decaps round-trips and keys have FIPS 203 lengths`, async () => {
+for (const kem of ['ML-KEM-1024'] as const) {
+  test(`${kem} keygen produces keys with FIPS 203 lengths`, async () => {
     const { publicKey, privateKey } = await generateKeyPair(kem);
     assert.equal(publicKey.length, BACKUP_KEM_PARAMS[kem].publicKeyBytes);
     assert.equal(privateKey.length, BACKUP_KEM_PARAMS[kem].privateKeyBytes);
-    const { ciphertext, sharedSecret } = await encapsulate(kem, publicKey);
-    assert.equal(ciphertext.length, BACKUP_KEM_PARAMS[kem].ciphertextBytes);
-    assert.equal(sharedSecret.length, BACKUP_V4.kemSharedSecretBytes);
-    const recovered = await decapsulate(kem, ciphertext, privateKey);
-    assert.deepEqual(recovered, sharedSecret);
-
-  const keyId = await computeKeyId(publicKey);
-  assert.match(keyId, /^[0-9a-f]{64}$/);
   });
 }
 
@@ -79,9 +73,10 @@ test('XAES-256-GCM round-trips and rejects tampered ciphertext or AAD', async ()
   await assert.rejects(decrypt(key, encrypted, new TextEncoder().encode('other-aad')));
 });
 
-test('V4 backup container round-trips through ML-KEM encapsulation', async () => {
-  const { publicKey, privateKey } = await generateKeyPair('ML-KEM-1024');
-  const keyId = await computeKeyId(publicKey);
+test('V4 backup container round-trips through hybrid ML-KEM-1024+P-384 encapsulation', async () => {
+  const pair = await generateHybridKeyPair();
+  const publicKey = pair.mlkemPublicKey;
+  const keyId = await computeHybridKeyId(publicKey, pair.ecdhPublicKey);
   const chunks = [
     new TextEncoder().encode('first chunk of the backup'),
     new TextEncoder().encode('second chunk'),
@@ -90,11 +85,18 @@ test('V4 backup container round-trips through ML-KEM encapsulation', async () =>
     keyId,
     chunks: { count: chunks.length, size: BACKUP_V4.defaultChunkSize, hashes: ['b'.repeat(64), 'c'.repeat(64)] },
   });
-  const container = await encryptBackup({ publicKey, manifest, chunks });
+  const container = await encryptBackup({ publicKey, ecdhPublicKey: pair.ecdhPublicKey, manifest, chunks });
   const decoded = decodeContainer(container);
+  assert.equal(decoded.header.formatVersion, 2);
+  assert.equal(decoded.header.suiteId, 'ML-KEM-1024+P-384+XAES-256-GCM');
+  assert.equal(decoded.header.ecdhCiphertext.length, 120);
   assert.equal(decoded.header.chunkCount, 2);
   assert.equal(decoded.header.keyId, keyId);
-  const decrypted = await decryptBackup({ privateKey, container });
+  const decrypted = await decryptBackup({
+    privateKey: pair.mlkemSecretKey,
+    ecdhPrivateKey: pair.ecdhPrivateKey,
+    container,
+  });
   assert.equal(decrypted.chunks.length, 2);
   assert.deepEqual(decrypted.chunks[0], chunks[0]);
   assert.deepEqual(decrypted.chunks[1], chunks[1]);
@@ -102,52 +104,143 @@ test('V4 backup container round-trips through ML-KEM encapsulation', async () =>
 });
 
 test('V4 container rejects tampering, wrong keys and truncated input', async () => {
-  const { publicKey, privateKey } = await generateKeyPair('ML-KEM-1024');
-  const other = await generateKeyPair('ML-KEM-1024');
-  const keyId = await computeKeyId(publicKey);
+  const pair = await generateHybridKeyPair();
+  const other = await generateHybridKeyPair();
+  const publicKey = pair.mlkemPublicKey;
+  const privateKey = pair.mlkemSecretKey;
+  const keyId = await computeHybridKeyId(publicKey, pair.ecdhPublicKey);
   const chunks = [new TextEncoder().encode('payload')];
   const manifest = makeManifest({
     keyId,
     chunks: { count: 1, size: BACKUP_V4.defaultChunkSize, hashes: ['d'.repeat(64)] },
   });
-  const container = await encryptBackup({ publicKey, manifest, chunks });
+  const container = await encryptBackup({ publicKey, ecdhPublicKey: pair.ecdhPublicKey, manifest, chunks });
+  const decrypt = (overrides: object = {}) => decryptBackup({
+    privateKey,
+    ecdhPrivateKey: pair.ecdhPrivateKey,
+    container,
+    ...overrides,
+  });
 
   const tampered = container.slice();
   tampered[tampered.length - 30] ^= 0xff;
-  await assert.rejects(decryptBackup({ privateKey, container: tampered }));
-  await assert.rejects(decryptBackup({ privateKey: other.privateKey, container }));
-  await assert.rejects(decryptBackup({ privateKey, container: container.slice(0, 100) }));
+  await assert.rejects(decrypt({ container: tampered }));
+  // Tampering with the ephemeral P-384 ciphertext breaks the combiner binding.
+  const decoded = decodeContainer(container);
+  const headerLength = container.length - decoded.manifest.ciphertext.length -
+    decoded.chunks.reduce((sum, chunk) => sum + chunk.ciphertext.length + chunk.nonce.length + 8, 0) - 8;
+  const ecdhTampered = container.slice();
+  ecdhTampered[headerLength - 130] ^= 0xff;
+  await assert.rejects(decrypt({ container: ecdhTampered }));
+  await assert.rejects(decrypt({ privateKey: other.mlkemSecretKey, ecdhPrivateKey: other.ecdhPrivateKey }));
+  // Right ML-KEM leg, wrong classical leg: fingerprint check fails closed.
+  await assert.rejects(decrypt({ ecdhPrivateKey: other.ecdhPrivateKey }), /fingerprint/);
+  // Missing classical leg cannot open a hybrid container.
+  await assert.rejects(
+    // @ts-expect-error ecdhPrivateKey is required for hybrid containers
+    decryptBackup({ privateKey, container }),
+    /P-384 private key/
+  );
+  await assert.rejects(decrypt({ container: container.slice(0, 100) }));
 });
 
-test('recovery file is encrypted with the passphrase and rejects the wrong one', async () => {
-  const { privateKey } = await generateKeyPair('ML-KEM-1024');
-  const passphrase = 'Correct horse battery staple 1';
-  const file = await encryptPrivateKeyFile(privateKey, passphrase);
-  assert.equal(file.header.format, 'bitkey-recovery-private');
-  assert.equal(file.header.kdf.profile, BACKUP_V4.localKdfProfile);
-  const recovered = await decryptPrivateKeyFile(file, passphrase);
-  assert.deepEqual(recovered, privateKey);
-  await assert.rejects(decryptPrivateKeyFile(file, 'Wrong passphrase 123'), /authentication failed/);
-});
-
-test('public key export/import round-trips and rejects a mismatched fingerprint', async () => {
+test('new backups refuse a pure ML-KEM recipient (no classical leg)', async () => {
   const { publicKey } = await generateKeyPair('ML-KEM-1024');
-  const exported = await exportPublicKey({ publicKey });
+  const manifest = makeManifest();
+  await assert.rejects(
+    // @ts-expect-error ecdhPublicKey is required for new hybrid backups
+    encryptBackup({ publicKey, manifest, chunks: [new Uint8Array([1])] }),
+    /Hybrid backup recipient required/
+  );
+});
+
+test('pure ML-KEM recovery file format is rejected', async () => {
+  const pair = await generateHybridKeyPair();
+  const passphrase = 'Correct horse battery staple 1';
+  const file = await encryptHybridPrivateKeyFile(
+    {
+      mlkemPrivateKey: pair.mlkemSecretKey,
+      ecdhPrivateKey: pair.ecdhPrivateKey,
+      ecdhPublicKey: pair.ecdhPublicKey,
+    },
+    passphrase
+  );
+  const downgraded = { ...file, header: { ...file.header, formatVersion: 1 } };
+  await assert.rejects(decryptRecoveryPrivateKeys(downgraded, passphrase), /Unsupported recovery file version/);
+});
+
+test('hybrid recovery file bundles both private legs and binds both public keys', async () => {
+  const pair = await generateHybridKeyPair();
+  const passphrase = 'Correct horse battery staple 1';
+  const file = await encryptHybridPrivateKeyFile(
+    {
+      mlkemPrivateKey: pair.mlkemSecretKey,
+      ecdhPrivateKey: pair.ecdhPrivateKey,
+      ecdhPublicKey: pair.ecdhPublicKey,
+    },
+    passphrase
+  );
+  assert.equal(file.header.formatVersion, 2);
+  assert.equal(file.header.classical, 'P-384');
+  assert.equal(file.header.keyId, await computeHybridKeyId(pair.mlkemPublicKey, pair.ecdhPublicKey));
+  const keys = await decryptRecoveryPrivateKeys(file, passphrase);
+  assert.deepEqual(keys.mlkemPrivateKey, pair.mlkemSecretKey);
+  assert.deepEqual(keys.ecdhPrivateKey, pair.ecdhPrivateKey);
+  assert.deepEqual(keys.ecdhPublicKey, pair.ecdhPublicKey);
+  await assert.rejects(decryptRecoveryPrivateKeys(file, 'Wrong passphrase 123'), /authentication failed/);
+  // Swapping the header classical public key breaks AAD/fingerprint checks.
+  const other = await generateHybridKeyPair();
+  const { bytesToBase64Url } = await import('../src/crypto/backup-v4/base64.js');
+  const swapped = {
+    ...file,
+    header: { ...file.header, ecdhPublicKey: bytesToBase64Url(other.ecdhPublicKey) },
+  };
+  await assert.rejects(decryptRecoveryPrivateKeys(swapped, passphrase));
+});
+
+test('hybrid public key export/import round-trips and rejects a mismatched fingerprint', async () => {
+  const pair = await generateHybridKeyPair();
+  const exported = await exportPublicKey({
+    publicKey: pair.mlkemPublicKey,
+    ecdhPublicKey: pair.ecdhPublicKey,
+  });
   const imported = await importPublicKey(exported.json);
-  assert.deepEqual(imported.publicKey, publicKey);
+  assert.equal(imported.formatVersion, 2);
+  assert.deepEqual(imported.publicKey, pair.mlkemPublicKey);
+  assert.deepEqual(imported.ecdhPublicKey, pair.ecdhPublicKey);
   assert.equal(imported.keyId, exported.keyId);
 
   const parsed = JSON.parse(exported.json) as Record<string, unknown>;
   parsed.keyId = 'f'.repeat(64);
   await assert.rejects(importPublicKey(JSON.stringify(parsed)), /fingerprint mismatch/);
+  // Swapping in another classical public key breaks the hybrid fingerprint.
+  const other = await generateHybridKeyPair();
+  const { bytesToBase64Url } = await import('../src/crypto/backup-v4/base64.js');
+  const swapped = { ...JSON.parse(exported.json), ecdhPublicKey: bytesToBase64Url(other.ecdhPublicKey) };
+  await assert.rejects(importPublicKey(JSON.stringify(swapped)), /fingerprint mismatch/);
+});
+
+test('pure ML-KEM public key export is rejected on import', async () => {
+  const { publicKey } = await generateKeyPair('ML-KEM-1024');
+  const { bytesToBase64Url } = await import('../src/crypto/backup-v4/base64.js');
+  const legacyJson = JSON.stringify({
+    format: 'bitkey-backup-public',
+    formatVersion: 1,
+    kem: 'ML-KEM-1024',
+    publicKeyEncoding: 'FIPS203-ML-KEM-1024-ek',
+    publicKey: bytesToBase64Url(publicKey),
+    keyId: '0'.repeat(64),
+  });
+  await assert.rejects(importPublicKey(legacyJson), /Unsupported format version/);
 });
 
 test('container encoding rejects inconsistent block counts', async () => {
-  const { publicKey } = await generateKeyPair('ML-KEM-1024');
-  const keyId = await computeKeyId(publicKey);
+  const pair = await generateHybridKeyPair();
+  const keyId = await computeHybridKeyId(pair.mlkemPublicKey, pair.ecdhPublicKey);
   const manifest = makeManifest({ keyId });
   const container = await encryptBackup({
-    publicKey,
+    publicKey: pair.mlkemPublicKey,
+    ecdhPublicKey: pair.ecdhPublicKey,
     manifest,
     chunks: [new TextEncoder().encode('one')],
   });
@@ -175,12 +268,12 @@ test('backup source-authentication signature verifies only the exact signed fiel
   const other = await generateBackupSignerKey();
   assert.equal(verifyBackupSignature(other.publicKey, signature, signedFields, signer.alg), false);
   assert.equal(verifyBackupSignature(signer.publicKey, 'not-base64url!', signedFields, signer.alg), false);
-  // An ML-DSA-44 verifier must not accept an ML-DSA-87 signature/key pair.
-  assert.equal(verifyBackupSignature(signer.publicKey, signature, signedFields, 'ML-DSA-44'), false);
-  const balanced = await generateBackupSignerKey('ML-DSA-44');
-  const balancedFields = { ...signedFields, signerKeyId: balanced.keyId };
-  const balancedSignature = signBackupDigest(balanced.privateKey, balancedFields, 'ML-DSA-44');
-  assert.equal(verifyBackupSignature(balanced.publicKey, balancedSignature, balancedFields, 'ML-DSA-44'), true);
+  // Downgraded/unknown declared algorithms are rejected, never defaulted.
+  assert.equal(resolveSignatureDsa('ML-DSA-44'), null);
+  assert.equal(resolveSignatureDsa('ML-DSA-65'), null);
+  assert.equal(resolveSignatureDsa(undefined), null);
+  assert.equal(resolveSignatureDsa('ML-DSA-87'), 'ML-DSA-87');
+  assert.equal(verifyBackupSignature(signer.publicKey, signature, signedFields, resolveSignatureDsa('ML-DSA-44')), false);
   assert.equal(BACKUP_SIGNATURE_SCHEME, 'bitkey-v4-sig-v4');
   // Attachment digest input is order-independent: a swapped attachment blob
   // changes its hash and therefore the signed attachmentsHash.
@@ -193,4 +286,31 @@ test('backup source-authentication signature verifies only the exact signed fiel
     buildAttachmentsDigestInput(attachments),
     buildAttachmentsDigestInput([attachments[0], { ...attachments[1], sha256Hex: '33'.repeat(32) }]),
   );
+});
+
+
+test('recovery drill: hybrid keygen -> backup -> recovery-file restore', async () => {
+  const passphrase = 'Drill passphrase 12345';
+  const generated = await generateRecoveryKey({ passphrase });
+  assert.equal(generated.recoveryFile.header.formatVersion, 2);
+  const chunks = [new TextEncoder().encode('drill payload')];
+  const manifest = makeManifest({
+    keyId: generated.keyId,
+    chunks: { count: 1, size: BACKUP_V4.defaultChunkSize, hashes: ['a'.repeat(64)] },
+  });
+  const container = await encryptBackup({
+    publicKey: generated.publicKey,
+    ecdhPublicKey: generated.ecdhPublicKey,
+    manifest,
+    chunks,
+  });
+  // Restore path: only the recovery file + passphrase, no in-memory keys.
+  const verified = await verifyRecoveryFile({ recoveryFile: generated.recoveryFile, passphrase });
+  assert.equal(verified.keyId, generated.keyId);
+  const decrypted = await decryptBackup({
+    privateKey: verified.privateKey,
+    ecdhPrivateKey: verified.ecdhPrivateKey,
+    container,
+  });
+  assert.deepEqual(decrypted.chunks[0], chunks[0]);
 });

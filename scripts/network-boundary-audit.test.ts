@@ -213,7 +213,7 @@ test('YubiKey setup requires possession of a new key while allowing existing pub
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
   const env = { DB: { prepare: () => ({ bind: () => ({ all: async () => ({ results: [] }) }) }) } } as unknown as Env;
   const submit = (key1: string) => handlePutTwoFactorYubiKey(new Request('https://vault.test/api/two-factor/yubikey', {
-    method: 'PUT', body: JSON.stringify({ masterPasswordHash: 'proof', key1 }),
+    method: 'PUT', body: JSON.stringify({ masterPasswordHash: 'proof', key1, recoveryCode: 'recovery' }),
   }), env, user.id);
   assert.equal((await submit('dddddddddddd')).status, 400);
   assert.equal(save.mock.callCount(), 0);
@@ -226,6 +226,8 @@ test('an administrator with fresh proof and OTP can configure global Yubico cred
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
+  // No factor enrolled, so step-up passes once the passkey count is known.
+  ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 0);
   const outbound = ctx.mock.method(globalThis, 'fetch', async () => new Response('Client ID:</th><td><b>123</b> Secret key:</th><td><code>issued-key</code>'));
   let writes = 0;
   const db = { prepare: () => ({ bind: () => ({ all: async () => ({ results: [] }) }) }), batch: async (rows: unknown[]) => { writes += rows.length; } };

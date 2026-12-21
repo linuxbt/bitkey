@@ -429,8 +429,6 @@ const zhTW: Record<string, string> = {
   "txt_backup_error_settings_load_failed": "無法載入備份設定。",
   "txt_backup_error_settings_need_reactivation": "還原後需要管理員重新啟用備份設定。",
   "txt_backup_error_settings_payload_invalid": "備份設定請求無效。",
-  "txt_backup_error_settings_repair_payload_invalid": "備份設定修復請求無效。",
-  "txt_backup_error_settings_repair_state_load_failed": "無法載入備份設定修復狀態。",
   "txt_backup_error_start_time_format": "備份開始時間必須是 HH:mm 格式。",
   "txt_backup_error_timezone_invalid": "備份時區無效。",
   "txt_backup_error_webdav_delete_failed_status": "WebDAV 刪除失敗：HTTP {status}。",
@@ -1580,7 +1578,7 @@ const zhTW: Record<string, string> = {
   "txt_backup_recovery_key_show_once_title": "私鑰只顯示一次",
   "txt_backup_recovery_key_show_once_body": "請立即下載私鑰檔案並妥善保存，之後將無法再次顯示。",
   "txt_backup_recovery_key_private_file": "私鑰檔案",
-  "txt_backup_recovery_key_private_file_help": "請安全保存此檔案，其中包含經過加密的 ML-KEM 私鑰。",
+  "txt_backup_recovery_key_private_file_help": "請安全保存此檔案，其中包含經過加密的 ML-KEM-1024 + P-384 混合私鑰。",
   "txt_backup_recovery_key_download_private": "下載私鑰",
   "txt_backup_recovery_key_downloaded_once": "已下載。該檔案不會再顯示。",
   "txt_backup_recovery_key_public_key": "公鑰",
@@ -1608,4 +1606,4 @@ const zhTW: Record<string, string> = {
   "txt_backup_recovery_key_demo_unavailable": "示範模式下無法使用復原金鑰管理"
 };
 
-export default zhTW;
+export default zhTW;

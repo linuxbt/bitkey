@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isLegacyRsaKeyExchangeDisabled } from '../src/utils/crypto-policy';
 import { accountPasskeyCredentialToResponse, buildWebAuthnPrfOption } from '../src/utils/account-passkeys';
 import * as approvals from '../src/handlers/auth-requests';
 import { handleUpdateAccountPasskeyEncryption } from '../src/handlers/account-passkeys';
@@ -10,52 +9,40 @@ import {
 } from '../webapp/src/lib/api/auth';
 import type { AccountPasskeyCredential, Env } from '../src/types';
 
-test('legacy RSA key exchange stays compatible by default and accepts explicit disable values', () => {
-  assert.equal(isLegacyRsaKeyExchangeDisabled({}), false);
-  for (const value of ['1', 'true', 'TRUE', 'yes', 'on']) {
-    assert.equal(isLegacyRsaKeyExchangeDisabled({ DISABLE_LEGACY_RSA_KEY_EXCHANGE: value }), true);
-  }
-  assert.equal(isLegacyRsaKeyExchangeDisabled({ DISABLE_LEGACY_RSA_KEY_EXCHANGE: '0' }), false);
-});
+const legacyCredential: AccountPasskeyCredential = {
+  id: 'credential',
+  userId: 'user',
+  purpose: 'login',
+  name: 'test',
+  publicKey: 'public',
+  credentialId: 'credential-id',
+  counter: 0,
+  type: null,
+  aaGuid: null,
+  transports: [],
+  encryptedUserKey: '4.legacy',
+  encryptedPublicKey: '7.public',
+  encryptedPrivateKey: '7.private',
+  encryptedDirectUserKey: null,
+  supportsPrf: true,
+  createdAt: '',
+  updatedAt: '',
+};
 
-test('the RSA switch removes legacy fields but preserves Bitkey direct passkey unlock', () => {
-  const legacyCredential: AccountPasskeyCredential = {
-    id: 'credential',
-    userId: 'user',
-    purpose: 'login',
-    name: 'test',
-    publicKey: 'public',
-    credentialId: 'credential-id',
-    counter: 0,
-    type: null,
-    aaGuid: null,
-    transports: [],
-    encryptedUserKey: '4.legacy',
-    encryptedPublicKey: '7.public',
-    encryptedPrivateKey: '7.private',
-    encryptedDirectUserKey: null,
-    supportsPrf: true,
-    createdAt: '',
-    updatedAt: '',
-  };
-  const directCredential = {
-    ...legacyCredential,
-    encryptedDirectUserKey: '7.AA==',
-  };
+test('RSA-wrapped passkey copies are never exposed as an unlock path', () => {
+  // A stored legacy RSA wrap alone no longer counts as direct unlock
+  // and produces no PRF decryption option, even for Bitkey Web.
+  assert.equal(buildWebAuthnPrfOption(legacyCredential), null);
+  assert.equal(buildWebAuthnPrfOption(legacyCredential, true), null);
+  const response = accountPasskeyCredentialToResponse(legacyCredential);
+  assert.equal(response.prfStatus, 1);
+  assert.equal(response.encryptedPublicKey, null);
+  assert.equal(response.encryptedUserKey, null);
 
-  assert.equal(buildWebAuthnPrfOption(legacyCredential)?.EncryptedPrivateKey, '7.private');
-  assert.equal(buildWebAuthnPrfOption(legacyCredential, false), null);
-
-  const oldResponse = accountPasskeyCredentialToResponse(legacyCredential, false);
-  assert.equal(oldResponse.prfStatus, 1);
-  assert.equal(oldResponse.encryptedPublicKey, null);
-  assert.equal(oldResponse.encryptedUserKey, null);
-  assert.equal(accountPasskeyCredentialToResponse(directCredential, false).prfStatus, 0);
-  assert.equal(buildWebAuthnPrfOption(directCredential, false), null);
-  assert.deepEqual(buildWebAuthnPrfOption(directCredential), buildWebAuthnPrfOption(legacyCredential));
-  const directOption = buildWebAuthnPrfOption(directCredential, false, true);
-  assert.deepEqual(buildWebAuthnPrfOption(directCredential, true, true), directOption);
-  assert.deepEqual(directOption, {
+  const directCredential = { ...legacyCredential, encryptedDirectUserKey: '7.AA==' };
+  assert.equal(accountPasskeyCredentialToResponse(directCredential).prfStatus, 0);
+  assert.equal(buildWebAuthnPrfOption(directCredential), null);
+  assert.deepEqual(buildWebAuthnPrfOption(directCredential, true), {
     BitkeyEncryptedUserKey: '7.AA==',
     CredentialId: 'credential-id',
     Transports: [],
@@ -63,8 +50,8 @@ test('the RSA switch removes legacy fields but preserves Bitkey direct passkey u
   });
 });
 
-test('strict mode closes new and existing approval requests and keeps list polling available', async () => {
-  const env = { DISABLE_LEGACY_RSA_KEY_EXCHANGE: '1' } as Env;
+test('login approval auth requests are deleted; lists stay empty for polling', async () => {
+  const env = {} as Env;
   const request = new Request('https://vault.example.test/api/auth-requests');
   for (const response of await Promise.all([
     approvals.handleCreateAuthRequest(request, env),
@@ -82,31 +69,34 @@ test('strict mode closes new and existing approval requests and keeps list polli
   }
 });
 
-test('strict passkey registration and update send only the direct key wrap', async () => {
-  const options = async () => Response.json({ options: {}, token: 'challenge', disableLegacyRsa: true });
+test('passkey registration and update send only direct + ML-KEM wraps', async () => {
+  const options = async () => Response.json({ options: {}, token: 'challenge' });
   const create = await getAccountPasskeyAttestationOptions(options, 'proof');
   const update = await getAccountPasskeyUpdateAssertionOptions(options, 'proof', 'credential');
-  assert.equal(create.disableLegacyRsa, true);
-  assert.equal(update.disableLegacyRsa, true);
+  assert.equal('disableLegacyRsa' in create, false);
+  assert.equal('disableLegacyRsa' in update, false);
   const requests: RequestInit[] = [];
   const save = async (_path: unknown, init?: RequestInit) => {
     requests.push(init!);
     return Response.json({ id: 'credential', prfStatus: 0 });
   };
-  const keySet = { encryptedDirectUserKey: '7.AA==' };
+  const keySet = { encryptedDirectUserKey: '7.AA==', mlkemEncryptedUserKey: 'blob' };
   const payload = { token: create.token, deviceResponse: {}, keySet };
   await saveAccountPasskey(save, { ...payload, name: 'test', supportsPrf: true });
   await enableAccountPasskeyDirectUnlock(save, { ...payload, token: update.token });
   assert.deepEqual(requests.map(request => request.method), ['POST', 'PUT']);
   for (const request of requests) {
     const body = JSON.parse(String(request.body));
-    assert.deepEqual(Object.keys(body).filter(key => key.startsWith('encrypted')), ['encryptedDirectUserKey']);
+    assert.equal(body.encryptedUserKey, undefined);
+    assert.equal(body.encryptedPublicKey, undefined);
+    assert.equal(body.encryptedPrivateKey, undefined);
     assert.equal(body.encryptedDirectUserKey, keySet.encryptedDirectUserKey);
+    assert.equal(body.mlkemEncryptedUserKey, keySet.mlkemEncryptedUserKey);
   }
 });
 
-test('strict passkey update rejects legacy, mixed and malformed wraps before credential verification', async () => {
-  const env = { DISABLE_LEGACY_RSA_KEY_EXCHANGE: '1' } as Env;
+test('passkey update rejects legacy RSA wraps before credential verification', async () => {
+  const env = {} as Env;
   const legacy = { encryptedUserKey: '4.AA==', encryptedPublicKey: '7.AA==', encryptedPrivateKey: '7.AA==' };
   for (const body of [legacy, { ...legacy, encryptedDirectUserKey: '7.AA==' }, { encryptedDirectUserKey: '4.AA==' }]) {
     const request = new Request('https://vault.example.test/api/webauthn', { method: 'PUT', body: JSON.stringify(body) });

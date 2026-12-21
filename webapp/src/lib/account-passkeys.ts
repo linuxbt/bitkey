@@ -28,9 +28,6 @@ export interface PendingAccountPasskeyCredential {
 }
 
 export interface AccountPasskeyPrfKeySet {
-  encryptedUserKey?: string;
-  encryptedPublicKey?: string;
-  encryptedPrivateKey?: string;
   encryptedDirectUserKey: string;
   mlkemPublicKey?: string;
   mlkemEncryptedPrivateKey?: string;
@@ -287,20 +284,12 @@ export async function assertTwoFactorPasskey(options: unknown): Promise<string> 
   return JSON.stringify(assertionRequest(credential));
 }
 
-function parseRsaEncryptedUserKey(value: string): Uint8Array {
-  const text = String(value || '').trim();
-  const [type, payload] = text.split('.');
-  if (type !== '4' || !payload) throw new Error(t('txt_unsupported_encrypted_user_key'));
-  return base64ToBytes(payload);
-}
-
 export async function buildAccountPasskeyPrfKeySet(
   pending: PendingAccountPasskeyCredential,
-  userKey: { symEncKey: string; symMacKey: string },
-  disableLegacyRsa: boolean
+  userKey: { symEncKey: string; symMacKey: string }
 ): Promise<AccountPasskeyPrfKeySet> {
   if (pending.prfKey) {
-    return buildAccountPasskeyPrfKeySetFromPrfKey(pending.prfKey, userKey, disableLegacyRsa);
+    return buildAccountPasskeyPrfKeySetFromPrfKey(pending.prfKey, userKey);
   }
   const rawId = new Uint8Array(pending.deviceResponse.rawId);
   const assertionOptions: PublicKeyCredentialRequestOptions = {
@@ -318,44 +307,21 @@ export async function buildAccountPasskeyPrfKeySet(
   if (!prfResult) {
     throw new AccountPasskeyPrfUnavailableError();
   }
-  return buildAccountPasskeyPrfKeySetFromPrfKey(await prfOutputToKey(prfResult), userKey, disableLegacyRsa);
+  return buildAccountPasskeyPrfKeySetFromPrfKey(await prfOutputToKey(prfResult), userKey);
 }
 
 export async function buildAccountPasskeyPrfKeySetFromPrfKey(
   prfKey: Uint8Array,
-  userKey: { symEncKey: string; symMacKey: string },
-  disableLegacyRsa = false
+  userKey: { symEncKey: string; symMacKey: string }
 ): Promise<AccountPasskeyPrfKeySet> {
   const userEnc = base64ToBytes(userKey.symEncKey);
   const userKid = base64ToBytes(userKey.symMacKey);
   const userKeyBytes = encodeXaesKey(userEnc, userKid);
+  // Two wraps, no RSA: the direct PRF/XAES wrap and the ML-KEM-1024 +
+  // P-384 hybrid blob. The legacy RSA-OAEP copy was deleted outright.
   const encryptedDirectUserKey = await encryptBw(userKeyBytes, prfKey.slice(0, 32), prfKey.slice(32, 48), 'coseKey');
-  if (disableLegacyRsa) return { encryptedDirectUserKey };
-
-  const pair = await crypto.subtle.generateKey(
-    {
-      name: 'RSA-OAEP',
-      modulusLength: 2048,
-      publicExponent: new Uint8Array([1, 0, 1]),
-      hash: 'SHA-256',
-    },
-    true,
-    ['encrypt', 'decrypt']
-  );
-  const publicKey = new Uint8Array(await crypto.subtle.exportKey('spki', pair.publicKey));
-  const privateKey = new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey));
-  const encryptedUserKeyBytes = new Uint8Array(await crypto.subtle.encrypt(
-    { name: 'RSA-OAEP' },
-    pair.publicKey,
-    toBufferSource(userKeyBytes)
-  ));
-
-  const mlkem = await buildMlkemUserKeyBlob(prfKey, userKeyBytes, publicKey);
+  const mlkem = await buildMlkemUserKeyBlob(prfKey, userKeyBytes);
   return {
-    // Keep the standard Bitwarden fields for official-client compatibility.
-    encryptedUserKey: `4.${bytesToBase64(encryptedUserKeyBytes)}`,
-    encryptedPublicKey: await encryptBw(publicKey, userEnc, userKid, 'spki'),
-    encryptedPrivateKey: await encryptBw(privateKey, prfKey.slice(0, 32), prfKey.slice(32, 48), 'pkcs8'),
     encryptedDirectUserKey,
     ...mlkem,
   };
@@ -371,37 +337,14 @@ export async function unlockVaultKeyWithAccountPasskeyPrf(
     try {
       return await unlockUserKeyWithMlkem(prfKey, option);
     } catch {
-      // Fall back to the direct XAES / legacy RSA paths for older credentials.
+      // Fall back to the direct PRF/XAES wrap.
     }
   }
-  const encryptedPrivateKey = option.EncryptedPrivateKey || option.encryptedPrivateKey || '';
-  const encryptedUserKey = option.EncryptedUserKey || option.encryptedUserKey || '';
   const encryptedDirectUserKey = option.BitkeyEncryptedUserKey || option.bitkeyEncryptedUserKey;
-  if (encryptedDirectUserKey) {
-    const userKeyBytes = await decryptBw(encryptedDirectUserKey, prfKey.slice(0, 32), prfKey.slice(32, 48), 'coseKey');
-    const userKey = parseXaesKey(userKeyBytes);
-    return {
-      symEncKey: bytesToBase64(userKey.enc),
-      symMacKey: bytesToBase64(userKey.kid),
-    };
-  }
-  if (!encryptedUserKey || !encryptedPrivateKey) {
+  if (!encryptedDirectUserKey) {
     throw new Error(t('txt_passkey_cannot_unlock_vault'));
   }
-  const privateKeyBytes = await decryptBw(encryptedPrivateKey, prfKey.slice(0, 32), prfKey.slice(32, 48), 'pkcs8');
-  // Only SHA-256 is used for new passkey keys. SHA-1 fallback removed.
-  const privateKey = await crypto.subtle.importKey(
-    'pkcs8',
-    toBufferSource(privateKeyBytes),
-    { name: 'RSA-OAEP', hash: 'SHA-256' },
-    false,
-    ['decrypt']
-  );
-  const userKeyBytes = new Uint8Array(await crypto.subtle.decrypt(
-    { name: 'RSA-OAEP' },
-    privateKey,
-    toBufferSource(parseRsaEncryptedUserKey(encryptedUserKey))
-  ));
+  const userKeyBytes = await decryptBw(encryptedDirectUserKey, prfKey.slice(0, 32), prfKey.slice(32, 48), 'coseKey');
   const userKey = parseXaesKey(userKeyBytes);
   return {
     symEncKey: bytesToBase64(userKey.enc),

@@ -9,7 +9,6 @@ import { handleUpdateAuthRequest } from '../src/handlers/auth-requests';
 import { handleTrustDevicePermanently, handleDeleteDevice } from '../src/handlers/devices';
 import { AuthService } from '../src/services/auth';
 import { StorageService } from '../src/services/storage';
-import { updateAuthRequestResponse } from '../src/services/storage-auth-request-repo';
 import { deleteDevice, deleteTrustedTwoFactorTokensByDevice, updateTrustedTwoFactorTokensExpiryByDevice } from '../src/services/storage-device-repo';
 import { deleteRefreshTokensByDevice } from '../src/services/storage-refresh-token-repo';
 import * as jwt from '../src/utils/jwt';
@@ -93,29 +92,13 @@ test('anonymous recovery guessing cannot consume the authenticated master-passwo
   assert.equal(await auth.verifyPassword('correct-client-hash', storedHash, user.email, user.id), true);
 });
 
-test('approving a login request requires a fresh master-password proof before a key is released', async ctx => {
-  const user = { id: 'owner', email: 'owner@example.test', status: 'active', securityStamp: 'stamp', masterPasswordHash: 'stored' } as User;
-  const pending = { id: 'request', userId: user.id, type: 0, approved: null, responseDate: null, authenticationDate: null,
-    creationDate: new Date().toISOString(), requestDeviceIdentifier: 'new-device' };
-  ctx.mock.method(StorageService.prototype, 'getAuthRequestByIdForUser', async () => pending);
-  ctx.mock.method(StorageService.prototype, 'listPendingAuthRequestsByUserId', async () => [pending]);
-  ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
-  const verify = ctx.mock.method(AuthService.prototype, 'verifyPassword', async (hash: string) => hash === 'correct');
-  const save = ctx.mock.method(StorageService.prototype, 'updateAuthRequestResponse', async () => true);
-  const env = { NOTIFICATIONS_HUB: { idFromName: () => 'notification', get: () => ({ fetch: async () => new Response() }) } } as unknown as Env;
+test('login approval auth requests are deleted and always refused', async () => {
   const submit = (approved: boolean, proof?: string) => handleUpdateAuthRequest(new Request('https://localhost/api/auth-requests/request', {
     method: 'PUT', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ requestApproved: approved, key: '2.a|b|c', masterPasswordHash: proof }),
-  }), env, user.id, pending.id);
-  assert.equal((await submit(true)).status, 400);
-  assert.equal((await submit(true, 'wrong')).status, 400);
-  assert.equal(save.mock.callCount(), 0);
-  assert.equal((await submit(true, 'correct')).status, 200);
-  assert.equal(save.mock.callCount(), 1);
-  assert.equal(verify.mock.calls[0].arguments[3], user.id);
-  assert.equal((await submit(false)).status, 200);
-  assert.equal(save.mock.callCount(), 2);
-  assert.equal(verify.mock.callCount(), 2);
+  }), {} as Env, 'owner', 'request');
+  assert.equal((await submit(true, 'correct')).status, 403);
+  assert.equal((await submit(false)).status, 403);
 });
 
 test('device permanent trust and single-device deletion require fresh password proof', async ctx => {
@@ -151,11 +134,14 @@ for (const change of ['password', 'disable 2FA', 'delete WebAuthn 2FA'] as const
     const refresh = ctx.mock.method(StorageService.prototype, 'deleteRefreshTokensByUserId', async () => 1);
     const trust = ctx.mock.method(StorageService.prototype, 'deleteTrustedTwoFactorTokensByUserId', async () => 1);
     ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialsByUserId', async () => [{ id: 'key-one' }, { id: 'key-two' }]);
+    ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 0);
+    ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 2);
+    user.totpRecoveryCode = 'ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567';
     ctx.mock.method(StorageService.prototype, 'deleteAccountPasskeyCredential', async () => true);
     ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
     ctx.mock.method(AuthService.prototype, 'hashPasswordServer', async () => '$s2$new-verifier');
     const req = new Request('https://localhost/api/accounts/security', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ masterPasswordHash: 'correct',
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ masterPasswordHash: 'correct', recoveryCode: 'ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567',
         newMasterPasswordHash: 'new', type: 0, id: 1,
         key: `2.${Buffer.alloc(16).toString('base64')}|${Buffer.alloc(80).toString('base64')}|${Buffer.alloc(32).toString('base64')}` }),
     });
@@ -208,10 +194,8 @@ test('a password change or ban between proof verification and persistence blocks
       async run() { return { meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; } };
     return stmt;
   } };
-  const update = { approved: true, responseDeviceIdentifier: 'device', key: '2.a|b|c', expectedSecurityStamp: 'old-stamp' };
   for (const status of ['active', 'banned']) {
     sqlite.prepare('UPDATE users SET status = ?').run(status);
-    assert.equal(await updateAuthRequestResponse(db, 'request', 'owner', update), false);
     assert.equal(await updateTrustedTwoFactorTokensExpiryByDevice(db, 'owner', 'device', Date.now() + 120000, 'old-stamp'), 0);
     assert.equal(await deleteTrustedTwoFactorTokensByDevice(db, 'owner', 'device', 'old-stamp'), 0);
     assert.equal(await deleteRefreshTokensByDevice(db, 'owner', 'device', 'old-stamp'), 0);
@@ -219,7 +203,6 @@ test('a password change or ban between proof verification and persistence blocks
   }
   assert.equal(sqlite.prepare('SELECT key FROM auth_requests').get()!.key, null);
   sqlite.exec("UPDATE users SET status = 'active'");
-  assert.equal(await updateAuthRequestResponse(db, 'request', 'owner', { ...update, expectedSecurityStamp: 'new-stamp' }), true);
   assert.equal(await updateTrustedTwoFactorTokensExpiryByDevice(db, 'owner', 'device', Date.now() + 120000, 'new-stamp'), 1);
   assert.equal(await deleteTrustedTwoFactorTokensByDevice(db, 'owner', 'device', 'new-stamp'), 1);
   assert.equal(await deleteRefreshTokensByDevice(db, 'owner', 'device', 'new-stamp'), 1);

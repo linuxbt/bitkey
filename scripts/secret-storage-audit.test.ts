@@ -9,12 +9,12 @@ import { encryptBackupV4Payload, registerBackupPublicKey, decryptBackupV4Contain
 import { decryptBackupArchive } from './bitkey-recovery.js';
 import { bytesToBase64Url } from '../src/crypto/backup-v4/base64.js';
 import {
-  generateKeyPair,
   exportPublicKey,
   decryptBackup,
-  encryptPrivateKeyFile,
+  encryptHybridPrivateKeyFile,
   serializeRecoveryFile,
 } from '../src/crypto/backup-v4/index.js';
+import { generateHybridKeyPair } from '../src/utils/hybrid-kem.js';
 import { createHash } from 'node:crypto';
 import {
   BACKUP_SIGNATURE_SCHEME,
@@ -102,8 +102,15 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
   const concurrent = await Promise.all([ensureBackupSignerKey(env), ensureBackupSignerKey(env), ensureBackupSignerKey(env)]);
   assert.equal(new Set(concurrent.map((entry) => bytesToBase64Url(entry.publicKey))).size, 1);
   assert.equal((sqlite.prepare('SELECT COUNT(*) AS n FROM backup_signer_key').get() as { n: number }).n, 1);
-  const { publicKey, privateKey } = await generateKeyPair('ML-KEM-1024');
-  await registerBackupPublicKey(env, (await exportPublicKey({ publicKey })).json, 'owner');
+  const pair = await generateHybridKeyPair();
+  const publicKey = pair.mlkemPublicKey;
+  const privateKey = pair.mlkemSecretKey;
+  const ecdhPrivateKey = pair.ecdhPrivateKey;
+  await registerBackupPublicKey(
+    env,
+    (await exportPublicKey({ publicKey, ecdhPublicKey: pair.ecdhPublicKey })).json,
+    'owner'
+  );
   const storage = new StorageService(db, key);
   const user = { id: 'owner', email: 'owner@example.test', masterPasswordHash: 'verifier', key: '2.a|b|c', privateKey: '7.ZA==',
     kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4, securityStamp: 'stamp', role: 'user', status: 'active', totpSecret: 'TOTP-secret', totpRecoveryCode: 'recovery-code', createdAt: '2026-12-13', updatedAt: '2026-12-13' } as User;
@@ -120,7 +127,7 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
   stale.name = 'stale'; await assert.rejects(storage.saveUser(stale), UserWriteConflictError);
   const archive = await buildBackupArchive(env, new Date(), { includeAttachments: false });
   const files = unzipSync(archive.bytes); assert.equal(files['db.json'], undefined); assert.ok(files['db.enc']);
-  const decrypted = await decryptBackup({ privateKey, container: files['db.enc'] });
+  const decrypted = await decryptBackup({ privateKey, ecdhPrivateKey, container: files['db.enc'] });
   const merged = decrypted.chunks.reduce((all, chunk) => all + chunk.length, 0);
   const dbPlain = new Uint8Array(merged);
   let dbOffset = 0;
@@ -150,11 +157,14 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
   assert.notEqual(restored.securityStamp, user.securityStamp, 'restore cannot revive access tokens from the archived stamp');
   await assert.rejects(new StorageService(db, key).getUserById(user.id));
   const tampered = files['db.enc'].slice(); tampered[tampered.length - 1] ^= 1;
-  await assert.rejects(decryptBackup({ privateKey, container: tampered }));
+  await assert.rejects(decryptBackup({ privateKey, ecdhPrivateKey, container: tampered }));
   const manifest = files['manifest.json'].slice(); manifest[1] ^= 1;
-  const decryptedOther = await decryptBackup({ privateKey, container: files['db.enc'] });
+  const decryptedOther = await decryptBackup({ privateKey, ecdhPrivateKey, container: files['db.enc'] });
   assert.notEqual(decryptedOther.manifest.archiveManifestHash, createHash('sha256').update(manifest).digest('hex'));
-  await assert.rejects(decryptBackupV4Container(files['db.enc'], { recoveryFile: serializeRecoveryFile(await encryptPrivateKeyFile(privateKey, 'Test-passphrase-123')), passphrase: 'Test-passphrase-123' }, createHash('sha256').update(manifest).digest('hex')), /does not match the archive/);
+  await assert.rejects(decryptBackupV4Container(files['db.enc'], { recoveryFile: serializeRecoveryFile(await encryptHybridPrivateKeyFile(
+    { mlkemPrivateKey: privateKey, ecdhPrivateKey, ecdhPublicKey: pair.ecdhPublicKey },
+    'Test-passphrase-123'
+  )), passphrase: 'Test-passphrase-123' }, createHash('sha256').update(manifest).digest('hex')), /does not match the archive/);
 });
 
 test('upgrading plaintext 2FA and API credentials preserves them and migration is idempotent', async ctx => {
@@ -187,9 +197,14 @@ test('HTTP is rejected before asset serving or database access', async () => {
 });
 
 test('V4 restore rejects a tampered outer manifest.json while db.enc is unchanged', async () => {
-  const { publicKey, privateKey } = await generateKeyPair('ML-KEM-1024');
+  const pair = await generateHybridKeyPair();
+  const publicKey = pair.mlkemPublicKey;
+  const privateKey = pair.mlkemSecretKey;
   const passphrase = 'Manifest-binding-passphrase-1';
-  const recoveryFileJson = serializeRecoveryFile(await encryptPrivateKeyFile(privateKey, passphrase));
+  const recoveryFileJson = serializeRecoveryFile(await encryptHybridPrivateKeyFile(
+    { mlkemPrivateKey: privateKey, ecdhPrivateKey: pair.ecdhPrivateKey, ecdhPublicKey: pair.ecdhPublicKey },
+    passphrase
+  ));
   const signer = await generateBackupSignerKey();
 
   const dbJson = new TextEncoder().encode(JSON.stringify({ users: [{ id: 'u1', role: 'admin', status: 'active' }], config: [] }));
@@ -201,8 +216,8 @@ test('V4 restore rejects a tampered outer manifest.json while db.enc is unchange
     blobSummary: {},
   }));
 
-  const container = await encryptBackupV4Payload(dbJson, outerManifest, publicKey);
-  const manifest = await decryptBackup({ privateKey, container });
+  const container = await encryptBackupV4Payload(dbJson, outerManifest, publicKey, pair.ecdhPublicKey);
+  const manifest = await decryptBackup({ privateKey, ecdhPrivateKey: pair.ecdhPrivateKey, container });
   const sha256Hex = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
   const signedFields = {
     keyId: manifest.manifest.keyId,

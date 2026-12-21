@@ -1,4 +1,4 @@
-import { User, Cipher, Folder, Attachment, Device, Invite, AuditLog, Send, TrustedDeviceTokenSummary, RefreshTokenRecord, CustomEquivalentDomain, AccountPasskeyChallenge, AccountPasskeyChallengeScope, AccountPasskeyCredential, AuthRequestRecord } from '../types';
+import { User, Cipher, Folder, Attachment, Device, Invite, AuditLog, Send, TrustedDeviceTokenSummary, RefreshTokenRecord, CustomEquivalentDomain, AccountPasskeyChallenge, AccountPasskeyChallengeScope, AccountPasskeyCredential } from '../types';
 import { LIMITS } from '../config/limits';
 import { ensurePushInstallationCredentials } from './push-relay';
 import { ensureStorageSchema } from './storage-schema';
@@ -124,16 +124,7 @@ import {
   updateTrustedTwoFactorTokensExpiryByDevice as updateStoredTrustedTokensExpiryByDevice,
   userHasPushDevice as getUserHasPushDevice,
 } from './storage-device-repo';
-import {
-  createAuthRequest as createStoredAuthRequest,
-  getAuthRequestById as findStoredAuthRequestById,
-  getAuthRequestByIdForUser as findStoredAuthRequestByIdForUser,
-  listAuthRequestsByUserId as listStoredAuthRequestsByUserId,
-  listPendingAuthRequestsByUserId as listStoredPendingAuthRequestsByUserId,
-  markAuthRequestAuthenticated as markStoredAuthRequestAuthenticated,
-  pruneExpiredAuthRequests as pruneStoredExpiredAuthRequests,
-  updateAuthRequestResponse as updateStoredAuthRequestResponse,
-} from './storage-auth-request-repo';
+import { pruneExpiredAuthRequests as pruneStoredExpiredAuthRequests } from './storage-auth-request-repo';
 import {
   ensureUsedAttachmentDownloadTokenTable as ensureStoredAttachmentTokenTable,
   consumeAttachmentDownloadToken as consumeStoredAttachmentDownloadToken,
@@ -870,46 +861,6 @@ export class StorageService {
 
   async deleteDevicesByUserId(userId: string): Promise<number> {
     return deleteStoredDevicesByUserId(this.db, userId);
-  }
-
-  // --- Auth requests / Login with device ---
-
-  async createAuthRequest(request: AuthRequestRecord): Promise<void> {
-    await createStoredAuthRequest(this.db, request);
-  }
-
-  async getAuthRequestById(id: string): Promise<AuthRequestRecord | null> {
-    return findStoredAuthRequestById(this.db, id);
-  }
-
-  async getAuthRequestByIdForUser(id: string, userId: string): Promise<AuthRequestRecord | null> {
-    return findStoredAuthRequestByIdForUser(this.db, id, userId);
-  }
-
-  async listAuthRequestsByUserId(userId: string): Promise<AuthRequestRecord[]> {
-    return listStoredAuthRequestsByUserId(this.db, userId);
-  }
-
-  async listPendingAuthRequestsByUserId(userId: string): Promise<AuthRequestRecord[]> {
-    return listStoredPendingAuthRequestsByUserId(this.db, userId);
-  }
-
-  async updateAuthRequestResponse(
-    id: string,
-    userId: string,
-    update: {
-      approved: boolean;
-      responseDeviceIdentifier: string;
-      key?: string | null;
-      masterPasswordHash?: string | null;
-      expectedSecurityStamp?: string;
-    }
-  ): Promise<boolean> {
-    return updateStoredAuthRequestResponse(this.db, id, userId, update);
-  }
-
-  async markAuthRequestAuthenticated(id: string): Promise<boolean> {
-    return markStoredAuthRequestAuthenticated(this.db, id);
   }
 
   async pruneExpiredAuthRequests(): Promise<number> {

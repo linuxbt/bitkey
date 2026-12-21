@@ -17,11 +17,10 @@ import {
   type WebDavBackupDestination,
   getBackupLocalDateKey,
   getDefaultBackupSettings,
-  getBackupSettingsRepairState,
   loadBackupSettings,
   normalizeBackupSettingsInput,
   redactBackupSettingsSecrets,
-  repairBackupSettings,
+  BackupSettingsUnreadableError,
   requireBackupDestination,
   saveBackupSettings,
   updateBackupDestinationRuntime,
@@ -51,6 +50,7 @@ import { sanitizeDownloadContentType } from '../utils/content-type';
 import { notifyUserBackupProgress, notifyUserBackupRestoreProgress } from '../durable/notifications-hub';
 import { getMultipartRequestMaxBytes } from '../utils/direct-upload';
 import { verifyPasskeyUserVerificationToken } from '../utils/user-verification-token';
+import { verifyExistingTwoFactorStepUp } from '../services/two-factor-step-up';
 import { unzipSync } from 'fflate';
 import { UnzipFileInfo } from 'fflate';
 
@@ -66,7 +66,30 @@ function parseRequestContentLength(request: Request): number | null {
   return Math.floor(value);
 }
 
-async function requireBackupUserVerification(actorUser: User, masterPasswordHash: string, env: Env): Promise<Response | null> {
+// Backup/admin operations can export an archive whose db.json carries the
+// server-decrypted TOTP secret and recovery code, and can replace the
+// backup public key. Master password alone must not suffice when a second
+// factor exists (session + leaked masterPasswordHash would otherwise strip
+// 2FA itself), so step-up proof rides in the same body.
+async function requireStepUpProof(
+  actorUser: User,
+  env: Env,
+  body: Record<string, unknown>
+): Promise<Response | null> {
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  if (!await verifyExistingTwoFactorStepUp(env, storage, actorUser, body)) {
+    return errorResponse('Two-factor step-up verification is required', 400);
+  }
+  return null;
+}
+
+async function requireBackupUserVerification(
+  actorUser: User,
+  masterPasswordHash: string,
+  env: Env,
+  body: Record<string, unknown> = {},
+  options: { stepUp?: boolean } = {}
+): Promise<Response | null> {
   const normalized = String(masterPasswordHash || '').trim();
   if (!normalized) {
     return errorResponse('masterPasswordHash is required', 400);
@@ -76,7 +99,7 @@ async function requireBackupUserVerification(actorUser: User, masterPasswordHash
   if (!valid) {
     return errorResponse('Invalid password', 400);
   }
-  return null;
+  return options.stepUp === false ? null : requireStepUpProof(actorUser, env, body);
 }
 
 async function consumeVerificationJti(db: D1Database, jti: string, userId: string): Promise<boolean> {
@@ -96,12 +119,12 @@ async function consumeVerificationJti(db: D1Database, jti: string, userId: strin
 
 async function requireBackupRepairVerification(
   actorUser: User,
-  body: { masterPasswordHash?: string; userVerificationToken?: string },
+  body: { masterPasswordHash?: string; userVerificationToken?: string } & Record<string, unknown>,
   env: Env
 ): Promise<Response | null> {
   const masterPasswordHash = String(body.masterPasswordHash || '').trim();
   if (masterPasswordHash) {
-    return requireBackupUserVerification(actorUser, masterPasswordHash, env);
+    return requireBackupUserVerification(actorUser, masterPasswordHash, env, body);
   }
 
   const userVerificationToken = String(body.userVerificationToken || '').trim();
@@ -112,7 +135,7 @@ async function requireBackupRepairVerification(
   if (!valid) {
     return errorResponse('Invalid user verification token', 400);
   }
-  return null;
+  return requireStepUpProof(actorUser, env, body);
 }
 
 async function writeAuditLog(
@@ -961,7 +984,7 @@ export async function handleUpdateAdminBackupSettings(request: Request, env: Env
     return errorResponse('Backup settings payload is invalid', 400);
   }
 
-  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env);
+  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>);
   if (verificationError) return verificationError;
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
@@ -969,7 +992,13 @@ export async function handleUpdateAdminBackupSettings(request: Request, env: Env
   try {
     previous = await loadBackupSettings(storage, env, 'UTC');
   } catch (error) {
-    return errorResponse(error instanceof Error ? error.message : 'Backup settings could not be loaded', 409);
+    if (!(error instanceof BackupSettingsUnreadableError)) {
+      return errorResponse(error instanceof Error ? error.message : 'Backup settings could not be loaded', 409);
+    }
+    // Stored settings cannot be decrypted (settings key lost/rotated). Saving
+    // freshly re-entered credentials overwrites them; no redacted secret can
+    // be carried over, so every credential must be supplied again.
+    previous = { destinations: [] };
   }
 
   let next;
@@ -991,58 +1020,6 @@ export async function handleUpdateAdminBackupSettings(request: Request, env: Env
   return jsonResponse(redactBackupSettingsSecrets(next));
 }
 
-export async function handleGetAdminBackupSettingsRepairState(request: Request, env: Env, actorUser: User): Promise<Response> {
-  void request;
-  if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
-
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  try {
-    const state = await getBackupSettingsRepairState(storage, env, 'UTC');
-    return jsonResponse({
-      object: 'backup-settings-repair',
-      needsRepair: state.needsRepair,
-      portable: state.portable,
-    });
-  } catch (error) {
-    return errorResponse(error instanceof Error ? error.message : 'Backup settings repair state could not be loaded', 409);
-  }
-}
-
-export async function handleRepairAdminBackupSettings(request: Request, env: Env, actorUser: User): Promise<Response> {
-  if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
-
-  let body: BackupSettingsInput & { masterPasswordHash?: string; userVerificationToken?: string };
-  try {
-    body = await request.json<BackupSettingsInput & { masterPasswordHash?: string; userVerificationToken?: string }>();
-  } catch {
-    return errorResponse('Backup settings repair payload is invalid', 400);
-  }
-
-  const verificationError = await requireBackupRepairVerification(actorUser, body, env);
-  if (verificationError) return verificationError;
-
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  if (!Array.isArray(body.destinations)) return errorResponse('Backup destinations are required for repair', 400);
-
-  let next;
-  try {
-    next = normalizeBackupSettingsInput(body, { destinations: [] }, env.BACKUP_ALLOWED_HOSTS);
-  } catch (error) {
-    return errorResponse(error instanceof Error ? error.message : 'Backup settings repair payload is invalid', 400);
-  }
-
-  try {
-    await repairBackupSettings(storage, env, next);
-  } catch (error) {
-    return errorResponse(error instanceof Error ? error.message : 'Backup settings could not be repaired', 409);
-  }
-  await writeAuditLog(storage, actorUser.id, 'admin.backup.settings.repair', 'backup', null, {
-    destinationCount: next.destinations.length,
-    scheduledDestinationCount: next.destinations.filter((destination) => destination.schedule.enabled).length,
-  }, request);
-  return jsonResponse(redactBackupSettingsSecrets(next));
-}
-
 export async function handleRunAdminConfiguredBackup(request: Request, env: Env, actorUser: User): Promise<Response> {
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
 
@@ -1056,7 +1033,7 @@ export async function handleRunAdminConfiguredBackup(request: Request, env: Env,
       return errorResponse('Backup run payload is invalid', 400);
     }
 
-    const verificationError = await requireBackupUserVerification(actorUser, String(body?.masterPasswordHash || ''), env);
+    const verificationError = await requireBackupUserVerification(actorUser, String(body?.masterPasswordHash || ''), env, (body || {}) as Record<string, unknown>);
     if (verificationError) return verificationError;
 
     const outcome = await runConfiguredBackupInDurableObject(env, {
@@ -1114,7 +1091,7 @@ export async function handleDownloadAdminRemoteBackup(request: Request, env: Env
     return errorResponse('Remote backup download payload is invalid', 400);
   }
 
-  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env);
+  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>);
   if (verificationError) return verificationError;
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
@@ -1147,7 +1124,13 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
     return errorResponse('Remote backup integrity payload is invalid', 400);
   }
 
-  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env);
+  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>, {
+    // Integrity inspection returns only checksum metadata (no archive
+    // bytes) and runs immediately before restore in the same flow; TOTP
+    // counters are single-use, so step-up is enforced on the restore
+    // itself rather than consumed here.
+    stepUp: false,
+  });
   if (verificationError) return verificationError;
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
@@ -1179,7 +1162,7 @@ export async function handleDeleteAdminRemoteBackup(request: Request, env: Env, 
     return errorResponse('Remote backup delete payload is invalid', 400);
   }
 
-  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env);
+  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>);
   if (verificationError) return verificationError;
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
@@ -1214,7 +1197,7 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
     return errorResponse('Remote restore payload is invalid', 400);
   }
 
-  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env);
+  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>);
   if (verificationError) return verificationError;
 
   try {
@@ -1254,7 +1237,7 @@ export async function handleAdminExportBackup(request: Request, env: Env, actorU
   } catch {
     return errorResponse('Backup export payload is invalid', 400);
   }
-  const verificationError = await requireBackupUserVerification(actorUser, String(body?.masterPasswordHash || ''), env);
+  const verificationError = await requireBackupUserVerification(actorUser, String(body?.masterPasswordHash || ''), env, (body || {}) as Record<string, unknown>);
   if (verificationError) return verificationError;
   let archive: BackupArchiveBundle;
   try {
@@ -1340,7 +1323,8 @@ export async function handleDownloadAdminBackupAttachment(request: Request, env:
     const verificationError = await requireBackupUserVerification(
       actorUser,
       String(input.masterPasswordHash || ''),
-      env
+      env,
+      input as Record<string, unknown>
     );
     if (verificationError) return verificationError;
 
@@ -1392,7 +1376,10 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
     return errorResponse(`Backup file too large. Maximum size is ${Math.floor(MAX_BACKUP_ARCHIVE_BYTES / (1024 * 1024))}MB`, 413);
   }
 
-  const verificationError = await requireBackupUserVerification(actorUser, String(formData.get('masterPasswordHash') || ''), env);
+  const verificationError = await requireBackupUserVerification(actorUser, String(formData.get('masterPasswordHash') || ''), env, {
+    currentTotpToken: String(formData.get('currentTotpToken') || ''),
+    recoveryCode: String(formData.get('recoveryCode') || ''),
+  });
   if (verificationError) return verificationError;
 
   const replaceExisting = String(formData.get('replaceExisting') || '').trim() === '1';

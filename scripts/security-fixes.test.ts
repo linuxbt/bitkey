@@ -3,12 +3,24 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 import {
+  handleBootstrapTwoFactorYubiKeyConfig,
   handleChangePassword,
   handleDisableTwoFactorProvider,
+  handleGetTwoFactorYubiKey,
+  handlePutTwoFactorYubiKeyConfig,
   handleGetPasswordHint,
+  handleGetApiKey,
   handleRegister,
+  handleRotateApiKey,
+  handleSetKeys,
+  handleSetTotpStatus,
 } from '../src/handlers/accounts';
-import { handleAdminSetUserStatus } from '../src/handlers/admin';
+import { handleGetAccountPasskeyAttestationOptions } from '../src/handlers/account-passkeys';
+import { verifyExistingTwoFactorStepUp } from '../src/services/two-factor-step-up';
+import { createHash, createHmac } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { handleAdminCreateInvite, handleAdminDeleteInvite, handleAdminListInvites, handleAdminSetUserStatus, handleAdminUpdateAuditLogSettings } from '../src/handlers/admin';
+import { handleRegisterBackupPublicKey } from '../src/handlers/backup';
 import { handleGetAuthRequestResponse } from '../src/handlers/auth-requests';
 import { checkClientCredentialsParam, handleToken } from '../src/handlers/identity';
 import { handleNotificationsHub } from '../src/handlers/notifications';
@@ -98,13 +110,18 @@ test('changing the master password revokes remembered 2FA devices', async (ctx) 
   const revoke = ctx.mock.method(StorageService.prototype, 'deleteTrustedTwoFactorTokensByUserId', async () => 2);
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
   ctx.mock.method(AuthService.prototype, 'hashPasswordServer', async () => '$s2$new');
+  ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 0);
+  ctx.mock.method(StorageService.prototype, 'consumeTotpLoginCounter', async () => true);
 
-  const response = await handleChangePassword(new Request('https://vault.example.test/api/accounts/password', {
+  const submit = (extra: Record<string, unknown>) => handleChangePassword(new Request('https://vault.example.test/api/accounts/password', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ masterPasswordHash: 'old', newMasterPasswordHash: 'new',
+      body: JSON.stringify({ masterPasswordHash: 'old', newMasterPasswordHash: 'new', ...extra,
         key: `2.${Buffer.alloc(16).toString('base64')}|${Buffer.alloc(80).toString('base64')}|${Buffer.alloc(32).toString('base64')}` }),
   }), { JWT_SECRET } as unknown as Env, user.id);
+  // Existing TOTP factor: master password alone no longer suffices.
+  assert.equal((await submit({})).status, 400);
+  const response = await submit({ currentTotpToken: currentTotpCode(user.totpSecret!) });
   assert.equal(response.status, 200);
   assert.equal(revoke.mock.callCount(), 1);
   assert.deepEqual(revoke.mock.calls[0].arguments, [user.id]);
@@ -118,11 +135,12 @@ test('disabling a 2FA provider revokes remembered 2FA devices', async (ctx) => {
   ctx.mock.method(StorageService.prototype, 'deleteRefreshTokensByUserId', async () => 0);
   const revoke = ctx.mock.method(StorageService.prototype, 'deleteTrustedTwoFactorTokensByUserId', async () => 1);
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
+  user.totpRecoveryCode = 'ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567';
 
   const response = await handleDisableTwoFactorProvider(new Request('https://vault.example.test/api/two-factor/disable', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ type: 0, masterPasswordHash: 'current' }),
+    body: JSON.stringify({ type: 0, masterPasswordHash: 'current', recoveryCode: user.totpRecoveryCode }),
   }), { JWT_SECRET } as unknown as Env, user.id);
   assert.equal(response.status, 200);
   assert.equal(user.totpSecret, null);
@@ -131,7 +149,7 @@ test('disabling a 2FA provider revokes remembered 2FA devices', async (ctx) => {
 
 test('banning a user rotates the security stamp and revokes remembered devices', async (ctx) => {
   mockAudit(ctx);
-  const admin = baseUser({ id: 'admin', role: 'admin', email: 'admin@example.test' });
+  const admin = baseUser({ id: 'admin', role: 'admin', email: 'admin@example.test', totpRecoveryCode: 'ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567' });
   const target = baseUser({ id: 'target', email: 'target@example.test' });
   ctx.mock.method(StorageService.prototype, 'getUserById', async () => target);
   ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
@@ -142,7 +160,7 @@ test('banning a user rotates the security stamp and revokes remembered devices',
   const response = await handleAdminSetUserStatus(new Request('https://vault.example.test/api/admin/users/target/status', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ status: 'banned', masterPasswordHash: 'admin-verifier' }),
+    body: JSON.stringify({ status: 'banned', masterPasswordHash: 'admin-verifier', recoveryCode: admin.totpRecoveryCode }),
   }), { JWT_SECRET, DB: { prepare: () => ({ bind: () => ({ first: async () => null }) }) },
     NOTIFICATIONS_HUB: { idFromName: () => 'target', get: () => ({ fetch: async () => new Response() }) } } as unknown as Env, admin, target.id);
   assert.equal(response.status, 200);
@@ -217,25 +235,14 @@ test('domain normalization preserves wildcard and boundary-dot behavior', () => 
   assert.equal(normalizeEquivalentDomain('...example..com...'), '');
 });
 
-test('auth request responses require the exact access code', async (ctx) => {
-  const record = {
-    id: '11111111-1111-4111-8111-111111111111',
-    userId: 'owner',
-    accessCode: await (await import('../src/utils/api-key')).hashApiKey('correct-access-code'),
-    creationDate: new Date().toISOString(),
-    requestDeviceType: 9,
-  } as AuthRequestRecord;
-  ctx.mock.method(StorageService.prototype, 'getAuthRequestById', async () => record);
+test('login approval auth requests are deleted and always refused', async () => {
   const env = { JWT_SECRET } as unknown as Env;
-  const get = (code: string | null) => handleGetAuthRequestResponse(
-    new Request(`https://vault.example.test/api/auth-requests/${record.id}/response${code === null ? '' : `?code=${encodeURIComponent(code)}`}`),
+  const response = await handleGetAuthRequestResponse(
+    new Request('https://vault.example.test/api/auth-requests/11111111-1111-4111-8111-111111111111/response?code=correct-access-code'),
     env,
-    record.id
+    '11111111-1111-4111-8111-111111111111'
   );
-  assert.equal((await get(null)).status, 404);
-  assert.equal((await get('')).status, 404);
-  assert.equal((await get('correct-access-codX')).status, 404);
-  assert.equal((await get('correct-access-code')).status, 200);
+  assert.equal(response.status, 403);
 });
 
 test('download content types never become active documents', () => {
@@ -281,25 +288,11 @@ test('notification hub ignores client-supplied internal routing parameters', asy
   assert.equal(url.searchParams.has('nw_auth_request_id'), false);
 });
 
-test('router drops a client-supplied acting-device header', async (ctx) => {
+test('auth-request routes stay refused even with a spoofed acting-device header', async (ctx) => {
   const user = baseUser();
   ctx.mock.method(AuthService.prototype, 'verifyAccessTokenWithUser', async () => ({ payload: { sub: user.id, sstamp: user.securityStamp }, user }));
   ctx.mock.method(RateLimitService.prototype, 'consumeBudget', async () => ({ allowed: true, remaining: 100 }));
-  const authRequest = {
-    id: '22222222-2222-4222-8222-222222222222',
-    userId: user.id,
-    type: 0,
-    requestDeviceIdentifier: 'requesting-device',
-    approved: null,
-    responseDate: null,
-    authenticationDate: null,
-    creationDate: new Date().toISOString(),
-  } as unknown as AuthRequestRecord;
-  ctx.mock.method(StorageService.prototype, 'getAuthRequestByIdForUser', async () => authRequest);
-  ctx.mock.method(StorageService.prototype, 'listPendingAuthRequestsByUserId', async () => [authRequest]);
-  const update = ctx.mock.method(StorageService.prototype, 'updateAuthRequestResponse', async () => true);
-
-  const response = await handleRequest(new Request(`https://vault.example.test/api/auth-requests/${authRequest.id}`, {
+  const response = await handleRequest(new Request('https://vault.example.test/api/auth-requests/22222222-2222-4222-8222-222222222222', {
     method: 'PUT',
     headers: {
       'Content-Type': 'application/json',
@@ -308,10 +301,7 @@ test('router drops a client-supplied acting-device header', async (ctx) => {
     },
     body: JSON.stringify({ requestApproved: false }),
   }), { JWT_SECRET } as unknown as Env);
-  assert.equal(response.status, 200);
-  assert.equal(update.mock.callCount(), 1);
-  const responseDevice = (update.mock.calls[0].arguments[2] as { responseDeviceIdentifier: string }).responseDeviceIdentifier;
-  assert.notEqual(responseDevice, 'spoofed-device');
+  assert.equal(response.status, 403);
 });
 
 test('locale file helpers accept configured paths and reject traversal names', () => {
@@ -320,4 +310,253 @@ test('locale file helpers accept configured paths and reject traversal names', (
   }
   assert.throws(() => localeUtils.readLocale('../package.json', 'x'), /Unsupported locale file/);
   assert.throws(() => localeUtils.writeLocale('../package.json', 'x', {}, 'header'), /Unsupported locale file/);
+});
+
+// --- M-1/L-1/L-2: step-up on factor add/replace/delete entry points ---
+
+function stepUpTestDb(ctx: test.TestContext) {
+  const sqlite = new DatabaseSync(':memory:');
+  ctx.after(() => sqlite.close());
+  sqlite.exec('CREATE TABLE login_attempts_ip(ip TEXT PRIMARY KEY, attempts INTEGER, locked_until INTEGER, updated_at INTEGER)');
+  const db: any = { prepare(sql: string) {
+    let values: any[] = [];
+    const stmt = {
+      bind(...args: any[]) { values = args; return stmt; },
+      async first() { return sqlite.prepare(sql).get(...values) ?? null; },
+      async run() { return { meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; },
+      async all() { return { results: sqlite.prepare(sql).all(...values) }; },
+    };
+    return stmt;
+  }, async batch(stmts: any[]) { return Promise.all(stmts.map((stmt) => stmt.run())); } };
+  return { sqlite, db };
+}
+
+function currentTotpCode(secretBase32: string): string {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let bits = 0; let value = 0; const bytes: number[] = [];
+  for (const char of secretBase32) {
+    value = (value << 5) | alphabet.indexOf(char); bits += 5;
+    if (bits >= 8) { bytes.push((value >>> (bits - 8)) & 0xff); bits -= 8; }
+  }
+  const counter = Math.floor(Date.now() / 30000);
+  const message = Buffer.alloc(8);
+  message.writeBigUInt64BE(BigInt(counter));
+  const digest = createHmac('sha1', Buffer.from(bytes)).update(message).digest();
+  const offset = digest[digest.length - 1] & 0x0f;
+  const code = ((digest[offset] & 0x7f) << 24) | (digest[offset + 1] << 16)
+    | (digest[offset + 2] << 8) | digest[offset + 3];
+  return String(code % 1000000).padStart(6, '0');
+}
+
+const STEP_UP_RECOVERY = 'ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567';
+
+function stepUpStorage(passkeyCount = 0): StorageService {
+  return {
+    countAccountPasskeyCredentialsByUserId: async () => passkeyCount,
+    consumeTotpLoginCounter: async () => true,
+  } as unknown as StorageService;
+}
+
+test('step-up: no factor passes, YubiKey-only and passkey-only require the recovery code', async (ctx) => {
+  const { db } = stepUpTestDb(ctx);
+  const env = { DB: db } as Env;
+  const noFactor = baseUser({ totpSecret: null, totpRecoveryCode: STEP_UP_RECOVERY });
+  assert.equal(await verifyExistingTwoFactorStepUp(env, stepUpStorage(0), noFactor, {}), true);
+
+  const yubiKeyOnly = baseUser({ totpSecret: null, yubikeyKey1: 'cccccccccccc', totpRecoveryCode: STEP_UP_RECOVERY });
+  assert.equal(await verifyExistingTwoFactorStepUp(env, stepUpStorage(0), yubiKeyOnly, {}), false);
+  assert.equal(await verifyExistingTwoFactorStepUp(env, stepUpStorage(0), yubiKeyOnly, { recoveryCode: 'wrong' }), false);
+  assert.equal(await verifyExistingTwoFactorStepUp(env, stepUpStorage(0), yubiKeyOnly, { recoveryCode: STEP_UP_RECOVERY }), true);
+
+  const passkeyOnly = baseUser({ totpSecret: null, totpRecoveryCode: STEP_UP_RECOVERY });
+  assert.equal(await verifyExistingTwoFactorStepUp(env, stepUpStorage(1), passkeyOnly, {}), false);
+  assert.equal(await verifyExistingTwoFactorStepUp(env, stepUpStorage(1), passkeyOnly, { recoveryCode: STEP_UP_RECOVERY }), true);
+});
+
+test('step-up: TOTP proof accepts a current code and rejects a wrong one', async (ctx) => {
+  const { db } = stepUpTestDb(ctx);
+  const env = { DB: db } as Env;
+  const user = baseUser({ totpRecoveryCode: STEP_UP_RECOVERY });
+  assert.equal(await verifyExistingTwoFactorStepUp(env, stepUpStorage(0), user,
+    { currentTotpToken: currentTotpCode(user.totpSecret!) }), true);
+  const wrong = currentTotpCode(user.totpSecret!) === '000000' ? '000001' : '000000';
+  assert.equal(await verifyExistingTwoFactorStepUp(env, stepUpStorage(0), user,
+    { currentTotpToken: wrong }), false);
+});
+
+test('step-up failures are recorded in the cross-IP account budget and the hourly cap blocks proof', async (ctx) => {
+  const { sqlite, db } = stepUpTestDb(ctx);
+  const env = { DB: db } as Env;
+  const user = baseUser({ totpSecret: null, yubikeyKey1: 'cccccccccccc', totpRecoveryCode: STEP_UP_RECOVERY });
+  const key = `account:stepup:${createHash('sha256').update(user.id).digest('hex')}`;
+  assert.equal(await verifyExistingTwoFactorStepUp(env, stepUpStorage(0), user, { recoveryCode: 'wrong' }), false);
+  assert.equal(await verifyExistingTwoFactorStepUp(env, stepUpStorage(0), user, {}), false);
+  const row = sqlite.prepare('SELECT attempts FROM login_attempts_ip WHERE ip = ?').get(key) as { attempts: number };
+  assert.equal(row.attempts, 2);
+  // Success refunds only its own reservation; prior failures stay counted.
+  assert.equal(await verifyExistingTwoFactorStepUp(env, stepUpStorage(0), user, { recoveryCode: STEP_UP_RECOVERY }), true);
+  assert.equal((sqlite.prepare('SELECT attempts FROM login_attempts_ip WHERE ip = ?').get(key) as { attempts: number }).attempts, 2);
+  // At the hourly cap even a correct proof is refused until the window decays.
+  sqlite.prepare('UPDATE login_attempts_ip SET attempts = 30, updated_at = ? WHERE ip = ?')
+    .run(Date.now(), key);
+  assert.equal(await verifyExistingTwoFactorStepUp(env, stepUpStorage(0), user, { recoveryCode: STEP_UP_RECOVERY }), false);
+});
+
+test('first-enabling TOTP while YubiKey exists requires step-up proof', async (ctx) => {
+  mockAudit(ctx);
+  const { db } = stepUpTestDb(ctx);
+  const user = baseUser({ totpSecret: null, yubikeyKey1: 'cccccccccccc', totpRecoveryCode: STEP_UP_RECOVERY });
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
+  ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
+  ctx.mock.method(StorageService.prototype, 'deleteRefreshTokensByUserId', async () => 0);
+  ctx.mock.method(StorageService.prototype, 'deleteTrustedTwoFactorTokensByUserId', async () => 0);
+  ctx.mock.method(StorageService.prototype, 'consumeTotpLoginCounter', async () => true);
+  ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
+  const secret = 'JBSWY3DPEHPK3PXQ';
+  const submit = (extra: Record<string, unknown>) => handleSetTotpStatus(new Request('https://vault.example.test/api/accounts/totp', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: true, secret, token: currentTotpCode(secret), masterPasswordHash: 'proof', ...extra }),
+  }), { JWT_SECRET, DB: db } as unknown as Env, user.id);
+  assert.equal((await submit({})).status, 400);
+  assert.equal(user.totpSecret, null);
+  assert.equal((await submit({ recoveryCode: STEP_UP_RECOVERY })).status, 200);
+  assert.equal(user.totpSecret, secret);
+});
+
+test('registering a login passkey while a factor exists requires step-up at attestation issuance', async (ctx) => {
+  const { db } = stepUpTestDb(ctx);
+  const user = baseUser({ totpRecoveryCode: STEP_UP_RECOVERY });
+  ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialsByUserId', async () => []);
+  ctx.mock.method(StorageService.prototype, 'saveAccountPasskeyChallenge', async () => {});
+  ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
+  const submit = (extra: Record<string, unknown>) => handleGetAccountPasskeyAttestationOptions(
+    new Request('https://vault.example.test/api/webauthn/attestation-options', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ masterPasswordHash: 'proof', ...extra }),
+    }), { JWT_SECRET, DB: db } as unknown as Env, user.id, user);
+  assert.equal((await submit({})).status, 400);
+  assert.equal((await submit({ recoveryCode: STEP_UP_RECOVERY })).status, 200);
+});
+
+test('key replacement and API-key view/rotate require step-up when a factor exists', async (ctx) => {
+  mockAudit(ctx);
+  const user = baseUser({ totpRecoveryCode: STEP_UP_RECOVERY });
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
+  ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
+  ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 0);
+  ctx.mock.method(StorageService.prototype, 'consumeTotpLoginCounter', async () => true);
+  ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
+  ctx.mock.method(StorageService.prototype, 'deleteRefreshTokensByUserId', async () => 0);
+  ctx.mock.method(StorageService.prototype, 'deleteTrustedTwoFactorTokensByUserId', async () => 0);
+  const env = { JWT_SECRET } as unknown as Env;
+  const wrapped = `2.${Buffer.alloc(16).toString('base64')}|${Buffer.alloc(80).toString('base64')}|${Buffer.alloc(32).toString('base64')}`;
+  const post = (handler: typeof handleSetKeys, body: Record<string, unknown>) => handler(new Request('https://vault.example.test/api/accounts/x', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ masterPasswordHash: 'proof', key: wrapped, ...body }),
+  }), env, user.id);
+  for (const handler of [handleSetKeys, handleGetApiKey, handleRotateApiKey]) {
+    assert.equal((await post(handler, {})).status, 400);
+    assert.equal((await post(handler, { currentTotpToken: currentTotpCode(user.totpSecret!) })).status, 200);
+  }
+  // Without any factor, the master password alone still suffices.
+  const noFactor = baseUser({ totpSecret: null, totpRecoveryCode: STEP_UP_RECOVERY });
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => noFactor);
+  assert.equal((await post(handleRotateApiKey, {})).status, 200);
+});
+
+test('backup and admin operations require step-up beyond the master password', async (ctx) => {
+  mockAudit(ctx);
+  const { db } = stepUpTestDb(ctx);
+  const env = { DB: db } as Env;
+  const admin = baseUser({ role: 'admin', totpRecoveryCode: STEP_UP_RECOVERY });
+  ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
+  ctx.mock.method(StorageService.prototype, 'consumeTotpLoginCounter', async () => true);
+  let invites = 0;
+  ctx.mock.method(StorageService.prototype, 'createInvite', async () => { invites += 1; });
+
+  const invite = (body: Record<string, unknown>) => handleAdminCreateInvite(
+    new Request('https://vault.example.test/api/admin/invites', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    }), env, admin);
+  // Session + master password alone must not mint an invite.
+  assert.equal((await invite({ masterPasswordHash: 'hash' })).status, 400);
+  assert.equal(invites, 0);
+  assert.equal((await invite({ masterPasswordHash: 'hash', recoveryCode: STEP_UP_RECOVERY })).status, 201);
+  assert.equal(invites, 1);
+
+  // Backup public-key replacement (the TOTP-exfiltration chain) is gated too:
+  // without step-up it is refused before the key payload is even parsed.
+  const register = (body: Record<string, unknown>) => handleRegisterBackupPublicKey(
+    new Request('https://vault.example.test/api/admin/backup/public-key', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    }), env, admin);
+  const blocked = await register({ masterPasswordHash: 'hash', publicKeyJson: '{}' });
+  assert.equal(blocked.status, 400);
+  assert.match(await blocked.text(), /step-up/);
+  const passed = await register({ masterPasswordHash: 'hash', recoveryCode: STEP_UP_RECOVERY, publicKeyJson: '' });
+  assert.equal(passed.status, 400);
+  assert.match(await passed.text(), /publicKeyJson is required/);
+});
+
+test('invite list is masked, delete resolves the opaque id, audit settings and Yubico credentials require step-up', async (ctx) => {
+  mockAudit(ctx);
+  const { sqlite, db } = stepUpTestDb(ctx);
+  sqlite.exec('CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT)');
+  const env = { DB: db } as Env;
+  const admin = baseUser({ role: 'admin', totpRecoveryCode: STEP_UP_RECOVERY });
+  ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
+  ctx.mock.method(StorageService.prototype, 'consumeTotpLoginCounter', async () => true);
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => admin);
+  ctx.mock.method(StorageService.prototype, 'setConfigValue', async () => {});
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogs', async () => 0);
+  ctx.mock.method(StorageService.prototype, 'pruneAuditLogsToMax', async () => 0);
+
+  const code = '0123456789abcdef0123456789abcdef01234567';
+  const invite = { code, status: 'active', createdBy: admin.id, usedBy: null,
+    createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 3600_000).toISOString() };
+  ctx.mock.method(StorageService.prototype, 'listInvites', async () => [invite]);
+  let deletedCode = '';
+  ctx.mock.method(StorageService.prototype, 'deleteInvite', async (value: string) => { deletedCode = value; return true; });
+
+  const list = await handleAdminListInvites(new Request('https://vault.example.test/api/admin/invites'), env, admin);
+  assert.equal(list.status, 200);
+  const listed = (await list.json() as any).data[0];
+  assert.equal(listed.inviteLink, null);
+  assert.ok(!String(listed.code).includes(code.slice(0, 8)), 'list must not leak the invite code');
+  assert.match(String(listed.id), /^[0-9a-f]{64}$/);
+
+  const del = (body: Record<string, unknown>) => handleAdminDeleteInvite(
+    new Request(`https://vault.example.test/api/admin/invites/${listed.id}`, {
+      method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    }), env, admin, listed.id);
+  assert.equal((await del({ masterPasswordHash: 'hash' })).status, 400);
+  assert.equal(deletedCode, '');
+  assert.equal((await del({ masterPasswordHash: 'hash', recoveryCode: STEP_UP_RECOVERY })).status, 204);
+  assert.equal(deletedCode, code);
+
+  const saveSettings = (body: Record<string, unknown>) => handleAdminUpdateAuditLogSettings(
+    new Request('https://vault.example.test/api/admin/logs/settings', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    }), env, admin);
+  assert.equal((await saveSettings({ retentionDays: 7 })).status, 400);
+  assert.equal((await saveSettings({ retentionDays: 7, masterPasswordHash: 'hash' })).status, 400);
+  assert.equal((await saveSettings({ retentionDays: 7, masterPasswordHash: 'hash', recoveryCode: STEP_UP_RECOVERY })).status, 200);
+
+  const post = (handler: any, body: Record<string, unknown>) => handler(
+    new Request('https://vault.example.test/api/two-factor/x', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ masterPasswordHash: 'hash', ...body }),
+    }), env, admin.id);
+  // Yubico credential read/write/bootstrap: master password alone is refused.
+  assert.equal((await post(handleGetTwoFactorYubiKey, {})).status, 400);
+  assert.equal((await post(handleGetTwoFactorYubiKey, { recoveryCode: STEP_UP_RECOVERY })).status, 200);
+  assert.equal((await post(handlePutTwoFactorYubiKeyConfig, { yubicoClientId: '1', yubicoSecretKey: 's' })).status, 400);
+  assert.equal((await post(handlePutTwoFactorYubiKeyConfig,
+    { yubicoClientId: '1', yubicoSecretKey: 's', recoveryCode: STEP_UP_RECOVERY })).status, 200);
+  const bootstrapBlocked = await post(handleBootstrapTwoFactorYubiKeyConfig, { otp: 'invalid' });
+  assert.match(await bootstrapBlocked.text(), /step-up/);
+  const bootstrapPassed = await post(handleBootstrapTwoFactorYubiKeyConfig,
+    { otp: 'invalid', recoveryCode: STEP_UP_RECOVERY });
+  assert.match(await bootstrapPassed.text(), /Invalid YubiKey OTP/);
 });

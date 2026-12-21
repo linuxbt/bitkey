@@ -5,7 +5,6 @@ import { APP_VERSION } from '../../shared/app-version';
 import { validateKdfConfig } from '../../shared/kdf';
 import { readAccountSignatures } from '../../shared/account-signatures';
 import { BACKUP_SETTINGS_CONFIG_KEY, isBackupConfigKey } from './backup-config';
-import { exportPortableBackupSettingsEnvelope } from './backup-settings-crypto';
 import { encryptBackupV4Database, getActiveBackupPublicKey, ensureBackupSignerKey } from './backup-v4';
 import { signBackupDigest, buildAttachmentsDigestInput, BACKUP_SIGNATURE_SCHEME, BACKUP_SIGNATURE_ALG } from '../crypto/backup-signing';
 import { openAccountSecret } from './account-secret-crypto';
@@ -27,8 +26,8 @@ import {
 //   2FA devices, and one-time tokens) must never enter an instance backup.
 // - users.api_key is intentionally not exported.
 // - users.user_key_id is not exported; clients backfill it again after a restore.
-// - backup.settings.v1 is exported as portable-only; the current server runtime
-//   envelope must not leave the instance.
+// - backup.settings.v1 is never exported: provider credentials stay on this
+//   instance and are re-entered manually after a restore.
 type SqlRow = Record<string, string | number | null>;
 
 const BACKUP_FORMAT_VERSION = 4;
@@ -127,11 +126,8 @@ function sanitizeConfigRowsForExport(rows: SqlRow[]): SqlRow[] {
     const key = String(row.key || '').trim();
     if (!isBackupConfigKey(key)) continue;
 
-    if (key === BACKUP_SETTINGS_CONFIG_KEY) {
-      const portableOnly = exportPortableBackupSettingsEnvelope(typeof row.value === 'string' ? row.value : null);
-      if (portableOnly) sanitized.push({ ...row, value: portableOnly });
-      continue;
-    }
+    // Backup settings (provider credentials) never leave the instance.
+    if (key === BACKUP_SETTINGS_CONFIG_KEY) continue;
 
     sanitized.push({ ...row });
   }

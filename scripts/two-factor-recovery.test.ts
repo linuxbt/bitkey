@@ -33,7 +33,11 @@ for (const entry of ['account recovery', 'recovery-code login'] as const) {
       masterPasswordHash: 'stored-test-verifier', totpSecret: 'JBSWY3DPEHPK3PXP', totpRecoveryCode: recoveryCode,
     } as User;
     ctx.mock.method(StorageService.prototype, 'getUser', async () => user);
-    ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialsByUserId', async () => []);
+    ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialsByUserId',
+      async (_userId: string, purpose: string) => [{ id: `${purpose}-passkey` }]);
+    const deletedPasskeys: string[] = [];
+    ctx.mock.method(StorageService.prototype, 'deleteAccountPasskeyCredential',
+      async (_userId: string, id: string, purpose: string) => { deletedPasskeys.push(`${purpose}:${id}`); return true; });
     ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
     ctx.mock.method(StorageService.prototype, 'deleteRefreshTokensByUserId', async () => 0);
     ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
@@ -41,6 +45,8 @@ for (const entry of ['account recovery', 'recovery-code login'] as const) {
     ctx.mock.method(RateLimitService.prototype, 'checkLoginAttempt', async () => ({ allowed: true }));
     ctx.mock.method(RateLimitService.prototype, 'recordFailedLogin', async () => ({ locked: false }));
     ctx.mock.method(RateLimitService.prototype, 'clearLoginAttempts', async () => {});
+    ctx.mock.method(RateLimitService.prototype, 'reserveAccountLoginAttempt', async () => ({ allowed: true, delayMs: 0 }));
+    ctx.mock.method(RateLimitService.prototype, 'refundAccountLoginAttempt', async () => {});
     ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
     ctx.mock.method(AuthService.prototype, 'upgradePasswordVerifier', async () => {});
     ctx.mock.method(AuthService.prototype, 'generateAccessToken', async () => 'access-token');
@@ -70,6 +76,8 @@ for (const entry of ['account recovery', 'recovery-code login'] as const) {
     assert.notEqual(user.securityStamp, 'before-recovery');
     assert.equal(user.totpSecret, null);
     assert.equal(rememberDevice.mock.callCount(), 0);
+    // Recovery evicts login-purpose passkeys too, not just two-factor ones.
+    assert.deepEqual(deletedPasskeys.sort(), ['login:login-passkey', 'twoFactor:twoFactor-passkey']);
     if (login) assert.equal(Object.hasOwn(await response.json() as object, 'TwoFactorToken'), false);
   });
 }

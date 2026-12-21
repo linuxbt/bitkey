@@ -641,6 +641,7 @@ export async function changeMasterPassword(
     newPassword: string;
     currentIterations: number;
     profileKey: string;
+    stepUp?: TwoFactorStepUpProof;
   }
 ): Promise<void> {
   const current = await deriveLoginHash(args.email, args.currentPassword, args.currentIterations);
@@ -660,6 +661,7 @@ export async function changeMasterPassword(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       masterPasswordHash: current.hash,
+      ...(args.stepUp || {}),
       authenticationData: {
         kdf: {
           kdfType: current.kdfType,
@@ -685,9 +687,35 @@ export async function changeMasterPassword(
   if (!resp.ok) throw new Error('Change master password failed');
 }
 
+/**
+ * Step-up proof for two-factor management: when a second factor already
+ * exists, the server requires proof of it (current TOTP code or recovery
+ * code) on top of the master password. A 6-digit input is sent as the
+ * TOTP code, anything else as the recovery code.
+ */
+export interface TwoFactorStepUpProof {
+  currentTotpToken?: string;
+  recoveryCode?: string;
+}
+
+export function stepUpProofFromInput(value: string | undefined): TwoFactorStepUpProof {
+  const normalized = String(value || '').trim();
+  if (!normalized) return {};
+  return /^\d{6}$/.test(normalized)
+    ? { currentTotpToken: normalized }
+    : { recoveryCode: normalized };
+}
+
 export async function setTotp(
   authedFetch: AuthedFetch,
-  payload: { enabled: boolean; token?: string; secret?: string; masterPasswordHash?: string }
+  payload: {
+    enabled: boolean;
+    token?: string;
+    secret?: string;
+    masterPasswordHash?: string;
+    currentTotpToken?: string;
+    recoveryCode?: string;
+  }
 ): Promise<void> {
   const resp = await authedFetch('/api/accounts/totp', {
     method: 'PUT',
@@ -720,12 +748,13 @@ function normalizeYubiKeySettings(raw: any): YubiKeyOtpSettings {
 
 export async function getYubiKeyOtpSettings(
   authedFetch: AuthedFetch,
-  masterPasswordHash: string
+  masterPasswordHash: string,
+  stepUp: TwoFactorStepUpProof = {}
 ): Promise<YubiKeyOtpSettings> {
   const resp = await authedFetch('/api/two-factor/get-yubikey', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ masterPasswordHash }),
+    body: JSON.stringify({ masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) {
     const body = await parseJson<TokenError>(resp);
@@ -736,7 +765,7 @@ export async function getYubiKeyOtpSettings(
 
 export async function saveYubiKeyOtpSettings(
   authedFetch: AuthedFetch,
-  payload: { keys: string[]; nfc: boolean; masterPasswordHash: string }
+  payload: { keys: string[]; nfc: boolean; masterPasswordHash: string } & TwoFactorStepUpProof
 ): Promise<YubiKeyOtpSettings> {
   const resp = await authedFetch('/api/two-factor/yubikey', {
     method: 'PUT',
@@ -749,6 +778,8 @@ export async function saveYubiKeyOtpSettings(
       key5: payload.keys[4] || '',
       nfc: payload.nfc,
       masterPasswordHash: payload.masterPasswordHash,
+      currentTotpToken: payload.currentTotpToken,
+      recoveryCode: payload.recoveryCode,
     }),
   });
   if (!resp.ok) {
@@ -760,7 +791,7 @@ export async function saveYubiKeyOtpSettings(
 
 export async function saveYubiKeyOtpApiCredentials(
   authedFetch: AuthedFetch,
-  payload: { masterPasswordHash: string; yubicoClientId: string; yubicoSecretKey: string }
+  payload: { masterPasswordHash: string; yubicoClientId: string; yubicoSecretKey: string } & TwoFactorStepUpProof
 ): Promise<YubiKeyOtpSettings> {
   const resp = await authedFetch('/api/two-factor/yubikey/config', {
     method: 'PUT',
@@ -776,7 +807,7 @@ export async function saveYubiKeyOtpApiCredentials(
 
 export async function bootstrapYubiKeyOtpApiCredentials(
   authedFetch: AuthedFetch,
-  payload: { masterPasswordHash: string; otp: string }
+  payload: { masterPasswordHash: string; otp: string } & TwoFactorStepUpProof
 ): Promise<YubiKeyOtpSettings> {
   const resp = await authedFetch('/api/two-factor/yubikey/bootstrap', {
     method: 'POST',
@@ -792,12 +823,13 @@ export async function bootstrapYubiKeyOtpApiCredentials(
 
 export async function disableYubiKeyOtp(
   authedFetch: AuthedFetch,
-  masterPasswordHash: string
+  masterPasswordHash: string,
+  stepUp: TwoFactorStepUpProof = {}
 ): Promise<void> {
   const resp = await authedFetch('/api/two-factor/disable', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ type: 3, masterPasswordHash }),
+    body: JSON.stringify({ type: 3, masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) {
     const body = await parseJson<TokenError>(resp);
@@ -837,12 +869,13 @@ export async function getTwoFactorPasskeySettings(
 
 export async function getTwoFactorPasskeyChallenge(
   authedFetch: AuthedFetch,
-  masterPasswordHash: string
+  masterPasswordHash: string,
+  stepUp: TwoFactorStepUpProof = {}
 ): Promise<unknown> {
   const resp = await authedFetch('/api/two-factor/get-webauthn-challenge', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ masterPasswordHash }),
+    body: JSON.stringify({ masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) {
     const body = await parseJson<TokenError>(resp);
@@ -869,7 +902,7 @@ export async function saveTwoFactorPasskey(
 
 export async function deleteTwoFactorPasskey(
   authedFetch: AuthedFetch,
-  payload: { id: number; masterPasswordHash: string }
+  payload: { id: number; masterPasswordHash: string } & TwoFactorStepUpProof
 ): Promise<TwoFactorPasskeySettings> {
   const resp = await authedFetch('/api/two-factor/webauthn', {
     method: 'DELETE',
@@ -885,12 +918,13 @@ export async function deleteTwoFactorPasskey(
 
 export async function disableTwoFactorPasskeys(
   authedFetch: AuthedFetch,
-  masterPasswordHash: string
+  masterPasswordHash: string,
+  stepUp: TwoFactorStepUpProof = {}
 ): Promise<void> {
   const resp = await authedFetch('/api/two-factor/disable', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ type: 7, masterPasswordHash }),
+    body: JSON.stringify({ type: 7, masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) {
     const body = await parseJson<TokenError>(resp);
@@ -935,27 +969,28 @@ export async function listAccountPasskeys(authedFetch: AuthedFetch): Promise<Acc
 
 export async function getAccountPasskeyAttestationOptions(
   authedFetch: AuthedFetch,
-  masterPasswordHash: string
-): Promise<{ options: unknown; token: string; disableLegacyRsa: boolean }> {
+  masterPasswordHash: string,
+  stepUp: TwoFactorStepUpProof = {}
+): Promise<{ options: unknown; token: string }> {
   const resp = await authedFetch('/api/webauthn/attestation-options', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ masterPasswordHash }),
+    body: JSON.stringify({ masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) {
     const body = await parseJson<TokenError>(resp);
     throw new Error(translateServerError(body?.error_description || body?.error, t('txt_master_password_verify_failed')));
   }
-  const body = (await parseJson<{ options?: unknown; token?: string; disableLegacyRsa?: boolean }>(resp)) || {};
+  const body = (await parseJson<{ options?: unknown; token?: string }>(resp)) || {};
   if (!body.options || !body.token) throw new Error('Invalid passkey creation options');
-  return { options: body.options, token: body.token, disableLegacyRsa: body.disableLegacyRsa === true };
+  return { options: body.options, token: body.token };
 }
 
 export async function getAccountPasskeyUpdateAssertionOptions(
   authedFetch: AuthedFetch,
   masterPasswordHash: string,
   credentialId?: string
-): Promise<{ options: unknown; token: string; disableLegacyRsa: boolean }> {
+): Promise<{ options: unknown; token: string }> {
   const resp = await authedFetch('/api/webauthn/assertion-options', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -965,9 +1000,9 @@ export async function getAccountPasskeyUpdateAssertionOptions(
     const body = await parseJson<TokenError>(resp);
     throw new Error(translateServerError(body?.error_description || body?.error, t('txt_master_password_verify_failed')));
   }
-  const body = (await parseJson<{ options?: unknown; token?: string; disableLegacyRsa?: boolean }>(resp)) || {};
+  const body = (await parseJson<{ options?: unknown; token?: string }>(resp)) || {};
   if (!body.options || !body.token) throw new Error('Invalid passkey assertion options');
-  return { options: body.options, token: body.token, disableLegacyRsa: body.disableLegacyRsa === true };
+  return { options: body.options, token: body.token };
 }
 
 export async function saveAccountPasskey(
@@ -988,9 +1023,6 @@ export async function saveAccountPasskey(
       token: payload.token,
       deviceResponse: payload.deviceResponse,
       supportsPrf: payload.supportsPrf,
-      encryptedUserKey: payload.keySet?.encryptedUserKey,
-      encryptedPublicKey: payload.keySet?.encryptedPublicKey,
-      encryptedPrivateKey: payload.keySet?.encryptedPrivateKey,
       encryptedDirectUserKey: payload.keySet?.encryptedDirectUserKey,
       mlkemPublicKey: payload.keySet?.mlkemPublicKey,
       mlkemEncryptedPrivateKey: payload.keySet?.mlkemEncryptedPrivateKey,
@@ -1019,9 +1051,6 @@ export async function enableAccountPasskeyDirectUnlock(
     body: JSON.stringify({
       token: payload.token,
       deviceResponse: payload.deviceResponse,
-      encryptedUserKey: payload.keySet.encryptedUserKey,
-      encryptedPublicKey: payload.keySet.encryptedPublicKey,
-      encryptedPrivateKey: payload.keySet.encryptedPrivateKey,
       encryptedDirectUserKey: payload.keySet.encryptedDirectUserKey,
       mlkemPublicKey: payload.keySet.mlkemPublicKey,
       mlkemEncryptedPrivateKey: payload.keySet.mlkemEncryptedPrivateKey,
@@ -1037,12 +1066,13 @@ export async function enableAccountPasskeyDirectUnlock(
 export async function deleteAccountPasskey(
   authedFetch: AuthedFetch,
   id: string,
-  masterPasswordHash: string
+  masterPasswordHash: string,
+  stepUp: TwoFactorStepUpProof = {}
 ): Promise<void> {
   const resp = await authedFetch(`/api/webauthn/${encodeURIComponent(id)}/delete`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ masterPasswordHash }),
+    body: JSON.stringify({ masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) {
     const body = await parseJson<TokenError>(resp);
@@ -1082,12 +1112,13 @@ export async function getTwoFactorProviderStatus(authedFetch: AuthedFetch): Prom
 
 export async function getTotpRecoveryCode(
   authedFetch: AuthedFetch,
-  masterPasswordHash: string
+  masterPasswordHash: string,
+  stepUp: TwoFactorStepUpProof = {}
 ): Promise<string> {
   const resp = await authedFetch('/api/accounts/totp/recovery-code', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ masterPasswordHash }),
+    body: JSON.stringify({ masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) {
     const body = await parseJson<TokenError>(resp);
@@ -1199,11 +1230,11 @@ export async function deleteAllAuthorizedDevices(authedFetch: AuthedFetch, maste
   if (!resp.ok) throw new Error(t('txt_remove_all_devices_failed'));
 }
 
-export async function getApiKey(authedFetch: AuthedFetch, masterPasswordHash: string): Promise<string | null> {
+export async function getApiKey(authedFetch: AuthedFetch, masterPasswordHash: string, stepUp: TwoFactorStepUpProof = {}): Promise<string | null> {
   const resp = await authedFetch('/api/accounts/api-key', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ masterPasswordHash }),
+    body: JSON.stringify({ masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) {
     const body = await parseJson<TokenError>(resp);
@@ -1214,11 +1245,11 @@ export async function getApiKey(authedFetch: AuthedFetch, masterPasswordHash: st
   return String(body.apiKey || '');
 }
 
-export async function rotateApiKey(authedFetch: AuthedFetch, masterPasswordHash: string): Promise<string> {
+export async function rotateApiKey(authedFetch: AuthedFetch, masterPasswordHash: string, stepUp: TwoFactorStepUpProof = {}): Promise<string> {
   const resp = await authedFetch('/api/accounts/rotate-api-key', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ masterPasswordHash }),
+    body: JSON.stringify({ masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) {
     const body = await parseJson<TokenError>(resp);

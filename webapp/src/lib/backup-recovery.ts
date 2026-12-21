@@ -1,24 +1,27 @@
 /*
  * Backup V4 recovery-key operations that run entirely in the browser.
- * The ML-KEM private key (1024 by default, 768 for balanced deployments) is
- * generated locally, encrypted with the user's passphrase (Argon2id +
- * XAES-256-GCM) and only ever handed back to the caller as a recovery file.
+ * New keys are hybrid ML-KEM-1024 + P-384: both private legs are generated
+ * locally, bundled and encrypted with the user's passphrase (Argon2id +
+ * XAES-256-GCM, recovery file v2) and only ever handed back to the caller as
+ * a recovery file. Pure ML-KEM recovery files are rejected.
  * Nothing here touches the network.
  */
 import { argon2idAsync } from '@noble/hashes/argon2.js';
 import {
+  BACKUP_CLASSICAL,
+  BACKUP_HYBRID_FORMAT_VERSION,
   BACKUP_KEM_PARAMS,
   BACKUP_V4,
-  computeKeyId,
+  computeHybridKeyId,
   exportPublicKey,
-  generateKeyPair,
   getPublicKey,
+  HYBRID_PRIVATE_KEY_ENCODING,
   parseRecoveryFile,
   serializeRecoveryFile,
   type RecoveryFile,
 } from '../../../src/crypto/backup-v4/index';
+import { deriveEcdhPublicKey, generateHybridKeyPair } from '../../../src/utils/hybrid-kem';
 import { bytesToBase64Url, base64UrlToBytes } from '../../../src/crypto/backup-v4/base64';
-import { backupKemFromEnv, normalizeBackupKem } from '../../../src/crypto/backup-v4/suite';
 import { RECOVERY_PASSPHRASE_MIN_LENGTH, validateRecoveryPassphrase } from '../../../src/crypto/backup-v4/passphrase-policy';
 import { xaes256GcmEncrypt, xaes256GcmDecrypt } from './crypto';
 
@@ -44,7 +47,18 @@ function recoveryAad(header: RecoveryFile['header']): Uint8Array {
     header.kdf.salt,
     header.aead.name,
   ];
+  parts.push(header.classical ?? '', header.ecdhPublicKey ?? '');
   return new TextEncoder().encode(parts.join('\u0000'));
+}
+
+function bundlePrivateKeys(mlkemPrivateKey: Uint8Array, ecdhPrivateKey: Uint8Array): Uint8Array {
+  const out = new Uint8Array(4 + mlkemPrivateKey.length + 4 + ecdhPrivateKey.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, mlkemPrivateKey.length, false);
+  out.set(mlkemPrivateKey, 4);
+  view.setUint32(4 + mlkemPrivateKey.length, ecdhPrivateKey.length, false);
+  out.set(ecdhPrivateKey, 8 + mlkemPrivateKey.length);
+  return out;
 }
 
 async function deriveKek(passphrase: string, salt: Uint8Array): Promise<Uint8Array> {
@@ -68,26 +82,28 @@ function validatePassphrase(passphrase: string): void {
 }
 
 /**
- * Generate a new ML-KEM-768 recovery key pair in this browser and wrap the
- * private key into a passphrase-protected recovery file. The private key is
- * wiped before returning; only the encrypted file and public key are kept.
+ * Generate a new hybrid ML-KEM-1024 + P-384 recovery key pair in this
+ * browser and wrap both private legs into a passphrase-protected v2 recovery
+ * file. Private keys are wiped before returning; only the encrypted file and
+ * the hybrid public key export are kept.
  */
 export async function generateBackupRecoveryKey(passphrase: string): Promise<BackupRecoveryKeyMaterial> {
   validatePassphrase(passphrase);
-  const kem = backupKemFromEnv((globalThis as { env?: { BITKEY_PQ_SUITE?: string; BITKEY_PQ_KEM?: string } }).env);
-  const kemParams = BACKUP_KEM_PARAMS[kem];
-  const { publicKey, privateKey } = await generateKeyPair(kem);
+  const pair = await generateHybridKeyPair();
+  const bundle = bundlePrivateKeys(pair.mlkemSecretKey, pair.ecdhPrivateKey);
   try {
-    const keyId = await computeKeyId(publicKey);
+    const keyId = await computeHybridKeyId(pair.mlkemPublicKey, pair.ecdhPublicKey);
     const salt = crypto.getRandomValues(new Uint8Array(BACKUP_V4.localSaltBytes));
     const kek = await deriveKek(passphrase, salt);
     let recoveryFile: RecoveryFile;
     try {
       const header: RecoveryFile['header'] = {
         format: 'bitkey-recovery-private',
-        formatVersion: BACKUP_V4.formatVersion,
-        kem,
-        privateKeyEncoding: kemParams.privateKeyEncoding,
+        formatVersion: BACKUP_HYBRID_FORMAT_VERSION,
+        kem: 'ML-KEM-1024',
+        classical: BACKUP_CLASSICAL.alg,
+        ecdhPublicKey: bytesToBase64Url(pair.ecdhPublicKey),
+        privateKeyEncoding: HYBRID_PRIVATE_KEY_ENCODING,
         keyId,
         kdf: {
           name: BACKUP_V4.localKdf,
@@ -101,7 +117,7 @@ export async function generateBackupRecoveryKey(passphrase: string): Promise<Bac
       };
       const aad = recoveryAad(header);
       const nonce = crypto.getRandomValues(new Uint8Array(BACKUP_V4.xaesNonceBytes));
-      const ciphertext = await xaes256GcmEncrypt(kek, nonce, privateKey, aad);
+      const ciphertext = await xaes256GcmEncrypt(kek, nonce, bundle, aad);
       header.aead.nonce = bytesToBase64Url(nonce);
       recoveryFile = {
         header,
@@ -110,14 +126,19 @@ export async function generateBackupRecoveryKey(passphrase: string): Promise<Bac
     } finally {
       kek.fill(0);
     }
-    const exported = await exportPublicKey({ publicKey, kem });
+    const exported = await exportPublicKey({
+      publicKey: pair.mlkemPublicKey,
+      ecdhPublicKey: pair.ecdhPublicKey,
+    });
     return {
       recoveryFileJson: serializeRecoveryFile(recoveryFile),
       publicKeyJson: exported.json,
       keyId,
     };
   } finally {
-    privateKey.fill(0);
+    bundle.fill(0);
+    pair.mlkemSecretKey.fill(0);
+    pair.ecdhPrivateKey.fill(0);
   }
 }
 
@@ -132,11 +153,15 @@ export async function verifyBackupRecoveryFile(
   const parsed = parseRecoveryFile(recoveryFileJson);
   const { header, ciphertext } = parsed;
   if (header.format !== 'bitkey-recovery-private') throw new Error('Unsupported recovery file format');
-  if (header.formatVersion !== BACKUP_V4.formatVersion) throw new Error('Unsupported recovery file version');
-  const kem = normalizeBackupKem(header.kem);
-  if (!kem) throw new Error('Unsupported KEM in recovery file');
-  const kemParams = BACKUP_KEM_PARAMS[kem];
-  if (header.privateKeyEncoding !== kemParams.privateKeyEncoding) throw new Error('Unsupported private key encoding');
+  if (header.formatVersion !== BACKUP_HYBRID_FORMAT_VERSION) {
+    throw new Error('Unsupported recovery file version');
+  }
+  if (header.kem !== 'ML-KEM-1024') throw new Error('Unsupported KEM in recovery file');
+  const kemParams = BACKUP_KEM_PARAMS['ML-KEM-1024'];
+  if (header.privateKeyEncoding !== HYBRID_PRIVATE_KEY_ENCODING) {
+    throw new Error('Unsupported private key encoding');
+  }
+  if (header.classical !== BACKUP_CLASSICAL.alg) throw new Error('Unsupported classical leg in recovery file');
   if (header.kdf.name !== BACKUP_V4.localKdf || header.kdf.profile !== BACKUP_V4.localKdfProfile) {
     throw new Error('Unsupported KDF in recovery file');
   }
@@ -146,27 +171,48 @@ export async function verifyBackupRecoveryFile(
   const nonce = base64UrlToBytes(header.aead.nonce);
   if (nonce.length !== BACKUP_V4.xaesNonceBytes) throw new Error('Invalid AEAD nonce length');
   const ciphertextBytes = base64UrlToBytes(ciphertext);
-  if (ciphertextBytes.length < kemParams.privateKeyBytes + BACKUP_V4.xaesTagBytes) {
-    throw new Error('Recovery file ciphertext too short');
+  const plaintextBytes = 8 + kemParams.privateKeyBytes + BACKUP_CLASSICAL.privateKeyBytes;
+  if (ciphertextBytes.length !== plaintextBytes + BACKUP_V4.xaesTagBytes) {
+    throw new Error('Recovery file ciphertext has invalid length');
   }
 
   const kek = await deriveKek(passphrase, salt);
-  let privateKey: Uint8Array;
+  let plaintext: Uint8Array;
   try {
-    privateKey = await xaes256GcmDecrypt(kek, nonce, ciphertextBytes, recoveryAad(header));
+    plaintext = await xaes256GcmDecrypt(kek, nonce, ciphertextBytes, recoveryAad(header));
   } catch {
     throw new Error('Recovery file authentication failed: wrong passphrase or corrupted file');
   } finally {
     kek.fill(0);
   }
   try {
-    if (privateKey.length !== kemParams.privateKeyBytes) throw new Error('Invalid private key length');
-    const publicKey = await getPublicKey(kem, privateKey);
-    const keyId = await computeKeyId(publicKey);
-    if (keyId !== header.keyId) throw new Error('Recovery file key ID mismatch');
-    const exported = await exportPublicKey({ publicKey, kem });
-    return { keyId, publicKeyJson: exported.json };
+    const view = new DataView(plaintext.buffer, plaintext.byteOffset, plaintext.byteLength);
+    const mlkemLength = view.getUint32(0, false);
+    const ecdhLength = view.getUint32(4 + mlkemLength, false);
+    if (mlkemLength !== kemParams.privateKeyBytes ||
+        ecdhLength !== BACKUP_CLASSICAL.privateKeyBytes ||
+        plaintext.length !== 8 + mlkemLength + ecdhLength) {
+      throw new Error('Recovery file private key bundle is malformed');
+    }
+    const mlkemPrivateKey = plaintext.slice(4, 4 + mlkemLength);
+    const ecdhPrivateKey = plaintext.slice(8 + mlkemLength);
+    try {
+      const publicKey = await getPublicKey('ML-KEM-1024', mlkemPrivateKey);
+      const ecdhPublicKey = await deriveEcdhPublicKey(ecdhPrivateKey);
+      const headerEcdhPublicKey = header.ecdhPublicKey ? base64UrlToBytes(header.ecdhPublicKey) : new Uint8Array(0);
+      if (headerEcdhPublicKey.length !== BACKUP_CLASSICAL.publicKeyBytes ||
+          !headerEcdhPublicKey.every((byte, i) => byte === ecdhPublicKey[i])) {
+        throw new Error('Recovery file classical public key mismatch');
+      }
+      const keyId = await computeHybridKeyId(publicKey, ecdhPublicKey);
+      if (keyId !== header.keyId) throw new Error('Recovery file key ID mismatch');
+      const exported = await exportPublicKey({ publicKey, ecdhPublicKey });
+      return { keyId, publicKeyJson: exported.json };
+    } finally {
+      mlkemPrivateKey.fill(0);
+      ecdhPrivateKey.fill(0);
+    }
   } finally {
-    privateKey.fill(0);
+    plaintext.fill(0);
   }
 }

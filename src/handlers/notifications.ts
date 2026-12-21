@@ -1,6 +1,4 @@
 import { AuthService } from '../services/auth';
-import { StorageService } from '../services/storage';
-import { isAuthRequestExpired } from '../services/storage-auth-request-repo';
 import type { Env, JWTPayload } from '../types';
 import { errorResponse, jsonResponse } from '../utils/response';
 import { generateUUID } from '../utils/uuid';
@@ -134,23 +132,3 @@ export async function handleNotificationsHub(request: Request, env: Env): Promis
   return stub.fetch(new Request(forwardedUrl.toString(), request));
 }
 
-export async function handleAnonymousNotificationsHub(request: Request, env: Env): Promise<Response> {
-  const url = new URL(request.url);
-  const authRequestId = String(url.searchParams.get('Token') || url.searchParams.get('token') || '').trim();
-  if (!authRequestId) return errorResponse('Token is required', 400);
-  if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
-    return errorResponse('Expected websocket', 426);
-  }
-
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const authRequest = await storage.getAuthRequestById(authRequestId);
-  if (!authRequest || isAuthRequestExpired(authRequest)) {
-    return errorResponse('Not found', 404);
-  }
-
-  const id = env.NOTIFICATIONS_HUB.idFromName(authRequestId);
-  const stub = env.NOTIFICATIONS_HUB.get(id);
-  const forwardedUrl = buildForwardedHubUrl(request);
-  forwardedUrl.searchParams.set('nw_auth_request_id', authRequestId);
-  return stub.fetch(new Request(forwardedUrl.toString(), request));
-}

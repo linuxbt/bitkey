@@ -376,8 +376,6 @@ const it: Record<string, string> = {
   "txt_backup_error_settings_load_failed": "Impossibile caricare le impostazioni di backup.",
   "txt_backup_error_settings_need_reactivation": "Le impostazioni di backup richiedono la riattivazione da parte dell'amministratore dopo il ripristino.",
   "txt_backup_error_settings_payload_invalid": "La richiesta delle impostazioni di backup non è valida.",
-  "txt_backup_error_settings_repair_payload_invalid": "La richiesta di riparazione delle impostazioni di backup non è valida.",
-  "txt_backup_error_settings_repair_state_load_failed": "Impossibile caricare lo stato di riparazione delle impostazioni di backup.",
   "txt_backup_error_start_time_format": "L'orario di inizio del backup deve essere nel formato HH:mm.",
   "txt_backup_error_timezone_invalid": "Il fuso orario del backup non è valido.",
   "txt_backup_error_webdav_delete_failed_status": "Eliminazione WebDAV fallita: HTTP {status}.",

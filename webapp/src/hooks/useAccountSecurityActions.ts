@@ -28,6 +28,7 @@ import {
   saveYubiKeyOtpApiCredentials,
   saveYubiKeyOtpSettings,
   setTotp,
+  stepUpProofFromInput,
   trustAuthorizedDevicePermanently,
   updateAuthorizedDeviceName,
   updateProfile,
@@ -54,6 +55,7 @@ interface UseAccountSecurityActionsOptions {
   session: SessionState | null;
   defaultKdfIterations: number;
   disableTotpPassword: string;
+  disableTotpStepUpCode: string;
   clearDisableTotpDialog: () => void;
   onLogoutNow: () => void;
   onNotify: Notify;
@@ -70,6 +72,7 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
     session,
     defaultKdfIterations,
     disableTotpPassword,
+    disableTotpStepUpCode,
     clearDisableTotpDialog,
     onLogoutNow,
     onNotify,
@@ -103,7 +106,7 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
       }
 
       return ({
-      async changePassword(currentPassword: string, nextPassword: string, nextPassword2: string) {
+      async changePassword(currentPassword: string, nextPassword: string, nextPassword2: string, stepUpCode?: string) {
         if (!profile) return;
         if (!currentPassword || !nextPassword) {
           onNotify('error', t('txt_current_new_password_is_required'));
@@ -137,6 +140,7 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
                   newPassword: nextPassword,
                   currentIterations: defaultKdfIterations,
                   profileKey: profile.key,
+                  stepUp: stepUpProofFromInput(stepUpCode),
                 });
                 onNotify('success', t('txt_master_password_changed_signing_out_everywhere'));
                 onLogoutNow();
@@ -164,7 +168,7 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
         }
       },
 
-      async enableTotp(secret: string, token: string, masterPassword: string) {
+      async enableTotp(secret: string, token: string, masterPassword: string, stepUpCode?: string) {
         if (!profile) {
           const error = new Error(t('txt_profile_unavailable'));
           onNotify('error', error.message);
@@ -183,6 +187,7 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
         try {
           const derived = await deriveLoginHash(profile.email, masterPassword, defaultKdfIterations);
           await setTotp(authedFetch, {
+            ...stepUpProofFromInput(stepUpCode),
             enabled: true,
             secret: secret.trim(),
             token: token.trim(),
@@ -204,7 +209,7 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
         }
         try {
           const derived = await deriveLoginHash(profile.email, disableTotpPassword, defaultKdfIterations);
-          await setTotp(authedFetch, { enabled: false, masterPasswordHash: derived.hash });
+          await setTotp(authedFetch, { enabled: false, masterPasswordHash: derived.hash, ...stepUpProofFromInput(disableTotpStepUpCode) });
           clearDisableTotpDialog();
           onNotify('success', t('txt_totp_disabled'));
           onLogoutNow();
@@ -213,26 +218,26 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
         }
       },
 
-      async getYubiKeySettings(masterPassword: string): Promise<YubiKeyOtpSettings> {
+      async getYubiKeySettings(masterPassword: string, stepUpCode?: string): Promise<YubiKeyOtpSettings> {
         if (!profile) throw new Error(t('txt_profile_unavailable'));
         const normalized = String(masterPassword || '');
         if (!normalized) throw new Error(t('txt_master_password_is_required'));
         const derived = await deriveLoginHash(profile.email, normalized, defaultKdfIterations);
-        return getYubiKeyOtpSettings(authedFetch, derived.hash);
+        return getYubiKeyOtpSettings(authedFetch, derived.hash, stepUpProofFromInput(stepUpCode));
       },
 
-      async saveYubiKeySettings(keys: string[], nfc: boolean, masterPassword: string): Promise<YubiKeyOtpSettings> {
+      async saveYubiKeySettings(keys: string[], nfc: boolean, masterPassword: string, stepUpCode?: string): Promise<YubiKeyOtpSettings> {
         if (!profile) throw new Error(t('txt_profile_unavailable'));
         const normalized = String(masterPassword || '');
         if (!normalized) throw new Error(t('txt_master_password_is_required'));
         const derived = await deriveLoginHash(profile.email, normalized, defaultKdfIterations);
-        const settings = await saveYubiKeyOtpSettings(authedFetch, { keys, nfc, masterPasswordHash: derived.hash });
+        const settings = await saveYubiKeyOtpSettings(authedFetch, { keys, nfc, masterPasswordHash: derived.hash, ...stepUpProofFromInput(stepUpCode) });
         onNotify('success', t('txt_yubikeys_updated'));
         onLogoutNow();
         return settings;
       },
 
-      async saveYubiKeyApiCredentials(clientId: string, secretKey: string, masterPassword: string): Promise<YubiKeyOtpSettings> {
+      async saveYubiKeyApiCredentials(clientId: string, secretKey: string, masterPassword: string, stepUpCode?: string): Promise<YubiKeyOtpSettings> {
         if (!profile) throw new Error(t('txt_profile_unavailable'));
         const normalized = String(masterPassword || '');
         if (!normalized) throw new Error(t('txt_master_password_is_required'));
@@ -241,13 +246,14 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
           masterPasswordHash: derived.hash,
           yubicoClientId: clientId,
           yubicoSecretKey: secretKey,
+          ...stepUpProofFromInput(stepUpCode),
         });
         await refetchTwoFactorStatus();
         onNotify('success', t('txt_yubikey_config_updated'));
         return settings;
       },
 
-      async bootstrapYubiKeyApiCredentials(otp: string, masterPassword: string): Promise<YubiKeyOtpSettings> {
+      async bootstrapYubiKeyApiCredentials(otp: string, masterPassword: string, stepUpCode?: string): Promise<YubiKeyOtpSettings> {
         if (!profile) throw new Error(t('txt_profile_unavailable'));
         const normalized = String(masterPassword || '');
         if (!normalized) throw new Error(t('txt_master_password_is_required'));
@@ -255,18 +261,19 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
         const settings = await bootstrapYubiKeyOtpApiCredentials(authedFetch, {
           masterPasswordHash: derived.hash,
           otp,
+          ...stepUpProofFromInput(stepUpCode),
         });
         await refetchTwoFactorStatus();
         onNotify('success', t('txt_yubikey_config_updated'));
         return settings;
       },
 
-      async disableYubiKey(masterPassword: string): Promise<void> {
+      async disableYubiKey(masterPassword: string, stepUpCode?: string): Promise<void> {
         if (!profile) throw new Error(t('txt_profile_unavailable'));
         const normalized = String(masterPassword || '');
         if (!normalized) throw new Error(t('txt_master_password_is_required'));
         const derived = await deriveLoginHash(profile.email, normalized, defaultKdfIterations);
-        await disableYubiKeyOtp(authedFetch, derived.hash);
+        await disableYubiKeyOtp(authedFetch, derived.hash, stepUpProofFromInput(stepUpCode));
         onNotify('success', t('txt_yubikey_disabled'));
         onLogoutNow();
       },
@@ -279,13 +286,13 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
         return getTwoFactorPasskeySettingsApi(authedFetch, derived.hash);
       },
 
-      async createTwoFactorPasskey(name: string, masterPassword: string): Promise<TwoFactorPasskeySettings> {
+      async createTwoFactorPasskey(name: string, masterPassword: string, stepUpCode?: string): Promise<TwoFactorPasskeySettings> {
         if (!profile) throw new Error(t('txt_profile_unavailable'));
         const normalized = String(masterPassword || '');
         if (!normalized) throw new Error(t('txt_master_password_is_required'));
         const normalizedName = String(name || '').trim() || t('txt_passkey');
         const derived = await deriveLoginHash(profile.email, normalized, defaultKdfIterations);
-        const challenge = await getTwoFactorPasskeyChallenge(authedFetch, derived.hash);
+        const challenge = await getTwoFactorPasskeyChallenge(authedFetch, derived.hash, stepUpProofFromInput(stepUpCode));
         const deviceResponse = await createTwoFactorPasskeyCredential(challenge);
         const settings = await saveTwoFactorPasskey(authedFetch, {
           name: normalizedName,
@@ -297,53 +304,53 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
         return settings;
       },
 
-      async deleteTwoFactorPasskey(id: number, masterPassword: string): Promise<TwoFactorPasskeySettings> {
+      async deleteTwoFactorPasskey(id: number, masterPassword: string, stepUpCode?: string): Promise<TwoFactorPasskeySettings> {
         if (!profile) throw new Error(t('txt_profile_unavailable'));
         const normalized = String(masterPassword || '');
         if (!normalized) throw new Error(t('txt_master_password_is_required'));
         const derived = await deriveLoginHash(profile.email, normalized, defaultKdfIterations);
-        const settings = await deleteTwoFactorPasskeyApi(authedFetch, { id, masterPasswordHash: derived.hash });
+        const settings = await deleteTwoFactorPasskeyApi(authedFetch, { id, masterPasswordHash: derived.hash, ...stepUpProofFromInput(stepUpCode) });
         onNotify('success', t('txt_two_step_passkey_removed'));
         onLogoutNow();
         return settings;
       },
 
-      async disableTwoFactorPasskeys(masterPassword: string): Promise<void> {
+      async disableTwoFactorPasskeys(masterPassword: string, stepUpCode?: string): Promise<void> {
         if (!profile) throw new Error(t('txt_profile_unavailable'));
         const normalized = String(masterPassword || '');
         if (!normalized) throw new Error(t('txt_master_password_is_required'));
         const derived = await deriveLoginHash(profile.email, normalized, defaultKdfIterations);
-        await disableTwoFactorPasskeysApi(authedFetch, derived.hash);
+        await disableTwoFactorPasskeysApi(authedFetch, derived.hash, stepUpProofFromInput(stepUpCode));
         onNotify('success', t('txt_two_step_passkeys_disabled'));
         onLogoutNow();
       },
 
-      async getRecoveryCode(masterPassword: string): Promise<string> {
+      async getRecoveryCode(masterPassword: string, stepUpCode?: string): Promise<string> {
         if (!profile) throw new Error(t('txt_profile_unavailable'));
         const normalized = String(masterPassword || '');
         if (!normalized) throw new Error(t('txt_master_password_is_required'));
         const derived = await deriveLoginHash(profile.email, normalized, defaultKdfIterations);
-        const code = await getTotpRecoveryCode(authedFetch, derived.hash);
+        const code = await getTotpRecoveryCode(authedFetch, derived.hash, stepUpProofFromInput(stepUpCode));
         if (!code) throw new Error(t('txt_recovery_code_is_empty'));
         return code;
       },
 
-      async getApiKey(masterPassword: string): Promise<string | null> {
+      async getApiKey(masterPassword: string, stepUpCode?: string): Promise<string | null> {
         if (!profile) throw new Error(t('txt_profile_unavailable'));
         const normalized = String(masterPassword || '');
         if (!normalized) throw new Error(t('txt_master_password_is_required'));
         const derived = await deriveLoginHash(profile.email, normalized, defaultKdfIterations);
-        const key = await getApiKey(authedFetch, derived.hash);
+        const key = await getApiKey(authedFetch, derived.hash, stepUpProofFromInput(stepUpCode));
         if (key === '') throw new Error(t('txt_api_key_is_empty'));
         return key;
       },
 
-      async rotateApiKey(masterPassword: string): Promise<string> {
+      async rotateApiKey(masterPassword: string, stepUpCode?: string): Promise<string> {
         if (!profile) throw new Error(t('txt_profile_unavailable'));
         const normalized = String(masterPassword || '');
         if (!normalized) throw new Error(t('txt_master_password_is_required'));
         const derived = await deriveLoginHash(profile.email, normalized, defaultKdfIterations);
-        const key = await rotateApiKey(authedFetch, derived.hash);
+        const key = await rotateApiKey(authedFetch, derived.hash, stepUpProofFromInput(stepUpCode));
         if (!key) throw new Error(t('txt_api_key_is_empty'));
         return key;
       },
@@ -352,13 +359,13 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
         return listAccountPasskeys(authedFetch);
       },
 
-      async createAccountPasskey(name: string, masterPassword: string, directUnlock: boolean): Promise<AccountPasskeyCredential | null> {
+      async createAccountPasskey(name: string, masterPassword: string, directUnlock: boolean, stepUpCode?: string): Promise<AccountPasskeyCredential | null> {
         if (!profile) throw new Error(t('txt_profile_unavailable'));
         const normalizedPassword = String(masterPassword || '');
         if (!normalizedPassword) throw new Error(t('txt_master_password_is_required'));
         const normalizedName = String(name || '').trim() || t('txt_account_passkey');
         const derived = await deriveLoginHash(profile.email, normalizedPassword, defaultKdfIterations);
-        const options = await getAccountPasskeyAttestationOptions(authedFetch, derived.hash);
+        const options = await getAccountPasskeyAttestationOptions(authedFetch, derived.hash, stepUpProofFromInput(stepUpCode));
         const pending = await createAccountPasskeyCredential(options, directUnlock);
         let keySet = null;
         let savedWithoutDirectUnlock = false;
@@ -376,7 +383,7 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
               keySet = await buildAccountPasskeyPrfKeySet(pending, {
                 symEncKey: session.symEncKey,
                 symMacKey: session.symMacKey,
-              }, options.disableLegacyRsa);
+              });
             } catch (error) {
               if (!(error instanceof AccountPasskeyPrfUnavailableError)) throw error;
               const shouldSaveLoginOnly = await confirmSaveLoginOnlyAccountPasskey();
@@ -412,7 +419,7 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
         const keySet = await buildAccountPasskeyPrfKeySetFromPrfKey(assertion.prfKey, {
           symEncKey: session.symEncKey,
           symMacKey: session.symMacKey,
-        }, options.disableLegacyRsa);
+        });
         await enableAccountPasskeyDirectUnlockApi(authedFetch, {
           token: assertion.token,
           deviceResponse: assertion.deviceResponse,
@@ -421,12 +428,12 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
         onNotify('success', t('txt_account_passkey_direct_unlock_enabled'));
       },
 
-      async deleteAccountPasskey(id: string, masterPassword: string): Promise<void> {
+      async deleteAccountPasskey(id: string, masterPassword: string, stepUpCode?: string): Promise<void> {
         if (!profile) throw new Error(t('txt_profile_unavailable'));
         const normalizedPassword = String(masterPassword || '');
         if (!normalizedPassword) throw new Error(t('txt_master_password_is_required'));
         const derived = await deriveLoginHash(profile.email, normalizedPassword, defaultKdfIterations);
-        await deleteAccountPasskeyApi(authedFetch, id, derived.hash);
+        await deleteAccountPasskeyApi(authedFetch, id, derived.hash, stepUpProofFromInput(stepUpCode));
         onNotify('success', t('txt_account_passkey_deleted'));
       },
 
@@ -606,6 +613,7 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
       clearDisableTotpDialog,
       defaultKdfIterations,
       disableTotpPassword,
+      disableTotpStepUpCode,
       onLogoutNow,
       onNotify,
       onProfileUpdated,

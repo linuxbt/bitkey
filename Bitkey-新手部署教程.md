@@ -202,11 +202,11 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
 
 **如果优先考虑隐私，建议选择 `Secret`**。保存后，Cloudflare 控制台会隐藏白名单原文。Bitkey 中有权查看备份设置的管理员仍能看到已配置的备份地址。
 
-**可选的 RSA 兼容开关**
+**没有 RSA 兼容开关**
 
-默认无需增加变量。新版网页在为支持 PRF 的 Passkey 开启直接解锁时会同时生成 XAES 和 RSA 两份密钥封装，便于兼容官方客户端。只需要主密码登录、网页直接解锁和离线解锁的用户，可先确认主密码及两步验证可用，再在 Worker 的 **Settings → Variables and Secrets** 添加文本变量 `DISABLE_LEGACY_RSA_KEY_EXCHANGE`，值为 `1`，保存并部署。
+无需增加任何兼容变量。新版网页在为支持 PRF 的 Passkey 开启直接解锁时会生成 PRF/XAES 直接封装 + ML-KEM-1024+P-384 混合封装。基于 RSA 的跨设备登录审批与旧 RSA Passkey 解锁副本已直接删除，没有开关可以恢复。
 
-开启后，跨设备登录审批停用，服务端停止接收和下发旧 RSA Passkey 解锁字段。新版网页新建或重新启用的直接解锁只写入 PRF/XAES 封装。开关本身不会删除已有封装或改写历史备份。账户密钥和便携式备份设置恢复仍使用 RSA。要恢复兼容模式，将值改为 `0` 并部署。切回兼容模式不会给仅有 XAES 封装的凭据自动补建 RSA 字段。
+服务端拒绝旧 RSA Passkey 解锁字段且不再下发。已有封装与历史备份不会被改写。备份不再打包备份服务商凭据，恢复后需手动重填一次。剩余的 RSA 材料只有 Bitwarden 协议的账户密钥对字段。
 
 #### 自行设置一次性 `ADMIN_SETUP_KEY`
 
@@ -396,7 +396,7 @@ https://vault.example.com
 
 不要填 GitHub 仓库地址、Cloudflare 控制台地址，也不要自行追加 /login、/vault 或 /api。一般只设置 Server URL，其他高级接口地址留给客户端根据根地址生成。
 
-若启用了 `DISABLE_LEGACY_RSA_KEY_EXCHANGE=1`，跨设备登录审批会被禁用。仅有旧 RSA 解锁材料的 Passkey 暂时不能直解锁；请先用主密码登录，再从新版 Bitkey 网页的账户设置重新启用 Passkey 直解锁。
+跨设备登录审批已删除。仅有旧 RSA 解锁材料的 Passkey 暂时不能直解锁；请先用主密码登录，再从新版 Bitkey 网页的账户设置重新启用 Passkey 直解锁。
 
 Bitwarden 官方云上的账户与自建 Bitkey 的账户分别保存。两边即使填写相同邮箱，也不是同一个保险库。
 

@@ -376,8 +376,6 @@ const fr: Record<string, string> = {
   "txt_backup_error_settings_load_failed": "Les paramètres de sauvegarde n'ont pas pu être chargés.",
   "txt_backup_error_settings_need_reactivation": "Les paramètres de sauvegarde nécessitent une réactivation de l'administrateur après la restauration.",
   "txt_backup_error_settings_payload_invalid": "La demande des paramètres de sauvegarde est invalide.",
-  "txt_backup_error_settings_repair_payload_invalid": "La demande de réparation des paramètres de sauvegarde est invalide.",
-  "txt_backup_error_settings_repair_state_load_failed": "L'état de réparation des paramètres de sauvegarde n'a pas pu être chargé.",
   "txt_backup_error_start_time_format": "L'heure de début de la sauvegarde doit être au format HH:mm.",
   "txt_backup_error_timezone_invalid": "Le fuseau horaire de la sauvegarde est invalide.",
   "txt_backup_error_webdav_delete_failed_status": "La suppression WebDAV a échoué : HTTP {status}.",

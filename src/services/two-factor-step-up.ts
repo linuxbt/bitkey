@@ -1,0 +1,99 @@
+import type { Env, User } from '../types';
+import type { StorageService } from './storage';
+import { RateLimitService } from './ratelimit';
+import { findMatchingTotpCounter, isTotpEnabled } from '../utils/totp';
+import { recoveryCodeEquals } from '../utils/recovery-code';
+import { isYubiKeyEnabled } from '../utils/yubico-otp';
+
+// Step-up for factor management: when a second factor already exists, the
+// master password alone must not be enough to add/replace/delete a factor,
+// disable one, or reveal the recovery code (a leaked master password +
+// session could otherwise plant an attacker factor or strip 2FA). Require
+// proof of the existing factor: a current TOTP code when TOTP is enrolled,
+// otherwise the recovery code (YubiKey-only and passkey-only 2FA have no
+// code to present in these request bodies). With no existing factor
+// (first-time enable) there is nothing to step up from, so master-password
+// verification stands alone. An account login passkey is not a second
+// factor and does not trigger step-up on its own.
+//
+// Proof attempts reserve a slot in the cross-IP per-account budget (the same
+// mechanism as failed logins, under a step-up-specific key) so the 6-digit
+// code cannot be guessed online by rotating source IPs: progressive delay
+// first, then an hourly cap. The budget check/record is best-effort — the
+// proof itself is the primary control and stays enforced even if the
+// limiter store errors.
+
+function readBodyString(body: Record<string, unknown>, names: string[]): string {
+  for (const name of names) {
+    const value = body[name];
+    if (typeof value === 'string') return value;
+  }
+  return '';
+}
+
+async function stepUpBudgetKey(userId: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(userId));
+  const hex = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `account:stepup:${hex}`;
+}
+
+export async function verifyExistingTwoFactorStepUp(
+  env: Env,
+  storage: StorageService,
+  user: User,
+  body: Record<string, unknown>
+): Promise<boolean> {
+  const totpEnabled = isTotpEnabled(user.totpSecret);
+  const yubiKeyEnabled = isYubiKeyEnabled(user);
+  const passkeyCount = totpEnabled || yubiKeyEnabled
+    ? 0
+    : await storage.countAccountPasskeyCredentialsByUserId(user.id, 'twoFactor');
+  if (!totpEnabled && !yubiKeyEnabled && passkeyCount === 0) {
+    return true;
+  }
+
+  const rateLimit = new RateLimitService(env.DB);
+  const budgetKey = await stepUpBudgetKey(user.id);
+  let reserved = false;
+  try {
+    // Reserve before proof verification so concurrent guesses cannot
+    // burst past the hourly cap before failures are recorded.
+    const budget = await rateLimit.reserveAccountLoginAttempt(budgetKey);
+    if (!budget.allowed) return false;
+    reserved = true;
+    if (budget.delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, budget.delayMs));
+    }
+  } catch {
+    // Limiter unavailable: fall through to proof verification.
+  }
+
+  let verified = false;
+  if (totpEnabled) {
+    const code = readBodyString(body, [
+      'currentTotpToken', 'CurrentTotpToken',
+      'twoFactorToken', 'TwoFactorToken',
+      'totpToken', 'TotpToken',
+    ]).trim();
+    if (code) {
+      const matchedCounter = await findMatchingTotpCounter(user.totpSecret || '', code);
+      verified = matchedCounter != null
+        && await storage.consumeTotpLoginCounter(user.id, matchedCounter);
+    }
+  }
+  if (!verified) {
+    const recoveryCode = readBodyString(body, ['recoveryCode', 'RecoveryCode']);
+    verified = !!recoveryCode.trim() && recoveryCodeEquals(recoveryCode, user.totpRecoveryCode);
+  }
+
+  try {
+    // Success refunds this attempt's reservation; failure keeps it
+    // counted against the hourly cap.
+    if (verified && reserved) {
+      await rateLimit.refundAccountLoginAttempt(budgetKey);
+    }
+  } catch {
+    // Limiter unavailable: the proof result above still stands.
+  }
+  return verified;
+}

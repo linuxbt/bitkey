@@ -376,8 +376,6 @@ const sv: Record<string, string> = {
   "txt_backup_error_settings_load_failed": "Säkerhetskopieringsinställningarna kunde inte laddas.",
   "txt_backup_error_settings_need_reactivation": "Säkerhetskopieringsinställningarna kräver administratörsaktivering efter återställning.",
   "txt_backup_error_settings_payload_invalid": "Begäran för säkerhetskopieringsinställningar är ogiltig.",
-  "txt_backup_error_settings_repair_payload_invalid": "Begäran om att reparera säkerhetskopieringsinställningar är ogiltig.",
-  "txt_backup_error_settings_repair_state_load_failed": "Tillståndet för att reparera säkerhetskopieringsinställningar kunde inte laddas.",
   "txt_backup_error_start_time_format": "Säkerhetskopieringens starttid måste vara i formatet TT:mm.",
   "txt_backup_error_timezone_invalid": "Säkerhetskopieringens tidszon är ogiltig.",
   "txt_backup_error_webdav_delete_failed_status": "WebDAV-borttagning misslyckades: HTTP {status}.",

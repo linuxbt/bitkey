@@ -19,26 +19,26 @@ interface SettingsPageProps {
   sessionTimeoutAction: 'lock' | 'logout';
   onThemePreferenceChange: (preference: ThemePreference) => void;
   onVerifyMasterPassword: (email: string, password: string) => Promise<void>;
-  onChangePassword: (currentPassword: string, nextPassword: string, nextPassword2: string) => Promise<void>;
+  onChangePassword: (currentPassword: string, nextPassword: string, nextPassword2: string, stepUpCode?: string) => Promise<void>;
   onSavePasswordHint: (masterPasswordHint: string) => Promise<void>;
-  onEnableTotp: (secret: string, token: string, masterPassword: string) => Promise<void>;
+  onEnableTotp: (secret: string, token: string, masterPassword: string, stepUpCode?: string) => Promise<void>;
   onOpenDisableTotp: () => void;
-  onGetYubiKeySettings: (masterPassword: string) => Promise<YubiKeyOtpSettings>;
-  onSaveYubiKeySettings: (keys: string[], nfc: boolean, masterPassword: string) => Promise<YubiKeyOtpSettings>;
-  onSaveYubiKeyApiCredentials: (clientId: string, secretKey: string, masterPassword: string) => Promise<YubiKeyOtpSettings>;
-  onBootstrapYubiKeyApiCredentials: (otp: string, masterPassword: string) => Promise<YubiKeyOtpSettings>;
-  onDisableYubiKey: (masterPassword: string) => Promise<void>;
+  onGetYubiKeySettings: (masterPassword: string, stepUpCode?: string) => Promise<YubiKeyOtpSettings>;
+  onSaveYubiKeySettings: (keys: string[], nfc: boolean, masterPassword: string, stepUpCode?: string) => Promise<YubiKeyOtpSettings>;
+  onSaveYubiKeyApiCredentials: (clientId: string, secretKey: string, masterPassword: string, stepUpCode?: string) => Promise<YubiKeyOtpSettings>;
+  onBootstrapYubiKeyApiCredentials: (otp: string, masterPassword: string, stepUpCode?: string) => Promise<YubiKeyOtpSettings>;
+  onDisableYubiKey: (masterPassword: string, stepUpCode?: string) => Promise<void>;
   onGetTwoFactorPasskeySettings: (masterPassword: string) => Promise<TwoFactorPasskeySettings>;
-  onCreateTwoFactorPasskey: (name: string, masterPassword: string) => Promise<TwoFactorPasskeySettings>;
-  onDeleteTwoFactorPasskey: (id: number, masterPassword: string) => Promise<TwoFactorPasskeySettings>;
-  onDisableTwoFactorPasskeys: (masterPassword: string) => Promise<void>;
-  onGetRecoveryCode: (masterPassword: string) => Promise<string>;
-  onGetApiKey: (masterPassword: string) => Promise<string | null>;
-  onRotateApiKey: (masterPassword: string) => Promise<string>;
+  onCreateTwoFactorPasskey: (name: string, masterPassword: string, stepUpCode?: string) => Promise<TwoFactorPasskeySettings>;
+  onDeleteTwoFactorPasskey: (id: number, masterPassword: string, stepUpCode?: string) => Promise<TwoFactorPasskeySettings>;
+  onDisableTwoFactorPasskeys: (masterPassword: string, stepUpCode?: string) => Promise<void>;
+  onGetRecoveryCode: (masterPassword: string, stepUpCode?: string) => Promise<string>;
+  onGetApiKey: (masterPassword: string, stepUpCode?: string) => Promise<string | null>;
+  onRotateApiKey: (masterPassword: string, stepUpCode?: string) => Promise<string>;
   onListAccountPasskeys: () => Promise<AccountPasskeyCredential[]>;
-  onCreateAccountPasskey: (name: string, masterPassword: string, directUnlock: boolean) => Promise<AccountPasskeyCredential | null>;
+  onCreateAccountPasskey: (name: string, masterPassword: string, directUnlock: boolean, stepUpCode?: string) => Promise<AccountPasskeyCredential | null>;
   onEnableAccountPasskeyDirectUnlock: (id: string, masterPassword: string) => Promise<void>;
-  onDeleteAccountPasskey: (id: string, masterPassword: string) => Promise<void>;
+  onDeleteAccountPasskey: (id: string, masterPassword: string, stepUpCode?: string) => Promise<void>;
   onRefreshTwoFactorStatus: () => Promise<void>;
   onLockTimeoutChange: (minutes: 0 | 1 | 5 | 15 | 30) => void;
   onSessionTimeoutActionChange: (action: 'lock' | 'logout') => void;
@@ -167,6 +167,7 @@ export default function SettingsPage(props: SettingsPageProps) {
   const [masterPasswordPrompt, setMasterPasswordPrompt] = useState<MasterPasswordPromptAction | null>(null);
   const [masterPasswordPromptValue, setMasterPasswordPromptValue] = useState('');
   const [masterPasswordPromptSubmitting, setMasterPasswordPromptSubmitting] = useState(false);
+  const [stepUpCode, setStepUpCode] = useState('');
   const [selectedLocale, setSelectedLocale] = useState<Locale>(() => getLocale());
   const [activeSection, setActiveSection] = useState<SettingsSection>('appearance');
 
@@ -222,6 +223,7 @@ export default function SettingsPage(props: SettingsPageProps) {
     setMasterPasswordPrompt(action);
     setAccountPasskeyPromptId(credentialId || null);
     setMasterPasswordPromptValue('');
+    setStepUpCode('');
   }
 
   function closeMasterPasswordPrompt(): void {
@@ -229,6 +231,7 @@ export default function SettingsPage(props: SettingsPageProps) {
     setMasterPasswordPrompt(null);
     setAccountPasskeyPromptId(null);
     setMasterPasswordPromptValue('');
+    setStepUpCode('');
   }
 
   async function submitMasterPasswordPrompt(): Promise<void> {
@@ -237,15 +240,15 @@ export default function SettingsPage(props: SettingsPageProps) {
     setMasterPasswordPromptSubmitting(true);
     try {
       if (masterPasswordPrompt === 'enableTotp') {
-        await props.onEnableTotp(secret, token, masterPassword);
+        await props.onEnableTotp(secret, token, masterPassword, stepUpCode);
         setTotpLocked(true);
       } else if (masterPasswordPrompt === 'recovery') {
-        const code = await props.onGetRecoveryCode(masterPassword);
+        const code = await props.onGetRecoveryCode(masterPassword, stepUpCode);
         setRecoveryCode(code);
         setRecoveryCodeDialogOpen(true);
         props.onNotify?.('success', t('txt_recovery_code_loaded'));
       } else if (masterPasswordPrompt === 'apiKey') {
-        const key = await props.onGetApiKey(masterPassword);
+        const key = await props.onGetApiKey(masterPassword, stepUpCode);
         if (key === null) {
           setApiKey('');
           props.onNotify?.('warning', t('txt_api_key_shown_once'));
@@ -254,7 +257,7 @@ export default function SettingsPage(props: SettingsPageProps) {
           setApiKeyDialogOpen(true);
         }
       } else if (masterPasswordPrompt === 'rotateApiKey') {
-        const key = await props.onRotateApiKey(masterPassword);
+        const key = await props.onRotateApiKey(masterPassword, stepUpCode);
         setApiKey(key);
         setApiKeyDialogOpen(true);
         props.onNotify?.('success', t('txt_api_key_rotated'));
@@ -263,7 +266,7 @@ export default function SettingsPage(props: SettingsPageProps) {
         setTotpManagePassword(masterPassword);
         setTotpManageDialogOpen(true);
       } else if (masterPasswordPrompt === 'manageYubiKey') {
-        const settings = await props.onGetYubiKeySettings(masterPassword);
+        const settings = await props.onGetYubiKeySettings(masterPassword, stepUpCode);
         setYubiKeyMasterPassword(masterPassword);
         applyYubiKeySettings(settings);
         setYubiKeyConfigOpen(false);
@@ -284,18 +287,37 @@ export default function SettingsPage(props: SettingsPageProps) {
         await refreshAccountPasskeys();
       } else if (masterPasswordPrompt === 'deletePasskey') {
         if (!accountPasskeyPromptId) throw new Error(t('txt_account_passkey_not_found'));
-        await props.onDeleteAccountPasskey(accountPasskeyPromptId, masterPassword);
+        await props.onDeleteAccountPasskey(accountPasskeyPromptId, masterPassword, stepUpCode);
         await refreshAccountPasskeys();
       }
       setMasterPasswordPrompt(null);
       setAccountPasskeyPromptId(null);
       setMasterPasswordPromptValue('');
+      setStepUpCode('');
     } catch (error) {
       props.onNotify?.('error', error instanceof Error ? error.message : t('txt_master_password_is_required_2'));
     } finally {
       setMasterPasswordPromptSubmitting(false);
     }
   }
+
+  // Step-up: with a second factor already enrolled, factor management
+  // also needs proof of that factor (current TOTP code, or the recovery
+  // code when only YubiKey/passkey 2FA is enrolled).
+  const stepUpRequired = props.totpEnabled || props.passkey2faEnabled || props.yubikeyEnabled
+    || yubiKeyEnabled || twoFactorPasskeyEnabled;
+  const stepUpField = stepUpRequired ? (
+    <label className="field">
+      <span>{`${t('txt_verification_code')} / ${t('txt_recovery_code')}`}</span>
+      <input
+        className="input"
+        type="password"
+        autoComplete="one-time-code"
+        value={stepUpCode}
+        onInput={(e) => setStepUpCode((e.currentTarget as HTMLInputElement).value)}
+      />
+    </label>
+  ) : null;
 
   const masterPasswordPromptTitle =
     masterPasswordPrompt === 'enableTotp'
@@ -332,6 +354,7 @@ export default function SettingsPage(props: SettingsPageProps) {
   }
 
   function closeTotpManageDialog(): void {
+    setStepUpCode('');
     setTotpManageDialogOpen(false);
     setShowTotpQr(false);
     setToken('');
@@ -351,6 +374,7 @@ export default function SettingsPage(props: SettingsPageProps) {
 
   function closeYubiKeyDialog(): void {
     if (yubiKeySubmitting) return;
+    setStepUpCode('');
     setYubiKeyDialogOpen(false);
     setYubiKeyMasterPassword('');
     setYubiKeyKeys(EMPTY_YUBIKEY_KEYS);
@@ -376,7 +400,7 @@ export default function SettingsPage(props: SettingsPageProps) {
     if (yubiKeySubmitting) return;
     setYubiKeySubmitting(true);
     try {
-      const settings = await props.onSaveYubiKeySettings(yubiKeyKeys.map((value) => value.trim()), yubiKeyNfc, yubiKeyMasterPassword);
+      const settings = await props.onSaveYubiKeySettings(yubiKeyKeys.map((value) => value.trim()), yubiKeyNfc, yubiKeyMasterPassword, stepUpCode);
       applyYubiKeySettings(settings);
     } catch (error) {
       props.onNotify?.('error', error instanceof Error ? error.message : t('txt_yubikey_update_failed'));
@@ -390,7 +414,7 @@ export default function SettingsPage(props: SettingsPageProps) {
     const bootstrapOtp = yubiKeyBootstrapOtp.trim().toLowerCase();
     setYubiKeySubmitting(true);
     try {
-      const settings = await props.onBootstrapYubiKeyApiCredentials(bootstrapOtp, yubiKeyMasterPassword);
+      const settings = await props.onBootstrapYubiKeyApiCredentials(bootstrapOtp, yubiKeyMasterPassword, stepUpCode);
       applyYubiKeySettings(settings);
       setYubiKeyKeys(settings.keys);
       setYubiKeyBootstrapOtp('');
@@ -406,7 +430,7 @@ export default function SettingsPage(props: SettingsPageProps) {
     if (yubiKeySubmitting || !yubiKeyYubicoClientId.trim()) return;
     setYubiKeySubmitting(true);
     try {
-      const settings = await props.onSaveYubiKeyApiCredentials(yubiKeyYubicoClientId.trim(), yubiKeyYubicoSecretKey.trim(), yubiKeyMasterPassword);
+      const settings = await props.onSaveYubiKeyApiCredentials(yubiKeyYubicoClientId.trim(), yubiKeyYubicoSecretKey.trim(), yubiKeyMasterPassword, stepUpCode);
       applyYubiKeySettings(settings);
     } catch (error) {
       props.onNotify?.('error', error instanceof Error ? error.message : t('txt_yubikey_config_update_failed'));
@@ -419,7 +443,7 @@ export default function SettingsPage(props: SettingsPageProps) {
     if (yubiKeySubmitting || !yubiKeyMasterPassword) return;
     setYubiKeySubmitting(true);
     try {
-      await props.onDisableYubiKey(yubiKeyMasterPassword);
+      await props.onDisableYubiKey(yubiKeyMasterPassword, stepUpCode);
       setYubiKeyEnabled(false);
       setYubiKeyKeys(EMPTY_YUBIKEY_KEYS);
       setYubiKeyStoredKeys(EMPTY_YUBIKEY_KEYS);
@@ -438,6 +462,7 @@ export default function SettingsPage(props: SettingsPageProps) {
 
   function closeTwoFactorPasskeyDialog(): void {
     if (twoFactorPasskeySubmitting) return;
+    setStepUpCode('');
     setTwoFactorPasskeyDialogOpen(false);
     setTwoFactorPasskeyMasterPassword('');
     setTwoFactorPasskeyName(t('txt_passkey'));
@@ -447,7 +472,7 @@ export default function SettingsPage(props: SettingsPageProps) {
     if (twoFactorPasskeySubmitting || !twoFactorPasskeyMasterPassword) return;
     setTwoFactorPasskeySubmitting(true);
     try {
-      const settings = await props.onCreateTwoFactorPasskey(twoFactorPasskeyName, twoFactorPasskeyMasterPassword);
+      const settings = await props.onCreateTwoFactorPasskey(twoFactorPasskeyName, twoFactorPasskeyMasterPassword, stepUpCode);
       applyTwoFactorPasskeySettings(settings);
       setTwoFactorPasskeyName(t('txt_passkey'));
     } catch (error) {
@@ -461,7 +486,7 @@ export default function SettingsPage(props: SettingsPageProps) {
     if (twoFactorPasskeySubmitting || !twoFactorPasskeyMasterPassword || twoFactorPasskeys.length < 2) return;
     setTwoFactorPasskeySubmitting(true);
     try {
-      applyTwoFactorPasskeySettings(await props.onDeleteTwoFactorPasskey(id, twoFactorPasskeyMasterPassword));
+      applyTwoFactorPasskeySettings(await props.onDeleteTwoFactorPasskey(id, twoFactorPasskeyMasterPassword, stepUpCode));
     } catch (error) {
       props.onNotify?.('error', error instanceof Error ? error.message : t('txt_delete_item_failed'));
     } finally {
@@ -473,7 +498,7 @@ export default function SettingsPage(props: SettingsPageProps) {
     if (twoFactorPasskeySubmitting || !twoFactorPasskeyMasterPassword || !twoFactorPasskeyEnabled) return;
     setTwoFactorPasskeySubmitting(true);
     try {
-      await props.onDisableTwoFactorPasskeys(twoFactorPasskeyMasterPassword);
+      await props.onDisableTwoFactorPasskeys(twoFactorPasskeyMasterPassword, stepUpCode);
       applyTwoFactorPasskeySettings({ enabled: false, keys: [] });
       setTwoFactorPasskeyDialogOpen(false);
       setTwoFactorPasskeyMasterPassword('');
@@ -504,7 +529,7 @@ export default function SettingsPage(props: SettingsPageProps) {
       return;
     }
     try {
-      await props.onEnableTotp(secret, token, totpManagePassword);
+      await props.onEnableTotp(secret, token, totpManagePassword, stepUpCode);
       setTotpLocked(true);
     } catch (error) {
       props.onNotify?.('error', error instanceof Error ? error.message : t('txt_enable_totp_failed'));
@@ -512,6 +537,7 @@ export default function SettingsPage(props: SettingsPageProps) {
   }
 
   function closeCreatePasskeyDialog(): void {
+    setStepUpCode('');
     setCreatePasskeyDialogOpen(false);
     setCreatePasskeyMasterPassword('');
     setAccountPasskeyName(t('txt_account_passkey'));
@@ -522,7 +548,7 @@ export default function SettingsPage(props: SettingsPageProps) {
     if (!createPasskeyMasterPassword || masterPasswordPromptSubmitting) return;
     setMasterPasswordPromptSubmitting(true);
     try {
-      const credential = await props.onCreateAccountPasskey(accountPasskeyName, createPasskeyMasterPassword, accountPasskeyDirectUnlock);
+      const credential = await props.onCreateAccountPasskey(accountPasskeyName, createPasskeyMasterPassword, accountPasskeyDirectUnlock, stepUpCode);
       if (credential) await refreshAccountPasskeys();
       closeCreatePasskeyDialog();
     } catch (error) {
@@ -662,10 +688,11 @@ export default function SettingsPage(props: SettingsPageProps) {
                     <input className="input" type="password" value={newPassword2} onInput={(e) => setNewPassword2((e.currentTarget as HTMLInputElement).value)} />
                   </label>
                 </div>
+                {stepUpField}
                 <button
                   type="button"
                   className="btn btn-danger"
-                  onClick={() => void props.onChangePassword(currentPassword, newPassword, newPassword2)}
+                  onClick={() => void props.onChangePassword(currentPassword, newPassword, newPassword2, stepUpCode)}
                 >
                   <KeyRound size={14} className="btn-icon" />
                   {t('txt_change_password')}
@@ -895,6 +922,7 @@ export default function SettingsPage(props: SettingsPageProps) {
             onInput={(e) => setMasterPasswordPromptValue((e.currentTarget as HTMLInputElement).value)}
           />
         </label>
+        {(masterPasswordPrompt === 'recovery' || masterPasswordPrompt === 'enableTotp' || masterPasswordPrompt === 'deletePasskey' || masterPasswordPrompt === 'apiKey' || masterPasswordPrompt === 'rotateApiKey') && stepUpField}
       </ConfirmDialog>
       <ConfirmDialog
         open={totpManageDialogOpen}
@@ -949,6 +977,7 @@ export default function SettingsPage(props: SettingsPageProps) {
                 <span>{t('txt_verification_code')}</span>
                 <input className="input" type="password" inputMode="numeric" autoComplete="one-time-code" value={token} disabled={totpLocked} onInput={(e) => setToken((e.currentTarget as HTMLInputElement).value)} />
               </label>
+              {!totpLocked && stepUpField}
               <div className="actions">
                 {totpLocked ? (
                   <button
@@ -1005,6 +1034,7 @@ export default function SettingsPage(props: SettingsPageProps) {
         )}
       >
         <div className="yubikey-manage-dialog-body">
+          {stepUpField}
           {!yubiKeyYubicoConfigured && (
             <section className="settings-submodule yubikey-config-panel">
               <h3>{t('txt_yubikey_config_required')}</h3>
@@ -1192,6 +1222,7 @@ export default function SettingsPage(props: SettingsPageProps) {
             )}
           </div>
 
+          {stepUpField}
           <div className="actions two-factor-passkey-danger-actions">
             {twoFactorPasskeyEnabled && (
               <button
@@ -1255,6 +1286,7 @@ export default function SettingsPage(props: SettingsPageProps) {
           />
           <div className="field-help">{t('txt_account_passkey_name_help')}</div>
         </label>
+        {stepUpField}
         <div className="field account-passkey-mode-field">
           <span>{t('txt_account_passkey_mode')}</span>
           <label className="account-passkey-toggle">

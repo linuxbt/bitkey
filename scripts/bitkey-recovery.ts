@@ -16,15 +16,14 @@ import { join } from 'node:path';
 import { unzipSync, zipSync } from 'fflate';
 import {
   decryptBackup,
-  decryptPrivateKeyFile,
-  encryptPrivateKeyFile,
+  decryptRecoveryPrivateKeys,
+  encryptHybridPrivateKeyFile,
   exportPublicKey,
-  generateKeyPair,
-  computeKeyId,
-  getPublicKey,
   parseRecoveryFile,
   serializeRecoveryFile,
 } from '../src/crypto/backup-v4/index.js';
+import { generateHybridKeyPair } from '../src/utils/hybrid-kem.js';
+import { computeHybridKeyId } from '../src/crypto/backup-v4/mlkem.js';
 import { validateRecoveryPassphrase } from '../src/crypto/backup-v4/passphrase-policy.js';
 import { verifyBackupSignature, buildAttachmentsDigestInput, resolveSignatureDsa, BACKUP_SIGNATURE_SCHEME, type BackupSignature } from '../src/crypto/backup-signing.js';
 import { base64UrlToBytes } from '../src/crypto/backup-v4/base64.js';
@@ -66,18 +65,29 @@ export interface KeygenOutput {
 export async function keygen(options: KeygenOptions): Promise<KeygenOutput> {
   const passphraseError = validateRecoveryPassphrase(options.passphrase);
   if (passphraseError) throw new Error(passphraseError);
-  const { publicKey, privateKey } = await generateKeyPair();
+  const pair = await generateHybridKeyPair();
   try {
-    const keyId = await computeKeyId(publicKey);
-    const recoveryFile = await encryptPrivateKeyFile(privateKey, options.passphrase);
-    const exported = await exportPublicKey({ publicKey });
+    const keyId = await computeHybridKeyId(pair.mlkemPublicKey, pair.ecdhPublicKey);
+    const recoveryFile = await encryptHybridPrivateKeyFile(
+      {
+        mlkemPrivateKey: pair.mlkemSecretKey,
+        ecdhPrivateKey: pair.ecdhPrivateKey,
+        ecdhPublicKey: pair.ecdhPublicKey,
+      },
+      options.passphrase
+    );
+    const exported = await exportPublicKey({
+      publicKey: pair.mlkemPublicKey,
+      ecdhPublicKey: pair.ecdhPublicKey,
+    });
     mkdirSync(options.outDir, { recursive: true });
     writeFileSync(join(options.outDir, 'backup-private.bitkey'), serializeRecoveryFile(recoveryFile), { mode: 0o600 });
     writeFileSync(join(options.outDir, 'backup-public.json'), exported.json);
     writeFileSync(join(options.outDir, 'fingerprint.txt'), keyId + '\n');
     return { publicKeyJson: exported.json, fingerprint: keyId, recoveryFile: serializeRecoveryFile(recoveryFile) };
   } finally {
-    privateKey.fill(0);
+    pair.mlkemSecretKey.fill(0);
+    pair.ecdhPrivateKey.fill(0);
   }
 }
 
@@ -86,14 +96,16 @@ export async function keygen(options: KeygenOptions): Promise<KeygenOutput> {
  */
 export async function verifyRecovery(recoveryFileSource: string, passphrase: string): Promise<{ keyId: string; publicKeyJson: string }> {
   const parsed = parseRecoveryFile(recoveryFileSource);
-  const privateKey = await decryptPrivateKeyFile(parsed, passphrase);
+  const keys = await decryptRecoveryPrivateKeys(parsed, passphrase);
   try {
-    const publicKey = await getPublicKey(privateKey);
-    const keyId = await computeKeyId(publicKey);
-    const exported = await exportPublicKey({ publicKey });
-    return { keyId, publicKeyJson: exported.json };
+    const exported = await exportPublicKey({
+      publicKey: keys.publicKey,
+      ecdhPublicKey: keys.ecdhPublicKey,
+    });
+    return { keyId: keys.keyId, publicKeyJson: exported.json };
   } finally {
-    privateKey.fill(0);
+    keys.mlkemPrivateKey.fill(0);
+    keys.ecdhPrivateKey.fill(0);
   }
 }
 
@@ -300,11 +312,15 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
   if (!encryptedDb) throw new Error('Backup archive is missing db.enc (already restored?)');
 
   const parsedRecovery = parseRecoveryFile(options.recoveryFile);
-  const privateKey = await decryptPrivateKeyFile(parsedRecovery, options.passphrase);
+  const recoveryKeys = await decryptRecoveryPrivateKeys(parsedRecovery, options.passphrase);
   let dbBytes: Uint8Array;
   let manifest: unknown;
   try {
-    const decrypted = await decryptBackup({ privateKey, container: encryptedDb });
+    const decrypted = await decryptBackup({
+      privateKey: recoveryKeys.mlkemPrivateKey,
+      ecdhPrivateKey: recoveryKeys.ecdhPrivateKey,
+      container: encryptedDb,
+    });
     manifest = decrypted.manifest;
     if (decrypted.manifest.chunks.count !== decrypted.chunks.length) {
       throw new Error('Backup manifest chunk count mismatch');
@@ -329,7 +345,8 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
     }
     await assertBackupArchiveSignature(files, dbBytes, manifestBytes, options);
   } finally {
-    privateKey.fill(0);
+    recoveryKeys.mlkemPrivateKey.fill(0);
+    recoveryKeys.ecdhPrivateKey.fill(0);
   }
 
   const restoredFiles: Record<string, Uint8Array> = {

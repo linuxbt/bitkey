@@ -16,19 +16,13 @@ const SIGNALR_UPDATE_TYPE_LOG_OUT = 11;
 const SIGNALR_UPDATE_TYPE_SYNC_SEND_CREATE = 12;
 const SIGNALR_UPDATE_TYPE_SYNC_SEND_UPDATE = 13;
 const SIGNALR_UPDATE_TYPE_SYNC_SEND_DELETE = 14;
-const SIGNALR_UPDATE_TYPE_AUTH_REQUEST = 15;
-const SIGNALR_UPDATE_TYPE_AUTH_REQUEST_RESPONSE = 16;
 const SIGNALR_UPDATE_TYPE_BACKUP_RESTORE_PROGRESS = 102;
 const WEBSOCKET_CONNECTION_TOKEN_PREFIX = 'ws-token:';
 const WEBSOCKET_CONNECTION_TOKEN_TTL_MS = 60 * 1000;
 
 type HubProtocol = 'json' | 'messagepack';
-type HubKind = 'user' | 'anonymous-auth-request';
-
 interface WsAttachment {
-  kind: HubKind;
   userId: string | null;
-  authRequestId: string | null;
   handshakeComplete: boolean;
   protocol: HubProtocol;
   deviceIdentifier: string | null;
@@ -287,20 +281,6 @@ export class NotificationsHub extends DurableObject<Env> {
       return new Response(null, { status: 204 });
     }
 
-    if (url.pathname === '/internal/auth-request-response' && request.method === 'POST') {
-      const body = (await request.json().catch(() => null)) as {
-        userId?: string;
-        authRequestId?: string;
-        contextId?: string | null;
-      } | null;
-      const userId = String(body?.userId || '').trim();
-      const authRequestId = String(body?.authRequestId || '').trim();
-      if (!userId || !authRequestId) return new Response('Invalid auth request notification', { status: 400 });
-
-      this.broadcastAuthRequestResponse(userId, authRequestId, String(body?.contextId || '').trim() || null);
-      return new Response(null, { status: 204 });
-    }
-
     if (url.pathname === '/internal/online' && request.method === 'GET') {
       return new Response(JSON.stringify({ deviceIdentifiers: this.getOnlineDeviceIdentifiers() }), {
         status: 200,
@@ -310,7 +290,7 @@ export class NotificationsHub extends DurableObject<Env> {
       });
     }
 
-    if (url.pathname !== '/notifications/hub' && url.pathname !== '/notifications/anonymous-hub') {
+    if (url.pathname !== '/notifications/hub') {
       return new Response('Not found', { status: 404 });
     }
 
@@ -320,16 +300,10 @@ export class NotificationsHub extends DurableObject<Env> {
 
     const requestUserId = String(url.searchParams.get('nw_uid') || '').trim();
     const requestDeviceIdentifier = String(url.searchParams.get('nw_did') || '').trim() || null;
-    const requestAuthRequestId = String(url.searchParams.get('nw_auth_request_id') || '').trim() || null;
-    const isAnonymousAuthRequestHub = url.pathname === '/notifications/anonymous-hub';
-
-    if (!isAnonymousAuthRequestHub && !requestUserId) {
+    if (!requestUserId) {
       return new Response('Unauthorized', { status: 401 });
     }
-    if (isAnonymousAuthRequestHub && !requestAuthRequestId) {
-      return new Response('Unauthorized', { status: 401 });
-    }
-    if (this.ctx.getWebSockets().length >= (isAnonymousAuthRequestHub ? 4 : 32)) {
+    if (this.ctx.getWebSockets().length >= 32) {
       return new Response('Too many notification connections', { status: 429 });
     }
 
@@ -344,9 +318,7 @@ export class NotificationsHub extends DurableObject<Env> {
     this.ctx.acceptWebSocket(server, tags);
 
     server.serializeAttachment({
-      kind: isAnonymousAuthRequestHub ? 'anonymous-auth-request' : 'user',
-      userId: isAnonymousAuthRequestHub ? null : requestUserId,
-      authRequestId: requestAuthRequestId,
+      userId: requestUserId,
       handshakeComplete: false,
       protocol: 'messagepack',
       deviceIdentifier: requestDeviceIdentifier,
@@ -431,7 +403,7 @@ export class NotificationsHub extends DurableObject<Env> {
     const out = new Set<string>();
     for (const ws of this.ctx.getWebSockets()) {
       const attachment = ws.deserializeAttachment() as WsAttachment | null;
-      if (!attachment?.handshakeComplete || attachment.kind !== 'user' || !attachment.deviceIdentifier) continue;
+      if (!attachment?.handshakeComplete || !attachment.deviceIdentifier) continue;
       out.add(attachment.deviceIdentifier);
     }
     return Array.from(out);
@@ -476,46 +448,6 @@ export class NotificationsHub extends DurableObject<Env> {
     }
   }
 
-  private broadcastAuthRequestResponse(userId: string, authRequestId: string, contextId: string | null): void {
-    for (const ws of this.ctx.getWebSockets()) {
-      const attachment = ws.deserializeAttachment() as WsAttachment | null;
-      if (
-        !attachment?.handshakeComplete ||
-        attachment.kind !== 'anonymous-auth-request' ||
-        attachment.authRequestId !== authRequestId
-      ) {
-        continue;
-      }
-
-      const payload = {
-        UserId: userId,
-        Id: authRequestId,
-      };
-      try {
-        if (attachment.protocol === 'json') {
-          ws.send(buildSignalRJsonInvocation(
-            SIGNALR_UPDATE_TYPE_AUTH_REQUEST_RESPONSE,
-            payload,
-            contextId,
-            'AuthRequestResponseRecieved'
-          ));
-        } else {
-          ws.send(buildSignalRMessagePackInvocation(
-            SIGNALR_UPDATE_TYPE_AUTH_REQUEST_RESPONSE,
-            payload,
-            contextId,
-            'AuthRequestResponseRecieved'
-          ));
-        }
-      } catch {
-        try {
-          ws.close(1011, 'Notification send failed');
-        } catch {
-          // ignore close races
-        }
-      }
-    }
-  }
 }
 
 export function notifyUserVaultSync(
@@ -783,51 +715,6 @@ export async function getOnlineUserDevices(env: Env, userId: string): Promise<st
   } catch {
     return [];
   }
-}
-
-export async function notifyAuthRequestResponse(
-  env: Env,
-  userId: string,
-  authRequestId: string,
-  contextId?: string | null
-): Promise<void> {
-  try {
-    const id = env.NOTIFICATIONS_HUB.idFromName(authRequestId);
-    const stub = env.NOTIFICATIONS_HUB.get(id);
-    await stub.fetch('https://notifications/internal/auth-request-response', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        userId,
-        authRequestId,
-        contextId: contextId || null,
-      }),
-    });
-  } catch (error) {
-    console.error('Failed to broadcast auth request response notification:', error);
-  }
-}
-
-export function notifyUserAuthRequest(
-  env: Env,
-  userId: string,
-  authRequestId: string,
-  contextId?: string | null
-): void {
-  waitUntil(notifyUserUpdate(
-    env,
-    userId,
-    SIGNALR_UPDATE_TYPE_AUTH_REQUEST,
-    new Date().toISOString(),
-    contextId ?? null,
-    null,
-    {
-      UserId: userId,
-      Id: authRequestId,
-    }
-  ));
 }
 
 async function notifyUserUpdate(

@@ -8,7 +8,7 @@ import type { AdminBackupImportResponse, AdminBackupRunResponse, AdminBackupSett
 import type { AuditLogFilters } from '@/lib/api/admin';
 import type { CiphersImportPayload } from '@/lib/api/vault';
 import { t } from '@/lib/i18n';
-import type { AccountPasskeyCredential, AdminInvite, AdminUser, AuditLogListResult, AuditLogSettings, AuthRequest, AuthorizedDevice, Cipher, CustomEquivalentDomain, DomainRules, Folder as VaultFolder, Profile, Send, SendDraft, SessionState, TwoFactorPasskeySettings, VaultDraft, YubiKeyOtpSettings } from '@/lib/types';
+import type { AccountPasskeyCredential, AdminInvite, AdminUser, AuditLogListResult, AuditLogSettings, AuthorizedDevice, Cipher, CustomEquivalentDomain, DomainRules, Folder as VaultFolder, Profile, Send, SendDraft, SessionState, TwoFactorPasskeySettings, VaultDraft, YubiKeyOtpSettings } from '@/lib/types';
 import type { ExportRequest } from '@/lib/export-formats';
 
 const VaultPage = lazy(() => import('@/components/VaultPage'));
@@ -114,31 +114,25 @@ export interface AppMainRoutesProps {
   sendUploadPercent: number | null;
   onChangePassword: (currentPassword: string, nextPassword: string, nextPassword2: string) => Promise<void>;
   onSavePasswordHint: (masterPasswordHint: string) => Promise<void>;
-  onEnableTotp: (secret: string, token: string, masterPassword: string) => Promise<void>;
+  onEnableTotp: (secret: string, token: string, masterPassword: string, stepUpCode?: string) => Promise<void>;
   onOpenDisableTotp: () => void;
-  onGetYubiKeySettings: (masterPassword: string) => Promise<YubiKeyOtpSettings>;
-  onSaveYubiKeySettings: (keys: string[], nfc: boolean, masterPassword: string) => Promise<YubiKeyOtpSettings>;
-  onSaveYubiKeyApiCredentials: (clientId: string, secretKey: string, masterPassword: string) => Promise<YubiKeyOtpSettings>;
-  onBootstrapYubiKeyApiCredentials: (otp: string, masterPassword: string) => Promise<YubiKeyOtpSettings>;
-  onDisableYubiKey: (masterPassword: string) => Promise<void>;
+  onGetYubiKeySettings: (masterPassword: string, stepUpCode?: string) => Promise<YubiKeyOtpSettings>;
+  onSaveYubiKeySettings: (keys: string[], nfc: boolean, masterPassword: string, stepUpCode?: string) => Promise<YubiKeyOtpSettings>;
+  onSaveYubiKeyApiCredentials: (clientId: string, secretKey: string, masterPassword: string, stepUpCode?: string) => Promise<YubiKeyOtpSettings>;
+  onBootstrapYubiKeyApiCredentials: (otp: string, masterPassword: string, stepUpCode?: string) => Promise<YubiKeyOtpSettings>;
+  onDisableYubiKey: (masterPassword: string, stepUpCode?: string) => Promise<void>;
   onGetTwoFactorPasskeySettings: (masterPassword: string) => Promise<TwoFactorPasskeySettings>;
-  onCreateTwoFactorPasskey: (name: string, masterPassword: string) => Promise<TwoFactorPasskeySettings>;
-  onDeleteTwoFactorPasskey: (id: number, masterPassword: string) => Promise<TwoFactorPasskeySettings>;
-  onDisableTwoFactorPasskeys: (masterPassword: string) => Promise<void>;
-  onGetRecoveryCode: (masterPassword: string) => Promise<string>;
+  onCreateTwoFactorPasskey: (name: string, masterPassword: string, stepUpCode?: string) => Promise<TwoFactorPasskeySettings>;
+  onDeleteTwoFactorPasskey: (id: number, masterPassword: string, stepUpCode?: string) => Promise<TwoFactorPasskeySettings>;
+  onDisableTwoFactorPasskeys: (masterPassword: string, stepUpCode?: string) => Promise<void>;
+  onGetRecoveryCode: (masterPassword: string, stepUpCode?: string) => Promise<string>;
   onGetApiKey: (masterPassword: string) => Promise<string | null>;
   onRotateApiKey: (masterPassword: string) => Promise<string>;
   onListAccountPasskeys: () => Promise<AccountPasskeyCredential[]>;
-  onCreateAccountPasskey: (name: string, masterPassword: string, directUnlock: boolean) => Promise<AccountPasskeyCredential | null>;
+  onCreateAccountPasskey: (name: string, masterPassword: string, directUnlock: boolean, stepUpCode?: string) => Promise<AccountPasskeyCredential | null>;
   onEnableAccountPasskeyDirectUnlock: (id: string, masterPassword: string) => Promise<void>;
-  onDeleteAccountPasskey: (id: string, masterPassword: string) => Promise<void>;
+  onDeleteAccountPasskey: (id: string, masterPassword: string, stepUpCode?: string) => Promise<void>;
   onRefreshTwoFactorStatus: () => Promise<void>;
-  pendingAuthRequests: AuthRequest[];
-  pendingAuthRequestsLoading: boolean;
-  pendingAuthRequestsRefreshing: boolean;
-  onRefreshPendingAuthRequests: () => Promise<void>;
-  onApproveAuthRequest: (request: AuthRequest) => Promise<void>;
-  onDenyAuthRequest: (request: AuthRequest) => Promise<void>;
   onLockTimeoutChange: (minutes: 0 | 1 | 5 | 15 | 30) => void;
   onSessionTimeoutActionChange: (action: 'lock' | 'logout') => void;
   onRefreshAuthorizedDevices: () => Promise<void>;
@@ -160,23 +154,23 @@ export interface AppMainRoutesProps {
   onDeleteInvite: (code: string) => Promise<void>;
   onLoadAuditLogs: (filters: AuditLogFilters) => Promise<AuditLogListResult>;
   onLoadAuditLogSettings: () => Promise<AuditLogSettings>;
-  onSaveAuditLogSettings: (settings: AuditLogSettings) => Promise<AuditLogSettings>;
-  onClearAuditLogs: (masterPassword: string) => Promise<number>;
-  onExportBackup: (masterPassword: string, includeAttachments?: boolean) => Promise<void>;
-  onImportBackup: (masterPassword: string, file: File, replaceExisting?: boolean) => Promise<AdminBackupImportResponse>;
-  onImportBackupAllowingChecksumMismatch: (masterPassword: string, file: File, replaceExisting?: boolean) => Promise<AdminBackupImportResponse>;
+  onSaveAuditLogSettings: (settings: AuditLogSettings, masterPassword: string, stepUpCode?: string) => Promise<AuditLogSettings>;
+  onClearAuditLogs: (masterPassword: string, stepUpCode?: string) => Promise<number>;
+  onExportBackup: (masterPassword: string, includeAttachments?: boolean, stepUpCode?: string) => Promise<void>;
+  onImportBackup: (masterPassword: string, file: File, replaceExisting?: boolean, stepUpCode?: string) => Promise<AdminBackupImportResponse>;
+  onImportBackupAllowingChecksumMismatch: (masterPassword: string, file: File, replaceExisting?: boolean, stepUpCode?: string) => Promise<AdminBackupImportResponse>;
   onLoadBackupSettings: () => Promise<AdminBackupSettings>;
-  onSaveBackupSettings: (masterPassword: string, settings: AdminBackupSettings) => Promise<AdminBackupSettings>;
-  onRunRemoteBackup: (masterPassword: string, destinationId?: string | null) => Promise<AdminBackupRunResponse>;
+  onSaveBackupSettings: (masterPassword: string, settings: AdminBackupSettings, stepUpCode?: string) => Promise<AdminBackupSettings>;
+  onRunRemoteBackup: (masterPassword: string, destinationId?: string | null, stepUpCode?: string) => Promise<AdminBackupRunResponse>;
   onListRemoteBackups: (destinationId: string, path: string) => Promise<RemoteBackupBrowserResponse>;
-  onDownloadRemoteBackup: (masterPassword: string, destinationId: string, path: string, onProgress?: (percent: number | null) => void) => Promise<void>;
+  onDownloadRemoteBackup: (masterPassword: string, destinationId: string, path: string, onProgress?: (percent: number | null) => void, stepUpCode?: string) => Promise<void>;
   onInspectRemoteBackup: (masterPassword: string, destinationId: string, path: string) => Promise<{ object: 'backup-remote-integrity'; destinationId: string; path: string; fileName: string; integrity: { hasChecksumPrefix: boolean; expectedPrefix: string | null; actualPrefix: string; matches: boolean } }>;
-  onDeleteRemoteBackup: (masterPassword: string, destinationId: string, path: string) => Promise<void>;
-  onRestoreRemoteBackup: (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean) => Promise<AdminBackupImportResponse>;
-  onRestoreRemoteBackupAllowingChecksumMismatch: (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean) => Promise<AdminBackupImportResponse>;
+  onDeleteRemoteBackup: (masterPassword: string, destinationId: string, path: string, stepUpCode?: string) => Promise<void>;
+  onRestoreRemoteBackup: (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean, stepUpCode?: string) => Promise<AdminBackupImportResponse>;
+  onRestoreRemoteBackupAllowingChecksumMismatch: (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean, stepUpCode?: string) => Promise<AdminBackupImportResponse>;
   onLoadBackupPublicKey: () => Promise<BackupPublicKeyResponse>;
-  onRegisterBackupPublicKey: (publicKeyJson: string, masterPassword: string) => Promise<BackupPublicKeyResponse>;
-  onRetireBackupPublicKey: (keyId: string, masterPassword: string) => Promise<BackupPublicKeyResponse>;
+  onRegisterBackupPublicKey: (publicKeyJson: string, masterPassword: string, stepUpCode?: string) => Promise<BackupPublicKeyResponse>;
+  onRetireBackupPublicKey: (keyId: string, masterPassword: string, stepUpCode?: string) => Promise<BackupPublicKeyResponse>;
 }
 
 export default function AppMainRoutes(props: AppMainRoutesProps) {
@@ -422,13 +416,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
                 currentDeviceIdentifier={props.currentDeviceIdentifier}
                 loading={props.authorizedDevicesLoading}
                 error={props.authorizedDevicesError}
-                pendingAuthRequests={props.pendingAuthRequests}
-                pendingAuthRequestsLoading={props.pendingAuthRequestsLoading}
-                pendingAuthRequestsRefreshing={props.pendingAuthRequestsRefreshing}
                 onRefresh={() => void props.onRefreshAuthorizedDevices()}
-                onRefreshPendingAuthRequests={props.onRefreshPendingAuthRequests}
-                onApproveAuthRequest={props.onApproveAuthRequest}
-                onDenyAuthRequest={props.onDenyAuthRequest}
                 onRenameDevice={props.onRenameAuthorizedDevice}
                 onRevokeTrust={props.onRevokeDeviceTrust}
                 onTrustPermanently={props.onTrustDevicePermanently}
@@ -496,6 +484,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
           <div className="stack">
             <Suspense fallback={<RouteContentFallback />}>
               <LogCenterPage
+                stepUpRequired={props.totpEnabled || props.yubikeyEnabled || props.passkey2faEnabled}
                 onLoadLogs={props.onLoadAuditLogs}
                 onLoadSettings={props.onLoadAuditLogSettings}
                 onSaveSettings={props.onSaveAuditLogSettings}
@@ -530,6 +519,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
             <Suspense fallback={<RouteContentFallback />}>
               <BackupCenterPage
                 currentUserId={props.profile?.id || null}
+                stepUpRequired={props.totpEnabled || props.yubikeyEnabled || props.passkey2faEnabled}
                 onExport={props.onExportBackup}
                 onImport={props.onImportBackup}
                 onImportAllowingChecksumMismatch={props.onImportBackupAllowingChecksumMismatch}

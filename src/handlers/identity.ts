@@ -24,12 +24,10 @@ import {
   buildAccountPasskeyTokenUserDecryptionOption,
   buildTwoFactorPasskeyAssertionOptions,
 } from './account-passkeys';
-import { isAuthRequestExpired } from '../services/storage-auth-request-repo';
 import { createPasskeyUserVerificationToken } from '../utils/user-verification-token';
 import { verifyApiKey } from '../utils/api-key';
 import { isYubiKeyEnabled, userYubiKeyPublicIds, verifyYubicoOtp, yubiKeyPublicIdFromOtp } from '../utils/yubico-otp';
 import { getYubicoCredentials, initializeYubicoCredentialsOnce } from '../services/yubico-config';
-import { isLegacyRsaKeyExchangeDisabled } from '../utils/crypto-policy';
 
 const TWO_FACTOR_REMEMBER_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const TWO_FACTOR_PROVIDER_AUTHENTICATOR = 0;
@@ -189,6 +187,11 @@ async function loginRateLimitKey(clientIdentifier: string, grantType: string, su
   return `${clientIdentifier}:login:${grantType}:${subjectHash}`;
 }
 
+async function accountRateLimitKey(grantType: string, subject: string): Promise<string> {
+  const subjectHash = await sha256Hex(`${grantType}:${String(subject || '').trim() || 'unknown'}`);
+  return `account:login:${grantType}:${subjectHash}`;
+}
+
 function buildRefreshCookie(request: Request, refreshToken: string, maxAgeSeconds: number): string {
   const isHttps = new URL(request.url).protocol === 'https:';
   const parts = [
@@ -331,6 +334,8 @@ async function recordFailedLoginAndBuildResponse(
   loginIdentifier: string,
   message: string
 ): Promise<Response> {
+  // The account-budget slot was reserved before verification; a failure
+  // simply keeps it counted.
   const result = await rateLimit.recordFailedLogin(loginIdentifier);
   if (result.locked) {
     return identityErrorResponse(
@@ -423,6 +428,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       return identityErrorResponse('Email and password are required', 'invalid_request', 400);
     }
     const loginIdentifier = await loginRateLimitKey(clientIdentifier!, grantType, email);
+    const accountIdentifier = await accountRateLimitKey(grantType, email);
 
     // Check login lockout before user lookup to reduce user-enumeration signal
     const loginCheck = await rateLimit.checkLoginAttempt(loginIdentifier);
@@ -434,34 +440,32 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       );
     }
 
+    // Cross-IP account budget: rotating source IPs must not multiply the
+    // guess budget for one account. The slot is reserved atomically
+    // before verification (progressive delay, then hourly cap), so a
+    // concurrent burst cannot exceed the cap; success refunds it.
+    const accountCheck = await rateLimit.reserveAccountLoginAttempt(accountIdentifier);
+    if (!accountCheck.allowed) {
+      await rateLimit.refundLoginReservation(loginCheck.reservationKey);
+      return identityErrorResponse(
+        `Too many failed login attempts. Try again in ${Math.ceil(accountCheck.retryAfterSeconds! / 60)} minutes.`,
+        'TooManyRequests',
+        429
+      );
+    }
+    if (accountCheck.delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, accountCheck.delayMs));
+    }
+
     const user = await storage.getUser(email);
-    let validatedAuthRequestId: string | null = null;
-    let authRequestLoginKey: string | null = null;
     let valid = false;
     const normalizedAuthRequestId = String(authRequestId || '').trim();
     if (normalizedAuthRequestId) {
-      // Auth-request grants carry an access code, not a password hash. Pay the
-      // same KDF cost and perform the lookup even when the account is missing.
+      // Auth-request (login approval) key exchange was RSA-based and
+      // has been deleted; such grants are never valid. Pay the same
+      // KDF cost so the rejection is not a timing oracle.
       await auth.performDummyPasswordWork(passwordHash);
-      const authRequest = await storage.getAuthRequestByIdForUser(normalizedAuthRequestId, user?.id ?? '');
-      valid = !!(
-        !isLegacyRsaKeyExchangeDisabled(env) &&
-        user &&
-        user.status === 'active' &&
-        authRequest &&
-        authRequest.userId === user.id &&
-        authRequest.type === 0 &&
-        authRequest.approved === true &&
-        authRequest.responseDate &&
-        !authRequest.authenticationDate &&
-        !isAuthRequestExpired(authRequest) &&
-        !!authRequest.key &&
-        await verifyApiKey(passwordHash, authRequest.accessCode)
-      );
-      if (valid) {
-        validatedAuthRequestId = authRequest!.id;
-        authRequestLoginKey = authRequest!.key;
-      }
+      valid = false;
     } else {
       const passwordValid = await auth.verifyPassword(passwordHash, user?.masterPasswordHash ?? null, user?.email ?? email);
       valid = !!user && user.status === 'active' && passwordValid;
@@ -509,6 +513,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       // respond with a 2FA challenge payload.
       if (!hasProvider || !hasToken) {
         await rateLimit.refundLoginReservation(loginCheck.reservationKey);
+        await rateLimit.refundAccountLoginAttempt(accountIdentifier);
         return await twoFactorRequiredResponse(request, env, storage, user, 'Two factor required.');
       }
 
@@ -524,6 +529,8 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
 
         // Remember token missing/invalid/expired should re-enter the 2FA challenge flow.
         if (!passedByRememberToken) {
+          await rateLimit.refundLoginReservation(loginCheck.reservationKey);
+          await rateLimit.refundAccountLoginAttempt(accountIdentifier);
           const challenge = await twoFactorRequiredResponse(request, env, storage, user, 'Two factor required.');
           if (webSession) setWebTrustCookie(challenge, null);
           return challenge;
@@ -594,6 +601,12 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         for (const credential of effectiveWebAuthnCredentials) {
           await storage.deleteAccountPasskeyCredential(user.id, credential.id, 'twoFactor');
         }
+        // Recovery must also evict login-purpose passkeys: one planted before
+        // factors were enabled would otherwise keep bypassing password + 2FA.
+        const loginPasskeys = await storage.getAccountPasskeyCredentialsByUserId(user.id, 'login');
+        for (const credential of loginPasskeys) {
+          await storage.deleteAccountPasskeyCredential(user.id, credential.id, 'login');
+        }
         user.totpRecoveryCode = createRecoveryCode();
         user.apiKey = null;
         user.securityStamp = generateUUID();
@@ -620,10 +633,6 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       }
     }
 
-    if (validatedAuthRequestId && !(await storage.markAuthRequestAuthenticated(validatedAuthRequestId))) {
-      return identityErrorResponse('Login request was already used or expired', 'invalid_grant', 400);
-    }
-
     if (!normalizedAuthRequestId) {
       await auth.upgradePasswordVerifier(user, passwordHash);
     }
@@ -636,6 +645,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
 
     // Successful login - clear failed attempts
     await rateLimit.clearLoginAttempts(loginIdentifier, loginCheck.reservationKey);
+    await rateLimit.refundAccountLoginAttempt(accountIdentifier);
 
     const accessToken = await auth.generateAccessToken(user, deviceSession);
     const refreshToken = await auth.generateRefreshToken(user, deviceSession, resolveRefreshClientType(request, body));
@@ -663,7 +673,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       token_type: 'Bearer',
       ...(shouldUseWebSession(request) ? { web_session: true } : { refresh_token: refreshToken }),
       ...(!webSession && trustedTwoFactorTokenToReturn ? { TwoFactorToken: trustedTwoFactorTokenToReturn } : {}),
-      Key: authRequestLoginKey || user.key,
+      Key: user.key,
       PrivateKey: user.privateKey,
       AccountKeys: accountKeys,
       accountKeys: accountKeys,
@@ -757,7 +767,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     const refreshToken = await auth.generateRefreshToken(user, deviceSession, resolveRefreshClientType(request, body));
     const userVerificationToken = await createPasskeyUserVerificationToken(env, user.id, 'backup.settings.repair');
     const accountKeys = buildAccountKeys(user);
-    const webAuthnPrfOption = buildAccountPasskeyTokenUserDecryptionOption(credential, env, shouldUseWebSession(request));
+    const webAuthnPrfOption = buildAccountPasskeyTokenUserDecryptionOption(credential, shouldUseWebSession(request));
     const userDecryptionOptions = buildUserDecryptionOptions(user, webAuthnPrfOption);
     await safeWriteAuditEvent(env, {
       actorUserId: user.id,

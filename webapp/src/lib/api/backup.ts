@@ -17,6 +17,7 @@ import {
   type AuthedFetch,
 } from './shared';
 import { readResponseBytesWithProgress } from '../download';
+import type { TwoFactorStepUpProof } from './auth';
 import { toBufferSource } from '../crypto';
 
 export type {
@@ -31,24 +32,7 @@ export type {
   WebDavBackupDestination,
 };
 
-export interface BackupSettingsPortableWrap {
-  userId: string;
-  wrappedKey: string;
-}
-
-export interface BackupSettingsPortablePayload {
-  iv: string;
-  ciphertext: string;
-  wraps: BackupSettingsPortableWrap[];
-}
-
-export interface BackupSettingsRepairStateResponse {
-  object: 'backup-settings-repair';
-  needsRepair: boolean;
-  portable: BackupSettingsPortablePayload | null;
-}
-
-export interface BackupUserVerificationPayload {
+export interface BackupUserVerificationPayload extends TwoFactorStepUpProof {
   masterPasswordHash?: string | null;
   userVerificationToken?: string | null;
 }
@@ -150,12 +134,13 @@ const BACKUP_FILE_HASH_PREFIX_LENGTH = 5;
 export async function exportAdminBackup(
   authedFetch: AuthedFetch,
   masterPasswordHash: string,
-  includeAttachments: boolean = false
+  includeAttachments: boolean = false,
+  stepUp: TwoFactorStepUpProof = {}
 ): Promise<AdminBackupExportPayload> {
   const resp = await authedFetch('/api/admin/backup/export', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ includeAttachments, masterPasswordHash }),
+    body: JSON.stringify({ includeAttachments, masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_export_failed')));
 
@@ -169,9 +154,10 @@ export async function buildCompleteAdminBackupExport(
   authedFetch: AuthedFetch,
   masterPasswordHash: string,
   includeAttachments: boolean = false,
-  onProgress?: (event: BackupExportClientProgressEvent) => void | Promise<void>
+  onProgress?: (event: BackupExportClientProgressEvent) => void | Promise<void>,
+  stepUp: TwoFactorStepUpProof = {}
 ): Promise<AdminBackupExportPayload> {
-  const payload = await exportAdminBackup(authedFetch, masterPasswordHash, includeAttachments);
+  const payload = await exportAdminBackup(authedFetch, masterPasswordHash, includeAttachments, stepUp);
   // The server embeds attachment blobs into the archive before signing it, so
   // the browser saves the server bytes as-is. Re-zipping client-side would
   // invalidate the signature and the file-name checksum.
@@ -197,28 +183,17 @@ export async function getAdminBackupSettings(authedFetch: AuthedFetch): Promise<
 export async function saveAdminBackupSettings(
   authedFetch: AuthedFetch,
   masterPasswordHash: string,
-  settings: AdminBackupSettings
+  settings: AdminBackupSettings,
+  stepUp: TwoFactorStepUpProof = {}
 ): Promise<AdminBackupSettings> {
   const resp = await authedFetch('/api/admin/backup/settings', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...settings, masterPasswordHash }),
+    body: JSON.stringify({ ...settings, masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_settings_save_failed')));
   const body = await parseJson<AdminBackupSettings>(resp);
   if (!Array.isArray(body?.destinations)) throw new Error(t('txt_backup_settings_invalid_response'));
-  return body;
-}
-
-export async function getAdminBackupSettingsRepairState(
-  authedFetch: AuthedFetch
-): Promise<BackupSettingsRepairStateResponse> {
-  const resp = await authedFetch('/api/admin/backup/settings/repair', { method: 'GET' });
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_settings_load_failed')));
-  const body = await parseJson<BackupSettingsRepairStateResponse>(resp);
-  if (!body || typeof body.needsRepair !== 'boolean') {
-    throw new Error(t('txt_backup_settings_invalid_response'));
-  }
   return body;
 }
 
@@ -233,12 +208,13 @@ export async function registerBackupPublicKey(
   authedFetch: AuthedFetch,
   publicKeyJson: string,
   masterPasswordHash?: string,
-  userVerificationToken?: string
+  userVerificationToken?: string,
+  stepUp: TwoFactorStepUpProof = {}
 ): Promise<BackupPublicKeyResponse> {
   const resp = await authedFetch('/api/admin/backup/public-key', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ publicKeyJson, masterPasswordHash, userVerificationToken }),
+    body: JSON.stringify({ publicKeyJson, masterPasswordHash, userVerificationToken, ...stepUp }),
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Backup public key registration failed'));
   const body = await parseJson<BackupPublicKeyResponse>(resp);
@@ -250,12 +226,13 @@ export async function retireBackupPublicKey(
   authedFetch: AuthedFetch,
   keyId: string,
   masterPasswordHash?: string,
-  userVerificationToken?: string
+  userVerificationToken?: string,
+  stepUp: TwoFactorStepUpProof = {}
 ): Promise<BackupPublicKeyResponse> {
   const resp = await authedFetch('/api/admin/backup/public-key', {
     method: 'DELETE',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ keyId, masterPasswordHash, userVerificationToken }),
+    body: JSON.stringify({ keyId, masterPasswordHash, userVerificationToken, ...stepUp }),
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Backup public key retirement failed'));
   const body = await parseJson<BackupPublicKeyResponse>(resp);
@@ -312,53 +289,40 @@ export async function listTrustedBackupSignerKeys(
 export async function addTrustedBackupSignerKey(
   authedFetch: AuthedFetch,
   keyId: string,
-  publicKey: string
+  publicKey: string,
+  verification: BackupUserVerificationPayload = {}
 ): Promise<void> {
   const resp = await authedFetch('/api/admin/backup/trusted-signer-keys', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ keyId, publicKey }),
+    body: JSON.stringify({ keyId, publicKey, ...verification }),
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Trusted signer key registration failed'));
 }
 
 export async function removeTrustedBackupSignerKey(
   authedFetch: AuthedFetch,
-  keyId: string
+  keyId: string,
+  verification: BackupUserVerificationPayload = {}
 ): Promise<void> {
   const resp = await authedFetch('/api/admin/backup/trusted-signer-keys', {
     method: 'DELETE',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ keyId }),
+    body: JSON.stringify({ keyId, ...verification }),
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Trusted signer key deletion failed'));
-}
-
-export async function repairAdminBackupSettings(
-  authedFetch: AuthedFetch,
-  verification: BackupUserVerificationPayload,
-  settings: AdminBackupSettings
-): Promise<AdminBackupSettings> {
-  const resp = await authedFetch('/api/admin/backup/settings/repair', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...settings, ...verification }),
-  });
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_settings_save_failed')));
-  const body = await parseJson<AdminBackupSettings>(resp);
-  if (!Array.isArray(body?.destinations)) throw new Error(t('txt_backup_settings_invalid_response'));
-  return body;
 }
 
 export async function runAdminBackupNow(
   authedFetch: AuthedFetch,
   masterPasswordHash: string,
-  destinationId?: string | null
+  destinationId?: string | null,
+  stepUp: TwoFactorStepUpProof = {}
 ): Promise<AdminBackupRunResponse> {
   const resp = await authedFetch('/api/admin/backup/run', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(destinationId ? { destinationId, masterPasswordHash } : { masterPasswordHash }),
+    body: JSON.stringify(destinationId ? { destinationId, masterPasswordHash, ...stepUp } : { masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_remote_run_failed')));
   const body = await parseJson<AdminBackupRunResponse>(resp);
@@ -387,12 +351,13 @@ export async function downloadRemoteBackup(
   masterPasswordHash: string,
   destinationId: string,
   path: string,
-  onProgress?: (percent: number | null) => void
+  onProgress?: (percent: number | null) => void,
+  stepUp: TwoFactorStepUpProof = {}
 ): Promise<AdminBackupExportPayload> {
   const resp = await authedFetch('/api/admin/backup/remote/download', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ destinationId, path, masterPasswordHash }),
+    body: JSON.stringify({ destinationId, path, masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_remote_download_failed')));
   const mimeType = String(resp.headers.get('Content-Type') || 'application/zip').trim() || 'application/zip';
@@ -428,12 +393,13 @@ export async function deleteRemoteBackup(
   authedFetch: AuthedFetch,
   masterPasswordHash: string,
   destinationId: string,
-  path: string
+  path: string,
+  stepUp: TwoFactorStepUpProof = {}
 ): Promise<void> {
   const resp = await authedFetch('/api/admin/backup/remote/file', {
     method: 'DELETE',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ destinationId, path, masterPasswordHash }),
+    body: JSON.stringify({ destinationId, path, masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_remote_delete_failed')));
 }
@@ -461,12 +427,13 @@ export async function restoreRemoteBackup(
   destinationId: string,
   path: string,
   replaceExisting: boolean = false,
-  allowChecksumMismatch: boolean = false
+  allowChecksumMismatch: boolean = false,
+  stepUp: TwoFactorStepUpProof = {}
 ): Promise<AdminBackupImportResponse> {
   const resp = await authedFetch('/api/admin/backup/remote/restore', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ destinationId, path, replaceExisting, allowChecksumMismatch, masterPasswordHash }),
+    body: JSON.stringify({ destinationId, path, replaceExisting, allowChecksumMismatch, masterPasswordHash, ...stepUp }),
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_remote_restore_failed')));
   const body = await parseJson<AdminBackupImportResponse>(resp);
@@ -479,11 +446,14 @@ export async function importAdminBackup(
   masterPasswordHash: string,
   file: File,
   replaceExisting: boolean = false,
-  allowChecksumMismatch: boolean = false
+  allowChecksumMismatch: boolean = false,
+  stepUp: TwoFactorStepUpProof = {}
 ): Promise<AdminBackupImportResponse> {
   const formData = new FormData();
   formData.set('file', file, file.name || 'bitkey_backup.zip');
   formData.set('masterPasswordHash', masterPasswordHash);
+  if (stepUp.currentTotpToken) formData.set('currentTotpToken', stepUp.currentTotpToken);
+  if (stepUp.recoveryCode) formData.set('recoveryCode', stepUp.recoveryCode);
   if (replaceExisting) {
     formData.set('replaceExisting', '1');
   }

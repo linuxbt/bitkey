@@ -175,20 +175,22 @@ export default function AdminPage(props: AdminPageProps) {
           </thead>
           <tbody>
             {pagedInvites.map((invite) => (
-              <tr key={invite.code}>
+              <tr key={invite.id || invite.code}>
                 <td data-label={t('txt_code')}>{invite.code}</td>
                 <td data-label={t('txt_status')}>{statusText(invite.status)}</td>
                 <td data-label={t('txt_expires_at')}>{formatExpiresAt(invite.expiresAt)}</td>
                 <td data-label={t('txt_actions')}>
                   <div className="actions invite-row-actions">
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={() => void copyTextToClipboard(invite.inviteLink || '', { successMessage: t('txt_link_copied') })}
-                    >
-                      <Clipboard size={14} className="btn-icon" /> {t('txt_copy_link')}
-                    </button>
-                    <button type="button" className="btn btn-danger" onClick={() => void props.onDeleteInvite(invite.code)}>
+                    {invite.inviteLink ? (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() => void copyTextToClipboard(invite.inviteLink || '', { successMessage: t('txt_link_copied') })}
+                      >
+                        <Clipboard size={14} className="btn-icon" /> {t('txt_copy_link')}
+                      </button>
+                    ) : null}
+                    <button type="button" className="btn btn-danger" onClick={() => void props.onDeleteInvite(invite.id || invite.code)}>
                       <Trash2 size={14} className="btn-icon" /> {t('txt_delete')}
                     </button>
                   </div>

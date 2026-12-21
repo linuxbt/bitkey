@@ -6,6 +6,7 @@ import { jsonResponse, errorResponse } from '../utils/response';
 import { deleteBlobObject, getAttachmentObjectKey, getSendFileObjectKey } from '../services/blob-store';
 import { auditRequestMetadata, getAuditLogSettings, normalizeAuditLogSettings, saveAuditLogSettings, writeAuditEvent } from '../services/audit-events';
 import { notifyUserLogout } from '../durable/notifications-hub';
+import { verifyExistingTwoFactorStepUp } from '../services/two-factor-step-up';
 
 function isAdmin(user: User): boolean {
   return user.role === 'admin' && user.status === 'active';
@@ -14,7 +15,8 @@ function isAdmin(user: User): boolean {
 async function requireMasterPasswordHash(
   env: Env,
   actorUser: User,
-  masterPasswordHash: unknown
+  masterPasswordHash: unknown,
+  body: Record<string, unknown> = {}
 ): Promise<Response | null> {
   const normalized = String(masterPasswordHash || '').trim();
   if (!normalized) {
@@ -24,6 +26,12 @@ async function requireMasterPasswordHash(
   const valid = await auth.verifyPassword(normalized, actorUser.masterPasswordHash, actorUser.email, actorUser.id);
   if (!valid) {
     return errorResponse('Invalid password', 400);
+  }
+  // Same step-up bar as factor management: admin user/invite/log actions
+  // must not be reachable with session + master password alone.
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  if (!await verifyExistingTwoFactorStepUp(env, storage, actorUser, body)) {
+    return errorResponse('Two-factor step-up verification is required', 400);
   }
   return null;
 }
@@ -72,16 +80,26 @@ async function writeAuditLog(
   });
 }
 
-function toInviteResponse(request: Request, invite: Invite): Record<string, unknown> {
+// Opaque invite identifier for list/delete: SHA-256 of the code. The code
+// itself is a bearer credential, so the session-only list endpoint must not
+// return it (or the invite link); it is revealed once, in the step-up-gated
+// create response.
+async function inviteId(code: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(code));
+  return Array.from(new Uint8Array(digest)).map(v => v.toString(16).padStart(2, '0')).join('');
+}
+
+async function toInviteResponse(request: Request, invite: Invite, revealCode = false): Promise<Record<string, unknown>> {
   return {
-    code: invite.code,
+    id: await inviteId(invite.code),
+    code: revealCode ? invite.code : `\u2022\u2022\u2022\u2022${invite.code.slice(-4)}`,
     status: invite.status,
     createdBy: invite.createdBy,
     usedBy: invite.usedBy,
     createdAt: invite.createdAt,
     updatedAt: invite.updatedAt,
     expiresAt: invite.expiresAt,
-    inviteLink: buildInviteLink(request, invite.code),
+    inviteLink: revealCode ? buildInviteLink(request, invite.code) : null,
     object: 'invite',
   };
 }
@@ -197,6 +215,13 @@ export async function handleAdminUpdateAuditLogSettings(
   } catch {
     return errorResponse('Invalid JSON', 400);
   }
+  // Retention changes prune immediately, so they carry the same
+  // master-password + step-up bar as clearing the logs outright.
+  const bodyRecord = body && typeof body === 'object' && !Array.isArray(body)
+    ? body as Record<string, unknown>
+    : {};
+  const verificationError = await requireMasterPasswordHash(env, actorUser, bodyRecord.masterPasswordHash, bodyRecord);
+  if (verificationError) return verificationError;
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const settings = await saveAuditLogSettings(storage, normalizeAuditLogSettings(body));
   await writeAuditLog(storage, actorUser.id, 'admin.audit.settings.update', 'auditLog', null, { ...settings }, request);
@@ -216,7 +241,7 @@ export async function handleAdminClearAuditLogs(
     return errorResponse('Forbidden', 403);
   }
   const body = await readJsonBody(request);
-  const verificationError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash);
+  const verificationError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body);
   if (verificationError) return verificationError;
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const deleted = await storage.clearAuditLogs();
@@ -238,7 +263,7 @@ export async function handleAdminCreateInvite(
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const body = await readJsonBody(request);
-  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash);
+  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body);
   if (passwordError) return passwordError;
 
   const expiresInHours = Number.isFinite(Number(body.expiresInHours))
@@ -261,7 +286,7 @@ export async function handleAdminCreateInvite(
     expiresInHours,
   }, request);
 
-  return jsonResponse(toInviteResponse(request, invite), 201);
+  return jsonResponse(await toInviteResponse(request, invite, true), 201);
 }
 
 // GET /api/admin/invites
@@ -279,7 +304,7 @@ export async function handleAdminListInvites(
   const includeInactive = url.searchParams.get('includeInactive') === 'true';
   const invites = await storage.listInvites(includeInactive);
   return jsonResponse({
-    data: invites.map(invite => toInviteResponse(request, invite)),
+    data: await Promise.all(invites.map(invite => toInviteResponse(request, invite))),
     object: 'list',
     continuationToken: null,
   });
@@ -297,17 +322,27 @@ export async function handleAdminDeleteInvite(
   }
 
   const body = await readJsonBody(request);
-  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash);
+  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body);
   if (passwordError) return passwordError;
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const deleted = await storage.deleteInvite(code);
-  if (!deleted) {
+  // The list endpoint only exposes the opaque invite id; resolve it (or a
+  // legacy raw code) back to the stored code server-side.
+  const invites = await storage.listInvites(true);
+  let target: Invite | undefined;
+  for (const invite of invites) {
+    if (invite.code === code || await inviteId(invite.code) === code) {
+      target = invite;
+      break;
+    }
+  }
+  const deleted = target ? await storage.deleteInvite(target.code) : false;
+  if (!deleted || !target) {
     return errorResponse('Invite not found', 404);
   }
 
   await writeAuditLog(storage, actorUser.id, 'admin.invite.delete', 'invite', null, {
-    code,
+    inviteId: await inviteId(target.code),
   }, request);
   return new Response(null, { status: 204 });
 }
@@ -323,7 +358,7 @@ export async function handleAdminDeleteAllInvites(
   }
 
   const body = await readJsonBody(request);
-  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash);
+  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body);
   if (passwordError) return passwordError;
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
@@ -357,7 +392,7 @@ export async function handleAdminSetUserStatus(
   }
 
   const body = await readJsonBody(request);
-  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash);
+  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body);
   if (passwordError) return passwordError;
 
   const nextStatus = body.status === 'banned' ? 'banned' : body.status === 'active' ? 'active' : null;
@@ -416,7 +451,7 @@ export async function handleAdminDeleteUser(
   }
 
   const body = await readJsonBody(request);
-  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash);
+  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body);
   if (passwordError) return passwordError;
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);

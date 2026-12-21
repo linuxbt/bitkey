@@ -34,6 +34,15 @@
     // Login lock duration in minutes.
     // 登录锁定时长（分钟）。
     loginLockoutMinutes: 2,
+    // Cross-IP per-account failed-login budget per hour. The IP+account
+    // lockout above can be diluted by rotating source IPs; this budget
+    // follows the account. Exceeding it returns 429 until the hour window
+    // since the last failure passes (no permanent lock).
+    accountLoginMaxAttemptsPerHour: 30,
+    // Progressive delay: from this many cross-IP failures, each further
+    // login attempt is delayed exponentially up to the cap below.
+    accountLoginDelayStartAttempts: 5,
+    accountLoginMaxDelayMs: 5000,
     // Authenticated API request budget per user per minute (all reads & writes combined).
     // 认证 API 每用户每分钟请求配额（读写合计）。
     apiRequestsPerMinute: 200,
@@ -72,10 +81,6 @@
     // Coarser IP budget; the per-session budget above remains the primary guard.
     // 更宽松的 IP 总预算；主要保护仍由每个 refresh session 的预算承担。
     refreshTokenRequestsPerIpMinute: 300,
-    // Passwordless/auth-request creation budget per IP/email/device per minute.
-    // 免密/设备审批请求创建接口每 IP/邮箱/设备每分钟配额。
-    authRequestRequestsPerMinute: 5,
-    authRequestGlobalPerMinute: 60,
     // Fixed window size for API rate limiting in seconds.
     // API 限流固定窗口大小（秒）。
     apiWindowSeconds: 60,

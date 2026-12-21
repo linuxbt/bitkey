@@ -3,7 +3,6 @@ import { useLocation } from 'wouter';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import AppAuthenticatedShell from '@/components/AppAuthenticatedShell';
 import AppGlobalOverlays, { type AppConfirmState } from '@/components/AppGlobalOverlays';
-import AuthRequestApprovalDialog from '@/components/AuthRequestApprovalDialog';
 import AuthViews from '@/components/AuthViews';
 import NotFoundPage from '@/components/NotFoundPage';
 import PublicSendPage from '@/components/PublicSendPage';
@@ -25,19 +24,13 @@ import {
   getVaultRevisionDate,
   saveSession,
   stripProfileSecrets,
+  stepUpProofFromInput,
 } from '@/lib/api/auth';
-import {
-  encryptSessionUserKeyForAuthRequest,
-  isPendingAuthRequest,
-  listPendingAuthRequests,
-  respondToAuthRequest,
-} from '@/lib/api/auth-requests';
 import { clearAuditLogs, getAuditLogSettings, listAdminInvites, listAdminUsers, listAuditLogs, saveAuditLogSettings, type AuditLogFilters } from '@/lib/api/admin';
 import { getDomainRules, saveDomainRules } from '@/lib/api/domains';
 import { getSendById, getSends } from '@/lib/api/send';
 import { getCipherById, getFolderById, repairCipherKeyMismatches, repairCipherUriChecksums } from '@/lib/api/vault';
 import { getCachedVaultCoreSnapshot, invalidateVaultCoreSyncSnapshot, loadVaultCoreSyncSnapshot, saveVaultCoreSyncSnapshot } from '@/lib/api/vault-sync';
-import { silentlyRepairBackupSettingsIfNeeded } from '@/lib/backup-settings-repair';
 import {
   parseSignalRTextFrames,
   readInviteCodeFromUrl,
@@ -87,7 +80,7 @@ import {
   createDemoMainRoutesProps,
 } from '@/lib/demo';
 import type { AdminBackupSettings } from '@/lib/api/backup';
-import type { AdminInvite, AdminUser, AppPhase, AuditLogSettings, AuthRequest, AuthorizedDevice, Cipher, CustomEquivalentDomain, DomainRules, Folder as VaultFolder, Profile, Send, SessionState } from '@/lib/types';
+import type { AdminInvite, AdminUser, AppPhase, AuditLogSettings, AuthorizedDevice, Cipher, CustomEquivalentDomain, DomainRules, Folder as VaultFolder, Profile, Send, SessionState } from '@/lib/types';
 import type { VaultCoreSnapshot } from '@/lib/vault-cache';
 
 function isBackupProgressDetail(value: unknown): value is BackupProgressDetail {
@@ -154,8 +147,6 @@ const SIGNALR_UPDATE_TYPE_LOG_OUT = 11;
 const SIGNALR_UPDATE_TYPE_SYNC_SEND_CREATE = 12;
 const SIGNALR_UPDATE_TYPE_SYNC_SEND_UPDATE = 13;
 const SIGNALR_UPDATE_TYPE_SYNC_SEND_DELETE = 14;
-const SIGNALR_UPDATE_TYPE_AUTH_REQUEST = 15;
-const SIGNALR_UPDATE_TYPE_AUTH_REQUEST_RESPONSE = 16;
 const SIGNALR_UPDATE_TYPE_DEVICE_STATUS = 101;
 const SIGNALR_UPDATE_TYPE_BACKUP_RESTORE_PROGRESS = 102;
 const TWO_FACTOR_PROVIDER_YUBIKEY = 3;
@@ -245,10 +236,8 @@ export default function App() {
 
   const [disableTotpOpen, setDisableTotpOpen] = useState(false);
   const [disableTotpPassword, setDisableTotpPassword] = useState('');
+  const [disableTotpStepUpCode, setDisableTotpStepUpCode] = useState('');
   const [disableTotpSubmitting, setDisableTotpSubmitting] = useState(false);
-  const [authRequestDialogDismissedId, setAuthRequestDialogDismissedId] = useState<string | null>(null);
-  const [authRequestDialogSelectedId, setAuthRequestDialogSelectedId] = useState<string | null>(null);
-  const [authRequestSubmittingId, setAuthRequestSubmittingId] = useState<string | null>(null);
   const [recoverValues, setRecoverValues] = useState({ email: '', password: '', recoveryCode: '' });
   const [themePreference, setThemePreference] = useState<ThemePreference>(() => readThemePreference());
   const [systemTheme, setSystemTheme] = useState<'light' | 'dark'>(() => resolveSystemTheme());
@@ -276,13 +265,6 @@ export default function App() {
   const lockedSessionRetryAttemptRef = useRef(0);
   const silentRefreshVaultRef = useRef<() => Promise<void>>(async () => {});
   const refreshAuthorizedDevicesRef = useRef<() => Promise<void>>(async () => {});
-  const refreshPendingAuthRequestsRef = useRef<() => Promise<void>>(async () => {});
-  const repairAttemptRef = useRef<string>('');
-  const loginScopedBackupRepairAuthRef = useRef<{
-    accessToken: string;
-    masterPasswordHash?: string | null;
-    userVerificationToken?: string | null;
-  } | null>(null);
   const uriChecksumRepairAttemptRef = useRef<string>('');
   const pendingVaultCoreQueryRefreshRef = useRef<Promise<{ data?: VaultCoreSnapshot } | unknown> | null>(null);
   const pendingVaultCoreRefreshRef = useRef<Promise<unknown> | null>(null);
@@ -582,14 +564,6 @@ export default function App() {
 
   async function finalizeLogin(login: CompletedLogin) {
     clearAuthFormState();
-    loginScopedBackupRepairAuthRef.current =
-      login.session.accessToken && (login.freshMasterPasswordHash || login.freshUserVerificationToken)
-        ? {
-            accessToken: login.session.accessToken,
-            masterPasswordHash: login.freshMasterPasswordHash || null,
-            userVerificationToken: login.freshUserVerificationToken || null,
-          }
-        : null;
     setSession(login.session);
     setProfile(login.profile);
     setUnlockPreparing(false);
@@ -1093,6 +1067,8 @@ export default function App() {
         totpSubmitting={false}
         disableTotpOpen={false}
         disableTotpPassword=""
+        disableTotpStepUpCode=""
+        onDisableTotpStepUpCodeChange={() => {}}
         onDisableTotpPasswordChange={() => {}}
         onConfirmDisableTotp={() => {}}
         onCancelDisableTotp={() => {}}
@@ -1241,67 +1217,6 @@ export default function App() {
     const derived = await deriveLoginHash(email, normalizedPassword, defaultKdfIterations);
     return derived.hash;
   }
-  const pendingAuthRequestsQueryKey = useMemo(() => ['auth-requests-pending', vaultCacheKey || session?.email] as const, [vaultCacheKey, session?.email]);
-  const pendingAuthRequestsQuery = useQuery({
-    queryKey: pendingAuthRequestsQueryKey,
-    queryFn: () => listPendingAuthRequests(authedFetch, profile?.email || session?.email || ''),
-    enabled: !IS_DEMO_MODE && phase === 'app' && !!session?.accessToken && !!session?.symEncKey && !!session?.symMacKey && !!(profile?.email || session?.email),
-    staleTime: 5_000,
-  });
-  const pendingAuthRequests = (pendingAuthRequestsQuery.data || []).filter(isPendingAuthRequest);
-  const latestPendingAuthRequest = pendingAuthRequests[0] || null;
-  const selectedPendingAuthRequest = authRequestDialogSelectedId
-    ? pendingAuthRequests.find((request) => request.id === authRequestDialogSelectedId) || null
-    : null;
-  const authRequestDialogRequest = selectedPendingAuthRequest || (
-    latestPendingAuthRequest && latestPendingAuthRequest.id !== authRequestDialogDismissedId
-      ? latestPendingAuthRequest
-      : null
-  );
-  const authRequestDialogOpen = !!authRequestDialogRequest;
-
-  async function beginApproveAuthRequest(authRequest: AuthRequest): Promise<void> {
-    setAuthRequestDialogSelectedId(authRequest.id);
-    setAuthRequestDialogDismissedId(null);
-  }
-
-  async function approveAuthRequest(authRequest: AuthRequest, masterPassword: string): Promise<void> {
-    if (!session) throw new Error(t('txt_vault_key_unavailable'));
-    setAuthRequestSubmittingId(authRequest.id);
-    try {
-      const masterPasswordHash = await deriveCurrentMasterPasswordHash(masterPassword);
-      const key = await encryptSessionUserKeyForAuthRequest(session, authRequest);
-      await respondToAuthRequest(authedFetch, authRequest.id, {
-        key,
-        deviceIdentifier: getCurrentDeviceIdentifier(),
-        requestApproved: true,
-        masterPasswordHash,
-      });
-      setAuthRequestDialogDismissedId(null);
-      setAuthRequestDialogSelectedId(null);
-      pushToast('success', t('txt_auth_request_approved'));
-      await pendingAuthRequestsQuery.refetch();
-    } finally {
-      setAuthRequestSubmittingId(null);
-    }
-  }
-
-  async function denyAuthRequest(authRequest: AuthRequest): Promise<void> {
-    setAuthRequestSubmittingId(authRequest.id);
-    try {
-      await respondToAuthRequest(authedFetch, authRequest.id, {
-        deviceIdentifier: getCurrentDeviceIdentifier(),
-        requestApproved: false,
-      });
-      setAuthRequestDialogDismissedId(null);
-      setAuthRequestDialogSelectedId(null);
-      pushToast('success', t('txt_auth_request_denied'));
-      await pendingAuthRequestsQuery.refetch();
-    } finally {
-      setAuthRequestSubmittingId(null);
-    }
-  }
-
   function handleSaveDomainRules(customEquivalentDomains: CustomEquivalentDomain[], excludedGlobalEquivalentDomains: number[]): Promise<void> {
     const equivalentDomains = customEquivalentDomains.filter((rule) => !rule.excluded).map((rule) => rule.domains);
     const excludedGlobalTypes = new Set(excludedGlobalEquivalentDomains);
@@ -1353,31 +1268,7 @@ export default function App() {
   }, [phase, vaultInitialDecryptDone, isAdmin]);
 
   useEffect(() => {
-    if (IS_DEMO_MODE) return;
-    if (phase !== 'app' || !session?.accessToken || !session?.symEncKey || !session?.symMacKey) return;
-    if (!vaultInitialDecryptDone) return;
-    if (!isAdminProfile(profile)) return;
-    if (repairAttemptRef.current === session.accessToken) return;
-
-    const loginScopedRepairAuth = loginScopedBackupRepairAuthRef.current?.accessToken === session.accessToken
-      ? loginScopedBackupRepairAuthRef.current
-      : null;
-    repairAttemptRef.current = session.accessToken;
-    void (async () => {
-      try {
-        await silentlyRepairBackupSettingsIfNeeded(session, profile, loginScopedRepairAuth);
-      } finally {
-        if (loginScopedBackupRepairAuthRef.current?.accessToken === session.accessToken) {
-          loginScopedBackupRepairAuthRef.current = null;
-        }
-      }
-    })();
-  }, [phase, session?.accessToken, session?.symEncKey, session?.symMacKey, profile, vaultInitialDecryptDone]);
-
-  useEffect(() => {
     if (session?.accessToken) return;
-    repairAttemptRef.current = '';
-    loginScopedBackupRepairAuthRef.current = null;
     uriChecksumRepairAttemptRef.current = '';
   }, [session?.accessToken]);
 
@@ -1814,10 +1705,6 @@ export default function App() {
             void refreshAuthorizedDevicesRef.current();
             continue;
           }
-          if (updateType === SIGNALR_UPDATE_TYPE_AUTH_REQUEST || updateType === SIGNALR_UPDATE_TYPE_AUTH_REQUEST_RESPONSE) {
-            void refreshPendingAuthRequestsRef.current();
-            continue;
-          }
           if (updateType === SIGNALR_UPDATE_TYPE_BACKUP_RESTORE_PROGRESS) {
             if (isBackupProgressDetail(payload)) dispatchBackupProgress(payload);
             continue;
@@ -1950,9 +1837,11 @@ export default function App() {
     session,
     defaultKdfIterations,
     disableTotpPassword,
+    disableTotpStepUpCode,
     clearDisableTotpDialog: () => {
       setDisableTotpOpen(false);
       setDisableTotpPassword('');
+      setDisableTotpStepUpCode('');
     },
     onLogoutNow: logoutNow,
     onNotify: pushToast,
@@ -1969,16 +1858,14 @@ export default function App() {
     onSetConfirm: setConfirm,
     refetchUsers: usersQuery.refetch,
     refetchInvites: invitesQuery.refetch,
+    stepUpRequired: !!(twoFactorStatusQuery.data?.totpEnabled
+      || twoFactorStatusQuery.data?.yubikeyEnabled
+      || twoFactorStatusQuery.data?.passkeyEnabled),
   });
 
   refreshAuthorizedDevicesRef.current = async () => {
     if (!vaultInitialDecryptDone) return;
     await authorizedDevicesQuery.refetch();
-  };
-  refreshPendingAuthRequestsRef.current = async () => {
-    if (!vaultInitialDecryptDone || !(profile?.email || session?.email)) return;
-    setAuthRequestDialogDismissedId(null);
-    await pendingAuthRequestsQuery.refetch();
   };
 
   const hashPath = hashPathRaw.startsWith('#') ? hashPathRaw.slice(1) : hashPathRaw;
@@ -2151,8 +2038,8 @@ export default function App() {
     sendUploadPercent: vaultSendActions.sendUploadPercent,
     onChangePassword: accountSecurityActions.changePassword,
     onSavePasswordHint: accountSecurityActions.savePasswordHint,
-    onEnableTotp: async (secret: string, token: string, masterPassword: string) => {
-      await accountSecurityActions.enableTotp(secret, token, masterPassword);
+    onEnableTotp: async (secret: string, token: string, masterPassword: string, stepUpCode?: string) => {
+      await accountSecurityActions.enableTotp(secret, token, masterPassword, stepUpCode);
       await twoFactorStatusQuery.refetch();
     },
     onOpenDisableTotp: () => setDisableTotpOpen(true),
@@ -2175,14 +2062,6 @@ export default function App() {
     onRefreshTwoFactorStatus: async () => {
       await twoFactorStatusQuery.refetch();
     },
-    pendingAuthRequests,
-    pendingAuthRequestsLoading: pendingAuthRequestsQuery.isLoading,
-    pendingAuthRequestsRefreshing: pendingAuthRequestsQuery.isFetching && !pendingAuthRequestsQuery.isLoading,
-    onRefreshPendingAuthRequests: async () => {
-      await pendingAuthRequestsQuery.refetch();
-    },
-    onApproveAuthRequest: beginApproveAuthRequest,
-    onDenyAuthRequest: denyAuthRequest,
     onLockTimeoutChange: setLockTimeoutMinutes,
     onSessionTimeoutActionChange: setSessionTimeoutAction,
     onRefreshAuthorizedDevices: accountSecurityActions.refreshAuthorizedDevices,
@@ -2206,66 +2085,66 @@ export default function App() {
     onDeleteInvite: adminActions.deleteInvite,
     onLoadAuditLogs: (filters: AuditLogFilters) => listAuditLogs(authedFetch, filters),
     onLoadAuditLogSettings: () => getAuditLogSettings(authedFetch),
-    onSaveAuditLogSettings: (settings: AuditLogSettings) => saveAuditLogSettings(authedFetch, settings),
-    onClearAuditLogs: async (masterPassword: string) => clearAuditLogs(authedFetch, await deriveCurrentMasterPasswordHash(masterPassword)),
-    onExportBackup: async (masterPassword: string, includeAttachments?: boolean) => {
+    onSaveAuditLogSettings: async (settings: AuditLogSettings, masterPassword: string, stepUpCode?: string) => saveAuditLogSettings(authedFetch, settings, await deriveCurrentMasterPasswordHash(masterPassword), stepUpProofFromInput(stepUpCode)),
+    onClearAuditLogs: async (masterPassword: string, stepUpCode?: string) => clearAuditLogs(authedFetch, await deriveCurrentMasterPasswordHash(masterPassword), stepUpProofFromInput(stepUpCode)),
+    onExportBackup: async (masterPassword: string, includeAttachments?: boolean, stepUpCode?: string) => {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
-      return backupActions.exportBackup(hash, includeAttachments);
+      return backupActions.exportBackup(hash, includeAttachments, stepUpCode);
     },
-    onImportBackup: async (masterPassword: string, file: File, replaceExisting?: boolean) => {
+    onImportBackup: async (masterPassword: string, file: File, replaceExisting?: boolean, stepUpCode?: string) => {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
-      return backupActions.importBackup(hash, file, replaceExisting);
+      return backupActions.importBackup(hash, file, replaceExisting, stepUpCode);
     },
-    onImportBackupAllowingChecksumMismatch: async (masterPassword: string, file: File, replaceExisting?: boolean) => {
+    onImportBackupAllowingChecksumMismatch: async (masterPassword: string, file: File, replaceExisting?: boolean, stepUpCode?: string) => {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
-      return backupActions.importBackupAllowingChecksumMismatch(hash, file, replaceExisting);
+      return backupActions.importBackupAllowingChecksumMismatch(hash, file, replaceExisting, stepUpCode);
     },
     onLoadBackupSettings: () => queryClient.ensureQueryData({
       queryKey: ['admin-backup-settings', vaultCacheKey],
       queryFn: () => backupActions.loadSettings(),
       staleTime: 30_000,
     }),
-    onSaveBackupSettings: async (masterPassword: string, settings: AdminBackupSettings) => {
+    onSaveBackupSettings: async (masterPassword: string, settings: AdminBackupSettings, stepUpCode?: string) => {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
-      const saved = await backupActions.saveSettings(hash, settings);
+      const saved = await backupActions.saveSettings(hash, settings, stepUpCode);
       queryClient.setQueryData(['admin-backup-settings', vaultCacheKey], saved);
       return saved;
     },
-    onRunRemoteBackup: async (masterPassword: string, destinationId?: string | null) => {
+    onRunRemoteBackup: async (masterPassword: string, destinationId?: string | null, stepUpCode?: string) => {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
-      const result = await backupActions.runRemoteBackup(hash, destinationId);
+      const result = await backupActions.runRemoteBackup(hash, destinationId, stepUpCode);
       queryClient.setQueryData(['admin-backup-settings', vaultCacheKey], result.settings);
       return result;
     },
     onListRemoteBackups: backupActions.listRemoteBackups,
-    onDownloadRemoteBackup: async (masterPassword: string, destinationId: string, path: string, onProgress?: (percent: number | null) => void) => {
+    onDownloadRemoteBackup: async (masterPassword: string, destinationId: string, path: string, onProgress?: (percent: number | null) => void, stepUpCode?: string) => {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
-      return backupActions.downloadRemoteBackup(hash, destinationId, path, onProgress);
+      return backupActions.downloadRemoteBackup(hash, destinationId, path, onProgress, stepUpCode);
     },
     onInspectRemoteBackup: async (masterPassword: string, destinationId: string, path: string) => {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
       return backupActions.inspectRemoteBackup(hash, destinationId, path);
     },
-    onDeleteRemoteBackup: async (masterPassword: string, destinationId: string, path: string) => {
+    onDeleteRemoteBackup: async (masterPassword: string, destinationId: string, path: string, stepUpCode?: string) => {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
-      return backupActions.deleteRemoteBackup(hash, destinationId, path);
+      return backupActions.deleteRemoteBackup(hash, destinationId, path, stepUpCode);
     },
-    onRestoreRemoteBackup: async (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean) => {
+    onRestoreRemoteBackup: async (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean, stepUpCode?: string) => {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
-      return backupActions.restoreRemoteBackup(hash, destinationId, path, replaceExisting);
+      return backupActions.restoreRemoteBackup(hash, destinationId, path, replaceExisting, stepUpCode);
     },
-    onRestoreRemoteBackupAllowingChecksumMismatch: async (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean) => {
+    onRestoreRemoteBackupAllowingChecksumMismatch: async (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean, stepUpCode?: string) => {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
-      return backupActions.restoreRemoteBackupAllowingChecksumMismatch(hash, destinationId, path, replaceExisting);
+      return backupActions.restoreRemoteBackupAllowingChecksumMismatch(hash, destinationId, path, replaceExisting, stepUpCode);
     },
     onLoadBackupPublicKey: backupActions.loadBackupPublicKey,
-    onRegisterBackupPublicKey: async (publicKeyJson: string, masterPassword: string) => {
+    onRegisterBackupPublicKey: async (publicKeyJson: string, masterPassword: string, stepUpCode?: string) => {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
-      return backupActions.registerBackupPublicKey(publicKeyJson, hash);
+      return backupActions.registerBackupPublicKey(publicKeyJson, hash, stepUpCode);
     },
-    onRetireBackupPublicKey: async (keyId: string, masterPassword: string) => {
+    onRetireBackupPublicKey: async (keyId: string, masterPassword: string, stepUpCode?: string) => {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
-      return backupActions.retireBackupPublicKey(keyId, hash);
+      return backupActions.retireBackupPublicKey(keyId, hash, stepUpCode);
     },
   };
   const effectiveMainRoutesProps = IS_DEMO_MODE
@@ -2417,6 +2296,8 @@ export default function App() {
           disableTotpOpen={false}
           disableTotpPassword=""
           onDisableTotpPasswordChange={() => {}}
+          disableTotpStepUpCode=""
+          onDisableTotpStepUpCodeChange={() => {}}
           onConfirmDisableTotp={() => {}}
           onCancelDisableTotp={() => {}}
           disableTotpSubmitting={false}
@@ -2466,6 +2347,8 @@ export default function App() {
         disableTotpOpen={disableTotpOpen}
         disableTotpPassword={disableTotpPassword}
         onDisableTotpPasswordChange={setDisableTotpPassword}
+        disableTotpStepUpCode={disableTotpStepUpCode}
+        onDisableTotpStepUpCodeChange={setDisableTotpStepUpCode}
         onConfirmDisableTotp={() => {
           if (disableTotpSubmitting) return;
           void (async () => {
@@ -2481,29 +2364,9 @@ export default function App() {
           if (disableTotpSubmitting) return;
           setDisableTotpOpen(false);
           setDisableTotpPassword('');
+          setDisableTotpStepUpCode('');
         }}
         disableTotpSubmitting={disableTotpSubmitting}
-      />
-      <AuthRequestApprovalDialog
-        open={authRequestDialogOpen}
-        authRequest={authRequestDialogRequest}
-        submitting={!!authRequestSubmittingId}
-        onApprove={(masterPassword) => {
-          if (!authRequestDialogRequest) return;
-          void approveAuthRequest(authRequestDialogRequest, masterPassword).catch((error) => {
-            pushToast('error', error instanceof Error ? error.message : t('txt_auth_request_update_failed'));
-          });
-        }}
-        onDeny={() => {
-          if (!authRequestDialogRequest) return;
-          void denyAuthRequest(authRequestDialogRequest).catch((error) => {
-            pushToast('error', error instanceof Error ? error.message : t('txt_auth_request_update_failed'));
-          });
-        }}
-        onClose={() => {
-          setAuthRequestDialogSelectedId(null);
-          setAuthRequestDialogDismissedId(authRequestDialogRequest?.id || null);
-        }}
       />
     </>
   );

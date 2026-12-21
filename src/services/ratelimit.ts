@@ -173,6 +173,66 @@ export class RateLimitService {
     return { locked: false };
   }
 
+  // Cross-IP account budget: same table, keyed by account instead of
+  // IP+account, so rotating source IPs cannot multiply the guess budget.
+  // No hard lockout — progressive delay first, then an hourly cap that
+  // decays one hour after the last recorded attempt.
+  //
+  // Reservation-based: the attempt is counted atomically BEFORE
+  // verification, so a concurrent burst cannot all pass a read-only
+  // check before failures land. Success refunds the caller's own
+  // reservation; failure keeps it. The hourly cap is therefore a hard
+  // ceiling on retained (failed) attempts plus in-flight reservations.
+  async reserveAccountLoginAttempt(accountKey: string): Promise<{
+    allowed: boolean;
+    delayMs: number;
+    retryAfterSeconds?: number;
+  }> {
+    await this.ensureLoginIpTable();
+    const key = accountKey.trim() || 'unknown';
+    const now = Date.now();
+    const windowMs = 60 * 60 * 1000;
+    const max = LIMITS.rateLimit.accountLoginMaxAttemptsPerHour;
+    const row = await this.db
+      .prepare(
+        'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at) VALUES(?, 1, NULL, ?) ' +
+        'ON CONFLICT(ip) DO UPDATE SET ' +
+        'attempts = CASE WHEN ? - updated_at >= ? THEN 1 ELSE attempts + 1 END, ' +
+        'locked_until = NULL, updated_at = excluded.updated_at ' +
+        'WHERE ? - updated_at >= ? OR attempts < ? ' +
+        'RETURNING attempts'
+      )
+      .bind(key, now, now, windowMs, now, windowMs, max)
+      .first<{ attempts: number }>();
+    if (!row) {
+      const existing = await this.db
+        .prepare('SELECT updated_at FROM login_attempts_ip WHERE ip = ?')
+        .bind(key)
+        .first<{ updated_at: number }>();
+      const retryAfterSeconds = existing
+        ? Math.max(1, Math.ceil((existing.updated_at + windowMs - now) / 1000))
+        : 60;
+      return { allowed: false, delayMs: 0, retryAfterSeconds };
+    }
+    // Delay is driven by failures already retained before this attempt.
+    const over = (row.attempts - 1) - LIMITS.rateLimit.accountLoginDelayStartAttempts;
+    const delayMs = over < 0
+      ? 0
+      : Math.min(LIMITS.rateLimit.accountLoginMaxDelayMs, 250 * 2 ** over);
+    return { allowed: true, delayMs };
+  }
+
+  // Refund one reservation after a successful verification. Only the
+  // caller's own slot is released; retained failures from other
+  // attempts stay counted until the window decays.
+  async refundAccountLoginAttempt(accountKey: string): Promise<void> {
+    await this.ensureLoginIpTable();
+    await this.db
+      .prepare('UPDATE login_attempts_ip SET attempts = MAX(0, attempts - 1) WHERE ip = ?')
+      .bind(accountKey.trim() || 'unknown')
+      .run();
+  }
+
   async clearLoginAttempts(ip: string, reservationKey?: string): Promise<void> {
     await this.ensureLoginIpTable();
     const key = ip.trim() || 'unknown';

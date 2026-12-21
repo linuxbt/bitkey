@@ -150,11 +150,11 @@ These are **Worker runtime Secrets**, not variables under **Settings > Builds**.
 | `JWT_SECRET` | A strong random string of at least 32 characters. Signs tokens and allows migration of old backup settings. |
 | `ACCOUNT_ENCRYPTION_KEY` | An independently generated 32-byte value in standard Base64: 44 characters ending in `=`. Encrypts stored 2FA secrets and recovery codes. |
 
-**Optional RSA compatibility setting**
+**No RSA compatibility switch**
 
-No extra variable is required. By default, the web vault creates both XAES and RSA key wraps when enabling direct unlock with a PRF-capable passkey. To disable RSA-based device approval and legacy passkey unlock, first check that your master password and second factor work. Under the Worker's **Settings → Variables and Secrets**, add the runtime text variable `DISABLE_LEGACY_RSA_KEY_EXCHANGE` with value `1`, save and deploy.
+There is no compatibility variable to set. The web vault creates a PRF/XAES direct wrap plus an ML-KEM-1024+P-384 hybrid wrap when enabling direct unlock with a PRF-capable passkey. RSA-based device approval and the legacy RSA passkey unlock copy have been deleted outright, with no switch to restore them.
 
-In this mode the server rejects legacy passkey key sets and stops returning those fields. Enabling direct unlock in the new web vault writes only the PRF/XAES wrap. Existing wraps in D1 and past backups are retained. Account keys and portable backup-settings recovery still use RSA. To restore compatibility mode, set the value to `0` and deploy. This does not generate RSA fields for XAES-only credentials.
+The server rejects legacy passkey key sets and stops returning those fields. Existing wraps in D1 and past backups are not rewritten. Backups no longer package backup-provider credentials; re-enter them once after a restore. The only remaining RSA material is the Bitwarden protocol account key pair field.
 
 Generate each secret independently. Do not use example strings or reuse your master password.
 
@@ -376,7 +376,7 @@ The public device lookup has been removed. Anonymous requests to `GET /api/devic
 
 Use the root URL shown above. Do not enter the GitHub URL, Cloudflare dashboard URL or add `/login`, `/vault` or `/api`. Normally the client derives advanced endpoint URLs from the server root.
 
-If `DISABLE_LEGACY_RSA_KEY_EXCHANGE=1` is enabled, device-based login approval is unavailable. Existing RSA-only passkey direct-unlock records will require master-password login until direct unlock is re-enabled from the account settings using the updated Bitkey web vault.
+Device-based login approval is unavailable (deleted). Existing RSA-only passkey direct-unlock records will require master-password login until direct unlock is re-enabled from the account settings using the updated Bitkey web vault.
 
 An account on Bitwarden's hosted service is separate from your self-hosted account, even if the email address is identical. If registration requires an invitation, register on the Bitkey website first.
 

@@ -5,11 +5,9 @@ import {
   handleDeleteAdminRemoteBackup,
   handleDownloadAdminBackupAttachment,
   handleGetAdminBackupSettings,
-  handleGetAdminBackupSettingsRepairState,
   handleInspectAdminRemoteBackup,
   handleAdminImportBackup,
   handleListAdminRemoteBackups,
-  handleRepairAdminBackupSettings,
   handleRestoreAdminRemoteBackup,
   handleRunAdminConfiguredBackup,
   handleUpdateAdminBackupSettings,
@@ -80,12 +78,6 @@ export async function handleAdminBackupRoute(
   if (path === '/api/admin/backup/settings') {
     if (method === 'GET') return handleGetAdminBackupSettings(request, env, actorUser);
     if (method === 'PUT') return handleUpdateAdminBackupSettings(request, env, actorUser);
-    return null;
-  }
-
-  if (path === '/api/admin/backup/settings/repair') {
-    if (method === 'GET') return handleGetAdminBackupSettingsRepairState(request, env, actorUser);
-    if (method === 'POST') return handleRepairAdminBackupSettings(request, env, actorUser);
     return null;
   }
 

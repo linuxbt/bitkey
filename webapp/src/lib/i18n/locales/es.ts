@@ -376,8 +376,6 @@ const es: Record<string, string> = {
   "txt_backup_error_settings_load_failed": "No se pudo cargar la configuración de copia.",
   "txt_backup_error_settings_need_reactivation": "La configuración de copia requiere reactivación de administrador tras la restauración.",
   "txt_backup_error_settings_payload_invalid": "La solicitud de configuración de copia no es válida.",
-  "txt_backup_error_settings_repair_payload_invalid": "La solicitud de reparación de configuración no es válida.",
-  "txt_backup_error_settings_repair_state_load_failed": "No se pudo cargar el estado de reparación de configuración.",
   "txt_backup_error_start_time_format": "La hora de inicio debe tener formato HH:mm.",
   "txt_backup_error_timezone_invalid": "La zona horaria de copia no es válida.",
   "txt_backup_error_webdav_delete_failed_status": "Eliminación WebDAV fallida: HTTP {status}.",

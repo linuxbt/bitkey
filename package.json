@@ -1,6 +1,6 @@
 {
   "name": "nodewarden",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Minimal Bitwarden-compatible server running on Cloudflare Workers",
   "author": "shuaiplus",
   "license": "LGPL-3.0",
@@ -53,9 +53,6 @@
       "ACCOUNT_ENCRYPTION_KEY": {
         "description": "Independent random 32-byte key encoded as standard Base64; preserve to read 2FA data"
       },
-      "BACKUP_ENCRYPTION_KEY": {
-        "description": "Independent random 32-byte key encoded as standard Base64; preserve to restore backups"
-      },
       "BACKUP_SETTINGS_ENCRYPTION_KEY": {
         "description": "Independent random 32-byte key in standard Base64 for WebDAV/S3 credentials"
       },
@@ -70,9 +67,6 @@
       },
       "ATTACHMENTS_KV": {
         "description": "Optional KV namespace fallback for attachment/send-file storage"
-      },
-      "BITKEY_PQ_SUITE": {
-        "description": "Optional: maximum (default) = ML-KEM-1024 + ML-DSA-87; balanced = ML-KEM-768 + ML-DSA-44"
       }
     }
   },

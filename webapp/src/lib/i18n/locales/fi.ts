@@ -376,8 +376,6 @@ const fi: Record<string, string> = {
   "txt_backup_error_settings_load_failed": "Varmuuskopioasetuksia ei voitu ladata.",
   "txt_backup_error_settings_need_reactivation": "Varmuuskopioasetukset vaativat ylläpitäjän uudelleenaktivoinnin palautuksen jälkeen.",
   "txt_backup_error_settings_payload_invalid": "Varmuuskopioasetuspyyntö on virheellinen.",
-  "txt_backup_error_settings_repair_payload_invalid": "Varmuuskopioasetusten korjauspyyntö on virheellinen.",
-  "txt_backup_error_settings_repair_state_load_failed": "Varmuuskopioasetusten korjaustilaa ei voitu ladata.",
   "txt_backup_error_start_time_format": "Varmuuskopioinnin aloitusajan on oltava muodossa HH:mm.",
   "txt_backup_error_timezone_invalid": "Varmuuskopioinnin aikavyöhyke on virheellinen.",
   "txt_backup_error_webdav_delete_failed_status": "WebDAV-poisto epäonnistui: HTTP {status}.",

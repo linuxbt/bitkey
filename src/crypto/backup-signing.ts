@@ -17,67 +17,47 @@
  * ML-DSA (FIPS 204) is used so the backup's source authenticity is
  * post-quantum, matching the ML-KEM confidentiality of the payload.
  *
- * Bitkey's own deployments default to the highest NIST category:
- * ML-DSA-87 (Category 5) with ML-KEM-1024 (Category 5). ML-DSA-44 remains
- * selectable for archives signed by earlier deployments, and Bitwarden's
- * official client protocol keeps its own COSE ML-DSA-44 account signatures
- * untouched because the client defines that format.
+ * Only the highest NIST category is used: ML-DSA-87 (Category 5) with
+ * ML-KEM-1024 (Category 5). There is no downgrade configuration; signatures
+ * declaring any other algorithm are rejected. (Bitwarden's official client
+ * protocol keeps its own COSE ML-DSA-44 account signatures untouched because
+ * the client defines that format; that is a separate surface.)
  */
 import { bytesToBase64Url, base64UrlToBytes } from './backup-v4/base64';
-import { ml_dsa44, ml_dsa65, ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
+import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 
 export const BACKUP_SIGNATURE_SCHEME = 'bitkey-v4-sig-v4';
 
-export type BackupDsaAlg = 'ML-DSA-44' | 'ML-DSA-65' | 'ML-DSA-87';
+export type BackupDsaAlg = 'ML-DSA-87';
 
 /** Bitkey's own highest-security default. */
 export const DEFAULT_BACKUP_DSA: BackupDsaAlg = 'ML-DSA-87';
 export const BACKUP_SIGNATURE_ALG = DEFAULT_BACKUP_DSA;
 
 export const BACKUP_DSA_PARAMS: Readonly<Record<BackupDsaAlg, { publicKeyBytes: number; privateKeyBytes: number }>> = Object.freeze({
-  'ML-DSA-44': Object.freeze({ publicKeyBytes: 1312, privateKeyBytes: 2560 }),
-  'ML-DSA-65': Object.freeze({ publicKeyBytes: 1952, privateKeyBytes: 4032 }),
   'ML-DSA-87': Object.freeze({ publicKeyBytes: 2592, privateKeyBytes: 4896 }),
 });
 
 const DSA_IMPLS = {
-  'ML-DSA-44': ml_dsa44,
-  'ML-DSA-65': ml_dsa65,
   'ML-DSA-87': ml_dsa87,
 } as const;
 
 export function normalizeBackupDsa(value: unknown): BackupDsaAlg | null {
   const normalized = String(value || '').trim().toUpperCase().replace(/_/g, '-');
-  if (normalized === 'ML-DSA-44' || normalized === 'MLDSA44') return 'ML-DSA-44';
-  if (normalized === 'ML-DSA-65' || normalized === 'MLDSA65') return 'ML-DSA-65';
   if (normalized === 'ML-DSA-87' || normalized === 'MLDSA87') return 'ML-DSA-87';
   return null;
 }
 
-/**
- * Resolve the signer algorithm. `BITKEY_PQ_SIGNATURE` wins, then
- * `BITKEY_PQ_SUITE=balanced` selects ML-DSA-44; otherwise the maximum
- * (ML-DSA-87) is used.
- */
-export function backupDsaFromEnv(
-  env: { BITKEY_PQ_SUITE?: string; BITKEY_PQ_SIGNATURE?: string } = {}
-): BackupDsaAlg {
-  const explicit = normalizeBackupDsa(env.BITKEY_PQ_SIGNATURE);
-  if (explicit) return explicit;
-  if (String(env.BITKEY_PQ_SUITE || '').trim().toLowerCase() === 'balanced') return 'ML-DSA-44';
-  return DEFAULT_BACKUP_DSA;
-}
-
-/** Resolve the algorithm a signature declares, defaulting for pre-alg archives. */
-export function resolveSignatureDsa(alg: unknown): BackupDsaAlg {
-  return normalizeBackupDsa(alg) ?? 'ML-DSA-44';
+/** Resolve the algorithm a signature declares; anything but ML-DSA-87 is rejected. */
+export function resolveSignatureDsa(alg: unknown): BackupDsaAlg | null {
+  return normalizeBackupDsa(alg);
 }
 
 export interface BackupSignature {
   scheme: string;
   alg: string;
   signerKeyId: string;
-  signature: string; // base64url of the ML-DSA-44 signature
+  signature: string; // base64url of the ML-DSA-87 signature
   signedFields: {
     // keyId is the backup encryption (ML-KEM) key id.
     keyId: string;
@@ -152,8 +132,9 @@ export function verifyBackupSignature(
   publicKey: Uint8Array,
   signatureB64Url: string,
   signedFields: BackupSignature['signedFields'],
-  alg: BackupDsaAlg = DEFAULT_BACKUP_DSA
+  alg: BackupDsaAlg | null = DEFAULT_BACKUP_DSA
 ): boolean {
+  if (!alg) return false;
   try {
     if (publicKey.length !== BACKUP_DSA_PARAMS[alg].publicKeyBytes) return false;
     const digest = new TextEncoder().encode(buildBackupSigningDigest(signedFields));

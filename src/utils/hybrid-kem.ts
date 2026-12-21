@@ -1,245 +1,245 @@
 import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
-import { expand } from '@noble/hashes/hkdf.js';
+import { expand, extract } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 
 /**
- * Hybrid KEM: ML-KEM-1024 + RSA-OAEP-SHA256
- * 
- * Following the IETF hybrid KEM draft approach (draft-irtf-cfrg-hybrid-kems):
- * - Both KEMs are run independently
- * - Shared secrets are concatenated and fed to an HKDF combiner
- * - Domain separation ensures keys from different purposes don't mix
- * 
- * The RSA path remains compatible with Bitwarden clients.
- * The ML-KEM path provides post-quantum security for new clients.
- * 
- * Label structure for domain separation:
- * - "bitkey-hybrid-kem" as the context
- * - "encapsulate" for encryption, "decapsulate" for decryption
- * - Purpose-specific labels: "passkey", "backup-settings", "device"
+ * Hybrid KEM for Bitkey-owned surfaces (passkey vault-key unwrapping).
+ *
+ * v3 (current): ML-KEM-1024 + P-384 ECDH, combined following the CFRG
+ * hybrid-KEM framework (draft-irtf-cfrg-hybrid-kems): both component
+ * shared secrets feed HKDF-Extract+Expand, and the HKDF info binds the
+ * purpose label, both ciphertexts, and both recipient public keys, so a
+ * combined secret cannot be transplanted across purposes, ciphertexts, or
+ * recipients. P-384 is the classical leg matching ML-KEM-1024's category
+ * (cf. the SecP384r1MLKEM1024 hybrid in draft-irtf-cfrg-concrete-hybrid-kems).
+ *
+ * The pre-v3 ML-KEM + RSA-2048-OAEP format (v1/v2) is no longer read:
+ * no legacy decapsulation path exists, only v3 blobs unlock.
+ *
+ * The Bitwarden protocol surface (account RSA key pair, organization
+ * sharing) is untouched by this module and stays RSA for official-client
+ * compatibility.
  */
 
+export type HybridKemPurpose = 'passkey' | 'backup';
+
+/** P-384 SPKI public key length (bytes). */
+export const P384_SPKI_BYTES = 120;
+/** P-384 PKCS#8 private key length (bytes). */
+export const P384_PKCS8_BYTES = 185;
+
 export interface HybridKemResult {
-  /** ML-KEM ciphertext */
+  /** ML-KEM-1024 ciphertext (1568 bytes) */
   mlkemCiphertext: Uint8Array;
-  /** RSA ciphertext (standard Bitwarden format) */
-  rsaCiphertext: Uint8Array;
-  /** Combined shared secret after HKDF */
+  /** Ephemeral P-384 public key, SPKI-encoded (120 bytes) */
+  ecdhCiphertext: Uint8Array;
+  /** Combined shared secret after the HKDF combiner (32 bytes) */
   sharedSecret: Uint8Array;
 }
 
 export interface HybridKemDecapsulateInput {
   mlkemCiphertext: Uint8Array;
-  rsaCiphertext: Uint8Array;
+  ecdhCiphertext: Uint8Array;
+  /** Recipient ML-KEM public key, bound into the combiner info */
+  mlkemPublicKey: Uint8Array;
+  /** Recipient P-384 public key (SPKI), bound into the combiner info */
+  ecdhPublicKey: Uint8Array;
 }
 
 export interface HybridKemKeyPair {
-  /** ML-KEM public key (1568 bytes for ML-KEM-1024) */
   mlkemPublicKey: Uint8Array;
-  /** ML-KEM secret key (3168 bytes for ML-KEM-1024) */
   mlkemSecretKey: Uint8Array;
-  /** RSA public key (SPKI) */
-  rsaPublicKey: Uint8Array;
-  /** RSA private key (PKCS#8) */
-  rsaPrivateKey: Uint8Array;
+  /** P-384 public key, SPKI-encoded */
+  ecdhPublicKey: Uint8Array;
+  /** P-384 private key, PKCS#8-encoded */
+  ecdhPrivateKey: Uint8Array;
 }
 
-const HYBRID_KEM_CONTEXT = 'bitkey-hybrid-kem';
+const HYBRID_KEM_LABEL = 'ML-KEM-1024+P-384-ECDH';
 
-/** HKDF-SHA256 expand with domain separation */
-async function hkdfExpandCombiner(
-  ikm: Uint8Array,
-  label: string,
-  length: number
-): Promise<Uint8Array> {
-  const info = new TextEncoder().encode(`${HYBRID_KEM_CONTEXT}:${label}`);
-  return expand(sha256, ikm, info, length);
+function lengthPrefixed(parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((sum, part) => sum + 4 + part.length, 0);
+  const out = new Uint8Array(total);
+  const view = new DataView(out.buffer);
+  let offset = 0;
+  for (const part of parts) {
+    view.setUint32(offset, part.length, false);
+    offset += 4;
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
 }
 
-/** Generate a hybrid key pair (ML-KEM-1024 + RSA-2048-OAEP-SHA256) */
+/**
+ * CFRG-style combiner: HKDF-Extract(salt = label, IKM = ss_MLKEM || ss_ECDH)
+ * then HKDF-Expand with info binding label, ciphertexts, and recipient
+ * public keys (all length-prefixed to avoid concatenation ambiguity).
+ */
+function hybridCombiner(args: {
+  purpose: HybridKemPurpose;
+  mlkemSecret: Uint8Array;
+  ecdhSecret: Uint8Array;
+  mlkemCiphertext: Uint8Array;
+  ecdhCiphertext: Uint8Array;
+  mlkemPublicKey: Uint8Array;
+  ecdhPublicKey: Uint8Array;
+}): Uint8Array {
+  const label = new TextEncoder().encode(`bitkey-hybrid-kem:v3:${args.purpose}:${HYBRID_KEM_LABEL}`);
+  const ikm = lengthPrefixed([args.mlkemSecret, args.ecdhSecret]);
+  const prk = extract(sha256, ikm, label);
+  const info = lengthPrefixed([
+    label,
+    args.mlkemCiphertext,
+    args.ecdhCiphertext,
+    args.mlkemPublicKey,
+    args.ecdhPublicKey,
+  ]);
+  return expand(sha256, prk, info, 32);
+}
+
+// Workers and DOM lib types disagree on the ECDH derive-params shape
+// (`public` vs `$public`); the runtime object is the standard one.
+async function deriveEcdhBits(publicKey: CryptoKey, privateKey: CryptoKey): Promise<Uint8Array> {
+  const params = { name: 'ECDH', public: publicKey };
+  return new Uint8Array(await crypto.subtle.deriveBits(params as never, privateKey, 384));
+}
+
+async function importEcdhPublicKey(spki: Uint8Array): Promise<CryptoKey> {
+  return crypto.subtle.importKey(
+    'spki',
+    spki as BufferSource,
+    { name: 'ECDH', namedCurve: 'P-384' },
+    false,
+    []
+  );
+}
+
+async function importEcdhPrivateKey(pkcs8: Uint8Array): Promise<CryptoKey> {
+  return crypto.subtle.importKey(
+    'pkcs8',
+    pkcs8 as BufferSource,
+    { name: 'ECDH', namedCurve: 'P-384' },
+    false,
+    ['deriveBits']
+  );
+}
+
+/** Generate a hybrid key pair (ML-KEM-1024 + P-384 ECDH) */
 export async function generateHybridKeyPair(): Promise<HybridKemKeyPair> {
-  // ML-KEM-1024 keygen
   const mlkemSeedLength = ml_kem1024.lengths.seed;
-  if (mlkemSeedLength === undefined) throw new Error("ML-KEM-1024 seed length is undefined");
+  if (mlkemSeedLength === undefined) throw new Error('ML-KEM-1024 seed length is undefined');
   const mlkemSeed = crypto.getRandomValues(new Uint8Array(mlkemSeedLength));
   const mlkemKeys = ml_kem1024.keygen(mlkemSeed);
 
-  // RSA-2048-OAEP-SHA256 keygen
-  const rsaPair = await crypto.subtle.generateKey(
-    {
-      name: 'RSA-OAEP',
-      modulusLength: 2048,
-      publicExponent: new Uint8Array([1, 0, 1]),
-      hash: 'SHA-256',
-    },
+  const ecdhPair = await crypto.subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-384' },
     true,
-    ['encrypt', 'decrypt']
+    ['deriveBits']
   ) as CryptoKeyPair;
-  const rsaPublicKey = new Uint8Array(await crypto.subtle.exportKey("spki", rsaPair.publicKey) as ArrayBuffer);
-  const rsaPrivateKey = new Uint8Array(await crypto.subtle.exportKey("pkcs8", rsaPair.privateKey) as ArrayBuffer);
+  const ecdhPublicKey = new Uint8Array(await crypto.subtle.exportKey('spki', ecdhPair.publicKey) as ArrayBuffer);
+  const ecdhPrivateKey = new Uint8Array(await crypto.subtle.exportKey('pkcs8', ecdhPair.privateKey) as ArrayBuffer);
 
-  const mlkemSecretKey = mlkemKeys.secretKey;
   return {
     mlkemPublicKey: mlkemKeys.publicKey,
-    mlkemSecretKey,
-    rsaPublicKey,
-    rsaPrivateKey,
+    mlkemSecretKey: mlkemKeys.secretKey,
+    ecdhPublicKey,
+    ecdhPrivateKey,
   };
 }
 
-/** Encapsulate: generate shared secret for both KEMs and combine */
+/** Encapsulate: run both KEMs independently and combine (v3) */
 export async function hybridEncapsulate(
   mlkemPublicKey: Uint8Array,
-  rsaPublicKey: Uint8Array,
-  purpose: 'passkey' | 'backup-settings' | 'device'
+  ecdhPublicKey: Uint8Array,
+  purpose: HybridKemPurpose
 ): Promise<HybridKemResult> {
-  // ML-KEM encapsulate
   const { cipherText: mlkemCiphertext, sharedSecret: mlkemSecret } = ml_kem1024.encapsulate(mlkemPublicKey);
 
-  // RSA-OAEP-SHA256 encapsulate (generate random DEK and wrap it)
-  const dek = crypto.getRandomValues(new Uint8Array(32));
-  const rsaKey = await crypto.subtle.importKey(
-    'spki',
-    rsaPublicKey as BufferSource,
-    { name: 'RSA-OAEP', hash: 'SHA-256' },
-    false,
-    ['encrypt']
-  );
-  const rsaCiphertext = new Uint8Array(await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, rsaKey, dek));
+  const ephemeral = await crypto.subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-384' },
+    true,
+    ['deriveBits']
+  ) as CryptoKeyPair;
+  const ecdhCiphertext = new Uint8Array(await crypto.subtle.exportKey('spki', ephemeral.publicKey) as ArrayBuffer);
+  const recipientKey = await importEcdhPublicKey(ecdhPublicKey);
+  const ecdhSecret = await deriveEcdhBits(recipientKey, ephemeral.privateKey);
 
-  // Combine: concatenate both shared secrets and HKDF-expand
-  const combined = new Uint8Array(mlkemSecret.length + dek.length);
-  combined.set(mlkemSecret, 0);
-  combined.set(dek, mlkemSecret.length);
-
-  const sharedSecret = await hkdfExpandCombiner(combined, purpose, 32);
-
-  return {
+  const sharedSecret = hybridCombiner({
+    purpose,
+    mlkemSecret,
+    ecdhSecret,
     mlkemCiphertext,
-    rsaCiphertext,
-    sharedSecret,
-  };
+    ecdhCiphertext,
+    mlkemPublicKey,
+    ecdhPublicKey,
+  });
+
+  return { mlkemCiphertext, ecdhCiphertext, sharedSecret };
 }
 
-/** Decapsulate: recover shared secret from both ciphertexts and combine */
+/** Decapsulate a v3 encapsulation */
 export async function hybridDecapsulate(
   input: HybridKemDecapsulateInput,
   mlkemSecretKey: Uint8Array,
-  rsaPrivateKey: Uint8Array,
-  purpose: 'passkey' | 'backup-settings' | 'device'
+  ecdhPrivateKey: Uint8Array,
+  purpose: HybridKemPurpose
 ): Promise<Uint8Array> {
-  // ML-KEM decapsulate
   const mlkemSecret = ml_kem1024.decapsulate(input.mlkemCiphertext, mlkemSecretKey);
 
-  // RSA decapsulate
-  const rsaKey = await crypto.subtle.importKey(
+  const ephemeralKey = await importEcdhPublicKey(input.ecdhCiphertext);
+  const recipientKey = await importEcdhPrivateKey(ecdhPrivateKey);
+  const ecdhSecret = await deriveEcdhBits(ephemeralKey, recipientKey);
+
+  return hybridCombiner({
+    purpose,
+    mlkemSecret,
+    ecdhSecret,
+    mlkemCiphertext: input.mlkemCiphertext,
+    ecdhCiphertext: input.ecdhCiphertext,
+    mlkemPublicKey: input.mlkemPublicKey,
+    ecdhPublicKey: input.ecdhPublicKey,
+  });
+}
+
+/**
+ * Derive the SPKI public key from a PKCS#8 P-384 private key.
+ * WebCrypto cannot export a public key from a private key directly, so go
+ * through the JWK form and rebuild the fixed SPKI prefix + uncompressed point.
+ */
+export async function deriveEcdhPublicKey(ecdhPrivateKey: Uint8Array): Promise<Uint8Array> {
+  const key = await crypto.subtle.importKey(
     'pkcs8',
-    rsaPrivateKey as BufferSource,
-    { name: 'RSA-OAEP', hash: 'SHA-256' },
-    false,
-    ['decrypt']
+    ecdhPrivateKey as BufferSource,
+    { name: 'ECDH', namedCurve: 'P-384' },
+    true,
+    ['deriveBits']
   );
-  const dek = new Uint8Array(await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, rsaKey, input.rsaCiphertext as BufferSource));
-
-  // Combine
-  const combined = new Uint8Array(mlkemSecret.length + dek.length);
-  combined.set(mlkemSecret, 0);
-  combined.set(dek, mlkemSecret.length);
-
-  return hkdfExpandCombiner(combined, purpose, 32);
-}
-
-/** Export ML-KEM public key as base64 for storage */
-export function exportMlkemPublicKey(key: Uint8Array): string {
-  return btoa(String.fromCharCode(...key));
-}
-
-/** Import ML-KEM public key from base64 */
-export function importMlkemPublicKey(base64: string): Uint8Array {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
+  const jwk = await crypto.subtle.exportKey('jwk', key) as JsonWebKey;
+  if (jwk.kty !== 'EC' || jwk.crv !== 'P-384' || !jwk.x || !jwk.y) {
+    throw new Error('Invalid P-384 private key');
   }
-  return bytes;
-}
-
-/** Check if a credential has hybrid KEM fields */
-export function hasHybridKemFields(credential: {
-  mlkemPublicKey?: string | null;
-  mlkemEncryptedPrivateKey?: string | null;
-}): boolean {
-  return !!(credential.mlkemPublicKey && credential.mlkemEncryptedPrivateKey);
-}
-
-/**
- * RSA-only encapsulate for backward compatibility with official Bitwarden clients
- * Returns the RSA-wrapped DEK in the standard format (type 4 prefix)
- */
-export async function rsaOnlyEncapsulate(
-  rsaPublicKey: Uint8Array,
-  dek: Uint8Array
-): Promise<Uint8Array> {
-  const rsaKey = await crypto.subtle.importKey(
-    'spki',
-    rsaPublicKey as BufferSource,
-    { name: 'RSA-OAEP', hash: 'SHA-256' },
-    false,
-    ['encrypt']
-  );
-  return new Uint8Array(await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, rsaKey, dek as BufferSource));
-}
-
-/**
- * RSA-only decapsulate for backward compatibility
- */
-export async function rsaOnlyDecapsulate(
-  rsaCiphertext: Uint8Array,
-  rsaPrivateKey: Uint8Array
-): Promise<Uint8Array> {
-  const rsaKey = await crypto.subtle.importKey(
-    'pkcs8',
-    rsaPrivateKey as BufferSource,
-    { name: 'RSA-OAEP', hash: 'SHA-256' },
-    false,
-    ['decrypt']
-  );
-  return new Uint8Array(await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, rsaKey, rsaCiphertext as BufferSource));
-}
-
-/**
- * Check if the environment has ML-KEM support (WebCrypto for RSA, native for ML-KEM)
- */
-export function isHybridKemSupported(): boolean {
-  // ML-KEM is pure JS, RSA-OAEP-SHA256 requires WebCrypto
-  return typeof crypto !== 'undefined' && typeof crypto.subtle !== 'undefined';
-}
-
-/**
- * Compatibility: derive the combined shared secret from a legacy RSA-only decapsulation
- * Used when only RSA ciphertext is available (official Bitwarden client path)
- */
-export async function legacyRsaToSharedSecret(
-  rsaCiphertext: Uint8Array,
-  rsaPrivateKey: Uint8Array,
-  purpose: 'passkey' | 'backup-settings' | 'device'
-): Promise<Uint8Array> {
-  const dek = await rsaOnlyDecapsulate(rsaCiphertext, rsaPrivateKey);
-  // For backward compatibility, we use a fixed zero ML-KEM secret to match
-  // the HKDF input structure, but with only the RSA-derived DEK
-  const combined = new Uint8Array(32 + 32); // ML-KEM-1024 shared secret is 32 bytes
-  combined.set(new Uint8Array(32), 0); // zero ML-KEM secret
-  combined.set(dek, 32);
-  return hkdfExpandCombiner(combined, `${purpose}:legacy`, 32);
-}
-
-/**
- * Check if the runtime supports the hybrid KEM
- * Note: ML-KEM is pure JS, so it's always available. The RSA part needs WebCrypto.
- */
-export function getHybridKemAvailability(): { mlkem: boolean; rsa: boolean } {
-  return {
-    mlkem: true,
-    rsa: isHybridKemSupported(),
+  const decode = (value: string): Uint8Array => {
+    const padded = value.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(value.length / 4) * 4, '=');
+    const binary = atob(padded);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
+    return out;
   };
+  const x = decode(jwk.x);
+  const y = decode(jwk.y);
+  if (x.length !== 48 || y.length !== 48) throw new Error('Invalid P-384 private key coordinates');
+  // SPKI prefix for id-ecPublicKey + prime384v1, then BIT STRING header.
+  const prefix = new Uint8Array([
+    0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+    0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00,
+  ]);
+  const spki = new Uint8Array(P384_SPKI_BYTES);
+  spki.set(prefix, 0);
+  spki[prefix.length] = 0x04;
+  spki.set(x, prefix.length + 1);
+  spki.set(y, prefix.length + 49);
+  // Round-trip through importKey so a malformed point fails closed here.
+  await importEcdhPublicKey(spki);
+  return spki;
 }

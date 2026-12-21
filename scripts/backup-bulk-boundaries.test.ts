@@ -7,11 +7,12 @@ import { ensureStorageSchema } from '../src/services/storage-schema';
 import { StorageService } from '../src/services/storage';
 import { buildBackupArchive, parseBackupArchive } from '../src/services/backup-archive';
 import { importBackupArchiveBytes } from '../src/services/backup-import';
-import { BACKUP_SETTINGS_CONFIG_KEY, getBackupSettingsRepairState, normalizeImportedBackupSettingsValue, loadBackupSettings, saveBackupSettings, repairBackupSettings } from '../src/services/backup-config';
-import { encryptBackupSettingsEnvelope, decryptBackupSettingsRuntime, exportPortableBackupSettingsEnvelope } from '../src/services/backup-settings-crypto';
+import { BACKUP_SETTINGS_CONFIG_KEY, BackupSettingsUnreadableError, normalizeImportedBackupSettingsValue, loadBackupSettings, saveBackupSettings } from '../src/services/backup-config';
+import { encryptBackupSettingsEnvelope, decryptBackupSettingsRuntime } from '../src/services/backup-settings-crypto';
 import { parseBulkIds } from '../src/utils/bulk-ids';
 import { registerBackupPublicKey } from '../src/services/backup-v4';
-import { generateKeyPair, exportPublicKey, decryptBackup } from '../src/crypto/backup-v4/index.js';
+import { exportPublicKey, decryptBackup } from '../src/crypto/backup-v4/index.js';
+import { generateHybridKeyPair } from '../src/utils/hybrid-kem.js';
 import { putBlobObject } from '../src/services/blob-store';
 import { verifyBackupSignature, buildAttachmentsDigestInput, resolveSignatureDsa } from '../src/crypto/backup-signing';
 import { createHash } from 'node:crypto';
@@ -57,9 +58,16 @@ async function fixture(ctx: test.TestContext) {
     put: async (key: string, value: Uint8Array) => { blobs.set(key, new Uint8Array(value)); },
     delete: async (key: string) => { blobs.delete(key); },
   } as unknown as KVNamespace;
-  const { publicKey, privateKey } = await generateKeyPair('ML-KEM-1024');
-  await registerBackupPublicKey(env, (await exportPublicKey({ publicKey })).json, 'admin');
-  return { sqlite, env, storage: new StorageService(db), publicKey, privateKey, blobs };
+  const pair = await generateHybridKeyPair();
+  const publicKey = pair.mlkemPublicKey;
+  const privateKey = pair.mlkemSecretKey;
+  const ecdhPrivateKey = pair.ecdhPrivateKey;
+  await registerBackupPublicKey(
+    env,
+    (await exportPublicKey({ publicKey, ecdhPublicKey: pair.ecdhPublicKey })).json,
+    'admin'
+  );
+  return { sqlite, env, storage: new StorageService(db), publicKey, privateKey, ecdhPrivateKey, blobs };
 }
 
 const backupSettings = () => ({ destinations: [{
@@ -76,11 +84,11 @@ async function legacySettings(env: Env) {
   const iv = randomBytes(12);
   const plain = JSON.stringify(backupSettings());
   const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(plain));
-  const portable = JSON.parse(await encryptBackupSettingsEnvelope(plain, env, [])).portable;
+  const portable = { iv: 'aXY=', ciphertext: 'Y2lwaGVy', wraps: [{ userId: 'admin', wrappedKey: 'd3JhcHBlZA==' }] };
   return JSON.stringify({ version: 2, portable, runtime: { iv: iv.toString('base64'), ciphertext: Buffer.from(ciphertext).toString('base64') } });
 }
 
-test('v2 settings migrate once, preserve portable recovery and survive JWT rotation', async ctx => {
+test('v2 settings migrate once, drop the legacy portable field and survive JWT rotation', async ctx => {
   const { env, storage } = await fixture(ctx);
   const raw = await legacySettings(env);
   await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, raw);
@@ -91,30 +99,29 @@ test('v2 settings migrate once, preserve portable recovery and survive JWT rotat
     await assert.rejects(saveBackupSettings(storage, missing, backupSettings()), /BACKUP_SETTINGS_ENCRYPTION_KEY/);
     assert.equal(await read(), raw);
   }
-  assert.equal((await getBackupSettingsRepairState(storage, env)).needsRepair, false);
-  assert.equal(JSON.parse((await read())!).version, 3);
   const settings = await loadBackupSettings(storage, env);
+  assert.equal(JSON.parse((await read())!).version, 3);
   assert.equal(settings.destinations[0].schedule.enabled, true);
   const upgraded = (await read())!;
   assert.equal(JSON.parse(upgraded).version, 3);
-  assert.deepEqual(JSON.parse(upgraded).portable, JSON.parse(raw).portable);
+  assert.equal('portable' in JSON.parse(upgraded), false);
   assert.equal(upgraded.includes('provider-secret'), false);
   const rotated = { ...env, ['JWT_SECRET']: crypto.randomUUID() };
   assert.deepEqual(await loadBackupSettings(storage, rotated), settings);
   assert.equal(await read(), upgraded);
   const changedKey = { ...env, BACKUP_SETTINGS_ENCRYPTION_KEY: randomBytes(32).toString('base64') };
-  await assert.rejects(loadBackupSettings(storage, changedKey), /reactivation/);
-  assert.equal((await getBackupSettingsRepairState(storage, changedKey)).needsRepair, true);
+  await assert.rejects(loadBackupSettings(storage, changedKey), BackupSettingsUnreadableError);
   assert.equal(await read(), upgraded);
-  await repairBackupSettings(storage, changedKey, settings);
-  assert.equal((await loadBackupSettings(storage, changedKey)).destinations[0].schedule.enabled, false);
-  await assert.rejects(loadBackupSettings(storage, env), /reactivation/);
+  // No recovery layer: re-entering credentials under the new key overwrites.
+  await saveBackupSettings(storage, changedKey, settings);
+  assert.equal((await loadBackupSettings(storage, changedKey)).destinations[0].destination.password, 'provider-secret');
+  await assert.rejects(loadBackupSettings(storage, env), BackupSettingsUnreadableError);
 });
 
 test('settings migration preserves concurrent writes and rejects unknown or malformed envelopes', async ctx => {
   const { env, storage } = await fixture(ctx);
   const raw = await legacySettings(env);
-  const concurrent = await encryptBackupSettingsEnvelope(JSON.stringify({ destinations: [] }), env, []);
+  const concurrent = await encryptBackupSettingsEnvelope(JSON.stringify({ destinations: [] }), env);
   await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, raw);
   const work = loadBackupSettings(storage, env);
   await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, concurrent);
@@ -128,7 +135,7 @@ test('settings migration preserves concurrent writes and rejects unknown or malf
 });
 
 test('2.0 passkey rows survive schema upgrade and direct unlock survives backup restore', async ctx => {
-  const { env, sqlite, storage, privateKey } = await fixture(ctx);
+  const { env, sqlite, storage, privateKey, ecdhPrivateKey } = await fixture(ctx);
   sqlite.exec(`ALTER TABLE webauthn_credentials DROP COLUMN encrypted_direct_user_key;
     INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
     VALUES ('user','user@example.test','test','7.AA==','7.AA==',1,6,32,4,'stamp','admin','now','now');
@@ -143,7 +150,7 @@ test('2.0 passkey rows survive schema upgrade and direct unlock survives backup 
   assert.ok(await storage.updateAccountPasskeyEncryption('user', 'credential', null, null, null, '7.AA==', null, null, null));
   const archive = await buildBackupArchive(env, new Date(), { includeAttachments: false });
   const files = unzipSync(archive.bytes);
-  const decrypted = await decryptBackup({ privateKey, container: files['db.enc'] });
+  const decrypted = await decryptBackup({ privateKey, ecdhPrivateKey, container: files['db.enc'] });
   const total = decrypted.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
   const plain = new Uint8Array(total);
   let offset = 0;
@@ -161,44 +168,41 @@ test('2.0 passkey rows survive schema upgrade and direct unlock survives backup 
 test('only restored backup schedules are disabled, including current-instance encrypted settings', async (ctx) => {
   const { env } = await fixture(ctx);
   const plain = JSON.stringify(backupSettings());
-  const encrypted = await encryptBackupSettingsEnvelope(plain, env, []);
+  const encrypted = await encryptBackupSettingsEnvelope(plain, env);
   for (const raw of [plain, encrypted, await legacySettings(env)]) {
-    const restored = await normalizeImportedBackupSettingsValue(raw, env, [], 'UTC', true);
+    const restored = await normalizeImportedBackupSettingsValue(raw, env, 'UTC', true);
     const settings = JSON.parse(await decryptBackupSettingsRuntime(restored!, env));
     assert.equal(settings.destinations[0].schedule.enabled, false);
     assert.equal(settings.destinations[0].destination.password, 'provider-secret');
-    const ordinary = await normalizeImportedBackupSettingsValue(raw, env, []);
+    const ordinary = await normalizeImportedBackupSettingsValue(raw, env);
     assert.equal(JSON.parse(await decryptBackupSettingsRuntime(ordinary!, env)).destinations[0].schedule.enabled, true);
   }
 });
 
-test('automatic portable-settings repair cannot reactivate a restored outbound schedule', async ctx => {
+test('legacy portable field is cleared on first read; portable-only values are unreadable and overwritable', async ctx => {
   const { env, storage } = await fixture(ctx);
   const settings = backupSettings();
-  const raw = await encryptBackupSettingsEnvelope(JSON.stringify(settings), env, []);
-  await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, exportPortableBackupSettingsEnvelope(raw)!);
-  await repairBackupSettings(storage, env, settings);
-  assert.equal((await loadBackupSettings(storage, env)).destinations[0].schedule.enabled, false);
-  settings.destinations[0].schedule.enabled = true;
+  const envelope = JSON.parse(await encryptBackupSettingsEnvelope(JSON.stringify(settings), env));
+  envelope.portable = { iv: 'aXY=', ciphertext: 'Y2lwaGVy', wraps: [{ userId: 'admin', wrappedKey: 'd3JhcHBlZA==' }] };
+  await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, JSON.stringify(envelope));
+  assert.equal((await loadBackupSettings(storage, env)).destinations[0].destination.password, 'provider-secret');
+  const rewritten = JSON.parse((await storage.getConfigValue(BACKUP_SETTINGS_CONFIG_KEY))!);
+  assert.equal('portable' in rewritten, false);
+  assert.equal(JSON.parse(await decryptBackupSettingsRuntime(JSON.stringify(rewritten), env)).destinations[0].destination.password, 'provider-secret');
+  // A legacy portable-only value (empty runtime) has no read path left.
+  const portableOnly = JSON.stringify({ version: 3, portableOnly: true, runtime: { iv: '', ciphertext: '' }, portable: envelope.portable });
+  assert.equal(await normalizeImportedBackupSettingsValue(portableOnly, env, 'UTC', true), null);
+  await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, portableOnly);
+  await assert.rejects(loadBackupSettings(storage, env), BackupSettingsUnreadableError);
   await saveBackupSettings(storage, env, settings);
-  await assert.rejects(repairBackupSettings(storage, env, backupSettings()), /no longer/);
-  assert.equal((await loadBackupSettings(storage, env)).destinations[0].schedule.enabled, true);
+  assert.equal((await loadBackupSettings(storage, env)).destinations[0].destination.password, 'provider-secret');
+  // Settings encrypted under another instance's key are dropped on import.
+  const foreign = await encryptBackupSettingsEnvelope(JSON.stringify(settings), { ...env, BACKUP_SETTINGS_ENCRYPTION_KEY: randomBytes(32).toString('base64') });
+  assert.equal(await normalizeImportedBackupSettingsValue(foreign, env, 'UTC', true), null);
 });
 
-test('a concurrent settings edit wins over automatic backup repair', async ctx => {
-  const { env, storage } = await fixture(ctx);
-  const newer = await encryptBackupSettingsEnvelope(JSON.stringify({ destinations: [] }), env, []);
-  await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, exportPortableBackupSettingsEnvelope(newer)!);
-  ctx.mock.method(storage, 'getAllUsers', async () => {
-    await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, newer);
-    return [];
-  });
-  await assert.rejects(repairBackupSettings(storage, env, backupSettings()), /changed during/);
-  assert.equal(await storage.getConfigValue(BACKUP_SETTINGS_CONFIG_KEY), newer);
-});
-
-test('export excludes provider credentials and unknown config; restoring portable settings still requires activation', async (ctx) => {
-  const { env, storage, sqlite, privateKey } = await fixture(ctx);
+test('export excludes provider credentials and unknown config; restored settings start empty for manual re-entry', async (ctx) => {
+  const { env, storage, sqlite, privateKey, ecdhPrivateKey } = await fixture(ctx);
   for (const key of ['push.installation.id', 'push.installation.key', 'globalSettings__yubico__clientId', 'globalSettings__yubico__key', 'unknown.secret', 'backup.runner.lock.v1', 'backup.runtime.v1']) {
     await storage.setConfigValue(key, 'sensitive-value');
   }
@@ -207,7 +211,7 @@ test('export excludes provider credentials and unknown config; restoring portabl
   await saveBackupSettings(storage, env, backupSettings());
   const archive = await buildBackupArchive(env, new Date(), { includeAttachments: false });
   const files = unzipSync(archive.bytes);
-  const decrypted = await decryptBackup({ privateKey, container: files['db.enc'] });
+  const decrypted = await decryptBackup({ privateKey, ecdhPrivateKey, container: files['db.enc'] });
   const total = decrypted.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
   const plain = new Uint8Array(total);
   let offset = 0;
@@ -215,18 +219,20 @@ test('export excludes provider credentials and unknown config; restoring portabl
   const plainFiles: Record<string, Uint8Array> = { ...files, 'db.json': plain };
   delete plainFiles['db.enc'];
   const parsed = await parseBackupArchive(zipSync(plainFiles), env);
-  assert.deepEqual(parsed.payload.db.config.map(row => row.key).sort(), ['audit.logs.settings.v1', BACKUP_SETTINGS_CONFIG_KEY, 'registered']);
+  assert.deepEqual(parsed.payload.db.config.map(row => row.key).sort(), ['audit.logs.settings.v1', 'registered']);
   assert.equal(JSON.stringify(parsed.payload.db.config).includes('sensitive-value'), false);
   await importBackupArchiveBytes(zipSync(plainFiles), env, 'admin', true);
-  assert.deepEqual(sqlite.prepare('SELECT key FROM config ORDER BY key').all().map((row: any) => row.key), ['audit.logs.settings.v1', BACKUP_SETTINGS_CONFIG_KEY, 'registered']);
-  await assert.rejects(loadBackupSettings(storage, env), /administrator reactivation/);
+  assert.deepEqual(sqlite.prepare('SELECT key FROM config ORDER BY key').all().map((row: any) => row.key), ['audit.logs.settings.v1', 'registered']);
+  const restoredSettings = await loadBackupSettings(storage, env);
+  assert.equal(restoredSettings.destinations.every(d => !('password' in d.destination) || !d.destination.password), true);
+  assert.equal(restoredSettings.destinations.some(d => d.schedule.enabled), false);
 });
 
 test('restore discards injected provider/unknown config and disables imported plaintext schedules', async (ctx) => {
-  const { env, storage, sqlite, privateKey } = await fixture(ctx);
+  const { env, storage, sqlite, privateKey, ecdhPrivateKey } = await fixture(ctx);
   const archive = await buildBackupArchive(env, new Date(), { includeAttachments: false });
   const files = unzipSync(archive.bytes);
-  const decrypted = await decryptBackup({ privateKey, container: files['db.enc'] });
+  const decrypted = await decryptBackup({ privateKey, ecdhPrivateKey, container: files['db.enc'] });
   const total = decrypted.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
   const plain = new Uint8Array(total);
   let writeOffset = 0;
@@ -246,7 +252,7 @@ test('restore discards injected provider/unknown config and disables imported pl
 });
 
 test('attachment export embeds blobs before signing so the signature matches the archive', async (ctx) => {
-  const { env, sqlite, privateKey } = await fixture(ctx);
+  const { env, sqlite, privateKey, ecdhPrivateKey } = await fixture(ctx);
   const now = new Date().toISOString();
   sqlite.exec(`INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
     VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,32,4,'stamp','admin','${now}','${now}');
@@ -262,7 +268,7 @@ test('attachment export embeds blobs before signing so the signature matches the
   assert.deepEqual(files['attachments/c1/a1.bin'], attachmentBytes);
   const signature = JSON.parse(new TextDecoder().decode(files['signature.json']));
   const sha256Hex = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
-  const decoded = await decryptBackup({ privateKey, container: files['db.enc'] });
+  const decoded = await decryptBackup({ privateKey, ecdhPrivateKey, container: files['db.enc'] });
   const total = decoded.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
   const dbPlain = new Uint8Array(total);
   let offset = 0;

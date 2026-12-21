@@ -14,7 +14,9 @@ export interface AppConfirmState {
   hideCancel?: boolean;
   /** When true, dialog shows a master-password field and passes it to onConfirm. */
   requireMasterPassword?: boolean;
-  onConfirm: (masterPassword?: string) => void;
+  /** When true, dialog also shows a TOTP/recovery-code step-up field. */
+  requireStepUpCode?: boolean;
+  onConfirm: (masterPassword?: string, stepUpCode?: string) => void;
   onCancel?: () => void;
 }
 
@@ -38,6 +40,8 @@ interface AppGlobalOverlaysProps {
   disableTotpOpen: boolean;
   disableTotpPassword: string;
   onDisableTotpPasswordChange: (value: string) => void;
+  disableTotpStepUpCode: string;
+  onDisableTotpStepUpCodeChange: (value: string) => void;
   onConfirmDisableTotp: () => void;
   onCancelDisableTotp: () => void;
   disableTotpSubmitting: boolean;
@@ -66,6 +70,7 @@ function twoFactorProviderLabel(providerType: number): string {
 export default function AppGlobalOverlays(props: AppGlobalOverlaysProps) {
   const [methodChooserOpen, setMethodChooserOpen] = useState(false);
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [confirmStepUpCode, setConfirmStepUpCode] = useState('');
   const availableProviders = useMemo(
     () => uniqueSupportedProviders(props.pendingTotpAvailableProviders),
     [props.pendingTotpAvailableProviders]
@@ -74,6 +79,7 @@ export default function AppGlobalOverlays(props: AppGlobalOverlaysProps) {
   const isYubiKeyOtp = props.pendingTotpProviderType === TWO_FACTOR_PROVIDER_YUBIKEY;
   const isWebAuthn = props.pendingTotpProviderType === TWO_FACTOR_PROVIDER_WEBAUTHN;
   const requireMasterPassword = !!props.confirm?.requireMasterPassword;
+  const requireStepUpCode = !!props.confirm?.requireStepUpCode;
 
   useEffect(() => {
     setMethodChooserOpen(false);
@@ -81,6 +87,7 @@ export default function AppGlobalOverlays(props: AppGlobalOverlaysProps) {
 
   useEffect(() => {
     setConfirmPassword('');
+    setConfirmStepUpCode('');
   }, [props.confirm?.title, props.confirm?.message, requireMasterPassword]);
 
   return (
@@ -97,11 +104,16 @@ export default function AppGlobalOverlays(props: AppGlobalOverlaysProps) {
         confirmDisabled={requireMasterPassword && !confirmPassword.trim()}
         onConfirm={() => {
           if (requireMasterPassword && !confirmPassword.trim()) return;
-          props.confirm?.onConfirm(requireMasterPassword ? confirmPassword : undefined);
+          props.confirm?.onConfirm(
+            requireMasterPassword ? confirmPassword : undefined,
+            requireStepUpCode ? confirmStepUpCode : undefined
+          );
           setConfirmPassword('');
+          setConfirmStepUpCode('');
         }}
         onCancel={() => {
           setConfirmPassword('');
+          setConfirmStepUpCode('');
           (props.confirm?.onCancel || props.onCancelConfirm)();
         }}
       >
@@ -114,6 +126,18 @@ export default function AppGlobalOverlays(props: AppGlobalOverlaysProps) {
               autoComplete="current-password"
               value={confirmPassword}
               onInput={(e) => setConfirmPassword((e.currentTarget as HTMLInputElement).value)}
+            />
+          </label>
+        )}
+        {requireStepUpCode && (
+          <label className="field">
+            <span>{`${t('txt_verification_code')} / ${t('txt_recovery_code')}`}</span>
+            <input
+              className="input"
+              type="password"
+              autoComplete="one-time-code"
+              value={confirmStepUpCode}
+              onInput={(e) => setConfirmStepUpCode((e.currentTarget as HTMLInputElement).value)}
             />
           </label>
         )}
@@ -208,6 +232,10 @@ export default function AppGlobalOverlays(props: AppGlobalOverlaysProps) {
         <label className="field">
           <span>{t('txt_master_password')}</span>
           <input className="input" type="password" autoComplete="current-password" value={props.disableTotpPassword} onInput={(e) => props.onDisableTotpPasswordChange((e.currentTarget as HTMLInputElement).value)} />
+        </label>
+        <label className="field">
+          <span>{`${t('txt_verification_code')} / ${t('txt_recovery_code')}`}</span>
+          <input className="input" type="password" autoComplete="one-time-code" value={props.disableTotpStepUpCode} onInput={(e) => props.onDisableTotpStepUpCodeChange((e.currentTarget as HTMLInputElement).value)} />
         </label>
       </ConfirmDialog>
 

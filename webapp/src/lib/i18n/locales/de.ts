@@ -376,8 +376,6 @@ const de: Record<string, string> = {
   "txt_backup_error_settings_load_failed": "Backup-Einstellungen konnten nicht geladen werden.",
   "txt_backup_error_settings_need_reactivation": "Backup-Einstellungen müssen nach der Wiederherstellung vom Administrator reaktiviert werden.",
   "txt_backup_error_settings_payload_invalid": "Anfrage für Backup-Einstellungen ist ungültig.",
-  "txt_backup_error_settings_repair_payload_invalid": "Anfrage zur Reparatur der Backup-Einstellungen ist ungültig.",
-  "txt_backup_error_settings_repair_state_load_failed": "Status zur Reparatur der Backup-Einstellungen konnte nicht geladen werden.",
   "txt_backup_error_start_time_format": "Die Startzeit für das Backup muss im Format HH:mm vorliegen.",
   "txt_backup_error_timezone_invalid": "Die Backup-Zeitzone ist ungültig.",
   "txt_backup_error_webdav_delete_failed_status": "WebDAV Löschen fehlgeschlagen: HTTP {status}.",

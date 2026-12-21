@@ -193,8 +193,6 @@ export function translateServerError(message: string | null | undefined, fallbac
     'Backup settings envelope is invalid': 'txt_backup_error_settings_envelope_invalid',
     'Backup settings need administrator reactivation after restore': 'txt_backup_error_settings_need_reactivation',
     'Backup settings payload is invalid': 'txt_backup_error_settings_payload_invalid',
-    'Backup settings repair payload is invalid': 'txt_backup_error_settings_repair_payload_invalid',
-    'Backup settings repair state could not be loaded': 'txt_backup_error_settings_repair_state_load_failed',
     'Backup start time must be in HH:mm format': 'txt_backup_error_start_time_format',
     'Client IP is required': 'txt_server_error_client_ip_required',
     'ClientId or clientSecret is incorrect. Try again': 'txt_server_error_client_credentials_incorrect',

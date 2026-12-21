@@ -376,8 +376,6 @@ const ru: Record<string, string> = {
   "txt_backup_error_settings_load_failed": "Не удалось загрузить настройки резервного копирования.",
   "txt_backup_error_settings_need_reactivation": "После восстановления настройки резервного копирования нужно повторно активировать администратором.",
   "txt_backup_error_settings_payload_invalid": "Запрос настроек резервного копирования недействителен.",
-  "txt_backup_error_settings_repair_payload_invalid": "Запрос восстановления настроек резервного копирования недействителен.",
-  "txt_backup_error_settings_repair_state_load_failed": "Не удалось загрузить состояние восстановления настроек резервного копирования.",
   "txt_backup_error_start_time_format": "Время начала резервного копирования должно быть в формате HH:mm.",
   "txt_backup_error_timezone_invalid": "Часовой пояс резервного копирования недействителен.",
   "txt_backup_error_webdav_delete_failed_status": "Удаление WebDAV не удалось: HTTP {status}.",

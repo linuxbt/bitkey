@@ -1,4 +1,4 @@
-import type { Env, User } from '../types';
+import type { Env } from '../types';
 import { KV_MAX_OBJECT_BYTES, deleteBlobObject, getAttachmentObjectKey, getBlobStorageKind, putBlobObject } from './blob-store';
 import { BACKUP_SETTINGS_CONFIG_KEY, isBackupConfigKey, normalizeImportedBackupSettingsValue } from './backup-config';
 import {
@@ -313,15 +313,12 @@ async function prepareImportedConfigRows(
   const normalizedBackupSettings = await normalizeImportedBackupSettingsValue(
     typeof rawBackupSettings?.value === 'string' ? rawBackupSettings.value : null,
     env,
-    userRows.map((row) => ({
-      id: String(row.id || '').trim(),
-      publicKey: typeof row.public_key === 'string' ? row.public_key : null,
-      role: String(row.role || '').trim() as User['role'],
-      status: String(row.status || '').trim() as User['status'],
-    })),
     'UTC',
     true
   );
+  // Drop the imported row unless it normalized to a value this instance can
+  // read; unreadable settings are re-entered manually after restore.
+  nextConfigRows = nextConfigRows.filter((row) => String(row.key || '').trim() !== BACKUP_SETTINGS_CONFIG_KEY);
   if (normalizedBackupSettings !== null) {
     nextConfigRows = upsertConfigRow(nextConfigRows, BACKUP_SETTINGS_CONFIG_KEY, normalizedBackupSettings);
   }

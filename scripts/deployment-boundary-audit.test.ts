@@ -26,7 +26,7 @@ test('notification hubs cap connections, bound frames and close established sess
   assert.deepEqual(closed, [1008, 1008]);
   await hub.webSocketMessage(sockets[0] as unknown as WebSocket, 'x'.repeat(65537));
   assert.equal(closed.at(-1), 1009);
-  for (const [pathname, count] of [['/notifications/hub?nw_uid=owner', 32], ['/notifications/anonymous-hub?nw_auth_request_id=request', 4]] as const) {
+  for (const [pathname, count] of [['/notifications/hub?nw_uid=owner', 32]] as const) {
     (hub as any).ctx = { getWebSockets: () => Array(count).fill(sockets[0]) };
     const response = await hub.fetch(new Request('https://notifications' + pathname, { headers: { Upgrade: 'websocket' } }));
     assert.equal(response.status, 429);
@@ -64,6 +64,7 @@ test('clearing audit history requires fresh proof before deleting any row', asyn
   const clear = ctx.mock.method(StorageService.prototype, 'clearAuditLogs', async () => 3);
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
+  ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 0);
   const submit = (masterPasswordHash?: string) => handleAdminClearAuditLogs(new Request('https://vault/api/admin/audit', {
     method: 'DELETE', body: JSON.stringify({ masterPasswordHash }),
   }), {} as Env, actor);

@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { deleteAuthorizedDevice, deleteAuthorizedDevices, trustAuthorizedDevicePermanently, getApiKey, rotateApiKey } from '../webapp/src/lib/api/auth';
-import { respondToAuthRequest } from '../webapp/src/lib/api/auth-requests';
 import { validateMasterPasswordBreached, validateMasterPasswordStrength } from '../webapp/src/lib/password-security';
 
 test('master password gate enforces length, character classes and rejects common passwords', () => {
@@ -41,18 +40,6 @@ test('device mutation clients carry master-password proof for every stored-devic
     assert.equal(request.headers.get('content-type'), 'application/json');
     assert.deepEqual(await request.json(), { masterPasswordHash: 'derived-proof' });
   }
-});
-
-test('approval client sends derived proof while rejection does not require a password', async () => {
-  const bodies: any[] = [];
-  const fetcher = async (_path: unknown, init?: RequestInit) => {
-    const body = JSON.parse(String(init?.body)); bodies.push(body);
-    return Response.json({ id: 'request', ...body });
-  };
-  await respondToAuthRequest(fetcher as any, 'request', { requestApproved: true, key: '4.encrypted', deviceIdentifier: 'approver', masterPasswordHash: 'derived-proof' });
-  await respondToAuthRequest(fetcher as any, 'request', { requestApproved: false, deviceIdentifier: 'approver' });
-  assert.equal(bodies[0].masterPasswordHash, 'derived-proof');
-  assert.equal(bodies[1].masterPasswordHash, undefined);
 });
 
 test('API-key client differentiates one-time creation, existing hidden keys and rotation', async () => {

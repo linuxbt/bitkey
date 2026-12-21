@@ -184,43 +184,38 @@ export function userHandleToUserId(userHandle: string | undefined): string | nul
   }
 }
 
-export function accountPasskeyPrfStatus(credential: AccountPasskeyCredential, allowLegacyRsa = true): AccountPasskeyPrfStatus {
+export function accountPasskeyPrfStatus(credential: AccountPasskeyCredential): AccountPasskeyPrfStatus {
   if (!credential.supportsPrf) return 2;
   if (credential.encryptedDirectUserKey?.startsWith('7.') && isSerializedEncString(credential.encryptedDirectUserKey)) return 0;
   if (credential.mlkemEncryptedUserKey && credential.mlkemEncryptedPrivateKey) return 0;
-  if (allowLegacyRsa && credential.encryptedUserKey && credential.encryptedPublicKey && credential.encryptedPrivateKey) return 0;
   return 1;
 }
 
 export function buildWebAuthnPrfOption(
   credential: AccountPasskeyCredential,
-  allowLegacyRsa = true,
   bitkeyWeb = false
 ): WebAuthnPrfDecryptionOption | null {
   if (!credential.supportsPrf) return null;
-  const { encryptedDirectUserKey, encryptedUserKey, encryptedPrivateKey } = credential;
+  const { encryptedDirectUserKey } = credential;
   const direct = bitkeyWeb && encryptedDirectUserKey?.startsWith('7.') && isSerializedEncString(encryptedDirectUserKey);
   const mlkem = bitkeyWeb && credential.mlkemEncryptedUserKey && credential.mlkemEncryptedPrivateKey;
-  const legacy = allowLegacyRsa && encryptedUserKey && encryptedPrivateKey && credential.encryptedPublicKey;
-  if (!direct && !mlkem && !legacy) return null;
+  if (!direct && !mlkem) return null;
   return {
-    ...(direct ? { BitkeyEncryptedUserKey: encryptedDirectUserKey } : mlkem ? {
+    // Bitkey Web unlock paths only: direct PRF/XAES wrap and the
+    // ML-KEM-1024 + P-384 hybrid blob. No RSA fields exist anymore.
+    ...(direct ? { BitkeyEncryptedUserKey: encryptedDirectUserKey } : {}),
+    ...(mlkem ? {
       MlkemEncryptedUserKey: credential.mlkemEncryptedUserKey!,
       MlkemEncryptedPrivateKey: credential.mlkemEncryptedPrivateKey!,
-      ...(legacy ? { EncryptedPrivateKey: encryptedPrivateKey!, EncryptedUserKey: encryptedUserKey! } : {}),
-    } : {
-      EncryptedPrivateKey: encryptedPrivateKey!, EncryptedUserKey: encryptedUserKey!,
-    }),
+    } : {}),
     CredentialId: credential.credentialId,
     Transports: credential.transports || [],
     Object: 'webAuthnPrfDecryptionOption',
   };
 }
 
-export function accountPasskeyCredentialToResponse(credential: AccountPasskeyCredential, allowLegacyRsa = true): Record<string, unknown> {
-  const prfStatus = accountPasskeyPrfStatus(credential, allowLegacyRsa);
-  const publicKey = allowLegacyRsa ? credential.encryptedPublicKey : null;
-  const userKey = allowLegacyRsa ? credential.encryptedUserKey : null;
+export function accountPasskeyCredentialToResponse(credential: AccountPasskeyCredential): Record<string, unknown> {
+  const prfStatus = accountPasskeyPrfStatus(credential);
   return {
     Id: credential.id,
     id: credential.id,
@@ -228,10 +223,10 @@ export function accountPasskeyCredentialToResponse(credential: AccountPasskeyCre
     name: credential.name,
     PrfStatus: prfStatus,
     prfStatus,
-    EncryptedPublicKey: publicKey,
-    encryptedPublicKey: publicKey,
-    EncryptedUserKey: userKey,
-    encryptedUserKey: userKey,
+    EncryptedPublicKey: null,
+    encryptedPublicKey: null,
+    EncryptedUserKey: null,
+    encryptedUserKey: null,
     CreationDate: credential.createdAt,
     RevisionDate: credential.updatedAt,
     Object: 'webauthnCredential',

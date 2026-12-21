@@ -28,9 +28,9 @@ import {
   userIdToWebAuthnUserId,
   verifyAccountPasskeyToken,
 } from '../utils/account-passkeys';
-import { isLegacyRsaKeyExchangeDisabled } from '../utils/crypto-policy';
 import { auditRequestMetadata, safeWriteAuditEvent } from '../services/audit-events';
 import { createRecoveryCode } from '../utils/recovery-code';
+import { verifyExistingTwoFactorStepUp } from '../services/two-factor-step-up';
 
 const MAX_ACCOUNT_PASSKEYS = 5;
 const MAX_TWO_FACTOR_PASSKEYS = 5;
@@ -73,6 +73,7 @@ function logAccountPasskeyHandlerError(stage: string, error: unknown, details: R
 
 function passkeySetupStageMessage(stage: string): string {
   if (stage === 'verify_master_password') return 'verifying master password';
+  if (stage === 'verify_step_up') return 'verifying two-factor step-up';
   if (stage === 'load_existing_credentials') return 'loading existing passkeys';
   if (stage === 'generate_options') return 'generating passkey options';
   if (stage === 'save_challenge') return 'saving passkey challenge';
@@ -117,44 +118,56 @@ function readAuthenticationChallenge(response: ReturnType<typeof normalizeAuthen
   return String(clientData?.challenge || '').trim() || null;
 }
 
-function readPrfKeySet(body: Record<string, any>, env: Env) {
+/**
+ * Validate a stored ML-KEM passkey blob and return its version, or null.
+ * Only v3 = ML-KEM-1024 + P-384 ECDH hybrid is accepted; the pre-v3
+ * ML-KEM + RSA formats (v1/v2) are rejected. Component lengths must
+ * match the declared version.
+ */
+function mlkemBlobVersion(value: unknown): 3 | null {
+  if (typeof value !== 'string' || !value || value.length > 8192) return null;
+  let blob: Record<string, any>;
+  try {
+    blob = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  const base64Bytes = (input: unknown): number => {
+    if (typeof input !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(input)) return -1;
+    try {
+      return base64UrlToBytes(input).length;
+    } catch {
+      return -1;
+    }
+  };
+  if (!blob || typeof blob !== 'object' ||
+      typeof blob.kem !== 'string' || !blob.kem.startsWith('ML-KEM-') ||
+      typeof blob.userKey !== 'string' || !blob.userKey.startsWith('7.') || !isSerializedEncString(blob.userKey) ||
+      typeof blob.userKeyLabel !== 'string' || !blob.userKeyLabel) {
+    return null;
+  }
+  if (blob.v === 3) {
+    const valid = blob.kem === 'ML-KEM-1024+P-384-ECDH' &&
+      base64Bytes(blob.mlkemCt) === 1568 &&
+      base64Bytes(blob.ecdhCt) === 120 &&
+      base64Bytes(blob.mlkemPk) === 1568 &&
+      base64Bytes(blob.ecdhPk) === 120 &&
+      typeof blob.ecdhEncryptedPrivateKey === 'string' &&
+      blob.ecdhEncryptedPrivateKey.startsWith('7.') && isSerializedEncString(blob.ecdhEncryptedPrivateKey);
+    return valid ? 3 : null;
+  }
+  return null;
+}
+
+function readPrfKeySet(body: Record<string, any>) {
   const encryptedDirectUserKey = body.encryptedDirectUserKey ?? null;
   if (encryptedDirectUserKey !== null && (typeof encryptedDirectUserKey !== 'string' ||
       !encryptedDirectUserKey.startsWith('7.') || !isSerializedEncString(encryptedDirectUserKey))) {
     throw new Error('Invalid direct encrypted user key');
   }
   const mlkemEncryptedUserKey = body.mlkemEncryptedUserKey ?? null;
-  if (mlkemEncryptedUserKey !== null) {
-    if (typeof mlkemEncryptedUserKey !== 'string' || mlkemEncryptedUserKey.length > 8192) {
-      throw new Error('Invalid ML-KEM encrypted user key');
-    }
-    let blob: Record<string, any>;
-    try {
-      blob = JSON.parse(mlkemEncryptedUserKey);
-    } catch {
-      throw new Error('Invalid ML-KEM encrypted user key');
-    }
-    const base64Bytes = (value: unknown): number => {
-      if (typeof value !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return -1;
-      try {
-        return base64UrlToBytes(value).length;
-      } catch {
-        return -1;
-      }
-    };
-    // v1 = ML-KEM-768 hybrid blob, v2 = ML-KEM-1024 hybrid blob. Both are
-    // accepted so credentials created before the parameter upgrade keep
-    // working; the KEM ciphertext length must match the declared version.
-    const mlkemCtBytes = base64Bytes(blob?.mlkemCt);
-    const expectedMlkemCt = blob?.v === 1 ? 1088 : blob?.v === 2 ? 1568 : -1;
-    if (!blob || typeof blob !== 'object' || (blob.v !== 1 && blob.v !== 2) ||
-        typeof blob.kem !== 'string' || !blob.kem ||
-        mlkemCtBytes !== expectedMlkemCt ||
-        base64Bytes(blob.rsaCt) !== 256 ||
-        typeof blob.userKey !== 'string' || !blob.userKey.startsWith('7.') || !isSerializedEncString(blob.userKey) ||
-        typeof blob.userKeyLabel !== 'string' || !blob.userKeyLabel) {
-      throw new Error('Invalid ML-KEM encrypted user key');
-    }
+  if (mlkemEncryptedUserKey !== null && mlkemBlobVersion(mlkemEncryptedUserKey) === null) {
+    throw new Error('Invalid ML-KEM encrypted user key');
   }
   const encryptedUserKey = String(body.encryptedUserKey || '').trim() || null;
   const encryptedPublicKey = String(body.encryptedPublicKey || '').trim() || null;
@@ -168,9 +181,9 @@ function readPrfKeySet(body: Record<string, any>, env: Env) {
       (!mlkemEncryptedPrivateKey.startsWith('7.') || !isSerializedEncString(mlkemEncryptedPrivateKey))) {
     throw new Error('Invalid ML-KEM encrypted private key');
   }
-  if ((encryptedUserKey || encryptedPublicKey || encryptedPrivateKey) &&
-      (isLegacyRsaKeyExchangeDisabled(env) || !isSerializedEncString(encryptedUserKey) ||
-       !isSerializedEncString(encryptedPublicKey) || !isSerializedEncString(encryptedPrivateKey))) {
+  // The RSA-wrapped user-key copy was deleted outright: any legacy RSA
+  // fields in the key set are rejected, never stored.
+  if (encryptedUserKey || encryptedPublicKey || encryptedPrivateKey) {
     throw new Error('Invalid encrypted key set');
   }
   return {
@@ -304,8 +317,7 @@ export async function assertAccountPasskeyCredential(
 export async function handleGetAccountPasskeyCredentials(request: Request, env: Env, userId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const credentials = await storage.getAccountPasskeyCredentialsByUserId(userId);
-  const allowLegacyRsa = !isLegacyRsaKeyExchangeDisabled(env);
-  const data = credentials.map(credential => accountPasskeyCredentialToResponse(credential, allowLegacyRsa));
+  const data = credentials.map(credential => accountPasskeyCredentialToResponse(credential));
   return jsonResponse({
     data,
     Data: data,
@@ -417,6 +429,13 @@ export async function handleGetTwoFactorWebAuthnChallenge(request: Request, env:
   if (credentials.length >= MAX_TWO_FACTOR_PASSKEYS) {
     return errorResponse('Maximum WebAuthn credential count reached.', 400);
   }
+  // Adding a 2FA passkey while a factor already exists needs proof of
+  // that factor. Enforced here, at challenge issuance: the challenge is
+  // single-use and user-bound, and handlePutTwoFactorWebAuthn cannot
+  // register without consuming one. First factor is not blocked.
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body)) {
+    return errorResponse('Two-factor step-up verification failed.', 400);
+  }
 
   const { rpId, rpName } = getAccountPasskeyRpConfig(request, env);
   const options = await generateRegistrationOptions({
@@ -441,6 +460,9 @@ export async function handleGetTwoFactorWebAuthnChallenge(request: Request, env:
   return jsonResponse(options);
 }
 
+// No step-up check here: registration requires consuming the single-use
+// challenge that handleGetTwoFactorWebAuthnChallenge only issues after
+// master-password + step-up verification.
 export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, userId: string, user: User): Promise<Response> {
   const body = await readJsonBody(request);
   if (!body) return errorResponse('Invalid request payload', 400);
@@ -562,6 +584,9 @@ export async function handleDeleteTwoFactorWebAuthn(request: Request, env: Env, 
   if (!credential) {
     return errorResponse('Unable to delete WebAuthn credential.', 400);
   }
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body)) {
+    return errorResponse('Two-factor step-up verification failed.', 400);
+  }
 
   const deleted = await storage.deleteAccountPasskeyCredential(userId, credential.id, 'twoFactor');
   if (!deleted) return errorResponse('Unable to delete WebAuthn credential.', 400);
@@ -601,6 +626,16 @@ export async function handleGetAccountPasskeyAttestationOptions(request: Request
     if (credentials.length >= MAX_ACCOUNT_PASSKEYS) {
       return errorResponse('Maximum passkey count reached', 400);
     }
+    // Registering a login passkey while a second factor exists needs
+    // proof of that factor: a planted login passkey would otherwise
+    // bypass 2FA entirely. Enforced here, at attestation issuance: the
+    // challenge token is single-use and user-bound, and
+    // handleCreateAccountPasskeyCredential cannot register without it.
+    // No second factor enrolled: not blocked.
+    stage = 'verify_step_up';
+    if (!await verifyExistingTwoFactorStepUp(env, storage, user, body)) {
+      return errorResponse('Two-factor step-up verification failed.', 400);
+    }
 
     const { rpId, rpName } = getAccountPasskeyRpConfig(request, env);
     stage = 'generate_options';
@@ -635,7 +670,7 @@ export async function handleGetAccountPasskeyAttestationOptions(request: Request
       userId,
       rpId,
     });
-    return jsonResponse({ options, token, disableLegacyRsa: isLegacyRsaKeyExchangeDisabled(env), object: 'webauthnCredentialCreateOptions', Object: 'webauthnCredentialCreateOptions' });
+    return jsonResponse({ options, token, object: 'webauthnCredentialCreateOptions', Object: 'webauthnCredentialCreateOptions' });
   } catch (error) {
     logAccountPasskeyHandlerError(stage, error, { userId });
     return errorResponse(`Passkey setup failed while ${passkeySetupStageMessage(stage)}`, 500);
@@ -675,9 +710,12 @@ export async function handleGetAccountPasskeyUpdateAssertionOptions(request: Req
     userId,
     rpId,
   });
-  return jsonResponse({ options, token, disableLegacyRsa: isLegacyRsaKeyExchangeDisabled(env), object: 'webAuthnLoginAssertionOptions', Object: 'webAuthnLoginAssertionOptions' });
+  return jsonResponse({ options, token, object: 'webAuthnLoginAssertionOptions', Object: 'webAuthnLoginAssertionOptions' });
 }
 
+// No step-up check here: creation requires consuming the single-use
+// challenge token that handleGetAccountPasskeyAttestationOptions only
+// issues after master-password + step-up verification.
 export async function handleCreateAccountPasskeyCredential(request: Request, env: Env, userId: string): Promise<Response> {
   const body = await readJsonBody(request);
   if (!body) return errorResponse('Invalid request payload', 400);
@@ -701,7 +739,7 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
 
   let prfKeySet: ReturnType<typeof readPrfKeySet>;
   try {
-    prfKeySet = readPrfKeySet(body, env);
+    prfKeySet = readPrfKeySet(body);
   } catch {
     return errorResponse('Invalid encrypted passkey key set', 400);
   }
@@ -735,7 +773,7 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
   }
 
   const now = new Date().toISOString();
-  const supportsPrf = !!(body.supportsPrf || prfKeySet.encryptedUserKey || prfKeySet.encryptedDirectUserKey || prfKeySet.mlkemEncryptedUserKey);
+  const supportsPrf = !!(body.supportsPrf || prfKeySet.encryptedDirectUserKey || prfKeySet.mlkemEncryptedUserKey);
   const transports = normalizeTransports(registrationResponse.response.transports);
   const credential: AccountPasskeyCredential = {
     id: generateUUID(),
@@ -774,7 +812,7 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
     },
   });
 
-  return jsonResponse(accountPasskeyCredentialToResponse(credential, !isLegacyRsaKeyExchangeDisabled(env)));
+  return jsonResponse(accountPasskeyCredentialToResponse(credential));
 }
 
 export async function handleUpdateAccountPasskeyEncryption(request: Request, env: Env, userId: string): Promise<Response> {
@@ -783,11 +821,11 @@ export async function handleUpdateAccountPasskeyEncryption(request: Request, env
 
   let prfKeySet: ReturnType<typeof readPrfKeySet>;
   try {
-    prfKeySet = readPrfKeySet(body, env);
+    prfKeySet = readPrfKeySet(body);
   } catch {
     return errorResponse('Invalid encrypted passkey key set', 400);
   }
-  if (!prfKeySet.encryptedUserKey && !prfKeySet.encryptedDirectUserKey) {
+  if (!prfKeySet.encryptedDirectUserKey && !prfKeySet.mlkemEncryptedUserKey) {
     return errorResponse('Encrypted passkey key set is required', 400);
   }
 
@@ -835,8 +873,13 @@ export async function handleDeleteAccountPasskeyCredential(request: Request, env
   if (!(await verifyUserSecret(env, user, body))) {
     return errorResponse('Master password verification failed', 400);
   }
-
+  // Deleting a login passkey while a second factor exists needs proof of
+  // that factor, not just the master password.
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body)) {
+    return errorResponse('Two-factor step-up verification failed.', 400);
+  }
+
   const deleted = await storage.deleteAccountPasskeyCredential(userId, credentialId);
   if (!deleted) return errorResponse('Passkey not found', 404);
 
@@ -852,6 +895,6 @@ export async function handleDeleteAccountPasskeyCredential(request: Request, env
   return jsonResponse({ success: true });
 }
 
-export function buildAccountPasskeyTokenUserDecryptionOption(credential: AccountPasskeyCredential, env: Env, bitkeyWeb: boolean) {
-  return buildWebAuthnPrfOption(credential, !isLegacyRsaKeyExchangeDisabled(env), bitkeyWeb);
+export function buildAccountPasskeyTokenUserDecryptionOption(credential: AccountPasskeyCredential, bitkeyWeb: boolean) {
+  return buildWebAuthnPrfOption(credential, bitkeyWeb);
 }

@@ -722,14 +722,11 @@ async function syncIncomingAttachmentMetadata(
       }
     }
 
-    if (item.hasFileSize) {
-      const size = Number(item.fileSize);
-      if (Number.isFinite(size) && size >= 0 && size !== Number(attachment.size || 0)) {
-        attachment.size = size;
-        attachment.sizeName = formatAttachmentSize(size);
-        changed = true;
-      }
-    }
+    // Attachment size is server-authoritative: it was recorded from the
+    // actual uploaded bytes and drives the storage quota. Never accept a
+    // client-declared size here — rewriting it to 0 would release quota
+    // while the blob remains stored.
+    void item.hasFileSize;
 
     if (changed) {
       await storage.saveAttachment(attachment);
@@ -756,13 +753,8 @@ export function applyCipherEmbeddedAttachmentMetadata(cipherData: any, attachmen
     if (item.hasKey) {
       next.key = optionalEncString(item.key);
     }
-    if (item.hasFileSize) {
-      const size = Number(item.fileSize);
-      if (Number.isFinite(size) && size >= 0) {
-        next.size = size;
-        next.sizeName = formatAttachmentSize(size);
-      }
-    }
+    // Keep the server-recorded size (see syncIncomingAttachmentMetadata);
+    // embedded client metadata must not override quota-relevant fields.
     return next;
   });
 }
