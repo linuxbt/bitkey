@@ -43,7 +43,7 @@ Bitkey 自有密码面固定为最高 NIST 等级，无降级配置：混合 **M
 
 已启用任一因子时，因子管理操作需要 step-up 证明：替换/禁用 TOTP、查看恢复码、增删 YubiKey 或 2FA Passkey、改主密码、换密钥、查看/轮换 API key、备份与管理员操作均须出示现有 TOTP 码或恢复码（服务端强制 + Web Vault 输入框）。登录与 step-up 限流新增跨 IP 账号维度预算：渐进延迟 + 小时封顶，预扣式预约防并发突破；附件 size 以服务端记录为准。恢复码登录与 2FA 恢复流程会一并删除 login 用途的账号 Passkey。
 
-升级注意：旧的纯 ML-KEM 恢复钥匙与备份归档不再可读——部署后请生成新的混合恢复钥匙并重新做一次备份再依赖它；`backup_public_keys` 表首次写入时自动增加 `ecdh_public_key` 列。详见新手教程部署清单。
+升级注意：旧的纯 ML-KEM 恢复钥匙与备份归档不再可读——部署后请生成新的混合恢复钥匙并重新做一次备份再依赖它；`backup_public_keys` 表首次写入时自动增加 `ecdh_public_key` 列。网页端（Web Vault）的浏览器 Passkey 现在只按配置的来源验证：请设置 `WEBAUTHN_ALLOWED_ORIGINS=https://<你的域名>` 或 `WEBAUTHN_RP_ID=<你的域名>`（官方客户端不受影响）。详见新手教程部署清单。
 
 ### 2.1 安全审计修复 - 2026-12-15
 

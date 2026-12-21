@@ -285,6 +285,37 @@ There is no expiry and no reissue step: the value stays in the Worker configurat
 
 If registration is already complete, the key is ignored. If you lost the value before registering, set a new `ADMIN_SETUP_KEY` under Variables and Secrets and deploy again.
 
+#### Web Vault passkey origins (`WEBAUTHN_ALLOWED_ORIGINS` or `WEBAUTHN_RP_ID`)
+
+Since 2.2 the server no longer trusts the request's own origin: passkey ceremonies in the web vault verify against the configured origin list plus the official-client constants only. With neither variable set, browser passkeys in the web vault fail to verify (official Bitwarden clients, extensions and desktop are unaffected).
+
+Set one (or both) under **Settings → Variables and Secrets**:
+
+**Option 1 (recommended): `WEBAUTHN_ALLOWED_ORIGINS`**
+
+1. Name: `WEBAUTHN_ALLOWED_ORIGINS`, type **Text**.
+2. Value: the exact origin(s) you open the web vault with, formatted `https://<your-domain>` (protocol prefix, no trailing `/`). Comma-separate multiple domains:
+
+   ```text
+   https://vault.example.com
+   ```
+
+   or
+
+   ```text
+   https://vault.example.com,https://bk.example.org
+   ```
+
+3. Non-HTTPS entries and private / loopback / reserved addresses (10.x, 192.168.x, 127.x, `localhost`, ...) are rejected and silently ignored, so list only public HTTPS domains.
+
+**Option 2: `WEBAUTHN_RP_ID`**
+
+1. Name: `WEBAUTHN_RP_ID`, type **Text**, value: the site domain without a protocol, e.g. `vault.example.com`.
+2. The server derives `https://vault.example.com` from it, adds that origin to the allow-list, and fixes the passkey RP ID to the same value.
+3. Use option 2 only when every domain you access the vault from ends with that domain; otherwise use option 1.
+
+Save and redeploy if the console prompts. Verify by registering a new passkey in the web vault's browser; success means the configuration is in effect.
+
 ### 5.2 Verify bindings
 
 Check the Worker's **Bindings** page:

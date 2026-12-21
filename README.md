@@ -43,7 +43,7 @@ Bitkey's own crypto surfaces are now fixed at the highest NIST category with no 
 
 Two-factor management now requires step-up proof when a factor already exists: replacing/disabling TOTP, revealing recovery codes, adding or removing YubiKey or 2FA passkeys, changing the master password, rotating keys or API keys, and backup/administrator operations all require the current TOTP code or recovery code, enforced server-side and surfaced in the Web Vault. Login and step-up rate limiting gained a cross-IP per-account budget with progressive delay and an hourly cap (pre-deducted reservation), and cipher attachment sizes are now authoritative server-side. Vault recovery via recovery code or 2FA recovery also removes login-purpose account passkeys.
 
-Upgrade notes: existing pure-ML-KEM recovery keys and backup archives are no longer readable — generate a new hybrid recovery key pair and make a fresh backup after deploying; the `backup_public_keys` table gains an `ecdh_public_key` column automatically on first write. See the deployment checklist in the beginner guides.
+Upgrade notes: existing pure-ML-KEM recovery keys and backup archives are no longer readable — generate a new hybrid recovery key pair and make a fresh backup after deploying; the `backup_public_keys` table gains an `ecdh_public_key` column automatically on first write. Web Vault browser passkeys now verify only against configured origins: set `WEBAUTHN_ALLOWED_ORIGINS=https://<your-domain>` or `WEBAUTHN_RP_ID=<your-domain>` (official clients are unaffected). See the deployment checklist in the beginner guides.
 
 ### 2.1 post-quantum instance backups (Backup V4) - 2026-12-19
 

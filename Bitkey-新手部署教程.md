@@ -297,6 +297,37 @@ Invoke-RestMethod -Method Post -Uri "https://你的域名/api/admin/backup/trust
 
 `GET /api/admin/backup/trusted-signer-keys` 可查看已固定的公钥，`DELETE` 同一路径并传入 `{ "keyId": "...", "masterPasswordHash": "..." }`（或 `userVerificationToken`）可移除。添加和删除都需要主密码或通行密钥验证，并会写入审计日志。`keyId` 必须是 64 位十六进制指纹，`publicKey` 必须是合法的 ML-DSA 公钥（base64url；ML-DSA-87 为 2592 字节，兼容 44/65）。
 
+#### Web Vault 的 Passkey 来源（`WEBAUTHN_ALLOWED_ORIGINS` 或 `WEBAUTHN_RP_ID`）
+
+2.2 起，服务端不再信任请求自带的 origin：网页端（Web Vault）的 Passkey 注册与校验只接受「配置的来源列表 + 官方客户端常量」。两个变量都不设时，浏览器里的 Passkey 会验不过（官方 Bitwarden 客户端 / 扩展 / 桌面端不受影响）。
+
+在 **Settings → Variables and Secrets** 中二选一（或都设）：
+
+**方法一（推荐）：`WEBAUTHN_ALLOWED_ORIGINS`**
+
+1. 名称填 `WEBAUTHN_ALLOWED_ORIGINS`，类型选 **Text**。
+2. 值填你实际打开 Web Vault 的完整来源，格式为 `https://<你的域名>`（带协议前缀，末尾不加 `/`）。多个域名用英文逗号分隔，例如：
+
+   ```text
+   https://vault.example.com
+   ```
+
+   或
+
+   ```text
+   https://vault.example.com,https://bk.example.org
+   ```
+
+3. 非 HTTPS 以及内网 / 本机 / 保留网段（10.x、192.168.x、[IP_REDACTED]、localhost 等）的条目会被系统拒绝并静默忽略，填了也不生效，请只填公网 HTTPS 域名。
+
+**方法二：`WEBAUTHN_RP_ID`**
+
+1. 名称填 `WEBAUTHN_RP_ID`，类型选 **Text**，值填站点域名（不带协议），例如 `vault.example.com`。
+2. 系统会由此自动推导出 `https://vault.example.com` 并加入允许来源，同时把 Passkey 的 RP ID 固定为该值。
+3. 只有当你的所有访问域名都以该域为后缀时才用方法二；多域名或子域关系不成立时用方法一。
+
+保存后按页面提示重新部署。验证方式：在浏览器中打开 Web Vault，注册一个新的 Passkey，注册成功即配置生效。
+
 ### 5.2 检查绑定
 
 在 Worker → Bindings 中检查：
