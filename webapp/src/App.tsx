@@ -63,6 +63,7 @@ import { APP_NOTIFY_EVENT, type AppNotifyDetail } from '@/lib/app-notify';
 import { dispatchBackupProgress, type BackupProgressDetail } from '@/lib/backup-restore-progress';
 import { clearOfflineUnlockRecord } from '@/lib/offline-auth';
 import { broadcastLockSync, subscribeLockSync, type LockSyncAction } from '@/lib/lock-sync';
+import { bumpLockGeneration, getLockGeneration, isLockGenerationCurrent } from '@/lib/lock-generation';
 import { clearPasswordSecurityCache } from '@/lib/password-security-cache';
 import { validateMasterPasswordBreached, validateMasterPasswordStrength } from '@/lib/password-security';
 import { decryptSends, decryptVaultCore } from '@/lib/vault-decrypt';
@@ -263,9 +264,10 @@ export default function App() {
   const [vaultDecryptError, setVaultDecryptError] = useState('');
   const [sendsDecryptDone, setSendsDecryptDone] = useState(false);
   const sessionRef = useRef<SessionState | null>(initialBootstrap.session);
-  // Bumped on lock/logout so an in-flight 401 refresh started before the
-  // lock/logout cannot resurrect the session with its pre-lock vault keys.
-  const sessionGenerationRef = useRef(0);
+  // Lock generation (lib/lock-generation) is bumped on lock/logout so
+  // in-flight async work started before the lock — a 401 refresh, a
+  // notification upsert, an export — cannot resurrect the session, decrypted
+  // vault data, or a plaintext download after the vault is locked.
   const lockedSessionRetryAttemptRef = useRef(0);
   const silentRefreshVaultRef = useRef<() => Promise<void>>(async () => {});
   const refreshAuthorizedDevicesRef = useRef<() => Promise<void>>(async () => {});
@@ -424,14 +426,14 @@ export default function App() {
       createAuthedFetch(
         () => sessionRef.current,
         (next) => {
-          if (!next) sessionGenerationRef.current += 1;
+          if (!next) bumpLockGeneration();
           setSession(next);
           if (!next) {
             setProfile(null);
             setPhase('login');
           }
         },
-        { getSessionGeneration: () => sessionGenerationRef.current }
+        { getSessionGeneration: getLockGeneration }
       ),
     []
   );
@@ -964,7 +966,7 @@ export default function App() {
   function lockCurrentSession(options: { broadcast?: boolean } = {}) {
     const currentSession = sessionRef.current;
     if (!currentSession) return;
-    sessionGenerationRef.current += 1;
+    bumpLockGeneration();
     const nextSession = { ...currentSession };
     delete nextSession.symEncKey;
     delete nextSession.symMacKey;
@@ -1002,7 +1004,7 @@ export default function App() {
   }
 
   function logoutNow(options: { broadcast?: boolean; revoke?: boolean } = {}) {
-    sessionGenerationRef.current += 1;
+    bumpLockGeneration();
     clearAuthFormState();
     if (!IS_DEMO_MODE && options.revoke !== false) {
       void revokeCurrentSession(sessionRef.current);
@@ -1529,6 +1531,9 @@ export default function App() {
     updater: (snapshot: VaultCoreSnapshot) => VaultCoreSnapshot
   ): void {
     if (!vaultCacheKey) return;
+    // Locked/logged out: a stale closure from an in-flight action must not
+    // write a snapshot back into memory or IndexedDB after lock cleared it.
+    if (!sessionRef.current?.symEncKey || !sessionRef.current?.symMacKey) return;
     let nextSnapshot: VaultCoreSnapshot | null = null;
     queryClient.setQueryData(['vault-core', vaultCacheKey], (previous?: VaultCoreSnapshot) => {
       const base = normalizeVaultCoreSnapshot(previous || cachedVaultCore);
@@ -1603,8 +1608,12 @@ export default function App() {
   async function upsertCipherFromNotification(cipherId: string): Promise<void> {
     const id = String(cipherId || '').trim();
     if (!id || !session?.symEncKey || !session?.symMacKey) return;
+    const generation = getLockGeneration();
     try {
       const encrypted = await getCipherById(authedFetch, id);
+      // Locked while fetching: drop the result instead of resurrecting the
+      // snapshot (IndexedDB) and decrypted cipher (memory) after lock.
+      if (!isLockGenerationCurrent(generation)) return;
       upsertEncryptedCipher(encrypted);
       const result = await decryptVaultCore({
         folders: [],
@@ -1613,8 +1622,11 @@ export default function App() {
         symMacKeyB64: session.symMacKey,
       });
       const decrypted = result.ciphers[0];
-      if (decrypted) setDecryptedCiphers((current) => upsertById(current, decrypted));
+      if (decrypted && isLockGenerationCurrent(generation)) {
+        setDecryptedCiphers((current) => upsertById(current, decrypted));
+      }
     } catch (error) {
+      if (!isLockGenerationCurrent(generation)) return;
       if ((error as { status?: number }).status === 404) {
         deleteCipherLocally(id);
         return;
@@ -1626,8 +1638,10 @@ export default function App() {
   async function upsertFolderFromNotification(folderId: string): Promise<void> {
     const id = String(folderId || '').trim();
     if (!id || !session?.symEncKey || !session?.symMacKey) return;
+    const generation = getLockGeneration();
     try {
       const encrypted = await getFolderById(authedFetch, id);
+      if (!isLockGenerationCurrent(generation)) return;
       upsertEncryptedFolder(encrypted);
       const result = await decryptVaultCore({
         folders: [encrypted],
@@ -1636,8 +1650,11 @@ export default function App() {
         symMacKeyB64: session.symMacKey,
       });
       const decrypted = result.folders[0];
-      if (decrypted) setDecryptedFolders((current) => upsertById(current, decrypted));
+      if (decrypted && isLockGenerationCurrent(generation)) {
+        setDecryptedFolders((current) => upsertById(current, decrypted));
+      }
     } catch (error) {
+      if (!isLockGenerationCurrent(generation)) return;
       if ((error as { status?: number }).status === 404) {
         deleteFolderLocally(id);
         return;
@@ -1649,8 +1666,10 @@ export default function App() {
   async function upsertSendFromNotification(sendId: string): Promise<void> {
     const id = String(sendId || '').trim();
     if (!id || !session?.symEncKey || !session?.symMacKey) return;
+    const generation = getLockGeneration();
     try {
       const encrypted = await getSendById(authedFetch, id);
+      if (!isLockGenerationCurrent(generation)) return;
       upsertEncryptedSend(encrypted);
       const sends = await decryptSends({
         sends: [encrypted],
@@ -1659,8 +1678,11 @@ export default function App() {
         origin: window.location.origin,
       });
       const decrypted = sends[0];
-      if (decrypted) setDecryptedSends((current) => upsertById(current, decrypted));
+      if (decrypted && isLockGenerationCurrent(generation)) {
+        setDecryptedSends((current) => upsertById(current, decrypted));
+      }
     } catch (error) {
+      if (!isLockGenerationCurrent(generation)) return;
       if ((error as { status?: number }).status === 404) {
         deleteSendLocally(id);
         return;
@@ -1866,6 +1888,21 @@ export default function App() {
     defaultKdfIterations,
     encryptedCiphers,
     encryptedFolders,
+    decryptedCipherCount: decryptedCiphers.length,
+    decryptedFolderCount: decryptedFolders.length,
+    vaultDecryptDone: vaultInitialDecryptDone,
+    vaultDecryptError: !!vaultDecryptError,
+    refreshVaultSnapshot: async () => {
+      if (!vaultCacheKey) return null;
+      try {
+        const snapshot = await loadVaultCoreSyncSnapshot(authedFetch, vaultCacheKey, { strict: true });
+        queryClient.setQueryData(['vault-core', vaultCacheKey], snapshot);
+        setCachedVaultCore(snapshot);
+        return { folders: snapshot.folders, ciphers: snapshot.ciphers };
+      } catch {
+        return null;
+      }
+    },
     refetchCiphers: async () => {
       const result = await refetchVaultCoreData() as { data?: VaultCoreSnapshot };
       return { data: result.data?.ciphers };
@@ -1899,9 +1936,17 @@ export default function App() {
       });
       queryClient.setQueryData(sendsQueryKey, nextSends);
     },
-    patchDecryptedCiphers: setDecryptedCiphers,
-    patchDecryptedFolders: setDecryptedFolders,
-    patchDecryptedSends: setDecryptedSends,
+    // Guarded so an in-flight action resolving after lock cannot put
+    // decrypted data back into memory while the vault is locked.
+    patchDecryptedCiphers: (updater) => {
+      if (sessionRef.current?.symEncKey && sessionRef.current?.symMacKey) setDecryptedCiphers(updater);
+    },
+    patchDecryptedFolders: (updater) => {
+      if (sessionRef.current?.symEncKey && sessionRef.current?.symMacKey) setDecryptedFolders(updater);
+    },
+    patchDecryptedSends: (updater) => {
+      if (sessionRef.current?.symEncKey && sessionRef.current?.symMacKey) setDecryptedSends(updater);
+    },
   });
   const accountSecurityActions = useAccountSecurityActions({
     authedFetch,

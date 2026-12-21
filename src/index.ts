@@ -8,6 +8,7 @@ import { migrateLegacyMasterPasswords } from './services/storage-user-repo';
 import { applyCors, jsonResponse } from './utils/response';
 import { runScheduledBackupIfDue } from './handlers/backup';
 import { purgeAllExpiredSends } from './handlers/sends-shared';
+import { purgeExpiredTrash } from './handlers/ciphers';
 import {
   isBackendRequestPath,
   isWebVaultHidden,
@@ -160,6 +161,9 @@ export default {
     // the scheduled sweep drains ones nobody touches again.
     ctx.waitUntil(purgeAllExpiredSends(env).catch((error) => {
       console.error('Scheduled expired-send purge failed:', error);
+    }));
+    ctx.waitUntil(purgeExpiredTrash(env).catch((error) => {
+      console.error('Scheduled trash purge failed:', error);
     }));
   },
 };

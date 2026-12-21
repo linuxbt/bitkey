@@ -241,5 +241,5 @@ test('auto-lock return path checks elapsed time instead of resetting the timer',
   assert.match(app, /const elapsedMs = Date\.now\(\) - lastActivityAt;/);
   assert.match(app, /if \(elapsedMs >= timeoutMs\) \{[\s\S]*?runTimeoutAction\(\);/);
   assert.doesNotMatch(app, /visibilityState === 'visible'\) markActivity\(\)/);
-  assert.match(app, /sessionGenerationRef\.current \+= 1;/);
+  assert.match(app, /bumpLockGeneration\(\);/);
 });

@@ -118,22 +118,36 @@ export async function updateDeviceKeys(
     encryptedUserKey?: string | null;
     encryptedPublicKey?: string | null;
     encryptedPrivateKey?: string | null;
+  },
+  expected?: {
+    encryptedUserKey?: string | null;
+    encryptedPublicKey?: string | null;
+    encryptedPrivateKey?: string | null;
   }
 ): Promise<boolean> {
   const now = new Date().toISOString();
+  // CAS on the previously read trust material: a concurrent clear/rotate
+  // must not be overwritten (resurrected) by a stale write-back.
+  const cas = expected
+    ? ' AND encrypted_user_key IS ? AND encrypted_public_key IS ? AND encrypted_private_key IS ?'
+    : '';
+  const binds: unknown[] = [
+    keys.encryptedUserKey ?? null,
+    keys.encryptedPublicKey ?? null,
+    keys.encryptedPrivateKey ?? null,
+    now,
+    userId,
+    deviceIdentifier,
+  ];
+  if (expected) {
+    binds.push(expected.encryptedUserKey ?? null, expected.encryptedPublicKey ?? null, expected.encryptedPrivateKey ?? null);
+  }
   const result = await db
     .prepare(
       'UPDATE devices SET encrypted_user_key = ?, encrypted_public_key = ?, encrypted_private_key = ?, updated_at = ? ' +
-        'WHERE user_id = ? AND device_identifier = ?'
+        'WHERE user_id = ? AND device_identifier = ?' + cas
     )
-    .bind(
-      keys.encryptedUserKey ?? null,
-      keys.encryptedPublicKey ?? null,
-      keys.encryptedPrivateKey ?? null,
-      now,
-      userId,
-      deviceIdentifier
-    )
+    .bind(...binds)
     .run();
   return Number(result.meta.changes ?? 0) > 0;
 }

@@ -114,11 +114,26 @@ export async function saveIncrementalVaultCoreSnapshot(
   await saveCachedVaultCoreSnapshot(normalizedKey, DIRTY_REVISION_STAMP, normalizedSnapshot, false);
 }
 
-export async function loadVaultCoreSyncSnapshot(authedFetch: AuthedFetch, cacheKey: string): Promise<VaultCoreSnapshot> {
+// Strict mode (export): the caller needs proof the snapshot is complete at
+// the server's current revision. The normal load path falls back to the
+// cached snapshot when revalidation fails — fine for display, but an export
+// built on it could silently be stale or empty. Strict mode never falls
+// back to cache, never returns a locally patched snapshot whose completeness
+// is unproven, and does not join a non-strict in-flight request (which may
+// resolve to the cache fallback). It throws instead, and the caller blocks.
+export async function loadVaultCoreSyncSnapshot(
+  authedFetch: AuthedFetch,
+  cacheKey: string,
+  options?: { strict?: boolean }
+): Promise<VaultCoreSnapshot> {
+  const strict = options?.strict === true;
   const normalizedKey = String(cacheKey || '').trim();
-  if (!normalizedKey) return { ciphers: [], folders: [], sends: [] };
+  if (!normalizedKey) {
+    if (strict) throw new Error('Vault snapshot unavailable');
+    return { ciphers: [], folders: [], sends: [] };
+  }
 
-  const existing = pendingVaultCoreRequests.get(normalizedKey);
+  const existing = strict ? undefined : pendingVaultCoreRequests.get(normalizedKey);
   if (existing) return existing;
 
   const request = (async () => {
@@ -143,6 +158,7 @@ export async function loadVaultCoreSyncSnapshot(authedFetch: AuthedFetch, cacheK
       if (!generationUnchanged()) {
         // Patched while validating: keep the newer local snapshot dirty so
         // the next load revalidates instead of trusting either state.
+        if (strict) throw new Error('Vault snapshot changed during refresh');
         const patchedMemory = freshMemorySnapshot(normalizedKey);
         if (patchedMemory?.snapshot) return patchedMemory.snapshot;
       }
@@ -178,6 +194,7 @@ export async function loadVaultCoreSyncSnapshot(authedFetch: AuthedFetch, cacheK
         // A patch landed while the sync was in flight. The fetched state
         // may predate it, so neither overwrite nor stamp the patched
         // snapshot; it stays dirty and the next load revalidates.
+        if (strict) throw new Error('Vault snapshot changed during refresh');
         const patchedMemory = freshMemorySnapshot(normalizedKey);
         if (patchedMemory?.snapshot) return patchedMemory.snapshot;
         return snapshot;
@@ -186,6 +203,7 @@ export async function loadVaultCoreSyncSnapshot(authedFetch: AuthedFetch, cacheK
       void saveCachedVaultCoreSnapshot(normalizedKey, revisionStamp, snapshot, true);
       return snapshot;
     } catch (error) {
+      if (strict) throw error;
       const fallbackMemory = freshMemorySnapshot(normalizedKey);
       if (fallbackMemory?.snapshot) return fallbackMemory.snapshot;
       if (cached?.snapshot) return normalizeCachedSnapshot(cached.snapshot);
@@ -193,6 +211,7 @@ export async function loadVaultCoreSyncSnapshot(authedFetch: AuthedFetch, cacheK
     }
   })();
 
+  if (strict) return request;
   pendingVaultCoreRequests.set(normalizedKey, request);
   const generation = (pendingVaultCoreGenerations.get(normalizedKey) || 0) + 1;
   pendingVaultCoreGenerations.set(normalizedKey, generation);

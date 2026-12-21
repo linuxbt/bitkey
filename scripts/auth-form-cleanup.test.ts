@@ -24,7 +24,7 @@ function app() {
     phase:'app',profile:{email:'user@example.test'},session:{accessToken:'test-token',symEncKey:'test-key'},
     loginHintState:{email:'user@example.test',loading:true,hint:'hint'},disableTotpOpen:true };
   const context: any = { ...state, IS_DEMO_MODE:false, pendingAuthAction:null, defaultKdfIterations:600000,
-    sessionRef:{current:state.session},sessionGenerationRef:{current:0},loginEmailRef:{current:state.loginValues.email},loginHintRequestSeqRef:{current:1},
+    sessionRef:{current:state.session},bumpLockGeneration:()=>{state.lockGeneration=(state.lockGeneration||0)+1},loginEmailRef:{current:state.loginValues.email},loginHintRequestSeqRef:{current:1},
 location:'/login',
     revokeCurrentSession:async()=>{},clearProfileSnapshot:()=>{},clearOfflineUnlockRecord:()=>{},clearRememberTwoFactorToken:()=>{state.rememberTokenCleared=true},clearPasswordSecurityCache:()=>{},
     stripProfileSecrets:(value:any)=>value,navigate:(value:string)=>{state.path=value},pushToast:()=>{},t:(value:string)=>value,
@@ -47,8 +47,8 @@ function cleared(state:Record<string,any>) {
   assert.equal(state.recoverValues.password,'');assert.equal(state.recoverValues.recoveryCode,'');
   assert.equal(state.pendingPasskeyPassword,null);assert.equal(state.pendingTotp,null);
 }
-test('logout clears previously entered credentials and remembered 2FA before returning to login',()=>{const {state,context}=app();context.logoutNow();cleared(state);assert.equal(state.rememberTokenCleared,true);assert.equal(state.session,null);assert.equal(state.phase,'login');assert.equal(state.path,'/login');assert.deepEqual(state.lockBroadcasts,['logout']);assert.equal(state.queryCacheCleared,true);assert.equal(state.decryptedCiphers.length,0);});
+test('logout clears previously entered credentials and remembered 2FA before returning to login',()=>{const {state,context}=app();context.logoutNow();cleared(state);assert.equal(state.rememberTokenCleared,true);assert.equal(state.session,null);assert.equal(state.phase,'login');assert.equal(state.path,'/login');assert.deepEqual(state.lockBroadcasts,['logout']);assert.equal(state.queryCacheCleared,true);assert.equal(state.decryptedCiphers.length,0);assert.equal(state.lockGeneration,1);});
 test('successful login releases plaintext form credentials',async()=>{const {state,context}=app();await context.finalizeLogin({session:state.session,profile:state.profile,profilePromise:Promise.resolve(state.profile)});cleared(state);assert.equal(state.phase,'app');});
-test('locking clears hidden credentials while keeping the account session',()=>{const {state,context}=app();context.lockCurrentSession();cleared(state);assert.ok(state.session);assert.equal(state.phase,'locked');assert.equal(state.session.symEncKey,undefined);assert.deepEqual(state.lockBroadcasts,['lock']);assert.equal(state.queryCacheCleared,true);assert.equal(state.cachedVaultCore,null);});
+test('locking clears hidden credentials while keeping the account session',()=>{const {state,context}=app();context.lockCurrentSession();cleared(state);assert.ok(state.session);assert.equal(state.phase,'locked');assert.equal(state.session.symEncKey,undefined);assert.deepEqual(state.lockBroadcasts,['lock']);assert.equal(state.queryCacheCleared,true);assert.equal(state.cachedVaultCore,null);assert.equal(state.lockGeneration,1);});
 test('two-factor challenge retains only derived credentials and requires opt-in to remember',async()=>{const {state,context}=app();await context.handleLogin();assert.equal(state.loginValues.password,'');assert.equal(state.pendingTotp.passwordHash,'derived-only');assert.equal(state.pendingTotpMode,'login');assert.equal(state.rememberDevice,false);});
 

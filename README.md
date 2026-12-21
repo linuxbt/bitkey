@@ -131,7 +131,7 @@ Bitkey's first named release consolidates the security audit fixes and deploymen
 | First administrator setup | Require a deployer-configured `ADMIN_SETUP_KEY` Worker variable and permanently record setup in D1. The key is never printed to deployment logs. |
 | Session invalidation | Read user and device security state from D1 when authorizing each access token, removing the per-isolate stale-state window. |
 | Signed tokens and refresh sessions | Require HS256/JWT headers and a finite, unexpired numeric expiration. Reject legacy refresh records missing security/device stamps or an absolute deadline. Rotate every refresh token atomically; replay of a spent token after the concurrent-request grace period revokes that login's token family. |
-| Login requests | Require fresh master-password proof for approval, hash access codes at rest, and enforce a single successful redemption. Add an email budget of 5 requests per 10-minute fixed window across IP addresses and device IDs to reduce approval spam. |
+| Login requests | Deleted outright (no switch to re-enable): cross-device login approval is not offered; sign in with the master password or an account passkey on each device. |
 | Devices and privileged actions | The web vault requires fresh master-password proof to trust or delete a device and clear audit logs. Only active administrators can initialize global Yubico credentials, including through implicit setup. Binding a new YubiKey requires an OTP. |
 | Backup transport and icons | Require HTTPS backup destinations. WebDAV/S3 requests reject redirects; icon downloads also refuse redirects and private host targets. `DISABLE_ICON_DOWNLOAD=1` disables external domain icon queries. |
 | Backup encryption and configuration | Introduce format 3: AES-GCM encrypted `db.enc` with an authenticated manifest and an independent backup key. Export only allowed configuration and exclude runtime provider secrets; restore 2FA data using the destination account key. |
@@ -237,7 +237,7 @@ These changes reduce identified risks; they do not guarantee zero vulnerabilitie
 | Import / export | ✅ | ✅ | Bitwarden JSON / CSV / **ZIP** |
 | **Cloud backup center** | ❌ | ✅ | **Scheduled WebDAV / S3 incrementals** |
 | Device management | ✅ | ✅ | **Remove devices; trust controls** |
-| Login requests | ✅ | ✅ | **Cross-device login approval/unlock** |
+| Login requests | ✅ | ❌ | Deleted; no cross-device login approval |
 | **Multi-user** | ✅ | ✅ | Invite-code registration (off by default, enable with `ENABLE_INVITES=1`) |
 | Domain rules | ✅ | ✅ | Equivalent domains, global exclusions |
 | Fill-assist | ✅ | ✅ | `POST /fill-assist`|
@@ -277,7 +277,7 @@ Before deploying, configure two independent runtime Secrets: `JWT_SECRET` (a str
    `BACKUP_ALLOWED_HOSTS` accepts both `Text` and `Secret` with the same hostname format. **For greater privacy, choose `Secret`** so the Cloudflare dashboard hides the allowlist after you save it. Bitkey administrators with access to backup settings can still see configured backup addresses.
 
 2. After deployment, open backup settings as an administrator to migrate existing settings. Check that the query below returns `3` and `1`, then test backup and restore. It returns no row if settings were never saved. If decryption fails, check the original keys; there is no recovery layer for backup settings, so provider credentials must be re-entered manually (they are also not included in instance backups).
-3. Once migration and recovery checks succeed, you can rotate `JWT_SECRET` independently. Preserve the settings key. Older JWTs lack required claims, so clients may need to refresh or sign in again. Regenerate temporary upload and download links.
+3. First complete one backup export or read the signer public key (this triggers the signer private key's v1→v2 re-seal); once migration and recovery checks succeed, you can rotate `JWT_SECRET` independently. Preserve the settings key. Older JWTs lack required claims, so clients may need to refresh or sign in again. Regenerate temporary upload and download links.
 
 ```sql
 SELECT json_extract(value, '$.version') AS settings_version,
@@ -340,7 +340,7 @@ Instance backup restore requires a plaintext archive. Decrypt the format 4 archi
 
 Instance backups exclude Sends, devices, refresh sessions, API keys, push credentials and global Yubico credentials. **Replacement restore clears these existing records**, so preserve Sends separately. Restored outbound backup schedules require administrator reactivation. Backup destinations require HTTPS and cannot redirect. Restores check account and attachment quotas before writing files.
 
-The web vault requires fresh master-password proof to approve a login request or trust or delete a device. Third-party clients that omit the proof may have those operations rejected. Offline unlock is opt-in and its encrypted local copy remains subject to offline password guessing. Rate limits trust only `CF-Connecting-IP`. Other deployments must supply it through a trusted ingress that overwrites client input. Set `DISABLE_ICON_DOWNLOAD=1` to prevent third-party domain icon lookups. Both Wrangler configurations preserve dashboard text variables with `keep_vars = true`. Store sensitive values in Secrets.
+The web vault requires fresh master-password proof to trust or delete a device. Third-party clients that omit the proof may have those operations rejected. Offline unlock is opt-in and its encrypted local copy remains subject to offline password guessing. Rate limits trust only `CF-Connecting-IP`. Other deployments must supply it through a trusted ingress that overwrites client input. Set `DISABLE_ICON_DOWNLOAD=1` to prevent third-party domain icon lookups. Both Wrangler configurations preserve dashboard text variables with `keep_vars = true`. Store sensitive values in Secrets.
 
 Cross-device login approvals and legacy RSA passkey unlock are deleted, not switchable. New direct unlock credentials created in the web vault store a PRF/XAES direct wrap plus an ML-KEM-1024+P-384 hybrid wrap; submitting legacy RSA wrap fields is rejected. Users with older passkeys can sign in with their master password and enable direct unlock again in the web vault. Offline unlock settings are unchanged. RSA remains only in the account key-pair fields required by the Bitwarden-compatible protocol.
 

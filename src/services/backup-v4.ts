@@ -43,6 +43,37 @@ import { writeAuditEvent } from './audit-events';
 const BACKUP_PUBLIC_KEY_TABLE = 'backup_public_keys';
 const MAX_MANIFEST_JSON_BYTES = 16 * 1024 * 1024;
 
+/**
+ * Single source of truth for the backup database size caps, shared by the
+ * server export/restore path (backup-archive.ts) and the offline recovery
+ * CLI (scripts/bitkey-recovery.ts). The CLI imports these from here rather
+ * than restating its own numbers: its previous private cap
+ * (db.json limit + 28 B) rejected near-limit db.enc archives this same
+ * code had just exported, because a V4 container is not db.json plus a
+ * token tag.
+ *
+ * db.enc overhead: fixed header 1889 B (magic/suite/keyId slots,
+ * ML-KEM-1024 ciphertext 1568 B, P-384 ephemeral SPKI 120 B) + manifest
+ * block (8 B framing + 16 B tag + 24 B nonce + manifest JSON with one
+ * SHA-256 per chunk) + per-chunk framing (8 + 16 + 24 B). Measured
+ * overhead is ~3.5 KiB. The allowance is a formula over the chunk count
+ * at the db.json limit plus a generous manifest budget, and the export
+ * path checks the produced db.enc against the same cap, so export,
+ * server restore and CLI decrypt can never disagree.
+ */
+export const MAX_BACKUP_DB_JSON_BYTES = 32 * 1024 * 1024;
+const BACKUP_V4_HEADER_BYTES = 1889;
+const BACKUP_V4_BLOCK_FRAMING_BYTES = 8 + 16 + 24;
+const BACKUP_V4_MANIFEST_ALLOWANCE_BYTES = 8192;
+const BACKUP_V4_CHUNK_BYTES = 4 * 1024 * 1024;
+export function backupV4ContainerOverheadBytes(dbJsonBytes: number): number {
+  const chunkCount = Math.max(1, Math.ceil(dbJsonBytes / BACKUP_V4_CHUNK_BYTES));
+  return BACKUP_V4_HEADER_BYTES + BACKUP_V4_MANIFEST_ALLOWANCE_BYTES
+    + BACKUP_V4_BLOCK_FRAMING_BYTES * (chunkCount + 1);
+}
+export const MAX_BACKUP_DB_ENC_BYTES =
+  MAX_BACKUP_DB_JSON_BYTES + backupV4ContainerOverheadBytes(MAX_BACKUP_DB_JSON_BYTES);
+
 export interface BackupPublicKeyRecord {
   keyId: string;
   kem: string;

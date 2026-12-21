@@ -34,6 +34,11 @@
     "test:webauthn-mobile": "node --test scripts/webauthn-mobile-connector.test.mjs",
     "test:webauthn-connector": "node --test scripts/webauthn-connector.test.mjs && tsx --test scripts/webauthn-connector-headers.test.ts",
     "test:webauthn-connectors": "node --test scripts/webauthn-mobile-connector.test.mjs scripts/webauthn-connector.test.mjs && tsx --test scripts/webauthn-connector-headers.test.ts",
+    "test:backup-v4": "tsx --tsconfig webapp/tsconfig.json --import ./scripts/offline-workers-loader.mjs --test scripts/backup-v4.test.ts",
+    "test:hybrid-kem": "tsx --tsconfig webapp/tsconfig.json --import ./scripts/offline-workers-loader.mjs --test scripts/hybrid-kem.test.ts",
+    "test:deep10-regressions": "tsx --tsconfig webapp/tsconfig.json --import ./scripts/offline-workers-loader.mjs --test scripts/deep10-regressions.test.ts",
+    "test:vault-snapshot-continuity": "tsx --tsconfig webapp/tsconfig.json --import ./scripts/offline-workers-loader.mjs --test scripts/vault-snapshot-continuity.test.ts",
+    "test:all": "tsx --tsconfig webapp/tsconfig.json --import ./scripts/offline-workers-loader.mjs --test \"scripts/*.test.ts\" && node --test \"scripts/*.test.mjs\"",
     "deploy": "npm run deploy:kv",
     "deploy:kv": "node scripts/ensure-kv.cjs && node scripts/worker.cjs deploy -c wrangler.kv.toml",
     "deploy:demo": "npm run build:demo && wrangler pages deploy dist --project-name nw-demo"

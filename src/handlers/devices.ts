@@ -626,9 +626,9 @@ export async function handleUpdateDeviceKeys(
     if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
   }
 
-  const updated = await storage.updateDeviceKeys(userId, normalized, keys);
+  const updated = await storage.updateDeviceKeys(userId, normalized, keys, device);
   if (!updated) {
-    return attachRotatedRecoveryCode(errorResponse('Device not found', 404), stepUpResult);
+    return attachRotatedRecoveryCode(errorResponse('Device trust material changed concurrently; retry', 409), stepUpResult);
   }
   if (changed) {
     await writeAuditEvent(storage, {
@@ -671,6 +671,7 @@ export async function handleUpdateDeviceTrust(
     keys: DeviceTrustKeys;
     changed: boolean;
     self: boolean;
+    expected?: { encryptedUserKey: string | null; encryptedPublicKey: string | null; encryptedPrivateKey: string | null };
   }> = [];
 
   const collect = async (deviceIdentifier: string, source: any, self: boolean) => {
@@ -679,6 +680,7 @@ export async function handleUpdateDeviceTrust(
     updates.push({
       deviceIdentifier,
       keys,
+      expected: existing ?? undefined,
       // Unknown devices have no row to write; they neither count as a
       // change nor get material planted.
       changed: !!existing && trustKeysChanged(existing, keys),
@@ -719,7 +721,7 @@ export async function handleUpdateDeviceTrust(
 
   let updatedCount = 0;
   for (const update of updates) {
-    const ok = await storage.updateDeviceKeys(userId, update.deviceIdentifier, update.keys);
+    const ok = await storage.updateDeviceKeys(userId, update.deviceIdentifier, update.keys, update.expected);
     if (ok) updatedCount++;
   }
   if (changedUpdates.length) {

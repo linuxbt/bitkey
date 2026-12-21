@@ -16,6 +16,8 @@ import {
   saveAdminBackupSettings,
 } from '@/lib/api/backup';
 import { downloadBytesAsFile } from '@/lib/download';
+import { getLockGeneration, isLockGenerationCurrent } from '@/lib/lock-generation';
+import { t } from '@/lib/i18n';
 import { dispatchBackupProgress } from '@/lib/backup-restore-progress';
 import type { AuthedFetch } from '@/lib/api/shared';
 import { stepUpProofFromInput } from '@/lib/api/auth';
@@ -32,6 +34,7 @@ export default function useBackupActions(options: UseBackupActionsOptions) {
   return useMemo(
     () => ({
       async exportBackup(masterPasswordHash: string, includeAttachments: boolean = false, stepUpCode?: string) {
+        const generation = getLockGeneration();
         const payload = await buildCompleteAdminBackupExport(
           authedFetch,
           masterPasswordHash,
@@ -41,6 +44,9 @@ export default function useBackupActions(options: UseBackupActionsOptions) {
           },
           stepUpProofFromInput(stepUpCode)
         );
+        // Locked while building the backup: do not land the download (or
+        // report completion) on the lock screen.
+        if (!isLockGenerationCurrent(generation)) throw new Error(t('txt_download_cancelled_locked'));
         downloadBytesAsFile(payload.bytes, payload.fileName, payload.mimeType);
         dispatchBackupProgress({
           operation: 'backup-export',
@@ -83,7 +89,9 @@ export default function useBackupActions(options: UseBackupActionsOptions) {
       },
 
       async downloadRemoteBackup(masterPasswordHash: string, destinationId: string, path: string, onProgress?: (percent: number | null) => void, stepUpCode?: string) {
+        const generation = getLockGeneration();
         const payload = await fetchRemoteBackupPayload(authedFetch, masterPasswordHash, destinationId, path, onProgress, stepUpProofFromInput(stepUpCode));
+        if (!isLockGenerationCurrent(generation)) throw new Error(t('txt_download_cancelled_locked'));
         downloadBytesAsFile(payload.bytes, payload.fileName, payload.mimeType);
       },
 

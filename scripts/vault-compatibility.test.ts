@@ -488,6 +488,8 @@ for (const [path, method] of [['/api/ciphers', 'DELETE'], ['/api/ciphers/delete-
     const f = await fixture(ctx);
     await f.storage.saveAttachment(f.attachment);
     await f.storage.saveAttachment({ ...f.attachment, id: otherId, cipherId: otherId });
+    // Permanent delete only applies to items already in the trash.
+    assert.equal((await f.route('/api/ciphers/delete', 'POST', { ids: [id] })).status, 204);
     assert.equal((await f.route(path, method, { ids: [id, otherId, id] })).status, 204);
     assert.equal(await f.storage.getCipherForUser(id, owner), null);
     assert.ok(await f.storage.getCipherForUser(otherId, otherOwner));

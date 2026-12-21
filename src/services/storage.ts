@@ -839,9 +839,14 @@ export class StorageService {
       encryptedUserKey?: string | null;
       encryptedPublicKey?: string | null;
       encryptedPrivateKey?: string | null;
+    },
+    expected?: {
+      encryptedUserKey?: string | null;
+      encryptedPublicKey?: string | null;
+      encryptedPrivateKey?: string | null;
     }
   ): Promise<boolean> {
-    return updateStoredDeviceKeys(this.db, userId, deviceIdentifier, keys);
+    return updateStoredDeviceKeys(this.db, userId, deviceIdentifier, keys, expected);
   }
 
   async updateDeviceName(userId: string, deviceIdentifier: string, name: string): Promise<boolean> {

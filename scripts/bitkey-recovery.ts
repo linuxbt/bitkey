@@ -29,6 +29,11 @@ import { computeHybridKeyId } from '../src/crypto/backup-v4/mlkem.js';
 import { validateRecoveryPassphrase } from '../src/crypto/backup-v4/passphrase-policy.js';
 import { verifyBackupSignature, buildAttachmentsDigestInput, resolveSignatureDsa, BACKUP_SIGNATURE_SCHEME, type BackupSignature } from '../src/crypto/backup-signing.js';
 import { base64UrlToBytes } from '../src/crypto/backup-v4/base64.js';
+// Shared with the server export/restore path: the db.enc cap is the
+// db.json limit plus the V4 container overhead formula, defined once in
+// backup-v4.ts. A private CLI copy (formerly db.json limit + 28 B)
+// rejected near-limit backups the server itself had exported.
+import { MAX_BACKUP_DB_ENC_BYTES } from '../src/services/backup-v4.js';
 
 function sha256Hex(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
@@ -176,7 +181,8 @@ export interface DecryptBackupOutput {
 // corrupt archive cannot exhaust the local process's memory during restore.
 const CLI_MAX_BACKUP_ENTRY_COUNT = 10_000;
 const CLI_MAX_BACKUP_EXTRACTED_BYTES = 64 * 1024 * 1024;
-const CLI_MAX_BACKUP_DB_ENC_BYTES = 32 * 1024 * 1024 + 28;
+// db.enc cap: MAX_BACKUP_DB_ENC_BYTES imported from backup-v4.ts (shared
+// formula with the server), not a CLI-private number.
 /** Local read limit for a compressed backup archive (server export limit is 64 MiB). */
 const MAX_LOCAL_BACKUP_BYTES = 256 * 1024 * 1024;
 /** A pinned signer key is a small JSON document. */
@@ -222,7 +228,7 @@ function assertBackupArchiveBounds(files: Record<string, Uint8Array>): void {
   for (const name of names) {
     const bytes = files[name];
     total += bytes.byteLength;
-    if (name === 'db.enc' && bytes.byteLength > CLI_MAX_BACKUP_DB_ENC_BYTES) {
+    if (name === 'db.enc' && bytes.byteLength > MAX_BACKUP_DB_ENC_BYTES) {
       throw new Error('Backup archive database payload is too large');
     }
     if (total > CLI_MAX_BACKUP_EXTRACTED_BYTES) {
@@ -547,6 +553,7 @@ async function main(): Promise<void> {
     chmodSync(outFile, 0o600);
     console.log(`Decrypted restore archive written to ${outFile} (mode 0600; plaintext vault data)`);
     console.log('Import it in Bitkey: Administration settings, Backup, Restore backup, then delete the archive.');
+    console.log('Note: restoring preserves the existing account encryption (user) key; it is not a key rotation.');
     return;
   }
   console.log('Commands: keygen | verify | export-public | decrypt');

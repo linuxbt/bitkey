@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { cipherRequiresReprompt, isCipherRepromptSatisfied } from '../webapp/src/lib/reprompt';
+import { bumpLockGeneration, getLockGeneration, isLockGenerationCurrent } from '../webapp/src/lib/lock-generation';
+import { assessFreshVaultSnapshotForExport, assessVaultExportReadiness } from '../webapp/src/lib/vault-export-readiness';
 
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 
@@ -117,4 +119,90 @@ test('routes wire the same master-password verifier used by vault detail repromp
   // Vault detail, settings, TOTP page, password-health page.
   assert.equal(routes.match(/onVerifyMasterPassword=\{props\.onVerifyMasterPassword\}/g)?.length, 4);
   assert.equal(routes.match(/emailForReprompt=\{props\.profile\?\.email \|\| props\.session\?\.email \|\| ''\}/g)?.length, 3);
+});
+
+
+// --- export readiness gate + lock generation guard ---
+
+test('export readiness blocks unloaded or undecrypted vault, allows settled vault', () => {
+  const base = {
+    encryptedFolders: [{}],
+    encryptedCiphers: [{}, {}],
+    decryptedFolderCount: 1,
+    decryptedCipherCount: 2,
+    decryptDone: true,
+    decryptError: false,
+  };
+  assert.equal(assessVaultExportReadiness(base), null);
+  // Query not resolved yet: undefined must block, not coerce to empty arrays.
+  assert.equal(assessVaultExportReadiness({ ...base, encryptedCiphers: undefined }), 'not-loaded');
+  assert.equal(assessVaultExportReadiness({ ...base, encryptedFolders: undefined }), 'not-loaded');
+  assert.equal(assessVaultExportReadiness({ ...base, decryptDone: false }), 'decrypt-incomplete');
+  assert.equal(assessVaultExportReadiness({ ...base, decryptError: true }), 'decrypt-incomplete');
+  // Decrypted side lagging the encrypted snapshot (decrypt still running or
+  // an optimistic patch not yet settled) blocks.
+  assert.equal(assessVaultExportReadiness({ ...base, decryptedCipherCount: 1 }), 'decrypt-incomplete');
+  assert.equal(assessVaultExportReadiness({ ...base, decryptedFolderCount: 0 }), 'decrypt-incomplete');
+});
+
+test('fresh snapshot gate blocks empty vault export, allows folders-only vault', () => {
+  assert.equal(assessFreshVaultSnapshotForExport({ folders: [], ciphers: [] }), 'empty');
+  assert.equal(assessFreshVaultSnapshotForExport({ folders: undefined, ciphers: [] }), 'not-loaded');
+  assert.equal(assessFreshVaultSnapshotForExport({ folders: [{}], ciphers: [] }), null);
+  assert.equal(assessFreshVaultSnapshotForExport({ folders: [], ciphers: [{}] }), null);
+});
+
+test('lock generation invalidates work captured before the lock', () => {
+  const captured = getLockGeneration();
+  assert.equal(isLockGenerationCurrent(captured), true);
+  bumpLockGeneration();
+  assert.equal(isLockGenerationCurrent(captured), false);
+  assert.equal(isLockGenerationCurrent(getLockGeneration()), true);
+});
+
+test('export path wires readiness, strict refresh and generation gate before download', () => {
+  const hook = read('webapp/src/hooks/useVaultSendActions.ts');
+  const exportStart = hook.indexOf('async exportVault');
+  const exportBody = hook.slice(exportStart, hook.indexOf('downloadingAttachmentKey,', exportStart));
+  // The old dead-code check must not come back.
+  assert.doesNotMatch(exportBody, /encryptedFolders \|\| \[\]/);
+  assert.match(exportBody, /assessVaultExportReadiness\(/);
+  assert.match(exportBody, /const fresh = await refreshVaultSnapshot\(\);/);
+  assert.match(exportBody, /if \(!fresh\) throw new Error\(t\('txt_vault_export_stale'\)\);/);
+  assert.match(exportBody, /freshBlockReason === 'empty'/);
+  // Generation is re-checked after password verify, after refresh, and
+  // immediately before the download lands.
+  assert.ok(exportBody.match(/assertStillUnlocked\(\);/g)!.length >= 3);
+  assert.match(exportBody, /assertStillUnlocked\(\);\s+downloadBytesAsFile\(result\.bytes/);
+  // Strict refresh never falls back to the stale cache.
+  const sync = read('webapp/src/lib/api/vault-sync.ts');
+  assert.match(sync, /options\?: \{ strict\?: boolean \}/);
+  assert.match(sync, /if \(strict\) throw error;/);
+  const app = read('webapp/src/App.tsx');
+  assert.match(app, /loadVaultCoreSyncSnapshot\(authedFetch, vaultCacheKey, \{ strict: true \}\)/);
+});
+
+test('lock/logout bump generation and notification upserts drop post-lock results', () => {
+  const app = read('webapp/src/App.tsx');
+  const lockBody = app.slice(app.indexOf('function lockCurrentSession'), app.indexOf('function handleLock'));
+  assert.match(lockBody, /bumpLockGeneration\(\);/);
+  const logoutBody = app.slice(app.indexOf('function logoutNow'), app.indexOf('function handleLogout'));
+  assert.match(logoutBody, /bumpLockGeneration\(\);/);
+  for (const name of ['upsertCipherFromNotification', 'upsertFolderFromNotification', 'upsertSendFromNotification']) {
+    const start = app.indexOf(`async function ${name}`);
+    const body = app.slice(start, app.indexOf('\n  }', start));
+    assert.match(body, /const generation = getLockGeneration\(\);/, name);
+    // Checked after the fetch (before snapshot/IndexedDB write) and before
+    // decrypted data re-enters memory, plus in the 404 delete path.
+    assert.ok(body.match(/isLockGenerationCurrent\(generation\)/g)!.length >= 3, name);
+  }
+  // Central guards: snapshot patches and decrypted patches are dropped
+  // while locked, whatever stale closure invokes them.
+  assert.match(app, /if \(!sessionRef\.current\?\.symEncKey \|\| !sessionRef\.current\?\.symMacKey\) return;/);
+  assert.equal(app.match(/if \(sessionRef\.current\?\.symEncKey && sessionRef\.current\?\.symMacKey\) setDecrypted/g)?.length, 3);
+  // Attachment and backup downloads are generation-gated too.
+  const hook = read('webapp/src/hooks/useVaultSendActions.ts');
+  assert.match(hook, /if \(!isLockGenerationCurrent\(generation\)\) throw new Error\(t\('txt_download_cancelled_locked'\)\);\s+const fileName/);
+  const backup = read('webapp/src/hooks/useBackupActions.ts');
+  assert.equal(backup.match(/isLockGenerationCurrent\(generation\)/g)?.length, 2);
 });

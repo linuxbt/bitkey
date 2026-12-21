@@ -57,6 +57,8 @@ import {
 import { deriveLoginHash, getPreloginKdfConfig, verifyMasterPassword } from '@/lib/api/auth';
 import type { AuthedFetch } from '@/lib/api/shared';
 import { downloadBytesAsFile } from '@/lib/download';
+import { getLockGeneration, isLockGenerationCurrent } from '@/lib/lock-generation';
+import { assessFreshVaultSnapshotForExport, assessVaultExportReadiness } from '@/lib/vault-export-readiness';
 import type { Cipher, Folder as VaultFolder, Profile, Send, SendDraft, SessionState, VaultDraft } from '@/lib/types';
 
 type Notify = (type: 'success' | 'error' | 'warning', text: string) => void;
@@ -69,6 +71,14 @@ interface UseVaultSendActionsOptions {
   defaultKdfIterations: number;
   encryptedCiphers: Cipher[] | undefined;
   encryptedFolders: VaultFolder[] | undefined;
+  decryptedCipherCount: number;
+  decryptedFolderCount: number;
+  vaultDecryptDone: boolean;
+  vaultDecryptError: boolean;
+  // Strict server revalidation for export: resolves to the fresh snapshot,
+  // or null when freshness cannot be proven (offline, sync failure, or a
+  // local patch racing the refresh). Never a stale cache fallback.
+  refreshVaultSnapshot: () => Promise<{ folders: VaultFolder[]; ciphers: Cipher[] } | null>;
   refetchCiphers: () => Promise<{ data?: Cipher[] | undefined } | unknown>;
   refetchFolders: () => Promise<{ data?: VaultFolder[] | undefined } | unknown>;
   refetchSends: () => Promise<unknown>;
@@ -244,6 +254,11 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
     defaultKdfIterations,
     encryptedCiphers,
     encryptedFolders,
+    decryptedCipherCount,
+    decryptedFolderCount,
+    vaultDecryptDone,
+    vaultDecryptError,
+    refreshVaultSnapshot,
     refetchCiphers,
     refetchFolders,
     refetchSends,
@@ -588,11 +603,15 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
 
       async downloadVaultAttachment(cipher: Cipher, attachmentId: string) {
         if (!session) return;
+        const generation = getLockGeneration();
         const downloadKey = `${cipher.id}:${attachmentId}`;
         setDownloadingAttachmentKey(downloadKey);
         setAttachmentDownloadPercent(null);
         try {
           const file = await downloadCipherAttachmentDecrypted(authedFetch, session, cipher, attachmentId, setAttachmentDownloadPercent);
+          // Locked while downloading/decrypting: the plaintext file must
+          // not land on the lock screen.
+          if (!isLockGenerationCurrent(generation)) throw new Error(t('txt_download_cancelled_locked'));
           const fileName = String(file.fileName || '').trim() || 'attachment.bin';
           downloadBytesAsFile(file.bytes, fileName, 'application/octet-stream');
         } catch (error) {
@@ -1108,16 +1127,43 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
 
       async exportVault(request: ExportRequest) {
         if (!session?.symEncKey || !session?.symMacKey) throw new Error(t('txt_vault_key_unavailable'));
+        const generation = getLockGeneration();
+        const assertStillUnlocked = () => {
+          if (!isLockGenerationCurrent(generation)) throw new Error(t('txt_download_cancelled_locked'));
+        };
+        // Readiness gate: the vault must be fully loaded and decrypted
+        // before export. Previously defaulting unloaded arrays to empty
+        // made the not-ready check dead code, so exporting before load (or
+        // from an unsettled snapshot) silently produced an empty file and
+        // still reported success.
+        const blockReason = assessVaultExportReadiness({
+          encryptedFolders,
+          encryptedCiphers,
+          decryptedFolderCount,
+          decryptedCipherCount,
+          decryptDone: vaultDecryptDone,
+          decryptError: vaultDecryptError,
+        });
+        if (blockReason) throw new Error(t('txt_vault_not_ready'));
         const masterPassword = String(request.masterPassword || '');
         if (!masterPassword) throw new Error(t('txt_master_password_is_required'));
         const email = String(profile?.email || session.email || '').trim().toLowerCase();
         if (!email) throw new Error(t('txt_profile_unavailable'));
         const verifyDerived = await deriveLoginHash(email, masterPassword, defaultKdfIterations);
         await verifyMasterPassword(authedFetch, verifyDerived.hash);
+        assertStillUnlocked();
 
-        const rawFolders = encryptedFolders || [];
-        const rawCiphers = encryptedCiphers || [];
-        if (!rawFolders || !rawCiphers) throw new Error(t('txt_vault_not_ready'));
+        // Revalidate against the server so the export cannot be a stale
+        // cached snapshot. If freshness cannot be proven, block explicitly
+        // instead of exporting possibly incomplete data.
+        const fresh = await refreshVaultSnapshot();
+        assertStillUnlocked();
+        if (!fresh) throw new Error(t('txt_vault_export_stale'));
+        const freshBlockReason = assessFreshVaultSnapshotForExport(fresh);
+        if (freshBlockReason === 'empty') throw new Error(t('txt_vault_export_empty'));
+        if (freshBlockReason) throw new Error(t('txt_vault_not_ready'));
+        const rawFolders = fresh.folders;
+        const rawCiphers = fresh.ciphers;
 
         let plainJsonCache: string | null = null;
         let plainJsonDocCache: Record<string, unknown> | null = null;
@@ -1181,6 +1227,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
             }
 
             for (const attachment of attachments) {
+              assertStillUnlocked();
               const attachmentId = String(attachment?.id || '').trim();
               if (!attachmentId) continue;
               const info = await getAttachmentDownloadInfo(authedFetch, cipherId, attachmentId);
@@ -1337,6 +1384,9 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         }
 
         if (!result) throw new Error(t('txt_unsupported_export_format'));
+        // Final gate: if the vault was locked while the export was being
+        // built, the plaintext file must not land on the lock screen.
+        assertStillUnlocked();
         downloadBytesAsFile(result.bytes, result.fileName, result.mimeType);
       },
       downloadingAttachmentKey,
@@ -1351,6 +1401,8 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
     attachmentUploadPercent,
     authedFetch,
     defaultKdfIterations,
+    decryptedCipherCount,
+    decryptedFolderCount,
     downloadingAttachmentKey,
     encryptedCiphers,
     encryptedFolders,
@@ -1363,11 +1415,14 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
     patchEncryptedFolders,
     patchEncryptedSends,
     profile,
+    refreshVaultSnapshot,
     refetchCiphers,
     refetchFolders,
     refetchSends,
     session,
     sendUploadPercent,
+    vaultDecryptDone,
+    vaultDecryptError,
     uploadingAttachmentName,
     uploadingSendFileName,
   ]);

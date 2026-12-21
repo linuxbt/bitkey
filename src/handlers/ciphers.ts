@@ -356,6 +356,38 @@ const PASSPORT_ENCRYPTED_KEYS = [
 function normalizeCipherForStorage(cipher: Cipher): Cipher {
   cipher.login = normalizeCipherLoginForStorage(cipher.login);
   delete cipher.Login;
+  // Fold PascalCase typed-object aliases into camelCase and normalize
+  // inner keys, so plaintext cannot hide under Card/Identity/etc. in the
+  // opaque passthrough and bypass EncString validation/storage shape.
+  const typedObjects: Array<[string, readonly string[]]> = [
+    ['card', CARD_ENCRYPTED_KEYS],
+    ['identity', IDENTITY_ENCRYPTED_KEYS],
+    ['bankAccount', BANK_ACCOUNT_ENCRYPTED_KEYS],
+    ['driversLicense', DRIVERS_LICENSE_ENCRYPTED_KEYS],
+    ['passport', PASSPORT_ENCRYPTED_KEYS],
+  ];
+  for (const [key, innerKeys] of typedObjects) {
+    const alias = key.charAt(0).toUpperCase() + key.slice(1);
+    const prop = getAliasedProp(cipher as any, [key, alias]);
+    if (prop.present) {
+      const value = prop.value;
+      if (value && typeof value === 'object') {
+        const normalized = normalizeLoginAliases(value, [...innerKeys]);
+        // Preserve differing PascalCase inner values so validation can
+        // reject plaintext hiding beside a valid camelCase field.
+        for (const inner of innerKeys) {
+          const innerAlias = inner.charAt(0).toUpperCase() + inner.slice(1);
+          if (innerAlias in value && value[innerAlias] !== normalized[inner]) {
+            normalized[innerAlias] = value[innerAlias];
+          }
+        }
+        (cipher as any)[key] = normalized;
+      } else {
+        (cipher as any)[key] = value ?? null;
+      }
+    }
+    delete (cipher as any)[alias];
+  }
   cipher.sshKey = normalizeCipherSshKeyForCompatibility(cipher.sshKey);
   cipher.folderId = normalizeOptionalId(cipher.folderId);
   const hasArchivedAt = Object.prototype.hasOwnProperty.call(cipher as object, 'archivedAt');
@@ -1167,6 +1199,27 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
 
   const nextType = Number(cipherData.type) || existingCipher.type;
 
+  // Old-client guard: clients that do not understand newer cipher types
+  // (SSH key and beyond) or per-item keys must not rewrite such items
+  // into a shape that drops their typed payload. Reject type downgrades
+  // and updates that omit the existing typed object.
+  const typedPayloadByType: Record<number, { present: boolean; existing: unknown }> = {
+    5: { present: incomingSshKey.present, existing: existingCipher.sshKey },
+    6: { present: incomingBankAccount.present, existing: (existingCipher as any).bankAccount },
+    7: { present: incomingDriversLicense.present, existing: (existingCipher as any).driversLicense },
+    8: { present: incomingPassport.present, existing: (existingCipher as any).passport },
+  };
+  if (existingCipher.type >= 5 && nextType !== existingCipher.type) {
+    return errorResponse('This item type requires a newer client. Update the client and try again.', 400);
+  }
+  const typedPayload = typedPayloadByType[existingCipher.type];
+  if (typedPayload && typedPayload.existing && !typedPayload.present) {
+    return errorResponse('This item type requires a newer client. Update the client and try again.', 400);
+  }
+  if (existingCipher.key && incomingKey.present && !incomingKey.value) {
+    return errorResponse('This item uses a per-item key and requires a newer client. Update the client and try again.', 400);
+  }
+
   // Opaque passthrough: merge existing stored data with ALL incoming client fields.
   // Unknown/future fields from the client are preserved; server-controlled fields are protected.
   const {
@@ -1326,34 +1379,20 @@ async function deleteCapturedAttachmentBlobs(
 }
 
 // DELETE /api/ciphers/:id (compat mode)
-// Bitwarden clients may call DELETE on a trashed item to purge it permanently.
-// For compatibility:
-// - If item is active -> soft delete.
-// - If item is already soft-deleted -> hard delete.
+// DELETE always soft-deletes only. A retry after a lost response, or a
+// stale second device deleting again, must never escalate to permanent
+// deletion; permanent delete is only via the dedicated endpoints and
+// only for items already in the trash.
 export async function handleDeleteCipherCompat(request: Request, env: Env, userId: string, id: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cipher = await storage.getCipherForUser(id, userId);
-
   if (!cipher || cipher.userId !== userId) {
     return errorResponse('Cipher not found', 404);
   }
-
   if (cipher.deletedAt) {
-    const captured = await captureAttachmentBlobs(storage, [id]);
-    await storage.deleteCipher(id, userId);
-    await deleteCapturedAttachmentBlobs(env, storage, captured);
-    const revisionDate = await storage.updateRevisionDate(userId);
-    notifyVaultSyncForRequest(request, env, userId, revisionDate);
-    notifyCipherDeleteForRequest(request, env, cipher, revisionDate);
-    await writeCipherAudit(storage, request, userId, 'cipher.delete.permanent', {
-      id,
-      type: cipher.type,
-      folderId: cipher.folderId ?? null,
-      compat: true,
-    });
-    return new Response(null, { status: 204 });
+    // Already trashed: idempotent success, no state change.
+    return jsonResponse(cipherToResponse(cipher, [], cipherResponseOptionsForRequest(request)));
   }
-
   return handleDeleteCipher(request, env, userId, id);
 }
 
@@ -1364,6 +1403,9 @@ export async function handlePermanentDeleteCipher(request: Request, env: Env, us
 
   if (!cipher || cipher.userId !== userId) {
     return errorResponse('Cipher not found', 404);
+  }
+  if (!cipher.deletedAt) {
+    return errorResponse('Cipher must be in the trash before permanent deletion', 400);
   }
 
   const captured = await captureAttachmentBlobs(storage, [id]);
@@ -1679,7 +1721,7 @@ export async function handleBulkPermanentDeleteCiphers(request: Request, env: En
   }
 
   const ownedCiphers = await storage.getCiphersByIds(ids, userId);
-  const ownedIds = ownedCiphers.map((cipher) => cipher.id);
+  const ownedIds = ownedCiphers.filter((cipher) => cipher.deletedAt).map((cipher) => cipher.id);
   if (!ownedIds.length) {
     return new Response(null, { status: 204 });
   }
@@ -1697,4 +1739,32 @@ export async function handleBulkPermanentDeleteCiphers(request: Request, env: En
   }
 
   return new Response(null, { status: 204 });
+}
+
+// Trash retention: soft-deleted ciphers older than 30 days are purged
+// permanently (rows first, then attachment blobs), bounded per sweep.
+export const TRASH_RETENTION_DAYS = 30;
+export async function purgeExpiredTrash(env: Env, now: Date = new Date()): Promise<number> {
+  const cutoff = new Date(now.getTime() - TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  const rows = await env.DB.prepare(
+    'SELECT id, user_id FROM ciphers WHERE deleted_at IS NOT NULL AND deleted_at < ? ORDER BY deleted_at ASC LIMIT 200'
+  ).bind(cutoff).all<{ id: string; user_id: string }>();
+  const expired = rows.results ?? [];
+  if (!expired.length) return 0;
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  const byUser = new Map<string, string[]>();
+  for (const row of expired) {
+    const list = byUser.get(row.user_id) ?? [];
+    list.push(row.id);
+    byUser.set(row.user_id, list);
+  }
+  let purged = 0;
+  for (const [userId, ids] of byUser) {
+    const captured = await captureAttachmentBlobs(storage, ids);
+    const revisionDate = await storage.bulkDeleteCiphers(ids, userId);
+    await deleteCapturedAttachmentBlobs(env, storage, captured);
+    if (revisionDate) notifyUserCiphersSync(env, userId, revisionDate, null);
+    purged += ids.length;
+  }
+  return purged;
 }

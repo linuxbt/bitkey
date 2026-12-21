@@ -781,6 +781,105 @@ function toImportStatusCode(message: string): number {
   return 500;
 }
 
+/**
+ * Remote-restore confirmation binding (exportedAt TOCTOU).
+ *
+ * handleRestoreAdminRemoteBackup downloads the archive and verifies the
+ * admin-confirmed exportedAt against those bytes, but the durable runner
+ * then re-downloads the archive by path before importing it. Without a
+ * second check, swapping the object in remote storage between the two
+ * downloads would restore an archive the admin never confirmed (e.g. an
+ * older signed backup = rollback). The runner's request shape does not
+ * carry the confirmation, so it travels as a single-use, short-lived
+ * config row: the handler stashes {actor, destination, path,
+ * confirmedExportedAt, archive SHA-256} after its own verification, and
+ * importAndAuditRemoteBackupFile — which the runner calls with the
+ * re-downloaded bytes — consumes the row and re-verifies both the
+ * exportedAt and the exact archive hash before any import work. Missing,
+ * expired, mismatched or already-consumed confirmations fail closed.
+ * The row is not a backup config key, so it is never exported, and the
+ * restore swap clears config regardless.
+ */
+const REMOTE_RESTORE_CONFIRMATION_CONFIG_KEY = 'backup.remoteRestoreConfirmation.v1';
+const REMOTE_RESTORE_CONFIRMATION_TTL_MS = 15 * 60 * 1000;
+
+interface RemoteRestoreConfirmation {
+  actorUserId: string;
+  destinationId: string;
+  path: string;
+  confirmedExportedAt: string;
+  archiveSha256Hex: string;
+  expiresAt: number;
+}
+
+async function sha256HexOfBytes(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/** Stash the confirmation; returns the stored value for exact-match cleanup. */
+export async function stashRemoteRestoreConfirmation(
+  storage: StorageService,
+  confirmation: Omit<RemoteRestoreConfirmation, 'expiresAt'>
+): Promise<string> {
+  const value = JSON.stringify({
+    ...confirmation,
+    expiresAt: Date.now() + REMOTE_RESTORE_CONFIRMATION_TTL_MS,
+  } satisfies RemoteRestoreConfirmation);
+  await storage.setConfigValue(REMOTE_RESTORE_CONFIRMATION_CONFIG_KEY, value);
+  return value;
+}
+
+/** Delete the stash only if it is still the exact value we wrote. */
+export async function clearRemoteRestoreConfirmation(env: Env, value: string): Promise<void> {
+  await env.DB
+    .prepare('DELETE FROM config WHERE key = ? AND value = ?')
+    .bind(REMOTE_RESTORE_CONFIRMATION_CONFIG_KEY, value)
+    .run()
+    .catch(() => undefined);
+}
+
+async function consumeAndVerifyRemoteRestoreConfirmation(
+  env: Env,
+  storage: StorageService,
+  actorUserId: string,
+  destination: BackupDestinationRecord,
+  remotePath: string,
+  remoteFile: RemoteBackupFile
+): Promise<void> {
+  const raw = await storage.getConfigValue(REMOTE_RESTORE_CONFIRMATION_CONFIG_KEY);
+  let confirmation: RemoteRestoreConfirmation | null = null;
+  try {
+    confirmation = raw ? JSON.parse(raw) as RemoteRestoreConfirmation : null;
+  } catch {
+    confirmation = null;
+  }
+  if (!raw || !confirmation
+    || confirmation.actorUserId !== actorUserId
+    || confirmation.destinationId !== destination.id
+    || confirmation.path !== remotePath) {
+    // Do not delete a row that belongs to a different pending restore;
+    // that restore's own consumption (or expiry) disposes of it.
+    throw new Error(
+      'Restore confirmation is missing for this remote archive; inspect the backup and confirm its exportedAt again');
+  }
+  // Single-use: consume before verifying so a failed attempt cannot be
+  // replayed against a later swap of the remote object.
+  await clearRemoteRestoreConfirmation(env, raw);
+  if (!Number.isFinite(confirmation.expiresAt) || confirmation.expiresAt <= Date.now()) {
+    throw new Error(
+      'Restore confirmation has expired; inspect the backup and confirm its exportedAt again');
+  }
+  // Re-verify against the bytes the runner actually re-downloaded: the
+  // confirmed exportedAt must match this archive, and the archive must be
+  // byte-identical to the one the handler verified.
+  await assertBackupArchiveExportedAtConfirmed(remoteFile.bytes, confirmation.confirmedExportedAt);
+  if (await sha256HexOfBytes(remoteFile.bytes) !== confirmation.archiveSha256Hex) {
+    throw new Error(
+      'Restore confirmation does not match this archive: the remote backup changed after confirmation; inspect it and confirm again');
+  }
+}
+
 export async function importAndAuditRemoteBackupFile(
   env: Env,
   storage: StorageService,
@@ -799,6 +898,12 @@ export async function importAndAuditRemoteBackupFile(
   };
   const restoreFileName = remoteFile.fileName || remotePath.split('/').pop() || remotePath;
   await touchLease();
+  // TOCTOU re-verification: these bytes were re-downloaded by the durable
+  // runner after the handler verified the admin's exportedAt confirmation
+  // against its own download. Refuse to import anything that is not the
+  // exact confirmed archive (see stashRemoteRestoreConfirmation).
+  await consumeAndVerifyRemoteRestoreConfirmation(
+    env, storage, actorUserId, destination, remotePath, remoteFile);
   const externalAttachmentBlobSizes = await collectExternalRemoteAttachmentBlobSizes(remoteFile.bytes, env);
   const externalAttachmentBlobNames = Array.from(externalAttachmentBlobSizes.keys());
   const externalAttachmentCache = new Map<string, Uint8Array | null>();
@@ -863,6 +968,11 @@ export async function importAndAuditRemoteBackupFile(
     skippedAttachments: result.result.skipped.attachments,
     skippedReason: result.result.skipped.reason,
     replaceExisting,
+    // Restore preserves the backed-up user key (not a rotation) and
+    // clears pre-restore devices/invites/auth requests/sends/device
+    // trust in the swap; record both for incident-response audit.
+    userKeyPreserved: result.result.userKeyPreserved,
+    runtimeAuthStateCleared: true,
     ...getBackupDestinationSummary(destination),
     remotePath,
     bytes: remoteFile.bytes.byteLength,
@@ -950,6 +1060,8 @@ export async function runImportAndAudit(
     skippedAttachments: imported.result.skipped.attachments,
     skippedReason: imported.result.skipped.reason,
     replaceExisting,
+    userKeyPreserved: imported.result.userKeyPreserved,
+    runtimeAuthStateCleared: true,
     ...metadata,
   }, request);
   return imported;
@@ -1300,24 +1412,41 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
     const settings = await loadBackupSettings(storage, env, 'UTC');
     const destination = requireBackupDestination(settings, body.destinationId || null);
     const remoteFile = await downloadRemoteBackupFile(destination, path, env.BACKUP_ALLOWED_HOSTS);
-    await assertBackupArchiveExportedAtConfirmed(remoteFile.bytes, body.confirmedExportedAt);
+    const confirmedExportedAt = await assertBackupArchiveExportedAtConfirmed(
+      remoteFile.bytes, body.confirmedExportedAt);
     const denied = await enforceInstanceDailyLimit(env.DB, 'restores');
     if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
     const targetDeviceIdentifier = String(request.headers.get('X-NodeWarden-Acting-Device-Id') || '').trim() || null;
-    const imported = await restoreRemoteBackupInDurableObject(env, {
+    // Bind the confirmation to the exact bytes verified here. The durable
+    // runner re-downloads by path; importAndAuditRemoteBackupFile consumes
+    // this stash and refuses a swapped archive (exportedAt TOCTOU).
+    const confirmationValue = await stashRemoteRestoreConfirmation(storage, {
       actorUserId: actorUser.id,
-      allowChecksumMismatch: !!body.allowChecksumMismatch,
-      auditMetadata: auditRequestMetadata(request),
-      destinationId: body.destinationId || null,
+      destinationId: destination.id,
       path,
-      replaceExisting: !!body.replaceExisting,
-      targetDeviceIdentifier,
+      confirmedExportedAt,
+      archiveSha256Hex: await sha256HexOfBytes(remoteFile.bytes),
     });
-    if (!imported) {
-      return attachRotatedRecoveryCode(
-        errorResponse('Another backup or restore run is already in progress', 409), stepUpResult);
+    try {
+      const imported = await restoreRemoteBackupInDurableObject(env, {
+        actorUserId: actorUser.id,
+        allowChecksumMismatch: !!body.allowChecksumMismatch,
+        auditMetadata: auditRequestMetadata(request),
+        destinationId: body.destinationId || null,
+        path,
+        replaceExisting: !!body.replaceExisting,
+        targetDeviceIdentifier,
+      });
+      if (!imported) {
+        return attachRotatedRecoveryCode(
+          errorResponse('Another backup or restore run is already in progress', 409), stepUpResult);
+      }
+      return attachRotatedRecoveryCode(jsonResponse(imported), stepUpResult);
+    } finally {
+      // No-op once the runner consumed it (or the restore swap cleared
+      // config); removes the stash when the runner never started.
+      await clearRemoteRestoreConfirmation(env, confirmationValue);
     }
-    return attachRotatedRecoveryCode(jsonResponse(imported), stepUpResult);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Remote backup restore failed';
     const status = message.includes('Restore confirmation') ? 409 : toImportStatusCode(message);

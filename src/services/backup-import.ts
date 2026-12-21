@@ -27,7 +27,10 @@ import { assertPlaintextRestoreSignature } from './backup-v4';
 //   imported either, and a whole-instance restore clears the live ones in
 //   the swap batch: restored users get fresh security stamps, so a
 //   pre-restore send link or device trust must not survive into the
-//   restored instance.
+//   restored instance. The swap batch likewise clears live devices,
+//   invites and auth requests: a pre-restore invite code must not register
+//   a new account into the restored instance, and a pending auth request
+//   (which carries a wrapped user key) must not be approvable afterwards.
 type SqlRow = Record<string, string | number | null>;
 type BackupTableName =
   | 'config'
@@ -56,6 +59,16 @@ function shadowTableName(table: BackupTableName): string {
 
 export interface BackupImportResultBody {
   object: 'instance-backup-import';
+  /**
+   * A restore re-imports the backed-up wrapped user key unchanged: it is
+   * NOT an account-encryption-key rotation. If the user key itself may
+   * have leaked, restoring (even to a fresh instance, even with a new
+   * master password, which only re-wraps the same user key) does not
+   * revoke it; the stopgap is a new account/instance with client-side
+   * export/import so a fresh user key is generated. Surfaced explicitly
+   * so UIs and runbooks cannot mistake restore for rotation.
+   */
+  userKeyPreserved: true;
   imported: {
     config: number;
     users: number;
@@ -338,6 +351,17 @@ function buildResetImportTargetStatements(db: D1Database): D1PreparedStatement[]
     // part of a backup).
     'DELETE FROM sends',
     'DELETE FROM trusted_two_factor_device_tokens',
+    // Runtime authentication state of the pre-restore instance. These rows
+    // reference users, so clear them before the users swap rather than
+    // relying on FK cascade (D1 does not guarantee enforcement): a live
+    // invite code would otherwise still register a new account into the
+    // restored instance, a pending auth request carries a wrapped user
+    // key approvable after the restore, and device rows carry per-device
+    // wrapped user keys / session stamps for the old instance. None of
+    // these tables is part of a backup, so nothing re-inserts them.
+    'DELETE FROM auth_requests',
+    'DELETE FROM devices',
+    'DELETE FROM invites',
     'DELETE FROM users',
     'DELETE FROM config',
   ].map((sql) => db.prepare(sql));
@@ -1054,6 +1078,7 @@ export async function importBackupArchiveBytes(
       auditActorUserId: (db.users || []).some((row) => String(row.id || '').trim() === actorUserId) ? actorUserId : null,
       result: {
         object: 'instance-backup-import',
+        userKeyPreserved: true,
         imported: {
           // Excludes the quiesce lease row carried across the swap.
           config: Math.max(0, (db.config || []).length - 1),
@@ -1229,6 +1254,7 @@ export async function importRemoteBackupArchiveBytes(
       auditActorUserId: (db.users || []).some((row) => String(row.id || '').trim() === actorUserId) ? actorUserId : null,
       result: {
         object: 'instance-backup-import',
+        userKeyPreserved: true,
         imported: {
           // Excludes the quiesce lease row carried across the swap.
           config: Math.max(0, (db.config || []).length - 1),

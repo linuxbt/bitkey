@@ -5,7 +5,17 @@ import { APP_VERSION } from '../../shared/app-version';
 import { validateKdfConfig } from '../../shared/kdf';
 import { readAccountSignatures } from '../../shared/account-signatures';
 import { BACKUP_SETTINGS_CONFIG_KEY, isBackupConfigKey } from './backup-config';
-import { encryptBackupV4Database, getActiveBackupPublicKey, ensureBackupSignerKey } from './backup-v4';
+import {
+  MAX_BACKUP_DB_ENC_BYTES,
+  MAX_BACKUP_DB_JSON_BYTES,
+  encryptBackupV4Database,
+  getActiveBackupPublicKey,
+  ensureBackupSignerKey,
+} from './backup-v4';
+
+// Re-exported for existing importers/tests; the definitions live in
+// backup-v4.ts so the offline recovery CLI shares the exact same caps.
+export { MAX_BACKUP_DB_ENC_BYTES, MAX_BACKUP_DB_JSON_BYTES, backupV4ContainerOverheadBytes } from './backup-v4';
 import { signBackupDigest, buildAttachmentsDigestInput, BACKUP_SIGNATURE_SCHEME } from '../crypto/backup-signing';
 import { openAccountSecret } from './account-secret-crypto';
 import {
@@ -64,29 +74,8 @@ const BACKUP_JSON_INDENT = 2;
 export const MAX_BACKUP_ARCHIVE_BYTES = 64 * 1024 * 1024;
 const MAX_BACKUP_ARCHIVE_ENTRY_COUNT = 10_000;
 const MAX_BACKUP_EXTRACTED_BYTES = 64 * 1024 * 1024;
-const MAX_BACKUP_DB_JSON_BYTES = 32 * 1024 * 1024;
-// db.enc is db.json inside a V4 container, not db.json plus a token tag:
-// fixed header 1889 B (magic/suite/keyId slots, ML-KEM-1024 ciphertext
-// 1568 B, P-384 ephemeral SPKI 120 B) + manifest block (8 B framing +
-// 16 B tag + 24 B nonce + manifest JSON with one SHA-256 per chunk) +
-// per-chunk framing (8 + 16 + 24 B). Measured overhead is ~3.5 KiB; the
-// old cap (db.json limit + 28 B) rejected near-limit backups this same
-// code had just exported. The allowance below is a formula over the
-// chunk count at the db.json limit plus a generous manifest budget, and
-// the export path checks the produced db.enc against the same cap, so
-// export and restore can never disagree.
-const BACKUP_V4_HEADER_BYTES = 1889;
-const BACKUP_V4_BLOCK_FRAMING_BYTES = 8 + 16 + 24;
-const BACKUP_V4_MANIFEST_ALLOWANCE_BYTES = 8192;
-const BACKUP_V4_CHUNK_BYTES = 4 * 1024 * 1024;
-export function backupV4ContainerOverheadBytes(dbJsonBytes: number): number {
-  const chunkCount = Math.max(1, Math.ceil(dbJsonBytes / BACKUP_V4_CHUNK_BYTES));
-  return BACKUP_V4_HEADER_BYTES + BACKUP_V4_MANIFEST_ALLOWANCE_BYTES
-    + BACKUP_V4_BLOCK_FRAMING_BYTES * (chunkCount + 1);
-}
-export const MAX_BACKUP_DB_ENC_BYTES =
-  MAX_BACKUP_DB_JSON_BYTES + backupV4ContainerOverheadBytes(MAX_BACKUP_DB_JSON_BYTES);
-export { MAX_BACKUP_DB_JSON_BYTES };
+// MAX_BACKUP_DB_JSON_BYTES / MAX_BACKUP_DB_ENC_BYTES are defined in
+// backup-v4.ts (shared with the recovery CLI) and imported above.
 const MAX_BACKUP_PATH_SEGMENT_LENGTH = 128;
 
 export interface BackupManifest {

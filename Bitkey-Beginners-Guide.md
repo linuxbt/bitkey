@@ -26,7 +26,7 @@ Both setups store accounts and vault entries in D1. The choice below concerns at
 
 Personal and team deployments automatically use [instance quotas](./README.md#instance-quotas) without extra variables. A D1 database allows up to 50 accounts. Attachments and file Sends share 768 MiB and 3,000 objects across the instance, with up to 256 MiB and 1,000 objects per account. Daily limits on regular writes, uploads, registrations, imports and restores reset at 00:00 UTC. For `429` responses, wait as indicated by `Retry-After`. To free file capacity, delete unneeded attachments or file Sends.
 
-Workers, D1, KV and R2 have their own quotas and billing rules. Check the official references in section 12 before choosing a plan. Imports, file transfers, backups and D1-backed rate limits all consume resources.
+Workers, D1, KV and R2 have their own quotas and billing rules. Check the official references in section 13 before choosing a plan. Imports, file transfers, backups and D1-backed rate limits all consume resources.
 
 ## 2. Prepare your accounts and records
 
@@ -247,7 +247,7 @@ A remote backup (WebDAV / S3) is a ML-KEM-1024 encrypted V4 archive. The server 
 
 Archives without a signature, or without the pinned `--signer-key`, are rejected outright; legacy unsigned backups must be re-exported on the new version.
 
-The server verifies `signature.json` again when the plaintext ZIP is uploaded: it must match this instance's signer key and every pinned signer public key. Unsigned or tampered archives are rejected before any row is written.
+The server verifies `signature.json` again when the plaintext ZIP is uploaded. Trust is OR logic with pins taking precedence: if any signer public keys are pinned, verification against **any one** pinned key is sufficient and this instance's own signer is not consulted — so a fresh instance that generated its own signer can still restore an archive signed by the pinned key, and a replaced Cloudflare-side signer cannot re-authorize forged archives while pins exist. With **no pins**, the archive must verify against this instance's own signer key. Unsigned or tampered archives are rejected before any row is written.
 
 **Pin the signer public key (recommended)**: store the offline copy of `backup-signer-public.json` in D1 via the admin API:
 
@@ -255,10 +255,10 @@ The server verifies `signature.json` again when the plaintext ZIP is uploaded: i
 # keyId and publicKey come from backup-signer-public.json
 Invoke-RestMethod -Method Post -Uri "https://your-domain/api/admin/backup/trusted-signer-keys" `
   -Headers @{ Authorization = "Bearer <access-token>"; "Content-Type" = "application/json" } `
-  -Body (@{ keyId = "<keyId>"; publicKey = "<publicKey>" } | ConvertTo-Json)
+  -Body (@{ keyId = "<keyId>"; publicKey = "<publicKey>"; masterPasswordHash = "<master-password-hash>" } | ConvertTo-Json)
 ```
 
-`GET /api/admin/backup/trusted-signer-keys` lists pinned keys; `DELETE` on the same path with `{ "keyId": "..." }` removes one.
+Adding or removing a pin requires fresh proof: include `masterPasswordHash` (as above) or a `userVerificationToken` from a passkey step-up; both operations are audit-logged. `keyId` must be the 64-hex SHA-256 fingerprint of the public key, and `publicKey` must be a valid ML-DSA-87 public key (base64url, 2592 bytes); other ML-DSA parameter sets are rejected. `GET /api/admin/backup/trusted-signer-keys` lists pinned keys; `DELETE` on the same path with `{ "keyId": "...", "masterPasswordHash": "..." }` (or `userVerificationToken`) removes one.
 
 Under the Worker's **Settings → Variables and Secrets**, add the runtime variable `BACKUP_ALLOWED_HOSTS`. You can select `Text` or `Secret`. For either type, enter a comma-separated list of trusted final hostnames, such as `dav.example.com,vault.s3.example.com`. Include the bucket name for virtual-hosted S3.
 
@@ -303,6 +303,11 @@ Save and redeploy if prompted, then verify by registering a passkey in the web v
 - Imported passwords are preserved exactly, including leading/trailing spaces; an import that yields zero items, or skips some, now says so explicitly instead of reporting plain success. Check the skipped count before deleting the source file.
 - Locking or logging out in one browser tab locks the other tabs too. Offline unlock records and offline vault snapshots expire after 30 days; after that, sign in online once to renew.
 - Concurrent edits are version-checked: a stale edit that would roll back a newer change is rejected (409) — reload and retry.
+- Deleting an item is always a soft delete into the trash, including `DELETE` calls from official clients; permanent deletion is only possible for items already in the trash. Trashed items are purged automatically after 30 days — restore anything you still need before then.
+- Restoring a backup clears existing devices and pending invites (along with Sends, sessions and API keys): after a restore, sign in again on each device and re-issue any invitations.
+- Clients below the minimum supported version are refused; upgrade old Bitwarden clients before connecting them — do not work around the refusal by downgrading the server.
+- Export has a readiness gate: an export will not start until the vault data has finished loading/syncing and every item is ready to decrypt, so a partial vault is never exported as if it were complete. Wait for sync to finish and retry.
+- Locking the vault cancels in-flight asynchronous operations: results that arrive after lock are discarded and never written back or used to resurrect an unlocked state. Re-run the operation after unlocking.
 
 ### 5.2 Verify bindings
 
@@ -514,7 +519,7 @@ Run those commands from your repository directory. If deployment fails, inspect 
 4. Deploy 2.0, then test login, offline unlock, 2FA, synchronization, attachments and Sends. Register a backup public key (see section 5.1), generate a format 4 backup and rehearse decrypting it with your recovery file. The archive excludes Sends, devices and sessions, so it is not by itself a complete rollback snapshot.
 5. If a rollback is necessary, pause writes and prepare the matching old code, database, file storage and configuration. A Git revert or a Cloudflare code rollback does not undo data migration. Restoring an older snapshot loses changes made after that snapshot.
 
-Bitkey 2.0 cannot directly restore earlier vaults, even from 1.0 format 3 archives. Keep a trusted old recovery environment. Replacement restore clears existing Sends, devices, sessions and other excluded runtime records. An administrator must reactivate restored backup schedules. Read [backup compatibility](./README.md#security-upgrade-and-backup-compatibility) before testing on real data.
+Bitkey 2.0 cannot directly restore earlier vaults, even from 1.0 format 3 archives. Keep a trusted old recovery environment. Replacement restore clears existing Sends, devices, pending invites, sessions and other excluded runtime records. An administrator must reactivate restored backup schedules. Read [backup compatibility](./README.md#security-upgrade-and-backup-compatibility) before testing on real data.
 
 For Git commands that end at an `(END)` screen, press **`q`** to leave the pager. To inspect staged changes without the pager, use `git --no-pager diff --cached --stat`.
 
@@ -595,14 +600,31 @@ That is not a deployment error. You can configure branch rules to prevent deleti
 
 Keep `node_modules`, `.wrangler`, `.env`, secret files, real backups and database snapshots out of a public repository. `.git` is local Git metadata, not a folder to upload through the GitHub website. Keep required project files such as `.github` and `.gitignore`; a leading dot does not mean a file is disposable.
 
-## 11. Everyday maintenance
+## 11. Leak containment: if a user key may have leaked
+
+The **user key** is the key that actually encrypts your vault items; your master password only wraps (encrypts) a copy of it. That distinction decides what helps after a leak:
+
+- **Changing the master password does not rotate the user key.** It re-wraps the *same* user key under the new password. Anyone who already holds the leaked user key plus any copy of your ciphertext (a synced client cache, an export, an old backup) can still decrypt it, no matter how often the password changes.
+- There is currently **no in-place user-key rotation**. Treat a leaked user key as permanent for everything encrypted under it, and contain it by moving to a fresh account (which gets a fresh user key) and rotating the credentials inside.
+
+Containment steps, in order:
+
+1. **Cut off live access first.** Change the master password, revoke sessions and trusted devices, rotate or delete personal API keys, and reset 2FA/recovery codes. This stops new sign-ins; it does not undo the leak itself.
+2. **Assume every item is compromised.** Rotate the actual credentials at their sources — email and financial accounts first, then everything else: passwords, TOTP seeds, passkeys, API keys, SSH keys. Changing only the vault copy changes nothing.
+3. **Move to a fresh account.** Create a new account (on this instance or a fresh instance), export from the old account over a trusted device, import into the new one, and verify item counts and attachments before deleting anything.
+4. **Destroy old ciphertext.** Delete the old account and every backup/export made under the old user key; old archives stay decryptable with the leaked key forever. If the exposure may also have included the backup recovery private key or signer material, generate a new recovery key, re-pin the signer public key, and take fresh backups.
+5. **If the instance itself was compromised**, also rotate `JWT_SECRET` (first complete one backup export or read the signer public key to trigger the signer re-seal, per the README upgrade steps) and review `ACCOUNT_ENCRYPTION_KEY` / `BACKUP_SETTINGS_ENCRYPTION_KEY` exposure with the same assumption: anything they protected must be re-issued, not just re-wrapped.
+
+Do not keep using the old account “because the password was changed” — that is exactly the case this section exists to prevent.
+
+## 12. Everyday maintenance
 
 - Register the administrator immediately, enable 2FA and store recovery codes securely.
 - Back up regularly and rehearse restores. Data existing in Cloudflare is not the same as having your own recoverable backup.
 - Account key derivation is fixed at Argon2id with 6 iterations, 32 MiB and parallelism 4. Settings are read-only. Prelogin returns this profile for every email. Other account profiles cannot sign in or be restored.
 - For password-protected JSON files, including those in ZIP archives, Argon2id requires 6–10 iterations, 32–256 MiB and parallelism of 4–16. Files with weaker settings or the old Bitkey salt cannot be imported. Re-export them from the source vault. Keep any leading or trailing spaces in the file password.
 - On a trusted device, enable offline unlock in account settings, sign in again online and let sync finish. Lock the vault and test opening a synced item while disconnected. After signing out, clearing site data or moving to a new device, sign in online again.
-- After master-password or 2FA changes, sign in again on affected clients. If personal API keys are enabled, rotating a key revokes sessions. Old incomplete login requests may need to be recreated after upgrade.
+- After master-password or 2FA changes, sign in again on affected clients. If personal API keys are enabled, rotating a key revokes sessions. Cross-device login approval (auth requests) has been deleted; sign in on each device with the master password or an account passkey.
 - Use encrypted JSON rather than CSV for sensitive exports when appropriate. CSV keeps original field values and may execute formulas when opened by spreadsheet software; use the password-manager import flow instead.
 - Do not share master passwords, server secrets, Cloudflare API tokens or full browser access tokens. Monitor quotas and keep deployed clients compatible with the server.
 - Mobile push is off by default: the server no longer auto-registers an installation with Bitwarden or relays sync notifications. Sign-in, sync and autofill are unaffected; phones pull on open. To enable push, set the text variable `ENABLE_PUSH_RELAY=1` (with `ACCOUNT_ENCRYPTION_KEY` set as a Secret) and redeploy; existing installation credentials are encrypted in place automatically.
@@ -612,7 +634,7 @@ Keep `node_modules`, `.wrangler`, `.env`, secret files, real backups and databas
 - Changing device trust material or deactivating a device requires the master password (plus step-up when 2FA is on); do it in the Web Vault. Unchanged device re-registration is unaffected.
 - Card/identity fields and attachment file names/keys must be encrypted strings; plaintext values are rejected (official clients are unaffected). Sends past their deletion date are removed and cannot be revived by editing — extend before expiry. A file Send with max access count N can be downloaded exactly N times.
 
-## 12. Official references
+## 13. Official references
 
 Use these to check dashboard options, platform limits and client settings. Bitkey-specific behavior is defined by this repository's code and configuration.
 

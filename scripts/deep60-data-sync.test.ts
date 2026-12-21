@@ -8,6 +8,8 @@ import { getRevisionDate, updateRevisionDate } from '../src/services/storage-rev
 import { putBlobObject, getSendFileObjectKey, getAttachmentObjectKey } from '../src/services/blob-store';
 import {
   handleBulkPermanentDeleteCiphers,
+  handleDeleteCipherCompat,
+  handleDeleteCipherCompat,
   handleCreateCipher,
   handleUpdateCipher,
 } from '../src/handlers/ciphers';
@@ -292,6 +294,8 @@ test('bulk permanent delete removes cipher rows before attachment blobs', async 
   const blobKey = getAttachmentObjectKey(cipher.id, attachmentId);
   await putBlobObject(f.env, blobKey, 'abc', { size: 3 });
 
+  // Permanent delete requires trash first.
+  assert.equal((await handleDeleteCipherCompat(f.request(undefined, 'DELETE'), f.env, 'owner', cipher.id)).status, 200);
   // If the row delete fails, blobs must survive (delete is retryable).
   const originalBulkDelete = StorageService.prototype.bulkDeleteCiphers;
   ctx.mock.method(StorageService.prototype, 'bulkDeleteCiphers', async () => {
