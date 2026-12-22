@@ -32,11 +32,16 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   'ALTER TABLE users ADD COLUMN api_key TEXT',
   'ALTER TABLE users ADD COLUMN user_key_id TEXT',
   'ALTER TABLE users ADD COLUMN account_signatures TEXT',
+  'ALTER TABLE users ADD COLUMN private_key TEXT',
+  'ALTER TABLE users ADD COLUMN public_key TEXT',
+  'ALTER TABLE users ADD COLUMN kdf_memory INTEGER',
+  'ALTER TABLE users ADD COLUMN kdf_parallelism INTEGER',
 
   'CREATE TABLE IF NOT EXISTS domain_settings (' +
   'user_id TEXT PRIMARY KEY, equivalent_domains TEXT NOT NULL DEFAULT \'[]\', custom_equivalent_domains TEXT NOT NULL DEFAULT \'[]\', excluded_global_equivalent_domains TEXT NOT NULL DEFAULT \'[]\', updated_at TEXT NOT NULL, ' +
   'FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)',
   'ALTER TABLE domain_settings ADD COLUMN custom_equivalent_domains TEXT NOT NULL DEFAULT \'[]\'',
+  'ALTER TABLE domain_settings ADD COLUMN excluded_global_equivalent_domains TEXT NOT NULL DEFAULT \'[]\'',
 
   'CREATE TABLE IF NOT EXISTS user_revisions (' +
   'user_id TEXT PRIMARY KEY, revision_date TEXT NOT NULL, ' +
@@ -48,6 +53,12 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   'created_at TEXT NOT NULL, updated_at TEXT NOT NULL, archived_at TEXT, deleted_at TEXT, ' +
   'FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)',
   'ALTER TABLE ciphers ADD COLUMN archived_at TEXT',
+  'ALTER TABLE ciphers ADD COLUMN folder_id TEXT',
+  'ALTER TABLE ciphers ADD COLUMN notes TEXT',
+  'ALTER TABLE ciphers ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE ciphers ADD COLUMN reprompt INTEGER',
+  'ALTER TABLE ciphers ADD COLUMN key TEXT',
+  'ALTER TABLE ciphers ADD COLUMN deleted_at TEXT',
   'CREATE INDEX IF NOT EXISTS idx_ciphers_user_updated ON ciphers(user_id, updated_at)',
   'CREATE INDEX IF NOT EXISTS idx_ciphers_user_archived ON ciphers(user_id, archived_at)',
   'CREATE INDEX IF NOT EXISTS idx_ciphers_user_deleted ON ciphers(user_id, deleted_at)',
@@ -66,6 +77,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   // Only newly issued uploads are writable. Existing and restored files stay closed.
   'ALTER TABLE attachments ADD COLUMN upload_pending INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE attachments ADD COLUMN upload_pending_since INTEGER',
+  'ALTER TABLE attachments ADD COLUMN key TEXT',
   // Pending rows that predate the timestamp start their TTL at upgrade
   // time instead of being treated as infinitely old (or never expiring).
   "UPDATE attachments SET upload_pending_since = CAST(strftime('%s','now') AS INTEGER) * 1000 WHERE upload_pending = 1 AND upload_pending_since IS NULL",
@@ -78,9 +90,6 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   'created_at TEXT NOT NULL, updated_at TEXT NOT NULL, expiration_date TEXT, deletion_date TEXT NOT NULL, ' +
   'file_upload_pending INTEGER NOT NULL DEFAULT 0, file_upload_pending_since INTEGER, ' +
   'FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)',
-  'CREATE INDEX IF NOT EXISTS idx_sends_user_updated ON sends(user_id, updated_at)',
-  'CREATE INDEX IF NOT EXISTS idx_sends_user_deletion ON sends(user_id, deletion_date)',
-  'CREATE INDEX IF NOT EXISTS idx_sends_user_updated_id ON sends(user_id, updated_at, id)',
   'ALTER TABLE sends ADD COLUMN auth_type INTEGER NOT NULL DEFAULT 2',
   'ALTER TABLE sends ADD COLUMN emails TEXT',
   // Only newly issued file Sends are writable. Existing rows default
@@ -88,6 +97,20 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   // through the upload routes after the upgrade.
   'ALTER TABLE sends ADD COLUMN file_upload_pending INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE sends ADD COLUMN file_upload_pending_since INTEGER',
+  'ALTER TABLE sends ADD COLUMN key TEXT NOT NULL DEFAULT \'\'',
+  'ALTER TABLE sends ADD COLUMN password_hash TEXT',
+  'ALTER TABLE sends ADD COLUMN password_salt TEXT',
+  'ALTER TABLE sends ADD COLUMN password_iterations INTEGER',
+  'ALTER TABLE sends ADD COLUMN max_access_count INTEGER',
+  'ALTER TABLE sends ADD COLUMN access_count INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE sends ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE sends ADD COLUMN hide_email INTEGER',
+  'ALTER TABLE sends ADD COLUMN expiration_date TEXT',
+  'ALTER TABLE sends ADD COLUMN deletion_date TEXT NOT NULL DEFAULT \'\'',
+  'ALTER TABLE sends ADD COLUMN notes TEXT',
+  'CREATE INDEX IF NOT EXISTS idx_sends_user_updated ON sends(user_id, updated_at)',
+  'CREATE INDEX IF NOT EXISTS idx_sends_user_deletion ON sends(user_id, deletion_date)',
+  'CREATE INDEX IF NOT EXISTS idx_sends_user_updated_id ON sends(user_id, updated_at, id)',
 
   'CREATE TABLE IF NOT EXISTS refresh_tokens (' +
   'token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL, device_identifier TEXT, device_session_stamp TEXT, security_stamp TEXT, created_at INTEGER, last_used_at INTEGER, absolute_expires_at INTEGER, client_type TEXT, ' +
@@ -126,6 +149,10 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   'FOREIGN KEY (actor_user_id) REFERENCES users(id) ON DELETE SET NULL)',
   'ALTER TABLE audit_logs ADD COLUMN category TEXT NOT NULL DEFAULT \'system\'',
   'ALTER TABLE audit_logs ADD COLUMN level TEXT NOT NULL DEFAULT \'info\'',
+  'ALTER TABLE audit_logs ADD COLUMN actor_user_id TEXT',
+  'ALTER TABLE audit_logs ADD COLUMN target_type TEXT',
+  'ALTER TABLE audit_logs ADD COLUMN target_id TEXT',
+  'ALTER TABLE audit_logs ADD COLUMN metadata TEXT',
   'UPDATE audit_logs SET category = json_extract(metadata, \'$.category\') WHERE json_valid(metadata) AND json_extract(metadata, \'$.category\') IN (\'auth\', \'security\', \'device\', \'data\', \'system\')',
   'UPDATE audit_logs SET level = json_extract(metadata, \'$.level\') WHERE json_valid(metadata) AND json_extract(metadata, \'$.level\') IN (\'info\', \'warn\', \'error\', \'security\')',
   'CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at)',
@@ -159,6 +186,14 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   'request_ip_address TEXT, request_country_name TEXT, response_device_identifier TEXT, access_code TEXT NOT NULL, public_key TEXT NOT NULL, key TEXT, master_password_hash TEXT, ' +
   'approved INTEGER, creation_date TEXT NOT NULL, response_date TEXT, authentication_date TEXT, ' +
   'FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)',
+  'ALTER TABLE auth_requests ADD COLUMN organization_id TEXT',
+  'ALTER TABLE auth_requests ADD COLUMN request_country_name TEXT',
+  'ALTER TABLE auth_requests ADD COLUMN response_device_identifier TEXT',
+  'ALTER TABLE auth_requests ADD COLUMN key TEXT',
+  'ALTER TABLE auth_requests ADD COLUMN master_password_hash TEXT',
+  'ALTER TABLE auth_requests ADD COLUMN approved INTEGER',
+  'ALTER TABLE auth_requests ADD COLUMN response_date TEXT',
+  'ALTER TABLE auth_requests ADD COLUMN authentication_date TEXT',
   'CREATE INDEX IF NOT EXISTS idx_auth_requests_user_created ON auth_requests(user_id, creation_date)',
   'CREATE INDEX IF NOT EXISTS idx_auth_requests_user_pending ON auth_requests(user_id, approved, response_date, authentication_date, creation_date)',
   'CREATE INDEX IF NOT EXISTS idx_auth_requests_device_pending ON auth_requests(user_id, request_device_identifier, creation_date)',
@@ -187,6 +222,14 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   'ALTER TABLE webauthn_credentials ADD COLUMN mlkem_public_key TEXT',
   'ALTER TABLE webauthn_credentials ADD COLUMN mlkem_encrypted_private_key TEXT',
   'ALTER TABLE webauthn_credentials ADD COLUMN mlkem_encrypted_user_key TEXT',
+  'ALTER TABLE webauthn_credentials ADD COLUMN type TEXT',
+  'ALTER TABLE webauthn_credentials ADD COLUMN aa_guid TEXT',
+  'ALTER TABLE webauthn_credentials ADD COLUMN transports TEXT',
+  'ALTER TABLE webauthn_credentials ADD COLUMN encrypted_user_key TEXT',
+  'ALTER TABLE webauthn_credentials ADD COLUMN encrypted_public_key TEXT',
+  'ALTER TABLE webauthn_credentials ADD COLUMN encrypted_private_key TEXT',
+  'ALTER TABLE webauthn_credentials ADD COLUMN counter INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE webauthn_credentials ADD COLUMN supports_prf INTEGER NOT NULL DEFAULT 0',
   'CREATE UNIQUE INDEX IF NOT EXISTS idx_webauthn_credentials_credential_id ON webauthn_credentials(credential_id)',
   'CREATE INDEX IF NOT EXISTS idx_webauthn_credentials_user ON webauthn_credentials(user_id)',
   'CREATE INDEX IF NOT EXISTS idx_webauthn_credentials_user_updated ON webauthn_credentials(user_id, updated_at)',
@@ -194,6 +237,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   'CREATE TABLE IF NOT EXISTS webauthn_challenges (' +
   'challenge_hash TEXT PRIMARY KEY, scope TEXT NOT NULL, user_id TEXT, expires_at INTEGER NOT NULL, used_at INTEGER, created_at INTEGER NOT NULL, factor_state TEXT)',
   'ALTER TABLE webauthn_challenges ADD COLUMN factor_state TEXT',
+  'ALTER TABLE webauthn_challenges ADD COLUMN used_at INTEGER',
   'CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_expires ON webauthn_challenges(expires_at)',
   'CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_user_scope ON webauthn_challenges(user_id, scope)',
 
@@ -214,6 +258,14 @@ async function executeSchemaStatement(db: D1Database, statement: string): Promis
   } catch (error) {
     const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
     if (msg.includes('already exists') || msg.includes('duplicate column name')) {
+      return;
+    }
+    // A reused legacy D1 can make one index/trigger unbuildable
+    // (missing column, duplicate values for a unique index). That
+    // must never brick initialization for the whole vault: log and
+    // continue; tables/columns above still self-heal.
+    if (/^create (unique )?index|^create trigger/i.test(statement.trim())) {
+      console.error('Schema index/trigger skipped:', statement.slice(0, 80), error);
       return;
     }
     throw error;

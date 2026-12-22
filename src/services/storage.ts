@@ -170,7 +170,7 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // Bump this whenever src/services/storage-schema.ts or migrations/0001_init.sql
 // changes. Existing D1 installs only rerun ensureStorageSchema() when this value
 // differs from config.schema.version.
-const STORAGE_SCHEMA_VERSION = '2026-12-22-login500b-schema-recheck';
+const STORAGE_SCHEMA_VERSION = '2026-12-22-login500c-legacy-columns';
 const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'used_refresh_tokens', 'instance_file_usage', 'user_vault_usage'] as const;
 
 // D1-backed storage.
@@ -312,9 +312,15 @@ export class StorageService {
     // Independent tables: run concurrently so a cold isolate pays one
     // D1 round-trip instead of three sequential ones before the first
     // response (first-visit bootstrap felt stuck for seconds).
+    // Credential sealing is best-effort at init: a bad/mismatched
+    // ACCOUNT_ENCRYPTION_KEY must not 500 bootstrap and every login
+    // with a generic error. Login surfaces the config error verbatim
+    // when it actually opens a stored secret.
     await Promise.all([
-      migratePushInstallationCredentials(this.db, this.accountEncryptionKey),
-      migrateAccountCredentials(this.db, this.accountEncryptionKey),
+      migratePushInstallationCredentials(this.db, this.accountEncryptionKey)
+        .catch((error) => console.error('Push credential migration failed:', error)),
+      migrateAccountCredentials(this.db, this.accountEncryptionKey)
+        .catch((error) => console.error('Account credential migration failed:', error)),
       // Schema (and the auth_requests table) exists by now; clear any
       // legacy login-approval rows left from before the feature removal.
       this.maybePruneExpiredAuthRequests(true),

@@ -213,9 +213,12 @@ export default {
       const resp = jsonResponse(
         {
           error: 'Database not initialized',
-          error_description: 'Database initialization failed. Check server logs for details.',
+          // Single-operator instance: name the init failure verbatim
+          // (e.g. missing legacy column) instead of a generic 500 the
+          // login page can only render as "login failed".
+          error_description: `Database initialization failed: ${dbInitError}`,
           ErrorModel: {
-            Message: 'Service temporarily unavailable',
+            Message: `Database initialization failed: ${dbInitError}`,
             Object: 'error',
           },
         },
@@ -227,7 +230,19 @@ export default {
     // Only the setup form, bootstrap data and first registration are available before activation.
     if (!initializedVaults.has(env.DB)) {
       const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-      if ((await storage.getUserCount()) > 0) {
+      let userCount: number;
+      try {
+        userCount = await storage.getUserCount();
+      } catch (error) {
+        console.error('User count check failed:', error);
+        const message = error instanceof Error ? error.message : 'unknown error';
+        return applyCors(normalizedRequest, jsonResponse({
+          error: 'Database error',
+          error_description: `Database error: ${message}`,
+          ErrorModel: { Message: `Database error: ${message}`, Object: 'error' },
+        }, 500), env);
+      }
+      if (userCount > 0) {
         initializedVaults.add(env.DB);
       } else {
         const method = normalizedRequest.method;
