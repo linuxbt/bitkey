@@ -559,7 +559,7 @@ export default function App() {
       // stale 'register' bounce a user who already finished registering
       // (and was moved to login) back to the register form.
       manualAuthPhaseRef.current = null;
-      const nextPhase = manualAuthPhase && !boot.session && !boot.jwtWarning && (boot.phase === 'login' || boot.phase === 'register')
+      const nextPhase = manualAuthPhase && !boot.session && (boot.phase === 'login' || boot.phase === 'register')
         ? manualAuthPhase
         : boot.phase;
       setPhase(nextPhase);
@@ -2626,7 +2626,7 @@ export default function App() {
       })
     : mainRoutesProps;
 
-  if (jwtWarning) {
+  if (jwtWarning && phase !== 'register') {
     return <JwtWarningPage reason={jwtWarning.reason} minLength={jwtWarning.minLength} />;
   }
 

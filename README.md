@@ -241,7 +241,7 @@ These changes reduce identified risks; they do not guarantee zero vulnerabilitie
 
 ## Optional build features
 
-These features are **off by default**. In Cloudflare Workers Builds, open **Settings > Builds** and add only the build variables you need. Keep `npm run build:ci` and `npm run deploy` as the build and deploy commands (`build:ci` runs the full `npm ci` + supply-chain + type-check + test gates on every Workers Builds run). Rebuild and deploy after each change. Worker runtime variables and secrets cannot enable these features.
+These features are **off by default**. In Cloudflare Workers Builds, open **Settings > Builds** and add only the build variables you need. Keep `npm run build:ci` and `npm run deploy` as the build and deploy commands (`build:ci` only builds the web assets and the deploy command only runs local lockfile/domain checks; type-check, tests and registry validation run in GitHub Actions CI). Rebuild and deploy after each change. Worker runtime variables and secrets cannot enable these features.
 
 | Build variable | Behavior while off |
 |---|---|
@@ -450,7 +450,7 @@ This section is self-contained for a first deployment. The [beginner guide](./Bi
 
 ## CLI deploy
 
-Prerequisites: Node.js matching `engines` in `package.json`, a Cloudflare account, and this repository checked out. `npm run deploy` first runs `npm ci`, supply-chain validation, both TypeScript checks (server + webapp) and the full test suite on every deploy — expect several minutes, and any failure aborts before deploying. If any of `JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY`, `BACKUP_SETTINGS_ENCRYPTION_KEY` or `ADMIN_SETUP_KEY` holds a known dummy/placeholder value, the whole site returns `500` and cron (including scheduled backups) is skipped entirely; cron is likewise a no-op while `JWT_SECRET` is missing/weak or first-administrator setup is incomplete, even though the trigger is live from the first deploy. Always generate real random secrets, and delete `ADMIN_SETUP_KEY` after registration instead of leaving a placeholder. The sequence below is complete for a first deployment; secrets are set with Wrangler so nothing sensitive enters the repository.
+Prerequisites: Node.js matching `engines` in `package.json`, a Cloudflare account, and this repository checked out. `npm run deploy` only runs the local lockfile/domain checks before deploying (seconds); `npm ci`, both TypeScript checks (server + webapp), the full test suite and registry validation run in GitHub Actions CI — do not deploy a commit whose CI is red. If any of `JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY`, `BACKUP_SETTINGS_ENCRYPTION_KEY` or `ADMIN_SETUP_KEY` holds a known dummy/placeholder value, the whole site returns `500` and cron (including scheduled backups) is skipped entirely; cron is likewise a no-op while `JWT_SECRET` is missing/weak or first-administrator setup is incomplete, even though the trigger is live from the first deploy. Always generate real random secrets, and delete `ADMIN_SETUP_KEY` after registration instead of leaving a placeholder. The sequence below is complete for a first deployment; secrets are set with Wrangler so nothing sensitive enters the repository.
 
 ```powershell
 git clone https://github.com/linuxbt/bitkey.git

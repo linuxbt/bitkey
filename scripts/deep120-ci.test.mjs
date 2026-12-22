@@ -177,35 +177,17 @@ test('19: the committed package-lock.json passes identity validation', () => {
 
 /* ---------------- 20: deploy gate ---------------- */
 
-test('20: every deploy script runs supply-chain + tsc + tests before deploying', () => {
+test('20: deploy scripts run local checks only; CI runs the full gate', () => {
   const pkg = JSON.parse(read('package.json'));
   assert.equal(pkg.scripts.deploy, 'npm run deploy:kv');
-  const gateSteps = [
-    'node scripts/validate-supply-chain.mjs --lockfile',
-    'node scripts/validate-supply-chain.mjs --domains',
-    'npx --no-install tsc --noEmit',
-    'npx --no-install tsc --noEmit -p webapp/tsconfig.json',
-    'npm run test:all',
-  ];
   for (const name of ['deploy:kv', 'deploy:local', 'deploy:demo']) {
     const script = pkg.scripts[name];
-    assert.ok(script, `${name} missing`);
-    let cursor = -1;
-    for (const step of gateSteps) {
-      const at = script.indexOf(step);
-      assert.ok(at > cursor, `${name}: gate step missing or out of order: ${step}`);
-      cursor = at;
-    }
-    // The actual deploy action comes after the whole gate, chained
-    // with && so a gate failure aborts the deploy.
-    const deployAt = Math.max(
-      script.indexOf('ensure-kv.cjs'),
-      script.indexOf('build:demo'),
-      script.indexOf('worker.cjs deploy')
-    );
-    assert.ok(deployAt > cursor, `${name}: deploy action must follow the gate`);
-    assert.ok(script.slice(0, deployAt).includes('&&'), `${name}: gate must be &&-chained`);
+    assert.ok(script.includes('--lockfile') && script.includes('--domains'), name);
+    assert.ok(!/test:all|tsc|lockfile-registry|npm ci/.test(script), name);
   }
+  const ci = read('.github/workflows/security-extra.yml');
+  assert.match(ci, /tsc --noEmit/);
+  assert.match(ci, /npm run test:all/);
 });
 
 /* ---------------- 21: comment revival + content replacement ---------------- */

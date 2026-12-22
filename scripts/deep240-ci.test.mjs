@@ -130,54 +130,21 @@ test('1: baseline validation forces resolvedSha and SHA-pinned source URLs', () 
 
 /* ---------------- 10: deploy gate order ---------------- */
 
-test('10: deploy/build scripts gate before build and deploy', () => {
+test('10: deploy/build stay fast; full gates live in CI', () => {
   const pkg = JSON.parse(read('package.json'));
-  const gate = [
-    'node scripts/validate-supply-chain.mjs --lockfile',
-    'node scripts/validate-supply-chain.mjs --domains',
-    'npm ci --legacy-peer-deps',
-    'npx --no-install tsc --noEmit',
-    'npx --no-install tsc --noEmit -p webapp/tsconfig.json',
-    'npm run test:all',
-  ];
-  const assertGateOrder = (name, tailMarkers) => {
-    const script = pkg.scripts[name];
-    assert.ok(script, `${name} missing`);
-    let cursor = -1;
-    for (const step of gate) {
-      const at = script.indexOf(step);
-      assert.ok(at > cursor, `${name}: gate step missing or out of order: ${step}`);
-      cursor = at;
-    }
-    for (const tail of tailMarkers) {
-      assert.ok(script.indexOf(tail) > cursor, `${name}: ${tail} must follow the full gate`);
-    }
-    // Every gate step is &&-chained so a failure aborts the deploy.
-    assert.ok(!script.includes('||'), `${name}: gate must not swallow failures`);
-  };
-  assertGateOrder('deploy:kv', ['ensure-kv.cjs', 'worker.cjs deploy']);
-  assertGateOrder('deploy:local', ['ensure-kv.cjs wrangler.my.toml', 'worker.cjs deploy']);
-  // Drift check is dependency-free and runs before npm ci.
-  assert.ok(
-    pkg.scripts['deploy:local'].indexOf('--config-drift') <
-      pkg.scripts['deploy:local'].indexOf('npm ci')
-  );
-  assertGateOrder('deploy:demo', ['build:demo', 'wrangler pages deploy']);
-  // Workers Builds build-command target: full gate, then build.
-  assertGateOrder('build:ci', ['npm run build']);
+  assert.equal(pkg.scripts['build:ci'], 'npm run build');
   assert.equal(pkg.scripts.deploy, 'npm run deploy:kv');
-  // Plain build (wrangler [build] command, Workers Builds default)
-  // at least validates supply chain before vite runs dependency code.
-  for (const name of ['build', 'build:demo']) {
+  for (const name of ['deploy:kv', 'deploy:local', 'deploy:demo']) {
     const script = pkg.scripts[name];
-    assert.ok(script.indexOf('--lockfile') !== -1 && script.indexOf('--lockfile') < script.indexOf('vite build'), name);
-    assert.ok(script.indexOf('--domains') < script.indexOf('vite build'), name);
+    assert.ok(script.indexOf('--lockfile') !== -1, name);
+    assert.ok(!/test:all|tsc|lockfile-registry|npm ci/.test(script), name);
+    assert.ok(!script.includes('||'), name);
   }
-  // npm ci must come after lockfile validation (lifecycle scripts of
-  // an unvalidated lockfile must never execute) and before tsc/tests.
-  const deployKv = pkg.scripts['deploy:kv'];
-  assert.ok(deployKv.indexOf('--lockfile') < deployKv.indexOf('npm ci'));
-  assert.ok(deployKv.indexOf('npm ci') < deployKv.indexOf('test:all'));
+  assert.ok(pkg.scripts['deploy:local'].indexOf('--config-drift') <
+    pkg.scripts['deploy:local'].indexOf('ensure-kv.cjs'));
+  const ci = read('.github/workflows/security-extra.yml');
+  assert.match(ci, /--lockfile-registry/);
+  assert.match(ci, /npm run test:all/);
 });
 
 /* ---------------- 11: lockfile dependency-graph binding ---------------- */

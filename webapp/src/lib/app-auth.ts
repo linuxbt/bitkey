@@ -343,7 +343,7 @@ export function readInitialAppBootstrapState(): InitialAppBootstrapState {
     websiteIconsEnabled,
     jwtWarning,
     session,
-    phase: jwtWarning ? 'login' : session ? 'locked' : resolveUnauthenticatedPhase(registrationInviteRequired, unauthenticatedPhase),
+    phase: session ? 'locked' : resolveUnauthenticatedPhase(registrationInviteRequired, jwtWarning ? 'login' : unauthenticatedPhase),
   };
 }
 
@@ -364,7 +364,10 @@ export async function bootstrapAppSession(initial: InitialAppBootstrapState = re
       jwtWarning,
       session: null,
       profile: null,
-      phase: 'login',
+      // First setup still lands on the register form even before
+      // JWT_SECRET is set; submitting stays blocked server-side
+      // until the secrets are configured.
+      phase: resolveUnauthenticatedPhase(registrationInviteRequired, 'login'),
     };
   }
 

@@ -5,6 +5,16 @@ All notable changes to Bitkey are recorded here. Version history before
 
 ## [2.2.0] - Unreleased
 
+### Fixed
+
+- Fresh deployments land on the administrator registration form on first
+  visit (and via Create account) even before the runtime Secrets are set;
+  submitting stays refused server-side until they are configured.
+- Build/deploy are fast again: `build:ci` only builds the web assets and
+  the deploy scripts only run the local lockfile/domain checks.
+  Type-checks, the full test suite and registry validation run in
+  GitHub Actions CI instead of on every deployment.
+
 ### Security
 
 - Bitkey's own crypto surfaces are fixed at the highest NIST category:

@@ -241,7 +241,7 @@ FROM sends WHERE password_hash = '$invalid$';
 
 ## 可选功能开关
 
-以下功能均**默认关闭**，可以分别启用。在 Cloudflare Worker 的 **Settings → Builds** 中按需添加构建变量。构建命令使用 `npm run build:ci`（每次 Workers Builds 都跑 `npm ci` + 供应链校验 + 双 tsc + 全测试门禁），部署命令使用 `npm run deploy`。每次修改后都要重新构建并部署。仅在 Worker 运行时的 Variables and Secrets 中添加同名变量无法启用功能。
+以下功能均**默认关闭**，可以分别启用。在 Cloudflare Worker 的 **Settings → Builds** 中按需添加构建变量。构建命令使用 `npm run build:ci`（只构建前端资源，部署命令只跑本地 lockfile/域名校验；双 tsc、全测试与 registry 联网校验在 GitHub Actions CI 里跑），部署命令使用 `npm run deploy`。每次修改后都要重新构建并部署。仅在 Worker 运行时的 Variables and Secrets 中添加同名变量无法启用功能。
 
 | 启用所需的构建变量 | 关闭时的行为 |
 |---|---|
@@ -463,7 +463,7 @@ Android、iOS 和桌面端尚待实测。浏览器扩展的双向编辑同步、
 
 ## CLI 部署
 
-前置条件：Node.js 版本符合 `package.json` 的 `engines`、一个 Cloudflare 账号、已克隆本仓库。`npm run deploy` 每次先跑 `npm ci`、供应链校验、双 tsc（服务端 + webapp）与全测试，耗时数分钟，任一失败即中止部署。`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY` 任一为已知 dummy/占位值时全站返回 `500` 且 cron 全部跳过（含定时备份）；`JWT_SECRET` 缺失/太弱或首管理员初始化未完成时 cron 同样是 no-op，尽管触发器首次部署就已生效。务必生成真随机密钥，注册后删除 `ADMIN_SETUP_KEY`，不要留占位。以下顺序可独立完成首次部署；Secret 用 Wrangler 设置，敏感值不进仓库。
+前置条件：Node.js 版本符合 `package.json` 的 `engines`、一个 Cloudflare 账号、已克隆本仓库。`npm run deploy` 部署前只跑本地 lockfile/域名校验（几秒）；`npm ci`、双 tsc（服务端 + webapp）、全测试与 registry 联网校验在 GitHub Actions CI 里跑，CI 红的提交不要部署。`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY` 任一为已知 dummy/占位值时全站返回 `500` 且 cron 全部跳过（含定时备份）；`JWT_SECRET` 缺失/太弱或首管理员初始化未完成时 cron 同样是 no-op，尽管触发器首次部署就已生效。务必生成真随机密钥，注册后删除 `ADMIN_SETUP_KEY`，不要留占位。以下顺序可独立完成首次部署；Secret 用 Wrangler 设置，敏感值不进仓库。
 
 ```powershell
 git clone https://github.com/linuxbt/bitkey.git

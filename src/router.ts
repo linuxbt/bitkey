@@ -291,7 +291,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     // Fail closed on the public example/dummy secret values: they pass
     // length/format checks but are known to anyone who read the repo.
     const dummySecretName = knownDummyServerSecretName(env);
-    if (dummySecretName && method !== 'OPTIONS') {
+    if (dummySecretName && method !== 'OPTIONS' && !(method === 'GET' && (path === '/api/web-bootstrap' || path === '/web-bootstrap'))) {
       console.error(`Server configuration error: ${dummySecretName} is a known public dummy/placeholder value`);
       return errorResponse('Server configuration error: a server secret is set to a known public dummy value; generate a real secret', 500);
     }
