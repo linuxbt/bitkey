@@ -1,8 +1,37 @@
 #!/usr/bin/env node
-
+/*
+ * Sync Bitwarden global equivalent-domain rules from bitwarden/server.
+ *
+ * Upstream content is untrusted input to a credential-autofill surface,
+ * so the sync fails closed at three levels:
+ *  1. Parsing: C# comments (// and /* *\/) and `#if false` blocks are
+ *     stripped before parsing, so a domain upstream commented out or
+ *     disabled cannot be revived into the generated rules. Every
+ *     GlobalDomains.Add(...) call must parse as plain string literals;
+ *     a syntax change upstream refuses the sync instead of silently
+ *     syncing a partial rule set.
+ *  2. Validation: every rule must be hostname-shaped with unique
+ *     types/domains (validateDomainRules).
+ *  3. Content diff: the change versus the committed rules is assessed
+ *     by content, not just counts. A same-count swap (remove N domains,
+ *     add N attacker domains) keeps every count identical, so added /
+ *     removed / moved-between-rules domains are each capped far below
+ *     the old 25% count threshold, and any domain moving to a
+ *     different equivalence group or any excluded-flag flip blocks
+ *     the sync. A deliberate large change is re-run locally with
+ *     --allow-large-change after human review of the upstream diff;
+ *     the scheduled workflow never passes that flag.
+ */
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { validateDomainRules } from './validate-supply-chain.mjs';
+import { fileURLToPath } from 'node:url';
+import { assessDomainChange, validateDomainRules } from './validate-supply-chain.mjs';
+
+// Re-exported for regression tests and existing importers: the caps
+// live in validate-supply-chain.mjs so the sync workflow's write job
+// can re-apply them against the HEAD baseline without importing this
+// network-fetching script.
+export { assessDomainChange, DOMAIN_CHANGE_LIMITS } from './validate-supply-chain.mjs';
 
 const DEFAULT_REF = 'main';
 const OUTPUT_DIR = path.join(process.cwd(), 'src', 'static');
@@ -39,7 +68,8 @@ async function fetchText(url, accept = 'text/plain') {
     Accept: accept,
   };
   // Optional: lifts the GitHub API rate limit in CI. Never required, and
-  // only ever sent to api.github.com (see resolveRefToSha).
+  // only ever sent to api.github.com (see resolveRefToSha). In CI this
+  // runs in the read-only sync job, never with a write token.
   if (process.env.GITHUB_TOKEN && url.startsWith('https://api.github.com/')) {
     headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
   }
@@ -76,18 +106,184 @@ async function resolveRefToSha(ref) {
   return body.sha;
 }
 
-function parseEnumTypes(source) {
+/* ---------------- C# source stripping ---------------- */
+
+/**
+ * Remove // and /* *\/ comments, replacing them with spaces (newlines
+ * preserved). String/char literals are copied verbatim so a `//` inside
+ * a string is not mistaken for a comment, and commented-out code —
+ * including commented-out domains — cannot be parsed back to life.
+ * Handles regular, verbatim (@"..."), interpolated-verbatim and raw
+ * ("""...""") strings. Exported for regression tests.
+ */
+export function stripCSharpComments(source) {
+  let out = '';
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const c = source[i];
+    const d = source[i + 1] || '';
+    if (c === '/' && d === '/') {
+      while (i < n && source[i] !== '\n') {
+        out += ' ';
+        i += 1;
+      }
+      continue;
+    }
+    if (c === '/' && d === '*') {
+      out += '  ';
+      i += 2;
+      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) {
+        out += source[i] === '\n' ? '\n' : ' ';
+        i += 1;
+      }
+      if (i < n) {
+        out += '  ';
+        i += 2;
+      }
+      continue;
+    }
+    // Verbatim string: @"..." or @$"..." / $@ handled by the $ copy +
+    // this branch on the next iteration. "" is an escaped quote.
+    const verbatim = /^@\$*"/.exec(source.slice(i, i + 4));
+    if (verbatim) {
+      out += verbatim[0];
+      i += verbatim[0].length;
+      while (i < n) {
+        const ch = source[i];
+        out += ch;
+        i += 1;
+        if (ch === '"') {
+          if (source[i] === '"') {
+            out += '"';
+            i += 1;
+            continue;
+          }
+          break;
+        }
+      }
+      continue;
+    }
+    if (c === '"') {
+      let quotes = 0;
+      while (source[i + quotes] === '"') quotes += 1;
+      if (quotes >= 3) {
+        // Raw string literal: ends at the same-length quote fence.
+        const fence = '"'.repeat(quotes);
+        const end = source.indexOf(fence, i + quotes);
+        const stop = end === -1 ? n : end + quotes;
+        out += source.slice(i, stop);
+        i = stop;
+        continue;
+      }
+      out += c;
+      i += 1;
+      while (i < n) {
+        const ch = source[i];
+        out += ch;
+        i += 1;
+        if (ch === '\\' && i < n) {
+          out += source[i];
+          i += 1;
+          continue;
+        }
+        if (ch === '"' || ch === '\n') break;
+      }
+      continue;
+    }
+    if (c === "'") {
+      const charLiteral = /^'(?:\\.|[^'\\\n])'/.exec(source.slice(i, i + 8));
+      if (charLiteral) {
+        out += charLiteral[0];
+        i += charLiteral[0].length;
+        continue;
+      }
+      out += c;
+      i += 1;
+      continue;
+    }
+    out += c;
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * Drop `#if false` (and `#if true` else-branch) blocks: disabled code
+ * must not be revived either. Branches with unknown conditions are all
+ * kept, so a rule defined under two branches surfaces as a duplicate
+ * and fails validation rather than silently picking one.
+ */
+export function stripDisabledBlocks(source) {
+  const lines = source.split('\n');
+  const kept = [];
+  const stack = []; // { parentActive, taken, currentActive }
+  const active = () => stack.every((frame) => frame.currentActive);
+  for (const line of lines) {
+    const directive = /^\s*#\s*(if|elif|else|endif)\b(.*)$/.exec(line);
+    if (!directive) {
+      kept.push(active() ? line : '');
+      continue;
+    }
+    const [, kind, rest] = directive;
+    const cond = rest.trim();
+    if (kind === 'if') {
+      const parentActive = active();
+      stack.push({
+        parentActive,
+        taken: cond === 'true',
+        currentActive: parentActive && cond !== 'false',
+      });
+    } else if (kind === 'elif' || kind === 'else') {
+      const frame = stack[stack.length - 1];
+      if (!frame) throw new Error(`Unbalanced #${kind} in upstream source`);
+      if (frame.taken) {
+        frame.currentActive = false;
+      } else if (kind === 'else') {
+        frame.currentActive = frame.parentActive;
+        frame.taken = true;
+      } else {
+        frame.currentActive = frame.parentActive && cond !== 'false';
+        if (cond === 'true') frame.taken = true;
+      }
+    } else {
+      if (!stack.pop()) throw new Error('Unbalanced #endif in upstream source');
+    }
+    kept.push('');
+  }
+  if (stack.length) throw new Error('Unbalanced #if in upstream source');
+  return kept.join('\n');
+}
+
+function prepareSource(source) {
+  return stripDisabledBlocks(stripCSharpComments(source));
+}
+
+/* ---------------- upstream parsing ---------------- */
+
+export function parseEnumTypes(source) {
   const map = new Map();
-  const enumMatch = source.match(/enum\s+GlobalEquivalentDomainsType\b[\s\S]*?\{([\s\S]*?)\}/);
+  const byValue = new Map();
+  const enumMatch = prepareSource(source).match(
+    /enum\s+GlobalEquivalentDomainsType\b[\s\S]*?\{([\s\S]*?)\}/
+  );
   if (!enumMatch) {
     throw new Error('GlobalEquivalentDomainsType enum was not found');
   }
 
-  const body = enumMatch[1].replace(/\/\/.*$/gm, '');
   const entryRe = /\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\d+)\b/g;
   let match;
-  while ((match = entryRe.exec(body)) !== null) {
-    map.set(match[1], Number(match[2]));
+  while ((match = entryRe.exec(enumMatch[1])) !== null) {
+    const [, name, rawValue] = match;
+    const value = Number(rawValue);
+    if (map.has(name)) throw new Error(`Duplicate enum name ${name} in GlobalEquivalentDomainsType`);
+    if (byValue.has(value)) {
+      throw new Error(
+        `Duplicate enum value ${value} (${byValue.get(value)}, ${name}) in GlobalEquivalentDomainsType`
+      );
+    }
+    map.set(name, value);
+    byValue.set(value, name);
   }
 
   if (!map.size) {
@@ -106,18 +302,38 @@ function parseStringList(source) {
   return Array.from(new Set(domains.filter(Boolean)));
 }
 
-function parseGlobalDomains(source, enumTypes) {
+export function parseGlobalDomains(source, enumTypes) {
+  const stripped = prepareSource(source);
+  const addCalls = (stripped.match(/GlobalDomains\s*\.\s*Add\s*\(/g) || []).length;
   const out = [];
+  const seenTypes = new Set();
   const addRe = /GlobalDomains\.Add\s*\(\s*GlobalEquivalentDomainsType\.([A-Za-z_][A-Za-z0-9_]*)\s*,\s*new\s+List(?:<\s*string\s*>)?\s*\{([\s\S]*?)\}\s*\)\s*;/g;
   let match;
-  while ((match = addRe.exec(source)) !== null) {
+  while ((match = addRe.exec(stripped)) !== null) {
     const name = match[1];
     const type = enumTypes.get(name);
     if (!Number.isInteger(type)) {
       throw new Error(`GlobalDomains references unknown enum value ${name}`);
     }
+    if (seenTypes.has(type)) {
+      throw new Error(`GlobalDomains.${name} (type ${type}) is defined more than once`);
+    }
+    seenTypes.add(type);
 
+    // The list must be plain string literals only: a variable,
+    // constant or concatenation would otherwise be silently dropped
+    // or misread, shrinking/altering the rule without a trace.
+    const remainder = match[2].replace(/"((?:\\.|[^"\\])*)"/g, '');
+    if (!/^[\s,]*$/.test(remainder)) {
+      throw new Error(
+        `GlobalDomains.${name} contains non-literal entries (${remainder.trim().slice(0, 80)}); refusing to guess`
+      );
+    }
+    const literalCount = (match[2].match(/"((?:\\.|[^"\\])*)"/g) || []).length;
     const domains = parseStringList(match[2]);
+    if (domains.length !== literalCount) {
+      throw new Error(`GlobalDomains.${name} has empty or duplicate domain literals`);
+    }
     if (domains.length < 2) {
       throw new Error(`GlobalDomains.${name} has fewer than two domains`);
     }
@@ -132,6 +348,11 @@ function parseGlobalDomains(source, enumTypes) {
   if (!out.length) {
     throw new Error('No GlobalDomains.Add(...) rules were parsed from StaticStore.cs');
   }
+  if (out.length !== addCalls) {
+    throw new Error(
+      `Parsed ${out.length} of ${addCalls} GlobalDomains.Add(...) calls; upstream syntax changed, refusing a partial sync`
+    );
+  }
   return out;
 }
 
@@ -143,78 +364,79 @@ function formatMetaJson(meta) {
   return JSON.stringify(meta, null, 2);
 }
 
-const { ref, allowLargeChange } = parseArgs(process.argv.slice(2));
-const resolvedSha = await resolveRefToSha(ref);
-const enumUrl = rawUrl(resolvedSha, ENUM_PATH);
-const staticStoreUrl = rawUrl(resolvedSha, STATIC_STORE_PATH);
+/* ---------------- main ---------------- */
 
-const [enumSource, staticStoreSource] = await Promise.all([
-  fetchText(enumUrl),
-  fetchText(staticStoreUrl),
-]);
+async function main() {
+  const { ref, allowLargeChange } = parseArgs(process.argv.slice(2));
+  const resolvedSha = await resolveRefToSha(ref);
+  const enumUrl = rawUrl(resolvedSha, ENUM_PATH);
+  const staticStoreUrl = rawUrl(resolvedSha, STATIC_STORE_PATH);
 
-const enumTypes = parseEnumTypes(enumSource);
-const rules = parseGlobalDomains(staticStoreSource, enumTypes);
-// Upstream content is untrusted input to a credential-autofill surface:
-// every rule must be hostname-shaped, types/domains unique, and the
-// change versus the committed rules must not be implausibly large (a
-// compromised or restructured upstream must fail here, not land as a
-// routine-looking sync PR). A deliberate large change is re-run with
-// --allow-large-change after human review of the upstream diff.
-const problems = validateDomainRules(rules, 'upstream global domains');
-if (problems.length) {
-  throw new Error(`Upstream domain rules failed validation:\n  - ${problems.join('\n  - ')}`);
-}
-const domainsCount = rules.reduce((sum, rule) => sum + rule.domains.length, 0);
-const rulesJson = formatRulesJson(rules);
+  const [enumSource, staticStoreSource] = await Promise.all([
+    fetchText(enumUrl),
+    fetchText(staticStoreUrl),
+  ]);
 
-async function readJsonFile(filePath) {
-  try {
-    return JSON.parse(await readFile(filePath, 'utf8'));
-  } catch {
-    return null;
+  const enumTypes = parseEnumTypes(enumSource);
+  const rules = parseGlobalDomains(staticStoreSource, enumTypes);
+  const problems = validateDomainRules(rules, 'upstream global domains');
+  if (problems.length) {
+    throw new Error(`Upstream domain rules failed validation:\n  - ${problems.join('\n  - ')}`);
   }
-}
+  const domainsCount = rules.reduce((sum, rule) => sum + rule.domains.length, 0);
+  const rulesJson = formatRulesJson(rules);
 
-const existingRules = await readJsonFile(OUT_FILE);
-const existingMeta = await readJsonFile(META_FILE);
-const unchangedRules = JSON.stringify(existingRules) === JSON.stringify(rules);
-const unchangedRef = existingMeta?.ref === ref && existingMeta?.resolvedSha === resolvedSha;
-
-if (!allowLargeChange && Array.isArray(existingRules) && existingRules.length) {
-  const prevDomains = existingRules.reduce((sum, r) => sum + (r.domains?.length || 0), 0);
-  const ruleDelta = Math.abs(rules.length - existingRules.length) / existingRules.length;
-  const domainDelta = prevDomains ? Math.abs(domainsCount - prevDomains) / prevDomains : 0;
-  if (ruleDelta > 0.25 || domainDelta > 0.25) {
-    throw new Error(
-      `Upstream domain change is implausibly large (rules ${existingRules.length} -> ${rules.length}, ` +
-        `domains ${prevDomains} -> ${domainsCount}); review bitwarden/server@${resolvedSha} manually, ` +
-        'then re-run with --allow-large-change if it is genuine.'
-    );
+  async function readJsonFile(filePath) {
+    try {
+      return JSON.parse(await readFile(filePath, 'utf8'));
+    } catch {
+      return null;
+    }
   }
+
+  const existingRules = await readJsonFile(OUT_FILE);
+  const existingMeta = await readJsonFile(META_FILE);
+  const unchangedRules = JSON.stringify(existingRules) === JSON.stringify(rules);
+  const unchangedRef = existingMeta?.ref === ref && existingMeta?.resolvedSha === resolvedSha;
+
+  if (!allowLargeChange) {
+    const assessment = assessDomainChange(existingRules, rules);
+    if (assessment.problems.length) {
+      throw new Error(
+        `Upstream domain change is implausibly large or suspicious:\n  - ${assessment.problems.join('\n  - ')}\n` +
+          `Review bitwarden/server@${resolvedSha} manually, then re-run locally with ` +
+          '--allow-large-change if it is genuine.'
+      );
+    }
+  }
+
+  const meta = {
+    source: 'https://github.com/bitwarden/server',
+    ref,
+    resolvedSha,
+    generatedAt: unchangedRules && unchangedRef && existingMeta?.generatedAt
+      ? existingMeta.generatedAt
+      : new Date().toISOString(),
+    rulesCount: rules.length,
+    domainsCount,
+    sourceFiles: [
+      ENUM_PATH,
+      STATIC_STORE_PATH,
+    ],
+    sourceUrls: [
+      enumUrl,
+      staticStoreUrl,
+    ],
+  };
+
+  await mkdir(OUTPUT_DIR, { recursive: true });
+  await writeFile(OUT_FILE, `${rulesJson}\n`, 'utf8');
+  await writeFile(META_FILE, `${formatMetaJson(meta)}\n`, 'utf8');
+
+  console.log(`Wrote ${rules.length} global domain rules (${domainsCount} domains) from bitwarden/server@${ref} (${resolvedSha}).`);
 }
 
-const meta = {
-  source: 'https://github.com/bitwarden/server',
-  ref,
-  resolvedSha,
-  generatedAt: unchangedRules && unchangedRef && existingMeta?.generatedAt
-    ? existingMeta.generatedAt
-    : new Date().toISOString(),
-  rulesCount: rules.length,
-  domainsCount,
-  sourceFiles: [
-    ENUM_PATH,
-    STATIC_STORE_PATH,
-  ],
-  sourceUrls: [
-    enumUrl,
-    staticStoreUrl,
-  ],
-};
-
-await mkdir(OUTPUT_DIR, { recursive: true });
-await writeFile(OUT_FILE, `${rulesJson}\n`, 'utf8');
-await writeFile(META_FILE, `${formatMetaJson(meta)}\n`, 'utf8');
-
-console.log(`Wrote ${rules.length} global domain rules (${domainsCount} domains) from bitwarden/server@${ref} (${resolvedSha}).`);
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  await main();
+}

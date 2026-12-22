@@ -11,15 +11,21 @@ on:
         default: "main"
         type: string
 
+# Least privilege by default; only the create-pull-request job below
+# gets write access, and it never executes dependency code.
 permissions:
   contents: read
 
 jobs:
-  sync-global-domains:
+  # Job 1 (read-only): fetch + validate upstream rules and run the full
+  # regression gate. This job executes dependency code (npm ci lifecycle
+  # scripts, test suite, build), so it must never hold a write token:
+  # a compromised dependency must not be able to push or open PRs.
+  # Its only output is an artifact with the two generated files.
+  sync-and-validate:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
@@ -30,9 +36,17 @@ jobs:
           node-version: "22.23.4"
           cache: npm
 
+      # Committed baseline for the content-cap check, captured before
+      # the sync overwrites the working-tree copies. The write job
+      # re-derives the same baseline from its own HEAD checkout.
+      - name: Capture committed domain baseline
+        run: git show HEAD:src/static/global_domains.bitwarden.json > "$RUNNER_TEMP/global_domains.baseline.json"
+
       - name: Sync generated Bitwarden domains
         env:
           BITWARDEN_REF: ${{ inputs.bitwarden_ref || 'main' }}
+          # Read-only in this job; only lifts the GitHub API rate limit
+          # for resolving the upstream ref to a commit SHA.
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           case "$BITWARDEN_REF" in
@@ -43,32 +57,117 @@ jobs:
           esac
           npm run domains:sync -- --ref "$BITWARDEN_REF"
 
-      # PR gate, run here because a PR opened with the workflow
-      # GITHUB_TOKEN does not trigger pull_request workflows: the synced
-      # rules must pass the same checks a human PR would face before the
-      # PR is even created. The sync script itself resolves the ref to
-      # an immutable commit SHA, validates every upstream rule
-      # (hostname shape, uniqueness) and refuses implausibly large
-      # changes; this step re-validates the written files and then runs
-      # the full regression suite and build against them.
-      - name: Validate synced domains and run regression gate
+      # Validate what the sync produced BEFORE any dependency code
+      # runs: structural rules, meta resolvedSha pinned to the exact
+      # upstream commit, and the content change versus the committed
+      # baseline inside the unattended-sync caps. The artifact is
+      # uploaded at this point too — before `npm ci` lifecycle
+      # scripts, the test suite or the build execute dependency code
+      # that could tamper with the two generated files in the
+      # workspace. The write job only runs if this whole job
+      # succeeds, so uploading early does not weaken the gate below.
+      - name: Validate synced domains against committed baseline
         run: |
-          node scripts/validate-supply-chain.mjs --domains
+          node scripts/validate-supply-chain.mjs --domains --baseline "$RUNNER_TEMP/global_domains.baseline.json"
           node scripts/validate-supply-chain.mjs --lockfile
+          git diff --exit-code -- src/static/global_domains.custom.json
+          changed="$(git status --porcelain --untracked-files=no | awk '{print $2}' | sort)"
+          for f in $changed; do
+            case "$f" in
+              src/static/global_domains.bitwarden.json|src/static/global_domains.bitwarden.meta.json) ;;
+              *) echo "Unexpected changed file: $f"; exit 1 ;;
+            esac
+          done
+          sha256sum src/static/global_domains.bitwarden.json src/static/global_domains.bitwarden.meta.json > "$RUNNER_TEMP/global_domains.sha256"
+
+      # Hand exactly the two generated files to the write job, sealed
+      # before dependency code runs. Nothing else from this job's
+      # workspace (node_modules, build output, anything dependency
+      # code may plant later) can cross over.
+      - name: Upload synced domain files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: synced-global-domains
+          path: |
+            src/static/global_domains.bitwarden.json
+            src/static/global_domains.bitwarden.meta.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+      # PR gate, run here because a PR opened with the workflow
+      # GITHUB_TOKEN does not trigger pull_request workflows: the
+      # synced rules must pass the same checks a human PR would face
+      # before the PR is even created (the write job `needs` this
+      # job). The final checksum re-verifies the generated files are
+      # byte-identical to the uploaded artifact, so the gate provably
+      # ran against exactly what will land in the PR — dependency
+      # code modifying them mid-gate fails the job instead.
+      - name: Run regression gate on the uploaded files
+        run: |
           npm ci --legacy-peer-deps
           npm run test:all
           npm run build
+          sha256sum --check "$RUNNER_TEMP/global_domains.sha256"
+          git diff --exit-code -- src/static/global_domains.custom.json
 
-      - name: Verify custom domains were not touched
-        run: git diff --exit-code -- src/static/global_domains.custom.json
+  # Job 2 (write): the only job with a write token. It executes no
+  # dependency code — no setup-node, no npm ci, no tests, no build.
+  # It receives only the two generated files as an artifact, re-checks
+  # them with the repo's own dependency-free validator (runner node,
+  # no installed packages), verifies nothing else changed, and opens
+  # the PR.
+  create-pull-request:
+    needs: sync-and-validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
 
-      - name: Verify only the two generated files changed
+      - name: Download synced domain files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: synced-global-domains
+          path: .sync-artifact
+
+      - name: Verify and install artifact files
         run: |
-          changed="$(git status --porcelain --untracked-files=no | awk '{print $2}' | sort)"
-          expected="$(printf 'src/static/global_domains.bitwarden.json\nsrc/static/global_domains.bitwarden.meta.json')"
-          if [ "$changed" != "$expected" ] && [ -n "$changed" ]; then
-            echo "Unexpected changed files:"; echo "$changed"; exit 1
+          files="$(find .sync-artifact -type f | sort)"
+          expected="$(printf '.sync-artifact/global_domains.bitwarden.json\n.sync-artifact/global_domains.bitwarden.meta.json')"
+          if [ "$files" != "$expected" ]; then
+            echo "Unexpected artifact contents:"; echo "$files"; exit 1
           fi
+          # Bound the size before trusting the content at all.
+          for f in .sync-artifact/global_domains.bitwarden.json .sync-artifact/global_domains.bitwarden.meta.json; do
+            size="$(stat -c%s "$f")"
+            if [ "$size" -gt 262144 ]; then echo "Artifact file too large: $f ($size bytes)"; exit 1; fi
+          done
+          # Committed baseline from this job's own HEAD checkout,
+          # captured before the artifact overwrites the working tree.
+          git show HEAD:src/static/global_domains.bitwarden.json > "$RUNNER_TEMP/global_domains.baseline.json"
+          cp .sync-artifact/global_domains.bitwarden.json src/static/global_domains.bitwarden.json
+          cp .sync-artifact/global_domains.bitwarden.meta.json src/static/global_domains.bitwarden.meta.json
+          rm -rf .sync-artifact
+          # Re-validate what actually arrived, in this job, before it
+          # can reach a PR — not just structurally: meta resolvedSha
+          # is mandatory with both source URLs pinned to it, and the
+          # content change versus the HEAD baseline must stay inside
+          # the unattended-sync caps, so a tampered artifact cannot
+          # swap in attacker domains at identical counts.
+          # Dependency-free: runner node only.
+          node scripts/validate-supply-chain.mjs --domains --baseline "$RUNNER_TEMP/global_domains.baseline.json"
+          git diff --exit-code -- src/static/global_domains.custom.json
+          changed="$(git status --porcelain --untracked-files=all | awk '{print $2}' | sort)"
+          for f in $changed; do
+            case "$f" in
+              src/static/global_domains.bitwarden.json|src/static/global_domains.bitwarden.meta.json) ;;
+              *) echo "Unexpected changed file: $f"; exit 1 ;;
+            esac
+          done
 
       - name: Create pull request
         uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1
@@ -88,11 +187,15 @@ jobs:
 
             The upstream ref was resolved to an immutable commit SHA
             (recorded as `resolvedSha` in the meta file), every rule was
-            validated, and the full regression suite + build ran in the
-            sync job before this PR was created (token-created PRs do not
-            trigger pull_request workflows). Still review the domain diff
-            by hand before merging: these rules decide where autofill may
-            offer credentials.
+            validated against the committed baseline, sealed as an
+            artifact before any dependency code ran, and the full
+            regression suite + build then ran in the read-only sync
+            job against byte-identical files before this PR was
+            created (token-created PRs do not trigger pull_request
+            workflows); the write job re-validated the artifact
+            against its own HEAD baseline. Still review the
+            domain diff by hand before merging: these rules decide where
+            autofill may offer credentials.
           add-paths: |
             src/static/global_domains.bitwarden.json
             src/static/global_domains.bitwarden.meta.json

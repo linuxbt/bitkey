@@ -21,13 +21,19 @@ export interface XaesDecryptionInput {
 
 const COSE_XAES_256_GCM = -70010;
 
-// Cache of CMAC subkeys, keyed by the hex of the AES key.
-// Bounded so a long-running Worker that rotates many backup public keys cannot
-// accumulate an unbounded number of derived subkeys in memory.
+// Cache of CMAC subkeys, keyed by a domain-separated SHA-256 hash of the
+// AES key — never by the raw key itself, so a heap dump of the cache map
+// does not hand out key material. Entries expire after a short TTL
+// (refreshed on use, swept lazily on acquire) and the cache is bounded,
+// so a long-running Worker cannot accumulate derived subkeys in memory
+// indefinitely; an expired/evicted idle subkey is zeroed, one still in
+// use is zeroed by its last release().
 const MAX_XAES_CMAC_SUBKEY_CACHE = 32;
+const XAES_CMAC_SUBKEY_TTL_MS = 5 * 60 * 1000;
 interface CachedCmacSubkey {
   promise: Promise<Uint8Array>;
   refs: number;
+  expiresAt: number;
 }
 const xaesCmacSubkeyCache = new Map<string, CachedCmacSubkey>();
 
@@ -81,25 +87,53 @@ function hexOf(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+async function xaesCmacCacheKey(key: Uint8Array): Promise<string> {
+  const domain = new TextEncoder().encode('bitkey-xaes-cmac-subkey-cache:v1\0');
+  const material = concatBytes(domain, key);
+  try {
+    const digest = await requireWebCrypto().subtle.digest('SHA-256', toBufferSource(material));
+    return hexOf(new Uint8Array(digest));
+  } finally {
+    material.fill(0);
+  }
+}
+
+function evictXaesCmacSubkey(cacheKey: string, entry: CachedCmacSubkey): void {
+  if (xaesCmacSubkeyCache.get(cacheKey) === entry) xaesCmacSubkeyCache.delete(cacheKey);
+  // Zero an idle evicted subkey now; one still in use is zeroed by its
+  // last release() so an active derivation never reads a wiped buffer.
+  if (entry.refs === 0) {
+    void entry.promise.then((subkey) => subkey.fill(0)).catch(() => undefined);
+  }
+}
+
 async function acquireXaesCmacSubkey(key: Uint8Array): Promise<{ subkey: Uint8Array; release: () => void }> {
-  const cacheKey = hexOf(key);
+  const cacheKey = await xaesCmacCacheKey(key);
+  const now = Date.now();
+  // Lazy TTL sweep: expired idle entries are evicted and zeroed here, so
+  // subkeys do not linger past the TTL in a long-lived isolate.
+  for (const [cachedKey, cached] of xaesCmacSubkeyCache) {
+    if (cached.expiresAt <= now && cached.refs === 0) evictXaesCmacSubkey(cachedKey, cached);
+  }
   let entry = xaesCmacSubkeyCache.get(cacheKey);
+  if (entry && entry.expiresAt <= now) {
+    // Expired but possibly in use: replace it; the old entry's last
+    // release() zeroes its subkey.
+    evictXaesCmacSubkey(cacheKey, entry);
+    entry = undefined;
+  }
   if (!entry) {
     if (xaesCmacSubkeyCache.size >= MAX_XAES_CMAC_SUBKEY_CACHE) {
       const oldestKey = xaesCmacSubkeyCache.keys().next().value;
       if (oldestKey !== undefined) {
         const oldest = xaesCmacSubkeyCache.get(oldestKey);
-        xaesCmacSubkeyCache.delete(oldestKey);
-        // Zero an idle evicted subkey now; one still in use is zeroed by its
-        // last release() so an active derivation never reads a wiped buffer.
-        if (oldest && oldest.refs === 0) {
-          void oldest.promise.then((subkey) => subkey.fill(0)).catch(() => undefined);
-        }
+        if (oldest) evictXaesCmacSubkey(oldestKey, oldest);
       }
     }
     const created: CachedCmacSubkey = {
       promise: encryptAesBlock(key, new Uint8Array(16)).then(shiftAesBlock),
       refs: 0,
+      expiresAt: now + XAES_CMAC_SUBKEY_TTL_MS,
     };
     void created.promise.catch(() => {
       if (xaesCmacSubkeyCache.get(cacheKey) === created) xaesCmacSubkeyCache.delete(cacheKey);
@@ -107,6 +141,7 @@ async function acquireXaesCmacSubkey(key: Uint8Array): Promise<{ subkey: Uint8Ar
     xaesCmacSubkeyCache.set(cacheKey, created);
     entry = created;
   }
+  entry.expiresAt = now + XAES_CMAC_SUBKEY_TTL_MS;
   entry.refs += 1;
   const owner = entry;
   const subkey = await owner.promise;

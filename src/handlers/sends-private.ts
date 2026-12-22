@@ -1,12 +1,14 @@
 import { Env, Send, SendAuthType, SendType } from '../types';
 import { StorageService } from '../services/storage';
-import { enforceInstanceDailyLimit } from '../services/ratelimit';
+import { enforceInstanceDailyLimit, RateLimitService } from '../services/ratelimit';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { buildDirectUploadUrl, getSafeJwtSecret, parseDirectUploadPayload } from '../utils/direct-upload';
 import { generateUUID } from '../utils/uuid';
 import { parsePagination, encodeContinuationToken } from '../utils/pagination';
+import { parseBulkIds } from '../utils/bulk-ids';
 import { LIMITS } from '../config/limits';
 import {
+  BlobCleanupError,
   getBlobStorageMaxBytes,
   getSendFileObjectKey,
   getBlobObject,
@@ -37,8 +39,149 @@ import {
   validateDeletionDate,
 } from './sends-shared';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
+import { readOptionalJsonBody, verifySensitiveOperationProof } from '../services/sensitive-operation';
+import { attachRotatedRecoveryCode, type TwoFactorStepUpResult } from '../services/two-factor-step-up';
 
 const SEND_EMAIL_AUTH_UNSUPPORTED_MESSAGE = 'Send email verification is not supported by this server.';
+
+const SEND_PROTECTION_WORDING = {
+  action: 'Changing or removing Send password/auth protection',
+  webVaultHint: 'change or remove Send password/auth protection',
+};
+
+const SEND_DELETE_WORDING = {
+  action: 'Deleting a Send',
+  webVaultHint: 'delete Sends',
+};
+
+// Text-Send content overwrite and deletion-date extension volume budget,
+// same allowance and window as the cipher content-overwrite gate (20
+// updates/hour): a stolen session must not be able to rewrite every text
+// Send's content (no server-side version history) or keep every Send
+// alive past its owner-set deletion date, one session-only edit at a
+// time. An update counts once when the stored text data actually changes
+// (byte-identical round-trips do not) or the deletion date moves later
+// (equal/omitted does not; earlier already takes proof above). Past the
+// allowance the update takes the same master-password + step-up proof as
+// Send deletion, and a successful proof resets the allowance. Ordinary
+// edits within the allowance stay session-only, so official clients are
+// unaffected until abnormal volume. Fixed-window boundary bursts can
+// reach twice the allowance, as with the cipher gate.
+const SEND_OVERWRITE_FREE_PER_HOUR = 20;
+const SEND_OVERWRITE_WINDOW_SECONDS = 3600;
+
+function stableSendDataStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (Array.isArray(value)) return `[${value.map(stableSendDataStringify).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entry]) => entry !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${stableSendDataStringify(entry)}`).join(',')}}`;
+}
+
+// Moving deletionDate earlier is a delete in slow motion: a stolen
+// session must not be able to schedule an existing Send's destruction
+// (e.g. one minute out) without the same proof as deleting it now.
+// Extending the date, or round-tripping it unchanged, stays
+// session-only, as does creating a new Send with a near date.
+// Widening who can still reach an existing Send is the mirror image of
+// stripping its password: a stolen session must not re-enable a disabled
+// Send, raise (or remove) its maxAccessCount, or extend/clear its
+// expirationDate without the same proof. Tightening any of the three,
+// round-tripping the stored value, or omitting the field stays
+// session-only, as does creating a new Send with wide-open limits.
+// Revealing a hidden creator email (hideEmail true -> false/null) and
+// rewriting the Send key are protection-class like stripping its
+// password: a stolen session must not un-hide the owner's email or
+// re-key the Send so the stored content no longer decrypts under the
+// recorded key. Echoing the stored hideEmail/key, hiding the email
+// (false/null -> true), or omitting either field stays session-only,
+// as does creating a new Send with hideEmail off. The Web Vault editor
+// echoes the stored hideEmail verbatim instead of always sending
+// false, so an ordinary edit never reveals it by accident.
+
+// One proof covers every sensitive change in a single edit; the refusal
+// names each part so the owner knows why the Web Vault is required.
+function sendUpdateProofWording(
+  protectionChange: boolean,
+  deletionMovedEarlier: boolean,
+  accessWidened: boolean,
+  emailRevealed: boolean,
+  keyRewritten: boolean,
+  bulkContentOverwrite = false,
+  bulkDeletionExtension = false
+): { action: string; webVaultHint: string } {
+  const actions: string[] = [];
+  const hints: string[] = [];
+  if (protectionChange) {
+    actions.push('changing or removing Send password/auth protection');
+    hints.push('change or remove Send password/auth protection');
+  }
+  if (deletionMovedEarlier) {
+    actions.push('moving a Send deletion date earlier');
+    hints.push('move a Send deletion date earlier');
+  }
+  if (accessWidened) {
+    actions.push('re-enabling a Send or widening its access limits');
+    hints.push('re-enable a Send or widen its access limits');
+  }
+  if (emailRevealed) {
+    actions.push("revealing a Send's hidden creator email");
+    hints.push("reveal a Send's hidden creator email");
+  }
+  if (keyRewritten) {
+    actions.push("rewriting a Send's key");
+    hints.push("rewrite a Send's key");
+  }
+  if (bulkContentOverwrite) {
+    actions.push('bulk-overwriting Send content');
+    hints.push('bulk-overwrite Send content');
+  }
+  if (bulkDeletionExtension) {
+    actions.push('bulk-extending Send deletion dates');
+    hints.push('bulk-extend Send deletion dates');
+  }
+  const join = (parts: string[]) => parts.length <= 1
+    ? parts.join('')
+    : `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`;
+  const action = join(actions);
+  return {
+    action: action.charAt(0).toUpperCase() + action.slice(1),
+    webVaultHint: join(hints),
+  };
+}
+
+// Large-field caps for Send payloads. Name/notes/key are EncStrings and
+// the password field is a client hash (or short plaintext from older
+// clients); the caps sit far above real values.
+function textRawPresent(body: unknown): boolean {
+  return getAliasedProp(body, ['text', 'Text']).present;
+}
+
+function validateSendFieldLengths(fields: {
+  name?: unknown;
+  notes?: unknown;
+  key?: unknown;
+  password?: unknown;
+  data?: Record<string, unknown> | null;
+}): Response | null {
+  const caps: Array<[string, unknown, number]> = [
+    ['Name', fields.name, LIMITS.request.sendNameMaxLength],
+    ['Notes', fields.notes, LIMITS.request.sendNotesMaxLength],
+    ['Key', fields.key, LIMITS.request.sendKeyMaxLength],
+    ['Password', fields.password, LIMITS.request.sendPasswordMaxLength],
+  ];
+  for (const [label, value, max] of caps) {
+    if (typeof value === 'string' && value.length > max) {
+      return errorResponse(`${label} must be ${max} characters or fewer`, 400);
+    }
+  }
+  if (fields.data
+    && new TextEncoder().encode(JSON.stringify(fields.data)).byteLength > LIMITS.request.sendDataMaxBytes) {
+    return errorResponse(`Send data exceeds the maximum of ${LIMITS.request.sendDataMaxBytes} bytes`, 400);
+  }
+  return null;
+}
 
 // Strictly newer than the version just read, so successive writes never
 // share an updated_at and exact-match CAS cannot pass on a same-ms race.
@@ -109,12 +252,24 @@ async function processSendFileUpload(
   }
 
   const path = getSendFileObjectKey(send.id, fileId);
-  if (await getBlobObject(env, path)) {
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // Both upload routes consume the same D1 permit, even when a KV read
+  // is stale: exactly one concurrent upload wins the pending -> claimed
+  // transition, the rest are refused instead of overwriting the blob.
+  // A completed/legacy Send (state 0) can never be claimed again.
+  if (await getBlobObject(env, path)
+    || !(await storage.claimSendFileUpload(send.id, send.userId, fileId))) {
     return errorResponse('Send file has already been uploaded', 409);
   }
 
-  const denied = await enforceInstanceDailyLimit(env.DB, 'fileUploads');
-  if (denied) return denied;
+  const denied = await enforceInstanceDailyLimit(env.DB, 'fileUploads').catch(async error => {
+    await storage.retrySendFileUpload(send.id, send.userId, fileId);
+    throw error;
+  });
+  if (denied) {
+    await storage.retrySendFileUpload(send.id, send.userId, fileId);
+    return denied;
+  }
   try {
     await putBlobObject(env, path, upload.body, {
       size: upload.size,
@@ -125,6 +280,18 @@ async function processSendFileUpload(
       },
     });
   } catch (error) {
+    if (error instanceof BlobCleanupError) {
+      // A partial blob may exist and could not be confirmed removed:
+      // keep the claim spent so no retry can overwrite it. If the Send
+      // row was deleted/purged mid-upload, nothing will ever reference
+      // or clean that partial blob, so make one more best-effort delete
+      // instead of orphaning it.
+      if (!await storage.getSendForUser(send.id, send.userId)) {
+        await deleteBlobObject(env, path).catch(() => undefined);
+      }
+      return errorResponse('Upload could not be confirmed. Start a new Send file upload.', 500);
+    }
+    await storage.retrySendFileUpload(send.id, send.userId, fileId);
     const message = error instanceof Error ? error.message : String(error);
     if (message.includes('KV object too large')) {
       return errorResponse('Send storage limit exceeded with this file', 413);
@@ -132,7 +299,22 @@ async function processSendFileUpload(
     return errorResponse('Attachment storage is not configured', 500);
   }
 
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // Blob write succeeded: promote the claimed row to completed. If the
+  // promotion itself fails the row stays claimed and the blob-exists
+  // check above still refuses any overwrite.
+  const completed = await storage.completeClaimedSendFileUpload(send.id, send.userId, fileId)
+    .catch(() => null);
+  if (completed === false && !await storage.getSendForUser(send.id, send.userId)) {
+    // The Send was deleted/purged while the blob was being written: the
+    // delete side already removed (or never saw) this blob, so without
+    // reconciliation the just-written bytes would be orphaned forever.
+    // The row is definitively gone (a promotion error above reads as
+    // null and keeps the blob), so remove the blob and report the Send
+    // as gone. The mirror race — delete landing after a successful
+    // promotion — is covered by the delete side removing the blob.
+    await deleteBlobObject(env, path).catch(() => undefined);
+    return errorResponse('Send not found. Unable to save the file.', 404);
+  }
   const revisionDate = await storage.updateRevisionDate(send.userId);
   notifyVaultSyncForRequest(request, env, send.userId, revisionDate);
   notifySendUpdateForRequest(request, env, send.id, send.userId, revisionDate);
@@ -219,6 +401,14 @@ export async function handleCreateSend(request: Request, env: Env, userId: strin
   if (!sendData) {
     return errorResponse('Send data not provided', 400);
   }
+  const createLengthError = validateSendFieldLengths({
+    name: nameRaw.value,
+    notes: getAliasedProp(body, ['notes', 'Notes']).value,
+    key: keyRaw.value,
+    password: getAliasedProp(body, ['password', 'Password']).value,
+    data: sendData,
+  });
+  if (createLengthError) return createLengthError;
 
   const maxAccessRaw = getAliasedProp(body, ['maxAccessCount', 'MaxAccessCount']);
   const maxAccess = parseMaxAccessCount(maxAccessRaw.value);
@@ -344,6 +534,14 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
   if (!fileData) {
     return errorResponse('Send data not provided', 400);
   }
+  const fileLengthError = validateSendFieldLengths({
+    name: nameRaw.value,
+    notes: getAliasedProp(body, ['notes', 'Notes']).value,
+    key: keyRaw.value,
+    password: getAliasedProp(body, ['password', 'Password']).value,
+    data: fileData,
+  });
+  if (fileLengthError) return fileLengthError;
 
   const fileId = generateUUID();
   fileData.id = fileId;
@@ -407,6 +605,10 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
     updatedAt: now,
     expirationDate: expirationDate ? expirationDate.toISOString() : null,
     deletionDate: deletionDate.toISOString(),
+    // Pending until the one claimed upload lands; see
+    // claimSendFileUpload. Text Sends stay completed/closed (0).
+    fileUploadPending: 1,
+    fileUploadPendingSince: Date.now(),
   };
 
   if (typeof passwordRaw.value === 'string' && passwordRaw.value.length > 0) {
@@ -537,6 +739,32 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
     return errorResponse('Send not found', 404);
   }
   const expectedUpdatedAt = send.updatedAt;
+  // Stored protection state, captured before any field below mutates
+  // the in-memory send; the proof check compares against this.
+  const originalPasswordHash = send.passwordHash;
+  const originalAuthType = send.authType;
+  const originalEmails = send.emails;
+  const originalDeletionMs = Date.parse(send.deletionDate);
+  // Stored access limits, likewise captured before mutation: widening
+  // any of them (re-enable, higher/unlimited maxAccessCount, later or
+  // cleared expirationDate) takes proof; tightening, equality and
+  // omission stay session-only.
+  const originalDisabled = send.disabled;
+  const originalMaxAccessCount = send.maxAccessCount;
+  const originalExpirationMs = send.expirationDate ? Date.parse(send.expirationDate) : NaN;
+  let accessWidened = false;
+  // Stored hideEmail/key, likewise: revealing a hidden creator email
+  // (true -> false/null) or rewriting the key takes proof; echoing the
+  // stored values, hiding the email, or omitting the fields does not.
+  const originalHideEmail = send.hideEmail;
+  const originalKey = send.key;
+  // Stored text data, likewise: rewriting it (or extending the deletion
+  // date) counts against the volume budget below.
+  const originalData = send.data;
+  let deletionMovedLater = false;
+  let textOverwritten = false;
+  let emailRevealed = false;
+  let keyRewritten = false;
 
   let body: unknown;
   try {
@@ -557,21 +785,40 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   }
 
   const deletionRaw = getAliasedProp(body, ['deletionDate', 'DeletionDate']);
+  let deletionMovedEarlier = false;
   if (deletionRaw.present) {
     const deletionDate = parseDate(deletionRaw.value);
     if (!deletionDate) return errorResponse('Invalid deletionDate', 400);
     const deletionValidation = validateDeletionDate(deletionDate);
     if (deletionValidation) return deletionValidation;
+    // Strictly earlier than the stored date is destructive (see
+    // the wording block above); equal or later is an ordinary
+    // edit. No tolerance window: repeated sub-tolerance moves would
+    // walk the date to now one step at a time.
+    deletionMovedEarlier = Number.isFinite(originalDeletionMs)
+      && deletionDate.getTime() < originalDeletionMs;
+    deletionMovedLater = Number.isFinite(originalDeletionMs)
+      && deletionDate.getTime() > originalDeletionMs;
     send.deletionDate = deletionDate.toISOString();
   }
 
   const expirationRaw = getAliasedProp(body, ['expirationDate', 'ExpirationDate']);
   if (expirationRaw.present) {
     if (expirationRaw.value === null || expirationRaw.value === '') {
+      // Clearing a stored expiration widens access (even an already
+      // past one: clearing revives the Send until its deletion date);
+      // clearing when none is stored is an equal round-trip.
+      if (Number.isFinite(originalExpirationMs)) accessWidened = true;
       send.expirationDate = null;
     } else {
       const expiration = parseDate(expirationRaw.value);
       if (!expiration) return errorResponse('Invalid expirationDate', 400);
+      // Strictly later than stored widens; equal/earlier, or setting a
+      // first expiration where none was stored, tightens or matches.
+      if (Number.isFinite(originalExpirationMs)
+        && expiration.getTime() > originalExpirationMs) {
+        accessWidened = true;
+      }
       send.expirationDate = expiration.toISOString();
     }
   }
@@ -589,6 +836,7 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
     if (typeof keyRaw.value !== 'string' || !keyRaw.value.trim()) {
       return errorResponse('Key is required', 400);
     }
+    if (keyRaw.value !== originalKey) keyRewritten = true;
     send.key = keyRaw.value;
   }
 
@@ -602,14 +850,21 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
     if (typeof disabledRaw.value !== 'boolean') {
       return errorResponse('Invalid disabled', 400);
     }
+    // Re-enabling a disabled Send widens access; disabling one, or
+    // round-tripping the stored flag, does not.
+    if (originalDisabled && !disabledRaw.value) accessWidened = true;
     send.disabled = disabledRaw.value;
   }
 
   const hideEmailRaw = getAliasedProp(body, ['hideEmail', 'HideEmail']);
   if (hideEmailRaw.present) {
     if (hideEmailRaw.value === null) {
+      // Clearing a stored true reveals the creator email just like
+      // setting false; clearing false/null changes nothing.
+      if (originalHideEmail === true) emailRevealed = true;
       send.hideEmail = null;
     } else if (typeof hideEmailRaw.value === 'boolean') {
+      if (originalHideEmail === true && hideEmailRaw.value === false) emailRevealed = true;
       send.hideEmail = hideEmailRaw.value;
     } else {
       return errorResponse('Invalid hideEmail', 400);
@@ -620,6 +875,13 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   if (maxAccessRaw.present) {
     const parsedMax = parseMaxAccessCount(maxAccessRaw.value);
     if (!parsedMax.ok) return parsedMax.response;
+    // Raising a finite cap, or clearing it to unlimited (null/''),
+    // widens access; lowering/equal, or any cap where unlimited was
+    // stored, tightens or matches.
+    if (originalMaxAccessCount !== null
+      && (parsedMax.value === null || parsedMax.value > originalMaxAccessCount)) {
+      accessWidened = true;
+    }
     send.maxAccessCount = parsedMax.value;
   }
 
@@ -630,6 +892,8 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
       if (!textData) {
         return errorResponse('Send data not provided', 400);
       }
+      textOverwritten = stableSendDataStringify(textData)
+        !== stableSendDataStringify(parseStoredSendData({ ...send, data: originalData }));
       send.data = JSON.stringify(textData);
     }
   }
@@ -665,6 +929,23 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   }
 
   const passwordRaw = getAliasedProp(body, ['password', 'Password']);
+  const updateLengthError = validateSendFieldLengths({
+    name: nameRaw.present ? nameRaw.value : undefined,
+    notes: notesRaw.present ? notesRaw.value : undefined,
+    key: keyRaw.present ? keyRaw.value : undefined,
+    password: passwordRaw.present ? passwordRaw.value : undefined,
+    data: send.type === SendType.Text && textRawPresent(body) ? parseStoredSendData(send) : null,
+  });
+  if (updateLengthError) return updateLengthError;
+  // Protection change detection against the stored state, before any
+  // mutation below: setting/changing the password, clearing it with an
+  // empty string, dropping authType to None, or clearing emails all
+  // weaken (or re-key) the Send's protection and take proof. A
+  // round-tripped verifier or password: null is "unchanged" and stays
+  // session-only, as do ordinary edits.
+  const passwordChange = passwordRaw.present && typeof passwordRaw.value === 'string'
+    && passwordRaw.value !== originalPasswordHash
+    && (passwordRaw.value.length > 0 || !!originalPasswordHash);
   // Some clients round-trip the opaque password field from the owner response.
   // Preserve it rather than treating the server verifier as a new password.
   if (passwordRaw.present && typeof passwordRaw.value === 'string' && passwordRaw.value !== send.passwordHash) {
@@ -675,15 +956,64 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
     return errorResponse('Password is required for password auth', 400);
   }
 
+  const protectionChange = passwordChange
+    || (Number(originalAuthType) !== SendAuthType.None && Number(send.authType) === SendAuthType.None)
+    || (!!originalEmails && !send.emails);
+  const sensitiveChange = protectionChange || deletionMovedEarlier
+    || accessWidened || emailRevealed || keyRewritten;
+  // Volume budget (see SEND_OVERWRITE_FREE_PER_HOUR): counted after every
+  // validation above so a refused edit never burns allowance. An edit
+  // already taking proof for a sensitive part does not also burn
+  // allowance; its successful proof resets the budget instead.
+  const overwriteBudgetKey = `${userId}:send-overwrite`;
+  let bulkOverwrite = false;
+  if ((textOverwritten || deletionMovedLater) && !sensitiveChange) {
+    try {
+      const allowance = await new RateLimitService(env.DB).consumeBudgetWithWindow(
+        overwriteBudgetKey, SEND_OVERWRITE_FREE_PER_HOUR, SEND_OVERWRITE_WINDOW_SECONDS
+      );
+      bulkOverwrite = !allowance.allowed;
+    } catch {
+      // Limiter-store failure falls open, as with the cipher gate: the
+      // counter lives in the same D1 as the Send write itself.
+      bulkOverwrite = false;
+    }
+  }
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (sensitiveChange || bulkOverwrite) {
+    // One proof covers every sensitive part of the edit; every field
+    // above is validated first so an invalid request never burns a code.
+    const wording = sendUpdateProofWording(
+      protectionChange, deletionMovedEarlier, accessWidened, emailRevealed, keyRewritten,
+      bulkOverwrite && textOverwritten, bulkOverwrite && deletionMovedLater
+    );
+    const denied = await verifySensitiveOperationProof(
+      env, storage, userId,
+      body && typeof body === 'object' ? body as Record<string, unknown> : {},
+      wording, stepUpResult
+    );
+    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+    if (textOverwritten || deletionMovedLater) {
+      // One proof covers the next allowance block of overwrites/extensions.
+      try {
+        await new RateLimitService(env.DB).clearBudgetWithWindow(
+          overwriteBudgetKey, SEND_OVERWRITE_WINDOW_SECONDS
+        );
+      } catch {
+        // Allowance stays exhausted; the next overwrite proves again.
+      }
+    }
+  }
+
   send.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);
   if (!(await storage.saveSend(send, { mustExist: true, expectedUpdatedAt }))) {
-    return sendCasFailureResponse(storage, sendId, userId);
+    return attachRotatedRecoveryCode(await sendCasFailureResponse(storage, sendId, userId), stepUpResult);
   }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifySendUpdateForRequest(request, env, send.id, userId, revisionDate);
 
-  return jsonResponse(sendToResponse(send));
+  return attachRotatedRecoveryCode(jsonResponse(sendToResponse(send)), stepUpResult);
 }
 
 export async function handleDeleteSend(request: Request, env: Env, userId: string, sendId: string): Promise<Response> {
@@ -692,6 +1022,15 @@ export async function handleDeleteSend(request: Request, env: Env, userId: strin
   if (!send || send.userId !== userId) {
     return errorResponse('Send not found', 404);
   }
+  // Irreversible destruction takes fresh proof (master password +
+  // step-up), checked after existence so a missing Send never burns a
+  // one-time code. Official clients send no body on DELETE and are
+  // refused with Web Vault guidance.
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const denied = await verifySensitiveOperationProof(
+    env, storage, userId, await readOptionalJsonBody(request), SEND_DELETE_WORDING, stepUpResult
+  );
+  if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
 
   const fileData = send.type === SendType.File ? parseStoredSendData(send) : null;
   const fileId = fileData && typeof fileData.id === 'string' ? fileData.id : null;
@@ -707,31 +1046,47 @@ export async function handleDeleteSend(request: Request, env: Env, userId: strin
     type: send.type,
   });
 
-  return new Response(null, { status: 200 });
+  return attachRotatedRecoveryCode(new Response(null, { status: 200 }), stepUpResult);
 }
 
 export async function handleBulkDeleteSends(request: Request, env: Env, userId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
-  let body: { ids?: string[] };
+  let body: { ids?: unknown } & Record<string, unknown>;
   try {
     body = await request.json();
   } catch {
     return errorResponse('Invalid JSON', 400);
   }
 
-  if (!body.ids || !Array.isArray(body.ids)) {
+  const ids = parseBulkIds(body?.ids);
+  if (!ids) {
     return errorResponse('ids array is required', 400);
   }
 
-  const sends = await storage.getSendsByIds(body.ids, userId);
+  const sends = await storage.getSendsByIds(ids, userId);
+  if (!sends.length) {
+    // Empty batch (no ids, or none owned/existing): a no-op never
+    // demands (or burns) proof.
+    return new Response(null, { status: 200 });
+  }
+  // One proof covers the whole batch (step-up codes are single-use, so
+  // the Web Vault sends a single request instead of chunking).
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const denied = await verifySensitiveOperationProof(
+    env, storage, userId,
+    body && typeof body === 'object' ? body as Record<string, unknown> : {},
+    SEND_DELETE_WORDING, stepUpResult
+  );
+  if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+
   const blobKeys = sends.flatMap((send) => {
     if (send.type !== SendType.File) return [];
     const data = parseStoredSendData(send);
     return typeof data.id === 'string' ? [getSendFileObjectKey(send.id, data.id)] : [];
   });
 
-  const revisionDate = await storage.bulkDeleteSends(body.ids, userId);
+  const revisionDate = await storage.bulkDeleteSends(ids, userId);
   for (const blobKey of blobKeys) {
     await deleteBlobObject(env, blobKey);
   }
@@ -742,11 +1097,11 @@ export async function handleBulkDeleteSends(request: Request, env: Env, userId: 
     }
     await writeSendAudit(storage, request, userId, 'send.delete.bulk', {
       count: sends.length,
-      requestedCount: body.ids.length,
+      requestedCount: ids.length,
     });
   }
 
-  return new Response(null, { status: 200 });
+  return attachRotatedRecoveryCode(new Response(null, { status: 200 }), stepUpResult);
 }
 
 export async function handleRemoveSendPassword(request: Request, env: Env, userId: string, sendId: string): Promise<Response> {
@@ -755,12 +1110,20 @@ export async function handleRemoveSendPassword(request: Request, env: Env, userI
   if (!send || send.userId !== userId || await purgeExpiredSend(env, storage, send, request)) {
     return errorResponse('Send not found', 404);
   }
+  // No password to remove: a no-op never demands (or burns) proof.
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (send.passwordHash || Number(send.authType) === SendAuthType.Password) {
+    const denied = await verifySensitiveOperationProof(
+      env, storage, userId, await readOptionalJsonBody(request), SEND_PROTECTION_WORDING, stepUpResult
+    );
+    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+  }
 
   const expectedUpdatedAt = send.updatedAt;
   await setSendPassword(send, null);
   send.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);
   if (!(await storage.saveSend(send, { mustExist: true, expectedUpdatedAt }))) {
-    return sendCasFailureResponse(storage, sendId, userId);
+    return attachRotatedRecoveryCode(await sendCasFailureResponse(storage, sendId, userId), stepUpResult);
   }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
@@ -770,7 +1133,7 @@ export async function handleRemoveSendPassword(request: Request, env: Env, userI
     type: send.type,
   });
 
-  return jsonResponse(sendToResponse(send));
+  return attachRotatedRecoveryCode(jsonResponse(sendToResponse(send)), stepUpResult);
 }
 
 export async function handleRemoveSendAuth(request: Request, env: Env, userId: string, sendId: string): Promise<Response> {
@@ -779,13 +1142,20 @@ export async function handleRemoveSendAuth(request: Request, env: Env, userId: s
   if (!send || send.userId !== userId || await purgeExpiredSend(env, storage, send, request)) {
     return errorResponse('Send not found', 404);
   }
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (Number(send.authType) !== SendAuthType.None || send.emails) {
+    const denied = await verifySensitiveOperationProof(
+      env, storage, userId, await readOptionalJsonBody(request), SEND_PROTECTION_WORDING, stepUpResult
+    );
+    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+  }
 
   const expectedUpdatedAt = send.updatedAt;
   send.authType = SendAuthType.None;
   send.emails = null;
   send.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);
   if (!(await storage.saveSend(send, { mustExist: true, expectedUpdatedAt }))) {
-    return sendCasFailureResponse(storage, sendId, userId);
+    return attachRotatedRecoveryCode(await sendCasFailureResponse(storage, sendId, userId), stepUpResult);
   }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
@@ -795,5 +1165,5 @@ export async function handleRemoveSendAuth(request: Request, env: Env, userId: s
     type: send.type,
   });
 
-  return jsonResponse(sendToResponse(send));
+  return attachRotatedRecoveryCode(jsonResponse(sendToResponse(send)), stepUpResult);
 }

@@ -89,6 +89,12 @@ export interface BackupImportResultBody {
       sizeBytes: number;
     }>;
   };
+  /**
+   * Explicit downgrade/recovery warnings the operator must see (e.g.
+   * legacy external attachment blobs restored with size-only checks
+   * because the signed manifest carries no blob hash). Never silent.
+   */
+  warnings?: string[];
 }
 
 export interface BackupImportExecutionResult {
@@ -173,7 +179,8 @@ async function resetRestoreArtifacts(db: D1Database): Promise<void> {
 }
 
 // Restore quiesce: while a whole-instance restore runs, the router rejects
-// mutating API/identity requests (503) so a phone still syncing cannot have
+// every mutating request (503, default-deny by method; only the restore
+// endpoints themselves are exempt) so a phone still syncing cannot have
 // its edits silently swallowed by the table swap, and attachment blobs are
 // staged under a restore-only prefix and only promoted to their live keys
 // after the swap commits — a failure before the swap therefore leaves the
@@ -197,6 +204,9 @@ function restoreQuiesceValue(token: string, expiresAt: number): string {
 }
 
 export async function isRestoreQuiesceActive(db: D1Database): Promise<boolean> {
+  // No database binding at all cannot be mid-restore; every other layer
+  // fails on its own. A present-but-erroring D1 still fails closed below.
+  if (!db) return false;
   try {
     const row = await db
       .prepare('SELECT value FROM config WHERE key = ?')
@@ -205,10 +215,141 @@ export async function isRestoreQuiesceActive(db: D1Database): Promise<boolean> {
     if (!row?.value) return false;
     const expiresAt = Number(String(row.value).split(':').pop());
     return Number.isFinite(expiresAt) && expiresAt > Date.now();
-  } catch {
-    // Config table not initialized yet: no restore can be running.
-    return false;
+  } catch (error) {
+    // Only a provably uninitialized instance (no config table yet, so no
+    // restore can be running) reads as "no quiesce". Every other D1
+    // failure fails CLOSED: treating a transient read error as "gate
+    // open" would let writes land mid-swap and be silently swallowed.
+    const message = error instanceof Error ? error.message : String(error);
+    if (/no such table:\s*config/i.test(message)) return false;
+    return true;
   }
+}
+
+/** Thrown when a gated write reaches D1 while a restore quiesce is live. */
+export class RestoreQuiesceWriteBlockedError extends Error {
+  constructor() {
+    super('Instance restore in progress; retry shortly');
+    this.name = 'RestoreQuiesceWriteBlockedError';
+  }
+}
+
+function isMutatingSql(sql: string): boolean {
+  // Strip leading comments/parens so the statement keyword decides.
+  let text = String(sql || '');
+  for (;;) {
+    const stripped = text.replace(/^\s*(?:--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/|\(\s*)/, '');
+    if (stripped === text) break;
+    text = stripped;
+  }
+  if (/^\s*(?:insert|update|delete|replace|create|drop|alter|reindex)\b/i.test(text)) return true;
+  // CTE-prefixed writes: WITH ... INSERT/UPDATE/DELETE. A plain SELECT
+  // whose literals merely mention those words stays a read.
+  if (/^\s*with\b/i.test(text)) {
+    return /\b(?:insert\s+into|replace\s+into|delete\s+from|update\s+[A-Za-z_"])/i.test(text);
+  }
+  return false;
+}
+
+const GATED_STATEMENT_ORIGINAL = Symbol('restore-quiesce-gated-statement');
+
+/**
+ * Wrap a D1 handle so every mutating statement re-checks the restore
+ * quiesce immediately before it executes.
+ *
+ * The router's entry check alone cannot stop a request that entered
+ * before the quiesce was acquired and then does slow work (body upload,
+ * crypto, remote calls) before its first write: that write would land
+ * after the table swap and resurrect pre-restore rows into the restored
+ * instance. Checking at the write itself closes the window to the gap
+ * between this SELECT and the statement — and the lease is acquired
+ * long before the swap (staging happens under it), so any write that
+ * starts after acquisition is refused, never swallowed.
+ *
+ * Reads pass through untouched. The restore endpoints themselves must
+ * NOT use the gated handle (they own the lease). Cost: one extra config
+ * SELECT per mutating statement (one per batch); acceptable for a
+ * single-user instance, and the alternative is silent data resurrection.
+ */
+const gatedDbCache = new WeakMap<D1Database, D1Database>();
+
+export function gateD1WritesDuringRestoreQuiesce(db: D1Database): D1Database {
+  if (!db) return db;
+  // Stable wrapper identity per database: downstream per-DB caches
+  // (table-ready flags, schema state) must not reset every request.
+  const cached = gatedDbCache.get(db);
+  if (cached) return cached;
+  const assertWriteAllowed = async (): Promise<void> => {
+    if (await isRestoreQuiesceActive(db)) {
+      throw new RestoreQuiesceWriteBlockedError();
+    }
+  };
+  const wrapStatement = (statement: D1PreparedStatement, mutating: boolean): D1PreparedStatement => {
+    const wrapped: Record<string | symbol, unknown> = {
+      [GATED_STATEMENT_ORIGINAL]: statement,
+      __restoreQuiesceMutating: mutating,
+      bind: (...values: unknown[]) =>
+        wrapStatement((statement as any).bind(...values), mutating),
+    };
+    for (const method of ['run', 'first', 'all', 'raw'] as const) {
+      wrapped[method] = async (...args: unknown[]) => {
+        if (mutating) await assertWriteAllowed();
+        return (statement as any)[method](...args);
+      };
+    }
+    return wrapped as unknown as D1PreparedStatement;
+  };
+  const unwrapStatement = (statement: D1PreparedStatement): D1PreparedStatement =>
+    (statement as any)[GATED_STATEMENT_ORIGINAL] ?? statement;
+  const isGatedMutating = (statement: D1PreparedStatement): boolean =>
+    Boolean((statement as any).__restoreQuiesceMutating);
+
+  const gatedPrepare = (sql: string): D1PreparedStatement =>
+    wrapStatement(db.prepare(sql), isMutatingSql(sql));
+  const gatedBatch = async (statements: D1PreparedStatement[]): Promise<unknown> => {
+    if (statements.some(isGatedMutating)) await assertWriteAllowed();
+    return (db as any).batch(statements.map(unwrapStatement));
+  };
+
+  const gated = new Proxy(db, {
+    get(target, prop) {
+      if (prop === 'prepare') return gatedPrepare;
+      if (prop === 'batch') return gatedBatch;
+      if (prop === 'exec') {
+        return async (sql: string) => {
+          if (isMutatingSql(sql) || /;\s*(?:insert|update|delete|replace|create|drop|alter)\b/i.test(sql)) {
+            await assertWriteAllowed();
+          }
+          return (target as any).exec(sql);
+        };
+      }
+      if (prop === 'withSession') {
+        return (...args: unknown[]) => {
+          const session = (target as any).withSession(...args);
+          return new Proxy(session, {
+            get(sessionTarget, sessionProp) {
+              if (sessionProp === 'prepare') {
+                return (sql: string) =>
+                  wrapStatement(sessionTarget.prepare(sql), isMutatingSql(sql));
+              }
+              if (sessionProp === 'batch') {
+                return async (statements: D1PreparedStatement[]) => {
+                  if (statements.some(isGatedMutating)) await assertWriteAllowed();
+                  return sessionTarget.batch(statements.map(unwrapStatement));
+                };
+              }
+              const value = Reflect.get(sessionTarget, sessionProp, sessionTarget);
+              return typeof value === 'function' ? value.bind(sessionTarget) : value;
+            },
+          });
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  gatedDbCache.set(db, gated);
+  return gated;
 }
 
 async function acquireRestoreQuiesce(db: D1Database): Promise<RestoreQuiesce> {
@@ -308,6 +449,84 @@ async function deleteStagedBlobs(env: Env, stagedBlobs: StagedBlob[]): Promise<v
   }
 }
 
+/**
+ * Pending-promotion record: written when the database swap committed but
+ * attachment promotion failed. It names the staged blobs (kept, not
+ * deleted) so a re-run can retrieve any attachment whose original source
+ * is no longer reachable, and so the staged copies can be cleaned up
+ * once a re-run completes. The row is not a backup config key, so it is
+ * never exported; a re-run reads it before its own swap replaces config.
+ */
+const RESTORE_PENDING_PROMOTION_CONFIG_KEY = 'restore.pending-promotion.v1';
+
+interface PendingPromotion {
+  stagingPrefix: string;
+  stagedBlobs: StagedBlob[];
+}
+
+async function readPendingPromotion(db: D1Database): Promise<PendingPromotion | null> {
+  try {
+    const row = await db
+      .prepare('SELECT value FROM config WHERE key = ?')
+      .bind(RESTORE_PENDING_PROMOTION_CONFIG_KEY)
+      .first<{ value: string }>();
+    if (!row?.value) return null;
+    const parsed = JSON.parse(row.value) as Partial<PendingPromotion>;
+    const stagingPrefix = String(parsed.stagingPrefix || '');
+    if (!/^restore-staging\/[A-Za-z0-9-]+\/$/.test(stagingPrefix)) return null;
+    if (!Array.isArray(parsed.stagedBlobs) || parsed.stagedBlobs.length > 10_000) return null;
+    const stagedBlobs: StagedBlob[] = [];
+    for (const item of parsed.stagedBlobs) {
+      const stagedKey = String(item?.stagedKey || '');
+      const liveKey = String(item?.liveKey || '');
+      const size = Number(item?.size);
+      if (!stagedKey.startsWith(stagingPrefix) || stagedKey.length > 512) return null;
+      if (!liveKey || liveKey.length > 512 || liveKey.includes('..')) return null;
+      if (!Number.isSafeInteger(size) || size < 0) return null;
+      stagedBlobs.push({ stagedKey, liveKey, size });
+    }
+    return { stagingPrefix, stagedBlobs };
+  } catch {
+    return null;
+  }
+}
+
+async function writePendingPromotion(db: D1Database, quiesce: RestoreQuiesce, stagedBlobs: StagedBlob[]): Promise<void> {
+  if (!stagedBlobs.length) return;
+  const value = JSON.stringify({ stagingPrefix: quiesce.stagingPrefix, stagedBlobs } satisfies PendingPromotion);
+  await db
+    .prepare('INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+    .bind(RESTORE_PENDING_PROMOTION_CONFIG_KEY, value)
+    .run()
+    .catch(() => undefined);
+}
+
+/** liveKey -> stagedKey map a re-run may retrieve attachments from. */
+function pendingPromotionFallback(pending: PendingPromotion | null): Map<string, string> {
+  const fallback = new Map<string, string>();
+  for (const staged of pending?.stagedBlobs || []) {
+    fallback.set(staged.liveKey, staged.stagedKey);
+  }
+  return fallback;
+}
+
+async function loadPendingStagedBytes(
+  env: Env,
+  fallback: Map<string, string>,
+  liveKey: string,
+  expectedSize: number
+): Promise<Uint8Array | null> {
+  const stagedKey = fallback.get(liveKey);
+  if (!stagedKey) return null;
+  const object = await getBlobObject(env, stagedKey).catch(() => null);
+  if (!object?.body) return null;
+  const bytes = new Uint8Array(await new Response(object.body).arrayBuffer());
+  // The staged copy is only a recovery source for the exact attachment
+  // row being restored; a size mismatch means it is not that blob.
+  if (expectedSize > 0 && bytes.byteLength !== expectedSize) return null;
+  return bytes;
+}
+
 async function createShadowTables(db: D1Database): Promise<void> {
   const createStatements: D1PreparedStatement[] = [];
   for (const table of BACKUP_TABLES) {
@@ -333,8 +552,8 @@ async function validateShadowTableCounts(
 
 // Backup trust anchors live outside the exported tables, so an archive
 // carries no signer/pin/recovery-public-key state to roll back to. A
-// whole-instance restore must therefore clear the live ones in the swap
-// batch: otherwise a signer, pinned signer, or recovery public key set
+// whole-instance restore must therefore clear the live ones once
+// promotion succeeds: otherwise a signer, pinned signer, or recovery public key set
 // after the archive was taken (e.g. by whoever the restore is rolling
 // back from) silently survives into the restored instance. After the
 // restore the admin re-registers the recovery public key and re-pins /
@@ -345,11 +564,17 @@ const BACKUP_TRUST_ANCHOR_TABLES = [
   'backup_public_keys',
 ] as const;
 
-async function swapShadowTablesIntoPlace(db: D1Database): Promise<void> {
-  const statements: D1PreparedStatement[] = [];
+/**
+ * Clear the live backup trust anchors. This runs only AFTER staged-blob
+ * promotion succeeds (still under the quiesce gate), never inside the
+ * swap batch: if promotion fails, the signer/pins must still be there so
+ * re-running the restore can verify the archive signature and finish.
+ * Clearing them in the swap made a failed promotion unrecoverable —
+ * every re-run was rejected for lack of a trusted signer.
+ */
+async function clearBackupTrustAnchors(db: D1Database): Promise<void> {
   // The anchor tables are created lazily and may not exist on a fresh
-  // instance; only delete from the ones present so the batch cannot fail
-  // on a missing table.
+  // instance; only delete from the ones present.
   const existing = await db
     .prepare(
       `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${BACKUP_TRUST_ANCHOR_TABLES.map(() => '?').join(', ')})`
@@ -357,9 +582,14 @@ async function swapShadowTablesIntoPlace(db: D1Database): Promise<void> {
     .bind(...BACKUP_TRUST_ANCHOR_TABLES)
     .all<{ name: string }>();
   const existingNames = new Set((existing.results || []).map((row) => String(row.name || '')));
-  for (const table of BACKUP_TRUST_ANCHOR_TABLES) {
-    if (existingNames.has(table)) statements.push(db.prepare(`DELETE FROM ${table}`));
-  }
+  const statements = BACKUP_TRUST_ANCHOR_TABLES
+    .filter((table) => existingNames.has(table))
+    .map((table) => db.prepare(`DELETE FROM ${table}`));
+  if (statements.length) await db.batch(statements);
+}
+
+async function swapShadowTablesIntoPlace(db: D1Database): Promise<void> {
+  const statements: D1PreparedStatement[] = [];
   // Commit by replacing live table contents from validated shadow tables.
   // This avoids D1 schema-rename edge cases while keeping current data intact
   // until the final batch succeeds.
@@ -476,6 +706,7 @@ interface AttachmentRestoreResult {
   restoredAttachments: SqlRow[];
   stagedBlobs: StagedBlob[];
   skipped: BackupImportSkipSummary;
+  warnings: string[];
 }
 
 interface RemoteAttachmentSource {
@@ -716,17 +947,34 @@ async function runInsertBatch(db: D1Database, table: string, statements: D1Prepa
   }
 }
 
-async function restoreBlobFiles(env: Env, db: BackupPayload['db'], files: Record<string, Uint8Array>, quiesce: RestoreQuiesce): Promise<AttachmentRestoreResult> {
+async function restoreBlobFiles(
+  env: Env,
+  db: BackupPayload['db'],
+  files: Record<string, Uint8Array>,
+  quiesce: RestoreQuiesce,
+  pendingFallback: Map<string, string> = new Map()
+): Promise<AttachmentRestoreResult> {
   const restoredAttachments: SqlRow[] = [];
   const stagedBlobs: StagedBlob[] = [];
   const skippedItems: BackupImportSkipSummary['items'] = [];
+  let recoveredFromPending = 0;
 
   for (const row of db.attachments || []) {
     const cipherId = String(row.cipher_id || '').trim();
     const attachmentId = String(row.id || '').trim();
     if (!cipherId || !attachmentId) continue;
     const key = `attachments/${cipherId}/${attachmentId}.bin`;
-    const bytes = files[key];
+    let bytes = files[key];
+    if (!bytes) {
+      // Re-run after a failed promotion: retrieve the staged copy from
+      // the previous attempt when this archive no longer carries it.
+      const pendingBytes = await loadPendingStagedBytes(
+        env, pendingFallback, getAttachmentObjectKey(cipherId, attachmentId), Number(row.size || 0) || 0);
+      if (pendingBytes) {
+        bytes = pendingBytes;
+        recoveredFromPending += 1;
+      }
+    }
     if (!bytes) {
       skippedItems.push({
         kind: 'attachment',
@@ -764,6 +1012,9 @@ async function restoreBlobFiles(env: Env, db: BackupPayload['db'], files: Record
       attachments: skippedItems.length,
       items: skippedItems,
     },
+    warnings: recoveredFromPending
+      ? [`${recoveredFromPending} attachment(s) were retrieved from the staged copies of a previous failed restore attempt`]
+      : [],
   };
 }
 
@@ -869,17 +1120,21 @@ async function restoreRemoteAttachmentFiles(
   payload: BackupPayload,
   files: Record<string, Uint8Array>,
   source: RemoteAttachmentSource,
-  quiesce: RestoreQuiesce
+  quiesce: RestoreQuiesce,
+  pendingFallback: Map<string, string> = new Map()
 ): Promise<{
   imported: number;
   skipped: BackupImportSkipSummary;
   restoredAttachments: SqlRow[];
   stagedBlobs: StagedBlob[];
+  warnings: string[];
 }> {
   const manifestLookup = buildAttachmentBlobLookup(payload.manifest);
   const restoredAttachments: SqlRow[] = [];
   const stagedBlobs: StagedBlob[] = [];
   const skippedItems: BackupImportSkipSummary['items'] = [];
+  let legacySizeOnlyCount = 0;
+  let recoveredFromPending = 0;
 
   for (const row of payload.db.attachments || []) {
     const cipherId = String(row.cipher_id || '').trim();
@@ -895,7 +1150,17 @@ async function restoreRemoteAttachmentFiles(
       continue;
     }
     const inlineBytes = files[inlinePath];
-    const bytes = inlineBytes || (ref ? await source.loadAttachment(ref.blobName) : null);
+    let bytes = inlineBytes || (ref ? await source.loadAttachment(ref.blobName) : null);
+    if (!bytes) {
+      // Re-run after a failed promotion: the staged copy from the
+      // previous attempt is a valid source when the remote blob is gone.
+      const pendingBytes = await loadPendingStagedBytes(
+        env, pendingFallback, getAttachmentObjectKey(cipherId, attachmentId), Number(row.size || 0) || 0);
+      if (pendingBytes) {
+        bytes = pendingBytes;
+        recoveredFromPending += 1;
+      }
+    }
     if (!bytes) {
       skippedItems.push({
         kind: 'attachment',
@@ -916,6 +1181,12 @@ async function restoreRemoteAttachmentFiles(
       if (actual !== ref.sha256Hex.toLowerCase()) {
         throw new Error(`Backup attachment content does not match the signed manifest: ${inlinePath}`);
       }
+    } else if (!inlineBytes && ref && !ref.sha256Hex) {
+      // Legacy archive: the signed manifest carries no blob hash, so this
+      // external blob can only be size-checked. That downgrade is counted
+      // and surfaced as an explicit warning in the restore result and
+      // audit log — never applied silently.
+      legacySizeOnlyCount += 1;
     }
     try {
       await renewRestoreQuiesce(env.DB, quiesce);
@@ -937,6 +1208,17 @@ async function restoreRemoteAttachmentFiles(
     }
   }
 
+  const warnings: string[] = [];
+  if (legacySizeOnlyCount) {
+    warnings.push(
+      `${legacySizeOnlyCount} external attachment blob(s) were restored with size-only verification: ` +
+      'the signed manifest of this legacy archive carries no attachment SHA-256, so a same-size replacement ' +
+      'blob on the backup destination would not have been detected');
+  }
+  if (recoveredFromPending) {
+    warnings.push(
+      `${recoveredFromPending} attachment(s) were retrieved from the staged copies of a previous failed restore attempt`);
+  }
   return {
     imported: restoredAttachments.length,
     restoredAttachments,
@@ -946,6 +1228,7 @@ async function restoreRemoteAttachmentFiles(
       attachments: skippedItems.length,
       items: skippedItems,
     },
+    warnings,
   };
 }
 
@@ -1030,6 +1313,7 @@ export async function importBackupArchiveBytes(
   fileName: string = 'bitkey_backup.zip'
 ): Promise<BackupImportExecutionResult> {
   const quiesce = await acquireRestoreQuiesce(env.DB);
+  const pendingPromotion = await readPendingPromotion(env.DB);
   let stagedBlobs: StagedBlob[] = [];
   let swapped = false;
   try {
@@ -1087,7 +1371,7 @@ export async function importBackupArchiveBytes(
       stageDetail: 'txt_backup_restore_progress_local_files_detail',
       replaceExisting,
     });
-    const restored = await restoreBlobFiles(env, db, parsed.files, quiesce);
+    const restored = await restoreBlobFiles(env, db, parsed.files, quiesce, pendingPromotionFallback(pendingPromotion));
     stagedBlobs = restored.stagedBlobs;
     const restoredAttachmentKeys = new Set((restored.restoredAttachments || []).map(attachmentRowKey));
     const failedRestoreRows = (db.attachments || []).filter((row) => !restoredAttachmentKeys.has(attachmentRowKey(row)));
@@ -1119,8 +1403,13 @@ export async function importBackupArchiveBytes(
     // promotion so the gate cannot lapse mid-promotion.
     await renewRestoreQuiesce(env.DB, quiesce, true);
     await promoteStagedBlobs(env, stagedBlobs, quiesce);
+    // Trust anchors are cleared only now that promotion succeeded; had
+    // promotion failed, the signer/pins would still be present so the
+    // restore could be re-run to completion.
+    await clearBackupTrustAnchors(env.DB);
     await deleteStagedBlobs(env, stagedBlobs);
     stagedBlobs = [];
+    if (pendingPromotion) await deleteStagedBlobs(env, pendingPromotion.stagedBlobs);
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
     // Orphan cleanup deletes blobs, so it only runs while the quiesce
     // lease is still ours; a lost lease means writes have resumed and a
@@ -1167,6 +1456,7 @@ export async function importBackupArchiveBytes(
           attachments: prepared.skipped.attachments + restored.skipped.attachments,
           items: [...prepared.skipped.items, ...restored.skipped.items],
         },
+        ...(restored.warnings.length ? { warnings: restored.warnings } : {}),
       },
     };
   } catch (error) {
@@ -1189,9 +1479,11 @@ export async function importBackupArchiveBytes(
       throw error;
     }
     // The database swap committed but promotion did not finish: keep the
-    // staged blobs (the only copy of the restored attachments) and say so
-    // explicitly instead of leaving a silent mismatch. Re-running the
-    // restore completes it.
+    // staged blobs (the only copy of the restored attachments), record
+    // them for retrieval, and say so explicitly instead of leaving a
+    // silent mismatch. Trust anchors were not cleared, so re-running
+    // the restore can still verify the signature and complete it.
+    await writePendingPromotion(env.DB, quiesce, stagedBlobs);
     throw new Error(
       `Restore database was swapped in but attachment promotion failed; staged blobs kept under ${quiesce.stagingPrefix} — re-run the restore to finish: ${error instanceof Error ? error.message : String(error)}`
     );
@@ -1211,6 +1503,7 @@ export async function importRemoteBackupArchiveBytes(
   fileName: string = 'bitkey_backup.zip'
 ): Promise<BackupImportExecutionResult> {
   const quiesce = await acquireRestoreQuiesce(env.DB);
+  const pendingPromotion = await readPendingPromotion(env.DB);
   let stagedBlobs: StagedBlob[] = [];
   let swapped = false;
   try {
@@ -1268,7 +1561,7 @@ export async function importRemoteBackupArchiveBytes(
       stageDetail: 'txt_backup_restore_progress_remote_files_detail',
       replaceExisting,
     });
-    const restored = await restoreRemoteAttachmentFiles(env, preparedRemote.payload, parsed.files, source, quiesce);
+    const restored = await restoreRemoteAttachmentFiles(env, preparedRemote.payload, parsed.files, source, quiesce, pendingPromotionFallback(pendingPromotion));
     stagedBlobs = restored.stagedBlobs;
     const restoredAttachmentKeys = new Set((restored.restoredAttachments || []).map(attachmentRowKey));
     const failedRestoreRows = (db.attachments || []).filter((row) => !restoredAttachmentKeys.has(attachmentRowKey(row)));
@@ -1296,8 +1589,13 @@ export async function importRemoteBackupArchiveBytes(
     swapped = true;
     await renewRestoreQuiesce(env.DB, quiesce, true);
     await promoteStagedBlobs(env, stagedBlobs, quiesce);
+    // Trust anchors are cleared only now that promotion succeeded; had
+    // promotion failed, the signer/pins would still be present so the
+    // restore could be re-run to completion.
+    await clearBackupTrustAnchors(env.DB);
     await deleteStagedBlobs(env, stagedBlobs);
     stagedBlobs = [];
+    if (pendingPromotion) await deleteStagedBlobs(env, pendingPromotion.stagedBlobs);
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
 
     // Orphan cleanup deletes blobs, so it only runs while the quiesce
@@ -1350,6 +1648,7 @@ export async function importRemoteBackupArchiveBytes(
           attachments: finalSkippedItems.length,
           items: finalSkippedItems,
         },
+        ...(restored.warnings.length ? { warnings: restored.warnings } : {}),
       },
     };
   } catch (error) {
@@ -1369,6 +1668,9 @@ export async function importRemoteBackupArchiveBytes(
       await deleteStagedBlobs(env, stagedBlobs);
       throw error;
     }
+    // Swap committed, promotion did not: keep staged blobs + record them
+    // for retrieval; trust anchors remain so a re-run can verify and finish.
+    await writePendingPromotion(env.DB, quiesce, stagedBlobs);
     throw new Error(
       `Restore database was swapped in but attachment promotion failed; staged blobs kept under ${quiesce.stagingPrefix} — re-run the restore to finish: ${error instanceof Error ? error.message : String(error)}`
     );

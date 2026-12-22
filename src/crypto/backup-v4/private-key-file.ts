@@ -226,8 +226,14 @@ export async function decryptRecoveryPrivateKeys(
     kek.fill(0);
   }
 
+  // The decrypted bundle is a second full copy of both private keys:
+  // zero it on every path. unbundlePrivateKeys slices the component
+  // keys out, so the returned keys survive the bundle wipe; on failure
+  // the slices are wiped too, leaving no key material behind.
+  let mlkemPrivateKey: Uint8Array | undefined;
+  let ecdhPrivateKey: Uint8Array | undefined;
   try {
-    const { mlkemPrivateKey, ecdhPrivateKey } = unbundlePrivateKeys(plaintext);
+    ({ mlkemPrivateKey, ecdhPrivateKey } = unbundlePrivateKeys(plaintext));
     const publicKey = await getPublicKey('ML-KEM-1024', mlkemPrivateKey);
     const ecdhPublicKey = await deriveEcdhPublicKey(ecdhPrivateKey);
     const headerEcdhPublicKey = header.ecdhPublicKey ? base64urlDecode(header.ecdhPublicKey) : new Uint8Array(0);
@@ -239,8 +245,11 @@ export async function decryptRecoveryPrivateKeys(
     if (computedKeyId !== header.keyId) throw new Error('Recovery file key ID mismatch');
     return { mlkemPrivateKey, ecdhPrivateKey, publicKey, ecdhPublicKey, keyId: computedKeyId };
   } catch (error) {
-    plaintext.fill(0);
+    mlkemPrivateKey?.fill(0);
+    ecdhPrivateKey?.fill(0);
     throw error;
+  } finally {
+    plaintext.fill(0);
   }
 }
 

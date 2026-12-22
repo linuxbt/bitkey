@@ -292,13 +292,23 @@ test('attachment export embeds blobs before signing so the signature matches the
 });
 test('bulk IDs enforce raw count, type and length before storage work in every cipher/folder route', async () => {
   const invalid = [null, { ids: [17] }, { ids: [''] }, { ids: ['x'.repeat(129)] }, { ids: Array(5001).fill('duplicate') }];
-  const routes = [handlers.handleBulkMoveCiphers, handlers.handleBulkDeleteCiphers, handlers.handleBulkRestoreCiphers,
-    handlers.handleBulkPermanentDeleteCiphers, handlers.handleBulkArchiveCiphers, handlers.handleBulkUnarchiveCiphers, handleBulkDeleteFolders];
+  const routes = [handlers.handleBulkRestoreCiphers, handlers.handleBulkUnarchiveCiphers];
   let storageTouched = false;
   const env = { DB: { prepare() { storageTouched = true; throw new Error('Invalid input reached storage'); } } } as unknown as Env;
   for (const route of routes) {
     for (const body of invalid) {
       const response = await route(new Request('https://vault.example.test/api/ciphers/bulk', { method: 'POST', body: JSON.stringify(body) }), env, 'owner');
+      assert.equal(response.status, 400, route.name);
+    }
+  }
+  // Bulk permanent delete, bulk folder delete, and the volume-budgeted
+  // bulk move/archive/soft-delete accept up to 20000 ids (one proof, no
+  // chunking); beyond that they are rejected before storage like the rest.
+  for (const route of [handlers.handleBulkPermanentDeleteCiphers, handleBulkDeleteFolders,
+    handlers.handleBulkMoveCiphers, handlers.handleBulkDeleteCiphers, handlers.handleBulkArchiveCiphers]) {
+    for (const body of [...invalid.slice(0, -1), { ids: Array(20001).fill('duplicate') }]) {
+      const response = await route(
+        new Request('https://vault.example.test/api/ciphers/bulk', { method: 'POST', body: JSON.stringify(body) }), env, 'owner');
       assert.equal(response.status, 400, route.name);
     }
   }
@@ -309,8 +319,7 @@ test('bulk IDs enforce raw count, type and length before storage work in every c
 
 test('Web bulk APIs already split large vault operations into bounded requests without losing IDs', async () => {
   const ids = Array.from({ length: 5001 }, (_, index) => `id-${index}`);
-  const operations = [web.bulkDeleteCiphers, web.bulkArchiveCiphers, web.bulkRestoreCiphers, web.bulkUnarchiveCiphers, web.bulkPermanentDeleteCiphers,
-    (fetcher: any, values: string[]) => web.bulkMoveCiphers(fetcher, values, null), web.bulkDeleteFolders];
+  const operations = [web.bulkRestoreCiphers, web.bulkUnarchiveCiphers];
   for (const operation of operations) {
     const received: string[] = [];
     await operation(async (_input: any, init: any) => {
@@ -319,6 +328,26 @@ test('Web bulk APIs already split large vault operations into bounded requests w
       received.push(...body.ids);
       return new Response(null, { status: 204 });
     }, ids);
+    assert.deepEqual(received, ids);
+  }
+  // Permanent delete, folder delete, and the volume-budgeted bulk
+  // move/archive/soft-delete are the exceptions: one proof covers the
+  // batch and step-up codes are single-use, so each sends a single
+  // request (the server accepts up to 20000 ids there) carrying the
+  // proof when the budget gate demands it.
+  for (const operation of [web.bulkPermanentDeleteCiphers, web.bulkDeleteFolders,
+    web.bulkDeleteCiphers, web.bulkArchiveCiphers,
+    (fetcher: any, values: string[], proof: any) => web.bulkMoveCiphers(fetcher, values, null, proof)]) {
+    const received: string[] = [];
+    let requests = 0;
+    await operation(async (_input: any, init: any) => {
+      requests += 1;
+      const body = JSON.parse(init.body);
+      assert.equal(body.masterPasswordHash, 'proof-hash');
+      received.push(...body.ids);
+      return new Response(null, { status: 204 });
+    }, ids, { masterPasswordHash: 'proof-hash' });
+    assert.equal(requests, 1);
     assert.deepEqual(received, ids);
   }
 });

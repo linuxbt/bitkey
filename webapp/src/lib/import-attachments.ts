@@ -60,6 +60,51 @@ export function resolveImportAttachmentTarget(
   return { targetCipherId: null, reason: 'not-found' };
 }
 
+// Remap attachments after within-file duplicate skipping. An
+// attachment aimed at a skipped duplicate must land on the kept copy:
+// by index when it carries one, by source id when it does not (ZIP
+// bundles carry only the id). Both coordinates are rewritten to the
+// kept copy — rewriting only the index left the duplicate's id in
+// place, resolveImportAttachmentTarget then reported an index/id
+// mismatch, and every retry failed the same way forever; id-only
+// attachments were never remapped at all and reported not-found.
+// Attachments whose index and id already disagree in the source, or
+// whose id matches several distinct kept ciphers, are left untouched
+// so they fail loudly in the summary instead of mounting on a guess.
+export function remapImportAttachmentsAfterDedupe<T extends ImportAttachmentFileLike>(
+  attachments: T[],
+  originalCiphers: Array<Record<string, unknown>>,
+  indexMap: Map<number, number>,
+  keptCiphers: Array<Record<string, unknown>>
+): T[] {
+  const cipherId = (cipher: Record<string, unknown> | undefined): string | null =>
+    String(cipher?.id || '').trim() || null;
+  const keptIndexesBySourceId = new Map<string, Set<number>>();
+  originalCiphers.forEach((cipher, index) => {
+    const id = cipherId(cipher);
+    const kept = indexMap.get(index);
+    if (!id || kept === undefined) return;
+    if (!keptIndexesBySourceId.has(id)) keptIndexesBySourceId.set(id, new Set());
+    keptIndexesBySourceId.get(id)!.add(kept);
+  });
+  return attachments.map((attachment) => {
+    const sourceId = String(attachment.sourceCipherId || '').trim() || null;
+    const rawIndex = attachment.sourceCipherIndex;
+    if (typeof rawIndex === 'number' && Number.isInteger(rawIndex) && rawIndex >= 0) {
+      const kept = indexMap.get(rawIndex);
+      if (kept === undefined) return attachment;
+      const originalId = cipherId(originalCiphers[rawIndex]);
+      if (sourceId && originalId && sourceId !== originalId) return attachment;
+      return { ...attachment, sourceCipherIndex: kept, sourceCipherId: cipherId(keptCiphers[kept]) };
+    }
+    if (!sourceId) return attachment;
+    const candidates = keptIndexesBySourceId.get(sourceId);
+    if (!candidates || candidates.size !== 1) return attachment;
+    const kept = [...candidates][0];
+    return { ...attachment, sourceCipherIndex: kept, sourceCipherId: cipherId(keptCiphers[kept]) };
+  });
+}
+
 export interface ExistingAttachmentRef {
   id: string;
   fileName: string;

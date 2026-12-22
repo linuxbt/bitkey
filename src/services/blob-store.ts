@@ -31,8 +31,30 @@ function hasKvStorage(env: Env): env is Env & { ATTACHMENTS_KV: KVNamespace } {
   return !!env.ATTACHMENTS_KV;
 }
 
+export function hasDualBlobStorage(env: Env): boolean {
+  return hasR2Storage(env) && hasKvStorage(env);
+}
+
+let dualStorageWarned = false;
+
+// Both bindings present usually means a KV->R2 migration in progress (or a
+// leftover binding). Never switch silently: writes go to R2, reads fall
+// back to KV so pre-migration objects stay visible, deletes cover both,
+// and the operator is told once per isolate to finish the migration and
+// drop the unused binding.
+function warnDualBlobStorageOnce(env: Env): void {
+  if (!hasDualBlobStorage(env) || dualStorageWarned) return;
+  dualStorageWarned = true;
+  console.warn(
+    'Both ATTACHMENTS (R2) and ATTACHMENTS_KV are bound: new blobs are written to R2, ' +
+    'reads fall back to KV for pre-migration objects, and deletes cover both. ' +
+    'Migrate remaining KV objects to R2, then remove the ATTACHMENTS_KV binding.'
+  );
+}
+
 export function getBlobStorageKind(env: Env): 'r2' | 'kv' | null {
-  // Keep R2 as preferred backend when both are bound.
+  // Keep R2 as preferred backend when both are bound (see dual-binding
+  // read-fallback/delete-both behavior below).
   if (hasR2Storage(env)) return 'r2';
   if (hasKvStorage(env)) return 'kv';
   return null;
@@ -65,6 +87,7 @@ export async function putBlobObject(
     throw new Error('KV object too large');
   }
   if (!hasR2Storage(env) && !hasKvStorage(env)) throw new Error('Attachment storage is not configured');
+  warnDualBlobStorageOnce(env);
 
   let copying: Promise<void> | undefined;
   let bounded: ReadableStream | undefined;
@@ -131,14 +154,19 @@ async function writeBlobObject(
 }
 
 export async function getBlobObject(env: Env, key: string): Promise<BlobObject | null> {
+  warnDualBlobStorageOnce(env);
   if (hasR2Storage(env)) {
     const object = await env.ATTACHMENTS.get(key);
-    if (!object) return null;
-    return {
-      body: object.body,
-      size: Number(object.size) || 0,
-      contentType: object.httpMetadata?.contentType || DEFAULT_CONTENT_TYPE,
-    };
+    if (object) {
+      return {
+        body: object.body,
+        size: Number(object.size) || 0,
+        contentType: object.httpMetadata?.contentType || DEFAULT_CONTENT_TYPE,
+      };
+    }
+    // Dual-bound (migration): an R2 miss may be a pre-migration KV object.
+    // Fall through instead of reporting it gone.
+    if (!hasKvStorage(env)) return null;
   }
 
   if (hasKvStorage(env)) {
@@ -160,12 +188,64 @@ export async function getBlobObject(env: Env, key: string): Promise<BlobObject |
 }
 
 export async function deleteBlobObject(env: Env, key: string): Promise<void> {
+  warnDualBlobStorageOnce(env);
+  // Delete from every bound backend: with both bound, removing only the
+  // preferred (R2) copy would leave the KV copy readable via the read
+  // fallback above, resurrecting a deleted attachment.
+  const deletions: Promise<void>[] = [];
+  if (hasR2Storage(env)) deletions.push(env.ATTACHMENTS.delete(key));
+  if (hasKvStorage(env)) deletions.push(env.ATTACHMENTS_KV.delete(key));
+  const results = await Promise.allSettled(deletions);
+  const failed = results.find((result) => result.status === 'rejected');
+  if (failed && failed.status === 'rejected') throw failed.reason;
+}
+
+export interface BlobKeyPage {
+  keys: Array<{ key: string; uploadedAtMs: number | null }>;
+  /** Opaque continuation cursor; null when the listing is complete. */
+  cursor: string | null;
+  backend: 'r2' | 'kv';
+}
+
+/**
+ * List one bounded page of blob keys from the primary backend (R2 when
+ * bound, else KV) for orphan reconciliation. With both bound, only R2
+ * is listed: KV copies are migration leftovers whose deletion is the
+ * operator's migration step, and read fallback keeps them visible.
+ * Returns null when no backend is bound or listing is unavailable.
+ */
+export async function listBlobKeys(
+  env: Env,
+  options: { limit: number; cursor?: string | null }
+): Promise<BlobKeyPage | null> {
+  const limit = Math.max(1, Math.min(1000, Math.floor(options.limit) || 1));
   if (hasR2Storage(env)) {
-    await env.ATTACHMENTS.delete(key);
-    return;
+    if (typeof env.ATTACHMENTS.list !== 'function') return null;
+    const page = await env.ATTACHMENTS.list({
+      limit,
+      ...(options.cursor ? { cursor: options.cursor } : {}),
+    });
+    return {
+      keys: page.objects.map((object) => ({
+        key: object.key,
+        uploadedAtMs: object.uploaded ? new Date(object.uploaded).getTime() : null,
+      })),
+      cursor: page.truncated ? (page.cursor ?? null) : null,
+      backend: 'r2',
+    };
   }
   if (hasKvStorage(env)) {
-    await env.ATTACHMENTS_KV.delete(key);
-    return;
+    if (typeof env.ATTACHMENTS_KV.list !== 'function') return null;
+    const page = await env.ATTACHMENTS_KV.list({
+      limit,
+      ...(options.cursor ? { cursor: options.cursor } : {}),
+    });
+    return {
+      // KV list carries no upload time; callers must not age-gate on it.
+      keys: page.keys.map((entry) => ({ key: entry.name, uploadedAtMs: null })),
+      cursor: page.list_complete ? null : (page.cursor ?? null),
+      backend: 'kv',
+    };
   }
+  return null;
 }

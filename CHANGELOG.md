@@ -19,6 +19,17 @@ All notable changes to Bitkey are recorded here. Version history before
 - Security audit fixes across authentication, session handling, backup
   import/export, sync, Sends, attachments and the web vault, each with
   regression tests in `scripts/`.
+- A known dummy/placeholder value in any of `JWT_SECRET`,
+  `ACCOUNT_ENCRYPTION_KEY`, `BACKUP_SETTINGS_ENCRYPTION_KEY` or
+  `ADMIN_SETUP_KEY` fails closed site-wide (`500`) and skips all cron
+  work, including scheduled backups; replace placeholders with real
+  random values (or delete/not set the variable).
+- Deleting a YubiKey disables only that YubiKey. Bulk
+  move/archive/soft-delete affecting more than 20 items/hour and
+  text-Send overwrite/deletion-deferral beyond 20/hour require step-up
+  (official clients are refused past the limit; use the Web Vault).
+- Missing i18n keys fall back to English instead of rendering blank or
+  the raw key.
 
 ### CI and supply chain
 
@@ -50,6 +61,16 @@ All notable changes to Bitkey are recorded here. Version history before
   `wrangler.my.toml` (`npm run deploy:local` / `dev:local`), not forced
   into the tracked Wrangler templates. A `.dev.vars.example` template
   documents local development secrets.
+- Every deploy (`deploy`/`deploy:kv`/`deploy:local`) and the Workers
+  Builds build command (`npm run build:ci`, replacing `npm run build`)
+  run `npm ci`, supply-chain validation, both TypeScript checks and the
+  full test suite as gates; any failure aborts before deploying.
+- The global-domain sync uploads its generated files as an artifact
+  before the gate checks run, and meta `resolvedSha` is mandatory and
+  pins the exact upstream commit.
+- `deploy:local`/`dev:local` check `wrangler.my.toml` for structural
+  drift against the template (R2 binding, `workers_dev`, …) and abort
+  on drift or a missing file; mirror structural changes in both.
 
 ### Deployment
 
@@ -62,3 +83,18 @@ All notable changes to Bitkey are recorded here. Version history before
   the permanent runtime secrets. Back up D1, file storage and
   configuration before upgrading, and verify a restore before relying on
   the new backup format.
+- KV→R2 migration: dual binding writes to R2, reads fall back to KV and
+  deletes remove both. Keep the KV binding until objects are copied to
+  R2 under identical keys and verified; removing it first orphans old
+  attachments. The guides document the full order.
+- Remote backups extracting past 64 MiB store attachment bytes as
+  external blobs on the destination; the archive alone is not
+  self-contained, restores must come from that destination, and the V4
+  recovery CLI does not merge external blobs. Local exports over the
+  limit fail with an error. Long-running writes landing inside a
+  restore window return `503` for retry. Session/audit/trusted tables
+  have hard caps and orphaned attachment blobs are swept by cron.
+- Imports chunk by bytes; NodeWarden JSON import is capped at 256 MiB
+  (use ZIP beyond that); attachments of skipped exact duplicates attach
+  to the kept copy; overlong folder names warn at preflight; ~8 KB
+  notes no longer false-positive the size limit.

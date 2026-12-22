@@ -31,6 +31,10 @@ import { readNullableFullUpdateField } from './cipher-full-update';
 import { parseBulkIds } from '../utils/bulk-ids';
 import { parseSealedCipherBlob } from '../../shared/cipher-blob';
 import { LIMITS } from '../config/limits';
+import { isRestoreQuiesceActive } from '../services/backup-import';
+import { readOptionalJsonBody, verifySensitiveOperationProof } from '../services/sensitive-operation';
+import { attachRotatedRecoveryCode, type TwoFactorStepUpResult } from '../services/two-factor-step-up';
+import { RateLimitService } from '../services/ratelimit';
 
 // CONTRACT:
 // Cipher JSON is the highest-risk Bitwarden compatibility surface. Preserve
@@ -356,6 +360,9 @@ const PASSPORT_ENCRYPTED_KEYS = [
 function normalizeCipherForStorage(cipher: Cipher): Cipher {
   cipher.login = normalizeCipherLoginForStorage(cipher.login);
   delete cipher.Login;
+  // reprompt is a scalar column; a PascalCase alias must not ride the
+  // opaque passthrough beside it and disagree with the stored value.
+  delete (cipher as any).Reprompt;
   // Fold PascalCase typed-object aliases into camelCase and normalize
   // inner keys, so plaintext cannot hide under Card/Identity/etc. in the
   // opaque passthrough and bypass EncString validation/storage shape.
@@ -500,14 +507,15 @@ function normalizeCipherLoginUrisForCompatibility(
 }
 
 export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): string | null {
-  if (cipher.name != null && !optionalEncStringWithin(cipher.name, 1000)) return 'Cipher name must be an encrypted string up to 1000 characters.';
-  if (cipher.notes != null && !optionalEncStringWithin(cipher.notes, 10000)) return 'Cipher notes must be an encrypted string up to 10000 characters.';
+  if (cipher.name != null && !optionalEncStringWithin(cipher.name, LIMITS.request.cipherNameMaxEncLength)) return `Cipher name must be an encrypted string up to ${LIMITS.request.cipherNameMaxEncLength} characters.`;
+  if (cipher.notes != null && !optionalEncStringWithin(cipher.notes, LIMITS.request.cipherNotesMaxEncLength)) return `Cipher notes must be an encrypted string up to ${LIMITS.request.cipherNotesMaxEncLength} characters.`;
+  if (cipher.key != null && cipher.key !== '' && !optionalEncStringWithin(cipher.key, LIMITS.request.cipherKeyMaxLength)) return `Cipher key must be an encrypted string up to ${LIMITS.request.cipherKeyMaxLength} characters.`;
 
   const login = cipher.login as any;
   if (login && typeof login === 'object') {
-    if (login.username != null && !optionalEncStringWithin(login.username, 1000)) return 'Login username must be an encrypted string up to 1000 characters.';
-    if (login.password != null && !optionalEncStringWithin(login.password, 5000)) return 'Login password must be an encrypted string up to 5000 characters.';
-    if (login.totp != null && !optionalEncStringWithin(login.totp, 1000)) return 'Login TOTP must be an encrypted string up to 1000 characters.';
+    if (login.username != null && !optionalEncStringWithin(login.username, LIMITS.request.loginUsernameMaxEncLength)) return `Login username must be an encrypted string up to ${LIMITS.request.loginUsernameMaxEncLength} characters.`;
+    if (login.password != null && !optionalEncStringWithin(login.password, LIMITS.request.loginPasswordMaxEncLength)) return `Login password must be an encrypted string up to ${LIMITS.request.loginPasswordMaxEncLength} characters.`;
+    if (login.totp != null && !optionalEncStringWithin(login.totp, LIMITS.request.loginTotpMaxEncLength)) return `Login TOTP must be an encrypted string up to ${LIMITS.request.loginTotpMaxEncLength} characters.`;
     if (login.uri != null && !optionalEncStringWithin(login.uri, 10000)) return 'Login URI must be an encrypted string up to 10000 characters.';
 
     if (Array.isArray(login.uris)) {
@@ -579,8 +587,8 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
     if ((cipher as any).fields.length > LIMITS.request.cipherMaxFields) return `Cipher fields exceed the maximum of ${LIMITS.request.cipherMaxFields} entries.`;
     for (const field of (cipher as any).fields) {
       if (!field || typeof field !== 'object') continue;
-      if (field.name != null && !optionalEncStringWithin(field.name, 1000)) return 'Cipher field name must be an encrypted string up to 1000 characters.';
-      if (field.value != null && !optionalEncStringWithin(field.value, 10000)) return 'Cipher field value must be an encrypted string up to 10000 characters.';
+      if (field.name != null && !optionalEncStringWithin(field.name, LIMITS.request.cipherFieldNameMaxEncLength)) return `Cipher field name must be an encrypted string up to ${LIMITS.request.cipherFieldNameMaxEncLength} characters.`;
+      if (field.value != null && !optionalEncStringWithin(field.value, LIMITS.request.cipherFieldValueMaxEncLength)) return `Cipher field value must be an encrypted string up to ${LIMITS.request.cipherFieldValueMaxEncLength} characters.`;
     }
   }
 
@@ -783,16 +791,159 @@ function readIncomingAttachmentMetadata(source: any): IncomingAttachmentMetadata
 // (fileName) or stored as a nulled key. Official clients round-trip the
 // EncStrings from sync, so this only fires on hand-crafted payloads.
 function validateIncomingAttachmentMetadata(cipherData: any): string | null {
-  for (const item of readIncomingAttachmentMetadata(cipherData)) {
+  const items = readIncomingAttachmentMetadata(cipherData);
+  if (items.length > LIMITS.request.cipherMaxAttachments) {
+    return `Attachment metadata exceeds the maximum of ${LIMITS.request.cipherMaxAttachments} entries.`;
+  }
+  for (const item of items) {
+    if (item.id.length > 128) return 'Attachment id is too long.';
     if (item.hasFileName && item.fileName != null && item.fileName !== ''
-      && !isValidEncString(item.fileName)) {
-      return 'Attachment fileName must be an encrypted string.';
+      && !optionalEncStringWithin(item.fileName, LIMITS.request.attachmentFileNameMaxLength)) {
+      return `Attachment fileName must be an encrypted string up to ${LIMITS.request.attachmentFileNameMaxLength} characters.`;
     }
-    if (item.hasKey && item.key != null && item.key !== '' && !isValidEncString(item.key)) {
-      return 'Attachment key must be an encrypted string.';
+    if (item.hasKey && item.key != null && item.key !== ''
+      && !optionalEncStringWithin(item.key, LIMITS.request.attachmentKeyMaxLength)) {
+      return `Attachment key must be an encrypted string up to ${LIMITS.request.attachmentKeyMaxLength} characters.`;
     }
   }
   return null;
+}
+
+const ATTACHMENT_METADATA_WORDING = {
+  action: 'Changing an attachment file name or key',
+  webVaultHint: 'repair attachment metadata',
+};
+
+// Removing master-password reprompt (reprompt 1 -> anything else) and
+// rewriting the per-item key are protection-class: a stolen session
+// must not strip the reprompt gate the owner set, or re-key an item so
+// its stored fields no longer decrypt under the recorded key. Turning
+// reprompt on, echoing the stored reprompt/key, or omitting either
+// field stays session-only, as does creating a new item. One proof
+// covers every sensitive part of a single update (including an
+// embedded attachment fileName/key rewrite); the refusal names each.
+function cipherUpdateProofWording(
+  repromptRemoved: boolean,
+  keyRewritten: boolean,
+  attachmentMetadataChanged: boolean,
+  bulkOverwrite = false
+): { action: string; webVaultHint: string } {
+  if (!repromptRemoved && !keyRewritten && !bulkOverwrite && attachmentMetadataChanged) {
+    return ATTACHMENT_METADATA_WORDING;
+  }
+  const actions: string[] = [];
+  const hints: string[] = [];
+  if (bulkOverwrite) {
+    actions.push('bulk-overwriting vault items');
+    hints.push('bulk-overwrite vault items');
+  }
+  if (repromptRemoved) {
+    actions.push('removing master password reprompt from an item');
+    hints.push('remove master password reprompt from an item');
+  }
+  if (keyRewritten) {
+    actions.push("rewriting an item's key");
+    hints.push("rewrite an item's key");
+  }
+  if (attachmentMetadataChanged) {
+    actions.push('changing an attachment file name or key');
+    hints.push('repair attachment metadata');
+  }
+  const join = (parts: string[]) => parts.length <= 1
+    ? parts.join('')
+    : `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`;
+  const action = join(actions);
+  return {
+    action: action.charAt(0).toUpperCase() + action.slice(1),
+    webVaultHint: join(hints),
+  };
+}
+
+// A stolen session must not be able to irreversibly overwrite the whole
+// vault item by item: cipher content has no server-side version history,
+// so each content-changing full update is counted per account and, past
+// an abnormal-volume allowance, further overwrites take the same
+// master-password + step-up proof as permanent deletion. Ordinary
+// single-item edits and byte-identical re-sync echoes stay session-only
+// (official-client login/sync/autofill unaffected); a successful proof
+// resets the allowance so an owner doing a genuine bulk rewrite proves
+// once per allowance block instead of once per item. Fixed-window
+// buckets mean a boundary burst can reach twice the allowance; that is
+// accepted over a version-snapshot store, which would double stored
+// ciphertext and leak through sync passthrough.
+const CIPHER_OVERWRITE_FREE_PER_HOUR = 20;
+const CIPHER_OVERWRITE_WINDOW_SECONDS = 3600;
+const CIPHER_CONTENT_FIELDS = [
+  'type', 'name', 'notes', 'folderId', 'favorite', 'reprompt', 'key', 'data',
+  'login', 'card', 'identity', 'secureNote', 'sshKey', 'bankAccount',
+  'driversLicense', 'passport', 'fields', 'passwordHistory',
+] as const;
+
+function stableContentStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (Array.isArray(value)) return `[${value.map(stableContentStringify).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entry]) => entry !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${stableContentStringify(entry)}`).join(',')}}`;
+}
+
+function cipherContentChanged(existing: Cipher, next: Cipher): boolean {
+  return CIPHER_CONTENT_FIELDS.some((field) =>
+    stableContentStringify((existing as any)[field] ?? null)
+      !== stableContentStringify((next as any)[field] ?? null));
+}
+
+// Sensitive-operation proof fields must never ride the opaque cipher
+// passthrough into storage or back out in a response.
+const SENSITIVE_PROOF_FIELDS = [
+  'masterPasswordHash', 'MasterPasswordHash',
+  'currentTotpToken', 'CurrentTotpToken',
+  'totpToken', 'TotpToken',
+  'recoveryCode', 'RecoveryCode',
+] as const;
+
+function stripSensitiveProofFields(cipher: Cipher): void {
+  for (const field of SENSITIVE_PROOF_FIELDS) {
+    delete (cipher as any)[field];
+  }
+}
+
+// Mirror syncIncomingAttachmentMetadata's change detection without
+// writing: an embedded fileName/key that differs from the stored
+// attachment row is a destructive-class rewrite (the blob would no
+// longer decrypt under its recorded metadata) and takes
+// master-password + step-up proof, exactly like the dedicated
+// attachment metadata endpoint. Echoing the stored values, naming an
+// attachment this cipher does not have (sync skips it), or omitting
+// attachment metadata stays session-only, so ordinary official-client
+// edits that round-trip sync data are unaffected.
+async function attachmentMetadataChangePending(
+  storage: StorageService,
+  cipherId: string,
+  cipherData: any
+): Promise<boolean> {
+  const incoming = readIncomingAttachmentMetadata(cipherData);
+  if (!incoming.length) return false;
+
+  const currentById = new Map((await storage.getAttachmentsByCipher(cipherId)).map((attachment) => [attachment.id, attachment]));
+  for (const item of incoming) {
+    const attachment = currentById.get(item.id);
+    if (!attachment) continue;
+    if (item.hasFileName) {
+      const fileName = String(item.fileName || '').trim();
+      if (isValidEncString(fileName) && fileName !== String(attachment.fileName || '').trim()) {
+        return true;
+      }
+    }
+    if (item.hasKey) {
+      const key = optionalEncString(item.key);
+      if (key !== (String(attachment.key || '').trim() || null)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 async function syncIncomingAttachmentMetadata(
@@ -1097,6 +1248,7 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
   const createDriversLicense = readCipherProp<CipherDriversLicense | null>(cipherData, ['driversLicense', 'DriversLicense']);
   const createPassport = readCipherProp<CipherPassport | null>(cipherData, ['passport', 'Passport']);
   const createPasswordHistory = readCipherProp<PasswordHistory[] | null>(cipherData, ['passwordHistory', 'PasswordHistory']);
+  const createReprompt = readCipherProp(cipherData, ['reprompt', 'Reprompt']);
 
   if (createKey.present && !shouldAcceptCipherKey(createKey.value)) {
     return errorResponse('Cipher key encryption is not supported by this server. Resync the client and try again.', 400);
@@ -1112,7 +1264,7 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
     userId: userId,
     type: Number(cipherData.type) || 1,
     favorite: !!cipherData.favorite,
-    reprompt: cipherData.reprompt || 0,
+    reprompt: Number(createReprompt.value) === 1 ? 1 : 0,
     createdAt: now,
     updatedAt: now,
     archivedAt: readCipherArchivedAt(cipherData, null),
@@ -1131,6 +1283,7 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
   cipher.passwordHistory = createPasswordHistory.present ? (createPasswordHistory.value ?? null) : (cipher.passwordHistory ?? null);
   const createFields = getAliasedProp(cipherData, ['fields', 'Fields']);
   cipher.fields = createFields.present ? (createFields.value ?? null) : (cipher.fields ?? null);
+  stripSensitiveProofFields(cipher);
   normalizeCipherForStorage(cipher);
   const compatibilityError = validateCipherEncryptedFieldsForCompatibility(cipher);
   if (compatibilityError) return errorResponse(compatibilityError, 400);
@@ -1175,6 +1328,7 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   // Android client sends PascalCase "Cipher" for organization ciphers
   const cipherData = body.Cipher || body.cipher || body;
   const incomingKey = readCipherProp<string | null>(cipherData, ['key', 'Key']);
+  const incomingReprompt = readCipherProp(cipherData, ['reprompt', 'Reprompt']);
   const incomingLogin = readCipherProp<CipherLogin | null>(cipherData, ['login', 'Login']);
   const incomingCard = readCipherProp<CipherCard | null>(cipherData, ['card', 'Card']);
   const incomingIdentity = readCipherProp<CipherIdentity | null>(cipherData, ['identity', 'Identity']);
@@ -1237,7 +1391,7 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
     userId: existingCipher.userId,
     type: nextType,
     favorite: cipherData.favorite ?? existingCipher.favorite,
-    reprompt: cipherData.reprompt ?? existingCipher.reprompt,
+    reprompt: incomingReprompt.value ?? existingCipher.reprompt,
     createdAt: existingCipher.createdAt,
     updatedAt: preserveRevisionDate ? existingCipher.updatedAt : new Date(Math.max(Date.now(), Date.parse(existingCipher.updatedAt) + 1)).toISOString(),
     archivedAt: readCipherArchivedAt(cipherData, existingCipher.archivedAt ?? null),
@@ -1270,6 +1424,7 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   if (cipherData.name != null && cipherData.data == null && parseSealedCipherBlob(existingCipher.data, existingCipher.key)) {
     cipher.data = null;
   }
+  stripSensitiveProofFields(cipher);
   normalizeCipherForStorage(cipher);
   const compatibilityError = validateCipherEncryptedFieldsForCompatibility(cipher);
   if (compatibilityError) return errorResponse(compatibilityError, 400);
@@ -1282,8 +1437,71 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
     if (!folderOk) return errorResponse('Folder not found', 404);
   }
 
+  // Embedded attachment fileName/key rewrites take the same proof as
+  // the dedicated metadata endpoint; removing reprompt (stored 1 ->
+  // anything else, either alias) and rewriting the per-item key
+  // (including first setting one where none was stored) take it too.
+  // Without proof the whole update is refused before anything is
+  // written. Every other validation above runs first so an invalid
+  // update never burns a one-time code. Proof may ride the flat body
+  // or beside a nested Cipher object.
+  const repromptRemoved = Number(existingCipher.reprompt) === 1
+    && incomingReprompt.present
+    && incomingReprompt.value !== null
+    && incomingReprompt.value !== undefined
+    && Number(incomingReprompt.value) !== 1;
+  const keyRewritten = incomingKey.present
+    && normalizeCipherKeyForStorage(incomingKey.value)
+      !== normalizeCipherKeyForStorage(existingCipher.key);
+  const attachmentMetadataChanged = await attachmentMetadataChangePending(storage, cipher.id, cipherData);
+  // Abnormal-volume overwrite gate (see CIPHER_OVERWRITE_FREE_PER_HOUR):
+  // counted only when stored content actually moves, after every other
+  // validation so a refused update never burns allowance or a one-time
+  // code. A limiter-store failure falls open to the ordinary gates: the
+  // counter lives in the same D1 as the cipher write, so a store outage
+  // fails the write itself, and refusing every ordinary edit on a
+  // counter hiccup would break official clients for no security gain.
+  const overwriteBudgetKey = `${userId}:cipher-overwrite`;
+  let bulkOverwrite = false;
+  if (cipherContentChanged(existingCipher, cipher)) {
+    try {
+      const allowance = await new RateLimitService(env.DB).consumeBudgetWithWindow(
+        overwriteBudgetKey, CIPHER_OVERWRITE_FREE_PER_HOUR, CIPHER_OVERWRITE_WINDOW_SECONDS
+      );
+      bulkOverwrite = !allowance.allowed;
+    } catch {
+      bulkOverwrite = false;
+    }
+  }
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (repromptRemoved || keyRewritten || attachmentMetadataChanged || bulkOverwrite) {
+    const proofBody = {
+      ...(body && typeof body === 'object' ? body : {}),
+      ...(cipherData && typeof cipherData === 'object' ? cipherData : {}),
+    };
+    const denied = await verifySensitiveOperationProof(
+      env, storage, userId, proofBody,
+      cipherUpdateProofWording(repromptRemoved, keyRewritten, attachmentMetadataChanged, bulkOverwrite),
+      stepUpResult
+    );
+    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+    if (bulkOverwrite) {
+      // One proof covers the next allowance block of bulk overwrites.
+      try {
+        await new RateLimitService(env.DB).clearBudgetWithWindow(
+          overwriteBudgetKey, CIPHER_OVERWRITE_WINDOW_SECONDS
+        );
+      } catch {
+        // Allowance stays exhausted; the next overwrite proves again.
+      }
+    }
+  }
+
   if (!(await storage.updateCipherIfUnchanged(cipher, existingCipher.updatedAt))) {
-    return errorResponse('The client copy of this cipher is out of date. Resync the client and try again.', 400);
+    return attachRotatedRecoveryCode(
+      errorResponse('The client copy of this cipher is out of date. Resync the client and try again.', 400),
+      stepUpResult
+    );
   }
   // Rejected updates must not modify attachment metadata either.
   await syncIncomingAttachmentMetadata(storage, cipher.id, cipherData, userId);
@@ -1293,9 +1511,9 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   const attachments = await storage.getAttachmentsByCipher(cipher.id);
   const responseOptions = cipherResponseOptionsForRequest(request);
 
-  return jsonResponse(
+  return attachRotatedRecoveryCode(jsonResponse(
     cipherToResponse(cipher, attachments, responseOptions)
-  );
+  ), stepUpResult);
 }
 
 // DELETE /api/ciphers/:id
@@ -1410,7 +1628,15 @@ export async function handleDeleteCipherCompat(request: Request, env: Env, userI
   return handleDeleteCipher(request, env, userId, id);
 }
 
+const PERMANENT_DELETE_WORDING = {
+  action: 'Permanent deletion',
+  webVaultHint: 'permanently delete items from the trash',
+};
+
 // DELETE /api/ciphers/:id (permanent)
+// Irreversible destruction takes master-password + step-up proof; a
+// session alone (official clients included) is refused with guidance.
+// Soft delete and restore stay session-only.
 export async function handlePermanentDeleteCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cipher = await storage.getCipherForUser(id, userId);
@@ -1421,6 +1647,11 @@ export async function handlePermanentDeleteCipher(request: Request, env: Env, us
   if (!cipher.deletedAt) {
     return errorResponse('Cipher must be in the trash before permanent deletion', 400);
   }
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const denied = await verifySensitiveOperationProof(
+    env, storage, userId, await readOptionalJsonBody(request), PERMANENT_DELETE_WORDING, stepUpResult
+  );
+  if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
 
   const capturedByCipher = await captureAttachmentBlobsByCipher(storage, [id]);
   // Conditional delete: the trashed predicate (pinned to the exact
@@ -1432,7 +1663,7 @@ export async function handlePermanentDeleteCipher(request: Request, env: Env, us
     expectedDeletedAt: cipher.deletedAt,
   });
   if (!deleted) {
-    return errorResponse('Cipher is no longer in the trash', 409);
+    return attachRotatedRecoveryCode(errorResponse('Cipher is no longer in the trash', 409), stepUpResult);
   }
   await deleteCapturedAttachmentBlobs(env, storage, mergeCapturedAttachmentBlobs(capturedByCipher, [id]));
   const revisionDate = await storage.updateRevisionDate(userId);
@@ -1444,7 +1675,7 @@ export async function handlePermanentDeleteCipher(request: Request, env: Env, us
     folderId: cipher.folderId ?? null,
   });
 
-  return new Response(null, { status: 204 });
+  return attachRotatedRecoveryCode(new Response(null, { status: 204 }), stepUpResult);
 }
 
 // PUT /api/ciphers/:id/restore
@@ -1515,20 +1746,73 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
   );
 }
 
+// Bulk move/archive/soft-delete volume budget, same allowance and window
+// as the content-overwrite gate above (20 items/hour): a stolen session
+// must not be able to trash, archive away, or folder-scramble the whole
+// vault in one (or a few chunked) session-only requests. The three bulk
+// operations share one per-account budget counted in actually-affected
+// owned items (no-ops — already in the target folder, already archived,
+// already trashed, or not owned — neither burn allowance nor demand
+// proof), so splitting across operations or requests cannot multiply the
+// free volume. Past the allowance the whole batch takes the same
+// master-password + step-up proof as permanent deletion; one proof covers
+// the batch and resets the allowance. The id cap matches bulk permanent
+// delete (20000) so a genuine bulk operation never needs chunking across
+// single-use proof codes. Fixed-window boundary bursts can reach twice
+// the allowance, as with the overwrite gate. Single-item move/archive/
+// soft-delete stay session-only, as do bulk unarchive/restore (the undo
+// directions).
+const CIPHER_BULK_FREE_PER_HOUR = CIPHER_OVERWRITE_FREE_PER_HOUR;
+const CIPHER_BULK_WINDOW_SECONDS = CIPHER_OVERWRITE_WINDOW_SECONDS;
+const CIPHER_BULK_MAX_IDS = 20000;
+
+async function bulkCipherBudgetGate(
+  env: Env,
+  storage: StorageService,
+  userId: string,
+  body: Record<string, unknown>,
+  affectedCount: number,
+  wording: { action: string; webVaultHint: string },
+  stepUpResult: TwoFactorStepUpResult
+): Promise<Response | null> {
+  if (affectedCount <= 0) return null;
+  const budgetKey = `${userId}:cipher-bulk`;
+  let overBudget = false;
+  try {
+    const allowance = await new RateLimitService(env.DB).consumeStrictBudgetWithWindow(
+      budgetKey, CIPHER_BULK_FREE_PER_HOUR, CIPHER_BULK_WINDOW_SECONDS, affectedCount
+    );
+    overBudget = !allowance.allowed;
+  } catch {
+    // Limiter-store failure falls open, as with the overwrite gate: the
+    // counter lives in the same D1 as the cipher write itself.
+    overBudget = false;
+  }
+  if (!overBudget) return null;
+  const denied = await verifySensitiveOperationProof(env, storage, userId, body, wording, stepUpResult);
+  if (denied) return denied;
+  try {
+    await new RateLimitService(env.DB).clearBudgetWithWindow(budgetKey, CIPHER_BULK_WINDOW_SECONDS);
+  } catch {
+    // Allowance stays exhausted; the next bulk operation proves again.
+  }
+  return null;
+}
+
 // POST/PUT /api/ciphers/move - Bulk move to folder
 export async function handleBulkMoveCiphers(request: Request, env: Env, userId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
-  let body: { ids?: string[]; folderId?: string | null };
+  let body: { ids?: string[]; folderId?: string | null } & Record<string, unknown>;
   try {
     body = await request.json();
   } catch {
     return errorResponse('Invalid JSON', 400);
   }
 
-  const ids = parseBulkIds(body?.ids);
+  const ids = parseBulkIds(body?.ids, CIPHER_BULK_MAX_IDS);
   if (!ids) {
-    return errorResponse('ids must contain at most 5000 nonempty string IDs of up to 128 characters', 400);
+    return errorResponse('ids must contain at most 20000 nonempty string IDs of up to 128 characters', 400);
   }
 
   const folderId = normalizeOptionalId(body.folderId);
@@ -1537,12 +1821,26 @@ export async function handleBulkMoveCiphers(request: Request, env: Env, userId: 
     if (!folderOk) return errorResponse('Folder not found', 404);
   }
 
-  const revisionDate = await storage.bulkMoveCiphers(ids, folderId, userId);
-  if (revisionDate) {
-    notifyVaultSyncForRequest(request, env, userId, revisionDate);
+  const owned = await storage.getCiphersByIds(ids, userId);
+  const affectedIds = owned
+    .filter((cipher) => normalizeOptionalId(cipher.folderId) !== folderId)
+    .map((cipher) => cipher.id);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const denied = await bulkCipherBudgetGate(
+    env, storage, userId, body, affectedIds.length,
+    { action: 'Bulk-moving vault items', webVaultHint: 'bulk-move vault items' },
+    stepUpResult
+  );
+  if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+
+  if (affectedIds.length) {
+    const revisionDate = await storage.bulkMoveCiphers(affectedIds, folderId, userId);
+    if (revisionDate) {
+      notifyVaultSyncForRequest(request, env, userId, revisionDate);
+    }
   }
 
-  return new Response(null, { status: 204 });
+  return attachRotatedRecoveryCode(new Response(null, { status: 204 }), stepUpResult);
 }
 
 async function buildCipherListResponse(
@@ -1625,25 +1923,41 @@ export async function handleUnarchiveCipher(request: Request, env: Env, userId: 
 export async function handleBulkArchiveCiphers(request: Request, env: Env, userId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
-  let body: { ids?: unknown };
+  let body: { ids?: unknown } & Record<string, unknown>;
   try {
     body = await request.json();
   } catch {
     return errorResponse('Invalid JSON', 400);
   }
 
-  const ids = parseCipherIdList(body);
+  const ids = parseBulkIds(body?.ids, CIPHER_BULK_MAX_IDS);
   if (!ids) {
-    return errorResponse('ids must contain at most 5000 nonempty string IDs of up to 128 characters', 400);
+    return errorResponse('ids must contain at most 20000 nonempty string IDs of up to 128 characters', 400);
   }
 
-  const revisionDate = await storage.bulkArchiveCiphers(ids, userId);
-  if (revisionDate) {
-    notifyVaultSyncForRequest(request, env, userId, revisionDate);
-    notifyUserCiphersSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
+  const owned = await storage.getCiphersByIds(ids, userId);
+  const affectedIds = owned
+    .filter((cipher) => !cipher.deletedAt && !cipher.archivedAt)
+    .map((cipher) => cipher.id);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const denied = await bulkCipherBudgetGate(
+    env, storage, userId, body, affectedIds.length,
+    { action: 'Bulk-archiving vault items', webVaultHint: 'bulk-archive vault items' },
+    stepUpResult
+  );
+  if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+
+  if (affectedIds.length) {
+    const revisionDate = await storage.bulkArchiveCiphers(affectedIds, userId);
+    if (revisionDate) {
+      notifyVaultSyncForRequest(request, env, userId, revisionDate);
+      notifyUserCiphersSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
+    }
   }
 
-  return buildCipherListResponse(request, storage, userId, ids);
+  return attachRotatedRecoveryCode(
+    await buildCipherListResponse(request, storage, userId, ids), stepUpResult
+  );
 }
 
 // PUT/POST /api/ciphers/unarchive
@@ -1675,28 +1989,43 @@ export async function handleBulkUnarchiveCiphers(request: Request, env: Env, use
 export async function handleBulkDeleteCiphers(request: Request, env: Env, userId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
-  let body: { ids?: string[] };
+  let body: { ids?: string[] } & Record<string, unknown>;
   try {
     body = await request.json();
   } catch {
     return errorResponse('Invalid JSON', 400);
   }
 
-  const ids = parseBulkIds(body?.ids);
+  const ids = parseBulkIds(body?.ids, CIPHER_BULK_MAX_IDS);
   if (!ids) {
-    return errorResponse('ids must contain at most 5000 nonempty string IDs of up to 128 characters', 400);
+    return errorResponse('ids must contain at most 20000 nonempty string IDs of up to 128 characters', 400);
   }
 
-  const revisionDate = await storage.bulkSoftDeleteCiphers(ids, userId);
-  if (revisionDate) {
-    notifyVaultSyncForRequest(request, env, userId, revisionDate);
-    notifyUserCiphersSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
-    await writeCipherAudit(storage, request, userId, 'cipher.delete.soft.bulk', {
-      count: ids.length,
-    });
+  const owned = await storage.getCiphersByIds(ids, userId);
+  const affectedIds = owned
+    .filter((cipher) => !cipher.deletedAt)
+    .map((cipher) => cipher.id);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const denied = await bulkCipherBudgetGate(
+    env, storage, userId, body, affectedIds.length,
+    { action: 'Bulk-deleting vault items to the trash', webVaultHint: 'bulk-delete vault items to the trash' },
+    stepUpResult
+  );
+  if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+
+  if (affectedIds.length) {
+    const revisionDate = await storage.bulkSoftDeleteCiphers(affectedIds, userId);
+    if (revisionDate) {
+      notifyVaultSyncForRequest(request, env, userId, revisionDate);
+      notifyUserCiphersSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
+      await writeCipherAudit(storage, request, userId, 'cipher.delete.soft.bulk', {
+        count: affectedIds.length,
+        requestedCount: ids.length,
+      });
+    }
   }
 
-  return new Response(null, { status: 204 });
+  return attachRotatedRecoveryCode(new Response(null, { status: 204 }), stepUpResult);
 }
 
 // PUT /api/ciphers/restore (POST retained for older NodeWarden clients)
@@ -1735,9 +2064,11 @@ export async function handleBulkPermanentDeleteCiphers(request: Request, env: En
     return errorResponse('Invalid JSON', 400);
   }
 
-  const ids = parseBulkIds(body?.ids);
+  // Higher cap than the chunked bulk ops: one proof covers the batch
+  // and step-up codes are single-use, so this must not need chunking.
+  const ids = parseBulkIds(body?.ids, 20000);
   if (!ids) {
-    return errorResponse('ids must contain at most 5000 nonempty string IDs of up to 128 characters', 400);
+    return errorResponse('ids must contain at most 20000 nonempty string IDs of up to 128 characters', 400);
   }
 
   if (!ids.length) {
@@ -1747,8 +2078,15 @@ export async function handleBulkPermanentDeleteCiphers(request: Request, env: En
   const ownedCiphers = await storage.getCiphersByIds(ids, userId);
   const ownedIds = ownedCiphers.filter((cipher) => cipher.deletedAt).map((cipher) => cipher.id);
   if (!ownedIds.length) {
+    // Nothing trashed to destroy: a no-op never demands (or burns) proof.
     return new Response(null, { status: 204 });
   }
+  // One proof covers the whole batch (step-up codes are single-use).
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const denied = await verifySensitiveOperationProof(
+    env, storage, userId, body as Record<string, unknown>, PERMANENT_DELETE_WORDING, stepUpResult
+  );
+  if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
 
   const capturedByCipher = await captureAttachmentBlobsByCipher(storage, ownedIds);
   // Conditional delete re-checks the trash state inside the DELETE;
@@ -1765,13 +2103,17 @@ export async function handleBulkPermanentDeleteCiphers(request: Request, env: En
     });
   }
 
-  return new Response(null, { status: 204 });
+  return attachRotatedRecoveryCode(new Response(null, { status: 204 }), stepUpResult);
 }
 
 // Trash retention: soft-deleted ciphers older than 30 days are purged
 // permanently (rows first, then attachment blobs), bounded per sweep.
 export const TRASH_RETENTION_DAYS = 30;
 export async function purgeExpiredTrash(env: Env, now: Date = new Date()): Promise<number> {
+  // Never purge against a half-swapped database: rows deleted here would
+  // be resurrected (or their blobs orphaned) by the restore swap. The
+  // next scheduled sweep after the quiesce lifts drains the backlog.
+  if (await isRestoreQuiesceActive(env.DB)) return 0;
   const cutoff = new Date(now.getTime() - TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000).toISOString();
   const rows = await env.DB.prepare(
     'SELECT id, user_id FROM ciphers WHERE deleted_at IS NOT NULL AND deleted_at < ? ORDER BY deleted_at ASC LIMIT 200'

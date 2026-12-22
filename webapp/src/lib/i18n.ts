@@ -121,7 +121,10 @@ export async function initI18n(): Promise<void> {
 }
 
 export function t(key: string, params?: I18nParams): string {
-  const template = activeMessages[key] ?? key;
+  // English fallback: a key missing (or empty) in the active locale must
+  // render the English string, never the raw txt_* key. The raw key is
+  // only the last resort for a key that exists in no locale at all.
+  const template = activeMessages[key] || enMessages[key] || key;
   if (!params) return template;
   return template.replace(/\{(\w+)\}/g, (_, name: string) => String(params[name] ?? ''));
 }

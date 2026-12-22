@@ -9,10 +9,15 @@ import {
   type EncryptedJsonMode,
   derivePasswordProtectedKey,
   EXPORT_FORMATS,
+  NODEWARDEN_JSON_MAX_IMPORT_BYTES,
   type ExportFormatId,
   type ExportRequest,
 } from '@/lib/export-formats';
 import {
+  chunkImportPayload,
+  countImportDuplicates,
+  dedupeImportPayload,
+  findOversizedImportFields,
   parseImportPayloadBySource,
 } from '@/lib/import-formats';
 import { getFileAcceptBySource, IMPORT_SOURCES, type ImportSourceId } from '@/lib/import-format-sources';
@@ -22,7 +27,7 @@ import {
   normalizeBitwardenImport,
 } from '@/lib/import-formats-bitwarden';
 import { base64ToBytes, decryptLegacyStr, decryptStr, parseLegacyBw } from '@/lib/crypto';
-import { parseNodeWardenAttachmentArray } from '@/lib/import-attachments';
+import { parseNodeWardenAttachmentArray, remapImportAttachmentsAfterDedupe } from '@/lib/import-attachments';
 import { t } from '@/lib/i18n';
 import { validateExportPasswordStrength } from '@/lib/password-security';
 import type { Folder } from '@/lib/types';
@@ -75,6 +80,14 @@ export interface ImportResultSummary {
   // Source sections the importer does not support (count + section names).
   unsupportedSectionCount: number;
   unsupportedSections: string[];
+  // Exact duplicates detected inside the source file, and whether
+  // they were skipped (user option) or imported anyway.
+  duplicateCount?: number;
+  duplicatesSkipped?: boolean;
+  // Precheck: fields whose estimated encrypted length exceeds the
+  // server cap, named before import so a skipped long note is
+  // expected and identifiable instead of a surprise.
+  oversizedWarnings?: string[];
 }
 
 interface BitwardenPasswordProtectedInput extends BitwardenJsonInput {
@@ -116,6 +129,11 @@ const COMMON_IMPORT_SOURCE_IDS: ImportSourceId[] = [
 const MAX_IMPORT_ZIP_BYTES = 256 * 1024 * 1024;
 const MAX_IMPORT_ZIP_ENTRY_COUNT = 10_000;
 const MAX_IMPORT_TEXT_ENTRY_BYTES = 32 * 1024 * 1024;
+// NodeWarden JSON embeds attachment bytes base64-in-JSON, so a vault
+// with ~24 MiB of attachments exports past the 32 MiB text cap and
+// could not be re-imported at all. That source gets the same 256 MiB
+// ceiling as a ZIP bundle (NODEWARDEN_JSON_MAX_IMPORT_BYTES, shared
+// with the exporter); other text formats stay at 32 MiB.
 const MAX_IMPORT_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 const MAX_IMPORT_ATTACHMENT_TOTAL_BYTES = 512 * 1024 * 1024;
 
@@ -196,9 +214,9 @@ function assertImportZipSize(bytes: number): void {
   }
 }
 
-function assertImportTextFileSize(bytes: number): void {
-  if (bytes > MAX_IMPORT_TEXT_ENTRY_BYTES) {
-    throw new Error(t('txt_import_file_too_large', { size: formatMiB(MAX_IMPORT_TEXT_ENTRY_BYTES) }));
+function assertImportTextFileSize(bytes: number, maxBytes: number = MAX_IMPORT_TEXT_ENTRY_BYTES): void {
+  if (bytes > maxBytes) {
+    throw new Error(t('txt_import_file_too_large', { size: formatMiB(maxBytes) }));
   }
 }
 
@@ -285,7 +303,10 @@ async function readImportText(
   source: ImportSourceId
 ): Promise<{ text: string; droppedAttachmentCount: number }> {
   if (source !== 'onepassword_1pux' && source !== 'protonpass_json') {
-    assertImportTextFileSize(file.size);
+    assertImportTextFileSize(
+      file.size,
+      source === 'nodewarden_json' ? NODEWARDEN_JSON_MAX_IMPORT_BYTES : MAX_IMPORT_TEXT_ENTRY_BYTES
+    );
     return { text: await file.text(), droppedAttachmentCount: 0 };
   }
   assertImportZipSize(file.size);
@@ -448,6 +469,13 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
   const [pendingZipFile, setPendingZipFile] = useState<File | null>(null);
   const [isZipPasswordSubmitting, setIsZipPasswordSubmitting] = useState(false);
   const [folderMode, setFolderMode] = useState<'original' | 'none' | 'target'>('original');
+  // Exact duplicates inside one file (same type/name/credentials/
+  // notes/fields) are skipped by default so re-importing a file that
+  // already contains doubles does not multiply them; unchecking
+  // imports every row and the summary still reports the count.
+  // Duplicates against the existing vault cannot be detected here
+  // (this page never receives vault ciphers).
+  const [skipDuplicates, setSkipDuplicates] = useState(true);
   const [targetFolderId, setTargetFolderId] = useState('');
   // Default to an encrypted, password-protected export: a plaintext
   // default made the easiest path the one that writes every secret to
@@ -469,7 +497,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
   // re-import still creates a new copy.
   const importAttemptRef = useRef<{ file: File; scope: string; key: string } | null>(null);
   function currentImportIdempotencyKey(): string {
-    const scope = `${source}|${folderMode}|${folderMode === 'target' ? targetFolderId : ''}`;
+    const scope = `${source}|${folderMode}|${folderMode === 'target' ? targetFolderId : ''}|dup:${skipDuplicates ? 'skip' : 'keep'}`;
     const current = importAttemptRef.current;
     if (file && current && current.file === file && current.scope === scope) return current.key;
     const key = typeof crypto.randomUUID === 'function'
@@ -483,6 +511,119 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
   const commonSourceSet = new Set<ImportSourceId>(COMMON_IMPORT_SOURCE_IDS);
   const commonSources = IMPORT_SOURCES.filter((item) => commonSourceSet.has(item.id as ImportSourceId));
   const otherSources = IMPORT_SOURCES.filter((item) => !commonSourceSet.has(item.id as ImportSourceId));
+
+
+  // Single entry point for every import flow: applies the duplicate
+  // option, runs the oversized-field precheck, and splits payloads
+  // over the server's per-request item limit into sequential chunks
+  // (each with its own idempotency key derived from the file key, so
+  // a retry deduplicates chunk by chunk). Summaries are aggregated;
+  // server skipped-item indexes are mapped back to file coordinates.
+  async function runImportWithChunks(
+    run: ImportPageProps['onImport'],
+    payload: CiphersImportPayload,
+    attachments: ImportAttachmentFile[] = []
+  ): Promise<ImportResultSummary> {
+    const oversizedWarnings = findOversizedImportFields(payload)
+      // Folder names only reach the server in 'original' folder mode;
+      // warning about them when folders are dropped/replaced would be
+      // a false alarm.
+      .filter((row) => folderMode === 'original' || row.field !== 'folder.name')
+      .map(
+        (row) => t('txt_import_oversized_field_row', {
+          name: row.name,
+          field: row.field,
+          estimated: String(row.estimatedEncLength),
+          limit: String(row.limit),
+        })
+      );
+    let working = payload;
+    let workingAttachments = attachments;
+    let duplicateCount = 0;
+    if (skipDuplicates) {
+      const deduped = dedupeImportPayload(payload);
+      working = deduped.payload;
+      duplicateCount = deduped.duplicateCount;
+      if (duplicateCount > 0) {
+        // Attachments aimed at a skipped duplicate land on the kept
+        // copy, by index or by source id, with both coordinates
+        // rewritten; otherwise they fail on every retry.
+        workingAttachments = remapImportAttachmentsAfterDedupe(
+          attachments,
+          payload.ciphers,
+          deduped.indexMap,
+          working.ciphers
+        );
+      }
+    } else {
+      duplicateCount = countImportDuplicates(payload);
+    }
+
+    const chunks = chunkImportPayload(working);
+    const baseKey = currentImportIdempotencyKey();
+    const indexBySourceId = new Map<string, number>();
+    working.ciphers.forEach((cipher, index) => {
+      const id = String((cipher as Record<string, unknown>)?.id || '').trim();
+      if (id && !indexBySourceId.has(id)) indexBySourceId.set(id, index);
+    });
+    const attachmentTargetIndex = (attachment: ImportAttachmentFile): number | null => {
+      if (attachment.sourceCipherIndex != null) return attachment.sourceCipherIndex;
+      const id = String(attachment.sourceCipherId || '').trim();
+      return id && indexBySourceId.has(id) ? indexBySourceId.get(id)! : null;
+    };
+
+    let aggregate: ImportResultSummary | null = null;
+    for (const [chunkIndex, chunk] of chunks.entries()) {
+      const chunkAttachments = workingAttachments
+        .filter((attachment) => {
+          const target = attachmentTargetIndex(attachment);
+          if (target == null) return chunkIndex === 0;
+          return target >= chunk.cipherStart && target < chunk.cipherStart + chunk.cipherCount;
+        })
+        .map((attachment) => attachment.sourceCipherIndex == null
+          ? attachment
+          : { ...attachment, sourceCipherIndex: attachment.sourceCipherIndex - chunk.cipherStart });
+      const summary = await run(
+        chunk.payload,
+        {
+          folderMode,
+          targetFolderId: folderMode === 'target' ? targetFolderId || null : null,
+          idempotencyKey: chunks.length > 1 ? `${baseKey}:${chunkIndex}` : baseKey,
+        },
+        chunkAttachments
+      );
+      const shiftedSkipped = summary.serverSkippedItems.map((row) => ({
+        ...row,
+        index: row.index + chunk.cipherStart,
+      }));
+      if (!aggregate) {
+        aggregate = { ...summary, serverSkippedItems: shiftedSkipped };
+      } else {
+        const typeCounts: Map<string, number> = new Map(aggregate.typeCounts.map((row) => [row.label, row.count] as [string, number]));
+        for (const row of summary.typeCounts) typeCounts.set(row.label, (typeCounts.get(row.label) || 0) + row.count);
+        aggregate = {
+          totalItems: aggregate.totalItems + summary.totalItems,
+          skippedCount: aggregate.skippedCount + summary.skippedCount,
+          folderCount: aggregate.folderCount + summary.folderCount,
+          typeCounts: [...typeCounts.entries()].map(([label, count]) => ({ label, count })),
+          attachmentCount: aggregate.attachmentCount + summary.attachmentCount,
+          importedAttachmentCount: aggregate.importedAttachmentCount + summary.importedAttachmentCount,
+          failedAttachments: [...aggregate.failedAttachments, ...summary.failedAttachments],
+          droppedAttachmentCount: aggregate.droppedAttachmentCount + summary.droppedAttachmentCount,
+          droppedPasskeyCount: aggregate.droppedPasskeyCount + summary.droppedPasskeyCount,
+          droppedHistoryCount: aggregate.droppedHistoryCount + summary.droppedHistoryCount,
+          serverSkippedItems: [...aggregate.serverSkippedItems, ...shiftedSkipped],
+          unsupportedSectionCount: aggregate.unsupportedSectionCount + summary.unsupportedSectionCount,
+          unsupportedSections: [...new Set([...aggregate.unsupportedSections, ...summary.unsupportedSections])],
+        };
+      }
+    }
+    const result = aggregate!;
+    result.duplicateCount = duplicateCount;
+    result.duplicatesSkipped = skipDuplicates;
+    result.oversizedWarnings = oversizedWarnings;
+    return result;
+  }
 
   async function runBitwardenJsonImport(
     parsed: unknown,
@@ -512,15 +653,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         (encryptedPayload.droppedAttachmentCount || 0) - attachments.length
       );
       assertImportPayloadNotEmpty(encryptedPayload);
-      return onImportEncryptedRaw(
-        encryptedPayload,
-        {
-          folderMode,
-          targetFolderId: folderMode === 'target' ? targetFolderId || null : null,
-          idempotencyKey: currentImportIdempotencyKey(),
-        },
-        attachments
-      );
+      return runImportWithChunks(onImportEncryptedRaw, encryptedPayload, attachments);
     }
     const payload = normalizeBitwardenImport(parsed);
     payload.skippedCount = (payload.skippedCount || 0) + extraSkippedCount;
@@ -529,15 +662,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       (payload.droppedAttachmentCount || 0) - attachments.length
     );
     assertImportPayloadNotEmpty(payload);
-    return onImport(
-      payload,
-      {
-        folderMode,
-        targetFolderId: folderMode === 'target' ? targetFolderId || null : null,
-        idempotencyKey: currentImportIdempotencyKey(),
-      },
-      attachments
-    );
+    return runImportWithChunks(onImport, payload, attachments);
   }
 
   async function extractNodeWardenAttachments(
@@ -648,15 +773,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           zipDroppedAttachmentCount
         );
         assertImportPayloadNotEmpty(payload);
-        const summary = await onImport(
-          payload,
-          {
-            folderMode,
-            targetFolderId: folderMode === 'target' ? targetFolderId || null : null,
-            idempotencyKey: currentImportIdempotencyKey(),
-          },
-          []
-        );
+        const summary = await runImportWithChunks(onImport, payload, []);
         setImportSummary(summary);
       }
       setFile(null);
@@ -892,6 +1009,20 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             </select>
           </label>
 
+          <label className="field field-span-2">
+            <span>
+              <input
+                type="checkbox"
+                checked={skipDuplicates}
+                onChange={(e) => setSkipDuplicates((e.currentTarget as HTMLInputElement).checked)}
+              />{' '}
+              {t('txt_import_skip_duplicates')}
+            </span>
+            <small className="field-help">
+              {t('txt_import_skip_duplicates_help')}
+            </small>
+          </label>
+
           {folderMode === 'target' && (
             <label className="field field-span-2">
               <span>{t('txt_target_folder')}</span>
@@ -1000,6 +1131,9 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
               {!!zipPassword && (
                 <small className="field-help">{t('txt_export_password_strength_hint')}</small>
               )}
+              {!!zipPassword && (
+                <small className="field-help" role="alert">{t('txt_encrypted_zip_kdf_warning')}</small>
+              )}
             </label>
           )}
           {exportIsZip && !!zipPassword && (
@@ -1050,6 +1184,9 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         )}
         {exportIsPlaintext && (
           <p className="backup-inline-note" role="alert">{t('txt_export_plaintext_warning')}</p>
+        )}
+        {exportIsZip && !!zipPassword && (
+          <p className="backup-inline-note" role="alert">{t('txt_encrypted_zip_kdf_warning')}</p>
         )}
         <label className="field">
           <span>{t('txt_master_password')}</span>
@@ -1126,7 +1263,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             setImportSummary(null);
           }}
         >
-          <section className="dialog-card import-summary-dialog" role="dialog" aria-modal="true" aria-label={importSummary.skippedCount > 0 || importSummary.droppedAttachmentCount > 0 || importSummary.droppedPasskeyCount > 0 || importSummary.droppedHistoryCount > 0 || importSummary.unsupportedSectionCount > 0 || importSummary.serverSkippedItems.length > 0 ? t('txt_import_completed_with_warnings') : t('txt_import_success')}>
+          <section className="dialog-card import-summary-dialog" role="dialog" aria-modal="true" aria-label={importSummary.skippedCount > 0 || importSummary.droppedAttachmentCount > 0 || importSummary.droppedPasskeyCount > 0 || importSummary.droppedHistoryCount > 0 || importSummary.unsupportedSectionCount > 0 || (importSummary.serverSkippedItems.length > 0 || (importSummary.duplicateCount || 0) > 0 || (importSummary.oversizedWarnings?.length || 0) > 0) ? t('txt_import_completed_with_warnings') : t('txt_import_success')}>
             <button
               type="button"
               className="import-summary-close"
@@ -1135,7 +1272,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             >
               X
             </button>
-            <h3 className="dialog-title">{importSummary.skippedCount > 0 || importSummary.droppedAttachmentCount > 0 || importSummary.droppedPasskeyCount > 0 || importSummary.droppedHistoryCount > 0 || importSummary.unsupportedSectionCount > 0 || importSummary.serverSkippedItems.length > 0 ? t('txt_import_completed_with_warnings') : t('txt_import_success')}</h3>
+            <h3 className="dialog-title">{importSummary.skippedCount > 0 || importSummary.droppedAttachmentCount > 0 || importSummary.droppedPasskeyCount > 0 || importSummary.droppedHistoryCount > 0 || importSummary.unsupportedSectionCount > 0 || (importSummary.serverSkippedItems.length > 0 || (importSummary.duplicateCount || 0) > 0 || (importSummary.oversizedWarnings?.length || 0) > 0) ? t('txt_import_completed_with_warnings') : t('txt_import_success')}</h3>
             <div className="dialog-message">{t('txt_import_success_number_of_items', { count: importSummary.totalItems })}</div>
             {importSummary.skippedCount > 0 && (
               <div className="dialog-message import-summary-warning" role="alert">
@@ -1163,6 +1300,25 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
                   count: String(importSummary.unsupportedSectionCount),
                   sections: importSummary.unsupportedSections.join(', '),
                 })}
+              </div>
+            )}
+            {(importSummary.duplicateCount || 0) > 0 && (
+              <div className="dialog-message import-summary-warning" role="alert">
+                {importSummary.duplicatesSkipped
+                  ? t('txt_import_duplicates_skipped_warning', { count: String(importSummary.duplicateCount) })
+                  : t('txt_import_duplicates_imported_warning', { count: String(importSummary.duplicateCount) })}
+              </div>
+            )}
+            {(importSummary.oversizedWarnings?.length || 0) > 0 && (
+              <div className="import-summary-failed-list">
+                <div className="import-summary-failed-title">
+                  {t('txt_import_oversized_fields_title', { count: String(importSummary.oversizedWarnings!.length) })}
+                </div>
+                <ul>
+                  {importSummary.oversizedWarnings!.slice(0, 50).map((row, index) => (
+                    <li key={index}>{row}</li>
+                  ))}
+                </ul>
               </div>
             )}
             {importSummary.serverSkippedItems.length > 0 && (

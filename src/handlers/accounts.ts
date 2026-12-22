@@ -11,12 +11,13 @@ import { INSTANCE_ACCOUNT_QUOTA_ERROR } from '../services/storage-quota';
 import { auditRequestMetadata, writeAuditEvent, safeWriteAuditEvent } from '../services/audit-events';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { generateUUID } from '../utils/uuid';
+import { inviteId } from '../utils/invite-id';
 import { ACCOUNT_KDF, validateKdfConfig } from '../../shared/kdf';
 import { readAccountSignatures } from '../../shared/account-signatures';
 import { isInviteEnabled } from '../../shared/features';
 import { LIMITS } from '../config/limits';
 import { constantTimeEquals, hashApiKey } from '../utils/api-key';
-import { findMatchingTotpCounter, isTotpEnabled } from '../utils/totp';
+import { findMatchingTotpCounter, isTotpEnabled, isTotpSecretStrongEnough } from '../utils/totp';
 import { createRecoveryCode, recoveryCodeEquals } from '../utils/recovery-code';
 import { buildAccountKeys } from '../utils/user-decryption';
 import { buildProfileResponse } from '../utils/profile-response';
@@ -29,8 +30,8 @@ import {
   replaceYubicoCredentials,
 } from '../services/yubico-config';
 
-const TWO_FACTOR_PROVIDER_AUTHENTICATOR = 0;
-const TWO_FACTOR_PROVIDER_YUBIKEY = 3;
+export const TWO_FACTOR_PROVIDER_AUTHENTICATOR = 0;
+export const TWO_FACTOR_PROVIDER_YUBIKEY = 3;
 const TWO_FACTOR_PROVIDER_WEBAUTHN = 7;
 const TOTP_USER_VERIFICATION_TOKEN_TTL_MS = 10 * 60 * 1000;
 const TOTP_BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -131,6 +132,20 @@ async function verifyTotpUserVerificationToken(env: Env, user: User, key: string
   } catch {
     return false;
   }
+}
+
+// Cross-IP account budget key for public recovery, mirroring the login
+// path's hashed-subject keying (identity.ts accountRateLimitKey) under a
+// recovery-specific namespace: rotating source IPs cannot multiply the
+// guess budget for one account, and recovery guesses cannot exhaust the
+// login budget (or vice versa). The email itself never lands in the
+// limiter table.
+async function recoverAccountBudgetKey(email: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    'SHA-256', new TextEncoder().encode(`recover-2fa:${email}`)
+  );
+  const hex = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `account:recover2fa:${hex}`;
 }
 
 function normalizeRecoveryCodeInput(input: string): string {
@@ -485,7 +500,7 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
   try {
     const assigned = await storage.assignInviteUsedBy(inviteCode, user.id);
     if (!assigned) {
-      console.warn('Invite used_by was not assigned after registration', { inviteCode, userId: user.id });
+      console.warn('Invite used_by was not assigned after registration', { inviteId: await inviteId(inviteCode), userId: user.id });
     }
   } catch (error) {
     // The invite is already consumed. Do not reactivate it after the user row exists.
@@ -499,7 +514,9 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     targetId: user.id,
     category: 'security',
     level: 'info',
-    metadata: { email: user.email, inviteCode, ...auditRequestMetadata(request) },
+    // Hash only: the invite code is a bearer credential and must not
+    // land in the audit log (same opaque id as create/delete).
+    metadata: { email: user.email, inviteId: await inviteId(inviteCode), ...auditRequestMetadata(request) },
   });
 
   return jsonResponse({ success: true, role: user.role }, 200);
@@ -1222,7 +1239,7 @@ export async function handlePutTwoFactorAuthenticator(request: Request, env: Env
   if (!await verifyTotpUserVerificationToken(env, user, key, userVerificationToken)) {
     return errorResponse('User verification failed.', 400);
   }
-  if (!isTotpEnabled(key)) return errorResponse('Invalid TOTP secret', 400);
+  if (!isTotpSecretStrongEnough(key)) return errorResponse('Invalid TOTP secret: at least 16 base32 characters (80 bits) are required', 400);
   const matchedCounter = await findMatchingTotpCounter(key, token);
   if (matchedCounter == null || !await storage.consumeTotpLoginCounter(user.id, matchedCounter)) {
     return errorResponse('Invalid token.', 400);
@@ -1444,8 +1461,18 @@ export async function handleBootstrapTwoFactorYubiKeyConfig(request: Request, en
   }), stepUpResult, user);
 }
 
-// DELETE /api/two-factor/authenticator and PUT/POST /api/two-factor/disable
-export async function handleDisableTwoFactorProvider(request: Request, env: Env, userId: string): Promise<Response> {
+// DELETE /api/two-factor/authenticator, DELETE /api/two-factor/yubikey and
+// PUT/POST /api/two-factor/disable. The per-provider DELETE routes pin the
+// provider via forcedType: their bodies carry no type, so defaulting to the
+// authenticator would disable TOTP when the owner asked to remove YubiKey
+// (and a body-supplied type must not redirect a per-provider route either).
+// Only the generic /disable route reads the type from the body.
+export async function handleDisableTwoFactorProvider(
+  request: Request,
+  env: Env,
+  userId: string,
+  forcedType?: number
+): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const auth = new AuthService(env);
   const user = await storage.getUserById(userId);
@@ -1458,7 +1485,7 @@ export async function handleDisableTwoFactorProvider(request: Request, env: Env,
     return errorResponse('Invalid JSON', 400);
   }
 
-  const typeRaw = body.type ?? body.Type ?? TWO_FACTOR_PROVIDER_AUTHENTICATOR;
+  const typeRaw = forcedType ?? body.type ?? body.Type ?? TWO_FACTOR_PROVIDER_AUTHENTICATOR;
   const type = typeof typeRaw === 'number' ? typeRaw : Number.parseInt(String(typeRaw), 10);
   if (![TWO_FACTOR_PROVIDER_AUTHENTICATOR, TWO_FACTOR_PROVIDER_YUBIKEY, TWO_FACTOR_PROVIDER_WEBAUTHN].includes(type)) {
     return errorResponse('Two-factor provider is not supported by this server.', 400);
@@ -1555,8 +1582,8 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
     const normalizedSecret = normalizeTotpSecret(body.secret || '');
     const masterPasswordHash = readBodyString(body, ['masterPasswordHash', 'MasterPasswordHash']);
     const userVerificationToken = readBodyString(body, ['userVerificationToken', 'UserVerificationToken']);
-    if (!isTotpEnabled(normalizedSecret)) {
-      return errorResponse('Invalid TOTP secret', 400);
+    if (!isTotpSecretStrongEnough(normalizedSecret)) {
+      return errorResponse('Invalid TOTP secret: at least 16 base32 characters (80 bits) are required', 400);
     }
     if (!body.token) {
       return errorResponse('TOTP token is required', 400);
@@ -1713,7 +1740,7 @@ export async function handleGetTotpRecoveryCode(request: Request, env: Env, user
 }
 
 // POST /identity/accounts/recover-2fa
-// Disable TOTP by recovery code + password, then rotate recovery code.
+// Strip every factor by recovery code + password; the code dies with them.
 export async function handleRecoverTwoFactor(request: Request, env: Env): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const auth = new AuthService(env);
@@ -1753,9 +1780,27 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
     return errorResponse('Email, masterPasswordHash and recoveryCode are required', 400);
   }
 
+  // Cross-IP account budget, reserved atomically BEFORE verification
+  // (progressive delay, then the 30/hour cap): the per-IP budget above
+  // alone lets an attacker who knows the master password guess the
+  // recovery code from rotating IPs without bound. Success refunds the
+  // reservation; failure keeps it counted. Keyed by the submitted email
+  // (hashed), so unknown accounts draw from their own bucket and the
+  // response does not reveal whether the account exists.
+  const accountBudgetKey = await recoverAccountBudgetKey(email);
+  const accountCheck = await rateLimit.reserveAccountLoginAttempt(accountBudgetKey);
+  if (!accountCheck.allowed) {
+    await rateLimit.refundLoginReservation(recoverAttemptCheck.reservationKey);
+    return errorResponse(
+      `Too many failed recovery attempts. Try again in ${Math.ceil((accountCheck.retryAfterSeconds || 60) / 60)} minutes.`,
+      429
+    );
+  }
+  if (accountCheck.delayMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, accountCheck.delayMs));
+  }
+
   const user = await storage.getUser(email);
-  // Public recovery attempts use the IP budget above, not the signed-in user's
-  // sensitive-operation budget, which an unauthenticated caller could exhaust.
   // Missing/inactive accounts verify against a null verifier, which pays the
   // same dummy KDF cost as a real check (mirroring the login path), so the
   // response time does not reveal whether the account exists.
@@ -1786,11 +1831,16 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
   user.yubikeyKey4 = null;
   user.yubikeyKey5 = null;
   user.yubikeyNfc = false;
-  user.totpRecoveryCode = createRecoveryCode();
+  // Recovery strips every factor, so the recovery code dies with them
+  // (the same invariant as disabling the last factor): a freshly minted
+  // code left on a factor-less account would linger indefinitely and be
+  // inherited by the first factor enrolled later, however exposed it
+  // became in between. Enabling the first factor mints a fresh code.
+  user.totpRecoveryCode = null;
   user.securityStamp = generateUUID();
   user.apiKey = null;
   user.updatedAt = new Date().toISOString();
-  // One D1 batch: rotate recovery code/stamp and clear user-row factors
+  // One D1 batch: clear the recovery code/stamp and user-row factors
   // first, then delete passkey credentials (both purposes — a login-purpose
   // passkey planted before factors were enabled would otherwise keep
   // bypassing password + 2FA), refresh and trusted-device tokens. CAS on
@@ -1798,6 +1848,7 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
   await storage.applyTwoFactorRecovery(user, previousSecurityStamp);
   notifyUserLogout(env, user.id);
   await rateLimit.clearLoginAttempts(recoverLimitKey, recoverAttemptCheck.reservationKey);
+  await rateLimit.refundAccountLoginAttempt(accountBudgetKey);
   await safeWriteAuditEvent(env, {
     actorUserId: user.id,
     action: 'account.totp.recover',

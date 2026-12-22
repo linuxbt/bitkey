@@ -5,10 +5,16 @@ import { UserWriteConflictError } from './services/storage-user-repo';
 import { RateLimitService, enforceInstanceDailyLimit, getClientIdentifier } from './services/ratelimit';
 import { handleCors, errorResponse } from './utils/response';
 import { LIMITS } from './config/limits';
-import { isRestoreQuiesceActive } from './services/backup-import';
+import { knownDummyServerSecretName } from './config/known-dummy-secrets';
+import {
+  RestoreQuiesceWriteBlockedError,
+  gateD1WritesDuringRestoreQuiesce,
+  isRestoreQuiesceActive,
+} from './services/backup-import';
 import { handleAuthenticatedRoute } from './router-authenticated';
+import { attachRotatedRecoveryCode, enterRotatedRecoveryCodeTracking, type TwoFactorStepUpResult } from './services/two-factor-step-up';
 import { handlePublicRoute } from './router-public';
-import { INSTANCE_FILE_QUOTA_ERROR, STORAGE_QUOTA_ERROR } from './services/storage-quota';
+import { INSTANCE_FILE_QUOTA_ERROR, STORAGE_QUOTA_ERROR, VAULT_DATA_QUOTA_ERROR } from './services/storage-quota';
 
 function jwtSecretUnsafeReason(env: Env): 'missing' | 'too_short' | null {
   const secret = (env.JWT_SECRET || '').trim();
@@ -168,6 +174,10 @@ async function enforceRequestBodyLimit(
 }
 
 export async function handleRequest(request: Request, env: Env): Promise<Response> {
+  // Track any recovery code rotated/minted during this request so an
+  // exception after rotation cannot lose the only copy of the new code.
+  const rotatedTracking: TwoFactorStepUpResult = {};
+  enterRotatedRecoveryCodeTracking(rotatedTracking);
   const url = new URL(request.url);
   if (url.protocol !== 'https:') return errorResponse('HTTPS is required', 403);
   const path = url.pathname;
@@ -222,19 +232,39 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     return handleCors(request, env);
   }
   // Restore quiesce: while a whole-instance restore swaps the database,
-  // mutating requests are refused with 503 instead of being silently
-  // swallowed by the swap. Reads stay available; the restore endpoints
-  // themselves are exempt.
-  if (
-    (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') &&
-    (/^\/api\//i.test(path) || /^\/identity\//i.test(path)) &&
-    path !== '/api/admin/backup/import' &&
-    path !== '/api/admin/backup/remote/restore' &&
-    await isRestoreQuiesceActive(env.DB)
-  ) {
+  // every mutating request is refused with 503 instead of being silently
+  // swallowed by the swap. This is default-deny by method, not an
+  // allowlist of path prefixes: write routes also live outside /api/ and
+  // /identity/ (the /devices, /accounts, /auth-requests, /webauthn,
+  // /two-factor and /notifications aliases), and a future alias must not
+  // reopen the hole. Reads (GET/HEAD) and CORS preflight stay available;
+  // the only exemption is POST to the two restore endpoints themselves,
+  // so a restore can be re-run to finish a failed promotion.
+  const isRestoreEndpoint =
+    method === 'POST' &&
+    (path === '/api/admin/backup/import' || path === '/api/admin/backup/remote/restore');
+  const restoreQuiesceBlocked = async (): Promise<Response | null> => {
+    if (
+      method === 'GET' || method === 'HEAD' || method === 'OPTIONS' ||
+      isRestoreEndpoint ||
+      !await isRestoreQuiesceActive(env.DB)
+    ) {
+      return null;
+    }
     const response = errorResponse('Instance restore in progress; retry shortly', 503);
     response.headers.set('Retry-After', '60');
     return response;
+  };
+  const quiesceBlockedAtEntry = await restoreQuiesceBlocked();
+  if (quiesceBlockedAtEntry) return quiesceBlockedAtEntry;
+  // Entry check is only the fast path. A request that entered before the
+  // quiesce was acquired must not write after the swap and resurrect
+  // pre-restore rows, so every non-restore request runs on a D1 handle
+  // that re-checks the quiesce immediately before each mutating
+  // statement (reads pass through). The restore endpoints keep the raw
+  // handle: they own the lease.
+  if (!isRestoreEndpoint && env.DB) {
+    env = { ...env, DB: gateD1WritesDuringRestoreQuiesce(env.DB) };
   }
   if (!isSendEnabled() && /^\/api\/sends(?:\/|$)/i.test(path)) {
     return errorResponse('Not found', 404);
@@ -256,6 +286,14 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     const secretIssue = jwtSecretUnsafeReason(env);
     if (secretIssue && !canServeWithUnsafeJwtSecret(path, method)) {
       return errorResponse('Server configuration error: JWT_SECRET is not set or too weak', 500);
+    }
+
+    // Fail closed on the public example/dummy secret values: they pass
+    // length/format checks but are known to anyone who read the repo.
+    const dummySecretName = knownDummyServerSecretName(env);
+    if (dummySecretName && method !== 'OPTIONS') {
+      console.error(`Server configuration error: ${dummySecretName} is a known public dummy/placeholder value`);
+      return errorResponse('Server configuration error: a server secret is set to a known public dummy value; generate a real secret', 500);
     }
 
     // Public routes consume their IP rate-limit bucket first and only
@@ -327,15 +365,23 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       return bodyLimitResult;
     }
     request = bodyLimitResult;
+    const quiesceBlockedBeforeWrite = await restoreQuiesceBlocked();
+    if (quiesceBlockedBeforeWrite) return quiesceBlockedBeforeWrite;
     const authenticatedResponse = await handleAuthenticatedRoute(request, env, userId, currentUser, path, method);
     if (authenticatedResponse) return authenticatedResponse;
 
     return errorResponse('Not found', 404);
   } catch (error) {
-    if (error instanceof UserWriteConflictError) return errorResponse(error.message, 409);
-    if (error instanceof Error && error.message.includes(INSTANCE_FILE_QUOTA_ERROR)) return errorResponse(INSTANCE_FILE_QUOTA_ERROR, 413);
-    if (error instanceof Error && error.message.includes(STORAGE_QUOTA_ERROR)) return errorResponse(STORAGE_QUOTA_ERROR, 413);
+    if (error instanceof RestoreQuiesceWriteBlockedError) {
+      const response = errorResponse(error.message, 503);
+      response.headers.set('Retry-After', '60');
+      return attachRotatedRecoveryCode(response, rotatedTracking);
+    }
+    if (error instanceof UserWriteConflictError) return attachRotatedRecoveryCode(errorResponse(error.message, 409), rotatedTracking);
+    if (error instanceof Error && error.message.includes(INSTANCE_FILE_QUOTA_ERROR)) return attachRotatedRecoveryCode(errorResponse(INSTANCE_FILE_QUOTA_ERROR, 413), rotatedTracking);
+    if (error instanceof Error && error.message.includes(STORAGE_QUOTA_ERROR)) return attachRotatedRecoveryCode(errorResponse(STORAGE_QUOTA_ERROR, 413), rotatedTracking);
+    if (error instanceof Error && error.message.includes(VAULT_DATA_QUOTA_ERROR)) return attachRotatedRecoveryCode(errorResponse(VAULT_DATA_QUOTA_ERROR, 413), rotatedTracking);
     console.error('Request error:', error);
-    return errorResponse('Internal server error', 500);
+    return attachRotatedRecoveryCode(errorResponse('Internal server error', 500), rotatedTracking);
   }
 }

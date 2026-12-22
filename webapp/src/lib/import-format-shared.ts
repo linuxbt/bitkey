@@ -216,9 +216,48 @@ export function extractTotpValue(raw: unknown): string {
   return '';
 }
 
+// Parse a one-row CSV list (the nested login_uri cell our exporter
+// writes): quoted fields keep commas, doubled quotes and newlines
+// verbatim. A quote only opens a quoted field at a field start;
+// mid-field quotes stay literal.
+function parseCsvRowCells(source: string): string[] {
+  const cells: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+  let fieldStart = true;
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (source[i + 1] === '"') { cell += '"'; i += 1; }
+        else inQuotes = false;
+      } else {
+        cell += ch;
+      }
+      continue;
+    }
+    if (ch === '"' && fieldStart) { inQuotes = true; fieldStart = false; continue; }
+    if (ch === ',') { cells.push(cell); cell = ''; fieldStart = true; continue; }
+    if (ch !== ' ' && ch !== '\t') fieldStart = false;
+    cell += ch;
+  }
+  cells.push(cell);
+  return cells;
+}
+
 export function parseSerializedUris(raw: string): string[] {
   const source = txt(raw);
   if (!source) return [];
+
+  // Nested-CSV shape: a quoted field at the start or right after a
+  // comma. This is how a URI containing a comma/quote round-trips;
+  // the heuristic split below would keep the quoting characters as
+  // part of the URI (or split inside it). Unquoted lists from other
+  // exporters keep the heuristic, which protects commas inside a
+  // single unquoted URI.
+  if (/(^|,)\s*"/.test(source)) {
+    return normalizeUriList(parseCsvRowCells(source).map((part) => txt(part)).filter(Boolean));
+  }
 
   const newlineParts = source
     .split(/\r?\n/)

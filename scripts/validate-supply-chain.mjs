@@ -2,30 +2,63 @@
 /*
  * Supply-chain / packaging gate (no network, no dependencies).
  *
- * 1. package-lock.json: every non-bundled package must resolve to an
- *    https tarball on registry.npmjs.org with a sha512 integrity hash.
- *    A lockfile edit that points `resolved` at another host (or drops
- *    integrity) would make `npm ci` fetch attacker-controlled code while
- *    package.json still looks clean, so it fails here before install.
- *    `inBundle` entries ship inside their parent's tarball and are
- *    covered by the parent's integrity hash; they have no own resolved.
+ * 1. package-lock.json: every non-bundled package must resolve to the
+ *    exact https tarball for its own name+version on
+ *    registry.npmjs.org (`/<name>/-/<basename>-<version>.tgz`) with a
+ *    canonical sha512 integrity hash (64 decoded bytes, unique per
+ *    package identity). Checking only the host is not enough: pointing
+ *    `resolved`+`integrity` at a *different* package's genuine tarball
+ *    on the same registry would make `npm ci` install that package
+ *    under this package's name while package.json still looks clean,
+ *    so identity mismatch fails here before install.
+ *    Identity alone is still not enough: the lockfile must also be
+ *    bound to the dependency graph. Every entry must be reachable
+ *    from the root package's declared dependencies (resolved the way
+ *    npm resolves: nested node_modules first, then hoisted ancestors)
+ *    at a version satisfying the declared range, the root entry must
+ *    match package.json, and the local-code substitution shapes are
+ *    refused outright: `link:`/workspace entries, `file:`/`git:`/
+ *    `npm:`/URL dependency specifiers, and `inBundle` entries the
+ *    parent does not declare in `bundleDependencies`. A package that
+ *    no declared dependency reaches ("graph-outside") would otherwise
+ *    be installed by `npm ci` without ever appearing in package.json.
  * 2. Global equivalent domains: the generated Bitwarden rules and their
  *    meta file must be structurally sane (unique types, hostname-shaped
  *    domains, counts matching meta, upstream source pinned to
  *    bitwarden/server). These rules decide where autofill may offer a
  *    credential, so a malformed or injected rule is a phishing surface.
+ *    With `--baseline <committed-rules.json>` (the sync workflow's
+ *    write job, re-checking the artifact it received) the check is
+ *    stricter: meta `resolvedSha` is mandatory, both source URLs must
+ *    be pinned to that exact SHA, and the content change versus the
+ *    committed baseline must stay inside the unattended-sync caps
+ *    (assessDomainChange) — structural sanity alone would let a
+ *    tampered artifact swap in attacker domains at identical counts.
  * 3. .gitignore: plaintext backup-credential / export / recovery files
  *    must be ignored at any depth, and source files whose names merely
  *    resemble exports must NOT be ignored (a silently ignored source
  *    file once broke the deployed build). Checked with
  *    `git check-ignore --no-index`, i.e. against the patterns, not the
  *    current index.
+ * 4. Wrangler config drift: wrangler.my.toml is a hand-copied local
+ *    config (gitignored, holds the pinned production IDs); nothing
+ *    regenerates it when the tracked template gains a binding,
+ *    migration or compatibility change, so a stale copy silently
+ *    deploys without them. `--config-drift` compares the structural
+ *    surface (main, compatibility, build/assets, crons, bindings,
+ *    migrations) of wrangler.my.toml against wrangler.kv.toml and
+ *    fails on drift; instance identity (Worker name, database/KV/R2
+ *    names and IDs, vars values, routes) may legitimately differ.
+ *    The two tracked templates are also compared against each other
+ *    in the default run.
  *
- * Usage: node scripts/validate-supply-chain.mjs [--lockfile|--domains|--gitignore]
- * Default runs all three. Exit code is non-zero on any failure.
+ * Usage: node scripts/validate-supply-chain.mjs
+ *          [--lockfile|--domains [--baseline <path>]|--gitignore|--config-drift]
+ * Default runs all checks (config drift: templates always, plus
+ * wrangler.my.toml when it exists). Exit code is non-zero on failure.
  */
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -39,52 +72,470 @@ function readJson(rel) {
 
 /* ---------------- lockfile resolved sources ---------------- */
 
-function checkLockfile() {
-  const lock = readJson('package-lock.json');
-  const packages = lock.packages;
-  if (!packages || typeof packages !== 'object') {
-    fail('package-lock.json: missing "packages" object (lockfileVersion 3 expected)');
-    return;
+// npm package name (scoped or not), as it appears after node_modules/.
+const PACKAGE_NAME_RE = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
+// Plain release/prerelease versions only: build metadata or range-like
+// strings have no place in a lockfile identity and would make the
+// expected tarball filename ambiguous.
+const PACKAGE_VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+/* ---- minimal semver ranges (dependency-free) ----
+ * Only the shapes npm writes into a lockfile are supported; anything
+ * unparseable fails closed in the caller. This binds each installed
+ * version to the range its parent actually declared. */
+
+function parseVersion(version) {
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(version || '');
+  if (!m) return null;
+  return {
+    triple: [Number(m[1]), Number(m[2]), Number(m[3])],
+    prerelease: m[4] ? m[4].split('.') : null,
+  };
+}
+
+function compareVersions(a, b) {
+  for (let i = 0; i < 3; i += 1) {
+    if (a.triple[i] !== b.triple[i]) return a.triple[i] < b.triple[i] ? -1 : 1;
   }
+  if (!a.prerelease && !b.prerelease) return 0;
+  if (!a.prerelease) return 1;
+  if (!b.prerelease) return -1;
+  const len = Math.max(a.prerelease.length, b.prerelease.length);
+  for (let i = 0; i < len; i += 1) {
+    const x = a.prerelease[i];
+    const y = b.prerelease[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    const xn = /^\d+$/.test(x);
+    const yn = /^\d+$/.test(y);
+    if (xn && yn) {
+      if (Number(x) !== Number(y)) return Number(x) < Number(y) ? -1 : 1;
+    } else if (xn !== yn) {
+      return xn ? -1 : 1;
+    } else if (x !== y) {
+      return x < y ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+// One comparator -> { test(version), prereleaseTriple|null } or null
+// when the comparator shape is not a plain semver range.
+function parseComparator(raw) {
+  const m = /^(\^|~|>=|<=|>|<|=)?\s*v?(\d+|[xX*])(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(raw);
+  if (!m) return null;
+  const op = m[1] || '';
+  const parts = [m[2], m[3], m[4]].map((p) =>
+    p === undefined || /^[xX*]$/.test(p) ? null : Number(p)
+  );
+  const prerelease = m[5] ? m[5].split('.') : null;
+  if (prerelease && parts.some((p) => p === null)) return null;
+  const floor = {
+    triple: parts.map((p) => p ?? 0),
+    prerelease,
+  };
+  const prereleaseTriple = prerelease ? floor.triple : null;
+  const below = (triple) => (v) => compareVersions(v, { triple, prerelease: null }) < 0;
+  const atLeastFloor = (v) => compareVersions(v, floor) >= 0;
+  const firstWild = parts.indexOf(null);
+
+  if (op === '' || op === '=') {
+    if (firstWild === -1) {
+      return { prereleaseTriple, test: (v) => compareVersions(v, floor) === 0 };
+    }
+    if (firstWild === 0) return { prereleaseTriple, test: () => true };
+    const ceil = [...floor.triple];
+    ceil[firstWild - 1] += 1;
+    for (let i = firstWild; i < 3; i += 1) ceil[i] = 0;
+    const under = below(ceil);
+    return { prereleaseTriple, test: (v) => atLeastFloor(v) && under(v) };
+  }
+  if (op === '^') {
+    if (firstWild === 0) return { prereleaseTriple, test: () => true };
+    // Caret: left-most non-zero (or first specified) component is fixed.
+    let pivot = parts.findIndex((p) => p !== null && p !== 0);
+    if (pivot === -1) pivot = (firstWild === -1 ? 3 : firstWild) - 1;
+    const ceil = [...floor.triple];
+    ceil[pivot] += 1;
+    for (let i = pivot + 1; i < 3; i += 1) ceil[i] = 0;
+    const under = below(ceil);
+    return { prereleaseTriple, test: (v) => atLeastFloor(v) && under(v) };
+  }
+  if (op === '~') {
+    if (firstWild === 0) return { prereleaseTriple, test: () => true };
+    const pivot = firstWild === 1 ? 0 : 1;
+    const ceil = [...floor.triple];
+    ceil[pivot] += 1;
+    for (let i = pivot + 1; i < 3; i += 1) ceil[i] = 0;
+    const under = below(ceil);
+    return { prereleaseTriple, test: (v) => atLeastFloor(v) && under(v) };
+  }
+  if (op === '>=') return { prereleaseTriple, test: atLeastFloor };
+  if (op === '<') {
+    const under = below(floor.triple);
+    return { prereleaseTriple, test: (v) => (prerelease ? compareVersions(v, floor) < 0 : under(v)) };
+  }
+  if (op === '>') {
+    if (firstWild === -1) {
+      return { prereleaseTriple, test: (v) => compareVersions(v, floor) > 0 };
+    }
+    // >1.2 means >=1.3.0 in npm semver.
+    const ceil = [...floor.triple];
+    ceil[firstWild - 1] += 1;
+    for (let i = firstWild; i < 3; i += 1) ceil[i] = 0;
+    return { prereleaseTriple, test: (v) => compareVersions(v, { triple: ceil, prerelease: null }) >= 0 };
+  }
+  if (op === '<=') {
+    if (firstWild === -1) {
+      return { prereleaseTriple, test: (v) => compareVersions(v, floor) <= 0 };
+    }
+    const ceil = [...floor.triple];
+    ceil[firstWild - 1] += 1;
+    for (let i = firstWild; i < 3; i += 1) ceil[i] = 0;
+    const under = below(ceil);
+    return { prereleaseTriple, test: under };
+  }
+  return null;
+}
+
+/**
+ * True/false when `version` satisfies the npm range `spec`, or null
+ * when the spec is not a plain semver range (file:/git:/tag/URL...).
+ * Exported for regression tests.
+ */
+export function satisfiesRange(version, spec) {
+  const parsed = parseVersion(version);
+  if (!parsed || typeof spec !== 'string' || !spec.trim()) return null;
+  // Only range characters: a colon or slash means file:/link:/git:/
+  // npm:/URL specifier, a bare word means a dist-tag. Both fail closed.
+  if (!/^[0-9A-Za-z.*xX^~<>=| -]+$/.test(spec)) return null;
+  for (const alternative of spec.split('||')) {
+    const alt = alternative.trim();
+    if (!alt) return null;
+    let comparators;
+    const hyphen = /^(\S+)\s+-\s+(\S+)$/.exec(alt);
+    if (hyphen) {
+      comparators = [parseComparator(`>=${hyphen[1]}`), parseComparator(`<=${hyphen[2]}`)];
+    } else {
+      comparators = alt
+        .replace(/(>=|<=|>|<|=|\^|~)\s+/g, '$1')
+        .split(/\s+/)
+        .map(parseComparator);
+    }
+    if (comparators.some((c) => c === null)) return null;
+    if (!comparators.every((c) => c.test(parsed))) continue;
+    // npm prerelease rule: a prerelease version only satisfies a
+    // comparator set that mentions a prerelease of the same release.
+    if (
+      parsed.prerelease &&
+      !comparators.some(
+        (c) => c.prereleaseTriple && c.prereleaseTriple.join('.') === parsed.triple.join('.')
+      )
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+const DEP_FIELDS = ['dependencies', 'optionalDependencies', 'devDependencies', 'peerDependencies'];
+
+function packageNameOfKey(key) {
+  const marker = 'node_modules/';
+  const at = key.lastIndexOf(marker);
+  return at === -1 ? '' : key.slice(at + marker.length);
+}
+
+function parentPathOfKey(key) {
+  const at = key.lastIndexOf('/node_modules/');
+  return at === -1 ? '' : key.slice(0, at);
+}
+
+// npm resolution: <from>/node_modules/<name>, then each ancestor's
+// node_modules (hoisting), finally the root node_modules.
+function resolveDependencyKey(fromKey, name, packages) {
+  let scope = fromKey;
+  for (;;) {
+    const candidate = scope ? `${scope}/node_modules/${name}` : `node_modules/${name}`;
+    if (Object.hasOwn(packages, candidate)) return candidate;
+    if (!scope) return null;
+    scope = parentPathOfKey(scope);
+  }
+}
+
+/**
+ * Validate lockfile `packages`: tarball identity per entry (see
+ * header) plus dependency-graph binding — every entry reachable from
+ * the root's declared dependencies at a satisfying version, no
+ * link/file:/git:/alias shapes, inBundle only where the parent
+ * declares it. `overrides` is package.json's top-level string
+ * overrides map: an overridden dependency's effective range is the
+ * override, not the range its parent declared. Returns problem
+ * strings; exported for regression tests.
+ */
+export function validateLockfilePackages(packages, overrides = {}) {
+  const problems = [];
+  if (!packages || typeof packages !== 'object') {
+    return ['package-lock.json: missing "packages" object (lockfileVersion 3 expected)'];
+  }
+  const root = packages[''];
+  if (!root || typeof root !== 'object') {
+    problems.push('package-lock.json: missing root "" entry (dependency graph has no anchor)');
+  }
+
+  /* --- per-entry identity + forbidden shapes --- */
   let checked = 0;
-  for (const [name, entry] of Object.entries(packages)) {
-    if (name === '') continue; // root package
-    if (entry.link) continue; // workspace link, no tarball
+  const integrityOwner = new Map(); // integrity -> "name@version"
+  for (const [key, entry] of Object.entries(packages)) {
+    if (key === '') continue; // root package
+    if (!entry || typeof entry !== 'object') {
+      problems.push(`package-lock.json: ${key} entry is not an object`);
+      continue;
+    }
+    const name = packageNameOfKey(key);
+    if (!PACKAGE_NAME_RE.test(name)) {
+      problems.push(`package-lock.json: ${key} is not a node_modules/<package> path`);
+      continue;
+    }
+    if (entry.link) {
+      // A workspace/link entry installs local code under a package
+      // name with no tarball identity at all. This repo has no
+      // workspaces; fail closed.
+      problems.push(`package-lock.json: ${key} is a link entry (local code substitution is not allowed)`);
+      continue;
+    }
+    if (!PACKAGE_VERSION_RE.test(entry.version || '')) {
+      problems.push(`package-lock.json: ${name} has no plain release version: ${entry.version}`);
+      continue;
+    }
     if (entry.inBundle) {
-      if (entry.resolved) {
-        fail(`package-lock.json: bundled entry ${name} unexpectedly has resolved=${entry.resolved}`);
+      // Bundled code ships inside the parent's tarball and is covered
+      // by the parent's integrity — but only when the parent actually
+      // declares it bundled. An undeclared inBundle entry is code
+      // with no tarball, no integrity and no provenance.
+      if (entry.resolved || entry.integrity) {
+        problems.push(`package-lock.json: bundled entry ${key} unexpectedly has resolved/integrity`);
+      }
+      const parent = packages[parentPathOfKey(key)];
+      const declared = [...(parent?.bundleDependencies || []), ...(parent?.bundledDependencies || [])];
+      if (!declared.includes(name)) {
+        problems.push(
+          `package-lock.json: ${key} is inBundle but its parent does not declare it in bundleDependencies`
+        );
       }
       continue;
     }
     checked += 1;
-    if (!entry.version) fail(`package-lock.json: ${name} has no version`);
+    // An entry `name` differing from the install path is an npm alias
+    // (foo -> npm:bar). Aliases are exactly the shape a tarball swap
+    // hides behind, this repo uses none, so fail closed on them.
+    if (entry.name !== undefined && entry.name !== name) {
+      problems.push(
+        `package-lock.json: ${key} declares name=${entry.name} (npm alias / identity mismatch is not allowed)`
+      );
+    }
+    const identity = `${name}@${entry.version}`;
     const resolved = entry.resolved;
     if (!resolved) {
-      fail(`package-lock.json: ${name}@${entry.version} has no resolved URL`);
+      problems.push(`package-lock.json: ${identity} has no resolved URL`);
       continue;
     }
     let url;
     try {
       url = new URL(resolved);
     } catch {
-      fail(`package-lock.json: ${name} resolved is not a URL: ${resolved}`);
+      problems.push(`package-lock.json: ${name} resolved is not a URL: ${resolved}`);
       continue;
     }
-    if (url.protocol !== 'https:' || url.hostname !== 'registry.npmjs.org') {
-      fail(`package-lock.json: ${name} resolves outside registry.npmjs.org: ${resolved}`);
+    if (url.protocol !== 'https:' || url.hostname !== 'registry.npmjs.org' || url.port) {
+      problems.push(`package-lock.json: ${name} resolves outside registry.npmjs.org: ${resolved}`);
     }
-    if (!url.pathname.endsWith('.tgz')) {
-      fail(`package-lock.json: ${name} resolved is not a tarball: ${resolved}`);
+    if (url.username || url.password || url.search || url.hash) {
+      problems.push(`package-lock.json: ${name} resolved carries credentials/query/fragment: ${resolved}`);
     }
-    if (url.username || url.password || url.search) {
-      fail(`package-lock.json: ${name} resolved carries credentials/query: ${resolved}`);
+    // The tarball must be this package's own: swapping in another
+    // package's (or another version's) genuine registry tarball, with
+    // its genuine integrity, is a package substitution, not a mirror.
+    const basename = name.split('/').pop();
+    const expectedPath = `/${name}/-/${basename}-${entry.version}.tgz`;
+    if (url.pathname !== expectedPath) {
+      problems.push(
+        `package-lock.json: ${identity} resolved tarball identity mismatch: ${resolved} (expected path ${expectedPath})`
+      );
     }
-    if (!/^sha512-[A-Za-z0-9+/]+={0,2}$/.test(entry.integrity || '')) {
-      fail(`package-lock.json: ${name}@${entry.version} lacks a sha512 integrity hash`);
+    const integrityMatch = /^sha512-([A-Za-z0-9+/]+={0,2})$/.exec(entry.integrity || '');
+    const decoded = integrityMatch ? Buffer.from(integrityMatch[1], 'base64') : null;
+    if (!decoded || decoded.length !== 64 || decoded.toString('base64') !== integrityMatch[1]) {
+      problems.push(`package-lock.json: ${identity} lacks a canonical sha512 integrity hash`);
+    } else {
+      const owner = integrityOwner.get(entry.integrity);
+      if (owner !== undefined && owner !== identity) {
+        problems.push(
+          `package-lock.json: ${identity} shares its integrity hash with ${owner} (same tarball under two identities)`
+        );
+      } else {
+        integrityOwner.set(entry.integrity, identity);
+      }
     }
   }
-  if (checked === 0) fail('package-lock.json: no packages checked');
-  return checked;
+  if (checked === 0) problems.push('package-lock.json: no packages checked');
+
+  /* --- dependency-graph binding --- */
+  // Every declared specifier must be a plain semver range: file:,
+  // link:, git:, npm:, URL and dist-tag specifiers install code the
+  // tarball-identity check above cannot see.
+  for (const [key, entry] of Object.entries(packages)) {
+    if (!entry || typeof entry !== 'object') continue;
+    for (const field of DEP_FIELDS) {
+      const deps = entry[field];
+      if (deps === undefined) continue;
+      if (!deps || typeof deps !== 'object' || Array.isArray(deps)) {
+        problems.push(`package-lock.json: ${key || '(root)'} ${field} is not an object`);
+        continue;
+      }
+      for (const [depName, spec] of Object.entries(deps)) {
+        if (!PACKAGE_NAME_RE.test(depName)) {
+          problems.push(`package-lock.json: ${key || '(root)'} ${field} has invalid package name ${depName}`);
+        }
+        if (satisfiesRange('0.0.0', spec) === null && satisfiesRange('1.0.0', spec) === null) {
+          problems.push(
+            `package-lock.json: ${key || '(root)'} ${field}.${depName} is not a plain semver range: ${spec} ` +
+              '(file:/link:/git:/npm:/URL/tag specifiers are not allowed)'
+          );
+        }
+      }
+    }
+    // Declared bundled children must exist as inBundle entries.
+    for (const bundledName of [...(entry.bundleDependencies || []), ...(entry.bundledDependencies || [])]) {
+      const childKey = key ? `${key}/node_modules/${bundledName}` : `node_modules/${bundledName}`;
+      if (!packages[childKey]?.inBundle) {
+        problems.push(
+          `package-lock.json: ${key || '(root)'} declares bundled ${bundledName} but ${childKey} is not an inBundle entry`
+        );
+      }
+    }
+  }
+  for (const [depName, spec] of Object.entries(overrides || {})) {
+    if (typeof spec === 'string' && satisfiesRange('0.0.0', spec) === null && satisfiesRange('1.0.0', spec) === null) {
+      problems.push(`package.json: overrides.${depName} is not a plain semver range: ${spec}`);
+    }
+  }
+
+  if (root && typeof root === 'object') {
+    const visited = new Set(['']);
+    const queue = [''];
+    while (queue.length) {
+      const key = queue.shift();
+      const entry = packages[key];
+      if (!entry || typeof entry !== 'object') continue;
+      const edges = [];
+      for (const field of ['dependencies', 'optionalDependencies']) {
+        for (const [depName, spec] of Object.entries(entry[field] || {})) {
+          edges.push({ depName, spec, field, fromKey: key, bindVersion: true });
+        }
+      }
+      // Only the root's devDependencies are installed; a dependency's
+      // own devDependencies are inert metadata in a lockfile.
+      if (key === '') {
+        for (const [depName, spec] of Object.entries(entry.devDependencies || {})) {
+          edges.push({ depName, spec, field: 'devDependencies', fromKey: key, bindVersion: true });
+        }
+      }
+      // Peers resolve as siblings of the declaring package. Installs
+      // here use --legacy-peer-deps, so a missing or out-of-range peer
+      // is tolerated by npm; peers are traversed for reachability
+      // only, never version-bound.
+      if (key !== '') {
+        for (const depName of Object.keys(entry.peerDependencies || {})) {
+          edges.push({ depName, spec: null, field: 'peerDependencies', fromKey: parentPathOfKey(key), bindVersion: false });
+        }
+      }
+      for (const edge of edges) {
+        const targetKey = resolveDependencyKey(edge.fromKey, edge.depName, packages);
+        if (!targetKey) {
+          if (edge.bindVersion) {
+            problems.push(
+              `package-lock.json: ${key || '(root)'} ${edge.field}.${edge.depName}@${edge.spec} has no lockfile entry (graph is incomplete)`
+            );
+          }
+          continue;
+        }
+        const target = packages[targetKey];
+        if (edge.bindVersion && target && typeof target === 'object') {
+          const effectiveSpec =
+            typeof overrides?.[edge.depName] === 'string' ? overrides[edge.depName] : edge.spec;
+          const satisfied = satisfiesRange(target.version, effectiveSpec);
+          if (satisfied === false) {
+            problems.push(
+              `package-lock.json: ${key || '(root)'} ${edge.field}.${edge.depName}@${effectiveSpec} ` +
+                `is bound to ${targetKey}@${target.version}, which does not satisfy the declared range`
+            );
+          }
+        }
+        if (!visited.has(targetKey)) {
+          visited.add(targetKey);
+          queue.push(targetKey);
+        }
+      }
+    }
+    for (const key of Object.keys(packages)) {
+      if (key !== '' && !visited.has(key)) {
+        problems.push(
+          `package-lock.json: ${key} is outside the dependency graph (no declared dependency reaches it; npm ci would install it anyway)`
+        );
+      }
+    }
+  }
+  return problems;
+}
+
+const canonicalJson = (value) =>
+  JSON.stringify(
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)))
+      : value ?? null
+  );
+
+/**
+ * Bind the lockfile root entry to package.json: same name/version and
+ * exactly the same declared dependencies. Without this, a lockfile
+ * could declare (and install) dependencies package.json never asked
+ * for. Exported for regression tests.
+ */
+export function validateLockfileRoot(lockRoot, pkg) {
+  const problems = [];
+  if (!lockRoot || typeof lockRoot !== 'object') return ['package-lock.json: missing root "" entry'];
+  if (lockRoot.name !== pkg?.name) {
+    problems.push(`package-lock.json: root name ${lockRoot.name} != package.json name ${pkg?.name}`);
+  }
+  if (lockRoot.version !== pkg?.version) {
+    problems.push(`package-lock.json: root version ${lockRoot.version} != package.json version ${pkg?.version}`);
+  }
+  for (const field of ['dependencies', 'devDependencies', 'optionalDependencies']) {
+    if (canonicalJson(lockRoot[field] || {}) !== canonicalJson(pkg?.[field] || {})) {
+      problems.push(
+        `package-lock.json: root ${field} do not match package.json ${field} (lockfile is not bound to the declared dependencies)`
+      );
+    }
+  }
+  if (pkg?.workspaces) {
+    problems.push('package.json: workspaces are not allowed (link entries install local code)');
+  }
+  return problems;
+}
+
+function checkLockfile() {
+  const lock = readJson('package-lock.json');
+  const pkg = readJson('package.json');
+  const overrides = Object.fromEntries(
+    Object.entries(pkg.overrides || {}).filter(([, spec]) => typeof spec === 'string')
+  );
+  for (const p of validateLockfilePackages(lock.packages, overrides)) fail(p);
+  for (const p of validateLockfileRoot(lock.packages?.[''], pkg)) fail(p);
+  return Object.keys(lock.packages || {}).filter(
+    (k) => k !== '' && !lock.packages[k]?.link && !lock.packages[k]?.inBundle
+  ).length;
 }
 
 /* ---------------- global equivalent domains ---------------- */
@@ -129,31 +580,185 @@ export function validateDomainRules(rules, label) {
   return problems;
 }
 
-function checkDomains() {
-  const rules = readJson('src/static/global_domains.bitwarden.json');
-  const meta = readJson('src/static/global_domains.bitwarden.meta.json');
-  for (const p of validateDomainRules(rules, 'global_domains.bitwarden.json')) fail(p);
+/* ---- content-level change assessment ----
+ * Caps for an unattended (scheduled) sync, relative to the committed
+ * rule set. Legitimate upstream edits are a domain or two; anything
+ * beyond these is either a deliberate upstream restructuring or a
+ * compromise, and both need a human to re-run the sync locally with
+ * --allow-large-change after reviewing the upstream diff. The sync
+ * script applies these caps before writing; the workflow's write job
+ * re-applies them against the HEAD baseline before opening the PR,
+ * so dependency code that ran in the sync job cannot widen the
+ * change by tampering with the artifact in between. */
+export const DOMAIN_CHANGE_LIMITS = {
+  addedFloor: 5,
+  addedRatio: 0.03,
+  removedFloor: 2,
+  removedRatio: 0.02,
+  churnFloor: 6,
+  churnRatio: 0.03,
+  typeChurnLimit: 2,
+  netRatioLimit: 0.25,
+};
+
+function domainTypeMap(rules) {
+  const map = new Map();
+  for (const rule of rules || []) {
+    for (const domain of rule.domains || []) map.set(domain, rule.type);
+  }
+  return map;
+}
+
+const sample = (list) =>
+  list.length ? ` (${list.slice(0, 10).join(', ')}${list.length > 10 ? ', …' : ''})` : '';
+
+/**
+ * Compare candidate rules against the committed ones by content.
+ * Returns { problems, added, removed, moved } — problems non-empty
+ * means the change is too large/suspicious for an unattended sync.
+ * Exported for regression tests.
+ */
+export function assessDomainChange(existingRules, rules) {
+  const empty = { problems: [], added: [], removed: [], moved: [] };
+  if (!Array.isArray(existingRules) || !existingRules.length) return empty;
+  const prev = domainTypeMap(existingRules);
+  const next = domainTypeMap(rules);
+  const added = [...next.keys()].filter((d) => !prev.has(d)).sort();
+  const removed = [...prev.keys()].filter((d) => !next.has(d)).sort();
+  const moved = [...next.keys()]
+    .filter((d) => prev.has(d) && prev.get(d) !== next.get(d))
+    .sort();
+  const prevTypes = new Map(existingRules.map((r) => [r.type, r]));
+  const nextTypes = new Map(rules.map((r) => [r.type, r]));
+  const addedTypes = [...nextTypes.keys()].filter((t) => !prevTypes.has(t));
+  const removedTypes = [...prevTypes.keys()].filter((t) => !nextTypes.has(t));
+  const excludedFlips = [...nextTypes.keys()].filter(
+    (t) => prevTypes.has(t) && Boolean(prevTypes.get(t).excluded) !== Boolean(nextTypes.get(t).excluded)
+  );
+
+  const L = DOMAIN_CHANGE_LIMITS;
+  const prevCount = prev.size;
+  const problems = [];
+  // A domain joining a different equivalence group changes where its
+  // credential may be autofilled; never let that ride a routine sync.
+  if (moved.length) {
+    problems.push(`${moved.length} domain(s) moved to a different rule type${sample(moved)}`);
+  }
+  if (excludedFlips.length) {
+    problems.push(`excluded flag flipped for rule type(s) ${excludedFlips.join(', ')}`);
+  }
+  const addedLimit = Math.max(L.addedFloor, Math.ceil(prevCount * L.addedRatio));
+  if (added.length > addedLimit) {
+    problems.push(`${added.length} domain(s) added (limit ${addedLimit})${sample(added)}`);
+  }
+  const removedLimit = Math.max(L.removedFloor, Math.ceil(prevCount * L.removedRatio));
+  if (removed.length > removedLimit) {
+    problems.push(`${removed.length} domain(s) removed (limit ${removedLimit})${sample(removed)}`);
+  }
+  // Same-count replacement: net counts stay flat while content churns.
+  const churnLimit = Math.max(L.churnFloor, Math.ceil(prevCount * L.churnRatio));
+  if (added.length + removed.length > churnLimit) {
+    problems.push(
+      `${added.length + removed.length} domain(s) churned (added+removed, limit ${churnLimit})`
+    );
+  }
+  if (addedTypes.length + removedTypes.length > L.typeChurnLimit) {
+    problems.push(
+      `rule types churned: +[${addedTypes.join(', ')}] -[${removedTypes.join(', ')}] (limit ${L.typeChurnLimit})`
+    );
+  }
+  const ruleDelta = Math.abs(rules.length - existingRules.length) / existingRules.length;
+  const domainDelta = prevCount ? Math.abs(next.size - prevCount) / prevCount : 0;
+  if (ruleDelta > L.netRatioLimit || domainDelta > L.netRatioLimit) {
+    problems.push(
+      `net size change too large (rules ${existingRules.length} -> ${rules.length}, domains ${prevCount} -> ${next.size})`
+    );
+  }
+  return { problems, added, removed, moved };
+}
+
+const DOMAIN_SOURCE_FILES = [
+  'src/Core/Enums/GlobalEquivalentDomainsType.cs',
+  'src/Core/Utilities/StaticStore.cs',
+];
+
+/**
+ * Validate rules + meta together. With `baselineRules` (the committed
+ * HEAD rules, supplied by the sync workflow's write job when it
+ * re-checks the artifact), additionally: meta resolvedSha is
+ * mandatory, sourceFiles/sourceUrls must be exactly the two upstream
+ * files pinned to that SHA, and the content change versus the
+ * baseline must stay inside the unattended-sync caps. Without a
+ * baseline this is the committed-state check, which still tolerates
+ * the pre-resolvedSha meta already in the repo. Exported for tests.
+ */
+export function validateDomainSync(rules, meta, baselineRules = null) {
+  const problems = validateDomainRules(rules, 'global_domains.bitwarden.json');
   const domainsCount = Array.isArray(rules)
     ? rules.reduce((sum, r) => sum + (Array.isArray(r.domains) ? r.domains.length : 0), 0)
     : 0;
+  if (!meta || typeof meta !== 'object') {
+    problems.push('global_domains meta: not an object');
+    return problems;
+  }
   if (meta.rulesCount !== (Array.isArray(rules) ? rules.length : -1)) {
-    fail(`global_domains meta: rulesCount ${meta.rulesCount} != actual ${rules?.length}`);
+    problems.push(`global_domains meta: rulesCount ${meta.rulesCount} != actual ${rules?.length}`);
   }
   if (meta.domainsCount !== domainsCount) {
-    fail(`global_domains meta: domainsCount ${meta.domainsCount} != actual ${domainsCount}`);
+    problems.push(`global_domains meta: domainsCount ${meta.domainsCount} != actual ${domainsCount}`);
   }
   if (meta.source !== 'https://github.com/bitwarden/server') {
-    fail(`global_domains meta: unexpected source ${meta.source}`);
+    problems.push(`global_domains meta: unexpected source ${meta.source}`);
   }
-  if (meta.resolvedSha !== undefined && !/^[0-9a-f]{40}$/.test(meta.resolvedSha)) {
-    fail(`global_domains meta: resolvedSha is not a full commit SHA: ${meta.resolvedSha}`);
-  }
-  for (const url of meta.sourceUrls || []) {
-    if (!/^https:\/\/raw\.githubusercontent\.com\/bitwarden\/server\/[A-Za-z0-9._/-]+$/.test(url)) {
-      fail(`global_domains meta: sourceUrl outside bitwarden/server raw content: ${url}`);
+  if (baselineRules) {
+    if (!/^[0-9a-f]{40}$/.test(meta.resolvedSha || '')) {
+      problems.push(
+        `global_domains meta: resolvedSha is mandatory for a synced artifact and must be a full commit SHA: ${meta.resolvedSha}`
+      );
+    } else {
+      const expectedUrls = DOMAIN_SOURCE_FILES.map(
+        (f) => `https://raw.githubusercontent.com/bitwarden/server/${meta.resolvedSha}/${f}`
+      );
+      if (JSON.stringify(meta.sourceUrls) !== JSON.stringify(expectedUrls)) {
+        problems.push(
+          `global_domains meta: sourceUrls must be exactly the two upstream files pinned to resolvedSha ${meta.resolvedSha}: ${JSON.stringify(meta.sourceUrls)}`
+        );
+      }
+    }
+    if (JSON.stringify(meta.sourceFiles) !== JSON.stringify(DOMAIN_SOURCE_FILES)) {
+      problems.push(`global_domains meta: unexpected sourceFiles ${JSON.stringify(meta.sourceFiles)}`);
+    }
+    if (!Array.isArray(baselineRules) || !baselineRules.length) {
+      problems.push('global_domains baseline: committed baseline rules are missing or empty');
+    } else {
+      for (const p of assessDomainChange(baselineRules, rules).problems) {
+        problems.push(`global_domains change vs committed baseline: ${p}`);
+      }
+    }
+  } else {
+    if (meta.resolvedSha !== undefined && !/^[0-9a-f]{40}$/.test(meta.resolvedSha)) {
+      problems.push(`global_domains meta: resolvedSha is not a full commit SHA: ${meta.resolvedSha}`);
+    }
+    for (const url of meta.sourceUrls || []) {
+      if (!/^https:\/\/raw\.githubusercontent\.com\/bitwarden\/server\/[A-Za-z0-9._/-]+$/.test(url)) {
+        problems.push(`global_domains meta: sourceUrl outside bitwarden/server raw content: ${url}`);
+      }
     }
   }
-  return domainsCount;
+  return problems;
+}
+
+function checkDomains(baselinePath) {
+  const rules = readJson('src/static/global_domains.bitwarden.json');
+  const meta = readJson('src/static/global_domains.bitwarden.meta.json');
+  let baselineRules = null;
+  if (baselinePath) {
+    baselineRules = JSON.parse(readFileSync(path.resolve(baselinePath), 'utf8'));
+  }
+  for (const p of validateDomainSync(rules, meta, baselineRules)) fail(p);
+  return Array.isArray(rules)
+    ? rules.reduce((sum, r) => sum + (Array.isArray(r.domains) ? r.domains.length : 0), 0)
+    : 0;
 }
 
 /* ---------------- .gitignore anchors ---------------- */
@@ -222,14 +827,153 @@ function checkGitignore() {
   return MUST_IGNORE.length + MUST_NOT_IGNORE.length;
 }
 
+/* ---------------- wrangler config drift ---------------- */
+
+// Minimal TOML surface extraction: section headers and key = value
+// lines (comments stripped). Enough to compare the structural keys
+// below; this is a drift detector, not a TOML parser, and wrangler
+// itself remains the authority on config validity.
+function parseTomlSurface(text) {
+  const sections = new Map(); // header -> array of block maps
+  let current = {};
+  sections.set('', [current]);
+  for (const rawLine of String(text).split('\n')) {
+    const line = rawLine.replace(/(^|\s)#.*$/, '').trim();
+    if (!line) continue;
+    const header = /^(\[\[?[^\]]+\]?\]?)$/.exec(line);
+    if (header && line.startsWith('[')) {
+      const name = line.replace(/^\[\[?/, '').replace(/\]\]?$/, '').trim();
+      current = {};
+      if (!sections.has(name)) sections.set(name, []);
+      sections.get(name).push(current);
+      continue;
+    }
+    const kv = /^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/.exec(line);
+    if (kv) current[kv[1]] = kv[2].trim().replace(/\s+/g, ' ');
+  }
+  return sections;
+}
+
+const unquote = (value) => (value || '').replace(/^["']|["']$/g, '');
+
+/**
+ * Structural drift between a tracked template and a local copy.
+ * Instance identity may differ (Worker name, database/KV/R2 names and
+ * pinned IDs, vars values, routes, workers_dev/preview_urls); the
+ * deploy shape may not: entrypoint, compatibility, build/assets,
+ * crons, binding names/classes and DO migrations must match, or the
+ * local copy is stale relative to the template. KV <-> R2 attachment
+ * storage is an either/or choice, so exactly one of the two bindings
+ * must be present on each side. Returns problem strings.
+ */
+export function compareWranglerConfigs(templateText, localText, localLabel = 'wrangler.my.toml') {
+  const problems = [];
+  const template = parseTomlSurface(templateText);
+  const local = parseTomlSurface(localText);
+  const drift = (what, expected, actual) =>
+    problems.push(
+      `${localLabel} drift: ${what} is ${actual ?? '(missing)'} but the template has ${expected ?? '(missing)'} — re-copy the template and re-pin your IDs`
+    );
+
+  const compareKeys = (section, keys) => {
+    const t = template.get(section)?.[0] || {};
+    const l = local.get(section)?.[0] || {};
+    for (const key of keys) {
+      if (t[key] !== l[key]) drift(`${section ? `[${section}] ` : ''}${key}`, t[key], l[key]);
+    }
+  };
+  compareKeys('', ['main', 'compatibility_date', 'compatibility_flags', 'keep_vars']);
+  compareKeys('build', ['command']);
+  compareKeys('assets', ['binding', 'directory', 'html_handling', 'not_found_handling', 'run_worker_first']);
+  compareKeys('triggers', ['crons']);
+  // Vars: same keys (a new template var must reach the local copy),
+  // values are the deployer's choice.
+  const templateVarKeys = Object.keys(template.get('vars')?.[0] || {}).sort();
+  const localVarKeys = Object.keys(local.get('vars')?.[0] || {}).sort();
+  if (JSON.stringify(templateVarKeys) !== JSON.stringify(localVarKeys)) {
+    drift('[vars] keys', templateVarKeys.join(','), localVarKeys.join(','));
+  }
+  // D1: binding name is structural; database_name/database_id are identity.
+  const d1Bindings = (cfg) => (cfg.get('d1_databases') || []).map((b) => unquote(b.binding)).sort();
+  if (JSON.stringify(d1Bindings(template)) !== JSON.stringify(d1Bindings(local))) {
+    drift('[[d1_databases]] bindings', d1Bindings(template).join(','), d1Bindings(local).join(','));
+  }
+  // Durable Objects + migrations: a stale copy missing a new class or
+  // migration deploys a Worker that cannot construct its DOs.
+  const doBindings = (cfg) =>
+    (cfg.get('durable_objects.bindings') || []).map((b) => `${unquote(b.name)}=${unquote(b.class_name)}`).sort();
+  if (JSON.stringify(doBindings(template)) !== JSON.stringify(doBindings(local))) {
+    drift('[[durable_objects.bindings]]', doBindings(template).join(','), doBindings(local).join(','));
+  }
+  const migrations = (cfg) =>
+    (cfg.get('migrations') || []).map(
+      (m) => `${unquote(m.tag)}:${m.new_sqlite_classes || m.new_classes || ''}:${m.deleted_classes || ''}`
+    );
+  if (JSON.stringify(migrations(template)) !== JSON.stringify(migrations(local))) {
+    drift('[[migrations]]', migrations(template).join(' | '), migrations(local).join(' | '));
+  }
+  // Attachment storage: KV (ATTACHMENTS_KV) xor R2 (ATTACHMENTS).
+  const storageBindings = (cfg) => [
+    ...(cfg.get('kv_namespaces') || []).map((b) => `kv:${unquote(b.binding)}`),
+    ...(cfg.get('r2_buckets') || []).map((b) => `r2:${unquote(b.binding)}`),
+  ];
+  for (const [cfg, label] of [[template, 'template'], [local, localLabel]]) {
+    const bindings = storageBindings(cfg);
+    const hasKv = bindings.includes('kv:ATTACHMENTS_KV');
+    const hasR2 = bindings.includes('r2:ATTACHMENTS');
+    if (hasKv === hasR2) {
+      problems.push(
+        `${label}: attachment storage must bind exactly one of ATTACHMENTS_KV (KV) or ATTACHMENTS (R2), found [${bindings.join(', ')}]`
+      );
+    }
+    const extra = bindings.filter((b) => b !== 'kv:ATTACHMENTS_KV' && b !== 'r2:ATTACHMENTS');
+    if (extra.length) problems.push(`${label}: unexpected storage bindings [${extra.join(', ')}]`);
+  }
+  return problems;
+}
+
+function checkConfigDrift(requireLocal) {
+  const template = readFileSync(path.join(ROOT, 'wrangler.kv.toml'), 'utf8');
+  let checked = 0;
+  // The two tracked templates must not drift from each other either.
+  const otherTemplate = readFileSync(path.join(ROOT, 'wrangler.toml'), 'utf8');
+  for (const p of compareWranglerConfigs(template, otherTemplate, 'wrangler.toml')) fail(p);
+  checked += 1;
+  const localPath = path.join(ROOT, 'wrangler.my.toml');
+  if (existsSync(localPath)) {
+    for (const p of compareWranglerConfigs(template, readFileSync(localPath, 'utf8'))) fail(p);
+    checked += 1;
+  } else if (requireLocal) {
+    fail(
+      'wrangler.my.toml is missing: copy wrangler.kv.toml to wrangler.my.toml, pin database_id and the KV id (or bind R2 ATTACHMENTS), then deploy with npm run deploy:local'
+    );
+  }
+  return checked;
+}
+
 /* ---------------- main ---------------- */
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 const mode = isMain ? process.argv[2] || 'all' : 'import';
 const summary = [];
 if (mode === 'all' || mode === '--lockfile') summary.push(`${checkLockfile()} lockfile tarballs`);
-if (mode === 'all' || mode === '--domains') summary.push(`${checkDomains()} equivalent domains`);
+if (mode === 'all' || mode === '--domains') {
+  const baselineAt = process.argv.indexOf('--baseline');
+  const baselinePath = baselineAt === -1 ? null : process.argv[baselineAt + 1];
+  if (baselineAt !== -1 && !baselinePath) {
+    console.error('Supply-chain validation FAILED:\n  - --baseline requires a path');
+    process.exit(1);
+  }
+  summary.push(`${checkDomains(baselinePath)} equivalent domains`);
+}
 if (mode === 'all' || mode === '--gitignore') summary.push(`${checkGitignore()} gitignore anchors`);
+if (mode === 'all' || mode === '--config-drift') {
+  summary.push(`${checkConfigDrift(mode === '--config-drift')} wrangler configs`);
+}
+if (isMain && !['all', '--lockfile', '--domains', '--gitignore', '--config-drift'].includes(mode)) {
+  console.error(`Supply-chain validation FAILED:\n  - unknown mode ${mode}`);
+  process.exit(1);
+}
 
 if (mode !== 'import' && failures.length) {
   console.error('Supply-chain validation FAILED:');

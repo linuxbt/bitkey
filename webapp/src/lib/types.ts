@@ -265,6 +265,10 @@ export interface Cipher {
   decName?: string;
   decNotes?: string;
   unresolved?: boolean;
+  // Client-only: expanding a sealed legacy item generated a fresh
+  // per-item key, so the first Web Vault save rewrites the stored key
+  // and must collect master-password + step-up proof. Never sent.
+  expandedKeyReplaced?: boolean;
 }
 
 export interface SendTextData {
@@ -285,6 +289,7 @@ export interface Send {
   password?: string | null;
   authType?: number | null;
   disabled?: boolean;
+  hideEmail?: boolean | null;
   revisionDate?: string;
   expirationDate?: string | null;
   deletionDate?: string;
@@ -310,6 +315,12 @@ export interface SendDraft {
   file: File | null;
   deletionDays: string;
   expirationDays: string;
+  /** Expiration days as seeded when the editor opened; an untouched
+   * field echoes the stored expirationDate instead of recomputing. */
+  originalExpirationDays?: string;
+  /** Deletion days as seeded when the editor opened; an untouched field
+   * echoes the stored deletionDate instead of recomputing it later. */
+  originalDeletionDays?: string;
   maxAccessCount: string;
   password: string;
   hasPassword?: boolean;

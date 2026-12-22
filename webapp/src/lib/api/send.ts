@@ -1,7 +1,7 @@
 import { base64ToBytes, bytesToBase64, decryptBw, decryptBwFileData, decryptStr, encryptBw, encryptBwFileData, encryptStr, pbkdf2 } from '../crypto';
 import { deriveSendKeyParts as toSendKeyParts } from '../app-support';
 import type { Send, SendDraft, SessionState } from '../types';
-import { chunkArray, createApiError, parseErrorMessage, parseJson, uploadDirectEncryptedPayload, type AuthedFetch } from './shared';
+import { createApiError, parseErrorMessage, parseJson, uploadDirectEncryptedPayload, type AuthedFetch, type SensitiveOperationProof } from './shared';
 
 function toIsoDateFromDays(value: string, required: boolean): string | null {
   const raw = String(value || '').trim();
@@ -14,9 +14,143 @@ function toIsoDateFromDays(value: string, required: boolean): string | null {
     if (required) throw new Error('Invalid deletion days');
     throw new Error('Invalid expiration days');
   }
+  // The server requires a future deletion date; 0 (or a fraction that
+  // floors to 0) would land at/before now and be refused.
+  if (required && Math.floor(n) < 1) throw new Error('Invalid deletion days');
   if (!required && n === 0) return null;
   const date = new Date(Date.now() + Math.floor(n) * 24 * 60 * 60 * 1000);
   return date.toISOString();
+}
+
+/**
+ * True when saving this draft would move the Send's deletion date
+ * earlier than the stored one — a destructive edit the server gates
+ * behind master-password + step-up proof. Mirrors the date the update
+ * payload computes (now + floor(deletionDays)); an unchanged draft
+ * echoes the stored date verbatim (resolveSendDeletionIso), so
+ * ordinary edits never trip this.
+ */
+export function sendDeletionMovedEarlier(send: Send, draft: SendDraft): boolean {
+  if (sendDeletionUnchanged(send, draft)) return false;
+  const storedMs = Date.parse(send.deletionDate || '');
+  if (!Number.isFinite(storedMs)) return false;
+  const days = Math.floor(Number(String(draft.deletionDays || '').trim()));
+  if (!Number.isFinite(days) || days < 1) return false;
+  return Date.now() + days * 24 * 60 * 60 * 1000 < storedMs;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Deletion days the editor seeds from the stored date (ceil of the days
+ * remaining) — mirrors SendsPage's draftFromSend. */
+function seededDeletionDays(send: Send): string {
+  const storedMs = Date.parse(send.deletionDate || '');
+  if (!Number.isFinite(storedMs)) return '7';
+  return String(Math.max(Math.ceil((storedMs - Date.now()) / DAY_MS), 0));
+}
+
+/**
+ * True when the draft's deletion days are exactly what the editor
+ * seeded, i.e. the owner did not touch the field. Mirrors
+ * sendExpirationUnchanged.
+ */
+export function sendDeletionUnchanged(send: Send, draft: SendDraft): boolean {
+  const raw = String(draft.deletionDays ?? '').trim();
+  const original = draft.originalDeletionDays !== undefined
+    ? String(draft.originalDeletionDays).trim()
+    : seededDeletionDays(send);
+  if (raw === original) return true;
+  const rawDays = Number(raw);
+  const originalDays = Number(original);
+  return raw !== '' && original !== ''
+    && Number.isFinite(rawDays) && Number.isFinite(originalDays)
+    && Math.floor(rawDays) === Math.floor(originalDays);
+}
+
+/**
+ * Deletion date to send on update. An untouched field echoes the stored
+ * date verbatim: recomputing now + ceil(days remaining) would land after
+ * the stored date and read as an extension the owner never asked for
+ * (counted against the server overwrite/extension budget). A touched
+ * field converts from days as before.
+ */
+export function resolveSendDeletionIso(send: Send, draft: SendDraft): string {
+  if (sendDeletionUnchanged(send, draft) && send.deletionDate) return send.deletionDate;
+  return toIsoDateFromDays(draft.deletionDays, true)!;
+}
+
+/** Expiration days the editor seeds from the stored date (ceil of the
+ * days remaining, 0 when none/past) — mirrors SendsPage's draftFromSend. */
+function seededExpirationDays(send: Send): string {
+  if (!send.expirationDate) return '0';
+  const storedMs = Date.parse(send.expirationDate);
+  if (!Number.isFinite(storedMs)) return '0';
+  return String(Math.max(Math.ceil((storedMs - Date.now()) / DAY_MS), 0));
+}
+
+/**
+ * True when the draft's expiration days are exactly what the editor
+ * seeded, i.e. the owner did not touch the field. The seed is recorded
+ * on the draft at open time so a save after a day boundary still counts
+ * as unchanged; drafts built without it fall back to re-seeding now.
+ */
+export function sendExpirationUnchanged(send: Send, draft: SendDraft): boolean {
+  const raw = String(draft.expirationDays ?? '').trim();
+  const original = draft.originalExpirationDays !== undefined
+    ? String(draft.originalExpirationDays).trim()
+    : seededExpirationDays(send);
+  if (raw === original) return true;
+  // Same whole days spelled differently ('03', '3.5') is the same
+  // displayed value, not an edit.
+  const rawDays = Number(raw);
+  const originalDays = Number(original);
+  return raw !== '' && original !== ''
+    && Number.isFinite(rawDays) && Number.isFinite(originalDays)
+    && Math.floor(rawDays) === Math.floor(originalDays);
+}
+
+/**
+ * Expiration to send on update. An untouched field echoes the stored
+ * date verbatim: recomputing now + ceil(days remaining) would land
+ * after the stored date and read as an extension the owner never asked
+ * for. A touched field converts from days as before (0/empty clears).
+ */
+export function resolveSendExpirationIso(send: Send, draft: SendDraft): string | null {
+  if (sendExpirationUnchanged(send, draft)) return send.expirationDate ?? null;
+  return toIsoDateFromDays(draft.expirationDays, false);
+}
+
+/**
+ * True when saving this draft would widen who can still reach the Send
+ * — re-enabling a disabled Send, raising its maxAccessCount (or
+ * clearing it to unlimited), or extending/clearing its expiration —
+ * which the server gates behind master-password + step-up proof.
+ * Tightening, equality and an untouched expiration stay session-only.
+ * Mirrors the server comparison in handleUpdateSend.
+ */
+export function sendAccessWidened(send: Send, draft: SendDraft): boolean {
+  if (send.disabled && !draft.disabled) return true;
+  const storedMax = send.maxAccessCount ?? null;
+  if (storedMax !== null) {
+    const raw = String(draft.maxAccessCount ?? '').trim();
+    if (!raw) return true; // cleared to unlimited
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0 && Math.floor(parsed) > storedMax) return true;
+  }
+  if (!sendExpirationUnchanged(send, draft)) {
+    const storedMs = send.expirationDate ? Date.parse(send.expirationDate) : NaN;
+    if (Number.isFinite(storedMs)) {
+      let nextIso: string | null;
+      try {
+        nextIso = toIsoDateFromDays(draft.expirationDays, false);
+      } catch {
+        return false; // invalid days fail validation, never burn proof
+      }
+      if (nextIso === null) return true; // cleared
+      if (Date.parse(nextIso) > storedMs) return true; // extended
+    }
+  }
+  return false;
 }
 
 function bytesToBase64Url(bytes: Uint8Array): string {
@@ -105,7 +239,7 @@ export async function createSend(
         hidden: false,
       },
       maxAccessCount,
-      password: passwordHash,
+    password: passwordHash,
       hideEmail: false,
       disabled: !!draft.disabled,
       deletionDate: deletionIso,
@@ -142,7 +276,7 @@ export async function createSend(
       },
       fileLength: encryptedFileBytes.byteLength,
       maxAccessCount,
-      password: passwordHash,
+    password: passwordHash,
       hideEmail: false,
       disabled: !!draft.disabled,
       deletionDate: deletionIso,
@@ -174,7 +308,9 @@ export async function updateSend(
   authedFetch: AuthedFetch,
   session: SessionState,
   send: Send,
-  draft: SendDraft
+  draft: SendDraft,
+  proof?: SensitiveOperationProof,
+  clearPassword = false
 ): Promise<Send> {
   if (!session.symEncKey || !session.symMacKey) throw new Error('Vault key unavailable');
   if (!send.key) throw new Error('Send key unavailable');
@@ -185,8 +321,14 @@ export async function updateSend(
   const nameCipher = await encryptTextValue(draft.name || '', sendKey.enc, sendKey.mac);
   const notesCipher = await encryptTextValue(draft.notes || '', sendKey.enc, sendKey.mac);
 
-  const deletionIso = toIsoDateFromDays(draft.deletionDays, true)!;
-  const expirationIso = toIsoDateFromDays(draft.expirationDays, false);
+  // Untouched deletion/expiration echo the stored dates verbatim (see
+  // resolveSendDeletionIso) so an ordinary edit is not mistaken for an
+  // extension.
+  const deletionIso = resolveSendDeletionIso(send, draft);
+  // Untouched expiration echoes the stored date verbatim (see
+  // resolveSendExpirationIso) so an ordinary edit is not mistaken for
+  // an extension.
+  const expirationIso = resolveSendExpirationIso(send, draft);
   const maxAccessCount = parseMaxAccessCountRaw(draft.maxAccessCount);
 
   if (draft.type === 'file' && draft.file) {
@@ -209,11 +351,25 @@ export async function updateSend(
       hidden: false,
     },
     maxAccessCount,
-    password: passwordHash,
-    hideEmail: false,
+    // '' clears the stored password inside this update (one proof
+    // covers the removal plus any earlier deletion date); null
+    // means unchanged.
+    password: clearPassword ? '' : passwordHash,
+    // Echo the stored hideEmail verbatim: always sending false would
+    // reveal a hidden creator email (true -> false) on every ordinary
+    // edit, which the server gates behind proof.
+    hideEmail: send.hideEmail ?? null,
     disabled: !!draft.disabled,
     deletionDate: deletionIso,
     expirationDate: expirationIso,
+    // Required by the server when this edit sets/changes/clears the
+    // Send password, moves its deletion date earlier, or widens its
+    // access limits (re-enable, higher/unlimited maxAccessCount,
+    // extended/cleared expiration); harmless on ordinary edits. The
+    // editor never reveals hideEmail or rewrites the key (both echo
+    // the stored values), so those proof gates only bind other
+    // clients.
+    ...(proof || {}),
   };
 
   const resp = await authedFetch(`/api/sends/${encodeURIComponent(send.id)}`, {
@@ -227,21 +383,66 @@ export async function updateSend(
   return body;
 }
 
-export async function deleteSend(authedFetch: AuthedFetch, sendId: string): Promise<void> {
-  const resp = await authedFetch(`/api/sends/${encodeURIComponent(sendId)}`, { method: 'DELETE' });
+export async function removeSendPassword(
+  authedFetch: AuthedFetch,
+  sendId: string,
+  proof: SensitiveOperationProof
+): Promise<Send> {
+  const resp = await authedFetch(`/api/sends/${encodeURIComponent(sendId)}/remove-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(proof),
+  });
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Remove Send password failed'));
+  const body = await parseJson<Send>(resp);
+  if (!body?.id) throw new Error('Remove Send password failed');
+  return body;
+}
+
+export async function removeSendAuth(
+  authedFetch: AuthedFetch,
+  sendId: string,
+  proof: SensitiveOperationProof
+): Promise<Send> {
+  const resp = await authedFetch(`/api/sends/${encodeURIComponent(sendId)}/remove-auth`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(proof),
+  });
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Remove Send auth failed'));
+  const body = await parseJson<Send>(resp);
+  if (!body?.id) throw new Error('Remove Send auth failed');
+  return body;
+}
+
+export async function deleteSend(
+  authedFetch: AuthedFetch,
+  sendId: string,
+  proof: SensitiveOperationProof
+): Promise<void> {
+  const resp = await authedFetch(`/api/sends/${encodeURIComponent(sendId)}`, {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(proof),
+  });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Delete send failed'));
 }
 
-export async function bulkDeleteSends(authedFetch: AuthedFetch, ids: string[]): Promise<void> {
+export async function bulkDeleteSends(
+  authedFetch: AuthedFetch,
+  ids: string[],
+  proof: SensitiveOperationProof
+): Promise<void> {
   const uniqueIds = Array.from(new Set(ids.map((id) => String(id || '').trim()).filter(Boolean)));
-  for (const chunk of chunkArray(uniqueIds, 200)) {
-    const resp = await authedFetch('/api/sends/delete', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids: chunk }),
-    });
-    if (!resp.ok) throw new Error('Bulk delete sends failed');
-  }
+  if (!uniqueIds.length) return;
+  // Single request: one proof covers the batch and step-up codes are
+  // single-use, so chunking would fail on the second chunk.
+  const resp = await authedFetch('/api/sends/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids: uniqueIds, ...proof }),
+  });
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Bulk delete sends failed'));
 }
 
 async function buildPublicSendAccessPayload(password?: string, keyPart?: string | null): Promise<Record<string, unknown>> {

@@ -38,6 +38,8 @@ import { computeSshFingerprint, generateDefaultSshKeyMaterial } from '@/lib/ssh'
 import { ChevronLeft } from 'lucide-preact';
 import type { Cipher, CustomFieldType, Folder, VaultDraft, VaultDraftField } from '@/lib/types';
 import { t } from '@/lib/i18n';
+import { EMPTY_SENSITIVE_PROOF } from '@/components/SensitiveProofFields';
+import type { SensitiveProofInput } from '@/lib/api/shared';
 
 interface VaultPageProps {
   ciphers: Cipher[];
@@ -47,24 +49,24 @@ interface VaultPageProps {
   emailForReprompt: string;
   onRefresh: () => Promise<void>;
   onCreate: (draft: VaultDraft, attachments?: File[]) => Promise<void>;
-  onUpdate: (cipher: Cipher, draft: VaultDraft, options?: { addFiles?: File[]; removeAttachmentIds?: string[] }) => Promise<void>;
-  onDelete: (cipher: Cipher) => Promise<void>;
+  onUpdate: (cipher: Cipher, draft: VaultDraft, options?: { addFiles?: File[]; removeAttachmentIds?: string[]; proof?: SensitiveProofInput; collectBulkOverwriteProofInput?: () => Promise<SensitiveProofInput | null> }) => Promise<void>;
+  onDelete: (cipher: Cipher, proof?: SensitiveProofInput) => Promise<void>;
   onArchive: (cipher: Cipher) => Promise<void>;
   onUnarchive: (cipher: Cipher) => Promise<void>;
   onRestore: (ids: string[]) => Promise<void>;
-  onBulkDelete: (ids: string[]) => Promise<void>;
-  onBulkPermanentDelete: (ids: string[]) => Promise<void>;
+  onBulkDelete: (ids: string[], collectProofInput?: () => Promise<SensitiveProofInput | null>) => Promise<void>;
+  onBulkPermanentDelete: (ids: string[], proof?: SensitiveProofInput) => Promise<void>;
   onBulkRestore: (ids: string[]) => Promise<void>;
-  onBulkArchive: (ids: string[]) => Promise<void>;
+  onBulkArchive: (ids: string[], collectProofInput?: () => Promise<SensitiveProofInput | null>) => Promise<void>;
   onBulkUnarchive: (ids: string[]) => Promise<void>;
-  onBulkMove: (ids: string[], folderId: string | null) => Promise<void>;
+  onBulkMove: (ids: string[], folderId: string | null, collectProofInput?: () => Promise<SensitiveProofInput | null>) => Promise<void>;
   onVerifyMasterPassword: (email: string, password: string) => Promise<void>;
   onNotify: (type: 'success' | 'error' | 'warning', text: string) => void;
   onCreateFolder: (name: string) => Promise<void>;
   onRenameFolder: (folderId: string, name: string) => Promise<void>;
-  onDeleteFolder: (folderId: string) => Promise<void>;
-  onBulkDeleteFolders: (folderIds: string[]) => Promise<void>;
-  onDownloadAttachment: (cipher: Cipher, attachmentId: string) => Promise<void>;
+  onDeleteFolder: (folderId: string, proof?: SensitiveProofInput) => Promise<void>;
+  onBulkDeleteFolders: (folderIds: string[], proof?: SensitiveProofInput) => Promise<void>;
+  onDownloadAttachment: (cipher: Cipher, attachmentId: string, collectRepairProofInput?: () => Promise<SensitiveProofInput | null>) => Promise<void>;
   downloadingAttachmentKey: string;
   attachmentDownloadPercent: number | null;
   uploadingAttachmentName: string;
@@ -121,6 +123,13 @@ export default function VaultPage(props: VaultPageProps) {
   const [repromptPassword, setRepromptPassword] = useState('');
   const [repromptApprovedCipherId, setRepromptApprovedCipherId] = useState<string | null>(null);
   const [pendingDeletePasskeyIndex, setPendingDeletePasskeyIndex] = useState<number | null>(null);
+  const [sensitiveProof, setSensitiveProof] = useState<SensitiveProofInput>(EMPTY_SENSITIVE_PROOF);
+  const [attachmentRepairProof, setAttachmentRepairProof] = useState<SensitiveProofInput>(EMPTY_SENSITIVE_PROOF);
+  const [attachmentRepairProofOpen, setAttachmentRepairProofOpen] = useState(false);
+  const attachmentRepairProofResolverRef = useRef<((input: SensitiveProofInput | null) => void) | null>(null);
+  const [bulkOverwriteProof, setBulkOverwriteProof] = useState<SensitiveProofInput>(EMPTY_SENSITIVE_PROOF);
+  const [bulkOverwriteProofOpen, setBulkOverwriteProofOpen] = useState(false);
+  const bulkOverwriteProofResolverRef = useRef<((input: SensitiveProofInput | null) => void) | null>(null);
   const [isMobileLayout, setIsMobileLayout] = useState(getInitialIsMobileLayout);
   const [mobilePanel, setMobilePanel] = useState<'list' | 'detail' | 'edit'>('list');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
@@ -130,6 +139,57 @@ export default function VaultPage(props: VaultPageProps) {
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const listPanelRef = useRef<HTMLDivElement | null>(null);
   const mobileSidebarToggleKeyRef = useRef(props.mobileSidebarToggleKey);
+
+  // A legacy attachment download may need to rewrite its encrypted
+  // fileName/key, which takes master-password + step-up proof. The
+  // download asks through this collector; cancelling (or a second
+  // concurrent repair, or unmounting/locking) resolves null and the
+  // repair is deferred with a notice, never sent proof-less.
+  const collectAttachmentRepairProof = useCallback((): Promise<SensitiveProofInput | null> => {
+    if (attachmentRepairProofResolverRef.current) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      attachmentRepairProofResolverRef.current = resolve;
+      setAttachmentRepairProof(EMPTY_SENSITIVE_PROOF);
+      setAttachmentRepairProofOpen(true);
+    });
+  }, []);
+  const settleAttachmentRepairProof = useCallback((input: SensitiveProofInput | null) => {
+    const resolve = attachmentRepairProofResolverRef.current;
+    attachmentRepairProofResolverRef.current = null;
+    setAttachmentRepairProofOpen(false);
+    setAttachmentRepairProof(EMPTY_SENSITIVE_PROOF);
+    resolve?.(input);
+  }, []);
+  useEffect(() => () => {
+    attachmentRepairProofResolverRef.current?.(null);
+    attachmentRepairProofResolverRef.current = null;
+  }, []);
+  // Past the hourly content-rewrite allowance the server refuses a
+  // cipher update without master-password + step-up proof; the action
+  // layer asks through this collector and retries once. Cancelling
+  // (or unmounting/locking) resolves null and the save fails as-is.
+  const collectBulkOverwriteProof = useCallback((): Promise<SensitiveProofInput | null> => {
+    if (bulkOverwriteProofResolverRef.current) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      bulkOverwriteProofResolverRef.current = resolve;
+      setBulkOverwriteProof(EMPTY_SENSITIVE_PROOF);
+      setBulkOverwriteProofOpen(true);
+    });
+  }, []);
+  const settleBulkOverwriteProof = useCallback((input: SensitiveProofInput | null) => {
+    const resolve = bulkOverwriteProofResolverRef.current;
+    bulkOverwriteProofResolverRef.current = null;
+    setBulkOverwriteProofOpen(false);
+    setBulkOverwriteProof(EMPTY_SENSITIVE_PROOF);
+    resolve?.(input);
+  }, []);
+  useEffect(() => () => {
+    bulkOverwriteProofResolverRef.current?.(null);
+    bulkOverwriteProofResolverRef.current = null;
+  }, []);
+  const downloadAttachment = useCallback((cipher: Cipher, attachmentId: string) => {
+    void props.onDownloadAttachment(cipher, attachmentId, collectAttachmentRepairProof);
+  }, [props.onDownloadAttachment, collectAttachmentRepairProof]);
 
   const sshSeedTicketRef = useRef(0);
   const sshFingerprintTicketRef = useRef(0);
@@ -847,9 +907,14 @@ const folderName = useCallback((id: string | null | undefined): string => {
         await props.onCreate(nextDraft, attachmentQueue);
       } else if (editedCipher) {
         const removeAttachmentIds = Object.keys(removedAttachmentIds).filter((id) => !!removedAttachmentIds[id]);
+        const repromptRemoved = Number(editedCipher.reprompt || 0) === 1 && !nextDraft.reprompt;
         await props.onUpdate(editedCipher, nextDraft, {
           addFiles: attachmentQueue,
           removeAttachmentIds,
+          proof: removeAttachmentIds.length || repromptRemoved || editedCipher.expandedKeyReplaced
+            ? sensitiveProof
+            : undefined,
+          collectBulkOverwriteProofInput: collectBulkOverwriteProof,
         });
       }
       setIsCreating(false);
@@ -858,6 +923,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
       setLocalError('');
       setAttachmentQueue([]);
       setRemovedAttachmentIds({});
+      setSensitiveProof(EMPTY_SENSITIVE_PROOF);
       if (isMobileLayout) setMobilePanel('detail');
     } catch {
       // The action layer already shows the user-facing error toast.
@@ -870,8 +936,9 @@ const folderName = useCallback((id: string | null | undefined): string => {
     if (!pendingDelete) return;
     setBusy(true);
     try {
-      await props.onDelete(pendingDelete);
+      await props.onDelete(pendingDelete, sensitiveProof);
       setPendingDelete(null);
+      setSensitiveProof(EMPTY_SENSITIVE_PROOF);
       cancelEdit();
       if (isMobileLayout) setMobilePanel('list');
     } catch {
@@ -903,12 +970,13 @@ const folderName = useCallback((id: string | null | undefined): string => {
     setBusy(true);
     try {
       if (sidebarFilter.kind === 'trash') {
-        await props.onBulkPermanentDelete(ids);
+        await props.onBulkPermanentDelete(ids, sensitiveProof);
       } else {
-        await props.onBulkDelete(ids);
+        await props.onBulkDelete(ids, collectBulkOverwriteProof);
       }
       setSelectedMap({});
       setBulkDeleteOpen(false);
+      setSensitiveProof(EMPTY_SENSITIVE_PROOF);
     } catch {
       // The action layer already shows the user-facing error toast.
     } finally {
@@ -924,7 +992,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
     const folderId = moveFolderId === '__none__' ? null : moveFolderId;
     setBusy(true);
     try {
-      await props.onBulkMove(ids, folderId);
+      await props.onBulkMove(ids, folderId, collectBulkOverwriteProof);
       setSelectedMap({});
       setMoveOpen(false);
     } catch {
@@ -993,11 +1061,12 @@ const folderName = useCallback((id: string | null | undefined): string => {
     if (!pendingDeleteFolder) return;
     setBusy(true);
     try {
-      await props.onDeleteFolder(pendingDeleteFolder.id);
+      await props.onDeleteFolder(pendingDeleteFolder.id, sensitiveProof);
       if (sidebarFilter.kind === 'folder' && sidebarFilter.folderId === pendingDeleteFolder.id) {
         setSidebarFilter({ kind: 'all' });
       }
       setPendingDeleteFolder(null);
+      setSensitiveProof(EMPTY_SENSITIVE_PROOF);
     } catch {
       // The action layer already shows the user-facing error toast.
     } finally {
@@ -1079,7 +1148,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
     if (!ids.length) return;
     setBusy(true);
     try {
-      await props.onBulkArchive(ids);
+      await props.onBulkArchive(ids, collectBulkOverwriteProof);
       setSelectedMap({});
       setBulkArchiveOpen(false);
     } catch {
@@ -1109,11 +1178,12 @@ const folderName = useCallback((id: string | null | undefined): string => {
     if (!props.folders.length) return;
     setBusy(true);
     try {
-      await props.onBulkDeleteFolders(props.folders.map((folder) => folder.id));
+      await props.onBulkDeleteFolders(props.folders.map((folder) => folder.id), sensitiveProof);
       if (sidebarFilter.kind === 'folder') {
         setSidebarFilter({ kind: 'all' });
       }
       setDeleteAllFoldersOpen(false);
+      setSensitiveProof(EMPTY_SENSITIVE_PROOF);
     } catch {
       // The action layer already shows the user-facing error toast.
     } finally {
@@ -1321,6 +1391,8 @@ const folderName = useCallback((id: string | null | undefined): string => {
                 editExistingAttachments={editExistingAttachments}
                 removedAttachmentIds={removedAttachmentIds}
                 removedAttachmentCount={removedAttachmentCount}
+                sensitiveProof={sensitiveProof}
+                onSensitiveProofChange={setSensitiveProof}
                 attachmentQueue={attachmentQueue}
                 attachmentInputRef={attachmentInputRef}
                 localError={localError}
@@ -1334,7 +1406,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
                 onQueueAttachmentFiles={queueAttachmentFiles}
                 onToggleExistingAttachmentRemoval={toggleExistingAttachmentRemoval}
                 onRemoveQueuedAttachment={removeQueuedAttachment}
-                onDownloadAttachment={(cipher, attachmentId) => void props.onDownloadAttachment(cipher, attachmentId)}
+                onDownloadAttachment={downloadAttachment}
                 downloadingAttachmentKey={props.downloadingAttachmentKey}
                 attachmentDownloadPercent={props.attachmentDownloadPercent}
                 uploadingAttachmentName={props.uploadingAttachmentName}
@@ -1362,7 +1434,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
                 onOpenReprompt={() => setRepromptOpen(true)}
                 onToggleShowPassword={() => setShowPassword((value) => !value)}
                 onToggleHiddenField={(index) => setHiddenFieldVisibleMap((prev) => ({ ...prev, [index]: !prev[index] }))}
-                onDownloadAttachment={(cipher, attachmentId) => void props.onDownloadAttachment(cipher, attachmentId)}
+                onDownloadAttachment={downloadAttachment}
                 downloadingAttachmentKey={props.downloadingAttachmentKey}
                 attachmentDownloadPercent={props.attachmentDownloadPercent}
                 onStartEdit={startEdit}
@@ -1400,7 +1472,20 @@ const folderName = useCallback((id: string | null | undefined): string => {
         archiveConfirmOpen={!!pendingArchive}
         bulkArchiveOpen={bulkArchiveOpen}
         pendingDeleteOpen={!!pendingDelete}
+        pendingDeleteTrashed={!!(pendingDelete?.deletedDate || (pendingDelete as { deletedAt?: string | null } | null)?.deletedAt)}
         bulkDeleteOpen={bulkDeleteOpen}
+        sensitiveProof={sensitiveProof}
+        onSensitiveProofChange={setSensitiveProof}
+        attachmentRepairProofOpen={attachmentRepairProofOpen}
+        attachmentRepairProof={attachmentRepairProof}
+        onAttachmentRepairProofChange={setAttachmentRepairProof}
+        onConfirmAttachmentRepairProof={() => settleAttachmentRepairProof(attachmentRepairProof)}
+        onCancelAttachmentRepairProof={() => settleAttachmentRepairProof(null)}
+        bulkOverwriteProofOpen={bulkOverwriteProofOpen}
+        bulkOverwriteProof={bulkOverwriteProof}
+        onBulkOverwriteProofChange={setBulkOverwriteProof}
+        onConfirmBulkOverwriteProof={() => settleBulkOverwriteProof(bulkOverwriteProof)}
+        onCancelBulkOverwriteProof={() => settleBulkOverwriteProof(null)}
         sidebarTrashMode={sidebarFilter.kind === 'trash'}
         selectedCount={selectedCount}
         moveOpen={moveOpen}
@@ -1449,9 +1534,9 @@ const folderName = useCallback((id: string | null | undefined): string => {
         onConfirmBulkArchive={() => void confirmBulkArchive()}
         onCancelBulkArchive={() => setBulkArchiveOpen(false)}
         onConfirmDelete={() => void deleteSelected()}
-        onCancelDelete={() => setPendingDelete(null)}
+        onCancelDelete={() => { setPendingDelete(null); setSensitiveProof(EMPTY_SENSITIVE_PROOF); }}
         onConfirmBulkDelete={() => void confirmBulkDelete()}
-        onCancelBulkDelete={() => setBulkDeleteOpen(false)}
+        onCancelBulkDelete={() => { setBulkDeleteOpen(false); setSensitiveProof(EMPTY_SENSITIVE_PROOF); }}
         onConfirmMove={() => void confirmBulkMove()}
         onCancelMove={() => setMoveOpen(false)}
         onMoveFolderIdChange={setMoveFolderId}
@@ -1468,9 +1553,9 @@ const folderName = useCallback((id: string | null | undefined): string => {
         }}
         onRenameFolderNameChange={setRenameFolderName}
         onConfirmDeleteFolder={() => void confirmDeleteFolder()}
-        onCancelDeleteFolder={() => setPendingDeleteFolder(null)}
+        onCancelDeleteFolder={() => { setPendingDeleteFolder(null); setSensitiveProof(EMPTY_SENSITIVE_PROOF); }}
         onConfirmDeleteAllFolders={() => void confirmDeleteAllFolders()}
-        onCancelDeleteAllFolders={() => setDeleteAllFoldersOpen(false)}
+        onCancelDeleteAllFolders={() => { setDeleteAllFoldersOpen(false); setSensitiveProof(EMPTY_SENSITIVE_PROOF); }}
         onConfirmReprompt={() => void verifyReprompt()}
         onCancelReprompt={() => {
           setRepromptOpen(false);

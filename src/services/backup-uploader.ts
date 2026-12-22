@@ -475,9 +475,18 @@ async function hmacSha256Raw(keyBytes: Uint8Array, message: string): Promise<Uin
   return new Uint8Array(signature);
 }
 
-function toBasicAuthHeader(username: string, password: string): string {
-  const token = btoa(`${username}:${password}`);
-  return `Basic ${token}`;
+// RFC 7617: the userid must not contain a colon (the first colon splits
+// userid from password), and credentials are UTF-8 before base64
+// (RFC 7617 charset). Plain btoa() throws on any non-Latin-1 character,
+// which broke WebDAV backups for CJK/emoji usernames and passwords.
+export function toBasicAuthHeader(username: string, password: string): string {
+  if (username.includes(':')) throw new Error('WebDAV username must not contain a colon');
+  const bytes = new TextEncoder().encode(`${username}:${password}`);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return `Basic ${btoa(binary)}`;
 }
 
 function buildCanonicalQueryString(url: URL): string {
@@ -537,6 +546,7 @@ function ensureDestinationConfigReady(destination: BackupDestinationRecord): voi
     const config = destination.destination as WebDavConfig;
     if (!String(config.baseUrl || '').trim()) throw new Error('WebDAV server URL is required');
     if (!String(config.username || '').trim()) throw new Error('WebDAV username is required');
+    if (String(config.username).includes(':')) throw new Error('WebDAV username must not contain a colon');
     if (!String(config.password || '')) throw new Error('WebDAV password is required');
     // Defense in depth for destinations that bypassed settings
     // normalization (legacy stored values, direct callers): a '..' segment
@@ -1150,6 +1160,15 @@ export interface PruneRemoteBackupArchivesResult {
   attachmentPruneError: string | null;
 }
 
+/** In-flight revalidation failed (key retired / destination changed /
+ * restore started): abort the run phase, never fold into prune errors. */
+export class BackupRunInvalidatedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BackupRunInvalidatedError';
+  }
+}
+
 export interface PruneRemoteBackupArchivesOptions {
   /**
    * Attachment blob names referenced by each archive, keyed by archive
@@ -1172,6 +1191,15 @@ export interface PruneRemoteBackupArchivesOptions {
    * batching exists so this hook gets regular chances to run.
    */
   keepAlive?: () => Promise<void>;
+  /**
+   * In-flight revalidation, awaited immediately before every delete
+   * (each excess archive, and each cipher directory's orphan blobs).
+   * The caller throws when the recovery key was retired or the
+   * destination changed mid-run; that abort propagates — it is never
+   * collected as a per-item delete failure — so pruning stops instead
+   * of deleting from the old destination on stale authority.
+   */
+  assertStillValid?: () => Promise<void>;
   /** Cipher directories scanned per batch (tests shrink this). */
   attachmentScanBatchSize?: number;
   /** Called with the outcome so the caller can persist index updates. */
@@ -1207,7 +1235,7 @@ function pruneErrorMessage(error: unknown, fallback: string): string {
 async function pruneOrphanedRemoteAttachmentBlobs(
   adapter: ConfiguredDestinationAdapter,
   referencedBlobNames: ReadonlySet<string>,
-  options: Pick<PruneRemoteBackupArchivesOptions, 'keepAlive' | 'attachmentScanBatchSize'>
+  options: Pick<PruneRemoteBackupArchivesOptions, 'keepAlive' | 'assertStillValid' | 'attachmentScanBatchSize'>
 ): Promise<{ deleted: string[]; failedCount: number; errors: string[] }> {
   const deleted: string[] = [];
   const errors: string[] = [];
@@ -1225,6 +1253,7 @@ async function pruneOrphanedRemoteAttachmentBlobs(
   const batchSize = Math.max(1, Math.floor(options.attachmentScanBatchSize || DEFAULT_ATTACHMENT_SCAN_BATCH_SIZE));
   for (let offset = 0; offset < cipherDirs.length; offset += batchSize) {
     await options.keepAlive?.();
+    await options.assertStillValid?.();
     for (const item of cipherDirs.slice(offset, offset + batchSize)) {
       let listing;
       try {
@@ -1233,11 +1262,15 @@ async function pruneOrphanedRemoteAttachmentBlobs(
         recordFailure(`attachments/${item.name}`, error);
         continue;
       }
-      for (const entry of listing.items) {
-        if (entry.isDirectory) continue;
+      // Revalidate once per directory, immediately before its deletes:
+      // a retirement/destination change during the previous directory
+      // must stop this directory's deletes, not just the next batch's.
+      const orphanEntries = listing.items.filter((entry) => !entry.isDirectory
+        && isSafeRemoteAttachmentBlobName(`${item.name}/${entry.name}`)
+        && !referencedBlobNames.has(`${item.name}/${entry.name}`));
+      if (orphanEntries.length) await options.assertStillValid?.();
+      for (const entry of orphanEntries) {
         const blobName = `${item.name}/${entry.name}`;
-        if (!isSafeRemoteAttachmentBlobName(blobName)) continue;
-        if (referencedBlobNames.has(blobName)) continue;
         try {
           await adapter.deleteFile(adapter.config, `attachments/${blobName}`);
           deleted.push(blobName);
@@ -1279,6 +1312,9 @@ export async function pruneRemoteBackupArchives(
   const archiveErrors: string[] = [];
   for (const item of excess) {
     await options.keepAlive?.();
+    // Outside the try: a revalidation abort must stop the whole prune,
+    // not be recorded as one more failed delete and continue deleting.
+    await options.assertStillValid?.();
     try {
       await adapter.deleteFile(adapter.config, item.path);
       prunedArchiveNames.push(item.name);
@@ -1306,7 +1342,20 @@ export async function pruneRemoteBackupArchives(
   let attachmentPruneFailedCount = 0;
   let attachmentPruneError: string | null = null;
   const refs = options.archiveAttachmentRefs;
-  if (refs && stillRetained.every((item) => refs.has(item.name))) {
+  // Archives present on the destination but NOT registered in the index
+  // (uploaded by a previous instance, before registration existed, or
+  // after an index rebuild) may still reference external blobs. Their
+  // references are unknown, so no blob may be treated as orphaned while
+  // such an archive remains — deleting "unreferenced" blobs then would
+  // break that archive's restore. Archive pruning above is unaffected:
+  // unregistered archives are never deleted either.
+  const unregisteredArchivesPresent = listing.items.some((item) =>
+    !item.isDirectory && isBackupArchiveName(item.name)
+    && item.name !== preferredFileName
+    && !(options.registeredArchiveNames?.has(item.name) ?? false)
+    && !(refs?.has(item.name) ?? false)
+    && !prunedArchiveNames.includes(item.name));
+  if (refs && !unregisteredArchivesPresent && stillRetained.every((item) => refs.has(item.name))) {
     const referenced = new Set<string>();
     for (const item of stillRetained) {
       for (const blobName of refs.get(item.name) || []) {
@@ -1323,6 +1372,7 @@ export async function pruneRemoteBackupArchives(
         console.warn('Remote attachment blob prune partially failed', { error: attachmentPruneError });
       }
     } catch (error) {
+      if (error instanceof BackupRunInvalidatedError) throw error;
       // Archive pruning already committed; surface the blob failure to the
       // caller (audit) instead of failing the whole backup run. A scan
       // that could not even list the attachments root is one failure,

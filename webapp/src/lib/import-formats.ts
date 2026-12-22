@@ -353,3 +353,328 @@ export function parseImportPayloadBySource(source: ImportSourceId, textRaw: stri
   for (let i = 0; i < dropped.deletedObjects; i++) skipImportItem(payload);
   return payload;
 }
+
+// ---------------------------------------------------------------------------
+// Chunked import (#15), within-file duplicate detection (#14) and
+// oversized-field precheck (#16). The server accepts at most
+// LIMITS.performance.importItemLimit (5000) folders+ciphers per import
+// request; previously a larger file simply failed. The client now
+// splits the payload into sequential chunks under that limit. Item
+// count alone is not enough: 5000 items with ~6 KB notes serialize
+// past the server's 25 MiB JSON body cap (LIMITS.request.maxBodyBytes)
+// and the whole chunk is rejected with 413, importing nothing. Chunks
+// are therefore also bounded by estimated wire bytes: plaintext string
+// fields are encrypted before sending (base64 expands them by 4/3
+// plus per-field overhead), already-encrypted values are measured
+// as-is. The 20 MiB estimated budget leaves margin under the 25 MiB
+// cap for fields the client adds on the way out (URI checksums,
+// cipher keys) and for estimator slack.
+// ---------------------------------------------------------------------------
+
+export const IMPORT_CHUNK_ITEM_LIMIT = 5000;
+export const IMPORT_CHUNK_BYTE_LIMIT = 20 * 1024 * 1024;
+
+// Estimated size of one payload value in the import request body.
+// Strings are costed at their EncString length (or their own length
+// when they already are EncStrings); structure, keys and scalars are
+// costed at their JSON length. Strings the client sends unencrypted
+// (ids, dates) are overestimated, which only makes chunks smaller.
+export function estimateImportWireBytes(value: unknown): number {
+  if (typeof value === 'string') {
+    return (ENC_STRING_PATTERN.test(value.trim())
+      ? value.trim().length
+      : estimateEncStringLength(value)) + 2;
+  }
+  if (value === null || value === undefined) return 4;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value).length;
+  if (Array.isArray(value)) {
+    return 2 + value.reduce((sum, entry) => sum + estimateImportWireBytes(entry) + 1, 0);
+  }
+  if (typeof value === 'object') {
+    return 2 + Object.entries(value as Record<string, unknown>).reduce(
+      (sum, [key, entry]) => sum + key.length + 3 + estimateImportWireBytes(entry) + 1,
+      0
+    );
+  }
+  return 8;
+}
+
+export interface ImportPayloadChunk {
+  payload: CiphersImportPayload;
+  // Index of this chunk's first cipher in the original payload, so
+  // attachment sourceCipherIndex values and server skipped-item
+  // indexes can be remapped between chunk and original coordinates.
+  cipherStart: number;
+  cipherCount: number;
+}
+
+export function chunkImportPayload(
+  payload: CiphersImportPayload,
+  limit: number = IMPORT_CHUNK_ITEM_LIMIT,
+  byteLimit: number = IMPORT_CHUNK_BYTE_LIMIT
+): ImportPayloadChunk[] {
+  const cap = Math.max(2, Math.floor(limit) || IMPORT_CHUNK_ITEM_LIMIT);
+  const byteCap = Math.max(1024, Math.floor(byteLimit) || IMPORT_CHUNK_BYTE_LIMIT);
+  const folders = payload.folders || [];
+  const ciphers = payload.ciphers || [];
+  const folderOfCipher = new Map<number, number>();
+  for (const rel of payload.folderRelationships || []) {
+    if (Number.isInteger(rel?.key) && Number.isInteger(rel?.value) &&
+        rel.key >= 0 && rel.key < ciphers.length && rel.value >= 0 && rel.value < folders.length &&
+        !folderOfCipher.has(rel.key)) {
+      folderOfCipher.set(rel.key, rel.value);
+    }
+  }
+  const referencedFolders = new Set(folderOfCipher.values());
+  const unreferencedFolders = folders.map((_, i) => i).filter((i) => !referencedFolders.has(i));
+
+  interface Draft { cipherIndexes: number[]; folderIndexes: number[]; bytes: number }
+  const drafts: Draft[] = [];
+  const placedFolders = new Set<number>();
+  let current: Draft = { cipherIndexes: [], folderIndexes: [], bytes: 0 };
+  const flush = () => {
+    if (current.cipherIndexes.length || current.folderIndexes.length) drafts.push(current);
+    current = { cipherIndexes: [], folderIndexes: [], bytes: 0 };
+  };
+  const cipherBytes = ciphers.map((cipher) => estimateImportWireBytes(cipher) + 512);
+  const folderBytes = folders.map((folder) => estimateImportWireBytes(folder) + 64);
+  for (let i = 0; i < ciphers.length; i++) {
+    const folderIndex = folderOfCipher.get(i);
+    const needsFolder = folderIndex !== undefined && !placedFolders.has(folderIndex);
+    const cost = 1 + (needsFolder ? 1 : 0);
+    const byteCost = cipherBytes[i] + (needsFolder ? folderBytes[folderIndex] : 0);
+    // A single item larger than the byte budget still gets its own
+    // chunk (the server then skips or accepts it on its own merits);
+    // it must not wedge chunking or drag neighbours into a 413.
+    if ((current.cipherIndexes.length + current.folderIndexes.length + cost > cap ||
+        current.bytes + byteCost > byteCap) &&
+        (current.cipherIndexes.length || current.folderIndexes.length)) {
+      flush();
+    }
+    if (needsFolder) {
+      current.folderIndexes.push(folderIndex);
+      placedFolders.add(folderIndex);
+    }
+    current.cipherIndexes.push(i);
+    current.bytes += byteCost;
+  }
+  // Unreferenced (empty) folders ride in the last chunk when they fit,
+  // otherwise in folder-only chunks, so they are preserved exactly
+  // once and never duplicated across chunks.
+  for (const folderIndex of unreferencedFolders) {
+    if (current.cipherIndexes.length + current.folderIndexes.length + 1 > cap ||
+        (current.bytes + folderBytes[folderIndex] > byteCap &&
+          (current.cipherIndexes.length || current.folderIndexes.length))) flush();
+    current.folderIndexes.push(folderIndex);
+    current.bytes += folderBytes[folderIndex];
+  }
+  flush();
+  if (!drafts.length) drafts.push({ cipherIndexes: [], folderIndexes: [], bytes: 0 });
+
+  return drafts.map((draft, chunkIndex) => {
+    const localFolderIndex = new Map(draft.folderIndexes.map((folderIndex, i) => [folderIndex, i]));
+    const chunkPayload: CiphersImportPayload = {
+      ciphers: draft.cipherIndexes.map((i) => ciphers[i]),
+      folders: draft.folderIndexes.map((i) => folders[i]),
+      folderRelationships: draft.cipherIndexes.flatMap((cipherIndex, localIndex) => {
+        const folderIndex = folderOfCipher.get(cipherIndex);
+        const local = folderIndex === undefined ? undefined : localFolderIndex.get(folderIndex);
+        return local === undefined ? [] : [{ key: localIndex, value: local }];
+      }),
+    };
+    // Warning counts belong to the whole file: attach them to the
+    // first chunk only so aggregated summaries do not multiply them.
+    if (chunkIndex === 0) {
+      chunkPayload.skippedCount = payload.skippedCount;
+      chunkPayload.droppedAttachmentCount = payload.droppedAttachmentCount;
+      chunkPayload.droppedPasskeyCount = payload.droppedPasskeyCount;
+      chunkPayload.droppedHistoryCount = payload.droppedHistoryCount;
+      chunkPayload.unsupportedSectionCount = payload.unsupportedSectionCount;
+      chunkPayload.unsupportedSections = payload.unsupportedSections;
+    }
+    return {
+      payload: chunkPayload,
+      cipherStart: draft.cipherIndexes.length ? draft.cipherIndexes[0] : ciphers.length,
+      cipherCount: draft.cipherIndexes.length,
+    };
+  });
+}
+
+// Exact-duplicate fingerprint of one import cipher. Identity/metadata
+// that differs between exports of the same item (source id, folder,
+// dates, organization markers) is excluded; everything that carries
+// user data is included, so only truly identical items collide. For
+// account-encrypted payloads the values are EncStrings, so this only
+// catches byte-identical repeats there (re-encryption changes the
+// ciphertext); plaintext formats are fully covered.
+function stableImportValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stableImportValue);
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) out[key] = stableImportValue(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
+export function importCipherFingerprint(cipher: Record<string, unknown>): string {
+  const {
+    id: _id, folderId: _folderId, folder: _folder,
+    organizationId: _organizationId, collectionIds: _collectionIds,
+    creationDate: _creationDate, revisionDate: _revisionDate,
+    attachments: _attachments,
+    ...rest
+  } = cipher || {};
+  return JSON.stringify(stableImportValue(rest));
+}
+
+export interface ImportDedupeResult {
+  payload: CiphersImportPayload;
+  duplicateCount: number;
+  // Original cipher index -> kept cipher index (itself when kept), so
+  // attachments aimed at a skipped duplicate land on the kept copy.
+  indexMap: Map<number, number>;
+}
+
+export function dedupeImportPayload(payload: CiphersImportPayload): ImportDedupeResult {
+  const seen = new Map<string, number>();
+  const indexMap = new Map<number, number>();
+  const keptIndexes: number[] = [];
+  let duplicateCount = 0;
+  (payload.ciphers || []).forEach((cipher, index) => {
+    const fingerprint = importCipherFingerprint(cipher);
+    const kept = seen.get(fingerprint);
+    if (kept !== undefined) {
+      duplicateCount += 1;
+      indexMap.set(index, kept);
+    } else {
+      seen.set(fingerprint, keptIndexes.length);
+      indexMap.set(index, keptIndexes.length);
+      keptIndexes.push(index);
+    }
+  });
+  if (!duplicateCount) return { payload, duplicateCount: 0, indexMap };
+  const relationships: Array<{ key: number; value: number }> = [];
+  const relationshipKeys = new Set<number>();
+  for (const rel of payload.folderRelationships || []) {
+    const mapped = indexMap.get(rel.key);
+    if (mapped === undefined || relationshipKeys.has(mapped)) continue;
+    relationshipKeys.add(mapped);
+    relationships.push({ key: mapped, value: rel.value });
+  }
+  return {
+    payload: {
+      ...payload,
+      ciphers: keptIndexes.map((i) => payload.ciphers[i]),
+      folderRelationships: relationships,
+    },
+    duplicateCount,
+    indexMap,
+  };
+}
+
+export function countImportDuplicates(payload: CiphersImportPayload): number {
+  return dedupeImportPayload(payload).duplicateCount;
+}
+
+// Server per-field caps are on EncString length (src/handlers/ciphers.ts
+// validateCipherEncryptedFieldsForCompatibility, caps in
+// LIMITS.request). These constants must mirror the server caps
+// exactly: when notes/fieldValue stayed at the old 10000 here after
+// the server raised them to 100000, an 8 KB note imported fine yet
+// was warned as oversized-and-skipped. The precheck estimates the
+// EncString length of plaintext values (base64 expands by 4/3 plus
+// IV/MAC overhead) and measures EncString values directly, so
+// oversized items are named before import instead of only showing up
+// as server-skipped rows afterwards. Folder names are prechecked
+// too: the server rejects the whole chunk with 400 when a folder
+// name EncString exceeds LIMITS.request.folderNameMaxLength (1000),
+// so a long folder name must be named before import, not discovered
+// as a failed chunk. A regression test pins every value below to
+// its LIMITS.request counterpart.
+export const IMPORT_FIELD_ENC_LIMITS = {
+  name: 1000,
+  notes: 100000,
+  username: 1000,
+  password: 5000,
+  totp: 1000,
+  uri: 10000,
+  fieldName: 1000,
+  fieldValue: 100000,
+  cardField: 1000,
+  typedField: 10000,
+  folderName: 1000,
+} as const;
+
+export function estimateEncStringLength(plaintext: string): number {
+  const bytes = new TextEncoder().encode(plaintext).length;
+  // "2." + base64(16-byte IV) + "|" + base64(ciphertext+tag) + "|" +
+  // base64(32-byte MAC), rounded up.
+  return 2 + 24 + 1 + Math.ceil((bytes + 16) / 3) * 4 + 1 + 44;
+}
+
+const ENC_STRING_PATTERN = /^[0-9]+\.[A-Za-z0-9+/=]+\|[A-Za-z0-9+/=]+(\|[A-Za-z0-9+/=]+)?$/;
+
+export interface OversizedImportField {
+  index: number;
+  name: string;
+  field: string;
+  estimatedEncLength: number;
+  limit: number;
+}
+
+export function findOversizedImportFields(payload: CiphersImportPayload): OversizedImportField[] {
+  const out: OversizedImportField[] = [];
+  const check = (index: number, name: string, field: string, value: unknown, limit: number) => {
+    if (typeof value !== 'string' || !value) return;
+    const estimated = ENC_STRING_PATTERN.test(value.trim())
+      ? value.trim().length
+      : estimateEncStringLength(value);
+    if (estimated > limit) out.push({ index, name, field, estimatedEncLength: estimated, limit });
+  };
+  (payload.ciphers || []).forEach((cipher, index) => {
+    const rawName = typeof cipher?.name === 'string' && !ENC_STRING_PATTERN.test(cipher.name.trim())
+      ? cipher.name
+      : '';
+    const name = rawName || `#${index + 1}`;
+    const L = IMPORT_FIELD_ENC_LIMITS;
+    check(index, name, 'name', cipher?.name, L.name);
+    check(index, name, 'notes', cipher?.notes, L.notes);
+    const login = cipher?.login as Record<string, unknown> | null;
+    if (login && typeof login === 'object') {
+      check(index, name, 'login.username', login.username, L.username);
+      check(index, name, 'login.password', login.password, L.password);
+      check(index, name, 'login.totp', login.totp, L.totp);
+      if (Array.isArray(login.uris)) {
+        login.uris.forEach((uri, i) => check(index, name, `login.uris[${i}]`, (uri as Record<string, unknown>)?.uri, L.uri));
+      }
+    }
+    if (Array.isArray(cipher?.fields)) {
+      cipher.fields.forEach((field, i) => {
+        const row = field as Record<string, unknown>;
+        check(index, name, `fields[${i}].name`, row?.name, L.fieldName);
+        check(index, name, `fields[${i}].value`, row?.value, L.fieldValue);
+      });
+    }
+    const card = cipher?.card as Record<string, unknown> | null;
+    if (card && typeof card === 'object') {
+      for (const [key, value] of Object.entries(card)) check(index, name, `card.${key}`, value, L.cardField);
+    }
+    for (const section of ['identity', 'sshKey', 'bankAccount', 'driversLicense', 'passport'] as const) {
+      const obj = cipher?.[section] as Record<string, unknown> | null;
+      if (obj && typeof obj === 'object') {
+        for (const [key, value] of Object.entries(obj)) check(index, name, `${section}.${key}`, value, L.typedField);
+      }
+    }
+  });
+  (payload.folders || []).forEach((folder, index) => {
+    const rawName = typeof folder?.name === 'string' && !ENC_STRING_PATTERN.test(folder.name.trim())
+      ? folder.name
+      : '';
+    check(index, rawName || `folder #${index + 1}`, 'folder.name', folder?.name, IMPORT_FIELD_ENC_LIMITS.folderName);
+  });
+  return out;
+}

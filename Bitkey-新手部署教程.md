@@ -71,7 +71,7 @@ Cloudflare 项目名应与 Wrangler 配置里的 name 一致。若改 Worker 名
 
 | 选项 | 填写内容 |
 |---|---|
-| Build command（构建命令） | npm run build |
+| Build command（构建命令） | npm run build:ci |
 | Deploy command（部署命令） | npm run deploy |
 | Root directory（根目录） | / |
 | Production branch（生产分支） | main |
@@ -118,7 +118,7 @@ Cloudflare 项目名应与 Wrangler 配置里的 name 一致。若改 Worker 名
 2. 在 Git repository 区域点击 Connect，选择自己的仓库。
 3. Production branch 选择 main。
 4. **Disable builds 保持关闭**，意思是不要禁用构建。
-5. Build command 填 npm run build。
+5. Build command 填 npm run build:ci。
 6. Deploy command 填 npm run deploy。
 7. Root directory 填 /。
 8. 保存配置。
@@ -136,7 +136,7 @@ Cloudflare 项目名应与 Wrangler 配置里的 name 一致。若改 Worker 名
 | `ENABLE_INVITES` | `1` | 邀请码注册。默认关闭；首位管理员仍通过预配置的 `ADMIN_SETUP_KEY` 创建。 |
 
 1. 打开 **Workers & Pages → 你的 Worker → Settings → Builds**，按需添加**构建变量**，名称和值分开填写。仅在 Worker 运行时的 Variables and Secrets 中添加同名变量不会生效。
-2. 构建命令保持 `npm run build`，部署命令保持 `npm run deploy`。保存后，触发一次新的生产构建和部署。直接运行 `wrangler deploy` 会跳过项目的 Worker 开关处理。
+2. 构建命令保持 `npm run build:ci`，部署命令保持 `npm run deploy`。保存后，触发一次新的生产构建和部署。直接运行 `wrangler deploy` 会跳过项目的 Worker 开关处理。
 3. 刷新网页密码库，按启用的功能检查账户设置中的密钥选项卡或导航栏中的 Send 入口。
 
 本地 PowerShell 部署可参照下面的例子，仅开启 Send（邀请注册保持默认关闭）。如需同时开启个人 API key，将第一行的值改为 `1`；如需邀请注册，将 `ENABLE_INVITES` 改为 `1`。
@@ -246,6 +246,8 @@ try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') 
 
 **三个长期 Secret** 指 `JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`：前两个始终必需，第三个在保存 WebDAV/S3 远程备份设置前必需（将来可能用远程备份的，建议现在就一并设置）。三者都要在实例存续期间保留并离线备份。`ADMIN_SETUP_KEY` 是一次性首管理员密钥，注册后可删，不算长期 Secret。
 
+**占位值会被全站拒绝**：`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY` 任一留着已知 dummy/占位值（含 `.dev.vars.example` 原值），全站请求返回 `500`，且 cron 全部跳过——定时备份、清理、维护清扫都不跑，实例不会自己备份。四把钥匙都必须换成真随机值；暂时不用远程备份就不要设置 `BACKUP_SETTINGS_ENCRYPTION_KEY`，注册完成后 `ADMIN_SETUP_KEY` 直接删除，不要留占位。
+
 **顺序检查点**：以上全部在注册前配置。接下来按顺序做 5.2（检查绑定）、5.3（设置访问地址）、5.4（注册管理员）。备份恢复密钥需要已登录的管理员，放在注册后的 5.5——不要跳过，注册完成前也不要启用远程备份计划。
 
 ### 5.2 检查绑定
@@ -282,6 +284,8 @@ preview_urls = false
 1. 在自己的 GitHub 仓库中打开 [wrangler.kv.toml](./wrangler.kv.toml)，点击编辑。`npm run deploy` 使用这份配置。如果用的是 `npx wrangler deploy`，则编辑 [wrangler.toml](./wrangler.toml)。
 2. 找到文件开头、`[build]` 之前的 `workers_dev = false`，改成 `workers_dev = true`。保留 `preview_urls = false`。这两项是 Wrangler 配置，无需添加 Worker 环境变量。
 3. 提交到生产分支，等待自动部署完成。本地部署时运行 `npm run deploy`。在 **Settings → Domains & Routes** 确认 `workers.dev` 已启用，打开列出的 HTTPS 地址。后续使用自定义域名时，确认新地址可用后把 `workers_dev` 改回 `false` 并重新部署。
+
+改 `workers_dev`（及 R2 绑定等结构项）时，本地 `wrangler.my.toml`（第 9 节）必须同步改同一项；`npm run deploy:local` / `dev:local` 有配置漂移检测，`wrangler.my.toml` 缺失或与模板结构不一致会报错中止。
 
 支持版本预览地址（Version URLs）的 Worker 可设置 `preview_urls = true` 并重新部署。当前 Bitkey 实现了 Durable Objects，Cloudflare 不为这类 Worker 生成版本地址。此项与 **Settings → Builds** 中的预览构建开关相互独立。
 
@@ -378,7 +382,7 @@ preview_urls = false
 - 导出有就绪门禁：保险库数据未加载/同步完成、条目未全部就绪可解密时，导出不会启动，避免把不完整保险库当完整导出。等同步完成再重试。
 - 锁定保险库会取消进行中的异步操作：锁定后才返回的结果会被丢弃，不会写回、也不会把已锁定状态“复活”。解锁后重新执行该操作即可。
 - 备份完整性：每份归档 manifest 现在带每个附件的 SHA-256（被归档签名绑定），远程上传会下载回读并校验哈希，通过后才清理旧备份——同大小的损坏上传再也不能替换掉最后一份好备份。代价是每次远程备份多一次全量下载。不再被任何保留归档引用的远程附件 blob 也会被清理（旧归档无引用记录，等其轮出后自动生效）。
-- 恢复会回滚备份信任锚：实例 signer、pinned 签名公钥、已注册恢复公钥都会清掉（归档里没有这些状态）。恢复后须重新注册恢复公钥（在此之前导出 fail-closed）、重新 pin 签名公钥、重填备份目的地凭据。
+- 恢复会回滚备份信任锚：实例 signer、pinned 签名公钥、已注册恢复公钥都会清掉（归档里没有这些状态；例外：恢复 promotion 中途失败时信任锚保留，重跑同一次恢复即可完成）。恢复后须重新注册恢复公钥（在此之前导出 fail-closed）、重新 pin 签名公钥、重填备份目的地凭据。
 - 备份目的地路径含 `..` 段会被拒绝；请在桶内用专属文件夹/前缀。
 - 永久删除与回收站清理是条件删除：条目已被恢复时删除会被拒绝（409），不会删掉活条目。遗留 auth-request 行会在启动/每小时自动清理。
 - 管理员可删除自己的账号（主密码 + step-up + 输入本人邮箱）。这是销毁不是重置：实例保持关闭、首管理员注册永不重开；唯一管理员在还有其他用户时不能自删。通过 setKeys 换账号钥匙会撤销会话与受信任设备。导出不含 Sends 与回收站——迁移后 Sends 须重建，现有 Send 链接在删除/过期前继续有效。
@@ -395,9 +399,9 @@ preview_urls = false
 - CI 门禁：GitHub Actions（含 `npm run i18n:validate`）是门禁、不是部署流水线——不持有 Cloudflare 凭据，合并到 main 不部署。Cloudflare Workers Builds 则在推送生产分支时自动部署、不等 CI：推送或同步 fork 前先确认该提交 CI 全绿，定时任务变红须在下次部署前处理（见 `.github/CI.md`）。
 - 前端离线锁定：锁定保险库（手动、超时、或在其他标签页锁定）同时锁住离线副本——已锁定的保险库不能在离线状态下免主密码重新打开，锁定状态在刷新与前进/后退缓存恢复后依然有效。离线解锁记录仍在上次全量在线校验 30 天后过期，过期后联网在线登录一次续期；登出会彻底清除离线记录。
 - 导出默认加密：保险库导出默认是口令加密导出；明文 JSON/CSV 必须显式选择并确认警告。任何明文导出都等同保险库本身——离线保存、用完即删（`.gitignore` 覆盖常见导出文件名，但那只是兜底，不是存放方式）。
-- 配额预扣与预检：每日写入/上传/导入/恢复额度在执行前预扣（失败的请求也可能计数），超限返回 `429` 与 `Retry-After`；批量导入/恢复在写入前先把整批对账户与实例配额做预检。按提示的重试时间等待，不要反复猛刷；删除不需要的附件/文件 Send 可释放文件容量。
+- 配额预扣与预检：每日写入/上传/导入/恢复额度在执行前预扣（失败的请求也可能计数），超限返回 `429` 与 `Retry-After`；批量导入/恢复在写入前先把整批对账户与实例配额做预检。按提示的重试时间等待，不要反复猛刷；删除不需要的附件/文件 Send 可释放文件容量。保险库数据配额（每账户 24 MiB、单行 1 MiB）是另一项：超限返回 `413`，导入若会超限会在写入任何数据、扣除每日导入额度之前整批拒绝——先删减保险库条目再重试。
 - 恢复预检：注册恢复密钥时先在本地验证重选的恢复文件与通行短语、通过后才发送任何数据；还原归档时先预检签名、manifest 与配额、全部通过才开始写入——预检失败不改变任何现有数据。按报错原因处理（文件/短语不对、签名公钥未 pin、配额不足）后重试，不要靠关闭校验绕过预检。
-- prune 登记：远程备份清理只删除已登记为被替代、且替代上传已下载回读并校验哈希通过的归档/blob；未登记或仍被引用的 blob 会保留。遗留 auth-request 行在启动/每小时清理，回收站条目 30 天后清理——还需要的请在此之前恢复。
+- prune 登记：远程备份清理只删除已登记为被替代、且替代上传已下载回读并校验哈希通过的归档/blob；未登记或仍被引用的 blob 会保留。若远程附件索引读不到或已损坏（例如目标端返回 403、或 JSON 损坏），该轮清理整段跳过并以 prune 错误上报，索引文件原样保留、绝不当作空索引——保留中的旧归档所引用的附件 blob 不会被当孤儿删掉。备份归档照常上传（附件 blob 会重新上传），但索引恢复可读之前不清理任何东西：先修好目标端权限，或修复/删除损坏的索引文件，再重新跑一次备份。只有确认索引不存在（首次备份到该目标）才从空索引开始。遗留 auth-request 行在启动/每小时清理，回收站条目 30 天后清理——还需要的请在此之前恢复。
 
 ### 5.6 在自定义域名上强制 TLS 1.3
 
@@ -506,19 +510,20 @@ bucket_name = "bitkey-attachments"
 - 如果使用自定义桶名，bucket_name 必须与实际创建的桶名一致。
 - DB 和原有 Durable Object 配置保持不变。
 - 两个文件都修改，是为了让默认脚本和直接读取 wrangler.toml 的部署路径配置一致。
+- 如果已有本地 `wrangler.my.toml`（第 9 节），把同样的 R2 绑定同步加进去；`deploy:local`/`dev:local` 的漂移检测会对结构不一致报错，缺失 `wrangler.my.toml` 时也会直接报错。
 
 ### 7.4 提交配置并部署
 
 将修改提交到自己的 main 分支。Cloudflare 构建设置仍为：
 
 ~~~text
-Build command: npm run build
+Build command: npm run build:ci
 Deploy command: npm run deploy
 ~~~
 
 该命令虽然经过 deploy:kv 脚本，但最终读取的是你修改后的 wrangler.kv.toml，新增的 R2 绑定也会一起部署。
 
-可以保留 ATTACHMENTS_KV：脚本仍会查找/创建 KV，但代码在两者同时绑定时优先使用 R2。此时新文件写入 R2，文件读取也优先且只从 R2 获取。
+迁移期间**必须保留** ATTACHMENTS_KV 绑定：双绑时新文件写入 R2，读取先查 R2、未命中回退 KV，删除两边都删，并在日志警告。旧 KV 文件因此继续可读；复制到 R2 并核对无误前删掉 KV 绑定，旧附件会成孤儿（见 7.5）。
 
 部署成功后：
 
@@ -532,16 +537,15 @@ Deploy command: npm run deploy
 
 ### 7.5 已经有 KV 文件，切换前怎么处理
 
-当前实现不会在 R2 找不到文件时继续回退到 KV，也不会自动迁移文件。只加 R2 绑定就切换，旧 KV 文件可能出现“找不到”或下载失败。
+双绑时读取会回退 KV（见 7.4），但实现不会自动把文件从 KV 搬到 R2。危险动作是复制完成前就删 KV 绑定：旧附件字节还在原 KV 命名空间里、Worker 够不着，变成孤儿（把同一命名空间重新绑回可恢复）。双绑期间孤儿清理只扫 R2，不会替你清 KV 残留。
 
-已有数据的新手，建议保持 KV，等有明确的迁移方案再换。确实需要切换时：
+已有数据时按以下顺序切换，不要跳步：
 
 1. 先保存能够恢复的完整备份，确认是否包含附件和 Send 文件。只有密码条目的 JSON/CSV 不能替代附件备份。
-2. 暂停新增、修改和删除附件/文件 Send，避免迁移过程中产生不同版本。
-3. 把 KV 中的文件原始字节复制到 R2，**对象键名保持完全一致**，并正确处理原 KV 元数据。不要把解密后的文件直接替换原加密对象。
-4. 核对文件数量、大小及代表性文件，再发布含 R2 绑定的版本。
-5. 验证旧附件和新上传文件。启用 Send 时，也请验证旧文件 Send。
-6. 验证和恢复演练完成前保留原 KV，不要立即清空。
+2. 按 7.3 加 R2 绑定（两个模板文件及本地 `wrangler.my.toml` 同步），**保留** KV 绑定，部署。此时新文件写 R2，旧文件经回退仍可读，删除两边都删。
+3. 把 KV 中的文件原始字节复制到 R2，**对象键名保持完全一致**，并正确处理原 KV 元数据。不要把解密后的文件直接替换原加密对象。复制期间暂停新增、修改和删除附件/文件 Send，避免产生不同版本。
+4. 核对文件数量、大小，抽查旧附件、新上传文件和旧文件 Send 的下载。
+5. 验证和恢复演练都通过后，才从所有 Wrangler 配置（含 `wrangler.my.toml`）删掉 `ATTACHMENTS_KV` 绑定并重新部署；原 KV 命名空间本身再保留一段时间，不要立即清空。
 
 本文不提供一键迁移脚本。不要在没有核验备份的情况下，直接对正在使用的保险库试切换。
 
@@ -556,7 +560,7 @@ Worker → Settings → Builds：
 - 仓库是自己的正确仓库。
 - Production branch 为 main。
 - Disable builds 为关闭。
-- Build command 为 npm run build。
+- Build command 为 npm run build:ci。
 - Deploy command 为 npm run deploy。
 - 没有 Git 账号连接断开的提示。
 
@@ -621,7 +625,7 @@ binding = "ATTACHMENTS_KV"
 id = "替换为你现有KV命名空间的真实ID"
 ~~~
 
-3. 用 `npm run deploy:local` 部署（先对 `wrangler.my.toml` 跑 `ensure-kv`，再以 `-c wrangler.my.toml` 部署）；本地开发用同一文件的 `npm run dev:local`。把 `wrangler.my.toml` 与其他恢复材料一起离线备份——它故意不进 git。
+3. 用 `npm run deploy:local` 部署（先对 `wrangler.my.toml` 跑 `ensure-kv`，再以 `-c wrangler.my.toml` 部署）；本地开发用同一文件的 `npm run dev:local`。把 `wrangler.my.toml` 与其他恢复材料一起离线备份——它故意不进 git。`npm run deploy:local` / `dev:local` 部署前先跑配置漂移检测：`wrangler.my.toml` 缺失直接报错，改 R2 绑定、`workers_dev` 等结构项只改模板没同步 `wrangler.my.toml`（或反之）也会报错中止——按报错把两边对齐，不要绕过检测。
 
 这是修改原来的对应块，不是再追加一套重复绑定；发布前检查 ID 对应的确实是当前在用的数据。已有 KV ID 时项目脚本直接使用它，不再按名称选择；没有固定 ID 时，脚本每次按名称复用或新建命名空间都会打印警告——看到警告先核对，别默认这次部署连的是对的数据。若 `ensure-kv` 把解析出的 ID 写进了受跟踪的 `wrangler.kv.toml`（普通 `npm run deploy` 路径），把 ID 移到 `wrangler.my.toml` 并还原模板，不要提交它。
 
@@ -716,8 +720,22 @@ id = "替换为你现有KV命名空间的真实ID"
 - 恢复备份必须确认归档导出时间（exportedAt），超过 7 天的旧档有回滚警告。注册备份恢复公钥必须用恢复私钥应答挑战（面板里重输恢复口令）。轮换 `ACCOUNT_ENCRYPTION_KEY`/`JWT_SECRET` 后备份 signer 解不开时，用 step-up 保护的 signer reset 端点恢复。pin 的 signer keyId 必须等于公钥 SHA-256 指纹。
 - 恢复码用于 step-up 后立即轮换，务必保存新码；停用全部二步验证后旧码作废；无因子时不能预生成恢复码；启用首个因子时发放新码。
 - 明文导入现在真正导入密码历史（每条最多 100 条）；源附件无法携带时弹窗警告计数，需手动迁移。明文导出遇任一字段解密失败整单中止，不再混入密文；损坏条目改用账号加密导出。导入失败直接重试安全、不翻倍；官方客户端重复导入同一文件为 no-op。
-- 变更设备信任材料或 deactivate 设备须主密码（有二步验证还需 step-up），请在 Web Vault 操作；无变更的设备重注册不受影响。
+- 变更设备信任材料须主密码（有二步验证还需 step-up）；deactivate 或删除单个设备须主密码加 step-up。两者都在 Web Vault 操作。无变更的设备重注册不受影响。设备 identifier 上限 128 字符且限字符集，每用户最多 100 台设备（重注册已有设备永远可以；达上限时全新设备仍可登录同步，但不会建设备行、也没有信任材料，删掉一台后恢复）。改设备名/类型必须由该设备本身发起，唯 Web Vault 给其他设备改备注名走主密码 + step-up。设备列表分页上限 500，超出用 continuation token 翻页。WebDAV 凭据按 UTF-8 Basic auth 发送，非 ASCII 用户名/密码可用；WebDAV 用户名不得含冒号，保存时会被拒绝。撤销设备信任（单个或全部）、批量 untrust、清除设备推送 token、删除全部设备，同样须在 Web Vault 提供主密码 + step-up；官方客户端不带 proof 会被拒绝（登录、同步、自动填充与本地登出不受影响）。整实例恢复进行期间，所有写请求一律返回 `503`（读请求照常，仅恢复端点本身豁免），定时回收站/过期 Send 清理也会暂停——等恢复完成后再重试，不要把 `503` 当数据丢失。
+- 永久删除（回收站单条或批量）、删除已完成附件、改写已有附件的加密文件名/密钥（经 metadata 端点或 cipher 更新内嵌元数据；原样回传已存值仍只需 session）、删除 Send（单条或批量）、把 Send 删除日期提前、去掉或更改 Send 的密码/auth 保护、重新启用已停用的 Send 或放宽其访问限制（调高 maxAccessCount 或清除为无限、延长或清除 expirationDate）、删除文件夹（单条或批量）、关闭条目的主密码二次确认（reprompt 1→0）、改写 cipher 或 Send 的 key、揭示 Send 已隐藏的创建者邮箱（hideEmail true→false/null），须主密码（有二步验证还需 step-up）——在 Web Vault 操作，界面会索取证明（批量一次证明覆盖整批，空批量为 no-op）。官方 Bitwarden 客户端无法在这几个端点提供证明，会被拒绝并提示改用 Web Vault；仅凭被盗 session 不再能不可逆销毁条目或 Send、清空文件夹组织、剥掉条目的 reprompt 保护、剥掉 Send 密码、揭示其创建者邮箱、或复活你已围起来的 Send。软删除、恢复、普通编辑（含不改 Send 密码、或延长 Send 删除日期的编辑）、回滚尚未完成的附件上传，仍只需 session，登录/同步/自动填充不受影响。附件删除先删元数据行、后删存储 blob，失败可重试。Web Vault 下载发现旧版附件格式时，会先索取该证明再修复附件元数据；取消仍可下载文件，并提示修复已延后，之后再次下载可收集证明补完修复。Send 删除日期在创建与更新时都必须是未来时间（过去日期直接拒绝，不当作立即删除）；创建时选近日期没问题，但把已有 Send 的删除日期提前按删除处理、须同一套证明——在 Web Vault 编辑时缩短删除天数，界面会索取证明。放宽 Send 访问限制（重新启用、调高或取消 maxAccessCount 上限、延长或清除过期日期）同理：界面仅在编辑实际放宽访问时索取证明，收紧或不改限制仍只需 session，未改动的过期日期按已存值原样回传、不会被误判为延长。打开 reprompt/hideEmail、原样回传已存 reprompt/hideEmail/key、或省略这些字段，同样只需 session；Web Vault 编辑 Send 时把已存 hideEmail 原样回传，关闭 reprompt 或首次保存展开的 sealed 旧条目（会改写其 key）时界面索取证明——该次保存与删除附件各需一次一次性证明，请分开保存。Send 文件上传共用 D1 一次性 claim（登录后与签名 token 两条路线、KV 与 R2 皆然），并发上传不会互相覆盖，已完成或升级前创建的文件 Send 不能再覆盖已存 blob；升级前请先完成正在进行的文件 Send 上传，跨版本未完成的需删掉重建。备份中心列远程备份须输入主密码（POST 携带、永不放 URL；浏览不消耗 step-up 码，下载/删除/恢复仍须 step-up），邀请码审计只记 SHA-256 邀请 id、永不记明文码。
 - Card/Identity 字段与附件文件名/密钥必须是加密串，明文会被拒绝（官方客户端无影响）。Send 过删除日期后被清理、不可编辑复活，延长须在到期前改。文件 Send 最大访问次数 N 恰好可下载 N 次。
+
+- 备份/恢复加固：恢复 promotion 中途失败时，备份信任锚保留不清掉，重跑同一次恢复即可完成——不要先重新注册密钥。D1 读失败时写请求返回 `503`，不在残缺状态上写入，稍后重试。旧的无签名远程附件索引不被信任：首次备份会全量重传附件 blob 并跳过一轮 prune，签名索引之前的旧归档不再自动清理，须到目的地手动删除。备份运行中退役恢复钥匙、改备份目的地或关计划会中止并报错；等本轮跑完再重试。无签名哈希的 legacy 外部附件恢复时只做 size-only 校验并给出警告，请自行核对。远程恢复内存有界（流式处理），大归档无需装进 Worker 内存。
+- 恢复码与设备：deactivate 或删除单个设备须主密码加 step-up，在 Web Vault 操作（官方客户端会被拒绝；登录/同步/自动填充不受影响）。批量移除所选设备时 step-up 码为一次性、一个码覆盖不了多台，前端会直接拒绝——逐台删除或用删除全部设备。2FA 恢复剥掉全部因子后不发新恢复码；下一首因子绑定时才铸新码。`recover-2fa` 受账号预算限制，30 次/小时。条目内容改写超过 20 次/小时须主密码 + step-up（Web Vault 会弹窗索取并重试一次；官方客户端被拒，改用 Web Vault）。设备注册并发冲突返回 `409`，重试注册即可。
+- 部署/CI：`npm run deploy`（及 `deploy:kv`/`deploy:local`）先跑供应链校验、双 tsc（服务端 + webapp）与全测试，耗时数分钟，任一失败即中止部署；不要用裸 `wrangler deploy` 绕过。域名同步 job 因上游大改动失败时，须人工核对上游 diff 后本地加 `--allow-large-change` 重跑。`package-lock.json` 中的 npm alias（`foo: npm:bar`）会被供应链校验拒绝，请用真实包名。
+- 导入导出：导入到单个文件夹不再自动归档条目。组织导出导入时 collections 变为文件夹（组织条目及其附件一并包含）。文件内完全重复条目默认跳过（取消勾选则全部导入）；库内已有重复不检测，重复导入同一文件会产生新副本。超过 5000 条的导入自动分片。长笔记上限放宽至约 75KB 明文。加密 ZIP 的 KDF 弱（ZIP 格式固定 PBKDF2-HMAC-SHA1、1000 次）且文件名明文可见：用长且唯一的 ZIP 密码，或优先密码保护 JSON。Dashlane/NordPass 的字段（备注、额外字段、分类）在格式携带时予以保留。
+- 配置：已知 dummy/占位密钥会被服务端拒绝（fail-closed），须生成真随机密钥，绝不要把 `.dev.vars.example` 的值部署上线。KV 与 R2 双绑时写 R2、读回退 KV、删两边并给出警告；迁移完成后删掉旧绑定。`HIDE_WEB_VAULT=1` 只隐藏 Web Vault 界面，不影响官方客户端的 Passkey connector。CSV 公式中和有一个例外：密码与 TOTP 列永不中和（逐字节保留以便再导入），所以绝不要用电子表格打开 CSV 导出。新绑 TOTP 注册密钥至少 16 个 base32 字符。锁屏后 Send/invite 链接不再写入剪贴板。
+
+- 存储迁移与本地配置：KV 与 R2 双绑时新文件写 R2、读取先查 R2 未命中回退 KV、删除两边都删，并在日志警告——这是迁移期状态，不是终态。正确顺序：先做可恢复备份 → 加 R2 绑定但**保留** KV 绑定部署 → 把 KV 对象按相同键名复制到 R2（正确处理原 KV 元数据）→ 核对数量、大小并抽查旧附件与文件 Send 下载 → 确认无误后才从所有 Wrangler 配置（含 `wrangler.my.toml`）删掉 `ATTACHMENTS_KV` 绑定再部署。复制完成前就删 KV 绑定，旧附件会成孤儿：字节还在原 KV 命名空间里、Worker 够不着，把同一命名空间重新绑回即可恢复；双绑期间孤儿清理只扫 R2，不会替你清 KV 残留。改 R2 绑定、`workers_dev` 等结构项时，本地 `wrangler.my.toml` 必须同步改；`npm run deploy:local` / `dev:local` 先跑配置漂移检测，`wrangler.my.toml` 缺失或与模板结构不一致会直接报错中止——按报错补齐，不要绕过检测。Workers Builds 的 Build command 填 `npm run build:ci`，不要再填 `npm run build`。
+- 占位密钥：`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY` 任一为已知 dummy/占位值（含 `.dev.vars.example` 原值），全站请求返回 `500`，且 cron 全部跳过——定时备份、回收站/过期 Send 清理、维护清扫都不跑，实例不会自己备份。占位值必须换成真随机值；暂时不用远程备份就不要设置 `BACKUP_SETTINGS_ENCRYPTION_KEY`，注册完成后 `ADMIN_SETUP_KEY` 直接删除，不要留占位。看到全站 `500` 先查这四把钥匙，不要先怀疑数据库。
+- 部署/CI 门禁：`npm run deploy`（及 `deploy:kv`/`deploy:local`）每次都先 `npm ci` + 供应链校验 + 双 tsc（服务端 + webapp）+ 全测试，全部通过才部署；Workers Builds 的 `npm run build:ci` 是同一套门禁。任一失败即中止、耗时数分钟属正常，不要用裸 `wrangler deploy` 绕过。全局域名同步先把生成文件上传为 artifact 再跑门禁校验，meta 中的 `resolvedSha` 强制钉住上游提交、缺失或不符即拒绝；同步失败不要手工改 meta 凑数，按日志人工核对上游。
+- 备份/恢复补充：恢复进行期间，长写操作的写点若落在恢复窗口内会返回 `503`，等恢复完成后重试，不要当数据丢失。远程备份归档预计解压超过 64 MiB（以附件为主）时，附件字节改存备份目的地的外部 blob，归档本身不自包含：只拷走归档文件恢复不了附件，必须从同一目的地恢复；V4 恢复 CLI 解密归档不会合并外部 blob。本地导出超过上限直接报错——改用远程备份（走外部 blob）或导出不含附件的版本。会话、审计、trusted 等表有硬上限，cron 维护清扫自动裁剪；没有元数据行的孤儿附件 blob 由 cron 自动删除（双绑时只扫 R2，见上）。
+- 导入补充：大导入分片按字节切，不只按条数，单片不会过大。NodeWarden JSON 导入上限 256 MiB，超大改用 ZIP 导入。文件内重复条目被跳过时，其附件挂到保留的那份副本上，不再随重复条目一起丢。超长文件夹名在导入前预检警告，先改名再导入可避免中途失败。约 8 KB 的笔记不再误报超限。
+- 认证与界面补充：删除 YubiKey 只停用 YubiKey 本身，TOTP、Passkey 等其他二步因子不受影响，不会被连带关掉。批量移动/归档/软删除一小时内受影响条目超过 20 个须 step-up；文本 Send 覆写内容、延后删除日期一小时超过 20 次须 step-up。官方客户端超限会被拒，改用 Web Vault 完成（界面会索取证明）；登录、同步、自动填充不受影响。界面语言缺某个翻译键时回退英文显示，不会空白或显示键名。
 
 ## 13. 官方参考资料
 

@@ -24,7 +24,7 @@ import {
   looksLikeCipherString,
   summarizeImportResult,
 } from '@/lib/app-support';
-import { buildSendShareKey, bulkDeleteSends, createSend, deleteSend, updateSend } from '@/lib/api/send';
+import { buildSendShareKey, bulkDeleteSends, createSend, deleteSend, removeSendPassword, sendAccessWidened, sendDeletionMovedEarlier, updateSend } from '@/lib/api/send';
 import {
   archiveCipher,
   buildCipherImportPayload,
@@ -37,8 +37,8 @@ import {
   bulkUnarchiveCiphers,
   createVaultCipher,
   createFolder,
+  bulkDeleteCipherAttachments,
   deleteCipher,
-  deleteCipherAttachment,
   deleteFolder,
   downloadCipherAttachmentDecrypted,
   encryptFolderImportName,
@@ -54,12 +54,12 @@ import {
   unarchiveCipher,
   uploadCipherAttachment,
 } from '@/lib/api/vault';
-import { deriveLoginHash, deriveLoginHashLocally, getPreloginKdfConfig, unlockVaultKey, verifyMasterPassword } from '@/lib/api/auth';
+import { deriveLoginHash, deriveLoginHashLocally, getPreloginKdfConfig, stepUpProofFromInput, unlockVaultKey, verifyMasterPassword } from '@/lib/api/auth';
 import { getOfflineUnlockKdfConfig, unlockOfflineVaultWithMasterKey } from '@/lib/offline-auth';
 import { browserReportsOffline } from '@/lib/network-status';
 import { validateExportPasswordStrength } from '@/lib/password-security';
 import { consumeExistingAttachmentByContent, resolveImportAttachmentTarget } from '@/lib/import-attachments';
-import type { AuthedFetch } from '@/lib/api/shared';
+import type { AuthedFetch, SensitiveOperationProof, SensitiveProofInput } from '@/lib/api/shared';
 import { downloadBytesAsFile } from '@/lib/download';
 import { getLockGeneration, isLockGenerationCurrent } from '@/lib/lock-generation';
 import { assessFreshVaultSnapshotForExport, assessVaultExportReadiness } from '@/lib/vault-export-readiness';
@@ -277,6 +277,39 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
       throw new Error(t('txt_offline_vault_readonly'));
     };
 
+    // Derive the server proof for destructive / protection-removing
+    // operations from the UI-collected master password + step-up code.
+    async function sensitiveProof(input?: SensitiveProofInput): Promise<SensitiveOperationProof> {
+      const email = String(profile?.email || session?.email || '').trim();
+      if (!input?.masterPassword || !email) {
+        throw new Error(t('txt_master_password_is_required_2'));
+      }
+      const derived = await deriveLoginHash(email, input.masterPassword, defaultKdfIterations);
+      return { masterPasswordHash: derived.hash, ...stepUpProofFromInput(input.stepUpCode) };
+    }
+
+    // Volume-budget gates (bulk move/archive/soft-delete, Send content
+    // overwrite / deletion extension) refuse past 20/hour without proof,
+    // which the caller cannot know in advance. On that specific refusal,
+    // collect a fresh proof through the caller's collector and retry the
+    // operation exactly once; cancelling rethrows the original error.
+    async function withBulkBudgetProofRetry<T>(
+      run: (proof?: SensitiveOperationProof) => Promise<T>,
+      collectProofInput?: () => Promise<SensitiveProofInput | null>
+    ): Promise<T> {
+      try {
+        return await run(undefined);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : '';
+        if (!collectProofInput || !/bulk-(move|archive|delete|overwrit|extend)/i.test(message)) {
+          throw error;
+        }
+        const input = await collectProofInput();
+        if (!input) throw error;
+        return run(await sensitiveProof(input));
+      }
+    }
+
     async function decryptAndPatch(encrypted: Cipher) {
       if (!session?.symEncKey || !session?.symMacKey) {
         await refetchCiphers();
@@ -440,8 +473,21 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
       const consumedExistingIds = new Set<string>();
       const existingHashCache = new Map<string, string | null>();
       // The same source attachment record appearing twice in one
-      // bundle (same unique attachment id + target) is one file.
+      // bundle (same unique attachment id + target + content) is one
+      // file. A key is recorded only AFTER that copy is confirmed
+      // present (already in the vault by content, or uploaded
+      // successfully): recording it before the upload made a second
+      // copy count as imported when the first upload had failed, and
+      // made a same-id record with different bytes count as imported
+      // without ever being uploaded. Content identity uses the
+      // bundle SHA-256 when present, else a hash of the bytes.
       const handledAttachmentKeys = new Set<string>();
+      const attachmentContentKey = async (attachment: ImportAttachmentFile): Promise<string> => {
+        const declared = String(attachment.sha256 || '').trim().toLowerCase();
+        if (declared) return declared;
+        const digest = await crypto.subtle.digest('SHA-256', Uint8Array.from(attachment.bytes));
+        return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+      };
       const failed: Array<{ fileName: string; reason: string }> = [];
       let imported = 0;
 
@@ -460,13 +506,12 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         }
         const targetCipherId = resolution.targetCipherId;
         const attachmentId = String(attachment.attachmentId || '').trim();
-        if (attachmentId) {
-          const key = `${targetCipherId}\n${attachmentId}`;
-          if (handledAttachmentKeys.has(key)) {
-            imported += 1;
-            continue;
-          }
-          handledAttachmentKeys.add(key);
+        const handledKey = attachmentId
+          ? `${targetCipherId}\n${attachmentId}\n${await attachmentContentKey(attachment)}`
+          : '';
+        if (handledKey && handledAttachmentKeys.has(handledKey)) {
+          imported += 1;
+          continue;
         }
 
         const cipher = cipherById.get(targetCipherId) || null;
@@ -490,6 +535,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
             })
           : null;
         if (alreadyPresentId) {
+          if (handledKey) handledAttachmentKeys.add(handledKey);
           imported += 1;
           continue;
         }
@@ -499,6 +545,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           setUploadingAttachmentName(name);
           setAttachmentUploadPercent(0);
           await uploadCipherAttachment(importAuthedFetch, session, targetCipherId, file, cipher, setAttachmentUploadPercent);
+          if (handledKey) handledAttachmentKeys.add(handledKey);
           imported += 1;
         } catch (error) {
           failed.push({
@@ -551,7 +598,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         }
       },
 
-      async updateVaultItem(cipher: Cipher, draft: VaultDraft, options?: { addFiles?: File[]; removeAttachmentIds?: string[] }) {
+      async updateVaultItem(cipher: Cipher, draft: VaultDraft, options?: { addFiles?: File[]; removeAttachmentIds?: string[]; proof?: SensitiveProofInput; collectBulkOverwriteProofInput?: () => Promise<SensitiveProofInput | null> }) {
         if (!session) return;
         try {
           requireOnlineWrite();
@@ -566,6 +613,18 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         }
         const addFiles = Array.isArray(options?.addFiles) ? options.addFiles : [];
         const removeAttachmentIds = Array.isArray(options?.removeAttachmentIds) ? options.removeAttachmentIds : [];
+        // Removing reprompt rides the update request; deleting
+        // attachments is a second request, and step-up codes are
+        // single-use, so one collected proof cannot cover both. Refuse
+        // the combination before anything is written and let the owner
+        // save them separately.
+        const repromptRemoved = Number(cipher.reprompt || 0) === 1 && !draft.reprompt;
+        const updateNeedsProof = repromptRemoved || !!cipher.expandedKeyReplaced;
+        if (updateNeedsProof && removeAttachmentIds.length) {
+          const message = t('txt_reprompt_removal_and_attachment_delete_separate');
+          onNotify('error', message);
+          throw new Error(message);
+        }
         const previousCipher: Cipher = {
           ...cipher,
           login: cipher.login ? { ...cipher.login, uris: cipher.login.uris ? [...cipher.login.uris] : cipher.login.uris } : cipher.login,
@@ -585,11 +644,37 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         }
         patchCipherBatch([cipher.id], () => optimistic, { patchEncrypted: false });
         try {
-          const updated = await updateCipher(authedFetch, session, cipher, draft);
-          for (const attachmentId of removeAttachmentIds) {
-            const id = String(attachmentId || '').trim();
-            if (!id) continue;
-            await deleteCipherAttachment(authedFetch, cipher.id, id);
+          let updated: Cipher;
+          try {
+            updated = await updateCipher(
+              authedFetch, session, cipher, draft, undefined,
+              updateNeedsProof ? { proof: await sensitiveProof(options?.proof) } : undefined
+            );
+          } catch (error) {
+            // Abnormal-volume overwrite gate: past 20 content rewrites
+            // per hour the server demands master-password + step-up
+            // proof, which the editor cannot know in advance. Collect
+            // a fresh proof (options.proof stays reserved for the
+            // attachment-removal request; codes are single-use) and
+            // retry the update exactly once. Cancelling rethrows.
+            const message = error instanceof Error ? error.message : '';
+            if (updateNeedsProof || !options?.collectBulkOverwriteProofInput || !/bulk-overwrit/i.test(message)) {
+              throw error;
+            }
+            const input = await options.collectBulkOverwriteProofInput();
+            if (!input) throw error;
+            updated = await updateCipher(
+              authedFetch, session, cipher, draft, undefined,
+              { proof: await sensitiveProof(input) }
+            );
+          }
+          const attachmentIdsToRemove = removeAttachmentIds
+            .map((id) => String(id || '').trim()).filter(Boolean);
+          if (attachmentIdsToRemove.length) {
+            // One proof for the whole batch (step-up codes are single-use).
+            await bulkDeleteCipherAttachments(
+              authedFetch, cipher.id, attachmentIdsToRemove, await sensitiveProof(options?.proof)
+            );
           }
           for (const file of addFiles) {
             setUploadingAttachmentName(file.name);
@@ -615,19 +700,38 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         }
       },
 
-      async downloadVaultAttachment(cipher: Cipher, attachmentId: string) {
+      async downloadVaultAttachment(
+        cipher: Cipher,
+        attachmentId: string,
+        collectRepairProofInput?: () => Promise<SensitiveProofInput | null>
+      ) {
         if (!session) return;
         const generation = getLockGeneration();
         const downloadKey = `${cipher.id}:${attachmentId}`;
         setDownloadingAttachmentKey(downloadKey);
         setAttachmentDownloadPercent(null);
         try {
-          const file = await downloadCipherAttachmentDecrypted(authedFetch, session, cipher, attachmentId, setAttachmentDownloadPercent);
+          const file = await downloadCipherAttachmentDecrypted(
+            authedFetch, session, cipher, attachmentId, setAttachmentDownloadPercent,
+            // Legacy repair rewrites attachment fileName/key and needs
+            // master-password + step-up proof; the page collects the
+            // input, this layer derives the hash. Cancelling defers
+            // the repair and the download still completes.
+            collectRepairProofInput
+              ? async () => {
+                  const input = await collectRepairProofInput();
+                  return input ? sensitiveProof(input) : null;
+                }
+              : undefined
+          );
           // Locked while downloading/decrypting: the plaintext file must
           // not land on the lock screen.
           if (!isLockGenerationCurrent(generation)) throw new Error(t('txt_download_cancelled_locked'));
           const fileName = String(file.fileName || '').trim() || 'attachment.bin';
           downloadBytesAsFile(file.bytes, fileName, 'application/octet-stream');
+          if (file.repairDeferred) {
+            onNotify('warning', t('txt_attachment_repair_deferred'));
+          }
         } catch (error) {
           onNotify('error', error instanceof Error ? error.message : t('txt_download_failed'));
           throw error;
@@ -637,7 +741,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         }
       },
 
-      async deleteVaultItem(cipher: Cipher) {
+      async deleteVaultItem(cipher: Cipher, proof?: SensitiveProofInput) {
         try {
           requireOnlineWrite();
         } catch (error) {
@@ -647,7 +751,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         const previousCipher = { ...cipher };
         if (cipher.deletedDate || (cipher as { deletedAt?: string | null }).deletedAt) {
           try {
-            await permanentDeleteCipher(authedFetch, cipher.id);
+            await permanentDeleteCipher(authedFetch, cipher.id, await sensitiveProof(proof));
             patchCipherBatch([cipher.id], () => null);
             onNotify('success', t('txt_item_deleted_permanently'));
           } catch (error) {
@@ -711,7 +815,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         }
       },
 
-      async bulkDeleteVaultItems(ids: string[]) {
+      async bulkDeleteVaultItems(ids: string[], collectProofInput?: () => Promise<SensitiveProofInput | null>) {
         try {
           requireOnlineWrite();
         } catch (error) {
@@ -719,7 +823,9 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           throw error;
         }
         try {
-          await bulkDeleteCiphers(authedFetch, ids);
+          await withBulkBudgetProofRetry(
+            (proof) => bulkDeleteCiphers(authedFetch, ids, proof), collectProofInput
+          );
           const deletedDate = new Date().toISOString();
           patchCipherBatch(ids, (cipher) => ({ ...cipher, deletedDate, archivedDate: null }));
           onNotify('success', t('txt_deleted_selected_items'));
@@ -729,7 +835,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         }
       },
 
-      async bulkArchiveVaultItems(ids: string[]) {
+      async bulkArchiveVaultItems(ids: string[], collectProofInput?: () => Promise<SensitiveProofInput | null>) {
         try {
           requireOnlineWrite();
         } catch (error) {
@@ -737,7 +843,9 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           throw error;
         }
         try {
-          await bulkArchiveCiphers(authedFetch, ids);
+          await withBulkBudgetProofRetry(
+            (proof) => bulkArchiveCiphers(authedFetch, ids, proof), collectProofInput
+          );
           const archivedDate = new Date().toISOString();
           patchCipherBatch(ids, (cipher) => ({ ...cipher, archivedDate, deletedDate: null }));
           onNotify('success', t('txt_archived_selected_items'));
@@ -764,7 +872,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         }
       },
 
-      async bulkMoveVaultItems(ids: string[], folderId: string | null) {
+      async bulkMoveVaultItems(ids: string[], folderId: string | null, collectProofInput?: () => Promise<SensitiveProofInput | null>) {
         try {
           requireOnlineWrite();
         } catch (error) {
@@ -772,7 +880,9 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           throw error;
         }
         try {
-          await bulkMoveCiphers(authedFetch, ids, folderId);
+          await withBulkBudgetProofRetry(
+            (proof) => bulkMoveCiphers(authedFetch, ids, folderId, proof), collectProofInput
+          );
           patchCipherBatch(ids, (cipher) => ({ ...cipher, folderId }));
           onNotify('success', t('txt_moved_selected_items'));
         } catch (error) {
@@ -814,7 +924,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         }
       },
 
-      async deleteFolder(folderId: string) {
+      async deleteFolder(folderId: string, proof?: SensitiveProofInput) {
         const id = String(folderId || '').trim();
         if (!id) {
           onNotify('error', t('txt_folder_not_found'));
@@ -827,7 +937,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           throw error;
         }
         try {
-          await deleteFolder(authedFetch, id);
+          await deleteFolder(authedFetch, id, await sensitiveProof(proof));
           patchFolderBatch([id], () => null);
           patchEncryptedCiphers((prev) => prev.map((cipher) => (cipher.folderId === id ? { ...cipher, folderId: null } : cipher)));
           patchDecryptedCiphers((prev) => prev.map((cipher) => (cipher.folderId === id ? { ...cipher, folderId: null } : cipher)));
@@ -888,7 +998,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         }
       },
 
-      async bulkPermanentDeleteVaultItems(ids: string[]) {
+      async bulkPermanentDeleteVaultItems(ids: string[], proof?: SensitiveProofInput) {
         try {
           requireOnlineWrite();
         } catch (error) {
@@ -896,7 +1006,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           throw error;
         }
         try {
-          await bulkPermanentDeleteCiphers(authedFetch, ids);
+          await bulkPermanentDeleteCiphers(authedFetch, ids, await sensitiveProof(proof));
           patchCipherBatch(ids, () => null);
           onNotify('success', t('txt_deleted_selected_items_permanently'));
         } catch (error) {
@@ -905,7 +1015,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         }
       },
 
-      async bulkDeleteFolders(folderIds: string[]) {
+      async bulkDeleteFolders(folderIds: string[], proof?: SensitiveProofInput) {
         const ids = Array.from(new Set(folderIds.map((id) => String(id || '').trim()).filter(Boolean)));
         if (!ids.length) return;
         try {
@@ -915,7 +1025,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           throw error;
         }
         try {
-          await bulkDeleteFolders(authedFetch, ids);
+          await bulkDeleteFolders(authedFetch, ids, await sensitiveProof(proof));
           const removedIds = new Set(ids);
           patchEncryptedFolders((prev) => prev.filter((folder) => !removedIds.has(folder.id)));
           patchEncryptedCiphers((prev) => prev.map((cipher) => (cipher.folderId && removedIds.has(cipher.folderId) ? { ...cipher, folderId: null } : cipher)));
@@ -982,6 +1092,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
 
       async createSend(draft: SendDraft, autoCopyLink: boolean) {
         if (!session) return;
+        const lockGeneration = getLockGeneration();
         try {
           requireOnlineWrite();
         } catch (error) {
@@ -999,7 +1110,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           if (autoCopyLink && created.key && session.symEncKey && session.symMacKey) {
             const keyPart = await buildSendShareKey(created.key, session.symEncKey, session.symMacKey);
             const shareUrl = buildPublicSendUrl(window.location.origin, created.accessId, keyPart);
-            await copyTextToClipboard(shareUrl, { notify: false });
+            await copyTextToClipboard(shareUrl, { notify: false, lockGeneration });
           }
           onNotify('success', t('txt_send_created'));
         } catch (error) {
@@ -1011,8 +1122,9 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         }
       },
 
-      async updateSend(send: Send, draft: SendDraft, autoCopyLink: boolean) {
+      async updateSend(send: Send, draft: SendDraft, autoCopyLink: boolean, proofInput?: SensitiveProofInput, collectProofInput?: () => Promise<SensitiveProofInput | null>) {
         if (!session) return;
+        const lockGeneration = getLockGeneration();
         try {
           requireOnlineWrite();
         } catch (error) {
@@ -1020,12 +1132,47 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           throw error;
         }
         try {
-          const updated = await updateSend(authedFetch, session, send, draft);
+          // Removing the password goes through the dedicated endpoint
+          // (password: null in an update means "unchanged"); setting or
+          // changing it carries the proof inside the update. Removal runs
+          // first so a wrong proof changes nothing. Moving the deletion
+          // date earlier is delete-class, and widening the access limits
+          // (re-enable, higher/unlimited maxAccessCount, extended or
+          // cleared expiration) is protection-class; both carry the
+          // proof in the update. Combined with a removal they clear the
+          // password inside the same update instead, so one (single-use)
+          // proof covers everything rather than being burned by the
+          // first request.
+          const removingPassword = !!send.password && !draft.hasPassword && !draft.password;
+          const changingPassword = !!draft.password;
+          const movingDeletionEarlier = sendDeletionMovedEarlier(send, draft);
+          const wideningAccess = sendAccessWidened(send, draft);
+          const updateNeedsProof = changingPassword || movingDeletionEarlier || wideningAccess;
+          const proof = removingPassword || updateNeedsProof
+            ? await sensitiveProof(proofInput)
+            : undefined;
+          if (removingPassword && !movingDeletionEarlier && !wideningAccess && proof) {
+            await removeSendPassword(authedFetch, send.id, proof);
+          }
+          // Past the hourly Send overwrite/extension allowance the
+          // server refuses a proof-less content rewrite or deletion-date
+          // extension; collect a fresh proof and retry once. When this
+          // edit already carries proof (sensitive change) the budget
+          // gate does not trigger, and a password removal that ran
+          // first has burned its code, so the retry always collects anew.
+          const updated = await withBulkBudgetProofRetry(
+            (retryProof) => updateSend(
+              authedFetch, session, send, draft,
+              retryProof ?? (updateNeedsProof ? proof : undefined),
+              removingPassword && (movingDeletionEarlier || wideningAccess)
+            ),
+            collectProofInput
+          );
           upsertSend(updated);
           if (autoCopyLink && updated.key && session.symEncKey && session.symMacKey) {
             const keyPart = await buildSendShareKey(updated.key, session.symEncKey, session.symMacKey);
             const shareUrl = buildPublicSendUrl(window.location.origin, updated.accessId, keyPart);
-            await copyTextToClipboard(shareUrl, { notify: false });
+            await copyTextToClipboard(shareUrl, { notify: false, lockGeneration });
           }
           onNotify('success', t('txt_send_updated'));
         } catch (error) {
@@ -1034,7 +1181,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         }
       },
 
-      async deleteSend(send: Send) {
+      async deleteSend(send: Send, proofInput?: SensitiveProofInput) {
         try {
           requireOnlineWrite();
         } catch (error) {
@@ -1042,7 +1189,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           throw error;
         }
         try {
-          await deleteSend(authedFetch, send.id);
+          await deleteSend(authedFetch, send.id, await sensitiveProof(proofInput));
           removeSend(send.id);
           onNotify('success', t('txt_send_deleted'));
         } catch (error) {
@@ -1051,7 +1198,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         }
       },
 
-      async bulkDeleteSends(ids: string[]) {
+      async bulkDeleteSends(ids: string[], proofInput?: SensitiveProofInput) {
         try {
           requireOnlineWrite();
         } catch (error) {
@@ -1059,7 +1206,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           throw error;
         }
         try {
-          await bulkDeleteSends(authedFetch, ids);
+          await bulkDeleteSends(authedFetch, ids, await sensitiveProof(proofInput));
           const idSet = new Set(ids.map((id) => String(id || '').trim()).filter(Boolean));
           patchEncryptedSends((prev) => prev.filter((send) => !idSet.has(send.id)));
           patchDecryptedSends((prev) => prev.filter((send) => !idSet.has(send.id)));
@@ -1290,7 +1437,9 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           const userEnc = base64ToBytes(session.symEncKey!);
           const userMac = base64ToBytes(session.symMacKey!);
           const out: ZipAttachmentEntry[] = [];
-          const activeCiphers = rawCiphers.filter((cipher) => !cipher.deletedDate && !(cipher as { organizationId?: unknown }).organizationId);
+          // Organization items are exported too (collections become folders);
+          // only trashed items are excluded from attachment collection.
+          const activeCiphers = rawCiphers.filter((cipher) => !cipher.deletedDate);
 
           for (const cipher of activeCiphers) {
             const cipherId = String(cipher.id || '').trim();

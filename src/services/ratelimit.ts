@@ -26,8 +26,10 @@ const LOGIN_ATTEMPT_STALE_RESET_MS = 60 * 60 * 1000;
 const CLEANUP_MAX_ROWS_PER_RUN = 500;
 
 export class RateLimitService {
-  private static loginIpTableReady = false;
-  private static strictBudgetTableReady = false;
+  // Keyed by database handle: a bare boolean would skip table creation
+  // for a different database in the same isolate (tests, DB rebinding).
+  private static loginIpTableReadyFor = new WeakSet<D1Database>();
+  private static strictBudgetTableReadyFor = new WeakSet<D1Database>();
   private static lastLoginIpCleanupAt = 0;
   private static lastStrictBudgetCleanupAt = 0;
 
@@ -70,13 +72,13 @@ export class RateLimitService {
     // Hard cap: trim oldest unlocked rows beyond the temp-table ceiling.
     await this.db.prepare(
       'DELETE FROM login_attempts_ip WHERE ip IN (SELECT ip FROM login_attempts_ip ' +
-      'WHERE locked_until IS NULL OR locked_until < ? ORDER BY updated_at DESC LIMIT -1 OFFSET ?)'
-    ).bind(nowMs, LIMITS.storage.maxUnauthenticatedTempRows).run();
+      'WHERE locked_until IS NULL OR locked_until < ? ORDER BY updated_at DESC LIMIT ? OFFSET ?)'
+    ).bind(nowMs, CLEANUP_MAX_ROWS_PER_RUN * 10, LIMITS.storage.maxUnauthenticatedTempRows).run();
     RateLimitService.lastLoginIpCleanupAt = nowMs;
   }
 
   private async ensureLoginIpTable(): Promise<void> {
-    if (RateLimitService.loginIpTableReady) return;
+    if (RateLimitService.loginIpTableReadyFor.has(this.db)) return;
 
     await this.db
       .prepare(
@@ -89,11 +91,11 @@ export class RateLimitService {
       )
       .run();
 
-    RateLimitService.loginIpTableReady = true;
+    RateLimitService.loginIpTableReadyFor.add(this.db);
   }
 
   private async ensureStrictBudgetTable(): Promise<void> {
-    if (RateLimitService.strictBudgetTableReady) return;
+    if (RateLimitService.strictBudgetTableReadyFor.has(this.db)) return;
 
     await this.db
       .prepare(
@@ -109,23 +111,58 @@ export class RateLimitService {
     await this.db
       .prepare('CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_expires ON rate_limit_buckets(expires_at)')
       .run();
-    RateLimitService.strictBudgetTableReady = true;
+    RateLimitService.strictBudgetTableReadyFor.add(this.db);
   }
 
   private async maybeCleanupStrictBudgets(nowMs: number): Promise<void> {
     if (!this.shouldRunCleanup(RateLimitService.lastStrictBudgetCleanupAt, RateLimitService.STRICT_BUDGET_CLEANUP_INTERVAL_MS)) {
       return;
     }
-
-    await this.db
-      .prepare(
-        'DELETE FROM rate_limit_buckets WHERE bucket_key IN (' +
-        'SELECT bucket_key FROM rate_limit_buckets WHERE expires_at < ? ' +
-        'ORDER BY expires_at LIMIT ?)'
-      )
-      .bind(nowMs, CLEANUP_MAX_ROWS_PER_RUN)
-      .run();
+    await this.cleanupStrictBudgets(nowMs);
     RateLimitService.lastStrictBudgetCleanupAt = nowMs;
+  }
+
+  /**
+   * Deterministic bucket cleanup with a hard ceiling.
+   *
+   * Expired buckets drain in bounded batches (a flood of distinct IPs
+   * creates one row per IP/category/window; deleting only 500 per
+   * interval let the table grow without bound under sustained churn).
+   * The batch loop itself is capped so one cleanup cannot become an
+   * unbounded DELETE; the cron sweep calls this every tick, so a
+   * backlog drains at a known rate. Beyond the temp-row ceiling the
+   * oldest buckets are trimmed even if unexpired — that resets those
+   * callers' budgets, the same trade-off the login-attempt cap makes,
+   * and instance daily-quota buckets are never trimmed.
+   */
+  async cleanupStrictBudgets(nowMs: number, maxBatches = 1): Promise<void> {
+    await this.ensureStrictBudgetTable();
+    // Request-path cleanup stays at one bounded batch (latency); the
+    // cron sweep passes a larger batch budget to drain backlogs.
+    for (let batch = 0; batch < Math.max(1, maxBatches); batch += 1) {
+      const result = await this.db
+        .prepare(
+          'DELETE FROM rate_limit_buckets WHERE bucket_key IN (' +
+          'SELECT bucket_key FROM rate_limit_buckets WHERE expires_at < ? ' +
+          'ORDER BY expires_at LIMIT ?)'
+        )
+        .bind(nowMs, CLEANUP_MAX_ROWS_PER_RUN)
+        .run();
+      if (Number(result.meta.changes || 0) < CLEANUP_MAX_ROWS_PER_RUN) break;
+    }
+    await this.db.prepare(
+      'DELETE FROM rate_limit_buckets WHERE bucket_key IN (' +
+      'SELECT bucket_key FROM rate_limit_buckets ' +
+      "WHERE bucket_key NOT LIKE 'instance:%' " +
+      'ORDER BY expires_at DESC, updated_at DESC LIMIT ? OFFSET ?)'
+    ).bind(CLEANUP_MAX_ROWS_PER_RUN * 10, LIMITS.storage.maxUnauthenticatedTempRows).run();
+  }
+
+  /** Force the login-attempt cleanup now (cron), ignoring the interval. */
+  async cleanupLoginAttemptsIp(nowMs: number): Promise<void> {
+    await this.ensureLoginIpTable();
+    RateLimitService.lastLoginIpCleanupAt = 0;
+    await this.maybeCleanupLoginAttemptsIp(nowMs);
   }
 
   // Reserve one verification slot by incrementing the failure row
@@ -572,4 +609,15 @@ export function getClientIdentifier(request: Request): string | null {
   }
 
   return null;
+}
+
+
+/**
+ * Cron entry point: deterministic cleanup of both rate-limit tables,
+ * independent of request traffic or per-isolate interval state.
+ */
+export async function cleanupRateLimitTables(db: D1Database, nowMs: number = Date.now()): Promise<void> {
+  const service = new RateLimitService(db);
+  await service.cleanupStrictBudgets(nowMs, 20);
+  await service.cleanupLoginAttemptsIp(nowMs);
 }

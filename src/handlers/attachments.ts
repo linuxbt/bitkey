@@ -22,9 +22,14 @@ import {
   getAttachmentObjectKey,
   getBlobObject,
   getBlobStorageMaxBytes,
+  listBlobKeys,
   putBlobObject,
 } from '../services/blob-store';
+import { isRestoreQuiesceActive } from '../services/backup-import';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
+import { readOptionalJsonBody, verifySensitiveOperationProof } from '../services/sensitive-operation';
+import { attachRotatedRecoveryCode, type TwoFactorStepUpResult } from '../services/two-factor-step-up';
+import { parseBulkIds } from '../utils/bulk-ids';
 
 function notifyVaultSyncForRequest(
   request: Request,
@@ -155,7 +160,38 @@ async function processAttachmentUpload(
 
   // Blob write succeeded: promote the claimed row to completed now instead
   // of leaving it claimed until the next backup export reconciles it.
-  await storage.completeClaimedAttachmentUpload(attachment.id).catch(() => false);
+  const completed = await storage.completeClaimedAttachmentUpload(attachment.id).catch(() => false);
+  if (!completed) {
+    // Upload-vs-delete race: the row (or its cipher) may have been
+    // deleted while the blob write was in flight. Deleters remove the
+    // row first and the blob second, so exactly one side can clean up:
+    // if the row is already gone here, the deleter's blob delete may
+    // have run before this put landed, and only this side can remove
+    // the just-written blob — otherwise it is a permanent orphan no
+    // row references. If the row still exists (already promoted by a
+    // backup export, or still claimed), the blob is referenced and a
+    // later delete will remove row-then-blob in order.
+    let row: { cipher_id: string } | null;
+    try {
+      row = await env.DB
+        .prepare('SELECT cipher_id FROM attachments WHERE id = ?')
+        .bind(attachment.id)
+        .first<{ cipher_id: string }>();
+    } catch {
+      // Cannot prove the row is gone: never delete a possibly-live
+      // blob on a read error. The claimed row reconciles at export.
+      return errorResponse('Attachment storage write could not be confirmed', 500);
+    }
+    if (!row || row.cipher_id !== cipherId) {
+      await deleteBlobObject(env, path).catch((error) => {
+        console.warn('Attachment upload could not remove blob of deleted row; orphan sweep will reconcile', {
+          attachmentId: attachment.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+      return errorResponse('Attachment not found', 404);
+    }
+  }
 
   // The metadata response already supplied the cipher revision used by the
   // client. Uploading the bytes completes that attachment without editing it.
@@ -200,11 +236,11 @@ export async function handleCreateAttachment(
   // Attachment metadata is client-encrypted; a plaintext fileName or key
   // must never reach storage (it was previously stored and only masked
   // out of cipher responses).
-  if (!isValidEncString(body.fileName)) {
-    return errorResponse('fileName must be an encrypted string', 400);
+  if (!isValidEncString(body.fileName) || body.fileName.trim().length > LIMITS.request.attachmentFileNameMaxLength) {
+    return errorResponse(`fileName must be an encrypted string up to ${LIMITS.request.attachmentFileNameMaxLength} characters`, 400);
   }
-  if (!isValidEncString(body.key)) {
-    return errorResponse('key must be an encrypted string', 400);
+  if (!isValidEncString(body.key) || body.key.trim().length > LIMITS.request.attachmentKeyMaxLength) {
+    return errorResponse(`key must be an encrypted string up to ${LIMITS.request.attachmentKeyMaxLength} characters`, 400);
   }
 
   const fileSize = body.fileSize || 0;
@@ -359,8 +395,18 @@ export async function handleGetAttachment(
   });
 }
 
+const ATTACHMENT_METADATA_WORDING = {
+  action: 'Changing an attachment file name or key',
+  webVaultHint: 'repair attachment metadata',
+};
+
 // PUT /api/ciphers/{cipherId}/attachment/{attachmentId}/metadata
 // 修正旧附件的加密元数据，供官方客户端按当前 Bitwarden 契约解密。
+// Rewriting an existing attachment's encrypted fileName/key is a
+// destructive-class change: a stolen session could point the recorded
+// key at garbage and make the stored blob undecryptable, so an actual
+// change takes master-password + step-up proof. Echoing the stored
+// values back unchanged stays session-only.
 export async function handleUpdateAttachmentMetadata(
   request: Request,
   env: Env,
@@ -381,10 +427,13 @@ export async function handleUpdateAttachmentMetadata(
   }
   const expected = { fileName: attachment.fileName, sizeName: attachment.sizeName, key: attachment.key };
 
-  let body: { fileName?: string | null; key?: string | null };
+  let body: { fileName?: string | null; key?: string | null } & Record<string, unknown>;
   try {
     body = await request.json();
   } catch {
+    return errorResponse('Invalid JSON', 400);
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return errorResponse('Invalid JSON', 400);
   }
 
@@ -392,27 +441,40 @@ export async function handleUpdateAttachmentMetadata(
     return errorResponse('No metadata fields supplied', 400);
   }
 
+  // Validate everything before the proof check so an invalid request
+  // never burns a one-time step-up code.
   if (Object.prototype.hasOwnProperty.call(body, 'fileName')) {
     const fileName = String(body.fileName || '').trim();
     if (!fileName) return errorResponse('fileName is required', 400);
-    if (!isValidEncString(fileName)) {
-      return errorResponse('fileName must be an encrypted string', 400);
+    if (!isValidEncString(fileName) || fileName.length > LIMITS.request.attachmentFileNameMaxLength) {
+      return errorResponse(`fileName must be an encrypted string up to ${LIMITS.request.attachmentFileNameMaxLength} characters`, 400);
     }
     attachment.fileName = fileName;
   }
   if (Object.prototype.hasOwnProperty.call(body, 'key')) {
     const key = body.key == null ? null : String(body.key || '').trim();
-    if (key && !isValidEncString(key)) {
-      return errorResponse('key must be an encrypted string', 400);
+    if (key && (!isValidEncString(key) || key.length > LIMITS.request.attachmentKeyMaxLength)) {
+      return errorResponse(`key must be an encrypted string up to ${LIMITS.request.attachmentKeyMaxLength} characters`, 400);
     }
     attachment.key = key || null;
   }
 
+  const metadataChanged =
+    attachment.fileName !== String(expected.fileName || '').trim()
+    || (attachment.key || null) !== (String(expected.key || '').trim() || null);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (metadataChanged) {
+    const denied = await verifySensitiveOperationProof(
+      env, storage, userId, body, ATTACHMENT_METADATA_WORDING, stepUpResult
+    );
+    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+  }
+
   if (!(await storage.saveAttachment(attachment, { mustExist: true, userId, expected }))) {
     const current = await storage.getAttachmentForUser(attachmentId, userId);
-    return current && current.cipherId === cipherId
+    return attachRotatedRecoveryCode(current && current.cipherId === cipherId
       ? errorResponse('The attachment was changed by another request. Resync and try again.', 409)
-      : errorResponse('Attachment not found', 404);
+      : errorResponse('Attachment not found', 404), stepUpResult);
   }
   const revisionInfo = await storage.updateCipherRevisionDate(cipherId);
   if (revisionInfo) {
@@ -420,14 +482,14 @@ export async function handleUpdateAttachmentMetadata(
     notifyCipherUpdateForRequest(request, env, cipher, revisionInfo.revisionDate);
   }
 
-  return jsonResponse({
+  return attachRotatedRecoveryCode(jsonResponse({
     object: 'attachment',
     id: attachment.id,
     fileName: attachment.fileName,
     key: attachment.key,
     size: String(Number(attachment.size) || 0),
     sizeName: attachment.sizeName,
-  });
+  }), stepUpResult);
 }
 
 // GET /api/attachments/{cipherId}/{attachmentId}?token=xxx
@@ -489,8 +551,70 @@ export async function handlePublicDownloadAttachment(
   });
 }
 
+const ATTACHMENT_DELETE_WORDING = {
+  action: 'Attachment deletion',
+  webVaultHint: 'delete attachments',
+};
+
+// Row first, blob second: if the row delete fails the attachment is
+// still fully intact and the delete can be retried; the reverse order
+// could strand a live row whose blob is already gone. A blob failure
+// after the row is gone only orphans bytes for storage cleanup.
+async function deleteAttachmentRowsThenBlobs(
+  env: Env,
+  storage: StorageService,
+  cipherId: string,
+  attachmentIds: string[]
+): Promise<void> {
+  await storage.bulkDeleteAttachmentsByIds(attachmentIds);
+  let failures = 0;
+  await runWithConcurrency(attachmentIds, LIMITS.performance.attachmentDeleteConcurrency, async (attachmentId) => {
+    try {
+      await deleteBlobObject(env, getAttachmentObjectKey(cipherId, attachmentId));
+    } catch {
+      failures += 1;
+    }
+  });
+  if (failures) {
+    console.warn(`Attachment delete left ${failures} orphaned blob(s)`);
+  }
+}
+
+async function finishAttachmentDelete(
+  request: Request,
+  env: Env,
+  storage: StorageService,
+  cipher: Cipher,
+  cipherId: string,
+  deleted: Attachment[],
+  stepUpResult: TwoFactorStepUpResult
+): Promise<Response> {
+  const revisionInfo = await storage.updateCipherRevisionDate(cipherId);
+  if (revisionInfo) {
+    notifyVaultSyncForRequest(request, env, revisionInfo.userId, revisionInfo.revisionDate);
+    notifyCipherUpdateForRequest(request, env, cipher, revisionInfo.revisionDate);
+    for (const attachment of deleted) {
+      await writeAttachmentAudit(storage, request, revisionInfo.userId, 'attachment.delete', {
+        id: attachment.id,
+        cipherId,
+        size: attachment.size,
+      });
+    }
+  }
+  const updatedCipher = await storage.getCipherForUser(cipherId, cipher.userId);
+  const attachments = await storage.getAttachmentsByCipher(cipherId);
+  const cipherResponse = cipherToResponse(updatedCipher!, attachments);
+  return attachRotatedRecoveryCode(jsonResponse({
+    cipher: cipherResponse,
+    object: 'deleteAttachment',
+  }), stepUpResult);
+}
+
 // DELETE /api/ciphers/{cipherId}/attachment/{attachmentId}
-// Delete attachment
+// Deleting a completed attachment is irreversible and takes
+// master-password + step-up proof (official clients are refused with
+// Web Vault guidance). Rolling back a still-pending upload (metadata
+// created, bytes never claimed) needs no proof: nothing was stored yet.
 export async function handleDeleteAttachment(
   request: Request,
   env: Env,
@@ -500,45 +624,65 @@ export async function handleDeleteAttachment(
 ): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
-  // Verify cipher exists and belongs to user
   const cipher = await storage.getCipherForUser(cipherId, userId);
   if (!cipher || cipher.userId !== userId) {
     return errorResponse('Cipher not found', 404);
   }
-
-  // Verify attachment exists
   const attachment = await storage.getAttachmentForUser(attachmentId, userId);
   if (!attachment || attachment.cipherId !== cipherId) {
     return errorResponse('Attachment not found', 404);
   }
 
-  const path = getAttachmentObjectKey(cipherId, attachmentId);
-  await deleteBlobObject(env, path);
-
-  // Delete attachment metadata
-  await storage.deleteAttachmentForUser(attachmentId, userId);
-
-  // Update cipher revision date
-  const revisionInfo = await storage.updateCipherRevisionDate(cipherId);
-  if (revisionInfo) {
-    notifyVaultSyncForRequest(request, env, revisionInfo.userId, revisionInfo.revisionDate);
-    notifyCipherUpdateForRequest(request, env, cipher, revisionInfo.revisionDate);
-    await writeAttachmentAudit(storage, request, revisionInfo.userId, 'attachment.delete', {
-      id: attachmentId,
-      cipherId,
-      size: attachment.size,
-    });
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!await storage.deletePendingAttachmentForUser(attachmentId, userId)) {
+    const denied = await verifySensitiveOperationProof(
+      env, storage, userId, await readOptionalJsonBody(request), ATTACHMENT_DELETE_WORDING, stepUpResult
+    );
+    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+    await deleteAttachmentRowsThenBlobs(env, storage, cipherId, [attachmentId]);
+  } else {
+    // Pending rollback: row already gone; clear any stray blob.
+    await deleteBlobObject(env, getAttachmentObjectKey(cipherId, attachmentId)).catch(() => {});
   }
+  return finishAttachmentDelete(request, env, storage, cipher, cipherId, [attachment], stepUpResult);
+}
 
-  // Get updated cipher for response
-  const updatedCipher = await storage.getCipherForUser(cipherId, userId);
-  const attachments = await storage.getAttachmentsByCipher(cipherId);
-  const cipherResponse = cipherToResponse(updatedCipher!, attachments);
-
-  return jsonResponse({
-    cipher: cipherResponse,
-    object: 'deleteAttachment',
-  });
+// POST /api/ciphers/{cipherId}/attachments/delete
+// Bulk form for the Web Vault edit flow: removing several attachments in
+// one save takes one proof (step-up codes are single-use), not one per
+// attachment. All ids must belong to this cipher before proof is checked,
+// so an invalid batch never burns a code.
+export async function handleBulkDeleteAttachments(
+  request: Request,
+  env: Env,
+  userId: string,
+  cipherId: string
+): Promise<Response> {
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  const cipher = await storage.getCipherForUser(cipherId, userId);
+  if (!cipher || cipher.userId !== userId) {
+    return errorResponse('Cipher not found', 404);
+  }
+  const body = await readOptionalJsonBody(request);
+  const ids = parseBulkIds(body.ids, LIMITS.request.cipherMaxAttachments);
+  if (!ids || !ids.length) {
+    return errorResponse(`ids must contain 1 to ${LIMITS.request.cipherMaxAttachments} nonempty string IDs of up to 128 characters`, 400);
+  }
+  const current = await storage.getAttachmentsByCipher(cipherId);
+  const byId = new Map(current.map((attachment) => [attachment.id, attachment]));
+  const targets = ids.map((id) => byId.get(id));
+  if (targets.some((attachment) => !attachment)) {
+    return errorResponse('Attachment not found', 404);
+  }
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const denied = await verifySensitiveOperationProof(
+    env, storage, userId, body, ATTACHMENT_DELETE_WORDING, stepUpResult
+  );
+  if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+  await deleteAttachmentRowsThenBlobs(env, storage, cipherId, ids);
+  return finishAttachmentDelete(
+    request, env, storage, cipher, cipherId, targets as Attachment[], stepUpResult
+  );
 }
 
 // Delete all attachments for a cipher (used when deleting cipher)
@@ -560,10 +704,144 @@ export async function deleteAllAttachmentsForCiphers(
   );
   if (!attachments.length) return;
 
+  // Rows first, then blobs (see deleteAttachmentRowsThenBlobs).
+  await storage.bulkDeleteAttachmentsByIds(attachments.map(({ attachment }) => attachment.id));
   await runWithConcurrency(attachments, LIMITS.performance.attachmentDeleteConcurrency, async ({ attachment, cipherId }) => {
     const path = getAttachmentObjectKey(cipherId, attachment.id);
-    await deleteBlobObject(env, path);
+    await deleteBlobObject(env, path).catch(() => {});
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Orphaned attachment-blob reconciliation (cron).
+//
+// Blob deletes are best-effort at delete time (a storage failure after
+// the row is gone only warns), and pre-fix upload/delete races could
+// strand blobs no row references. This sweep lists the primary blob
+// backend in bounded pages (cursor persisted in config so successive
+// cron ticks walk the whole keyspace), and deletes two-segment
+// `<cipherId>/<attachmentId>` keys with no matching attachment row.
+// Send files (`sends/...`) and restore staging keys are never touched.
+// Safety: an in-flight upload's row exists before its blob lands, a
+// restore promotion runs under the quiesce (cron skips, and the sweep
+// re-checks), and R2 keys younger than an hour are left alone.
+const ORPHAN_SWEEP_CURSOR_KEY = 'maintenance.attachment-orphan-sweep.v1';
+const ORPHAN_SWEEP_MAX_KEYS_PER_RUN = 1000;
+const ORPHAN_SWEEP_MAX_DELETES_PER_RUN = 100;
+const ORPHAN_SWEEP_MIN_AGE_MS = 60 * 60 * 1000;
+const SAFE_BLOB_SEGMENT = /^[A-Za-z0-9._-]+$/;
+
+export interface OrphanSweepResult {
+  scanned: number;
+  deleted: number;
+  skipped: boolean;
+}
+
+export async function sweepOrphanedAttachmentBlobs(
+  env: Env,
+  options: { maxKeys?: number; maxDeletes?: number; nowMs?: number } = {}
+): Promise<OrphanSweepResult> {
+  const nowMs = options.nowMs ?? Date.now();
+  const maxKeys = Math.max(1, Math.min(ORPHAN_SWEEP_MAX_KEYS_PER_RUN, options.maxKeys ?? ORPHAN_SWEEP_MAX_KEYS_PER_RUN));
+  const maxDeletes = Math.max(1, Math.min(ORPHAN_SWEEP_MAX_DELETES_PER_RUN, options.maxDeletes ?? ORPHAN_SWEEP_MAX_DELETES_PER_RUN));
+  if (await isRestoreQuiesceActive(env.DB)) {
+    return { scanned: 0, deleted: 0, skipped: true };
+  }
+  let cursor: string | null = null;
+  let cursorBackend: string | null = null;
+  try {
+    const row = await env.DB
+      .prepare('SELECT value FROM config WHERE key = ?')
+      .bind(ORPHAN_SWEEP_CURSOR_KEY)
+      .first<{ value: string }>();
+    if (row?.value) {
+      const parsed = JSON.parse(row.value) as { backend?: string; cursor?: string };
+      cursorBackend = typeof parsed.backend === 'string' ? parsed.backend : null;
+      cursor = typeof parsed.cursor === 'string' && parsed.cursor ? parsed.cursor : null;
+    }
+  } catch {
+    cursor = null;
+    cursorBackend = null;
+  }
+  const page = await listBlobKeys(env, { limit: maxKeys, cursor });
+  if (!page) return { scanned: 0, deleted: 0, skipped: true };
+  if (cursorBackend && cursorBackend !== page.backend) {
+    // Backend switched (KV->R2 migration): restart from the beginning
+    // of the new keyspace next run instead of trusting a foreign cursor.
+    await env.DB
+      .prepare('DELETE FROM config WHERE key = ?')
+      .bind(ORPHAN_SWEEP_CURSOR_KEY)
+      .run()
+      .catch(() => undefined);
+    return { scanned: 0, deleted: 0, skipped: true };
+  }
+
+  const candidates = page.keys.filter(({ key, uploadedAtMs }) => {
+    const parts = key.split('/');
+    if (parts.length !== 2) return false;
+    if (parts[0] === 'sends' || parts[0] === 'restore-staging') return false;
+    if (!parts.every((part) => part !== '.' && part !== '..' && SAFE_BLOB_SEGMENT.test(part))) return false;
+    if (uploadedAtMs !== null && nowMs - uploadedAtMs < ORPHAN_SWEEP_MIN_AGE_MS) return false;
+    return true;
   });
 
-  await storage.bulkDeleteAttachmentsByIds(attachments.map(({ attachment }) => attachment.id));
+  // Row existence in bounded chunks; a key is orphaned only when no
+  // attachment row matches BOTH ids.
+  const livePairs = new Set<string>();
+  for (let i = 0; i < candidates.length; i += 100) {
+    const chunk = candidates.slice(i, i + 100);
+    const ids = chunk.map(({ key }) => key.split('/')[1]);
+    const placeholders = ids.map(() => '?').join(',');
+    const res = await env.DB
+      .prepare(`SELECT id, cipher_id FROM attachments WHERE id IN (${placeholders})`)
+      .bind(...ids)
+      .all<{ id: string; cipher_id: string }>();
+    for (const row of res.results || []) livePairs.add(`${row.cipher_id}/${row.id}`);
+  }
+
+  let deleted = 0;
+  let deleteCapHit = false;
+  for (const { key } of candidates) {
+    if (livePairs.has(key)) continue;
+    if (deleted >= maxDeletes) {
+      deleteCapHit = true;
+      break;
+    }
+    // A restore starting mid-sweep stops further deletes; the cursor
+    // stays put so this page is re-examined after the quiesce lifts.
+    if (await isRestoreQuiesceActive(env.DB)) {
+      return { scanned: page.keys.length, deleted, skipped: true };
+    }
+    try {
+      await deleteBlobObject(env, key);
+      deleted += 1;
+    } catch (error) {
+      console.warn('Orphaned attachment blob delete failed; will retry next sweep', {
+        key,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  // Advance the cursor only when this page was fully processed; when
+  // the delete cap stopped us mid-page, re-examine the same page next
+  // run so remaining orphans are not skipped for a whole cycle.
+  try {
+    if (!deleteCapHit && page.cursor) {
+      await env.DB
+        .prepare('INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+        .bind(ORPHAN_SWEEP_CURSOR_KEY, JSON.stringify({ backend: page.backend, cursor: page.cursor }))
+        .run();
+    } else if (!deleteCapHit) {
+      await env.DB
+        .prepare('DELETE FROM config WHERE key = ?')
+        .bind(ORPHAN_SWEEP_CURSOR_KEY)
+        .run();
+    }
+  } catch (error) {
+    console.warn('Orphan sweep cursor persist failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  return { scanned: page.keys.length, deleted, skipped: false };
 }

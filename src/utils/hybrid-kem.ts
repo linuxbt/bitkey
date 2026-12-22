@@ -86,16 +86,25 @@ function hybridCombiner(args: {
   ecdhPublicKey: Uint8Array;
 }): Uint8Array {
   const label = new TextEncoder().encode(`bitkey-hybrid-kem:v3:${args.purpose}:${HYBRID_KEM_LABEL}`);
+  // ikm carries both component secrets and prk is key-equivalent: wipe
+  // both once the combined secret is expanded. The component secrets
+  // themselves are wiped by the encapsulate/decapsulate callers.
   const ikm = lengthPrefixed([args.mlkemSecret, args.ecdhSecret]);
-  const prk = extract(sha256, ikm, label);
-  const info = lengthPrefixed([
-    label,
-    args.mlkemCiphertext,
-    args.ecdhCiphertext,
-    args.mlkemPublicKey,
-    args.ecdhPublicKey,
-  ]);
-  return expand(sha256, prk, info, 32);
+  let prk: Uint8Array | undefined;
+  try {
+    prk = extract(sha256, ikm, label);
+    const info = lengthPrefixed([
+      label,
+      args.mlkemCiphertext,
+      args.ecdhCiphertext,
+      args.mlkemPublicKey,
+      args.ecdhPublicKey,
+    ]);
+    return expand(sha256, prk, info, 32);
+  } finally {
+    ikm.fill(0);
+    prk?.fill(0);
+  }
 }
 
 // Workers and DOM lib types disagree on the ECDH derive-params shape
@@ -131,6 +140,8 @@ export async function generateHybridKeyPair(): Promise<HybridKemKeyPair> {
   if (mlkemSeedLength === undefined) throw new Error('ML-KEM-1024 seed length is undefined');
   const mlkemSeed = crypto.getRandomValues(new Uint8Array(mlkemSeedLength));
   const mlkemKeys = ml_kem1024.keygen(mlkemSeed);
+  // The seed alone regenerates the secret key; it has no further use.
+  mlkemSeed.fill(0);
 
   const ecdhPair = await crypto.subtle.generateKey(
     { name: 'ECDH', namedCurve: 'P-384' },
@@ -155,27 +166,33 @@ export async function hybridEncapsulate(
   purpose: HybridKemPurpose
 ): Promise<HybridKemResult> {
   const { cipherText: mlkemCiphertext, sharedSecret: mlkemSecret } = ml_kem1024.encapsulate(mlkemPublicKey);
+  let ecdhSecret: Uint8Array | undefined;
+  try {
+    const ephemeral = await crypto.subtle.generateKey(
+      { name: 'ECDH', namedCurve: 'P-384' },
+      true,
+      ['deriveBits']
+    ) as CryptoKeyPair;
+    const ecdhCiphertext = new Uint8Array(await crypto.subtle.exportKey('spki', ephemeral.publicKey) as ArrayBuffer);
+    const recipientKey = await importEcdhPublicKey(ecdhPublicKey);
+    ecdhSecret = await deriveEcdhBits(recipientKey, ephemeral.privateKey);
 
-  const ephemeral = await crypto.subtle.generateKey(
-    { name: 'ECDH', namedCurve: 'P-384' },
-    true,
-    ['deriveBits']
-  ) as CryptoKeyPair;
-  const ecdhCiphertext = new Uint8Array(await crypto.subtle.exportKey('spki', ephemeral.publicKey) as ArrayBuffer);
-  const recipientKey = await importEcdhPublicKey(ecdhPublicKey);
-  const ecdhSecret = await deriveEcdhBits(recipientKey, ephemeral.privateKey);
+    const sharedSecret = hybridCombiner({
+      purpose,
+      mlkemSecret,
+      ecdhSecret,
+      mlkemCiphertext,
+      ecdhCiphertext,
+      mlkemPublicKey,
+      ecdhPublicKey,
+    });
 
-  const sharedSecret = hybridCombiner({
-    purpose,
-    mlkemSecret,
-    ecdhSecret,
-    mlkemCiphertext,
-    ecdhCiphertext,
-    mlkemPublicKey,
-    ecdhPublicKey,
-  });
-
-  return { mlkemCiphertext, ecdhCiphertext, sharedSecret };
+    return { mlkemCiphertext, ecdhCiphertext, sharedSecret };
+  } finally {
+    // Component secrets have no use past the combiner.
+    mlkemSecret.fill(0);
+    ecdhSecret?.fill(0);
+  }
 }
 
 /** Decapsulate a v3 encapsulation */
@@ -186,20 +203,27 @@ export async function hybridDecapsulate(
   purpose: HybridKemPurpose
 ): Promise<Uint8Array> {
   const mlkemSecret = ml_kem1024.decapsulate(input.mlkemCiphertext, mlkemSecretKey);
+  let ecdhSecret: Uint8Array | undefined;
+  try {
+    const ephemeralKey = await importEcdhPublicKey(input.ecdhCiphertext);
+    const recipientKey = await importEcdhPrivateKey(ecdhPrivateKey);
+    ecdhSecret = await deriveEcdhBits(ephemeralKey, recipientKey);
 
-  const ephemeralKey = await importEcdhPublicKey(input.ecdhCiphertext);
-  const recipientKey = await importEcdhPrivateKey(ecdhPrivateKey);
-  const ecdhSecret = await deriveEcdhBits(ephemeralKey, recipientKey);
-
-  return hybridCombiner({
-    purpose,
-    mlkemSecret,
-    ecdhSecret,
-    mlkemCiphertext: input.mlkemCiphertext,
-    ecdhCiphertext: input.ecdhCiphertext,
-    mlkemPublicKey: input.mlkemPublicKey,
-    ecdhPublicKey: input.ecdhPublicKey,
-  });
+    return hybridCombiner({
+      purpose,
+      mlkemSecret,
+      ecdhSecret,
+      mlkemCiphertext: input.mlkemCiphertext,
+      ecdhCiphertext: input.ecdhCiphertext,
+      mlkemPublicKey: input.mlkemPublicKey,
+      ecdhPublicKey: input.ecdhPublicKey,
+    });
+  } finally {
+    // Component secrets have no use past the combiner. The caller's
+    // long-term secret keys are not wiped — ownership stays with it.
+    mlkemSecret.fill(0);
+    ecdhSecret?.fill(0);
+  }
 }
 
 /**

@@ -1,4 +1,5 @@
 import { zipSync, unzipSync, type UnzipFileInfo } from 'fflate';
+import { sha256 } from '@noble/hashes/sha2.js';
 import type { Env } from '../types';
 import { validateBackupFileQuota } from './storage-quota';
 import { APP_VERSION } from '../../shared/app-version';
@@ -93,6 +94,14 @@ export interface BackupManifest {
     largestObjectBytes: number;
   };
   attachmentBlobs?: BackupManifestAttachmentBlob[];
+  /**
+   * Where attachment bytes live: 'inline' inside this archive, or
+   * 'external' as separate blobs on the backup destination (used when
+   * the attachment total exceeds the inline archive cap). Absent on
+   * archives exported before this field existed; those are inline.
+   * An 'external' archive alone is NOT self-contained.
+   */
+  attachmentStorage?: 'inline' | 'external';
   /** Attachment rows skipped because their upload never completed. */
   skippedPendingAttachments?: number;
   /** Export-time warnings, e.g. archive size approaching the restore limit. */
@@ -126,6 +135,10 @@ export interface BackupArchiveBundle {
   bytes: Uint8Array;
   fileName: string;
   manifest: BackupManifest;
+  /** Recovery public key id this archive was encrypted to. */
+  keyId: string;
+  /** Signer key id that signed this archive. */
+  signerKeyId: string;
 }
 
 export interface BackupFileIntegrityCheckResult {
@@ -172,6 +185,14 @@ export const BACKUP_EXPORTED_AT_STALE_DAYS = 7;
 
 export interface BuildBackupArchiveOptions {
   includeAttachments?: boolean;
+  /**
+   * Remote-destination runs sync attachment blobs externally, so they
+   * may switch to external-only storage when the attachment total
+   * exceeds the inline archive cap instead of failing. Local download
+   * exports must not set this: the downloaded archive has to stay
+   * self-contained, so oversized exports fail with guidance instead.
+   */
+  externalAttachmentsWhenOversized?: boolean;
   progress?: BackupArchiveBuildProgressReporter;
   timeZone?: string;
 }
@@ -218,6 +239,39 @@ function sanitizeConfigRowsForExport(rows: SqlRow[]): SqlRow[] {
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', bytes);
   return Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Hash a blob body incrementally without buffering it: external-only
+ * archives may reference a single 100 MiB attachment, which must never
+ * be loaded whole just to fill in the manifest hash.
+ */
+async function sha256HexOfStream(
+  body: ReadableStream | null,
+  expectedBytes: number
+): Promise<string> {
+  if (!body) {
+    if (expectedBytes === 0) return sha256Hex(new Uint8Array());
+    throw new Error('Backup attachment blob body is missing');
+  }
+  const hash = sha256.create();
+  const reader = body.getReader();
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > expectedBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error('Backup attachment size does not match metadata');
+    }
+    hash.update(value);
+  }
+  if (total !== expectedBytes) {
+    throw new Error('Backup attachment size does not match metadata');
+  }
+  return Array.from(hash.digest()).map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 function getDateParts(date: Date, timeZone: string): string {
@@ -574,6 +628,13 @@ export async function parseBackupArchive(
   }
   const db = normalizeParsedBackupDb(rawDb);
 
+  if (manifest.attachmentStorage === 'external' && !options.allowExternalAttachmentBlobs) {
+    throw new Error(
+      'This backup archive stores attachment bytes as external blobs on the backup destination; ' +
+      'the archive alone does not contain them. Restore from that destination so the external ' +
+      'blobs are fetched and hash-verified, instead of importing the archive file by itself'
+    );
+  }
   const externalAttachmentKeys = new Set<string>(
     options.allowExternalAttachmentBlobs
       ? (manifest.attachmentBlobs || []).map((item) => `attachments/${String(item.cipherId || '').trim()}/${String(item.attachmentId || '').trim()}.bin`)
@@ -849,17 +910,40 @@ export async function buildBackupArchive(
   // add a few KiB. Estimate conservatively so the hard check below and the
   // final extracted-total check agree.
   const estimatedExtractedBytes = dbJsonByteLength + 64 * 1024 + declaredAttachmentBytes;
-  if (estimatedExtractedBytes > MAX_BACKUP_EXTRACTED_BYTES) {
+  // Envelope alignment: one attachment may be 100 MiB and the file quota
+  // 256 MiB, but an inline archive caps at 64 MiB extracted — inlining
+  // made every backup fail forever once attachments passed the cap.
+  // Remote runs already sync blobs externally, so they switch to
+  // external-only (manifest-marked, hash-bound) instead of failing.
+  // Raising the inline cap is not viable: the archive is assembled in
+  // Worker memory. Local exports stay self-contained and fail with
+  // reachable guidance.
+  const externalAttachments = includeAttachments
+    && declaredAttachmentBytes > 0
+    && estimatedExtractedBytes > MAX_BACKUP_EXTRACTED_BYTES
+    && options.externalAttachmentsWhenOversized === true;
+  if (estimatedExtractedBytes > MAX_BACKUP_EXTRACTED_BYTES && !externalAttachments) {
+    const attachmentMiB = Math.ceil(declaredAttachmentBytes / (1024 * 1024));
+    const limitMiB = Math.floor(MAX_BACKUP_EXTRACTED_BYTES / (1024 * 1024));
     throw new Error(
-      `Backup archive exceeds the extracted size limit. The current restore limit is ${Math.floor(MAX_BACKUP_EXTRACTED_BYTES / (1024 * 1024))} MiB; ` +
-      'export without attachments or reduce attachment size'
+      `Attachments total ${attachmentMiB} MiB, beyond the ${limitMiB} MiB inline backup archive limit, ` +
+      'so this archive cannot contain them. Run a remote backup destination with attachments enabled ' +
+      '(attachment blobs are stored externally on the destination), export without attachments, ' +
+      `or reduce total attachment size below ${limitMiB} MiB`
     );
   }
   const sizeWarnings: string[] = [];
+  if (externalAttachments) {
+    sizeWarnings.push(
+      `Attachments total ${Math.ceil(declaredAttachmentBytes / (1024 * 1024))} MiB, beyond the ` +
+      `${Math.floor(MAX_BACKUP_EXTRACTED_BYTES / (1024 * 1024))} MiB inline archive limit: attachment bytes are ` +
+      'stored as external blobs on the destination and this archive alone is not self-contained'
+    );
+  }
   if (dbJsonByteLength > MAX_BACKUP_DB_JSON_BYTES * 0.8) {
     sizeWarnings.push(`Backup database is at ${Math.round((dbJsonByteLength / MAX_BACKUP_DB_JSON_BYTES) * 100)}% of the ${Math.floor(MAX_BACKUP_DB_JSON_BYTES / (1024 * 1024))} MiB restore limit`);
   }
-  if (estimatedExtractedBytes > MAX_BACKUP_EXTRACTED_BYTES * 0.8) {
+  if (!externalAttachments && estimatedExtractedBytes > MAX_BACKUP_EXTRACTED_BYTES * 0.8) {
     sizeWarnings.push(`Backup archive is at ${Math.round((estimatedExtractedBytes / MAX_BACKUP_EXTRACTED_BYTES) * 100)}% of the ${Math.floor(MAX_BACKUP_EXTRACTED_BYTES / (1024 * 1024))} MiB restore limit`);
   }
   for (const warning of sizeWarnings) console.warn('Backup export size warning', { warning });
@@ -886,6 +970,20 @@ export async function buildBackupArchive(
       const object = await getBlobObject(env, blob.blobName);
       if (!object) {
         throw new Error(`Backup attachment blob is missing: ${blob.blobName}`);
+      }
+      if (externalAttachments) {
+        // Hash by streaming and discard: the bytes travel as external
+        // blobs, and a 100 MiB attachment must not be buffered here.
+        // The manifest hash (bound by the archive signature) is what
+        // the restore path verifies the external blob against.
+        blob.sha256Hex = await sha256HexOfStream(object.body, blob.sizeBytes)
+          .catch((error) => {
+            throw new Error(
+              `Backup attachment size does not match metadata: ${blob.blobName}` +
+              (error instanceof Error && error.message.includes('body is missing') ? ' (blob body missing)' : '')
+            );
+          });
+        continue;
       }
       const bytes = new Uint8Array(await new Response(object.body).arrayBuffer());
       if (bytes.byteLength !== blob.sizeBytes) {
@@ -920,6 +1018,9 @@ export async function buildBackupArchive(
       largestObjectBytes: attachmentBlobs.reduce((max, item) => Math.max(max, item.sizeBytes), 0),
     },
     attachmentBlobs: includeAttachments ? attachmentBlobs : [],
+    ...(includeAttachments
+      ? { attachmentStorage: externalAttachments ? 'external' as const : 'inline' as const }
+      : {}),
     skippedPendingAttachments: includeAttachments ? skippedPendingAttachments : 0,
     ...(sizeWarnings.length ? { sizeWarnings } : {}),
   } satisfies BackupManifest;
@@ -1018,5 +1119,7 @@ export async function buildBackupArchive(
     bytes,
     fileName,
     manifest: manifestBase,
+    keyId: activeKeyRecord.keyId,
+    signerKeyId: signer.keyId,
   };
 }

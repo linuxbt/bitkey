@@ -9,6 +9,10 @@ import { applyCors, jsonResponse } from './utils/response';
 import { runScheduledBackupIfDue } from './handlers/backup';
 import { purgeAllExpiredSends } from './handlers/sends-shared';
 import { purgeExpiredTrash } from './handlers/ciphers';
+import { sweepOrphanedAttachmentBlobs } from './handlers/attachments';
+import { knownDummyServerSecretName } from './config/known-dummy-secrets';
+import { isRestoreQuiesceActive } from './services/backup-import';
+import { runMaintenanceSweep } from './services/maintenance-sweep';
 import {
   isBackendRequestPath,
   isWebVaultHidden,
@@ -24,11 +28,18 @@ let lastPasswordMigrationAt = 0;
 
 function continuePasswordMigration(env: Env, ctx: ExecutionContext): void {
   if (passwordMigration || Date.now() - lastPasswordMigrationAt < 60_000) return;
+  // Never write legacy-password migrations on a dummy-secret instance
+  // (the router refuses to serve it) or across a restore swap (the
+  // writes would land in the restored database).
+  if (knownDummyServerSecretName(env)) return;
   lastPasswordMigrationAt = Date.now();
-  passwordMigration = Promise.all([
-    migrateLegacyMasterPasswords(env.DB).catch(() => console.error('Master password migration failed, will retry')),
-    migrateLegacySendPasswords(env.DB).catch(() => console.error('Send password migration failed, will retry')),
-  ]).then(() => { passwordMigration = null; });
+  passwordMigration = isRestoreQuiesceActive(env.DB).then(async (quiesced) => {
+    if (quiesced) return;
+    await Promise.all([
+      migrateLegacyMasterPasswords(env.DB).catch(() => console.error('Master password migration failed, will retry')),
+      migrateLegacySendPasswords(env.DB).catch(() => console.error('Send password migration failed, will retry')),
+    ]);
+  }).then(() => { passwordMigration = null; });
   ctx.waitUntil(passwordMigration);
 }
 
@@ -148,9 +159,25 @@ export default {
 
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     void controller;
+    // Same fail-closed dummy-secret guard as the fetch path: a scheduled
+    // backup/purge must not run (and encrypt/sign with known public
+    // placeholder secrets) on an instance the router refuses to serve.
+    const dummySecretName = knownDummyServerSecretName(env);
+    if (dummySecretName) {
+      console.error(`Skipping scheduled work: ${dummySecretName} is a known public dummy/placeholder value`);
+      return;
+    }
     await ensureDatabaseInitialized(env);
     if (dbInitError) {
       console.error('Skipping scheduled backup because DB init failed:', dbInitError);
+      return;
+    }
+    // Restore quiesce: purges, scheduled backup and maintenance sweeps
+    // all write/delete; running them across the table swap would delete
+    // or resurrect rows in the restored instance. The next cron tick
+    // after the quiesce lifts drains the backlog.
+    if (await isRestoreQuiesceActive(env.DB)) {
+      console.warn('Skipping scheduled work: instance restore in progress');
       return;
     }
     continuePasswordMigration(env, ctx);
@@ -164,6 +191,16 @@ export default {
     }));
     ctx.waitUntil(purgeExpiredTrash(env).catch((error) => {
       console.error('Scheduled trash purge failed:', error);
+    }));
+    // Deterministic lifecycle caps (session/trusted/audit/challenge/
+    // rate-limit tables) and orphaned attachment-blob reconciliation.
+    // Both are bounded per run and re-check the quiesce themselves, so
+    // a restore starting mid-sweep stops further deletes.
+    ctx.waitUntil(runMaintenanceSweep(env).catch((error) => {
+      console.error('Scheduled maintenance sweep failed:', error);
+    }));
+    ctx.waitUntil(sweepOrphanedAttachmentBlobs(env).catch((error) => {
+      console.error('Scheduled orphaned attachment sweep failed:', error);
     }));
   },
 };

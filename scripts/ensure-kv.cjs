@@ -18,6 +18,16 @@
  * reuses the production KV namespace (and, via database_name, the
  * production D1 database).
  *
+ * R2-only configs (an [[r2_buckets]] binding named ATTACHMENTS and no
+ * ATTACHMENTS_KV namespace — e.g. after migrating attachments to R2 and
+ * deleting the KV namespace) must not have a KV namespace recreated
+ * behind their back: this script detects that shape and does nothing.
+ * A config with neither binding is a mistake and fails loudly instead
+ * of provisioning an unbound namespace. Likewise, pinning the resolved
+ * id is verified: if the id cannot be written into the binding block,
+ * the script throws rather than reporting success and letting the
+ * deploy proceed unpinned.
+ *
  * Usage: node scripts/ensure-kv.cjs [config-path]
  * The resolved id is written back into that config file only.
  */
@@ -34,6 +44,7 @@ const CONFIG = path.resolve(
 );
 const CONFIG_NAME = path.basename(CONFIG);
 const BINDING = 'ATTACHMENTS_KV';
+const R2_BINDING = 'ATTACHMENTS';
 const WRANGLER_CLI = path.resolve(__dirname, '../node_modules/wrangler/bin/wrangler.js');
 
 const wrangler = (args) =>
@@ -41,10 +52,35 @@ const wrangler = (args) =>
 
 const warn = (message) => (typeof console.warn === 'function' ? console.warn(message) : console.log(message));
 
-function bindingBlockHasId(toml) {
-  const blocks = toml.match(/\[\[kv_namespaces\]\][^[]*/g) || [];
-  const block = blocks.find((entry) => new RegExp(`binding\\s*=\\s*"${BINDING}"`).test(entry));
-  return block ? /^\s*id\s*=/m.test(block) : false;
+// Split the config into [[section]] blocks with their byte offsets so
+// the binding block can be located and edited precisely, whatever
+// order its keys are in and whichever quote style it uses.
+function tomlBlocks(toml, section) {
+  const blocks = [];
+  const headerRe = new RegExp(`^\\[\\[${section}\\]\\][^\\n]*$`, 'gm');
+  let match;
+  while ((match = headerRe.exec(toml)) !== null) {
+    const start = match.index;
+    const rest = toml.slice(start + match[0].length);
+    const nextHeader = rest.search(/^\[\[?[A-Za-z0-9_.-]+\]\]?[^\n]*$/m);
+    const end = nextHeader === -1 ? toml.length : start + match[0].length + nextHeader;
+    blocks.push({ start, end, text: toml.slice(start, end) });
+  }
+  return blocks;
+}
+
+function blockBinding(blockText) {
+  const match = blockText.match(/^\s*binding\s*=\s*["']([^"']+)["']/m);
+  return match ? match[1] : null;
+}
+
+function findBindingBlock(toml, section, binding) {
+  return tomlBlocks(toml, section).find((block) => blockBinding(block.text) === binding) || null;
+}
+
+function bindingBlockId(blockText) {
+  const match = blockText.match(/^\s*id\s*=\s*["']([^"']*)["']/m);
+  return match ? match[1] : null;
 }
 
 function expectedTitle(toml) {
@@ -85,18 +121,64 @@ function resolveId(title) {
   return id;
 }
 
+// Insert `id = "<id>"` right after the binding line of the
+// ATTACHMENTS_KV block and verify it landed. Any failure throws:
+// silently deploying unpinned (the old regex-replace no-op) recreates
+// exactly the rename/second-instance hazards this script exists to
+// prevent, so a pin failure must stop the deploy, not be logged past.
+function pinId(toml, id) {
+  const block = findBindingBlock(toml, 'kv_namespaces', BINDING);
+  if (!block) {
+    throw new Error(`[ensure-kv] no [[kv_namespaces]] block with binding "${BINDING}" in ${CONFIG_NAME}; refusing to pin`);
+  }
+  const bindingLine = block.text.match(/^[^\n]*\bbinding\s*=\s*["'][^"']+["'][^\n]*\n?/m);
+  if (!bindingLine) {
+    throw new Error(`[ensure-kv] could not locate the binding line in ${CONFIG_NAME}; refusing to pin`);
+  }
+  const insertAt = block.start + bindingLine.index + bindingLine[0].length;
+  const separator = bindingLine[0].endsWith('\n') ? '' : '\n';
+  const updated = `${toml.slice(0, insertAt)}${separator}id = "${id}"\n${toml.slice(insertAt)}`;
+  const verifyBlock = findBindingBlock(updated, 'kv_namespaces', BINDING);
+  if (!verifyBlock || bindingBlockId(verifyBlock.text) !== id) {
+    throw new Error(`[ensure-kv] failed to pin namespace id into ${CONFIG_NAME}; deploy stopped instead of proceeding unpinned`);
+  }
+  return updated;
+}
+
 function main() {
-  let toml = fs.readFileSync(CONFIG, 'utf8');
-  if (bindingBlockHasId(toml)) {
+  const toml = fs.readFileSync(CONFIG, 'utf8');
+  const kvBlock = findBindingBlock(toml, 'kv_namespaces', BINDING);
+  if (!kvBlock) {
+    // No KV binding: either an R2-only deployment (attachments live in
+    // R2, the KV namespace may have been deleted after migration —
+    // recreating it would resurrect a namespace nobody reads and mask
+    // the config shape) or a broken config. Only the former may pass.
+    if (findBindingBlock(toml, 'r2_buckets', R2_BINDING)) {
+      console.log(
+        `[ensure-kv] ${CONFIG_NAME} is R2-only (${R2_BINDING} bucket, no ${BINDING}); not creating a KV namespace`
+      );
+      return;
+    }
+    throw new Error(
+      `[ensure-kv] ${CONFIG_NAME} binds neither ${BINDING} ([[kv_namespaces]]) nor ${R2_BINDING} ([[r2_buckets]]); ` +
+        'refusing to provision an unbound KV namespace. Fix the config (see guide section 9).'
+    );
+  }
+
+  const pinnedId = bindingBlockId(kvBlock.text);
+  if (pinnedId) {
+    if (/REPLACE|PLACEHOLDER|YOUR_/i.test(pinnedId)) {
+      throw new Error(
+        `[ensure-kv] ${BINDING} id in ${CONFIG_NAME} is still the placeholder "${pinnedId}"; ` +
+          'fill in the real namespace id (or remove the id line to resolve by name on first deploy).'
+      );
+    }
     console.log(`[ensure-kv] ${BINDING} already pinned in ${CONFIG_NAME}; nothing to do`);
     return;
   }
 
   const id = resolveId(expectedTitle(toml));
-  toml = toml.replace(
-    new RegExp(`(\\[\\[kv_namespaces\\]\\]\\s*\\n\\s*binding\\s*=\\s*"${BINDING}")`),
-    `$1\nid = "${id}"`
-  );
+  const updated = pinId(toml, id);
   if (CONFIG_NAME === 'wrangler.toml' || CONFIG_NAME === 'wrangler.kv.toml') {
     warn(
       '[ensure-kv] NOTE: the resolved id was written into the tracked template ' +
@@ -105,7 +187,13 @@ function main() {
         'instead of committing production IDs.'
     );
   }
-  fs.writeFileSync(CONFIG, toml);
+  fs.writeFileSync(CONFIG, updated);
+  // Re-read and verify what is actually on disk: a write that did not
+  // persist the pin must fail the deploy, not be reported as pinned.
+  const onDisk = findBindingBlock(fs.readFileSync(CONFIG, 'utf8'), 'kv_namespaces', BINDING);
+  if (!onDisk || bindingBlockId(onDisk.text) !== id) {
+    throw new Error(`[ensure-kv] pinning ${BINDING} into ${CONFIG_NAME} did not persist; deploy stopped`);
+  }
   console.log(`[ensure-kv] pinned id into ${CONFIG_NAME} for this build`);
 }
 

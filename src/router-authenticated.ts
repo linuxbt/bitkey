@@ -24,6 +24,8 @@ import {
   handleGetDeviceVerificationSettings,
   handlePutDeviceVerificationSettings,
   handleDisableTwoFactorProvider,
+  TWO_FACTOR_PROVIDER_AUTHENTICATOR,
+  TWO_FACTOR_PROVIDER_YUBIKEY,
   handleGetApiKey,
   handleRotateApiKey,
 } from './handlers/accounts';
@@ -74,6 +76,7 @@ import {
   handleUploadAttachment,
   handleGetAttachment,
   handleUpdateAttachmentMetadata,
+  handleBulkDeleteAttachments,
   handleDeleteAttachment,
 } from './handlers/attachments';
 import { handleAuthenticatedDeviceRoute } from './router-devices';
@@ -211,13 +214,13 @@ export async function handleAuthenticatedRoute(
 
   if (path === '/api/two-factor/authenticator') {
     if (method === 'PUT' || method === 'POST') return handlePutTwoFactorAuthenticator(request, env, userId);
-    if (method === 'DELETE') return handleDisableTwoFactorProvider(request, env, userId);
+    if (method === 'DELETE') return handleDisableTwoFactorProvider(request, env, userId, TWO_FACTOR_PROVIDER_AUTHENTICATOR);
     return errorResponse('Method not allowed', 405);
   }
 
   if ((path === '/api/two-factor/yubikey' || path === '/api/two-factor/yubi-key')) {
     if (method === 'PUT' || method === 'POST') return handlePutTwoFactorYubiKey(request, env, userId);
-    if (method === 'DELETE') return handleDisableTwoFactorProvider(request, env, userId);
+    if (method === 'DELETE') return handleDisableTwoFactorProvider(request, env, userId, TWO_FACTOR_PROVIDER_YUBIKEY);
     return errorResponse('Method not allowed', 405);
   }
 
@@ -363,6 +366,10 @@ export async function handleAuthenticatedRoute(
     const attachmentMetadataMatch = subPath.match(/^\/attachment\/([a-f0-9-]+)\/metadata$/i);
     if (attachmentMetadataMatch && (method === 'POST' || method === 'PUT')) {
       return handleUpdateAttachmentMetadata(request, env, userId, cipherId, attachmentMetadataMatch[1]);
+    }
+
+    if (subPath === '/attachments/delete' && method === 'POST') {
+      return handleBulkDeleteAttachments(request, env, userId, cipherId);
     }
 
     const attachmentDeleteMatch = subPath.match(/^\/attachment\/([a-f0-9-]+)\/delete$/i);

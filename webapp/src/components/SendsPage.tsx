@@ -1,18 +1,22 @@
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { CheckCheck, ChevronLeft, Copy, Eye, EyeOff, File, FileText, LayoutGrid, Lock, Pencil, Plus, RefreshCw, Save, Send as SendIcon, Trash2, X } from 'lucide-preact';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import LoadingState from '@/components/LoadingState';
+import ConfirmDialog from '@/components/ConfirmDialog';
 import type { Send, SendDraft } from '@/lib/types';
 import { t } from '@/lib/i18n';
+import SensitiveProofFields, { EMPTY_SENSITIVE_PROOF } from '@/components/SensitiveProofFields';
+import type { SensitiveProofInput } from '@/lib/api/shared';
+import { sendAccessWidened, sendDeletionMovedEarlier } from '@/lib/api/send';
 
 interface SendsPageProps {
   sends: Send[];
   loading: boolean;
   onRefresh: () => Promise<void>;
   onCreate: (draft: SendDraft, autoCopyLink: boolean) => Promise<void>;
-  onUpdate: (send: Send, draft: SendDraft, autoCopyLink: boolean) => Promise<void>;
-  onDelete: (send: Send) => Promise<void>;
-  onBulkDelete: (ids: string[]) => Promise<void>;
+  onUpdate: (send: Send, draft: SendDraft, autoCopyLink: boolean, proof?: SensitiveProofInput, collectProofInput?: () => Promise<SensitiveProofInput | null>) => Promise<void>;
+  onDelete: (send: Send, proof?: SensitiveProofInput) => Promise<void>;
+  onBulkDelete: (ids: string[], proof?: SensitiveProofInput) => Promise<void>;
   uploadingSendFileName: string;
   sendUploadPercent: number | null;
   mobileSidebarToggleKey: number;
@@ -56,6 +60,8 @@ function buildDefaultDraft(): SendDraft {
 }
 
 function draftFromSend(send: Send): SendDraft {
+  const expirationDays = daysFromNow(send.expirationDate, 0);
+  const deletionDays = daysFromNow(send.deletionDate, 7);
   return {
     id: send.id,
     type: Number(send.type) === 1 ? 'file' : 'text',
@@ -63,8 +69,12 @@ function draftFromSend(send: Send): SendDraft {
     notes: send.decNotes || '',
     text: send.decText || '',
     file: null,
-    deletionDays: daysFromNow(send.deletionDate, 7),
-    expirationDays: daysFromNow(send.expirationDate, 0),
+    deletionDays,
+    expirationDays,
+    // Remember the seeds: untouched deletion/expiration echo the stored
+    // dates verbatim instead of recomputing into false extensions.
+    originalExpirationDays: expirationDays,
+    originalDeletionDays: deletionDays,
     maxAccessCount: send.maxAccessCount !== null && send.maxAccessCount !== undefined ? String(send.maxAccessCount) : '',
     password: '',
     hasPassword: !!send.password,
@@ -85,6 +95,35 @@ export default function SendsPage(props: SendsPageProps) {
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState<SendDraft | null>(null);
   const [showPassword, setShowPassword] = useState(false);
+  const [sensitiveProof, setSensitiveProof] = useState<SensitiveProofInput>(EMPTY_SENSITIVE_PROOF);
+  const [deleteProof, setDeleteProof] = useState<SensitiveProofInput>(EMPTY_SENSITIVE_PROOF);
+  const [pendingDelete, setPendingDelete] = useState<Send | null>(null);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkOverwriteProof, setBulkOverwriteProof] = useState<SensitiveProofInput>(EMPTY_SENSITIVE_PROOF);
+  const [bulkOverwriteProofOpen, setBulkOverwriteProofOpen] = useState(false);
+  const bulkOverwriteProofResolverRef = useRef<((input: SensitiveProofInput | null) => void) | null>(null);
+  // Past the hourly Send overwrite/extension allowance the server refuses
+  // a proof-less save; the action layer asks through this collector and
+  // retries once. Cancelling (or unmounting) resolves null.
+  const collectBulkOverwriteProof = useCallback((): Promise<SensitiveProofInput | null> => {
+    if (bulkOverwriteProofResolverRef.current) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      bulkOverwriteProofResolverRef.current = resolve;
+      setBulkOverwriteProof(EMPTY_SENSITIVE_PROOF);
+      setBulkOverwriteProofOpen(true);
+    });
+  }, []);
+  const settleBulkOverwriteProof = useCallback((input: SensitiveProofInput | null) => {
+    const resolve = bulkOverwriteProofResolverRef.current;
+    bulkOverwriteProofResolverRef.current = null;
+    setBulkOverwriteProofOpen(false);
+    setBulkOverwriteProof(EMPTY_SENSITIVE_PROOF);
+    resolve?.(input);
+  }, []);
+  useEffect(() => () => {
+    bulkOverwriteProofResolverRef.current?.(null);
+    bulkOverwriteProofResolverRef.current = null;
+  }, []);
   const [selectedMap, setSelectedMap] = useState<Record<string, boolean>>({});
   const [isMobileLayout, setIsMobileLayout] = useState(getInitialIsMobileLayout);
   const [mobilePanel, setMobilePanel] = useState<'list' | 'detail' | 'edit'>('list');
@@ -197,12 +236,13 @@ export default function SendsPage(props: SendsPageProps) {
         await props.onCreate(draft, autoCopyLink);
         setSelectedId(null);
       } else if (selectedSend) {
-        await props.onUpdate(selectedSend, draft, autoCopyLink);
+        await props.onUpdate(selectedSend, draft, autoCopyLink, sensitiveProof, collectBulkOverwriteProof);
       }
       setIsEditing(false);
       setIsCreating(false);
       setDraft(null);
       setShowPassword(false);
+      setSensitiveProof(EMPTY_SENSITIVE_PROOF);
       if (isMobileLayout) setMobilePanel('detail');
     } finally {
       setBusy(false);
@@ -212,10 +252,12 @@ export default function SendsPage(props: SendsPageProps) {
   async function removeSend(send: Send): Promise<void> {
     setBusy(true);
     try {
-      await props.onDelete(send);
+      await props.onDelete(send, deleteProof);
       if (selectedId === send.id) setSelectedId(null);
       setIsEditing(false);
       setDraft(null);
+      setPendingDelete(null);
+      setDeleteProof(EMPTY_SENSITIVE_PROOF);
       if (isMobileLayout) setMobilePanel('list');
     } finally {
       setBusy(false);
@@ -226,8 +268,10 @@ export default function SendsPage(props: SendsPageProps) {
     if (!selectedCount) return;
     setBusy(true);
     try {
-      await props.onBulkDelete(selectedIds);
+      await props.onBulkDelete(selectedIds, deleteProof);
       setSelectedMap({});
+      setBulkDeleteOpen(false);
+      setDeleteProof(EMPTY_SENSITIVE_PROOF);
     } finally {
       setBusy(false);
     }
@@ -300,7 +344,7 @@ export default function SendsPage(props: SendsPageProps) {
           </button>
         </div>
         <div className="toolbar actions">
-          <button type="button" className="btn btn-danger small" disabled={!selectedCount || busy} onClick={() => void removeSelected()}>
+          <button type="button" className="btn btn-danger small" disabled={!selectedCount || busy} onClick={() => { setDeleteProof(EMPTY_SENSITIVE_PROOF); setBulkDeleteOpen(true); }}>
             <Trash2 size={14} className="btn-icon" /> {t('txt_delete_selected')}
           </button>
           <button
@@ -499,6 +543,13 @@ export default function SendsPage(props: SendsPageProps) {
                   </div>
                 )}
               </label>
+              {!isCreating && selectedSend && draft && (!!draft.password || (!!selectedSend.password && !draft.hasPassword) || sendDeletionMovedEarlier(selectedSend, draft) || sendAccessWidened(selectedSend, draft)) && (
+                <SensitiveProofFields
+                  value={sensitiveProof}
+                  onChange={setSensitiveProof}
+                  disabled={busy}
+                />
+              )}
               <label className="field field-span-2">
                 <span>{t('txt_notes')}</span>
                 <textarea className="input textarea" rows={5} value={draft.notes} onInput={(e) => setDraft({ ...draft, notes: (e.currentTarget as HTMLTextAreaElement).value })} />
@@ -575,11 +626,11 @@ export default function SendsPage(props: SendsPageProps) {
                 <button type="button" className="btn btn-secondary small" onClick={() => copyAccessUrl(selectedSend)}>
                   <Copy size={14} className="btn-icon" /> {t('txt_copy_link')}
                 </button>
-                <button type="button" className="btn btn-secondary small" onClick={() => { setDraft(draftFromSend(selectedSend)); setIsCreating(false); setIsEditing(true); setShowPassword(false); }}>
+                <button type="button" className="btn btn-secondary small" onClick={() => { setDraft(draftFromSend(selectedSend)); setIsCreating(false); setIsEditing(true); setShowPassword(false); setSensitiveProof(EMPTY_SENSITIVE_PROOF); }}>
                   <Pencil size={14} className="btn-icon" /> {t('txt_edit')}
                 </button>
               </div>
-              <button type="button" className="btn btn-danger small detail-delete-btn" disabled={busy} onClick={() => void removeSend(selectedSend)}>
+              <button type="button" className="btn btn-danger small detail-delete-btn" disabled={busy} onClick={() => { setDeleteProof(EMPTY_SENSITIVE_PROOF); setPendingDelete(selectedSend); }}>
                 <Trash2 size={14} className="btn-icon" /> {t('txt_delete')}
               </button>
             </div>
@@ -587,6 +638,45 @@ export default function SendsPage(props: SendsPageProps) {
         )}
         {!isEditing && !selectedSend && props.loading && <LoadingState card lines={4} />}
       </section>
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title={t('txt_delete')}
+        message={t('txt_are_you_sure_you_want_to_delete_this_item')}
+        danger
+        confirmDisabled={busy || !deleteProof.masterPassword}
+        cancelDisabled={busy}
+        onConfirm={() => { if (pendingDelete) void removeSend(pendingDelete); }}
+        onCancel={() => { setPendingDelete(null); setDeleteProof(EMPTY_SENSITIVE_PROOF); }}
+      >
+        <SensitiveProofFields value={deleteProof} onChange={setDeleteProof} disabled={busy} />
+      </ConfirmDialog>
+      <ConfirmDialog
+        open={bulkDeleteOpen}
+        title={t('txt_delete_selected_items')}
+        message={t('txt_are_you_sure_you_want_to_delete_count_selected_items', { count: selectedCount })}
+        danger
+        confirmDisabled={busy || !deleteProof.masterPassword}
+        cancelDisabled={busy}
+        onConfirm={() => void removeSelected()}
+        onCancel={() => { setBulkDeleteOpen(false); setDeleteProof(EMPTY_SENSITIVE_PROOF); }}
+      >
+        <SensitiveProofFields value={deleteProof} onChange={setDeleteProof} disabled={busy} />
+      </ConfirmDialog>
+      <ConfirmDialog
+        open={bulkOverwriteProofOpen}
+        title={t('txt_bulk_overwrite_proof_title')}
+        message={t('txt_bulk_overwrite_proof_message')}
+        confirmText={t('txt_confirm')}
+        cancelText={t('txt_cancel')}
+        confirmDisabled={!bulkOverwriteProof.masterPassword}
+        onConfirm={() => settleBulkOverwriteProof(bulkOverwriteProof)}
+        onCancel={() => settleBulkOverwriteProof(null)}
+      >
+        <SensitiveProofFields
+          value={bulkOverwriteProof}
+          onChange={setBulkOverwriteProof}
+        />
+      </ConfirmDialog>
     </div>
   );
 }

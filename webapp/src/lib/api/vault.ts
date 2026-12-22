@@ -17,6 +17,7 @@ import {
   uploadDirectEncryptedPayload,
   uploadWithProgress,
   type AuthedFetch,
+  type SensitiveOperationProof,
 } from './shared';
 import { readResponseBytesWithProgress } from '../download';
 import { loadVaultCoreSyncSnapshot } from './vault-sync';
@@ -69,25 +70,36 @@ export async function encryptFolderImportName(session: SessionState, name: strin
   return encryptStr(name, enc, mac);
 }
 
-export async function deleteFolder(authedFetch: AuthedFetch, folderId: string): Promise<void> {
+export async function deleteFolder(
+  authedFetch: AuthedFetch,
+  folderId: string,
+  proof: SensitiveOperationProof
+): Promise<void> {
   const id = String(folderId || '').trim();
   if (!id) throw new Error('Folder id is required');
   const resp = await authedFetch(`/api/folders/${encodeURIComponent(id)}`, {
     method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(proof),
   });
-  if (!resp.ok) throw new Error('Delete folder failed');
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Delete folder failed'));
 }
 
-export async function bulkDeleteFolders(authedFetch: AuthedFetch, ids: string[]): Promise<void> {
+export async function bulkDeleteFolders(
+  authedFetch: AuthedFetch,
+  ids: string[],
+  proof: SensitiveOperationProof
+): Promise<void> {
   const uniqueIds = Array.from(new Set(ids.map((id) => String(id || '').trim()).filter(Boolean)));
-  for (const chunk of chunkArray(uniqueIds, BULK_API_CHUNK_SIZE)) {
-    const resp = await authedFetch('/api/folders/delete', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids: chunk }),
-    });
-    if (!resp.ok) throw new Error('Bulk delete folders failed');
-  }
+  if (!uniqueIds.length) return;
+  // Single request: one proof covers the batch and step-up codes are
+  // single-use, so chunking would fail on the second chunk.
+  const resp = await authedFetch('/api/folders/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids: uniqueIds, ...proof }),
+  });
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Bulk delete folders failed'));
 }
 
 export async function updateFolder(
@@ -359,13 +371,34 @@ export async function uploadCipherAttachment(
 export async function deleteCipherAttachment(
   authedFetch: AuthedFetch,
   cipherId: string,
-  attachmentId: string
+  attachmentId: string,
+  proof: SensitiveOperationProof
 ): Promise<void> {
   const cid = String(cipherId || '').trim();
   const aid = String(attachmentId || '').trim();
   if (!cid || !aid) throw new Error('Attachment id is required');
-  const resp = await authedFetch(`/api/ciphers/${encodeURIComponent(cid)}/attachment/${encodeURIComponent(aid)}`, {
-    method: 'DELETE',
+  const resp = await authedFetch(`/api/ciphers/${encodeURIComponent(cid)}/attachment/${encodeURIComponent(aid)}/delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(proof),
+  });
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Delete attachment failed'));
+}
+
+// One proof covers the whole batch (step-up codes are single-use).
+export async function bulkDeleteCipherAttachments(
+  authedFetch: AuthedFetch,
+  cipherId: string,
+  attachmentIds: string[],
+  proof: SensitiveOperationProof
+): Promise<void> {
+  const cid = String(cipherId || '').trim();
+  const ids = Array.from(new Set(attachmentIds.map((id) => String(id || '').trim()).filter(Boolean)));
+  if (!cid || !ids.length) throw new Error('Attachment id is required');
+  const resp = await authedFetch(`/api/ciphers/${encodeURIComponent(cid)}/attachments/delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids, ...proof }),
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Delete attachment failed'));
 }
@@ -374,14 +407,18 @@ export async function repairCipherAttachmentMetadata(
   authedFetch: AuthedFetch,
   cipherId: string,
   attachmentId: string,
-  metadata: { fileName?: string; key?: string | null }
+  metadata: { fileName?: string; key?: string | null },
+  proof?: SensitiveOperationProof
 ): Promise<void> {
   const resp = await authedFetch(
     `/api/ciphers/${encodeURIComponent(cipherId)}/attachment/${encodeURIComponent(attachmentId)}/metadata`,
     {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(metadata),
+      // Rewriting an existing attachment's fileName/key is a
+      // destructive-class change on the server and takes
+      // master-password + step-up proof; echoing stored values does not.
+      body: JSON.stringify({ ...metadata, ...(proof || {}) }),
     }
   );
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Update attachment metadata failed'));
@@ -467,8 +504,14 @@ export async function downloadCipherAttachmentDecrypted(
   session: SessionState,
   cipher: Cipher,
   attachmentId: string,
-  onProgress?: (percent: number | null) => void
-): Promise<{ fileName: string; bytes: Uint8Array }> {
+  onProgress?: (percent: number | null) => void,
+  // Legacy-format repair rewrites the attachment's encrypted
+  // fileName/key, which the server only accepts with master-password
+  // + step-up proof. The caller collects it (returning null defers the
+  // repair); without a collector the repair is deferred, never sent
+  // proof-less. The download itself succeeds either way.
+  collectRepairProof?: () => Promise<SensitiveOperationProof | null>
+): Promise<{ fileName: string; bytes: Uint8Array; repairDeferred: boolean }> {
   if (!session.symEncKey || !session.symMacKey) throw new Error('Vault key unavailable');
   const cid = String(cipher?.id || '').trim();
   const aid = String(attachmentId || '').trim();
@@ -531,30 +574,60 @@ export async function downloadCipherAttachmentDecrypted(
   const nameResult = await decryptAttachmentFileName(fileNameRaw, itemKeys, userKeys);
   const fileName = nameResult.fileName || `attachment-${aid}`;
 
+  let repairDeferred = false;
   try {
     const metadata: { fileName?: string; key?: string | null } = {};
     if (nameResult.source === 'user') {
       metadata.fileName = await encryptTextValue(fileName, itemKeys.enc, itemKeys.mac) || undefined;
     }
 
+    let needsBlobRepair = false;
     if (usedCandidate.mode === 'attachment-user' && usedCandidate.rawAttachmentKey) {
       metadata.key = await encryptBw(usedCandidate.rawAttachmentKey, itemKeys.enc, itemKeys.mac, 'coseKey');
     } else if (usedCandidate.mode === 'legacy-item') {
       metadata.key = null;
     } else if (usedCandidate.mode === 'legacy-user') {
-      const repairedBytes = await encryptBwFileData(plainBytes, itemKeys.enc, itemKeys.mac);
-      await uploadRepairedAttachmentBlob(authedFetch, session, cid, aid, repairedBytes);
+      needsBlobRepair = true;
       metadata.key = null;
     }
 
-    if (Object.keys(metadata).length > 0) {
-      await repairCipherAttachmentMetadata(authedFetch, cid, aid, metadata);
+    // Drop fields that already match the stored metadata: echoing
+    // them back is a no-op the server accepts session-only, and it
+    // must not prompt for proof (e.g. a legacy-item attachment whose
+    // key is already null).
+    if (metadata.fileName !== undefined
+      && metadata.fileName === String(info.fileName || '').trim()) {
+      delete metadata.fileName;
+    }
+    if ('key' in metadata
+      && (metadata.key || null) === (String(info.key || '').trim() || null)) {
+      delete metadata.key;
+    }
+
+    if (needsBlobRepair || Object.keys(metadata).length > 0) {
+      const proof = collectRepairProof ? await collectRepairProof() : null;
+      if (!proof) {
+        // Deferred, not dropped silently: the caller tells the user
+        // the download happened without the legacy repair, and a
+        // later download can collect proof and finish it. Nothing
+        // was mutated, so the legacy format still decrypts as-is.
+        repairDeferred = true;
+      } else {
+        if (needsBlobRepair) {
+          const repairedBytes = await encryptBwFileData(plainBytes, itemKeys.enc, itemKeys.mac);
+          await uploadRepairedAttachmentBlob(authedFetch, session, cid, aid, repairedBytes);
+        }
+        if (Object.keys(metadata).length > 0) {
+          await repairCipherAttachmentMetadata(authedFetch, cid, aid, metadata, proof);
+        }
+      }
     }
   } catch {
     // 修复失败不影响本次下载，旧附件内容已经成功解密。
+    repairDeferred = true;
   }
 
-  return { fileName, bytes: plainBytes };
+  return { fileName, bytes: plainBytes, repairDeferred };
 }
 
 function asNullable(v: string): string | null {
@@ -1547,7 +1620,7 @@ export async function updateCipher(
   cipher: Cipher,
   draft: VaultDraft,
   extraPayload?: Record<string, unknown>,
-  options?: { webRepair?: boolean }
+  options?: { webRepair?: boolean; proof?: SensitiveOperationProof }
 ): Promise<Cipher> {
   if (draft.id && draft.id !== cipher.id) {
     throw createApiError(t('txt_item_changed_elsewhere'), 400);
@@ -1555,6 +1628,13 @@ export async function updateCipher(
   const payload = await buildCipherPayload(session, draft, cipher);
   if (extraPayload) {
     Object.assign(payload, extraPayload);
+  }
+  // Removing master-password reprompt (1 -> 0) takes fresh proof; the
+  // editor collects it and the action layer derives the hash. The key
+  // always echoes the stored value, so key-rewrite proof only binds
+  // other clients.
+  if (options?.proof) {
+    Object.assign(payload, options.proof);
   }
 
   const resp = await authedFetch(`/api/ciphers/${encodeURIComponent(cipher.id)}`, {
@@ -1575,11 +1655,19 @@ export async function deleteCipher(authedFetch: AuthedFetch, cipherId: string): 
   return (await parseJson<Cipher>(resp))!;
 }
 
-export async function permanentDeleteCipher(authedFetch: AuthedFetch, cipherId: string): Promise<void> {
+export async function permanentDeleteCipher(
+  authedFetch: AuthedFetch,
+  cipherId: string,
+  proof: SensitiveOperationProof
+): Promise<void> {
   const id = String(cipherId || '').trim();
   if (!id) throw new Error('Cipher id is required');
-  const resp = await authedFetch(`/api/ciphers/${encodeURIComponent(id)}/delete`, { method: 'DELETE' });
-  if (!resp.ok) throw new Error('Permanent delete item failed');
+  const resp = await authedFetch(`/api/ciphers/${encodeURIComponent(id)}/delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(proof),
+  });
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Permanent delete item failed'));
 }
 
 export async function archiveCipher(authedFetch: AuthedFetch, cipherId: string): Promise<Cipher> {
@@ -1598,40 +1686,58 @@ export async function unarchiveCipher(authedFetch: AuthedFetch, cipherId: string
   return (await parseJson<Cipher>(resp))!;
 }
 
-export async function bulkDeleteCiphers(authedFetch: AuthedFetch, ids: string[]): Promise<void> {
+// Bulk move/archive/soft-delete share a server volume budget (20 affected
+// items/hour); past it the server demands master-password + step-up proof
+// for the whole batch. Single request (server cap 20000, like bulk
+// permanent delete): chunking would burn the single-use proof on the
+// first chunk and fail the rest. The server refusal message is surfaced
+// verbatim so the action layer can recognize the budget gate, collect
+// proof, and retry once.
+export async function bulkDeleteCiphers(
+  authedFetch: AuthedFetch,
+  ids: string[],
+  proof?: SensitiveOperationProof
+): Promise<void> {
   const uniqueIds = Array.from(new Set(ids.map((id) => String(id || '').trim()).filter(Boolean)));
-  for (const chunk of chunkArray(uniqueIds, BULK_API_CHUNK_SIZE)) {
-    const resp = await authedFetch('/api/ciphers/delete', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids: chunk }),
-    });
-    if (!resp.ok) throw new Error('Bulk delete failed');
-  }
+  if (!uniqueIds.length) return;
+  const resp = await authedFetch('/api/ciphers/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids: uniqueIds, ...(proof || {}) }),
+  });
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Bulk delete failed'));
 }
 
-export async function bulkArchiveCiphers(authedFetch: AuthedFetch, ids: string[]): Promise<void> {
+export async function bulkArchiveCiphers(
+  authedFetch: AuthedFetch,
+  ids: string[],
+  proof?: SensitiveOperationProof
+): Promise<void> {
   const uniqueIds = Array.from(new Set(ids.map((id) => String(id || '').trim()).filter(Boolean)));
-  for (const chunk of chunkArray(uniqueIds, BULK_API_CHUNK_SIZE)) {
-    const resp = await authedFetch('/api/ciphers/archive', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids: chunk }),
-    });
-    if (!resp.ok) throw new Error('Bulk archive failed');
-  }
+  if (!uniqueIds.length) return;
+  const resp = await authedFetch('/api/ciphers/archive', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids: uniqueIds, ...(proof || {}) }),
+  });
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Bulk archive failed'));
 }
 
-export async function bulkPermanentDeleteCiphers(authedFetch: AuthedFetch, ids: string[]): Promise<void> {
+export async function bulkPermanentDeleteCiphers(
+  authedFetch: AuthedFetch,
+  ids: string[],
+  proof: SensitiveOperationProof
+): Promise<void> {
   const uniqueIds = Array.from(new Set(ids.map((id) => String(id || '').trim()).filter(Boolean)));
-  for (const chunk of chunkArray(uniqueIds, BULK_API_CHUNK_SIZE)) {
-    const resp = await authedFetch('/api/ciphers/delete-permanent', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids: chunk }),
-    });
-    if (!resp.ok) throw new Error('Bulk permanent delete failed');
-  }
+  if (!uniqueIds.length) return;
+  // Single request: one proof covers the batch and step-up codes are
+  // single-use, so chunking would fail on the second chunk.
+  const resp = await authedFetch('/api/ciphers/delete-permanent', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids: uniqueIds, ...proof }),
+  });
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Bulk permanent delete failed'));
 }
 
 export async function bulkRestoreCiphers(authedFetch: AuthedFetch, ids: string[]): Promise<void> {
@@ -1661,15 +1767,15 @@ export async function bulkUnarchiveCiphers(authedFetch: AuthedFetch, ids: string
 export async function bulkMoveCiphers(
   authedFetch: AuthedFetch,
   ids: string[],
-  folderId: string | null
+  folderId: string | null,
+  proof?: SensitiveOperationProof
 ): Promise<void> {
   const uniqueIds = Array.from(new Set(ids.map((id) => String(id || '').trim()).filter(Boolean)));
-  for (const chunk of chunkArray(uniqueIds, BULK_API_CHUNK_SIZE)) {
-    const resp = await authedFetch('/api/ciphers/move', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids: chunk, folderId }),
-    });
-    if (!resp.ok) throw new Error('Bulk move failed');
-  }
+  if (!uniqueIds.length) return;
+  const resp = await authedFetch('/api/ciphers/move', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids: uniqueIds, folderId, ...(proof || {}) }),
+  });
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Bulk move failed'));
 }

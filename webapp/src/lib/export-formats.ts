@@ -119,9 +119,26 @@ function buildCsvString(rows: string[][]): string {
   return `${rows.map((row) => row.map((cell, index) => escapeCsvCell(cell, CSV_EXACT_SECRET_COLUMNS.has(index))).join(',')).join('\r\n')}\r\n`;
 }
 
+// The login_uri cell is itself a one-row CSV list nested inside the
+// outer CSV row: a URI containing a comma or quote is quoted (and its
+// quotes doubled) at this inner level, the whole cell is escaped
+// again by buildCsvString, and the importer parses the inner row
+// back with parseSerializedUris. Values are written exact here — the
+// spreadsheet-formula tab prefix belongs to the outer cell only, a
+// tab inside the nested list would become part of the URI.
 function buildSingleRowCsvString(values: string[]): string {
-  return values.map((value) => escapeCsvCell(value)).join(',');
+  return values.map((value) => escapeCsvCell(value, true)).join(',');
 }
+
+// Largest NodeWarden JSON export the importer accepts. Attachment
+// bytes ride base64-in-JSON, so ~24 MiB of attachments already
+// export past the generic 32 MiB import-text cap and the file could
+// not be re-imported. The importer allows this source up to the
+// same 256 MiB ceiling as a ZIP bundle; exports beyond it (roughly
+// 190 MiB of attachments) should use the ZIP format instead, whose
+// attachments are separate entries. Shared so exporter and importer
+// cannot drift apart.
+export const NODEWARDEN_JSON_MAX_IMPORT_BYTES = 256 * 1024 * 1024;
 
 function normalizeString(value: unknown): string | null {
   if (value === null || value === undefined) return null;
@@ -487,7 +504,15 @@ function trimNullKeys(value: Record<string, unknown>): Record<string, unknown> {
 }
 
 function filterExportableCiphers(ciphers: Cipher[]): Cipher[] {
-  return ciphers.filter((cipher) => !cipher.deletedDate && !(cipher as { organizationId?: unknown }).organizationId);
+  // Only trash is excluded (the export UI warns about that). Items
+  // carrying an organizationId marker (e.g. imported from an
+  // organization export before collections were converted to
+  // folders) must NOT be silently excluded: they are exported as
+  // personal items, and if one is really encrypted under an
+  // organization key the plaintext export aborts loudly with a
+  // decrypt-failure count instead of producing a backup that is
+  // quietly missing items.
+  return ciphers.filter((cipher) => !cipher.deletedDate);
 }
 
 export async function buildPlainBitwardenJsonDocument(args: BuildPlainJsonArgs): Promise<Record<string, unknown>> {
@@ -886,12 +911,25 @@ export function buildBitwardenZipBytes(dataJson: string, attachments: ZipAttachm
   return zipSync(files, { level: 6 });
 }
 
+// WinZip AES (encryptionStrength 3 = AES-256) derives its key with
+// PBKDF2-HMAC-SHA1 at a fixed 1000 iterations: that KDF is part of
+// the ZIP format itself and cannot be strengthened without breaking
+// compatibility with standard unzip tools, and entry file names
+// (including attachment names and cipher ids) stay plaintext in the
+// archive directory. The password therefore needs to be long and
+// unique, and anyone holding the file can see the file names and
+// attack the password offline at PBKDF2-SHA1/1000 speed. Prefer the
+// password-protected JSON export (Argon2id/PBKDF2 with vault-grade
+// parameters) when attachment file names are sensitive.
+export const ENCRYPTED_ZIP_KDF_WARNING =
+  'Encrypted ZIP uses WinZip AES-256, whose key derivation is fixed by the ZIP format at PBKDF2-HMAC-SHA1 with only 1000 iterations, and file names inside the archive remain visible without the password. Use a long, unique ZIP password; for stronger protection prefer the password-protected JSON export.';
+
 export async function encryptZipBytesWithPassword(
   zipBytes: Uint8Array,
   passwordRaw: string
-): Promise<{ bytes: Uint8Array; encrypted: boolean }> {
+): Promise<{ bytes: Uint8Array; encrypted: boolean; warning: string | null }> {
   const password = String(passwordRaw || '');
-  if (!password) return { bytes: zipBytes, encrypted: false };
+  if (!password) return { bytes: zipBytes, encrypted: false, warning: null };
   const zipReader = new ZipReader(new Uint8ArrayReader(zipBytes), { useWebWorkers: false });
   const zipWriter = new ZipWriter(new Uint8ArrayWriter(), { useWebWorkers: false });
   try {
@@ -920,6 +958,7 @@ export async function encryptZipBytesWithPassword(
     return {
       bytes: await zipWriter.close(),
       encrypted: true,
+      warning: ENCRYPTED_ZIP_KDF_WARNING,
     };
   } finally {
     await zipReader.close();
