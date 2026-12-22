@@ -227,7 +227,7 @@ export default {
     // Only the setup form, bootstrap data and first registration are available before activation.
     if (!initializedVaults.has(env.DB)) {
       const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-      if (await storage.isRegistered()) {
+      if ((await storage.getUserCount()) > 0) {
         initializedVaults.add(env.DB);
       } else {
         const method = normalizedRequest.method;
@@ -271,7 +271,7 @@ export default {
       return;
     }
     const setupStorage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-    if (!await setupStorage.isRegistered()) {
+    if ((await setupStorage.getUserCount()) === 0) {
       console.warn('Skipping scheduled work: administrator setup not completed yet');
       return;
     }

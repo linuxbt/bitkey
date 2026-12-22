@@ -50,3 +50,34 @@ test('first-visit bootstrap on empty DB reports registration open', async (ctx) 
   assert.equal(body.registrationInviteRequired, false);
   assert.equal(body.registrationEnabled, true);
 });
+
+test('stale registered flag with zero users still opens admin setup', async (ctx) => {
+  const sqlite = new DatabaseSync(':memory:');
+  ctx.after(() => sqlite.close());
+  const prepare = (sql: string, values: any[] = []): any => ({
+    bind: (...args: any[]) => prepare(sql, args),
+    run: async () => ({ success: true, meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }),
+    first: async () => sqlite.prepare(sql).get(...values) ?? null,
+    all: async () => ({ results: sqlite.prepare(sql).all(...values) }),
+  });
+  const db: any = {
+    prepare,
+    batch: async (stmts: any[]) => Promise.all(stmts.map((s) => s.run())),
+  };
+  await ensureStorageSchema(db);
+  sqlite.prepare("INSERT INTO config(key,value) VALUES('registered','true')").run();
+  const env = {
+    DB: db,
+    JWT_SECRET: 'a'.repeat(40),
+    ACCOUNT_ENCRYPTION_KEY: 'b'.repeat(40),
+  } as unknown as Env;
+  const resp = await handleRequest(
+    new Request('https://vault.example.com/api/web-bootstrap', {
+      headers: { 'CF-Connecting-IP': '203.0.113.8' },
+    }),
+    env
+  );
+  assert.equal(resp.status, 200);
+  const body = await resp.json() as any;
+  assert.equal(body.registrationInviteRequired, false);
+});

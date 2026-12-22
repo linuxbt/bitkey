@@ -7,6 +7,13 @@ All notable changes to Bitkey are recorded here. Version history before
 
 ### Fixed
 
+- First-administrator setup no longer deadlocks when a reused D1 database
+  still carries the stale `registered` flag but has zero accounts: setup
+  opens again, gated by `ADMIN_SETUP_KEY` as before. The create-account
+  form also shows the setup-key field whenever bootstrap state is unknown,
+  instead of claiming registration is disabled. Footer version now reads
+  2.2.
+
 - Every API request no longer fails in the Workers runtime: request
   context now enters via `AsyncLocalStorage.run()` instead of
   `enterWith()` (unimplemented in workerd), which had made

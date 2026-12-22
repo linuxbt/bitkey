@@ -230,7 +230,7 @@ try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') 
 2. 打开 **Workers & Pages → 您的 Worker → Settings → Variables and Secrets**，添加 `ADMIN_SETUP_KEY`，粘贴该值，类型选择 **Secret**，保存后控制台将不再显示明文。如提示部署，请重新部署。
 3. 注册前请严格保密。在首个账户存在之前，知道该值的人都能抢先注册管理员。
 
-该密钥没有有效期，也不需要重新签发。首次注册成功后，实例会在 D1 中永久记录初始化完成，重新部署、恢复变量或再次执行部署命令都不会重新开启注册。注册完成后可以从 Worker 中删除 `ADMIN_SETUP_KEY`。
+该密钥没有有效期，也不需要重新签发。首次注册成功后，因已有账户注册即关闭，重新部署或恢复变量都不会重新开启。若账户被全部删除（或新部署复用了账户已清空的 D1），管理员初始化会重新开放，仍须凭此密钥。注册完成后可以从 Worker 中删除 `ADMIN_SETUP_KEY`。
 
 如果实例已完成初始化，该密钥会被忽略。如果在注册前丢失了值，在 Variables and Secrets 中设置新的 `ADMIN_SETUP_KEY` 并重新部署即可。
 

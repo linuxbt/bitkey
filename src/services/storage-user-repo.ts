@@ -201,8 +201,7 @@ export async function createFirstUser(db: D1Database, safeBind: SafeBind, user: 
   const stmt = db.prepare(
     `INSERT INTO users(${USER_WRITE_COLUMNS.join(', ')}) ` +
     `SELECT ${USER_WRITE_COLUMNS.map(() => '?').join(', ')} ` +
-    'WHERE NOT EXISTS (SELECT 1 FROM users LIMIT 1) ' +
-    "AND NOT EXISTS (SELECT 1 FROM config WHERE key = 'registered' AND value = 'true')"
+    'WHERE NOT EXISTS (SELECT 1 FROM users LIMIT 1)'
   );
   const insert = safeBind(
     stmt,

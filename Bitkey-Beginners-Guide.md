@@ -227,7 +227,7 @@ With Node.js installed, the equivalent one-liner is `node -e "console.log(requir
 2. Open **Workers & Pages > your Worker > Settings > Variables and Secrets**, add `ADMIN_SETUP_KEY`, paste the value and choose **Secret** so the dashboard hides it after saving. Deploy if prompted.
 3. Keep it private until you register. Anyone who knows the value before the first account exists can claim the first administrator account.
 
-There is no expiry and no reissue step: the value stays in the Worker configuration until you change or delete it. Registration itself is the one-time event. After the first administrator is created, the instance permanently marks setup complete in D1, so redeploying, restoring the variable or re-running the deploy command cannot reopen registration. You can delete `ADMIN_SETUP_KEY` from the Worker afterwards.
+There is no expiry and no reissue step: the value stays in the Worker configuration until you change or delete it. Registration itself is the one-time event. After the first administrator is created, registration closes because an account exists; redeploying or restoring the variable cannot reopen it. If every account is deleted (or a fresh deploy reuses a D1 database whose accounts were wiped), first-administrator setup opens again and still requires this key. You can delete `ADMIN_SETUP_KEY` from the Worker afterwards.
 
 If registration is already complete, the key is ignored. If you lost the value before registering, set a new `ADMIN_SETUP_KEY` under Variables and Secrets and deploy again.
 

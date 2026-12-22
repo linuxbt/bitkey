@@ -281,16 +281,13 @@ export async function buildWebBootstrapResponse(env: Env): Promise<WebBootstrapR
           ? 'too_short'
           : null;
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const [userCount, registered] = await Promise.all([
-    storage.getUserCount(),
-    storage.isRegistered(),
-  ]);
+  const userCount = await storage.getUserCount();
 
   return {
     defaultKdfIterations: ACCOUNT_KDF.kdfIterations,
     jwtUnsafeReason,
     jwtSecretMinLength: LIMITS.auth.jwtSecretMinLength,
-    registrationInviteRequired: userCount > 0 || registered,
+    registrationInviteRequired: userCount > 0,
     registrationEnabled: userCount === 0 || isInviteEnabled(),
     webAuthnAllowedOrigins: getConfiguredWebAuthnAllowedOrigins(env),
     websiteIconsEnabled: isWebsiteIconProxyEnabled(env),

@@ -399,9 +399,9 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
 
   const userCount = await storage.getUserCount();
   if (userCount === 0) {
-    if (await storage.isRegistered()) {
-      return errorResponse('Registration is disabled', 403);
-    }
+    // A stale 'registered' config flag (reused D1 after deleting all
+    // users / redeploying) must not lock out first-admin setup forever;
+    // ADMIN_SETUP_KEY below is the gate.
     const configuredKey = typeof env.ADMIN_SETUP_KEY === 'string' ? env.ADMIN_SETUP_KEY.trim() : '';
     if (!configuredKey) {
       return errorResponse('Initial registration is disabled until the deployer sets ADMIN_SETUP_KEY', 403);

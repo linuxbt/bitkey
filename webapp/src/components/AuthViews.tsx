@@ -120,7 +120,7 @@ export default function AuthViews(props: AuthViewsProps) {
   const registerBusy = props.pendingAction === 'register';
   const unlockBusy = props.pendingAction === 'unlock';
   const passkeyPasswordPending = !!props.pendingPasskeyPasswordEmail;
-  const initialSetup = props.registrationInviteRequired === false;
+  const initialSetup = props.registrationInviteRequired !== true;
 
   if (props.mode === 'locked') {
     return (
