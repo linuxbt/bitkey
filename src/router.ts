@@ -275,7 +275,12 @@ async function handleRequestInner(
   // statement (reads pass through). The restore endpoints keep the raw
   // handle: they own the lease.
   if (!isRestoreEndpoint && env.DB) {
-    env = { ...env, DB: gateD1WritesDuringRestoreQuiesce(env.DB) };
+    const gated = gateD1WritesDuringRestoreQuiesce(env.DB);
+    // The gated wrapper is a different handle identity; carry the
+    // schema-bootstrap table-ready marks across so cold isolates do
+    // not re-run rate-limit DDL through it.
+    if (RateLimitService.tablesReady(env.DB)) RateLimitService.markTablesReady(gated);
+    env = { ...env, DB: gated };
   }
   if (!isSendEnabled() && /^\/api\/sends(?:\/|$)/i.test(path)) {
     return errorResponse('Not found', 404);

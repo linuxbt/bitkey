@@ -88,8 +88,28 @@ export class RateLimitService {
   // per-isolate statics: a fresh isolate used to re-run the cleanup
   // DELETEs on its first public request, so isolate churn amplified
   // unauthenticated traffic into repeated table scans (deep360 #27).
-  private static lastLoginIpCleanupAt = 0;
-  private static lastStrictBudgetCleanupAt = 0;
+  // Start the cleanup clocks at isolate birth: with 0, the first
+  // login/API request in every cold isolate paid the D1 cleanup
+  // claim + DELETEs + counter read before doing its own work, which
+  // over remote D1 added seconds to login. Cron forces cleanup on
+  // its own schedule; the request path only needs the interval gate.
+  private static lastLoginIpCleanupAt = Date.now();
+  private static lastStrictBudgetCleanupAt = Date.now();
+
+  // initializeDatabase creates these tables in the schema bootstrap;
+  // marking them ready spares every cold isolate the DDL batch +
+  // PRAGMA + counter-seed round trips on its first request.
+  static markTablesReady(db: D1Database): void {
+    if (!db || typeof db !== 'object') return;
+    RateLimitService.loginIpTableReadyFor.add(db);
+    RateLimitService.strictBudgetTableReadyFor.add(db);
+  }
+
+  static tablesReady(db: D1Database): boolean {
+    return !!db && typeof db === 'object' &&
+      RateLimitService.loginIpTableReadyFor.has(db) &&
+      RateLimitService.strictBudgetTableReadyFor.has(db);
+  }
 
   private static readonly PERIODIC_CLEANUP_PROBABILITY = LIMITS.rateLimit.cleanupProbability;
   private static readonly LOGIN_IP_CLEANUP_INTERVAL_MS = LIMITS.rateLimit.loginIpCleanupIntervalMs;
@@ -97,6 +117,18 @@ export class RateLimitService {
   private static readonly STRICT_BUDGET_CLEANUP_INTERVAL_MS = LIMITS.rateLimit.loginIpCleanupIntervalMs;
 
   constructor(private db: D1Database) {}
+
+  // D1 batch is one round trip; partial test doubles may not
+  // implement it, so fall back to sequential execution there.
+  private async batch(statements: D1PreparedStatement[]): Promise<any[]> {
+    if (typeof this.db.batch === 'function') return this.db.batch(statements);
+    const results: any[] = [];
+    for (const statement of statements) {
+      const all = (statement as any).all;
+      results.push(typeof all === 'function' ? await all.call(statement) : await (statement as any).run());
+    }
+    return results;
+  }
 
   // Test-only: forget cleanup scheduling so probabilistic cleanup can be
   // exercised deterministically in a fresh state.
@@ -317,18 +349,41 @@ export class RateLimitService {
     return evicted;
   }
 
+  // Counter increment that rides in the same D1 batch as the row
+  // creation: it applies only when the batch's upsert actually
+  // inserted (version still 0 with this call's updated_at), so the
+  // exact counter costs no extra round trip. Drift from same-ms
+  // delete+recreate races is reconciled by cron.
+  private counterAdjustStatement(
+    name: CounterName,
+    table: 'login_attempts_ip' | 'rate_limit_buckets',
+    keyColumn: 'ip' | 'bucket_key',
+    key: string,
+    nowMs: number
+  ): D1PreparedStatement {
+    return this.db
+      .prepare(
+        'UPDATE rate_limit_counters SET row_count = MAX(0, row_count + 1) ' +
+        `WHERE name = ? AND EXISTS (SELECT 1 FROM ${table} WHERE ${keyColumn} = ? AND version = 0 AND updated_at = ?) ` +
+        'RETURNING row_count'
+      )
+      .bind(name, key, nowMs);
+  }
+
   // Synchronous hard-ceiling enforcement on genuine row creation.
-  private async noteLoginRowCreated(nowMs: number, key: string): Promise<void> {
-    const count = await this.adjustCounter('login', 1);
-    const excess = count - LIMITS.storage.maxUnauthenticatedTempRows;
+  // count comes from the batched counter increment; null means the
+  // counter row was missing (pre-schema database) and is reseeded.
+  private async noteLoginRowCreated(nowMs: number, key: string, count: number | null): Promise<void> {
+    const total = count ?? await this.adjustCounter('login', 1);
+    const excess = total - LIMITS.storage.maxUnauthenticatedTempRows;
     if (excess > 0) {
       await this.evictLoginOverflow(nowMs, excess, CLEANUP_MAX_ROWS_PER_RUN * 10, 1, key);
     }
   }
 
-  private async noteStrictRowCreated(bucketKey: string): Promise<void> {
-    const count = await this.adjustCounter('strict', 1);
-    const excess = count - LIMITS.storage.maxUnauthenticatedTempRows;
+  private async noteStrictRowCreated(bucketKey: string, count: number | null): Promise<void> {
+    const total = count ?? await this.adjustCounter('strict', 1);
+    const excess = total - LIMITS.storage.maxUnauthenticatedTempRows;
     if (excess > 0) {
       await this.evictStrictOverflow(excess, CLEANUP_MAX_ROWS_PER_RUN * 10, 1, bucketKey);
     }
@@ -446,7 +501,7 @@ export class RateLimitService {
 
     // Cold isolate: batch DDL into one D1 round trip instead of
     // five sequential ones on the first login/API request.
-    await this.db.batch([
+    await this.batch([
       this.db.prepare(
         'CREATE TABLE IF NOT EXISTS login_attempts_ip (' +
         'ip TEXT PRIMARY KEY, ' +
@@ -474,7 +529,7 @@ export class RateLimitService {
 
   private async ensureStrictBudgetTableOnce(): Promise<void> {
 
-    await this.db.batch([
+    await this.batch([
       this.db.prepare(
         'CREATE TABLE IF NOT EXISTS rate_limit_buckets (' +
         'bucket_key TEXT PRIMARY KEY, ' +
@@ -599,26 +654,31 @@ export class RateLimitService {
     const reset =
       '(locked_until IS NOT NULL AND locked_until <= ?) OR ' +
       '(locked_until IS NULL AND ((attempts >= ? AND ? - updated_at >= ?) OR ? - updated_at >= ?))';
-    const row = await this.db
-      .prepare(
-        'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at, version) VALUES(?, 1, NULL, ?, 0) ' +
-        'ON CONFLICT(ip) DO UPDATE SET ' +
-        `attempts = CASE WHEN ${reset} THEN 1 ELSE attempts + 1 END, ` +
-        `locked_until = CASE WHEN ${reset} THEN NULL WHEN attempts + 1 >= ? THEN ? ELSE locked_until END, ` +
-        'updated_at = excluded.updated_at, version = version + 1 ' +
-        `WHERE (${reset}) OR (locked_until IS NULL AND attempts < ?) ` +
-        'RETURNING attempts, version'
-      )
-      .bind(
-        key, now,
-        now, max, now, lockMs, now, LOGIN_ATTEMPT_STALE_RESET_MS,
-        now, max, now, lockMs, now, LOGIN_ATTEMPT_STALE_RESET_MS, max, now + lockMs,
-        now, max, now, lockMs, now, LOGIN_ATTEMPT_STALE_RESET_MS, max
-      )
-      .first<{ attempts: number; version: number }>();
+    const [insertResult, counterResult] = await this.batch([
+      this.db
+        .prepare(
+          'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at, version) VALUES(?, 1, NULL, ?, 0) ' +
+          'ON CONFLICT(ip) DO UPDATE SET ' +
+          `attempts = CASE WHEN ${reset} THEN 1 ELSE attempts + 1 END, ` +
+          `locked_until = CASE WHEN ${reset} THEN NULL WHEN attempts + 1 >= ? THEN ? ELSE locked_until END, ` +
+          'updated_at = excluded.updated_at, version = version + 1 ' +
+          `WHERE (${reset}) OR (locked_until IS NULL AND attempts < ?) ` +
+          'RETURNING attempts, version'
+        )
+        .bind(
+          key, now,
+          now, max, now, lockMs, now, LOGIN_ATTEMPT_STALE_RESET_MS,
+          now, max, now, lockMs, now, LOGIN_ATTEMPT_STALE_RESET_MS, max, now + lockMs,
+          now, max, now, lockMs, now, LOGIN_ATTEMPT_STALE_RESET_MS, max
+        ),
+      this.counterAdjustStatement('login', 'login_attempts_ip', 'ip', key, now),
+    ]);
+    const row = (insertResult.results?.[0] ?? null) as { attempts: number; version: number } | null;
 
     if (row) {
-      if (Number(row.version) === 0) await this.noteLoginRowCreated(now, key);
+      if (Number(row.version) === 0) {
+        await this.noteLoginRowCreated(now, key, (counterResult.results?.[0] as any)?.row_count ?? null);
+      }
       return {
         allowed: true,
         remainingAttempts: Math.max(0, max - (row.attempts || 0)),
@@ -703,23 +763,26 @@ export class RateLimitService {
     // Window anchor: locked_until when set, else the legacy row's
     // updated_at (pre-anchor rows slide one last time, then anchor).
     const anchor = 'COALESCE(locked_until, updated_at)';
-    const row = await this.db
-      .prepare(
-        'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at, version) VALUES(?, 1, ?, ?, 0) ' +
-        'ON CONFLICT(ip) DO UPDATE SET ' +
-        `attempts = CASE WHEN ? - ${anchor} >= ? THEN 1 ELSE attempts + 1 END, ` +
-        `locked_until = CASE WHEN ? - ${anchor} >= ? THEN excluded.locked_until ELSE ${anchor} END, ` +
-        'updated_at = excluded.updated_at, version = version + 1 ' +
-        `WHERE ? - ${anchor} >= ? OR attempts < ? ` +
-        'RETURNING attempts, version'
-      )
-      .bind(key, now, now, now, windowMs, now, windowMs, now, windowMs, max)
-      .first<{ attempts: number; version: number }>();
+    const [insertResult, counterResult] = await this.batch([
+      this.db
+        .prepare(
+          'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at, version) VALUES(?, 1, ?, ?, 0) ' +
+          'ON CONFLICT(ip) DO UPDATE SET ' +
+          `attempts = CASE WHEN ? - ${anchor} >= ? THEN 1 ELSE attempts + 1 END, ` +
+          `locked_until = CASE WHEN ? - ${anchor} >= ? THEN excluded.locked_until ELSE ${anchor} END, ` +
+          'updated_at = excluded.updated_at, version = version + 1 ' +
+          `WHERE ? - ${anchor} >= ? OR attempts < ? ` +
+          'RETURNING attempts, version'
+        )
+        .bind(key, now, now, now, windowMs, now, windowMs, now, windowMs, max),
+      this.counterAdjustStatement('login', 'login_attempts_ip', 'ip', key, now),
+    ]);
+    const row = (insertResult.results?.[0] ?? null) as { attempts: number; version: number } | null;
     if (row && Number(row.version) === 0) {
       // A new budget row counts toward the ceiling and may evict the
       // oldest evictable IP rows, but is itself never evicted while
       // its window is live (see loginEvictablePredicate).
-      await this.noteLoginRowCreated(now, key);
+      await this.noteLoginRowCreated(now, key, (counterResult.results?.[0] as any)?.row_count ?? null);
     }
     if (!row) {
       const existing = await this.db
@@ -841,22 +904,29 @@ export class RateLimitService {
     }
 
     await this.maybeCleanupStrictBudgets(nowMs);
-    const row = await this.db
-      .prepare(
-        'INSERT INTO rate_limit_buckets(bucket_key, count, expires_at, updated_at, version) VALUES(?, ?, ?, ?, 0) ' +
-        'ON CONFLICT(bucket_key) DO UPDATE SET count = count + excluded.count, ' +
-        'expires_at = excluded.expires_at, updated_at = excluded.updated_at, version = version + 1 ' +
-        'WHERE count + excluded.count <= ? RETURNING count, version'
-      )
-      .bind(bucketKey, units, windowEndMs, nowMs, max)
-      .first<{ count: number; version: number }>();
+    const [insertResult, counterResult] = await this.batch([
+      this.db
+        .prepare(
+          'INSERT INTO rate_limit_buckets(bucket_key, count, expires_at, updated_at, version) VALUES(?, ?, ?, ?, 0) ' +
+          'ON CONFLICT(bucket_key) DO UPDATE SET count = count + excluded.count, ' +
+          'expires_at = excluded.expires_at, updated_at = excluded.updated_at, version = version + 1 ' +
+          'WHERE count + excluded.count <= ? RETURNING count, version'
+        )
+        .bind(bucketKey, units, windowEndMs, nowMs, max),
+      // Instance quota buckets are excluded from the temp-row counter.
+      this.counterAdjustStatement(
+        'strict', 'rate_limit_buckets', 'bucket_key',
+        bucketKey.startsWith('instance:') ? '' : bucketKey, nowMs
+      ),
+    ]);
+    const row = (insertResult.results?.[0] ?? null) as { count: number; version: number } | null;
     const count = Math.max(0, Number(row?.count || 0));
 
     if (!row) {
       return { allowed: false, remaining: 0, retryAfterSeconds };
     }
     if (Number(row.version) === 0 && !bucketKey.startsWith('instance:')) {
-      await this.noteStrictRowCreated(bucketKey);
+      await this.noteStrictRowCreated(bucketKey, (counterResult.results?.[0] as any)?.row_count ?? null);
     }
     return { allowed: true, remaining: Math.max(0, max - count), bucketKey };
   }

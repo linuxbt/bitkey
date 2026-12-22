@@ -4,6 +4,13 @@ type SafeBindFn = (stmt: D1PreparedStatement, ...values: any[]) => D1PreparedSta
 
 let accountPasskeySchemaReady = false;
 
+// The schema bootstrap (storage-schema.ts) creates these tables and
+// columns; after initializeDatabase verifies it, cold isolates must
+// not re-run the CREATE/PRAGMA/index round trips on first login.
+export function markAccountPasskeySchemaReady(): void {
+  accountPasskeySchemaReady = true;
+}
+
 const ACCOUNT_PASSKEY_CREDENTIAL_COLUMN_DEFS = [
   { name: 'id', sql: 'id TEXT' },
   { name: 'user_id', sql: "user_id TEXT NOT NULL DEFAULT ''" },
@@ -225,6 +232,18 @@ export async function listAccountPasskeyCredentialsByUserId(
   const rows = await db
     .prepare('SELECT * FROM webauthn_credentials WHERE user_id = ? AND purpose = ? ORDER BY created_at ASC')
     .bind(userId, purpose)
+    .all<any>();
+  return (rows.results || []).map(mapCredentialRow);
+}
+
+export async function listAllAccountPasskeyCredentialsByUserId(
+  db: D1Database,
+  userId: string
+): Promise<AccountPasskeyCredential[]> {
+  await ensureAccountPasskeySchema(db);
+  const rows = await db
+    .prepare('SELECT * FROM webauthn_credentials WHERE user_id = ? ORDER BY created_at ASC')
+    .bind(userId)
     .all<any>();
   return (rows.results || []).map(mapCredentialRow);
 }

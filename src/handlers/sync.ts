@@ -1,4 +1,4 @@
-import { Env, SyncResponse, CipherResponse, FolderResponse, ProfileResponse } from '../types';
+import { Env, SyncResponse, CipherResponse, FolderResponse, ProfileResponse, User } from '../types';
 import { isSendEnabled } from '../../shared/features';
 import { StorageService } from '../services/storage';
 import { errorResponse } from '../utils/response';
@@ -63,7 +63,7 @@ async function writeSyncCache(cacheRequest: Request, body: string, headers: Head
 }
 
 // GET /api/sync
-export async function handleSync(request: Request, env: Env, userId: string): Promise<Response> {
+export async function handleSync(request: Request, env: Env, userId: string, currentUser?: User): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const url = new URL(request.url);
   const excludeDomainsParam = url.searchParams.get('excludeDomains');
@@ -72,17 +72,18 @@ export async function handleSync(request: Request, env: Env, userId: string): Pr
   const excludeSends = !isSendEnabled() || (excludeSendsParam !== null && /^(1|true|yes)$/i.test(excludeSendsParam));
   const preserveRepairableUris = shouldPreserveRepairableCipherUris(request);
 
-  const user = await storage.getUserById(userId);
+  // Router already loaded and verified this row.
+  const user = currentUser && currentUser.id === userId ? currentUser : await storage.getUserById(userId);
   if (!user) {
     return errorResponse('User not found', 404);
   }
 
-  const [revisionDate, accountPasskeys, twoFactorPasskeyCount] = await Promise.all([
+  const [revisionDate, allPasskeys] = await Promise.all([
     storage.getRevisionDate(userId),
-    storage.getAccountPasskeyCredentialsByUserId(userId),
-    storage.countAccountPasskeyCredentialsByUserId(userId, 'twoFactor'),
+    storage.getAllAccountPasskeyCredentialsByUserId(userId),
   ]);
-  const hasTwoFactorPasskey = twoFactorPasskeyCount > 0;
+  const accountPasskeys = allPasskeys.filter((credential) => credential.purpose === 'login');
+  const hasTwoFactorPasskey = allPasskeys.some((credential) => credential.purpose === 'twoFactor');
   const accountPasskeyCacheTag = accountPasskeys
     .map((credential) => [
       credential.id,

@@ -206,10 +206,28 @@ function restoreQuiesceValue(token: string, expiresAt: number): string {
   return `${token}:${expiresAt}`;
 }
 
+// Remote D1 round trips cost hundreds of ms from some regions, and
+// this check sits in front of every mutating statement: uncached, a
+// single login paid it 10-35 times (token 17s in the field). Cache
+// the settled answer per database for 1s. The lease is acquired long
+// before the swap (staging runs under it), so a write slipping
+// through inside the 1s staleness window still lands before the swap
+// and is refused by the next check; it cannot resurrect rows after it.
+const QUIESCE_CACHE_TTL_MS = 1_000;
+const quiesceCache = new WeakMap<D1Database, { at: number; active: boolean }>();
+
 export async function isRestoreQuiesceActive(db: D1Database): Promise<boolean> {
   // No database binding at all cannot be mid-restore; every other layer
   // fails on its own. A present-but-erroring D1 still fails closed below.
   if (!db) return false;
+  const cached = quiesceCache.get(db);
+  if (cached && Date.now() - cached.at < QUIESCE_CACHE_TTL_MS) return cached.active;
+  const active = await readRestoreQuiesceActive(db);
+  quiesceCache.set(db, { at: Date.now(), active });
+  return active;
+}
+
+async function readRestoreQuiesceActive(db: D1Database): Promise<boolean> {
   try {
     const row = await db
       .prepare('SELECT value FROM config WHERE key = ?')
@@ -270,9 +288,9 @@ const GATED_STATEMENT_ORIGINAL = Symbol('restore-quiesce-gated-statement');
  * starts after acquisition is refused, never swallowed.
  *
  * Reads pass through untouched. The restore endpoints themselves must
- * NOT use the gated handle (they own the lease). Cost: one extra config
- * SELECT per mutating statement (one per batch); acceptable for a
- * single-user instance, and the alternative is silent data resurrection.
+ * NOT use the gated handle (they own the lease). The check itself is
+ * cached for 1s per database (see isRestoreQuiesceActive): one config
+ * SELECT per mutating statement made login take 17s over remote D1.
  */
 const gatedDbCache = new WeakMap<D1Database, D1Database>();
 

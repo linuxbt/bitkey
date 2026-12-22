@@ -598,20 +598,23 @@ export async function handleGetPasswordHint(request: Request, env: Env): Promise
 }
 
 // GET /api/accounts/profile
-export async function handleGetProfile(request: Request, env: Env, userId: string): Promise<Response> {
+export async function handleGetProfile(request: Request, env: Env, userId: string, currentUser?: User): Promise<Response> {
   void request;
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const user = await storage.getUserById(userId);
+  // Router already loaded and verified this row; refetching it cost
+  // a full remote-D1 round trip on every profile load.
+  const user = currentUser && currentUser.id === userId ? currentUser : await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
-  const hasTwoFactorPasskey = await storage.countAccountPasskeyCredentialsByUserId(userId, 'twoFactor') > 0;
+  const [twoFactorPasskeyCount, sendsCount] = await Promise.all([
+    storage.countAccountPasskeyCredentialsByUserId(userId, 'twoFactor'),
+    storage.countSends(userId).catch(() => 0),
+  ]);
+  const hasTwoFactorPasskey = twoFactorPasskeyCount > 0;
   // Sends are not part of a vault export: a user migrating by export
   // would silently lose them. Surface the count and an explicit
   // warning on the profile so clients can warn before export/migration
   // (the export itself is client-side). Extra fields are ignored by
   // official clients.
-  // Best-effort: the warning must never take the profile down (e.g. a
-  // pre-Sends schema that has not run initialization yet).
-  const sendsCount = await storage.countSends(userId).catch(() => 0);
   return jsonResponse({
     ...buildProfileResponse(user, hasTwoFactorPasskey),
     sendsCount,

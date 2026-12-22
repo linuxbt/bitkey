@@ -157,7 +157,7 @@ export async function handleAuthenticatedRoute(
   }
 
   if (path === '/api/accounts/profile') {
-    if (method === 'GET') return handleGetProfile(request, env, userId);
+    if (method === 'GET') return handleGetProfile(request, env, userId, currentUser);
     if (method === 'PUT') return handleUpdateProfile(request, env, userId);
     return errorResponse('Method not allowed', 405);
   }
@@ -291,7 +291,7 @@ export async function handleAuthenticatedRoute(
   }
 
   if (path === '/api/sync' && method === 'GET') {
-    return handleSync(request, env, userId);
+    return handleSync(request, env, userId, currentUser);
   }
 
   if (path.startsWith('/notifications/')) {

@@ -73,17 +73,6 @@ function resolveTotpSecret(userSecret: string | null): string | null {
   return null;
 }
 
-async function resolveDeviceSession(
-  storage: StorageService,
-  userId: string,
-  deviceInfo: ReturnType<typeof readAuthRequestDeviceInfo>
-): Promise<{ identifier: string; sessionStamp: string } | null> {
-  if (!deviceInfo.deviceIdentifier) return null;
-  const existingDevice = await storage.getDevice(userId, deviceInfo.deviceIdentifier);
-  const sessionStamp = String(existingDevice?.sessionStamp || '').trim() || generateUUID();
-  return { identifier: deviceInfo.deviceIdentifier, sessionStamp };
-}
-
 function resolveRefreshClientType(request: Request, body: Record<string, string>): string {
   if (shouldUseWebSession(request)) return 'web';
   const clientId = String(body.client_id || '').trim().toLowerCase();
@@ -97,22 +86,30 @@ async function persistAndResolveDeviceSession(
   userId: string,
   deviceInfo: ReturnType<typeof readAuthRequestDeviceInfo>
 ): Promise<{ identifier: string; sessionStamp: string } | null> {
-  const candidate = await resolveDeviceSession(storage, userId, deviceInfo);
-  if (!candidate) return null;
+  if (!deviceInfo.deviceIdentifier) return null;
+  const existing = await storage.getDevice(userId, deviceInfo.deviceIdentifier);
+  const sessionStamp = String(existing?.sessionStamp || '').trim() || generateUUID();
   const saved = await storage.upsertDevice(
     userId,
-    candidate.identifier,
+    deviceInfo.deviceIdentifier,
     deviceInfo.deviceName,
     deviceInfo.deviceType,
-    candidate.sessionStamp
+    sessionStamp,
+    { knownExisting: existing }
   );
-  const persisted = await storage.getDevice(userId, candidate.identifier);
+  if (saved) {
+    // Upsert preserves an existing session stamp and stores the
+    // candidate for a new row, so the final stamp is known without
+    // a read-back round trip.
+    return { identifier: deviceInfo.deviceIdentifier, sessionStamp };
+  }
+  const persisted = await storage.getDevice(userId, deviceInfo.deviceIdentifier);
   // At the per-user device cap a brand-new device gets no device row (and
   // therefore no trust material or acting-device binding), but login
   // itself still succeeds: filling the cap must not lock the owner out
   // of a new client. Removing a device in the Web Vault frees a slot.
-  if (saved === false && !persisted) return null;
-  if (!persisted?.sessionStamp) throw new Error('Failed to persist device session');
+  if (!persisted) return null;
+  if (!persisted.sessionStamp) throw new Error('Failed to persist device session');
   return { identifier: persisted.deviceIdentifier, sessionStamp: persisted.sessionStamp };
 }
 
@@ -486,25 +483,26 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     const loginIdentifier = await loginRateLimitKey(clientIdentifier!, grantType, email);
     const accountIdentifier = await accountRateLimitKey(grantType, email);
 
-    // Check login lockout before user lookup to reduce user-enumeration signal
-    const loginCheck = await rateLimit.checkLoginAttempt(loginIdentifier);
-    if (!loginCheck.allowed) {
+    // Reserve both guess-budget slots before user lookup (reduces
+    // user-enumeration signal) and concurrently: each is an atomic
+    // upsert on its own row, and over remote D1 serial reservations
+    // added a full round trip to every login. Cross-IP account
+    // budget: rotating source IPs must not multiply the guess budget
+    // for one account; success refunds both slots.
+    const [loginCheck, accountCheck] = await Promise.all([
+      rateLimit.checkLoginAttempt(loginIdentifier),
+      rateLimit.reserveAccountLoginAttempt(accountIdentifier),
+    ]);
+    if (!loginCheck.allowed || !accountCheck.allowed) {
+      await Promise.all([
+        loginCheck.allowed ? rateLimit.refundLoginReservation(loginCheck.reservationKey) : Promise.resolve(),
+        accountCheck.allowed ? rateLimit.refundAccountLoginAttempt(accountIdentifier) : Promise.resolve(),
+      ]);
+      const retryAfterSeconds = !loginCheck.allowed
+        ? loginCheck.retryAfterSeconds!
+        : accountCheck.retryAfterSeconds!;
       return identityErrorResponse(
-        `Too many failed login attempts. Try again in ${Math.ceil(loginCheck.retryAfterSeconds! / 60)} minutes.`,
-        'TooManyRequests',
-        429
-      );
-    }
-
-    // Cross-IP account budget: rotating source IPs must not multiply the
-    // guess budget for one account. The slot is reserved atomically
-    // before verification (progressive delay, then hourly cap), so a
-    // concurrent burst cannot exceed the cap; success refunds it.
-    const accountCheck = await rateLimit.reserveAccountLoginAttempt(accountIdentifier);
-    if (!accountCheck.allowed) {
-      await rateLimit.refundLoginReservation(loginCheck.reservationKey);
-      return identityErrorResponse(
-        `Too many failed login attempts. Try again in ${Math.ceil(accountCheck.retryAfterSeconds! / 60)} minutes.`,
+        `Too many failed login attempts. Try again in ${Math.ceil(retryAfterSeconds / 60)} minutes.`,
         'TooManyRequests',
         429
       );
@@ -773,10 +771,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       rateLimit.clearAccountLoginBudget(accountIdentifier),
       auth.generateAccessToken(user, deviceSession),
       auth.generateRefreshToken(user, deviceSession, resolveRefreshClientType(request, body)),
-    ]);
-    const accountKeys = buildAccountKeys(user);
-    const userDecryptionOptions = buildUserDecryptionOptions(user);
-    await safeWriteAuditEvent(env, {
+      safeWriteAuditEvent(env, {
       actorUserId: user.id,
       action: 'auth.login.success',
       category: 'auth',
@@ -790,7 +785,10 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         deviceType: deviceInfo.deviceType,
         ...auditRequestMetadata(request),
       },
-    });
+      }),
+    ]);
+    const accountKeys = buildAccountKeys(user);
+    const userDecryptionOptions = buildUserDecryptionOptions(user);
 
     const response: TokenResponse = {
       access_token: accessToken,

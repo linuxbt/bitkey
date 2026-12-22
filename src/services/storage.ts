@@ -158,6 +158,7 @@ import {
   getAccountPasskeyCredentialByCredentialId as findStoredAccountPasskeyCredentialByCredentialId,
   getAccountPasskeyCredentialById as findStoredAccountPasskeyCredentialById,
   listAccountPasskeyCredentialsByUserId as listStoredAccountPasskeyCredentialsByUserId,
+  listAllAccountPasskeyCredentialsByUserId as listAllStoredAccountPasskeyCredentialsByUserId,
   saveAccountPasskeyChallenge as saveStoredAccountPasskeyChallenge,
   saveAccountPasskeyCredential as saveStoredAccountPasskeyCredential,
   updateAccountPasskeyCounter as updateStoredAccountPasskeyCounter,
@@ -170,7 +171,7 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // Bump this whenever src/services/storage-schema.ts or migrations/0001_init.sql
 // changes. Existing D1 installs only rerun ensureStorageSchema() when this value
 // differs from config.schema.version.
-const STORAGE_SCHEMA_VERSION = '2026-12-22-login500c-legacy-columns';
+const STORAGE_SCHEMA_VERSION = '2026-12-22-login-perf3-ratelimit-schema';
 const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'used_refresh_tokens', 'instance_file_usage', 'user_vault_usage'] as const;
 
 // D1-backed storage.
@@ -182,11 +183,14 @@ const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', '
 export class StorageService {
   private static attachmentTokenTableReady = false;
   private static schemaVerified = false;
-  private static lastRefreshTokenCleanupAt = 0;
-  private static lastAuthRequestPruneAt = 0;
+  // Cleanup clocks start at isolate birth so the first request in a
+  // cold isolate does not pay cleanup DELETEs (remote D1 round trips)
+  // before its own work; cron and later requests drain the backlog.
+  private static lastRefreshTokenCleanupAt = Date.now();
+  private static lastAuthRequestPruneAt = Date.now();
   private static readonly AUTH_REQUEST_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
-  private static lastAttachmentTokenCleanupAt = 0;
-  private static lastTotpReplayCleanupAt = 0;
+  private static lastAttachmentTokenCleanupAt = Date.now();
+  private static lastTotpReplayCleanupAt = Date.now();
   private static readonly MAX_D1_SQL_VARIABLES = 100;
 
   private static readonly REFRESH_TOKEN_CLEANUP_INTERVAL_MS = LIMITS.cleanup.refreshTokenCleanupIntervalMs;
@@ -307,7 +311,8 @@ export class StorageService {
     const schemaMissingRequiredTables = schemaVersion === STORAGE_SCHEMA_VERSION
       ? !hasRequiredTables
       : true;
-    if (schemaVersion !== STORAGE_SCHEMA_VERSION || schemaMissingRequiredTables) {
+    const schemaReran = schemaVersion !== STORAGE_SCHEMA_VERSION || schemaMissingRequiredTables;
+    if (schemaReran) {
       await ensureStorageSchema(this.db);
       await saveConfigValue(this.db, STORAGE_SCHEMA_VERSION_KEY, STORAGE_SCHEMA_VERSION);
     }
@@ -322,15 +327,21 @@ export class StorageService {
     // ACCOUNT_ENCRYPTION_KEY must not 500 bootstrap and every login
     // with a generic error. Login surfaces the config error verbatim
     // when it actually opens a stored secret.
-    await Promise.all([
-      migratePushInstallationCredentials(this.db, this.accountEncryptionKey)
-        .catch((error) => console.error('Push credential migration failed:', error)),
-      migrateAccountCredentials(this.db, this.accountEncryptionKey)
-        .catch((error) => console.error('Account credential migration failed:', error)),
-      // Schema (and the auth_requests table) exists by now; clear any
-      // legacy login-approval rows left from before the feature removal.
-      this.maybePruneExpiredAuthRequests(true),
-    ]);
+    // Legacy-plaintext migrations are one-time: once the schema
+    // version is current they have already run, and new writes seal
+    // on the way in. Running their scans on every cold isolate put
+    // ~6 serial remote-D1 round trips in front of the first login.
+    if (schemaReran) {
+      await Promise.all([
+        migratePushInstallationCredentials(this.db, this.accountEncryptionKey)
+          .catch((error) => console.error('Push credential migration failed:', error)),
+        migrateAccountCredentials(this.db, this.accountEncryptionKey)
+          .catch((error) => console.error('Account credential migration failed:', error)),
+        // Schema (and the auth_requests table) exists by now; clear any
+        // legacy login-approval rows left from before the feature removal.
+        this.maybePruneExpiredAuthRequests(true),
+      ]);
+    }
 
     StorageService.schemaVerified = true;
   }
@@ -488,6 +499,10 @@ export class StorageService {
     purpose: AccountPasskeyCredential['purpose'] = 'login'
   ): Promise<AccountPasskeyCredential[]> {
     return listStoredAccountPasskeyCredentialsByUserId(this.db, userId, purpose);
+  }
+
+  async getAllAccountPasskeyCredentialsByUserId(userId: string): Promise<AccountPasskeyCredential[]> {
+    return listAllStoredAccountPasskeyCredentialsByUserId(this.db, userId);
   }
 
   async getAccountPasskeyCredentialById(userId: string, id: string): Promise<AccountPasskeyCredential | null> {
@@ -907,6 +922,7 @@ export class StorageService {
       encryptedUserKey?: string | null;
       encryptedPublicKey?: string | null;
       encryptedPrivateKey?: string | null;
+      knownExisting?: Device | null;
     }
   ): Promise<boolean> {
     return saveStoredDevice(this.db, this.getDevice.bind(this), userId, deviceIdentifier, name, type, sessionStamp, keys);

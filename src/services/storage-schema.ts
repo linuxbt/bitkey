@@ -160,6 +160,23 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   'CREATE INDEX IF NOT EXISTS idx_audit_logs_category_created ON audit_logs(category, created_at)',
   'CREATE INDEX IF NOT EXISTS idx_audit_logs_level_created ON audit_logs(level, created_at)',
 
+  // Rate-limit temp tables live in the schema bootstrap so a cold
+  // isolate does not re-run their DDL + PRAGMA + counter seeding on
+  // the first login/API request (each statement is a remote D1
+  // round trip). RateLimitService still creates them lazily when
+  // used without initializeDatabase (tests, cron-only paths).
+  'CREATE TABLE IF NOT EXISTS login_attempts_ip (ip TEXT PRIMARY KEY, attempts INTEGER NOT NULL, locked_until INTEGER, updated_at INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 0)',
+  'ALTER TABLE login_attempts_ip ADD COLUMN version INTEGER NOT NULL DEFAULT 0',
+  'CREATE INDEX IF NOT EXISTS idx_login_attempts_ip_updated ON login_attempts_ip(updated_at)',
+  'CREATE INDEX IF NOT EXISTS idx_login_attempts_ip_locked ON login_attempts_ip(locked_until)',
+  'CREATE TABLE IF NOT EXISTS rate_limit_buckets (bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 0)',
+  'ALTER TABLE rate_limit_buckets ADD COLUMN version INTEGER NOT NULL DEFAULT 0',
+  'CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_expires ON rate_limit_buckets(expires_at)',
+  'CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_expires_updated ON rate_limit_buckets(expires_at, updated_at)',
+  'CREATE TABLE IF NOT EXISTS rate_limit_counters (name TEXT PRIMARY KEY, row_count INTEGER NOT NULL)',
+  "INSERT INTO rate_limit_counters(name, row_count) SELECT 'login', (SELECT COUNT(*) FROM login_attempts_ip WHERE NOT (substr(ip, 1, 2) = '__')) ON CONFLICT(name) DO NOTHING",
+  "INSERT INTO rate_limit_counters(name, row_count) SELECT 'strict', (SELECT COUNT(*) FROM rate_limit_buckets WHERE NOT (substr(bucket_key, 1, 2) = '__') AND NOT (substr(bucket_key, 1, 9) = 'instance:')) ON CONFLICT(name) DO NOTHING",
+
   'CREATE TABLE IF NOT EXISTS devices (' +
   'user_id TEXT NOT NULL, device_identifier TEXT NOT NULL, name TEXT NOT NULL, type INTEGER NOT NULL, session_stamp TEXT, encrypted_user_key TEXT, encrypted_public_key TEXT, encrypted_private_key TEXT, push_uuid TEXT, push_token TEXT, banned INTEGER NOT NULL DEFAULT 0, banned_at TEXT, device_note TEXT, last_seen_at TEXT, ' +
   'created_at TEXT NOT NULL, updated_at TEXT NOT NULL, ' +

@@ -56,10 +56,15 @@ export async function upsertDevice(
     // unchanged; callers that pass no expectation (identity login, which
     // never writes trust material) keep the plain upsert.
     expected?: DeviceUpsertExpectation | null;
+    // Caller already read the row (identity login): reuse it instead
+    // of paying another remote-D1 round trip inside the upsert.
+    knownExisting?: Device | null;
   }
 ): Promise<boolean> {
   const now = new Date().toISOString();
-  const existingDevice = await getDeviceById(userId, deviceIdentifier);
+  const existingDevice = keys && 'knownExisting' in keys
+    ? keys.knownExisting ?? null
+    : await getDeviceById(userId, deviceIdentifier);
   const effectiveSessionStamp = String(sessionStamp || '').trim() || existingDevice?.sessionStamp || '';
   const effectiveName = String(name || '').trim() || String(existingDevice?.name || '').trim();
   const effectivePushUuid = String(existingDevice?.pushUuid || '').trim() || generateUUID();
@@ -366,17 +371,17 @@ export async function getTrustedDeviceTokenSummariesByUserId(
   limit: number = LIMITS.pagination.maxPageSize
 ): Promise<TrustedDeviceTokenSummary[]> {
   const now = Date.now();
-  await db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE expires_at <= ?').bind(now).run();
+  const [, res] = await db.batch([
+    db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE expires_at <= ?').bind(now),
+    db
+      .prepare(
+        "SELECT device_identifier, MAX(expires_at) AS expires_at, COUNT(*) AS token_count, MAX(token GLOB 'client:sha256:*') AS can_extend " +
+          'FROM trusted_two_factor_device_tokens WHERE user_id = ? AND expires_at > ? GROUP BY device_identifier ORDER BY expires_at DESC LIMIT ?'
+      )
+      .bind(userId, now, Math.max(1, Math.min(Math.floor(limit) || 1, LIMITS.pagination.maxPageSize + 1))),
+  ]);
 
-  const res = await db
-    .prepare(
-      "SELECT device_identifier, MAX(expires_at) AS expires_at, COUNT(*) AS token_count, MAX(token GLOB 'client:sha256:*') AS can_extend " +
-        'FROM trusted_two_factor_device_tokens WHERE user_id = ? GROUP BY device_identifier ORDER BY expires_at DESC LIMIT ?'
-    )
-    .bind(userId, Math.max(1, Math.min(Math.floor(limit) || 1, LIMITS.pagination.maxPageSize + 1)))
-    .all<any>();
-
-  return (res.results || []).map((row) => ({
+  return ((res.results || []) as any[]).map((row) => ({
     deviceIdentifier: row.device_identifier,
     expiresAt: Number(row.expires_at || 0),
     tokenCount: Number(row.token_count || 0),

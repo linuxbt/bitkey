@@ -13,6 +13,8 @@ import { sweepOrphanedAttachmentBlobs } from './handlers/attachments';
 import { knownDummyServerSecretName } from './config/known-dummy-secrets';
 import { LIMITS } from './config/limits';
 import { isRestoreQuiesceActive } from './services/backup-import';
+import { RateLimitService } from './services/ratelimit';
+import { markAccountPasskeySchemaReady } from './services/storage-account-passkey-repo';
 import { runMaintenanceSweep } from './services/maintenance-sweep';
 import {
   hiddenWebVaultServiceWorkerResponse,
@@ -33,7 +35,7 @@ let dbInitialized = false;
 let dbInitError: string | null = null;
 let dbInitClaimedAt = 0;
 const initializedVaults = new WeakSet<D1Database>();
-let lastPasswordMigrationAt = 0;
+let lastPasswordMigrationAt = Date.now();
 
 function continuePasswordMigration(env: Env, ctx: ExecutionContext): void {
   if (Date.now() - lastPasswordMigrationAt < 60_000) return;
@@ -111,6 +113,10 @@ async function ensureDatabaseInitialized(env: Env): Promise<void> {
   try {
     const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
     await storage.initializeDatabase();
+    // Schema bootstrap created the rate-limit and webauthn tables;
+    // spare cold isolates their lazy DDL round trips on first login.
+    RateLimitService.markTablesReady(env.DB);
+    markAccountPasskeySchemaReady();
     dbInitialized = true;
     dbInitError = null;
   } catch (error) {
