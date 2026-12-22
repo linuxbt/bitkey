@@ -171,6 +171,7 @@ export async function verifyExistingTwoFactorStepUp(
   const rateLimit = new RateLimitService(env.DB);
   const budgetKey = await stepUpBudgetKey(user.id);
   let reserved = false;
+  let delayMs = 0;
   try {
     // Reserve before proof verification so concurrent guesses cannot
     // burst past the hourly cap before failures are recorded.
@@ -180,9 +181,7 @@ export async function verifyExistingTwoFactorStepUp(
     const budget = await rateLimit.reserveAccountLoginAttempt(budgetKey, { authenticated: true });
     if (!budget.allowed) return false;
     reserved = true;
-    if (budget.delayMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, budget.delayMs));
-    }
+    delayMs = budget.delayMs;
   } catch {
     // Limiter unavailable: fall through to proof verification.
   }
@@ -257,6 +256,11 @@ export async function verifyExistingTwoFactorStepUp(
     // Limiter unavailable: the proof result above still stands.
   }
   if (!verified) {
+    // Progressive delay is paid on failure only (guessing throttle);
+    // a correct proof never waits out retained failures.
+    if (delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
     // Audit every failed proof (bounded by the hourly budget above, so
     // this cannot become an unbounded D1-write amplifier; budget-exhausted
     // rejections return earlier and are not logged per attempt).

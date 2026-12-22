@@ -753,6 +753,22 @@ export class RateLimitService {
       .run();
   }
 
+  // Full successful authentication clears retained failures: the
+  // owner proved password + second factor, so an earlier failure
+  // burst (or server-error era) must not keep taxing every login
+  // with progressive delay for the rest of the window. Guessing
+  // never reaches this path.
+  async clearAccountLoginBudget(
+    accountKey: string,
+    options: { authenticated?: boolean } = {}
+  ): Promise<void> {
+    await this.ensureLoginIpTable();
+    await this.db
+      .prepare('DELETE FROM login_attempts_ip WHERE ip = ?')
+      .bind(accountBudgetRowKey(accountKey, options.authenticated))
+      .run();
+  }
+
   // Release one reserved slot without touching concurrent attempts or
   // retained failures. Dropping below the cap also clears a lock this
   // slot may have tripped (e.g. a correct password that only needs a

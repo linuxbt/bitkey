@@ -510,8 +510,10 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       );
     }
     // Progressive delay overlaps user lookup + password verification
-    // below instead of preceding them serially; it is awaited before
-    // any response branch, so response timing still pays the delay.
+    // and is paid only on failure responses: it throttles guessing
+    // throughput, while a correct password (challenge or full login)
+    // must not make the owner wait out retained failures from an
+    // earlier incident on every login for the rest of the hour.
     const accountDelay = accountCheck.delayMs > 0
       ? new Promise((resolve) => setTimeout(resolve, accountCheck.delayMs))
       : null;
@@ -537,8 +539,8 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       effectiveWebAuthnCredentials = credentials;
       valid = !!user && user.status === 'active' && passwordValid;
     }
-    if (accountDelay) await accountDelay;
     if (!valid || !user || validateKdfConfig(user)) {
+      if (accountDelay) await accountDelay;
       const failed = await rateLimit.recordFailedLogin(loginIdentifier);
       const action = user && user.status !== 'active'
         ? 'auth.login.failed.user_inactive'
@@ -587,10 +589,13 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         return await twoFactorRequiredResponse(request, env, storage, user, 'Two factor required.');
       }
 
-      const failTwoFactor = (reason: string) => recordFailedTwoFactorAndBuildResponse(
-        env, request, rateLimit, loginIdentifier, user,
-        normalizedTwoFactorProvider, reason, deviceInfo.deviceIdentifier
-      );
+      const failTwoFactor = async (reason: string) => {
+        if (accountDelay) await accountDelay;
+        return recordFailedTwoFactorAndBuildResponse(
+          env, request, rateLimit, loginIdentifier, user,
+          normalizedTwoFactorProvider, reason, deviceInfo.deviceIdentifier
+        );
+      };
 
       if (usingRememberProvider) {
         if (deviceInfo.deviceIdentifier && await rememberTokenMatchesStamp(normalizedTwoFactorToken, user.securityStamp)) {
@@ -765,7 +770,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     // four serial D1 round trips.
     const [, , accessToken, refreshToken] = await Promise.all([
       rateLimit.clearLoginAttempts(loginIdentifier, loginCheck.reservationKey),
-      rateLimit.refundAccountLoginAttempt(accountIdentifier),
+      rateLimit.clearAccountLoginBudget(accountIdentifier),
       auth.generateAccessToken(user, deviceSession),
       auth.generateRefreshToken(user, deviceSession, resolveRefreshClientType(request, body)),
     ]);

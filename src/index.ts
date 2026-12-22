@@ -97,9 +97,13 @@ async function ensureDatabaseInitialized(env: Env): Promise<void> {
   // the claimant's request ends mid-init, the claim expires and a
   // waiter takes over — worst case a duplicate idempotent run.
   const now = Date.now();
-  if (dbInitClaimedAt && now - dbInitClaimedAt < 5_000) {
-    while (!dbInitialized && Date.now() - dbInitClaimedAt < 5_000) {
-      await new Promise((resolve) => setTimeout(resolve, 100));
+  // Short claim window: batched init settles well inside it, and a
+  // waiter that outlives it runs the idempotent fast-path check
+  // itself instead of parking for 5s behind a dead claimant (the
+  // 9s two-factor request in the login waterfall).
+  if (dbInitClaimedAt && now - dbInitClaimedAt < 1_500) {
+    while (!dbInitialized && Date.now() - dbInitClaimedAt < 1_500) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
     }
     if (dbInitialized) return;
   }
