@@ -170,7 +170,7 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // Bump this whenever src/services/storage-schema.ts or migrations/0001_init.sql
 // changes. Existing D1 installs only rerun ensureStorageSchema() when this value
 // differs from config.schema.version.
-const STORAGE_SCHEMA_VERSION = '2026-12-22-deep360-vault-usage-counter';
+const STORAGE_SCHEMA_VERSION = '2026-12-22-login500b-schema-recheck';
 const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'used_refresh_tokens', 'instance_file_usage', 'user_vault_usage'] as const;
 
 // D1-backed storage.
@@ -214,7 +214,17 @@ export class StorageService {
       .bind(...REQUIRED_SCHEMA_TABLES)
       .all<{ name: string }>();
     const found = new Set((result.results || []).map((row) => row.name));
-    return REQUIRED_SCHEMA_TABLES.every((table) => found.has(table));
+    if (!REQUIRED_SCHEMA_TABLES.every((table) => found.has(table))) return false;
+    // A reused D1 can carry a current schema.version marker while
+    // columns added later are still missing; getUser then dies with
+    // "no such column" and login returns a generic 500 before the
+    // 2FA challenge. Verify the columns the login path selects.
+    const columns = await this.db
+      .prepare('PRAGMA table_info(users)')
+      .all<{ name: string }>();
+    const present = new Set((columns.results || []).map((row) => row.name));
+    return ['account_signatures', 'user_key_id', 'totp_secret', 'totp_recovery_code', 'verify_devices']
+      .every((column) => present.has(column));
   }
 
   private sqlChunkSize(fixedBindCount: number, bindCountPerItem = 1): number {

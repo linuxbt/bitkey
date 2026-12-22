@@ -2,6 +2,11 @@ import { hashApiKey, isStoredApiKeyHash } from '../utils/api-key';
 
 const PREFIX = 'aesgcm:v1:';
 
+// Configuration/data errors that must surface verbatim to the operator
+// instead of a generic "Internal server error": a wrong or rotated
+// ACCOUNT_ENCRYPTION_KEY otherwise locks every login with no hint.
+export class AccountSecretConfigError extends Error { constructor(message: string) { super(message); this.name = 'AccountSecretConfigError'; } }
+
 export async function migrateAccountCredentials(db: D1Database, secret?: string): Promise<void> {
   while (true) {
     const rows = await db.prepare(
@@ -25,9 +30,9 @@ export async function migrateAccountCredentials(db: D1Database, secret?: string)
 }
 
 async function keyFor(secret: string | undefined): Promise<CryptoKey> {
-  if (!secret || !/^[A-Za-z0-9+/]{43}=$/.test(secret)) throw new Error('ACCOUNT_ENCRYPTION_KEY must be a base64-encoded random 32-byte key');
+  if (!secret || !/^[A-Za-z0-9+/]{43}=$/.test(secret)) throw new AccountSecretConfigError('ACCOUNT_ENCRYPTION_KEY must be a base64-encoded random 32-byte key');
   const bytes = Uint8Array.from(atob(secret), c => c.charCodeAt(0));
-  if (bytes.length !== 32 || btoa(String.fromCharCode(...bytes)) !== secret) throw new Error('Invalid ACCOUNT_ENCRYPTION_KEY');
+  if (bytes.length !== 32 || btoa(String.fromCharCode(...bytes)) !== secret) throw new AccountSecretConfigError('Invalid ACCOUNT_ENCRYPTION_KEY');
   return crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt', 'decrypt']);
 }
 
@@ -40,11 +45,16 @@ export async function sealAccountSecret(value: string | null | undefined, secret
 
 export async function openAccountSecret(value: string | null | undefined, secret: string | undefined, userId: string, field: string): Promise<string | null> {
   if (value == null) return null;
-  if (!value.startsWith(PREFIX)) throw new Error('Unencrypted account secret is not supported');
+  if (!value.startsWith(PREFIX)) throw new AccountSecretConfigError('Stored account secret is unencrypted; restart the Worker so migration can seal it, or restore the original ACCOUNT_ENCRYPTION_KEY');
   const parts = value.slice(PREFIX.length).split(':');
-  if (parts.length !== 2) throw new Error('Invalid encrypted account secret');
+  if (parts.length !== 2) throw new AccountSecretConfigError('Invalid encrypted account secret');
   const iv = Uint8Array.from(atob(parts[0]), c => c.charCodeAt(0));
   const encrypted = Uint8Array.from(atob(parts[1]), c => c.charCodeAt(0));
-  if (iv.length !== 12) throw new Error('Invalid encrypted account secret');
-  return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(`${userId}:${field}`) }, await keyFor(secret), encrypted));
+  if (iv.length !== 12) throw new AccountSecretConfigError('Invalid encrypted account secret');
+  try {
+    return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(`${userId}:${field}`) }, await keyFor(secret), encrypted));
+  } catch (error) {
+    if (error instanceof AccountSecretConfigError) throw error;
+    throw new AccountSecretConfigError('Cannot decrypt stored account secret: ACCOUNT_ENCRYPTION_KEY does not match the key used when the secret was stored');
+  }
 }

@@ -18,6 +18,17 @@ export class UserWriteConflictError extends Error {
   }
 }
 
+// A corrupt signatures blob must not lock login with a generic 500;
+// treat it as unenrolled so the next password login re-enrolls.
+function parseAccountSignatures(value: unknown): User['accountSignatures'] {
+  if (value == null) return null;
+  try {
+    return JSON.parse(String(value));
+  } catch {
+    return null;
+  }
+}
+
 async function mapUserRow(row: any, secret?: string): Promise<User> {
   const user: User = {
     id: row.id,
@@ -28,7 +39,7 @@ async function mapUserRow(row: any, secret?: string): Promise<User> {
     key: row.key,
     privateKey: row.private_key,
     publicKey: row.public_key,
-    accountSignatures: row.account_signatures == null ? null : JSON.parse(row.account_signatures),
+    accountSignatures: parseAccountSignatures(row.account_signatures),
     kdfType: row.kdf_type,
     kdfIterations: row.kdf_iterations,
     kdfMemory: row.kdf_memory ?? undefined,

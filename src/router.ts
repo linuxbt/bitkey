@@ -393,6 +393,17 @@ async function handleRequestInner(
     if (error instanceof Error && error.message.includes(STORAGE_QUOTA_ERROR)) return attachRotatedRecoveryCode(errorResponse(STORAGE_QUOTA_ERROR, 413), rotatedTracking);
     if (error instanceof Error && error.message.includes(VAULT_DATA_QUOTA_ERROR)) return attachRotatedRecoveryCode(errorResponse(VAULT_DATA_QUOTA_ERROR, 413), rotatedTracking);
     console.error('Request error:', error);
+    if (error instanceof Error && error.name === 'AccountSecretConfigError') {
+      return attachRotatedRecoveryCode(errorResponse(error.message, 500), rotatedTracking);
+    }
+    // Stale/reused D1 schema: name the missing column/table so the
+    // operator can act instead of facing a generic 500 at login.
+    if (error instanceof Error && /no such (column|table)/i.test(error.message)) {
+      return attachRotatedRecoveryCode(
+        errorResponse(`Database schema is outdated (${error.message}); redeploy so schema migration reruns`, 500),
+        rotatedTracking
+      );
+    }
     return attachRotatedRecoveryCode(errorResponse('Internal server error', 500), rotatedTracking);
   }
 }
