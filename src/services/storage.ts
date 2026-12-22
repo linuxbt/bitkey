@@ -299,11 +299,16 @@ export class StorageService {
     // credentials. Registration with Bitwarden happens only when the
     // push relay is explicitly enabled (ENABLE_PUSH_RELAY=1), on first
     // push use — never unconditionally at startup.
-    await migratePushInstallationCredentials(this.db, this.accountEncryptionKey);
-    await migrateAccountCredentials(this.db, this.accountEncryptionKey);
-    // Schema (and the auth_requests table) exists by now; clear any
-    // legacy login-approval rows left from before the feature removal.
-    await this.maybePruneExpiredAuthRequests(true);
+    // Independent tables: run concurrently so a cold isolate pays one
+    // D1 round-trip instead of three sequential ones before the first
+    // response (first-visit bootstrap felt stuck for seconds).
+    await Promise.all([
+      migratePushInstallationCredentials(this.db, this.accountEncryptionKey),
+      migrateAccountCredentials(this.db, this.accountEncryptionKey),
+      // Schema (and the auth_requests table) exists by now; clear any
+      // legacy login-approval rows left from before the feature removal.
+      this.maybePruneExpiredAuthRequests(true),
+    ]);
 
     StorageService.schemaVerified = true;
   }

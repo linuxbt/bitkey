@@ -7,6 +7,13 @@ All notable changes to Bitkey are recorded here. Version history before
 
 ### Fixed
 
+- Every API request no longer fails in the Workers runtime: request
+  context now enters via `AsyncLocalStorage.run()` instead of
+  `enterWith()` (unimplemented in workerd), which had made
+  `/api/web-bootstrap` return 500 and left fresh deployments stuck on
+  the login page. Cold-start database initialization and the bootstrap
+  queries also run concurrently instead of sequentially.
+
 - Fresh deployments land on the administrator registration form on first
   visit (and via Create account) even before the runtime Secrets are set;
   submitting stays refused server-side until they are configured.

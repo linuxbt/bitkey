@@ -12,7 +12,7 @@ import {
   isRestoreQuiesceActive,
 } from './services/backup-import';
 import { handleAuthenticatedRoute } from './router-authenticated';
-import { attachRotatedRecoveryCode, enterRotatedRecoveryCodeTracking, type TwoFactorStepUpResult } from './services/two-factor-step-up';
+import { attachRotatedRecoveryCode, runWithRotatedRecoveryCodeTracking, type TwoFactorStepUpResult } from './services/two-factor-step-up';
 import { handlePublicRoute } from './router-public';
 import { INSTANCE_FILE_QUOTA_ERROR, STORAGE_QUOTA_ERROR, VAULT_DATA_QUOTA_ERROR } from './services/storage-quota';
 
@@ -176,8 +176,19 @@ async function enforceRequestBodyLimit(
 export async function handleRequest(request: Request, env: Env): Promise<Response> {
   // Track any recovery code rotated/minted during this request so an
   // exception after rotation cannot lose the only copy of the new code.
+  // Enter via AsyncLocalStorage.run(): workerd does not implement
+  // enterWith() and throws on every request (bootstrap included), which
+  // left first-visit users stuck on the login page.
   const rotatedTracking: TwoFactorStepUpResult = {};
-  enterRotatedRecoveryCodeTracking(rotatedTracking);
+  return runWithRotatedRecoveryCodeTracking(rotatedTracking, () =>
+    handleRequestInner(request, env, rotatedTracking));
+}
+
+async function handleRequestInner(
+  request: Request,
+  env: Env,
+  rotatedTracking: TwoFactorStepUpResult
+): Promise<Response> {
   const url = new URL(request.url);
   if (url.protocol !== 'https:') return errorResponse('HTTPS is required', 403);
   const path = url.pathname;

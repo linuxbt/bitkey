@@ -37,9 +37,9 @@ export const ROTATED_RECOVERY_CODE_HEADER = 'X-NodeWarden-New-Recovery-Code';
 // remains the delivery path.
 const rotatedCodeContext = new AsyncLocalStorage<TwoFactorStepUpResult>();
 
-export function enterRotatedRecoveryCodeTracking(result: TwoFactorStepUpResult): void {
-  rotatedCodeContext.enterWith(result);
-}
+// NOTE: never use AsyncLocalStorage enterWith here — workerd (the
+// Cloudflare Workers runtime) does not implement it and throws on every
+// request, while Node tests pass. Always enter via .run() below.
 
 // Record a freshly minted (not rotated) recovery code into the same
 // tracking, for first-factor enrollment paths that surface the code via
