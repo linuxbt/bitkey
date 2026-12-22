@@ -793,7 +793,6 @@ export class RateLimitService {
     const key = accountBudgetRowKey(accountKey, options.authenticated);
     const now = Date.now();
     const windowMs = ACCOUNT_BUDGET_WINDOW_MS;
-    const max = LIMITS.rateLimit.accountLoginMaxAttemptsPerHour;
     const [insertResult, counterResult] = await this.batch([
       this.accountReserveStatement(key, now),
       this.counterAdjustStatement('login', 'login_attempts_ip', 'ip', key, now),
@@ -1096,6 +1095,26 @@ export class RateLimitService {
     if (Number(result.meta.changes || 0) > 0 && !bucketKey.startsWith('instance:')) {
       await this.adjustCounter('strict', -Number(result.meta.changes || 0));
     }
+  }
+
+  // Give back units consumed for an operation that then failed
+  // (e.g. a soft delete whose CAS lost): a failed attempt must not
+  // burn the allowance a successful one would have used, or a run
+  // of failures locks the owner out of ordinary single-item deletes
+  // for the rest of the window. Only the current window's bucket is
+  // touched and the count never drops below zero.
+  async refundBudgetWithWindow(identifier: string, windowSeconds: number, units = 1): Promise<void> {
+    await this.ensureStrictBudgetTable();
+    const windowSize = Math.max(1, Math.floor(windowSeconds));
+    const nowSec = Math.floor(Date.now() / 1000);
+    const windowStart = nowSec - (nowSec % windowSize);
+    let key = identifier.trim() || 'unknown';
+    if (key.startsWith('__')) key = `budget:${key}`;
+    const bucketKey = `${key}:${windowStart}`;
+    await this.db
+      .prepare('UPDATE rate_limit_buckets SET count = MAX(0, count - ?) WHERE bucket_key = ?')
+      .bind(Math.max(1, Math.floor(units)), bucketKey)
+      .run();
   }
 }
 

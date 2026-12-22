@@ -13,6 +13,10 @@ type KdfJob = {
 };
 
 self.addEventListener('message', async (event: MessageEvent<KdfJob>) => {
+  // Dedicated worker: only the creating page can post here, and its
+  // messages arrive with an empty origin. Reject anything that does
+  // carry a foreign origin instead of trusting it blindly.
+  if (event.origin !== '' && event.origin !== self.location.origin) return;
   const job = event.data;
   try {
     const result = await argon2idWasm({

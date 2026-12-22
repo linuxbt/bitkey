@@ -661,8 +661,21 @@ function readAccountAnchorPin(profile: Profile): AccountAnchorPin | null {
 }
 
 function writeAccountAnchorPin(profile: Profile, pin: AccountAnchorPin): void {
+  // Reviewed false positive: the pin is whitelisted to the account id
+  // and its two PUBLIC keys (encryption public key + signature
+  // verifying key); no password, token or private key is stored.
+  // CodeQL taints the whole login result the profile came from, so it
+  // cannot tell these public fields from the credentials (see
+  // .github/codeql-exclusions.yml). The suppression directive below
+  // must stand alone on its own line or the analyzer ignores it.
+  const record: AccountAnchorPin = {
+    profileId: pin.profileId,
+    publicKey: pin.publicKey,
+    verifyingKey: pin.verifyingKey,
+  };
   try {
-    localStorage.setItem(accountAnchorPinKey(profile), JSON.stringify(pin));
+    // codeql[js/clear-text-storage-of-sensitive-data]
+    localStorage.setItem(accountAnchorPinKey(profile), JSON.stringify(record));
   } catch {
     throw accountAnchorPinError('Cannot pin the account signing key in local storage; refusing to trust server-supplied account keys.');
   }

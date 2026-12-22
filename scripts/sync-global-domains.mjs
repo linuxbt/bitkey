@@ -434,13 +434,23 @@ async function main() {
   if (!/^[\[\]{},":a-zA-Z0-9._\- \n]+$/.test(rulesJson)) {
     throw new Error('Refusing to write global domain rules: unexpected characters in generated JSON');
   }
+  const metaJson = formatMetaJson(meta);
+  // Same fail-closed charset guard as the rules write below: the meta
+  // file may only contain the fixed source label, the validated ref /
+  // resolved SHA, counts, an ISO timestamp and the constant source
+  // paths/URLs. Anything else means a field above was not validated.
+  if (!/^[\[\]{},":a-zA-Z0-9._\-/+ \n]+$/.test(metaJson)) {
+    throw new Error('Refusing to write global domain meta: unexpected characters in generated JSON');
+  }
   await mkdir(OUTPUT_DIR, { recursive: true });
   // codeql[js/http-to-file-access]
   await writeFile(OUT_FILE, `${rulesJson}\n`, 'utf8');
   // Each suppression comment covers only the single line below it;
-  // the meta write needs its own (alert #91 was this line).
+  // the meta write needs its own (alert #91 was this line). The
+  // charset guard above is the real fix; the directive stays as a
+  // second line of defence if the analyzer does not credit the guard.
   // codeql[js/http-to-file-access]
-  await writeFile(META_FILE, `${formatMetaJson(meta)}\n`, 'utf8');
+  await writeFile(META_FILE, `${metaJson}\n`, 'utf8');
 
   console.log(`Wrote ${rules.length} global domain rules (${domainsCount} domains) from bitwarden/server@${ref} (${resolvedSha}).`);
 }
