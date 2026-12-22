@@ -13,6 +13,7 @@ import {
   runWithQuiesceRequestMemo,
 } from './services/backup-import';
 import { handleAuthenticatedRoute } from './router-authenticated';
+import { accountPasskeySchemaReady, markAccountPasskeySchemaReady } from './services/storage-account-passkey-repo';
 import { attachRotatedRecoveryCode, runWithRotatedRecoveryCodeTracking, type TwoFactorStepUpResult } from './services/two-factor-step-up';
 import { handlePublicRoute } from './router-public';
 import { INSTANCE_FILE_QUOTA_ERROR, STORAGE_QUOTA_ERROR, VAULT_DATA_QUOTA_ERROR } from './services/storage-quota';
@@ -281,6 +282,11 @@ async function handleRequestInner(
     // schema-bootstrap table-ready marks across so cold isolates do
     // not re-run rate-limit DDL through it.
     if (RateLimitService.tablesReady(env.DB)) RateLimitService.markTablesReady(gated);
+    // Same carry-over for the account-passkey schema mark: without
+    // it, the first sync/login in every cold isolate re-ran the
+    // CREATE/PRAGMA/index DDL through the gated handle (~11 extra
+    // remote round trips) despite initializeDatabase marking ready.
+    if (accountPasskeySchemaReady(env.DB)) markAccountPasskeySchemaReady(gated);
     env = { ...env, DB: gated };
   }
   if (!isSendEnabled() && /^\/api\/sends(?:\/|$)/i.test(path)) {

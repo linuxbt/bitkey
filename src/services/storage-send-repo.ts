@@ -76,7 +76,7 @@ async function protectLegacySend(db: D1Database, row: any): Promise<Send | null>
   return send;
 }
 
-async function protectLegacySends(db: D1Database, rows: any[]): Promise<Send[]> {
+export async function protectLegacySends(db: D1Database, rows: any[]): Promise<Send[]> {
   const sends: Send[] = [];
   for (const row of rows) {
     const send = await protectLegacySend(db, row);
@@ -327,13 +327,16 @@ export async function bulkDeleteSends(
   return updateRevisionDate(userId);
 }
 
-export async function getAllSends(db: D1Database, userId: string): Promise<Send[]> {
-  const res = await db
+export function allSendsStatement(db: D1Database, userId: string): D1PreparedStatement {
+  return db
     .prepare(
       'SELECT id, user_id, type, name, notes, data, key, password_hash, password_salt, password_iterations, auth_type, emails, max_access_count, access_count, disabled, hide_email, created_at, updated_at, expiration_date, deletion_date FROM sends WHERE user_id = ? ORDER BY updated_at DESC'
     )
-    .bind(userId)
-    .all<any>();
+    .bind(userId);
+}
+
+export async function getAllSends(db: D1Database, userId: string): Promise<Send[]> {
+  const res = await allSendsStatement(db, userId).all<any>();
   return protectLegacySends(db, res.results || []);
 }
 

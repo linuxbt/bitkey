@@ -26,7 +26,7 @@ import { generateUUID } from '../utils/uuid';
 import { deleteBlobObject, getAttachmentObjectKey } from '../services/blob-store';
 import { parsePagination, encodeContinuationToken } from '../utils/pagination';
 import { readActingDeviceIdentifier } from '../utils/device';
-import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
+import { auditRequestMetadata, buildAuditLog, maybePruneAuditLogsAfterWrite, writeAuditEvent } from '../services/audit-events';
 import { readNullableFullUpdateField } from './cipher-full-update';
 import { parseBulkIds } from '../utils/bulk-ids';
 import { parseSealedCipherBlob } from '../../shared/cipher-blob';
@@ -207,6 +207,26 @@ function syncCipherComputedAliases(cipher: Cipher): Cipher {
   cipher.archivedDate = cipher.archivedAt ?? null;
   cipher.deletedDate = cipher.deletedAt ?? null;
   return cipher;
+}
+
+function cipherAuditLog(
+  request: Request,
+  userId: string,
+  action: string,
+  metadata: Record<string, unknown>
+) {
+  return buildAuditLog({
+    actorUserId: userId,
+    action,
+    category: 'data',
+    level: action.includes('delete') ? 'security' : 'info',
+    targetType: 'cipher',
+    targetId: typeof metadata.id === 'string' ? metadata.id : null,
+    metadata: {
+      ...metadata,
+      ...auditRequestMetadata(request),
+    },
+  });
 }
 
 async function writeCipherAudit(
@@ -1564,9 +1584,18 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
 }
 
 // DELETE /api/ciphers/:id
-export async function handleDeleteCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
+export async function handleDeleteCipher(
+  request: Request,
+  env: Env,
+  userId: string,
+  id: string,
+  // Compat DELETE already read the cipher to decide idempotence;
+  // re-reading it here cost the official client another remote
+  // round trip on every delete.
+  prefetchedCipher?: Cipher
+): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const cipher = await storage.getCipherForUser(id, userId);
+  const cipher = prefetchedCipher ?? await storage.getCipherForUser(id, userId);
 
   if (!cipher || cipher.userId !== userId) {
     return errorResponse('Cipher not found', 404);
@@ -1585,22 +1614,29 @@ export async function handleDeleteCipher(request: Request, env: Env, userId: str
     if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
   }
 
-  // Soft delete
+  // Soft delete: CAS save + revision bump + audit insert in ONE
+  // batch round trip (was three sequential remote trips; the
+  // official client's delete sat at ten-plus seconds over a
+  // high-latency D1). Budget/step-up checks above are unchanged.
   const expectedUpdatedAt = cipher.updatedAt;
   cipher.deletedAt = nextUpdatedAtAfter(expectedUpdatedAt);
   cipher.updatedAt = cipher.deletedAt;
   syncCipherComputedAliases(cipher);
-  if (!(await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt }))) {
+  const { saved, revisionDate } = await storage.softDeleteCipherWithRevisionAndAudit(
+    cipher,
+    expectedUpdatedAt,
+    cipherAuditLog(request, userId, 'cipher.delete.soft', {
+      id: cipher.id,
+      type: cipher.type,
+      folderId: cipher.folderId ?? null,
+    })
+  );
+  if (!saved || !revisionDate) {
     return cipherCasFailureResponse(storage, id, userId);
   }
-  const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherDeleteForRequest(request, env, cipher, revisionDate);
-  await writeCipherAudit(storage, request, userId, 'cipher.delete.soft', {
-    id: cipher.id,
-    type: cipher.type,
-    folderId: cipher.folderId ?? null,
-  });
+  await maybePruneAuditLogsAfterWrite(storage);
 
   return attachRotatedRecoveryCode(jsonResponse(
     cipherToResponse(cipher, [], cipherResponseOptionsForRequest(request))
@@ -1685,7 +1721,7 @@ export async function handleDeleteCipherCompat(request: Request, env: Env, userI
     // Already trashed: idempotent success, no state change.
     return jsonResponse(cipherToResponse(cipher, [], cipherResponseOptionsForRequest(request)));
   }
-  return handleDeleteCipher(request, env, userId, id);
+  return handleDeleteCipher(request, env, userId, id, cipher);
 }
 
 const PERMANENT_DELETE_WORDING = {
@@ -1726,14 +1762,17 @@ export async function handlePermanentDeleteCipher(request: Request, env: Env, us
     return attachRotatedRecoveryCode(errorResponse('Cipher is no longer in the trash', 409), stepUpResult);
   }
   await deleteCapturedAttachmentBlobs(env, storage, mergeCapturedAttachmentBlobs(capturedByCipher, [id]));
-  const revisionDate = await storage.updateRevisionDate(userId);
+  const revisionDate = await storage.bumpRevisionAndAudit(
+    userId,
+    cipherAuditLog(request, userId, 'cipher.delete.permanent', {
+      id,
+      type: cipher.type,
+      folderId: cipher.folderId ?? null,
+    })
+  );
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherDeleteForRequest(request, env, cipher, revisionDate);
-  await writeCipherAudit(storage, request, userId, 'cipher.delete.permanent', {
-    id,
-    type: cipher.type,
-    folderId: cipher.folderId ?? null,
-  });
+  await maybePruneAuditLogsAfterWrite(storage);
 
   return attachRotatedRecoveryCode(new Response(null, { status: 204 }), stepUpResult);
 }
@@ -2101,14 +2140,19 @@ export async function handleBulkDeleteCiphers(request: Request, env: Env, userId
   if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
 
   if (affectedIds.length) {
-    const revisionDate = await storage.bulkSoftDeleteCiphers(affectedIds, userId);
+    // Chunk updates + revision bump + audit insert share one batch.
+    const revisionDate = await storage.bulkSoftDeleteCiphers(
+      affectedIds,
+      userId,
+      cipherAuditLog(request, userId, 'cipher.delete.soft.bulk', {
+        count: affectedIds.length,
+        requestedCount: ids.length,
+      })
+    );
     if (revisionDate) {
       notifyVaultSyncForRequest(request, env, userId, revisionDate);
       notifyUserCiphersSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
-      await writeCipherAudit(storage, request, userId, 'cipher.delete.soft.bulk', {
-        count: affectedIds.length,
-        requestedCount: ids.length,
-      });
+      await maybePruneAuditLogsAfterWrite(storage);
     }
   }
 

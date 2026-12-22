@@ -160,12 +160,12 @@ export class AuthService {
     if (!payload) return null;
 
     // Revocations can be written by another Worker isolate between requests.
-    // User and device rows are independent reads: fetch in parallel
-    // so every authenticated request pays one D1 round trip, not two.
-    const [user, device] = await Promise.all([
-      this.storage.getUserById(payload.sub),
-      payload.did ? this.storage.getDevice(payload.sub, payload.did) : Promise.resolve(null),
-    ]);
+    // User and device rows ride one D1 batch: every authenticated
+    // request pays one round trip, not two separate queries.
+    const { user, device } = await this.storage.getAuthContext(
+      payload.sub,
+      payload.did ? String(payload.did) : null
+    );
     if (!user) return null;
     if (user.status !== 'active' || validateKdfConfig(user)) return null;
 

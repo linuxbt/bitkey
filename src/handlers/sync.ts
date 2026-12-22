@@ -78,10 +78,9 @@ export async function handleSync(request: Request, env: Env, userId: string, cur
     return errorResponse('User not found', 404);
   }
 
-  const [revisionDate, allPasskeys] = await Promise.all([
-    storage.getRevisionDate(userId),
-    storage.getAllAccountPasskeyCredentialsByUserId(userId),
-  ]);
+  // One batch round trip for the cache-key inputs (was two
+  // parallel queries), one more below for the vault payload.
+  const { revisionDate, allPasskeys } = await storage.getSyncBootstrap(userId);
   const accountPasskeys = allPasskeys.filter((credential) => credential.purpose === 'login');
   const hasTwoFactorPasskey = allPasskeys.some((credential) => credential.purpose === 'twoFactor');
   const accountPasskeyCacheTag = accountPasskeys
@@ -107,13 +106,8 @@ export async function handleSync(request: Request, env: Env, userId: string, cur
     return cachedResponse;
   }
 
-  const [ciphers, folders, sends, attachmentsByCipher, domainSettings] = await Promise.all([
-    storage.getAllCiphers(userId),
-    storage.getAllFolders(userId),
-    excludeSends ? Promise.resolve([]) : storage.getAllSends(userId),
-    storage.getAttachmentsByUserId(userId),
-    excludeDomains ? Promise.resolve(null) : storage.getUserDomainSettings(userId),
-  ]);
+  const { ciphers, folders, sends, attachmentsByCipher, domainSettings } =
+    await storage.getSyncVaultData(userId, { excludeSends, excludeDomains });
   const webAuthnPrfOptions = accountPasskeys
     .map((credential) => buildWebAuthnPrfOption(credential))
     .filter((option): option is NonNullable<typeof option> => !!option);
@@ -175,9 +169,14 @@ export async function handleSync(request: Request, env: Env, userId: string, cur
   };
 
   const body = JSON.stringify(syncResponse);
+  // no-store to the client: a private max-age let official clients
+  // serve a pre-delete sync body from their HTTP cache, so a
+  // just-deleted item reappeared until the TTL expired. The
+  // server-side Cache API copy stays, keyed by revision date, so
+  // repeat syncs at the same revision are still cheap.
   const headers = {
     'Content-Type': 'application/json',
-    'Cache-Control': `private, max-age=${Math.max(1, Math.floor(LIMITS.cache.syncResponseTtlMs / 1000))}`,
+    'Cache-Control': 'private, no-store',
   };
   await writeSyncCache(cacheRequest, body, headers);
   return new Response(body, { status: 200, headers });

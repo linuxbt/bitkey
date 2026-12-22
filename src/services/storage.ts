@@ -26,6 +26,7 @@ import {
 import {
   type AuditLogListOptions,
   createAuditLog as createStoredAuditLog,
+  createAuditLogStatement as buildStoredAuditLogStatement,
   clearAuditLogs as clearStoredAuditLogs,
   assignInviteUsedBy as assignStoredInviteUsedBy,
   createInvite as createStoredInvite,
@@ -50,6 +51,8 @@ import {
   getFoldersByIds as listStoredFoldersByIds,
   getFoldersPage as listStoredFoldersPage,
   saveFolder as saveStoredFolder,
+  allFoldersStatement,
+  mapFolderRows,
 } from './storage-folder-repo';
 import {
   bulkArchiveCiphers as archiveStoredCiphers,
@@ -65,7 +68,10 @@ import {
   getCipherForUser as findStoredCipherForUser,
   getCiphersByIds as listStoredCiphersByIds,
   getCiphersPage as listStoredCiphersPage,
+  allCiphersStatement,
+  cipherCasSaveStatement,
   cipherSaveStatement,
+  mapCipherRows,
   saveCipher as saveStoredCipher,
   updateCipherIfUnchanged as updateStoredCipherIfUnchanged,
   deleteCipher as deleteStoredCipher,
@@ -83,7 +89,9 @@ import {
   getAttachmentForUser as findStoredAttachmentForUser,
   getAttachmentsByCipher as listStoredAttachmentsByCipher,
   getAttachmentsByCipherIds as listStoredAttachmentsByCipherIds,
+  attachmentsByUserStatement,
   getAttachmentsByUserId as listStoredAttachmentsByUserId,
+  groupAttachmentRows,
   retryAttachmentUpload,
   completeClaimedAttachmentUpload,
   saveAttachment as saveStoredAttachment,
@@ -104,6 +112,8 @@ import {
   incrementSendAccessCount as incrementStoredSendAccessCount,
   retrySendFileUpload,
   saveSend as saveStoredSend,
+  allSendsStatement,
+  protectLegacySends,
 } from './storage-send-repo';
 import {
   bindRefreshTokenDeviceStamp as bindStoredRefreshTokenDeviceStamp,
@@ -157,7 +167,9 @@ import {
 } from './storage-revision-repo';
 import {
   getUserDomainSettings as getStoredUserDomainSettings,
+  mapUserDomainSettingsRow,
   saveUserDomainSettings as saveStoredUserDomainSettings,
+  userDomainSettingsStatement,
 } from './storage-domain-rules-repo';
 import {
   consumeAccountPasskeyChallenge as consumeStoredAccountPasskeyChallenge,
@@ -446,6 +458,82 @@ export class StorageService {
     return findStoredUserById(this.db, id, this.accountEncryptionKey);
   }
 
+  // Access-token verification lookup in ONE batch round trip: user
+  // row + presenting device row. Every authenticated request (the
+  // official client's delete included) paid these as two separate
+  // queries before; over remote D1 each costs hundreds of ms.
+  async getAuthContext(userId: string, deviceIdentifier: string | null): Promise<{
+    user: User | null;
+    device: Device | null;
+  }> {
+    const [userResult, deviceResult] = await this.batchStatements([
+      this.db.prepare(`SELECT ${USER_SELECT_COLUMNS} FROM users WHERE id = ?`).bind(userId),
+      this.db.prepare(
+        `SELECT ${DEVICE_SELECT_COLUMNS} FROM devices WHERE user_id = ? AND device_identifier = ? LIMIT 1`
+      ).bind(userId, deviceIdentifier ?? ''),
+    ]);
+    const userRow = userResult.results?.[0] ?? null;
+    return {
+      user: userRow ? await mapUserRow(userRow, this.accountEncryptionKey) : null,
+      device: deviceResult.results?.[0] ? mapDeviceRow(deviceResult.results[0]) : null,
+    };
+  }
+
+  // /api/sync bootstrap in ONE batch: revision date + account
+  // passkey credentials (the cache-key inputs). These were two
+  // parallel queries; over remote D1 parallel queries still queue
+  // behind each other often enough that a few-item sync took 5-8s.
+  async getSyncBootstrap(userId: string): Promise<{
+    revisionDate: string;
+    allPasskeys: AccountPasskeyCredential[];
+  }> {
+    await ensureAccountPasskeySchema(this.db);
+    const [revisionResult, passkeyResult] = await this.batchStatements([
+      this.db.prepare('SELECT revision_date FROM user_revisions WHERE user_id = ?').bind(userId),
+      this.db.prepare('SELECT * FROM webauthn_credentials WHERE user_id = ? ORDER BY created_at ASC').bind(userId),
+    ]);
+    const revisionDate = revisionResult.results?.[0]?.revision_date
+      ?? await this.getRevisionDate(userId);
+    return {
+      revisionDate,
+      allPasskeys: (passkeyResult.results || []).map(mapCredentialRow),
+    };
+  }
+
+  // /api/sync vault payload in ONE batch: ciphers + folders +
+  // sends + attachments + domain settings were five parallel
+  // queries. Excluded sends/domains simply omit their statement.
+  async getSyncVaultData(
+    userId: string,
+    options: { excludeSends: boolean; excludeDomains: boolean }
+  ): Promise<{
+    ciphers: Cipher[];
+    folders: Folder[];
+    sends: Send[];
+    attachmentsByCipher: Map<string, Attachment[]>;
+    domainSettings: ReturnType<typeof mapUserDomainSettingsRow> | null;
+  }> {
+    const statements: D1PreparedStatement[] = [
+      allCiphersStatement(this.db, userId),
+      allFoldersStatement(this.db, userId),
+    ];
+    if (!options.excludeSends) statements.push(allSendsStatement(this.db, userId));
+    statements.push(attachmentsByUserStatement(this.db, userId));
+    if (!options.excludeDomains) statements.push(userDomainSettingsStatement(this.db, userId));
+    const results = await this.batchStatements(statements);
+    let index = 0;
+    const ciphers = mapCipherRows(results[index++]?.results);
+    const folders = mapFolderRows(results[index++]?.results);
+    const sends = options.excludeSends
+      ? []
+      : await protectLegacySends(this.db, results[index++]?.results || []);
+    const attachmentsByCipher = groupAttachmentRows(results[index++]?.results);
+    const domainSettings = options.excludeDomains
+      ? null
+      : mapUserDomainSettingsRow(userId, results[index++]?.results?.[0] ?? null);
+    return { ciphers, folders, sends, attachmentsByCipher, domainSettings };
+  }
+
   async getUserCount(): Promise<number> {
     return countStoredUsers(this.db);
   }
@@ -687,8 +775,70 @@ export class StorageService {
     return deleteStoredCipher(this.db, id, userId, options);
   }
 
-  async bulkSoftDeleteCiphers(ids: string[], userId: string): Promise<string | null> {
-    return softDeleteStoredCiphers(this.db, this.sqlChunkSize.bind(this), this.updateRevisionDate.bind(this), ids, userId);
+  // Soft delete in ONE batch round trip: CAS cipher update +
+  // revision bump + audit insert. The revision and audit statements
+  // are conditional on the cipher row carrying exactly the trash
+  // timestamps this request wrote, evaluated after the CAS inside
+  // the same batch — a lost CAS race leaves neither a sync signal
+  // nor an audit event for a delete that never happened. Before
+  // this, the official client's delete paid save, revision and
+  // audit as three sequential remote round trips.
+  async softDeleteCipherWithRevisionAndAudit(
+    cipher: Cipher,
+    expectedUpdatedAt: string,
+    auditLog: AuditLog | null
+  ): Promise<{ saved: boolean; revisionDate: string | null }> {
+    const date = new Date().toISOString();
+    const trashedCondition = {
+      existsSql: 'SELECT 1 FROM ciphers WHERE id = ? AND user_id = ? AND deleted_at = ? AND updated_at = ?',
+      binds: [cipher.id, cipher.userId, cipher.deletedAt, cipher.updatedAt],
+    };
+    const statements: D1PreparedStatement[] = [
+      cipherCasSaveStatement(this.db, this.safeBind.bind(this), cipher, expectedUpdatedAt),
+      this.db.prepare(
+        'INSERT INTO user_revisions(user_id, revision_date) ' +
+        'SELECT ?, ? WHERE EXISTS(SELECT 1 FROM ciphers WHERE id = ? AND user_id = ? AND deleted_at = ? AND updated_at = ?) ' +
+        'ON CONFLICT(user_id) DO UPDATE SET revision_date = ' +
+        'CASE WHEN user_revisions.revision_date >= excluded.revision_date ' +
+        "THEN strftime('%Y-%m-%dT%H:%M:%fZ', user_revisions.revision_date, '+0.001 seconds') " +
+        'ELSE excluded.revision_date END ' +
+        'RETURNING revision_date'
+      ).bind(cipher.userId, date, ...trashedCondition.binds),
+    ];
+    if (auditLog) {
+      statements.push(buildStoredAuditLogStatement(this.db, auditLog, trashedCondition));
+    }
+    const [saveResult, revisionResult] = await this.batchStatements(statements);
+    const saved = Number(saveResult?.meta?.changes ?? 0) === 1;
+    return {
+      saved,
+      revisionDate: saved ? (revisionResult?.results?.[0]?.revision_date ?? date) : null,
+    };
+  }
+
+  // Revision bump + audit insert in one batch (permanent delete
+  // paid them as two sequential round trips after the row delete).
+  async bumpRevisionAndAudit(userId: string, auditLog: AuditLog | null): Promise<string> {
+    const date = new Date().toISOString();
+    const statements: D1PreparedStatement[] = [revisionBumpStatement(this.db, userId, date)];
+    if (auditLog) statements.push(buildStoredAuditLogStatement(this.db, auditLog));
+    const [revisionResult] = await this.batchStatements(statements);
+    return revisionResult?.results?.[0]?.revision_date ?? date;
+  }
+
+  async bulkSoftDeleteCiphers(
+    ids: string[],
+    userId: string,
+    auditLog: AuditLog | null = null
+  ): Promise<string | null> {
+    const date = new Date().toISOString();
+    const tail: D1PreparedStatement[] = [revisionBumpStatement(this.db, userId, date)];
+    if (auditLog) tail.push(buildStoredAuditLogStatement(this.db, auditLog));
+    const result = await softDeleteStoredCiphers(
+      this.db, this.sqlChunkSize.bind(this), this.updateRevisionDate.bind(this), ids, userId, tail
+    );
+    if (!result) return null;
+    return result.tailResults[0]?.results?.[0]?.revision_date ?? result.revisionDate ?? date;
   }
 
   async bulkRestoreCiphers(ids: string[], userId: string): Promise<string | null> {

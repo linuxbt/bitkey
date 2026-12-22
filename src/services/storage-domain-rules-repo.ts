@@ -17,16 +17,18 @@ function parseJsonArray<T>(raw: string | null | undefined, fallback: T[]): T[] {
   }
 }
 
-export async function getUserDomainSettings(db: D1Database, userId: string): Promise<UserDomainSettings> {
-  const row = await db
+export function userDomainSettingsStatement(db: D1Database, userId: string): D1PreparedStatement {
+  return db
     .prepare('SELECT equivalent_domains, custom_equivalent_domains, excluded_global_equivalent_domains, updated_at FROM domain_settings WHERE user_id = ?')
-    .bind(userId)
-    .first<{
-      equivalent_domains: string | null;
-      custom_equivalent_domains: string | null;
-      excluded_global_equivalent_domains: string | null;
-      updated_at: string | null;
-    }>();
+    .bind(userId);
+}
+
+export function mapUserDomainSettingsRow(userId: string, row: {
+  equivalent_domains: string | null;
+  custom_equivalent_domains: string | null;
+  excluded_global_equivalent_domains: string | null;
+  updated_at: string | null;
+} | null | undefined): UserDomainSettings {
   const equivalentDomains = normalizeEquivalentDomains(parseJsonArray<string[]>(row?.equivalent_domains, []));
   const storedCustomEquivalentDomains = row?.custom_equivalent_domains
     ? normalizeCustomEquivalentDomains(parseJsonArray<unknown>(row.custom_equivalent_domains, []))
@@ -42,6 +44,11 @@ export async function getUserDomainSettings(db: D1Database, userId: string): Pro
     excludedGlobalEquivalentDomains: parseJsonArray<number>(row?.excluded_global_equivalent_domains, []),
     updatedAt: row?.updated_at || null,
   };
+}
+
+export async function getUserDomainSettings(db: D1Database, userId: string): Promise<UserDomainSettings> {
+  const row = await userDomainSettingsStatement(db, userId).first<any>();
+  return mapUserDomainSettingsRow(userId, row);
 }
 
 export async function saveUserDomainSettings(

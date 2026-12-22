@@ -173,13 +173,35 @@ export async function deleteAllInvites(db: D1Database): Promise<number> {
   return Number(result.meta.changes ?? 0);
 }
 
-export async function createAuditLog(db: D1Database, log: AuditLog): Promise<void> {
-  await db
+// Statement form so a delete can batch its audit insert with the
+// cipher write and revision bump. The optional condition is an
+// EXISTS(...) predicate evaluated after the write inside the same
+// batch: a CAS write that lost its race must not leave an audit
+// event (or, via the matching conditional revision bump, a sync
+// signal) for a delete that never happened.
+export function createAuditLogStatement(
+  db: D1Database,
+  log: AuditLog,
+  condition?: { existsSql: string; binds: unknown[] }
+): D1PreparedStatement {
+  const values = [log.id, log.actorUserId, log.action, log.category, log.level, log.targetType, log.targetId, log.metadata, log.createdAt];
+  if (!condition) {
+    return db
+      .prepare(
+        'INSERT INTO audit_logs(id, actor_user_id, action, category, level, target_type, target_id, metadata, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      )
+      .bind(...values);
+  }
+  return db
     .prepare(
-      'INSERT INTO audit_logs(id, actor_user_id, action, category, level, target_type, target_id, metadata, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      'INSERT INTO audit_logs(id, actor_user_id, action, category, level, target_type, target_id, metadata, created_at) ' +
+      `SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS(${condition.existsSql})`
     )
-    .bind(log.id, log.actorUserId, log.action, log.category, log.level, log.targetType, log.targetId, log.metadata, log.createdAt)
-    .run();
+    .bind(...values, ...condition.binds);
+}
+
+export async function createAuditLog(db: D1Database, log: AuditLog): Promise<void> {
+  await createAuditLogStatement(db, log).run();
 }
 
 export async function pruneAuditLogs(db: D1Database, beforeIso: string): Promise<number> {

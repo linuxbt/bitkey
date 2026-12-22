@@ -304,19 +304,20 @@ export async function getAttachmentsByCipherIds(
   return grouped;
 }
 
-export async function getAttachmentsByUserId(db: D1Database, userId: string): Promise<Map<string, Attachment[]>> {
-  const grouped = new Map<string, Attachment[]>();
-  const res = await db
+export function attachmentsByUserStatement(db: D1Database, userId: string): D1PreparedStatement {
+  return db
     .prepare(
       `SELECT a.id, a.cipher_id, a.file_name, a.size, a.size_name, a.key
        FROM attachments a
        INNER JOIN ciphers c ON c.id = a.cipher_id
        WHERE c.user_id = ?`
     )
-    .bind(userId)
-    .all<any>();
+    .bind(userId);
+}
 
-  for (const row of res.results || []) {
+export function groupAttachmentRows(rows: any[] | undefined): Map<string, Attachment[]> {
+  const grouped = new Map<string, Attachment[]>();
+  for (const row of rows || []) {
     const item: Attachment = {
       id: row.id,
       cipherId: row.cipher_id,
@@ -331,6 +332,11 @@ export async function getAttachmentsByUserId(db: D1Database, userId: string): Pr
   }
 
   return grouped;
+}
+
+export async function getAttachmentsByUserId(db: D1Database, userId: string): Promise<Map<string, Attachment[]>> {
+  const res = await attachmentsByUserStatement(db, userId).all<any>();
+  return groupAttachmentRows(res.results);
 }
 
 export async function addAttachmentToCipher(db: D1Database, cipherId: string, attachmentId: string): Promise<void> {

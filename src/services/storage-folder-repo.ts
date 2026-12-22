@@ -163,12 +163,19 @@ export async function bulkDeleteFolders(
   return updateRevisionDate(userId);
 }
 
-export async function getAllFolders(db: D1Database, userId: string): Promise<Folder[]> {
-  const res = await db
+export function allFoldersStatement(db: D1Database, userId: string): D1PreparedStatement {
+  return db
     .prepare('SELECT id, user_id, name, created_at, updated_at FROM folders WHERE user_id = ? ORDER BY updated_at DESC')
-    .bind(userId)
-    .all<any>();
-  return (res.results || []).map((row) => mapFolderRow(row));
+    .bind(userId);
+}
+
+export function mapFolderRows(rows: any[] | undefined): Folder[] {
+  return (rows || []).map((row) => mapFolderRow(row));
+}
+
+export async function getAllFolders(db: D1Database, userId: string): Promise<Folder[]> {
+  const res = await allFoldersStatement(db, userId).all<any>();
+  return mapFolderRows(res.results);
 }
 
 export async function getFoldersPage(db: D1Database, userId: string, limit: number, offset: number): Promise<Folder[]> {

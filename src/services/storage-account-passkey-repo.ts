@@ -13,6 +13,10 @@ export function markAccountPasskeySchemaReady(db: D1Database): void {
   if (db && typeof db === 'object') accountPasskeySchemaReadyFor.add(db);
 }
 
+export function accountPasskeySchemaReady(db: D1Database): boolean {
+  return Boolean(db && typeof db === 'object' && accountPasskeySchemaReadyFor.has(db));
+}
+
 const ACCOUNT_PASSKEY_CREDENTIAL_COLUMN_DEFS = [
   { name: 'id', sql: 'id TEXT' },
   { name: 'user_id', sql: "user_id TEXT NOT NULL DEFAULT ''" },

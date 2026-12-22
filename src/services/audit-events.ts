@@ -1,4 +1,4 @@
-import type { Env } from '../types';
+import type { AuditLog, Env } from '../types';
 import { generateUUID } from '../utils/uuid';
 import { StorageService } from './storage';
 
@@ -192,14 +192,16 @@ async function maybePruneAuditLogs(storage: StorageService): Promise<void> {
   await applyAuditLogRetention(storage);
 }
 
-async function insertAuditEvent(storage: StorageService, event: AuditEventInput): Promise<void> {
+// Build the audit row without writing it, so delete handlers can
+// batch the insert with the cipher write + revision bump instead
+// of paying a separate sequential round trip after them.
+export function buildAuditLog(event: AuditEventInput): AuditLog {
   const metadata = sanitizeMetadata(event.metadata || {});
   let metadataJson = JSON.stringify(metadata);
   if (new TextEncoder().encode(metadataJson).byteLength > MAX_METADATA_BYTES) {
     metadataJson = JSON.stringify({ truncated: true });
   }
-
-  await storage.createAuditLog({
+  return {
     id: generateUUID(),
     actorUserId: truncateAuditString(event.actorUserId, MAX_TARGET_ID_LENGTH),
     action: event.action,
@@ -209,7 +211,19 @@ async function insertAuditEvent(storage: StorageService, event: AuditEventInput)
     targetId: truncateAuditString(event.targetId, MAX_TARGET_ID_LENGTH),
     metadata: metadataJson,
     createdAt: new Date().toISOString(),
-  });
+  };
+}
+
+export async function maybePruneAuditLogsAfterWrite(storage: StorageService): Promise<void> {
+  try {
+    await maybePruneAuditLogs(storage);
+  } catch (error) {
+    console.error('audit log prune failed', error);
+  }
+}
+
+async function insertAuditEvent(storage: StorageService, event: AuditEventInput): Promise<void> {
+  await storage.createAuditLog(buildAuditLog(event));
   await maybePruneAuditLogs(storage);
 }
 

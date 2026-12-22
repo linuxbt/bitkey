@@ -137,27 +137,42 @@ export async function saveCipher(
   const data = buildCipherData(cipher, folderId);
   assertCipherTotalSize(cipher, data);
   if (options.mustExist) {
-    // Update-only CAS for read-modify-write handlers. The guard must bind
-    // the updated_at the handler READ, not the new timestamp it is about
-    // to write: `updated_at <= newUpdatedAt` is always true for a stale
-    // snapshot, so a late partial update could roll back a just-rotated
-    // password or resurrect a soft-deleted cipher. Exact-match CAS makes
-    // any intervening write (or permanent delete) fail instead. Fail
-    // closed when the caller did not supply the version it read.
+    // Fail closed when the caller did not supply the version it read.
     if (!options.expectedUpdatedAt) return false;
-    const result = await safeBind(
-      db.prepare(
-        'UPDATE ciphers SET type=?, folder_id=?, name=?, notes=?, favorite=?, data=?, reprompt=?, key=?, updated_at=?, archived_at=?, deleted_at=? ' +
-        'WHERE id=? AND user_id=? AND updated_at=?'
-      ),
-      Number(cipher.type) || 1, folderId, cipher.name, cipher.notes, cipher.favorite ? 1 : 0,
-      data, cipher.reprompt ?? 0, cipher.key, cipher.updatedAt,
-      cipher.archivedAt ?? null, cipher.deletedAt, cipher.id, cipher.userId, options.expectedUpdatedAt
-    ).run();
+    const result = await cipherCasSaveStatement(db, safeBind, cipher, options.expectedUpdatedAt).run();
     return result.meta.changes === 1;
   }
   const result = await cipherSaveStatement(db, safeBind, cipher).run();
   return result.meta.changes === 1;
+}
+
+// Update-only CAS statement for read-modify-write handlers, in
+// statement form so soft delete can batch it with the revision bump
+// and audit insert (three sequential remote round trips before).
+// The guard must bind the updated_at the handler READ, not the new
+// timestamp it is about to write: `updated_at <= newUpdatedAt` is
+// always true for a stale snapshot, so a late partial update could
+// roll back a just-rotated password or resurrect a soft-deleted
+// cipher. Exact-match CAS makes any intervening write (or permanent
+// delete) fail instead.
+export function cipherCasSaveStatement(
+  db: D1Database,
+  safeBind: SafeBind,
+  cipher: Cipher,
+  expectedUpdatedAt: string
+): D1PreparedStatement {
+  const folderId = normalizeOptionalId(cipher.folderId);
+  const data = buildCipherData(cipher, folderId);
+  assertCipherTotalSize(cipher, data);
+  return safeBind(
+    db.prepare(
+      'UPDATE ciphers SET type=?, folder_id=?, name=?, notes=?, favorite=?, data=?, reprompt=?, key=?, updated_at=?, archived_at=?, deleted_at=? ' +
+      'WHERE id=? AND user_id=? AND updated_at=?'
+    ),
+    Number(cipher.type) || 1, folderId, cipher.name, cipher.notes, cipher.favorite ? 1 : 0,
+    data, cipher.reprompt ?? 0, cipher.key, cipher.updatedAt,
+    cipher.archivedAt ?? null, cipher.deletedAt, cipher.id, cipher.userId, expectedUpdatedAt
+  );
 }
 
 // Prepared upsert for batching with the revision bump: create-cipher
@@ -265,30 +280,55 @@ export async function bulkSoftDeleteCiphers(
   sqlChunkSize: SqlChunkSize,
   updateRevisionDate: UpdateRevisionDate,
   ids: string[],
-  userId: string
-): Promise<string | null> {
+  userId: string,
+  // Revision bump + audit insert, built by the caller so they ride
+  // the same batch as the chunk updates instead of two more
+  // sequential remote round trips after them.
+  tailStatements: D1PreparedStatement[] = []
+): Promise<{ revisionDate: string | null; tailResults: any[] } | null> {
   if (ids.length === 0) return null;
   const uniqueIds = sanitizeIds(ids);
   if (!uniqueIds.length) return null;
 
   const now = new Date().toISOString();
   const chunkSize = sqlChunkSize(3);
-
+  const chunkStatements: D1PreparedStatement[] = [];
   for (let i = 0; i < uniqueIds.length; i += chunkSize) {
     const chunk = uniqueIds.slice(i, i + chunkSize);
     const placeholders = chunk.map(() => '?').join(',');
-    await db
+    chunkStatements.push(db
       .prepare(
         `UPDATE ciphers
          SET deleted_at = ?, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
              data = json_remove(data, '$.deletedAt', '$.deletedDate', '$.updatedAt', '$.revisionDate')
          WHERE user_id = ? AND id IN (${placeholders})`
       )
-      .bind(now, now, userId, ...chunk)
-      .run();
+      .bind(now, now, userId, ...chunk));
   }
 
-  return updateRevisionDate(userId);
+  const runBatch = async (statements: D1PreparedStatement[]): Promise<any[]> => {
+    if (typeof db.batch === 'function') return db.batch(statements);
+    const results: any[] = [];
+    for (const statement of statements) {
+      const all = (statement as any).all;
+      results.push(typeof all === 'function' ? await all.call(statement) : await (statement as any).run());
+    }
+    return results;
+  };
+
+  if (!tailStatements.length) {
+    if (chunkStatements.length <= 50) await runBatch(chunkStatements);
+    else for (const statement of chunkStatements) await statement.run();
+    return { revisionDate: await updateRevisionDate(userId), tailResults: [] };
+  }
+  // One batch for the common small bulk delete; a huge id list keeps
+  // chunked execution and batches only the tail.
+  if (chunkStatements.length <= 50) {
+    const results = await runBatch([...chunkStatements, ...tailStatements]);
+    return { revisionDate: null, tailResults: results.slice(chunkStatements.length) };
+  }
+  for (const statement of chunkStatements) await statement.run();
+  return { revisionDate: null, tailResults: await runBatch(tailStatements) };
 }
 
 export async function bulkRestoreCiphers(
@@ -369,15 +409,24 @@ export async function bulkDeleteCiphers(
   };
 }
 
-export async function getAllCiphers(db: D1Database, userId: string): Promise<Cipher[]> {
-  const res = await db
+// Statement + row-mapper forms so /api/sync can batch its reads
+// into one round trip instead of five parallel queries.
+export function allCiphersStatement(db: D1Database, userId: string): D1PreparedStatement {
+  return db
     .prepare(`SELECT ${selectCipherColumns()} FROM ciphers WHERE user_id = ? ORDER BY updated_at DESC`)
-    .bind(userId)
-    .all<CipherRow>();
-  return (res.results || []).flatMap((row) => {
+    .bind(userId);
+}
+
+export function mapCipherRows(rows: any[] | undefined): Cipher[] {
+  return (rows || []).flatMap((row) => {
     const cipher = parseCipherRow(row);
     return cipher ? [cipher] : [];
   });
+}
+
+export async function getAllCiphers(db: D1Database, userId: string): Promise<Cipher[]> {
+  const res = await allCiphersStatement(db, userId).all<CipherRow>();
+  return mapCipherRows(res.results);
 }
 
 export async function getCiphersPage(
