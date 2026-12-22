@@ -357,6 +357,7 @@ test('3+5: chunk stat-verifies sync-skip and fencing blocks writes after destina
 
   const calls: string[] = [];
   let headStatus = 404;
+  let storedBlob: Uint8Array | null = null;
   ctx.mock.method(globalThis, 'fetch', async (input: unknown, init: RequestInit) => {
     calls.push(`${init.method} ${new URL(String(input)).pathname}`);
     if (init.method === 'HEAD') {
@@ -365,7 +366,16 @@ test('3+5: chunk stat-verifies sync-skip and fencing blocks writes after destina
         headers: headStatus === 200 ? { 'Content-Length': String(attachmentBytes.byteLength) } : {},
       });
     }
-    if (init.method === 'PUT') return new Response(null, { status: 201 });
+    if (init.method === 'PUT') {
+      storedBlob = new Uint8Array(await new Response(init.body as any).arrayBuffer());
+      return new Response(null, { status: 201 });
+    }
+    if (init.method === 'GET') {
+      // Content-hash sync-skip + upload read-back (deep480 #3).
+      return storedBlob
+        ? new Response(storedBlob as BodyInit, { status: 200 })
+        : new Response(null, { status: 404 });
+    }
     if (init.method === 'MKCOL') return new Response(null, { status: 201 });
     return new Response(null, { status: 405 });
   });

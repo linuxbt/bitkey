@@ -8,7 +8,7 @@ import { saveCipher, deleteCipher } from '../src/services/storage-cipher-repo';
 import { saveSend, deleteSend, incrementSendAccessCount } from '../src/services/storage-send-repo';
 import { saveAttachment, deleteAttachment } from '../src/services/storage-attachment-repo';
 import { buildBackupArchive } from '../src/services/backup-archive';
-import { registerBackupPublicKey, addTrustedBackupSignerKey, assertPlaintextRestoreSignature } from '../src/services/backup-v4';
+import { registerBackupPublicKey, addTrustedBackupSignerKey, assertPlaintextRestoreSignature, sealSignerPrivateKeyForTest } from '../src/services/backup-v4';
 import { exportPublicKey } from '../src/crypto/backup-v4/index.js';
 import { generateHybridKeyPair } from '../src/utils/hybrid-kem.js';
 import { BACKUP_SIGNATURE_SCHEME, buildAttachmentsDigestInput, generateBackupSignerKey, signBackupDigest } from '../src/crypto/backup-signing.js';
@@ -111,8 +111,13 @@ test('pinned signer match is sufficient even when instance signer differs', asyn
   f.sqlite.exec(`CREATE TABLE IF NOT EXISTS backup_signer_key (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1), key_id TEXT NOT NULL,
     alg TEXT NOT NULL DEFAULT '', public_key TEXT NOT NULL, private_key TEXT NOT NULL, created_at TEXT NOT NULL)`);
+  // Genuinely sealed private key: the legacy (pre-MAC, deep480 #1)
+  // row proves itself via the sealed pair and is trusted as the
+  // instance signer.
+  (f.env as any).BACKUP_SIGNER_TEST_HOOKS = '1';
+  const sealedInstanceKey = await sealSignerPrivateKeyForTest(f.env, instanceSigner.privateKey);
   f.sqlite.prepare('INSERT INTO backup_signer_key(singleton,key_id,alg,public_key,private_key,created_at) VALUES(1,?,?,?,?,?)')
-    .run(instanceSigner.keyId, instanceSigner.alg, bytesToBase64Url(instanceSigner.publicKey), 'sealed', 'now');
+    .run(instanceSigner.keyId, instanceSigner.alg, bytesToBase64Url(instanceSigner.publicKey), sealedInstanceKey, 'now');
 
   const manifest = new TextEncoder().encode('{"formatVersion":4}');
   const dbJson = new TextEncoder().encode('{"users":[]}');

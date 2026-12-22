@@ -86,7 +86,7 @@ test('MH1: scheduled purges skip until secrets are set and setup is complete', a
 
   const doStub = {
     idFromName: (name: string) => name,
-    get: () => ({ fetch: async () => new Response(null, { status: 204 }) }),
+    get: () => ({ fetch: async () => Response.json({ token: 'test-lease' }) }),
   };
   const baseEnv = {
     DB: db,

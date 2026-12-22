@@ -9,6 +9,7 @@ import {
   normalizeUri,
   parseCsv,
   parseCsvRows,
+  preserveAdditionalGroupings,
   processKvp,
   secretVal,
   setLoginPassword,
@@ -493,8 +494,17 @@ export function parsePassmanJson(textRaw: string): CiphersImportPayload {
       if (t === 'text' || t === 'password') processKvp(cipher, cf.label || '', cf.value || '', t === 'password');
     }
     const idx = result.ciphers.push(cipher) - 1;
-    const folder = c?.tags?.[0]?.text;
-    if (folder) addFolder(result, String(folder), idx);
+    // Passman items carry several tags but only one folder here: the
+    // first tag becomes the folder and the rest are preserved as
+    // custom fields and counted (deep360 grouping rule), instead of
+    // silently dropping every tag past the first.
+    const tags = [...new Set<string>(
+      (Array.isArray(c?.tags) ? c.tags : [])
+        .map((tag: any) => txt(typeof tag === 'string' ? tag : tag?.text).replace(/\\/g, '/'))
+        .filter((name: string) => !!name && name !== '(none)')
+    )];
+    if (tags.length) addFolder(result, tags[0], idx);
+    preserveAdditionalGroupings(result, cipher, 'Additional tags', tags.slice(1));
   }
   return result;
 }

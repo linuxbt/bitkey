@@ -122,5 +122,6 @@ test('uses the official postMessage message contract and iframe-sized fallback s
   assert.match(source, /post\(`error\|\$\{browserErrorMessage\(error\)\}`\)/);
   assert.match(source, /event\.data === 'stop'/);
   assert.match(source, /event\.data === 'start'/);
-  assert.match(viteConfig, /endsWith\('-connector\.html'\)/);
+  // deep480: exact known connector documents only.
+  assert.match(viteConfig, /CONNECTOR_PATHS\.has\(url\.pathname\)/);
 });

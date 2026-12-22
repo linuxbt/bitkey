@@ -58,7 +58,7 @@ test('11: chunked import cannot mount an ambiguous id-only ZIP attachment on a g
   // and report them as failed, not route them to the first match.
   const page = readFileSync(new URL('../webapp/src/components/ImportPage.tsx', import.meta.url), 'utf8');
   assert.match(page, /partitionAmbiguousIdOnlyAttachments\(workingAttachments, working\.ciphers\)/);
-  assert.match(page, /ambiguousAttachments\.map/);
+  assert.match(page, /heldBackAttachments = \[\.\.\.ambiguousAttachments, \.\.\.outOfRangeAttachments\]/);
 });
 
 test('12: URI dedupe is case-sensitive past scheme/host and never truncates', () => {

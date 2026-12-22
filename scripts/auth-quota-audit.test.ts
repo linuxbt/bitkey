@@ -140,7 +140,7 @@ test('authenticated master-password checks use the separated 30/hour account bud
     (sqlite.prepare('SELECT attempts FROM login_attempts_ip WHERE ip = ?').get(key) as any)?.attempts ?? 0);
 
   // One retained failure, then a success refunds only its own reservation.
-  sqlite.prepare('INSERT INTO login_attempts_ip VALUES(?, 1, NULL, ?)').run(key, Date.now());
+  sqlite.prepare('INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at) VALUES(?, 1, NULL, ?)').run(key, Date.now());
   assert.equal(await auth.verifyPassword('correct-client-hash', storedHash, email, 'owner'), true);
   assert.equal(attempts(), 1);
   // A failure is retained against the authenticated budget.

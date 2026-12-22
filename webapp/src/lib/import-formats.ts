@@ -430,19 +430,26 @@ export function chunkImportPayload(
 
   interface Draft { cipherIndexes: number[]; folderIndexes: number[]; bytes: number }
   const drafts: Draft[] = [];
-  const placedFolders = new Set<number>();
+  // A referenced folder must ride in EVERY chunk that contains one of
+  // its ciphers: folderRelationships are chunk-local, so placing the
+  // folder only in the first chunk silently stripped the folder from
+  // every later cipher in it. The server creates the folder per
+  // request, so a folder spanning chunks lands as same-name folders
+  // (one per chunk) instead of its later items losing their folder.
+  let currentFolders = new Set<number>();
   let current: Draft = { cipherIndexes: [], folderIndexes: [], bytes: 0 };
   const flush = () => {
     if (current.cipherIndexes.length || current.folderIndexes.length) drafts.push(current);
     current = { cipherIndexes: [], folderIndexes: [], bytes: 0 };
+    currentFolders = new Set<number>();
   };
   const cipherBytes = ciphers.map((cipher) => estimateImportWireBytes(cipher) + 512);
   const folderBytes = folders.map((folder) => estimateImportWireBytes(folder) + 64);
   for (let i = 0; i < ciphers.length; i++) {
     const folderIndex = folderOfCipher.get(i);
-    const needsFolder = folderIndex !== undefined && !placedFolders.has(folderIndex);
+    let needsFolder = folderIndex !== undefined && !currentFolders.has(folderIndex);
     const cost = 1 + (needsFolder ? 1 : 0);
-    const byteCost = cipherBytes[i] + (needsFolder ? folderBytes[folderIndex] : 0);
+    let byteCost = cipherBytes[i] + (needsFolder && folderIndex !== undefined ? folderBytes[folderIndex] : 0);
     // A single item larger than the byte budget still gets its own
     // chunk (the server then skips or accepts it on its own merits);
     // it must not wedge chunking or drag neighbours into a 413.
@@ -450,10 +457,15 @@ export function chunkImportPayload(
         current.bytes + byteCost > byteCap) &&
         (current.cipherIndexes.length || current.folderIndexes.length)) {
       flush();
+      // The fresh chunk does not carry the folder yet, even when the
+      // flushed one did; the folder+cipher pair is the minimum chunk
+      // (cap is at least 2), so this cannot overflow the item cap.
+      needsFolder = folderIndex !== undefined;
+      byteCost = cipherBytes[i] + (needsFolder && folderIndex !== undefined ? folderBytes[folderIndex] : 0);
     }
-    if (needsFolder) {
+    if (needsFolder && folderIndex !== undefined) {
       current.folderIndexes.push(folderIndex);
-      placedFolders.add(folderIndex);
+      currentFolders.add(folderIndex);
     }
     current.cipherIndexes.push(i);
     current.bytes += byteCost;

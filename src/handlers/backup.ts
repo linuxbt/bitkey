@@ -268,6 +268,28 @@ export function backupDestinationIdentity(record: BackupDestinationRecord): stri
   });
 }
 
+/**
+ * Identity the remote attachment index is bound to (deep480 #2):
+ * where the bytes live, WITHOUT credentials. Rotating a WebDAV
+ * password or S3 access key must not invalidate the index — with the
+ * full destination identity (credentials included) every rotation
+ * made the signed index unauthenticated, its archive registry was
+ * discarded, and retention pruning never recovered. Endpoint/bucket/
+ * path still bind the index to this destination; an index copied to
+ * a different bucket/path never authenticates. (Indexes written
+ * before this change carry the old binding and are rebuilt once,
+ * with the registry recovered from the signed archives themselves —
+ * see rebuildRemoteArchiveRegistry.)
+ */
+export function backupDestinationBindingIdentity(record: BackupDestinationRecord): string {
+  const destination = record.destination as unknown as Record<string, unknown>;
+  const where: Record<string, unknown> = {};
+  for (const field of ['baseUrl', 'remotePath', 'endpoint', 'bucket', 'addressingStyle', 'region', 'rootPath']) {
+    if (destination[field] !== undefined) where[field] = destination[field];
+  }
+  return JSON.stringify({ type: record.type, destination: where });
+}
+
 // Hard caps so a hostile or corrupted index cannot exhaust Worker memory
 // during parse: the generic download cap is archive-sized (64 MiB+),
 // far more than any legitimate index needs.
@@ -301,10 +323,12 @@ function canonicalRemoteAttachmentIndex(
 
 const REMOTE_ATTACHMENT_SYNC_EXTERNAL_SUBREQUEST_LIMIT = 50;
 const REMOTE_ATTACHMENT_SYNC_SUBREQUEST_RESERVE = 6;
-const REMOTE_ATTACHMENT_SYNC_MAX_WEB_DAV_BATCH_SIZE = 18;
-// Each blob now costs a stat (existence check before sync-skip) plus
-// a possible put, so batches halve versus the old put-only sizing.
-const REMOTE_ATTACHMENT_SYNC_MAX_S3_BATCH_SIZE = 22;
+const REMOTE_ATTACHMENT_SYNC_MAX_WEB_DAV_BATCH_SIZE = 11;
+// Each blob costs up to four subrequests (deep480 #3): stat +
+// content-hash download before a sync-skip, or put + read-back hash
+// verification after an upload (stat+download+put+download when a
+// same-size corrupt blob must be replaced).
+const REMOTE_ATTACHMENT_SYNC_MAX_S3_BATCH_SIZE = 11;
 const REMOTE_ATTACHMENT_RESTORE_BATCH_SIZE = 40;
 
 function countRemotePathSegments(value: string): number {
@@ -328,7 +352,7 @@ function getRemoteAttachmentSyncBatchSize(destination: BackupDestinationRecord):
 
   return Math.max(1, Math.min(
     REMOTE_ATTACHMENT_SYNC_MAX_WEB_DAV_BATCH_SIZE,
-    Math.floor(available / 2)
+    Math.floor(available / 4)
   ));
 }
 
@@ -600,6 +624,112 @@ export async function saveRemoteAttachmentIndex(
   ).run();
 }
 
+/**
+ * Archive-registry rebuild (deep480 #2). When the remote index is
+ * deleted, or was written under an old destination binding
+ * (credential rotation before the binding excluded credentials), the
+ * archive -> blob registry used to be lost permanently: older
+ * archives stayed unregistered forever, retention never pruned them,
+ * and their unknown blob references blocked orphan-blob pruning for
+ * good. The registry is therefore rebuilt from the destination
+ * itself: every unregistered bitkey_backup_*.zip is downloaded and
+ * re-registered ONLY if its manifest+signature verify against a
+ * pinned/own signer (verifyBackupArchiveManifestSignature) and its
+ * filename checksum matches — a planted or corrupted archive is
+ * never registered, so it can neither become prunable nor unblock
+ * blob pruning. Bounded per run (oldest first, so excess archives
+ * become prunable soonest); remaining archives register on later
+ * runs. Per-archive failures are skipped, never fail the backup.
+ */
+export const REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_PER_RUN = 10;
+
+export async function rebuildRemoteArchiveRegistry(
+  session: RemoteBackupTransferSession,
+  env: Env,
+  index: RemoteAttachmentIndex,
+  options: { keepAlive?: () => Promise<void>; maxPerRun?: number } = {}
+): Promise<{ registered: string[]; skipped: string[]; remaining: number }> {
+  const registered: string[] = [];
+  const skipped: string[] = [];
+  let listing: Awaited<ReturnType<RemoteBackupTransferSession['list']>>;
+  try {
+    listing = await session.list('');
+  } catch {
+    return { registered, skipped, remaining: 0 };
+  }
+  const unregistered = listing.items
+    .filter((item) => !item.isDirectory
+      && /^bitkey_backup_.+\.zip$/i.test(item.name)
+      && !index.archives.has(item.name))
+    .map((item) => item.name)
+    .sort((a, b) => a.localeCompare(b, 'en'));
+  const maxPerRun = options.maxPerRun ?? REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_PER_RUN;
+  const { verifyBackupArchiveManifestSignature } = await import('../services/backup-v4');
+  // Skipped (forged/corrupt) archives must not starve the rebuild:
+  // keep scanning past them until maxPerRun archives registered,
+  // with a hard attempt cap so a destination full of junk stays
+  // bounded per run.
+  let attempts = 0;
+  for (const fileName of unregistered) {
+    if (registered.length >= maxPerRun || attempts >= maxPerRun * 3) break;
+    attempts += 1;
+    try {
+      await options.keepAlive?.();
+      const file = await session.download(fileName);
+      if (!await verifyBackupArchiveFileNameChecksum(file.bytes, fileName)) {
+        skipped.push(fileName);
+        continue;
+      }
+      const files = unzipSync(file.bytes, {
+        filter: (entry) => (entry.name === 'manifest.json' || entry.name === 'signature.json')
+          && Number(entry.originalSize) <= 16 * 1024 * 1024,
+      });
+      const manifestBytes = files['manifest.json'];
+      const signatureBytes = files['signature.json'];
+      if (!manifestBytes || !signatureBytes) {
+        skipped.push(fileName);
+        continue;
+      }
+      const verified = await verifyBackupArchiveManifestSignature(env, manifestBytes, signatureBytes);
+      if (!verified) {
+        skipped.push(fileName);
+        continue;
+      }
+      const manifest = JSON.parse(new TextDecoder().decode(manifestBytes)) as {
+        attachmentBlobs?: Array<{ blobName?: unknown; sizeBytes?: unknown; sha256Hex?: unknown }>;
+      };
+      const refs: string[] = [];
+      for (const blob of manifest.attachmentBlobs || []) {
+        const blobName = String(blob?.blobName || '').trim();
+        if (!blobName || !isSafeBackupAttachmentBlobName(blobName)) continue;
+        refs.push(blobName);
+        // Restore the blob index entry too (size+hash from the signed
+        // manifest). Sync-skip still content-hash-verifies the remote
+        // blob before trusting it (deep480 #3), so this cannot skip
+        // over a missing/corrupt blob.
+        const sizeBytes = Number(blob.sizeBytes);
+        const sha256Hex = typeof blob.sha256Hex === 'string'
+          && /^[0-9a-f]{64}$/i.test(blob.sha256Hex) ? blob.sha256Hex.toLowerCase() : undefined;
+        if (Number.isFinite(sizeBytes) && sizeBytes >= 0 && !index.blobs.has(blobName)) {
+          index.blobs.set(blobName, { sizeBytes, ...(sha256Hex ? { sha256Hex } : {}) });
+        }
+      }
+      index.archives.set(fileName, refs);
+      if (!index.archiveRegisteredAt.has(fileName)) {
+        index.archiveRegisteredAt.set(fileName, verified.exportedAt);
+      }
+      registered.push(fileName);
+    } catch {
+      skipped.push(fileName);
+    }
+  }
+  return {
+    registered,
+    skipped,
+    remaining: Math.max(0, unregistered.length - registered.length - skipped.length),
+  };
+}
+
 export interface RemoteAttachmentSyncItem {
   blobName: string;
   sizeBytes: number;
@@ -867,7 +997,7 @@ export async function executeConfiguredBackup(
     let remoteAttachmentIndexError: string | null = null;
     try {
       await touchLease();
-      remoteAttachmentIndex = await loadRemoteAttachmentIndex(remoteSession, env, fencing.destinationIdentity);
+      remoteAttachmentIndex = await loadRemoteAttachmentIndex(remoteSession, env, backupDestinationBindingIdentity(destination));
       if (remoteAttachmentIndex.authenticated) {
         remoteAttachmentIndexTrusted = true;
       } else {
@@ -876,9 +1006,11 @@ export async function executeConfiguredBackup(
         // must not make sync skip uploads and its archive registry must
         // not drive pruning. Discard the contents, re-upload against an
         // empty index, skip pruning this round, and overwrite it with a
-        // freshly signed index rebuilt from current state. Older
-        // archives stay unregistered (never pruned, blobs never
-        // orphan-pruned) until they are removed manually — fail-safe.
+        // freshly signed index rebuilt from current state, with the
+        // archive registry recovered from the signed archives on the
+        // destination (rebuildRemoteArchiveRegistry, deep480 #2) so
+        // retention pruning resumes on the next run instead of
+        // skipping older archives forever.
         remoteAttachmentIndexRebuilt = true;
         remoteAttachmentIndexError =
           'Remote attachment index is not authenticated (unsigned, tampered, or unknown signer); rebuilding it from current state';
@@ -983,12 +1115,27 @@ export async function executeConfiguredBackup(
       if (!remoteAttachmentIndex.archiveRegisteredAt.has(archive.fileName)) {
         remoteAttachmentIndex.archiveRegisteredAt.set(archive.fileName, archive.manifest.exportedAt);
       }
+      // Registry rebuild (deep480 #2): re-register older archives
+      // whose registry entry was lost (index deleted / old binding)
+      // from their signed manifests, so retention pruning recovers
+      // instead of skipping those archives forever. Runs before the
+      // index save + prune below; failures only skip that archive.
+      await assertRunStillValid('archive registry rebuild');
+      const rebuild = await rebuildRemoteArchiveRegistry(
+        remoteSession, env, remoteAttachmentIndex, { keepAlive: touchLease });
+      if (rebuild.registered.length || rebuild.skipped.length) {
+        console.warn('Remote archive registry rebuild', {
+          registered: rebuild.registered.length,
+          skipped: rebuild.skipped.length,
+          remaining: rebuild.remaining,
+        });
+      }
       // Revalidation failure aborts the run; only index-save failures
       // are swallowed below (blob pruning then skips, fail-closed).
       await assertRunStillValid('attachment index persist');
       try {
         await touchLease();
-        await saveRemoteAttachmentIndex(remoteSession, remoteAttachmentIndex, env, fencing.destinationIdentity);
+        await saveRemoteAttachmentIndex(remoteSession, remoteAttachmentIndex, env, backupDestinationBindingIdentity(destination));
         indexPersisted = true;
       } catch (error) {
         console.warn('Remote attachment index could not be saved; orphan blob cleanup skipped', {
@@ -1074,7 +1221,7 @@ export async function executeConfiguredBackup(
             }
             await touchLease();
             await assertRunStillValid('attachment index persist after pruning');
-            await saveRemoteAttachmentIndex(remoteSession, remoteAttachmentIndex, env, fencing.destinationIdentity);
+            await saveRemoteAttachmentIndex(remoteSession, remoteAttachmentIndex, env, backupDestinationBindingIdentity(destination));
           },
         }
       );
@@ -2580,7 +2727,7 @@ export async function handleRegisterBackupPublicKey(request: Request, env: Env, 
     }
     const result = await registerBackupPublicKey(env, publicKeyJson, actorUser.id);
     return attachRotatedRecoveryCode(
-      jsonResponse({ object: 'backup-public-key', keyId: result.keyId, reactivated: result.reactivated }),
+      jsonResponse({ object: 'backup-public-key', keyId: result.keyId, reactivated: result.reactivated, reauthenticated: !!result.reauthenticated }),
       stepUpResult);
   } catch (error) {
     return attachRotatedRecoveryCode(
@@ -2688,8 +2835,17 @@ export async function handleRetireBackupPublicKey(request: Request, env: Env, ac
   try {
     const disabledCount = await withBackupSettingsLock(env, async () => {
       const { getActiveBackupPublicKey, retireBackupPublicKey } = await import('../services/backup-v4');
-      const active = await getActiveBackupPublicKey(env);
-      if (!active || active.keyId !== keyId) {
+      let activeKeyId: string | null = null;
+      try {
+        activeKeyId = (await getActiveBackupPublicKey(env))?.keyId || null;
+      } catch {
+        // Unauthenticated active row (legacy/injected, deep480 #1):
+        // retiring it is the escape hatch and must stay possible
+        // under step-up; retireBackupPublicKey re-checks the keyId
+        // against the stored active row.
+        activeKeyId = keyId;
+      }
+      if (activeKeyId !== keyId) {
         throw new Error('No active backup public key found to retire');
       }
       const disabled = await disableAllRemoteBackupSchedules(env);

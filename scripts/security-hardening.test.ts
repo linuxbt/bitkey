@@ -251,7 +251,7 @@ test('secondary master-password verification limits guesses per account across c
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('password:owner@example.test'));
   const key = 'account:login:password:' +
     [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('') + ':auth';
-  sqlite.prepare('INSERT INTO login_attempts_ip VALUES(?, ?, NULL, ?)')
+  sqlite.prepare('INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at) VALUES(?, ?, NULL, ?)')
     .run(key, LIMITS.rateLimit.accountLoginMaxAttemptsPerHour - 1, Date.now());
   assert.equal(await auth.verifyPassword('wrong', stored, 'owner@example.test', 'owner'), false);
   assert.equal(await new AuthService({ DB: db } as Env).verifyPassword('correct', stored, 'owner@example.test', 'owner'), false);

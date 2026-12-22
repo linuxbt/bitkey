@@ -88,6 +88,11 @@ function badRequest(message: string, status: number = 400): Response {
   });
 }
 
+async function sha256HexOfBytes(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
 export class BackupTransferRunner {
   private lastHeartbeatAt = 0;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -545,6 +550,38 @@ export class BackupTransferRunner {
       });
     }
 
+    // Scheduled-maintenance lease (deep480 #4): cron purges/sweeps
+    // acquire the same job lease backups/restores use, so a purge can
+    // never run concurrently with a backup — neither in the same cron
+    // tick nor across overlapping ticks. The token only ever travels
+    // over the internal DO stub, never to a client.
+    if (url.pathname === '/internal/acquire-maintenance-lease') {
+      const token = await this.acquireJob('scheduled-maintenance');
+      if (!token) return badRequest('Another backup run is already in progress', 409);
+      return Response.json({ token });
+    }
+    if (url.pathname === '/internal/touch-maintenance-lease'
+      || url.pathname === '/internal/release-maintenance-lease') {
+      let body: { token?: string };
+      try {
+        body = await request.json<{ token?: string }>();
+      } catch {
+        return badRequest('Maintenance lease payload is invalid');
+      }
+      const token = String(body?.token || '');
+      if (!token) return badRequest('Maintenance lease payload is invalid');
+      if (url.pathname === '/internal/release-maintenance-lease') {
+        await this.releaseJob(token);
+        return Response.json({ ok: true });
+      }
+      try {
+        await this.touchJob(token, true);
+      } catch (error) {
+        return badRequest(error instanceof Error ? error.message : 'Maintenance lease lost', 409);
+      }
+      return Response.json({ ok: true });
+    }
+
     if (url.pathname !== '/internal/upload-attachment-chunk') {
       return badRequest('Not found', 404);
     }
@@ -583,20 +620,27 @@ export class BackupTransferRunner {
         if (!isSafeBackupAttachmentBlobName(blobName)) {
           return badRequest('Attachment chunk payload is invalid');
         }
-        // Sync-skip only with existence proof (deep360 #3): the index
-        // entry must match the archive hash/size AND the blob must
-        // actually be on the destination at that size. A replayed or
-        // stale index, or a blob deleted behind the index's back,
-        // re-uploads instead of skipping into a broken backup that
-        // pruning then treats as good.
+        // Sync-skip only with content proof (deep360 #3 + deep480
+        // #3): the index entry must match the archive hash/size AND
+        // the blob actually on the destination must hash to the
+        // expected SHA-256. Size alone is not proof — a same-size
+        // corrupted/replaced blob used to be skipped, the backup
+        // reported success, and retention pruning then deleted the
+        // older good backups. A replayed/stale index, a deleted
+        // blob, or a hash mismatch all re-upload instead.
+        const expectedSha256 = String(attachment.sha256Hex || '').toLowerCase();
         const indexMatches = attachment.indexSizeBytes === attachment.sizeBytes
-          && !!attachment.sha256Hex
-          && attachment.indexSha256Hex === attachment.sha256Hex.toLowerCase();
+          && /^[0-9a-f]{64}$/.test(expectedSha256)
+          && attachment.indexSha256Hex === expectedSha256;
         if (indexMatches) {
           const stat = await remoteSession.stat(`attachments/${blobName}`).catch(() => null);
           if (stat && stat.size === attachment.sizeBytes) {
-            skipped += 1;
-            continue;
+            const remote = await remoteSession.download(`attachments/${blobName}`).catch(() => null);
+            if (remote && remote.bytes.byteLength === attachment.sizeBytes
+              && await sha256HexOfBytes(remote.bytes) === expectedSha256) {
+              skipped += 1;
+              continue;
+            }
           }
         }
         await assertBackupRunStillValid(this.env, storage, fencing, 'attachment blob upload');
@@ -608,9 +652,31 @@ export class BackupTransferRunner {
         if (bytes.byteLength !== attachment.sizeBytes) {
           return badRequest(`Attachment blob size mismatch for ${blobName}`, 409);
         }
-        await remoteSession.putFile(`attachments/${blobName}`, bytes, {
-          contentType: object.contentType,
-        });
+        const localSha256 = await sha256HexOfBytes(bytes);
+        if (/^[0-9a-f]{64}$/.test(expectedSha256) && localSha256 !== expectedSha256) {
+          return badRequest(`Attachment blob hash mismatch for ${blobName}`, 409);
+        }
+        // Upload + read-back hash verification (deep480 #3): a put
+        // that lands corrupted at the same size must not count as a
+        // good backup that pruning then relies on. One retry for a
+        // transient corruption; a second mismatch fails the chunk
+        // (and therefore the backup, before any pruning).
+        let verified = false;
+        for (let attempt = 1; attempt <= 2 && !verified; attempt += 1) {
+          await assertBackupRunStillValid(this.env, storage, fencing, 'attachment blob upload');
+          await remoteSession.putFile(`attachments/${blobName}`, bytes, {
+            contentType: object.contentType,
+          });
+          const readBack = await remoteSession.download(`attachments/${blobName}`).catch(() => null);
+          verified = !!readBack
+            && readBack.bytes.byteLength === bytes.byteLength
+            && await sha256HexOfBytes(readBack.bytes) === localSha256;
+        }
+        if (!verified) {
+          return badRequest(
+            `Attachment blob upload verification failed for ${blobName}: ` +
+            'remote content does not match the local hash after retry', 502);
+        }
         uploaded += 1;
       }
     } catch (error) {

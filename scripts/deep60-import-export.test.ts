@@ -147,8 +147,11 @@ test('import page warns about dropped attachments and reuses one idempotency key
   assert.match(page, /txt_import_dropped_attachments_warning/);
   assert.match(page, /importAttemptRef/);
   assert.match(page, /currentImportIdempotencyKey\(\)/);
-  // Bundled ZIP/NodeWarden bytes offset the metadata count.
-  assert.match(page, /droppedAttachmentCount \|\| 0\) - attachments\.length/);
+  // Bundled ZIP/NodeWarden bytes offset the metadata count, but only
+  // when they can mount (deep480: out-of-range cipherIndex bytes must
+  // not cancel the dropped-attachment warning).
+  assert.match(page, /countMountableBundledAttachments\(attachments,/);
+  assert.doesNotMatch(page, /droppedAttachmentCount \|\| 0\) - attachments\.length/);
 });
 
 test('importCiphers sends the idempotency key as a header and keeps client-only counts out of the body', async () => {

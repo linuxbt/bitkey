@@ -192,7 +192,7 @@ test('27: bulk cipher overwrites require proof; echoes stay session-only', async
   // without proof and nothing lands; a byte-identical echo still passes.
   const windowStart = Math.floor(Date.now() / 1000 / 3600) * 3600;
   for (const start of [windowStart, windowStart + 3600]) {
-    f.sqlite.prepare('INSERT OR REPLACE INTO rate_limit_buckets VALUES(?,20,?,?)')
+    f.sqlite.prepare('INSERT OR REPLACE INTO rate_limit_buckets(bucket_key, count, expires_at, updated_at) VALUES(?,20,?,?)')
       .run(`${OWNER}:cipher-overwrite:${start}`, (start + 3600) * 1000, Date.now());
   }
   const overwrite = { ...changed, name: enc(9) };

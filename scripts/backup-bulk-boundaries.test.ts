@@ -368,7 +368,7 @@ test('remote backup cannot be enabled without an active hybrid recovery key', as
       return statement;
     },
   };
-  const env = { DB: db } as Env;
+  const env = { DB: db, JWT_SECRET: 'bulk-boundary-test-jwt-secret-0123456789', ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64') } as Env;
   const enabled = [{ schedule: { enabled: true } }];
   const disabled = [{ schedule: { enabled: false } }];
 

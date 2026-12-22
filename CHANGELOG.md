@@ -30,6 +30,14 @@ All notable changes to Bitkey are recorded here. Version history before
   (official clients are refused past the limit; use the Web Vault).
 - Missing i18n keys fall back to English instead of rendering blank or
   the raw key.
+- Deep480 audit follow-up: signer/recovery-key rows MAC-authenticated
+  (re-register recovery key once after upgrade); archive registry
+  rebuilds from the destination; external blobs hash-verified;
+  chunked import keeps folders; offline snapshot MAC always keyed;
+  temp-table hard cap protecting attempt budgets; lockfile edges
+  bound to registry metadata; account signing anchor pinned in the
+  Web Vault; pending file Sends do not consume access counts; push
+  relay credentials atomic with self-healing. See guides section 12.
 - Deep360 audit follow-up: external-attachment archives restore via
   destination-selected import or CLI blob merge; signer pins are
   MAC-authenticated (legacy pins re-pin); per-user vault row caps with
@@ -112,7 +120,7 @@ All notable changes to Bitkey are recorded here. Version history before
 - Remote backups extracting past 64 MiB store attachment bytes as
   external blobs on the destination; the archive alone is not
   self-contained, restores must come from that destination, and the V4
-  recovery CLI does not merge external blobs. Local exports over the
+  recovery CLI merges external blobs with `--external-blobs-dir` (deep360). Local exports over the
   limit fail with an error. Long-running writes landing inside a
   restore window return `503` for retry. Session/audit/trusted tables
   have hard caps and orphaned attachment blobs are swept by cron.

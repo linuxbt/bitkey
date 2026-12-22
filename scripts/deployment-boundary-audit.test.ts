@@ -78,7 +78,7 @@ test('clearing audit history requires fresh proof before deleting any row', asyn
   assert.equal(response.headers.get('Cache-Control'), 'no-store');
 });
 
-test('KV provisioning passes malicious project names as a single argument to the installed Wrangler', () => {
+test('KV provisioning rejects malicious project names before invoking Wrangler (deep480)', () => {
   const calls: { file: string; args: string[]; options: any }[] = [];
   const title = 'vault$(whoami)&other';
   let config = `name = "${title}"\n[[kv_namespaces]]\nbinding = "ATTACHMENTS_KV"\n`;
@@ -91,15 +91,12 @@ test('KV provisioning passes malicious project names as a single argument to the
       return args.at(-1) === 'list' ? '[]' : `id = "${id}"`;
     } },
   };
-  vm.runInNewContext(readFileSync('scripts/ensure-kv.cjs', 'utf8'), {
+  assert.throws(() => vm.runInNewContext(readFileSync('scripts/ensure-kv.cjs', 'utf8'), {
     require: (name: string) => { assert.ok(name in modules, name); return modules[name]; },
-    __dirname: path.resolve('scripts'), process: { execPath: process.execPath }, console: { log() {} },
-  });
-  assert.equal(calls.length, 2);
-  assert.equal(calls[1].file, process.execPath);
-  assert.deepEqual(Array.from(calls[1].args), [path.resolve('node_modules/wrangler/bin/wrangler.js'), 'kv', 'namespace', 'create', title]);
-  assert.equal(calls[1].options.shell, undefined);
-  assert.match(config, new RegExp(`id = "${id}"`));
+    __dirname: path.resolve('scripts'), process: { execPath: process.execPath }, console: { log() {}, warn() {} },
+  }), /invalid Worker name/);
+  assert.equal(calls.length, 0, 'wrangler never invoked with a malicious name');
+  assert.ok(!config.includes(id));
 });
 
 test('PWA activation removes old runtime caches and never serves their connector while offline', async () => {
@@ -140,7 +137,7 @@ test('PWA navigation is network-first with the cached shell as offline fallback'
     const store = stores.get(name)!;
     const keyOf = (request: any) => typeof request === 'string' ? request : new URL(request.url).pathname;
     return {
-      match: async (request: any) => store.has(keyOf(request)) ? new Response(store.get(keyOf(request))) : undefined,
+      match: async (request: any) => store.has(keyOf(request)) ? new Response(store.get(keyOf(request)), { headers: { 'Content-Type': 'text/html' } }) : undefined,
       put: async (request: any, response: Response) => { store.set(keyOf(request), await response.text()); },
       add: async (url: string) => { store.set(url, `precached:${url}`); },
       keys: async () => [...store.keys()].map(url => ({ url })),
@@ -149,13 +146,19 @@ test('PWA navigation is network-first with the cached shell as offline fallback'
   };
   stores.set('nodewarden-pwa-new-release-shell', new Map([['/', 'stale shell'], ['/index.html', 'stale shell']]));
   let fetchImpl: () => Promise<Response> = async () => new Response(
-    '<html><script src="/assets/app-fresh.js"></script>fresh shell</html>',
+    '<html><body><div id="root">fresh shell</div><script src="/assets/app-fresh.js"></script></body></html>',
     { headers: { 'Content-Type': 'text/html' } },
   );
   vm.runInNewContext(swSource, {
     self: { addEventListener: (name: string, handler: (event: any) => void) => { listeners[name] = handler; }, location: { origin: 'https://vault.test' }, clients: { claim: async () => {} }, skipWaiting: async () => {} },
     caches: { keys: async () => [...stores.keys()], delete: async (name: string) => stores.delete(name), open: async (name: string) => cacheFor(name) },
-    URL, Response, fetch: () => fetchImpl(),
+    URL, Response, fetch: (input: any) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (String(url).includes('/assets/')) {
+        return Promise.resolve(new Response('fresh chunk', { headers: { 'Content-Type': 'text/javascript' } }));
+      }
+      return fetchImpl();
+    },
   });
   const navigate = async () => {
     let response!: Promise<Response>;

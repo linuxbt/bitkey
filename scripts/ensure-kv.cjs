@@ -84,8 +84,23 @@ function bindingBlockId(blockText) {
 }
 
 function expectedTitle(toml) {
-  const name = (toml.match(/^\s*name\s*=\s*"([^"]+)"/m) || [])[1] || 'worker';
-  return name;
+  // Top-level `name` only (before the first [section]), either TOML
+  // string quote style. Guessing 'worker' on a parse miss resolved KV
+  // to the wrong namespace and pinned it, orphaning attachments:
+  // fail closed instead (deep480).
+  for (const line of toml.split(/\r?\n/)) {
+    if (/^\s*\[/.test(line)) break;
+    const m = line.match(/^\s*name\s*=\s*(?:"([^"\\]+)"|'([^']+)')\s*(?:#.*)?$/);
+    if (m) {
+      const name = m[1] || m[2];
+      if (/^[a-z0-9][a-z0-9-]*$/.test(name)) return name;
+      throw new Error(`[ensure-kv] invalid Worker name in ${CONFIG_NAME}: ${JSON.stringify(name)}; refusing to resolve KV by name`);
+    }
+    if (/^\s*name\s*=/.test(line)) {
+      throw new Error(`[ensure-kv] could not parse top-level name in ${CONFIG_NAME}; refusing to resolve KV by name`);
+    }
+  }
+  throw new Error(`[ensure-kv] no top-level name in ${CONFIG_NAME}; refusing to resolve KV by name`);
 }
 
 function resolveId(title) {

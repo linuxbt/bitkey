@@ -196,7 +196,7 @@ test('14: exact duplicates inside a file are detected and skippable', () => {
   ]);
 });
 
-test('15: payload over the per-request limit is chunked, folders placed once', () => {
+test('15: payload over the per-request limit is chunked, folder rides every chunk', () => {
   const ciphers = Array.from({ length: 12 }, (_, i) => ({ type: 1, name: `Item ${i}` }));
   const payload: any = {
     ciphers,
@@ -211,13 +211,26 @@ test('15: payload over the per-request limit is chunked, folders placed once', (
       `chunk has ${chunk.payload.ciphers.length}+${chunk.payload.folders.length}`);
   }
   assert.equal(chunks.reduce((sum, c) => sum + c.cipherCount, 0), 12);
+  // deep480: a referenced folder rides in every chunk containing its
+  // ciphers (relationships are chunk-local; first-chunk-only placement
+  // silently stripped the folder from later items). The unreferenced
+  // folder still appears exactly once.
   const folderNames = chunks.flatMap((c) => c.payload.folders.map((f) => f.name));
-  assert.deepEqual(folderNames.sort(), ['A', 'Empty'], 'each folder created exactly once');
+  assert.equal(folderNames.filter((name) => name === 'Empty').length, 1, 'empty folder exactly once');
+  assert.ok(folderNames.filter((name) => name === 'A').length >= 2, 'folder A repeated per chunk');
   assert.equal(chunks[0].payload.skippedCount, 3);
   assert.equal(chunks[1].payload.skippedCount, undefined, 'warning counts not multiplied');
-  // Relationships only in the chunk that owns the folder.
-  const relChunks = chunks.filter((c) => c.payload.folderRelationships.length > 0);
-  assert.equal(relChunks.length, 1);
+  // Every cipher keeps its folder relationship in its own chunk.
+  for (const chunk of chunks) {
+    assert.equal(
+      chunk.payload.folderRelationships.length,
+      chunk.cipherCount,
+      'no cipher loses its folder to chunking'
+    );
+    for (const rel of chunk.payload.folderRelationships) {
+      assert.equal(chunk.payload.folders[rel.value].name, 'A');
+    }
+  }
   // Real limit: 5001 ciphers split into 2 chunks.
   const big: any = {
     ciphers: Array.from({ length: 5001 }, (_, i) => ({ type: 1, name: `I${i}` })),

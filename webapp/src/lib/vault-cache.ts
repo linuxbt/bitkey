@@ -8,7 +8,7 @@ export interface VaultCoreSnapshot {
 }
 
 export interface VaultSnapshotIntegrity {
-  v: 1;
+  v: 2;
   // Monotonic per-cacheKey generation plus the previous record's MAC:
   // a hash chain over successive snapshots. A separate localStorage
   // marker remembers the highest generation/MAC seen, so rolling the
@@ -17,14 +17,19 @@ export interface VaultSnapshotIntegrity {
   generation: number;
   prevHash: string;
   mac: string;
-  // True when the MAC is keyed with session key material (the App
-  // passes the vault MAC key). Unkeyed records (callers without key
-  // material) are a plain SHA-256 chain: they detect corruption and
-  // casual edits, but a local attacker who can rewrite IndexedDB can
-  // recompute them, and a full browser-profile rollback (record and
-  // marker together) is undetectable locally either way. Keyed
-  // records cannot be forged or re-dated without the vault key.
-  keyed: boolean;
+  // Always true since deep480: the MAC is HMAC-SHA-256 keyed with
+  // session key material (the App passes the vault encryption key,
+  // which never appears in the snapshot; the MAC key/kid does). The v1
+  // scheme allowed an unkeyed plain-SHA-256 record whenever a caller
+  // had no key material, which let anyone able to rewrite IndexedDB
+  // downgrade a keyed record to a forged unkeyed one (reprompt flags
+  // cleared, savedAt re-dated, revision stamp legitimized) and have
+  // it accepted. There is no unkeyed form anymore: saving without
+  // key material persists nothing, and every pre-v2 record (keyed or
+  // not) is invalidated on load and re-created by the next online
+  // sync. A full browser-profile rollback (record and marker
+  // together) remains undetectable locally.
+  keyed: true;
 }
 
 interface VaultCoreCacheRecord {
@@ -57,12 +62,19 @@ function bytesToHex(bytes: Uint8Array): string {
   return [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-function base64ToBytesLocal(value: string): Uint8Array | null {
+// Session key material is base64 (16-byte vault key id or longer).
+// Anything missing, malformed, or too short is "no key material":
+// the caller must neither write nor trust a snapshot with it.
+function integritySecretBytes(value: string | null | undefined): Uint8Array | null {
+  if (!value || typeof value !== 'string' || value.length % 4 !== 0
+    || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) {
+    return null;
+  }
   try {
     const binary = atob(value);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-    return bytes.length ? bytes : null;
+    return bytes.length >= 16 ? bytes : null;
   } catch {
     return null;
   }
@@ -74,7 +86,7 @@ function base64ToBytesLocal(value: string): Uint8Array | null {
 // the chain position. Editing any of them without the key breaks it.
 function integrityPayload(record: Omit<VaultCoreCacheRecord, 'integrity'>, generation: number, prevHash: string): string {
   return JSON.stringify([
-    'bitkey.vault-snapshot.v1',
+    'bitkey.vault-snapshot.v2',
     record.cacheKey,
     record.revisionStamp,
     record.stampVerified === true,
@@ -90,88 +102,117 @@ async function computeIntegrityMac(
   record: Omit<VaultCoreCacheRecord, 'integrity'>,
   generation: number,
   prevHash: string,
-  integritySecret?: string | null
-): Promise<{ mac: string; keyed: boolean }> {
-  const payload = new TextEncoder().encode(integrityPayload(record, generation, prevHash));
-  const secretBytes = integritySecret ? base64ToBytesLocal(integritySecret) : null;
-  if (secretBytes && typeof crypto !== 'undefined' && crypto.subtle) {
-    const key = await crypto.subtle.importKey('raw', secretBytes as BufferSource, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-    const signature = await crypto.subtle.sign('HMAC', key, payload as BufferSource);
-    return { mac: bytesToHex(new Uint8Array(signature)), keyed: true };
+  secretBytes: Uint8Array
+): Promise<string> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) {
+    throw new Error('WebCrypto unavailable for snapshot integrity');
   }
-  const digest = await crypto.subtle.digest('SHA-256', payload as BufferSource);
-  return { mac: bytesToHex(new Uint8Array(digest)), keyed: false };
+  const payload = new TextEncoder().encode(integrityPayload(record, generation, prevHash));
+  const key = await crypto.subtle.importKey('raw', secretBytes as BufferSource, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const signature = await crypto.subtle.sign('HMAC', key, payload as BufferSource);
+  return bytesToHex(new Uint8Array(signature));
+}
+
+function macEquals(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
 }
 
 interface IntegrityMarker { generation: number; mac: string }
 
 async function integrityMarkerKey(cacheKey: string): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(cacheKey));
-  return INTEGRITY_MARKER_PREFIX + bytesToHex(new Uint8Array(digest)).slice(0, 32);
+  try {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(cacheKey));
+    return INTEGRITY_MARKER_PREFIX + bytesToHex(new Uint8Array(digest)).slice(0, 32);
+  } catch {
+    // No WebCrypto (non-secure context): snapshots cannot be MAC'd or
+    // verified there anyway, but load/clear must still run instead of
+    // rejecting. The marker key is only a local storage name.
+    return INTEGRITY_MARKER_PREFIX + encodeURIComponent(cacheKey).slice(0, 64);
+  }
 }
 
-async function readIntegrityMarker(cacheKey: string): Promise<IntegrityMarker | null> {
+// Marker reads/writes are synchronous once the key is derived, so a
+// read-check-write cannot interleave with another tab's marker update
+// between the check and the set.
+function readIntegrityMarker(markerKey: string): IntegrityMarker | null {
   try {
     if (typeof localStorage === 'undefined') return null;
-    const raw = localStorage.getItem(await integrityMarkerKey(cacheKey));
+    const raw = localStorage.getItem(markerKey);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<IntegrityMarker>;
-    if (typeof parsed.generation !== 'number' || !Number.isFinite(parsed.generation) || typeof parsed.mac !== 'string') return null;
+    if (typeof parsed.generation !== 'number' || !Number.isSafeInteger(parsed.generation)
+      || parsed.generation < 1 || typeof parsed.mac !== 'string' || !parsed.mac) return null;
     return { generation: parsed.generation, mac: parsed.mac };
   } catch {
     return null;
   }
 }
 
-async function writeIntegrityMarker(cacheKey: string, marker: IntegrityMarker): Promise<void> {
+function writeIntegrityMarker(markerKey: string, marker: IntegrityMarker): void {
   try {
     if (typeof localStorage === 'undefined') return;
-    const key = await integrityMarkerKey(cacheKey);
-    const existing = await readIntegrityMarker(cacheKey);
+    const existing = readIntegrityMarker(markerKey);
     // The marker only moves forward; a stale tab must not rewind it.
     if (existing && existing.generation > marker.generation) return;
-    localStorage.setItem(key, JSON.stringify(marker));
+    if (existing && existing.generation === marker.generation && existing.mac !== marker.mac) return;
+    localStorage.setItem(markerKey, JSON.stringify(marker));
   } catch {
     // Marker is rollback evidence, not the primary MAC check.
   }
 }
 
-async function verifyRecordIntegrity(
-  record: VaultCoreCacheRecord,
-  integritySecret?: string | null
-): Promise<boolean> {
-  const integrity = record.integrity;
-  // Legacy records without a binding are unverifiable: stripping the
-  // field must not downgrade a record to trusted, so they fail here
-  // and the caller clears them (online sync re-creates the snapshot).
-  if (!integrity || integrity.v !== 1
-    || typeof integrity.generation !== 'number' || !Number.isSafeInteger(integrity.generation) || integrity.generation < 1
-    || typeof integrity.prevHash !== 'string' || typeof integrity.mac !== 'string' || !integrity.mac) {
-    return false;
-  }
-  // A keyed record presented without key material cannot be verified;
-  // fail closed instead of accepting it on the chain shape alone.
-  if (integrity.keyed && !integritySecret) return false;
-  const { integrity: _ignored, ...unsigned } = record;
-  // MAC over the snapshot exactly as stored (it was sanitized before
-  // MAC'ing at save time); re-sanitizing here would depend on the
-  // current Send build flag and false-positive on a flag change.
-  const expected = await computeIntegrityMac(
-    unsigned,
-    integrity.generation,
-    integrity.prevHash,
-    integrity.keyed ? integritySecret : null
-  );
-  if (expected.mac !== integrity.mac || expected.keyed !== integrity.keyed) return false;
-  const marker = await readIntegrityMarker(record.cacheKey);
-  if (marker) {
-    // Rollback: an older generation than the highest seen, or the
-    // same generation with different contents, is never legitimate.
-    if (integrity.generation < marker.generation) return false;
-    if (integrity.generation === marker.generation && integrity.mac !== marker.mac) return false;
-  }
-  await writeIntegrityMarker(record.cacheKey, { generation: integrity.generation, mac: integrity.mac });
-  return true;
+// --- Cross-tab serialization -------------------------------------------
+// Two tabs saving concurrently used to both read generation N, both
+// write generation N+1 with different MACs, and let the last IndexedDB
+// put win — forking the chain, overwriting the newer snapshot with
+// the older one, and leaving the marker pointing at the loser so the
+// next load cleared the record. Saves, loads (which may clear an
+// invalid record) and clears for one cacheKey now run under a Web
+// Lock shared by every tab of the origin, with an in-process queue
+// for same-tab callers and as the fallback where Web Locks are
+// unavailable. The save additionally compare-and-swaps on the record
+// it based its generation on, inside a single readwrite transaction,
+// so even without Web Locks a concurrent winner is never overwritten
+// by the loser (the loser's save is dropped; its tab still holds the
+// snapshot in memory and the dirty stamp forces a re-sync).
+const localSnapshotQueues = new Map<string, Promise<void>>();
+
+function withLocalSnapshotQueue<T>(queueKey: string, run: () => Promise<T>): Promise<T> {
+  const previous = localSnapshotQueues.get(queueKey) || Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const queued = previous.then(() => gate);
+  localSnapshotQueues.set(queueKey, queued);
+  return previous.then(run).finally(() => {
+    release();
+    if (localSnapshotQueues.get(queueKey) === queued) localSnapshotQueues.delete(queueKey);
+  });
+}
+
+async function withSnapshotLock<T>(
+  cacheKey: string,
+  run: (markerKey: string) => Promise<T>
+): Promise<T> {
+  const markerKey = await integrityMarkerKey(cacheKey);
+  return withLocalSnapshotQueue(markerKey, async () => {
+    const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+    if (!locks?.request) return run(markerKey);
+    let started = false;
+    try {
+      return await locks.request(`bitkey.vault-snapshot.${markerKey.slice(INTEGRITY_MARKER_PREFIX.length)}`, () => {
+        started = true;
+        return run(markerKey);
+      });
+    } catch (error) {
+      // A lock-API failure before the callback ran must not lose the
+      // operation; the CAS in save still prevents a generation fork.
+      if (started) throw error;
+      return run(markerKey);
+    }
+  });
 }
 
 const DB_NAME = 'nodewarden-web-cache';
@@ -248,44 +289,137 @@ function withStore<T>(
   });
 }
 
+function readRecord(cacheKey: string): Promise<VaultCoreCacheRecord | null> {
+  return withStore('readonly', (store) => new Promise<VaultCoreCacheRecord | null>((resolve) => {
+    const request = store.get(cacheKey);
+    request.onsuccess = () => resolve((request.result as VaultCoreCacheRecord | undefined) || null);
+    request.onerror = () => resolve(null);
+  })).then((record) => record || null);
+}
+
+function deleteRecord(cacheKey: string): Promise<void> {
+  return withStore('readwrite', (store) => new Promise<void>((resolve) => {
+    try {
+      const request = store.delete(cacheKey);
+      request.onsuccess = () => resolve();
+      request.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  })).then(() => undefined);
+}
+
+interface RecordBasis {
+  present: boolean;
+  generation: number;
+  mac: string;
+}
+
+function basisOf(record: VaultCoreCacheRecord | null): RecordBasis {
+  if (!record) return { present: false, generation: 0, mac: '' };
+  const integrity = record.integrity as { generation?: unknown; mac?: unknown } | undefined;
+  return {
+    present: true,
+    generation: typeof integrity?.generation === 'number' ? integrity.generation : -1,
+    mac: typeof integrity?.mac === 'string' ? integrity.mac : '',
+  };
+}
+
+// Compare-and-swap put: the basis check and the put happen in one
+// readwrite transaction (IndexedDB serializes overlapping readwrite
+// transactions across tabs), so a record written by a concurrent tab
+// after our basis read is detected and left untouched.
+function casPutRecord(record: VaultCoreCacheRecord, basis: RecordBasis): Promise<boolean> {
+  return withStore('readwrite', (store) => new Promise<boolean>((resolve) => {
+    try {
+      const request = store.get(record.cacheKey);
+      request.onsuccess = () => {
+        const current = basisOf((request.result as VaultCoreCacheRecord | undefined) || null);
+        if (current.present !== basis.present
+          || current.generation !== basis.generation
+          || current.mac !== basis.mac) {
+          resolve(false);
+          return;
+        }
+        try {
+          const put = store.put(record);
+          put.onsuccess = () => resolve(true);
+          put.onerror = () => resolve(false);
+        } catch {
+          resolve(false);
+        }
+      };
+      request.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  })).then((ok) => ok === true);
+}
+
 export async function loadCachedVaultCoreSnapshot(cacheKey: string, integritySecret?: string | null): Promise<VaultCoreCacheRecord | null> {
   const normalized = String(cacheKey || '').trim();
   if (!normalized) return null;
-  const record = await withStore('readonly', (store) => new Promise<VaultCoreCacheRecord | null>((resolve) => {
-    const request = store.get(normalized);
-    request.onsuccess = () => {
-      const record = request.result as VaultCoreCacheRecord | undefined;
-      if (!record) return resolve(null);
-      // Resolve the raw record: integrity verification below must run
-      // over exactly the fields that were MAC'd at save time, before
-      // the stamp is reported dirty.
-      resolve(record);
+  return withSnapshotLock(normalized, async (markerKey) => {
+    const record = await readRecord(normalized);
+    if (!record) return null;
+    if (isVaultSnapshotExpired(record.savedAt)) {
+      await deleteRecord(normalized);
+      return null;
+    }
+    const integrity = record.integrity;
+    // Anything that is not a v2 keyed binding — a legacy record, a v1
+    // keyed record, or a forged/downgraded unkeyed one — is
+    // unverifiable: clear it rather than display/decrypt from
+    // unverified local state. The integrity marker stays as a
+    // tombstone so re-inserting the same or an older record is still
+    // detected, and the next online sync re-creates the snapshot.
+    if (!integrity || integrity.v !== 2 || integrity.keyed !== true
+      || typeof integrity.generation !== 'number' || !Number.isSafeInteger(integrity.generation) || integrity.generation < 1
+      || typeof integrity.prevHash !== 'string'
+      || typeof integrity.mac !== 'string' || !/^[0-9a-f]{64}$/.test(integrity.mac)) {
+      await deleteRecord(normalized);
+      return null;
+    }
+    const secretBytes = integritySecretBytes(integritySecret);
+    // A caller without key material cannot verify the record; fail
+    // closed for this load but do not clear a record that a keyed
+    // caller may still verify (and must not be able to wipe it).
+    if (!secretBytes) return null;
+    const { integrity: _ignored, ...unsigned } = record;
+    // MAC over the snapshot exactly as stored (it was sanitized before
+    // MAC'ing at save time); re-sanitizing here would depend on the
+    // current Send build flag and false-positive on a flag change.
+    let expectedMac: string;
+    try {
+      expectedMac = await computeIntegrityMac(unsigned, integrity.generation, integrity.prevHash, secretBytes);
+    } catch {
+      return null;
+    }
+    if (!macEquals(expectedMac, integrity.mac)) {
+      await deleteRecord(normalized);
+      return null;
+    }
+    const marker = readIntegrityMarker(markerKey);
+    if (marker) {
+      // Rollback: an older generation than the highest seen, or the
+      // same generation with different contents, is never legitimate.
+      if (integrity.generation < marker.generation
+        || (integrity.generation === marker.generation && integrity.mac !== marker.mac)) {
+        await deleteRecord(normalized);
+        return null;
+      }
+    }
+    writeIntegrityMarker(markerKey, { generation: integrity.generation, mac: integrity.mac });
+    // A rebuild changes Send availability without advancing the
+    // server's vault revision. An unverified stamp (incremental patch)
+    // is reported dirty so the next load revalidates with a full sync;
+    // the snapshot itself is still returned for offline display.
+    return {
+      ...record,
+      revisionStamp: record.stampVerified === true && record.sendsEnabled === isSendEnabled() ? record.revisionStamp : 0,
+      snapshot: sanitizeSnapshotForCache(record.snapshot),
     };
-    request.onerror = () => resolve(null);
-  }));
-  if (record && isVaultSnapshotExpired(record.savedAt)) {
-    await clearCachedVaultCoreSnapshot(normalized);
-    return null;
-  }
-  if (record && !(await verifyRecordIntegrity(record, integritySecret))) {
-    // (verified over the raw record, see above)
-    // Tampered, rolled back, or pre-binding legacy snapshot: clear it
-    // rather than display/decrypt from unverified local state. The
-    // integrity marker stays as a tombstone so re-inserting the same
-    // or an older record is still detected.
-    await clearCachedVaultCoreSnapshot(normalized);
-    return null;
-  }
-  if (!record) return null;
-  // A rebuild changes Send availability without advancing the
-  // server's vault revision. An unverified stamp (incremental patch)
-  // is reported dirty so the next load revalidates with a full sync;
-  // the snapshot itself is still returned for offline display.
-  return {
-    ...record,
-    revisionStamp: record.stampVerified === true && record.sendsEnabled === isSendEnabled() ? record.revisionStamp : 0,
-    snapshot: sanitizeSnapshotForCache(record.snapshot),
-  };
+  });
 }
 
 export async function saveCachedVaultCoreSnapshot(
@@ -299,12 +433,15 @@ export async function saveCachedVaultCoreSnapshot(
   // unchanged so patching one item cannot extend the whole snapshot's
   // offline life; 0 means "no proven base" and stays expired.
   savedAt: number = Date.now(),
-  // Session key material (vault MAC key, base64) when the caller has
-  // it; keyed MACs cannot be forged by a local profile editor.
+  // Session key material (vault MAC key, base64). Required: without
+  // it nothing is persisted, because an unkeyed record could be
+  // forged by anyone able to rewrite IndexedDB.
   integritySecret?: string | null
 ): Promise<void> {
   const normalized = String(cacheKey || '').trim();
   if (!normalized) return;
+  const secretBytes = integritySecretBytes(integritySecret);
+  if (!secretBytes) return;
   const unsigned: Omit<VaultCoreCacheRecord, 'integrity'> = {
     cacheKey: normalized,
     // Defense in depth: an unverified snapshot can never persist a
@@ -315,27 +452,36 @@ export async function saveCachedVaultCoreSnapshot(
     savedAt: typeof savedAt === 'number' && Number.isFinite(savedAt) && savedAt >= 0 ? savedAt : 0,
     snapshot: sanitizeSnapshotForCache(snapshot),
   };
-  // Chain onto the record being replaced (or the tombstone marker
-  // after a clear) so generations only ever move forward.
-  const previous = await withStore('readonly', (store) => new Promise<VaultCoreCacheRecord | null>((resolve) => {
-    const request = store.get(normalized);
-    request.onsuccess = () => resolve((request.result as VaultCoreCacheRecord | undefined) || null);
-    request.onerror = () => resolve(null);
-  }));
-  const marker = await readIntegrityMarker(normalized);
-  const generation = Math.max(previous?.integrity?.generation || 0, marker?.generation || 0) + 1;
-  const prevHash = previous?.integrity?.mac || marker?.mac || '';
-  const { mac, keyed } = await computeIntegrityMac(unsigned, generation, prevHash, integritySecret);
-  const record: VaultCoreCacheRecord = {
-    ...unsigned,
-    integrity: { v: 1, generation, prevHash, mac, keyed },
-  };
-  await withStore('readwrite', (store) => new Promise<void>((resolve) => {
-    const request = store.put(record);
-    request.onsuccess = () => resolve();
-    request.onerror = () => resolve();
-  }));
-  await writeIntegrityMarker(normalized, { generation, mac });
+  await withSnapshotLock(normalized, async (markerKey) => {
+    // Chain onto the record being replaced (or the tombstone marker
+    // after a clear) so generations only ever move forward. The basis
+    // read, MAC and CAS put all run inside the cross-tab lock.
+    const previous = await readRecord(normalized);
+    const marker = readIntegrityMarker(markerKey);
+    const previousGeneration = previous?.integrity?.generation;
+    const generation = Math.max(
+      typeof previousGeneration === 'number' && Number.isSafeInteger(previousGeneration) ? previousGeneration : 0,
+      marker?.generation || 0
+    ) + 1;
+    if (!Number.isSafeInteger(generation)) return;
+    const prevHash = (typeof previous?.integrity?.mac === 'string' && previous.integrity.mac)
+      || marker?.mac || '';
+    let mac: string;
+    try {
+      mac = await computeIntegrityMac(unsigned, generation, prevHash, secretBytes);
+    } catch {
+      return;
+    }
+    const record: VaultCoreCacheRecord = {
+      ...unsigned,
+      integrity: { v: 2, generation, prevHash, mac, keyed: true },
+    };
+    // Lost a cross-tab race (no Web Locks): the concurrent tab's
+    // newer record and marker stay authoritative; never overwrite
+    // them with this save or advance the marker past them.
+    if (!(await casPutRecord(record, basisOf(previous)))) return;
+    writeIntegrityMarker(markerKey, { generation, mac });
+  });
 }
 
 // Deletes the snapshot record but deliberately keeps the integrity
@@ -344,9 +490,7 @@ export async function saveCachedVaultCoreSnapshot(
 export async function clearCachedVaultCoreSnapshot(cacheKey: string): Promise<void> {
   const normalized = String(cacheKey || '').trim();
   if (!normalized) return;
-  await withStore('readwrite', (store) => new Promise<void>((resolve) => {
-    const request = store.delete(normalized);
-    request.onsuccess = () => resolve();
-    request.onerror = () => resolve();
-  }));
+  await withSnapshotLock(normalized, async () => {
+    await deleteRecord(normalized);
+  });
 }

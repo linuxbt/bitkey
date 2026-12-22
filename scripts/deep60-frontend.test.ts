@@ -179,7 +179,7 @@ test('export path wires readiness, strict refresh and generation gate before dow
   assert.match(sync, /options\?: \{ strict\?: boolean; integritySecret\?: string \| null \}/);
   assert.match(sync, /if \(strict\) throw error;/);
   const app = read('webapp/src/App.tsx');
-  assert.match(app, /loadVaultCoreSyncSnapshot\(authedFetch, vaultCacheKey, \{ strict: true, integritySecret: session\?\.symMacKey \}\)/);
+  assert.match(app, /loadVaultCoreSyncSnapshot\(authedFetch, vaultCacheKey, \{ strict: true, integritySecret: session\?\.symEncKey \}\)/);
 });
 
 test('lock/logout bump generation and notification upserts drop post-lock results', () => {

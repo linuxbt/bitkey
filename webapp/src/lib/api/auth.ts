@@ -591,9 +591,75 @@ export async function getProfile(authedFetch: AuthedFetch): Promise<Profile> {
   return body;
 }
 
+// Account-signature anchor pinning (TOFU). Verifying the signed public
+// key against the verifying key in the SAME server response only proves
+// the set is self-consistent: a malicious/compromised server can replace
+// the whole set with its own signing key and public key, or strip the
+// signatures to downgrade to the legacy unsigned path, and verification
+// would still pass (or be skipped). So the first complete anchor seen
+// for an account on this browser is pinned in localStorage; afterwards
+// a changed anchor (different verifying key, public key, or account id)
+// is accepted only after explicit user confirmation, and a stripped /
+// incomplete anchor is rejected outright. Behavior change: the first
+// login on a new browser (or after clearing site data) re-pins whatever
+// anchor the server presents then — TOFU cannot do better — and a
+// legitimate account-key rotation now prompts once per browser.
+const ACCOUNT_ANCHOR_PIN_PREFIX = 'bitkey.web.account-anchor-pin.v1:';
+
+interface AccountAnchorPin {
+  profileId: string;
+  publicKey: string;
+  verifyingKey: string;
+}
+
+function accountAnchorPinKey(profile: Profile): string {
+  const identity = String(profile.email || profile.id || '').trim().toLowerCase();
+  return ACCOUNT_ANCHOR_PIN_PREFIX + encodeURIComponent(identity);
+}
+
+function readAccountAnchorPin(profile: Profile): AccountAnchorPin | null {
+  let raw: string | null;
+  try {
+    raw = localStorage.getItem(accountAnchorPinKey(profile));
+  } catch {
+    throw new Error('Cannot read the pinned account signing key from local storage; refusing to trust server-supplied account keys.');
+  }
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<AccountAnchorPin>;
+    if (typeof parsed.profileId === 'string' && typeof parsed.publicKey === 'string' && parsed.publicKey
+      && typeof parsed.verifyingKey === 'string' && parsed.verifyingKey) {
+      return { profileId: parsed.profileId, publicKey: parsed.publicKey, verifyingKey: parsed.verifyingKey };
+    }
+  } catch {
+    // A corrupt pin must not silently re-open TOFU.
+  }
+  throw new Error('The pinned account signing key record is corrupt; refusing to trust server-supplied account keys. Clear this site\'s data only if you are sure the server is yours.');
+}
+
+function writeAccountAnchorPin(profile: Profile, pin: AccountAnchorPin): void {
+  try {
+    localStorage.setItem(accountAnchorPinKey(profile), JSON.stringify(pin));
+  } catch {
+    throw new Error('Cannot pin the account signing key in local storage; refusing to trust server-supplied account keys.');
+  }
+}
+
+async function accountAnchorFingerprint(pin: AccountAnchorPin): Promise<string> {
+  const material = new TextEncoder().encode(`${pin.profileId}\n${pin.verifyingKey}\n${pin.publicKey}`);
+  try {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', material));
+    return Array.from(digest.slice(0, 8), (byte) => byte.toString(16).padStart(2, '0')).join('').replace(/(.{4})(?=.)/g, '$1 ');
+  } catch {
+    return `${pin.verifyingKey.slice(0, 12)}…`;
+  }
+}
+
 // When the server returns signed account keys, verify them before the app
-// trusts the public key for encryption. Legacy accounts without signatures
-// have nothing to verify and are left alone.
+// trusts the public key for encryption, then check them against the
+// locally pinned anchor. Legacy accounts that have never presented a
+// complete anchor have nothing to verify and are left alone; once an
+// anchor is pinned, a missing/incomplete one is a downgrade and fails.
 async function verifyProfileAccountKeys(profile: Profile): Promise<void> {
   const account = profile.accountKeys as {
     publicKeyEncryptionKeyPair?: { publicKey?: string; signedPublicKey?: string | null } | null;
@@ -604,12 +670,48 @@ async function verifyProfileAccountKeys(profile: Profile): Promise<void> {
   const signed = pair?.signedPublicKey;
   const verifyingKey = account?.signatureKeyPair?.verifyingKey;
   const securityState = account?.securityState?.securityState;
-  if (!pair?.publicKey || !signed || !verifyingKey || !securityState) return;
+  const pinned = readAccountAnchorPin(profile);
+  if (!pair?.publicKey || !signed || !verifyingKey || !securityState) {
+    if (pinned) {
+      throw new Error('The server stopped presenting this account\'s signed keys (possible downgrade attack); refusing to continue. If you deliberately removed account signatures, clear this site\'s data to re-pin.');
+    }
+    return;
+  }
   const { verifyAccountPublicKey } = await import('../account-signatures');
   verifyAccountPublicKey(
     { signedPublicKey: signed, verifyingKey, securityState, wrappedSigningKey: '' },
     pair.publicKey
   );
+  const presented: AccountAnchorPin = {
+    profileId: String(profile.id || ''),
+    publicKey: pair.publicKey,
+    verifyingKey,
+  };
+  if (!pinned) {
+    writeAccountAnchorPin(profile, presented);
+    return;
+  }
+  if (pinned.profileId === presented.profileId
+    && pinned.publicKey === presented.publicKey
+    && pinned.verifyingKey === presented.verifyingKey) {
+    return;
+  }
+  const [pinnedFingerprint, presentedFingerprint] = await Promise.all([
+    accountAnchorFingerprint(pinned),
+    accountAnchorFingerprint(presented),
+  ]);
+  const confirmChange = (globalThis as { confirm?: (message: string) => boolean }).confirm;
+  const accepted = typeof confirmChange === 'function' && confirmChange(
+    'This account\'s signing key has changed.\n\n'
+    + `Pinned on this browser: ${pinnedFingerprint}\n`
+    + `Presented by the server now: ${presentedFingerprint}\n\n`
+    + 'Only accept if you deliberately rotated the account keys or restored the account. '
+    + 'Otherwise this may be a server impersonation attempt — cancel and do not enter your master password.'
+  );
+  if (!accepted) {
+    throw new Error('Account signing key changed and was not confirmed; refusing to trust the server-supplied account keys.');
+  }
+  writeAccountAnchorPin(profile, presented);
 }
 
 export async function updateProfile(

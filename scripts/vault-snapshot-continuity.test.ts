@@ -32,6 +32,9 @@ const { loadVaultCoreSyncSnapshot, saveIncrementalVaultCoreSnapshot } = await im
 const { loadCachedVaultCoreSnapshot, saveCachedVaultCoreSnapshot } = await import('../webapp/src/lib/vault-cache');
 const { getNotificationContextId, isOwnNotificationContext } = await import('../webapp/src/lib/notification-context');
 
+// deep480: snapshots are only persisted/trusted with key material.
+const SECRET = Buffer.alloc(32, 7).toString('base64');
+
 function snapshotOf(...cipherIds: string[]): any {
   return { ciphers: cipherIds.map((id) => ({ id })), folders: [], sends: [] };
 }
@@ -65,15 +68,15 @@ function makeServer(revision: number, snapshot: any) {
 
 test('a verified full sync stamps the snapshot and skips re-sync while the revision is unchanged', async () => {
   const { state, authedFetch } = makeServer(1000, snapshotOf('a'));
-  assert.deepEqual(cipherIds(await loadVaultCoreSyncSnapshot(authedFetch, 'verified-stamp')), ['a']);
+  assert.deepEqual(cipherIds(await loadVaultCoreSyncSnapshot(authedFetch, 'verified-stamp', { integritySecret: SECRET })), ['a']);
   assert.equal(state.syncCalls, 1);
-  assert.deepEqual(cipherIds(await loadVaultCoreSyncSnapshot(authedFetch, 'verified-stamp')), ['a']);
+  assert.deepEqual(cipherIds(await loadVaultCoreSyncSnapshot(authedFetch, 'verified-stamp', { integritySecret: SECRET })), ['a']);
   assert.equal(state.syncCalls, 1, 'equal verified stamp must not re-sync');
 });
 
 test('an incremental patch is stored dirty and cannot legitimize a snapshot that missed a change', async () => {
   const { state, authedFetch } = makeServer(1000, snapshotOf('a'));
-  await loadVaultCoreSyncSnapshot(authedFetch, 'incremental-dirty');
+  await loadVaultCoreSyncSnapshot(authedFetch, 'incremental-dirty', { integritySecret: SECRET });
   assert.equal(state.syncCalls, 1);
 
   // While disconnected, another device added 'b' (missed) and this tab then
@@ -82,27 +85,27 @@ test('an incremental patch is stored dirty and cannot legitimize a snapshot that
   // snapshot with it (the old behavior) would hide 'b' forever.
   state.revision = 2000;
   state.snapshot = snapshotOf('a', 'b', 'c');
-  await saveIncrementalVaultCoreSnapshot('incremental-dirty', snapshotOf('a', 'c'));
+  await saveIncrementalVaultCoreSnapshot('incremental-dirty', snapshotOf('a', 'c'), SECRET);
   assert.equal(idbRecords.get('incremental-dirty').revisionStamp, 0, 'incremental snapshot must persist dirty');
   assert.equal(idbRecords.get('incremental-dirty').stampVerified, false);
 
-  const loaded = await loadVaultCoreSyncSnapshot(authedFetch, 'incremental-dirty');
+  const loaded = await loadVaultCoreSyncSnapshot(authedFetch, 'incremental-dirty', { integritySecret: SECRET });
   assert.equal(state.syncCalls, 2, 'dirty snapshot must force a full sync on next load');
   assert.deepEqual(cipherIds(loaded), ['a', 'b', 'c'], 'missed change must be recovered by the forced sync');
 });
 
 test('a dirty snapshot revalidates even when the server revision did not move', async () => {
   const { state, authedFetch } = makeServer(1000, snapshotOf('a'));
-  await loadVaultCoreSyncSnapshot(authedFetch, 'dirty-same-revision');
-  await saveIncrementalVaultCoreSnapshot('dirty-same-revision', snapshotOf('a', 'x'));
-  const loaded = await loadVaultCoreSyncSnapshot(authedFetch, 'dirty-same-revision');
+  await loadVaultCoreSyncSnapshot(authedFetch, 'dirty-same-revision', { integritySecret: SECRET });
+  await saveIncrementalVaultCoreSnapshot('dirty-same-revision', snapshotOf('a', 'x'), SECRET);
+  const loaded = await loadVaultCoreSyncSnapshot(authedFetch, 'dirty-same-revision', { integritySecret: SECRET });
   assert.equal(state.syncCalls, 2, 'dirty stamp must never compare equal to the server revision');
   assert.deepEqual(cipherIds(loaded), ['a']);
 });
 
 test('a patch landing during an in-flight sync is neither overwritten nor stamped by that sync', async () => {
   const { state, authedFetch } = makeServer(1000, snapshotOf('a'));
-  await loadVaultCoreSyncSnapshot(authedFetch, 'patch-during-sync');
+  await loadVaultCoreSyncSnapshot(authedFetch, 'patch-during-sync', { integritySecret: SECRET });
   assert.equal(state.syncCalls, 1);
 
   state.revision = 2000;
@@ -110,12 +113,15 @@ test('a patch landing during an in-flight sync is neither overwritten nor stampe
   state.syncStarted = false;
   let releaseSync!: () => void;
   state.syncGate = new Promise<void>((resolve) => { releaseSync = resolve; });
-  const pending = loadVaultCoreSyncSnapshot(authedFetch, 'patch-during-sync');
-  for (let i = 0; i < 100 && !state.syncStarted; i += 1) {
-    await new Promise((resolve) => setImmediate(resolve));
+  const pending = loadVaultCoreSyncSnapshot(authedFetch, 'patch-during-sync', { integritySecret: SECRET });
+  // deep480: the snapshot load ahead of the sync now goes through
+  // the cross-tab lock + keyed MAC verification (WebCrypto), so wait
+  // in real time instead of counting event-loop turns.
+  for (let i = 0; i < 500 && !state.syncStarted; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
   }
   assert.equal(state.syncStarted, true);
-  await saveIncrementalVaultCoreSnapshot('patch-during-sync', snapshotOf('a', 'c'));
+  await saveIncrementalVaultCoreSnapshot('patch-during-sync', snapshotOf('a', 'c'), SECRET);
   releaseSync();
   state.syncGate = null;
 
@@ -123,7 +129,7 @@ test('a patch landing during an in-flight sync is neither overwritten nor stampe
   assert.equal(idbRecords.get('patch-during-sync').revisionStamp, 0, 'patched snapshot must stay dirty');
 
   state.snapshot = snapshotOf('a', 'b', 'c');
-  const loaded = await loadVaultCoreSyncSnapshot(authedFetch, 'patch-during-sync');
+  const loaded = await loadVaultCoreSyncSnapshot(authedFetch, 'patch-during-sync', { integritySecret: SECRET });
   assert.equal(state.syncCalls, 3, 'next load must revalidate the dirty snapshot');
   assert.deepEqual(cipherIds(loaded), ['a', 'b', 'c']);
 });
@@ -140,16 +146,16 @@ test('legacy IndexedDB snapshots without an integrity binding are cleared; unver
   });
   // No integrity binding (deep360 #19): unverifiable local state is
   // cleared rather than trusted; the next online sync re-creates it.
-  const legacy = await loadCachedVaultCoreSnapshot('legacy-stamp');
+  const legacy = await loadCachedVaultCoreSnapshot('legacy-stamp', SECRET);
   assert.equal(legacy, null, 'pre-binding snapshot must not be trusted');
   assert.equal(idbRecords.has('legacy-stamp'), false, 'pre-binding snapshot is cleared');
 
-  await saveCachedVaultCoreSnapshot('verified-record', 123, snapshotOf('a'), true);
-  assert.equal((await loadCachedVaultCoreSnapshot('verified-record'))?.revisionStamp, 123);
+  await saveCachedVaultCoreSnapshot('verified-record', 123, snapshotOf('a'), true, Date.now(), SECRET);
+  assert.equal((await loadCachedVaultCoreSnapshot('verified-record', SECRET))?.revisionStamp, 123);
 
-  await saveCachedVaultCoreSnapshot('unverified-record', 456, snapshotOf('a'), false);
+  await saveCachedVaultCoreSnapshot('unverified-record', 456, snapshotOf('a'), false, Date.now(), SECRET);
   assert.equal(idbRecords.get('unverified-record').revisionStamp, 0, 'unverified save must not persist a positive stamp');
-  assert.equal((await loadCachedVaultCoreSnapshot('unverified-record'))?.revisionStamp, 0);
+  assert.equal((await loadCachedVaultCoreSnapshot('unverified-record', SECRET))?.revisionStamp, 0);
 });
 
 test('notification context id is per-tab and never the shared device identifier', () => {

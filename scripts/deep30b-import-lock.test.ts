@@ -324,14 +324,14 @@ test('offline vault snapshot expires after 30 days', async ctx => {
   } });
 
   const snapshot = { ciphers: [{ id: 'a' }], folders: [], sends: [] } as any;
-  await saveCachedVaultCoreSnapshot('fresh', 123, snapshot, true);
-  assert.equal((await loadCachedVaultCoreSnapshot('fresh'))?.revisionStamp, 123);
+  await saveCachedVaultCoreSnapshot('fresh', 123, snapshot, true, Date.now(), Buffer.alloc(32, 7).toString('base64'));
+  assert.equal((await loadCachedVaultCoreSnapshot('fresh', Buffer.alloc(32, 7).toString('base64')))?.revisionStamp, 123);
 
   records.set('stale', {
     cacheKey: 'stale', revisionStamp: 123, stampVerified: true, sendsEnabled: false,
     savedAt: Date.now() - 31 * 24 * 60 * 60 * 1000, snapshot,
   });
-  assert.equal(await loadCachedVaultCoreSnapshot('stale'), null);
+  assert.equal(await loadCachedVaultCoreSnapshot('stale', Buffer.alloc(32, 7).toString('base64')), null);
   assert.equal(records.has('stale'), false, 'expired snapshot is deleted');
 
   assert.equal(isVaultSnapshotExpired(Date.now()), false);

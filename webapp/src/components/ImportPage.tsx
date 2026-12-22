@@ -149,6 +149,42 @@ function isPasswordProtectedExport(value: unknown): value is BitwardenPasswordPr
   return isRecord(value) && value.encrypted === true && value.passwordProtected === true;
 }
 
+// An attachment carrying a source cipher index (NodeWarden bundles)
+// whose index names no cipher in the payload can never be routed to
+// a chunk: chunk routing matches by index range, so it used to vanish
+// silently — not imported, not counted as failed. Partition those
+// out so the caller reports them as failed attachments. The index is
+// the precise identity, so a valid-looking source id does not rescue
+// an out-of-range index (index/id disagreement fails loudly, like
+// resolveImportAttachmentTarget's mismatch case).
+export function partitionOutOfRangeIndexAttachments(
+  attachments: ImportAttachmentFile[],
+  cipherCount: number
+): { mountable: ImportAttachmentFile[]; outOfRange: ImportAttachmentFile[] } {
+  const mountable: ImportAttachmentFile[] = [];
+  const outOfRange: ImportAttachmentFile[] = [];
+  for (const attachment of attachments) {
+    const index = attachment.sourceCipherIndex;
+    if (index != null && !(Number.isInteger(index) && index >= 0 && index < cipherCount)) {
+      outOfRange.push(attachment);
+    } else {
+      mountable.push(attachment);
+    }
+  }
+  return { mountable, outOfRange };
+}
+
+// Bundled attachment bytes offset the dropped-attachment metadata
+// count only when they can actually mount. An out-of-range index
+// attachment imports nothing, so it must not cancel the warning for
+// attachment metadata that really is being dropped.
+export function countMountableBundledAttachments(
+  attachments: ImportAttachmentFile[],
+  cipherCount: number
+): number {
+  return partitionOutOfRangeIndexAttachments(attachments, cipherCount).mountable.length;
+}
+
 export async function derivePasswordProtectedFileKey(
   parsed: BitwardenPasswordProtectedInput,
   password: string
@@ -580,6 +616,13 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     workingAttachments = partitioned.mountable;
     const ambiguousAttachments = partitioned.ambiguous;
 
+    // Attachments whose source index names no cipher in the payload
+    // match no chunk's index range and would silently disappear.
+    // Hold them back and report them as failed below.
+    const ranged = partitionOutOfRangeIndexAttachments(workingAttachments, working.ciphers.length);
+    workingAttachments = ranged.mountable;
+    const outOfRangeAttachments = ranged.outOfRange;
+
     const chunks = chunkImportPayload(working);
     const baseKey = currentImportIdempotencyKey();
     const indexBySourceId = new Map<string, number>();
@@ -641,11 +684,12 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       }
     }
     const result = aggregate!;
-    if (ambiguousAttachments.length) {
-      result.attachmentCount += ambiguousAttachments.length;
+    const heldBackAttachments = [...ambiguousAttachments, ...outOfRangeAttachments];
+    if (heldBackAttachments.length) {
+      result.attachmentCount += heldBackAttachments.length;
       result.failedAttachments = [
         ...result.failedAttachments,
-        ...ambiguousAttachments.map((attachment) => ({
+        ...heldBackAttachments.map((attachment) => ({
           fileName: String(attachment.fileName || '').trim() || 'attachment.bin',
           reason: t('txt_import_attachment_target_not_found'),
         })),
@@ -680,9 +724,12 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       encryptedPayload.skippedCount = (encryptedPayload.skippedCount || 0) + extraSkippedCount;
       // Attachment metadata only counts as dropped when the bytes are
       // not bundled with this import (ZIP / NodeWarden attachments).
+      // Bundled bytes whose cipher index is out of range mount
+      // nothing, so they do not offset the dropped warning.
       encryptedPayload.droppedAttachmentCount = Math.max(
         0,
-        (encryptedPayload.droppedAttachmentCount || 0) - attachments.length
+        (encryptedPayload.droppedAttachmentCount || 0) -
+          countMountableBundledAttachments(attachments, encryptedPayload.ciphers.length)
       );
       assertImportPayloadNotEmpty(encryptedPayload);
       return runImportWithChunks(onImportEncryptedRaw, encryptedPayload, attachments);
@@ -691,7 +738,8 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     payload.skippedCount = (payload.skippedCount || 0) + extraSkippedCount;
     payload.droppedAttachmentCount = Math.max(
       0,
-      (payload.droppedAttachmentCount || 0) - attachments.length
+      (payload.droppedAttachmentCount || 0) -
+        countMountableBundledAttachments(attachments, payload.ciphers.length)
     );
     assertImportPayloadNotEmpty(payload);
     return runImportWithChunks(onImport, payload, attachments);

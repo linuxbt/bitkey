@@ -364,7 +364,7 @@ test('17: maintenance sweep enforces per-user session/trusted/audit/challenge ca
      SELECT printf('audit-%06d', n), 'u1', 'test', 'system', 'info', '${iso}' FROM seq`
   );
 
-  const result = await runMaintenanceSweep(f.env, now);
+  const result = await runMaintenanceSweep(f.env, now, { forceHeavyCaps: true });
   assert.equal(result.skipped, false);
   assert.equal(count(f.sqlite, 'SELECT COUNT(*) AS n FROM refresh_tokens'), 100);
   assert.equal(count(f.sqlite, "SELECT COUNT(*) AS n FROM refresh_tokens WHERE token = 'tok-105'"), 1,

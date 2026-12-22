@@ -826,9 +826,10 @@ function cipherUpdateProofWording(
   repromptRemoved: boolean,
   keyRewritten: boolean,
   attachmentMetadataChanged: boolean,
-  bulkOverwrite = false
+  bulkOverwrite = false,
+  bulkArchive = false
 ): { action: string; webVaultHint: string } {
-  if (!repromptRemoved && !keyRewritten && !bulkOverwrite && attachmentMetadataChanged) {
+  if (!repromptRemoved && !keyRewritten && !bulkOverwrite && !bulkArchive && attachmentMetadataChanged) {
     return ATTACHMENT_METADATA_WORDING;
   }
   const actions: string[] = [];
@@ -836,6 +837,10 @@ function cipherUpdateProofWording(
   if (bulkOverwrite) {
     actions.push('bulk-overwriting vault items');
     hints.push('bulk-overwrite vault items');
+  }
+  if (bulkArchive) {
+    actions.push('archiving vault items');
+    hints.push('archive vault items');
   }
   if (repromptRemoved) {
     actions.push('removing master password reprompt from an item');
@@ -1473,15 +1478,40 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
       bulkOverwrite = false;
     }
   }
+  // Archiving through this full update (archivedAt null -> timestamp, via
+  // any alias) draws on the same bulk move/archive/soft-delete budget as
+  // the dedicated archive endpoints (deep360 #32): without this, a stolen
+  // session could archive the whole vault item by item through PUT,
+  // bypassing the 20/hour allowance entirely. Already-archived echoes
+  // (including a changed archive timestamp) and unarchiving (the undo
+  // direction) stay free, matching the dedicated endpoints. The budget
+  // is consumed here, after every other validation, and an over-budget
+  // archive joins the single proof below so one one-time code covers
+  // every sensitive part of the update.
+  const archiveTransition = !existingCipher.archivedAt && Boolean(cipher.archivedAt);
+  const bulkBudgetKey = `${userId}:cipher-bulk`;
+  let bulkArchive = false;
+  if (archiveTransition) {
+    try {
+      const allowance = await new RateLimitService(env.DB).consumeStrictBudgetWithWindow(
+        bulkBudgetKey, CIPHER_BULK_FREE_PER_HOUR, CIPHER_BULK_WINDOW_SECONDS, 1
+      );
+      bulkArchive = !allowance.allowed;
+    } catch {
+      // Limiter-store failure falls open, as with the other budgets: the
+      // counter lives in the same D1 as the cipher write itself.
+      bulkArchive = false;
+    }
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
-  if (repromptRemoved || keyRewritten || attachmentMetadataChanged || bulkOverwrite) {
+  if (repromptRemoved || keyRewritten || attachmentMetadataChanged || bulkOverwrite || bulkArchive) {
     const proofBody = {
       ...(body && typeof body === 'object' ? body : {}),
       ...(cipherData && typeof cipherData === 'object' ? cipherData : {}),
     };
     const denied = await verifySensitiveOperationProof(
       env, storage, userId, proofBody,
-      cipherUpdateProofWording(repromptRemoved, keyRewritten, attachmentMetadataChanged, bulkOverwrite),
+      cipherUpdateProofWording(repromptRemoved, keyRewritten, attachmentMetadataChanged, bulkOverwrite, bulkArchive),
       stepUpResult
     );
     if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
@@ -1493,6 +1523,17 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
         );
       } catch {
         // Allowance stays exhausted; the next overwrite proves again.
+      }
+    }
+    if (bulkArchive) {
+      // One proof covers the next allowance block of bulk operations,
+      // exactly as bulkCipherBudgetGate resets after a proven batch.
+      try {
+        await new RateLimitService(env.DB).clearBudgetWithWindow(
+          bulkBudgetKey, CIPHER_BULK_WINDOW_SECONDS
+        );
+      } catch {
+        // Allowance stays exhausted; the next archive proves again.
       }
     }
   }

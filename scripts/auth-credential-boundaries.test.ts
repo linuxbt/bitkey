@@ -72,6 +72,7 @@ test('anonymous recovery guessing cannot consume the authenticated master-passwo
     const stmt = {
       bind(...args: any[]) { values = args; return stmt; },
       async first() { return sqlite.prepare(sql).get(...values) ?? null; },
+      async all() { return { results: sqlite.prepare(sql).all(...values) }; },
       async run() { return { meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } }; },
     };
     return stmt;

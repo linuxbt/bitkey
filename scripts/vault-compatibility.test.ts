@@ -341,20 +341,21 @@ test('changing the Send build flag refreshes the vault cache without losing offl
   Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: { open: () => complete(database) } });
 
   const snapshot = { ciphers: [{ id }], folders: [], sends: [{ id: otherId }] } as any;
+  const secret = Buffer.alloc(32, 7).toString('base64'); // deep480: keyed snapshots only
   flags.__BITKEY_ENABLE_SEND__ = true;
-  await saveCachedVaultCoreSnapshot(owner, 123, snapshot, true);
-  assert.equal((await loadCachedVaultCoreSnapshot(owner))?.revisionStamp, 123);
+  await saveCachedVaultCoreSnapshot(owner, 123, snapshot, true, Date.now(), secret);
+  assert.equal((await loadCachedVaultCoreSnapshot(owner, secret))?.revisionStamp, 123);
   assert.deepEqual(record.snapshot.sends, snapshot.sends);
   flags.__BITKEY_ENABLE_SEND__ = false;
-  const disabled = await loadCachedVaultCoreSnapshot(owner);
+  const disabled = await loadCachedVaultCoreSnapshot(owner, secret);
   assert.equal(disabled?.revisionStamp, 0);
   assert.deepEqual(disabled?.snapshot.ciphers, snapshot.ciphers);
   assert.deepEqual(disabled?.snapshot.sends, []);
-  await saveCachedVaultCoreSnapshot(owner, 123, snapshot, true);
+  await saveCachedVaultCoreSnapshot(owner, 123, snapshot, true, Date.now(), secret);
   assert.deepEqual(record.snapshot.sends, []);
-  assert.equal((await loadCachedVaultCoreSnapshot(owner))?.revisionStamp, 123);
+  assert.equal((await loadCachedVaultCoreSnapshot(owner, secret))?.revisionStamp, 123);
   flags.__BITKEY_ENABLE_SEND__ = true;
-  assert.equal((await loadCachedVaultCoreSnapshot(owner))?.revisionStamp, 0);
+  assert.equal((await loadCachedVaultCoreSnapshot(owner, secret))?.revisionStamp, 0);
 });
 
 test('direct attachment upload preserves the revision from metadata creation for a subsequent cipher save', async (ctx) => {

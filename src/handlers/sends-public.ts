@@ -97,6 +97,36 @@ async function refundSendPasswordGlobalBudget(budget: SendPasswordBudget): Promi
   await budget.rateLimit.refundAccountLoginAttempt(budget.globalKey);
 }
 
+// A file Send whose upload is still pending (1) or claimed (2) has no
+// deliverable bytes yet. Public access must not count against
+// maxAccessCount in that state: anyone holding the link could otherwise
+// burn the whole access allowance before the owner finishes uploading,
+// and the recipient would get a download token for a missing blob.
+// Every public entry point therefore treats a not-ready file Send as
+// inaccessible (same 404 as unavailable, so the state is not leaked),
+// checked before password verification so guesses burn no budget either,
+// and re-checked immediately before the access count is incremented in
+// case an upload claim was released back to pending mid-request.
+// getSend does not surface file_upload_pending, so read it directly;
+// text Sends are always ready.
+async function isFileSendReady(env: Env, send: { id: string; type: SendType; fileUploadPending?: number }): Promise<boolean> {
+  if (send.type !== SendType.File) return true;
+  if (send.fileUploadPending === 1 || send.fileUploadPending === 2) return false;
+  if (send.fileUploadPending === 0) return true;
+  try {
+    const row = await env.DB
+      .prepare('SELECT file_upload_pending FROM sends WHERE id = ? LIMIT 1')
+      .bind(send.id)
+      .first<{ file_upload_pending: number | null }>();
+    if (!row) return true;
+    return row.file_upload_pending !== 1 && row.file_upload_pending !== 2;
+  } catch {
+    // State cannot be determined: fail closed rather than count an
+    // access that may deliver nothing.
+    return false;
+  }
+}
+
 export async function handleAccessSend(request: Request, env: Env, accessId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const sendId = fromAccessId(accessId);
@@ -105,7 +135,7 @@ export async function handleAccessSend(request: Request, env: Env, accessId: str
   }
 
   const send = await storage.getSend(sendId);
-  if (!send || await purgeExpiredSend(env, storage, send, request) || !isSendAvailable(send)) {
+  if (!send || await purgeExpiredSend(env, storage, send, request) || !isSendAvailable(send) || !await isFileSendReady(env, send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
 
@@ -176,7 +206,8 @@ export async function handleAccessSendFile(
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await resolveSendFromIdOrAccessId(storage, idOrAccessId);
   if (!send || await purgeExpiredSend(env, storage, send, request)
-    || !isSendAvailable(send) || send.type !== SendType.File) {
+    || !isSendAvailable(send) || send.type !== SendType.File
+    || !await isFileSendReady(env, send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
 
@@ -225,6 +256,11 @@ export async function handleAccessSendFile(
     await settleSendPasswordSuccess(sendPasswordBudget);
   }
 
+  // Re-check readiness at the counting point: an upload claim released
+  // back to pending during password verification must not be counted.
+  if (!await isFileSendReady(env, send)) {
+    return errorResponse(SEND_INACCESSIBLE_MSG, 404);
+  }
   const updated = await storage.incrementSendAccessCount(send.id);
   if (!updated) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
@@ -261,7 +297,8 @@ export async function handleAccessSendV2(request: Request, env: Env): Promise<Re
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSend(claims.sub);
-  if (!send || await purgeExpiredSend(env, storage, send, request) || !isSendAvailable(send)) {
+  if (!send || await purgeExpiredSend(env, storage, send, request) || !isSendAvailable(send)
+    || !await isFileSendReady(env, send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
   if (claims.passwordVersion !== await sendPasswordVersion(send)) return errorResponse('Send authorization changed', 401);
@@ -298,7 +335,8 @@ export async function handleAccessSendFileV2(request: Request, env: Env, fileId:
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSend(claims.sub);
   if (!send || await purgeExpiredSend(env, storage, send, request)
-    || !isSendAvailable(send) || send.type !== SendType.File) {
+    || !isSendAvailable(send) || send.type !== SendType.File
+    || !await isFileSendReady(env, send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
   if (claims.passwordVersion !== await sendPasswordVersion(send)) return errorResponse('Send authorization changed', 401);
@@ -309,6 +347,9 @@ export async function handleAccessSendFileV2(request: Request, env: Env, fileId:
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
 
+  if (!await isFileSendReady(env, send)) {
+    return errorResponse(SEND_INACCESSIBLE_MSG, 404);
+  }
   const updated = await storage.incrementSendAccessCount(send.id);
   if (!updated) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
@@ -370,6 +411,11 @@ export async function handleDownloadSendFile(
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
 
+  // A token minted before this guard existed (or raced with an upload
+  // claim release) must not burn its single use on undeliverable bytes.
+  if (!await isFileSendReady(env, send)) {
+    return errorResponse(SEND_INACCESSIBLE_MSG, 404);
+  }
   const firstUse = await storage.consumeAttachmentDownloadToken(`send:${claims.jti}`, claims.exp);
   if (!firstUse) {
     return errorResponse('Invalid or expired token', 401);
@@ -408,7 +454,8 @@ export async function issueSendAccessToken(
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await resolveSendFromIdOrAccessId(storage, sendIdOrAccessId);
 
-  if (!send || await purgeExpiredSend(env, storage, send) || !isSendAvailable(send)) {
+  if (!send || await purgeExpiredSend(env, storage, send) || !isSendAvailable(send)
+    || !await isFileSendReady(env, send)) {
     return {
       error: jsonResponse(
         {

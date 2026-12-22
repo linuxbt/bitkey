@@ -42,6 +42,69 @@ import { base64UrlToBytes, bytesToBase64Url } from '../crypto/backup-v4/base64.j
 import { writeAuditEvent } from './audit-events';
 
 const BACKUP_PUBLIC_KEY_TABLE = 'backup_public_keys';
+
+/**
+ * Trust-anchor row authentication (deep480 #1). The recovery public key
+ * row and the Worker-held signer row live in D1; a D1 write primitive
+ * must not be able to swap either trust anchor wholesale (future
+ * backups encrypted to an attacker's recovery key, or forged archives
+ * verifying against an attacker's signer). Both rows therefore carry
+ * an HMAC keyed by a Worker secret (ACCOUNT_ENCRYPTION_KEY, falling
+ * back to JWT_SECRET — the same root the signer pins use) over every
+ * stored field. Rows with a missing/invalid MAC are never trusted.
+ *
+ * Legacy upgrade policy (deliberately no silent TOFU migration):
+ * - Recovery public key: a pre-MAC row is indistinguishable from an
+ *   injected one, so it is refused until the admin re-registers the
+ *   exact same key through the normal flow (master password + step-up
+ *   + proof of possession), which authenticates the row in place; or
+ *   retires it (step-up) and registers a fresh key. Backups fail
+ *   closed with an explicit error until then.
+ * - Signer: a pre-MAC row can prove itself — the private key is
+ *   sealed under ACCOUNT_ENCRYPTION_KEY (AES-GCM authenticated), so
+ *   unsealing it and verifying a test signature against the stored
+ *   public key proves the pair belongs to this instance. Only then is
+ *   a MAC written. A swapped public key cannot pass that proof.
+ */
+async function trustAnchorMac(env: Env, domain: string, fields: string[]): Promise<string | null> {
+  const secret = String(env.ACCOUNT_ENCRYPTION_KEY || env.JWT_SECRET || '');
+  if (!secret) return null;
+  const keyMaterial = await crypto.subtle.digest(
+    'SHA-256', new TextEncoder().encode(`${domain}\0${secret}`));
+  const key = await crypto.subtle.importKey('raw', keyMaterial, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(fields.join('\n')));
+  return Array.from(new Uint8Array(mac), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+interface BackupPublicKeyRow {
+  key_id: string;
+  kem: string;
+  public_key: string;
+  ecdh_public_key: string;
+  format_version: number;
+  status: 'active' | 'retired';
+  created_at: string;
+  updated_at: string;
+  mac: string;
+}
+
+async function backupPublicKeyRowMac(env: Env, row: Omit<BackupPublicKeyRow, 'mac'>): Promise<string | null> {
+  return trustAnchorMac(env, 'bitkey.backup-public-key.v1', [
+    row.key_id, row.kem, row.public_key, row.ecdh_public_key || '',
+    String(row.format_version), row.status, row.created_at, row.updated_at,
+  ]);
+}
+
+async function backupPublicKeyRowAuthenticated(env: Env, row: BackupPublicKeyRow): Promise<boolean> {
+  const expected = await backupPublicKeyRowMac(env, row);
+  return !!expected && timingSafeEqualHex(String(row.mac || ''), expected);
+}
+
+export const UNAUTHENTICATED_BACKUP_PUBLIC_KEY_ERROR =
+  'Active backup recovery public key is not authenticated (missing/invalid MAC): ' +
+  'it may predate row authentication or have been tampered with in D1. ' +
+  'Re-register the same recovery key (proof of possession) to authenticate it, ' +
+  'or retire it and register a new key. Backups are refused until then.';
 const MAX_MANIFEST_JSON_BYTES = 16 * 1024 * 1024;
 
 /**
@@ -99,7 +162,8 @@ export async function ensureBackupPublicKeysTable(env: Env): Promise<void> {
       status TEXT NOT NULL DEFAULT 'active',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
-      ecdh_public_key TEXT NOT NULL DEFAULT ''
+      ecdh_public_key TEXT NOT NULL DEFAULT '',
+      mac TEXT NOT NULL DEFAULT ''
     )
   `).run();
   // Additive migration for deployments created before the hybrid backup KEM.
@@ -108,6 +172,11 @@ export async function ensureBackupPublicKeysTable(env: Env): Promise<void> {
   if (!(columns.results || []).some((column) => column.name === 'ecdh_public_key')) {
     await env.DB.prepare(
       `ALTER TABLE ${BACKUP_PUBLIC_KEY_TABLE} ADD COLUMN ecdh_public_key TEXT NOT NULL DEFAULT ''`
+    ).run();
+  }
+  if (!(columns.results || []).some((column) => column.name === 'mac')) {
+    await env.DB.prepare(
+      `ALTER TABLE ${BACKUP_PUBLIC_KEY_TABLE} ADD COLUMN mac TEXT NOT NULL DEFAULT ''`
     ).run();
   }
   await env.DB.prepare(
@@ -122,25 +191,27 @@ export async function ensureBackupPublicKeysTable(env: Env): Promise<void> {
   ).run();
 }
 
-/**
- * Get the active backup public key, if any.
- */
-export async function getActiveBackupPublicKey(env: Env): Promise<BackupPublicKeyRecord | null> {
+async function readActiveBackupPublicKeyRow(env: Env): Promise<BackupPublicKeyRow | null> {
   await ensureBackupPublicKeysTable(env);
   const row = await env.DB.prepare(
-    `SELECT key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at
+    `SELECT key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at, mac
      FROM ${BACKUP_PUBLIC_KEY_TABLE} WHERE status = 'active' ORDER BY created_at DESC LIMIT 1`
-  ).first<{
-    key_id: string;
-    kem: string;
-    public_key: string;
-    ecdh_public_key: string;
-    format_version: number;
-    status: 'active' | 'retired';
-    created_at: string;
-    updated_at: string;
-  }>();
+  ).first<BackupPublicKeyRow>();
+  return row || null;
+}
+
+/**
+ * Get the active backup public key, if any. Fails closed when the row
+ * is not MAC-authenticated (legacy pre-MAC row or D1 tampering): the
+ * row decides who future backups are encrypted to, so an
+ * unauthenticated row must never be used silently.
+ */
+export async function getActiveBackupPublicKey(env: Env): Promise<BackupPublicKeyRecord | null> {
+  const row = await readActiveBackupPublicKeyRow(env);
   if (!row) return null;
+  if (!await backupPublicKeyRowAuthenticated(env, row)) {
+    throw new Error(UNAUTHENTICATED_BACKUP_PUBLIC_KEY_ERROR);
+  }
   return {
     keyId: row.key_id,
     kem: row.kem,
@@ -159,12 +230,33 @@ export async function assertBackupKeyRegistrationEligible(env: Env, publicKeyJso
   await ensureBackupPublicKeysTable(env);
   const { publicKey, ecdhPublicKey, keyId } = await importPublicKey(publicKeyJson);
   const existing = await env.DB.prepare(
-    `SELECT key_id, public_key, ecdh_public_key, status, updated_at FROM ${BACKUP_PUBLIC_KEY_TABLE} WHERE key_id = ?`
-  ).bind(keyId).first<{public_key:string;ecdh_public_key:string;status:string;updated_at:string}>();
-  if (existing?.status === 'active') throw new Error('Backup public key already registered');
-  if (await getActiveBackupPublicKey(env)) throw new Error('An active backup key already exists: retire or reset it first');
+    `SELECT key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at, mac
+     FROM ${BACKUP_PUBLIC_KEY_TABLE} WHERE key_id = ?`
+  ).bind(keyId).first<BackupPublicKeyRow>();
+  const sameMaterial = !!existing
+    && existing.public_key === bytesToBase64Url(publicKey)
+    && (existing.ecdh_public_key || '') === bytesToBase64Url(ecdhPublicKey);
+  if (existing?.status === 'active') {
+    if (!sameMaterial) {
+      throw new Error('Backup public key already registered with different key material');
+    }
+    // Re-registering the exact active key is the legacy-row upgrade
+    // path (deep480 #1): eligible only while the row is still
+    // unauthenticated; registration authenticates it in place after
+    // the handler's step-up + proof of possession.
+    if (await backupPublicKeyRowAuthenticated(env, existing)) {
+      throw new Error('Backup public key already registered');
+    }
+    return;
+  }
+  const active = await readActiveBackupPublicKeyRow(env);
+  if (active) {
+    throw new Error(await backupPublicKeyRowAuthenticated(env, active)
+      ? 'An active backup key already exists: retire or reset it first'
+      : 'An unauthenticated active backup key exists: retire it first, then register');
+  }
   if (existing) {
-    if (existing.public_key !== bytesToBase64Url(publicKey) || (existing.ecdh_public_key || '') !== bytesToBase64Url(ecdhPublicKey)) {
+    if (!sameMaterial && await backupPublicKeyRowAuthenticated(env, existing)) {
       throw new Error('Backup public key already registered with different key material');
     }
     const successor = await env.DB.prepare(
@@ -177,6 +269,9 @@ export async function assertBackupKeyRegistrationEligible(env: Env, publicKeyJso
 export interface RegisterBackupPublicKeyResult extends ImportPublicKeyResult {
   /** True when a previously retired key was reactivated instead of inserted. */
   reactivated: boolean;
+  /** True when an unauthenticated (legacy/tampered-MAC) active row for
+   * this exact key was authenticated in place (deep480 #1 upgrade). */
+  reauthenticated?: boolean;
 }
 
 /**
@@ -202,31 +297,73 @@ export async function registerBackupPublicKey(
 ): Promise<RegisterBackupPublicKeyResult> {
   await ensureBackupPublicKeysTable(env);
   const { publicKey, ecdhPublicKey, formatVersion, keyId, kem } = await importPublicKey(publicKeyJson);
+  const publicKeyB64 = bytesToBase64Url(publicKey);
+  const ecdhPublicKeyB64 = bytesToBase64Url(ecdhPublicKey);
 
   const existing = await env.DB.prepare(
-    `SELECT key_id, public_key, ecdh_public_key, status, updated_at
+    `SELECT key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at, mac
      FROM ${BACKUP_PUBLIC_KEY_TABLE} WHERE key_id = ?`
-  ).bind(keyId).first<{
-    key_id: string;
-    public_key: string;
-    ecdh_public_key: string;
-    status: 'active' | 'retired';
-    updated_at: string;
-  }>();
-  if (existing?.status === 'active') throw new Error('Backup public key already registered');
+  ).bind(keyId).first<BackupPublicKeyRow>();
+  const sameMaterial = !!existing
+    && existing.public_key === publicKeyB64
+    && (existing.ecdh_public_key || '') === ecdhPublicKeyB64;
+  const now = new Date().toISOString();
 
-  // Only one active key at a time: a new key must follow the explicit
-  // rotation/reset flow, never a silent overwrite.
-  const active = await getActiveBackupPublicKey(env);
-  if (active) {
-    throw new Error('An active backup key already exists: retire or reset it first');
+  if (existing?.status === 'active') {
+    if (!sameMaterial) {
+      throw new Error('Backup public key already registered with different key material');
+    }
+    if (await backupPublicKeyRowAuthenticated(env, existing)) {
+      throw new Error('Backup public key already registered');
+    }
+    // Legacy/tampered-MAC upgrade (deep480 #1): the caller proved
+    // possession of this exact key (handler step-up + PoP), so the
+    // row can now be authenticated in place. Material is unchanged;
+    // only updated_at + mac move, CAS-guarded on the old mac so a
+    // concurrent swap cannot ride along.
+    const mac = await backupPublicKeyRowMac(env, { ...existing, updated_at: now });
+    if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup public key');
+    const result = await env.DB.prepare(
+      `UPDATE ${BACKUP_PUBLIC_KEY_TABLE} SET updated_at = ?, mac = ?
+       WHERE key_id = ? AND status = 'active' AND mac = ?`
+    ).bind(now, mac, keyId, String(existing.mac || '')).run();
+    if (!result.meta.changes) {
+      throw new Error('Backup public key changed concurrently; retry registration');
+    }
+    await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
+      actorUserId: userId,
+      action: 'backup_public_key_reauthenticated',
+      category: 'security',
+      level: 'security',
+      targetType: 'backup_public_key',
+      targetId: keyId,
+      metadata: { keyId, kem, publicKeyBytes: publicKey.length },
+    });
+    return { publicKey, ecdhPublicKey, formatVersion, keyId, kem, reactivated: false, reauthenticated: true };
   }
 
-  const now = new Date().toISOString();
+  // Only one active key at a time: a new key must follow the explicit
+  // rotation/reset flow, never a silent overwrite. An unauthenticated
+  // active row blocks too — it must be retired explicitly (step-up),
+  // never silently replaced.
+  const active = await readActiveBackupPublicKeyRow(env);
+  if (active) {
+    throw new Error(await backupPublicKeyRowAuthenticated(env, active)
+      ? 'An active backup key already exists: retire or reset it first'
+      : 'An unauthenticated active backup key exists: retire it first, then register');
+  }
+
   let reactivated = false;
   if (existing) {
-    if (existing.public_key !== bytesToBase64Url(publicKey)
-      || (existing.ecdh_public_key || '') !== bytesToBase64Url(ecdhPublicKey)) {
+    // A retired row whose MAC does not verify and whose material was
+    // swapped in D1 must not brick re-registration of the genuine
+    // key under its own keyId (deep480 #1 escape hatch): the caller
+    // proved possession of the candidate, the row is not active, and
+    // its stored material is unauthenticated garbage. An authenticated
+    // row with different material still conflicts.
+    const replaceUnauthenticatedMaterial = !sameMaterial
+      && !await backupPublicKeyRowAuthenticated(env, existing);
+    if (!sameMaterial && !replaceUnauthenticatedMaterial) {
       throw new Error('Backup public key already registered with different key material');
     }
     const successor = await env.DB.prepare(
@@ -238,11 +375,23 @@ export async function registerBackupPublicKey(
         'This backup key was retired and superseded by a newer key; it cannot be reactivated'
       );
     }
+    // Reactivation rewrites the MAC (status/updated_at change). A
+    // retired row whose MAC was tampered with is safe to reactivate
+    // only because the material is byte-identical to the candidate
+    // the caller proved possession of.
+    const mac = await backupPublicKeyRowMac(env, {
+      ...existing,
+      kem, public_key: publicKeyB64, ecdh_public_key: ecdhPublicKeyB64,
+      format_version: formatVersion, status: 'active', updated_at: now,
+    });
+    if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup public key');
     try {
       const result = await env.DB.prepare(
-        `UPDATE ${BACKUP_PUBLIC_KEY_TABLE} SET status = 'active', updated_at = ?
+        `UPDATE ${BACKUP_PUBLIC_KEY_TABLE}
+         SET kem = ?, public_key = ?, ecdh_public_key = ?, format_version = ?,
+             status = 'active', updated_at = ?, mac = ?
          WHERE key_id = ? AND status = 'retired'`
-      ).bind(now, keyId).run();
+      ).bind(kem, publicKeyB64, ecdhPublicKeyB64, formatVersion, now, mac, keyId).run();
       if (!result.meta.changes) {
         throw new Error('Backup public key already registered');
       }
@@ -254,11 +403,16 @@ export async function registerBackupPublicKey(
     }
     reactivated = true;
   } else {
+    const mac = await backupPublicKeyRowMac(env, {
+      key_id: keyId, kem, public_key: publicKeyB64, ecdh_public_key: ecdhPublicKeyB64,
+      format_version: formatVersion, status: 'active', created_at: now, updated_at: now,
+    });
+    if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup public key');
     try {
       await env.DB.prepare(
-        `INSERT INTO ${BACKUP_PUBLIC_KEY_TABLE} (key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`
-      ).bind(keyId, kem, bytesToBase64Url(publicKey), bytesToBase64Url(ecdhPublicKey), formatVersion, now, now).run();
+        `INSERT INTO ${BACKUP_PUBLIC_KEY_TABLE} (key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at, mac)
+         VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)`
+      ).bind(keyId, kem, publicKeyB64, ecdhPublicKeyB64, formatVersion, now, now, mac).run();
     } catch (error) {
       // The partial unique index rejects a concurrent second active insert. Surface
       // it with the same clean error the pre-check above produces.
@@ -287,9 +441,30 @@ export async function registerBackupPublicKey(
  */
 export async function retireBackupPublicKey(env: Env, keyId: string, userId: string): Promise<void> {
   await ensureBackupPublicKeysTable(env);
+  const row = await env.DB.prepare(
+    `SELECT key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at, mac
+     FROM ${BACKUP_PUBLIC_KEY_TABLE} WHERE key_id = ? AND status = 'active'`
+  ).bind(keyId).first<BackupPublicKeyRow>();
+  if (!row) {
+    throw new Error('No active backup public key found to retire');
+  }
+  // Retiring is the safe direction and must stay possible for an
+  // unauthenticated (legacy/injected) row — it is the escape hatch
+  // that lets the admin remove a swapped anchor. The retired row is
+  // re-MACed over its new status so later reactivation checks see a
+  // consistent row.
+  const now = new Date().toISOString();
+  // Only an authenticated row is re-MACed: re-MACing a tampered row
+  // would legitimize the swapped material and brick re-registration
+  // of the genuine key. An unauthenticated row stays mac='' so the
+  // register path can replace its material after proof of possession.
+  const mac = await backupPublicKeyRowAuthenticated(env, row)
+    ? await backupPublicKeyRowMac(env, { ...row, status: 'retired', updated_at: now })
+    : null;
   const result = await env.DB.prepare(
-    `UPDATE ${BACKUP_PUBLIC_KEY_TABLE} SET status = 'retired', updated_at = ? WHERE key_id = ? AND status = 'active'`
-  ).bind(new Date().toISOString(), keyId).run();
+    `UPDATE ${BACKUP_PUBLIC_KEY_TABLE} SET status = 'retired', updated_at = ?, mac = ?
+     WHERE key_id = ? AND status = 'active'`
+  ).bind(now, mac || '', keyId).run();
   if (!result.meta.changes) {
     throw new Error('No active backup public key found to retire');
   }
@@ -441,7 +616,8 @@ function createSignerTableSql(table: string): string {
     alg TEXT NOT NULL DEFAULT '',
     public_key TEXT NOT NULL,
     private_key TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    mac TEXT NOT NULL DEFAULT ''
   )`;
 }
 
@@ -488,6 +664,14 @@ async function ensureSignerTableLayout(env: Env): Promise<void> {
     if (!normalized.includes('alg')) {
       await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE} ADD COLUMN alg TEXT NOT NULL DEFAULT ''`).run();
     }
+    // Additive migration for trust-anchor row authentication (deep480
+    // #1). Legacy rows get mac='' and must prove themselves via the
+    // sealed private key before a MAC is written (see loadSignerRow).
+    const columns = await env.DB.prepare(`PRAGMA table_info(${BACKUP_SIGNER_KEY_TABLE})`)
+      .all<{ name: string }>();
+    if (!(columns.results || []).some((column) => column.name === 'mac')) {
+      await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE} ADD COLUMN mac TEXT NOT NULL DEFAULT ''`).run();
+    }
     return;
   }
 
@@ -510,50 +694,146 @@ async function ensureSignerTableLayout(env: Env): Promise<void> {
   await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE_V2} RENAME TO ${BACKUP_SIGNER_KEY_TABLE}`).run();
 }
 
+interface BackupSignerRow {
+  key_id: string;
+  alg: string;
+  public_key: string;
+  private_key: string;
+  created_at: string;
+  mac: string;
+}
+
+async function signerRowMac(env: Env, row: Omit<BackupSignerRow, 'mac'>): Promise<string | null> {
+  return trustAnchorMac(env, 'bitkey.backup-signer-key.v1', [
+    row.key_id, row.alg || '', row.public_key, row.private_key, row.created_at,
+  ]);
+}
+
+async function signerRowAuthenticated(env: Env, row: BackupSignerRow): Promise<boolean> {
+  const expected = await signerRowMac(env, row);
+  return !!expected && timingSafeEqualHex(String(row.mac || ''), expected);
+}
+
+const UNAUTHENTICATED_SIGNER_ERROR =
+  'Backup signer key row is not authenticated (invalid MAC): the stored signer ' +
+  'may have been tampered with in D1. Refusing to sign or trust it. ' +
+  'Reset the signer key via POST /api/admin/backup/signer-key/reset ' +
+  '(master password + step-up); pin the previous signer public key only if ' +
+  'you can confirm it out of band.';
+
+/**
+ * Prove a legacy (pre-MAC) signer row belongs to this instance: the
+ * private key unseals under ACCOUNT_ENCRYPTION_KEY (AES-GCM
+ * authenticated, so a D1 writer cannot forge the envelope) and a test
+ * signature verifies against the stored public key whose fingerprint
+ * is the stored keyId. A swapped public key fails this proof.
+ */
+async function proveLegacySignerRow(
+  row: BackupSignerRow,
+  privateKey: Uint8Array
+): Promise<boolean> {
+  let publicKey: Uint8Array;
+  try {
+    publicKey = base64UrlToBytes(row.public_key);
+  } catch {
+    return false;
+  }
+  if (await sha256Hex(publicKey) !== row.key_id.toLowerCase()) return false;
+  let alg: BackupDsaAlg;
+  try {
+    alg = resolveStoredDsa(row.alg, publicKey.byteLength);
+  } catch {
+    return false;
+  }
+  const fields: BackupSignature['signedFields'] = {
+    keyId: 'signer-row-proof',
+    signerKeyId: row.key_id,
+    exportedAt: row.created_at,
+    dbJsonHash: '',
+    archiveManifestHash: '',
+    attachmentsHash: '',
+  };
+  try {
+    const signature = signBackupDigest(privateKey, fields, alg);
+    return verifyBackupSignature(publicKey, signature, fields, alg);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Load and authenticate the singleton signer row (deep480 #1).
+ * - MAC present: must verify, else fail closed (tampering).
+ * - MAC absent (legacy): the sealed-private-key proof above must
+ *   pass; on success the row is upgraded in place with a MAC (and a
+ *   legacy v1 envelope is rewrapped first, so the MAC covers the new
+ *   envelope). Proof failure fails closed.
+ * Returns the signer with its unsealed private key.
+ */
+async function loadAuthenticatedSigner(env: Env, row: BackupSignerRow): Promise<BackupSignerKey> {
+  const hasMac = !!String(row.mac || '').trim();
+  if (hasMac && !await signerRowAuthenticated(env, row)) {
+    throw new Error(UNAUTHENTICATED_SIGNER_ERROR);
+  }
+  const opened = await openSignerPrivateKey(env, row.private_key);
+  if (!hasMac && !await proveLegacySignerRow(row, opened.privateKey)) {
+    throw new Error(UNAUTHENTICATED_SIGNER_ERROR);
+  }
+  let privateKeyEnvelope = row.private_key;
+  if (opened.needsRewrap) {
+    privateKeyEnvelope = await sealSignerPrivateKey(env, opened.privateKey);
+  }
+  if (!hasMac || opened.needsRewrap) {
+    const mac = await signerRowMac(env, { ...row, private_key: privateKeyEnvelope });
+    if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup signer key');
+    await env.DB.prepare(
+      `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET private_key = ?, mac = ?
+       WHERE singleton = 1 AND key_id = ? AND mac = ?`
+    ).bind(privateKeyEnvelope, mac, row.key_id, String(row.mac || '')).run();
+  }
+  const publicKey = base64UrlToBytes(row.public_key);
+  return {
+    keyId: row.key_id,
+    alg: resolveStoredDsa(row.alg, publicKey.byteLength),
+    publicKey,
+    privateKey: opened.privateKey,
+  };
+}
+
 export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> {
   await ensureSignerTableLayout(env);
   // Reserve the singleton row first so concurrent first backups converge on
   // one key: only the request that wins the conditional UPDATE keeps its key.
   await env.DB.prepare(
-    `INSERT OR IGNORE INTO ${BACKUP_SIGNER_KEY_TABLE} (singleton, key_id, alg, public_key, private_key, created_at) VALUES (1, '', '', '', '', ?)`
+    `INSERT OR IGNORE INTO ${BACKUP_SIGNER_KEY_TABLE} (singleton, key_id, alg, public_key, private_key, created_at, mac) VALUES (1, '', '', '', '', ?, '')`
   ).bind(new Date().toISOString()).run();
   const existing = await env.DB.prepare(
-    `SELECT key_id, alg, public_key, private_key FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
-  ).first<{ key_id: string; alg: string; public_key: string; private_key: string }>();
+    `SELECT key_id, alg, public_key, private_key, created_at, mac FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
+  ).first<BackupSignerRow>();
   if (!existing) throw new Error('Backup signer key row is missing after initialization');
   if (existing.key_id) {
-    const opened = await openSignerPrivateKey(env, existing.private_key);
-    if (opened.needsRewrap) {
-      await env.DB.prepare(
-        `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET private_key = ? WHERE singleton = 1 AND key_id = ?`
-      ).bind(await sealSignerPrivateKey(env, opened.privateKey), existing.key_id).run();
-    }
-    const publicKey = base64UrlToBytes(existing.public_key);
-    const alg = resolveStoredDsa(existing.alg, publicKey.byteLength);
-    return {
-      keyId: existing.key_id,
-      alg,
-      publicKey,
-      privateKey: opened.privateKey,
-    };
+    return loadAuthenticatedSigner(env, existing);
   }
   const signer = await generateBackupSignerKey();
+  const sealed = await sealSignerPrivateKey(env, signer.privateKey);
+  const createdAt = new Date().toISOString();
+  const mac = await signerRowMac(env, {
+    key_id: signer.keyId, alg: signer.alg,
+    public_key: bytesToBase64Url(signer.publicKey),
+    private_key: sealed, created_at: createdAt,
+  });
+  if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup signer key');
   const update = await env.DB.prepare(
-    `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET key_id = ?, alg = ?, public_key = ?, private_key = ?, created_at = ? WHERE singleton = 1 AND key_id = ''`
-  ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), await sealSignerPrivateKey(env, signer.privateKey), new Date().toISOString()).run();
+    `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET key_id = ?, alg = ?, public_key = ?, private_key = ?, created_at = ?, mac = ? WHERE singleton = 1 AND key_id = ''`
+  ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, createdAt, mac).run();
   if (Number(update.meta?.changes ?? 0) === 0) {
-    // A concurrent request initialized the key first; use the winner.
+    // A concurrent request initialized the key first; use the winner
+    // (authenticated the same way as any stored row).
     const winner = await env.DB.prepare(
-      `SELECT key_id, alg, public_key, private_key FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
-    ).first<{ key_id: string; alg: string; public_key: string; private_key: string }>();
+      `SELECT key_id, alg, public_key, private_key, created_at, mac FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
+    ).first<BackupSignerRow>();
     if (!winner?.key_id) throw new Error('Backup signer key initialization did not converge');
-    const winnerPublicKey = base64UrlToBytes(winner.public_key);
-    return {
-      keyId: winner.key_id,
-      alg: resolveStoredDsa(winner.alg, winnerPublicKey.byteLength),
-      publicKey: winnerPublicKey,
-      privateKey: (await openSignerPrivateKey(env, winner.private_key)).privateKey,
-    };
+    return loadAuthenticatedSigner(env, winner);
   }
   return signer;
 }
@@ -594,27 +874,53 @@ export async function resetBackupSignerKey(
 ): Promise<BackupSignerResetResult> {
   await ensureSignerTableLayout(env);
   const existing = await env.DB.prepare(
-    `SELECT key_id, public_key FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
-  ).first<{ key_id: string; public_key: string }>();
-  const previousKeyId = String(existing?.key_id || '').trim() || null;
-  const previousPublicKey = String(existing?.public_key || '').trim() || null;
+    `SELECT key_id, alg, public_key, private_key, created_at, mac FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
+  ).first<BackupSignerRow>();
+  let previousKeyId = String(existing?.key_id || '').trim() || null;
+  let previousPublicKey = String(existing?.public_key || '').trim() || null;
+  // Previous-signer trust (deep480 #1): pinning/returning the previous
+  // public key is only safe when the row is authenticated, or when it
+  // cannot be checked because the sealing secret rotated (the reset
+  // escape hatch; pinning is then the admin's explicit decision). If
+  // the envelope still unseals but the public half does not match the
+  // private half, the row was tampered with in D1: never pin or
+  // present that key as the previous signer.
+  if (existing?.key_id && previousKeyId
+      && !await signerRowAuthenticated(env, existing)) {
+    try {
+      const opened = await openSignerPrivateKey(env, existing.private_key);
+      if (!await proveLegacySignerRow(existing, opened.privateKey)) {
+        previousKeyId = null;
+        previousPublicKey = null;
+      }
+    } catch {
+      // Envelope no longer unseals (secret rotation): keep the
+      // previous key available for the admin's explicit pin decision.
+    }
+  }
 
   const signer = await generateBackupSignerKey();
   const sealed = await sealSignerPrivateKey(env, signer.privateKey);
   const now = new Date().toISOString();
+  const mac = await signerRowMac(env, {
+    key_id: signer.keyId, alg: signer.alg,
+    public_key: bytesToBase64Url(signer.publicKey),
+    private_key: sealed, created_at: now,
+  });
+  if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup signer key');
   let changes: number;
   if (existing) {
     const update = await env.DB.prepare(
-      `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET key_id = ?, alg = ?, public_key = ?, private_key = ?, created_at = ?
+      `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET key_id = ?, alg = ?, public_key = ?, private_key = ?, created_at = ?, mac = ?
        WHERE singleton = 1 AND key_id = ?`
-    ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, now,
+    ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, now, mac,
       String(existing.key_id || '')).run();
     changes = Number(update.meta?.changes ?? 0);
   } else {
     const insert = await env.DB.prepare(
-      `INSERT OR IGNORE INTO ${BACKUP_SIGNER_KEY_TABLE} (singleton, key_id, alg, public_key, private_key, created_at)
-       VALUES (1, ?, ?, ?, ?, ?)`
-    ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, now).run();
+      `INSERT OR IGNORE INTO ${BACKUP_SIGNER_KEY_TABLE} (singleton, key_id, alg, public_key, private_key, created_at, mac)
+       VALUES (1, ?, ?, ?, ?, ?, ?)`
+    ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, now, mac).run();
     changes = Number(insert.meta?.changes ?? 0);
   }
   if (changes !== 1) {
@@ -805,9 +1111,11 @@ export async function removeTrustedBackupSignerKey(env: Env, keyId: string): Pro
 }
 
 /**
- * Read the existing signer public key without creating a signer. Verification
- * only needs the public half, so it also works when the private key cannot be
- * unsealed (for example after a deliberate ACCOUNT_ENCRYPTION_KEY change).
+ * Read the existing signer public key without creating a signer. Only
+ * a MAC-authenticated row (or a legacy row that proves itself via the
+ * sealed private key) is returned; after a deliberate
+ * ACCOUNT_ENCRYPTION_KEY change the row no longer authenticates and
+ * the admin must pin the signer key out of band or reset it.
  */
 export async function readExistingSignerPublicKey(env: Env): Promise<{ keyId: string; publicKey: string } | null> {
   const sql = await readSignerTableSql(env);
@@ -816,11 +1124,31 @@ export async function readExistingSignerPublicKey(env: Env): Promise<{ keyId: st
   // reached on a restore before any export has initialized the signer.
   await ensureSignerTableLayout(env);
   const row = await env.DB.prepare(
-    `SELECT key_id, public_key FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
-  ).first<{ key_id: string; public_key: string }>();
+    `SELECT key_id, alg, public_key, private_key, created_at, mac FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
+  ).first<BackupSignerRow>();
   const keyId = String(row?.key_id || '').trim();
   const publicKey = String(row?.public_key || '').trim();
-  return keyId && publicKey ? { keyId, publicKey } : null;
+  if (!row || !keyId || !publicKey) return null;
+  // Trust-anchor authentication (deep480 #1): a MAC-authenticated row
+  // is trusted as-is. A legacy pre-MAC row must prove itself via the
+  // sealed private key (loadAuthenticatedSigner also upgrades it with
+  // a MAC). Anything else — invalid MAC, swapped public key, envelope
+  // that no longer unseals after secret rotation — is NOT trusted for
+  // verification; the admin pins the signer key out of band instead.
+  if (String(row.mac || '').trim()) {
+    if (!await signerRowAuthenticated(env, row)) {
+      console.warn('Ignoring unauthenticated backup signer row (invalid MAC); pin the signer key or reset it', { keyId });
+      return null;
+    }
+    return { keyId, publicKey };
+  }
+  try {
+    const signer = await loadAuthenticatedSigner(env, row);
+    return { keyId: signer.keyId, publicKey: bytesToBase64Url(signer.publicKey) };
+  } catch {
+    console.warn('Ignoring unauthenticated legacy backup signer row (proof failed); pin the signer key or reset it', { keyId });
+    return null;
+  }
 }
 
 /**
@@ -983,6 +1311,78 @@ export async function assertPlaintextRestoreSignature(
   if (!ownSigner || !await verifyAgainst(ownSigner)) {
     throw new Error('Backup signature does not match this instance signer key; the archive may be forged or tampered with');
   }
+}
+
+/**
+ * Verify an archive's manifest+signature pair without decrypting the
+ * payload (deep480 #2 registry rebuild): the signature must verify
+ * against a pinned signer (when pins exist) or this instance's
+ * authenticated signer, the signed archiveManifestHash must match
+ * the presented manifest bytes, and the signed attachmentsHash must
+ * match the manifest's external-blob entries (or the empty set for
+ * inline/legacy archives). dbJsonHash/keyId/exportedAt are taken from
+ * the signed fields themselves — they are inside the signature, so
+ * tampering with them breaks verification. Returns the signed
+ * exportedAt on success, null on any failure (fail closed: the
+ * archive is simply not re-registered).
+ */
+export async function verifyBackupArchiveManifestSignature(
+  env: Env,
+  manifestBytes: Uint8Array,
+  signatureBytes: Uint8Array
+): Promise<{ exportedAt: string; signerKeyId: string } | null> {
+  let signature: BackupSignature;
+  let manifest: {
+    attachmentStorage?: unknown;
+    attachmentBlobs?: Array<{ blobName?: unknown; sha256Hex?: unknown }>;
+  };
+  try {
+    signature = JSON.parse(new TextDecoder().decode(signatureBytes)) as BackupSignature;
+    manifest = JSON.parse(new TextDecoder().decode(manifestBytes)) as typeof manifest;
+  } catch {
+    return null;
+  }
+  if (signature?.scheme !== BACKUP_SIGNATURE_SCHEME) return null;
+  const signerKeyId = String(signature.signerKeyId || '').trim();
+  const signatureValue = String(signature.signature || '').trim();
+  const signedFields = signature.signedFields;
+  if (!/^[0-9a-f]{64}$/i.test(signerKeyId) || !signatureValue || !signedFields) return null;
+  if (String(signedFields.signerKeyId ?? '') !== signerKeyId) return null;
+  if (String(signedFields.archiveManifestHash ?? '') !== await sha256Hex(manifestBytes)) return null;
+  const manifestEntries: Array<{ name: string; sha256Hex: string }> = [];
+  for (const blob of manifest.attachmentBlobs || []) {
+    const blobName = String(blob?.blobName || '').trim();
+    const blobSha = typeof blob?.sha256Hex === 'string' ? blob.sha256Hex.trim().toLowerCase() : '';
+    if (blobName && /^[0-9a-f]{64}$/.test(blobSha)) {
+      manifestEntries.push({ name: `attachments/${blobName}.bin`, sha256Hex: blobSha });
+    }
+  }
+  const attachmentsHashCandidates = [
+    await sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput(manifestEntries))),
+    await sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput([]))),
+  ];
+  if (!attachmentsHashCandidates.includes(String(signedFields.attachmentsHash ?? ''))) return null;
+  const exportedAt = String(signedFields.exportedAt ?? '');
+  if (!Number.isFinite(Date.parse(exportedAt))) return null;
+
+  const pinnedKeys = (await listTrustedBackupSignerKeys(env).catch(() => []))
+    .map((row) => ({ keyId: row.keyId, publicKey: row.publicKey }));
+  const ownSigner = pinnedKeys.length ? null : await readExistingSignerPublicKey(env).catch(() => null);
+  const candidates = pinnedKeys.length ? pinnedKeys : (ownSigner ? [ownSigner] : []);
+  for (const candidate of candidates) {
+    if (candidate.keyId.toLowerCase() !== signerKeyId.toLowerCase()) continue;
+    let publicKeyBytes: Uint8Array;
+    try {
+      publicKeyBytes = base64UrlToBytes(candidate.publicKey);
+    } catch {
+      continue;
+    }
+    if (await sha256Hex(publicKeyBytes) !== candidate.keyId.toLowerCase()) continue;
+    if (verifyBackupSignature(publicKeyBytes, signatureValue, signedFields, resolveSignatureDsa(signature.alg))) {
+      return { exportedAt, signerKeyId };
+    }
+  }
+  return null;
 }
 
 /**

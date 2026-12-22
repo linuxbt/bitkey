@@ -266,14 +266,20 @@ export function parseKeeperJson(textRaw: string): CiphersImportPayload {
       if (key === 'TFC:Keeper') continue;
       processKvp(cipher, key, String(cf[key] ?? ''), false);
     }
+    const idx = result.ciphers.push(cipher) - 1;
     if (Array.isArray(record.folders)) {
-      const idx = result.ciphers.push(cipher) - 1;
-      for (const f of record.folders) {
-        const folderName = f?.folder || f?.shared_folder;
-        if (folderName) addFolder(result, String(folderName), idx);
-      }
-    } else {
-      result.ciphers.push(cipher);
+      // A record can sit in several Keeper folders/shared folders but
+      // only one folder here: the first becomes the folder and the
+      // rest are preserved as custom fields and counted (deep360
+      // grouping rule), instead of extra relationships the importer
+      // silently ignored downstream.
+      const folderNames = [...new Set<string>(
+        record.folders
+          .map((f: any) => txt(f?.folder || f?.shared_folder).replace(/\\/g, '/'))
+          .filter((name: string) => !!name && name !== '(none)')
+      )];
+      if (folderNames.length) addFolder(result, folderNames[0], idx);
+      preserveAdditionalGroupings(result, cipher, 'Additional folders', folderNames.slice(1));
     }
   }
   return result;

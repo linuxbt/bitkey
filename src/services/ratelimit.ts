@@ -24,12 +24,53 @@ const LOGIN_ATTEMPT_STALE_RESET_MS = 60 * 60 * 1000;
 // Hard cap on rows one probabilistic cleanup run may delete, so a huge
 // backlog cannot turn a single request into an unbounded DELETE.
 const CLEANUP_MAX_ROWS_PER_RUN = 500;
+// Cron cleanup drains in larger indexed batches: 40 x 5000 = 200k rows
+// per 5-minute tick (666 rows/s), instead of the old single 5000-row
+// trim whose drain rate was far below unauthenticated row creation.
+const CRON_CLEANUP_BATCH_ROWS = 5000;
+const CRON_CLEANUP_MAX_BATCHES = 40;
+// Cross-IP account/Send guess-budget window (reserveAccountLoginAttempt).
+const ACCOUNT_BUDGET_WINDOW_MS = 60 * 60 * 1000;
+
+// Row classes sharing login_attempts_ip. Budget rows (account:* and
+// send:password:*, including their :auth siblings) carry the cross-IP
+// guessing budget: trimming one while its window is live and failures
+// are retained would reset that budget, so they are never evicted or
+// trimmed in that state — only deleted once the window has expired
+// (when the budget resets by time anyway) or when no failure is
+// retained (attempts = 0, nothing to reset). System rows are the
+// cleanup claims. substr() prefixes are exact (LIKE '_' wildcards and
+// '%' in keys cannot widen the match).
+const LOGIN_BUDGET_ROW =
+  "(substr(ip, 1, 8) = 'account:' OR substr(ip, 1, 14) = 'send:password:')";
+const LOGIN_SYSTEM_ROW = "substr(ip, 1, 2) = '__'";
+const STRICT_SYSTEM_ROW = "substr(bucket_key, 1, 2) = '__'";
+const STRICT_INSTANCE_ROW = "substr(bucket_key, 1, 9) = 'instance:'";
+
+// Exact row counters for the two temp tables, kept in a side table so
+// the hard ceiling can be enforced synchronously on row creation in
+// O(1) instead of an OFFSET scan over the whole table per cleanup
+// (which also burned D1 read quota). A `version` column on each temp
+// table distinguishes insert (version 0) from update (incremented) in
+// the upsert's RETURNING clause, so only genuine creations adjust the
+// counter. Direct/external writes can drift the counter; the cron
+// sweep reconciles it against COUNT(*) on its hourly heavy slot, and
+// cleanupRateLimitTables() reconciles by default when called directly.
+type CounterName = 'login' | 'strict';
 
 // Authenticated-session verification draws on a sibling row so
 // unauthenticated guessing cannot lock out the owner's step-up proof.
 function accountBudgetRowKey(accountKey: string, authenticated?: boolean): string {
-  const key = accountKey.trim() || 'unknown';
+  let key = accountKey.trim() || 'unknown';
+  // '__'-prefixed keys are reserved for system rows (cleanup claims);
+  // a caller key must never collide with or overwrite one.
+  if (key.startsWith('__')) key = `account:${key}`;
   return authenticated ? `${key}:auth` : key;
+}
+
+function loginRowKey(ip: string): string {
+  const key = ip.trim() || 'unknown';
+  return key.startsWith('__') ? `ip:${key}` : key;
 }
 
 export class RateLimitService {
@@ -37,6 +78,10 @@ export class RateLimitService {
   // for a different database in the same isolate (tests, DB rebinding).
   private static loginIpTableReadyFor = new WeakSet<D1Database>();
   private static strictBudgetTableReadyFor = new WeakSet<D1Database>();
+  // In-flight ensure promises: concurrent first use in one isolate
+  // must not race the DDL (duplicate-column ALTER, counter seeding).
+  private static loginIpTableEnsuring = new WeakMap<D1Database, Promise<void>>();
+  private static strictBudgetTableEnsuring = new WeakMap<D1Database, Promise<void>>();
   // Cleanup scheduling is claimed in D1 (see claimCleanupSlot), not in
   // per-isolate statics: a fresh isolate used to re-run the cleanup
   // DELETEs on its first public request, so isolate churn amplified
@@ -88,7 +133,7 @@ export class RateLimitService {
       if (existing?.locked_until && Number(existing.locked_until) > nowMs) return false;
       const claimed = await this.db
         .prepare(
-          'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at) VALUES(?, 0, ?, ?) ' +
+          'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at, version) VALUES(?, 0, ?, ?, 1) ' +
           'ON CONFLICT(ip) DO UPDATE SET locked_until = excluded.locked_until, updated_at = excluded.updated_at ' +
           'WHERE login_attempts_ip.locked_until IS NULL OR login_attempts_ip.locked_until <= ? RETURNING ip'
         )
@@ -105,7 +150,7 @@ export class RateLimitService {
     if (existing && Number(existing.expires_at) > nowMs) return false;
     const claimed = await this.db
       .prepare(
-        'INSERT INTO rate_limit_buckets(bucket_key, count, expires_at, updated_at) VALUES(?, 0, ?, ?) ' +
+        'INSERT INTO rate_limit_buckets(bucket_key, count, expires_at, updated_at, version) VALUES(?, 0, ?, ?, 1) ' +
         'ON CONFLICT(bucket_key) DO UPDATE SET expires_at = excluded.expires_at, updated_at = excluded.updated_at ' +
         'WHERE rate_limit_buckets.expires_at <= ? RETURNING bucket_key'
       )
@@ -114,7 +159,184 @@ export class RateLimitService {
     return !!claimed;
   }
 
-  private async maybeCleanupLoginAttemptsIp(nowMs: number, force = false): Promise<void> {
+  // --- Temp-table row counters + hard ceiling -----------------------
+  // The ceiling (LIMITS.storage.maxUnauthenticatedTempRows) is enforced
+  // synchronously when a row is created: creation increments the exact
+  // counter, and any excess immediately evicts the oldest evictable
+  // rows, so the table cannot grow past the ceiling plus protected
+  // rows (live budget rows, locked rows, instance buckets) no matter
+  // how fast unauthenticated callers mint distinct keys. Cleanup then
+  // only has to drain expired rows and reconcile counter drift; its
+  // trim is driven by the counter, not an OFFSET scan of the table.
+
+  private async ensureCounterRow(name: CounterName): Promise<void> {
+    await this.db
+      .prepare(
+        'CREATE TABLE IF NOT EXISTS rate_limit_counters (' +
+        'name TEXT PRIMARY KEY, row_count INTEGER NOT NULL)'
+      )
+      .run();
+    const existing = await this.db
+      .prepare('SELECT name FROM rate_limit_counters WHERE name = ?')
+      .bind(name)
+      .first<{ name: string }>();
+    if (existing) return;
+    // First sight of this database: seed from the actual row count
+    // (one scan, once; the counter row persists afterwards).
+    const countSql = name === 'login'
+      ? `SELECT COUNT(*) FROM login_attempts_ip WHERE NOT ${LOGIN_SYSTEM_ROW}`
+      : `SELECT COUNT(*) FROM rate_limit_buckets WHERE NOT ${STRICT_SYSTEM_ROW} AND NOT ${STRICT_INSTANCE_ROW}`;
+    await this.db
+      .prepare(
+        `INSERT INTO rate_limit_counters(name, row_count) SELECT ?, (${countSql}) ` +
+        'ON CONFLICT(name) DO NOTHING'
+      )
+      .bind(name)
+      .run();
+  }
+
+  private async readCounter(name: CounterName): Promise<number> {
+    const row = await this.db
+      .prepare('SELECT row_count FROM rate_limit_counters WHERE name = ?')
+      .bind(name)
+      .first<{ row_count: number }>();
+    if (row) return Math.max(0, Number(row.row_count) || 0);
+    await this.ensureCounterRow(name);
+    const seeded = await this.db
+      .prepare('SELECT row_count FROM rate_limit_counters WHERE name = ?')
+      .bind(name)
+      .first<{ row_count: number }>();
+    return Math.max(0, Number(seeded?.row_count) || 0);
+  }
+
+  // Adjust and return the new count. If the counter row vanished
+  // (external delete/restore), re-seed from the live table: the
+  // insert/delete that prompted the adjustment is already reflected
+  // in that count, so the delta must not be applied twice.
+  private async adjustCounter(name: CounterName, delta: number): Promise<number> {
+    if (delta === 0) return this.readCounter(name);
+    const row = await this.db
+      .prepare(
+        'UPDATE rate_limit_counters SET row_count = MAX(0, row_count + ?) ' +
+        'WHERE name = ? RETURNING row_count'
+      )
+      .bind(delta, name)
+      .first<{ row_count: number }>();
+    if (row) return Math.max(0, Number(row.row_count) || 0);
+    return this.readCounter(name);
+  }
+
+  private async reconcileCounter(name: CounterName): Promise<number> {
+    const countSql = name === 'login'
+      ? `SELECT COUNT(*) FROM login_attempts_ip WHERE NOT ${LOGIN_SYSTEM_ROW}`
+      : `SELECT COUNT(*) FROM rate_limit_buckets WHERE NOT ${STRICT_SYSTEM_ROW} AND NOT ${STRICT_INSTANCE_ROW}`;
+    const row = await this.db
+      .prepare(
+        `UPDATE rate_limit_counters SET row_count = (${countSql}) ` +
+        'WHERE name = ? RETURNING row_count'
+      )
+      .bind(name)
+      .first<{ row_count: number }>();
+    if (row) return Math.max(0, Number(row.row_count) || 0);
+    return this.readCounter(name);
+  }
+
+  // Evictable login rows: not system, not a live budget row retaining
+  // failures, not currently locked, and not in implicit lock (cap
+  // reached, lock timestamp absent, still inside the lockout window —
+  // evicting that would reset the lockout). Oldest activity first, so
+  // the rows sacrificed are the stalest IP lockout progress; the
+  // cross-IP account budget is never the sacrifice.
+  private loginEvictablePredicate(nowMs: number): { sql: string; binds: number[] } {
+    const lockMs = CONFIG.LOGIN_LOCKOUT_MINUTES * 60 * 1000;
+    return {
+      sql:
+        `NOT ${LOGIN_SYSTEM_ROW} AND NOT (${LOGIN_BUDGET_ROW} AND attempts > 0) ` +
+        'AND (locked_until IS NULL OR locked_until <= ?) ' +
+        'AND NOT (attempts >= ? AND updated_at > ?)',
+      binds: [nowMs, CONFIG.LOGIN_MAX_ATTEMPTS, nowMs - lockMs],
+    };
+  }
+
+  private async evictLoginOverflow(
+    nowMs: number,
+    excess: number,
+    batchRows: number,
+    maxBatches: number,
+    protectedKey?: string
+  ): Promise<number> {
+    let evicted = 0;
+    const evictable = this.loginEvictablePredicate(nowMs);
+    for (let batch = 0; batch < maxBatches && excess > 0; batch += 1) {
+      const limit = Math.min(batchRows, excess);
+      const result = await this.db
+        .prepare(
+          'DELETE FROM login_attempts_ip WHERE ip IN (' +
+          `SELECT ip FROM login_attempts_ip WHERE ${evictable.sql} AND ip <> ? ` +
+          'ORDER BY updated_at ASC, ip ASC LIMIT ?)'
+        )
+        .bind(...evictable.binds, protectedKey ?? '', limit)
+        .run();
+      const changes = Number(result.meta.changes || 0);
+      evicted += changes;
+      excess -= changes;
+      if (changes < limit) break; // only protected rows remain
+    }
+    if (evicted > 0) await this.adjustCounter('login', -evicted);
+    return evicted;
+  }
+
+  private async evictStrictOverflow(
+    excess: number,
+    batchRows: number,
+    maxBatches: number,
+    protectedKey?: string
+  ): Promise<number> {
+    let evicted = 0;
+    for (let batch = 0; batch < maxBatches && excess > 0; batch += 1) {
+      const limit = Math.min(batchRows, excess);
+      // Soonest-expiring first (expired rows go before live budgets);
+      // instance daily-quota buckets and system rows are never evicted.
+      const result = await this.db
+        .prepare(
+          'DELETE FROM rate_limit_buckets WHERE bucket_key IN (' +
+          'SELECT bucket_key FROM rate_limit_buckets ' +
+          `WHERE NOT ${STRICT_SYSTEM_ROW} AND NOT ${STRICT_INSTANCE_ROW} AND bucket_key <> ? ` +
+          'ORDER BY expires_at ASC, updated_at ASC, bucket_key ASC LIMIT ?)'
+        )
+        .bind(protectedKey ?? '', limit)
+        .run();
+      const changes = Number(result.meta.changes || 0);
+      evicted += changes;
+      excess -= changes;
+      if (changes < limit) break;
+    }
+    if (evicted > 0) await this.adjustCounter('strict', -evicted);
+    return evicted;
+  }
+
+  // Synchronous hard-ceiling enforcement on genuine row creation.
+  private async noteLoginRowCreated(nowMs: number, key: string): Promise<void> {
+    const count = await this.adjustCounter('login', 1);
+    const excess = count - LIMITS.storage.maxUnauthenticatedTempRows;
+    if (excess > 0) {
+      await this.evictLoginOverflow(nowMs, excess, CLEANUP_MAX_ROWS_PER_RUN * 10, 1, key);
+    }
+  }
+
+  private async noteStrictRowCreated(bucketKey: string): Promise<void> {
+    const count = await this.adjustCounter('strict', 1);
+    const excess = count - LIMITS.storage.maxUnauthenticatedTempRows;
+    if (excess > 0) {
+      await this.evictStrictOverflow(excess, CLEANUP_MAX_ROWS_PER_RUN * 10, 1, bucketKey);
+    }
+  }
+
+  private async maybeCleanupLoginAttemptsIp(
+    nowMs: number,
+    force = false,
+    options: { reconcile?: boolean } = {}
+  ): Promise<void> {
     if (!force && !this.shouldRunCleanup(RateLimitService.lastLoginIpCleanupAt, RateLimitService.LOGIN_IP_CLEANUP_INTERVAL_MS)) {
       return;
     }
@@ -123,26 +345,112 @@ export class RateLimitService {
       return;
     }
 
-    const cutoff = nowMs - RateLimitService.LOGIN_IP_RETENTION_MS;
-    await this.db
-      .prepare(
-        'DELETE FROM login_attempts_ip WHERE ip IN (' +
-        'SELECT ip FROM login_attempts_ip ' +
-        'WHERE updated_at < ? AND (locked_until IS NULL OR locked_until < ?) ' +
-        'ORDER BY updated_at LIMIT ?)'
-      )
-      .bind(cutoff, nowMs, CLEANUP_MAX_ROWS_PER_RUN)
-      .run();
-    // Hard cap: trim oldest unlocked rows beyond the temp-table ceiling.
-    await this.db.prepare(
-      'DELETE FROM login_attempts_ip WHERE ip IN (SELECT ip FROM login_attempts_ip ' +
-      'WHERE locked_until IS NULL OR locked_until < ? ORDER BY updated_at DESC LIMIT ? OFFSET ?)'
-    ).bind(nowMs, CLEANUP_MAX_ROWS_PER_RUN * 10, LIMITS.storage.maxUnauthenticatedTempRows).run();
+    // Request-path cleanup stays one small batch (latency, and the
+    // historical per-run delete cap); cron drains in large batches.
+    const batchRows = force ? CRON_CLEANUP_BATCH_ROWS : CLEANUP_MAX_ROWS_PER_RUN;
+    const maxBatches = force ? CRON_CLEANUP_MAX_BATCHES : 1;
+    let deleted = 0;
+
+    // Rows whose semantics have already expired, via the updated_at
+    // index range (reads only rows being deleted):
+    // - IP rows idle past the stale-history reset (and unlocked) read
+    //   as fresh on the next check anyway; the configured retention
+    //   only ever shortens this, as before.
+    // - Budget rows idle that long have an expired window anchor too
+    //   (anchor <= last activity), so their budget has reset by time.
+    const idleMs = Math.min(
+      RateLimitService.LOGIN_IP_RETENTION_MS,
+      LOGIN_ATTEMPT_STALE_RESET_MS
+    );
+    for (let batch = 0; batch < maxBatches; batch += 1) {
+      const result = await this.db
+        .prepare(
+          'DELETE FROM login_attempts_ip WHERE ip IN (' +
+          'SELECT ip FROM login_attempts_ip ' +
+          `WHERE NOT ${LOGIN_SYSTEM_ROW} AND updated_at <= ? ` +
+          'AND (locked_until IS NULL OR locked_until <= ?) ' +
+          'ORDER BY updated_at ASC LIMIT ?)'
+        )
+        .bind(nowMs - idleMs, nowMs, batchRows)
+        .run();
+      const changes = Number(result.meta.changes || 0);
+      deleted += changes;
+      if (changes < batchRows) break;
+    }
+    // Budget rows whose window anchor expired but which saw activity
+    // near the window's end (updated_at still recent): the budget has
+    // reset by time, so deleting cannot grant extra guesses. Indexed
+    // by locked_until (the anchor for budget rows).
+    for (let batch = 0; batch < maxBatches; batch += 1) {
+      const result = await this.db
+        .prepare(
+          'DELETE FROM login_attempts_ip WHERE ip IN (' +
+          'SELECT ip FROM login_attempts_ip ' +
+          `WHERE ${LOGIN_BUDGET_ROW} AND locked_until IS NOT NULL AND locked_until <= ? ` +
+          'ORDER BY locked_until ASC LIMIT ?)'
+        )
+        .bind(nowMs - ACCOUNT_BUDGET_WINDOW_MS, batchRows)
+        .run();
+      const changes = Number(result.meta.changes || 0);
+      deleted += changes;
+      if (changes < batchRows) break;
+    }
+    if (deleted > 0) await this.adjustCounter('login', -deleted);
+
+    // Ceiling trim, counter-driven (no OFFSET scan): normally a no-op
+    // because creation evicts synchronously; this drains any excess
+    // left by counter drift or protected rows becoming evictable.
+    const count = options.reconcile
+      ? await this.reconcileCounter('login')
+      : await this.readCounter('login');
+    const excess = count - LIMITS.storage.maxUnauthenticatedTempRows;
+    if (excess > 0) {
+      await this.evictLoginOverflow(
+        nowMs, excess, force ? CRON_CLEANUP_BATCH_ROWS : CLEANUP_MAX_ROWS_PER_RUN * 10,
+        force ? CRON_CLEANUP_MAX_BATCHES : 1
+      );
+    }
     RateLimitService.lastLoginIpCleanupAt = nowMs;
   }
 
+  private async ensureVersionColumn(
+    table: 'login_attempts_ip' | 'rate_limit_buckets'
+  ): Promise<void> {
+    const columns = await this.db
+      .prepare(`PRAGMA table_info(${table})`)
+      .all<{ name: string }>();
+    if (!(columns.results || []).some((column) => column.name === 'version')) {
+      try {
+        await this.db
+          .prepare(`ALTER TABLE ${table} ADD COLUMN version INTEGER NOT NULL DEFAULT 0`)
+          .run();
+      } catch (error) {
+        // Another isolate added the column between PRAGMA and ALTER.
+        const message = error instanceof Error ? error.message.toLowerCase() : String(error);
+        if (!message.includes('duplicate column')) throw error;
+      }
+    }
+  }
+
   private async ensureLoginIpTable(): Promise<void> {
+    // A missing DB binding (partial test envs) must fail in the Once
+    // body as before, not in WeakMap bookkeeping (which would strand
+    // the Once promise as an unhandled rejection).
+    if (!this.db || typeof this.db !== 'object') return this.ensureLoginIpTableOnce();
     if (RateLimitService.loginIpTableReadyFor.has(this.db)) return;
+    const inFlight = RateLimitService.loginIpTableEnsuring.get(this.db);
+    if (inFlight) return inFlight;
+    const ensuring = this.ensureLoginIpTableOnce();
+    RateLimitService.loginIpTableEnsuring.set(this.db, ensuring);
+    try {
+      await ensuring;
+    } catch (error) {
+      RateLimitService.loginIpTableEnsuring.delete(this.db);
+      throw error;
+    }
+  }
+
+  private async ensureLoginIpTableOnce(): Promise<void> {
 
     await this.db
       .prepare(
@@ -150,16 +458,42 @@ export class RateLimitService {
         'ip TEXT PRIMARY KEY, ' +
         'attempts INTEGER NOT NULL, ' +
         'locked_until INTEGER, ' +
-        'updated_at INTEGER NOT NULL' +
+        'updated_at INTEGER NOT NULL, ' +
+        'version INTEGER NOT NULL DEFAULT 0' +
         ')'
       )
       .run();
+    await this.ensureVersionColumn('login_attempts_ip');
+    await this.db
+      .prepare('CREATE INDEX IF NOT EXISTS idx_login_attempts_ip_updated ON login_attempts_ip(updated_at)')
+      .run();
+    await this.db
+      .prepare('CREATE INDEX IF NOT EXISTS idx_login_attempts_ip_locked ON login_attempts_ip(locked_until)')
+      .run();
+    await this.ensureCounterRow('login');
 
     RateLimitService.loginIpTableReadyFor.add(this.db);
   }
 
   private async ensureStrictBudgetTable(): Promise<void> {
+    // A missing DB binding (partial test envs) must fail in the Once
+    // body as before, not in WeakMap bookkeeping (which would strand
+    // the Once promise as an unhandled rejection).
+    if (!this.db || typeof this.db !== 'object') return this.ensureStrictBudgetTableOnce();
     if (RateLimitService.strictBudgetTableReadyFor.has(this.db)) return;
+    const inFlight = RateLimitService.strictBudgetTableEnsuring.get(this.db);
+    if (inFlight) return inFlight;
+    const ensuring = this.ensureStrictBudgetTableOnce();
+    RateLimitService.strictBudgetTableEnsuring.set(this.db, ensuring);
+    try {
+      await ensuring;
+    } catch (error) {
+      RateLimitService.strictBudgetTableEnsuring.delete(this.db);
+      throw error;
+    }
+  }
+
+  private async ensureStrictBudgetTableOnce(): Promise<void> {
 
     await this.db
       .prepare(
@@ -167,14 +501,22 @@ export class RateLimitService {
         'bucket_key TEXT PRIMARY KEY, ' +
         'count INTEGER NOT NULL, ' +
         'expires_at INTEGER NOT NULL, ' +
-        'updated_at INTEGER NOT NULL' +
+        'updated_at INTEGER NOT NULL, ' +
+        'version INTEGER NOT NULL DEFAULT 0' +
         ')'
       )
       .run();
-
+    await this.ensureVersionColumn('rate_limit_buckets');
     await this.db
       .prepare('CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_expires ON rate_limit_buckets(expires_at)')
       .run();
+    await this.db
+      .prepare(
+        'CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_expires_updated ' +
+        'ON rate_limit_buckets(expires_at, updated_at)'
+      )
+      .run();
+    await this.ensureCounterRow('strict');
     RateLimitService.strictBudgetTableReadyFor.add(this.db);
   }
 
@@ -193,44 +535,65 @@ export class RateLimitService {
   /**
    * Deterministic bucket cleanup with a hard ceiling.
    *
-   * Expired buckets drain in bounded batches (a flood of distinct IPs
-   * creates one row per IP/category/window; deleting only 500 per
-   * interval let the table grow without bound under sustained churn).
-   * The batch loop itself is capped so one cleanup cannot become an
-   * unbounded DELETE; the cron sweep calls this every tick, so a
-   * backlog drains at a known rate. Beyond the temp-row ceiling the
-   * oldest buckets are trimmed even if unexpired — that resets those
-   * callers' budgets, the same trade-off the login-attempt cap makes,
-   * and instance daily-quota buckets are never trimmed.
+   * Expired buckets drain in bounded indexed batches (a flood of
+   * distinct IPs creates one row per IP/category/window); cron passes
+   * large batches so a backlog drains at 200k rows per tick, far above
+   * plausible creation, while the request path stays at one 500-row
+   * batch. The ceiling itself is enforced synchronously on creation
+   * (see noteStrictRowCreated); the counter-driven trim here only
+   * drains drift/protected-row excess, evicting soonest-expiring
+   * buckets first and never instance daily-quota buckets.
    */
-  async cleanupStrictBudgets(nowMs: number, maxBatches = 1): Promise<void> {
+  async cleanupStrictBudgets(
+    nowMs: number,
+    maxBatches = 1,
+    options: { reconcile?: boolean; batchRows?: number } = {}
+  ): Promise<void> {
     await this.ensureStrictBudgetTable();
-    // Request-path cleanup stays at one bounded batch (latency); the
-    // cron sweep passes a larger batch budget to drain backlogs.
-    for (let batch = 0; batch < Math.max(1, maxBatches); batch += 1) {
-      const result = await this.db
-        .prepare(
-          'DELETE FROM rate_limit_buckets WHERE bucket_key IN (' +
-          "SELECT bucket_key FROM rate_limit_buckets WHERE expires_at < ? AND bucket_key NOT LIKE '__cleanup__:%' " +
-          'ORDER BY expires_at LIMIT ?)'
-        )
-        .bind(nowMs, CLEANUP_MAX_ROWS_PER_RUN)
-        .run();
-      if (Number(result.meta.changes || 0) < CLEANUP_MAX_ROWS_PER_RUN) break;
+    const batchRows = Math.max(1, options.batchRows ?? CLEANUP_MAX_ROWS_PER_RUN);
+    let deleted = 0;
+    // Caller buckets (counted) and instance buckets (not counted)
+    // drain separately so the counter stays exact.
+    for (const instance of [false, true]) {
+      for (let batch = 0; batch < Math.max(1, maxBatches); batch += 1) {
+        const result = await this.db
+          .prepare(
+            'DELETE FROM rate_limit_buckets WHERE bucket_key IN (' +
+            'SELECT bucket_key FROM rate_limit_buckets ' +
+            `WHERE expires_at < ? AND NOT ${STRICT_SYSTEM_ROW} ` +
+            `AND ${instance ? STRICT_INSTANCE_ROW : `NOT ${STRICT_INSTANCE_ROW}`} ` +
+            'ORDER BY expires_at ASC LIMIT ?)'
+          )
+          .bind(nowMs, batchRows)
+          .run();
+        const changes = Number(result.meta.changes || 0);
+        if (!instance) deleted += changes;
+        if (changes < batchRows) break;
+      }
     }
-    await this.db.prepare(
-      'DELETE FROM rate_limit_buckets WHERE bucket_key IN (' +
-      'SELECT bucket_key FROM rate_limit_buckets ' +
-      "WHERE bucket_key NOT LIKE 'instance:%' AND bucket_key NOT LIKE '__cleanup__:%' " +
-      'ORDER BY expires_at DESC, updated_at DESC LIMIT ? OFFSET ?)'
-    ).bind(CLEANUP_MAX_ROWS_PER_RUN * 10, LIMITS.storage.maxUnauthenticatedTempRows).run();
+    if (deleted > 0) await this.adjustCounter('strict', -deleted);
+
+    const count = options.reconcile
+      ? await this.reconcileCounter('strict')
+      : await this.readCounter('strict');
+    const excess = count - LIMITS.storage.maxUnauthenticatedTempRows;
+    if (excess > 0) {
+      await this.evictStrictOverflow(
+        excess,
+        Math.max(batchRows, CLEANUP_MAX_ROWS_PER_RUN * 10),
+        Math.max(1, maxBatches)
+      );
+    }
   }
 
   /** Force the login-attempt cleanup now (cron), ignoring the interval. */
-  async cleanupLoginAttemptsIp(nowMs: number): Promise<void> {
+  async cleanupLoginAttemptsIp(
+    nowMs: number,
+    options: { reconcile?: boolean } = {}
+  ): Promise<void> {
     await this.ensureLoginIpTable();
     RateLimitService.lastLoginIpCleanupAt = 0;
-    await this.maybeCleanupLoginAttemptsIp(nowMs, true);
+    await this.maybeCleanupLoginAttemptsIp(nowMs, true, options);
     RateLimitService.lastLoginIpCleanupAt = nowMs;
   }
 
@@ -250,7 +613,7 @@ export class RateLimitService {
   }> {
     await this.ensureLoginIpTable();
 
-    const key = ip.trim() || 'unknown';
+    const key = loginRowKey(ip);
     const now = Date.now();
     const max = CONFIG.LOGIN_MAX_ATTEMPTS;
     const lockMs = CONFIG.LOGIN_LOCKOUT_MINUTES * 60 * 1000;
@@ -264,13 +627,13 @@ export class RateLimitService {
       '(locked_until IS NULL AND ((attempts >= ? AND ? - updated_at >= ?) OR ? - updated_at >= ?))';
     const row = await this.db
       .prepare(
-        'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at) VALUES(?, 1, NULL, ?) ' +
+        'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at, version) VALUES(?, 1, NULL, ?, 0) ' +
         'ON CONFLICT(ip) DO UPDATE SET ' +
         `attempts = CASE WHEN ${reset} THEN 1 ELSE attempts + 1 END, ` +
         `locked_until = CASE WHEN ${reset} THEN NULL WHEN attempts + 1 >= ? THEN ? ELSE locked_until END, ` +
-        'updated_at = excluded.updated_at ' +
+        'updated_at = excluded.updated_at, version = version + 1 ' +
         `WHERE (${reset}) OR (locked_until IS NULL AND attempts < ?) ` +
-        'RETURNING attempts'
+        'RETURNING attempts, version'
       )
       .bind(
         key, now,
@@ -278,9 +641,10 @@ export class RateLimitService {
         now, max, now, lockMs, now, LOGIN_ATTEMPT_STALE_RESET_MS, max, now + lockMs,
         now, max, now, lockMs, now, LOGIN_ATTEMPT_STALE_RESET_MS, max
       )
-      .first<{ attempts: number }>();
+      .first<{ attempts: number; version: number }>();
 
     if (row) {
+      if (Number(row.version) === 0) await this.noteLoginRowCreated(now, key);
       return {
         allowed: true,
         remainingAttempts: Math.max(0, max - (row.attempts || 0)),
@@ -308,7 +672,7 @@ export class RateLimitService {
   async recordFailedLogin(ip: string): Promise<{ locked: boolean; retryAfterSeconds?: number }> {
     await this.ensureLoginIpTable();
 
-    const key = ip.trim() || 'unknown';
+    const key = loginRowKey(ip);
     const now = Date.now();
     const row = await this.db
       .prepare('SELECT attempts, locked_until, updated_at FROM login_attempts_ip WHERE ip = ?')
@@ -360,23 +724,29 @@ export class RateLimitService {
     await this.ensureLoginIpTable();
     const key = accountBudgetRowKey(accountKey, options.authenticated);
     const now = Date.now();
-    const windowMs = 60 * 60 * 1000;
+    const windowMs = ACCOUNT_BUDGET_WINDOW_MS;
     const max = LIMITS.rateLimit.accountLoginMaxAttemptsPerHour;
     // Window anchor: locked_until when set, else the legacy row's
     // updated_at (pre-anchor rows slide one last time, then anchor).
     const anchor = 'COALESCE(locked_until, updated_at)';
     const row = await this.db
       .prepare(
-        'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at) VALUES(?, 1, ?, ?) ' +
+        'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at, version) VALUES(?, 1, ?, ?, 0) ' +
         'ON CONFLICT(ip) DO UPDATE SET ' +
         `attempts = CASE WHEN ? - ${anchor} >= ? THEN 1 ELSE attempts + 1 END, ` +
         `locked_until = CASE WHEN ? - ${anchor} >= ? THEN excluded.locked_until ELSE ${anchor} END, ` +
-        'updated_at = excluded.updated_at ' +
+        'updated_at = excluded.updated_at, version = version + 1 ' +
         `WHERE ? - ${anchor} >= ? OR attempts < ? ` +
-        'RETURNING attempts'
+        'RETURNING attempts, version'
       )
       .bind(key, now, now, now, windowMs, now, windowMs, now, windowMs, max)
-      .first<{ attempts: number }>();
+      .first<{ attempts: number; version: number }>();
+    if (row && Number(row.version) === 0) {
+      // A new budget row counts toward the ceiling and may evict the
+      // oldest evictable IP rows, but is itself never evicted while
+      // its window is live (see loginEvictablePredicate).
+      await this.noteLoginRowCreated(now, key);
+    }
     if (!row) {
       const existing = await this.db
         .prepare('SELECT locked_until, updated_at FROM login_attempts_ip WHERE ip = ?')
@@ -430,7 +800,7 @@ export class RateLimitService {
   // deletes the row: concurrent attempts stay counted, and retained
   // failures decay via the stale-history reset in checkLoginAttempt.
   async clearLoginAttempts(ip: string, reservationKey?: string): Promise<void> {
-    const key = ip.trim() || 'unknown';
+    const key = loginRowKey(ip);
     await this.releaseLoginAttemptSlot(key);
     // A legacy bucket reservation key (not produced anymore) is still
     // released so an in-flight upgrade cannot strand a bucket slot.
@@ -466,7 +836,8 @@ export class RateLimitService {
   ): Promise<{ allowed: boolean; remaining: number; retryAfterSeconds?: number; bucketKey?: string }> {
     await this.ensureStrictBudgetTable();
 
-    const key = String(identifier || '').trim() || 'unknown';
+    let key = String(identifier || '').trim() || 'unknown';
+    if (key.startsWith('__')) key = `budget:${key}`;
     const max = Math.max(1, Math.floor(maxRequests));
     const windowSize = Math.max(1, Math.floor(windowSeconds));
     const nowMs = Date.now();
@@ -482,17 +853,20 @@ export class RateLimitService {
     await this.maybeCleanupStrictBudgets(nowMs);
     const row = await this.db
       .prepare(
-        'INSERT INTO rate_limit_buckets(bucket_key, count, expires_at, updated_at) VALUES(?, ?, ?, ?) ' +
+        'INSERT INTO rate_limit_buckets(bucket_key, count, expires_at, updated_at, version) VALUES(?, ?, ?, ?, 0) ' +
         'ON CONFLICT(bucket_key) DO UPDATE SET count = count + excluded.count, ' +
-        'expires_at = excluded.expires_at, updated_at = excluded.updated_at ' +
-        'WHERE count + excluded.count <= ? RETURNING count'
+        'expires_at = excluded.expires_at, updated_at = excluded.updated_at, version = version + 1 ' +
+        'WHERE count + excluded.count <= ? RETURNING count, version'
       )
       .bind(bucketKey, units, windowEndMs, nowMs, max)
-      .first<{ count: number }>();
+      .first<{ count: number; version: number }>();
     const count = Math.max(0, Number(row?.count || 0));
 
     if (!row) {
       return { allowed: false, remaining: 0, retryAfterSeconds };
+    }
+    if (Number(row.version) === 0 && !bucketKey.startsWith('instance:')) {
+      await this.noteStrictRowCreated(bucketKey);
     }
     return { allowed: true, remaining: Math.max(0, max - count), bucketKey };
   }
@@ -517,11 +891,18 @@ export class RateLimitService {
   }
 
   async clearBudgetWithWindow(identifier: string, windowSeconds: number): Promise<void> {
+    await this.ensureStrictBudgetTable();
     const windowSize = Math.max(1, Math.floor(windowSeconds));
     const nowSec = Math.floor(Date.now() / 1000);
     const windowStart = nowSec - (nowSec % windowSize);
-    await this.db.prepare('DELETE FROM rate_limit_buckets WHERE bucket_key = ?')
-      .bind(`${identifier.trim() || 'unknown'}:${windowStart}`).run();
+    let key = identifier.trim() || 'unknown';
+    if (key.startsWith('__')) key = `budget:${key}`;
+    const bucketKey = `${key}:${windowStart}`;
+    const result = await this.db.prepare('DELETE FROM rate_limit_buckets WHERE bucket_key = ?')
+      .bind(bucketKey).run();
+    if (Number(result.meta.changes || 0) > 0 && !bucketKey.startsWith('instance:')) {
+      await this.adjustCounter('strict', -Number(result.meta.changes || 0));
+    }
   }
 }
 
@@ -708,8 +1089,19 @@ export function getClientIdentifier(request: Request): string | null {
  * Cron entry point: deterministic cleanup of both rate-limit tables,
  * independent of request traffic or per-isolate interval state.
  */
-export async function cleanupRateLimitTables(db: D1Database, nowMs: number = Date.now()): Promise<void> {
+export async function cleanupRateLimitTables(
+  db: D1Database,
+  nowMs: number = Date.now(),
+  options: { reconcile?: boolean } = {}
+): Promise<void> {
   const service = new RateLimitService(db);
-  await service.cleanupStrictBudgets(nowMs, 20);
-  await service.cleanupLoginAttemptsIp(nowMs);
+  // Direct callers get exact counters (reconcile against COUNT(*));
+  // the 5-minute cron sweep passes reconcile only on its hourly heavy
+  // slot so the COUNT(*) scan does not burn D1 read quota every tick.
+  const reconcile = options.reconcile ?? true;
+  await service.cleanupStrictBudgets(nowMs, CRON_CLEANUP_MAX_BATCHES, {
+    reconcile,
+    batchRows: CRON_CLEANUP_BATCH_ROWS,
+  });
+  await service.cleanupLoginAttemptsIp(nowMs, { reconcile });
 }

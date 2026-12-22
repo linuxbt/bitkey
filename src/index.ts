@@ -106,6 +106,83 @@ async function ensureDatabaseInitialized(env: Env): Promise<void> {
   await dbInitPromise;
 }
 
+/**
+ * One serialized scheduled-work chain (deep480 #4): the backup runs
+ * to completion (or failure) before any purge starts, and purges run
+ * only while holding the backup job lease. Exported for regression
+ * tests; `scheduled` wires the real implementations.
+ */
+export async function runScheduledWorkChain(deps: {
+  backup: () => Promise<void>;
+  purges: Array<[string, () => Promise<unknown>]>;
+  acquirePurgeLease: () => Promise<(() => Promise<void>) | null>;
+}): Promise<void> {
+  try {
+    await deps.backup();
+  } catch (error) {
+    console.error('Scheduled backup failed:', error);
+  }
+  let release: (() => Promise<void>) | null = null;
+  try {
+    release = await deps.acquirePurgeLease();
+  } catch (error) {
+    console.error('Scheduled maintenance lease failed; skipping purges this tick:', error);
+    return;
+  }
+  if (!release) {
+    console.warn('Skipping scheduled purges: a backup/restore run holds the job lease');
+    return;
+  }
+  try {
+    await Promise.all(deps.purges.map(async ([name, purge]) => {
+      try {
+        await purge();
+      } catch (error) {
+        console.error(`Scheduled ${name} failed:`, error);
+      }
+    }));
+  } finally {
+    await release().catch(() => undefined);
+  }
+}
+
+/**
+ * Acquire the backup job lease for the purge phase via the runner
+ * Durable Object (same instance/lease as backup and restore runs).
+ * Returns a release function, or null when a backup/restore is in
+ * flight. A heartbeat keeps the lease alive during long purges; if
+ * it is lost, purges already running finish their bounded batches
+ * and the next tick re-acquires.
+ */
+async function acquireScheduledMaintenanceLease(
+  env: Env
+): Promise<(() => Promise<void>) | null> {
+  const stub = env.BACKUP_TRANSFER_RUNNER.get(
+    env.BACKUP_TRANSFER_RUNNER.idFromName('configured-backup-runner'));
+  const response = await stub.fetch(
+    'https://backup-transfer/internal/acquire-maintenance-lease', { method: 'POST' });
+  if (response.status === 409) return null;
+  if (!response.ok) {
+    throw new Error(`Maintenance lease request failed: ${response.status}`);
+  }
+  const { token } = await response.json<{ token: string }>();
+  const heartbeat = setInterval(() => {
+    void stub.fetch('https://backup-transfer/internal/touch-maintenance-lease', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    }).catch(() => undefined);
+  }, 30_000);
+  return async () => {
+    clearInterval(heartbeat);
+    await stub.fetch('https://backup-transfer/internal/release-maintenance-lease', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+  };
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (new URL(request.url).protocol !== 'https:') {
@@ -208,26 +285,29 @@ export default {
       return;
     }
     continuePasswordMigration(env, ctx);
-    ctx.waitUntil(runScheduledBackupIfDue(env).catch((error) => {
-      console.error('Scheduled backup failed:', error);
-    }));
-    // Expired Sends (deletion date passed) are purged lazily on access;
-    // the scheduled sweep drains ones nobody touches again.
-    ctx.waitUntil(purgeAllExpiredSends(env).catch((error) => {
-      console.error('Scheduled expired-send purge failed:', error);
-    }));
-    ctx.waitUntil(purgeExpiredTrash(env).catch((error) => {
-      console.error('Scheduled trash purge failed:', error);
-    }));
-    // Deterministic lifecycle caps (session/trusted/audit/challenge/
-    // rate-limit tables) and orphaned attachment-blob reconciliation.
-    // Both are bounded per run and re-check the quiesce themselves, so
-    // a restore starting mid-sweep stops further deletes.
-    ctx.waitUntil(runMaintenanceSweep(env).catch((error) => {
-      console.error('Scheduled maintenance sweep failed:', error);
-    }));
-    ctx.waitUntil(sweepOrphanedAttachmentBlobs(env).catch((error) => {
-      console.error('Scheduled orphaned attachment sweep failed:', error);
+    // Serialized scheduled work (deep480 #4): backup first, then the
+    // deletion-class purges/sweeps — never in parallel. Running them
+    // concurrently let a purge delete ciphers/attachment blobs out
+    // from under the in-flight backup, failing that run after its
+    // schedule slot was already consumed (no retry for 24h). The
+    // purge phase additionally holds the backup job lease (see
+    // acquireScheduledMaintenanceLease), so overlapping cron ticks
+    // cannot purge during another tick's backup either; a tick that
+    // cannot get the lease skips purges and the next tick drains.
+    ctx.waitUntil(runScheduledWorkChain({
+      backup: () => runScheduledBackupIfDue(env),
+      // Expired Sends (deletion date passed) are purged lazily on
+      // access; the scheduled sweep drains ones nobody touches again.
+      // Deterministic lifecycle caps and orphaned attachment-blob
+      // reconciliation are bounded per run and re-check the quiesce
+      // themselves, so a restore starting mid-sweep stops deletes.
+      purges: [
+        ['expired-send purge', () => purgeAllExpiredSends(env)],
+        ['trash purge', () => purgeExpiredTrash(env)],
+        ['maintenance sweep', () => runMaintenanceSweep(env)],
+        ['orphaned attachment sweep', () => sweepOrphanedAttachmentBlobs(env)],
+      ],
+      acquirePurgeLease: () => acquireScheduledMaintenanceLease(env),
     }));
   },
 };

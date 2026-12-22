@@ -113,6 +113,43 @@ export async function enforceMultipartBodyLimit(
   });
 }
 
+/**
+ * Wrap a raw (non-multipart) upload body in a stream counter that
+ * aborts the moment more than `maxBytes` arrive and errors if the
+ * stream ends short of `expectedBytes`. Content-Length framing
+ * normally bounds the body, but a chunked body paired with a declared
+ * expected size had nothing enforcing that size until the blob store's
+ * fixed-length stream — after quota/claim checks in the caller. This
+ * makes the bound intrinsic to the payload stream itself.
+ */
+export function countUploadStream(
+  body: ReadableStream,
+  maxBytes: number,
+  expectedBytes: number
+): ReadableStream {
+  let total = 0;
+  const counter = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        controller.error(new Error('Upload exceeds declared size'));
+        return;
+      }
+      controller.enqueue(chunk);
+    },
+    flush(controller) {
+      if (total !== expectedBytes) {
+        controller.error(new Error('Upload size does not match declared size'));
+      }
+    },
+  });
+  // pipeTo rejects when the counter errors; the readable side surfaces
+  // the same error to the consumer. Swallow the pipe rejection here so
+  // it is not an unhandled rejection when the consumer handles it.
+  void body.pipeTo(counter.writable).catch(() => {});
+  return counter.readable;
+}
+
 export async function parseDirectUploadPayload(
   request: Request,
   options: ParseDirectUploadOptions
@@ -130,9 +167,43 @@ export async function parseDirectUploadPayload(
   const contentType = request.headers.get('content-type') || '';
 
   if (contentType.includes('multipart/form-data')) {
-    const limited = await enforceMultipartBodyLimit(request, getMultipartRequestMaxBytes(maxFileSize));
-    if (limited === 'too-large') {
+    // The multipart cap must follow the *expected* file size, not just
+    // the absolute maximum: a 1-byte attachment declaration previously
+    // let formData() buffer up to maxFileSize (100MB) before the size
+    // check ran. Now a declared Content-Length beyond
+    // expected+overhead is rejected without reading the body, and a
+    // chunked body is stream-counted and aborted the moment it crosses
+    // expected+overhead, so at most that much is ever buffered.
+    if (
+      expectedSize !== null && expectedSize !== undefined &&
+      (!Number.isSafeInteger(expectedSize) || expectedSize < 0)
+    ) {
+      return errorResponse(sizeMismatchMessage || 'File size does not match.', 400);
+    }
+    const effectiveMaxFileSize = expectedSize === null || expectedSize === undefined
+      ? maxFileSize
+      : Math.min(maxFileSize, expectedSize);
+    const declaredSize = parseContentLength(request);
+    if (declaredSize !== null && declaredSize > getMultipartRequestMaxBytes(maxFileSize)) {
       return errorResponse(tooLargeMessage, 413);
+    }
+    if (
+      declaredSize !== null &&
+      declaredSize > getMultipartRequestMaxBytes(effectiveMaxFileSize)
+    ) {
+      return errorResponse(sizeMismatchMessage || 'File size does not match.', 400);
+    }
+    const limited = await enforceMultipartBodyLimit(
+      request,
+      getMultipartRequestMaxBytes(effectiveMaxFileSize)
+    );
+    if (limited === 'too-large') {
+      // Chunked overflow past the effective cap: if an expected size
+      // below the absolute maximum set that cap, this is a size
+      // mismatch; otherwise the file is simply too large.
+      return effectiveMaxFileSize < maxFileSize
+        ? errorResponse(sizeMismatchMessage || 'File size does not match.', 400)
+        : errorResponse(tooLargeMessage, 413);
     }
     let formData: FormData;
     try {
@@ -177,7 +248,7 @@ export async function parseDirectUploadPayload(
   }
 
   return {
-    body: request.body,
+    body: countUploadStream(request.body, uploadSize, uploadSize),
     contentType: contentType || 'application/octet-stream',
     size: uploadSize,
   };

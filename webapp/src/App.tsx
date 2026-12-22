@@ -1428,7 +1428,7 @@ export default function App() {
 
   const vaultCoreQuery = useQuery({
     queryKey: ['vault-core', vaultCacheKey],
-    queryFn: () => loadVaultCoreSyncSnapshot(authedFetch, vaultCacheKey, { integritySecret: session?.symMacKey }),
+    queryFn: () => loadVaultCoreSyncSnapshot(authedFetch, vaultCacheKey, { integritySecret: session?.symEncKey }),
     enabled: !IS_DEMO_MODE && phase === 'app' && !!session?.accessToken && !!session?.symEncKey && !!session?.symMacKey && !!vaultCacheKey,
     staleTime: 30_000,
   });
@@ -2210,7 +2210,7 @@ export default function App() {
     refreshVaultSnapshot: async () => {
       if (!vaultCacheKey) return null;
       try {
-        const snapshot = await loadVaultCoreSyncSnapshot(authedFetch, vaultCacheKey, { strict: true, integritySecret: session?.symMacKey });
+        const snapshot = await loadVaultCoreSyncSnapshot(authedFetch, vaultCacheKey, { strict: true, integritySecret: session?.symEncKey });
         queryClient.setQueryData(['vault-core', vaultCacheKey], snapshot);
         setCachedVaultCore(snapshot);
         return { folders: snapshot.folders, ciphers: snapshot.ciphers };

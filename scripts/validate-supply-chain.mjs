@@ -551,6 +551,86 @@ export function validateLockfileRoot(lockRoot, pkg) {
   return problems;
 }
 
+/**
+ * Bind transitive edges to registry metadata (deep480). The graph
+ * check above trusts the lockfile's own dependency declarations, so
+ * a forged transitive edge plus a genuine registry tarball for the
+ * injected package passed every offline check and reached the
+ * deploy machine. Comparing each entry's declared dependencies and
+ * dist identity against the registry's version document closes
+ * that: the injected edge's parent does not declare it upstream.
+ * `fetchVersion(name, version)` is injectable for tests.
+ */
+export async function validateLockfileRegistry(packages, fetchVersion) {
+  const problems = [];
+  const seen = new Map();
+  const entries = Object.entries(packages || {}).filter(
+    ([key, entry]) => key !== '' && entry && typeof entry === 'object' && !entry.link && !entry.inBundle
+  );
+  for (const [key, entry] of entries) {
+    const name = packageNameOfKey(key);
+    const identity = `${name}@${entry.version}`;
+    if (!seen.has(identity)) seen.set(identity, { name, entry });
+  }
+  const queue = [...seen.values()];
+  const fields = ['dependencies', 'optionalDependencies', 'peerDependencies', 'peerDependenciesMeta', 'bundleDependencies', 'bundledDependencies'];
+  async function worker() {
+    while (queue.length) {
+      const { name, entry } = queue.shift();
+      const identity = `${name}@${entry.version}`;
+      let doc;
+      try {
+        doc = await fetchVersion(name, entry.version);
+      } catch (err) {
+        problems.push(`package-lock.json: ${identity} registry metadata unavailable: ${err?.message || err}`);
+        continue;
+      }
+      if (!doc || doc.name !== name || doc.version !== entry.version) {
+        problems.push(`package-lock.json: ${identity} registry metadata identity mismatch`);
+        continue;
+      }
+      if (doc.dist?.integrity !== entry.integrity || doc.dist?.tarball !== entry.resolved) {
+        problems.push(`package-lock.json: ${identity} dist identity differs from registry metadata`);
+      }
+      const norm = (v) =>
+        v == null || (typeof v === 'object' && Object.keys(v).length === 0) ? null : v;
+      for (const field of fields) {
+        // bundleDependencies/bundledDependencies are aliases; npm
+        // normalizes to the former in the lockfile.
+        const lockVal = field.startsWith('bundl')
+          ? [...(entry.bundleDependencies || []), ...(entry.bundledDependencies || [])].sort()
+          : entry[field];
+        const regVal = field.startsWith('bundl')
+          ? [...(doc.bundleDependencies || []), ...(doc.bundledDependencies || [])].sort()
+          : doc[field];
+        if (field === 'bundledDependencies') continue;
+        if (canonicalJson(norm(lockVal)) !== canonicalJson(norm(regVal))) {
+          problems.push(
+            `package-lock.json: ${identity} ${field} differ from registry metadata (forged transitive edge?)`
+          );
+        }
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(8, queue.length) }, worker));
+  return problems.sort();
+}
+
+async function checkLockfileRegistry() {
+  const lock = readJson('package-lock.json');
+  const fetchVersion = async (name, version) => {
+    const res = await fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}/${encodeURIComponent(version)}`, {
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(30000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  };
+  const problems = await validateLockfileRegistry(lock.packages, fetchVersion);
+  for (const p of problems) fail(p);
+  return Object.keys(lock.packages || {}).filter((k) => k !== '').length;
+}
+
 function checkLockfile() {
   const lock = readJson('package-lock.json');
   const pkg = readJson('package.json');
@@ -1070,6 +1150,9 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPat
 const mode = isMain ? process.argv[2] || 'all' : 'import';
 const summary = [];
 if (mode === 'all' || mode === '--lockfile') summary.push(`${checkLockfile()} lockfile tarballs`);
+if (mode === 'all' || mode === '--lockfile-registry') {
+  summary.push(`${await checkLockfileRegistry()} registry-bound packages`);
+}
 if (mode === 'all' || mode === '--domains') {
   const baselineAt = process.argv.indexOf('--baseline');
   const baselinePath = baselineAt === -1 ? null : process.argv[baselineAt + 1];
@@ -1083,7 +1166,7 @@ if (mode === 'all' || mode === '--gitignore') summary.push(`${checkGitignore()} 
 if (mode === 'all' || mode === '--config-drift') {
   summary.push(`${checkConfigDrift(mode === '--config-drift')} wrangler configs`);
 }
-if (isMain && !['all', '--lockfile', '--domains', '--gitignore', '--config-drift'].includes(mode)) {
+if (isMain && !['all', '--lockfile', '--lockfile-registry', '--domains', '--gitignore', '--config-drift'].includes(mode)) {
   console.error(`Supply-chain validation FAILED:\n  - unknown mode ${mode}`);
   process.exit(1);
 }

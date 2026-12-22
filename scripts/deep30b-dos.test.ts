@@ -136,7 +136,7 @@ test('exhausted IP bucket rejects before the body is read at all', async (ctx) =
   const f = await fixture(ctx);
   const nowSec = Math.floor(Date.now() / 1000);
   for (const windowStart of [nowSec - (nowSec % 60), nowSec - (nowSec % 60) + 60]) {
-    f.sqlite.prepare('INSERT INTO rate_limit_buckets VALUES(?, 30, ?, ?)')
+    f.sqlite.prepare('INSERT INTO rate_limit_buckets(bucket_key, count, expires_at, updated_at) VALUES(?, 30, ?, ?)')
       .run(`ip4:203.0.113.3:public-sensitive:${windowStart}`, (windowStart + 60) * 1000, Date.now());
   }
   const { request, pulled } = chunkedRequest(
@@ -314,7 +314,7 @@ test('probabilistic cleanup deletes at most the hard cap per run', async (ctx) =
   ctx.mock.method(Math, 'random', () => 0);
   const limiter = new RateLimitService(f.db);
   const stale = Date.now() - 31 * 24 * 60 * 60 * 1000;
-  const insertLogin = f.sqlite.prepare('INSERT INTO login_attempts_ip VALUES(?, 1, NULL, ?)');
+  const insertLogin = f.sqlite.prepare('INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at) VALUES(?, 1, NULL, ?)');
   for (let i = 0; i < 600; i += 1) insertLogin.run(`stale-${i}`, stale);
   RateLimitService.resetCleanupStateForTests();
   assert.equal((await limiter.checkLoginAttempt('cleanup-probe')).allowed, true);
@@ -323,7 +323,7 @@ test('probabilistic cleanup deletes at most the hard cap per run', async (ctx) =
   ).get() as any;
   assert.equal(staleLeft.n, 100);
 
-  const insertBucket = f.sqlite.prepare('INSERT INTO rate_limit_buckets VALUES(?, 1, ?, ?)');
+  const insertBucket = f.sqlite.prepare('INSERT INTO rate_limit_buckets(bucket_key, count, expires_at, updated_at) VALUES(?, 1, ?, ?)');
   for (let i = 0; i < 600; i += 1) insertBucket.run(`expired-${i}`, Date.now() - 1000, Date.now());
   RateLimitService.resetCleanupStateForTests();
   assert.equal((await limiter.consumeBudget('cleanup-probe-bucket', 10)).allowed, true);

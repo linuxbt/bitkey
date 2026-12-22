@@ -15,17 +15,176 @@ const RUNTIME_CACHE = \`\${CACHE_VERSION}-runtime\`;
 
 const PRECACHE_URLS = ${JSON.stringify(precacheUrls, null, 2)};
 const CRITICAL_SHELL_URLS = ['/', '/index.html'];
-const STATIC_PATH_RE = /^\\/(?:assets\\/|payment-logos\\/|icon-|logo-|favicon|apple-touch-icon|nodewarden-|manifest\\.webmanifest$)/;
 const NEVER_CACHE_PATH_RE = /^\\/(?:api|identity|setup|config|notifications|icons|\\.well-known|cdn-cgi)(?:\\/|$)/;
+// Only known application routes may write the cached shell. A
+// navigation anywhere else (a chunk, robots.txt, an unknown HTML
+// endpoint, a redirect target) is served from the network but never
+// stored as '/' or '/index.html', so it cannot poison the offline
+// shell. Unknown extensionless routes still fall back to the cached
+// shell offline (the app renders its own not-found view) without
+// being allowed to replace it.
+const SHELL_PATHS = new Set([
+  '/', '/index.html', '/login', '/register', '/lock', '/recover-2fa',
+  '/vault', '/vault/totp', '/security/password-health', '/generator',
+  '/sends', '/admin', '/logs', '/security/devices',
+  '/settings/security/device-management', '/backup', '/settings',
+  '/settings/account', '/settings/domain-rules', '/help',
+  '/backup/import-export', '/tools/import', '/tools/import-export',
+  '/tools/import-data', '/import', '/import-export',
+]);
+const CONNECTOR_PATHS = new Set([
+  '/webauthn-connector.html',
+  '/webauthn-fallback-connector.html',
+  '/webauthn-mobile-connector.html',
+]);
+const CONNECTOR_SCRIPT_PATHS = new Set([
+  '/webauthn-connector.js',
+  '/webauthn-fallback-connector.js',
+  '/webauthn-mobile-connector.js',
+]);
+// Static caching is allowlisted by path shape AND extension, and a
+// response is only stored/served from cache when its Content-Type
+// matches that extension. An SPA-fallback HTML page returned for a
+// missing hashed chunk (or any other type confusion) is therefore
+// never cached as JavaScript/CSS and never served cache-first later.
+const STATIC_CONTENT_TYPES = {
+  js: ['text/javascript', 'application/javascript', 'application/x-javascript', 'text/ecmascript', 'application/ecmascript'],
+  css: ['text/css'],
+  svg: ['image/svg+xml'],
+  png: ['image/png'],
+  jpg: ['image/jpeg'],
+  jpeg: ['image/jpeg'],
+  gif: ['image/gif'],
+  webp: ['image/webp'],
+  avif: ['image/avif'],
+  ico: ['image/x-icon', 'image/vnd.microsoft.icon', 'image/ico', 'image/x-ico'],
+  webmanifest: ['application/manifest+json', 'application/json'],
+  json: ['application/json', 'text/json'],
+  woff: ['font/woff', 'application/font-woff'],
+  woff2: ['font/woff2', 'application/font-woff2', 'application/x-font-woff2'],
+  ttf: ['font/ttf', 'application/x-font-ttf'],
+  otf: ['font/otf', 'application/x-font-otf'],
+};
 const OFFLINE_FALLBACK_HTML = '<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Bitkey</title><style>html,body{height:100%;margin:0;background:#eef4ff;color:#0f172a;font-family:ui-sans-serif,system-ui,sans-serif}.boot-screen{min-height:100%;display:grid;place-items:center;padding:24px;box-sizing:border-box}.boot-card{width:min(420px,100%);display:grid;gap:12px;justify-items:center;padding:28px;border:1px solid rgba(148,163,184,.35);border-radius:22px;background:rgba(255,255,255,.86);box-shadow:0 20px 45px rgba(15,23,42,.1)}.boot-logo{width:74px;height:58px;object-fit:contain}.boot-title{font-weight:700}.boot-sub{color:#475569;text-align:center;font-size:14px;line-height:1.5}</style></head><body><div class="boot-screen"><div class="boot-card"><img class="boot-logo" src="/nodewarden-logo.svg" alt=""><div class="boot-title">Bitkey</div><div class="boot-sub">Offline cache is not ready on this device. Open Bitkey once while online, then try offline again.</div></div></div></body></html>';
+
+function pathExtension(pathname) {
+  const segment = pathname.slice(pathname.lastIndexOf('/') + 1);
+  const dot = segment.lastIndexOf('.');
+  return dot > 0 ? segment.slice(dot + 1).toLowerCase() : '';
+}
+
+function isShellPath(pathname) {
+  return SHELL_PATHS.has(pathname)
+    || /^\\/send\\/[^/]+(?:\\/[^/]+)?\\/?$/.test(pathname);
+}
+
+function isStaticPath(pathname) {
+  if (CONNECTOR_SCRIPT_PATHS.has(pathname)) return true;
+  const extension = pathExtension(pathname);
+  if (!STATIC_CONTENT_TYPES[extension]) return false;
+  if (pathname.startsWith('/assets/')) {
+    return pathname.length > '/assets/'.length && !pathname.endsWith('/');
+  }
+  if (pathname.startsWith('/payment-logos/')) return extension === 'svg';
+  if (pathname === '/manifest.webmanifest') return true;
+  return /^\\/(?:icon-|logo-|favicon|apple-touch-icon|nodewarden-)[^/]*$/.test(pathname);
+}
+
+function destinationMatchesStaticPath(request, pathname) {
+  const destination = request.destination || '';
+  if (!destination) return true;
+  const extension = pathExtension(pathname);
+  if (destination === 'script' || destination === 'worker') return extension === 'js';
+  if (destination === 'style') return extension === 'css';
+  if (destination === 'font') return ['woff', 'woff2', 'ttf', 'otf'].includes(extension);
+  if (destination === 'image') return ['svg', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'ico'].includes(extension);
+  if (destination === 'manifest') return extension === 'webmanifest';
+  return false;
+}
+
+function isSameOriginHttpGet(request) {
+  if (request.method !== 'GET') return false;
+  const url = new URL(request.url);
+  return url.origin === self.location.origin;
+}
+
+function isCacheableResponse(response) {
+  return response && response.ok && (response.type === 'basic' || response.type === 'default');
+}
+
+function contentTypeOf(response) {
+  try {
+    return (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+// A redirect must not smuggle a different resource into a cache slot:
+// the final URL has to stay on this origin at the expected path.
+function finalUrlPathIs(response, pathname) {
+  if (!response.url) return true;
+  try {
+    const url = new URL(response.url);
+    return url.origin === self.location.origin && url.pathname === pathname;
+  } catch {
+    return false;
+  }
+}
+
+function isHtmlResponse(response) {
+  return isCacheableResponse(response) && response.status === 200
+    && contentTypeOf(response) === 'text/html';
+}
+
+function isExpectedStaticResponse(pathname, response) {
+  if (!isCacheableResponse(response) || response.status !== 200) return false;
+  const expected = STATIC_CONTENT_TYPES[pathExtension(pathname)];
+  if (!expected || !expected.includes(contentTypeOf(response))) return false;
+  return finalUrlPathIs(response, pathname);
+}
+
+// The shell is HTML at a shell path whose body is the app document
+// (root mount point), not just any text/html the origin or a captive
+// portal happened to return for that navigation.
+async function isShellResponse(response, requestPathname) {
+  if (!isHtmlResponse(response)) return false;
+  if (response.url) {
+    try {
+      const finalUrl = new URL(response.url);
+      if (finalUrl.origin !== self.location.origin) return false;
+      if (finalUrl.pathname !== requestPathname && !isShellPath(finalUrl.pathname)) return false;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const html = await response.clone().text();
+    return /id=["']root["']/.test(html);
+  } catch {
+    return false;
+  }
+}
+
+async function precacheUrl(cache, url) {
+  const response = await fetch(url);
+  const pathname = new URL(url, self.location.origin).pathname;
+  const valid = isShellPath(pathname)
+    ? await isShellResponse(response, pathname)
+    : CONNECTOR_PATHS.has(pathname)
+      ? isHtmlResponse(response) && finalUrlPathIs(response, pathname)
+      : isStaticPath(pathname) && isExpectedStaticResponse(pathname, response);
+  if (!valid) throw new Error('Refusing to precache unexpected response for ' + url);
+  await cache.put(url, response);
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(APP_SHELL_CACHE)
       .then(async (cache) => {
-        await cache.addAll(CRITICAL_SHELL_URLS);
+        await Promise.all(CRITICAL_SHELL_URLS.map((url) => precacheUrl(cache, url)));
         const nonCriticalUrls = PRECACHE_URLS.filter((url) => !CRITICAL_SHELL_URLS.includes(url));
-        await Promise.allSettled(nonCriticalUrls.map((url) => cache.add(url)));
+        await Promise.allSettled(nonCriticalUrls.map((url) => precacheUrl(cache, url)));
       })
       .then(() => self.skipWaiting())
   );
@@ -43,22 +202,25 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-function isSameOriginHttpGet(request) {
-  if (request.method !== 'GET') return false;
-  const url = new URL(request.url);
-  return url.origin === self.location.origin;
-}
-
-function isCacheableResponse(response) {
-  return response && response.ok && (response.type === 'basic' || response.type === 'default');
-}
-
 async function networkFirstNavigation(request) {
+  const pathname = new URL(request.url).pathname;
+  // Offline/error fallback to the shell only makes sense for app
+  // routes (known, or extensionless SPA-style paths); a failed
+  // navigation to a file must surface as itself, not as the shell.
+  const shellFallback = isShellPath(pathname) || pathExtension(pathname) === '';
   let response;
   try {
     response = await fetch(request);
   } catch {
-    // Offline: the cached shell is the only option.
+    if (!shellFallback) {
+      return {
+        response: new Response('This page is unavailable while offline.', {
+          status: 503,
+          headers: { 'Content-Type': 'text/plain; charset=UTF-8' },
+        }),
+        warming: Promise.resolve(),
+      };
+    }
     return { response: await cachedAppShell(request), warming: Promise.resolve() };
   }
   // A manual-redirect navigation surfaces redirects as an opaque response;
@@ -67,7 +229,7 @@ async function networkFirstNavigation(request) {
     return { response, warming: Promise.resolve() };
   }
   let warming = Promise.resolve();
-  if (isCacheableResponse(response)) {
+  if (isShellPath(pathname) && await isShellResponse(response, pathname)) {
     const cache = await caches.open(APP_SHELL_CACHE);
     await cache.put('/', response.clone());
     await cache.put('/index.html', response.clone());
@@ -75,8 +237,11 @@ async function networkFirstNavigation(request) {
   }
   if (response.ok) return { response, warming };
   // Server error (e.g. mid-deploy): prefer the last known-good shell.
-  const cached = await cachedAppShell(request, false);
-  return { response: cached || response, warming };
+  if (shellFallback) {
+    const cached = await cachedAppShell(request, false);
+    if (cached) return { response: cached, warming };
+  }
+  return { response, warming };
 }
 
 async function warmStaticDependencies(response) {
@@ -91,9 +256,13 @@ async function warmStaticDependencies(response) {
           return null;
         }
       })
-      .filter((url) => url && url.origin === self.location.origin && STATIC_PATH_RE.test(url.pathname))
-      .map((url) => url.pathname + url.search);
-    await Promise.allSettled(Array.from(new Set(urls)).map((url) => runtimeCache.add(url)));
+      .filter((url) => url && url.origin === self.location.origin
+        && !url.search && !url.hash && isStaticPath(url.pathname))
+      .map((url) => url.pathname);
+    await Promise.allSettled(Array.from(new Set(urls)).map(async (url) => {
+      const asset = await fetch(url);
+      if (isExpectedStaticResponse(url, asset)) await runtimeCache.put(url, asset);
+    }));
     await trimRuntimeCache(runtimeCache, 120);
   } catch {
     // Dependency warming is best-effort; never slow or break navigation for it.
@@ -103,12 +272,20 @@ async function warmStaticDependencies(response) {
 async function cachedAppShell(request, withOfflineFallback = true) {
   const cache = await caches.open(APP_SHELL_CACHE);
   const url = new URL(request.url);
-  const cached =
-    (await cache.match(request, { ignoreSearch: true }))
-    || (await cache.match(url.pathname, { ignoreSearch: true }))
-    || (await cache.match('/'))
-    || (await cache.match('/index.html'));
-  if (cached || !withOfflineFallback) return cached || null;
+  const candidates = [
+    [request, { ignoreSearch: true }],
+    [url.pathname, { ignoreSearch: true }],
+    ['/', undefined],
+    ['/index.html', undefined],
+  ];
+  for (const [key, options] of candidates) {
+    const cached = await cache.match(key, options);
+    if (!cached) continue;
+    if (isHtmlResponse(cached)) return cached;
+    // A poisoned or type-confused shell entry is evicted, not served.
+    try { await cache.delete(key, options); } catch { /* keep looking */ }
+  }
+  if (!withOfflineFallback) return null;
   return new Response(OFFLINE_FALLBACK_HTML, {
     status: 200,
     headers: { 'Content-Type': 'text/html; charset=UTF-8' },
@@ -116,20 +293,22 @@ async function cachedAppShell(request, withOfflineFallback = true) {
 }
 
 async function connectorNavigation(request) {
+  const pathname = new URL(request.url).pathname;
   const runtimeCache = await caches.open(RUNTIME_CACHE);
   try {
     const response = await fetch(request);
-    if (isCacheableResponse(response)) {
+    if (isHtmlResponse(response) && finalUrlPathIs(response, pathname)) {
       await runtimeCache.put(request, response.clone());
       await trimRuntimeCache(runtimeCache, 120);
     }
     return response;
   } catch {
     const shellCache = await caches.open(APP_SHELL_CACHE);
-    const cached =
-      (await shellCache.match(request, { ignoreSearch: true }))
-      || (await runtimeCache.match(request, { ignoreSearch: true }));
-    return cached || new Response('WebAuthn connector is unavailable while offline.', {
+    for (const cache of [shellCache, runtimeCache]) {
+      const cached = await cache.match(request, { ignoreSearch: true });
+      if (cached && isHtmlResponse(cached)) return cached;
+    }
+    return new Response('WebAuthn connector is unavailable while offline.', {
       status: 503,
       headers: { 'Content-Type': 'text/plain; charset=UTF-8' },
     });
@@ -143,16 +322,23 @@ async function trimRuntimeCache(cache, maxEntries) {
 }
 
 async function cacheFirst(request) {
+  const pathname = new URL(request.url).pathname;
   const shellCache = await caches.open(APP_SHELL_CACHE);
   const cachedShell = await shellCache.match(request);
-  if (cachedShell) return cachedShell;
+  if (cachedShell) {
+    if (isExpectedStaticResponse(pathname, cachedShell)) return cachedShell;
+    try { await shellCache.delete(request); } catch { /* refetch below */ }
+  }
 
   const runtimeCache = await caches.open(RUNTIME_CACHE);
   const cachedRuntime = await runtimeCache.match(request);
-  if (cachedRuntime) return cachedRuntime;
+  if (cachedRuntime) {
+    if (isExpectedStaticResponse(pathname, cachedRuntime)) return cachedRuntime;
+    try { await runtimeCache.delete(request); } catch { /* refetch below */ }
+  }
 
   const response = await fetch(request);
-  if (isCacheableResponse(response)) {
+  if (isExpectedStaticResponse(pathname, response)) {
     void runtimeCache.put(request, response.clone()).then(() => trimRuntimeCache(runtimeCache, 120));
   }
   return response;
@@ -167,7 +353,9 @@ self.addEventListener('fetch', (event) => {
 
   // Connector navigations are protocol pages, not application routes. They must
   // never be replaced with the SPA shell, even when the device is offline.
-  if (url.pathname.endsWith('-connector.html')) {
+  // Only the three known connector documents get this treatment; any
+  // other *-connector.html path is an ordinary navigation.
+  if (CONNECTOR_PATHS.has(url.pathname)) {
     event.respondWith(connectorNavigation(request));
     return;
   }
@@ -183,7 +371,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (STATIC_PATH_RE.test(url.pathname) || request.destination === 'script' || request.destination === 'style' || request.destination === 'font' || request.destination === 'image' || request.destination === 'worker') {
+  if (isStaticPath(url.pathname) && destinationMatchesStaticPath(request, url.pathname)) {
     event.respondWith(cacheFirst(request));
   }
 });

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Clipboard, KeyRound, QrCode, RefreshCw, ShieldCheck, ShieldOff, Trash2 } from 'lucide-preact';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import qrcode from 'qrcode-generator';
@@ -8,6 +8,7 @@ import KdfSettings from '@/components/KdfSettings';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import SecretInput from '@/components/SecretInput';
 import { isOfflineUnlockEnabled, setOfflineUnlockEnabled } from '@/lib/offline-auth';
+import { getLockGeneration, isLockGenerationCurrent } from '@/lib/lock-generation';
 
 interface SettingsPageProps {
   profile: Profile;
@@ -171,6 +172,13 @@ export default function SettingsPage(props: SettingsPageProps) {
   const [masterPasswordPromptSubmitting, setMasterPasswordPromptSubmitting] = useState(false);
   const [stepUpCode, setStepUpCode] = useState('');
   const [pendingLockTimeout, setPendingLockTimeout] = useState<0 | 1 | 5 | 15 | 30 | null>(null);
+  // Lock generation captured when the sensitive prompt opened. If the
+  // vault locks (manual, cross-tab, timeout, forced logout) while the
+  // prompt or its async action is in flight, the generation moves and
+  // the completion must not land: no recovery/API key dialog, no
+  // master password parked in dialog state, and above all no relaxed
+  // auto-lock persisted after the lock it was supposed to precede.
+  const masterPasswordPromptGenerationRef = useRef<number | null>(null);
   const [selectedLocale, setSelectedLocale] = useState<Locale>(() => getLocale());
   const [activeSection, setActiveSection] = useState<SettingsSection>('appearance');
 
@@ -211,11 +219,14 @@ export default function SettingsPage(props: SettingsPageProps) {
     return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
   }, [props.profile.email, secret]);
 
-  async function refreshAccountPasskeys(): Promise<void> {
+  async function refreshAccountPasskeys(generation?: number): Promise<void> {
     setAccountPasskeysLoading(true);
     try {
-      setAccountPasskeys(await props.onListAccountPasskeys());
+      const credentials = await props.onListAccountPasskeys();
+      if (generation !== undefined && !isLockGenerationCurrent(generation)) return;
+      setAccountPasskeys(credentials);
     } catch (error) {
+      if (generation !== undefined && !isLockGenerationCurrent(generation)) return;
       props.onNotify?.('error', error instanceof Error ? error.message : t('txt_account_passkeys_load_failed'));
     } finally {
       setAccountPasskeysLoading(false);
@@ -223,6 +234,7 @@ export default function SettingsPage(props: SettingsPageProps) {
   }
 
   function openMasterPasswordPrompt(action: MasterPasswordPromptAction, credentialId?: string): void {
+    masterPasswordPromptGenerationRef.current = getLockGeneration();
     setMasterPasswordPrompt(action);
     setAccountPasskeyPromptId(credentialId || null);
     setMasterPasswordPromptValue('');
@@ -231,6 +243,8 @@ export default function SettingsPage(props: SettingsPageProps) {
 
   function closeMasterPasswordPrompt(): void {
     if (masterPasswordPromptSubmitting) return;
+    masterPasswordPromptGenerationRef.current = null;
+    setPendingLockTimeout(null);
     setMasterPasswordPrompt(null);
     setAccountPasskeyPromptId(null);
     setMasterPasswordPromptValue('');
@@ -240,18 +254,41 @@ export default function SettingsPage(props: SettingsPageProps) {
   async function submitMasterPasswordPrompt(): Promise<void> {
     if (!masterPasswordPrompt || masterPasswordPromptSubmitting) return;
     const masterPassword = masterPasswordPromptValue;
+    // Generation captured at prompt open (falling back to now for a
+    // prompt state that predates the ref): a lock at any point after
+    // the prompt opened invalidates this submission, including a
+    // lock+unlock cycle before the user pressed continue.
+    const generation = masterPasswordPromptGenerationRef.current ?? getLockGeneration();
+    const stillUnlocked = () => isLockGenerationCurrent(generation);
+    if (!stillUnlocked()) {
+      masterPasswordPromptGenerationRef.current = null;
+      setPendingLockTimeout(null);
+      setMasterPasswordPrompt(null);
+      setAccountPasskeyPromptId(null);
+      setMasterPasswordPromptValue('');
+      setStepUpCode('');
+      return;
+    }
     setMasterPasswordPromptSubmitting(true);
     try {
+      // Every branch re-checks the generation after its await and
+      // before landing any state or persisted setting. The server
+      // action itself may already have run; what must not happen is
+      // its result (secrets, parked master password, relaxed
+      // auto-lock) taking effect in a vault that has since locked.
       if (masterPasswordPrompt === 'enableTotp') {
         await props.onEnableTotp(secret, token, masterPassword, stepUpCode);
+        if (!stillUnlocked()) return;
         setTotpLocked(true);
       } else if (masterPasswordPrompt === 'recovery') {
         const code = await props.onGetRecoveryCode(masterPassword, stepUpCode);
+        if (!stillUnlocked()) return;
         setRecoveryCode(code);
         setRecoveryCodeDialogOpen(true);
         props.onNotify?.('success', t('txt_recovery_code_loaded'));
       } else if (masterPasswordPrompt === 'apiKey') {
         const key = await props.onGetApiKey(masterPassword, stepUpCode);
+        if (!stillUnlocked()) return;
         if (key === null) {
           setApiKey('');
           props.onNotify?.('warning', t('txt_api_key_shown_once'));
@@ -261,57 +298,95 @@ export default function SettingsPage(props: SettingsPageProps) {
         }
       } else if (masterPasswordPrompt === 'rotateApiKey') {
         const key = await props.onRotateApiKey(masterPassword, stepUpCode);
+        if (!stillUnlocked()) return;
         setApiKey(key);
         setApiKeyDialogOpen(true);
         props.onNotify?.('success', t('txt_api_key_rotated'));
       } else if (masterPasswordPrompt === 'manageTotp') {
         await props.onVerifyMasterPassword(props.profile.email, masterPassword);
+        if (!stillUnlocked()) return;
         setTotpManagePassword(masterPassword);
         setTotpManageDialogOpen(true);
       } else if (masterPasswordPrompt === 'manageYubiKey') {
         const settings = await props.onGetYubiKeySettings(masterPassword, stepUpCode);
+        if (!stillUnlocked()) return;
         setYubiKeyMasterPassword(masterPassword);
         applyYubiKeySettings(settings);
         setYubiKeyConfigOpen(false);
         setYubiKeyDialogOpen(true);
       } else if (masterPasswordPrompt === 'managePasskey2fa') {
         const settings = await props.onGetTwoFactorPasskeySettings(masterPassword);
+        if (!stillUnlocked()) return;
         setTwoFactorPasskeyMasterPassword(masterPassword);
         applyTwoFactorPasskeySettings(settings);
         setTwoFactorPasskeyName(t('txt_passkey'));
         setTwoFactorPasskeyDialogOpen(true);
       } else if (masterPasswordPrompt === 'createPasskey') {
         await props.onVerifyMasterPassword(props.profile.email, masterPassword);
+        if (!stillUnlocked()) return;
         setCreatePasskeyMasterPassword(masterPassword);
         setCreatePasskeyDialogOpen(true);
       } else if (masterPasswordPrompt === 'enablePasskeyDirectUnlock') {
         if (!accountPasskeyPromptId) throw new Error(t('txt_account_passkey_not_found'));
         await props.onEnableAccountPasskeyDirectUnlock(accountPasskeyPromptId, masterPassword);
-        await refreshAccountPasskeys();
+        if (!stillUnlocked()) return;
+        await refreshAccountPasskeys(generation);
       } else if (masterPasswordPrompt === 'relaxLockTimeout') {
         // Relaxing auto-lock (longer timeout, above all "never") is a
         // security downgrade a stolen unlocked session must not make
         // alone (deep360 #22): master-password proof first, exactly
         // like removing an item's reprompt. Tightening stays free.
+        // The proof completing after a lock must not persist the
+        // relaxation into the locked (or re-unlocked) session.
         await props.onVerifyMasterPassword(props.profile.email, masterPassword);
+        if (!stillUnlocked()) return;
         if (pendingLockTimeout !== null) props.onLockTimeoutChange(pendingLockTimeout);
         setPendingLockTimeout(null);
       } else if (masterPasswordPrompt === 'relaxSessionTimeoutAction') {
         await props.onVerifyMasterPassword(props.profile.email, masterPassword);
+        if (!stillUnlocked()) return;
         props.onSessionTimeoutActionChange('lock');
       } else if (masterPasswordPrompt === 'deletePasskey') {
         if (!accountPasskeyPromptId) throw new Error(t('txt_account_passkey_not_found'));
         await props.onDeleteAccountPasskey(accountPasskeyPromptId, masterPassword, stepUpCode);
-        await refreshAccountPasskeys();
+        if (!stillUnlocked()) return;
+        await refreshAccountPasskeys(generation);
       }
+      if (!stillUnlocked()) return;
+      masterPasswordPromptGenerationRef.current = null;
       setMasterPasswordPrompt(null);
       setAccountPasskeyPromptId(null);
       setMasterPasswordPromptValue('');
       setStepUpCode('');
     } catch (error) {
-      props.onNotify?.('error', error instanceof Error ? error.message : t('txt_master_password_is_required_2'));
+      if (stillUnlocked()) {
+        props.onNotify?.('error', error instanceof Error ? error.message : t('txt_master_password_is_required_2'));
+      }
     } finally {
       setMasterPasswordPromptSubmitting(false);
+      if (!stillUnlocked()) {
+        // Locked mid-flight: drop the prompt and every secret it was
+        // carrying so nothing resurfaces on the lock screen or after
+        // a later unlock.
+        masterPasswordPromptGenerationRef.current = null;
+        setPendingLockTimeout(null);
+        setMasterPasswordPrompt(null);
+        setAccountPasskeyPromptId(null);
+        setMasterPasswordPromptValue('');
+        setStepUpCode('');
+        setRecoveryCode('');
+        setRecoveryCodeDialogOpen(false);
+        setApiKey('');
+        setApiKeyDialogOpen(false);
+        setTotpManagePassword('');
+        setTotpManageDialogOpen(false);
+        setYubiKeyMasterPassword('');
+        setYubiKeyDialogOpen(false);
+        setTwoFactorPasskeyMasterPassword('');
+        setTwoFactorPasskeyDialogOpen(false);
+        setCreatePasskeyMasterPassword('');
+        setCreatePasskeyDialogOpen(false);
+      }
     }
   }
 

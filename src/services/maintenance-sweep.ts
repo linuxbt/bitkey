@@ -7,11 +7,30 @@ import { StorageService } from './storage';
 
 // Deterministic lifecycle caps for session-class tables, run from cron
 // (every 5 minutes) instead of relying on probabilistic write-time
-// cleanup. Cap deletes are bounded per statement (the admin-configured
-// audit retention delete keeps its existing unbounded-by-date shape);
-// a backlog drains over successive ticks at a known rate. The sweep re-checks the restore
-// quiesce before each statement group so a restore starting mid-sweep
-// stops further deletes instead of trimming the restored instance.
+// cleanup. The sweep re-checks the restore quiesce before each
+// statement group so a restore starting mid-sweep stops further
+// deletes instead of trimming the restored instance.
+//
+// Read-quota discipline (deep480): the per-group cap deletes are
+// ROW_NUMBER() window scans over their whole table. Running them
+// every 5-minute tick re-read e.g. a 50k-row audit_logs 288x/day
+// (~14.4M D1 rows read/day) and a 100k-row used_refresh_tokens
+// 288x/day, burning the free-tier read quota on tables that barely
+// change between ticks. So the sweep is tiered:
+// - Every tick: expired-row deletes only. These are index-range
+//   deletes (indexes ensured below) that read only rows being
+//   deleted, plus the rate-limit cleanup (indexed/counter-driven).
+// - Hourly slot (first tick of the hour): caps whose excess rows stay
+//   *valid* while they linger — refresh-token families, trusted 2FA
+//   tokens, WebAuthn challenges — plus configured audit retention and
+//   rate-limit counter reconciliation (COUNT(*) scans).
+// - Daily slot (first tick of the UTC day): caps whose excess is
+//   inert storage — used-refresh replay digests beyond 1000/family
+//   and the audit-log per-actor ceiling. Their tables are the largest
+//   window scans, so they get the longest interval.
+// Cap deletes loop in bounded batches (maxBatchesPerCap x
+// maxDeletesPerStatement per run) so a backlog drains at a known
+// rate instead of one statement per interval.
 //
 // Caps are per-user (single-user instance, but a compromised or buggy
 // client must not grow these tables without bound):
@@ -36,11 +55,71 @@ export const MAINTENANCE_CAPS = {
   auditLogsPerActor: 50_000,
   webauthnChallengesPerScopeUser: 20,
   maxDeletesPerStatement: 5000,
+  maxBatchesPerCap: 4,
+  heavyIntervalMs: 60 * 60 * 1000,
+  dailyIntervalMs: 24 * 60 * 60 * 1000,
+  tickMs: 5 * 60 * 1000,
 } as const;
 
 export interface MaintenanceSweepResult {
   skipped: boolean;
   deleted: Record<string, number>;
+  heavyCapsRun: boolean;
+  dailyCapsRun: boolean;
+}
+
+export interface MaintenanceSweepOptions {
+  // Run the hourly+daily cap tiers regardless of the clock slot
+  // (tests, manual/operator-triggered sweeps).
+  forceHeavyCaps?: boolean;
+}
+
+// Indexes matching the sweep's predicates/window orderings, ensured
+// once per database handle. Without them the expired deletes and
+// window partitions sort/scan whole tables; with them expired deletes
+// are index-range and window scans at least avoid a sort. Index
+// creation is a one-time cost per database.
+const MAINTENANCE_INDEXES = [
+  'CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires ON refresh_tokens(expires_at)',
+  'CREATE INDEX IF NOT EXISTS idx_refresh_tokens_absolute_expires ON refresh_tokens(absolute_expires_at)',
+  'CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user_recent ' +
+    'ON refresh_tokens(user_id, (COALESCE(last_used_at, created_at, 0)) DESC, token DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_used_refresh_tokens_family_recent ' +
+    'ON used_refresh_tokens(family_id, used_at DESC, token DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_trusted_tokens_expires ' +
+    'ON trusted_two_factor_device_tokens(expires_at)',
+  'CREATE INDEX IF NOT EXISTS idx_trusted_tokens_user_device_recent ' +
+    'ON trusted_two_factor_device_tokens(user_id, device_identifier, expires_at DESC, token DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_trusted_tokens_user_recent ' +
+    'ON trusted_two_factor_device_tokens(user_id, expires_at DESC, token DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_scope_recent ' +
+    "ON webauthn_challenges(scope, (COALESCE(user_id, '')), created_at DESC, challenge_hash DESC)",
+  'CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_created ' +
+    'ON webauthn_challenges(created_at DESC, challenge_hash DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_recent ' +
+    "ON audit_logs((COALESCE(actor_user_id, '')), created_at DESC, id DESC)",
+] as const;
+
+const maintenanceIndexesReadyFor = new WeakSet<D1Database>();
+const maintenanceIndexesEnsuring = new WeakMap<D1Database, Promise<void>>();
+
+async function ensureMaintenanceIndexes(db: D1Database): Promise<void> {
+  if (maintenanceIndexesReadyFor.has(db)) return;
+  const inFlight = maintenanceIndexesEnsuring.get(db);
+  if (inFlight) return inFlight;
+  const ensuring = (async () => {
+    for (const sql of MAINTENANCE_INDEXES) {
+      await db.prepare(sql).run();
+    }
+    maintenanceIndexesReadyFor.add(db);
+  })();
+  maintenanceIndexesEnsuring.set(db, ensuring);
+  try {
+    await ensuring;
+  } catch (error) {
+    maintenanceIndexesEnsuring.delete(db);
+    throw error;
+  }
 }
 
 async function runBoundedDelete(
@@ -49,102 +128,147 @@ async function runBoundedDelete(
   binds: unknown[],
   deleted: Record<string, number>,
   label: string
-): Promise<void> {
+): Promise<number> {
   const result = await db.prepare(sql).bind(...binds).run();
-  deleted[label] = (deleted[label] || 0) + Number(result.meta.changes || 0);
+  const changes = Number(result.meta.changes || 0);
+  deleted[label] = (deleted[label] || 0) + changes;
+  return changes;
+}
+
+// Loop a bounded delete until a partial batch signals the backlog is
+// drained (or the per-run batch budget is spent). The SQL's final
+// bind must be the per-statement LIMIT.
+async function runBoundedDeleteBatches(
+  db: D1Database,
+  sql: string,
+  binds: unknown[],
+  deleted: Record<string, number>,
+  label: string,
+  maxBatches: number = MAINTENANCE_CAPS.maxBatchesPerCap
+): Promise<void> {
+  for (let batch = 0; batch < maxBatches; batch += 1) {
+    const changes = await runBoundedDelete(db, sql, binds, deleted, label);
+    if (changes < MAINTENANCE_CAPS.maxDeletesPerStatement) break;
+  }
 }
 
 export async function runMaintenanceSweep(
   env: Env,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  options: MaintenanceSweepOptions = {}
 ): Promise<MaintenanceSweepResult> {
   const db = env.DB;
   const deleted: Record<string, number> = {};
   const maxDeletes = MAINTENANCE_CAPS.maxDeletesPerStatement;
+  // Cron fires every 5 minutes on the clock, so the first tick of an
+  // hour/day is the slot where the expensive tiers run. A skipped
+  // slot (quiesce, deploy) simply defers caps to the next slot;
+  // expired-row deletes still run every tick.
+  const heavyCapsRun = !!options.forceHeavyCaps ||
+    nowMs % MAINTENANCE_CAPS.heavyIntervalMs < MAINTENANCE_CAPS.tickMs;
+  const dailyCapsRun = !!options.forceHeavyCaps ||
+    nowMs % MAINTENANCE_CAPS.dailyIntervalMs < MAINTENANCE_CAPS.tickMs;
   const quiesced = async (): Promise<boolean> => isRestoreQuiesceActive(db);
-  if (await quiesced()) return { skipped: true, deleted };
+  if (await quiesced()) return { skipped: true, deleted, heavyCapsRun, dailyCapsRun };
+
+  await ensureMaintenanceIndexes(db);
 
   // --- Refresh tokens -------------------------------------------------
-  await runBoundedDelete(db,
+  await runBoundedDeleteBatches(db,
     'DELETE FROM refresh_tokens WHERE token IN (' +
     'SELECT token FROM refresh_tokens WHERE expires_at < ? OR absolute_expires_at < ? LIMIT ?)',
     [nowMs, nowMs, maxDeletes], deleted, 'refreshTokensExpired');
-  await runBoundedDelete(db,
-    'DELETE FROM refresh_tokens WHERE token IN (' +
-    'SELECT token FROM (SELECT token, ROW_NUMBER() OVER (' +
-    'PARTITION BY user_id ORDER BY COALESCE(last_used_at, created_at, 0) DESC, token DESC) AS rn ' +
-    'FROM refresh_tokens) WHERE rn > ? LIMIT ?)',
-    [MAINTENANCE_CAPS.refreshTokensPerUser, maxDeletes], deleted, 'refreshTokensPerUserCap');
-  if (await quiesced()) return { skipped: true, deleted };
+  if (heavyCapsRun) {
+    await runBoundedDeleteBatches(db,
+      'DELETE FROM refresh_tokens WHERE token IN (' +
+      'SELECT token FROM (SELECT token, ROW_NUMBER() OVER (' +
+      'PARTITION BY user_id ORDER BY COALESCE(last_used_at, created_at, 0) DESC, token DESC) AS rn ' +
+      'FROM refresh_tokens) WHERE rn > ? LIMIT ?)',
+      [MAINTENANCE_CAPS.refreshTokensPerUser, maxDeletes], deleted, 'refreshTokensPerUserCap');
+  }
+  if (await quiesced()) return { skipped: true, deleted, heavyCapsRun, dailyCapsRun };
 
-  // --- Used refresh tokens (replay detection) -------------------------
+  // --- Used refresh tokens (replay detection, daily tier) -------------
   // Orphans first: families deleted without FK cascade (D1 does not
   // guarantee enforcement on every connection) must not linger.
-  await runBoundedDelete(db,
-    'DELETE FROM used_refresh_tokens WHERE token IN (' +
-    'SELECT token FROM used_refresh_tokens WHERE family_id NOT IN (' +
-    'SELECT family_id FROM refresh_tokens WHERE family_id IS NOT NULL) LIMIT ?)',
-    [maxDeletes], deleted, 'usedRefreshTokensOrphaned');
-  await runBoundedDelete(db,
-    'DELETE FROM used_refresh_tokens WHERE token IN (' +
-    'SELECT token FROM (SELECT token, ROW_NUMBER() OVER (' +
-    'PARTITION BY family_id ORDER BY used_at DESC, token DESC) AS rn ' +
-    'FROM used_refresh_tokens) WHERE rn > ? LIMIT ?)',
-    [MAINTENANCE_CAPS.usedRefreshTokensPerFamily, maxDeletes], deleted, 'usedRefreshTokensPerFamilyCap');
-  if (await quiesced()) return { skipped: true, deleted };
+  if (dailyCapsRun) {
+    await runBoundedDeleteBatches(db,
+      'DELETE FROM used_refresh_tokens WHERE token IN (' +
+      'SELECT token FROM used_refresh_tokens WHERE NOT EXISTS (' +
+      'SELECT 1 FROM refresh_tokens WHERE refresh_tokens.family_id = used_refresh_tokens.family_id) LIMIT ?)',
+      [maxDeletes], deleted, 'usedRefreshTokensOrphaned');
+    await runBoundedDeleteBatches(db,
+      'DELETE FROM used_refresh_tokens WHERE token IN (' +
+      'SELECT token FROM (SELECT token, ROW_NUMBER() OVER (' +
+      'PARTITION BY family_id ORDER BY used_at DESC, token DESC) AS rn ' +
+      'FROM used_refresh_tokens) WHERE rn > ? LIMIT ?)',
+      [MAINTENANCE_CAPS.usedRefreshTokensPerFamily, maxDeletes], deleted, 'usedRefreshTokensPerFamilyCap');
+    if (await quiesced()) return { skipped: true, deleted, heavyCapsRun, dailyCapsRun };
+  }
 
   // --- Trusted 2FA device tokens --------------------------------------
-  await runBoundedDelete(db,
+  await runBoundedDeleteBatches(db,
     'DELETE FROM trusted_two_factor_device_tokens WHERE token IN (' +
     'SELECT token FROM trusted_two_factor_device_tokens WHERE expires_at <= ? LIMIT ?)',
     [nowMs, maxDeletes], deleted, 'trustedTokensExpired');
-  await runBoundedDelete(db,
-    'DELETE FROM trusted_two_factor_device_tokens WHERE token IN (' +
-    'SELECT token FROM (SELECT token, ROW_NUMBER() OVER (' +
-    'PARTITION BY user_id, device_identifier ORDER BY expires_at DESC, token DESC) AS rn ' +
-    'FROM trusted_two_factor_device_tokens) WHERE rn > ? LIMIT ?)',
-    [MAINTENANCE_CAPS.trustedTokensPerDevice, maxDeletes], deleted, 'trustedTokensPerDeviceCap');
-  await runBoundedDelete(db,
-    'DELETE FROM trusted_two_factor_device_tokens WHERE token IN (' +
-    'SELECT token FROM (SELECT token, ROW_NUMBER() OVER (' +
-    'PARTITION BY user_id ORDER BY expires_at DESC, token DESC) AS rn ' +
-    'FROM trusted_two_factor_device_tokens) WHERE rn > ? LIMIT ?)',
-    [MAINTENANCE_CAPS.trustedTokensPerUser, maxDeletes], deleted, 'trustedTokensPerUserCap');
-  if (await quiesced()) return { skipped: true, deleted };
+  if (heavyCapsRun) {
+    await runBoundedDeleteBatches(db,
+      'DELETE FROM trusted_two_factor_device_tokens WHERE token IN (' +
+      'SELECT token FROM (SELECT token, ROW_NUMBER() OVER (' +
+      'PARTITION BY user_id, device_identifier ORDER BY expires_at DESC, token DESC) AS rn ' +
+      'FROM trusted_two_factor_device_tokens) WHERE rn > ? LIMIT ?)',
+      [MAINTENANCE_CAPS.trustedTokensPerDevice, maxDeletes], deleted, 'trustedTokensPerDeviceCap');
+    await runBoundedDeleteBatches(db,
+      'DELETE FROM trusted_two_factor_device_tokens WHERE token IN (' +
+      'SELECT token FROM (SELECT token, ROW_NUMBER() OVER (' +
+      'PARTITION BY user_id ORDER BY expires_at DESC, token DESC) AS rn ' +
+      'FROM trusted_two_factor_device_tokens) WHERE rn > ? LIMIT ?)',
+      [MAINTENANCE_CAPS.trustedTokensPerUser, maxDeletes], deleted, 'trustedTokensPerUserCap');
+  }
+  if (await quiesced()) return { skipped: true, deleted, heavyCapsRun, dailyCapsRun };
 
   // --- WebAuthn challenges --------------------------------------------
-  await runBoundedDelete(db,
+  await runBoundedDeleteBatches(db,
     'DELETE FROM webauthn_challenges WHERE challenge_hash IN (' +
     'SELECT challenge_hash FROM webauthn_challenges WHERE expires_at < ? OR used_at IS NOT NULL LIMIT ?)',
     [nowMs, maxDeletes], deleted, 'webauthnChallengesExpired');
-  await runBoundedDelete(db,
-    'DELETE FROM webauthn_challenges WHERE challenge_hash IN (' +
-    'SELECT challenge_hash FROM (SELECT challenge_hash, ROW_NUMBER() OVER (' +
-    "PARTITION BY scope, COALESCE(user_id, '') ORDER BY created_at DESC, challenge_hash DESC) AS rn " +
-    'FROM webauthn_challenges) WHERE rn > ? LIMIT ?)',
-    [MAINTENANCE_CAPS.webauthnChallengesPerScopeUser, maxDeletes], deleted, 'webauthnChallengesPerScopeCap');
-  await runBoundedDelete(db,
-    'DELETE FROM webauthn_challenges WHERE challenge_hash IN (' +
-    'SELECT challenge_hash FROM webauthn_challenges ' +
-    'ORDER BY created_at DESC, challenge_hash DESC LIMIT ? OFFSET ?)',
-    [maxDeletes, LIMITS.storage.maxUnauthenticatedTempRows], deleted, 'webauthnChallengesGlobalCap');
-  if (await quiesced()) return { skipped: true, deleted };
+  if (heavyCapsRun) {
+    await runBoundedDeleteBatches(db,
+      'DELETE FROM webauthn_challenges WHERE challenge_hash IN (' +
+      'SELECT challenge_hash FROM (SELECT challenge_hash, ROW_NUMBER() OVER (' +
+      "PARTITION BY scope, COALESCE(user_id, '') ORDER BY created_at DESC, challenge_hash DESC) AS rn " +
+      'FROM webauthn_challenges) WHERE rn > ? LIMIT ?)',
+      [MAINTENANCE_CAPS.webauthnChallengesPerScopeUser, maxDeletes], deleted, 'webauthnChallengesPerScopeCap');
+    await runBoundedDeleteBatches(db,
+      'DELETE FROM webauthn_challenges WHERE challenge_hash IN (' +
+      'SELECT challenge_hash FROM webauthn_challenges ' +
+      'ORDER BY created_at DESC, challenge_hash DESC LIMIT ? OFFSET ?)',
+      [maxDeletes, LIMITS.storage.maxUnauthenticatedTempRows], deleted, 'webauthnChallengesGlobalCap');
+  }
+  if (await quiesced()) return { skipped: true, deleted, heavyCapsRun, dailyCapsRun };
 
   // --- Audit logs -------------------------------------------------------
-  // Configured retention first (deterministic here; write-time pruning
-  // is probabilistic), then the hard per-actor ceiling.
-  const storage = new StorageService(db, env.ACCOUNT_ENCRYPTION_KEY);
-  await applyAuditLogRetention(storage);
-  await runBoundedDelete(db,
-    'DELETE FROM audit_logs WHERE id IN (' +
-    'SELECT id FROM (SELECT id, ROW_NUMBER() OVER (' +
-    "PARTITION BY COALESCE(actor_user_id, '') ORDER BY created_at DESC, id DESC) AS rn " +
-    'FROM audit_logs) WHERE rn > ? LIMIT ?)',
-    [MAINTENANCE_CAPS.auditLogsPerActor, maxDeletes], deleted, 'auditLogsPerActorCap');
-  if (await quiesced()) return { skipped: true, deleted };
+  // Configured retention (hourly tier; its max-entries prune is an
+  // OFFSET scan) and the hard per-actor ceiling (daily tier — the
+  // largest window scan in the sweep).
+  if (heavyCapsRun) {
+    const storage = new StorageService(db, env.ACCOUNT_ENCRYPTION_KEY);
+    await applyAuditLogRetention(storage);
+  }
+  if (dailyCapsRun) {
+    await runBoundedDeleteBatches(db,
+      'DELETE FROM audit_logs WHERE id IN (' +
+      'SELECT id FROM (SELECT id, ROW_NUMBER() OVER (' +
+      "PARTITION BY COALESCE(actor_user_id, '') ORDER BY created_at DESC, id DESC) AS rn " +
+      'FROM audit_logs) WHERE rn > ? LIMIT ?)',
+      [MAINTENANCE_CAPS.auditLogsPerActor, maxDeletes], deleted, 'auditLogsPerActorCap');
+  }
+  if (await quiesced()) return { skipped: true, deleted, heavyCapsRun, dailyCapsRun };
 
   // --- Rate-limit tables ------------------------------------------------
-  await cleanupRateLimitTables(db, nowMs);
+  // Every tick (indexed expired deletes + counter-driven trim);
+  // counter reconciliation COUNT(*) scans only on the hourly slot.
+  await cleanupRateLimitTables(db, nowMs, { reconcile: heavyCapsRun });
 
-  return { skipped: false, deleted };
+  return { skipped: false, deleted, heavyCapsRun, dailyCapsRun };
 }

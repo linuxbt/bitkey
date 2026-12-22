@@ -92,7 +92,9 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
   );
   const v1Iv = crypto.getRandomValues(new Uint8Array(12));
   const v1Ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: v1Iv }, v1Key, signerKey.privateKey);
-  sqlite.prepare('UPDATE backup_signer_key SET private_key = ?').run(
+  // Legacy pre-MAC row (deep480 #1): mac='' so the sealed-private-key
+  // proof upgrades it instead of the MAC check rejecting the rewrite.
+  sqlite.prepare("UPDATE backup_signer_key SET private_key = ?, mac = ''").run(
     'aesgcm:v1:' + bytesToBase64Url(v1Iv) + '.' + bytesToBase64Url(new Uint8Array(v1Ciphertext)),
   );
   assert.deepEqual((await ensureBackupSignerKey(env)).privateKey, signerKey.privateKey);
@@ -149,7 +151,15 @@ test('storage encrypts TOTP and recovery fields, retaining stale-write protectio
   }
   plainFiles['db.json'] = dbPlain;
   const replacementKey = Buffer.alloc(32, 61).toString('base64');
-  await importBackupArchiveBytes(zipSync(plainFiles), { ...env, ACCOUNT_ENCRYPTION_KEY: replacementKey }, user.id, true);
+  // Trust-anchor MACs are keyed by ACCOUNT_ENCRYPTION_KEY (deep480
+  // #1): after rotating it, the stored signer row no longer
+  // authenticates, so the admin pins the signer public key out of
+  // band before restoring (same flow as a fresh instance).
+  const replacementEnv = { ...env, ACCOUNT_ENCRYPTION_KEY: replacementKey };
+  const { addTrustedBackupSignerKey } = await import('../src/services/backup-v4');
+  const signerRowForPin = sqlite.prepare('SELECT key_id, public_key FROM backup_signer_key').get() as { key_id: string; public_key: string };
+  await addTrustedBackupSignerKey(replacementEnv, signerRowForPin.key_id, signerRowForPin.public_key);
+  await importBackupArchiveBytes(zipSync(plainFiles), replacementEnv, user.id, true);
   const restored = (await new StorageService(db, replacementKey).getUserById(user.id))!;
   assert.equal(restored.totpSecret, 'new-TOTP');
   assert.equal(restored.totpRecoveryCode, 'recovery-code');
