@@ -620,6 +620,10 @@ Check the bucket name, account and whether the bucket exists. If you intended to
 
 Use `npm run deploy` or `npm run deploy:kv` so the lookup script runs. Check the existing namespace name/account and pin its ID using section 9 if needed.
 
+### No KV namespace was created
+
+A fresh deployment should end up with three things: the Worker, D1 database `bitkey-db`, and KV namespace `bitkey` bound as `ATTACHMENTS_KV`. If only the Worker and D1 exist, the KV creation step did not run or lacked permission. First check Workers Builds settings: Build command `npm run build:ci`, Deploy command `npm run deploy` (not `npx wrangler deploy` — that skips `scripts/ensure-kv.cjs`, which creates/binds the namespace). The build log should contain `[ensure-kv] created namespace` or `reusing existing namespace`; if it contains `[ensure-kv] FAILED`, the Workers Builds API token needs Workers KV Storage Edit permission. To create it manually: Cloudflare dashboard → Storage & databases → KV → Create a namespace named `bitkey` (or your Worker name) → open the Worker → Settings → Bindings → add a KV namespace binding named `ATTACHMENTS_KV` pointing at that namespace → redeploy. Afterwards pin the namespace ID per section 9.
+
 ### The build rejects the Node.js version
 
 Use the requirements in the repository's `package.json` as the source of truth. For 2.1, the Node 24 range begins at `24.22.1`. Use a compatible build image or its `NODE_VERSION` setting. Do not remove `engines` merely to silence the error.

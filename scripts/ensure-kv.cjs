@@ -47,8 +47,31 @@ const BINDING = 'ATTACHMENTS_KV';
 const R2_BINDING = 'ATTACHMENTS';
 const WRANGLER_CLI = path.resolve(__dirname, '../node_modules/wrangler/bin/wrangler.js');
 
-const wrangler = (args) =>
-  execFileSync(process.execPath, [WRANGLER_CLI, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
+const MANUAL_STEPS =
+  '[ensure-kv] Create it manually instead: Cloudflare dashboard -> Storage & databases -> KV -> ' +
+  'Create a namespace named after the Worker (default "bitkey"), then Worker -> Settings -> Bindings -> ' +
+  'add KV namespace binding ATTACHMENTS_KV pointing at it, and redeploy with deploy command `npm run deploy`. ' +
+  'See the deployment guide, "No KV namespace was created".';
+
+const wrangler = (args) => {
+  try {
+    return execFileSync(process.execPath, [WRANGLER_CLI, ...args], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+  } catch (error) {
+    // Workers Builds tokens may lack Workers KV Storage Edit permission,
+    // or the deploy command may not be `npm run deploy` at all. Never
+    // swallow this: deploying without ATTACHMENTS_KV silently breaks
+    // attachments, so fail the build with the manual fallback spelled out.
+    throw new Error(
+      `[ensure-kv] FAILED: wrangler ${args.join(' ')} exited with ${error.status ?? 'an error'}. ` +
+        'The ATTACHMENTS_KV namespace was NOT created/bound; deploy stopped instead of ' +
+        'shipping a Worker without attachment storage. Check the Workers Builds API token ' +
+        'has Workers KV Storage Edit permission.\n' + MANUAL_STEPS
+    );
+  }
+};
 
 const warn = (message) => (typeof console.warn === 'function' ? console.warn(message) : console.log(message));
 
@@ -126,7 +149,16 @@ function resolveId(title) {
 
   const out = wrangler(['kv', 'namespace', 'create', title]);
   const id = (out.match(/id\s*=\s*"([0-9a-fA-F]{32})"/) || [])[1];
-  if (!id) throw new Error(`[ensure-kv] could not parse new namespace id from:\n${out}`);
+  if (!id) throw new Error(`[ensure-kv] could not parse new namespace id from:\n${out}\n${MANUAL_STEPS}`);
+  // Verify the namespace really exists now; a create that reported
+  // success without producing one must fail here, not after deploy.
+  const after = JSON.parse(wrangler(['kv', 'namespace', 'list']));
+  if (!after.some((namespace) => namespace.id === id)) {
+    throw new Error(
+      `[ensure-kv] FAILED: created namespace "${title}" (${id}) does not appear in kv namespace list; ` +
+        'deploy stopped.\n' + MANUAL_STEPS
+    );
+  }
   console.log(`[ensure-kv] created namespace "${title}" (${id})`);
   warn(
     '[ensure-kv] WARNING: a brand-new EMPTY KV namespace was created. That is expected on\n' +

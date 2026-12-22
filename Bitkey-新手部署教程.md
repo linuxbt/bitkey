@@ -665,6 +665,10 @@ id = "替换为你现有KV命名空间的真实ID"
 
 先确认部署命令使用 npm run deploy 或 npm run deploy:kv，而不是绕过项目脚本。已有 KV 时，核对命名空间名称、所属账号和 ID；必要时按第 9 节固定正确 ID。
 
+### 没有产生 KV 命名空间
+
+从零部署后应有三样东西：Worker、D1 数据库 `bitkey-db`、绑定为 `ATTACHMENTS_KV` 的 KV 命名空间 `bitkey`。如果只有 Worker 和 D1，说明 KV 创建步骤没跑或没权限。先查 Workers Builds 设置：Build command 填 `npm run build:ci`，Deploy command 填 `npm run deploy`（不要填 `npx wrangler deploy`，那会绕过负责创建/绑定 KV 的 `scripts/ensure-kv.cjs`）。构建日志应出现 `[ensure-kv] created namespace` 或 `reusing existing namespace`；若出现 `[ensure-kv] FAILED`，给 Workers Builds 的 API Token 加 Workers KV Storage Edit 权限。手动创建：Cloudflare 控制台 → Storage & databases → KV → 创建名为 `bitkey`（或你的 Worker 名）的命名空间 → 打开 Worker → Settings → Bindings → 添加 KV namespace 绑定，绑定名 `ATTACHMENTS_KV`，指向该命名空间 → 重新部署。之后按第 9 节固定命名空间 ID。
+
 ### 构建报 Node 版本不符合要求
 
 仓库 package.json 的 engines 是实际依据。2.1 可选择 Node 24.22.1 或兼容的后续 24.x 版本；不要使用更低的 24.x。Cloudflare 支持构建环境版本配置，可按其界面/文档设置 NODE_VERSION 后重新构建。不要为了消除提示把 engines 随意删掉。
