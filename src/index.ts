@@ -183,8 +183,7 @@ async function acquireScheduledMaintenanceLease(
   };
 }
 
-export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+async function fetchInner(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (new URL(request.url).protocol !== 'https:') {
       return new Response('HTTPS is required', { status: 403, headers: { 'Cache-Control': 'no-store' } });
     }
@@ -256,6 +255,26 @@ export default {
     continuePasswordMigration(env, ctx);
     const resp = await handleRequest(normalizedRequest, env);
     return applyCors(normalizedRequest, resp, env);
+}
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    // Top-level guard: an uncaught throw anywhere before/within routing
+    // otherwise escapes as Cloudflare's HTML "Worker threw exception"
+    // page, which the login UI can only render as a generic failure.
+    // Single-operator instance: return the reason as JSON instead.
+    try {
+      return await fetchInner(request, env, ctx);
+    } catch (error) {
+      console.error('Unhandled fetch error:', error);
+      const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      const resp = jsonResponse({
+        error: 'Internal server error',
+        error_description: `Unhandled worker error: ${message}`,
+        ErrorModel: { Message: `Unhandled worker error: ${message}`, Object: 'error' },
+      }, 500);
+      try { return applyCors(request, resp, env); } catch { return resp; }
+    }
   },
 
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
