@@ -253,50 +253,99 @@ function getRemoteAttachmentSyncBatchSize(destination: BackupDestinationRecord):
   ));
 }
 
-async function loadRemoteAttachmentIndex(session: RemoteBackupTransferSession): Promise<RemoteAttachmentIndex> {
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+// Strict parse: ANY malformed entry makes the whole index untrusted.
+// Silently dropping a damaged archive->blob reference (or treating a
+// corrupt payload as an empty index) would let retention pruning
+// delete attachment blobs that retained older archives still need.
+function parseRemoteAttachmentIndex(bytes: Uint8Array): RemoteAttachmentIndex {
+  let payload: unknown;
   try {
-    const file = await session.download(REMOTE_ATTACHMENT_INDEX_PATH);
-    const payload = JSON.parse(new TextDecoder().decode(file.bytes)) as RemoteAttachmentIndexPayload;
-    if (payload?.version !== 1 || !payload.blobs || typeof payload.blobs !== 'object') {
-      return emptyRemoteAttachmentIndex();
+    payload = JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    throw new Error('Remote attachment index is corrupt (invalid JSON)');
+  }
+  if (!isPlainRecord(payload) || payload.version !== 1 || !isPlainRecord(payload.blobs)
+    || (payload.archives !== undefined && !isPlainRecord(payload.archives))) {
+    throw new Error('Remote attachment index is corrupt (unexpected shape)');
+  }
+  const blobs = new Map<string, { sizeBytes: number; sha256Hex?: string }>();
+  for (const [key, value] of Object.entries(payload.blobs)) {
+    if (!key.trim() || !isPlainRecord(value)
+      || typeof value.sizeBytes !== 'number' || !Number.isFinite(value.sizeBytes) || value.sizeBytes < 0
+      || (value.sha256Hex !== undefined
+        && (typeof value.sha256Hex !== 'string' || !/^[0-9a-f]{64}$/i.test(value.sha256Hex)))) {
+      throw new Error('Remote attachment index is corrupt (invalid blob entry)');
     }
-    const blobs = new Map<string, { sizeBytes: number; sha256Hex?: string }>(
-      Object.entries(payload.blobs)
-        .filter(([key, value]) => !!String(key || '').trim() && Number.isFinite(Number(value?.sizeBytes || 0)))
-        .map(([key, value]) => [key, {
-          sizeBytes: Number(value.sizeBytes || 0),
-          // Legacy index entries carry no hash: they are treated as stale
-          // and re-uploaded once so the hash gets recorded.
-          sha256Hex: typeof value?.sha256Hex === 'string' && /^[0-9a-f]{64}$/i.test(value.sha256Hex)
-            ? value.sha256Hex.toLowerCase()
-            : undefined,
-        }])
-    );
-    const archives = new Map<string, string[]>(
-      Object.entries(payload.archives || {})
-        .filter(([key, value]) => !!String(key || '').trim() && Array.isArray(value))
-        .map(([key, value]) => [key, value.filter((blobName) => typeof blobName === 'string')])
-    );
-    return { blobs, archives };
+    blobs.set(key, {
+      sizeBytes: value.sizeBytes,
+      // Legacy index entries carry no hash: they are treated as stale
+      // and re-uploaded once so the hash gets recorded.
+      sha256Hex: typeof value.sha256Hex === 'string' ? value.sha256Hex.toLowerCase() : undefined,
+    });
+  }
+  const archives = new Map<string, string[]>();
+  for (const [key, value] of Object.entries(payload.archives || {})) {
+    if (!key.trim() || !Array.isArray(value)
+      || value.some((blobName) => typeof blobName !== 'string' || !blobName.trim())) {
+      throw new Error('Remote attachment index is corrupt (invalid archive entry)');
+    }
+    archives.set(key, [...value]);
+  }
+  return { blobs, archives };
+}
+
+/**
+ * Load the remote attachment index, fail-closed.
+ *
+ * Only a CONFIRMED-absent index (clear 404-style download error, or an
+ * ambiguous error such as 403/530 followed by an existence/listing
+ * check proving the file is not there) yields an empty index. Every
+ * other failure — 403/530 with the file present or unconfirmable,
+ * corrupt JSON, unexpected shape, malformed entries — throws, and the
+ * caller must then skip retention pruning entirely and leave the
+ * remote index untouched: treating an unreadable index as empty used
+ * to overwrite the archive registry and prune attachment blobs that
+ * retained older archives still referenced.
+ */
+export async function loadRemoteAttachmentIndex(
+  session: RemoteBackupTransferSession
+): Promise<RemoteAttachmentIndex> {
+  let file: Awaited<ReturnType<RemoteBackupTransferSession['download']>>;
+  try {
+    file = await session.download(REMOTE_ATTACHMENT_INDEX_PATH);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const normalized = message.toLowerCase();
-    // Some WebDAV providers return non-standard codes such as 530 when the
-    // attachment index does not exist yet. Treat these "missing file" style
-    // responses as an empty index so first-time incremental backups can proceed.
-    if (
-      normalized.includes('404')
-      || normalized.includes('403')
-      || normalized.includes('530')
+    if (/(?:^|\D)404(?:\D|$)/.test(normalized)
       || normalized.includes('not found')
-      || normalized.includes('file not found')
-      || normalized.includes('does not exist')
-      || normalized.includes('please select a backup file')
-    ) {
+      || normalized.includes('does not exist')) {
       return emptyRemoteAttachmentIndex();
     }
-    throw error;
+    // Ambiguous (403 can mean "missing key, no list permission" on S3
+    // or a real permission failure; some WebDAV providers answer 530
+    // for a missing file): only an independent check proving absence
+    // may produce an empty index.
+    let confirmedAbsent = false;
+    try {
+      confirmedAbsent = !(await session.exists(REMOTE_ATTACHMENT_INDEX_PATH));
+    } catch {
+      try {
+        const listing = await session.list('attachments');
+        confirmedAbsent = !listing.items.some(
+          (item) => !item.isDirectory && item.name === '.nodewarden-attachment-index.v1.json'
+        );
+      } catch {
+        confirmedAbsent = false;
+      }
+    }
+    if (confirmedAbsent) return emptyRemoteAttachmentIndex();
+    throw new Error(`Remote attachment index could not be read: ${message}`);
   }
+  return parseRemoteAttachmentIndex(file.bytes);
 }
 
 async function saveRemoteAttachmentIndex(
@@ -467,19 +516,27 @@ export async function executeConfiguredBackup(
     const remoteSession = createRemoteBackupTransferSession(destination, env.BACKUP_ALLOWED_HOSTS);
     // The attachment index is loaded even when this destination excludes
     // attachments: retention pruning needs the per-archive blob references
-    // to reclaim orphaned external blobs of older retained archives. A
-    // load failure only disables blob pruning, never the backup itself.
-    let remoteAttachmentIndex: RemoteAttachmentIndex | null = null;
+    // to reclaim orphaned external blobs of older retained archives.
+    // Fail-closed: an unreadable/corrupt index (403, damaged JSON, ...)
+    // never counts as empty. The backup itself still runs — attachment
+    // blobs are simply re-uploaded against an empty in-memory index —
+    // but the remote index is left untouched (never overwritten) and
+    // retention pruning is skipped entirely below, so blobs referenced
+    // by retained older archives cannot be pruned as "orphans".
+    let remoteAttachmentIndex: RemoteAttachmentIndex = emptyRemoteAttachmentIndex();
+    let remoteAttachmentIndexTrusted = false;
+    let remoteAttachmentIndexError: string | null = null;
     try {
       await touchLease();
       remoteAttachmentIndex = await loadRemoteAttachmentIndex(remoteSession);
+      remoteAttachmentIndexTrusted = true;
     } catch (error) {
-      if (destination.includeAttachments) throw error;
-      console.warn('Remote attachment index unavailable; orphan blob cleanup skipped', {
-        error: error instanceof Error ? error.message : String(error),
+      remoteAttachmentIndexError = error instanceof Error ? error.message : String(error);
+      console.warn('Remote attachment index unavailable; retention pruning skipped', {
+        error: remoteAttachmentIndexError,
       });
     }
-    if (destination.includeAttachments && remoteAttachmentIndex) {
+    if (destination.includeAttachments) {
       const index = remoteAttachmentIndex;
       // Hash, not just size: a same-size replacement blob on the
       // destination must be re-uploaded, and legacy index entries without
@@ -546,9 +603,11 @@ export async function executeConfiguredBackup(
     // Record this archive's blob references in the index before pruning so
     // orphan cleanup can tell its blobs apart from truly orphaned ones.
     // If the index cannot be persisted, archive pruning still runs but
-    // blob pruning is skipped (references would be incomplete).
+    // blob pruning is skipped (references would be incomplete). An
+    // untrusted (unreadable/corrupt) index is never overwritten: the
+    // registry it holds is exactly what pruning would need.
     let indexPersisted = false;
-    if (remoteAttachmentIndex) {
+    if (remoteAttachmentIndexTrusted) {
       remoteAttachmentIndex.archives.set(
         archive.fileName,
         (archive.manifest.attachmentBlobs || []).map((attachment) => attachment.blobName)
@@ -568,7 +627,14 @@ export async function executeConfiguredBackup(
     let pruneFailedFileCount = 0;
     let pruneFailedAttachmentBlobCount = 0;
     let pruneErrorMessage: string | null = null;
-    try {
+    if (!remoteAttachmentIndexTrusted) {
+      // Fail-closed: without a trustworthy index the registered-archive
+      // set and blob references are unknown, so neither archive nor
+      // attachment-blob pruning may run this round. Reported as a
+      // prune error (audit + run result), never as a clean prune.
+      pruneErrorMessage =
+        `Remote attachment index unavailable; retention pruning skipped: ${remoteAttachmentIndexError || 'unknown error'}`;
+    } else try {
       await touchLease();
       await progress?.({
         operation: 'backup-remote-run',
@@ -583,11 +649,11 @@ export async function executeConfiguredBackup(
         env.BACKUP_ALLOWED_HOSTS,
         archive.fileName,
         {
-          archiveAttachmentRefs: indexPersisted && remoteAttachmentIndex
+          archiveAttachmentRefs: indexPersisted
             ? remoteAttachmentIndex.archives
             : undefined,
           registeredArchiveNames: new Set([
-            ...(remoteAttachmentIndex ? remoteAttachmentIndex.archives.keys() : []),
+            ...remoteAttachmentIndex.archives.keys(),
             archive.fileName,
           ]),
           // The orphan-blob scan walks one remote directory per cipher;
@@ -602,7 +668,6 @@ export async function executeConfiguredBackup(
             const pruneErrors = [result.archivePruneError, result.attachmentPruneError]
               .filter((message): message is string => !!message);
             if (pruneErrors.length) pruneErrorMessage = pruneErrors.join(' | ');
-            if (!remoteAttachmentIndex) return;
             for (const blobName of result.deletedAttachmentBlobNames) {
               remoteAttachmentIndex.blobs.delete(blobName);
             }
@@ -2156,3 +2221,4 @@ export async function handleDeleteTrustedBackupSignerKey(request: Request, env: 
       stepUpResult);
   }
 }
+

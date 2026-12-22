@@ -28,6 +28,44 @@ export async function getFolderForUser(db: D1Database, id: string, userId: strin
   return mapFolderRow(row);
 }
 
+// Bulk folder-id lookups/deletes bind the whole chunk as ONE JSON
+// array parameter expanded by json_each, instead of one query (or
+// three IN lists) per id: bulk delete accepts up to 20000 ids, and a
+// per-id existence check fanned out into 20000 D1 queries in a single
+// invocation, far past the per-invocation query budget. Chunking by
+// 500 keeps each JSON parameter small (ids are capped at 128 chars)
+// while bounding a maximal batch to 40 lookup queries.
+const FOLDER_ID_JSON_CHUNK_SIZE = 500;
+
+function folderIdChunks(ids: string[]): string[][] {
+  const uniqueIds = Array.from(new Set(ids.map((id) => String(id || '').trim()).filter(Boolean)));
+  const chunks: string[][] = [];
+  for (let i = 0; i < uniqueIds.length; i += FOLDER_ID_JSON_CHUNK_SIZE) {
+    chunks.push(uniqueIds.slice(i, i + FOLDER_ID_JSON_CHUNK_SIZE));
+  }
+  return chunks;
+}
+
+export async function getFoldersByIds(
+  db: D1Database,
+  ids: string[],
+  userId: string
+): Promise<Folder[]> {
+  const folders: Folder[] = [];
+  // Sequential chunks, never Promise.all fan-out.
+  for (const chunk of folderIdChunks(ids)) {
+    const res = await db
+      .prepare(
+        'SELECT id, user_id, name, created_at, updated_at FROM folders ' +
+        'WHERE user_id = ? AND id IN (SELECT value FROM json_each(?))'
+      )
+      .bind(userId, JSON.stringify(chunk))
+      .all<any>();
+    folders.push(...(res.results || []).map((row) => mapFolderRow(row)));
+  }
+  return folders;
+}
+
 export async function saveFolder(
   db: D1Database,
   folder: Folder,
@@ -88,20 +126,20 @@ export async function bulkDeleteFolders(
   db: D1Database,
   userId: string,
   ids: string[],
-  sqlChunkSize: (fixedBindCount: number, bindCountPerItem?: number) => number,
   updateRevisionDate: (userId: string) => Promise<string>
 ): Promise<string | null> {
-  const uniqueIds = Array.from(new Set(ids.map((id) => String(id || '').trim()).filter(Boolean)));
-  if (!uniqueIds.length) return null;
+  const chunks = folderIdChunks(ids);
+  if (!chunks.length) return null;
 
   const now = new Date().toISOString();
-  // Each folder ID is bound in all three compatibility predicates below.
-  const chunkSize = sqlChunkSize(2, 3);
   const statements: D1PreparedStatement[] = [];
 
-  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
-    const chunk = uniqueIds.slice(i, i + chunkSize);
-    const placeholders = chunk.map(() => '?').join(',');
+  // One json_each parameter per chunk feeds all three compatibility
+  // predicates, so a maximal 20000-id batch is 80 statements in a
+  // single atomic batch instead of 1250 (32 ids per statement when
+  // every id was bound three times against the 100-variable limit).
+  for (const chunk of chunks) {
+    const idsJson = JSON.stringify(chunk);
     statements.push(
       db.prepare(
         `UPDATE ciphers
@@ -109,16 +147,16 @@ export async function bulkDeleteFolders(
              data = json_remove(data, '$.folderId', '$.folder_id', '$.updatedAt', '$.revisionDate')
          WHERE user_id = ?
            AND (
-             folder_id IN (${placeholders})
-             OR json_extract(data, '$.folderId') IN (${placeholders})
-             OR json_extract(data, '$.folder_id') IN (${placeholders})
+             folder_id IN (SELECT value FROM json_each(?))
+             OR json_extract(data, '$.folderId') IN (SELECT value FROM json_each(?))
+             OR json_extract(data, '$.folder_id') IN (SELECT value FROM json_each(?))
            )`
       )
-      .bind(now, userId, ...chunk, ...chunk, ...chunk)
+      .bind(now, userId, idsJson, idsJson, idsJson)
     );
     statements.push(
-      db.prepare(`DELETE FROM folders WHERE user_id = ? AND id IN (${placeholders})`)
-        .bind(userId, ...chunk)
+      db.prepare('DELETE FROM folders WHERE user_id = ? AND id IN (SELECT value FROM json_each(?))')
+        .bind(userId, idsJson)
     );
   }
 

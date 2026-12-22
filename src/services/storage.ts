@@ -45,6 +45,7 @@ import {
   getAllFolders as listStoredFolders,
   getFolder as findStoredFolder,
   getFolderForUser as findStoredFolderForUser,
+  getFoldersByIds as listStoredFoldersByIds,
   getFoldersPage as listStoredFoldersPage,
   saveFolder as saveStoredFolder,
 } from './storage-folder-repo';
@@ -604,6 +605,10 @@ export class StorageService {
     return findStoredFolderForUser(this.db, id, userId);
   }
 
+  async getFoldersByIds(ids: string[], userId: string): Promise<Folder[]> {
+    return listStoredFoldersByIds(this.db, ids, userId);
+  }
+
   async saveFolder(folder: Folder, options: { mustExist?: boolean; expectedUpdatedAt?: string } = {}): Promise<boolean> {
     return saveStoredFolder(this.db, folder, options);
   }
@@ -617,7 +622,6 @@ export class StorageService {
       this.db,
       userId,
       ids,
-      this.sqlChunkSize.bind(this),
       this.updateRevisionDate.bind(this)
     );
   }
