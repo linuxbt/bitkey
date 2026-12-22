@@ -378,6 +378,12 @@ test('37: bad 2FA and recovery-code stripping are audit-logged without secrets',
   } as unknown as User;
   const audits: any[] = [];
   ctx.mock.method(StorageService.prototype, 'getUser', async () => user);
+  ctx.mock.method(StorageService.prototype, 'getLoginLookup', async () => ({
+    user, twoFactorCredentials: [],
+    device: { deviceIdentifier: 'dev-a', sessionStamp: 's' }, deviceCount: 1,
+  }));
+  ctx.mock.method(StorageService.prototype, 'deviceUpsertStatement',
+    () => ({ run: async () => ({ meta: { changes: 1 } }) }));
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async (entry: any) => { audits.push(entry); });
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
   ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialsByUserId', async () => []);
@@ -389,10 +395,20 @@ test('37: bad 2FA and recovery-code stripping are audit-logged without secrets',
   ctx.mock.method(RateLimitService.prototype, 'reserveAccountLoginAttempt', async () => ({ allowed: true, delayMs: 0 }));
   ctx.mock.method(RateLimitService.prototype, 'refundAccountLoginAttempt', async () => {});
   ctx.mock.method(RateLimitService.prototype, 'refundLoginReservation', async () => {});
+  ctx.mock.method(RateLimitService.prototype, 'reserveLoginBudgets', async () => ({
+    login: { allowed: true, remainingAttempts: 9, reservationKey: 'login-attempt:test' },
+    account: { allowed: true, delayMs: 0 },
+  }));
+  ctx.mock.method(RateLimitService.prototype, 'loginSuccessClearStatements', () => []);
+  ctx.mock.method(RateLimitService.prototype, 'loginRefundStatements', () => []);
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
   ctx.mock.method(AuthService.prototype, 'upgradePasswordVerifier', async () => {});
   ctx.mock.method(AuthService.prototype, 'generateAccessToken', async () => 'access');
   ctx.mock.method(AuthService.prototype, 'generateRefreshToken', async () => 'refresh');
+  ctx.mock.method(AuthService.prototype, 'prepareRefreshToken', async () => ({
+    token: 'refresh',
+    statement: { run: async () => ({ meta: { changes: 1 } }) },
+  }));
 
   const submit = (provider: string, token: string) => handleToken(new Request('https://vault.example.test/identity/connect/token', {
     method: 'POST',

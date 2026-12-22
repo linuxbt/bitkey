@@ -121,9 +121,21 @@ export class AuthService {
     device?: { identifier: string; sessionStamp: string } | null,
     clientType: string = 'other'
   ): Promise<string> {
+    const { token, statement } = await this.prepareRefreshToken(user, device, clientType);
+    await statement.run();
+    return token;
+  }
+
+  // Token + insert statement, so login can ride the insert in its
+  // final D1 batch (one round trip for device + clears + refresh).
+  async prepareRefreshToken(
+    user: User,
+    device?: { identifier: string; sessionStamp: string } | null,
+    clientType: string = 'other'
+  ): Promise<{ token: string; statement: D1PreparedStatement }> {
     const token = createRefreshToken();
     const now = Date.now();
-    await this.storage.saveRefreshToken(
+    const statement = await this.storage.refreshTokenStatement(
       token,
       user.id,
       now + getRefreshTokenSlidingTtlMs(clientType),
@@ -133,7 +145,7 @@ export class AuthService {
       clientType,
       now + LIMITS.auth.refreshTokenAbsoluteTtlMs
     );
-    return token;
+    return { token, statement };
   }
 
   async verifyAccessTokenWithUser(authHeader: string | null): Promise<VerifiedAccessContext | null> {

@@ -306,7 +306,8 @@ async function twoFactorRequiredResponse(
   env: Env,
   storage: StorageService,
   user?: User,
-  message: string = 'Two factor required.'
+  message: string = 'Two factor required.',
+  preloadedCredentials?: Awaited<ReturnType<StorageService['getAccountPasskeyCredentialsByUserId']>>
 ): Promise<Response> {
   // Match Bitwarden Identity: TwoFactorProviders2 lists enabled 2FA providers only.
   // Clients expose recovery-code entry points themselves; Android 2026.4 fails to
@@ -316,7 +317,7 @@ async function twoFactorRequiredResponse(
   if (!user || resolveTotpSecret(user.totpSecret)) providers.push(String(TWO_FACTOR_PROVIDER_AUTHENTICATOR));
   if (user && isYubiKeyEnabled(user)) providers.push(String(TWO_FACTOR_PROVIDER_YUBIKEY));
   if (user) {
-    webAuthnOptions = await buildTwoFactorPasskeyAssertionOptions(request, env, storage, user) as Record<string, unknown> | null;
+    webAuthnOptions = await buildTwoFactorPasskeyAssertionOptions(request, env, storage, user, preloadedCredentials) as Record<string, unknown> | null;
     if (webAuthnOptions) providers.push(String(TWO_FACTOR_PROVIDER_WEBAUTHN));
   }
   const providers2: Record<string, Record<string, unknown> | null> = {};
@@ -489,10 +490,9 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     // added a full round trip to every login. Cross-IP account
     // budget: rotating source IPs must not multiply the guess budget
     // for one account; success refunds both slots.
-    const [loginCheck, accountCheck] = await Promise.all([
-      rateLimit.checkLoginAttempt(loginIdentifier),
-      rateLimit.reserveAccountLoginAttempt(accountIdentifier),
-    ]);
+    // One D1 batch for both reservations (one remote round trip).
+    const { login: loginCheck, account: accountCheck } =
+      await rateLimit.reserveLoginBudgets(loginIdentifier, accountIdentifier);
     if (!loginCheck.allowed || !accountCheck.allowed) {
       await Promise.all([
         loginCheck.allowed ? rateLimit.refundLoginReservation(loginCheck.reservationKey) : Promise.resolve(),
@@ -516,9 +516,12 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       ? new Promise((resolve) => setTimeout(resolve, accountCheck.delayMs))
       : null;
 
-    const user = await storage.getUser(email);
+    // User + 2FA passkey credentials + presenting device in one
+    // D1 batch (one remote round trip).
+    const lookup = await storage.getLoginLookup(email, deviceInfo.deviceIdentifier);
+    const user = lookup.user;
     let valid = false;
-    let effectiveWebAuthnCredentials: Awaited<ReturnType<typeof storage.getAccountPasskeyCredentialsByUserId>> = [];
+    let effectiveWebAuthnCredentials = lookup.twoFactorCredentials;
     const normalizedAuthRequestId = String(authRequestId || '').trim();
     if (normalizedAuthRequestId) {
       // Auth-request (login approval) key exchange was RSA-based and
@@ -527,14 +530,8 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       await auth.performDummyPasswordWork(passwordHash);
       valid = false;
     } else {
-      // The 2FA passkey lookup overlaps the PBKDF2 verification
-      // instead of adding a serial D1 round trip after it; it runs
-      // under the KDF's timing shadow either way.
-      const [passwordValid, credentials] = await Promise.all([
-        auth.verifyPassword(passwordHash, user?.masterPasswordHash ?? null, user?.email ?? email),
-        user ? storage.getAccountPasskeyCredentialsByUserId(user.id, 'twoFactor') : Promise.resolve([]),
-      ]);
-      effectiveWebAuthnCredentials = credentials;
+      const passwordValid =
+        await auth.verifyPassword(passwordHash, user?.masterPasswordHash ?? null, user?.email ?? email);
       valid = !!user && user.status === 'active' && passwordValid;
     }
     if (!valid || !user || validateKdfConfig(user)) {
@@ -580,11 +577,15 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       // Upstream-compatible behavior: if 2FA is required and either provider or token is missing,
       // respond with a 2FA challenge payload.
       if (!hasProvider || !hasToken) {
-        await Promise.all([
-          rateLimit.refundLoginReservation(loginCheck.reservationKey),
-          rateLimit.refundAccountLoginAttempt(accountIdentifier),
+        // Refunds ride one batch, concurrent with the challenge
+        // response (which may save a passkey challenge row).
+        const [, challenge] = await Promise.all([
+          storage.batchStatements(
+            rateLimit.loginRefundStatements(loginIdentifier, loginCheck.reservationKey, accountIdentifier)
+          ),
+          twoFactorRequiredResponse(request, env, storage, user, 'Two factor required.', effectiveWebAuthnCredentials),
         ]);
-        return await twoFactorRequiredResponse(request, env, storage, user, 'Two factor required.');
+        return challenge;
       }
 
       const failTwoFactor = async (reason: string) => {
@@ -625,11 +626,12 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
               ...auditRequestMetadata(request),
             },
           }, `auth.login.failed.bad_two_factor:${user.id}:${normalizedTwoFactorProvider}`);
-          await Promise.all([
-            rateLimit.refundLoginReservation(loginCheck.reservationKey),
-            rateLimit.refundAccountLoginAttempt(accountIdentifier),
+          const [, challenge] = await Promise.all([
+            storage.batchStatements(
+              rateLimit.loginRefundStatements(loginIdentifier, loginCheck.reservationKey, accountIdentifier)
+            ),
+            twoFactorRequiredResponse(request, env, storage, user, 'Two factor required.', effectiveWebAuthnCredentials),
           ]);
-          const challenge = await twoFactorRequiredResponse(request, env, storage, user, 'Two factor required.');
           if (webSession) setWebTrustCookie(challenge, null);
           return challenge;
         }
@@ -757,36 +759,79 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       await auth.upgradePasswordVerifier(user, passwordHash);
     }
 
-    // Persist device only after successful password + (optional) 2FA verification.
-    const deviceSession = await persistAndResolveDeviceSession(storage, user.id, deviceInfo);
+    // Persist device only after successful password + (optional) 2FA
+    // verification. The device upsert and both budget clears ride
+    // ONE D1 batch (one remote round trip); the success audit write
+    // runs concurrently and stays failure-isolated. The presenting
+    // device row came from the login lookup batch, so no re-read.
+    const candidateStamp = String(lookup.device?.sessionStamp || '').trim() || generateUUID();
+    const finalStatements: D1PreparedStatement[] = [];
+    if (deviceInfo.deviceIdentifier) {
+      finalStatements.push(storage.deviceUpsertStatement(
+        lookup.device, user.id, deviceInfo.deviceIdentifier,
+        deviceInfo.deviceName, deviceInfo.deviceType, candidateStamp
+      ));
+    }
+    finalStatements.push(
+      ...rateLimit.loginSuccessClearStatements(loginIdentifier, loginCheck.reservationKey, accountIdentifier)
+    );
+    // Refresh-token insert rides the same batch. Its device binding
+    // uses the predicted session: the presenting row already exists,
+    // or the lookup count shows room under the device cap, so the
+    // upsert in this batch will persist it. A concurrent registration
+    // filling the cap in between only costs this refresh token its
+    // device binding validity (re-login), never access.
+    const predictedDeviceSession = deviceInfo.deviceIdentifier
+      && (lookup.device || lookup.deviceCount < LIMITS.device.maxDevicesPerUser)
+      ? { identifier: deviceInfo.deviceIdentifier, sessionStamp: candidateStamp }
+      : null;
+    const preparedRefresh = await auth.prepareRefreshToken(
+      user, predictedDeviceSession, resolveRefreshClientType(request, body)
+    );
+    finalStatements.push(preparedRefresh.statement);
+    const [finalResults] = await Promise.all([
+      storage.batchStatements(finalStatements),
+      safeWriteAuditEvent(env, {
+        actorUserId: user.id,
+        action: 'auth.login.success',
+        category: 'auth',
+        level: 'info',
+        targetType: 'user',
+        targetId: user.id,
+        metadata: {
+          grantType,
+          webSession: shouldUseWebSession(request),
+          deviceIdentifier: deviceInfo.deviceIdentifier,
+          deviceType: deviceInfo.deviceType,
+          ...auditRequestMetadata(request),
+        },
+      }),
+    ]);
+    let deviceSession: { identifier: string; sessionStamp: string } | null = null;
+    if (deviceInfo.deviceIdentifier) {
+      const upsertChanges = Number(finalResults[0]?.meta?.changes ?? 0);
+      if (upsertChanges > 0) {
+        // Upsert preserves an existing session stamp and stores the
+        // candidate for a new row, so the final stamp is known
+        // without a read-back round trip.
+        deviceSession = { identifier: deviceInfo.deviceIdentifier, sessionStamp: candidateStamp };
+      } else if (lookup.device) {
+        // Row vanished mid-login (concurrent delete): re-read once.
+        const persisted = await storage.getDevice(user.id, deviceInfo.deviceIdentifier);
+        if (persisted?.sessionStamp) {
+          deviceSession = { identifier: persisted.deviceIdentifier, sessionStamp: persisted.sessionStamp };
+        }
+      }
+      // At the per-user device cap a brand-new device gets no device
+      // row (and therefore no trust material or acting-device
+      // binding), but login itself still succeeds: filling the cap
+      // must not lock the owner out of a new client.
+    }
     if (deviceSession) {
       await persistIdentityDevicePushToken(env, storage, user.id, deviceSession, deviceInfo.deviceType, body);
     }
-
-    // Successful login - clear failed attempts and mint tokens.
-    // Independent rows/writes, so they run concurrently instead of
-    // four serial D1 round trips.
-    const [, , accessToken, refreshToken] = await Promise.all([
-      rateLimit.clearLoginAttempts(loginIdentifier, loginCheck.reservationKey),
-      rateLimit.clearAccountLoginBudget(accountIdentifier),
-      auth.generateAccessToken(user, deviceSession),
-      auth.generateRefreshToken(user, deviceSession, resolveRefreshClientType(request, body)),
-      safeWriteAuditEvent(env, {
-      actorUserId: user.id,
-      action: 'auth.login.success',
-      category: 'auth',
-      level: 'info',
-      targetType: 'user',
-      targetId: user.id,
-      metadata: {
-        grantType,
-        webSession: shouldUseWebSession(request),
-        deviceIdentifier: deviceSession?.identifier ?? deviceInfo.deviceIdentifier,
-        deviceType: deviceInfo.deviceType,
-        ...auditRequestMetadata(request),
-      },
-      }),
-    ]);
+    const accessToken = await auth.generateAccessToken(user, deviceSession);
+    const refreshToken = preparedRefresh.token;
     const accountKeys = buildAccountKeys(user);
     const userDecryptionOptions = buildUserDecryptionOptions(user);
 

@@ -73,17 +73,32 @@ for (const entry of ['account recovery', 'recovery-code login'] as const) {
       masterPasswordHash: 'stored-test-verifier', totpSecret: 'JBSWY3DPEHPK3PXP', totpRecoveryCode: recoveryCode,
     } as User;
     ctx.mock.method(StorageService.prototype, 'getUser', async () => user);
+    ctx.mock.method(StorageService.prototype, 'getLoginLookup', async () => ({
+      user, twoFactorCredentials: [], device: null, deviceCount: 0,
+    }));
+    const dummyStatement = { run: async () => ({ meta: { changes: 1 } }) };
+    ctx.mock.method(StorageService.prototype, 'deviceUpsertStatement', () => dummyStatement);
     ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
     ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
     ctx.mock.method(RateLimitService.prototype, 'checkLoginAttempt', async () => ({ allowed: true }));
     ctx.mock.method(RateLimitService.prototype, 'recordFailedLogin', async () => ({ locked: false }));
     ctx.mock.method(RateLimitService.prototype, 'clearLoginAttempts', async () => {});
     ctx.mock.method(RateLimitService.prototype, 'reserveAccountLoginAttempt', async () => ({ allowed: true, delayMs: 0 }));
+    ctx.mock.method(RateLimitService.prototype, 'reserveLoginBudgets', async () => ({
+      login: { allowed: true, remainingAttempts: 9, reservationKey: 'login-attempt:test' },
+      account: { allowed: true, delayMs: 0 },
+    }));
+    ctx.mock.method(RateLimitService.prototype, 'loginSuccessClearStatements', () => []);
+    ctx.mock.method(RateLimitService.prototype, 'loginRefundStatements', () => []);
     ctx.mock.method(RateLimitService.prototype, 'refundAccountLoginAttempt', async () => {});
     ctx.mock.method(AuthService.prototype, 'verifyPassword', async () => true);
     ctx.mock.method(AuthService.prototype, 'upgradePasswordVerifier', async () => {});
     ctx.mock.method(AuthService.prototype, 'generateAccessToken', async () => 'access-token');
     ctx.mock.method(AuthService.prototype, 'generateRefreshToken', async () => 'refresh-token');
+    ctx.mock.method(AuthService.prototype, 'prepareRefreshToken', async () => ({
+      token: 'refresh-token',
+      statement: { run: async () => ({ meta: { changes: 1 } }) },
+    }));
 
     const login = entry === 'recovery-code login';
     const device = { deviceIdentifier: 'device-a', sessionStamp: 'device-session' } as Device;

@@ -75,5 +75,5 @@ test('cold-isolate heavy work stays off the first request', () => {
   assert.ok(schema.includes('CREATE TABLE IF NOT EXISTS rate_limit_buckets'));
   const index = readFileSync('src/index.ts', 'utf8');
   assert.ok(index.includes('RateLimitService.markTablesReady(env.DB)'));
-  assert.ok(index.includes('markAccountPasskeySchemaReady()'));
+  assert.ok(index.includes('markAccountPasskeySchemaReady(env.DB)'));
 });

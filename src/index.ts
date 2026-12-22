@@ -116,7 +116,7 @@ async function ensureDatabaseInitialized(env: Env): Promise<void> {
     // Schema bootstrap created the rate-limit and webauthn tables;
     // spare cold isolates their lazy DDL round trips on first login.
     RateLimitService.markTablesReady(env.DB);
-    markAccountPasskeySchemaReady();
+    markAccountPasskeySchemaReady(env.DB);
     dbInitialized = true;
     dbInitError = null;
   } catch (error) {

@@ -2,13 +2,15 @@ import type { AccountPasskeyChallenge, AccountPasskeyChallengeScope, AccountPass
 
 type SafeBindFn = (stmt: D1PreparedStatement, ...values: any[]) => D1PreparedStatement;
 
-let accountPasskeySchemaReady = false;
+// Keyed by database handle: a bare boolean would skip table creation
+// for a different database in the same isolate (tests, DB rebinding).
+const accountPasskeySchemaReadyFor = new WeakSet<D1Database>();
 
 // The schema bootstrap (storage-schema.ts) creates these tables and
 // columns; after initializeDatabase verifies it, cold isolates must
 // not re-run the CREATE/PRAGMA/index round trips on first login.
-export function markAccountPasskeySchemaReady(): void {
-  accountPasskeySchemaReady = true;
+export function markAccountPasskeySchemaReady(db: D1Database): void {
+  if (db && typeof db === 'object') accountPasskeySchemaReadyFor.add(db);
 }
 
 const ACCOUNT_PASSKEY_CREDENTIAL_COLUMN_DEFS = [
@@ -49,8 +51,8 @@ async function tableColumns(db: D1Database, tableName: 'webauthn_credentials' | 
   return new Set((result.results || []).map((row) => String(row.name || '').trim()).filter(Boolean));
 }
 
-async function ensureAccountPasskeySchema(db: D1Database): Promise<void> {
-  if (accountPasskeySchemaReady) return;
+export async function ensureAccountPasskeySchema(db: D1Database): Promise<void> {
+  if (db && typeof db === 'object' && accountPasskeySchemaReadyFor.has(db)) return;
 
   await db
     .prepare(
@@ -101,7 +103,7 @@ async function ensureAccountPasskeySchema(db: D1Database): Promise<void> {
   await db.prepare('CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_expires ON webauthn_challenges(expires_at)').run();
   await db.prepare('CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_user_scope ON webauthn_challenges(user_id, scope)').run();
 
-  accountPasskeySchemaReady = true;
+  if (db && typeof db === 'object') accountPasskeySchemaReadyFor.add(db);
 }
 
 function parseTransports(value: string | null): string[] | null {
@@ -115,7 +117,7 @@ function parseTransports(value: string | null): string[] | null {
   }
 }
 
-function mapCredentialRow(row: {
+export function mapCredentialRow(row: {
   id: string;
   user_id: string;
   purpose?: string | null;

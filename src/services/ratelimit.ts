@@ -370,6 +370,61 @@ export class RateLimitService {
       .bind(name, key, nowMs);
   }
 
+  private loginReserveStatement(key: string, now: number): D1PreparedStatement {
+    const max = CONFIG.LOGIN_MAX_ATTEMPTS;
+    const lockMs = CONFIG.LOGIN_LOCKOUT_MINUTES * 60 * 1000;
+    const reset =
+      '(locked_until IS NOT NULL AND locked_until <= ?) OR ' +
+      '(locked_until IS NULL AND ((attempts >= ? AND ? - updated_at >= ?) OR ? - updated_at >= ?))';
+    return this.db
+      .prepare(
+        'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at, version) VALUES(?, 1, NULL, ?, 0) ' +
+        'ON CONFLICT(ip) DO UPDATE SET ' +
+        `attempts = CASE WHEN ${reset} THEN 1 ELSE attempts + 1 END, ` +
+        `locked_until = CASE WHEN ${reset} THEN NULL WHEN attempts + 1 >= ? THEN ? ELSE locked_until END, ` +
+        'updated_at = excluded.updated_at, version = version + 1 ' +
+        `WHERE (${reset}) OR (locked_until IS NULL AND attempts < ?) ` +
+        'RETURNING attempts, version'
+      )
+      .bind(
+        key, now,
+        now, max, now, lockMs, now, LOGIN_ATTEMPT_STALE_RESET_MS,
+        now, max, now, lockMs, now, LOGIN_ATTEMPT_STALE_RESET_MS, max, now + lockMs,
+        now, max, now, lockMs, now, LOGIN_ATTEMPT_STALE_RESET_MS, max
+      );
+  }
+
+  private accountReserveStatement(key: string, now: number): D1PreparedStatement {
+    const windowMs = ACCOUNT_BUDGET_WINDOW_MS;
+    const max = LIMITS.rateLimit.accountLoginMaxAttemptsPerHour;
+    const anchor = 'COALESCE(locked_until, updated_at)';
+    return this.db
+      .prepare(
+        'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at, version) VALUES(?, 1, ?, ?, 0) ' +
+        'ON CONFLICT(ip) DO UPDATE SET ' +
+        `attempts = CASE WHEN ? - ${anchor} >= ? THEN 1 ELSE attempts + 1 END, ` +
+        `locked_until = CASE WHEN ? - ${anchor} >= ? THEN excluded.locked_until ELSE ${anchor} END, ` +
+        'updated_at = excluded.updated_at, version = version + 1 ' +
+        `WHERE ? - ${anchor} >= ? OR attempts < ? ` +
+        'RETURNING attempts, version'
+      )
+      .bind(key, now, now, now, windowMs, now, windowMs, now, windowMs, max);
+  }
+
+  // Counter increment for the merged login reserve: counts each of
+  // the two rows that this batch actually inserted (version still 0
+  // with this call's updated_at), in one statement.
+  private loginCounterAdjustPairStatement(keyA: string, keyB: string, nowMs: number): D1PreparedStatement {
+    return this.db
+      .prepare(
+        'UPDATE rate_limit_counters SET row_count = MAX(0, row_count + ' +
+        '(EXISTS (SELECT 1 FROM login_attempts_ip WHERE ip = ? AND version = 0 AND updated_at = ?)) + ' +
+        '(EXISTS (SELECT 1 FROM login_attempts_ip WHERE ip = ? AND version = 0 AND updated_at = ?))) ' +
+        "WHERE name = 'login' RETURNING row_count"
+      )
+      .bind(keyA, nowMs, keyB, nowMs);
+  }
+
   // Synchronous hard-ceiling enforcement on genuine row creation.
   // count comes from the batched counter increment; null means the
   // counter row was missing (pre-schema database) and is reseeded.
@@ -648,29 +703,8 @@ export class RateLimitService {
     const lockMs = CONFIG.LOGIN_LOCKOUT_MINUTES * 60 * 1000;
     await this.maybeCleanupLoginAttemptsIp(now);
 
-    // Reset when a previous lock has expired, when an implicit lock
-    // (cap reached without a stored lock, e.g. a legacy row) has aged
-    // past the lockout, or when the failure history is stale.
-    const reset =
-      '(locked_until IS NOT NULL AND locked_until <= ?) OR ' +
-      '(locked_until IS NULL AND ((attempts >= ? AND ? - updated_at >= ?) OR ? - updated_at >= ?))';
     const [insertResult, counterResult] = await this.batch([
-      this.db
-        .prepare(
-          'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at, version) VALUES(?, 1, NULL, ?, 0) ' +
-          'ON CONFLICT(ip) DO UPDATE SET ' +
-          `attempts = CASE WHEN ${reset} THEN 1 ELSE attempts + 1 END, ` +
-          `locked_until = CASE WHEN ${reset} THEN NULL WHEN attempts + 1 >= ? THEN ? ELSE locked_until END, ` +
-          'updated_at = excluded.updated_at, version = version + 1 ' +
-          `WHERE (${reset}) OR (locked_until IS NULL AND attempts < ?) ` +
-          'RETURNING attempts, version'
-        )
-        .bind(
-          key, now,
-          now, max, now, lockMs, now, LOGIN_ATTEMPT_STALE_RESET_MS,
-          now, max, now, lockMs, now, LOGIN_ATTEMPT_STALE_RESET_MS, max, now + lockMs,
-          now, max, now, lockMs, now, LOGIN_ATTEMPT_STALE_RESET_MS, max
-        ),
+      this.loginReserveStatement(key, now),
       this.counterAdjustStatement('login', 'login_attempts_ip', 'ip', key, now),
     ]);
     const row = (insertResult.results?.[0] ?? null) as { attempts: number; version: number } | null;
@@ -760,21 +794,8 @@ export class RateLimitService {
     const now = Date.now();
     const windowMs = ACCOUNT_BUDGET_WINDOW_MS;
     const max = LIMITS.rateLimit.accountLoginMaxAttemptsPerHour;
-    // Window anchor: locked_until when set, else the legacy row's
-    // updated_at (pre-anchor rows slide one last time, then anchor).
-    const anchor = 'COALESCE(locked_until, updated_at)';
     const [insertResult, counterResult] = await this.batch([
-      this.db
-        .prepare(
-          'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at, version) VALUES(?, 1, ?, ?, 0) ' +
-          'ON CONFLICT(ip) DO UPDATE SET ' +
-          `attempts = CASE WHEN ? - ${anchor} >= ? THEN 1 ELSE attempts + 1 END, ` +
-          `locked_until = CASE WHEN ? - ${anchor} >= ? THEN excluded.locked_until ELSE ${anchor} END, ` +
-          'updated_at = excluded.updated_at, version = version + 1 ' +
-          `WHERE ? - ${anchor} >= ? OR attempts < ? ` +
-          'RETURNING attempts, version'
-        )
-        .bind(key, now, now, now, windowMs, now, windowMs, now, windowMs, max),
+      this.accountReserveStatement(key, now),
       this.counterAdjustStatement('login', 'login_attempts_ip', 'ip', key, now),
     ]);
     const row = (insertResult.results?.[0] ?? null) as { attempts: number; version: number } | null;
@@ -799,6 +820,125 @@ export class RateLimitService {
       ? 0
       : Math.min(LIMITS.rateLimit.accountLoginMaxDelayMs, 250 * 2 ** over);
     return { allowed: true, delayMs };
+  }
+
+  // Merged login reserve: the IP row and the cross-IP account row
+  // are reserved in ONE D1 batch (one remote round trip) instead of
+  // two concurrent batches. Semantics are exactly checkLoginAttempt
+  // + reserveAccountLoginAttempt; the denied-path row reads ride the
+  // same batch so a refusal costs no extra trip either.
+  async reserveLoginBudgets(loginIdentifier: string, accountIdentifier: string): Promise<{
+    login: { allowed: boolean; remainingAttempts: number; reservationKey?: string; retryAfterSeconds?: number };
+    account: { allowed: boolean; delayMs: number; retryAfterSeconds?: number };
+  }> {
+    await this.ensureLoginIpTable();
+    const loginKey = loginRowKey(loginIdentifier);
+    const accountKey = accountBudgetRowKey(accountIdentifier);
+    const now = Date.now();
+    await this.maybeCleanupLoginAttemptsIp(now);
+    const [loginResult, accountResult, counterResult, loginExistingResult, accountExistingResult] = await this.batch([
+      this.loginReserveStatement(loginKey, now),
+      this.accountReserveStatement(accountKey, now),
+      this.loginCounterAdjustPairStatement(loginKey, accountKey, now),
+      this.db.prepare('SELECT attempts, locked_until, updated_at FROM login_attempts_ip WHERE ip = ?').bind(loginKey),
+      this.db.prepare('SELECT locked_until, updated_at FROM login_attempts_ip WHERE ip = ?').bind(accountKey),
+    ]);
+    const loginRow = (loginResult.results?.[0] ?? null) as { attempts: number; version: number } | null;
+    const accountRow = (accountResult.results?.[0] ?? null) as { attempts: number; version: number } | null;
+    if ((loginRow && Number(loginRow.version) === 0) || (accountRow && Number(accountRow.version) === 0)) {
+      await this.noteLoginRowCreated(
+        now,
+        loginRow && Number(loginRow.version) === 0 ? loginKey : accountKey,
+        (counterResult.results?.[0] as any)?.row_count ?? null
+      );
+    }
+    const max = CONFIG.LOGIN_MAX_ATTEMPTS;
+    const lockMs = CONFIG.LOGIN_LOCKOUT_MINUTES * 60 * 1000;
+    let login: { allowed: boolean; remainingAttempts: number; reservationKey?: string; retryAfterSeconds?: number };
+    if (loginRow) {
+      login = {
+        allowed: true,
+        remainingAttempts: Math.max(0, max - (loginRow.attempts || 0)),
+        reservationKey: `${LOGIN_ATTEMPT_RESERVATION_PREFIX}${loginKey}`,
+      };
+    } else {
+      const existing = (loginExistingResult.results?.[0] ?? null) as
+        { attempts: number; locked_until: number | null; updated_at: number } | null;
+      let retryAfterSeconds = CONFIG.LOGIN_LOCKOUT_MINUTES * 60;
+      if (existing?.locked_until && existing.locked_until > now) {
+        retryAfterSeconds = Math.ceil((existing.locked_until - now) / 1000);
+      } else if (existing && (existing.attempts || 0) >= max) {
+        retryAfterSeconds = Math.max(1, Math.ceil((existing.updated_at + lockMs - now) / 1000));
+      }
+      login = { allowed: false, remainingAttempts: 0, retryAfterSeconds };
+    }
+    let account: { allowed: boolean; delayMs: number; retryAfterSeconds?: number };
+    if (!accountRow) {
+      const existing = (accountExistingResult.results?.[0] ?? null) as
+        { locked_until: number | null; updated_at: number } | null;
+      const windowStart = existing ? (existing.locked_until ?? existing.updated_at) : now;
+      account = {
+        allowed: false,
+        delayMs: 0,
+        retryAfterSeconds: Math.max(1, Math.ceil((windowStart + ACCOUNT_BUDGET_WINDOW_MS - now) / 1000)),
+      };
+    } else {
+      const over = (accountRow.attempts - 1) - LIMITS.rateLimit.accountLoginDelayStartAttempts;
+      account = {
+        allowed: true,
+        delayMs: over < 0 ? 0 : Math.min(LIMITS.rateLimit.accountLoginMaxDelayMs, 250 * 2 ** over),
+      };
+    }
+    return { login, account };
+  }
+
+  private releaseLoginAttemptSlotStatement(key: string): D1PreparedStatement {
+    return this.db
+      .prepare(
+        'UPDATE login_attempts_ip SET attempts = MAX(0, attempts - 1), ' +
+        'locked_until = CASE WHEN attempts - 1 < ? THEN NULL ELSE locked_until END ' +
+        'WHERE ip = ?'
+      )
+      .bind(CONFIG.LOGIN_MAX_ATTEMPTS, key);
+  }
+
+  private legacyReservationRefundStatement(reservationKey: string | undefined): D1PreparedStatement[] {
+    if (!reservationKey || reservationKey.startsWith(LOGIN_ATTEMPT_RESERVATION_PREFIX)) return [];
+    return [
+      this.db.prepare('UPDATE rate_limit_buckets SET count = MAX(0, count - 1) WHERE bucket_key = ?')
+        .bind(reservationKey),
+    ];
+  }
+
+  // Statements that settle a successful login's budgets, for riding
+  // the caller's final D1 batch instead of two extra round trips.
+  // Tables are already ensured by the reserve that preceded them.
+  loginSuccessClearStatements(
+    loginIdentifier: string,
+    reservationKey: string | undefined,
+    accountIdentifier: string
+  ): D1PreparedStatement[] {
+    return [
+      this.releaseLoginAttemptSlotStatement(loginRowKey(loginIdentifier)),
+      this.db.prepare('DELETE FROM login_attempts_ip WHERE ip = ?')
+        .bind(accountBudgetRowKey(accountIdentifier)),
+      ...this.legacyReservationRefundStatement(reservationKey),
+    ];
+  }
+
+  // Statements that refund both reservations (2FA challenge path),
+  // for one batched round trip.
+  loginRefundStatements(
+    loginIdentifier: string,
+    reservationKey: string | undefined,
+    accountIdentifier: string
+  ): D1PreparedStatement[] {
+    return [
+      this.releaseLoginAttemptSlotStatement(loginRowKey(loginIdentifier)),
+      this.db.prepare('UPDATE login_attempts_ip SET attempts = MAX(0, attempts - 1) WHERE ip = ?')
+        .bind(accountBudgetRowKey(accountIdentifier)),
+      ...this.legacyReservationRefundStatement(reservationKey),
+    ];
   }
 
   // Refund one reservation after a successful verification. Only the
@@ -839,14 +979,7 @@ export class RateLimitService {
   // measured from the last counted attempt.
   private async releaseLoginAttemptSlot(key: string): Promise<void> {
     await this.ensureLoginIpTable();
-    await this.db
-      .prepare(
-        'UPDATE login_attempts_ip SET attempts = MAX(0, attempts - 1), ' +
-        'locked_until = CASE WHEN attempts - 1 < ? THEN NULL ELSE locked_until END ' +
-        'WHERE ip = ?'
-      )
-      .bind(CONFIG.LOGIN_MAX_ATTEMPTS, key)
-      .run();
+    await this.releaseLoginAttemptSlotStatement(key).run();
   }
 
   // Successful verification refunds its own reserved slot. It no longer

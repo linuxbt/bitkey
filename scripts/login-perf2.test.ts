@@ -8,7 +8,8 @@ import { readFileSync } from 'node:fs';
 // failure only, full success clears the budget, claim window short.
 test('progressive delay is failure-only and success clears budget', () => {
   const identity = readFileSync('src/handlers/identity.ts', 'utf8');
-  assert.ok(identity.includes('clearAccountLoginBudget(accountIdentifier)'));
+  // Success clears both budgets in the final D1 batch (perf4).
+  assert.ok(identity.includes('loginSuccessClearStatements(loginIdentifier, loginCheck.reservationKey, accountIdentifier)'));
   const invalidAt = identity.indexOf('if (!valid || !user || validateKdfConfig(user))');
   const delayAt = identity.indexOf('if (accountDelay) await accountDelay;', invalidAt);
   assert.ok(invalidAt >= 0 && delayAt > invalidAt, 'delay awaited inside failure branch');

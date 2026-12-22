@@ -3,7 +3,7 @@ import { sealAccountSecret, openAccountSecret } from './account-secret-crypto';
 import { createPasswordVerifier, isLegacyClientHash } from './password-verifier';
 
 type SafeBind = (stmt: D1PreparedStatement, ...values: any[]) => D1PreparedStatement;
-const USER_SELECT_COLUMNS =
+export const USER_SELECT_COLUMNS =
   'id, email, name, master_password_hint, master_password_hash, key, private_key, public_key, account_signatures, ' +
   'kdf_type, kdf_iterations, kdf_memory, kdf_parallelism, security_stamp, role, status, verify_devices, ' +
   'totp_secret, totp_recovery_code, yubikey_key1, yubikey_key2, yubikey_key3, yubikey_key4, yubikey_key5, yubikey_nfc, api_key, user_key_id, created_at, updated_at';
@@ -29,7 +29,7 @@ function parseAccountSignatures(value: unknown): User['accountSignatures'] {
   }
 }
 
-async function mapUserRow(row: any, secret?: string): Promise<User> {
+export async function mapUserRow(row: any, secret?: string): Promise<User> {
   const user: User = {
     id: row.id,
     email: row.email,

@@ -18,8 +18,27 @@ export async function saveRefreshToken(
 ): Promise<void> {
   await maybeCleanupExpiredRefreshTokens(Date.now());
   const tokenKey = await refreshTokenKey(token);
+  await buildSaveRefreshTokenStatement(
+    db, tokenKey, userId, expiresAtMs, deviceIdentifier, deviceSessionStamp,
+    securityStamp, clientType, absoluteExpiresAtMs
+  ).run();
+}
+
+// Statement form so login can ride the refresh-token insert in its
+// final D1 batch instead of paying a separate round trip.
+export function buildSaveRefreshTokenStatement(
+  db: D1Database,
+  tokenKey: string,
+  userId: string,
+  expiresAtMs: number,
+  deviceIdentifier?: string | null,
+  deviceSessionStamp?: string | null,
+  securityStamp?: string | null,
+  clientType?: string | null,
+  absoluteExpiresAtMs?: number | null
+): D1PreparedStatement {
   const now = Date.now();
-  await db
+  return db
     .prepare(
       'INSERT INTO refresh_tokens(token, user_id, expires_at, device_identifier, device_session_stamp, security_stamp, created_at, last_used_at, absolute_expires_at, client_type) ' +
         'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
@@ -38,8 +57,7 @@ export async function saveRefreshToken(
       now,
       absoluteExpiresAtMs ?? null,
       clientType ?? null
-    )
-    .run();
+    );
 }
 
 export async function getRefreshTokenRecord(

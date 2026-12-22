@@ -150,6 +150,9 @@ test('approved login request redemption no longer issues tokens', async ctx => {
   const user = { id: 'owner', email: 'owner@example.test', status: 'active', securityStamp: 'stamp',
     kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4 } as User;
   ctx.mock.method(StorageService.prototype, 'getUser', async () => user);
+  ctx.mock.method(StorageService.prototype, 'getLoginLookup', async () => ({
+    user, twoFactorCredentials: [], device: null, deviceCount: 0,
+  }));
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogs', async () => 0);
   ctx.mock.method(AuthService.prototype, 'performDummyPasswordWork', async () => {});
@@ -169,6 +172,9 @@ test('ordinary YubiKey login cannot bootstrap global validation credentials', as
   const user = { id: 'yubikey-owner', email: 'yubikey@example.test', role: 'user', status: 'active', yubikeyKey1: publicId,
     kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4 } as User;
   ctx.mock.method(StorageService.prototype, 'getUser', async () => user);
+  ctx.mock.method(StorageService.prototype, 'getLoginLookup', async () => ({
+    user, twoFactorCredentials: [], device: null, deviceCount: 0,
+  }));
   ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialsByUserId', async () => []);
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});

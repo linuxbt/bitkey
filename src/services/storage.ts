@@ -20,6 +20,8 @@ import {
   setUserKeyId as setStoredUserKeyId,
   upgradePasswordVerifier as upgradeStoredPasswordVerifier,
   applyTwoFactorRecovery as applyStoredTwoFactorRecovery,
+  USER_SELECT_COLUMNS,
+  mapUserRow,
 } from './storage-user-repo';
 import {
   type AuditLogListOptions,
@@ -112,6 +114,7 @@ import {
   rotateRefreshToken as rotateStoredRefreshToken,
   getRefreshTokenRecord as findStoredRefreshTokenRecord,
   saveRefreshToken as saveStoredRefreshToken,
+  buildSaveRefreshTokenStatement,
 } from './storage-refresh-token-repo';
 import {
   deleteDevice as deleteStoredDevice,
@@ -134,6 +137,9 @@ import {
   updateDevicePushToken as updateStoredDevicePushToken,
   updateTrustedTwoFactorTokensExpiryByDevice as updateStoredTrustedTokensExpiryByDevice,
   userHasPushDevice as getUserHasPushDevice,
+  buildUpsertDeviceStatement,
+  DEVICE_SELECT_COLUMNS,
+  mapDeviceRow,
 } from './storage-device-repo';
 import { pruneExpiredAuthRequests as pruneStoredExpiredAuthRequests } from './storage-auth-request-repo';
 import {
@@ -163,6 +169,8 @@ import {
   saveAccountPasskeyCredential as saveStoredAccountPasskeyCredential,
   updateAccountPasskeyCounter as updateStoredAccountPasskeyCounter,
   updateAccountPasskeyEncryption as updateStoredAccountPasskeyEncryption,
+  ensureAccountPasskeySchema,
+  mapCredentialRow,
 } from './storage-account-passkey-repo';
 
 const TWO_FACTOR_REMEMBER_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -211,25 +219,31 @@ export class StorageService {
     return stmt.bind(...values.map(v => v === undefined ? null : v));
   }
 
-  private async hasRequiredSchemaTables(): Promise<boolean> {
+  private async coldSchemaCheck(): Promise<[string | null, boolean]> {
     const placeholders = REQUIRED_SCHEMA_TABLES.map(() => '?').join(', ');
     // A reused D1 can carry a current schema.version marker while
     // columns added later are still missing; getUser then dies with
     // "no such column" and login returns a generic 500 before the
     // 2FA challenge. Verify the columns the login path selects.
-    // Table and column checks are independent: one round trip.
-    const [result, columns] = await Promise.all([
-      this.db
-        .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`)
-        .bind(...REQUIRED_SCHEMA_TABLES)
-        .all<{ name: string }>(),
-      this.db.prepare('PRAGMA table_info(users)').all<{ name: string }>(),
-    ]);
-    const found = new Set((result.results || []).map((row) => row.name));
-    if (!REQUIRED_SCHEMA_TABLES.every((table) => found.has(table))) return false;
-    const present = new Set((columns.results || []).map((row) => row.name));
-    return ['account_signatures', 'user_key_id', 'totp_secret', 'totp_recovery_code', 'verify_devices']
-      .every((column) => present.has(column));
+    // Version + tables + columns ride one batch: one round trip.
+    try {
+      const [versionResult, tableResult, columnResult] = await this.batchStatements([
+        this.db.prepare('SELECT value FROM config WHERE key = ?').bind(STORAGE_SCHEMA_VERSION_KEY),
+        this.db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`)
+          .bind(...REQUIRED_SCHEMA_TABLES),
+        this.db.prepare('PRAGMA table_info(users)'),
+      ]);
+      const versionRow = versionResult.results?.[0] ?? null;
+      const schemaVersion = typeof versionRow?.value === 'string' ? versionRow.value : null;
+      const found = new Set((tableResult.results || []).map((row: any) => row.name));
+      if (!REQUIRED_SCHEMA_TABLES.every((table) => found.has(table))) return [schemaVersion, false];
+      const present = new Set((columnResult.results || []).map((row: any) => row.name));
+      const hasRequiredTables = ['account_signatures', 'user_key_id', 'totp_secret', 'totp_recovery_code', 'verify_devices']
+        .every((column) => present.has(column));
+      return [schemaVersion, hasRequiredTables];
+    } catch {
+      return [null, false];
+    }
   }
 
   private sqlChunkSize(fixedBindCount: number, bindCountPerItem = 1): number {
@@ -301,13 +315,10 @@ export class StorageService {
       return;
     }
 
-    // Cold isolate: version read and schema-shape check in parallel
-    // (a missing config table reads as no version and the schema
-    // bootstrap below creates it).
-    const [schemaVersion, hasRequiredTables] = await Promise.all([
-      getStoredConfigValue(this.db, STORAGE_SCHEMA_VERSION_KEY).catch(() => null),
-      this.hasRequiredSchemaTables().catch(() => false),
-    ]);
+    // Cold isolate: version read and schema-shape check in one D1
+    // batch (one remote round trip; a missing config table reads as
+    // no version and the schema bootstrap below creates it).
+    const [schemaVersion, hasRequiredTables] = await this.coldSchemaCheck();
     const schemaMissingRequiredTables = schemaVersion === STORAGE_SCHEMA_VERSION
       ? !hasRequiredTables
       : true;
@@ -364,6 +375,69 @@ export class StorageService {
 
   async getUser(email: string): Promise<User | null> {
     return findStoredUserByEmail(this.db, email, this.accountEncryptionKey);
+  }
+
+  // One D1 batch = one remote round trip; partial test doubles may
+  // not implement batch, so fall back to sequential execution there.
+  async batchStatements(statements: D1PreparedStatement[]): Promise<any[]> {
+    if (typeof this.db.batch === 'function') return this.db.batch(statements);
+    const results: any[] = [];
+    for (const statement of statements) {
+      const all = (statement as any).all;
+      results.push(typeof all === 'function' ? await all.call(statement) : await (statement as any).run());
+    }
+    return results;
+  }
+
+  // Password-login lookup in ONE round trip: user row, two-factor
+  // passkey credentials and the presenting device row (both keyed by
+  // email subquery, so no serial dependency on the user id). Over
+  // remote D1 the three serial/concurrent queries this replaces cost
+  // up to three trips before verification could even start.
+  async getLoginLookup(email: string, deviceIdentifier: string | null): Promise<{
+    user: User | null;
+    twoFactorCredentials: AccountPasskeyCredential[];
+    device: Device | null;
+    deviceCount: number;
+  }> {
+    await ensureAccountPasskeySchema(this.db);
+    const normalizedEmail = email.toLowerCase();
+    const [userResult, credentialResult, deviceResult, deviceCountResult] = await this.batchStatements([
+      this.db.prepare(`SELECT ${USER_SELECT_COLUMNS} FROM users WHERE email = ?`).bind(normalizedEmail),
+      this.db.prepare(
+        'SELECT * FROM webauthn_credentials WHERE purpose = ? ' +
+        'AND user_id = (SELECT id FROM users WHERE email = ?) ORDER BY created_at ASC'
+      ).bind('twoFactor', normalizedEmail),
+      this.db.prepare(
+        `SELECT ${DEVICE_SELECT_COLUMNS} FROM devices WHERE device_identifier = ? ` +
+        'AND user_id = (SELECT id FROM users WHERE email = ?) LIMIT 1'
+      ).bind(deviceIdentifier ?? '', normalizedEmail),
+      this.db.prepare(
+        'SELECT COUNT(*) AS count FROM devices WHERE user_id = (SELECT id FROM users WHERE email = ?)'
+      ).bind(normalizedEmail),
+    ]);
+    const userRow = userResult.results?.[0] ?? null;
+    return {
+      user: userRow ? await mapUserRow(userRow, this.accountEncryptionKey) : null,
+      twoFactorCredentials: (credentialResult.results || []).map(mapCredentialRow),
+      device: deviceResult.results?.[0] ? mapDeviceRow(deviceResult.results[0]) : null,
+      deviceCount: Number(deviceCountResult.results?.[0]?.count || 0),
+    };
+  }
+
+  // Statement form of upsertDevice for the login final batch.
+  deviceUpsertStatement(
+    existingDevice: Device | null,
+    userId: string,
+    deviceIdentifier: string,
+    name: string,
+    type: number,
+    sessionStamp: string
+  ): D1PreparedStatement {
+    return buildUpsertDeviceStatement(
+      this.db, existingDevice, userId, deviceIdentifier, name, type, sessionStamp,
+      { knownExisting: existingDevice }
+    );
   }
 
   async getUserById(id: string): Promise<User | null> {
@@ -791,6 +865,25 @@ export class StorageService {
       securityStamp,
       clientType,
       absoluteExpiresAtMs ?? (now + LIMITS.auth.refreshTokenAbsoluteTtlMs)
+    );
+  }
+
+  // Statement form of saveRefreshToken for the login final batch.
+  // Expired-token cleanup stays on the save/lookup paths and cron;
+  // it must not add a round trip to login.
+  async refreshTokenStatement(
+    token: string,
+    userId: string,
+    expiresAtMs: number,
+    deviceIdentifier?: string | null,
+    deviceSessionStamp?: string | null,
+    securityStamp?: string | null,
+    clientType?: string | null,
+    absoluteExpiresAtMs?: number | null
+  ): Promise<D1PreparedStatement> {
+    return buildSaveRefreshTokenStatement(
+      this.db, await this.refreshTokenKey(token), userId, expiresAtMs,
+      deviceIdentifier, deviceSessionStamp, securityStamp, clientType, absoluteExpiresAtMs
     );
   }
 

@@ -699,6 +699,15 @@ export default function App() {
       }
     }
     if (generation !== undefined && dropStaleAuthAttempt(generation)) return;
+    // Seed the profile query cache with the profile login already
+    // fetched (anchor-pin checked above) so entering the app does
+    // not immediately re-fetch /api/accounts/profile a second time.
+    if (hydratedProfile) {
+      queryClient.setQueryData(
+        ['profile', String(hydratedProfile.id || login.session.email || '').trim()],
+        hydratedProfile
+      );
+    }
     setSession(login.session);
     setProfile(hydratedProfile || login.profile);
     setUnlockPreparing(false);
@@ -1511,7 +1520,10 @@ export default function App() {
   const twoFactorStatusQuery = useQuery({
     queryKey: ['two-factor-status', vaultCacheKey || session?.email],
     queryFn: () => getTwoFactorProviderStatus(authedFetch),
-    enabled: !IS_DEMO_MODE && phase === 'app' && !!session?.accessToken && vaultInitialDecryptDone,
+    // Only settings/backup/logs surfaces read 2FA status; fetching
+    // it on vault entry added a remote round trip to every login.
+    enabled: !IS_DEMO_MODE && phase === 'app' && !!session?.accessToken && vaultInitialDecryptDone
+      && (location.startsWith('/settings') || location === '/backup' || location === '/logs'),
     staleTime: 30_000,
   });
   const authorizedDevicesQuery = useQuery({

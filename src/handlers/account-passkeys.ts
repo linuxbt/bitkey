@@ -344,9 +344,13 @@ export async function buildTwoFactorPasskeyAssertionOptions(
   request: Request,
   env: Env,
   storage: StorageService,
-  user: User
+  user: User,
+  preloadedCredentials?: AccountPasskeyCredential[]
 ): Promise<Record<string, unknown> | null> {
-  const credentials = await storage.getAccountPasskeyCredentialsByUserId(user.id, 'twoFactor');
+  // Login already fetched these in its lookup batch; re-querying
+  // would add a remote-D1 round trip to every 2FA challenge.
+  const credentials = preloadedCredentials
+    ?? await storage.getAccountPasskeyCredentialsByUserId(user.id, 'twoFactor');
   if (!credentials.length) return null;
 
   const { rpId } = getAccountPasskeyRpConfig(request, env);

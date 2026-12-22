@@ -2,7 +2,7 @@ import type { Device, TrustedDeviceTokenSummary } from '../types';
 import { generateUUID } from '../utils/uuid';
 import { LIMITS } from '../config/limits';
 
-function mapDeviceRow(row: any): Device {
+export function mapDeviceRow(row: any): Device {
   return {
     userId: row.user_id,
     deviceIdentifier: row.device_identifier,
@@ -30,6 +30,9 @@ function mapDeviceRow(row: any): Device {
 // material or the whole deleted row. `exists: false` means the caller
 // saw no row: the insert then only lands while the row is still absent,
 // so a concurrent registration is never overwritten sight-unseen.
+export const DEVICE_SELECT_COLUMNS =
+  'user_id, device_identifier, name, type, session_stamp, encrypted_user_key, encrypted_public_key, encrypted_private_key, push_uuid, push_token, banned, banned_at, device_note, last_seen_at, created_at, updated_at';
+
 export interface DeviceUpsertExpectation {
   exists: boolean;
   name?: string;
@@ -40,31 +43,32 @@ export interface DeviceUpsertExpectation {
   encryptedPrivateKey?: string | null;
 }
 
-export async function upsertDevice(
+export type DeviceUpsertKeys = {
+  encryptedUserKey?: string | null;
+  encryptedPublicKey?: string | null;
+  encryptedPrivateKey?: string | null;
+  // Rides the keys object so the StorageService wrapper forwards it
+  // unchanged; callers that pass no expectation (identity login, which
+  // never writes trust material) keep the plain upsert.
+  expected?: DeviceUpsertExpectation | null;
+  // Caller already read the row (identity login): reuse it instead
+  // of paying another remote-D1 round trip inside the upsert.
+  knownExisting?: Device | null;
+};
+
+// Statement form of the device upsert so login can ride it in the
+// final D1 batch with the budget clears (one round trip total).
+export function buildUpsertDeviceStatement(
   db: D1Database,
-  getDeviceById: (userId: string, deviceIdentifier: string) => Promise<Device | null>,
+  existingDevice: Device | null,
   userId: string,
   deviceIdentifier: string,
   name: string,
   type: number,
   sessionStamp?: string,
-  keys?: {
-    encryptedUserKey?: string | null;
-    encryptedPublicKey?: string | null;
-    encryptedPrivateKey?: string | null;
-    // Rides the keys object so the StorageService wrapper forwards it
-    // unchanged; callers that pass no expectation (identity login, which
-    // never writes trust material) keep the plain upsert.
-    expected?: DeviceUpsertExpectation | null;
-    // Caller already read the row (identity login): reuse it instead
-    // of paying another remote-D1 round trip inside the upsert.
-    knownExisting?: Device | null;
-  }
-): Promise<boolean> {
+  keys?: DeviceUpsertKeys
+): D1PreparedStatement {
   const now = new Date().toISOString();
-  const existingDevice = keys && 'knownExisting' in keys
-    ? keys.knownExisting ?? null
-    : await getDeviceById(userId, deviceIdentifier);
   const effectiveSessionStamp = String(sessionStamp || '').trim() || existingDevice?.sessionStamp || '';
   const effectiveName = String(name || '').trim() || String(existingDevice?.name || '').trim();
   const effectivePushUuid = String(existingDevice?.pushUuid || '').trim() || generateUUID();
@@ -125,7 +129,7 @@ export async function upsertDevice(
       'AND devices.encrypted_private_key IS ?';
     conflictBinds = ['', ...casBinds];
   }
-  const result = await db
+  return db
     .prepare(
       'INSERT INTO devices(user_id, device_identifier, name, type, session_stamp, encrypted_user_key, encrypted_public_key, encrypted_private_key, push_uuid, banned, banned_at, device_note, last_seen_at, created_at, updated_at) ' +
         'SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ? ' +
@@ -148,8 +152,25 @@ export async function upsertDevice(
       now,
       ...selectBinds,
       ...conflictBinds
-    )
-    .run();
+    );
+}
+
+export async function upsertDevice(
+  db: D1Database,
+  getDeviceById: (userId: string, deviceIdentifier: string) => Promise<Device | null>,
+  userId: string,
+  deviceIdentifier: string,
+  name: string,
+  type: number,
+  sessionStamp?: string,
+  keys?: DeviceUpsertKeys
+): Promise<boolean> {
+  const existingDevice = keys && 'knownExisting' in keys
+    ? keys.knownExisting ?? null
+    : await getDeviceById(userId, deviceIdentifier);
+  const result = await buildUpsertDeviceStatement(
+    db, existingDevice, userId, deviceIdentifier, name, type, sessionStamp, keys
+  ).run();
   return Number(result.meta.changes ?? 0) > 0;
 }
 
@@ -287,8 +308,7 @@ export async function getDevicesByUserId(
 export async function getDevice(db: D1Database, userId: string, deviceIdentifier: string): Promise<Device | null> {
   const row = await db
     .prepare(
-      'SELECT user_id, device_identifier, name, type, session_stamp, encrypted_user_key, encrypted_public_key, encrypted_private_key, push_uuid, push_token, banned, banned_at, device_note, last_seen_at, created_at, updated_at ' +
-        'FROM devices WHERE user_id = ? AND device_identifier = ? LIMIT 1'
+      `SELECT ${DEVICE_SELECT_COLUMNS} FROM devices WHERE user_id = ? AND device_identifier = ? LIMIT 1`
     )
     .bind(userId, deviceIdentifier)
     .first<any>();
