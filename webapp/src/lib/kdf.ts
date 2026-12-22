@@ -3,17 +3,91 @@ import { argon2id as argon2idWasm } from 'hash-wasm';
 import { validateKdfConfig, type KdfConfig } from '../../../shared/kdf';
 import { requireWebCrypto, toBufferSource } from './crypto';
 
+// KDF worker: Argon2id (t=6, 32MiB, p=4) is single-threaded in both the
+// WASM and pure-JS builds. On the main thread it competed with the
+// service-worker precache and rendering after a hard refresh (21s to the
+// TOTP prompt on an older desktop). In a worker it runs on another core
+// and the page stays responsive. Fallbacks keep login working everywhere:
+// worker -> main-thread WASM -> noble pure JS. Same parameters and output
+// on every path (verified byte-identical).
+let kdfWorker: Worker | null = null;
+let kdfWorkerBroken = false;
+let nextJobId = 1;
+const pending = new Map<number, { resolve: (v: Uint8Array) => void; reject: (e: Error) => void }>();
+
+function getKdfWorker(): Worker | null {
+  if (kdfWorkerBroken || typeof Worker === 'undefined') return null;
+  if (kdfWorker) return kdfWorker;
+  try {
+    kdfWorker = new Worker(new URL('../workers/kdf.worker.ts', import.meta.url), { type: 'module' });
+  } catch {
+    kdfWorkerBroken = true;
+    return null;
+  }
+  kdfWorker.addEventListener('message', (event: MessageEvent<{ id: number; ok: boolean; result?: Uint8Array; error?: string }>) => {
+    const job = pending.get(event.data.id);
+    if (!job) return;
+    pending.delete(event.data.id);
+    if (event.data.ok && event.data.result) job.resolve(new Uint8Array(event.data.result));
+    else job.reject(new Error(event.data.error || 'KDF worker failed'));
+  });
+  kdfWorker.addEventListener('error', () => {
+    for (const [, job] of pending) job.reject(new Error('KDF worker failed'));
+    pending.clear();
+    kdfWorker = null;
+    kdfWorkerBroken = true;
+  });
+  return kdfWorker;
+}
+
+function deriveInWorker(password: string, salt: Uint8Array, kdf: KdfConfig): Promise<Uint8Array> {
+  const worker = getKdfWorker();
+  if (!worker) return Promise.reject(new Error('KDF worker unavailable'));
+  const id = nextJobId++;
+  return new Promise<Uint8Array>((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    worker.postMessage({
+      id,
+      password,
+      salt,
+      parallelism: kdf.kdfParallelism!,
+      iterations: kdf.kdfIterations,
+      memorySize: kdf.kdfMemory! * 1024,
+    });
+  });
+}
+
+// Compile the WASM module and spin up the worker while the user is still
+// typing, so neither cost lands inside the login wait. Tiny parameters:
+// this only warms the module cache, it derives nothing real.
+let warmedUp = false;
+export function warmUpKdf(): void {
+  if (warmedUp) return;
+  warmedUp = true;
+  const tiny: KdfConfig = { kdfType: 1, kdfIterations: 1, kdfMemory: 1, kdfParallelism: 1 };
+  deriveInWorker('warmup', new Uint8Array(16), tiny).catch(() => {
+    argon2idWasm({
+      password: 'warmup', salt: new Uint8Array(16), parallelism: 1,
+      iterations: 1, memorySize: 1024, hashLength: 32, outputType: 'binary',
+    }).catch(() => undefined);
+  });
+}
+
 export async function deriveMasterKey(email: string, password: string, kdf: KdfConfig): Promise<Uint8Array> {
   assertValidKdfConfig(kdf);
   const salt = new TextEncoder().encode(email.trim().toLowerCase());
   // Bitwarden hashes the normalized email salt before Argon2id (version 0x13).
   const hashedSalt = new Uint8Array(await requireWebCrypto().subtle.digest('SHA-256', toBufferSource(salt)));
-  // Same parameters, same output either way (verified byte-identical);
-  // the WASM build is ~3x faster than pure JS, which took ~14s to the
-  // TOTP prompt on an older desktop. Fall back to noble if WASM is
-  // unavailable (CSP, old browser) so login never breaks.
+  const started = performance.now();
   try {
-    return await argon2idWasm({
+    const result = await deriveInWorker(password, hashedSalt, kdf);
+    console.info(`[kdf] worker-wasm ${Math.round(performance.now() - started)}ms`);
+    return result;
+  } catch {
+    // Worker unavailable (old browser, CSP): main-thread WASM next.
+  }
+  try {
+    const result = await argon2idWasm({
       password,
       salt: hashedSalt,
       parallelism: kdf.kdfParallelism!,
@@ -22,15 +96,27 @@ export async function deriveMasterKey(email: string, password: string, kdf: KdfC
       hashLength: 32,
       outputType: 'binary',
     });
+    console.info(`[kdf] main-wasm ${Math.round(performance.now() - started)}ms`);
+    return result;
   } catch {
-    return argon2idAsync(new TextEncoder().encode(password), hashedSalt, {
+    const result = await argon2idAsync(new TextEncoder().encode(password), hashedSalt, {
       t: kdf.kdfIterations, m: kdf.kdfMemory! * 1024, p: kdf.kdfParallelism!, dkLen: 32,
       maxmem: kdf.kdfMemory! * 1024 * 1024 + 1024 * 1024, asyncTick: 50,
     });
+    console.info(`[kdf] noble-js ${Math.round(performance.now() - started)}ms`);
+    return result;
   }
 }
 
 export function assertValidKdfConfig(kdf: KdfConfig): void {
   const error = validateKdfConfig(kdf);
   if (error) throw new Error(error);
+}
+
+// Warm up off the critical path: compile WASM + start the worker while
+// the login form is being filled in, not after submit.
+if (typeof window !== 'undefined') {
+  const schedule = (window as unknown as { requestIdleCallback?: (cb: () => void) => void }).requestIdleCallback;
+  if (schedule) schedule(() => warmUpKdf());
+  else setTimeout(() => warmUpKdf(), 0);
 }

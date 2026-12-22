@@ -188,6 +188,11 @@ self.addEventListener('install', (event) => {
         // runs while the user is logging in, and ~40 simultaneous
         // downloads starved the login requests and Argon2id of
         // bandwidth/CPU (first login felt stuck for many seconds).
+        // Also deferred: even sequential precaching of every page chunk
+        // competed with the login KDF after a hard refresh (21s to the
+        // TOTP prompt on an older desktop). The shell is already cached
+        // above; page chunks can wait until the login is done.
+        await new Promise((resolve) => setTimeout(resolve, 20000));
         for (const url of nonCriticalUrls) {
           try { await precacheUrl(cache, url); } catch { /* best effort */ }
         }
