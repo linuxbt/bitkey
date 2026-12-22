@@ -57,7 +57,9 @@ const warn = (message) => (typeof console.warn === 'function' ? console.warn(mes
 // order its keys are in and whichever quote style it uses.
 function tomlBlocks(toml, section) {
   const blocks = [];
-  const headerRe = new RegExp(`^\\[\\[${section}\\]\\][^\\n]*$`, 'gm');
+  const headerRe = section === 'r2_buckets'
+    ? /^\[\[r2_buckets\]\][^\n]*$/gm
+    : /^\[\[kv_namespaces\]\][^\n]*$/gm;
   let match;
   while ((match = headerRe.exec(toml)) !== null) {
     const start = match.index;

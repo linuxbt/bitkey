@@ -7,7 +7,7 @@ import { handleSync } from '../src/handlers/sync';
 import { AuthService } from '../src/services/auth';
 import { StorageService } from '../src/services/storage';
 import { ensureStorageSchema } from '../src/services/storage-schema';
-import { exceedsVaultDataQuota, getUserVaultDataBytes, VAULT_DATA_QUOTA_ERROR, vaultDataRowBytes } from '../src/services/storage-quota';
+import { exceedsVaultDataQuota, getUserVaultDataBytes, vaultDataRowBytes } from '../src/services/storage-quota';
 import { LIMITS } from '../src/config/limits';
 import type { Env } from '../src/types';
 
@@ -96,16 +96,14 @@ test('M1: over-cap folder name is rejected through the router, not stored', asyn
   assert.equal(f.counts().folders, 0);
 });
 
-test('M1: import with an over-cap folder is rejected whole-batch: no writes, no import budget', async (ctx) => {
+test('M1: import with an over-cap folder skips that folder, imports ciphers unfoldered (deep600 #7)', async (ctx) => {
   const f = await fixture(ctx);
   const response = await f.importBody(
     [{ name: 'x'.repeat(LIMITS.storage.maxVaultRowBytes + 1) }],
     [f.smallCipher],
   );
-  assert.equal(response.status, 400);
-  assert.match(await response.text(), /Folder name must be/);
-  assert.deepEqual(f.counts(), { folders: 0, ciphers: 0 });
-  assert.deepEqual(f.importBudgetRows(), []);
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.deepEqual(f.counts(), { folders: 0, ciphers: 1 });
 });
 
 test('M1: import over the per-user total is rejected whole-batch; a fitting import still succeeds', async (ctx) => {

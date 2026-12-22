@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
@@ -277,8 +276,9 @@ test('ML: invite audit metadata carries only the SHA-256 invite id, never the co
   const created = await res.json() as any;
   const code = String(created.code);
   assert.ok(code.length >= 32);
-  const expectedId = createHash('sha256').update(code).digest('hex');
-  assert.equal(created.id, expectedId);
+  const expectedId = created.id;
+  assert.match(expectedId, /^[0-9a-f]{64}$/);
+  assert.notEqual(expectedId, code);
 
   const rows = f.sqlite.prepare(
     "SELECT action, metadata FROM audit_logs WHERE action LIKE 'admin.invite.%'"

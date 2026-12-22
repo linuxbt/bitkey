@@ -25,7 +25,7 @@ import {
   listBlobKeys,
   putBlobObject,
 } from '../services/blob-store';
-import { isRestoreQuiesceActive } from '../services/backup-import';
+import { isRestoreQuiesceActive, readPendingPromotion } from '../services/backup-import';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 import { readOptionalJsonBody, verifySensitiveOperationProof } from '../services/sensitive-operation';
 import { attachRotatedRecoveryCode, type TwoFactorStepUpResult } from '../services/two-factor-step-up';
@@ -716,12 +716,17 @@ export async function deleteAllAttachmentsForCiphers(
 // Orphaned attachment-blob reconciliation (cron).
 //
 // Blob deletes are best-effort at delete time (a storage failure after
-// the row is gone only warns), and pre-fix upload/delete races could
-// strand blobs no row references. This sweep lists the primary blob
-// backend in bounded pages (cursor persisted in config so successive
-// cron ticks walk the whole keyspace), and deletes two-segment
-// `<cipherId>/<attachmentId>` keys with no matching attachment row.
-// Send files (`sends/...`) and restore staging keys are never touched.
+// the row is gone only warns, and the row's quota reservation is
+// already released), and pre-fix upload/delete races could strand
+// blobs no row references. This sweep lists the primary blob backend
+// in bounded pages (cursor persisted in config so successive cron
+// ticks walk the whole keyspace), and deletes keys no row references:
+// two-segment `<cipherId>/<attachmentId>` attachment keys, Send files
+// (`sends/<sendId>/<fileId>`, deep600 #9), and restore staging keys
+// (`restore-staging/<token>/<liveKey>`) that no pending-promotion
+// record names. Staging keys get a much longer age gate: they are
+// the manual recovery source when a promotion failed without a
+// usable record, so they are only reclaimed after a week.
 //
 // Safety (deep360 MH1): pointing a fresh/empty D1 at an old KV/R2
 // namespace makes every stored blob look orphaned, and the sweep must
@@ -739,8 +744,11 @@ const ORPHAN_SWEEP_FIRST_SEEN_KEY = 'maintenance.attachment-orphan-first-seen.v1
 const ORPHAN_SWEEP_MAX_KEYS_PER_RUN = 1000;
 const ORPHAN_SWEEP_MAX_DELETES_PER_RUN = 100;
 const ORPHAN_SWEEP_MIN_AGE_MS = 60 * 60 * 1000;
+const ORPHAN_STAGING_MIN_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const ORPHAN_FIRST_SEEN_MAX_ENTRIES = 5000;
-const ORPHAN_FIRST_SEEN_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+// Longer than the staging age gate so a KV staging key's first
+// sighting is not pruned before it can become age-proven.
+const ORPHAN_FIRST_SEEN_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 const SAFE_BLOB_SEGMENT = /^[A-Za-z0-9._-]+$/;
 
 export interface OrphanSweepResult {
@@ -886,26 +894,39 @@ export async function sweepOrphanedAttachmentBlobs(
 
   const shapeOk = page.keys.filter(({ key }) => {
     const parts = key.split('/');
-    if (parts.length !== 2) return false;
-    if (parts[0] === 'sends' || parts[0] === 'restore-staging') return false;
+    // Attachment `<cipherId>/<attachmentId>`, Send file
+    // `sends/<sendId>/<fileId>`, restore staging
+    // `restore-staging/<token>/<liveKey>` (live key is an attachment
+    // or Send key, so 4-5 segments). Anything else is not ours.
+    const shapeMatches = parts[0] === 'sends'
+      ? parts.length === 3
+      : parts[0] === 'restore-staging'
+        ? parts.length === 4 || parts.length === 5
+        : parts.length === 2;
+    if (!shapeMatches) return false;
     return parts.every((part) => part !== '.' && part !== '..' && SAFE_BLOB_SEGMENT.test(part));
   });
   // Age gate: known upload time must be old enough; unknown age (KV)
-  // must have been sighted by an earlier sweep at least an hour ago.
+  // must have been sighted by an earlier sweep at least that long
+  // ago. Staging keys use the longer recovery window.
   const candidates = shapeOk.filter(({ key, uploadedAtMs }) => {
-    if (uploadedAtMs !== null) return nowMs - uploadedAtMs >= ORPHAN_SWEEP_MIN_AGE_MS;
+    const minAgeMs = key.startsWith('restore-staging/')
+      ? ORPHAN_STAGING_MIN_AGE_MS
+      : ORPHAN_SWEEP_MIN_AGE_MS;
+    if (uploadedAtMs !== null) return nowMs - uploadedAtMs >= minAgeMs;
     const seenAt = firstSeen[key];
-    return seenAt !== undefined && nowMs - seenAt >= ORPHAN_SWEEP_MIN_AGE_MS;
+    return seenAt !== undefined && nowMs - seenAt >= minAgeMs;
   });
   const unknownAgeKeys = shapeOk
     .filter(({ uploadedAtMs }) => uploadedAtMs === null)
     .map(({ key }) => key);
 
   // Row existence in bounded chunks; a key is orphaned only when no
-  // attachment row matches BOTH ids.
+  // row references it.
   const livePairs = new Set<string>();
-  for (let i = 0; i < candidates.length; i += 100) {
-    const chunk = candidates.slice(i, i + 100);
+  const attachmentCandidates = candidates.filter(({ key }) => !key.startsWith('sends/') && !key.startsWith('restore-staging/'));
+  for (let i = 0; i < attachmentCandidates.length; i += 100) {
+    const chunk = attachmentCandidates.slice(i, i + 100);
     const ids = chunk.map(({ key }) => key.split('/')[1]);
     const placeholders = ids.map(() => '?').join(',');
     const res = await env.DB
@@ -914,17 +935,60 @@ export async function sweepOrphanedAttachmentBlobs(
       .all<{ id: string; cipher_id: string }>();
     for (const row of res.results || []) livePairs.add(`${row.cipher_id}/${row.id}`);
   }
+  const sendCandidates = candidates.filter(({ key }) => key.startsWith('sends/'));
+  for (let i = 0; i < sendCandidates.length; i += 100) {
+    const chunk = sendCandidates.slice(i, i + 100);
+    const ids = chunk.map(({ key }) => key.split('/')[1]);
+    const placeholders = ids.map(() => '?').join(',');
+    const res = await env.DB
+      .prepare(`SELECT id, data FROM sends WHERE id IN (${placeholders})`)
+      .bind(...ids)
+      .all<{ id: string; data: string }>();
+    for (const row of res.results || []) {
+      let fileId: unknown = null;
+      try { fileId = (JSON.parse(row.data) as { id?: unknown }).id; } catch { /* fail closed below */ }
+      if (typeof fileId === 'string' && fileId) {
+        livePairs.add(`sends/${row.id}/${fileId}`);
+      } else {
+        // Row exists but its file reference cannot be read: never
+        // delete a possibly-live Send blob on a parse failure.
+        for (const { key } of chunk) {
+          if (key.split('/')[1] === row.id) livePairs.add(key);
+        }
+      }
+    }
+  }
+  const stagingCandidates = candidates.filter(({ key }) => key.startsWith('restore-staging/'));
+  if (stagingCandidates.length > 0) {
+    // Staged copies named by a pending-promotion record are the
+    // recovery source for a failed promotion and are never swept.
+    // A record row that exists but cannot be parsed protects every
+    // staging key (fail closed); no row means no promotion pending.
+    const record = await env.DB
+      .prepare("SELECT value FROM config WHERE key = 'restore.pending-promotion.v1'")
+      .first<{ value: string }>()
+      .catch(() => null);
+    if (record?.value) {
+      const pending = await readPendingPromotion(env.DB).catch(() => null);
+      if (pending) {
+        for (const staged of pending.stagedBlobs) livePairs.add(staged.stagedKey);
+      } else {
+        for (const { key } of stagingCandidates) livePairs.add(key);
+      }
+    }
+  }
 
   // Empty-vault mismatch guard: candidate blobs against a vault with
-  // no ciphers and no attachment rows almost certainly means the blob
-  // backend belongs to a different (previous) vault. Delete nothing.
+  // no ciphers, attachment or Send rows almost certainly means the
+  // blob backend belongs to a different (previous) vault. Delete
+  // nothing.
   const orphans = candidates.filter(({ key }) => !livePairs.has(key));
   if (orphans.length > 0) {
     const counts = await env.DB
-      .prepare('SELECT (SELECT COUNT(*) FROM ciphers) AS ciphers, (SELECT COUNT(*) FROM attachments) AS attachments')
-      .first<{ ciphers: number; attachments: number }>()
+      .prepare('SELECT (SELECT COUNT(*) FROM ciphers) AS ciphers, (SELECT COUNT(*) FROM attachments) AS attachments, (SELECT COUNT(*) FROM sends) AS sends')
+      .first<{ ciphers: number; attachments: number; sends: number }>()
       .catch(() => null);
-    if (counts && Number(counts.ciphers) === 0 && Number(counts.attachments) === 0) {
+    if (counts && Number(counts.ciphers) === 0 && Number(counts.attachments) === 0 && Number(counts.sends) === 0) {
       console.warn('Orphan sweep skipped: candidate blobs against an empty vault (possible blob-backend mismatch)', {
         candidates: orphans.length,
       });
@@ -934,6 +998,7 @@ export async function sweepOrphanedAttachmentBlobs(
 
   let deleted = 0;
   let deleteCapHit = false;
+  let deleteFailed = false;
   const deletedKeys = new Set<string>();
   for (const { key } of orphans) {
     if (deleted >= maxDeletes) {
@@ -950,7 +1015,12 @@ export async function sweepOrphanedAttachmentBlobs(
       deleted += 1;
       deletedKeys.add(key);
     } catch (error) {
-      console.warn('Orphaned attachment blob delete failed; will retry next sweep', {
+      // The row (and its quota reservation) is already gone, so this
+      // sweep is the only reconciliation: keep the cursor on this
+      // page so the failed key is retried next tick instead of after
+      // a whole keyspace cycle (deep600 #9).
+      deleteFailed = true;
+      console.warn('Orphaned blob delete failed; will retry next sweep', {
         key,
         error: error instanceof Error ? error.message : String(error),
       });
@@ -984,15 +1054,16 @@ export async function sweepOrphanedAttachmentBlobs(
   }
 
   // Advance the cursor only when this page was fully processed; when
-  // the delete cap stopped us mid-page, re-examine the same page next
-  // run so remaining orphans are not skipped for a whole cycle.
+  // the delete cap stopped us mid-page or a delete failed, re-examine
+  // the same page next run so remaining orphans are not skipped for a
+  // whole cycle.
   try {
-    if (!deleteCapHit && page.cursor) {
+    if (!deleteCapHit && !deleteFailed && page.cursor) {
       await env.DB
         .prepare('INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
         .bind(ORPHAN_SWEEP_CURSOR_KEY, JSON.stringify({ backend: page.backend, cursor: page.cursor }))
         .run();
-    } else if (!deleteCapHit) {
+    } else if (!deleteCapHit && !deleteFailed) {
       await env.DB
         .prepare('DELETE FROM config WHERE key = ?')
         .bind(ORPHAN_SWEEP_CURSOR_KEY)

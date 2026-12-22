@@ -317,6 +317,60 @@ export function extractBackupFileChecksumPrefix(fileName: string): string | null
   return match ? match[1].toLowerCase() : null;
 }
 
+/**
+ * Guarded selective unzip (deep600 #15). The fflate filter runs per
+ * central-directory entry BEFORE that entry is inflated, so rejecting
+ * here bounds CPU: duplicate entry names are refused outright (a ZIP
+ * repeating manifest.json thousands of times used to inflate every
+ * copy — each individually under the per-entry cap — taking ~20s from
+ * a ~2MB file), the entry count and the total declared uncompressed
+ * size are capped, and only `wanted` entries within their per-entry
+ * cap are inflated at all. Throws on any violation (fail closed);
+ * callers that treat unreadable archives as untrusted catch it.
+ */
+export function unzipBackupArchiveEntries(
+  bytes: Uint8Array,
+  wanted: Record<string, number>,
+  onEntry?: (name: string) => void
+): Record<string, Uint8Array> {
+  const seen = new Set<string>();
+  let entryCount = 0;
+  let totalDeclaredBytes = 0;
+  let totalInflatedBytes = 0;
+  const inflatedCap = Object.values(wanted).reduce((sum, cap) => sum + cap, 0);
+  return unzipSync(bytes, {
+    filter: (file) => {
+      entryCount += 1;
+      if (entryCount > MAX_BACKUP_ARCHIVE_ENTRY_COUNT) {
+        throw new Error('Backup archive contains too many files');
+      }
+      if (!file.name || file.name.length > 512) {
+        throw new Error('Backup archive contains an invalid file name');
+      }
+      if (seen.has(file.name)) {
+        throw new Error(`Backup archive contains a duplicate file: ${file.name}`);
+      }
+      seen.add(file.name);
+      const originalSize = Number(file.originalSize);
+      if (!Number.isFinite(originalSize) || originalSize < 0) {
+        throw new Error(`Backup archive contains an invalid file size: ${file.name}`);
+      }
+      totalDeclaredBytes += originalSize;
+      if (totalDeclaredBytes > MAX_BACKUP_EXTRACTED_BYTES) {
+        throw new Error('Backup archive expands beyond the current restore limit');
+      }
+      onEntry?.(file.name);
+      const cap = wanted[file.name];
+      if (cap === undefined || originalSize > cap) return false;
+      totalInflatedBytes += originalSize;
+      if (totalInflatedBytes > inflatedCap) {
+        throw new Error('Backup archive expands beyond the current restore limit');
+      }
+      return true;
+    },
+  });
+}
+
 function readArchiveExportedAt(bytes: Uint8Array): {
   signedExportedAt: string | null;
   manifestExportedAt: string | null;
@@ -330,13 +384,13 @@ function readArchiveExportedAt(bytes: Uint8Array): {
     // are skipped by the filter so inspection stays cheap on big archives.
     // The filter still sees every entry name, which is how a V4 archive
     // (db.enc instead of db.json) is detected without inflating it.
-    const files = unzipSync(bytes, {
-      filter: (file) => {
-        if (file.name === 'db.enc') encryptedV4 = true;
-        return (file.name === 'manifest.json' || file.name === 'signature.json')
-          && Number(file.originalSize) <= 1024 * 1024;
-      },
-    });
+    // Duplicate/oversized entry sets throw (deep600 #15) and land in
+    // the catch below: exportedAt stays null, stale=true.
+    const files = unzipBackupArchiveEntries(
+      bytes,
+      { 'manifest.json': 1024 * 1024, 'signature.json': 1024 * 1024 },
+      (name) => { if (name === 'db.enc') encryptedV4 = true; }
+    );
     const decoder = new TextDecoder();
     if (files['manifest.json']) {
       const manifest = JSON.parse(decoder.decode(files['manifest.json'])) as { exportedAt?: unknown };
@@ -375,9 +429,7 @@ export function isEncryptedV4BackupArchive(bytes: Uint8Array): boolean {
  */
 export function readBackupArchiveManifest(bytes: Uint8Array): BackupManifest | null {
   try {
-    const files = unzipSync(bytes, {
-      filter: (file) => file.name === 'manifest.json' && Number(file.originalSize) <= 16 * 1024 * 1024,
-    });
+    const files = unzipBackupArchiveEntries(bytes, { 'manifest.json': 16 * 1024 * 1024 });
     if (!files['manifest.json']) return null;
     return JSON.parse(new TextDecoder().decode(files['manifest.json'])) as BackupManifest;
   } catch {
@@ -518,11 +570,21 @@ function validateBackupEntryName(name: string): void {
 function createBackupUnzipFilter(): (file: UnzipFileInfo) => boolean {
   let entryCount = 0;
   let totalOriginalBytes = 0;
+  const seen = new Set<string>();
   return (file: UnzipFileInfo): boolean => {
     entryCount += 1;
     if (entryCount > MAX_BACKUP_ARCHIVE_ENTRY_COUNT) {
       throw new Error('Backup archive contains too many files');
     }
+    // Duplicate names (deep600 #15): fflate inflates every copy and
+    // the last silently wins, so a repeated-entry ZIP could burn CPU
+    // far beyond the extracted-size cap's intent and smuggle a second
+    // manifest/db past checks that read the first. Refuse outright,
+    // before the duplicate is inflated.
+    if (seen.has(file.name)) {
+      throw new Error(`Backup archive contains a duplicate file: ${file.name}`);
+    }
+    seen.add(file.name);
     validateBackupEntryName(file.name);
     const originalSize = Number(file.originalSize);
     if (!Number.isFinite(originalSize) || originalSize < 0) {

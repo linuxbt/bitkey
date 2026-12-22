@@ -148,6 +148,10 @@ jobs:
         with:
           node-version: "22.23.4"
           cache: npm
+      # Supply-chain gate BEFORE install (deep600 #12): offline lockfile
+      # identity plus registry-bound metadata, fail-closed, so no job
+      # runs `npm ci` on an unvalidated lockfile.
+      - run: node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry
       - run: npm ci --legacy-peer-deps
       - run: npx --no-install tsc --noEmit
       - run: npx --no-install tsc --noEmit -p webapp/tsconfig.json
@@ -193,6 +197,10 @@ jobs:
         with:
           node-version: "22.23.4"
           cache: npm
+      # Supply-chain gate BEFORE install (deep600 #12): offline lockfile
+      # identity plus registry-bound metadata, fail-closed, so no job
+      # runs `npm ci` on an unvalidated lockfile.
+      - run: node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry
       - run: npm ci --legacy-peer-deps
       - name: Bundle Worker (dry-run, no upload, no credentials)
         shell: bash

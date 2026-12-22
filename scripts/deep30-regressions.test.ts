@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { ensureStorageSchema } from '../src/services/storage-schema';
 import { saveCipher, deleteCipher } from '../src/services/storage-cipher-repo';

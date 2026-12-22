@@ -276,14 +276,11 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     ? `key:${idempotencyKeyHeader}`
     : `body:${await sha256Hex(JSON.stringify({ folders, ciphers, folderRelationships }))}`;
 
-  // Oversized folder names reject the whole import before any write or
-  // budget reservation, like the quota precheck below.
-  if (folders.some((folder) => folder && typeof folder === 'object'
-    && typeof folder.name === 'string'
-    && folder.name.length > LIMITS.request.folderNameMaxLength)) {
-    return errorResponse(
-      `Folder name must be ${LIMITS.request.folderNameMaxLength} characters or fewer`, 400);
-  }
+  // Oversized folder names are skipped individually below (deep600):
+  // rejecting the whole request let one poison folder abort its chunk
+  // and every later chunk, losing the import summary for chunks that
+  // had already committed. Its ciphers import unfiled and the skip is
+  // reported (skippedFolders / X-Import-Skipped-Folders).
 
   const now = new Date().toISOString();
   const batchChunkSize = LIMITS.performance.bulkMoveChunkSize;
@@ -291,9 +288,18 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   // Create folders and build index -> id mapping
   const folderIdMap = new Map<number, string>();
   const folderRows: Folder[] = [];
-  
+  const skippedFolders: Array<{ index: number; reason: string }> = [];
+
   for (let i = 0; i < folders.length; i++) {
     const importedFolder = folders[i] && typeof folders[i] === 'object' ? folders[i] : null;
+    if (typeof importedFolder?.name === 'string'
+      && importedFolder.name.length > LIMITS.request.folderNameMaxLength) {
+      skippedFolders.push({
+        index: i,
+        reason: `Folder name must be ${LIMITS.request.folderNameMaxLength} characters or fewer; folder skipped, its items import unfiled.`,
+      });
+      continue;
+    }
     const folderId = await deterministicImportId(userId, idempotencySeed, 'folder', i);
     folderIdMap.set(i, folderId);
 
@@ -575,12 +581,14 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     'X-Import-Replayed-Items': String(replayedItems),
     'X-Import-Inserted-Items': String(missingItems),
     'X-Import-Skipped-Items': String(skippedCiphers.length),
+    'X-Import-Skipped-Folders': String(skippedFolders.length),
   };
   if (returnCipherMap) {
     const response = jsonResponse({
       object: 'import-result',
       cipherMap: cipherMapRows,
       skipped: skippedCiphers,
+      skippedFolders,
     });
     for (const [name, value] of Object.entries(replayHeaders)) response.headers.set(name, value);
     return response;

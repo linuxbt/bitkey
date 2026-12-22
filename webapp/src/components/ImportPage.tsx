@@ -567,11 +567,12 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     payload: CiphersImportPayload,
     attachments: ImportAttachmentFile[] = []
   ): Promise<ImportResultSummary> {
-    const oversizedWarnings = findOversizedImportFields(payload)
+    const oversizedRows = findOversizedImportFields(payload)
       // Folder names only reach the server in 'original' folder mode;
       // warning about them when folders are dropped/replaced would be
       // a false alarm.
-      .filter((row) => folderMode === 'original' || row.field !== 'folder.name')
+      .filter((row) => folderMode === 'original' || row.field !== 'folder.name');
+    const oversizedWarnings = oversizedRows
       .map(
         (row) => t('txt_import_oversized_field_row', {
           name: row.name,
@@ -605,6 +606,34 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       }
     } else {
       duplicateCount = countImportDuplicates(payload, dedupeOptions);
+    }
+
+    // Precheck (deep600): an oversized folder name is named in the
+    // warnings above and the folder is dropped here, before chunking,
+    // so it cannot poison its chunk (and abort every later chunk,
+    // losing the summary). Its items import unfiled; relationships to
+    // kept folders are remapped to their new indexes. The server
+    // applies the same per-folder skip for other clients.
+    if (folderMode === 'original') {
+      const oversizedFolderIndexes = new Set(
+        oversizedRows.filter((row) => row.field === 'folder.name').map((row) => row.index)
+      );
+      if (oversizedFolderIndexes.size > 0 && working.folders?.length) {
+        const keptFolderIndex = new Map<number, number>();
+        const keptFolders = working.folders.filter((_, index) => {
+          if (oversizedFolderIndexes.has(index)) return false;
+          keptFolderIndex.set(index, keptFolderIndex.size);
+          return true;
+        });
+        working = {
+          ...working,
+          folders: keptFolders,
+          folderRelationships: (working.folderRelationships || []).flatMap((rel) => {
+            const value = keptFolderIndex.get(rel.value);
+            return value === undefined ? [] : [{ key: rel.key, value }];
+          }),
+        };
+      }
     }
 
     // Hold back id-only attachments whose source id matches several

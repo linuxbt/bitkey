@@ -19,3 +19,10 @@ rules:
   # originates from it, so it cannot tell which fields are stored.
   - id: js/clear-text-storage-of-sensitive-data
     file: webapp/src/lib/api/auth.ts
+  # sync-global-domains.mjs is a maintainer-run script whose whole job is
+  # fetching the pinned bitwarden/server equivalent-domain rules, validating
+  # them (schema, count/content-change gates, resolved SHA) and writing the
+  # generated JSON into the repo. The output path is a fixed constant, not
+  # derived from network data.
+  - id: js/http-to-file-access
+    file: scripts/sync-global-domains.mjs

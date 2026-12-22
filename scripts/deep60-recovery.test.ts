@@ -196,7 +196,7 @@ test('2. registration proof of possession: wrong key cannot answer, right key re
   assert.equal(ok.status, 200);
 });
 
-test('3. signer reset recovers from sealing-secret rotation and can pin the previous signer', async (ctx) => {
+test('3. signer reset recovers from sealing-secret rotation; previous signer not auto-pinned (deep600 #5)', async (ctx) => {
   const f = await fixture(ctx);
   const first = await ensureBackupSignerKey(f.env);
   // Rotate the sealing secret: the stored private key no longer unseals.
@@ -208,12 +208,16 @@ test('3. signer reset recovers from sealing-secret rotation and can pin the prev
 
   const reset = await resetBackupSignerKey(rotatedEnv, 'owner', { pinPreviousSigner: true });
   assert.notEqual(reset.keyId, first.keyId);
-  assert.equal(reset.previousKeyId, first.keyId);
-  assert.equal(reset.pinnedPreviousSigner, true);
+  // deep600 #5: an unopenable envelope is indistinguishable from a
+  // D1-injected signer, so it is never auto-pinned (manual pin only).
+  assert.equal(reset.previousKeyId, null);
+  assert.equal(reset.pinnedPreviousSigner, false);
   // Backup signing works again under the new secret.
   const adopted = await ensureBackupSignerKey(rotatedEnv);
   assert.equal(adopted.keyId, reset.keyId);
-  // The pinned previous signer still verifies its old archives (OR logic).
+  // After the admin manually pins the previous signer (out-of-band
+  // confirmed), its old archives verify again (OR logic).
+  await addTrustedBackupSignerKey(rotatedEnv, first.keyId, bytesToBase64Url(first.publicKey));
   const manifest = new TextEncoder().encode('{"formatVersion":4}');
   const dbJson = new TextEncoder().encode('{"users":[]}');
   const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');

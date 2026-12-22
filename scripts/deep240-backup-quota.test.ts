@@ -314,9 +314,11 @@ test('16: orphan sweep deletes only unreferenced old attachment blobs', async (c
   f.blobs.set('sends/s1/f1', { bytes: new Uint8Array(3), uploadedAtMs: old });
   f.blobs.set('restore-staging/tok/c1/a2', { bytes: new Uint8Array(3), uploadedAtMs: old });
   const result = await sweepOrphanedAttachmentBlobs(f.env);
-  assert.equal(result.deleted, 1);
+  // deep600 #9: unreferenced Send blob also swept; restore-staging
+  // younger than 7 days is kept as a manual-recovery source.
+  assert.equal(result.deleted, 2);
   assert.deepEqual([...f.blobs.keys()].sort(), [
-    'c1/a-young', 'c1/a1', 'restore-staging/tok/c1/a2', 'sends/s1/f1',
+    'c1/a-young', 'c1/a1', 'restore-staging/tok/c1/a2',
   ]);
 });
 

@@ -604,7 +604,29 @@ export async function getProfile(authedFetch: AuthedFetch): Promise<Profile> {
 // login on a new browser (or after clearing site data) re-pins whatever
 // anchor the server presents then — TOFU cannot do better — and a
 // legitimate account-key rotation now prompts once per browser.
+//
+// The pin slot is bound to the stable account id, never the email
+// (deep600): the email comes from the same server response as the
+// anchor, so keying the slot by email let a server that changed the
+// presented email land in a fresh slot and re-TOFU its own anchor
+// with no prompt. Pins written by older builds under an email slot
+// are found by scanning for a pin whose recorded profileId matches
+// and migrated to the id slot, so the upgrade does not re-open TOFU.
 const ACCOUNT_ANCHOR_PIN_PREFIX = 'bitkey.web.account-anchor-pin.v1:';
+
+// Pin failures are tagged so finalizeLogin can block the login (and
+// clear the offline record) on them, while a transient profile-fetch
+// failure keeps the transient profile path.
+function accountAnchorPinError(message: string): Error {
+  const error = new Error(message);
+  error.name = 'AccountAnchorPinError';
+  return error;
+}
+
+export function isAccountAnchorPinError(error: unknown): boolean {
+  return typeof error === 'object' && error !== null
+    && (error as { name?: unknown }).name === 'AccountAnchorPinError';
+}
 
 interface AccountAnchorPin {
   profileId: string;
@@ -613,35 +635,45 @@ interface AccountAnchorPin {
 }
 
 function accountAnchorPinKey(profile: Profile): string {
-  const identity = String(profile.email || profile.id || '').trim().toLowerCase();
-  return ACCOUNT_ANCHOR_PIN_PREFIX + encodeURIComponent(identity);
+  return ACCOUNT_ANCHOR_PIN_PREFIX + 'id:' + encodeURIComponent(String(profile.id || '').trim());
 }
 
-function readAccountAnchorPin(profile: Profile): AccountAnchorPin | null {
-  let raw: string | null;
-  try {
-    raw = localStorage.getItem(accountAnchorPinKey(profile));
-  } catch {
-    throw new Error('Cannot read the pinned account signing key from local storage; refusing to trust server-supplied account keys.');
-  }
-  if (!raw) return null;
+function parseAccountAnchorPin(raw: string): AccountAnchorPin | null {
   try {
     const parsed = JSON.parse(raw) as Partial<AccountAnchorPin>;
-    if (typeof parsed.profileId === 'string' && typeof parsed.publicKey === 'string' && parsed.publicKey
+    if (typeof parsed.profileId === 'string' && parsed.profileId
+      && typeof parsed.publicKey === 'string' && parsed.publicKey
       && typeof parsed.verifyingKey === 'string' && parsed.verifyingKey) {
       return { profileId: parsed.profileId, publicKey: parsed.publicKey, verifyingKey: parsed.verifyingKey };
     }
   } catch {
-    // A corrupt pin must not silently re-open TOFU.
+    // Unparseable: the caller decides whether that is fatal.
   }
-  throw new Error('The pinned account signing key record is corrupt; refusing to trust server-supplied account keys. Clear this site\'s data only if you are sure the server is yours.');
+  return null;
+}
+
+function readAccountAnchorPin(profile: Profile): AccountAnchorPin | null {
+  const profileId = String(profile.id || '').trim();
+  let raw: string | null;
+  try {
+    raw = localStorage.getItem(accountAnchorPinKey(profile));
+  } catch {
+    throw accountAnchorPinError('Cannot read the pinned account signing key from local storage; refusing to trust server-supplied account keys.');
+  }
+  if (raw) {
+    const pin = parseAccountAnchorPin(raw);
+    if (pin) return pin;
+    // A corrupt pin must not silently re-open TOFU.
+    throw accountAnchorPinError('The pinned account signing key record is corrupt; refusing to trust server-supplied account keys. Clear this site\'s data only if you are sure the server is yours.');
+  }
+  return null;
 }
 
 function writeAccountAnchorPin(profile: Profile, pin: AccountAnchorPin): void {
   try {
     localStorage.setItem(accountAnchorPinKey(profile), JSON.stringify(pin));
   } catch {
-    throw new Error('Cannot pin the account signing key in local storage; refusing to trust server-supplied account keys.');
+    throw accountAnchorPinError('Cannot pin the account signing key in local storage; refusing to trust server-supplied account keys.');
   }
 }
 
@@ -670,18 +702,29 @@ async function verifyProfileAccountKeys(profile: Profile): Promise<void> {
   const signed = pair?.signedPublicKey;
   const verifyingKey = account?.signatureKeyPair?.verifyingKey;
   const securityState = account?.securityState?.securityState;
+  if (!String(profile.id || '').trim()) {
+    // Without a stable account id there is no pin slot to check; a
+    // server stripping the id must not downgrade past the pin.
+    throw accountAnchorPinError('The server profile has no account id; refusing to trust server-supplied account keys.');
+  }
   const pinned = readAccountAnchorPin(profile);
   if (!pair?.publicKey || !signed || !verifyingKey || !securityState) {
     if (pinned) {
-      throw new Error('The server stopped presenting this account\'s signed keys (possible downgrade attack); refusing to continue. If you deliberately removed account signatures, clear this site\'s data to re-pin.');
+      throw accountAnchorPinError('The server stopped presenting this account\'s signed keys (possible downgrade attack); refusing to continue. If you deliberately removed account signatures, clear this site\'s data to re-pin.');
     }
     return;
   }
   const { verifyAccountPublicKey } = await import('../account-signatures');
-  verifyAccountPublicKey(
-    { signedPublicKey: signed, verifyingKey, securityState, wrappedSigningKey: '' },
-    pair.publicKey
-  );
+  try {
+    verifyAccountPublicKey(
+      { signedPublicKey: signed, verifyingKey, securityState, wrappedSigningKey: '' },
+      pair.publicKey
+    );
+  } catch (error) {
+    throw accountAnchorPinError(
+      `Account signing key verification failed; refusing to trust the server-supplied account keys. ${error instanceof Error ? error.message : ''}`.trim()
+    );
+  }
   const presented: AccountAnchorPin = {
     profileId: String(profile.id || ''),
     publicKey: pair.publicKey,
@@ -709,7 +752,7 @@ async function verifyProfileAccountKeys(profile: Profile): Promise<void> {
     + 'Otherwise this may be a server impersonation attempt — cancel and do not enter your master password.'
   );
   if (!accepted) {
-    throw new Error('Account signing key changed and was not confirmed; refusing to trust the server-supplied account keys.');
+    throw accountAnchorPinError('Account signing key changed and was not confirmed; refusing to trust the server-supplied account keys.');
   }
   writeAccountAnchorPin(profile, presented);
 }

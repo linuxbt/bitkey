@@ -312,14 +312,16 @@ test('ML: imported attachment metadata is whitelisted and validated', async (ctx
   assert.equal(data.attachments2, undefined);
   const folder = f.sqlite.prepare('SELECT name FROM folders').get() as any;
   assert.equal(folder.name, enc(9));
-  // Oversized folder name rejects the whole import, nothing written.
-  const rejected = await handleCiphersImport(f.req({
+  // Oversized folder name skips only that folder (deep600 #7): the
+  // cipher imports unfiled and the skip is reported.
+  const skipped = await handleCiphersImport(f.req({
     folders: [{ name: 'x'.repeat(2000) }],
     folderRelationships: [],
     ciphers: [{ type: 1, name: enc(1), login: { username: enc(2) } }],
   }), f.env, OWNER);
-  assert.equal(rejected.status, 400);
-  assert.equal(f.count('SELECT COUNT(*) AS n FROM ciphers'), 1);
+  assert.equal(skipped.status, 200);
+  assert.equal(f.count('SELECT COUNT(*) AS n FROM ciphers'), 2);
+  assert.equal(f.count('SELECT COUNT(*) AS n FROM folders'), 1);
 });
 
 test('M: Web Vault collects proof for all four flows', () => {

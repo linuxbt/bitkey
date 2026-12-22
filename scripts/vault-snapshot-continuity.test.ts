@@ -183,7 +183,7 @@ test('App wiring: no stamp-refresh path, per-tab context check, resync on reconn
   assert.equal(app.includes('refreshVaultRevisionStamp'), false, 'local mutations must not re-stamp the snapshot');
   assert.equal(hook.includes('refreshVaultRevisionStamp'), false);
   assert.equal(app.includes('saveVaultCoreSyncSnapshot'), false);
-  assert.ok(app.includes('saveIncrementalVaultCoreSnapshot(vaultCacheKey, nextSnapshot, sessionRef.current.symMacKey)'), 'incremental patches carry session key material for the snapshot MAC (deep360 #19)');
+  assert.ok(app.includes('saveIncrementalVaultCoreSnapshot(vaultCacheKey, nextSnapshot, sessionRef.current.symEncKey)'), 'incremental patches carry session key material for the snapshot MAC (deep360 #19)');
   assert.ok(vaultSync.includes('DIRTY_REVISION_STAMP = 0'));
 
   assert.ok(app.includes('isOwnNotificationContext(contextId)'));

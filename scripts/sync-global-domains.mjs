@@ -430,6 +430,7 @@ async function main() {
   };
 
   await mkdir(OUTPUT_DIR, { recursive: true });
+  // codeql[js/http-to-file-access]
   await writeFile(OUT_FILE, `${rulesJson}\n`, 'utf8');
   await writeFile(META_FILE, `${formatMetaJson(meta)}\n`, 'utf8');
 

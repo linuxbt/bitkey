@@ -76,6 +76,108 @@ async function trustAnchorMac(env: Env, domain: string, fields: string[]): Promi
   return Array.from(new Uint8Array(mac), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+async function trustAnchorMacAuthenticated(
+  env: Env, domain: string, fields: string[], stored: string
+): Promise<boolean> {
+  const expected = await trustAnchorMac(env, domain, fields);
+  return !!expected && timingSafeEqualHex(String(stored || ''), expected);
+}
+
+/**
+ * Anti-rollback epoch/tombstone state (deep600 #14). A row MAC proves
+ * a row was once written by this Worker, not that it is still the
+ * current row: replaying a whole pre-reset signer row, a pre-retire
+ * active recovery-key row, or a pre-unpin pin row used to undo the
+ * revocation. Each anchor therefore carries a monotonic `epoch`
+ * (bound into its MAC), and this MAC-authenticated state table
+ * records the current epoch + subject (keyId, or '' for a
+ * retire/unpin tombstone) per anchor. A replayed row's epoch/subject
+ * no longer matches the state and is refused. State is written
+ * BEFORE the anchor row on every mutation, so an interrupted
+ * mutation fails closed (old row no longer matches) and an admin
+ * retry — which bumps the epoch again — repairs it. A missing state
+ * row only authenticates legacy epoch-0 rows (pre-epoch migration);
+ * epoch>=1 rows with no state are refused, so deleting the state
+ * cannot re-enable rollback. (Replaying the entire D1 database,
+ * state included, remains indistinguishable from a DB restore and
+ * needs an external monotonic store, which D1 alone cannot provide.)
+ */
+const BACKUP_TRUST_ANCHOR_STATE_TABLE = 'backup_trust_anchor_state';
+const TRUST_ANCHOR_STATE_SIGNER = 'signer';
+const TRUST_ANCHOR_STATE_RECOVERY = 'recovery';
+const trustAnchorStatePinKey = (keyId: string): string => `pin:${keyId.toLowerCase()}`;
+
+interface TrustAnchorState {
+  epoch: number;
+  subject: string;
+  /** False when the stored state MAC does not verify (tamper or both secrets rotated). */
+  authenticated: boolean;
+}
+
+async function ensureTrustAnchorStateTable(env: Env): Promise<void> {
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS ${BACKUP_TRUST_ANCHOR_STATE_TABLE} (
+      state_key TEXT PRIMARY KEY,
+      epoch INTEGER NOT NULL,
+      subject TEXT NOT NULL DEFAULT '',
+      mac TEXT NOT NULL DEFAULT ''
+    )`
+  ).run();
+}
+
+async function readTrustAnchorState(env: Env, stateKey: string): Promise<TrustAnchorState | null> {
+  await ensureTrustAnchorStateTable(env);
+  const row = await env.DB.prepare(
+    `SELECT epoch, subject, mac FROM ${BACKUP_TRUST_ANCHOR_STATE_TABLE} WHERE state_key = ?`
+  ).bind(stateKey).first<{ epoch: number; subject: string; mac: string }>();
+  if (!row) return null;
+  const epoch = Number(row.epoch);
+  const subject = String(row.subject || '');
+  const authenticated = Number.isSafeInteger(epoch) && epoch >= 0
+    && await trustAnchorMacAuthenticated(
+      env, 'bitkey.trust-anchor-state.v1', [stateKey, String(epoch), subject], String(row.mac || ''));
+  return { epoch: Number.isSafeInteger(epoch) ? epoch : 0, subject, authenticated };
+}
+
+/** Next epoch for an anchor: strictly above both the row and the recorded state. */
+async function nextTrustAnchorEpoch(
+  env: Env, stateKey: string, rowEpoch: number
+): Promise<number> {
+  const state = await readTrustAnchorState(env, stateKey);
+  const current = Math.max(
+    Number.isSafeInteger(rowEpoch) ? rowEpoch : 0,
+    state && Number.isSafeInteger(state.epoch) ? state.epoch : 0
+  );
+  return current + 1;
+}
+
+async function writeTrustAnchorState(
+  env: Env, stateKey: string, epoch: number, subject: string
+): Promise<void> {
+  await ensureTrustAnchorStateTable(env);
+  const mac = await trustAnchorMac(
+    env, 'bitkey.trust-anchor-state.v1', [stateKey, String(epoch), subject]);
+  if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate backup trust anchors');
+  await env.DB.prepare(
+    `INSERT INTO ${BACKUP_TRUST_ANCHOR_STATE_TABLE} (state_key, epoch, subject, mac) VALUES (?, ?, ?, ?)
+     ON CONFLICT(state_key) DO UPDATE SET epoch = excluded.epoch,
+       subject = excluded.subject, mac = excluded.mac`
+  ).bind(stateKey, epoch, subject, mac).run();
+}
+
+/**
+ * True when a stored anchor row is the current generation: state MAC
+ * valid, epoch and subject exactly as recorded. Legacy epoch-0 rows
+ * with no state yet are the one migration exception.
+ */
+async function trustAnchorStateMatches(
+  env: Env, stateKey: string, rowEpoch: number, subject: string
+): Promise<boolean> {
+  const state = await readTrustAnchorState(env, stateKey);
+  if (!state) return rowEpoch === 0;
+  return state.authenticated && state.epoch === rowEpoch && state.subject === subject;
+}
+
 interface BackupPublicKeyRow {
   key_id: string;
   kem: string;
@@ -86,18 +188,38 @@ interface BackupPublicKeyRow {
   created_at: string;
   updated_at: string;
   mac: string;
+  epoch: number;
 }
 
 async function backupPublicKeyRowMac(env: Env, row: Omit<BackupPublicKeyRow, 'mac'>): Promise<string | null> {
   return trustAnchorMac(env, 'bitkey.backup-public-key.v1', [
     row.key_id, row.kem, row.public_key, row.ecdh_public_key || '',
     String(row.format_version), row.status, row.created_at, row.updated_at,
+    String(Number(row.epoch) || 0),
   ]);
 }
 
 async function backupPublicKeyRowAuthenticated(env: Env, row: BackupPublicKeyRow): Promise<boolean> {
-  const expected = await backupPublicKeyRowMac(env, row);
-  return !!expected && timingSafeEqualHex(String(row.mac || ''), expected);
+  const fields = [
+    row.key_id, row.kem, row.public_key, row.ecdh_public_key || '',
+    String(row.format_version), row.status, row.created_at, row.updated_at,
+    String(Number(row.epoch) || 0),
+  ];
+  if (await trustAnchorMacAuthenticated(
+    env, 'bitkey.backup-public-key.v1', fields, String(row.mac || ''))) return true;
+  // Legacy pre-epoch MAC (epoch 0 rows only): fields without the epoch.
+  if ((Number(row.epoch) || 0) === 0) {
+    return trustAnchorMacAuthenticated(
+      env, 'bitkey.backup-public-key.v1', fields.slice(0, -1), String(row.mac || ''));
+  }
+  return false;
+}
+
+/** MAC + anti-rollback state: the row must be the current generation. */
+async function backupPublicKeyRowCurrent(env: Env, row: BackupPublicKeyRow): Promise<boolean> {
+  return await backupPublicKeyRowAuthenticated(env, row)
+    && await trustAnchorStateMatches(
+      env, TRUST_ANCHOR_STATE_RECOVERY, Number(row.epoch) || 0, row.key_id);
 }
 
 export const UNAUTHENTICATED_BACKUP_PUBLIC_KEY_ERROR =
@@ -163,7 +285,8 @@ export async function ensureBackupPublicKeysTable(env: Env): Promise<void> {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       ecdh_public_key TEXT NOT NULL DEFAULT '',
-      mac TEXT NOT NULL DEFAULT ''
+      mac TEXT NOT NULL DEFAULT '',
+      epoch INTEGER NOT NULL DEFAULT 0
     )
   `).run();
   // Additive migration for deployments created before the hybrid backup KEM.
@@ -177,6 +300,11 @@ export async function ensureBackupPublicKeysTable(env: Env): Promise<void> {
   if (!(columns.results || []).some((column) => column.name === 'mac')) {
     await env.DB.prepare(
       `ALTER TABLE ${BACKUP_PUBLIC_KEY_TABLE} ADD COLUMN mac TEXT NOT NULL DEFAULT ''`
+    ).run();
+  }
+  if (!(columns.results || []).some((column) => column.name === 'epoch')) {
+    await env.DB.prepare(
+      `ALTER TABLE ${BACKUP_PUBLIC_KEY_TABLE} ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0`
     ).run();
   }
   await env.DB.prepare(
@@ -194,7 +322,7 @@ export async function ensureBackupPublicKeysTable(env: Env): Promise<void> {
 async function readActiveBackupPublicKeyRow(env: Env): Promise<BackupPublicKeyRow | null> {
   await ensureBackupPublicKeysTable(env);
   const row = await env.DB.prepare(
-    `SELECT key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at, mac
+    `SELECT key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at, mac, epoch
      FROM ${BACKUP_PUBLIC_KEY_TABLE} WHERE status = 'active' ORDER BY created_at DESC LIMIT 1`
   ).first<BackupPublicKeyRow>();
   return row || null;
@@ -209,7 +337,7 @@ async function readActiveBackupPublicKeyRow(env: Env): Promise<BackupPublicKeyRo
 export async function getActiveBackupPublicKey(env: Env): Promise<BackupPublicKeyRecord | null> {
   const row = await readActiveBackupPublicKeyRow(env);
   if (!row) return null;
-  if (!await backupPublicKeyRowAuthenticated(env, row)) {
+  if (!await backupPublicKeyRowCurrent(env, row)) {
     throw new Error(UNAUTHENTICATED_BACKUP_PUBLIC_KEY_ERROR);
   }
   return {
@@ -230,7 +358,7 @@ export async function assertBackupKeyRegistrationEligible(env: Env, publicKeyJso
   await ensureBackupPublicKeysTable(env);
   const { publicKey, ecdhPublicKey, keyId } = await importPublicKey(publicKeyJson);
   const existing = await env.DB.prepare(
-    `SELECT key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at, mac
+    `SELECT key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at, mac, epoch
      FROM ${BACKUP_PUBLIC_KEY_TABLE} WHERE key_id = ?`
   ).bind(keyId).first<BackupPublicKeyRow>();
   const sameMaterial = !!existing
@@ -244,14 +372,14 @@ export async function assertBackupKeyRegistrationEligible(env: Env, publicKeyJso
     // path (deep480 #1): eligible only while the row is still
     // unauthenticated; registration authenticates it in place after
     // the handler's step-up + proof of possession.
-    if (await backupPublicKeyRowAuthenticated(env, existing)) {
+    if (await backupPublicKeyRowCurrent(env, existing)) {
       throw new Error('Backup public key already registered');
     }
     return;
   }
   const active = await readActiveBackupPublicKeyRow(env);
   if (active) {
-    throw new Error(await backupPublicKeyRowAuthenticated(env, active)
+    throw new Error(await backupPublicKeyRowCurrent(env, active)
       ? 'An active backup key already exists: retire or reset it first'
       : 'An unauthenticated active backup key exists: retire it first, then register');
   }
@@ -301,7 +429,7 @@ export async function registerBackupPublicKey(
   const ecdhPublicKeyB64 = bytesToBase64Url(ecdhPublicKey);
 
   const existing = await env.DB.prepare(
-    `SELECT key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at, mac
+    `SELECT key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at, mac, epoch
      FROM ${BACKUP_PUBLIC_KEY_TABLE} WHERE key_id = ?`
   ).bind(keyId).first<BackupPublicKeyRow>();
   const sameMaterial = !!existing
@@ -313,7 +441,7 @@ export async function registerBackupPublicKey(
     if (!sameMaterial) {
       throw new Error('Backup public key already registered with different key material');
     }
-    if (await backupPublicKeyRowAuthenticated(env, existing)) {
+    if (await backupPublicKeyRowCurrent(env, existing)) {
       throw new Error('Backup public key already registered');
     }
     // Legacy/tampered-MAC upgrade (deep480 #1): the caller proved
@@ -321,12 +449,15 @@ export async function registerBackupPublicKey(
     // row can now be authenticated in place. Material is unchanged;
     // only updated_at + mac move, CAS-guarded on the old mac so a
     // concurrent swap cannot ride along.
-    const mac = await backupPublicKeyRowMac(env, { ...existing, updated_at: now });
+    const epoch = await nextTrustAnchorEpoch(
+      env, TRUST_ANCHOR_STATE_RECOVERY, Number(existing.epoch) || 0);
+    const mac = await backupPublicKeyRowMac(env, { ...existing, updated_at: now, epoch });
     if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup public key');
+    await writeTrustAnchorState(env, TRUST_ANCHOR_STATE_RECOVERY, epoch, keyId);
     const result = await env.DB.prepare(
-      `UPDATE ${BACKUP_PUBLIC_KEY_TABLE} SET updated_at = ?, mac = ?
+      `UPDATE ${BACKUP_PUBLIC_KEY_TABLE} SET updated_at = ?, mac = ?, epoch = ?
        WHERE key_id = ? AND status = 'active' AND mac = ?`
-    ).bind(now, mac, keyId, String(existing.mac || '')).run();
+    ).bind(now, mac, epoch, keyId, String(existing.mac || '')).run();
     if (!result.meta.changes) {
       throw new Error('Backup public key changed concurrently; retry registration');
     }
@@ -348,7 +479,7 @@ export async function registerBackupPublicKey(
   // never silently replaced.
   const active = await readActiveBackupPublicKeyRow(env);
   if (active) {
-    throw new Error(await backupPublicKeyRowAuthenticated(env, active)
+    throw new Error(await backupPublicKeyRowCurrent(env, active)
       ? 'An active backup key already exists: retire or reset it first'
       : 'An unauthenticated active backup key exists: retire it first, then register');
   }
@@ -379,19 +510,22 @@ export async function registerBackupPublicKey(
     // retired row whose MAC was tampered with is safe to reactivate
     // only because the material is byte-identical to the candidate
     // the caller proved possession of.
+    const epoch = await nextTrustAnchorEpoch(
+      env, TRUST_ANCHOR_STATE_RECOVERY, Number(existing.epoch) || 0);
     const mac = await backupPublicKeyRowMac(env, {
       ...existing,
       kem, public_key: publicKeyB64, ecdh_public_key: ecdhPublicKeyB64,
-      format_version: formatVersion, status: 'active', updated_at: now,
+      format_version: formatVersion, status: 'active', updated_at: now, epoch,
     });
     if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup public key');
+    await writeTrustAnchorState(env, TRUST_ANCHOR_STATE_RECOVERY, epoch, keyId);
     try {
       const result = await env.DB.prepare(
         `UPDATE ${BACKUP_PUBLIC_KEY_TABLE}
          SET kem = ?, public_key = ?, ecdh_public_key = ?, format_version = ?,
-             status = 'active', updated_at = ?, mac = ?
+             status = 'active', updated_at = ?, mac = ?, epoch = ?
          WHERE key_id = ? AND status = 'retired'`
-      ).bind(kem, publicKeyB64, ecdhPublicKeyB64, formatVersion, now, mac, keyId).run();
+      ).bind(kem, publicKeyB64, ecdhPublicKeyB64, formatVersion, now, mac, epoch, keyId).run();
       if (!result.meta.changes) {
         throw new Error('Backup public key already registered');
       }
@@ -403,16 +537,18 @@ export async function registerBackupPublicKey(
     }
     reactivated = true;
   } else {
+    const epoch = await nextTrustAnchorEpoch(env, TRUST_ANCHOR_STATE_RECOVERY, 0);
     const mac = await backupPublicKeyRowMac(env, {
       key_id: keyId, kem, public_key: publicKeyB64, ecdh_public_key: ecdhPublicKeyB64,
-      format_version: formatVersion, status: 'active', created_at: now, updated_at: now,
+      format_version: formatVersion, status: 'active', created_at: now, updated_at: now, epoch,
     });
     if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup public key');
+    await writeTrustAnchorState(env, TRUST_ANCHOR_STATE_RECOVERY, epoch, keyId);
     try {
       await env.DB.prepare(
-        `INSERT INTO ${BACKUP_PUBLIC_KEY_TABLE} (key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at, mac)
-         VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)`
-      ).bind(keyId, kem, publicKeyB64, ecdhPublicKeyB64, formatVersion, now, now, mac).run();
+        `INSERT INTO ${BACKUP_PUBLIC_KEY_TABLE} (key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at, mac, epoch)
+         VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`
+      ).bind(keyId, kem, publicKeyB64, ecdhPublicKeyB64, formatVersion, now, now, mac, epoch).run();
     } catch (error) {
       // The partial unique index rejects a concurrent second active insert. Surface
       // it with the same clean error the pre-check above produces.
@@ -442,7 +578,7 @@ export async function registerBackupPublicKey(
 export async function retireBackupPublicKey(env: Env, keyId: string, userId: string): Promise<void> {
   await ensureBackupPublicKeysTable(env);
   const row = await env.DB.prepare(
-    `SELECT key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at, mac
+    `SELECT key_id, kem, public_key, ecdh_public_key, format_version, status, created_at, updated_at, mac, epoch
      FROM ${BACKUP_PUBLIC_KEY_TABLE} WHERE key_id = ? AND status = 'active'`
   ).bind(keyId).first<BackupPublicKeyRow>();
   if (!row) {
@@ -458,13 +594,18 @@ export async function retireBackupPublicKey(env: Env, keyId: string, userId: str
   // would legitimize the swapped material and brick re-registration
   // of the genuine key. An unauthenticated row stays mac='' so the
   // register path can replace its material after proof of possession.
-  const mac = await backupPublicKeyRowAuthenticated(env, row)
-    ? await backupPublicKeyRowMac(env, { ...row, status: 'retired', updated_at: now })
+  const epoch = await nextTrustAnchorEpoch(
+    env, TRUST_ANCHOR_STATE_RECOVERY, Number(row.epoch) || 0);
+  const mac = await backupPublicKeyRowCurrent(env, row)
+    ? await backupPublicKeyRowMac(env, { ...row, status: 'retired', updated_at: now, epoch })
     : null;
+  // Tombstone first (deep600 #14): replaying the pre-retire active
+  // row afterwards mismatches epoch+subject and is refused.
+  await writeTrustAnchorState(env, TRUST_ANCHOR_STATE_RECOVERY, epoch, '');
   const result = await env.DB.prepare(
-    `UPDATE ${BACKUP_PUBLIC_KEY_TABLE} SET status = 'retired', updated_at = ?, mac = ?
+    `UPDATE ${BACKUP_PUBLIC_KEY_TABLE} SET status = 'retired', updated_at = ?, mac = ?, epoch = ?
      WHERE key_id = ? AND status = 'active'`
-  ).bind(now, mac || '', keyId).run();
+  ).bind(now, mac || '', epoch, keyId).run();
   if (!result.meta.changes) {
     throw new Error('No active backup public key found to retire');
   }
@@ -617,7 +758,8 @@ function createSignerTableSql(table: string): string {
     public_key TEXT NOT NULL,
     private_key TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    mac TEXT NOT NULL DEFAULT ''
+    mac TEXT NOT NULL DEFAULT '',
+    epoch INTEGER NOT NULL DEFAULT 0
   )`;
 }
 
@@ -653,6 +795,14 @@ async function ensureSignerTableLayout(env: Env): Promise<void> {
     ).bind(BACKUP_SIGNER_KEY_TABLE_V2).first<{ sql: string | null }>();
     if (leftover?.sql) {
       await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE_V2} RENAME TO ${BACKUP_SIGNER_KEY_TABLE}`).run();
+      const columns = await env.DB.prepare(`PRAGMA table_info(${BACKUP_SIGNER_KEY_TABLE})`)
+        .all<{ name: string }>();
+      if (!(columns.results || []).some((column) => column.name === 'epoch')) {
+        await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE} ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0`).run();
+      }
+      if (!(columns.results || []).some((column) => column.name === 'mac')) {
+        await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE} ADD COLUMN mac TEXT NOT NULL DEFAULT ''`).run();
+      }
       return;
     }
     await env.DB.prepare(createSignerTableSql(BACKUP_SIGNER_KEY_TABLE)).run();
@@ -671,6 +821,9 @@ async function ensureSignerTableLayout(env: Env): Promise<void> {
       .all<{ name: string }>();
     if (!(columns.results || []).some((column) => column.name === 'mac')) {
       await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE} ADD COLUMN mac TEXT NOT NULL DEFAULT ''`).run();
+    }
+    if (!(columns.results || []).some((column) => column.name === 'epoch')) {
+      await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE} ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0`).run();
     }
     return;
   }
@@ -701,17 +854,35 @@ interface BackupSignerRow {
   private_key: string;
   created_at: string;
   mac: string;
+  epoch: number;
 }
 
 async function signerRowMac(env: Env, row: Omit<BackupSignerRow, 'mac'>): Promise<string | null> {
   return trustAnchorMac(env, 'bitkey.backup-signer-key.v1', [
     row.key_id, row.alg || '', row.public_key, row.private_key, row.created_at,
+    String(Number(row.epoch) || 0),
   ]);
 }
 
 async function signerRowAuthenticated(env: Env, row: BackupSignerRow): Promise<boolean> {
-  const expected = await signerRowMac(env, row);
-  return !!expected && timingSafeEqualHex(String(row.mac || ''), expected);
+  const fields = [
+    row.key_id, row.alg || '', row.public_key, row.private_key, row.created_at,
+    String(Number(row.epoch) || 0),
+  ];
+  if (await trustAnchorMacAuthenticated(
+    env, 'bitkey.backup-signer-key.v1', fields, String(row.mac || ''))) return true;
+  if ((Number(row.epoch) || 0) === 0) {
+    return trustAnchorMacAuthenticated(
+      env, 'bitkey.backup-signer-key.v1', fields.slice(0, -1), String(row.mac || ''));
+  }
+  return false;
+}
+
+/** MAC + anti-rollback state: the row must be the current generation. */
+async function signerRowCurrent(env: Env, row: BackupSignerRow): Promise<boolean> {
+  return await signerRowAuthenticated(env, row)
+    && await trustAnchorStateMatches(
+      env, TRUST_ANCHOR_STATE_SIGNER, Number(row.epoch) || 0, row.key_id);
 }
 
 const UNAUTHENTICATED_SIGNER_ERROR =
@@ -771,6 +942,13 @@ async function proveLegacySignerRow(
  * Returns the signer with its unsealed private key.
  */
 async function loadAuthenticatedSigner(env: Env, row: BackupSignerRow): Promise<BackupSignerKey> {
+  // Anti-rollback (deep600 #14): a replayed pre-reset row carries a
+  // valid MAC and a provable sealed pair, but its epoch/subject no
+  // longer matches the recorded state. Refuse before any proof.
+  if (!await trustAnchorStateMatches(
+    env, TRUST_ANCHOR_STATE_SIGNER, Number(row.epoch) || 0, row.key_id)) {
+    throw new Error(UNAUTHENTICATED_SIGNER_ERROR);
+  }
   const hasMac = !!String(row.mac || '').trim();
   if (hasMac && !await signerRowAuthenticated(env, row)) {
     throw new Error(UNAUTHENTICATED_SIGNER_ERROR);
@@ -783,13 +961,19 @@ async function loadAuthenticatedSigner(env: Env, row: BackupSignerRow): Promise<
   if (opened.needsRewrap) {
     privateKeyEnvelope = await sealSignerPrivateKey(env, opened.privateKey);
   }
-  if (!hasMac || opened.needsRewrap) {
-    const mac = await signerRowMac(env, { ...row, private_key: privateKeyEnvelope });
+  // Upgrade legacy rows in place: assign an epoch + MAC (and record
+  // the state) once the pair has proved itself.
+  if (!hasMac || opened.needsRewrap || (Number(row.epoch) || 0) === 0) {
+    const epoch = (Number(row.epoch) || 0) > 0
+      ? Number(row.epoch)
+      : await nextTrustAnchorEpoch(env, TRUST_ANCHOR_STATE_SIGNER, 0);
+    const mac = await signerRowMac(env, { ...row, private_key: privateKeyEnvelope, epoch });
     if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup signer key');
+    await writeTrustAnchorState(env, TRUST_ANCHOR_STATE_SIGNER, epoch, row.key_id);
     await env.DB.prepare(
-      `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET private_key = ?, mac = ?
+      `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET private_key = ?, mac = ?, epoch = ?
        WHERE singleton = 1 AND key_id = ? AND mac = ?`
-    ).bind(privateKeyEnvelope, mac, row.key_id, String(row.mac || '')).run();
+    ).bind(privateKeyEnvelope, mac, epoch, row.key_id, String(row.mac || '')).run();
   }
   const publicKey = base64UrlToBytes(row.public_key);
   return {
@@ -808,7 +992,7 @@ export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> 
     `INSERT OR IGNORE INTO ${BACKUP_SIGNER_KEY_TABLE} (singleton, key_id, alg, public_key, private_key, created_at, mac) VALUES (1, '', '', '', '', ?, '')`
   ).bind(new Date().toISOString()).run();
   const existing = await env.DB.prepare(
-    `SELECT key_id, alg, public_key, private_key, created_at, mac FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
+    `SELECT key_id, alg, public_key, private_key, created_at, mac, epoch FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
   ).first<BackupSignerRow>();
   if (!existing) throw new Error('Backup signer key row is missing after initialization');
   if (existing.key_id) {
@@ -817,24 +1001,38 @@ export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> 
   const signer = await generateBackupSignerKey();
   const sealed = await sealSignerPrivateKey(env, signer.privateKey);
   const createdAt = new Date().toISOString();
+  const epoch = await nextTrustAnchorEpoch(
+    env, TRUST_ANCHOR_STATE_SIGNER, Number(existing.epoch) || 0);
   const mac = await signerRowMac(env, {
     key_id: signer.keyId, alg: signer.alg,
     public_key: bytesToBase64Url(signer.publicKey),
-    private_key: sealed, created_at: createdAt,
+    private_key: sealed, created_at: createdAt, epoch,
   });
   if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup signer key');
   const update = await env.DB.prepare(
-    `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET key_id = ?, alg = ?, public_key = ?, private_key = ?, created_at = ?, mac = ? WHERE singleton = 1 AND key_id = ''`
-  ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, createdAt, mac).run();
+    `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET key_id = ?, alg = ?, public_key = ?, private_key = ?, created_at = ?, mac = ?, epoch = ? WHERE singleton = 1 AND key_id = ''`
+  ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, createdAt, mac, epoch).run();
   if (Number(update.meta?.changes ?? 0) === 0) {
     // A concurrent request initialized the key first; use the winner
-    // (authenticated the same way as any stored row).
-    const winner = await env.DB.prepare(
-      `SELECT key_id, alg, public_key, private_key, created_at, mac FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
-    ).first<BackupSignerRow>();
-    if (!winner?.key_id) throw new Error('Backup signer key initialization did not converge');
-    return loadAuthenticatedSigner(env, winner);
+    // (authenticated the same way as any stored row). The winner
+    // records the anti-rollback state right after claiming the row,
+    // so retry briefly instead of failing on that window.
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const winner = await env.DB.prepare(
+        `SELECT key_id, alg, public_key, private_key, created_at, mac, epoch FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
+      ).first<BackupSignerRow>();
+      if (!winner?.key_id) throw new Error('Backup signer key initialization did not converge');
+      try {
+        return await loadAuthenticatedSigner(env, winner);
+      } catch (error) {
+        lastError = error;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('Backup signer key initialization did not converge');
   }
+  await writeTrustAnchorState(env, TRUST_ANCHOR_STATE_SIGNER, epoch, signer.keyId);
   return signer;
 }
 
@@ -874,53 +1072,75 @@ export async function resetBackupSignerKey(
 ): Promise<BackupSignerResetResult> {
   await ensureSignerTableLayout(env);
   const existing = await env.DB.prepare(
-    `SELECT key_id, alg, public_key, private_key, created_at, mac FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
+    `SELECT key_id, alg, public_key, private_key, created_at, mac, epoch FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
   ).first<BackupSignerRow>();
   let previousKeyId = String(existing?.key_id || '').trim() || null;
   let previousPublicKey = String(existing?.public_key || '').trim() || null;
-  // Previous-signer trust (deep480 #1): pinning/returning the previous
-  // public key is only safe when the row is authenticated, or when it
-  // cannot be checked because the sealing secret rotated (the reset
-  // escape hatch; pinning is then the admin's explicit decision). If
-  // the envelope still unseals but the public half does not match the
-  // private half, the row was tampered with in D1: never pin or
-  // present that key as the previous signer.
-  if (existing?.key_id && previousKeyId
-      && !await signerRowAuthenticated(env, existing)) {
-    try {
-      const opened = await openSignerPrivateKey(env, existing.private_key);
-      if (!await proveLegacySignerRow(existing, opened.privateKey)) {
-        previousKeyId = null;
-        previousPublicKey = null;
+  // Previous-signer trust (deep480 #1 + deep600 #5/#14): the previous
+  // key may be pinned/returned ONLY when the stored row proves itself
+  // — current-generation state match plus a valid MAC, or the sealed-pair proof
+  // for a legacy pre-MAC row. An envelope that no longer unseals is
+  // NOT proof: a D1-injected signer row (attacker public key, garbage
+  // private envelope) looks exactly like secret rotation, and the old
+  // keep-on-unseal-failure path laundered it into a trusted pin.
+  // Unprovable previous keys are dropped; the admin can still pin a
+  // signer key they confirm out of band via the trusted-signer flow.
+  if (existing?.key_id && previousKeyId && previousPublicKey) {
+    let proven = false;
+    if (await trustAnchorStateMatches(
+      env, TRUST_ANCHOR_STATE_SIGNER, Number(existing.epoch) || 0, existing.key_id)) {
+      if (await signerRowAuthenticated(env, existing)) {
+        proven = true;
+      } else if (!String(existing.mac || '').trim()) {
+        try {
+          const opened = await openSignerPrivateKey(env, existing.private_key);
+          proven = await proveLegacySignerRow(existing, opened.privateKey);
+        } catch {
+          proven = false;
+        }
       }
-    } catch {
-      // Envelope no longer unseals (secret rotation): keep the
-      // previous key available for the admin's explicit pin decision.
+    }
+    if (proven) {
+      try {
+        proven = await sha256Hex(base64UrlToBytes(previousPublicKey))
+          === previousKeyId.toLowerCase();
+      } catch {
+        proven = false;
+      }
+    }
+    if (!proven) {
+      previousKeyId = null;
+      previousPublicKey = null;
     }
   }
 
   const signer = await generateBackupSignerKey();
   const sealed = await sealSignerPrivateKey(env, signer.privateKey);
   const now = new Date().toISOString();
+  const epoch = await nextTrustAnchorEpoch(
+    env, TRUST_ANCHOR_STATE_SIGNER, Number(existing?.epoch) || 0);
   const mac = await signerRowMac(env, {
     key_id: signer.keyId, alg: signer.alg,
     public_key: bytesToBase64Url(signer.publicKey),
-    private_key: sealed, created_at: now,
+    private_key: sealed, created_at: now, epoch,
   });
   if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup signer key');
+  // State first (deep600 #14): replaying the pre-reset row afterwards
+  // mismatches epoch+subject even though its MAC still verifies.
+  await writeTrustAnchorState(env, TRUST_ANCHOR_STATE_SIGNER, epoch, signer.keyId);
   let changes: number;
   if (existing) {
     const update = await env.DB.prepare(
-      `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET key_id = ?, alg = ?, public_key = ?, private_key = ?, created_at = ?, mac = ?
+      `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET key_id = ?, alg = ?, public_key = ?, private_key = ?, created_at = ?, mac = ?, epoch = ?
        WHERE singleton = 1 AND key_id = ?`
-    ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, now, mac,
+    ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, now, mac, epoch,
       String(existing.key_id || '')).run();
     changes = Number(update.meta?.changes ?? 0);
   } else {
     const insert = await env.DB.prepare(
-      `INSERT OR IGNORE INTO ${BACKUP_SIGNER_KEY_TABLE} (singleton, key_id, alg, public_key, private_key, created_at, mac)
-       VALUES (1, ?, ?, ?, ?, ?, ?)`
-    ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, now, mac).run();
+      `INSERT OR IGNORE INTO ${BACKUP_SIGNER_KEY_TABLE} (singleton, key_id, alg, public_key, private_key, created_at, mac, epoch)
+       VALUES (1, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, now, mac, epoch).run();
     changes = Number(insert.meta?.changes ?? 0);
   }
   if (changes !== 1) {
@@ -995,15 +1215,26 @@ const BACKUP_TRUSTED_SIGNER_KEYS_TABLE = 'backup_trusted_signer_keys';
  * silent migration of legacy rows: a legacy row is indistinguishable
  * from an injected one.
  */
-async function trustedSignerPinMac(env: Env, keyId: string, publicKey: string, createdAt: string): Promise<string | null> {
-  const secret = String(env.ACCOUNT_ENCRYPTION_KEY || env.JWT_SECRET || '');
-  if (!secret) return null;
-  const keyMaterial = await crypto.subtle.digest(
-    'SHA-256', new TextEncoder().encode(`bitkey.trusted-signer-pin.v1\0${secret}`));
-  const key = await crypto.subtle.importKey('raw', keyMaterial, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  const mac = await crypto.subtle.sign(
-    'HMAC', key, new TextEncoder().encode(`${keyId}\n${publicKey}\n${createdAt}`));
-  return Array.from(new Uint8Array(mac), (b) => b.toString(16).padStart(2, '0')).join('');
+async function trustedSignerPinMac(
+  env: Env, keyId: string, publicKey: string, createdAt: string, epoch: number
+): Promise<string | null> {
+  return trustAnchorMac(env, 'bitkey.trusted-signer-pin.v1', [
+    keyId, publicKey, createdAt, String(Number(epoch) || 0),
+  ]);
+}
+
+async function trustedSignerPinAuthenticated(
+  env: Env, keyId: string, publicKey: string, createdAt: string, epoch: number, mac: string
+): Promise<boolean> {
+  if (await trustAnchorMacAuthenticated(env, 'bitkey.trusted-signer-pin.v1', [
+    keyId, publicKey, createdAt, String(Number(epoch) || 0),
+  ], mac)) return true;
+  if ((Number(epoch) || 0) === 0) {
+    return trustAnchorMacAuthenticated(env, 'bitkey.trusted-signer-pin.v1', [
+      keyId, publicKey, createdAt,
+    ], mac);
+  }
+  return false;
 }
 
 function timingSafeEqualHex(a: string, b: string): boolean {
@@ -1019,7 +1250,8 @@ async function ensureTrustedSignerKeysTable(env: Env): Promise<void> {
       key_id TEXT PRIMARY KEY,
       public_key TEXT NOT NULL,
       created_at TEXT NOT NULL,
-      mac TEXT NOT NULL DEFAULT ''
+      mac TEXT NOT NULL DEFAULT '',
+      epoch INTEGER NOT NULL DEFAULT 0
     )`
   ).run();
   const columns = await env.DB.prepare(`PRAGMA table_info(${BACKUP_TRUSTED_SIGNER_KEYS_TABLE})`)
@@ -1029,6 +1261,11 @@ async function ensureTrustedSignerKeysTable(env: Env): Promise<void> {
       `ALTER TABLE ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} ADD COLUMN mac TEXT NOT NULL DEFAULT ''`
     ).run();
   }
+  if (!(columns.results || []).some((column) => column.name === 'epoch')) {
+    await env.DB.prepare(
+      `ALTER TABLE ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0`
+    ).run();
+  }
 }
 
 export async function listTrustedBackupSignerKeys(
@@ -1036,18 +1273,22 @@ export async function listTrustedBackupSignerKeys(
 ): Promise<Array<{ keyId: string; publicKey: string; createdAt: string }>> {
   await ensureTrustedSignerKeysTable(env);
   const rows = await env.DB.prepare(
-    `SELECT key_id, public_key, created_at, mac FROM ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} ORDER BY created_at ASC`
-  ).all<{ key_id: string; public_key: string; created_at: string; mac: string }>();
+    `SELECT key_id, public_key, created_at, mac, epoch FROM ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} ORDER BY created_at ASC`
+  ).all<{ key_id: string; public_key: string; created_at: string; mac: string; epoch: number }>();
   const authenticated: Array<{ keyId: string; publicKey: string; createdAt: string }> = [];
   for (const row of rows.results || []) {
     const keyId = String(row.key_id || '');
     const publicKey = String(row.public_key || '');
     const createdAt = String(row.created_at || '');
-    const expected = await trustedSignerPinMac(env, keyId, publicKey, createdAt);
-    if (!expected || !timingSafeEqualHex(String(row.mac || ''), expected)) {
-      // Legacy (pre-MAC) or injected/tampered pin: never trusted. The
-      // admin must re-pin the signer key explicitly to restore trust.
-      console.warn('Ignoring unauthenticated trusted signer pin (missing/invalid MAC); re-pin the signer key', { keyId });
+    const epoch = Number(row.epoch) || 0;
+    // MAC + anti-rollback state (deep600 #14): a pin replayed after
+    // unpin mismatches the tombstone epoch/subject and stays untrusted
+    // even though its MAC still verifies.
+    if (!await trustedSignerPinAuthenticated(env, keyId, publicKey, createdAt, epoch, String(row.mac || ''))
+        || !await trustAnchorStateMatches(env, trustAnchorStatePinKey(keyId), epoch, keyId)) {
+      // Legacy (pre-MAC), injected/tampered, or rolled-back pin: never
+      // trusted. The admin must re-pin explicitly to restore trust.
+      console.warn('Ignoring unauthenticated trusted signer pin (missing/invalid MAC or stale epoch); re-pin the signer key', { keyId });
       continue;
     }
     authenticated.push({ keyId, publicKey, createdAt });
@@ -1088,25 +1329,42 @@ export async function addTrustedBackupSignerKey(
     throw new Error('Signer key id does not match the SHA-256 fingerprint of the public key');
   }
   await ensureTrustedSignerKeysTable(env);
+  const existingPin = await env.DB.prepare(
+    `SELECT epoch FROM ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} WHERE key_id = ?`
+  ).bind(fingerprint).first<{ epoch: number }>();
+  const epoch = await nextTrustAnchorEpoch(
+    env, trustAnchorStatePinKey(fingerprint), Number(existingPin?.epoch) || 0);
   const createdAt = new Date().toISOString();
-  const mac = await trustedSignerPinMac(env, fingerprint, normalizedPublicKey, createdAt);
+  const mac = await trustedSignerPinMac(env, fingerprint, normalizedPublicKey, createdAt, epoch);
   if (!mac) {
     throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate signer pins');
   }
+  await writeTrustAnchorState(env, trustAnchorStatePinKey(fingerprint), epoch, fingerprint);
   // Upsert: re-pinning the same key rewrites a legacy/unauthenticated
   // row with a MAC instead of failing on the primary key.
   await env.DB.prepare(
-    `INSERT INTO ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} (key_id, public_key, created_at, mac) VALUES (?, ?, ?, ?)
+    `INSERT INTO ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} (key_id, public_key, created_at, mac, epoch) VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(key_id) DO UPDATE SET public_key = excluded.public_key,
-       created_at = excluded.created_at, mac = excluded.mac`
-  ).bind(fingerprint, normalizedPublicKey, createdAt, mac).run();
+       created_at = excluded.created_at, mac = excluded.mac, epoch = excluded.epoch`
+  ).bind(fingerprint, normalizedPublicKey, createdAt, mac, epoch).run();
 }
 
 export async function removeTrustedBackupSignerKey(env: Env, keyId: string): Promise<number> {
   await ensureTrustedSignerKeysTable(env);
+  const normalizedKeyId = String(keyId || '').trim();
+  const existingPin = await env.DB.prepare(
+    `SELECT epoch FROM ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} WHERE key_id = ?`
+  ).bind(normalizedKeyId).first<{ epoch: number }>();
+  // Tombstone first (deep600 #14): replaying the deleted pin row
+  // afterwards mismatches epoch+subject and is never trusted again.
+  // Written even when no pin row exists, so a replayed legacy pin
+  // cannot resurrect trust after an explicit unpin.
+  const epoch = await nextTrustAnchorEpoch(
+    env, trustAnchorStatePinKey(normalizedKeyId), Number(existingPin?.epoch) || 0);
+  await writeTrustAnchorState(env, trustAnchorStatePinKey(normalizedKeyId), epoch, '');
   const result = await env.DB.prepare(
     `DELETE FROM ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} WHERE key_id = ?`
-  ).bind(String(keyId || '').trim()).run();
+  ).bind(normalizedKeyId).run();
   return Number(result.meta?.changes ?? 0);
 }
 
@@ -1124,7 +1382,7 @@ export async function readExistingSignerPublicKey(env: Env): Promise<{ keyId: st
   // reached on a restore before any export has initialized the signer.
   await ensureSignerTableLayout(env);
   const row = await env.DB.prepare(
-    `SELECT key_id, alg, public_key, private_key, created_at, mac FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
+    `SELECT key_id, alg, public_key, private_key, created_at, mac, epoch FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
   ).first<BackupSignerRow>();
   const keyId = String(row?.key_id || '').trim();
   const publicKey = String(row?.public_key || '').trim();
@@ -1135,6 +1393,11 @@ export async function readExistingSignerPublicKey(env: Env): Promise<{ keyId: st
   // a MAC). Anything else — invalid MAC, swapped public key, envelope
   // that no longer unseals after secret rotation — is NOT trusted for
   // verification; the admin pins the signer key out of band instead.
+  if (!await trustAnchorStateMatches(
+    env, TRUST_ANCHOR_STATE_SIGNER, Number(row.epoch) || 0, keyId)) {
+    console.warn('Ignoring rolled-back backup signer row (stale epoch); pin the signer key or reset it', { keyId });
+    return null;
+  }
   if (String(row.mac || '').trim()) {
     if (!await signerRowAuthenticated(env, row)) {
       console.warn('Ignoring unauthenticated backup signer row (invalid MAC); pin the signer key or reset it', { keyId });

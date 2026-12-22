@@ -105,6 +105,7 @@ jobs:
       # code modifying them mid-gate fails the job instead.
       - name: Run regression gate on the uploaded files
         run: |
+          node scripts/validate-supply-chain.mjs --lockfile-registry
           npm ci --legacy-peer-deps
           npm run test:all
           npm run build

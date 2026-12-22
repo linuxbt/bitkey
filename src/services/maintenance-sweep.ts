@@ -11,23 +11,30 @@ import { StorageService } from './storage';
 // statement group so a restore starting mid-sweep stops further
 // deletes instead of trimming the restored instance.
 //
-// Read-quota discipline (deep480): the per-group cap deletes are
-// ROW_NUMBER() window scans over their whole table. Running them
-// every 5-minute tick re-read e.g. a 50k-row audit_logs 288x/day
-// (~14.4M D1 rows read/day) and a 100k-row used_refresh_tokens
-// 288x/day, burning the free-tier read quota on tables that barely
-// change between ticks. So the sweep is tiered:
-// - Every tick: expired-row deletes only. These are index-range
-//   deletes (indexes ensured below) that read only rows being
-//   deleted, plus the rate-limit cleanup (indexed/counter-driven).
+// Read-quota discipline (deep480, deep600 #10): the per-group cap
+// deletes are ROW_NUMBER() window scans over their whole table.
+// Running them every 5-minute tick re-read e.g. a 50k-row audit_logs
+// 288x/day (~14.4M D1 rows read/day) and a 100k-row
+// used_refresh_tokens 288x/day, burning the free-tier read quota on
+// tables that barely change between ticks. So the sweep is tiered:
+// - Every tick: expired-row deletes only. These are single-predicate
+//   index-range deletes (indexes ensured below; OR predicates are
+//   split so each side uses its index instead of a full scan) that
+//   read only rows being deleted, plus the rate-limit cleanup
+//   (indexed/counter-driven).
 // - Hourly slot (first tick of the hour): caps whose excess rows stay
-//   *valid* while they linger — refresh-token families, trusted 2FA
-//   tokens, WebAuthn challenges — plus configured audit retention and
-//   rate-limit counter reconciliation (COUNT(*) scans).
+//   *valid* while they linger — refresh-token families and trusted
+//   2FA tokens.
 // - Daily slot (first tick of the UTC day): caps whose excess is
-//   inert storage — used-refresh replay digests beyond 1000/family
-//   and the audit-log per-actor ceiling. Their tables are the largest
-//   window scans, so they get the longest interval.
+//   inert storage — used-refresh replay digests beyond 1000/family,
+//   the audit-log per-actor ceiling, WebAuthn challenge caps
+//   (challenges expire on their own TTL and expired/used rows are
+//   deleted every tick; the caps only bound storage), configured
+//   audit retention (its max-entries prune is an OFFSET scan), and
+//   rate-limit counter reconciliation (COUNT(*) scans over tables
+//   capped at 100k rows each — hourly that alone could re-read
+//   ~4.8M rows/day at the cap). Their tables are the largest scans,
+//   so they get the longest interval.
 // Cap deletes loop in bounded batches (maxBatchesPerCap x
 // maxDeletesPerStatement per run) so a backlog drains at a known
 // rate instead of one statement per interval.
@@ -96,9 +103,26 @@ const MAINTENANCE_INDEXES = [
     "ON webauthn_challenges(scope, (COALESCE(user_id, '')), created_at DESC, challenge_hash DESC)",
   'CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_created ' +
     'ON webauthn_challenges(created_at DESC, challenge_hash DESC)',
+  // Expired/used challenge deletes (here and on the unauthenticated
+  // challenge-creation path, which deletes expired-or-used rows in
+  // one predicate): with both indexes
+  // present SQLite answers that OR with a multi-index merge instead
+  // of a full table scan an unauthenticated caller can amplify
+  // (deep600 #10). The used_at index is partial: live challenges
+  // (used_at NULL, the bulk) stay out of it.
+  'CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_expires ' +
+    'ON webauthn_challenges(expires_at)',
+  'CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_used ' +
+    'ON webauthn_challenges(used_at) WHERE used_at IS NOT NULL',
   'CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_recent ' +
     "ON audit_logs((COALESCE(actor_user_id, '')), created_at DESC, id DESC)",
+  'CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ' +
+    'ON audit_logs(created_at)',
 ] as const;
+
+const MAINTENANCE_INDEX_NAMES = MAINTENANCE_INDEXES.map(
+  (sql) => /CREATE INDEX IF NOT EXISTS (\S+)/.exec(sql)?.[1] || ''
+);
 
 const maintenanceIndexesReadyFor = new WeakSet<D1Database>();
 const maintenanceIndexesEnsuring = new WeakMap<D1Database, Promise<void>>();
@@ -108,8 +132,21 @@ async function ensureMaintenanceIndexes(db: D1Database): Promise<void> {
   const inFlight = maintenanceIndexesEnsuring.get(db);
   if (inFlight) return inFlight;
   const ensuring = (async () => {
-    for (const sql of MAINTENANCE_INDEXES) {
-      await db.prepare(sql).run();
+    // Cron isolates are usually cold, so the WeakSet above rarely
+    // hits: one schema lookup replaces a dozen CREATE INDEX IF NOT
+    // EXISTS statements on every tick when the indexes already exist
+    // (deep600 #10). The lookup is authoritative (not a config
+    // marker), so a restored/rebuilt database missing indexes still
+    // gets them created.
+    const existingRows = await db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+      .all<{ name: string }>()
+      .catch(() => null);
+    const existingNames = new Set((existingRows?.results || []).map((row) => row.name));
+    if (!existingRows || MAINTENANCE_INDEX_NAMES.some((name) => !existingNames.has(name))) {
+      for (const sql of MAINTENANCE_INDEXES) {
+        await db.prepare(sql).run();
+      }
     }
     maintenanceIndexesReadyFor.add(db);
   })();
@@ -174,10 +211,17 @@ export async function runMaintenanceSweep(
   await ensureMaintenanceIndexes(db);
 
   // --- Refresh tokens -------------------------------------------------
+  // Split the OR: each expiry column has its own index, and a
+  // single-predicate range delete reads only rows being deleted
+  // (deep600 #10).
   await runBoundedDeleteBatches(db,
     'DELETE FROM refresh_tokens WHERE token IN (' +
-    'SELECT token FROM refresh_tokens WHERE expires_at < ? OR absolute_expires_at < ? LIMIT ?)',
-    [nowMs, nowMs, maxDeletes], deleted, 'refreshTokensExpired');
+    'SELECT token FROM refresh_tokens WHERE expires_at < ? LIMIT ?)',
+    [nowMs, maxDeletes], deleted, 'refreshTokensExpired');
+  await runBoundedDeleteBatches(db,
+    'DELETE FROM refresh_tokens WHERE token IN (' +
+    'SELECT token FROM refresh_tokens WHERE absolute_expires_at < ? LIMIT ?)',
+    [nowMs, maxDeletes], deleted, 'refreshTokensExpired');
   if (heavyCapsRun) {
     await runBoundedDeleteBatches(db,
       'DELETE FROM refresh_tokens WHERE token IN (' +
@@ -228,11 +272,23 @@ export async function runMaintenanceSweep(
   if (await quiesced()) return { skipped: true, deleted, heavyCapsRun, dailyCapsRun };
 
   // --- WebAuthn challenges --------------------------------------------
+  // Split the OR so each side is an index range (expires index /
+  // partial used index); the combined predicate full-scanned the
+  // table every tick (deep600 #10). Caps move to the daily tier:
+  // challenges expire on their own TTL and expired/used rows are
+  // removed above every tick, so excess over a cap is inert storage
+  // for at most a day, while the window + OFFSET scans over a table
+  // an unauthenticated caller can fill to the 100k ceiling no longer
+  // re-read it hourly.
   await runBoundedDeleteBatches(db,
     'DELETE FROM webauthn_challenges WHERE challenge_hash IN (' +
-    'SELECT challenge_hash FROM webauthn_challenges WHERE expires_at < ? OR used_at IS NOT NULL LIMIT ?)',
+    'SELECT challenge_hash FROM webauthn_challenges WHERE expires_at < ? LIMIT ?)',
     [nowMs, maxDeletes], deleted, 'webauthnChallengesExpired');
-  if (heavyCapsRun) {
+  await runBoundedDeleteBatches(db,
+    'DELETE FROM webauthn_challenges WHERE challenge_hash IN (' +
+    'SELECT challenge_hash FROM webauthn_challenges WHERE used_at IS NOT NULL LIMIT ?)',
+    [maxDeletes], deleted, 'webauthnChallengesExpired');
+  if (dailyCapsRun) {
     await runBoundedDeleteBatches(db,
       'DELETE FROM webauthn_challenges WHERE challenge_hash IN (' +
       'SELECT challenge_hash FROM (SELECT challenge_hash, ROW_NUMBER() OVER (' +
@@ -248,10 +304,12 @@ export async function runMaintenanceSweep(
   if (await quiesced()) return { skipped: true, deleted, heavyCapsRun, dailyCapsRun };
 
   // --- Audit logs -------------------------------------------------------
-  // Configured retention (hourly tier; its max-entries prune is an
-  // OFFSET scan) and the hard per-actor ceiling (daily tier — the
-  // largest window scan in the sweep).
-  if (heavyCapsRun) {
+  // Configured retention and the hard per-actor ceiling, both daily
+  // tier (deep600 #10): retention is day-granular and its
+  // max-entries prune is an OFFSET scan, and the per-actor ceiling
+  // is the largest window scan in the sweep. (Saving new retention
+  // settings still applies them immediately on that path.)
+  if (dailyCapsRun) {
     const storage = new StorageService(db, env.ACCOUNT_ENCRYPTION_KEY);
     await applyAuditLogRetention(storage);
   }
@@ -267,8 +325,10 @@ export async function runMaintenanceSweep(
 
   // --- Rate-limit tables ------------------------------------------------
   // Every tick (indexed expired deletes + counter-driven trim);
-  // counter reconciliation COUNT(*) scans only on the hourly slot.
-  await cleanupRateLimitTables(db, nowMs, { reconcile: heavyCapsRun });
+  // counter reconciliation COUNT(*) scans only on the daily slot
+  // (deep600 #10) — the counters drive eviction meanwhile and any
+  // drift is corrected within a day.
+  await cleanupRateLimitTables(db, nowMs, { reconcile: dailyCapsRun });
 
   return { skipped: false, deleted, heavyCapsRun, dailyCapsRun };
 }

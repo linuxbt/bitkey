@@ -17,9 +17,16 @@ export interface VaultSnapshotIntegrity {
   generation: number;
   prevHash: string;
   mac: string;
-  // Always true since deep480: the MAC is HMAC-SHA-256 keyed with
-  // session key material (the App passes the vault encryption key,
-  // which never appears in the snapshot; the MAC key/kid does). The v1
+  // Always true since deep480: the MAC is HMAC-SHA-256 keyed with a
+  // key derived (domain-separated, deep600) from the vault encryption
+  // key, which never appears in the snapshot. The public key id (kid,
+  // session.symMacKey) must never be the MAC key: it rides inside
+  // every cipher EncString, so anyone able to rewrite IndexedDB could
+  // forge a snapshot MAC with it. Every App path passes symEncKey.
+  // Records MAC'd before deep600 (directly with the encryption key on
+  // the sync paths, or with the kid on the cached/incremental paths)
+  // fail verification, are cleared, and are rebuilt by the next sync.
+  // The v1
   // scheme allowed an unkeyed plain-SHA-256 record whenever a caller
   // had no key material, which let anyone able to rewrite IndexedDB
   // downgrade a keyed record to a forged unkeyed one (reprompt flags
@@ -86,7 +93,7 @@ function integritySecretBytes(value: string | null | undefined): Uint8Array | nu
 // the chain position. Editing any of them without the key breaks it.
 function integrityPayload(record: Omit<VaultCoreCacheRecord, 'integrity'>, generation: number, prevHash: string): string {
   return JSON.stringify([
-    'bitkey.vault-snapshot.v2',
+    'bitkey.vault-snapshot.v3',
     record.cacheKey,
     record.revisionStamp,
     record.stampVerified === true,
@@ -107,8 +114,18 @@ async function computeIntegrityMac(
   if (typeof crypto === 'undefined' || !crypto.subtle) {
     throw new Error('WebCrypto unavailable for snapshot integrity');
   }
+  // Domain-separated subkey: the snapshot MAC key is derived from the
+  // vault encryption key, never the encryption key itself and never
+  // the public kid. One derivation for every save/load path, so a
+  // snapshot written by a full sync verifies on the cached-load and
+  // incremental-patch paths (and vice versa) instead of deleting
+  // itself on the next read.
+  const derivationKey = await crypto.subtle.importKey('raw', secretBytes as BufferSource, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const macKeyBytes = await crypto.subtle.sign(
+    'HMAC', derivationKey, new TextEncoder().encode('bitkey.vault-snapshot.mac-key.v3') as BufferSource
+  );
   const payload = new TextEncoder().encode(integrityPayload(record, generation, prevHash));
-  const key = await crypto.subtle.importKey('raw', secretBytes as BufferSource, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const key = await crypto.subtle.importKey('raw', macKeyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const signature = await crypto.subtle.sign('HMAC', key, payload as BufferSource);
   return bytesToHex(new Uint8Array(signature));
 }
@@ -162,6 +179,28 @@ function writeIntegrityMarker(markerKey: string, marker: IntegrityMarker): void 
   } catch {
     // Marker is rollback evidence, not the primary MAC check.
   }
+}
+
+// --- Stale-save guard (deep600) ----------------------------------------
+// The CAS in save only proves the record did not change during the
+// save itself; it cannot tell that the snapshot being saved is stale.
+// A slow full sync in tab A (started before tab B patched the vault)
+// reads the patched record at save time, chains generation+1 onto it,
+// and overwrites the newer patch with pre-patch state. So each tab
+// remembers the highest snapshot generation it has actually seen
+// (verified on load, or written by its own save/clear). A save whose
+// basis generation has moved past what this tab saw is based on state
+// this tab never read and is dropped; the tab's in-memory snapshot
+// stays dirty and its next load revalidates. A tab that has never
+// loaded (no seen generation) is not blocked here — the CAS still
+// applies — because the real sync and patch flows always load
+// before they save.
+const seenSnapshotGenerations = new Map<string, number>();
+
+function noteSeenSnapshotGeneration(markerKey: string, generation: number): void {
+  if (!Number.isSafeInteger(generation) || generation < 0) return;
+  const seen = seenSnapshotGenerations.get(markerKey);
+  if (seen === undefined || generation > seen) seenSnapshotGenerations.set(markerKey, generation);
 }
 
 // --- Cross-tab serialization -------------------------------------------
@@ -361,9 +400,16 @@ export async function loadCachedVaultCoreSnapshot(cacheKey: string, integritySec
   if (!normalized) return null;
   return withSnapshotLock(normalized, async (markerKey) => {
     const record = await readRecord(normalized);
-    if (!record) return null;
+    if (!record) {
+      // No record: this tab has now seen the tombstone generation, so
+      // a snapshot another tab creates while this tab's sync is in
+      // flight makes this tab's eventual save stale (see save guard).
+      noteSeenSnapshotGeneration(markerKey, readIntegrityMarker(markerKey)?.generation || 0);
+      return null;
+    }
     if (isVaultSnapshotExpired(record.savedAt)) {
       await deleteRecord(normalized);
+      noteSeenSnapshotGeneration(markerKey, readIntegrityMarker(markerKey)?.generation || 0);
       return null;
     }
     const integrity = record.integrity;
@@ -378,6 +424,7 @@ export async function loadCachedVaultCoreSnapshot(cacheKey: string, integritySec
       || typeof integrity.prevHash !== 'string'
       || typeof integrity.mac !== 'string' || !/^[0-9a-f]{64}$/.test(integrity.mac)) {
       await deleteRecord(normalized);
+      noteSeenSnapshotGeneration(markerKey, readIntegrityMarker(markerKey)?.generation || 0);
       return null;
     }
     const secretBytes = integritySecretBytes(integritySecret);
@@ -397,6 +444,7 @@ export async function loadCachedVaultCoreSnapshot(cacheKey: string, integritySec
     }
     if (!macEquals(expectedMac, integrity.mac)) {
       await deleteRecord(normalized);
+      noteSeenSnapshotGeneration(markerKey, readIntegrityMarker(markerKey)?.generation || 0);
       return null;
     }
     const marker = readIntegrityMarker(markerKey);
@@ -406,10 +454,12 @@ export async function loadCachedVaultCoreSnapshot(cacheKey: string, integritySec
       if (integrity.generation < marker.generation
         || (integrity.generation === marker.generation && integrity.mac !== marker.mac)) {
         await deleteRecord(normalized);
+        noteSeenSnapshotGeneration(markerKey, marker.generation);
         return null;
       }
     }
     writeIntegrityMarker(markerKey, { generation: integrity.generation, mac: integrity.mac });
+    noteSeenSnapshotGeneration(markerKey, integrity.generation);
     // A rebuild changes Send availability without advancing the
     // server's vault revision. An unverified stamp (incremental patch)
     // is reported dirty so the next load revalidates with a full sync;
@@ -433,7 +483,8 @@ export async function saveCachedVaultCoreSnapshot(
   // unchanged so patching one item cannot extend the whole snapshot's
   // offline life; 0 means "no proven base" and stays expired.
   savedAt: number = Date.now(),
-  // Session key material (vault MAC key, base64). Required: without
+  // Session key material (vault encryption key, base64; the snapshot
+  // MAC key is derived from it). Required: without
   // it nothing is persisted, because an unkeyed record could be
   // forged by anyone able to rewrite IndexedDB.
   integritySecret?: string | null
@@ -459,10 +510,19 @@ export async function saveCachedVaultCoreSnapshot(
     const previous = await readRecord(normalized);
     const marker = readIntegrityMarker(markerKey);
     const previousGeneration = previous?.integrity?.generation;
-    const generation = Math.max(
+    const basisGeneration = Math.max(
       typeof previousGeneration === 'number' && Number.isSafeInteger(previousGeneration) ? previousGeneration : 0,
       marker?.generation || 0
-    ) + 1;
+    );
+    // Stale-save guard: the basis moved past the generation this tab
+    // last saw, so another tab (or a clear) landed a newer snapshot
+    // after this tab's basis was read. This save — typically a slow
+    // full sync finishing after a cross-tab patch — must not
+    // overwrite it. Dropping the save leaves the newer record and
+    // marker authoritative; this tab revalidates on its next load.
+    const seenGeneration = seenSnapshotGenerations.get(markerKey);
+    if (seenGeneration !== undefined && basisGeneration > seenGeneration) return;
+    const generation = basisGeneration + 1;
     if (!Number.isSafeInteger(generation)) return;
     const prevHash = (typeof previous?.integrity?.mac === 'string' && previous.integrity.mac)
       || marker?.mac || '';
@@ -481,6 +541,7 @@ export async function saveCachedVaultCoreSnapshot(
     // them with this save or advance the marker past them.
     if (!(await casPutRecord(record, basisOf(previous)))) return;
     writeIntegrityMarker(markerKey, { generation, mac });
+    noteSeenSnapshotGeneration(markerKey, generation);
   });
 }
 

@@ -752,6 +752,10 @@ id = "替换为你现有KV命名空间的真实ID"
 - Deep480（导入/Web Vault）：分块导入会在每个含其条目的 chunk 重复带上被引用文件夹（大导入可能建多个同名文件夹，每 chunk 一个；条目不再丢文件夹）。越界的捆绑附件索引计入失败附件。Keeper 额外文件夹与 Passman 额外标签保留为自定义字段并计数。离线快照 MAC 恒以保险库加密钥匙为键：v2 之前的快照首次加载即清除、联网同步一次重建；service worker 只缓存路径/类型校验通过的 shell 与静态资源（未知文件导航离线返回 503）。敏感 Settings 弹窗跨锁定未提交会被丢弃，不会在锁定后落盘。
 - Deep480（配额/CI/认证）：未认证临时表有硬行数上限，且永不驱逐活的账号/Send 尝试预算或锁定行；维护上限扫描改每小时/每日（过期删除仍即时）；multipart 上传按声明大小流式封顶（超限在缓冲前 `400`/`413`）。CI 把 lockfile 传递边绑定到 registry 元数据（`--lockfile-registry`，已含在默认校验运行中），`ensure-kv` 在顶层 Worker `name` 解析不了时 fail-closed（单引号名字可解析）。经条目全量更新归档计入 20 次/小时批量预算。Web Vault 按浏览器 pin 账号签名锚点：锚点变化会带指纹弹确认、锚点被剥离直接拒绝、清站点数据后下次登录重新 pin。上传仍 pending/claimed 的文件 Send 不可访问且不消耗 `maxAccessCount`。Push relay 凭据原子写入，错位的旧凭据对会在下次推送/设备注册时自动重注册自愈。
 
+- Deep600（备份信任）：签名归档的复制/改名副本不再计入保留份数，无法挤掉真实历史；注册表重建验不过的伪造归档会被负缓存退避，不再每轮重复下载。信任锚行带 MAC 绑定的 epoch：重放旧 signer/恢复钥匙/pin 行不能撤销 reset、退役或 unpin。若备份 signer 解不开（如轮换 `ACCOUNT_ENCRYPTION_KEY` 后），signer reset 不再自动 pin 旧 signer——须带外确认其公钥后经 trusted-signer 手动 pin，旧归档才恢复可验。含重复 ZIP 条目的归档会被拒绝。
+- Deep600（Web Vault/导入）：离线快照 MAC 在所有路径都由保险库加密钥匙派生；旧版本存的快照会被清除，联网同步一次重建。账号签名锚 pin 绑稳定账号 id（改 email 不再重开首次 pin；升级后下次登录重新 pin 一次，pin 不符阻断登录）。导入中过长文件夹名只跳过该文件夹（其条目无文件夹导入并在汇总计数），不再整批中止。
+- Deep600（配额/CI/其他）：孤儿 blob 清扫覆盖无引用 Send 文件与超过 7 天的 restore-staging。会跑 `npm ci` 的部署/CI 路径先做 lockfile registry 校验。Yubico 校验 URL 必须是 https。等效域名把公共/多租户后缀（如 `github.io`、`atlassian.net`）当后缀，永不当共享可注册域名。
+
 ## 13. 官方参考资料
 
 以下链接用于核对平台界面、额度和客户端入口；Bitkey 项目行为以当前仓库代码为准。

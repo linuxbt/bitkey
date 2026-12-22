@@ -6,7 +6,7 @@ import { handleCiphersImport } from '../src/handlers/import';
 import { StorageService } from '../src/services/storage';
 import { importCipherToDraft } from '../webapp/src/lib/app-support';
 import { importCiphers } from '../webapp/src/lib/api/vault';
-import { bytesToBase64, encryptStr } from '../webapp/src/lib/crypto';
+import { encryptStr } from '../webapp/src/lib/crypto';
 import {
   buildBitwardenCsvString,
   buildNodeWardenAttachmentRecords,

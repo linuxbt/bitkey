@@ -26,6 +26,7 @@ import {
 } from '../handlers/backup';
 import { MAX_BACKUP_ARCHIVE_BYTES, isSafeBackupAttachmentBlobName, verifyBackupArchiveFileNameChecksum } from '../services/backup-archive';
 import { zipSync } from 'fflate';
+import { sha256 } from '@noble/hashes/sha2.js';
 
 const BACKUP_JOB_STATE_KEY = 'backup.job.state.v1';
 const BACKUP_JOB_LEASE_MS = 10 * 60 * 1000;
@@ -88,9 +89,48 @@ function badRequest(message: string, status: number = 400): Response {
   });
 }
 
-async function sha256HexOfBytes(bytes: Uint8Array): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+// Incremental hashing (deep600 #4): external blobs can be 100 MiB.
+// Hash in 1 MiB slices / stream chunks instead of handing whole
+// buffers to crypto.subtle, and never hold the local, uploaded, and
+// read-back copies at the same time (peak was ~300 MiB).
+function sha256HexOfBytes(bytes: Uint8Array): string {
+  const hash = sha256.create();
+  for (let offset = 0; offset < bytes.byteLength; offset += 1024 * 1024) {
+    hash.update(bytes.subarray(offset, offset + 1024 * 1024));
+  }
+  return Array.from(hash.digest(), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function sha256HexOfStream(
+  body: ReadableStream | null, expectedBytes: number
+): Promise<string | null> {
+  if (!body) return expectedBytes === 0 ? sha256HexOfBytes(new Uint8Array()) : null;
+  const hash = sha256.create();
+  const reader = body.getReader();
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > expectedBytes) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    hash.update(value);
+  }
+  if (total !== expectedBytes) return null;
+  return Array.from(hash.digest(), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/** Download-and-hash in its own scope so the buffer is released on return. */
+async function remoteBlobHashMatches(
+  session: ReturnType<typeof createRemoteBackupTransferSession>,
+  path: string, sizeBytes: number, expectedSha256: string
+): Promise<boolean> {
+  const remote = await session.download(path).catch(() => null);
+  return !!remote && remote.bytes.byteLength === sizeBytes
+    && sha256HexOfBytes(remote.bytes) === expectedSha256;
 }
 
 export class BackupTransferRunner {
@@ -634,13 +674,11 @@ export class BackupTransferRunner {
           && attachment.indexSha256Hex === expectedSha256;
         if (indexMatches) {
           const stat = await remoteSession.stat(`attachments/${blobName}`).catch(() => null);
-          if (stat && stat.size === attachment.sizeBytes) {
-            const remote = await remoteSession.download(`attachments/${blobName}`).catch(() => null);
-            if (remote && remote.bytes.byteLength === attachment.sizeBytes
-              && await sha256HexOfBytes(remote.bytes) === expectedSha256) {
-              skipped += 1;
-              continue;
-            }
+          if (stat && stat.size === attachment.sizeBytes
+            && await remoteBlobHashMatches(
+              remoteSession, `attachments/${blobName}`, attachment.sizeBytes, expectedSha256)) {
+            skipped += 1;
+            continue;
           }
         }
         await assertBackupRunStillValid(this.env, storage, fencing, 'attachment blob upload');
@@ -648,11 +686,16 @@ export class BackupTransferRunner {
         if (!object) {
           return badRequest(`Attachment blob missing for ${blobName}`, 409);
         }
-        const bytes = new Uint8Array(await new Response(object.body).arrayBuffer());
-        if (bytes.byteLength !== attachment.sizeBytes) {
+        // Verify the local blob by streaming (deep600 #4): a 100 MiB
+        // blob is never buffered just to hash it. The one unavoidable
+        // whole-buffer copy is the putFile payload (the transfer
+        // session API is bytes-based); it is fetched per attempt and
+        // released before the read-back download, so local + upload +
+        // read-back copies never coexist.
+        const localSha256 = await sha256HexOfStream(object.body, attachment.sizeBytes);
+        if (!localSha256) {
           return badRequest(`Attachment blob size mismatch for ${blobName}`, 409);
         }
-        const localSha256 = await sha256HexOfBytes(bytes);
         if (/^[0-9a-f]{64}$/.test(expectedSha256) && localSha256 !== expectedSha256) {
           return badRequest(`Attachment blob hash mismatch for ${blobName}`, 409);
         }
@@ -664,13 +707,20 @@ export class BackupTransferRunner {
         let verified = false;
         for (let attempt = 1; attempt <= 2 && !verified; attempt += 1) {
           await assertBackupRunStillValid(this.env, storage, fencing, 'attachment blob upload');
+          const uploadObject = await getBlobObject(this.env, blobName);
+          let bytes: Uint8Array | null = uploadObject
+            ? new Uint8Array(await new Response(uploadObject.body).arrayBuffer())
+            : null;
+          if (!bytes || bytes.byteLength !== attachment.sizeBytes
+              || sha256HexOfBytes(bytes) !== localSha256) {
+            return badRequest(`Attachment blob size mismatch for ${blobName}`, 409);
+          }
           await remoteSession.putFile(`attachments/${blobName}`, bytes, {
             contentType: object.contentType,
           });
-          const readBack = await remoteSession.download(`attachments/${blobName}`).catch(() => null);
-          verified = !!readBack
-            && readBack.bytes.byteLength === bytes.byteLength
-            && await sha256HexOfBytes(readBack.bytes) === localSha256;
+          bytes = null;
+          verified = await remoteBlobHashMatches(
+            remoteSession, `attachments/${blobName}`, attachment.sizeBytes, localSha256);
         }
         if (!verified) {
           return badRequest(

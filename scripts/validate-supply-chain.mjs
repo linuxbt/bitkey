@@ -563,51 +563,60 @@ export function validateLockfileRoot(lockRoot, pkg) {
  */
 export async function validateLockfileRegistry(packages, fetchVersion) {
   const problems = [];
-  const seen = new Map();
+  // Group by identity so the registry document is fetched once, but
+  // EVERY lockfile copy is validated against it (deep600 #11): npm
+  // installs each nested copy from its own resolved/integrity, so
+  // checking only the first same-name@version entry let a forged
+  // second copy (different tarball or dependency edges) through.
+  const byIdentity = new Map();
   const entries = Object.entries(packages || {}).filter(
     ([key, entry]) => key !== '' && entry && typeof entry === 'object' && !entry.link && !entry.inBundle
   );
   for (const [key, entry] of entries) {
     const name = packageNameOfKey(key);
     const identity = `${name}@${entry.version}`;
-    if (!seen.has(identity)) seen.set(identity, { name, entry });
+    if (!byIdentity.has(identity)) byIdentity.set(identity, { name, version: entry.version, copies: [] });
+    byIdentity.get(identity).copies.push({ key, entry });
   }
-  const queue = [...seen.values()];
+  const queue = [...byIdentity.values()];
   const fields = ['dependencies', 'optionalDependencies', 'peerDependencies', 'peerDependenciesMeta', 'bundleDependencies', 'bundledDependencies'];
   async function worker() {
     while (queue.length) {
-      const { name, entry } = queue.shift();
-      const identity = `${name}@${entry.version}`;
+      const { name, version, copies } = queue.shift();
+      const identity = `${name}@${version}`;
       let doc;
       try {
-        doc = await fetchVersion(name, entry.version);
+        doc = await fetchVersion(name, version);
       } catch (err) {
         problems.push(`package-lock.json: ${identity} registry metadata unavailable: ${err?.message || err}`);
         continue;
       }
-      if (!doc || doc.name !== name || doc.version !== entry.version) {
+      if (!doc || doc.name !== name || doc.version !== version) {
         problems.push(`package-lock.json: ${identity} registry metadata identity mismatch`);
         continue;
       }
-      if (doc.dist?.integrity !== entry.integrity || doc.dist?.tarball !== entry.resolved) {
-        problems.push(`package-lock.json: ${identity} dist identity differs from registry metadata`);
-      }
       const norm = (v) =>
         v == null || (typeof v === 'object' && Object.keys(v).length === 0) ? null : v;
-      for (const field of fields) {
-        // bundleDependencies/bundledDependencies are aliases; npm
-        // normalizes to the former in the lockfile.
-        const lockVal = field.startsWith('bundl')
-          ? [...(entry.bundleDependencies || []), ...(entry.bundledDependencies || [])].sort()
-          : entry[field];
-        const regVal = field.startsWith('bundl')
-          ? [...(doc.bundleDependencies || []), ...(doc.bundledDependencies || [])].sort()
-          : doc[field];
-        if (field === 'bundledDependencies') continue;
-        if (canonicalJson(norm(lockVal)) !== canonicalJson(norm(regVal))) {
-          problems.push(
-            `package-lock.json: ${identity} ${field} differ from registry metadata (forged transitive edge?)`
-          );
+      for (const { key, entry } of copies) {
+        const where = copies.length > 1 ? `${identity} (${key})` : identity;
+        if (doc.dist?.integrity !== entry.integrity || doc.dist?.tarball !== entry.resolved) {
+          problems.push(`package-lock.json: ${where} dist identity differs from registry metadata`);
+        }
+        for (const field of fields) {
+          // bundleDependencies/bundledDependencies are aliases; npm
+          // normalizes to the former in the lockfile.
+          const lockVal = field.startsWith('bundl')
+            ? [...(entry.bundleDependencies || []), ...(entry.bundledDependencies || [])].sort()
+            : entry[field];
+          const regVal = field.startsWith('bundl')
+            ? [...(doc.bundleDependencies || []), ...(doc.bundledDependencies || [])].sort()
+            : doc[field];
+          if (field === 'bundledDependencies') continue;
+          if (canonicalJson(norm(lockVal)) !== canonicalJson(norm(regVal))) {
+            problems.push(
+              `package-lock.json: ${where} ${field} differ from registry metadata (forged transitive edge?)`
+            );
+          }
         }
       }
     }
@@ -619,12 +628,27 @@ export async function validateLockfileRegistry(packages, fetchVersion) {
 async function checkLockfileRegistry() {
   const lock = readJson('package-lock.json');
   const fetchVersion = async (name, version) => {
-    const res = await fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}/${encodeURIComponent(version)}`, {
-      headers: { accept: 'application/json' },
-      signal: AbortSignal.timeout(30000),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.json();
+    // This gate runs before `npm ci` on the deploy/CI path (deep600
+    // #12) and fails closed: any metadata that cannot be fetched is a
+    // validation problem, never a skip. One bounded retry on
+    // transport errors / 5xx keeps a transient registry blip from
+    // blocking a deploy; a second failure still fails closed.
+    let lastError;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const res = await fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}/${encodeURIComponent(version)}`, {
+          headers: { accept: 'application/json' },
+          signal: AbortSignal.timeout(30000),
+        });
+        if (res.ok) return await res.json();
+        lastError = new Error(`HTTP ${res.status}`);
+        if (res.status < 500) break;
+      } catch (err) {
+        lastError = err;
+      }
+      if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+    throw lastError;
   };
   const problems = await validateLockfileRegistry(lock.packages, fetchVersion);
   for (const p of problems) fail(p);

@@ -81,7 +81,7 @@ function asTrimmedString(value: unknown): string {
 export function assertSafeBackupRootPath(value: string, label: string): void {
   for (const segment of String(value || '').replace(/\\/g, '/').split('/')) {
     if (!segment) continue;
-    let decoded = segment;
+    let decoded: string;
     try {
       decoded = decodeURIComponent(segment);
     } catch {

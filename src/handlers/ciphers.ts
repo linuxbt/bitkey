@@ -1030,8 +1030,15 @@ function normalizeCipherFieldsForCompatibility(fields: any): any[] | null {
       if (!field || typeof field !== 'object') return null;
       return {
         ...field,
-          name: optionalEncStringWithin(field.name, 1000),
-          value: optionalEncStringWithin(field.value, 10000),
+          // Same caps validateCipherEncryptedFieldsForCompatibility
+          // enforces on create/import/update (deep600): the sync
+          // read-back used a stale 10000 value cap, so a long custom
+          // field that imported fine (up to 100000) came back null
+          // and the next edit silently overwrote the stored value.
+          // Over-cap values are rejected explicitly at write/import
+          // time with the cap named, never nulled here.
+          name: optionalEncStringWithin(field.name, LIMITS.request.cipherFieldNameMaxEncLength),
+          value: optionalEncStringWithin(field.value, LIMITS.request.cipherFieldValueMaxEncLength),
         type: Number(field.type) || 0,
         linkedId: field.linkedId ?? null,
       };

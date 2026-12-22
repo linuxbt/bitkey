@@ -24,6 +24,11 @@ All notable changes to Bitkey are recorded here. Version history before
   `ADMIN_SETUP_KEY` fails closed site-wide (`500`) and skips all cron
   work, including scheduled backups; replace placeholders with real
   random values (or delete/not set the variable).
+- Deep600 audit batch: archive-duplicate retention guard, trust-anchor
+  epoch anti-replay, offline snapshot MAC key unification, import
+  overlong-folder skip, orphan sweep coverage, registry gate on
+  deploy/CI paths, Yubico https-only, public-suffix equivalent domains,
+  and GitHub code-scanning alert cleanup.
 - Deleting a YubiKey disables only that YubiKey. Bulk
   move/archive/soft-delete affecting more than 20 items/hour and
   text-Send overwrite/deletion-deferral beyond 20/hour require step-up

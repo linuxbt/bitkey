@@ -17,6 +17,7 @@ import {
   getCurrentDeviceIdentifier,
   getPasswordHint,
   getProfile,
+  isAccountAnchorPinError,
   loadProfileSnapshot,
   saveProfileSnapshot,
   refreshAccessToken,
@@ -678,8 +679,28 @@ export default function App() {
   async function finalizeLogin(login: CompletedLogin, generation?: number) {
     if (generation !== undefined && dropStaleAuthAttempt(generation)) return;
     clearAuthFormState();
+    // The profile fetch carries the account-signature anchor pin
+    // check (deep600): it must settle before the session enters the
+    // app, not race behind it with its rejection swallowed. A pin
+    // failure (changed/stripped anchor, corrupt pin) blocks the
+    // login and clears the offline-unlock record completeLogin just
+    // wrote, so a server presenting a foreign anchor cannot poison
+    // offline unlock. A transient profile-fetch failure is not a pin
+    // failure: the transient profile still carries the session, as
+    // before. Offline unlock resolves profilePromise locally and is
+    // unaffected.
+    let hydratedProfile: Profile | null = null;
+    try {
+      hydratedProfile = await login.profilePromise;
+    } catch (error) {
+      if (isAccountAnchorPinError(error)) {
+        clearOfflineUnlockRecord();
+        throw error;
+      }
+    }
+    if (generation !== undefined && dropStaleAuthAttempt(generation)) return;
     setSession(login.session);
-    setProfile(login.profile);
+    setProfile(hydratedProfile || login.profile);
     setUnlockPreparing(false);
     setLockedSessionRefreshError('');
     setPendingTotp(null);
@@ -692,15 +713,6 @@ export default function App() {
     if (location === '/' || location === '/login' || location === '/register' || location === '/lock') {
       navigate('/vault');
     }
-    void (async () => {
-      try {
-        const hydratedProfile = await login.profilePromise;
-        if (sessionRef.current?.accessToken !== login.session.accessToken) return;
-        setProfile(hydratedProfile);
-      } catch {
-        // Keep the in-memory transient profile for the current session.
-      }
-    })();
   }
 
   async function handleLogin() {
@@ -1399,7 +1411,10 @@ export default function App() {
     void (async () => {
       let snapshot: VaultCoreSnapshot | null = null;
       try {
-        snapshot = await getCachedVaultCoreSnapshot(vaultCacheKey, session.symMacKey);
+        // Snapshot integrity secret is always the vault encryption key
+        // (vault-cache derives the MAC key from it); session.symMacKey is
+        // the public kid and must never key the snapshot MAC (deep600).
+        snapshot = await getCachedVaultCoreSnapshot(vaultCacheKey, session.symEncKey);
       } catch {
         snapshot = null;
       }
@@ -1857,7 +1872,7 @@ export default function App() {
     });
     if (nextSnapshot) {
       setCachedVaultCore(nextSnapshot);
-      void saveIncrementalVaultCoreSnapshot(vaultCacheKey, nextSnapshot, sessionRef.current.symMacKey);
+      void saveIncrementalVaultCoreSnapshot(vaultCacheKey, nextSnapshot, sessionRef.current.symEncKey);
     }
   }
 

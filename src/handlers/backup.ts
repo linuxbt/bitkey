@@ -13,6 +13,7 @@ import {
   parseBackupArchive,
   readBackupArchiveManifest,
   verifyBackupArchiveFileNameChecksum,
+  unzipBackupArchiveEntries,
 } from '../services/backup-archive';
 import {
   type BackupDestinationRecord,
@@ -215,6 +216,10 @@ interface RemoteAttachmentIndexPayload {
   /** Archive registration time (ISO) per archive file name, used for
    * retention ordering instead of remote mtime (deep360 #4). */
   archiveRegisteredAt?: Record<string, string>;
+  /** Rebuild negative cache (deep600 #3): archives that failed
+   * verification, keyed by file name, so forged zips are not
+   * re-downloaded every run. Signed with the rest of the index. */
+  rebuildFailures?: Record<string, { sizeBytes: number; failedAt: string; attempts: number }>;
   blobs: Record<string, { sizeBytes: number; sha256Hex?: string; updatedAt: string }>;
   /**
    * ML-DSA signature over the canonical index contents (see
@@ -237,6 +242,7 @@ interface RemoteAttachmentIndex {
   blobs: Map<string, { sizeBytes: number; sha256Hex?: string }>;
   archives: Map<string, string[]>;
   archiveRegisteredAt: Map<string, string>;
+  rebuildFailures: Map<string, { sizeBytes: number; failedAt: string; attempts: number }>;
   destinationBinding: string;
   generation: number;
   /** True when an index file was actually present on the destination. */
@@ -255,6 +261,7 @@ interface RemoteAttachmentIndex {
 function emptyRemoteAttachmentIndex(): RemoteAttachmentIndex {
   return {
     blobs: new Map(), archives: new Map(), archiveRegisteredAt: new Map(),
+    rebuildFailures: new Map(),
     destinationBinding: '', generation: 0, present: false, authenticated: true,
   };
 }
@@ -301,7 +308,7 @@ const REMOTE_ATTACHMENT_INDEX_MAX_KEY_LENGTH = 512;
 
 /** Deterministic serialization the index signature binds. */
 function canonicalRemoteAttachmentIndex(
-  index: Pick<RemoteAttachmentIndex, 'blobs' | 'archives' | 'archiveRegisteredAt' | 'destinationBinding' | 'generation'>
+  index: Pick<RemoteAttachmentIndex, 'blobs' | 'archives' | 'archiveRegisteredAt' | 'rebuildFailures' | 'destinationBinding' | 'generation'>
 ): string {
   const blobs = Array.from(index.blobs.entries())
     .sort(([a], [b]) => a.localeCompare(b, 'en'))
@@ -311,6 +318,9 @@ function canonicalRemoteAttachmentIndex(
     .map(([fileName, refs]) => [fileName, [...refs].sort()]);
   const archiveRegisteredAt = Array.from((index.archiveRegisteredAt || new Map()).entries())
     .sort(([a], [b]) => a.localeCompare(b, 'en'));
+  const rebuildFailures = Array.from((index.rebuildFailures || new Map()).entries())
+    .sort(([a], [b]) => a.localeCompare(b, 'en'))
+    .map(([fileName, entry]) => [fileName, entry.sizeBytes, entry.failedAt, entry.attempts]);
   return JSON.stringify({
     version: 1,
     destinationBinding: index.destinationBinding || '',
@@ -318,6 +328,7 @@ function canonicalRemoteAttachmentIndex(
     blobs,
     archives,
     archiveRegisteredAt,
+    ...(rebuildFailures.length ? { rebuildFailures } : {}),
   });
 }
 
@@ -439,6 +450,25 @@ function parseRemoteAttachmentIndex(bytes: Uint8Array): {
   if (archiveRegisteredAt.size > REMOTE_ATTACHMENT_INDEX_MAX_ARCHIVES) {
     throw new Error('Remote attachment index is corrupt (too many archive entries)');
   }
+  const rawFailures = (payload as { rebuildFailures?: unknown }).rebuildFailures;
+  if (rawFailures !== undefined && !isPlainRecord(rawFailures)) {
+    throw new Error('Remote attachment index is corrupt (invalid rebuild failures)');
+  }
+  const rebuildFailures = new Map<string, { sizeBytes: number; failedAt: string; attempts: number }>();
+  for (const [key, value] of Object.entries(rawFailures || {})) {
+    if (!key.trim() || key.length > REMOTE_ATTACHMENT_INDEX_MAX_KEY_LENGTH || !isPlainRecord(value)
+      || typeof value.sizeBytes !== 'number' || !Number.isSafeInteger(value.sizeBytes) || value.sizeBytes < 0
+      || typeof value.failedAt !== 'string' || !Number.isFinite(Date.parse(value.failedAt))
+      || typeof value.attempts !== 'number' || !Number.isSafeInteger(value.attempts) || value.attempts < 1) {
+      throw new Error('Remote attachment index is corrupt (invalid rebuild failure entry)');
+    }
+    rebuildFailures.set(key, {
+      sizeBytes: value.sizeBytes, failedAt: value.failedAt, attempts: value.attempts,
+    });
+  }
+  if (rebuildFailures.size > REMOTE_ATTACHMENT_INDEX_MAX_ARCHIVES) {
+    throw new Error('Remote attachment index is corrupt (too many rebuild failures)');
+  }
   const rawSignature = (payload as { signature?: unknown }).signature;
   const signature = isPlainRecord(rawSignature)
     && typeof rawSignature.signerKeyId === 'string'
@@ -455,6 +485,7 @@ function parseRemoteAttachmentIndex(bytes: Uint8Array): {
       blobs,
       archives,
       archiveRegisteredAt,
+      rebuildFailures,
       destinationBinding: typeof rawBinding === 'string' ? rawBinding : '',
       generation: typeof rawGeneration === 'number' ? rawGeneration : 0,
       present: true,
@@ -585,6 +616,7 @@ export async function saveRemoteAttachmentIndex(
   destinationIdentity?: string
 ): Promise<void> {
   index.archiveRegisteredAt = index.archiveRegisteredAt || new Map();
+  index.rebuildFailures = index.rebuildFailures || new Map();
   index.destinationBinding = await expectedIndexBinding(env, destinationIdentity);
   const state = await readRemoteAttachmentIndexState(env, index.destinationBinding);
   index.generation = Math.max(index.generation || 0, state?.generation || 0) + 1;
@@ -595,6 +627,9 @@ export async function saveRemoteAttachmentIndex(
     destinationBinding: index.destinationBinding,
     generation: index.generation,
     archiveRegisteredAt: Object.fromEntries(index.archiveRegisteredAt.entries()),
+    ...(index.rebuildFailures.size
+      ? { rebuildFailures: Object.fromEntries(index.rebuildFailures.entries()) }
+      : {}),
     signature,
     blobs: Object.fromEntries(
       Array.from(index.blobs.entries()).map(([blobName, entry]) => [
@@ -642,56 +677,151 @@ export async function saveRemoteAttachmentIndex(
  * runs. Per-archive failures are skipped, never fail the backup.
  */
 export const REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_PER_RUN = 10;
+const REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_BYTES_PER_RUN = 256 * 1024 * 1024;
+const REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_FAILURES = 1_000;
+
+/**
+ * Retention-countable archives vs copies (deep600 MH1). A copy of a
+ * signed archive (same signed exportedAt, same blob refs, different
+ * file name) verifies just like the original; registering every copy
+ * let 29 renames of the latest archive fill retention and prune the
+ * real older history. Only one representative per
+ * (exportedAt, refs) group counts toward retention; copies stay
+ * registered (known, with refs, so blob pruning is not blocked and
+ * they are not re-downloaded) but are excluded from the countable
+ * set prune receives. If the representative is later pruned, a copy
+ * becomes the representative on the next run. Archives with no
+ * recorded exportedAt are never treated as copies (fail-safe: they
+ * count, so nothing real is hidden from retention).
+ */
+export function dedupeRegisteredArchiveNames(
+  index: Pick<RemoteAttachmentIndex, 'archives' | 'archiveRegisteredAt'>,
+  preferredFileName?: string
+): { countable: Set<string>; duplicates: Set<string> } {
+  const countable = new Set<string>();
+  const duplicates = new Set<string>();
+  const seen = new Set<string>();
+  const names = Array.from(index.archives.keys()).sort((a, b) => a.localeCompare(b, 'en'));
+  if (preferredFileName && index.archives.has(preferredFileName)) {
+    names.splice(names.indexOf(preferredFileName), 1);
+    names.unshift(preferredFileName);
+  }
+  for (const fileName of names) {
+    const exportedAt = index.archiveRegisteredAt?.get(fileName);
+    const key = exportedAt
+      ? `${exportedAt}|${[...(index.archives.get(fileName) || [])].sort().join(',')}`
+      : '';
+    if (key && seen.has(key)) {
+      duplicates.add(fileName);
+    } else {
+      if (key) seen.add(key);
+      countable.add(fileName);
+    }
+  }
+  return { countable, duplicates };
+}
 
 export async function rebuildRemoteArchiveRegistry(
   session: RemoteBackupTransferSession,
   env: Env,
   index: RemoteAttachmentIndex,
   options: { keepAlive?: () => Promise<void>; maxPerRun?: number } = {}
-): Promise<{ registered: string[]; skipped: string[]; remaining: number }> {
+): Promise<{
+  registered: string[]; skipped: string[]; duplicates: string[];
+  negativeCached: string[]; remaining: number;
+}> {
   const registered: string[] = [];
   const skipped: string[] = [];
+  const duplicates: string[] = [];
+  const negativeCached: string[] = [];
+  index.rebuildFailures = index.rebuildFailures || new Map();
   let listing: Awaited<ReturnType<RemoteBackupTransferSession['list']>>;
   try {
     listing = await session.list('');
   } catch {
-    return { registered, skipped, remaining: 0 };
+    return { registered, skipped, duplicates, negativeCached, remaining: 0 };
   }
   const unregistered = listing.items
     .filter((item) => !item.isDirectory
       && /^bitkey_backup_.+\.zip$/i.test(item.name)
       && !index.archives.has(item.name))
-    .map((item) => item.name)
-    .sort((a, b) => a.localeCompare(b, 'en'));
+    .sort((a, b) => a.name.localeCompare(b.name, 'en'));
   const maxPerRun = options.maxPerRun ?? REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_PER_RUN;
   const { verifyBackupArchiveManifestSignature } = await import('../services/backup-v4');
-  // Skipped (forged/corrupt) archives must not starve the rebuild:
-  // keep scanning past them until maxPerRun archives registered,
-  // with a hard attempt cap so a destination full of junk stays
-  // bounded per run.
+  // Known archive generations, for copy detection (deep600 MH1).
+  const seenGenerations = new Set<string>();
+  for (const [fileName, refs] of index.archives.entries()) {
+    const exportedAt = index.archiveRegisteredAt.get(fileName);
+    if (exportedAt) seenGenerations.add(`${exportedAt}|${[...refs].sort().join(',')}`);
+  }
+  const recordFailure = (fileName: string, sizeBytes: number): void => {
+    const previous = index.rebuildFailures.get(fileName);
+    index.rebuildFailures.set(fileName, {
+      sizeBytes,
+      failedAt: new Date().toISOString(),
+      attempts: (previous?.attempts || 0) + 1,
+    });
+    if (index.rebuildFailures.size > REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_FAILURES) {
+      const oldest = Array.from(index.rebuildFailures.entries())
+        .sort((a, b) => a[1].failedAt.localeCompare(b[1].failedAt, 'en'))
+        .slice(0, index.rebuildFailures.size - REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_FAILURES);
+      for (const [name] of oldest) index.rebuildFailures.delete(name);
+    }
+  };
+  // Forged/corrupt archives must not starve the rebuild (deep600 #3):
+  // failures are negative-cached in the signed index (name + size,
+  // exponential backoff 1h doubling to 7d) and skipped without a
+  // download on later runs, so scanning reaches genuine archives
+  // behind them. Downloads per run are capped by count and bytes.
   let attempts = 0;
-  for (const fileName of unregistered) {
+  let downloadedBytes = 0;
+  for (const item of unregistered) {
     if (registered.length >= maxPerRun || attempts >= maxPerRun * 3) break;
+    const fileName = item.name;
+    const listedSize = Number(item.size) || 0;
+    const failure = index.rebuildFailures.get(fileName);
+    if (failure && failure.sizeBytes === listedSize) {
+      const backoffMs = Math.min(
+        7 * 24 * 60 * 60 * 1000, 60 * 60 * 1000 * 2 ** Math.min(failure.attempts - 1, 10));
+      if (Date.now() - Date.parse(failure.failedAt) < backoffMs) {
+        negativeCached.push(fileName);
+        continue;
+      }
+    }
+    if (listedSize > MAX_BACKUP_ARCHIVE_BYTES) {
+      recordFailure(fileName, listedSize);
+      skipped.push(fileName);
+      continue;
+    }
+    if (attempts > 0
+        && downloadedBytes + listedSize > REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_BYTES_PER_RUN) {
+      break;
+    }
     attempts += 1;
     try {
       await options.keepAlive?.();
       const file = await session.download(fileName);
-      if (!await verifyBackupArchiveFileNameChecksum(file.bytes, fileName)) {
+      downloadedBytes += file.bytes.byteLength;
+      if (file.bytes.byteLength > MAX_BACKUP_ARCHIVE_BYTES
+          || !await verifyBackupArchiveFileNameChecksum(file.bytes, fileName)) {
+        recordFailure(fileName, listedSize || file.bytes.byteLength);
         skipped.push(fileName);
         continue;
       }
-      const files = unzipSync(file.bytes, {
-        filter: (entry) => (entry.name === 'manifest.json' || entry.name === 'signature.json')
-          && Number(entry.originalSize) <= 16 * 1024 * 1024,
+      const files = unzipBackupArchiveEntries(file.bytes, {
+        'manifest.json': 16 * 1024 * 1024,
+        'signature.json': 1024 * 1024,
       });
       const manifestBytes = files['manifest.json'];
       const signatureBytes = files['signature.json'];
       if (!manifestBytes || !signatureBytes) {
+        recordFailure(fileName, listedSize || file.bytes.byteLength);
         skipped.push(fileName);
         continue;
       }
       const verified = await verifyBackupArchiveManifestSignature(env, manifestBytes, signatureBytes);
       if (!verified) {
+        recordFailure(fileName, listedSize || file.bytes.byteLength);
         skipped.push(fileName);
         continue;
       }
@@ -718,15 +848,29 @@ export async function rebuildRemoteArchiveRegistry(
       if (!index.archiveRegisteredAt.has(fileName)) {
         index.archiveRegisteredAt.set(fileName, verified.exportedAt);
       }
-      registered.push(fileName);
+      index.rebuildFailures.delete(fileName);
+      // Copy of an already-known generation: registered as known
+      // (never re-downloaded, refs known) but not retention-countable
+      // and not charged against the per-run registration quota.
+      const generationKey = `${verified.exportedAt}|${[...refs].sort().join(',')}`;
+      if (seenGenerations.has(generationKey)) {
+        duplicates.push(fileName);
+      } else {
+        seenGenerations.add(generationKey);
+        registered.push(fileName);
+      }
     } catch {
+      recordFailure(fileName, listedSize);
       skipped.push(fileName);
     }
   }
   return {
     registered,
     skipped,
-    remaining: Math.max(0, unregistered.length - registered.length - skipped.length),
+    duplicates,
+    negativeCached,
+    remaining: Math.max(0, unregistered.length
+      - registered.length - duplicates.length - skipped.length - negativeCached.length),
   };
 }
 
@@ -1123,10 +1267,12 @@ export async function executeConfiguredBackup(
       await assertRunStillValid('archive registry rebuild');
       const rebuild = await rebuildRemoteArchiveRegistry(
         remoteSession, env, remoteAttachmentIndex, { keepAlive: touchLease });
-      if (rebuild.registered.length || rebuild.skipped.length) {
+      if (rebuild.registered.length || rebuild.skipped.length || rebuild.duplicates.length) {
         console.warn('Remote archive registry rebuild', {
           registered: rebuild.registered.length,
           skipped: rebuild.skipped.length,
+          duplicates: rebuild.duplicates.length,
+          negativeCached: rebuild.negativeCached.length,
           remaining: rebuild.remaining,
         });
       }
@@ -1176,6 +1322,10 @@ export async function executeConfiguredBackup(
         stageTitle: 'txt_backup_remote_run_progress_cleanup_title',
         stageDetail: 'txt_backup_remote_run_progress_cleanup_detail',
       });
+      // Copies of one generation count once toward retention
+      // (deep600 MH1): prune only sees the countable representatives,
+      // so renamed copies can never push real history out.
+      const deduped = dedupeRegisteredArchiveNames(remoteAttachmentIndex, archive.fileName);
       prunedFileCount = await pruneRemoteBackupArchives(
         destination,
         freshDestination.schedule.retentionCount,
@@ -1186,7 +1336,7 @@ export async function executeConfiguredBackup(
             ? remoteAttachmentIndex.archives
             : undefined,
           registeredArchiveNames: new Set([
-            ...remoteAttachmentIndex.archives.keys(),
+            ...deduped.countable,
             archive.fileName,
           ]),
           archiveRegisteredAtMs: new Map(
@@ -1214,7 +1364,11 @@ export async function executeConfiguredBackup(
             }
             const retained = new Set(result.retainedArchiveNames);
             for (const fileName of Array.from(remoteAttachmentIndex.archives.keys())) {
-              if (!retained.has(fileName)) {
+              // Copies are not in the retained set (prune never saw
+              // them) but stay registered: if their representative
+              // was pruned, a copy becomes countable next run instead
+              // of being forgotten and re-downloaded.
+              if (!retained.has(fileName) && !deduped.duplicates.has(fileName)) {
                 remoteAttachmentIndex.archives.delete(fileName);
                 remoteAttachmentIndex.archiveRegisteredAt.delete(fileName);
               }
@@ -1475,11 +1629,16 @@ async function downloadRemoteAttachmentBatchViaDurableObject(
 function createAttachmentBatchUnzipFilter(): (file: UnzipFileInfo) => boolean {
   let entryCount = 0;
   let totalOriginalBytes = 0;
+  const seen = new Set<string>();
   return (file: UnzipFileInfo): boolean => {
     entryCount += 1;
     if (entryCount > 42) {
       throw new Error('Remote attachment batch archive contains too many files');
     }
+    if (seen.has(file.name)) {
+      throw new Error('Remote attachment batch archive contains a duplicate file');
+    }
+    seen.add(file.name);
     const originalSize = Number(file.originalSize);
     if (!Number.isFinite(originalSize) || originalSize < 0) {
       throw new Error('Remote attachment batch archive contains an invalid file size');

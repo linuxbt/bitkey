@@ -6,6 +6,13 @@ const YUBIKEY_MAX_OTP_LENGTH = 48;
 const YUBICO_DEFAULT_VALIDATION_URL = 'https://api.yubico.com/wsapi/2.0/verify';
 const YUBICO_GET_API_KEY_URL = 'https://upgrade.yubico.com/getapikey/';
 const MODHEX_RE = /^[cbdefghijklnrtuv]+$/;
+// Outbound-call bounds (deep600 #16): a hung or hostile validation
+// endpoint must not stall login or stream an unbounded body into the
+// Worker. The verify response is a few key=value lines; the getapikey
+// page is small HTML.
+export const YUBICO_FETCH_TIMEOUT_MS = 5_000;
+export const YUBICO_VERIFY_MAX_RESPONSE_BYTES = 16 * 1024;
+export const YUBICO_GET_API_KEY_MAX_RESPONSE_BYTES = 64 * 1024;
 
 export interface YubicoApiCredentials {
   clientId: string;
@@ -104,12 +111,76 @@ function canonicalQuery(params: URLSearchParams): string {
     .join('&');
 }
 
-function validationUrls(env: Env): string[] {
+// The OTP travels in the request, so a configured validation URL is
+// only ever used over HTTPS (deep600 #16): an http:// (or other
+// scheme) entry is dropped, never fetched — a plaintext endpoint
+// would leak a live OTP and its HMAC to any on-path observer.
+// Credential-bearing and fragment-bearing URLs are likewise refused.
+export function parseYubicoValidationUrl(value: string): URL | null {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' || !url.hostname) return null;
+  if (url.username || url.password || url.hash) return null;
+  return url;
+}
+
+function validationUrls(env: Env): URL[] {
   const configured = String(env['globalSettings__yubico__validationUrls'] || env.YUBICO_VALIDATION_URLS || '')
     .split(',')
     .map((value) => value.trim())
     .filter(Boolean);
-  return configured.length > 0 ? configured : [YUBICO_DEFAULT_VALIDATION_URL];
+  const urls = (configured.length > 0 ? configured : [YUBICO_DEFAULT_VALIDATION_URL])
+    .map(parseYubicoValidationUrl)
+    .filter((url): url is URL => url !== null);
+  return urls;
+}
+
+// Read a response body with a hard byte cap; null when the cap is
+// exceeded (the stream is cancelled, not drained).
+async function readCappedText(response: Response, maxBytes: number): Promise<string | null> {
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    return null;
+  }
+  if (!response.body) {
+    const text = await response.text();
+    return new TextEncoder().encode(text).byteLength <= maxBytes ? text : null;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+function yubicoFetchInit(init: RequestInit): RequestInit {
+  return {
+    ...init,
+    // Never follow a redirect: an https endpoint answering 3xx to a
+    // plaintext or foreign host would re-send the OTP there.
+    redirect: 'manual',
+    signal: AbortSignal.timeout(YUBICO_FETCH_TIMEOUT_MS),
+  };
 }
 
 export async function requestYubicoApiCredentials(email: string, otpInput: string): Promise<YubicoApiCredentials | null> {
@@ -121,14 +192,20 @@ export async function requestYubicoApiCredentials(email: string, otpInput: strin
   body.set('otp', otp);
   body.set('terms_conditions', 'consented');
 
-  const response = await fetch(YUBICO_GET_API_KEY_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body,
-  });
+  let response: Response;
+  try {
+    response = await fetch(YUBICO_GET_API_KEY_URL, yubicoFetchInit({
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body,
+    }));
+  } catch {
+    return null;
+  }
   if (!response.ok) return null;
 
-  const html = await response.text();
+  const html = await readCappedText(response, YUBICO_GET_API_KEY_MAX_RESPONSE_BYTES).catch(() => null);
+  if (html === null) return null;
   const clientId = /Client ID:<\/th>\s*<td><b>(\d+)<\/b>/i.exec(html)?.[1] || '';
   const secretKey = /Secret key:<\/th>\s*<td><code>([^<]+)<\/code>/i.exec(html)?.[1] || '';
   return clientId ? { clientId, secretKey } : null;
@@ -160,9 +237,13 @@ export async function verifyYubicoOtp(
 
   for (const baseUrl of validationUrls(env)) {
     try {
-      const response = await fetch(`${baseUrl}?${params.toString()}`, { method: 'GET' });
+      const url = new URL(baseUrl.toString());
+      for (const [key, value] of params.entries()) url.searchParams.set(key, value);
+      const response = await fetch(url.toString(), yubicoFetchInit({ method: 'GET' }));
       if (!response.ok) continue;
-      const parsed = parseYubicoResponse(await response.text());
+      const text = await readCappedText(response, YUBICO_VERIFY_MAX_RESPONSE_BYTES);
+      if (text === null) continue;
+      const parsed = parseYubicoResponse(text);
       if (parsed.otp !== otp || parsed.nonce !== nonce || parsed.status !== 'OK') continue;
       if (!parsed.h) continue;
       const signedParams = new URLSearchParams();
