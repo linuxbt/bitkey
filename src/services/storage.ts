@@ -209,19 +209,20 @@ export class StorageService {
 
   private async hasRequiredSchemaTables(): Promise<boolean> {
     const placeholders = REQUIRED_SCHEMA_TABLES.map(() => '?').join(', ');
-    const result = await this.db
-      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`)
-      .bind(...REQUIRED_SCHEMA_TABLES)
-      .all<{ name: string }>();
-    const found = new Set((result.results || []).map((row) => row.name));
-    if (!REQUIRED_SCHEMA_TABLES.every((table) => found.has(table))) return false;
     // A reused D1 can carry a current schema.version marker while
     // columns added later are still missing; getUser then dies with
     // "no such column" and login returns a generic 500 before the
     // 2FA challenge. Verify the columns the login path selects.
-    const columns = await this.db
-      .prepare('PRAGMA table_info(users)')
-      .all<{ name: string }>();
+    // Table and column checks are independent: one round trip.
+    const [result, columns] = await Promise.all([
+      this.db
+        .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`)
+        .bind(...REQUIRED_SCHEMA_TABLES)
+        .all<{ name: string }>(),
+      this.db.prepare('PRAGMA table_info(users)').all<{ name: string }>(),
+    ]);
+    const found = new Set((result.results || []).map((row) => row.name));
+    if (!REQUIRED_SCHEMA_TABLES.every((table) => found.has(table))) return false;
     const present = new Set((columns.results || []).map((row) => row.name));
     return ['account_signatures', 'user_key_id', 'totp_secret', 'totp_recovery_code', 'verify_devices']
       .every((column) => present.has(column));
@@ -296,10 +297,15 @@ export class StorageService {
       return;
     }
 
-    await this.db.prepare('CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL)').run();
-    const schemaVersion = await getStoredConfigValue(this.db, STORAGE_SCHEMA_VERSION_KEY);
+    // Cold isolate: version read and schema-shape check in parallel
+    // (a missing config table reads as no version and the schema
+    // bootstrap below creates it).
+    const [schemaVersion, hasRequiredTables] = await Promise.all([
+      getStoredConfigValue(this.db, STORAGE_SCHEMA_VERSION_KEY).catch(() => null),
+      this.hasRequiredSchemaTables().catch(() => false),
+    ]);
     const schemaMissingRequiredTables = schemaVersion === STORAGE_SCHEMA_VERSION
-      ? !(await this.hasRequiredSchemaTables())
+      ? !hasRequiredTables
       : true;
     if (schemaVersion !== STORAGE_SCHEMA_VERSION || schemaMissingRequiredTables) {
       await ensureStorageSchema(this.db);

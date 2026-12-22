@@ -444,8 +444,10 @@ export class RateLimitService {
 
   private async ensureLoginIpTableOnce(): Promise<void> {
 
-    await this.db
-      .prepare(
+    // Cold isolate: batch DDL into one D1 round trip instead of
+    // five sequential ones on the first login/API request.
+    await this.db.batch([
+      this.db.prepare(
         'CREATE TABLE IF NOT EXISTS login_attempts_ip (' +
         'ip TEXT PRIMARY KEY, ' +
         'attempts INTEGER NOT NULL, ' +
@@ -453,16 +455,11 @@ export class RateLimitService {
         'updated_at INTEGER NOT NULL, ' +
         'version INTEGER NOT NULL DEFAULT 0' +
         ')'
-      )
-      .run();
-    await this.ensureVersionColumn('login_attempts_ip');
-    await this.db
-      .prepare('CREATE INDEX IF NOT EXISTS idx_login_attempts_ip_updated ON login_attempts_ip(updated_at)')
-      .run();
-    await this.db
-      .prepare('CREATE INDEX IF NOT EXISTS idx_login_attempts_ip_locked ON login_attempts_ip(locked_until)')
-      .run();
-    await this.ensureCounterRow('login');
+      ),
+      this.db.prepare('CREATE INDEX IF NOT EXISTS idx_login_attempts_ip_updated ON login_attempts_ip(updated_at)'),
+      this.db.prepare('CREATE INDEX IF NOT EXISTS idx_login_attempts_ip_locked ON login_attempts_ip(locked_until)'),
+    ]);
+    await Promise.all([this.ensureVersionColumn('login_attempts_ip'), this.ensureCounterRow('login')]);
 
     RateLimitService.loginIpTableReadyFor.add(this.db);
   }
@@ -477,8 +474,8 @@ export class RateLimitService {
 
   private async ensureStrictBudgetTableOnce(): Promise<void> {
 
-    await this.db
-      .prepare(
+    await this.db.batch([
+      this.db.prepare(
         'CREATE TABLE IF NOT EXISTS rate_limit_buckets (' +
         'bucket_key TEXT PRIMARY KEY, ' +
         'count INTEGER NOT NULL, ' +
@@ -486,19 +483,14 @@ export class RateLimitService {
         'updated_at INTEGER NOT NULL, ' +
         'version INTEGER NOT NULL DEFAULT 0' +
         ')'
-      )
-      .run();
-    await this.ensureVersionColumn('rate_limit_buckets');
-    await this.db
-      .prepare('CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_expires ON rate_limit_buckets(expires_at)')
-      .run();
-    await this.db
-      .prepare(
+      ),
+      this.db.prepare('CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_expires ON rate_limit_buckets(expires_at)'),
+      this.db.prepare(
         'CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_expires_updated ' +
         'ON rate_limit_buckets(expires_at, updated_at)'
-      )
-      .run();
-    await this.ensureCounterRow('strict');
+      ),
+    ]);
+    await Promise.all([this.ensureVersionColumn('rate_limit_buckets'), this.ensureCounterRow('strict')]);
     RateLimitService.strictBudgetTableReadyFor.add(this.db);
   }
 

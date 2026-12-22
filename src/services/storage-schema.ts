@@ -287,14 +287,71 @@ async function ensureAdminUserExists(db: D1Database): Promise<void> {
     .run();
 }
 
+const ALTER_ADD_COLUMN = /^ALTER TABLE (\w+) ADD COLUMN (\w+)/i;
+const CREATE_TABLE = /^CREATE TABLE IF NOT EXISTS /i;
+const CREATE_INDEX_OR_TRIGGER = /^CREATE (UNIQUE )?INDEX|^CREATE TRIGGER/i;
+
 export async function ensureStorageSchema(db: D1Database): Promise<void> {
-  await db.prepare('PRAGMA foreign_keys = ON').run();
-  await db.prepare('CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL)').run();
-  for (const stmt of SCHEMA_STATEMENTS) {
+  // ~200 idempotent statements run sequentially cost one D1 round
+  // trip each: on a remote D1 that made the first request after a
+  // schema-version bump take >10s (login appeared hung). Batch
+  // instead: (1) create tables, (2) read existing columns in
+  // parallel so already-present ALTERs are dropped (a duplicate
+  // column would roll back the whole batch), (3) batch the rest,
+  // (4) indexes/triggers best-effort in parallel.
+  // used_refresh_tokens references refresh_tokens(family_id), a
+  // column added by ALTER below; creating it first fails FK checks.
+  const creates = SCHEMA_STATEMENTS.filter(
+    (stmt) => CREATE_TABLE.test(stmt.trim()) && !stmt.includes('used_refresh_tokens')
+  );
+  const alters = SCHEMA_STATEMENTS.filter((stmt) => ALTER_ADD_COLUMN.test(stmt.trim()));
+  const indexesAndTriggers = SCHEMA_STATEMENTS.filter((stmt) => CREATE_INDEX_OR_TRIGGER.test(stmt.trim()));
+  const rest = SCHEMA_STATEMENTS.filter(
+    (stmt) => (!CREATE_TABLE.test(stmt.trim()) || stmt.includes('used_refresh_tokens'))
+      && !ALTER_ADD_COLUMN.test(stmt.trim()) && !CREATE_INDEX_OR_TRIGGER.test(stmt.trim())
+  );
+
+  await db.batch([
+    db.prepare('PRAGMA foreign_keys = ON'),
+    db.prepare('CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL)'),
+    ...creates.map((stmt) => db.prepare(stmt)),
+  ]);
+
+  const alterTables = [...new Set(alters.map((stmt) => ALTER_ADD_COLUMN.exec(stmt.trim())![1]))];
+  const existingColumns = new Map<string, Set<string>>();
+  await Promise.all(alterTables.map(async (table) => {
+    const columns = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
+    existingColumns.set(table, new Set((columns.results || []).map((row) => row.name)));
+  }));
+  const neededAlters = alters.filter((stmt) => {
+    const [, table, column] = ALTER_ADD_COLUMN.exec(stmt.trim())!;
+    return !existingColumns.get(table)?.has(column);
+  });
+
+  if (neededAlters.length) {
+    await db.batch(neededAlters.map((stmt) => db.prepare(stmt)));
+  }
+  // The family_id unique index must exist before used_refresh_tokens
+  // (in rest) can reference it; keep it best-effort like other
+  // indexes so duplicate legacy values cannot roll back the batch.
+  for (const stmt of indexesAndTriggers.filter((s) => s.includes('idx_refresh_tokens_family'))) {
     await executeSchemaStatement(db, stmt);
   }
-  for (const stmt of [...STORAGE_QUOTA_TRIGGERS, ...VAULT_DATA_QUOTA_TRIGGERS]) {
-    await executeSchemaStatement(db, stmt);
+  for (let i = 0; i < rest.length; i += 100) {
+    await db.batch(rest.slice(i, i + 100).map((stmt) => db.prepare(stmt)));
+  }
+
+  const indexStatements = [
+    ...indexesAndTriggers,
+    ...STORAGE_QUOTA_TRIGGERS,
+    ...VAULT_DATA_QUOTA_TRIGGERS,
+  ];
+  try {
+    await db.batch(indexStatements.map((stmt) => db.prepare(stmt)));
+  } catch {
+    // One unbuildable index/trigger (legacy duplicates) must not
+    // brick init: retry individually, skipping failures.
+    await Promise.all(indexStatements.map((stmt) => executeSchemaStatement(db, stmt)));
   }
   await ensureAdminUserExists(db);
 }
