@@ -122,6 +122,6 @@ test('token handler stays on merged batches; profile is not refetched', () => {
   assert.ok(identity.includes('loginSuccessClearStatements'), 'final batch clears');
   assert.ok(identity.includes('loginRefundStatements'), 'challenge refund batch');
   const app = readFileSync('webapp/src/App.tsx', 'utf8');
-  assert.ok(app.includes("queryClient.setQueryData(\n        ['profile'"), 'profile seeded at login');
+  assert.ok(app.includes("queryClient.setQueryData(\n          ['profile'"), 'profile seeded at login');
   assert.ok(app.includes("location === '/backup' || location === '/logs'"), 'two-factor status deferred');
 });

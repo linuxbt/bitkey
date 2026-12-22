@@ -1131,6 +1131,7 @@ const en: Record<string, string> = {
   "txt_title": "Title",
   "txt_totp": "TOTP",
   "txt_totp_code": "TOTP Code",
+  "txt_totp_code_optional": "TOTP Code (optional, if enabled)",
   "txt_totp_disabled": "TOTP disabled",
   "txt_totp_enabled": "TOTP enabled",
   "txt_totp_is_enabled_for_this_account": "TOTP is enabled for this account.",

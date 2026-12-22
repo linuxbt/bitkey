@@ -215,7 +215,7 @@ export default function App() {
   const [registrationInviteRequired, setRegistrationInviteRequired] = useState(initialBootstrap.registrationInviteRequired);
   const [jwtWarning, setJwtWarning] = useState<{ reason: JwtUnsafeReason; minLength: number } | null>(initialBootstrap.jwtWarning);
 
-  const [loginValues, setLoginValues] = useState({ email: '', password: '' });
+  const [loginValues, setLoginValues] = useState({ email: '', password: '', totpCode: '' });
   const [registerValues, setRegisterValues] = useState({
     name: '',
     email: '',
@@ -635,7 +635,7 @@ export default function App() {
   }, [lockedSessionRefreshError, phase]);
 
   function clearAuthFormState() {
-    setLoginValues({ email: '', password: '' });
+    setLoginValues({ email: '', password: '', totpCode: '' });
     setRegisterValues({ name: '', email: '', password: '', password2: '', passwordHint: '', inviteCode: '' });
     setRecoverValues({ email: '', password: '', recoveryCode: '' });
     setUnlockPassword('');
@@ -679,37 +679,33 @@ export default function App() {
   async function finalizeLogin(login: CompletedLogin, generation?: number) {
     if (generation !== undefined && dropStaleAuthAttempt(generation)) return;
     clearAuthFormState();
-    // The profile fetch carries the account-signature anchor pin
-    // check (deep600): it must settle before the session enters the
-    // app, not race behind it with its rejection swallowed. A pin
-    // failure (changed/stripped anchor, corrupt pin) blocks the
-    // login and clears the offline-unlock record completeLogin just
-    // wrote, so a server presenting a foreign anchor cannot poison
-    // offline unlock. A transient profile-fetch failure is not a pin
-    // failure: the transient profile still carries the session, as
-    // before. Offline unlock resolves profilePromise locally and is
-    // unaffected.
-    let hydratedProfile: Profile | null = null;
-    try {
-      hydratedProfile = await login.profilePromise;
-    } catch (error) {
-      if (isAccountAnchorPinError(error)) {
-        clearOfflineUnlockRecord();
-        throw error;
+    // The anchor-pin check already ran locally on the token's own
+    // accountKeys inside completeLogin (same material as the profile
+    // endpoint), so entering the app no longer waits on the profile
+    // round trip. The profile fetch settles in the background: it
+    // seeds the profile query cache, and if the server presents a
+    // DIFFERENT anchor there than in the token (pin failure), the
+    // session is torn down and the offline record cleared. A
+    // transient profile-fetch failure keeps the transient profile.
+    void login.profilePromise.then(
+      (hydratedProfile) => {
+        if (generation !== undefined && !isLockGenerationCurrent(generation)) return;
+        queryClient.setQueryData(
+          ['profile', String(hydratedProfile.id || login.session.email || '').trim()],
+          hydratedProfile
+        );
+        setProfile((prev) => (prev && prev.id === hydratedProfile.id ? hydratedProfile : prev));
+      },
+      (error) => {
+        if (isAccountAnchorPinError(error)) {
+          clearOfflineUnlockRecord();
+          logoutNow({ broadcast: false });
+          pushToast('error', error instanceof Error ? error.message : t('txt_login_failed'));
+        }
       }
-    }
-    if (generation !== undefined && dropStaleAuthAttempt(generation)) return;
-    // Seed the profile query cache with the profile login already
-    // fetched (anchor-pin checked above) so entering the app does
-    // not immediately re-fetch /api/accounts/profile a second time.
-    if (hydratedProfile) {
-      queryClient.setQueryData(
-        ['profile', String(hydratedProfile.id || login.session.email || '').trim()],
-        hydratedProfile
-      );
-    }
+    );
     setSession(login.session);
-    setProfile(hydratedProfile || login.profile);
+    setProfile(login.profile);
     setUnlockPreparing(false);
     setLockedSessionRefreshError('');
     setPendingTotp(null);
@@ -742,14 +738,14 @@ export default function App() {
     setPendingAuthAction('login');
     const generation = beginAuthAttempt();
     try {
-      const result = await performPasswordLogin(loginValues.email, loginValues.password, defaultKdfIterations);
+      const result = await performPasswordLogin(loginValues.email, loginValues.password, defaultKdfIterations, loginValues.totpCode);
       if (result.kind === 'success') {
         await finalizeLogin(result.login, generation);
         return;
       }
       if (dropStaleAuthAttempt(generation)) return;
       if (result.kind === 'totp') {
-        setLoginValues((prev) => ({ ...prev, password: '' }));
+        setLoginValues((prev) => ({ ...prev, password: '', totpCode: '' }));
         setUnlockPassword('');
         setPendingTotp(result.pendingTotp);
         setPendingTotpMode('login');
@@ -784,7 +780,7 @@ export default function App() {
       if (dropStaleAuthAttempt(generation)) return;
       if (result.kind === 'password') {
         setPendingPasskeyPassword(result.pendingPasskeyPassword);
-        setLoginValues({ email: result.pendingPasskeyPassword.email, password: '' });
+        setLoginValues({ email: result.pendingPasskeyPassword.email, password: '', totpCode: '' });
         setPasskeyPassword('');
         pushToast('warning', t('txt_passkey_requires_master_password'));
         return;
@@ -967,7 +963,7 @@ export default function App() {
       }
       setRegistrationInviteRequired(true);
       clearAuthFormState();
-      setLoginValues({ email: registerValues.email.toLowerCase(), password: '' });
+      setLoginValues({ email: registerValues.email.toLowerCase(), password: '', totpCode: '' });
       // Registration finished: the latest chosen auth phase is now login.
       // If the async bootstrap has not resolved yet, it must apply this
       // instead of the earlier manual 'register' and bounce back here.

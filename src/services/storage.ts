@@ -65,6 +65,7 @@ import {
   getCipherForUser as findStoredCipherForUser,
   getCiphersByIds as listStoredCiphersByIds,
   getCiphersPage as listStoredCiphersPage,
+  cipherSaveStatement,
   saveCipher as saveStoredCipher,
   updateCipherIfUnchanged as updateStoredCipherIfUnchanged,
   deleteCipher as deleteStoredCipher,
@@ -151,6 +152,7 @@ import {
 } from './storage-totp-replay-repo';
 import {
   getRevisionDate as getStoredRevisionDate,
+  revisionBumpStatement,
   updateRevisionDate as updateStoredRevisionDate,
 } from './storage-revision-repo';
 import {
@@ -663,6 +665,18 @@ export class StorageService {
 
   async saveCipher(cipher: Cipher, options: { mustExist?: boolean; expectedUpdatedAt?: string } = {}): Promise<boolean> {
     return saveStoredCipher(this.db, this.safeBind.bind(this), cipher, options);
+  }
+
+  // Create path: cipher upsert + revision bump in ONE batch round
+  // trip (atomic, so the revision never becomes visible before the
+  // cipher it announces). Returns the stored revision date.
+  async saveCipherAndBumpRevision(cipher: Cipher): Promise<string> {
+    const date = new Date().toISOString();
+    const [, revisionResult] = await this.batchStatements([
+      cipherSaveStatement(this.db, this.safeBind.bind(this), cipher),
+      revisionBumpStatement(this.db, cipher.userId, date),
+    ]);
+    return revisionResult?.results?.[0]?.revision_date ?? date;
   }
 
   async updateCipherIfUnchanged(cipher: Cipher, expectedUpdatedAt: string): Promise<boolean> {

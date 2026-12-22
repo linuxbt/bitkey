@@ -683,7 +683,7 @@ async function accountAnchorFingerprint(pin: AccountAnchorPin): Promise<string> 
 // locally pinned anchor. Legacy accounts that have never presented a
 // complete anchor have nothing to verify and are left alone; once an
 // anchor is pinned, a missing/incomplete one is a downgrade and fails.
-async function verifyProfileAccountKeys(profile: Profile): Promise<void> {
+export async function verifyProfileAccountKeys(profile: Profile): Promise<void> {
   const account = profile.accountKeys as {
     publicKeyEncryptionKeyPair?: { publicKey?: string; signedPublicKey?: string | null } | null;
     signatureKeyPair?: { verifyingKey?: string } | null;

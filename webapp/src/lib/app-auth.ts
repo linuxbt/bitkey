@@ -13,6 +13,7 @@ import {
   recoverTwoFactor,
   registerAccount,
   unlockVaultKey,
+  verifyProfileAccountKeys,
 } from '@/lib/api/auth';
 import {
   assertAccountPasskey,
@@ -491,10 +492,23 @@ function timeProfileFetch(profilePromise: Promise<Profile>): void {
 // right after entering it. Run it when the main thread is idle
 // (capped wait); a failure keeps the existing retry-on-next-password-
 // login semantics.
-function deferBackground(task: () => void): void {
-  const requestIdle = (globalThis as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void }).requestIdleCallback;
-  if (requestIdle) requestIdle(task, { timeout: 10_000 });
-  else setTimeout(task, 2_000);
+const pendingBackground = new Set<Promise<void>>();
+function trackBackground(promise: Promise<void>): void {
+  pendingBackground.add(promise);
+  void promise.finally(() => pendingBackground.delete(promise));
+}
+// Tests (and logout) can await deferred login work deterministically.
+export async function flushLoginBackground(): Promise<void> {
+  while (pendingBackground.size) await Promise.allSettled([...pendingBackground]);
+}
+function deferBackground(task: () => Promise<void>): void {
+  let started: Promise<void> | null = null;
+  const run = () => { started = task(); trackBackground(started); };
+  trackBackground(new Promise<void>((resolve) => {
+    const requestIdle = (globalThis as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void }).requestIdleCallback;
+    if (requestIdle) requestIdle(() => { run(); resolve(); }, { timeout: 10_000 });
+    else setTimeout(() => { run(); resolve(); }, 2_000);
+  }));
 }
 
 function saveOfflineInBackground(
@@ -507,10 +521,10 @@ function saveOfflineInBackground(
   // landing while the write is in flight (anchor-pin failure in
   // finalizeLogin, logout, opting out) aborts the pending write
   // instead of being overwritten by it.
-  void saveOfflineUnlockRecord(args, keys).then(
+  trackBackground(saveOfflineUnlockRecord(args, keys).then(
     () => loginTiming('save-offline-background', started),
     () => loginTiming('save-offline-failed', started)
-  );
+  ));
 }
 
 export async function completeLogin(
@@ -537,6 +551,11 @@ export async function completeLogin(
   if (!profile.key) {
     throw new Error('Missing profile key');
   }
+  // Anchor-pin check on the token's own accountKeys (same material the
+  // profile endpoint returns): local crypto only, so finalizeLogin no
+  // longer waits on the profile round trip before entering the app.
+  // A pin failure throws here, before any offline record is written.
+  await verifyProfileAccountKeys(profile);
   // Start the profile fetch (with its anchor-pin check) now so its
   // round trip overlaps vault-key unlock/enrollment below instead of
   // starting only after them; finalizeLogin still awaits it before
@@ -554,7 +573,7 @@ export async function completeLogin(
     // every login means enrollment keeps failing and retrying.
     deferBackground(() => {
       const enrollStarted = performance.now();
-      void enrollMissingAccountSignatures(tempFetch, token, keys, freshMasterPasswordHash).then(
+      return enrollMissingAccountSignatures(tempFetch, token, keys, freshMasterPasswordHash).then(
         () => loginTiming('enroll-background', enrollStarted),
         () => {
           loginTiming('enroll-failed', enrollStarted);
@@ -609,6 +628,7 @@ async function completeLoginWithVaultKeys(
     () => {}
   );
   const profile = buildTransientProfile(token, normalizedEmail, fallbackProfile);
+  await verifyProfileAccountKeys(profile);
   const profilePromise = getProfile(tempFetch);
   timeProfileFetch(profilePromise);
   saveOfflineInBackground({
@@ -633,11 +653,20 @@ async function completeLoginWithVaultKeys(
 export async function performPasswordLogin(
   email: string,
   password: string,
-  fallbackIterations: number
+  fallbackIterations: number,
+  totpCode?: string
 ): Promise<PasswordLoginResult> {
   const normalizedEmail = email.trim().toLowerCase();
   const derived = await deriveLoginHash(normalizedEmail, password, fallbackIterations);
-  const token = await loginWithPassword(normalizedEmail, derived.hash, { useRememberToken: true });
+  // Optional same-form TOTP: when filled, password+TOTP go in ONE token
+  // request, skipping the challenge round trip. A wrong/expired code
+  // still returns the two-factor challenge below, so the existing
+  // pending-TOTP flow remains the fallback. Empty keeps the old flow
+  // (including remember-device provider).
+  const trimmedTotp = String(totpCode || '').trim();
+  const token = await loginWithPassword(normalizedEmail, derived.hash, trimmedTotp
+    ? { totpCode: trimmedTotp, twoFactorProvider: 0 }
+    : { useRememberToken: true });
 
   if ('access_token' in token && token.access_token) {
     return {

@@ -1074,6 +1074,7 @@ const zhCN: Record<string, string> = {
   "txt_title": "称谓",
   "txt_totp": "TOTP",
   "txt_totp_code": "TOTP 验证码",
+  "txt_totp_code_optional": "TOTP 验证码（可选，已启用时填）",
   "txt_totp_disabled": "TOTP 已禁用",
   "txt_totp_enabled": "TOTP 已启用",
   "txt_totp_is_enabled_for_this_account": "此账户已启用 TOTP。",

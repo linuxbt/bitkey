@@ -143,6 +143,7 @@ export async function handleSync(request: Request, env: Env, userId: string, cur
 
   const sendResponses = sends.map(sendToResponse);
   const syncResponse: SyncResponse = {
+    revisionStamp: new Date(revisionDate).getTime() || 0,
     profile,
     folders: folderResponses,
     collections: [],

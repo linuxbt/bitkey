@@ -1124,6 +1124,7 @@ const zhTW: Record<string, string> = {
   "txt_title": "稱謂",
   "txt_totp": "TOTP",
   "txt_totp_code": "TOTP 驗證碼",
+  "txt_totp_code_optional": "TOTP 驗證碼（可選，已啟用時填）",
   "txt_totp_disabled": "TOTP 已停用",
   "txt_totp_enabled": "TOTP 已啟用",
   "txt_totp_is_enabled_for_this_account": "此帳戶已啟用 TOTP。",

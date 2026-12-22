@@ -24,14 +24,8 @@ export async function getRevisionDate(db: D1Database, userId: string): Promise<s
   return stored?.revision_date ?? date;
 }
 
-export async function updateRevisionDate(db: D1Database, userId: string): Promise<string> {
-  const date = new Date().toISOString();
-  // Strictly monotonic: clients compare revision dates to decide whether
-  // to resync, so a bump must always move forward — even for successive
-  // writes inside the same millisecond or after a wall-clock step back.
-  // The CASE runs atomically inside the upsert, so concurrent bumps
-  // cannot produce equal or regressing values either.
-  const row = await db
+export function revisionBumpStatement(db: D1Database, userId: string, date: string): D1PreparedStatement {
+  return db
     .prepare(
       'INSERT INTO user_revisions(user_id, revision_date) VALUES(?, ?) ' +
         'ON CONFLICT(user_id) DO UPDATE SET revision_date = ' +
@@ -40,7 +34,17 @@ export async function updateRevisionDate(db: D1Database, userId: string): Promis
         'ELSE excluded.revision_date END ' +
         'RETURNING revision_date'
     )
-    .bind(userId, date)
+    .bind(userId, date);
+}
+
+export async function updateRevisionDate(db: D1Database, userId: string): Promise<string> {
+  const date = new Date().toISOString();
+  // Strictly monotonic: clients compare revision dates to decide whether
+  // to resync, so a bump must always move forward — even for successive
+  // writes inside the same millisecond or after a wall-clock step back.
+  // The CASE runs atomically inside the upsert, so concurrent bumps
+  // cannot produce equal or regressing values either.
+  const row = await revisionBumpStatement(db, userId, date)
     .first<{ revision_date: string }>();
   return row?.revision_date ?? date;
 }

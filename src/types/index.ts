@@ -678,6 +678,9 @@ export interface FolderResponse {
 }
 
 export interface SyncResponse {
+  // Vault revision stamp at sync time; lets the web vault skip the
+  // separate revision-date round trip on a cold (uncached) load.
+  revisionStamp?: number;
   profile: ProfileResponse;
   folders: FolderResponse[];
   collections: any[];

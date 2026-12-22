@@ -1,3 +1,6 @@
+// @ts-ignore -- tsconfig types are Workers-only; node:async_hooks resolves
+// at runtime in Node tests and in Workers under nodejs_compat.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Env } from '../types';
 import { KV_MAX_OBJECT_BYTES, deleteBlobObject, getAttachmentObjectKey, getBlobObject, getBlobStorageKind, getSendFileObjectKey, putBlobObject } from './blob-store';
 import { BACKUP_SETTINGS_CONFIG_KEY, isBackupConfigKey, normalizeImportedBackupSettingsValue } from './backup-config';
@@ -216,14 +219,34 @@ function restoreQuiesceValue(token: string, expiresAt: number): string {
 const QUIESCE_CACHE_TTL_MS = 1_000;
 const quiesceCache = new WeakMap<D1Database, { at: number; active: boolean }>();
 
+// Request-scoped memo: one login crosses this gate at 6+ sequential
+// stages ~0.7s apart over remote D1, so the 1s global cache expired
+// mid-request and re-paid the SELECT at later stages (token was 8-9
+// sequential stages, not 6). Inside one request the answer is reused
+// for 5s; across requests nothing is shared beyond the old 1s cache,
+// so a newly acquired lease is seen by the next request as before.
+const QUIESCE_REQUEST_MEMO_TTL_MS = 5_000;
+const quiesceRequestMemo = new AsyncLocalStorage<{ at: number; active: boolean }>();
+
+export function runWithQuiesceRequestMemo<T>(fn: () => Promise<T>): Promise<T> {
+  return quiesceRequestMemo.run({ at: 0, active: false }, fn);
+}
+
 export async function isRestoreQuiesceActive(db: D1Database): Promise<boolean> {
   // No database binding at all cannot be mid-restore; every other layer
   // fails on its own. A present-but-erroring D1 still fails closed below.
   if (!db) return false;
+  const memo = quiesceRequestMemo.getStore();
+  if (memo && memo.at > 0 && Date.now() - memo.at < QUIESCE_REQUEST_MEMO_TTL_MS) return memo.active;
   const cached = quiesceCache.get(db);
-  if (cached && Date.now() - cached.at < QUIESCE_CACHE_TTL_MS) return cached.active;
+  if (cached && Date.now() - cached.at < QUIESCE_CACHE_TTL_MS) {
+    if (memo) { memo.at = cached.at; memo.active = cached.active; }
+    return cached.active;
+  }
   const active = await readRestoreQuiesceActive(db);
-  quiesceCache.set(db, { at: Date.now(), active });
+  const at = Date.now();
+  quiesceCache.set(db, { at, active });
+  if (memo) { memo.at = at; memo.active = active; }
   return active;
 }
 

@@ -4,6 +4,7 @@ import { clearCachedVaultCoreSnapshot, isVaultSnapshotExpired, loadCachedVaultCo
 import { parseJson, type AuthedFetch } from './shared';
 
 interface VaultSyncResponse {
+  revisionStamp?: number;
   ciphers?: Cipher[];
   folders?: Folder[];
   sends?: Send[];
@@ -202,11 +203,13 @@ export async function loadVaultCoreSyncSnapshot(
     }
 
     try {
-      // The revision is read before /api/sync on purpose: the fetched
-      // snapshot is then complete at (at least) this revision, so stamping
-      // it is conservative. A change landing mid-sync only makes the stamp
-      // older than the server, which forces one more sync next load.
-      const revisionStamp = await getVaultRevisionDate(authedFetch);
+      // Cold load (no cached/memory snapshot to validate): skip the
+      // revision-date round trip and stamp from the sync response
+      // itself (server reads the revision before fetching ciphers, so
+      // the stamp stays conservative). With a snapshot to validate,
+      // the revision is read before /api/sync on purpose as before.
+      const hasSnapshotToValidate = !!(freshMemorySnapshot(normalizedKey)?.snapshot || cached?.snapshot);
+      const revisionStamp = hasSnapshotToValidate ? await getVaultRevisionDate(authedFetch) : 0;
       if (!generationUnchanged()) {
         // Patched while validating: keep the newer local snapshot dirty so
         // the next load revalidates instead of trusting either state.
@@ -254,7 +257,13 @@ export async function loadVaultCoreSyncSnapshot(
         if (patchedMemory?.snapshot) return patchedMemory.snapshot;
         return snapshot;
       }
-      storeValidatedSnapshot(normalizedKey, revisionStamp, snapshot, options?.integritySecret);
+      const syncStamp = Number(body?.revisionStamp);
+      storeValidatedSnapshot(
+        normalizedKey,
+        revisionStamp > DIRTY_REVISION_STAMP ? revisionStamp : (Number.isFinite(syncStamp) && syncStamp > 0 ? syncStamp : DIRTY_REVISION_STAMP),
+        snapshot,
+        options?.integritySecret
+      );
       return snapshot;
     } catch (error) {
       if (strict) throw error;

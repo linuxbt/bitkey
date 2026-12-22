@@ -10,6 +10,7 @@ import {
   RestoreQuiesceWriteBlockedError,
   gateD1WritesDuringRestoreQuiesce,
   isRestoreQuiesceActive,
+  runWithQuiesceRequestMemo,
 } from './services/backup-import';
 import { handleAuthenticatedRoute } from './router-authenticated';
 import { attachRotatedRecoveryCode, runWithRotatedRecoveryCodeTracking, type TwoFactorStepUpResult } from './services/two-factor-step-up';
@@ -181,7 +182,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
   // left first-visit users stuck on the login page.
   const rotatedTracking: TwoFactorStepUpResult = {};
   return runWithRotatedRecoveryCodeTracking(rotatedTracking, () =>
-    handleRequestInner(request, env, rotatedTracking));
+    runWithQuiesceRequestMemo(() => handleRequestInner(request, env, rotatedTracking)));
 }
 
 async function handleRequestInner(
@@ -350,10 +351,19 @@ async function handleRequestInner(
     {
       const rateLimit = new RateLimitService(env.DB);
       const importing = isImportRequest(request, path, method);
-      const rateLimitCheck = await rateLimit.consumeBudget(
-        `${userId}:${importing ? 'import' : 'api'}`,
-        importing ? LIMITS.rateLimit.importRequestsPerMinute : LIMITS.rateLimit.apiRequestsPerMinute
-      );
+      // API budget and the vault-write daily quota are independent
+      // buckets: consume in parallel (one sequential stage, not two).
+      // A request denied by one may still have consumed the other;
+      // both are coarse abuse quotas, not exact accounting.
+      const [rateLimitCheck, dailyLimitDenied] = await Promise.all([
+        rateLimit.consumeBudget(
+          `${userId}:${importing ? 'import' : 'api'}`,
+          importing ? LIMITS.rateLimit.importRequestsPerMinute : LIMITS.rateLimit.apiRequestsPerMinute
+        ),
+        isVaultWrite(path, method)
+          ? enforceInstanceDailyLimit(env.DB, 'vaultWrites')
+          : Promise.resolve(null),
+      ]);
       if (!rateLimitCheck.allowed) {
         return new Response(
           JSON.stringify({
@@ -370,11 +380,7 @@ async function handleRequestInner(
           }
         );
       }
-    }
-
-    if (isVaultWrite(path, method)) {
-      const denied = await enforceInstanceDailyLimit(env.DB, 'vaultWrites');
-      if (denied) return denied;
+      if (dailyLimitDenied) return dailyLimitDenied;
     }
     const bodyLimitResult = await enforceRequestBodyLimit(request, path, method, LIMITS.request.maxBodyBytes);
     if (bodyLimitResult instanceof Response) {

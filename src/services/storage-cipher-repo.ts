@@ -156,6 +156,16 @@ export async function saveCipher(
     ).run();
     return result.meta.changes === 1;
   }
+  const result = await cipherSaveStatement(db, safeBind, cipher).run();
+  return result.meta.changes === 1;
+}
+
+// Prepared upsert for batching with the revision bump: create-cipher
+// used to pay save and revision as two sequential remote round trips.
+export function cipherSaveStatement(db: D1Database, safeBind: SafeBind, cipher: Cipher): D1PreparedStatement {
+  const folderId = normalizeOptionalId(cipher.folderId);
+  const data = buildCipherData(cipher, folderId);
+  assertCipherTotalSize(cipher, data);
   const stmt = db.prepare(
     'INSERT INTO ciphers(id, user_id, type, folder_id, name, notes, favorite, data, reprompt, key, created_at, updated_at, archived_at, deleted_at) ' +
     'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
@@ -163,7 +173,7 @@ export async function saveCipher(
     'type=excluded.type, folder_id=excluded.folder_id, name=excluded.name, notes=excluded.notes, favorite=excluded.favorite, data=excluded.data, reprompt=excluded.reprompt, key=excluded.key, updated_at=excluded.updated_at, archived_at=excluded.archived_at, deleted_at=excluded.deleted_at ' +
     'WHERE user_id=excluded.user_id AND updated_at<=excluded.updated_at'
   );
-  const result = await safeBind(
+  return safeBind(
     stmt,
     cipher.id,
     cipher.userId,
@@ -179,8 +189,7 @@ export async function saveCipher(
     cipher.updatedAt,
     cipher.archivedAt ?? null,
     cipher.deletedAt
-  ).run();
-  return result.meta.changes === 1;
+  );
 }
 
 // A single conditional UPDATE prevents a competing save or deletion between

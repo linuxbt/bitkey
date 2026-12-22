@@ -8,6 +8,7 @@ import { getCurrentNetworkStatus, subscribeNetworkStatus, type NetworkStatus } f
 interface LoginValues {
   email: string;
   password: string;
+  totpCode: string;
 }
 
 interface RegisterValues {
@@ -346,6 +347,17 @@ export default function AuthViews(props: AuthViewsProps) {
             placeholder={props.authPlaceholder}
             onInput={(v) => props.onChangeLogin({ ...props.loginValues, password: v })}
           />
+          <label className="field">
+            <span>{t('txt_totp_code_optional')}</span>
+            <input
+              className="input"
+              type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              value={props.loginValues.totpCode || ''}
+              onInput={(e) => props.onChangeLogin({ ...props.loginValues, totpCode: (e.currentTarget as HTMLInputElement).value })}
+            />
+          </label>
           <div className="auth-support-row">
             <span />
             <button
