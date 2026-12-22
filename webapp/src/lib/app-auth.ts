@@ -469,6 +469,50 @@ export async function hydrateLockedSession(
   }
 }
 
+// Per-segment login timings in the browser console ([login] ...ms),
+// alongside the existing [kdf] line, so a slow sign-in on a given
+// machine can be attributed to a segment instead of guessed at.
+function loginTiming(label: string, started: number): void {
+  console.info(`[login] ${label} ${Math.round(performance.now() - started)}ms`);
+}
+
+function timeProfileFetch(profilePromise: Promise<Profile>): void {
+  const started = performance.now();
+  // The rejection branch only prevents an unhandled rejection if
+  // unlock throws first; finalizeLogin still awaits the promise.
+  profilePromise.then(
+    () => loginTiming('profile', started),
+    () => loginTiming('profile-failed', started)
+  );
+}
+
+// Account-signature enrollment is synchronous ML-DSA CPU work in
+// noble: merely dropping the await would still freeze the vault UI
+// right after entering it. Run it when the main thread is idle
+// (capped wait); a failure keeps the existing retry-on-next-password-
+// login semantics.
+function deferBackground(task: () => void): void {
+  const requestIdle = (globalThis as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void }).requestIdleCallback;
+  if (requestIdle) requestIdle(task, { timeout: 10_000 });
+  else setTimeout(task, 2_000);
+}
+
+function saveOfflineInBackground(
+  args: Parameters<typeof saveOfflineUnlockRecord>[0],
+  keys: Parameters<typeof saveOfflineUnlockRecord>[1]
+): void {
+  const started = performance.now();
+  // Start now, just do not await: saveOfflineUnlockRecord captures
+  // its write generation synchronously, so a clearOfflineUnlockRecord
+  // landing while the write is in flight (anchor-pin failure in
+  // finalizeLogin, logout, opting out) aborts the pending write
+  // instead of being overwritten by it.
+  void saveOfflineUnlockRecord(args, keys).then(
+    () => loginTiming('save-offline-background', started),
+    () => loginTiming('save-offline-failed', started)
+  );
+}
+
 export async function completeLogin(
   token: TokenSuccess,
   email: string,
@@ -476,6 +520,7 @@ export async function completeLogin(
   fallbackKdfIterations: number,
   freshMasterPasswordHash?: string | null
 ): Promise<CompletedLogin> {
+  const loginStarted = performance.now();
   const normalizedEmail = email.trim().toLowerCase();
   const fallbackProfile = loadProfileSnapshot(normalizedEmail);
   const baseSession: SessionState = {
@@ -498,17 +543,28 @@ export async function completeLogin(
   // entering the app. The catch branch only prevents an unhandled
   // rejection if unlock throws first.
   const profilePromise = getProfile(tempFetch);
-  profilePromise.catch(() => undefined);
+  timeProfileFetch(profilePromise);
+  const unlockStarted = performance.now();
   const keys = await unlockVaultKey(profile.key, masterKey);
+  loginTiming('unlock-vault-key', unlockStarted);
   if (freshMasterPasswordHash) {
-    try {
-      await enrollMissingAccountSignatures(tempFetch, token, keys, freshMasterPasswordHash);
-    } catch {
-      // A 2.0 vault is already unlocked. Retry enrollment on the next password login.
-      console.warn('Bitwarden account signature setup deferred until the next password login.');
-    }
+    // Background only: enrollment (ML-DSA keygen/sign + POST) must not
+    // hold up entering the vault. ~0ms in the log means the account
+    // was already enrolled and enrollment was skipped; seconds on
+    // every login means enrollment keeps failing and retrying.
+    deferBackground(() => {
+      const enrollStarted = performance.now();
+      void enrollMissingAccountSignatures(tempFetch, token, keys, freshMasterPasswordHash).then(
+        () => loginTiming('enroll-background', enrollStarted),
+        () => {
+          loginTiming('enroll-failed', enrollStarted);
+          // A 2.0 vault is already unlocked. Retry enrollment on the next password login.
+          console.warn('Bitwarden account signature setup deferred until the next password login.');
+        }
+      );
+    });
   }
-  await saveOfflineUnlockRecord({
+  saveOfflineInBackground({
     email: normalizedEmail,
     profile,
     profileKey: profile.key,
@@ -517,6 +573,7 @@ export async function completeLogin(
     kdfMemory: token.KdfMemory ?? null,
     kdfParallelism: token.KdfParallelism ?? null,
   }, keys);
+  loginTiming('completeLogin', loginStarted);
   return {
     session: { ...baseSession, ...keys },
     profile,
@@ -538,6 +595,7 @@ async function completeLoginWithVaultKeys(
   fallbackKdfIterations: number,
   freshMasterPasswordHash?: string | null
 ): Promise<CompletedLogin> {
+  const loginStarted = performance.now();
   const normalizedEmail = email.trim().toLowerCase();
   const fallbackProfile = loadProfileSnapshot(normalizedEmail);
   const baseSession: SessionState = {
@@ -552,8 +610,8 @@ async function completeLoginWithVaultKeys(
   );
   const profile = buildTransientProfile(token, normalizedEmail, fallbackProfile);
   const profilePromise = getProfile(tempFetch);
-  profilePromise.catch(() => undefined);
-  await saveOfflineUnlockRecord({
+  timeProfileFetch(profilePromise);
+  saveOfflineInBackground({
     email: normalizedEmail,
     profile,
     profileKey: profile.key,
@@ -562,6 +620,7 @@ async function completeLoginWithVaultKeys(
     kdfMemory: token.KdfMemory ?? null,
     kdfParallelism: token.KdfParallelism ?? null,
   }, keys);
+  loginTiming('completeLogin', loginStarted);
   return {
     session: { ...baseSession, ...keys },
     profile,
