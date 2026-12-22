@@ -509,9 +509,12 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         429
       );
     }
-    if (accountCheck.delayMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, accountCheck.delayMs));
-    }
+    // Progressive delay overlaps user lookup + password verification
+    // below instead of preceding them serially; it is awaited before
+    // any response branch, so response timing still pays the delay.
+    const accountDelay = accountCheck.delayMs > 0
+      ? new Promise((resolve) => setTimeout(resolve, accountCheck.delayMs))
+      : null;
 
     const user = await storage.getUser(email);
     let valid = false;
@@ -534,6 +537,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       effectiveWebAuthnCredentials = credentials;
       valid = !!user && user.status === 'active' && passwordValid;
     }
+    if (accountDelay) await accountDelay;
     if (!valid || !user || validateKdfConfig(user)) {
       const failed = await rateLimit.recordFailedLogin(loginIdentifier);
       const action = user && user.status !== 'active'
@@ -576,8 +580,10 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       // Upstream-compatible behavior: if 2FA is required and either provider or token is missing,
       // respond with a 2FA challenge payload.
       if (!hasProvider || !hasToken) {
-        await rateLimit.refundLoginReservation(loginCheck.reservationKey);
-        await rateLimit.refundAccountLoginAttempt(accountIdentifier);
+        await Promise.all([
+          rateLimit.refundLoginReservation(loginCheck.reservationKey),
+          rateLimit.refundAccountLoginAttempt(accountIdentifier),
+        ]);
         return await twoFactorRequiredResponse(request, env, storage, user, 'Two factor required.');
       }
 
@@ -616,8 +622,10 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
               ...auditRequestMetadata(request),
             },
           }, `auth.login.failed.bad_two_factor:${user.id}:${normalizedTwoFactorProvider}`);
-          await rateLimit.refundLoginReservation(loginCheck.reservationKey);
-          await rateLimit.refundAccountLoginAttempt(accountIdentifier);
+          await Promise.all([
+            rateLimit.refundLoginReservation(loginCheck.reservationKey),
+            rateLimit.refundAccountLoginAttempt(accountIdentifier),
+          ]);
           const challenge = await twoFactorRequiredResponse(request, env, storage, user, 'Two factor required.');
           if (webSession) setWebTrustCookie(challenge, null);
           return challenge;

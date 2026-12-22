@@ -22,28 +22,33 @@ import {
   webVaultNotFoundResponse,
 } from './web-vault-visibility';
 
+// Only settled state is cached at module level, never a promise:
+// with handle_cross_request_promise_resolution, a promise created by
+// a request that has since ended (e.g. an aborted bootstrap probe)
+// can never settle, so every later request awaiting the cached
+// promise hangs or throws "This promise was created by a request
+// that has since ended". Each request runs the idempotent work
+// itself until the settled flag below is set.
 let dbInitialized = false;
 let dbInitError: string | null = null;
-let dbInitPromise: Promise<void> | null = null;
+let dbInitClaimedAt = 0;
 const initializedVaults = new WeakSet<D1Database>();
-let passwordMigration: Promise<void> | null = null;
 let lastPasswordMigrationAt = 0;
 
 function continuePasswordMigration(env: Env, ctx: ExecutionContext): void {
-  if (passwordMigration || Date.now() - lastPasswordMigrationAt < 60_000) return;
+  if (Date.now() - lastPasswordMigrationAt < 60_000) return;
   // Never write legacy-password migrations on a dummy-secret instance
   // (the router refuses to serve it) or across a restore swap (the
   // writes would land in the restored database).
   if (knownDummyServerSecretName(env)) return;
   lastPasswordMigrationAt = Date.now();
-  passwordMigration = isRestoreQuiesceActive(env.DB).then(async (quiesced) => {
+  ctx.waitUntil(isRestoreQuiesceActive(env.DB).then(async (quiesced) => {
     if (quiesced) return;
     await Promise.all([
       migrateLegacyMasterPasswords(env.DB).catch(() => console.error('Master password migration failed, will retry')),
       migrateLegacySendPasswords(env.DB).catch(() => console.error('Send password migration failed, will retry')),
     ]);
-  }).then(() => { passwordMigration = null; });
-  ctx.waitUntil(passwordMigration);
+  }));
 }
 
 function normalizeRequestUrl(request: Request): Request {
@@ -86,24 +91,28 @@ async function maybeServeAsset(request: Request, env: Env): Promise<Response | n
 
 async function ensureDatabaseInitialized(env: Env): Promise<void> {
   if (dbInitialized) return;
-
-  if (!dbInitPromise) {
-    dbInitPromise = (async () => {
-      const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-      await storage.initializeDatabase();
-      dbInitialized = true;
-      dbInitError = null;
-    })()
-      .catch((error: unknown) => {
-        console.error('Failed to initialize database:', error);
-        dbInitError = error instanceof Error ? error.message : 'Unknown database initialization error';
-      })
-      .finally(() => {
-        dbInitPromise = null;
-      });
+  // No cached in-flight promise (see module note). One request
+  // claims initialization by timestamp; concurrent requests poll
+  // the settled flag instead of duplicating the DDL stampede. If
+  // the claimant's request ends mid-init, the claim expires and a
+  // waiter takes over — worst case a duplicate idempotent run.
+  const now = Date.now();
+  if (dbInitClaimedAt && now - dbInitClaimedAt < 5_000) {
+    while (!dbInitialized && Date.now() - dbInitClaimedAt < 5_000) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    if (dbInitialized) return;
   }
-
-  await dbInitPromise;
+  dbInitClaimedAt = Date.now();
+  try {
+    const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+    await storage.initializeDatabase();
+    dbInitialized = true;
+    dbInitError = null;
+  } catch (error) {
+    console.error('Failed to initialize database:', error);
+    dbInitError = error instanceof Error ? error.message : 'Unknown database initialization error';
+  }
 }
 
 /**

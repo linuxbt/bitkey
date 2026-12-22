@@ -125,13 +125,14 @@ const MAINTENANCE_INDEX_NAMES = MAINTENANCE_INDEXES.map(
 );
 
 const maintenanceIndexesReadyFor = new WeakSet<D1Database>();
-const maintenanceIndexesEnsuring = new WeakMap<D1Database, Promise<void>>();
 
 async function ensureMaintenanceIndexes(db: D1Database): Promise<void> {
+  // No cached in-flight promise: a promise created by an ended
+  // request can never settle under
+  // handle_cross_request_promise_resolution. Index DDL is
+  // IF NOT EXISTS, so concurrent runs are harmless.
   if (maintenanceIndexesReadyFor.has(db)) return;
-  const inFlight = maintenanceIndexesEnsuring.get(db);
-  if (inFlight) return inFlight;
-  const ensuring = (async () => {
+  await (async () => {
     // Cron isolates are usually cold, so the WeakSet above rarely
     // hits: one schema lookup replaces a dozen CREATE INDEX IF NOT
     // EXISTS statements on every tick when the indexes already exist
@@ -150,13 +151,6 @@ async function ensureMaintenanceIndexes(db: D1Database): Promise<void> {
     }
     maintenanceIndexesReadyFor.add(db);
   })();
-  maintenanceIndexesEnsuring.set(db, ensuring);
-  try {
-    await ensuring;
-  } catch (error) {
-    maintenanceIndexesEnsuring.delete(db);
-    throw error;
-  }
 }
 
 async function runBoundedDelete(

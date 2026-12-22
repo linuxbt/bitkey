@@ -12,7 +12,10 @@ const AUDIENCES = {
 } as const;
 type Purpose = keyof typeof AUDIENCES;
 
-const hmacKeyCache = new Map<string, Promise<CryptoKey>>();
+// Cache the settled key, never the import promise: a promise
+// created by an ended request can never settle under
+// handle_cross_request_promise_resolution.
+const hmacKeyCache = new Map<string, CryptoKey>();
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -32,13 +35,12 @@ function base64UrlDecode(str: string): Uint8Array {
   return bytes;
 }
 
-function getHmacKey(secret: string): Promise<CryptoKey> {
-  let cached = hmacKeyCache.get(secret);
-  if (!cached) {
-    cached = crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
-    hmacKeyCache.set(secret, cached);
-  }
-  return cached;
+async function getHmacKey(secret: string): Promise<CryptoKey> {
+  const cached = hmacKeyCache.get(secret);
+  if (cached) return cached;
+  const key = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+  hmacKeyCache.set(secret, key);
+  return key;
 }
 
 function tokenLifetime(purpose: Purpose): number {

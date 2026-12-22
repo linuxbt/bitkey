@@ -78,10 +78,12 @@ export class RateLimitService {
   // for a different database in the same isolate (tests, DB rebinding).
   private static loginIpTableReadyFor = new WeakSet<D1Database>();
   private static strictBudgetTableReadyFor = new WeakSet<D1Database>();
-  // In-flight ensure promises: concurrent first use in one isolate
-  // must not race the DDL (duplicate-column ALTER, counter seeding).
-  private static loginIpTableEnsuring = new WeakMap<D1Database, Promise<void>>();
-  private static strictBudgetTableEnsuring = new WeakMap<D1Database, Promise<void>>();
+  // No in-flight ensure promise is cached: with
+  // handle_cross_request_promise_resolution a promise created by a
+  // request that has since ended can never settle, stranding every
+  // later login awaiting it. The DDL below is idempotent
+  // (IF NOT EXISTS, duplicate-column tolerant, counter seed
+  // ON CONFLICT DO NOTHING), so concurrent first use may each run it.
   // Cleanup scheduling is claimed in D1 (see claimCleanupSlot), not in
   // per-isolate statics: a fresh isolate used to re-run the cleanup
   // DELETEs on its first public request, so isolate churn amplified
@@ -436,18 +438,8 @@ export class RateLimitService {
     // A missing DB binding (partial test envs) must fail in the Once
     // body as before, not in WeakMap bookkeeping (which would strand
     // the Once promise as an unhandled rejection).
-    if (!this.db || typeof this.db !== 'object') return this.ensureLoginIpTableOnce();
-    if (RateLimitService.loginIpTableReadyFor.has(this.db)) return;
-    const inFlight = RateLimitService.loginIpTableEnsuring.get(this.db);
-    if (inFlight) return inFlight;
-    const ensuring = this.ensureLoginIpTableOnce();
-    RateLimitService.loginIpTableEnsuring.set(this.db, ensuring);
-    try {
-      await ensuring;
-    } catch (error) {
-      RateLimitService.loginIpTableEnsuring.delete(this.db);
-      throw error;
-    }
+    if (this.db && typeof this.db === 'object' && RateLimitService.loginIpTableReadyFor.has(this.db)) return;
+    await this.ensureLoginIpTableOnce();
   }
 
   private async ensureLoginIpTableOnce(): Promise<void> {
@@ -479,18 +471,8 @@ export class RateLimitService {
     // A missing DB binding (partial test envs) must fail in the Once
     // body as before, not in WeakMap bookkeeping (which would strand
     // the Once promise as an unhandled rejection).
-    if (!this.db || typeof this.db !== 'object') return this.ensureStrictBudgetTableOnce();
-    if (RateLimitService.strictBudgetTableReadyFor.has(this.db)) return;
-    const inFlight = RateLimitService.strictBudgetTableEnsuring.get(this.db);
-    if (inFlight) return inFlight;
-    const ensuring = this.ensureStrictBudgetTableOnce();
-    RateLimitService.strictBudgetTableEnsuring.set(this.db, ensuring);
-    try {
-      await ensuring;
-    } catch (error) {
-      RateLimitService.strictBudgetTableEnsuring.delete(this.db);
-      throw error;
-    }
+    if (this.db && typeof this.db === 'object' && RateLimitService.strictBudgetTableReadyFor.has(this.db)) return;
+    await this.ensureStrictBudgetTableOnce();
   }
 
   private async ensureStrictBudgetTableOnce(): Promise<void> {
