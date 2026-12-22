@@ -75,6 +75,15 @@ export interface BackupFileIntegrityCheckResult {
    */
   encryptedV4?: boolean;
   serverRestorable?: boolean;
+  /**
+   * External-attachment archive (deep360 MH2): attachment bytes live
+   * as blobs on a backup destination, not in this file. A local
+   * import must name that destination (externalDestinationId) so the
+   * server can fetch and hash-verify the blobs, or the CLI must merge
+   * them first (--external-blobs-dir).
+   */
+  attachmentStorage?: 'inline' | 'external';
+  externalAttachmentCount?: number;
 }
 
 /** Shown instead of attempting a server-side restore of a V4 archive. */
@@ -126,6 +135,12 @@ export interface RemoteBackupIntegrityResponse {
   path: string;
   fileName: string;
   integrity: BackupFileIntegrityCheckResult;
+  attachmentStorage?: 'inline' | 'external';
+  externalAttachmentCount?: number;
+  /** Server guidance for external archives; shown before restore. */
+  externalAttachmentGuidance?: string;
+  legacyExternalAttachmentsWithoutHash?: number | null;
+  warnings?: string[];
 }
 
 export interface RemoteBackupItem {
@@ -465,14 +480,18 @@ export async function runAdminBackupNow(
 
 export async function listRemoteBackups(
   authedFetch: AuthedFetch,
+  masterPasswordHash: string,
   destinationId: string,
   path: string = ''
 ): Promise<RemoteBackupBrowserResponse> {
-  const params = new URLSearchParams();
-  params.set('destinationId', destinationId);
-  if (path) params.set('path', path);
-  const query = `?${params.toString()}`;
-  const resp = await authedFetch(`/api/admin/backup/remote${query}`, { method: 'GET' });
+  // POST with the master-password proof in the body: listing spends the
+  // stored destination credentials, so the server refuses session-only
+  // requests, and the credential must never ride in the URL.
+  const resp = await authedFetch('/api/admin/backup/remote', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ destinationId, path, masterPasswordHash }),
+  });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_remote_load_failed')));
   const body = await parseJson<RemoteBackupBrowserResponse>(resp);
   if (!body?.items || typeof body.currentPath !== 'string' || !body.destinationId) throw new Error(t('txt_backup_remote_invalid_response'));
@@ -516,10 +535,14 @@ function readLocalArchiveExportedAt(bytes: Uint8Array): {
   signedExportedAt: string | null;
   manifestExportedAt: string | null;
   encryptedV4: boolean;
+  attachmentStorage: 'inline' | 'external';
+  externalAttachmentCount: number;
 } {
   let signedExportedAt: string | null = null;
   let manifestExportedAt: string | null = null;
   let encryptedV4 = false;
+  let attachmentStorage: 'inline' | 'external' = 'inline';
+  let externalAttachmentCount = 0;
   try {
     const files = unzipSync(bytes, {
       filter: (file) => {
@@ -530,9 +553,17 @@ function readLocalArchiveExportedAt(bytes: Uint8Array): {
     });
     const decoder = new TextDecoder();
     if (files['manifest.json']) {
-      const manifest = JSON.parse(decoder.decode(files['manifest.json'])) as { exportedAt?: unknown };
+      const manifest = JSON.parse(decoder.decode(files['manifest.json'])) as {
+        exportedAt?: unknown;
+        attachmentStorage?: unknown;
+        attachmentBlobs?: unknown;
+      };
       if (typeof manifest?.exportedAt === 'string' && manifest.exportedAt.trim()) {
         manifestExportedAt = manifest.exportedAt.trim();
+      }
+      if (manifest?.attachmentStorage === 'external') {
+        attachmentStorage = 'external';
+        externalAttachmentCount = Array.isArray(manifest.attachmentBlobs) ? manifest.attachmentBlobs.length : 0;
       }
     }
     if (files['signature.json']) {
@@ -545,14 +576,14 @@ function readLocalArchiveExportedAt(bytes: Uint8Array): {
   } catch {
     // Unreadable archive: exportedAt stays null and stale, never guessed.
   }
-  return { signedExportedAt, manifestExportedAt, encryptedV4 };
+  return { signedExportedAt, manifestExportedAt, encryptedV4, attachmentStorage, externalAttachmentCount };
 }
 
 export async function verifyBackupFileIntegrity(bytes: Uint8Array, fileName: string): Promise<BackupFileIntegrityCheckResult> {
   const expectedPrefix = extractBackupFileChecksumPrefix(fileName);
   const actualHash = await sha256Hex(bytes);
   const actualPrefix = actualHash.slice(0, BACKUP_FILE_HASH_PREFIX_LENGTH);
-  const { signedExportedAt, manifestExportedAt, encryptedV4 } = readLocalArchiveExportedAt(bytes);
+  const { signedExportedAt, manifestExportedAt, encryptedV4, attachmentStorage, externalAttachmentCount } = readLocalArchiveExportedAt(bytes);
   if (encryptedV4) {
     // Fail here, before any password/step-up prompt: importing this file
     // server-side can only fail. The V4 flow is local decrypt first.
@@ -576,6 +607,8 @@ export async function verifyBackupFileIntegrity(bytes: Uint8Array, fileName: str
       || ageMs < -24 * 60 * 60 * 1000,
     encryptedV4,
     serverRestorable: !encryptedV4,
+    attachmentStorage,
+    externalAttachmentCount,
   };
 }
 
@@ -647,10 +680,16 @@ export async function importAdminBackup(
   file: File,
   replaceExisting: boolean = false,
   allowChecksumMismatch: boolean = false,
-  stepUp: TwoFactorStepUpProof = {}
+  stepUp: TwoFactorStepUpProof = {},
+  externalDestinationId?: string | null
 ): Promise<AdminBackupImportResponse> {
   const formData = new FormData();
   formData.set('file', file, file.name || 'bitkey_backup.zip');
+  if (externalDestinationId) {
+    // External-attachment archive: the server fetches and
+    // hash-verifies the blobs from this destination during import.
+    formData.set('externalDestinationId', externalDestinationId);
+  }
   if (replaceExisting) {
     formData.set('replaceExisting', '1');
   }

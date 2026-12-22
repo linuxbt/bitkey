@@ -144,11 +144,94 @@ export function isDeletedOrArchivedImportItem(item: unknown): boolean {
   return false;
 }
 
+// Decode an import file's bytes as text. Windows/Excel-era exporters
+// (and some password managers) write CSV/JSON as UTF-16LE/BE, with or
+// without a BOM; decoding those bytes as UTF-8 (File.text() /
+// TextDecoder default) yields NUL-riddled garbage that parsers turned
+// into junk items with every password lost, reported as success.
+// Detect UTF-16 by BOM, else by the NUL-byte pattern of ASCII-heavy
+// text, and decode it properly. Anything that is not valid UTF-8 or
+// UTF-16 (e.g. a legacy single-byte encoding) fails loudly instead of
+// silently replacing bytes inside credentials with U+FFFD.
+export function decodeImportTextBytes(bytes: Uint8Array): string {
+  const fail = (): never => {
+    throw new Error(
+      'Import file is not valid UTF-8 or UTF-16 text. Re-export it as UTF-8 (or UTF-16) and try again; ' +
+      'no items were imported from this file.'
+    );
+  };
+  if (bytes.length >= 4) {
+    // UTF-32 BOMs: TextDecoder has no UTF-32, and reading them as
+    // UTF-16 would silently produce NUL-riddled garbage.
+    const isUtf32Le = bytes[0] === 0xff && bytes[1] === 0xfe && bytes[2] === 0x00 && bytes[3] === 0x00;
+    const isUtf32Be = bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0xfe && bytes[3] === 0xff;
+    if (isUtf32Le || isUtf32Be) fail();
+  }
+  let encoding: 'utf-8' | 'utf-16le' | 'utf-16be' = 'utf-8';
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) encoding = 'utf-16le';
+  else if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) encoding = 'utf-16be';
+  else if (bytes.length >= 4) {
+    // No BOM: UTF-16 text of mostly-ASCII content (CSV headers, JSON
+    // keys) has a NUL in every second byte, on a consistent side.
+    const samplePairs = Math.min(Math.floor(bytes.length / 2), 2048);
+    let lePairs = 0;
+    let bePairs = 0;
+    for (let i = 0; i < samplePairs; i++) {
+      const even = bytes[i * 2];
+      const odd = bytes[i * 2 + 1];
+      if (odd === 0 && even !== 0) lePairs += 1;
+      else if (even === 0 && odd !== 0) bePairs += 1;
+    }
+    // Any consistent NUL pattern is decisive: valid UTF-8 text has
+    // no NUL bytes at all, while UTF-16 with mostly non-ASCII
+    // content (e.g. Chinese names) only has NULs at ASCII structure
+    // characters (commas, quotes, newlines), far below half the pairs.
+    if (lePairs > 3 && lePairs > bePairs * 4) encoding = 'utf-16le';
+    else if (bePairs > 3 && bePairs > lePairs * 4) encoding = 'utf-16be';
+  }
+  let text: string;
+  try {
+    text = new TextDecoder(encoding, { fatal: true }).decode(bytes);
+  } catch {
+    return fail();
+  }
+  // A decoded text still carrying NULs is not a CSV/JSON export this
+  // importer can read (binary file, UTF-32 without BOM, ...); reject
+  // it instead of importing garbage rows.
+  if (text.includes('\0')) fail();
+  return text.replace(/^\uFEFF/, '');
+}
+
 export function normalizeUri(raw: string): string | null {
   const s = txt(raw);
   if (!s) return null;
-  if (!s.includes('://') && s.includes('.')) return (`http://${s}`).slice(0, 1000);
-  return s.slice(0, 1000);
+  // Never truncate: a URI cut at 1000 chars silently points at a
+  // different resource (signed URLs, deep links). Overlong URIs are
+  // named by the oversized-field precheck and skipped by the server
+  // with a reason, instead of importing a mangled URI as success.
+  if (!s.includes('://') && s.includes('.')) return `http://${s}`;
+  return s;
+}
+
+// Dedupe key for URIs: only the scheme and host are case-insensitive.
+// Path, query, fragment and userinfo are case-sensitive, so
+// https://example.com/TokenA and https://example.com/tokena are two
+// different URIs and both must survive. The authority is parsed by
+// hand (not via URL) so percent-encoding and dot-segments are not
+// normalized away for the comparison either.
+export function uriDedupeKey(uri: string): string {
+  const s = txt(uri);
+  const authorityMatch = s.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]*)([\s\S]*)$/);
+  if (authorityMatch) {
+    const [, scheme, authority, rest] = authorityMatch;
+    const atIndex = authority.lastIndexOf('@');
+    const userinfo = atIndex >= 0 ? authority.slice(0, atIndex + 1) : '';
+    const hostPort = atIndex >= 0 ? authority.slice(atIndex + 1) : authority;
+    return `${scheme.toLowerCase()}://${userinfo}${hostPort.toLowerCase()}${rest}`;
+  }
+  const schemeMatch = s.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):([\s\S]*)$/);
+  if (schemeMatch) return `${schemeMatch[1].toLowerCase()}:${schemeMatch[2]}`;
+  return s;
 }
 
 export function normalizeUriList(rawUris: string[]): string[] {
@@ -157,7 +240,7 @@ export function normalizeUriList(rawUris: string[]): string[] {
   for (const raw of rawUris) {
     const uri = normalizeUri(raw);
     if (!uri) continue;
-    const key = uri.toLowerCase();
+    const key = uriDedupeKey(uri);
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(uri);
@@ -489,6 +572,30 @@ export function addFolder(result: CiphersImportPayload, folderName: string, ciph
     result.folders.push({ name });
   }
   result.folderRelationships.push({ key: cipherIndex, value: i });
+}
+
+// An item can live in exactly one folder here, but source formats let
+// it carry several tags/folders/collections. The first grouping
+// becomes the folder (addFolder); every additional one is preserved
+// as a custom field (one field per name, so names containing commas
+// stay unambiguous) and counted in unsupportedSectionCount so the
+// import summary warns instead of silently dropping the extra
+// groupings. `label` is the field name, e.g. 'Additional tags'.
+export function preserveAdditionalGroupings(
+  result: CiphersImportPayload,
+  cipher: Record<string, unknown>,
+  label: string,
+  names: string[]
+): number {
+  const unique = [...new Set(names.map((name) => txt(name)).filter(Boolean))];
+  for (const name of unique) processKvp(cipher, label, name, false);
+  if (unique.length) {
+    result.additionalGroupingCount = (result.additionalGroupingCount || 0) + unique.length;
+    result.unsupportedSectionCount = (result.unsupportedSectionCount || 0) + unique.length;
+    const section = `${label.toLowerCase()} (preserved as custom fields; only the first grouping became a folder)`;
+    result.unsupportedSections = [...new Set([...(result.unsupportedSections || []), section])];
+  }
+  return unique.length;
 }
 
 export function cardBrand(number: string | null): string | null {

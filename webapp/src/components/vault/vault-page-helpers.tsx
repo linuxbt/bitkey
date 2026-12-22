@@ -511,6 +511,11 @@ export function buildCipherDuplicateSignature(cipher: Cipher): string {
 }
 
 export function buildCipherDuplicateSignatures(cipher: Cipher, mode: DuplicateDetectionMode): string[] {
+  // Reprompt items are excluded from duplicate detection entirely
+  // (deep360 #21): grouping by exact contents or by password would let
+  // anyone with the unlocked list probe whether a gated item equals
+  // another item (or shares its password) without the master password.
+  if (cipherRequiresReprompt(cipher)) return [];
   if (mode === 'exact') return [buildCipherDuplicateSignature(cipher)];
   if (Number(cipher.type || 1) !== 1 || !cipher.login) return [];
 

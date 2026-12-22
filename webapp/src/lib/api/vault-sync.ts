@@ -62,12 +62,12 @@ function normalizeCachedSnapshot(snapshot: Partial<VaultCoreSnapshot> | null | u
   };
 }
 
-export async function getCachedVaultCoreSnapshot(cacheKey: string): Promise<VaultCoreSnapshot | null> {
+export async function getCachedVaultCoreSnapshot(cacheKey: string, integritySecret?: string | null): Promise<VaultCoreSnapshot | null> {
   const normalizedKey = String(cacheKey || '').trim();
   if (!normalizedKey) return null;
   const memory = freshMemorySnapshot(normalizedKey);
   if (memory) return memory.snapshot;
-  const cached = await loadCachedVaultCoreSnapshot(normalizedKey);
+  const cached = await loadCachedVaultCoreSnapshot(normalizedKey, integritySecret);
   // A patch may have landed while IndexedDB was being read; it is newer
   // than anything the cache record can offer.
   const patchedMemory = freshMemorySnapshot(normalizedKey);
@@ -106,7 +106,8 @@ export async function invalidateVaultCoreSyncSnapshot(cacheKey: string): Promise
 // for an unproven snapshot; the next full sync/validation re-stamps it.
 export async function saveIncrementalVaultCoreSnapshot(
   cacheKey: string,
-  snapshot: VaultCoreSnapshot
+  snapshot: VaultCoreSnapshot,
+  integritySecret?: string | null
 ): Promise<void> {
   const normalizedKey = String(cacheKey || '').trim();
   if (!normalizedKey) return;
@@ -114,7 +115,7 @@ export async function saveIncrementalVaultCoreSnapshot(
   bumpSnapshotGeneration(normalizedKey);
   let baseSavedAt = memoryVaultCoreCache.get(normalizedKey)?.savedAt;
   if (baseSavedAt === undefined) {
-    const cached = await loadCachedVaultCoreSnapshot(normalizedKey);
+    const cached = await loadCachedVaultCoreSnapshot(normalizedKey, integritySecret);
     baseSavedAt = cached?.savedAt;
     // A patch or full sync may have landed while IndexedDB was read; never
     // extend the clock beyond the earliest base either state rests on.
@@ -132,17 +133,17 @@ export async function saveIncrementalVaultCoreSnapshot(
     snapshot: normalizedSnapshot,
     savedAt,
   });
-  await saveCachedVaultCoreSnapshot(normalizedKey, DIRTY_REVISION_STAMP, normalizedSnapshot, false, savedAt);
+  await saveCachedVaultCoreSnapshot(normalizedKey, DIRTY_REVISION_STAMP, normalizedSnapshot, false, savedAt, integritySecret);
 }
 
 // A snapshot proven complete at the server's current revision — by a full
 // /api/sync or by a full revision validation against it — restarts the
 // 30-day offline clock, in memory and in IndexedDB alike. This is the only
 // renewal path, matching offline unlock's "online proof within 30 days".
-function storeValidatedSnapshot(cacheKey: string, revisionStamp: number, snapshot: VaultCoreSnapshot): void {
+function storeValidatedSnapshot(cacheKey: string, revisionStamp: number, snapshot: VaultCoreSnapshot, integritySecret?: string | null): void {
   const savedAt = Date.now();
   memoryVaultCoreCache.set(cacheKey, { revisionStamp, snapshot, savedAt });
-  void saveCachedVaultCoreSnapshot(cacheKey, revisionStamp, snapshot, true, savedAt);
+  void saveCachedVaultCoreSnapshot(cacheKey, revisionStamp, snapshot, true, savedAt, integritySecret);
 }
 
 // Renewal on validation is throttled to once a day: rewriting the whole
@@ -155,13 +156,14 @@ function renewValidatedSnapshot(
   cacheKey: string,
   revisionStamp: number,
   snapshot: VaultCoreSnapshot,
-  previousSavedAt: number
+  previousSavedAt: number,
+  integritySecret?: string | null
 ): void {
   if (Date.now() - previousSavedAt < SNAPSHOT_RENEWAL_MIN_AGE_MS) {
     memoryVaultCoreCache.set(cacheKey, { revisionStamp, snapshot, savedAt: previousSavedAt });
     return;
   }
-  storeValidatedSnapshot(cacheKey, revisionStamp, snapshot);
+  storeValidatedSnapshot(cacheKey, revisionStamp, snapshot, integritySecret);
 }
 
 // Strict mode (export): the caller needs proof the snapshot is complete at
@@ -174,7 +176,7 @@ function renewValidatedSnapshot(
 export async function loadVaultCoreSyncSnapshot(
   authedFetch: AuthedFetch,
   cacheKey: string,
-  options?: { strict?: boolean }
+  options?: { strict?: boolean; integritySecret?: string | null }
 ): Promise<VaultCoreSnapshot> {
   const strict = options?.strict === true;
   const normalizedKey = String(cacheKey || '').trim();
@@ -189,7 +191,7 @@ export async function loadVaultCoreSyncSnapshot(
   const request = (async () => {
     const generationAtStart = snapshotGenerations.get(normalizedKey) || 0;
     const generationUnchanged = () => (snapshotGenerations.get(normalizedKey) || 0) === generationAtStart;
-    let cached = await loadCachedVaultCoreSnapshot(normalizedKey);
+    let cached = await loadCachedVaultCoreSnapshot(normalizedKey, options?.integritySecret);
     if (!freshMemorySnapshot(normalizedKey) && cached?.snapshot) {
       const snapshot = normalizeCachedSnapshot(cached.snapshot);
       memoryVaultCoreCache.set(normalizedKey, {
@@ -219,17 +221,17 @@ export async function loadVaultCoreSyncSnapshot(
         // original savedAt was kept and a daily-validated snapshot still
         // expired 30 days after its first save).
         if (generationUnchanged()) {
-          renewValidatedSnapshot(normalizedKey, revisionStamp, currentMemory.snapshot, currentMemory.savedAt);
+          renewValidatedSnapshot(normalizedKey, revisionStamp, currentMemory.snapshot, currentMemory.savedAt, options?.integritySecret);
         }
         return currentMemory.snapshot;
       }
 
       if (!cached) {
-        cached = await loadCachedVaultCoreSnapshot(normalizedKey);
+        cached = await loadCachedVaultCoreSnapshot(normalizedKey, options?.integritySecret);
       }
       if (generationUnchanged() && cached && cached.revisionStamp > DIRTY_REVISION_STAMP && cached.revisionStamp === revisionStamp && cached.snapshot) {
         const snapshot = normalizeCachedSnapshot(cached.snapshot);
-        renewValidatedSnapshot(normalizedKey, revisionStamp, snapshot, cached.savedAt);
+        renewValidatedSnapshot(normalizedKey, revisionStamp, snapshot, cached.savedAt, options?.integritySecret);
         return snapshot;
       }
 
@@ -252,7 +254,7 @@ export async function loadVaultCoreSyncSnapshot(
         if (patchedMemory?.snapshot) return patchedMemory.snapshot;
         return snapshot;
       }
-      storeValidatedSnapshot(normalizedKey, revisionStamp, snapshot);
+      storeValidatedSnapshot(normalizedKey, revisionStamp, snapshot, options?.integritySecret);
       return snapshot;
     } catch (error) {
       if (strict) throw error;

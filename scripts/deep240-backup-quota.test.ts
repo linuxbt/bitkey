@@ -303,6 +303,9 @@ test('16: upload losing the race with delete removes its blob', async (ctx) => {
 
 test('16: orphan sweep deletes only unreferenced old attachment blobs', async (ctx) => {
   const f = await fixture(ctx);
+  // The sweep is setup-gated (deep360 MH1): without the registered
+  // flag it must delete nothing, so mark setup complete here.
+  f.sqlite.prepare("INSERT INTO config(key, value) VALUES('registered', 'true')").run();
   insertCipherAndAttachment(f.sqlite, 3);
   const old = Date.now() - 2 * 60 * 60 * 1000;
   f.blobs.set('c1/a1', { bytes: new Uint8Array(3), uploadedAtMs: old });

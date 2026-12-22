@@ -13,6 +13,7 @@ import {
   parseCardExpiry,
   parseCsv,
   parseEpochMaybe,
+  preserveAdditionalGroupings,
   processKvp,
   secretVal,
   setLoginPassword,
@@ -221,7 +222,16 @@ export function parseOnePasswordCsv(textRaw: string, isMac: boolean): CiphersImp
       (cipher.login as Record<string, unknown>).username = altUsername;
     }
     convertToNoteIfNeeded(cipher);
-    result.ciphers.push(cipher);
+    const idx = result.ciphers.push(cipher) - 1;
+    // The tags column carries every tag (comma/semicolon separated);
+    // first tag becomes the folder, the rest are preserved + counted.
+    const csvTags = [...new Set(
+      txt(row.tags || row.Tags).split(/[,;]/).map((tag) => txt(tag)).filter(Boolean)
+    )];
+    if (csvTags.length) {
+      addFolder(result, csvTags[0], idx);
+      preserveAdditionalGroupings(result, cipher, 'Additional tags', csvTags.slice(1));
+    }
   }
   return result;
 }
@@ -405,7 +415,16 @@ export function parseOnePassword1Pif(textRaw: string): CiphersImportPayload {
       parseOnePasswordFieldsIntoCipher(cipher, section?.fields || [], 'n', 'v', 't');
     }
     convertToNoteIfNeeded(cipher);
-    result.ciphers.push(cipher);
+    const idx = result.ciphers.push(cipher) - 1;
+    const tags = [...new Set(
+      [...(Array.isArray(item?.overview?.tags) ? item.overview.tags : []),
+       ...(Array.isArray(item?.openContents?.tags) ? item.openContents.tags : [])]
+        .map((tag: unknown) => txt(tag)).filter(Boolean)
+    )];
+    if (tags.length) {
+      addFolder(result, tags[0], idx);
+      preserveAdditionalGroupings(result, cipher, 'Additional tags', tags.slice(1));
+    }
   }
   return result;
 }
@@ -636,9 +655,20 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
         parseOnePasswordPasswordHistory(result, cipher, item?.details?.passwordHistory || []);
         convertToNoteIfNeeded(cipher);
         const idx = result.ciphers.push(cipher) - 1;
-        const tagFolder = Array.isArray(item?.overview?.tags) ? txt(item.overview.tags[0]) : '';
-        if (tagFolder) addFolder(result, tagFolder, idx);
-        else if (vaultName) addFolder(result, vaultName, idx);
+        // Every tag is a grouping, and the vault is one too; only the
+        // first tag (else the vault) can become the folder. Remaining
+        // tags — and the vault name when a tag took the folder slot —
+        // are preserved as custom fields and counted, not dropped.
+        const tags: string[] = Array.isArray(item?.overview?.tags)
+          ? [...new Set<string>(item.overview.tags.map((tag: unknown) => txt(tag)).filter((tag: string) => !!tag))]
+          : [];
+        if (tags.length) {
+          addFolder(result, tags[0], idx);
+          preserveAdditionalGroupings(result, cipher, 'Additional tags', tags.slice(1));
+          if (vaultName && vaultName !== tags[0]) {
+            preserveAdditionalGroupings(result, cipher, '1Password vault', [vaultName]);
+          }
+        } else if (vaultName) addFolder(result, vaultName, idx);
       }
     }
   }

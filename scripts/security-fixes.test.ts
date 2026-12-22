@@ -394,7 +394,8 @@ test('step-up failures are recorded in the cross-IP account budget and the hourl
   const { sqlite, db } = stepUpTestDb(ctx);
   const env = { DB: db } as Env;
   const user = baseUser({ totpSecret: null, yubikeyKey1: 'cccccccccccc', totpRecoveryCode: STEP_UP_RECOVERY });
-  const key = `account:stepup:${createHash('sha256').update(user.id).digest('hex')}`;
+  // Authenticated budget row (deep360 #33 separation).
+  const key = `account:stepup:${createHash('sha256').update(user.id).digest('hex')}:auth`;
   assert.equal(await verifyExistingTwoFactorStepUp(env, stepUpStorage(0), user, { recoveryCode: 'wrong' }), false);
   assert.equal(await verifyExistingTwoFactorStepUp(env, stepUpStorage(0), user, {}), false);
   const row = sqlite.prepare('SELECT attempts FROM login_attempts_ip WHERE ip = ?').get(key) as { attempts: number };

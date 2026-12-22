@@ -4,9 +4,16 @@ export function registerNodeWardenServiceWorker(): void {
   if (import.meta.env.DEV) return;
 
   const register = () => {
-    void navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {
-      // PWA support is progressive enhancement; the vault still works without it.
-    });
+    void navigator.serviceWorker.register('/sw.js', { scope: '/' })
+      .then((registration) => registration.update())
+      .catch(() => {
+        // PWA support is progressive enhancement; the vault still works
+        // without it. When HIDE_WEB_VAULT is on, /sw.js is a
+        // self-destroying worker: registering/updating it is exactly
+        // how a previously installed worker retires and clears its
+        // cached shell, so this path must not be skipped on a guess
+        // that the vault is hidden.
+      });
   };
 
   if (document.readyState === 'complete') {

@@ -432,10 +432,16 @@ export default function App() {
     const onStorage = (event: StorageEvent) => {
       if (event.key === LOCK_TIMEOUT_STORAGE_KEY) {
         const next = readLockTimeoutMinutes();
-        setLockTimeoutMinutesState((prev) => (prev === next ? prev : next));
+        // A storage write carries no proof: apply tightening (or the
+        // same value) live, but never a relaxation — above all to
+        // "never" — into an already-unlocked tab (deep360 #22). A
+        // relaxation proved in another tab applies on next load,
+        // where unlocking itself is the proof.
+        const rank = (minutes: number) => (minutes === 0 ? Number.POSITIVE_INFINITY : minutes);
+        setLockTimeoutMinutesState((prev) => (rank(next) <= rank(prev) ? next : prev));
       } else if (event.key === SESSION_TIMEOUT_ACTION_STORAGE_KEY) {
         const next = readSessionTimeoutAction();
-        setSessionTimeoutActionState((prev) => (prev === next ? prev : next));
+        setSessionTimeoutActionState((prev) => (prev === 'logout' && next === 'lock' ? prev : next));
       }
     };
     window.addEventListener('storage', onStorage);
@@ -1196,41 +1202,75 @@ export default function App() {
     return subscribeLockSync((action) => lockSyncHandlerRef.current(action));
   }, []);
 
+  // Idle tracking is split in two (deep360 #22): activity recording
+  // runs whenever the vault is unlocked (even with timeout "never",
+  // so switching to a finite timeout measures idleness from the last
+  // real activity), and the timer effect below only schedules against
+  // that recorded activity. Changing the timeout/action therefore
+  // never resets the idle clock — tightening past the already-idle
+  // time locks immediately instead of granting a fresh full timeout.
+  const lastActivityAtRef = useRef(0);
+  const lastSharedActivityWriteAtRef = useRef(0);
+  const readSharedActivityAt = (): number => {
+    try {
+      const value = Number(window.localStorage.getItem(LAST_ACTIVITY_STORAGE_KEY));
+      if (!Number.isFinite(value) || value <= 0) return 0;
+      // Clamp clock skew / tampered future values to now.
+      return Math.min(value, Date.now());
+    } catch {
+      return 0;
+    }
+  };
+  const newestActivityAt = (): number => Math.max(lastActivityAtRef.current, readSharedActivityAt());
+
+  useEffect(() => {
+    if (phase !== 'app' || typeof window === 'undefined') return;
+    // Entering the unlocked app in this tab is itself activity.
+    lastActivityAtRef.current = Date.now();
+    lastSharedActivityWriteAtRef.current = lastActivityAtRef.current;
+    try {
+      window.localStorage.setItem(LAST_ACTIVITY_STORAGE_KEY, String(lastActivityAtRef.current));
+    } catch {
+      // Storage unavailable: this tab still locks on its own activity.
+    }
+    const markActivity = () => {
+      const now = Date.now();
+      if (now - lastActivityAtRef.current < 1000) return;
+      lastActivityAtRef.current = now;
+      if (now - lastSharedActivityWriteAtRef.current >= 5000) {
+        lastSharedActivityWriteAtRef.current = now;
+        try {
+          window.localStorage.setItem(LAST_ACTIVITY_STORAGE_KEY, String(now));
+        } catch {
+          // See above.
+        }
+      }
+    };
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== LAST_ACTIVITY_STORAGE_KEY) return;
+      const sharedAt = readSharedActivityAt();
+      if (sharedAt > lastActivityAtRef.current) lastActivityAtRef.current = sharedAt;
+    };
+    window.addEventListener('pointerdown', markActivity, { passive: true });
+    window.addEventListener('keydown', markActivity);
+    window.addEventListener('scroll', markActivity, { passive: true });
+    window.addEventListener('touchstart', markActivity, { passive: true });
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener('pointerdown', markActivity);
+      window.removeEventListener('keydown', markActivity);
+      window.removeEventListener('scroll', markActivity);
+      window.removeEventListener('touchstart', markActivity);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, [phase]);
+
   useEffect(() => {
     if (phase !== 'app' || lockTimeoutMinutes === 0) return;
     if (typeof window === 'undefined') return;
 
     let timerId: number | null = null;
-    let lastActivityAt = Date.now();
-    let lastSharedWriteAt = 0;
     const timeoutMs = lockTimeoutMinutes * 60 * 1000;
-
-    // Activity is shared across tabs: this tab may be idle in the
-    // background while the user is actively using the vault in another
-    // tab. Auto-locking from here would broadcast a lock to that active
-    // tab and kill the session mid-use, so the deadline is always
-    // computed from the newest activity in any tab.
-    const readSharedActivityAt = (): number => {
-      try {
-        const value = Number(window.localStorage.getItem(LAST_ACTIVITY_STORAGE_KEY));
-        if (!Number.isFinite(value) || value <= 0) return 0;
-        // Clamp clock skew / tampered future values to now.
-        return Math.min(value, Date.now());
-      } catch {
-        return 0;
-      }
-    };
-    const writeSharedActivityAt = (now: number) => {
-      if (now - lastSharedWriteAt < 5000) return;
-      lastSharedWriteAt = now;
-      try {
-        window.localStorage.setItem(LAST_ACTIVITY_STORAGE_KEY, String(now));
-      } catch {
-        // Storage unavailable: this tab still locks on its own activity.
-      }
-    };
-    const newestActivityAt = (): number => Math.max(lastActivityAt, readSharedActivityAt());
-
     const clearTimer = () => {
       if (timerId !== null) {
         window.clearTimeout(timerId);
@@ -1246,73 +1286,43 @@ export default function App() {
         lockCurrentSession();
       }
     };
-    const scheduleTimeout = (delayMs: number = timeoutMs) => {
+    // Activity is shared across tabs: this tab may be idle in the
+    // background while the user is actively using the vault in another
+    // tab. Auto-locking from here would broadcast a lock to that active
+    // tab and kill the session mid-use, so the deadline is always
+    // computed from the newest activity in any tab. The timer does
+    // not need rescheduling on activity: at the old deadline it
+    // rechecks and reschedules only the remaining idle time.
+    const scheduleTimeout = () => {
       clearTimer();
-      timerId = window.setTimeout(() => {
-        timerId = null;
-        // Another tab may have been active after this timer was armed;
-        // only lock when every tab has been idle for the full timeout.
-        const elapsedMs = Date.now() - newestActivityAt();
-        if (elapsedMs < timeoutMs) {
-          scheduleTimeout(timeoutMs - elapsedMs);
-          return;
-        }
-        runTimeoutAction();
-      }, delayMs);
-    };
-    const markActivity = () => {
-      const now = Date.now();
-      if (now - lastActivityAt < 1000) return;
-      lastActivityAt = now;
-      writeSharedActivityAt(now);
-      scheduleTimeout();
-    };
-    // Returning to the tab/window is not activity: background timers are
-    // throttled or suspended, so first check how long the user was away
-    // (in every tab). Past the timeout, lock/log out immediately instead
-    // of granting a fresh full timeout; otherwise keep only the
-    // remaining time.
-    const handleReturn = () => {
-      const lastActivityAt = newestActivityAt();
-      const elapsedMs = Date.now() - lastActivityAt;
+      const elapsedMs = Date.now() - newestActivityAt();
       if (elapsedMs >= timeoutMs) {
-        clearTimer();
         runTimeoutAction();
         return;
       }
-      scheduleTimeout(timeoutMs - elapsedMs);
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        scheduleTimeout();
+      }, timeoutMs - elapsedMs);
+    };
+    // Returning to the tab/window is not activity: background timers
+    // are throttled or suspended, so first check how long the user
+    // was away (in every tab). Past the timeout, lock/log out
+    // immediately instead of granting a fresh full timeout.
+    const handleReturn = () => {
+      scheduleTimeout();
     };
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') handleReturn();
     };
-    const handleStorage = (event: StorageEvent) => {
-      if (event.key !== LAST_ACTIVITY_STORAGE_KEY) return;
-      const sharedAt = readSharedActivityAt();
-      if (sharedAt > lastActivityAt) {
-        lastActivityAt = sharedAt;
-        scheduleTimeout(Math.max(0, timeoutMs - (Date.now() - sharedAt)));
-      }
-    };
 
-    // Entering the unlocked app in this tab is itself activity.
-    writeSharedActivityAt(lastActivityAt);
     scheduleTimeout();
-    window.addEventListener('pointerdown', markActivity, { passive: true });
-    window.addEventListener('keydown', markActivity);
-    window.addEventListener('scroll', markActivity, { passive: true });
-    window.addEventListener('touchstart', markActivity, { passive: true });
     window.addEventListener('focus', handleReturn);
-    window.addEventListener('storage', handleStorage);
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       clearTimer();
-      window.removeEventListener('pointerdown', markActivity);
-      window.removeEventListener('keydown', markActivity);
-      window.removeEventListener('scroll', markActivity);
-      window.removeEventListener('touchstart', markActivity);
       window.removeEventListener('focus', handleReturn);
-      window.removeEventListener('storage', handleStorage);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [phase, lockTimeoutMinutes, sessionTimeoutAction]);
@@ -1389,7 +1399,7 @@ export default function App() {
     void (async () => {
       let snapshot: VaultCoreSnapshot | null = null;
       try {
-        snapshot = await getCachedVaultCoreSnapshot(vaultCacheKey);
+        snapshot = await getCachedVaultCoreSnapshot(vaultCacheKey, session.symMacKey);
       } catch {
         snapshot = null;
       }
@@ -1418,7 +1428,7 @@ export default function App() {
 
   const vaultCoreQuery = useQuery({
     queryKey: ['vault-core', vaultCacheKey],
-    queryFn: () => loadVaultCoreSyncSnapshot(authedFetch, vaultCacheKey),
+    queryFn: () => loadVaultCoreSyncSnapshot(authedFetch, vaultCacheKey, { integritySecret: session?.symMacKey }),
     enabled: !IS_DEMO_MODE && phase === 'app' && !!session?.accessToken && !!session?.symEncKey && !!session?.symMacKey && !!vaultCacheKey,
     staleTime: 30_000,
   });
@@ -1847,7 +1857,7 @@ export default function App() {
     });
     if (nextSnapshot) {
       setCachedVaultCore(nextSnapshot);
-      void saveIncrementalVaultCoreSnapshot(vaultCacheKey, nextSnapshot);
+      void saveIncrementalVaultCoreSnapshot(vaultCacheKey, nextSnapshot, sessionRef.current.symMacKey);
     }
   }
 
@@ -2200,7 +2210,7 @@ export default function App() {
     refreshVaultSnapshot: async () => {
       if (!vaultCacheKey) return null;
       try {
-        const snapshot = await loadVaultCoreSyncSnapshot(authedFetch, vaultCacheKey, { strict: true });
+        const snapshot = await loadVaultCoreSyncSnapshot(authedFetch, vaultCacheKey, { strict: true, integritySecret: session?.symMacKey });
         queryClient.setQueryData(['vault-core', vaultCacheKey], snapshot);
         setCachedVaultCore(snapshot);
         return { folders: snapshot.folders, ciphers: snapshot.ciphers };
@@ -2513,13 +2523,13 @@ export default function App() {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
       return backupActions.exportBackup(hash, includeAttachments, stepUpCode);
     },
-    onImportBackup: async (masterPassword: string, file: File, replaceExisting?: boolean, stepUpCode?: string) => {
+    onImportBackup: async (masterPassword: string, file: File, replaceExisting?: boolean, stepUpCode?: string, externalDestinationId?: string | null) => {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
-      return backupActions.importBackup(hash, file, replaceExisting, stepUpCode);
+      return backupActions.importBackup(hash, file, replaceExisting, stepUpCode, externalDestinationId);
     },
-    onImportBackupAllowingChecksumMismatch: async (masterPassword: string, file: File, replaceExisting?: boolean, stepUpCode?: string) => {
+    onImportBackupAllowingChecksumMismatch: async (masterPassword: string, file: File, replaceExisting?: boolean, stepUpCode?: string, externalDestinationId?: string | null) => {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
-      return backupActions.importBackupAllowingChecksumMismatch(hash, file, replaceExisting, stepUpCode);
+      return backupActions.importBackupAllowingChecksumMismatch(hash, file, replaceExisting, stepUpCode, externalDestinationId);
     },
     onLoadBackupSettings: () => queryClient.ensureQueryData({
       queryKey: ['admin-backup-settings', vaultCacheKey],
@@ -2538,7 +2548,10 @@ export default function App() {
       queryClient.setQueryData(['admin-backup-settings', vaultCacheKey], result.settings);
       return result;
     },
-    onListRemoteBackups: backupActions.listRemoteBackups,
+    onListRemoteBackups: async (masterPassword: string, destinationId: string, path: string) => {
+      const hash = await deriveCurrentMasterPasswordHash(masterPassword);
+      return backupActions.listRemoteBackups(hash, destinationId, path);
+    },
     onDownloadRemoteBackup: async (masterPassword: string, destinationId: string, path: string, onProgress?: (percent: number | null) => void, stepUpCode?: string) => {
       const hash = await deriveCurrentMasterPasswordHash(masterPassword);
       return backupActions.downloadRemoteBackup(hash, destinationId, path, onProgress, stepUpCode);

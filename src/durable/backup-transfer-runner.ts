@@ -2,7 +2,6 @@ import type { Env } from '../types';
 import type { BackupDestinationRecord } from '../services/backup-config';
 import {
   requireBackupDestination,
-  hasBackupSlotBetween,
   isBackupDueNow,
   loadBackupSettings,
 } from '../services/backup-config';
@@ -16,9 +15,14 @@ import { getBlobObject } from '../services/blob-store';
 import { StorageService } from '../services/storage';
 import { notifyUserBackupProgress, notifyUserBackupRestoreProgress } from './notifications-hub';
 import {
+  assertBackupRunStillValid,
+  backupDestinationIdentity,
   executeConfiguredBackup,
+  importAndAuditLocalExternalBackupFile,
   importAndAuditRemoteBackupFile,
   runImportAndAudit,
+  type BackupRunFencing,
+  type RemoteAttachmentSyncItem,
 } from '../handlers/backup';
 import { MAX_BACKUP_ARCHIVE_BYTES, isSafeBackupAttachmentBlobName, verifyBackupArchiveFileNameChecksum } from '../services/backup-archive';
 import { zipSync } from 'fflate';
@@ -26,6 +30,9 @@ import { zipSync } from 'fflate';
 const BACKUP_JOB_STATE_KEY = 'backup.job.state.v1';
 const BACKUP_JOB_LEASE_MS = 10 * 60 * 1000;
 const BACKUP_JOB_HEARTBEAT_MS = 30 * 1000;
+/** Scheduled backups run a single due-snapshot pass per invocation
+ * (deep360 #10), then yield the job lease to manual work. */
+export const SCHEDULED_BACKUP_PASSES_PER_INVOCATION = 1;
 
 interface BackupJobState {
   token: string;
@@ -37,9 +44,8 @@ interface BackupJobState {
 
 interface RemoteAttachmentChunkRequest {
   destination: BackupDestinationRecord;
-  attachments: Array<{
-    blobName: string;
-  }>;
+  attachments: RemoteAttachmentSyncItem[];
+  fencing?: BackupRunFencing;
 }
 
 interface RemoteAttachmentDownloadRequest {
@@ -84,6 +90,9 @@ function badRequest(message: string, status: number = 400): Response {
 
 export class BackupTransferRunner {
   private lastHeartbeatAt = 0;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private heartbeatToken: string | null = null;
+  private leaseLostError: Error | null = null;
 
   constructor(
     private readonly state: DurableObjectState,
@@ -111,13 +120,36 @@ export class BackupTransferRunner {
     return token;
   }
 
-  private async touchJob(token: string): Promise<void> {
+  /**
+   * Renew the job lease. Losing the lease (another run took over after
+   * expiry) is fatal and must abort the run: silently continuing meant
+   * two runs uploading/pruning the same destination concurrently. The
+   * previous implementation returned quietly on token mismatch, so a
+   * long run whose lease lapsed never noticed.
+   */
+  private async touchJob(token: string, force = false): Promise<void> {
+    if (this.leaseLostError && this.heartbeatToken === token) {
+      throw this.leaseLostError;
+    }
     const nowMs = Date.now();
-    if (nowMs - this.lastHeartbeatAt < BACKUP_JOB_HEARTBEAT_MS) return;
+    if (!force && nowMs - this.lastHeartbeatAt < BACKUP_JOB_HEARTBEAT_MS) return;
     this.lastHeartbeatAt = nowMs;
 
     const current = await this.state.storage.get<BackupJobState>(BACKUP_JOB_STATE_KEY);
-    if (current?.token !== token) return;
+    if (current?.token !== token) {
+      const error = new Error(
+        'Backup job lease was lost to another run; aborting this run before further upload or pruning');
+      if (this.heartbeatToken === token) this.leaseLostError = error;
+      throw error;
+    }
+    if (current.expiresAtMs <= nowMs) {
+      // Expired but unclaimed: another run may already be starting, so
+      // extending now would race it. An expired lease is lost.
+      const error = new Error(
+        'Backup job lease expired; aborting this run before further upload or pruning');
+      if (this.heartbeatToken === token) this.leaseLostError = error;
+      throw error;
+    }
 
     await this.state.storage.put<BackupJobState>(BACKUP_JOB_STATE_KEY, {
       ...current,
@@ -126,7 +158,39 @@ export class BackupTransferRunner {
     });
   }
 
+  /**
+   * Interval heartbeat for the whole job: loop-level touchJob calls only
+   * run between items, so a single upload/download/restore step longer
+   * than the lease window used to let the lease lapse mid-flight. The
+   * interval keeps renewing during long awaits; if renewal discovers
+   * the lease is gone, the error is recorded and the next touchJob (the
+   * keepAlive hook the backup/restore paths call between phases, in
+   * particular before upload and before pruning) throws it.
+   */
+  private startJobHeartbeat(token: string): void {
+    this.stopJobHeartbeat();
+    this.heartbeatToken = token;
+    this.leaseLostError = null;
+    this.lastHeartbeatAt = 0;
+    this.heartbeatTimer = setInterval(() => {
+      void this.touchJob(token, true).catch(() => {
+        // Recorded in leaseLostError by touchJob; surfaced at the next
+        // keepAlive checkpoint instead of crashing the interval.
+      });
+    }, BACKUP_JOB_HEARTBEAT_MS);
+  }
+
+  private stopJobHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    this.heartbeatToken = null;
+    this.leaseLostError = null;
+  }
+
   private async releaseJob(token: string): Promise<void> {
+    if (this.heartbeatToken === token) this.stopJobHeartbeat();
     const current = await this.state.storage.get<BackupJobState>(BACKUP_JOB_STATE_KEY);
     if (current?.token === token) {
       await this.state.storage.delete(BACKUP_JOB_STATE_KEY);
@@ -151,6 +215,7 @@ export class BackupTransferRunner {
     if (!token) {
       return badRequest('Another backup run is already in progress', 409);
     }
+    this.startJobHeartbeat(token);
 
     try {
       await this.touchJob(token);
@@ -210,56 +275,41 @@ export class BackupTransferRunner {
     if (!token) {
       return badRequest('Another backup run is already in progress', 409);
     }
+    this.startJobHeartbeat(token);
 
     let completed = 0;
     const failures: Array<{ destinationId: string; error: string }> = [];
     try {
       await this.touchJob(token);
       const storage = new StorageService(this.env.DB, this.env.ACCOUNT_ENCRYPTION_KEY);
-      // One attempt per destination per slot within this invocation too.
-      // The persisted lastAttemptAt normally enforces that on rescan, but
-      // a failure before the attempt is recorded (e.g. settings load)
-      // would otherwise spin this loop: with catch-up due semantics the
-      // missed slot stays due until the next slot, so the in-invocation
-      // attempt record is what stops the rescan from retrying it. A slot
-      // that starts after the attempt began is a new slot and still runs.
-      const attemptedAtMsByDestination = new Map<string, number>();
-
-      while (true) {
+      const settings = await loadBackupSettings(storage, this.env, 'UTC');
+      // One pass per invocation (deep360 #10): the old rescan loop
+      // chased slots that became due while it ran, holding the job
+      // lease indefinitely and starving manual backups/restores. Due
+      // destinations are snapshotted once; anything becoming due
+      // during the pass (including a failed destination's next slot)
+      // waits for the next cron tick, which also yields the lease to
+      // manual work in between.
+      const now = new Date();
+      const dueDestinations = settings.destinations.filter(
+        (destination) => isBackupDueNow(destination, now));
+      for (const destination of dueDestinations) {
         await this.touchJob(token);
-        const settings = await loadBackupSettings(storage, this.env, 'UTC');
-        const now = new Date();
-        const dueDestinations = settings.destinations.filter((destination) => {
-          const attemptedAtMs = attemptedAtMsByDestination.get(destination.id);
-          if (attemptedAtMs !== undefined) {
-            return hasBackupSlotBetween(destination, new Date(attemptedAtMs), now);
-          }
-          return isBackupDueNow(destination, now);
-        });
-
-        if (!dueDestinations.length) {
-          break;
-        }
-
-        for (const destination of dueDestinations) {
-          await this.touchJob(token);
-          attemptedAtMsByDestination.set(destination.id, Date.now());
-          try {
-            await executeConfiguredBackup(
-              this.env,
-              storage,
-              null,
-              'scheduled',
-              destination.id,
-              () => this.touchJob(token)
-            );
-            completed += 1;
-          } catch (error) {
-            failures.push({
-              destinationId: destination.id,
-              error: error instanceof Error ? error.message : 'Scheduled backup failed',
-            });
-          }
+        try {
+          await executeConfiguredBackup(
+            this.env,
+            storage,
+            null,
+            'scheduled',
+            destination.id,
+            () => this.touchJob(token)
+          );
+          completed += 1;
+        } catch (error) {
+          failures.push({
+            destinationId: destination.id,
+            error: error instanceof Error ? error.message : 'Scheduled backup failed',
+          });
         }
       }
 
@@ -299,6 +349,7 @@ export class BackupTransferRunner {
     if (!token) {
       return badRequest('Another backup or restore run is already in progress', 409);
     }
+    this.startJobHeartbeat(token);
 
     try {
       await this.touchJob(token);
@@ -383,13 +434,26 @@ export class BackupTransferRunner {
       if (!actor || actor.role !== 'admin' || actor.status !== 'active') return badRequest('Forbidden', 403);
       const token = await this.acquireJob(`restore-local:${actorId}`);
       if (!token) return badRequest('Another backup or restore run is already in progress', 409);
+      this.startJobHeartbeat(token);
       try {
         const bytes = new Uint8Array(await request.arrayBuffer());
         if (bytes.byteLength > MAX_BACKUP_ARCHIVE_BYTES) return badRequest('Backup archive is too large', 413);
         // Encrypted V4 archives must be decrypted locally with the recovery CLI.
         // The recovery private key and passphrase never enter the Worker, so this
         // branch only accepts a plaintext restore archive.
-        const result = await runImportAndAudit(this.env, request, actor, bytes,
+        const externalDestinationId = decodeURIComponent(
+          request.headers.get('X-Backup-External-Destination') || '');
+        const result = externalDestinationId
+          ? await importAndAuditLocalExternalBackupFile(
+            this.env, request, actor, bytes,
+            decodeURIComponent(request.headers.get('X-Backup-File') || 'bitkey_backup.zip'),
+            request.headers.get('X-Backup-Replace') === '1',
+            externalDestinationId,
+            {
+              trigger: 'local-external', bytes: bytes.byteLength,
+              checksumMismatchAccepted: request.headers.get('X-Backup-Checksum-Mismatch') === '1',
+            }, () => this.touchJob(token))
+          : await runImportAndAudit(this.env, request, actor, bytes,
     decodeURIComponent(request.headers.get('X-Backup-File') || 'bitkey_backup.zip'),
           request.headers.get('X-Backup-Replace') === '1', {
             trigger: 'local', bytes: bytes.byteLength,
@@ -492,34 +556,72 @@ export class BackupTransferRunner {
       return badRequest('Attachment chunk payload is invalid');
     }
 
-    if (!body?.destination || !Array.isArray(body.attachments)) {
+    if (!body?.destination || !Array.isArray(body.attachments) || !body.fencing) {
       return badRequest('Attachment chunk payload is invalid');
     }
-
+    // Fencing (deep360 #5): this DO does not hold the backup job
+    // lease, so it revalidates the run itself — destination identity
+    // must match both the handed snapshot and current settings, the
+    // recovery key/signer must still be the archive's, no restore may
+    // be running — before the chunk and again before every write. A
+    // retirement/destination change/restore mid-chunk stops further
+    // writes to the old destination instead of completing the chunk
+    // on stale authority.
+    const fencing = body.fencing;
+    if (fencing.destinationId !== body.destination.id
+      || fencing.destinationIdentity !== backupDestinationIdentity(body.destination)) {
+      return badRequest('Attachment chunk fencing does not match the destination', 409);
+    }
+    const storage = new StorageService(this.env.DB, this.env.ACCOUNT_ENCRYPTION_KEY);
     const remoteSession = createRemoteBackupTransferSession(body.destination, this.env.BACKUP_ALLOWED_HOSTS);
     let uploaded = 0;
-
-    for (const attachment of body.attachments) {
-      const blobName = String(attachment?.blobName || '').trim();
-      if (!isSafeBackupAttachmentBlobName(blobName)) {
-        return badRequest('Attachment chunk payload is invalid');
+    let skipped = 0;
+    try {
+      await assertBackupRunStillValid(this.env, storage, fencing, 'attachment sync chunk');
+      for (const attachment of body.attachments) {
+        const blobName = String(attachment?.blobName || '').trim();
+        if (!isSafeBackupAttachmentBlobName(blobName)) {
+          return badRequest('Attachment chunk payload is invalid');
+        }
+        // Sync-skip only with existence proof (deep360 #3): the index
+        // entry must match the archive hash/size AND the blob must
+        // actually be on the destination at that size. A replayed or
+        // stale index, or a blob deleted behind the index's back,
+        // re-uploads instead of skipping into a broken backup that
+        // pruning then treats as good.
+        const indexMatches = attachment.indexSizeBytes === attachment.sizeBytes
+          && !!attachment.sha256Hex
+          && attachment.indexSha256Hex === attachment.sha256Hex.toLowerCase();
+        if (indexMatches) {
+          const stat = await remoteSession.stat(`attachments/${blobName}`).catch(() => null);
+          if (stat && stat.size === attachment.sizeBytes) {
+            skipped += 1;
+            continue;
+          }
+        }
+        await assertBackupRunStillValid(this.env, storage, fencing, 'attachment blob upload');
+        const object = await getBlobObject(this.env, blobName);
+        if (!object) {
+          return badRequest(`Attachment blob missing for ${blobName}`, 409);
+        }
+        const bytes = new Uint8Array(await new Response(object.body).arrayBuffer());
+        if (bytes.byteLength !== attachment.sizeBytes) {
+          return badRequest(`Attachment blob size mismatch for ${blobName}`, 409);
+        }
+        await remoteSession.putFile(`attachments/${blobName}`, bytes, {
+          contentType: object.contentType,
+        });
+        uploaded += 1;
       }
-
-      const object = await getBlobObject(this.env, blobName);
-      if (!object) {
-        return badRequest(`Attachment blob missing for ${blobName}`, 409);
-      }
-
-      const bytes = new Uint8Array(await new Response(object.body).arrayBuffer());
-      await remoteSession.putFile(`attachments/${blobName}`, bytes, {
-        contentType: object.contentType,
-      });
-      uploaded += 1;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Attachment sync failed';
+      return badRequest(message, /aborting|lease was lost/.test(message) ? 409 : 500);
     }
 
     return new Response(JSON.stringify({
       ok: true,
       uploaded,
+      skipped,
     }), {
       status: 200,
       headers: {

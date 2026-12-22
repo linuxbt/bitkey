@@ -12,6 +12,19 @@ import { generateUUID } from '../utils/uuid';
 import { parsePagination, encodeContinuationToken } from '../utils/pagination';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 import { parseBulkIds } from '../utils/bulk-ids';
+import { LIMITS } from '../config/limits';
+import { readOptionalJsonBody, verifySensitiveOperationProof } from '../services/sensitive-operation';
+import { attachRotatedRecoveryCode, type TwoFactorStepUpResult } from '../services/two-factor-step-up';
+
+// Deleting a folder (single or bulk) is destructive-class: it clears
+// the folder from every cipher in it, and a stolen session must not be
+// able to wipe the owner's organization without fresh proof. Creating,
+// renaming and listing folders stay session-only, as does a bulk batch
+// naming no existing folder (a no-op never burns a one-time code).
+const FOLDER_DELETE_WORDING = {
+  action: 'Deleting a folder',
+  webVaultHint: 'delete folders',
+};
 
 function notifyVaultSyncForRequest(
   request: Request,
@@ -101,8 +114,11 @@ export async function handleCreateFolder(request: Request, env: Env, userId: str
     return errorResponse('Invalid JSON', 400);
   }
 
-  if (!body.name) {
+  if (typeof body.name !== 'string' || !body.name) {
     return errorResponse('Name is required', 400);
+  }
+  if (body.name.length > LIMITS.request.folderNameMaxLength) {
+    return errorResponse(`Name must be ${LIMITS.request.folderNameMaxLength} characters or fewer`, 400);
   }
 
   const now = new Date().toISOString();
@@ -144,6 +160,12 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
   }
 
   const expectedUpdatedAt = folder.updatedAt;
+  if (body.name !== undefined && typeof body.name !== 'string') {
+    return errorResponse('Name must be a string', 400);
+  }
+  if (typeof body.name === 'string' && body.name.length > LIMITS.request.folderNameMaxLength) {
+    return errorResponse(`Name must be ${LIMITS.request.folderNameMaxLength} characters or fewer`, 400);
+  }
   if (body.name) {
     folder.name = body.name;
   }
@@ -179,6 +201,15 @@ export async function handleDeleteFolder(request: Request, env: Env, userId: str
     return errorResponse('Folder not found', 404);
   }
 
+  // Existence is checked first so a missing folder never burns a
+  // one-time code. Official clients send no body on DELETE and are
+  // refused with Web Vault guidance.
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const denied = await verifySensitiveOperationProof(
+    env, storage, userId, await readOptionalJsonBody(request), FOLDER_DELETE_WORDING, stepUpResult
+  );
+  if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+
   await storage.clearFolderFromCiphers(userId, id);
   await storage.deleteFolder(id, userId);
   const revisionDate = await storage.updateRevisionDate(userId);
@@ -193,7 +224,7 @@ export async function handleDeleteFolder(request: Request, env: Env, userId: str
     id,
   });
 
-  return new Response(null, { status: 204 });
+  return attachRotatedRecoveryCode(new Response(null, { status: 204 }), stepUpResult);
 }
 
 // POST /api/folders/delete
@@ -207,21 +238,42 @@ export async function handleBulkDeleteFolders(request: Request, env: Env, userId
     return errorResponse('Invalid JSON', 400);
   }
 
-  const ids = parseBulkIds(body?.ids);
-  if (!ids || !ids.length) {
-    return errorResponse('ids must contain at most 5000 nonempty string IDs of up to 128 characters', 400);
+  // Higher cap than the chunked bulk ops: one proof covers the batch
+  // and step-up codes are single-use, so this must not need chunking.
+  const ids = parseBulkIds(body?.ids, 20000);
+  if (!ids) {
+    return errorResponse('ids must contain at most 20000 nonempty string IDs of up to 128 characters', 400);
+  }
+  if (!ids.length) {
+    return new Response(null, { status: 204 });
   }
 
-  const folders = (
-    await Promise.all(ids.map(async (id) => {
-      const folder = await storage.getFolderForUser(id, userId);
-      return folder;
-    }))
-  ).filter((folder): folder is Folder => !!folder);
+  // Batched lookup (json_each chunks), never one query per id: the
+  // 20000-id cap would otherwise fan out into 20000 D1 queries in a
+  // single invocation before proof is even checked.
+  const folders = await storage.getFoldersByIds(ids, userId);
+  if (!folders.length) {
+    // Nothing owned/existing to delete: a no-op never demands (or
+    // burns) proof.
+    return new Response(null, { status: 204 });
+  }
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const denied = await verifySensitiveOperationProof(
+    env, storage, userId,
+    body && typeof body === 'object' ? body as Record<string, unknown> : {},
+    FOLDER_DELETE_WORDING, stepUpResult
+  );
+  if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+
   const revisionDate = await storage.bulkDeleteFolders(ids, userId);
   if (revisionDate) {
     notifyVaultSyncForRequest(request, env, userId, revisionDate);
-    for (const folder of folders) {
+    // Per-folder delete events are capped: a 20000-folder batch must
+    // not fan out into 20000 notification calls in one invocation.
+    // Past the cap the vault-sync event above already tells clients
+    // to resync, which covers the remaining folders (deep360 #28).
+    const MAX_FOLDER_DELETE_EVENTS = 100;
+    for (const folder of folders.slice(0, MAX_FOLDER_DELETE_EVENTS)) {
       notifyUserFolderDelete(env, {
         userId,
         folderId: folder.id,
@@ -230,9 +282,10 @@ export async function handleBulkDeleteFolders(request: Request, env: Env, userId
       });
     }
     await writeFolderAudit(storage, request, userId, 'folder.delete.bulk', {
-      count: ids.length,
+      count: folders.length,
+      requestedCount: ids.length,
     });
   }
 
-  return new Response(null, { status: 204 });
+  return attachRotatedRecoveryCode(new Response(null, { status: 204 }), stepUpResult);
 }

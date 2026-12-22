@@ -131,6 +131,18 @@
     maxUserVaultDataBytes: 24 * 1024 * 1024,
     // Any single vault row (data+name+notes+key) cap.
     maxVaultRowBytes: 1024 * 1024,
+    // Per-user vault row-count caps (deep360 #25): byte quotas alone let
+    // millions of tiny rows bloat sync/backup/D1. Sized for a single
+    // owner: cipher cap matches the 20000-id bulk-operation ceiling.
+    // Existing over-cap vaults keep working; only growth is refused,
+    // shrinking/deleting always stays allowed.
+    maxUserCipherRows: 20000,
+    maxUserFolderRows: 2000,
+    maxUserSendRows: 2000,
+    // Abandoned pending/claimed upload rows (attachment + file Send)
+    // are reclaimed by the cron sweep once older than this, releasing
+    // their file-quota reservation (deep360 #24).
+    pendingUploadTtlMs: 24 * 60 * 60 * 1000,
     // Hard row caps for unauthenticated temporary tables.
     maxUnauthenticatedTempRows: 100000,
   },
@@ -141,6 +153,14 @@
     // Max days allowed between now and deletion date.
     // 允许的最远删除日期（距当前天数）。
     maxDeletionDays: 31,
+  },
+  device: {
+    // Device identifiers are client-generated UUIDs; anything longer or
+    // outside this charset is not a device this server will register.
+    maxIdentifierLength: 128,
+    // Hard per-user device-row cap. Re-registering an existing device is
+    // always allowed; only minting a new row past the cap is refused.
+    maxDevicesPerUser: 100,
   },
   pagination: {
     // Default page size when client does not specify pageSize.
@@ -159,25 +179,25 @@
     // Icon proxy cache TTL in seconds.
     // 图标代理缓存时长（秒）。
     iconTtlSeconds: 604800,
-    // In-memory /api/sync response cache TTL (milliseconds).
-    // /api/sync 内存缓存有效期（毫秒）。
+    // /api/sync Cache API response TTL (milliseconds); sent as max-age.
+    // /api/sync Cache API 缓存有效期（毫秒），以 max-age 下发。
     syncResponseTtlMs: 30 * 1000,
-    // Max size of a single cached /api/sync body in bytes.
-    // 单个 /api/sync 缓存响应允许的最大字节数。
+    // Max size of a single /api/sync body stored in the Cache API.
+    // Larger sync responses are served normally, just not cached.
+    // 单个 /api/sync 响应写入 Cache API 的最大字节数；
+    // 超限响应照常返回，只是不缓存。
     syncResponseMaxBodyBytes: 512 * 1024,
-    // Max total in-memory bytes used by /api/sync cache per isolate.
-    // 每个 isolate 中 /api/sync 缓存允许占用的最大总字节数。
-    syncResponseMaxTotalBytes: 2 * 1024 * 1024,
-    // Max in-memory /api/sync cache entries per isolate.
-    // 每个 isolate 的 /api/sync 最大缓存条目数。
-    syncResponseMaxEntries: 64,
   },
   performance: {
     // Max IDs per SQL batch when moving ciphers in bulk.
     // 批量移动密码项时每批 SQL 的最大 ID 数量。
     bulkMoveChunkSize: 200,
-    // Max total items (folders + ciphers) allowed in a single import.
-    // 单次导入允许的最大条目数（文件夹 + 密码项合计）。
+    // Max total items (folders + ciphers) allowed in a single import
+    // request. Larger files are split by the client into sequential
+    // chunks under this limit (chunkImportPayload), so this caps one
+    // request, not one file.
+    // 单次导入请求允许的最大条目数（文件夹 + 密码项合计）；更大的文件由
+    // 客户端分片顺序导入，此上限只约束单个请求，不约束单个文件。
     importItemLimit: 5000,
     // Small fixed concurrency for blob/attachment batch cleanup work.
     // 附件 / blob 批量清理时的保守并发数。
@@ -201,6 +221,38 @@
     // Unknown/opaque fields are stored verbatim, so without a total cap a
     // single item could carry megabytes of junk into sync and backups.
     cipherMaxTotalBytes: 1024 * 1024,
+    // Per-field caps for the remaining large encrypted strings. Values are
+    // EncStrings, so the caps sit well above any real plaintext while
+    // keeping a single field from carrying megabytes into sync/backups.
+    // 其余大加密字符串的单字段上限：远高于真实明文，又不让单字段塞入 MB 级数据。
+    // Per-field EncString caps, sized from plaintext: base64 expands
+    // plaintext by 4/3 plus ~72 chars of IV/MAC overhead, so a
+    // 10000-char EncString cap rejects notes over ~7.4 KB plaintext.
+    // The notes/field-value caps below allow ~75 KB plaintext notes
+    // while staying far under cipherMaxTotalBytes. ciphers.ts reads
+    // these constants so long notes import instead of being skipped.
+    // 按明文估算的单字段 EncString 上限：base64 膨胀 4/3 加约 72 字符
+    // IV/MAC 开销，10000 字符上限实际只容约 7.4KB 明文笔记。以下上限
+    // 容约 75KB 明文，仍远低于 cipherMaxTotalBytes。ciphers.ts 读
+    // 此处常量，长笔记才不会被跳过。
+    cipherNameMaxEncLength: 1000,
+    cipherNotesMaxEncLength: 100000,
+    cipherFieldNameMaxEncLength: 1000,
+    cipherFieldValueMaxEncLength: 100000,
+    loginUsernameMaxEncLength: 1000,
+    loginPasswordMaxEncLength: 5000,
+    loginTotpMaxEncLength: 1000,
+    folderNameMaxLength: 1000,
+    cipherKeyMaxLength: 10000,
+    attachmentFileNameMaxLength: 10000,
+    attachmentKeyMaxLength: 10000,
+    sendNameMaxLength: 1000,
+    sendNotesMaxLength: 10000,
+    sendKeyMaxLength: 10000,
+    sendPasswordMaxLength: 10000,
+    // Serialized Send text/file data cap (encrypted text payload included).
+    // Send text/file 数据序列化上限（含加密文本载荷）。
+    sendDataMaxBytes: 512 * 1024,
   },
   compatibility: {
     // Single source of truth for /config.version and /api/version.

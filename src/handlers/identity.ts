@@ -9,7 +9,7 @@ import { getRefreshTokenSlidingTtlMs, LIMITS } from '../config/limits';
 import { findMatchingTotpCounter, isTotpEnabled } from '../utils/totp';
 import { createRefreshToken } from '../utils/jwt';
 import { readAuthRequestDeviceInfo } from '../utils/device';
-import { createRecoveryCode, recoveryCodeEquals } from '../utils/recovery-code';
+import { recoveryCodeEquals } from '../utils/recovery-code';
 import { generateUUID } from '../utils/uuid';
 import { issueSendAccessToken } from './sends';
 import { registerMobilePushDevice } from '../services/push-relay';
@@ -99,7 +99,7 @@ async function persistAndResolveDeviceSession(
 ): Promise<{ identifier: string; sessionStamp: string } | null> {
   const candidate = await resolveDeviceSession(storage, userId, deviceInfo);
   if (!candidate) return null;
-  await storage.upsertDevice(
+  const saved = await storage.upsertDevice(
     userId,
     candidate.identifier,
     deviceInfo.deviceName,
@@ -107,6 +107,11 @@ async function persistAndResolveDeviceSession(
     candidate.sessionStamp
   );
   const persisted = await storage.getDevice(userId, candidate.identifier);
+  // At the per-user device cap a brand-new device gets no device row (and
+  // therefore no trust material or acting-device binding), but login
+  // itself still succeeds: filling the cap must not lock the owner out
+  // of a new client. Removing a device in the Web Vault frees a slot.
+  if (saved === false && !persisted) return null;
   if (!persisted?.sessionStamp) throw new Error('Failed to persist device session');
   return { identifier: persisted.deviceIdentifier, sessionStamp: persisted.sessionStamp };
 }
@@ -372,10 +377,37 @@ function failedLoginResponse(
 }
 
 async function recordFailedTwoFactorAndBuildResponse(
+  env: Env,
+  request: Request,
   rateLimit: RateLimitService,
-  loginIdentifier: string
+  loginIdentifier: string,
+  user: User,
+  provider: string,
+  reason: string,
+  deviceIdentifier: string | null | undefined
 ): Promise<Response> {
   const failed = await rateLimit.recordFailedLogin(loginIdentifier);
+  // A correct password followed by repeated bad second factors is the
+  // clearest signal of a leaked master password, yet it used to leave
+  // no audit trace at all (only bad passwords were logged). Record it
+  // sampled like bad-password failures — repeats coalesce into a
+  // count, the locking failure always writes — with provider/reason
+  // only: never the submitted token, OTP, recovery code or assertion.
+  await safeWriteAuditEventSampled(env, {
+    actorUserId: user.id,
+    action: 'auth.login.failed.bad_two_factor',
+    category: 'auth',
+    level: 'warn',
+    targetType: 'user',
+    targetId: user.id,
+    metadata: {
+      grantType: 'password',
+      provider,
+      reason,
+      deviceIdentifier: deviceIdentifier ?? undefined,
+      ...auditRequestMetadata(request),
+    },
+  }, `auth.login.failed.bad_two_factor:${user.id}:${provider}`, { force: failed.locked });
   if (failed.locked) {
     return identityErrorResponse(
       `Too many failed login attempts. Account locked for ${Math.ceil(failed.retryAfterSeconds! / 60)} minutes.`,
@@ -542,6 +574,11 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         return await twoFactorRequiredResponse(request, env, storage, user, 'Two factor required.');
       }
 
+      const failTwoFactor = (reason: string) => recordFailedTwoFactorAndBuildResponse(
+        env, request, rateLimit, loginIdentifier, user,
+        normalizedTwoFactorProvider, reason, deviceInfo.deviceIdentifier
+      );
+
       if (usingRememberProvider) {
         if (deviceInfo.deviceIdentifier && await rememberTokenMatchesStamp(normalizedTwoFactorToken, user.securityStamp)) {
           const trustedUserId = await storage.getTrustedTwoFactorDeviceTokenUserId(
@@ -554,6 +591,24 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
 
         // Remember token missing/invalid/expired should re-enter the 2FA challenge flow.
         if (!passedByRememberToken) {
+          // Probing with forged/expired remember tokens is invisible
+          // otherwise; audit it sampled (the token itself is never
+          // recorded) without changing the re-challenge behavior.
+          await safeWriteAuditEventSampled(env, {
+            actorUserId: user.id,
+            action: 'auth.login.failed.bad_two_factor',
+            category: 'auth',
+            level: 'warn',
+            targetType: 'user',
+            targetId: user.id,
+            metadata: {
+              grantType: 'password',
+              provider: normalizedTwoFactorProvider,
+              reason: 'remember_token_invalid',
+              deviceIdentifier: deviceInfo.deviceIdentifier ?? undefined,
+              ...auditRequestMetadata(request),
+            },
+          }, `auth.login.failed.bad_two_factor:${user.id}:${normalizedTwoFactorProvider}`);
           await rateLimit.refundLoginReservation(loginCheck.reservationKey);
           await rateLimit.refundAccountLoginAttempt(accountIdentifier);
           const challenge = await twoFactorRequiredResponse(request, env, storage, user, 'Two factor required.');
@@ -562,51 +617,51 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         }
       } else if (normalizedTwoFactorProvider === String(TWO_FACTOR_PROVIDER_AUTHENTICATOR)) {
         if (!effectiveTotpSecret) {
-          return recordFailedTwoFactorAndBuildResponse(rateLimit, loginIdentifier);
+          return failTwoFactor('totp_not_enrolled');
         }
         const matchedCounter = await findMatchingTotpCounter(effectiveTotpSecret, normalizedTwoFactorToken);
         if (matchedCounter == null) {
-          return recordFailedTwoFactorAndBuildResponse(rateLimit, loginIdentifier);
+          return failTwoFactor('totp_invalid');
         }
         const consumed = await storage.consumeTotpLoginCounter(user.id, matchedCounter);
         if (!consumed) {
-          return recordFailedTwoFactorAndBuildResponse(rateLimit, loginIdentifier);
+          return failTwoFactor('totp_replayed');
         }
       } else if (normalizedTwoFactorProvider === String(TWO_FACTOR_PROVIDER_YUBIKEY)) {
         const publicId = yubiKeyPublicIdFromOtp(normalizedTwoFactorToken);
         if (!publicId || !effectiveYubiKeyPublicIds.includes(publicId)) {
-          return recordFailedTwoFactorAndBuildResponse(rateLimit, loginIdentifier);
+          return failTwoFactor('yubikey_unknown_key');
         }
         let credentials = await getYubicoCredentials(env.DB);
         let initializedWithCurrentOtp = false;
         if (!credentials) {
           if (user.role !== 'admin') {
-            return recordFailedTwoFactorAndBuildResponse(rateLimit, loginIdentifier);
+            return failTwoFactor('yubikey_init_requires_admin');
           }
           const initialized = await initializeYubicoCredentialsOnce(env.DB, user.email, normalizedTwoFactorToken);
           if (!initialized) {
-            return recordFailedTwoFactorAndBuildResponse(rateLimit, loginIdentifier);
+            return failTwoFactor('yubikey_init_failed');
           }
           credentials = initialized.credentials;
           initializedWithCurrentOtp = initialized.created;
         }
         if (!initializedWithCurrentOtp && !await verifyYubicoOtp(env, normalizedTwoFactorToken, credentials)) {
-          return recordFailedTwoFactorAndBuildResponse(rateLimit, loginIdentifier);
+          return failTwoFactor('yubikey_invalid');
         }
       } else if (normalizedTwoFactorProvider === String(TWO_FACTOR_PROVIDER_WEBAUTHN)) {
         if (!effectiveWebAuthnCredentials.length) {
-          return recordFailedTwoFactorAndBuildResponse(rateLimit, loginIdentifier);
+          return failTwoFactor('webauthn_not_enrolled');
         }
         let deviceResponse: unknown;
         try {
           deviceResponse = JSON.parse(normalizedTwoFactorToken);
         } catch {
-          return recordFailedTwoFactorAndBuildResponse(rateLimit, loginIdentifier);
+          return failTwoFactor('webauthn_malformed');
         }
         try {
           await assertTwoFactorPasskeyCredential(request, env, storage, user, deviceResponse);
         } catch {
-          return recordFailedTwoFactorAndBuildResponse(rateLimit, loginIdentifier);
+          return failTwoFactor('webauthn_invalid');
         }
       } else if (
         normalizedTwoFactorProvider === TWO_FACTOR_PROVIDER_RECOVERY_CODE_RESPONSE ||
@@ -614,7 +669,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         normalizedTwoFactorProvider === String(TWO_FACTOR_PROVIDER_RECOVERY_CODE_ANDROID_REQUEST)
       ) {
         if (!recoveryCodeEquals(normalizedTwoFactorToken, user.totpRecoveryCode)) {
-          return recordFailedTwoFactorAndBuildResponse(rateLimit, loginIdentifier);
+          return failTwoFactor('recovery_code_invalid');
         }
         const previousSecurityStamp = user.securityStamp;
         user.totpSecret = null;
@@ -624,11 +679,14 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         user.yubikeyKey4 = null;
         user.yubikeyKey5 = null;
         user.yubikeyNfc = false;
-        user.totpRecoveryCode = createRecoveryCode();
+        // No residual recovery code: all factors are stripped, so a fresh
+        // code would linger and be inherited by the next first factor.
+        // The next first-factor enrollment mints a new code.
+        user.totpRecoveryCode = null;
         user.apiKey = null;
         user.securityStamp = generateUUID();
         user.updatedAt = new Date().toISOString();
-        // One D1 batch: rotate recovery code/stamp and clear user-row
+        // One D1 batch: clear recovery code, rotate stamp and clear user-row
         // factors first, then delete passkey credentials (both purposes —
         // a planted login-purpose passkey would otherwise keep bypassing
         // password + 2FA), refresh and trusted-device tokens. CAS on the
@@ -636,22 +694,44 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         // instead of leaving a half-recovered account.
         await storage.applyTwoFactorRecovery(user, previousSecurityStamp);
         notifyUserLogout(env, user.id);
+        // Stripping every second factor via the recovery code is one
+        // of the most security-relevant events on the account; it must
+        // be visible in the audit log as its own event, not only as a
+        // later ordinary login success. No code material is recorded.
+        await safeWriteAuditEvent(env, {
+          actorUserId: user.id,
+          action: 'auth.two_factor.recovery_code.used',
+          category: 'security',
+          level: 'security',
+          targetType: 'user',
+          targetId: user.id,
+          metadata: {
+            grantType: 'password',
+            provider: normalizedTwoFactorProvider,
+            reason: 'all_factors_stripped',
+            deviceIdentifier: deviceInfo.deviceIdentifier ?? undefined,
+            ...auditRequestMetadata(request),
+          },
+        });
         rememberRequested = false;
       } else {
         // Unsupported provider for this server profile behaves as an invalid 2FA attempt.
-        return recordFailedTwoFactorAndBuildResponse(rateLimit, loginIdentifier);
+        return failTwoFactor('unsupported_provider');
       }
 
       // Upstream behavior: do not issue a new remember token when auth itself used remember provider.
       if (rememberRequested && !passedByRememberToken && deviceInfo.deviceIdentifier) {
         trustedTwoFactorTokenToReturn = await createRememberToken(user.securityStamp);
-        await storage.saveTrustedTwoFactorDeviceToken(
+        const rememberSaved = await storage.saveTrustedTwoFactorDeviceToken(
           trustedTwoFactorTokenToReturn,
           user.id,
           deviceInfo.deviceIdentifier,
           Date.now() + TWO_FACTOR_REMEMBER_TTL_MS,
           webSession
         );
+        // Trusted-identifier cap reached: do not hand out a remember
+        // token that was never stored.
+        if (rememberSaved === false) trustedTwoFactorTokenToReturn = undefined;
       }
     }
 

@@ -77,20 +77,17 @@ test('opt-in stores only encrypted offline data and an account-specific preferen
   assert.equal(hasOfflineUnlockRecord(email), false);
 });
 
-test('an opted-in legacy record upgrades after a successful offline unlock, even without a profile snapshot', async ctx => {
+test('an opted-in legacy record without an expiry binding is discarded (deep360 #18)', async ctx => {
   const entries = storage(ctx);
   const { input, masterKey } = await fixture();
   entries.set(consent, email);
+  // v1 records carry only a locally editable savedAt: editing it would
+  // renew offline unlock forever, so the record is dropped and an
+  // online sign-in is required instead of an offline upgrade.
   entries.set(key, JSON.stringify({ ...input, version: 1, savedAt: Date.now() }));
-  assert.equal(hasOfflineUnlockRecord(email), true);
-  await assert.rejects(unlockOfflineVaultWithMasterKey({ email }, null, new Uint8Array(32)));
-  assert.equal(hasOfflineUnlockRecord(email), true);
-  const result = await unlockOfflineVaultWithMasterKey({ email }, null, masterKey);
-  assert.equal(result.profile.id, input.profile.id);
-  assert.equal(JSON.parse(entries.get(key)!).version, 2);
-  assert.equal(entries.get(key)!.includes(input.profile.name), false);
-  assert.equal(entries.get(consent)!.includes(email), false);
-  assert.equal((await unlockOfflineVaultWithMasterKey({ email }, null, masterKey)).profile.id, input.profile.id);
+  assert.equal(hasOfflineUnlockRecord(email), false);
+  assert.equal(entries.has(key), false);
+  await assert.rejects(unlockOfflineVaultWithMasterKey({ email }, null, masterKey));
 });
 
 test('offline unlock rejects altered profiles, KDF context and mismatched accounts', async ctx => {

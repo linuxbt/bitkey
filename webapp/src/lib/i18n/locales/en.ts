@@ -1681,6 +1681,12 @@ Object.assign(en, {
   "txt_bulk_overwrite_proof_title": "Confirm bulk updates",
   "txt_bulk_overwrite_proof_message": "You have made many bulk changes in the last hour, so this operation requires your master password plus a step-up code (current TOTP or recovery code) when two-step verification is on. Confirm to continue; one proof covers the next batch.",
   "txt_remove_devices_one_by_one_step_up": "Step-up codes are single-use, so one code cannot remove several devices at once. Remove them one at a time, or use remove-all-devices.",
+  "txt_log_action_auth_login_failed_bad_two_factor": "Login failed: bad two-step code",
+  "txt_log_action_auth_two_factor_recovery_code_used": "Recovery code used: all two-step factors removed",
+  "txt_import_additional_groupings_preserved": "Note: {count} additional tag(s)/folder(s)/collection(s) were preserved as custom fields; only the first grouping became a folder.",
+  "txt_timeout_relax_requires_password": "Lengthening the timeout (including \"Never\") or switching from log out to lock requires your master password. Shortening it does not. Changing this setting does not reset the idle timer.",
+  "txt_backup_external_attachments_destination": "Destination holding the external attachment files",
+  "txt_backup_external_attachments_help": "This archive stores {count} attachment file(s) as external blobs on a backup destination; the archive alone does not contain them. Select that destination and the server will fetch and hash-verify the files during restore, or merge them first with the recovery CLI (--external-blobs-dir).",
 });
 
 export default en;

@@ -192,7 +192,8 @@ test('legacy Send rows migrate without changing their passwords or unrelated row
     id TEXT PRIMARY KEY, user_id TEXT, type INTEGER, name TEXT, notes TEXT, data TEXT, key TEXT,
     password_hash TEXT, password_salt TEXT, password_iterations INTEGER, auth_type INTEGER, emails TEXT,
     max_access_count INTEGER, access_count INTEGER, disabled INTEGER, hide_email INTEGER,
-    created_at TEXT, updated_at TEXT, expiration_date TEXT, deletion_date TEXT
+    created_at TEXT, updated_at TEXT, expiration_date TEXT, deletion_date TEXT,
+    file_upload_pending INTEGER NOT NULL DEFAULT 0, file_upload_pending_since INTEGER
   )`);
   const a = send();
   // Simulate a database created by the previous release, bypassing saveSend.
@@ -243,11 +244,13 @@ test('secondary master-password verification limits guesses per account across c
   const { db, sqlite } = database(ctx);
   const auth = new AuthService({ DB: db } as Env);
   const stored = await auth.hashPasswordServer('correct');
-  // Authenticated checks share the cross-IP account login budget
-  // (30 retained failures/hour), keyed like identity's password login.
+  // Authenticated checks draw on the cross-IP account budget
+  // (30 retained failures/hour), keyed like identity's password login
+  // but on the separated authenticated row (deep360 #33), so
+  // unauthenticated guessing cannot lock out step-up proof.
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('password:owner@example.test'));
   const key = 'account:login:password:' +
-    [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+    [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('') + ':auth';
   sqlite.prepare('INSERT INTO login_attempts_ip VALUES(?, ?, NULL, ?)')
     .run(key, LIMITS.rateLimit.accountLoginMaxAttemptsPerHour - 1, Date.now());
   assert.equal(await auth.verifyPassword('wrong', stored, 'owner@example.test', 'owner'), false);
@@ -300,11 +303,14 @@ test('the instance write budget spans users, preserves cleanup and keeps imports
   (globalThis as any).__BITKEY_ENABLE_SEND__ = true;
   ctx.after(() => { delete (globalThis as any).__BITKEY_ENABLE_SEND__; });
   const { db, sqlite } = database(ctx);
-  // Import idempotency looks up existing folder/cipher rows before charging
-  // the daily budget (a pure replay is not charged again), so the import
-  // leg needs those tables even though the budget denial is the assertion.
+  // Import idempotency and the vault-data quota precheck look up existing
+  // rows before charging the daily budget (a pure replay is not charged
+  // again), so the import leg needs those tables even though the budget
+  // denial is the assertion.
   sqlite.exec('CREATE TABLE folders(id TEXT PRIMARY KEY, user_id TEXT, name TEXT, created_at TEXT, updated_at TEXT)');
-  sqlite.exec('CREATE TABLE ciphers(id TEXT PRIMARY KEY, user_id TEXT)');
+  sqlite.exec('CREATE TABLE ciphers(id TEXT PRIMARY KEY, user_id TEXT, name TEXT, notes TEXT, data TEXT, key TEXT)');
+  sqlite.exec('CREATE TABLE sends(id TEXT PRIMARY KEY, user_id TEXT, name TEXT, notes TEXT, data TEXT, key TEXT)');
+  sqlite.exec('CREATE TABLE domain_settings(user_id TEXT PRIMARY KEY, equivalent_domains TEXT, custom_equivalent_domains TEXT, excluded_global_equivalent_domains TEXT)');
   ctx.mock.method(console, 'warn', () => {});
   let user = { id: 'one', status: 'active' } as User;
   ctx.mock.method(AuthService.prototype, 'verifyAccessTokenWithUser', async () => ({ payload: { sub: user.id }, user }));
@@ -362,6 +368,9 @@ test('Send create, owner edit, public access and OAuth access preserve normal pa
   const request = (body: object) => new Request('https://vault.example.test/api/sends', {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.7' }, body: JSON.stringify(body),
   });
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => ({ id: 'owner', email: 'owner@example.test', status: 'active', masterPasswordHash: 'verifier' }));
+  ctx.mock.method(AuthService.prototype, 'verifyPassword', async (hash: string) => hash === 'proof-hash');
+  ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 0);
   const created = await handleCreateSend(request({
     type: 0, name: 'encrypted name', key: 'encrypted key', text: { text: 'encrypted text' },
     password: clientHash, deletionDate: new Date(Date.now() + 86400000).toISOString(),
@@ -378,7 +387,7 @@ test('Send create, owner edit, public access and OAuth access preserve normal pa
   assert.ok('error' in replay);
   assert.equal(replay.error.status, 400);
   const newHash = Buffer.alloc(32, 9).toString('base64');
-  assert.equal((await handleUpdateSend(request({ password: newHash }), env, 'owner', current!.id)).status, 200);
+  assert.equal((await handleUpdateSend(request({ password: newHash, masterPasswordHash: 'proof-hash' }), env, 'owner', current!.id)).status, 200);
   assert.ok('error' in await issueSendAccessToken(env, current!.id, clientHash));
   assert.ok('token' in await issueSendAccessToken(env, current!.id, newHash));
 });

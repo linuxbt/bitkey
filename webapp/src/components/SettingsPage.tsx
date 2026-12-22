@@ -58,7 +58,9 @@ type MasterPasswordPromptAction =
   | 'managePasskey2fa'
   | 'createPasskey'
   | 'enablePasskeyDirectUnlock'
-  | 'deletePasskey';
+  | 'deletePasskey'
+  | 'relaxLockTimeout'
+  | 'relaxSessionTimeoutAction';
 
 const LOCK_TIMEOUT_OPTIONS = [
   { value: 1, labelKey: 'txt_timeout_1_minute' },
@@ -168,6 +170,7 @@ export default function SettingsPage(props: SettingsPageProps) {
   const [masterPasswordPromptValue, setMasterPasswordPromptValue] = useState('');
   const [masterPasswordPromptSubmitting, setMasterPasswordPromptSubmitting] = useState(false);
   const [stepUpCode, setStepUpCode] = useState('');
+  const [pendingLockTimeout, setPendingLockTimeout] = useState<0 | 1 | 5 | 15 | 30 | null>(null);
   const [selectedLocale, setSelectedLocale] = useState<Locale>(() => getLocale());
   const [activeSection, setActiveSection] = useState<SettingsSection>('appearance');
 
@@ -285,6 +288,17 @@ export default function SettingsPage(props: SettingsPageProps) {
         if (!accountPasskeyPromptId) throw new Error(t('txt_account_passkey_not_found'));
         await props.onEnableAccountPasskeyDirectUnlock(accountPasskeyPromptId, masterPassword);
         await refreshAccountPasskeys();
+      } else if (masterPasswordPrompt === 'relaxLockTimeout') {
+        // Relaxing auto-lock (longer timeout, above all "never") is a
+        // security downgrade a stolen unlocked session must not make
+        // alone (deep360 #22): master-password proof first, exactly
+        // like removing an item's reprompt. Tightening stays free.
+        await props.onVerifyMasterPassword(props.profile.email, masterPassword);
+        if (pendingLockTimeout !== null) props.onLockTimeoutChange(pendingLockTimeout);
+        setPendingLockTimeout(null);
+      } else if (masterPasswordPrompt === 'relaxSessionTimeoutAction') {
+        await props.onVerifyMasterPassword(props.profile.email, masterPassword);
+        props.onSessionTimeoutActionChange('lock');
       } else if (masterPasswordPrompt === 'deletePasskey') {
         if (!accountPasskeyPromptId) throw new Error(t('txt_account_passkey_not_found'));
         await props.onDeleteAccountPasskey(accountPasskeyPromptId, masterPassword, stepUpCode);
@@ -299,6 +313,26 @@ export default function SettingsPage(props: SettingsPageProps) {
     } finally {
       setMasterPasswordPromptSubmitting(false);
     }
+  }
+
+  function handleLockTimeoutChange(next: 0 | 1 | 5 | 15 | 30): void {
+    const rank = (minutes: number) => (minutes === 0 ? Number.POSITIVE_INFINITY : minutes);
+    if (rank(next) > rank(props.lockTimeoutMinutes)) {
+      setPendingLockTimeout(next);
+      openMasterPasswordPrompt('relaxLockTimeout');
+      return;
+    }
+    props.onLockTimeoutChange(next);
+  }
+
+  function handleSessionTimeoutActionChange(next: 'lock' | 'logout'): void {
+    // Log out -> lock keeps the session alive past the timeout: also
+    // a relaxation, same proof. Lock -> log out tightens, free.
+    if (props.sessionTimeoutAction === 'logout' && next === 'lock') {
+      openMasterPasswordPrompt('relaxSessionTimeoutAction');
+      return;
+    }
+    props.onSessionTimeoutActionChange(next);
   }
 
   // Step-up: with a second factor already enrolled, factor management
@@ -334,6 +368,8 @@ export default function SettingsPage(props: SettingsPageProps) {
               ? t('txt_two_step_passkeys')
             : masterPasswordPrompt === 'createPasskey'
             ? t('txt_add_account_passkey')
+            : masterPasswordPrompt === 'relaxLockTimeout' || masterPasswordPrompt === 'relaxSessionTimeoutAction'
+              ? t('txt_session_timeout')
             : masterPasswordPrompt === 'enablePasskeyDirectUnlock'
               ? t('txt_enable_passkey_direct_unlock')
               : masterPasswordPrompt === 'deletePasskey'
@@ -639,7 +675,7 @@ export default function SettingsPage(props: SettingsPageProps) {
                     <select
                       className="input"
                       value={String(props.lockTimeoutMinutes)}
-                      onInput={(e) => props.onLockTimeoutChange(Number((e.currentTarget as HTMLSelectElement).value) as 0 | 1 | 5 | 15 | 30)}
+                      onInput={(e) => handleLockTimeoutChange(Number((e.currentTarget as HTMLSelectElement).value) as 0 | 1 | 5 | 15 | 30)}
                     >
                       {LOCK_TIMEOUT_OPTIONS.map((option) => (
                         <option key={option.value} value={option.value}>
@@ -653,13 +689,14 @@ export default function SettingsPage(props: SettingsPageProps) {
                     <select
                       className="input"
                       value={props.sessionTimeoutAction}
-                      onInput={(e) => props.onSessionTimeoutActionChange((e.currentTarget as HTMLSelectElement).value === 'logout' ? 'logout' : 'lock')}
+                      onInput={(e) => handleSessionTimeoutActionChange((e.currentTarget as HTMLSelectElement).value === 'logout' ? 'logout' : 'lock')}
                     >
                       <option value="logout">{t('txt_timeout_action_logout')}</option>
                       <option value="lock">{t('txt_timeout_action_lock')}</option>
                     </select>
                   </label>
                 </div>
+                <div className="field-help">{t('txt_timeout_relax_requires_password')}</div>
               </section>
             </div>
           )}

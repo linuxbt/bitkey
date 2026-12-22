@@ -1,3 +1,6 @@
+// @ts-ignore -- tsconfig types are Workers-only; node:async_hooks resolves
+// at runtime in Node tests and in Workers under nodejs_compat.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Env, User } from '../types';
 import type { StorageService } from './storage';
 import { RateLimitService } from './ratelimit';
@@ -24,6 +27,35 @@ export interface TwoFactorStepUpResult {
 }
 
 export const ROTATED_RECOVERY_CODE_HEADER = 'X-NodeWarden-New-Recovery-Code';
+
+// Request-scoped tracking of a rotated recovery code, so a handler that
+// throws AFTER step-up consumed the old code cannot lose the replacement
+// in a generic 500: the router enters tracking at dispatch and its catch
+// attaches the tracked code to the error response. Rotation records into
+// both the caller's sink and, when present, this context. Without the
+// router entering tracking this is inert and the per-handler sink/header
+// remains the delivery path.
+const rotatedCodeContext = new AsyncLocalStorage<TwoFactorStepUpResult>();
+
+export function enterRotatedRecoveryCodeTracking(result: TwoFactorStepUpResult): void {
+  rotatedCodeContext.enterWith(result);
+}
+
+// Record a freshly minted (not rotated) recovery code into the same
+// tracking, for first-factor enrollment paths that surface the code via
+// the response header: if a later step throws, the router catch can
+// still deliver it instead of leaving a persisted code unsurfaced.
+export function recordMintedRecoveryCode(code: string): void {
+  const tracked = rotatedCodeContext.getStore();
+  if (tracked) tracked.newRecoveryCode = code;
+}
+
+export function runWithRotatedRecoveryCodeTracking<T>(
+  result: TwoFactorStepUpResult,
+  fn: () => Promise<T>
+): Promise<T> {
+  return rotatedCodeContext.run(result, fn);
+}
 
 /** Attach a rotated recovery code to any response (JSON or binary). */
 export function attachRotatedRecoveryCode(
@@ -142,7 +174,10 @@ export async function verifyExistingTwoFactorStepUp(
   try {
     // Reserve before proof verification so concurrent guesses cannot
     // burst past the hourly cap before failures are recorded.
-    const budget = await rateLimit.reserveAccountLoginAttempt(budgetKey);
+    // Authenticated row (deep360 #33): step-up proof attempts are
+    // made with a live session, so unauthenticated guessing must not
+    // be able to exhaust this budget and lock the owner out.
+    const budget = await rateLimit.reserveAccountLoginAttempt(budgetKey, { authenticated: true });
     if (!budget.allowed) return false;
     reserved = true;
     if (budget.delayMs > 0) {
@@ -190,22 +225,33 @@ export async function verifyExistingTwoFactorStepUp(
       return false;
     }
     result.newRecoveryCode = nextCode;
-    await writeAuditEvent(storage, {
-      actorUserId: user.id,
-      action: 'account.two_factor.recovery_code.rotated',
-      category: 'security',
-      level: 'security',
-      targetType: 'user',
-      targetId: user.id,
-      metadata: { reason: 'step_up_one_time_use' },
-    });
+    const tracked = rotatedCodeContext.getStore();
+    if (tracked) tracked.newRecoveryCode = nextCode;
+    // The presented code is already dead and the replacement only exists
+    // in the caller's sink from here on: an audit-write failure must not
+    // throw past this point, or the router's generic 500 would drop the
+    // sink and the new code would be lost with the old one already
+    // consumed. Audit is best-effort once rotation has persisted.
+    try {
+      await writeAuditEvent(storage, {
+        actorUserId: user.id,
+        action: 'account.two_factor.recovery_code.rotated',
+        category: 'security',
+        level: 'security',
+        targetType: 'user',
+        targetId: user.id,
+        metadata: { reason: 'step_up_one_time_use' },
+      });
+    } catch {
+      // Best-effort: never lose a persisted rotation to an audit error.
+    }
   }
 
   try {
     // Success refunds this attempt's reservation; failure keeps it
     // counted against the hourly cap.
     if (verified && reserved) {
-      await rateLimit.refundAccountLoginAttempt(budgetKey);
+      await rateLimit.refundAccountLoginAttempt(budgetKey, { authenticated: true });
     }
   } catch {
     // Limiter unavailable: the proof result above still stands.
@@ -214,15 +260,21 @@ export async function verifyExistingTwoFactorStepUp(
     // Audit every failed proof (bounded by the hourly budget above, so
     // this cannot become an unbounded D1-write amplifier; budget-exhausted
     // rejections return earlier and are not logged per attempt).
-    await writeAuditEvent(storage, {
-      actorUserId: user.id,
-      action: 'account.two_factor.step_up.failed',
-      category: 'security',
-      level: 'warn',
-      targetType: 'user',
-      targetId: user.id,
-      metadata: { reason: 'proof_failed' },
-    });
+    // Best-effort for the same reason: an audit failure must turn a
+    // refused proof into a 400, not a generic 500.
+    try {
+      await writeAuditEvent(storage, {
+        actorUserId: user.id,
+        action: 'account.two_factor.step_up.failed',
+        category: 'security',
+        level: 'warn',
+        targetType: 'user',
+        targetId: user.id,
+        metadata: { reason: 'proof_failed' },
+      });
+    } catch {
+      // Best-effort audit; the refusal below still stands.
+    }
   }
   return verified;
 }

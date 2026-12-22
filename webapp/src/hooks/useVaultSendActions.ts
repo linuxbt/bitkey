@@ -1303,7 +1303,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           : undefined;
         const serverSkipped = new Set(importResult.skippedIndexes);
         const importedCiphers = payload.ciphers.filter((_, index) => !serverSkipped.has(index));
-        return summarizeImportResult(importedCiphers, mode === 'original' ? nextPayload.folders.length : 0, attachmentSummary, (payload.skippedCount || 0) + importResult.skippedCount, payload.droppedAttachmentCount || 0, payload.droppedPasskeyCount || 0, payload.droppedHistoryCount || 0, importResult.skippedItems, payload.unsupportedSectionCount || 0, payload.unsupportedSections || []);
+        return summarizeImportResult(importedCiphers, mode === 'original' ? nextPayload.folders.length : 0, attachmentSummary, (payload.skippedCount || 0) + importResult.skippedCount, payload.droppedAttachmentCount || 0, payload.droppedPasskeyCount || 0, payload.droppedHistoryCount || 0, importResult.skippedItems, payload.unsupportedSectionCount || 0, payload.unsupportedSections || [], payload.additionalGroupingCount || 0);
       },
 
       async importEncryptedRaw(
@@ -1343,7 +1343,8 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           payload.droppedHistoryCount || 0,
           importResult.skippedItems,
           payload.unsupportedSectionCount || 0,
-          payload.unsupportedSections || []
+          payload.unsupportedSections || [],
+          payload.additionalGroupingCount || 0
         );
       },
 

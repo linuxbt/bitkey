@@ -50,9 +50,17 @@ export const STORAGE_QUOTA_TRIGGERS = [
 
 
 // Vault row-data quota: total per user across ciphers/folders/sends/domain
-// settings, plus a single-row cap. length(CAST(x AS BLOB)) counts bytes.
-// Updates that shrink a row are always allowed so over-limit legacy vaults
-// can clean up.
+// settings, a single-row cap, and per-table row-count caps (deep360
+// #23/#25). length(CAST(x AS BLOB)) counts bytes. Updates that shrink a
+// row are always allowed so over-limit legacy vaults can clean up.
+//
+// The per-user total lives in the derived user_vault_usage counter,
+// maintained incrementally by AFTER triggers in the same statement, so
+// a bulk import/restore is O(rows) instead of re-summing the whole vault
+// per row (O(N^2); 1000 rows took ~24s). The counter is reconciled from
+// the real tables every time the schema bootstrap runs (once per schema
+// version), which also repairs any drift from a table-swap restore.
+// Derived state, never imported from a backup.
 const B = (col: string) => `length(CAST(COALESCE(${col}, '') AS BLOB))`;
 const vaultRowBytes: Record<string, string> = {
   ciphers: `(${B('NEW.data')}+${B('NEW.name')}+${B('NEW.notes')}+${B('NEW.key')})`,
@@ -66,30 +74,170 @@ const vaultOldRowBytes: Record<string, string> = {
   sends: `(${B('OLD.data')}+${B('OLD.name')}+${B('OLD.notes')}+${B('OLD.key')})`,
   domain_settings: `(${B('OLD.equivalent_domains')}+${B('OLD.custom_equivalent_domains')}+${B('OLD.excluded_global_equivalent_domains')})`,
 };
-function vaultTotalExcluding(table: string, userExpr: string): string {
-  const parts = [
-    `(SELECT COALESCE(SUM(length(CAST(COALESCE(data,'') AS BLOB))+length(CAST(COALESCE(name,'') AS BLOB))+length(CAST(COALESCE(notes,'') AS BLOB))+length(CAST(COALESCE(key,'') AS BLOB))),0) FROM ciphers WHERE user_id=${userExpr}${table==='ciphers'?' AND id<>NEW.id':''})`,
-    `(SELECT COALESCE(SUM(length(CAST(COALESCE(name,'') AS BLOB))),0) FROM folders WHERE user_id=${userExpr}${table==='folders'?' AND id<>NEW.id':''})`,
-    `(SELECT COALESCE(SUM(length(CAST(COALESCE(data,'') AS BLOB))+length(CAST(COALESCE(name,'') AS BLOB))+length(CAST(COALESCE(notes,'') AS BLOB))+length(CAST(COALESCE(key,'') AS BLOB))),0) FROM sends WHERE user_id=${userExpr}${table==='sends'?' AND id<>NEW.id':''})`,
-    `(SELECT COALESCE(SUM(length(CAST(COALESCE(equivalent_domains,'') AS BLOB))+length(CAST(COALESCE(custom_equivalent_domains,'') AS BLOB))+length(CAST(COALESCE(excluded_global_equivalent_domains,'') AS BLOB))),0) FROM domain_settings WHERE user_id=${userExpr}${table==='domain_settings'?' AND user_id<>NEW.user_id':''})`,
-  ];
-  return '(' + parts.join('+') + ')';
+// Counter column + row cap per table. domain_settings is keyed by
+// user_id (one row per user by construction), so it needs no cap.
+const vaultRowCountColumn: Record<string, string> = {
+  ciphers: 'cipher_rows',
+  folders: 'folder_rows',
+  sends: 'send_rows',
+  domain_settings: 'domain_rows',
+};
+const vaultRowCap: Record<string, number> = {
+  ciphers: LIMITS.storage.maxUserCipherRows,
+  folders: LIMITS.storage.maxUserFolderRows,
+  sends: LIMITS.storage.maxUserSendRows,
+  domain_settings: 1,
+};
+const usageBytes = (userExpr: string) =>
+  `COALESCE((SELECT bytes FROM user_vault_usage WHERE user_id = ${userExpr}), 0)`;
+const usageRows = (table: string, userExpr: string) =>
+  `COALESCE((SELECT ${vaultRowCountColumn[table]} FROM user_vault_usage WHERE user_id = ${userExpr}), 0)`;
+
+function vaultBeforeTrigger(table: string, event: 'INSERT' | 'UPDATE'): string {
+  const rowBytes = vaultRowBytes[table];
+  const oldBytes = vaultOldRowBytes[table];
+  if (event === 'INSERT') {
+    // Upserts (INSERT ... ON CONFLICT DO UPDATE) fire this trigger for
+    // an existing row too: exclude that row's current bytes/count so
+    // updating at the cap is not double-charged (the AFTER UPDATE
+    // trigger then applies only the delta).
+    const pk = table === 'domain_settings' ? 'user_id = NEW.user_id' : 'id = NEW.id AND user_id = NEW.user_id';
+    const existingBytes = `COALESCE((SELECT ${vaultRowBytes[table].replaceAll('NEW.', '')} FROM ${table} WHERE ${pk}), 0)`;
+    const existingRow = `(SELECT COUNT(*) FROM ${table} WHERE ${pk})`;
+    return `CREATE TRIGGER quota_vault_${table}_insert BEFORE INSERT ON ${table} BEGIN SELECT CASE WHEN ${rowBytes} > ${LIMITS.storage.maxVaultRowBytes} OR ${usageBytes('NEW.user_id')} - ${existingBytes} + ${rowBytes} > ${LIMITS.storage.maxUserVaultDataBytes} OR ${usageRows(table, 'NEW.user_id')} + 1 - ${existingRow} > ${vaultRowCap[table]} THEN RAISE(ABORT, '${VAULT_DATA_QUOTA_ERROR}') END; END`;
+  }
+  // Same-owner shrink stays free; growth is checked against the counter
+  // with this row's old bytes swapped for its new bytes. An owner move
+  // is checked against the destination's bytes and row cap even when
+  // the row shrinks, so a move cannot smuggle rows past either cap.
+  return `CREATE TRIGGER quota_vault_${table}_update BEFORE UPDATE ON ${table} BEGIN SELECT CASE WHEN (NEW.user_id = OLD.user_id AND ${rowBytes} > ${oldBytes} AND (${rowBytes} > ${LIMITS.storage.maxVaultRowBytes} OR ${usageBytes('NEW.user_id')} - ${oldBytes} + ${rowBytes} > ${LIMITS.storage.maxUserVaultDataBytes})) OR (NEW.user_id <> OLD.user_id AND (${rowBytes} > ${LIMITS.storage.maxVaultRowBytes} OR ${usageBytes('NEW.user_id')} + ${rowBytes} > ${LIMITS.storage.maxUserVaultDataBytes} OR ${usageRows(table, 'NEW.user_id')} + 1 > ${vaultRowCap[table]})) THEN RAISE(ABORT, '${VAULT_DATA_QUOTA_ERROR}') END; END`;
 }
-export const VAULT_DATA_QUOTA_TRIGGERS = Object.keys(vaultRowBytes).flatMap(table =>
-  ['INSERT','UPDATE'].map(event => {
-    const shrinkGuard = event === 'UPDATE' ? ` AND ${vaultRowBytes[table]} > ${vaultOldRowBytes[table]}` : '';
-    return `CREATE TRIGGER IF NOT EXISTS quota_vault_${table}_${event.toLowerCase()} BEFORE ${event} ON ${table} BEGIN SELECT CASE WHEN (${vaultRowBytes[table]} > ${LIMITS.storage.maxVaultRowBytes} OR ${vaultTotalExcluding(table,'NEW.user_id')} + ${vaultRowBytes[table]} > ${LIMITS.storage.maxUserVaultDataBytes})${shrinkGuard} THEN RAISE(ABORT, '${VAULT_DATA_QUOTA_ERROR}') END; END`;
-  }));
+
+function usageUpsert(userExpr: string, bytesDelta: string, table: string, rowDelta: number): string {
+  const col = vaultRowCountColumn[table];
+  // Absent counter (row predates the counter and reconciliation has not
+  // run yet): start from zero, never negative, so a delete cannot mint
+  // quota. Reconciliation at schema bootstrap repairs the totals.
+  return `INSERT INTO user_vault_usage(user_id, bytes, cipher_rows, folder_rows, send_rows, domain_rows) VALUES(${userExpr}, MAX(0, ${bytesDelta}), ${table === 'ciphers' ? Math.max(0, rowDelta) : 0}, ${table === 'folders' ? Math.max(0, rowDelta) : 0}, ${table === 'sends' ? Math.max(0, rowDelta) : 0}, ${table === 'domain_settings' ? Math.max(0, rowDelta) : 0}) ON CONFLICT(user_id) DO UPDATE SET bytes = MAX(0, bytes + (${bytesDelta})), ${col} = MAX(0, ${col} + (${rowDelta}))`;
+}
+
+function vaultAfterTriggers(table: string): string[] {
+  const rowBytes = vaultRowBytes[table];
+  const oldBytes = vaultOldRowBytes[table];
+  return [
+    `CREATE TRIGGER quota_vault_usage_${table}_insert AFTER INSERT ON ${table} BEGIN ${usageUpsert('NEW.user_id', rowBytes, table, 1)}; END`,
+    `CREATE TRIGGER quota_vault_usage_${table}_delete AFTER DELETE ON ${table} BEGIN ${usageUpsert('OLD.user_id', `-(${oldBytes})`, table, -1)}; END`,
+    // Same-owner: adjust bytes by the delta. Owner move: debit the old
+    // owner, credit the new one (bytes and row count).
+    `CREATE TRIGGER quota_vault_usage_${table}_update AFTER UPDATE ON ${table} WHEN NEW.user_id <> OLD.user_id OR ${rowBytes} <> ${oldBytes} BEGIN ` +
+      `UPDATE user_vault_usage SET bytes = MAX(0, bytes - ${oldBytes}), ${vaultRowCountColumn[table]} = MAX(0, ${vaultRowCountColumn[table]} - 1) WHERE user_id = OLD.user_id AND NEW.user_id <> OLD.user_id; ` +
+      `${usageUpsert('NEW.user_id', `CASE WHEN NEW.user_id = OLD.user_id THEN ${rowBytes} - ${oldBytes} ELSE ${rowBytes} END`, table, 0).replace(`${vaultRowCountColumn[table]} + (0)`, `${vaultRowCountColumn[table]} + (CASE WHEN NEW.user_id = OLD.user_id THEN 0 ELSE 1 END)`)}; END`,
+  ];
+}
+
+const vaultTables = Object.keys(vaultRowBytes);
+export const VAULT_DATA_QUOTA_TRIGGERS = [
+  'CREATE TABLE IF NOT EXISTS user_vault_usage (user_id TEXT PRIMARY KEY, bytes INTEGER NOT NULL DEFAULT 0, cipher_rows INTEGER NOT NULL DEFAULT 0, folder_rows INTEGER NOT NULL DEFAULT 0, send_rows INTEGER NOT NULL DEFAULT 0, domain_rows INTEGER NOT NULL DEFAULT 0)',
+  // Folder-clear compatibility predicates match the legacy folderId
+  // inside cipher JSON; expression indexes keep that from scanning
+  // every cipher the user owns on folder delete (deep360 #28).
+  // json_valid guard: a legacy/opaque non-JSON data value must not
+  // make every cipher insert fail inside the index expression.
+  "CREATE INDEX IF NOT EXISTS idx_ciphers_user_folder_json ON ciphers(user_id, (CASE WHEN json_valid(data) THEN json_extract(data, '$.folderId') END))",
+  "CREATE INDEX IF NOT EXISTS idx_ciphers_user_folder_json_snake ON ciphers(user_id, (CASE WHEN json_valid(data) THEN json_extract(data, '$.folder_id') END))",
+  // Replace (not CREATE IF NOT EXISTS) the pre-counter triggers: an
+  // existing install must not keep the O(N^2) full-sum definitions.
+  ...vaultTables.flatMap(table => [
+    `DROP TRIGGER IF EXISTS quota_vault_${table}_insert`,
+    `DROP TRIGGER IF EXISTS quota_vault_${table}_update`,
+    `DROP TRIGGER IF EXISTS quota_vault_usage_${table}_insert`,
+    `DROP TRIGGER IF EXISTS quota_vault_usage_${table}_delete`,
+    `DROP TRIGGER IF EXISTS quota_vault_usage_${table}_update`,
+  ]),
+  ...vaultTables.flatMap(table => [
+    vaultBeforeTrigger(table, 'INSERT'),
+    vaultBeforeTrigger(table, 'UPDATE'),
+    ...vaultAfterTriggers(table),
+  ]),
+  // Reconcile the derived counter from the real tables. Runs once per
+  // schema bootstrap (version-gated in storage.ts), never per request.
+  'DELETE FROM user_vault_usage',
+  'INSERT INTO user_vault_usage(user_id, bytes, cipher_rows, folder_rows, send_rows, domain_rows) ' +
+    'SELECT user_id, SUM(bytes), SUM(cipher_rows), SUM(folder_rows), SUM(send_rows), SUM(domain_rows) FROM (' +
+    `SELECT user_id, SUM(${B('data')}+${B('name')}+${B('notes')}+${B('key')}) AS bytes, COUNT(*) AS cipher_rows, 0 AS folder_rows, 0 AS send_rows, 0 AS domain_rows FROM ciphers GROUP BY user_id UNION ALL ` +
+    `SELECT user_id, SUM(${B('name')}), 0, COUNT(*), 0, 0 FROM folders GROUP BY user_id UNION ALL ` +
+    `SELECT user_id, SUM(${B('data')}+${B('name')}+${B('notes')}+${B('key')}), 0, 0, COUNT(*), 0 FROM sends GROUP BY user_id UNION ALL ` +
+    `SELECT user_id, SUM(${B('equivalent_domains')}+${B('custom_equivalent_domains')}+${B('excluded_global_equivalent_domains')}), 0, 0, 0, COUNT(*) FROM domain_settings GROUP BY user_id` +
+    ') GROUP BY user_id',
+];
+
+// Byte count of one vault row exactly as the quota triggers measure it:
+// UTF-8 bytes of each stored column, NULL counting as empty.
+export function vaultDataRowBytes(parts: Array<string | null | undefined>): number {
+  const encoder = new TextEncoder();
+  return parts.reduce((total, part) => total + encoder.encode(part ?? '').byteLength, 0);
+}
+
+// Current per-user vault-data total across every table the triggers
+// cover, using the same byte formula, for pre-write quota checks.
+export async function getUserVaultDataBytes(db: D1Database, userId: string): Promise<number> {
+  // O(1) counter read; fall back to the full sum only when no counter
+  // row exists (vault predates the counter and the schema bootstrap
+  // has not reconciled yet), so the pre-write check never under-reads.
+  try {
+    const counter = await db.prepare('SELECT bytes FROM user_vault_usage WHERE user_id = ?')
+      .bind(userId).first<{ bytes: number }>();
+    if (counter) return Number(counter.bytes ?? 0);
+  } catch {
+    // Counter table not created yet; use the sum below.
+  }
+  const row = await db.prepare(
+    'SELECT ' +
+    "(SELECT COALESCE(SUM(length(CAST(COALESCE(data,'') AS BLOB))+length(CAST(COALESCE(name,'') AS BLOB))+length(CAST(COALESCE(notes,'') AS BLOB))+length(CAST(COALESCE(key,'') AS BLOB))),0) FROM ciphers WHERE user_id=?) + " +
+    "(SELECT COALESCE(SUM(length(CAST(COALESCE(name,'') AS BLOB))),0) FROM folders WHERE user_id=?) + " +
+    "(SELECT COALESCE(SUM(length(CAST(COALESCE(data,'') AS BLOB))+length(CAST(COALESCE(name,'') AS BLOB))+length(CAST(COALESCE(notes,'') AS BLOB))+length(CAST(COALESCE(key,'') AS BLOB))),0) FROM sends WHERE user_id=?) + " +
+    "(SELECT COALESCE(SUM(length(CAST(COALESCE(equivalent_domains,'') AS BLOB))+length(CAST(COALESCE(custom_equivalent_domains,'') AS BLOB))+length(CAST(COALESCE(excluded_global_equivalent_domains,'') AS BLOB))),0) FROM domain_settings WHERE user_id=?) AS total"
+  ).bind(userId, userId, userId, userId).first<{ total: number }>();
+  return Number(row?.total ?? 0);
+}
+
+// True when adding rows of the given byte sizes would trip a vault-data
+// quota trigger: any single row over the row cap, or the user total over
+// the per-user cap.
+export function exceedsVaultDataQuota(existingBytes: number, newRowBytes: number[]): boolean {
+  let total = existingBytes;
+  for (const rowBytes of newRowBytes) {
+    if (rowBytes > LIMITS.storage.maxVaultRowBytes) return true;
+    total += rowBytes;
+    if (total > LIMITS.storage.maxUserVaultDataBytes) return true;
+  }
+  return false;
+}
+
+// True when adding the given numbers of new rows would trip a
+// per-table row-count cap (deep360 #25), for pre-write checks.
+export function exceedsVaultRowQuota(
+  existing: { ciphers?: number; folders?: number; sends?: number },
+  added: { ciphers?: number; folders?: number; sends?: number }
+): boolean {
+  return (existing.ciphers ?? 0) + (added.ciphers ?? 0) > LIMITS.storage.maxUserCipherRows
+    || (existing.folders ?? 0) + (added.folders ?? 0) > LIMITS.storage.maxUserFolderRows
+    || (existing.sends ?? 0) + (added.sends ?? 0) > LIMITS.storage.maxUserSendRows;
+}
 
 export function validateBackupFileQuota(db: { users?: unknown[]; ciphers: Record<string, any>[]; attachments: Record<string, any>[] }): void {
   if ((db.users?.length ?? 0) > LIMITS.storage.maxInstanceUsers) throw new Error(INSTANCE_ACCOUNT_QUOTA_ERROR);
   if (db.attachments.length > LIMITS.storage.maxInstanceFileObjects) throw new Error(INSTANCE_FILE_QUOTA_ERROR);
   let bytes = 0;
   const vaultTotals = new Map<string, number>();
+  const vaultRowTotals = new Map<string, number>();
   for (const cipher of db.ciphers) {
     const rowBytes = ['data','name','notes','key'].reduce((n,k)=>n+new TextEncoder().encode(String(cipher[k] ?? '')).length,0);
     if (rowBytes > LIMITS.storage.maxVaultRowBytes) throw new Error(VAULT_DATA_QUOTA_ERROR);
     const owner = String(cipher.user_id ?? '');
+    const ownerRows = (vaultRowTotals.get(owner) || 0) + 1;
+    if (ownerRows > LIMITS.storage.maxUserCipherRows) throw new Error(VAULT_DATA_QUOTA_ERROR);
+    vaultRowTotals.set(owner, ownerRows);
     const total = (vaultTotals.get(owner) || 0) + rowBytes;
     if (total > LIMITS.storage.maxUserVaultDataBytes) throw new Error(VAULT_DATA_QUOTA_ERROR);
     vaultTotals.set(owner, total);

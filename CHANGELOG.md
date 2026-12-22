@@ -30,6 +30,14 @@ All notable changes to Bitkey are recorded here. Version history before
   (official clients are refused past the limit; use the Web Vault).
 - Missing i18n keys fall back to English instead of rendering blank or
   the raw key.
+- Deep360 audit follow-up: external-attachment archives restore via
+  destination-selected import or CLI blob merge; signer pins are
+  MAC-authenticated (legacy pins re-pin); per-user vault row caps with
+  a derived usage counter; offline-unlock expiry bound in the
+  encrypted profile and an integrity-chained offline snapshot;
+  `HIDE_WEB_VAULT` retires installed service workers; reprompt items
+  excluded from password-health/duplicate oracles; relaxing auto-lock
+  requires master-password proof. See the guides' section 12.
 
 ### CI and supply chain
 
@@ -71,6 +79,20 @@ All notable changes to Bitkey are recorded here. Version history before
 - `deploy:local`/`dev:local` check `wrangler.my.toml` for structural
   drift against the template (R2 binding, `workers_dev`, …) and abort
   on drift or a missing file; mirror structural changes in both.
+- Deep360 (config/CI/auth residue): scheduled cron work is a no-op
+  until Secrets are set and first-administrator setup completes
+  (the trigger itself is live from the first deploy); the config-drift
+  check compares `workers_dev`/`preview_urls`, enforces pinned
+  `database_id`/KV `id` in `wrangler.my.toml`, and allows the dual
+  KV+R2 migration binding with a warning; lockfile peer dependencies
+  are bound to their declared ranges (peer-only packages cannot enter
+  at an arbitrary version); backup-restore rehearsals belong in an
+  isolated instance, not restored back into production over freshly
+  created trust anchors; signed account key pairs rotate atomically
+  with fresh account signatures and stale trusted-device/passkey-PRF
+  wrappings of the old key are cleared; bad second factors and
+  recovery-code factor stripping are audit-logged without secret
+  material.
 
 ### Deployment
 

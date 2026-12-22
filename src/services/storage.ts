@@ -75,6 +75,7 @@ import {
   deleteAllAttachmentsByCipher as deleteStoredAttachmentsByCipher,
   deleteAttachment as deleteStoredAttachment,
   deleteAttachmentForUser as deleteStoredAttachmentForUser,
+  deletePendingAttachmentForUser as deleteStoredPendingAttachmentForUser,
   getAttachment as findStoredAttachment,
   getAttachmentForUser as findStoredAttachmentForUser,
   getAttachmentsByCipher as listStoredAttachmentsByCipher,
@@ -95,7 +96,10 @@ import {
   getSendForUser as findStoredSendForUser,
   getSendsByIds as listStoredSendsByIds,
   getSendsPage as listStoredSendsPage,
+  claimSendFileUpload,
+  completeClaimedSendFileUpload,
   incrementSendAccessCount as incrementStoredSendAccessCount,
+  retrySendFileUpload,
   saveSend as saveStoredSend,
 } from './storage-send-repo';
 import {
@@ -166,8 +170,8 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // Bump this whenever src/services/storage-schema.ts or migrations/0001_init.sql
 // changes. Existing D1 installs only rerun ensureStorageSchema() when this value
 // differs from config.schema.version.
-const STORAGE_SCHEMA_VERSION = '2026-12-21-backup-and-challenge-columns';
-const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'used_refresh_tokens', 'instance_file_usage'] as const;
+const STORAGE_SCHEMA_VERSION = '2026-12-22-deep360-vault-usage-counter';
+const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'used_refresh_tokens', 'instance_file_usage', 'user_vault_usage'] as const;
 
 // D1-backed storage.
 // Contract:
@@ -681,6 +685,10 @@ export class StorageService {
     await deleteStoredAttachmentForUser(this.db, id, userId);
   }
 
+  async deletePendingAttachmentForUser(id: string, userId: string): Promise<boolean> {
+    return deleteStoredPendingAttachmentForUser(this.db, id, userId);
+  }
+
   async bulkDeleteAttachmentsByIds(ids: string[]): Promise<void> {
     await deleteStoredAttachmentsByIds(this.db, this.sqlChunkSize.bind(this), ids);
   }
@@ -777,6 +785,18 @@ export class StorageService {
     return saveStoredSend(this.db, this.safeBind.bind(this), send, options);
   }
 
+  async claimSendFileUpload(sendId: string, userId: string, fileId: string): Promise<boolean> {
+    return claimSendFileUpload(this.db, sendId, userId, fileId);
+  }
+
+  async retrySendFileUpload(sendId: string, userId: string, fileId: string): Promise<void> {
+    await retrySendFileUpload(this.db, sendId, userId, fileId);
+  }
+
+  async completeClaimedSendFileUpload(sendId: string, userId: string, fileId: string): Promise<boolean> {
+    return completeClaimedSendFileUpload(this.db, sendId, userId, fileId);
+  }
+
   /**
    * Atomically increment access_count and update updated_at.
    * Returns true if the row was updated (send still available),
@@ -861,12 +881,12 @@ export class StorageService {
       encryptedPublicKey?: string | null;
       encryptedPrivateKey?: string | null;
     }
-  ): Promise<void> {
-    await saveStoredDevice(this.db, this.getDevice.bind(this), userId, deviceIdentifier, name, type, sessionStamp, keys);
+  ): Promise<boolean> {
+    return saveStoredDevice(this.db, this.getDevice.bind(this), userId, deviceIdentifier, name, type, sessionStamp, keys);
   }
 
-  async getDevicesByUserId(userId: string): Promise<Device[]> {
-    return listStoredDevicesByUserId(this.db, userId);
+  async getDevicesByUserId(userId: string, limit?: number, offset?: number): Promise<Device[]> {
+    return listStoredDevicesByUserId(this.db, userId, limit, offset);
   }
 
   async getDevice(userId: string, deviceIdentifier: string): Promise<Device | null> {
@@ -939,8 +959,8 @@ export class StorageService {
     return pruneStoredExpiredAuthRequests(this.db);
   }
 
-  async getTrustedDeviceTokenSummariesByUserId(userId: string): Promise<TrustedDeviceTokenSummary[]> {
-    return listStoredTrustedTokenSummaries(this.db, userId);
+  async getTrustedDeviceTokenSummariesByUserId(userId: string, limit?: number): Promise<TrustedDeviceTokenSummary[]> {
+    return listStoredTrustedTokenSummaries(this.db, userId, limit);
   }
 
   async deleteTrustedTwoFactorTokensByDevice(userId: string, deviceIdentifier: string, expectedSecurityStamp?: string): Promise<number> {
@@ -963,10 +983,10 @@ export class StorageService {
     deviceIdentifier: string,
     expiresAtMs?: number,
     webSession = false
-  ): Promise<void> {
+  ): Promise<boolean> {
     const expiresAt = expiresAtMs ?? (Date.now() + TWO_FACTOR_REMEMBER_TTL_MS);
     const key = await this.trustedTwoFactorTokenKey(token, webSession);
-    await saveStoredTrustedDeviceToken(this.db, key, userId, deviceIdentifier, expiresAt);
+    return saveStoredTrustedDeviceToken(this.db, key, userId, deviceIdentifier, expiresAt);
   }
 
   async getTrustedTwoFactorDeviceTokenUserId(token: string, deviceIdentifier: string, webSession = false): Promise<string | null> {

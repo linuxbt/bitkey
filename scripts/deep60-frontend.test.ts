@@ -176,10 +176,10 @@ test('export path wires readiness, strict refresh and generation gate before dow
   assert.match(exportBody, /assertStillUnlocked\(\);\s+downloadBytesAsFile\(result\.bytes/);
   // Strict refresh never falls back to the stale cache.
   const sync = read('webapp/src/lib/api/vault-sync.ts');
-  assert.match(sync, /options\?: \{ strict\?: boolean \}/);
+  assert.match(sync, /options\?: \{ strict\?: boolean; integritySecret\?: string \| null \}/);
   assert.match(sync, /if \(strict\) throw error;/);
   const app = read('webapp/src/App.tsx');
-  assert.match(app, /loadVaultCoreSyncSnapshot\(authedFetch, vaultCacheKey, \{ strict: true \}\)/);
+  assert.match(app, /loadVaultCoreSyncSnapshot\(authedFetch, vaultCacheKey, \{ strict: true, integritySecret: session\?\.symMacKey \}\)/);
 });
 
 test('lock/logout bump generation and notification upserts drop post-lock results', () => {

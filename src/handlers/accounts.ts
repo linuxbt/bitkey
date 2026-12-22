@@ -702,6 +702,48 @@ export async function handleGetKeys(request: Request, env: Env, userId: string):
   return jsonResponse(keysResponse(user));
 }
 
+/**
+ * Invalidate every server-side wrapping of the pre-rotation key
+ * material after a user-key / account-key-pair rotation:
+ *  - trusted-device copies (devices.encrypted_user_key/public/private)
+ *    wrap the old user key for device-trust unlock;
+ *  - account-passkey PRF copies (encrypted user/private/direct and the
+ *    ML-KEM blob) wrap the old user key for passkey unlock.
+ * Leaving either behind means the "rotated" account still unlocks
+ * with the old material through a side door — the rotation would be
+ * cosmetic. The passkey credential itself stays (it still proves
+ * possession for login/2FA); only its key wrappings are cleared, so
+ * PRF unlock must be re-enrolled against the new key. Returns counts
+ * for the audit event. The rotation itself has already committed when
+ * this runs, so a clearing failure must not turn a completed rotation
+ * into a 500 the client retries blindly; instead it is logged and
+ * flagged in the audit event (`stale_wrapping_clear_failed`) so the
+ * residue is visible and can be revoked manually.
+ */
+async function clearStaleKeyWrappings(
+  storage: StorageService,
+  userId: string
+): Promise<{ devicesCleared: number; passkeysCleared: number }> {
+  const devices = await storage.getDevicesByUserId(userId, LIMITS.pagination.maxPageSize + 1);
+  const trustedIds = devices
+    .filter((d) => d.encryptedUserKey || d.encryptedPublicKey || d.encryptedPrivateKey)
+    .map((d) => d.deviceIdentifier);
+  const devicesCleared = trustedIds.length ? await storage.clearDeviceKeys(userId, trustedIds) : 0;
+  let passkeysCleared = 0;
+  for (const credential of await storage.getAccountPasskeyCredentialsByUserId(userId, 'login')) {
+    if (!credential.encryptedUserKey && !credential.encryptedPublicKey && !credential.encryptedPrivateKey &&
+        !credential.encryptedDirectUserKey && !credential.mlkemEncryptedUserKey &&
+        !credential.mlkemEncryptedPrivateKey && !credential.mlkemPublicKey) {
+      continue;
+    }
+    const cleared = await storage.updateAccountPasskeyEncryption(
+      userId, credential.credentialId, null, null, null, null, null, null, null
+    );
+    if (cleared) passkeysCleared += 1;
+  }
+  return { devicesCleared, passkeysCleared };
+}
+
 // POST /api/accounts/keys
 export async function handleSetKeys(request: Request, env: Env, userId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
@@ -770,20 +812,47 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
     ), stepUpResult, user);
   }
 
-  // Bind the one-time completion to the original, already authenticated key pair.
+  // Account signatures bind the account key pair (signedPublicKey) and
+  // the signing key wrapped under the user key. Two shapes are valid:
+  //  (a) one-time completion: signatures for the *existing* pair, no
+  //      key material changes (the original enrollment path);
+  //  (b) atomic rotation: a brand-new pair (and optionally a new
+  //      wrapped user key) together with fresh signatures over that
+  //      new pair, replacing any existing signatures in the same
+  //      write. Without (b) a signed account could never rotate its
+  //      key pair at all — the binding that protects the pair also
+  //      froze it forever, including after a suspected compromise.
+  // What stays refused is the mix: changing the pair (or the wrapped
+  // user key the signing key is wrapped under) while keeping the old
+  // signatures, which would leave signatures vouching for material
+  // they never signed.
+  const pairChanged =
+    (body.publicKey !== undefined && body.publicKey !== user.publicKey) ||
+    (body.encryptedPrivateKey !== undefined && body.encryptedPrivateKey !== user.privateKey);
+  const wrappedKeyChanged = body.key !== undefined && body.key !== user.key;
   let nextAccountSignatures = user.accountSignatures;
   if (body.signatures !== undefined) {
     const signatures = readAccountSignatures(body.signatures);
-    if (!signatures || body.key !== undefined || !user.privateKey?.startsWith('7.') || !user.publicKey ||
-        body.encryptedPrivateKey !== user.privateKey || body.publicKey !== user.publicKey) {
+    const completingExistingPair =
+      !pairChanged && !wrappedKeyChanged &&
+      !!user.privateKey?.startsWith('7.') && !!user.publicKey &&
+      body.encryptedPrivateKey === user.privateKey && body.publicKey === user.publicKey;
+    const rotatingWithFreshSignatures =
+      pairChanged &&
+      !!body.encryptedPrivateKey?.startsWith('7.') && !!body.publicKey &&
+      signatures !== null &&
+      JSON.stringify(signatures) !== JSON.stringify(user.accountSignatures ?? null);
+    if (!signatures || (!completingExistingPair && !rotatingWithFreshSignatures)) {
       return attachRotatedIfCurrent(errorResponse('Invalid account signature enrollment', 400), stepUpResult, user);
     }
-    if (user.accountSignatures) return attachRotatedIfCurrent(errorResponse('Account signatures already exist', 409), stepUpResult, user);
+    if (completingExistingPair && user.accountSignatures) {
+      return attachRotatedIfCurrent(errorResponse('Account signatures already exist', 409), stepUpResult, user);
+    }
     nextAccountSignatures = signatures;
-  }
-  if (user.accountSignatures && ((body.publicKey && body.publicKey !== user.publicKey) ||
-      (body.encryptedPrivateKey && body.encryptedPrivateKey !== user.privateKey))) {
-    return attachRotatedIfCurrent(errorResponse('Cannot replace a signed key pair independently', 400), stepUpResult, user);
+  } else if (user.accountSignatures && (pairChanged || wrappedKeyChanged)) {
+    return attachRotatedIfCurrent(errorResponse(
+      'Cannot replace a signed key pair or wrapped user key without fresh account signatures', 400
+    ), stepUpResult, user);
   }
 
   const nextKey = body.key ?? user.key;
@@ -810,9 +879,19 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
   user.updatedAt = new Date().toISOString();
 
   await storage.saveUser(user);
+  let staleWrappings = { devicesCleared: 0, passkeysCleared: 0 };
+  let staleWrappingClearFailed = false;
   if (keyMaterialChanged) {
     await storage.deleteRefreshTokensByUserId(user.id);
     await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
+    // Old wrappings of the previous user key (trusted devices, passkey
+    // PRF) must not survive the rotation; see clearStaleKeyWrappings.
+    try {
+      staleWrappings = await clearStaleKeyWrappings(storage, user.id);
+    } catch (error) {
+      staleWrappingClearFailed = true;
+      console.error('Failed to clear stale key wrappings after rotation:', error);
+    }
     notifyUserLogout(env, user.id);
   }
   // Wrapped-key material rides the sync payload; any key change must
@@ -834,6 +913,8 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
       updatedPrivateKey: !!body.encryptedPrivateKey,
       updatedPublicKey: !!body.publicKey,
       sessionsRevoked: keyMaterialChanged,
+      count: staleWrappings.devicesCleared + staleWrappings.passkeysCleared,
+      ...(staleWrappingClearFailed ? { reason: 'stale_wrapping_clear_failed' } : {}),
       ...auditRequestMetadata(request),
     },
   });
@@ -953,9 +1034,30 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
 
   const nextPrivateKey = body.newEncryptedPrivateKey || body.encryptedPrivateKey;
   const nextPublicKey = body.newPublicKey || body.publicKey;
-  if (user.accountSignatures && ((nextPublicKey && nextPublicKey !== user.publicKey) ||
-      (nextPrivateKey && nextPrivateKey !== user.privateKey))) {
-    return attachRotatedIfCurrent(errorResponse('Cannot replace a signed key pair independently', 400), stepUpResult, user);
+  // Same rule as POST /api/accounts/keys: a signed account may rotate
+  // its pair only together with fresh signatures over the new pair;
+  // swapping the pair (or re-wrapping under a new user key) while
+  // keeping the old signatures is refused. A plain password change
+  // re-wraps the *same* user key, so signatures stay valid and no
+  // fresh set is needed.
+  const passwordSignatures = (body as Record<string, unknown>).signatures !== undefined
+    ? readAccountSignatures((body as Record<string, unknown>).signatures)
+    : undefined;
+  const pairChanged =
+    (!!nextPublicKey && nextPublicKey !== user.publicKey) ||
+    (!!nextPrivateKey && nextPrivateKey !== user.privateKey);
+  if (passwordSignatures === null) {
+    return attachRotatedIfCurrent(errorResponse('Invalid account signatures', 400), stepUpResult, user);
+  }
+  if (user.accountSignatures && pairChanged && !passwordSignatures) {
+    return attachRotatedIfCurrent(errorResponse(
+      'Cannot replace a signed key pair without fresh account signatures', 400
+    ), stepUpResult, user);
+  }
+  if (passwordSignatures && !pairChanged) {
+    return attachRotatedIfCurrent(errorResponse(
+      'Account signatures must accompany a key pair rotation on this endpoint', 400
+    ), stepUpResult, user);
   }
   if (!looksLikeWrappedUserKey(nextKey)) {
     return attachRotatedIfCurrent(errorResponse('new key is not a valid encrypted string', 400), stepUpResult, user);
@@ -982,6 +1084,7 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
   user.key = nextKey;
   if (nextPrivateKey) user.privateKey = nextPrivateKey;
   if (nextPublicKey) user.publicKey = nextPublicKey;
+  if (passwordSignatures) user.accountSignatures = passwordSignatures;
   if (shouldUpdateHint) {
     user.masterPasswordHint = nextMasterPasswordHint ?? null;
   }
@@ -991,6 +1094,15 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
   await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(user.id);
   await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
+  if (pairChanged) {
+    // Pair rotation through the password endpoint invalidates the
+    // same stale wrappings as POST /api/accounts/keys.
+    try {
+      await clearStaleKeyWrappings(storage, user.id);
+    } catch (error) {
+      console.error('Failed to clear stale key wrappings after password-endpoint rotation:', error);
+    }
+  }
   notifyUserLogout(env, user.id);
   await writeAuditEvent(storage, {
     actorUserId: user.id,

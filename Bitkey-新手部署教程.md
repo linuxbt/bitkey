@@ -152,6 +152,8 @@ npm run deploy
 
 ## 5. 配置运行时密钥并完成首次登录
 
+**顺序很重要——cron 触发器在首次部署时就已生效。** 模板的 `*/5 * * * *` 定时任务在 Worker 存在的那一刻就开始运行，此时你可能还没设置 Secret、没核对绑定、没注册管理员。因此定时工作（定时备份、回收站/过期 Send 清理、维护上限清扫、孤儿 blob 清理）在 Worker 内有闸门：任一服务器密钥为 dummy/占位值、`JWT_SECRET` 未设置或太弱、数据库未初始化、或首管理员注册未完成时，每一轮 cron 都是 no-op；设置完成后的第一轮会把积压清掉。但闸门分不清「你自己的数据库」和「用默认资源名误连的、已注册过的别人的/生产数据库」，所以注册前仍须按 5.2 核对绑定，并尽快走完 5.1–5.4，不要让半配置实例长期绑着生产命名的资源。
+
 ### 5.1 添加运行时 Secret
 
 1. 打开 Cloudflare → Workers & Pages → bitkey。
@@ -264,7 +266,7 @@ try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') 
 
 后面三项由部署配置处理，不需要自己建立同名 KV 或存储桶。项目首次处理请求会自动初始化数据库结构，不需要手动上传 SQL。
 
-**现在就固定资源 ID**（第 9 节）：首次正式使用前把 D1/KV 的 ID 写进 Wrangler 文件，改名或第二实例才不会静默连上生产库。
+**现在就固定资源 ID**（第 9 节）：首次正式使用前把 D1/KV 的 ID 写进本地、被 gitignore 的 `wrangler.my.toml`，改名或第二实例才不会静默连上生产库。这不只是建议、是强制的：`npm run deploy:local` / `dev:local` 会拒绝 `database_id` 或 KV `id` 缺失、或仍是占位符的 `wrangler.my.toml`。
 
 已有资源的情况下，确认绑定指向原来的资源。**不要为了消除错误而删除数据库或创建空数据库替换原数据库。**
 
@@ -285,7 +287,7 @@ preview_urls = false
 2. 找到文件开头、`[build]` 之前的 `workers_dev = false`，改成 `workers_dev = true`。保留 `preview_urls = false`。这两项是 Wrangler 配置，无需添加 Worker 环境变量。
 3. 提交到生产分支，等待自动部署完成。本地部署时运行 `npm run deploy`。在 **Settings → Domains & Routes** 确认 `workers.dev` 已启用，打开列出的 HTTPS 地址。后续使用自定义域名时，确认新地址可用后把 `workers_dev` 改回 `false` 并重新部署。
 
-改 `workers_dev`（及 R2 绑定等结构项）时，本地 `wrangler.my.toml`（第 9 节）必须同步改同一项；`npm run deploy:local` / `dev:local` 有配置漂移检测，`wrangler.my.toml` 缺失或与模板结构不一致会报错中止。
+改 `workers_dev` / `preview_urls`（及 R2 绑定等结构项）时，本地 `wrangler.my.toml`（第 9 节）必须同步改同一项；`npm run deploy:local` / `dev:local` 有配置漂移检测，会一并比较 `workers_dev` 与 `preview_urls`，`wrangler.my.toml` 缺失、与模板结构不一致、或没固定资源 ID 都会报错中止。
 
 支持版本预览地址（Version URLs）的 Worker 可设置 `preview_urls = true` 并重新部署。当前 Bitkey 实现了 Durable Objects，Cloudflare 不为这类 Worker 生成版本地址。此项与 **Settings → Builds** 中的预览构建开关相互独立。
 
@@ -341,6 +343,8 @@ preview_urls = false
 两种方法生成的恢复文件格式完全兼容（均为 `bitkey-recovery-private` 格式、Argon2id `argon2id-v1-64m-t3-p4` 参数），可相互验证。此前的 `p1` 参数文件需要重新生成恢复密钥。
 
 在注册公钥之前，实例导出会失败并提示 `No active backup public key`。
+
+**恢复演练要在隔离实例做，顺序是：** 注册恢复密钥 → 跑一次备份 → 导出签名公钥、离线保存并 pin → 在**隔离实例**（独立 Worker、独立 D1、独立 KV/R2、独立运行时 Secret，绝不共用生产绑定；第二实例隔离见 9.2）演练解密还原。不要把演练归档恢复回刚建好信任锚的生产实例：恢复会清掉备份信任锚（已注册恢复公钥、pinned 签名公钥、实例 signer、备份目的地凭据），包括几分钟前刚建的那些，之后导出 fail-closed，必须重做。若不得不在生产恢复（真恢复，或已经演练过了），恢复后须重新注册恢复公钥、重新 pin 签名公钥、重填目的地凭据，再跑一次新备份并核对无误，才可继续依赖该实例。
 
 #### 从远程备份还原（本地解密）
 
@@ -625,7 +629,7 @@ binding = "ATTACHMENTS_KV"
 id = "替换为你现有KV命名空间的真实ID"
 ~~~
 
-3. 用 `npm run deploy:local` 部署（先对 `wrangler.my.toml` 跑 `ensure-kv`，再以 `-c wrangler.my.toml` 部署）；本地开发用同一文件的 `npm run dev:local`。把 `wrangler.my.toml` 与其他恢复材料一起离线备份——它故意不进 git。`npm run deploy:local` / `dev:local` 部署前先跑配置漂移检测：`wrangler.my.toml` 缺失直接报错，改 R2 绑定、`workers_dev` 等结构项只改模板没同步 `wrangler.my.toml`（或反之）也会报错中止——按报错把两边对齐，不要绕过检测。
+3. 用 `npm run deploy:local` 部署（先对 `wrangler.my.toml` 跑 `ensure-kv`，再以 `-c wrangler.my.toml` 部署）；本地开发用同一文件的 `npm run dev:local`。把 `wrangler.my.toml` 与其他恢复材料一起离线备份——它故意不进 git。`npm run deploy:local` / `dev:local` 部署前先跑配置漂移检测：`wrangler.my.toml` 缺失直接报错，其中 `database_id` / KV `id` 缺失或仍是占位符也直接报错（本地部署强制固定 ID），改 R2 绑定、`workers_dev`、`preview_urls` 等结构项只改模板没同步 `wrangler.my.toml`（或反之）也会报错中止——按报错把两边对齐，不要绕过检测。唯一刻意的例外是 KV→R2 迁移期：双绑是允许的，漂移检测只打印迁移警告、不中止，这样 7.5 的「加 R2、保留 KV」顺序用 `deploy:local` 也走得通。
 
 这是修改原来的对应块，不是再追加一套重复绑定；发布前检查 ID 对应的确实是当前在用的数据。已有 KV ID 时项目脚本直接使用它，不再按名称选择；没有固定 ID 时，脚本每次按名称复用或新建命名空间都会打印警告——看到警告先核对，别默认这次部署连的是对的数据。若 `ensure-kv` 把解析出的 ID 写进了受跟踪的 `wrangler.kv.toml`（普通 `npm run deploy` 路径），把 ID 移到 `wrangler.my.toml` 并还原模板，不要提交它。
 
@@ -736,6 +740,13 @@ id = "替换为你现有KV命名空间的真实ID"
 - 备份/恢复补充：恢复进行期间，长写操作的写点若落在恢复窗口内会返回 `503`，等恢复完成后重试，不要当数据丢失。远程备份归档预计解压超过 64 MiB（以附件为主）时，附件字节改存备份目的地的外部 blob，归档本身不自包含：只拷走归档文件恢复不了附件，必须从同一目的地恢复；V4 恢复 CLI 解密归档不会合并外部 blob。本地导出超过上限直接报错——改用远程备份（走外部 blob）或导出不含附件的版本。会话、审计、trusted 等表有硬上限，cron 维护清扫自动裁剪；没有元数据行的孤儿附件 blob 由 cron 自动删除（双绑时只扫 R2，见上）。
 - 导入补充：大导入分片按字节切，不只按条数，单片不会过大。NodeWarden JSON 导入上限 256 MiB，超大改用 ZIP 导入。文件内重复条目被跳过时，其附件挂到保留的那份副本上，不再随重复条目一起丢。超长文件夹名在导入前预检警告，先改名再导入可避免中途失败。约 8 KB 的笔记不再误报超限。
 - 认证与界面补充：删除 YubiKey 只停用 YubiKey 本身，TOTP、Passkey 等其他二步因子不受影响，不会被连带关掉。批量移动/归档/软删除一小时内受影响条目超过 20 个须 step-up；文本 Send 覆写内容、延后删除日期一小时超过 20 次须 step-up。官方客户端超限会被拒，改用 Web Vault 完成（界面会索取证明）；登录、同步、自动填充不受影响。界面语言缺某个翻译键时回退英文显示，不会空白或显示键名。
+
+- Deep360（配置/CI/认证残余）：cron 触发器首次部署即生效，但定时备份、回收站/过期 Send 清理、维护上限清扫与孤儿 blob 清理在「无 dummy 密钥、`JWT_SECRET` 已设置且足够强、首管理员注册完成」之前都是 no-op——注册前仍须核对绑定，因为闸门分不清你的数据库与用默认名误连的已注册数据库。配置漂移检测现在会比较 `workers_dev`/`preview_urls`、强制 `wrangler.my.toml` 固定 `database_id`/KV `id`（缺失或占位符会中止 `deploy:local`/`dev:local`），并允许 KV+R2 双绑迁移状态（只警告不中止；两个都不绑仍报错；本地删掉模板仍有的绑定算漂移）。Lockfile 校验把 peer 依赖绑定到其声明范围：只经 peer 边可达的包不能再以任意版本入图，非 optional 的 peer 缺失报错，optional peer 只要存在也必须满足范围。备份恢复演练在隔离实例做（独立 Worker/D1/存储/Secret）；把演练归档恢复回生产会清掉刚建的信任锚，之后须重新注册恢复公钥、重新 pin 签名公钥、重填目的地凭据并核对一次新备份。已签名的账户密钥对可与针对新密钥对的新 account signatures（新签名）成套原子轮换（只换密钥对或包裹 user key、保留旧签名会被拒绝）；任何密钥轮换还会清掉受信设备与账户 Passkey PRF 副本里旧 user key 的包裹，轮换后须重新信任设备、重新启用 Passkey 直接解锁——Passkey 凭据本身登录/二步验证仍有效。主密码正确后二步验证失败（TOTP/YubiKey/Passkey/恢复码/remember token）现在会写审计日志（采样、只记 provider 与原因、永不记提交的 token），用恢复码剥掉全部因子也会写一条 security 级审计事件。
+
+- Deep360（备份/恢复）：外部附件归档（附件字节以 blob 形式存在目的地）现在有两条完整恢复路径——用恢复 CLI 解密后，在备份中心导入解密归档时选好存放 blob 的目的地（服务器拉取并校验哈希；远程检查会在恢复前展示这条指引），或用 CLI 合并下载的 `attachments/` blob（`--external-blobs-dir`）再导入合并后的归档。不选目的地直接导入未合并归档会被拒绝并给出指引，不再静默恢复成无附件。签名 pin 现在带 MAC 认证：旧 pin 或被注入的 pin 不受信任，须重新 pin（先带外核对签名公钥）。远程附件索引若未通过认证（旧版未签名、被篡改、未知签名者、目的地不符或被回滚），会按当前状态重建、重新上传 blob，并且本轮跳过保留期 prune——旧归档此后不会被自动 prune，须在目的地手动删除。定时备份每次 cron 调用只跑一遍（积压靠后续 tick 消化，不在单次调用里循环）。同步跳过现在会对目的地已有 blob 逐个 stat 验证，附件多的备份远程 stat 请求约翻倍——运行更慢、WebDAV/S3 请求更多，换取永不跳过缺失或被替换的 blob。
+- Deep360（导入）：UTF-16 CSV（有无 BOM 均可）可正确解码，无效文本会明确报错而不是导入乱码。URI 去重在 scheme/host 之后大小写敏感，且永不截断长 URI。条目只能住一个文件夹之外的额外标签/文件夹/集合全部保留为自定义字段，并在导入汇总中计数。登录设置（加载时自动填充、HTTP 认证标记、密码修订日期）经明文 JSON/CSV 导出再导入可往返保留。默认去重保留放在不同文件夹的相同内容。只能靠 id 模糊匹配的 ZIP 附件会让导入失败，而不是猜一个条目挂上去。Proton Pass 的 `extraFields` 对笔记、卡片、身份条目也保留，不再只有登录条目。
+- Deep360（配额/生命周期）：每用户行数上限与字节配额同时生效（条目 20000、文件夹 2000、Send 2000；用量计数是派生状态，schema 启动时对账，缩小行永远允许）。单条软删除/归档与批量操作共用同一量预算：一小时内受影响条目超过 20 条须在 Web Vault 输入主密码加 step-up。孤儿 blob 清扫只在完成初始化、保险库非空、且（KV 无上传时间时）有年龄证据时才运行——空保险库指向旧 blob 后端不会删任何东西。废弃的 pending/claimed 附件与 Send 上传在 24 小时后回收。账户尝试预算窗口是锚定的（失败不会滑动窗口），已认证的证明尝试（主密码验证、step-up）与未认证登录猜测分开计数，两边互不锁死对方。
+- Deep360（Web Vault）：离线解锁到期时间绑定在加密的离线 profile 内——改本地存的到期时间不能再续 30 天窗口，此绑定之前的离线记录（含旧 v1）会被丢弃，须联网登录一次重新保存。离线保险库快照带密钥完整性链：篡改（包括翻 reprompt 标记或改 saved-at 时钟）、回滚到旧快照、或绑定前的旧快照都会清缓存并要求联网同步；轮换保险库密钥同样使旧快照失效。`HIDE_WEB_VAULT=1` 现在还会退役已安装的 PWA service worker（自毁 worker 清缓存并把客户端刷新到隐藏的 404），不再让缓存外壳继续提供界面。Reprompt 条目被排除在密码健康报告与重复检测之外，两者都不能用来探测受门控的密码。放宽自动锁——延长超时（尤其是「永不」）或把超时动作从退出登录改成锁定——须输入主密码证明（收紧不需要），且更改设置不会重置空闲计时。
 
 ## 13. 官方参考资料
 

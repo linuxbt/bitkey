@@ -207,7 +207,12 @@ export async function validateMasterPasswordBreached(
 }
 
 function isEligibleCipher(cipher: Cipher): boolean {
-  return Number(cipher.type) === 1 && !cipher.deletedDate && !(cipher as { deletedAt?: string | null }).deletedAt && !!cipher.login?.decPassword;
+  // Reprompt items are excluded from password-health reporting
+  // (deep360 #21): weak/reused/exposed verdicts and counts would leak
+  // properties of a gated password to anyone with the unlocked list,
+  // and the breach check would send its hash prefix out, all without
+  // the master-password re-entry the item demands.
+  return Number(cipher.type) === 1 && Number(cipher.reprompt || 0) !== 1 && !cipher.deletedDate && !(cipher as { deletedAt?: string | null }).deletedAt && !!cipher.login?.decPassword;
 }
 
 async function mapWithConcurrency<T, R>(

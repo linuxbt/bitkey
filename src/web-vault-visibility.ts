@@ -14,6 +14,15 @@ const BACKEND_PATH_PREFIXES = [
 ] as const;
 
 const BACKEND_EXACT_PATHS = new Set([
+  // Official-client Passkey connector pages/scripts: these are part of the
+  // client protocol surface, not the web vault UI, so HIDE_WEB_VAULT must
+  // not 404 them or passkey login from official clients breaks.
+  '/webauthn-connector.html',
+  '/webauthn-connector.js',
+  '/webauthn-fallback-connector.html',
+  '/webauthn-fallback-connector.js',
+  '/webauthn-mobile-connector.html',
+  '/webauthn-mobile-connector.js',
   '/v1/assetlinks:check',
   '/web-bootstrap',
   '/config',
@@ -41,6 +50,45 @@ export function webVaultNotFoundResponse(request: Request): Response {
     headers: {
       'Cache-Control': 'no-store, max-age=0',
       'Content-Type': 'text/plain; charset=utf-8',
+      'X-Robots-Tag': 'noindex, nofollow, noarchive, nosnippet',
+    },
+  });
+}
+
+// HIDE_WEB_VAULT must also retire a service worker installed while the
+// vault was visible: the old worker's navigation handler falls back to
+// its cached app shell on any non-OK response, so answering /sw.js
+// with the plain 404 above would leave the cached vault UI serving
+// indefinitely. Serve a self-destroying worker instead (deep360 #20):
+// on activation it deletes every Bitkey cache, unregisters itself,
+// and reloads open clients so they land on the hidden 404. It has no
+// fetch handler, so nothing is intercepted while it retires.
+export const HIDDEN_WEB_VAULT_SERVICE_WORKER_SOURCE = [
+  "self.addEventListener('install', (event) => { event.waitUntil(self.skipWaiting()); });",
+  "self.addEventListener('activate', (event) => {",
+  '  event.waitUntil((async () => {',
+  '    const keys = await caches.keys();',
+  "    await Promise.all(keys.filter((key) => key.startsWith('nodewarden-pwa-')).map((key) => caches.delete(key)));",
+  '    await self.registration.unregister();',
+  "    const clients = await self.clients.matchAll({ type: 'window' });",
+  '    await Promise.all(clients.map((client) => client.navigate(client.url).catch(() => undefined)));',
+  '  })());',
+  '});',
+  '',
+].join('\n');
+
+export function isServiceWorkerRequestPath(pathname: string): boolean {
+  return pathname.toLowerCase() === '/sw.js';
+}
+
+export function hiddenWebVaultServiceWorkerResponse(request: Request): Response {
+  const body = request.method === 'HEAD' ? null : HIDDEN_WEB_VAULT_SERVICE_WORKER_SOURCE;
+  return new Response(body, {
+    status: 200,
+    headers: {
+      'Cache-Control': 'no-store, max-age=0',
+      'Content-Type': 'application/javascript; charset=utf-8',
+      'Service-Worker-Allowed': '/',
       'X-Robots-Tag': 'noindex, nofollow, noarchive, nosnippet',
     },
   });

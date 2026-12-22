@@ -12,12 +12,12 @@ import {
   type BackupSignerPublicKeyResponse,
   type BackupTrustedSignerKey,
   type RemoteBackupBrowserResponse,
+  type RemoteBackupIntegrityResponse,
   setPendingRestoreConfirmation,
   verifyBackupFileIntegrity,
 } from '@/lib/api/backup';
 import {
   REMOTE_BROWSER_ITEMS_PER_PAGE,
-  REMOTE_BROWSER_REFRESH_TTL_MS,
   compareRemoteItems,
   createDraftBackupSettings,
   createDraftDestinationRecord,
@@ -43,14 +43,14 @@ interface BackupCenterPageProps {
   currentUserId: string | null;
   stepUpRequired?: boolean;
   onExport: (masterPassword: string, includeAttachments?: boolean, stepUpCode?: string) => Promise<void>;
-  onImport: (masterPassword: string, file: File, replaceExisting?: boolean, stepUpCode?: string) => Promise<AdminBackupImportResponse>;
-  onImportAllowingChecksumMismatch: (masterPassword: string, file: File, replaceExisting?: boolean, stepUpCode?: string) => Promise<AdminBackupImportResponse>;
+  onImport: (masterPassword: string, file: File, replaceExisting?: boolean, stepUpCode?: string, externalDestinationId?: string | null) => Promise<AdminBackupImportResponse>;
+  onImportAllowingChecksumMismatch: (masterPassword: string, file: File, replaceExisting?: boolean, stepUpCode?: string, externalDestinationId?: string | null) => Promise<AdminBackupImportResponse>;
   onLoadSettings: () => Promise<AdminBackupSettings>;
   onSaveSettings: (masterPassword: string, settings: AdminBackupSettings, stepUpCode?: string) => Promise<AdminBackupSettings>;
   onRunRemoteBackup: (masterPassword: string, destinationId?: string | null, stepUpCode?: string) => Promise<AdminBackupRunResponse>;
-  onListRemoteBackups: (destinationId: string, path: string) => Promise<RemoteBackupBrowserResponse>;
+  onListRemoteBackups: (masterPassword: string, destinationId: string, path: string) => Promise<RemoteBackupBrowserResponse>;
   onDownloadRemoteBackup: (masterPassword: string, destinationId: string, path: string, onProgress?: (percent: number | null) => void, stepUpCode?: string) => Promise<void>;
-  onInspectRemoteBackup: (masterPassword: string, destinationId: string, path: string) => Promise<{ object: 'backup-remote-integrity'; destinationId: string; path: string; fileName: string; integrity: BackupFileIntegrityCheckResult }>;
+  onInspectRemoteBackup: (masterPassword: string, destinationId: string, path: string) => Promise<RemoteBackupIntegrityResponse>;
   onDeleteRemoteBackup: (masterPassword: string, destinationId: string, path: string, stepUpCode?: string) => Promise<void>;
   onRestoreRemoteBackup: (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean, stepUpCode?: string) => Promise<AdminBackupImportResponse>;
   onRestoreRemoteBackupAllowingChecksumMismatch: (masterPassword: string, destinationId: string, path: string, replaceExisting?: boolean, stepUpCode?: string) => Promise<AdminBackupImportResponse>;
@@ -66,7 +66,7 @@ interface BackupCenterPageProps {
 
 type PendingRestoreIntegrity =
   | { source: 'local'; fileName: string; result: BackupFileIntegrityCheckResult }
-  | { source: 'remote'; fileName: string; path: string; result: BackupFileIntegrityCheckResult };
+  | { source: 'remote'; fileName: string; path: string; result: BackupFileIntegrityCheckResult; guidance?: string };
 
 type PendingBackupVerification =
   | { action: 'export' }
@@ -74,6 +74,7 @@ type PendingBackupVerification =
   | { action: 'deleteDestination'; destinationId: string; settings: AdminBackupSettings }
   | { action: 'import'; replaceExisting: boolean; allowChecksumMismatch: boolean; knownIntegrity?: BackupFileIntegrityCheckResult }
   | { action: 'runRemoteBackup' }
+  | { action: 'listRemote'; destinationId: string; path: string }
   | { action: 'downloadRemote'; path: string }
   | { action: 'deleteRemote'; destinationId: string; path: string }
   | { action: 'restoreRemote'; path: string; replaceExisting: boolean; allowChecksumMismatch: boolean; knownIntegrity?: BackupFileIntegrityCheckResult };
@@ -237,11 +238,16 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
   const [backupPasswordSubmitting, setBackupPasswordSubmitting] = useState(false);
   const [pendingRestoreIntegrity, setPendingRestoreIntegrity] = useState<PendingRestoreIntegrity | null>(null);
   const [pendingLocalIntegrity, setPendingLocalIntegrity] = useState<BackupFileIntegrityCheckResult | null>(null);
+  // Destination holding the external attachment blobs for a local
+  // external-archive import; sent as externalDestinationId so the
+  // server fetches/hash-verifies them (deep360 MH2).
+  const [externalDestinationId, setExternalDestinationId] = useState('');
   const [pendingExportedAtConfirm, setPendingExportedAtConfirm] = useState<{
     path: string;
     replaceExisting: boolean;
     allowChecksumMismatch: boolean;
     integrity: BackupFileIntegrityCheckResult;
+    guidance?: string;
   } | null>(null);
   const confirmedExportedAtRef = useRef<{ path: string; exportedAt: string } | null>(null);
   const [pendingRemoteRestorePath, setPendingRemoteRestorePath] = useState('');
@@ -288,6 +294,8 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
         ? t('txt_backup_save_settings')
         : pendingBackupVerification?.action === 'runRemoteBackup'
           ? t('txt_backup_run_manual')
+        : pendingBackupVerification?.action === 'listRemote'
+          ? t('txt_backup_remote_title')
         : pendingBackupVerification?.action === 'downloadRemote'
           ? t('txt_backup_remote_download')
           : pendingBackupVerification?.action === 'deleteRemote'
@@ -371,18 +379,10 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
     });
   }, [props.currentUserId, remoteBrowserCache, remoteBrowserPageByKey, remoteBrowserPathByDestination, remoteBrowserRefreshedAt, selectedDestinationId]);
 
-  useEffect(() => {
-    if (!savedSelectedDestination) return;
-    const destinationId = savedSelectedDestination.id;
-    const path = remoteBrowserPathByDestination[destinationId] || '';
-    const cacheKey = getRemoteBrowserCacheKey(destinationId, path);
-    const lastRefreshed = remoteBrowserRefreshedAt[cacheKey] || 0;
-    const isStale = Date.now() - lastRefreshed > REMOTE_BROWSER_REFRESH_TTL_MS;
-    if (isStale) {
-      void loadRemoteBrowser(destinationId, path, { force: true });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [savedSelectedDestination?.id]);
+  // No auto-load on mount/destination change: listing now requires the
+  // master password, so it only runs on an explicit refresh (password
+  // prompt) or reusing the password just entered for a run/delete. A
+  // cached listing stays visible until then.
 
   useEffect(() => {
     if (!restoreProgress) {
@@ -457,14 +457,19 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
     }));
   }
 
-  async function loadRemoteBrowser(destinationId: string, path: string = '', options?: { force?: boolean }): Promise<void> {
+  async function loadRemoteBrowser(
+    masterPassword: string,
+    destinationId: string,
+    path: string = '',
+    options?: { force?: boolean }
+  ): Promise<boolean> {
     const cacheKey = getRemoteBrowserCacheKey(destinationId, path);
     setRemoteBrowserPathByDestination((current) => ({ ...current, [destinationId]: path }));
-    if (!options?.force && remoteBrowserCache[cacheKey]) return;
+    if (!options?.force && remoteBrowserCache[cacheKey]) return true;
 
     setLoadingRemoteBrowser(true);
     try {
-      const browser = await props.onListRemoteBackups(destinationId, path);
+      const browser = await props.onListRemoteBackups(masterPassword, destinationId, path);
       const nextBrowser = {
         ...browser,
         items: browser.items.slice().sort(compareRemoteItems),
@@ -472,13 +477,23 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
       setRemoteBrowserCache((current) => ({ ...current, [cacheKey]: nextBrowser }));
       setRemoteBrowserPageByKey((current) => ({ ...current, [cacheKey]: 1 }));
       setRemoteBrowserRefreshedAt((current) => ({ ...current, [cacheKey]: Date.now() }));
+      return true;
     } catch (error) {
       const message = error instanceof Error ? error.message : t('txt_backup_remote_load_failed');
       setLocalError(message);
+      if (pendingBackupVerification?.action === 'listRemote') {
+        setBackupPasswordError(message);
+      }
       props.onNotify('error', message);
+      return false;
     } finally {
       setLoadingRemoteBrowser(false);
     }
+  }
+
+  function requestRemoteBrowserLoad(destinationId: string, path: string = ''): void {
+    setRemoteBrowserPathByDestination((current) => ({ ...current, [destinationId]: path }));
+    openBackupPasswordPrompt({ action: 'listRemote', destinationId, path });
   }
 
   function showRemoteBrowserPath(destinationId: string, path: string = ''): void {
@@ -513,6 +528,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
   function resetSelectedFile() {
     setSelectedFile(null);
     setPendingLocalIntegrity(null);
+    setExternalDestinationId('');
     if (fileInputRef.current) fileInputRef.current.value = '';
   }
 
@@ -569,11 +585,20 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
 
   async function inspectRemoteBackupFile(masterPassword: string, destinationId: string, path: string): Promise<PendingRestoreIntegrity> {
     const payload = await props.onInspectRemoteBackup(masterPassword, destinationId, path);
+    const guidance = [
+      payload.externalAttachmentGuidance || '',
+      ...(payload.warnings || []),
+    ].filter(Boolean).join(' ');
     return {
       source: 'remote',
       path,
       fileName: payload.fileName || path.split('/').pop() || path,
-      result: payload.integrity,
+      result: {
+        ...payload.integrity,
+        attachmentStorage: payload.attachmentStorage || payload.integrity.attachmentStorage,
+        externalAttachmentCount: payload.externalAttachmentCount ?? payload.integrity.externalAttachmentCount,
+      },
+      ...(guidance ? { guidance } : {}),
     };
   }
 
@@ -704,9 +729,10 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
       if (integrity.exportedAt) {
         setPendingRestoreConfirmation(selectedFile.name, integrity.exportedAt);
       }
+      const externalId = integrity.attachmentStorage === 'external' ? externalDestinationId || null : null;
       const result = allowChecksumMismatch
-        ? await props.onImportAllowingChecksumMismatch(masterPassword, selectedFile, replaceExisting, stepUpCode)
-        : await props.onImport(masterPassword, selectedFile, replaceExisting, stepUpCode);
+        ? await props.onImportAllowingChecksumMismatch(masterPassword, selectedFile, replaceExisting, stepUpCode, externalId)
+        : await props.onImport(masterPassword, selectedFile, replaceExisting, stepUpCode, externalId);
       props.onNotify('success', `${buildIntegrityStatusMessage(integrity)} ${t('txt_backup_restore_success_relogin')}`);
       const skippedMessage = buildSkippedImportMessage(result);
       if (skippedMessage) props.onNotify('warning', skippedMessage);
@@ -796,7 +822,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
       setSavedSettings(result.settings);
       setSettings(result.settings);
       setSelectedDestinationId(selectedDestination.id);
-      await loadRemoteBrowser(selectedDestination.id, currentRemoteBrowserPath, { force: true });
+      await loadRemoteBrowser(masterPassword, selectedDestination.id, currentRemoteBrowserPath, { force: true });
       props.onNotify('success', t('txt_backup_remote_run_success_verified', { name: result.result.fileName }));
       return true;
     } catch (error) {
@@ -844,7 +870,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
       await props.onDeleteRemoteBackup(masterPassword, destinationId, path, stepUpCode);
       setConfirmRemoteDeleteOpen(false);
       setPendingRemoteDeletePath('');
-      await loadRemoteBrowser(destinationId, remoteBrowserPathByDestination[destinationId] || '', { force: true });
+      await loadRemoteBrowser(masterPassword, destinationId, remoteBrowserPathByDestination[destinationId] || '', { force: true });
       props.onNotify('success', t('txt_backup_remote_delete_success'));
       return true;
     } catch (error) {
@@ -865,6 +891,11 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
     try {
       const integrity = await inspectLocalBackupFile(nextFile);
       setPendingLocalIntegrity(integrity);
+      if (integrity.attachmentStorage === 'external') {
+        // Default to the currently selected saved destination; the
+        // confirm dialog lets the admin pick the one holding the blobs.
+        setExternalDestinationId(savedSelectedDestination?.id || '');
+      }
       if (!integrity.matches) {
         setPendingRestoreIntegrity({
           source: 'local',
@@ -949,6 +980,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
           replaceExisting,
           allowChecksumMismatch,
           integrity: integrity.result,
+          guidance: 'guidance' in integrity ? integrity.guidance : undefined,
         });
         return true;
       }
@@ -1007,6 +1039,8 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
         succeeded = await executeLocalRestore(masterPassword, request.replaceExisting, request.allowChecksumMismatch, request.knownIntegrity, backupStepUpCode);
       } else if (request.action === 'runRemoteBackup') {
         succeeded = await executeRunRemoteBackup(masterPassword, backupStepUpCode);
+      } else if (request.action === 'listRemote') {
+        succeeded = await loadRemoteBrowser(masterPassword, request.destinationId, request.path, { force: true });
       } else if (request.action === 'downloadRemote') {
         succeeded = await executeDownloadRemote(masterPassword, request.path, backupStepUpCode);
       } else if (request.action === 'deleteRemote') {
@@ -1024,6 +1058,33 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
       setBackupPasswordError('');
     }
   }
+
+  const savedDestinations = savedSettings?.destinations || [];
+  const localArchiveIsExternal = pendingLocalIntegrity?.attachmentStorage === 'external'
+    || (pendingRestoreIntegrity?.source === 'local' && pendingRestoreIntegrity.result.attachmentStorage === 'external');
+  const externalDestinationField = localArchiveIsExternal ? (
+    <label className="field">
+      <span>{t('txt_backup_external_attachments_destination')}</span>
+      <select
+        className="input"
+        value={externalDestinationId}
+        onInput={(event) => setExternalDestinationId((event.currentTarget as HTMLSelectElement).value)}
+      >
+        <option value="">{t('txt_backup_destination')}</option>
+        {savedDestinations.map((destination) => (
+          <option key={destination.id} value={destination.id}>
+            {destination.name || destination.id}
+          </option>
+        ))}
+      </select>
+      <div className="field-help">
+        {t('txt_backup_external_attachments_help', {
+          count: String(pendingLocalIntegrity?.externalAttachmentCount
+            ?? (pendingRestoreIntegrity?.source === 'local' ? pendingRestoreIntegrity.result.externalAttachmentCount ?? 0 : 0)),
+        })}
+      </div>
+    </label>
+  ) : null;
 
   return (
     <div className="backup-grid">
@@ -1101,7 +1162,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
         onUpdateDestination={updateSelectedDestination}
         onRefreshRemoteBrowser={() => {
           if (savedSelectedDestination) {
-            void loadRemoteBrowser(savedSelectedDestination.id, currentRemoteBrowserPath, { force: true });
+            requestRemoteBrowserLoad(savedSelectedDestination.id, currentRemoteBrowserPath);
           }
         }}
         onShowRemoteBrowserPath={(path) => {
@@ -1226,7 +1287,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
             <div id="backup-master-password-error" className="local-error" role="alert">{backupPasswordError}</div>
           ) : null}
         </label>
-        {props.stepUpRequired ? (
+        {props.stepUpRequired && pendingBackupVerification?.action !== 'listRemote' ? (
           <label className="field">
             <span>{`${t('txt_verification_code')} / ${t('txt_recovery_code')}`}</span>
             <input
@@ -1248,7 +1309,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
           : t('txt_backup_restore_note')}
         confirmText={t('txt_backup_import')}
         cancelText={t('txt_cancel')}
-        confirmDisabled={importing}
+        confirmDisabled={importing || (localArchiveIsExternal && !externalDestinationId)}
         cancelDisabled={importing}
         danger
         onConfirm={() => void runLocalRestore(false)}
@@ -1258,7 +1319,9 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
           resetSelectedFile();
           resetPendingIntegrityWarning();
         }}
-      />
+      >
+        {externalDestinationField}
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={confirmReplaceOpen}
@@ -1311,12 +1374,12 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
         open={confirmIntegrityWarningOpen}
         title={t('txt_backup_restore_checksum_warning_title')}
         message={pendingRestoreIntegrity
-          ? `${buildIntegrityWarningMessage(pendingRestoreIntegrity)} ${buildExportedAtMessage(pendingRestoreIntegrity.result)}`
+          ? `${buildIntegrityWarningMessage(pendingRestoreIntegrity)} ${buildExportedAtMessage(pendingRestoreIntegrity.result)}${pendingRestoreIntegrity.source === 'remote' && pendingRestoreIntegrity.guidance ? ` ${pendingRestoreIntegrity.guidance}` : ''}`
           : t('txt_backup_restore_checksum_warning_message_fallback')}
         variant="warning"
         confirmText={t('txt_backup_restore_checksum_warning_confirm')}
         cancelText={t('txt_cancel')}
-        confirmDisabled={importing || !!restoringRemotePath}
+        confirmDisabled={importing || !!restoringRemotePath || (pendingRestoreIntegrity?.source === 'local' && localArchiveIsExternal && !externalDestinationId)}
         cancelDisabled={importing || !!restoringRemotePath}
         danger
         onConfirm={() => {
@@ -1335,12 +1398,14 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
           setConfirmLocalRestoreOpen(false);
           resetSelectedFile();
         }}
-      />
+      >
+        {pendingRestoreIntegrity?.source === 'local' ? externalDestinationField : null}
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={!!pendingExportedAtConfirm}
         title={t('txt_backup_restore_exported_at_title')}
-        message={pendingExportedAtConfirm ? buildExportedAtMessage(pendingExportedAtConfirm.integrity) : ''}
+        message={pendingExportedAtConfirm ? `${buildExportedAtMessage(pendingExportedAtConfirm.integrity)}${pendingExportedAtConfirm.guidance ? ` ${pendingExportedAtConfirm.guidance}` : ''}` : ''}
         variant={pendingExportedAtConfirm?.integrity.exportedAtStale ? 'warning' : undefined}
         confirmText={t('txt_backup_restore_exported_at_confirm')}
         cancelText={t('txt_cancel')}

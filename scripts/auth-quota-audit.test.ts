@@ -127,7 +127,7 @@ test('deleting a missing login passkey is idempotent and does not revoke session
   assert.equal(refresh.mock.callCount(), 0);
 });
 
-test('authenticated master-password checks share the 30/hour account login budget', async ctx => {
+test('authenticated master-password checks use the separated 30/hour account budget row (deep360 #33)', async ctx => {
   const { sqlite, db } = database(ctx);
   const env = { DB: db } as Env;
   const auth = new AuthService(env);
@@ -135,7 +135,7 @@ test('authenticated master-password checks share the 30/hour account login budge
   const email = 'owner@example.test';
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`password:${email}`));
   const key = 'account:login:password:' +
-    [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+    [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('') + ':auth';
   const attempts = () => Number(
     (sqlite.prepare('SELECT attempts FROM login_attempts_ip WHERE ip = ?').get(key) as any)?.attempts ?? 0);
 
@@ -143,7 +143,7 @@ test('authenticated master-password checks share the 30/hour account login budge
   sqlite.prepare('INSERT INTO login_attempts_ip VALUES(?, 1, NULL, ?)').run(key, Date.now());
   assert.equal(await auth.verifyPassword('correct-client-hash', storedHash, email, 'owner'), true);
   assert.equal(attempts(), 1);
-  // A failure is retained against the shared budget.
+  // A failure is retained against the authenticated budget.
   assert.equal(await auth.verifyPassword('wrong-hash', storedHash, email, 'owner'), false);
   assert.equal(attempts(), 2);
   // Budget exhausted (30 retained): even the correct password is refused,
@@ -158,7 +158,7 @@ test('authenticated master-password checks share the 30/hour account login budge
 
 test('schema version is bumped and migration adds factor_state to existing installs', async ctx => {
   const storageSource = readFileSync(new URL('../src/services/storage.ts', import.meta.url), 'utf8');
-  assert.match(storageSource, /STORAGE_SCHEMA_VERSION = '2026-12-21-[^']+'/);
+  assert.match(storageSource, /STORAGE_SCHEMA_VERSION = '2026-12-22-[^']+'/);
   const { sqlite, db } = database(ctx);
   // Pre-bump install: webauthn_challenges without factor_state.
   sqlite.exec(`CREATE TABLE webauthn_challenges (

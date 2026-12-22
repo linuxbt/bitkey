@@ -19,10 +19,19 @@ let writeGeneration = 0;
 type VaultKeys = { symEncKey: string; symMacKey: string };
 type OfflineProfile = Pick<Profile, 'id' | 'name' | 'role'>;
 type UnlockConfig = PreloginKdfConfig & { profileKey: string };
-type OfflineRecord = UnlockConfig & { expiresAt: number } & (
-  | { version: 1; email: string; profile: OfflineProfile }
-  | { version: 2; account: string; encryptedProfile: string }
-);
+// expiryBinding marks records whose expiresAt is also inside the
+// encrypted profile and bound into the profile-cipher context
+// (deep360 #18). Records without it (legacy v1 plaintext profiles and
+// pre-binding v2 records) carry only a locally editable outer
+// expiresAt/savedAt, so editing that one number would renew offline
+// unlock forever; they are discarded and an online sign-in is required.
+type OfflineRecord = UnlockConfig & {
+  version: 2;
+  account: string;
+  encryptedProfile: string;
+  expiresAt: number;
+  expiryBinding: 1;
+};
 
 function offlineUnlockExpiresAt(now = Date.now()): number {
   // Bucket to a UTC day boundary so the stored value does not reveal the
@@ -107,9 +116,9 @@ function readRecord(email?: string | null): OfflineRecord | null {
     const raw = localStorage.getItem(OFFLINE_UNLOCK_KEY);
     if (!raw) return null;
     consent = localStorage.getItem(OFFLINE_UNLOCK_OPT_IN_KEY);
-    const record = JSON.parse(raw) as OfflineRecord & { savedAt?: unknown };
-    const config = unlockConfig(record);
-    if (record.version === 2 && record.account === consent && consent?.startsWith('v2.') &&
+    const record = JSON.parse(raw) as Partial<Omit<OfflineRecord, 'version'>> & { version?: number; savedAt?: unknown };
+    const config = unlockConfig(record as UnlockConfig);
+    if (record.version === 2 && record.expiryBinding === 1 && record.account === consent && consent?.startsWith('v2.') &&
         typeof record.encryptedProfile === 'string' && record.encryptedProfile.startsWith('7.')) {
       if (email && !matchesAccount(consent, email)) return null;
       if (isOfflineRecordExpired(record.expiresAt)) {
@@ -117,21 +126,17 @@ function readRecord(email?: string | null): OfflineRecord | null {
         markOfflineUnlockExpired(consent, email);
         return null;
       }
-      return { ...config, version: 2, account: consent, encryptedProfile: record.encryptedProfile, expiresAt: record.expiresAt };
+      return { ...config, version: 2, account: consent, encryptedProfile: record.encryptedProfile, expiresAt: record.expiresAt as number, expiryBinding: 1 };
     }
-    if (record.version === 1 && consent && record.email === consent && consent.includes('@') && record.profile) {
-      if (email && normalizeEmail(email) !== consent) return null;
-      // Legacy v1 records carry savedAt instead of expiresAt; honor it only
-      // while it is still inside the same 30-day window.
-      const legacyExpiresAt = typeof record.savedAt === 'number' && Number.isFinite(record.savedAt)
-        ? record.savedAt + OFFLINE_UNLOCK_MAX_AGE_MS
-        : record.expiresAt;
-      if (isOfflineRecordExpired(legacyExpiresAt)) {
-        clearOfflineUnlockRecord();
-        markOfflineUnlockExpired(consent, email || consent);
-        return null;
-      }
-      return { ...config, version: 1, email: consent, profile: offlineProfile(record.profile), expiresAt: legacyExpiresAt };
+    // Unbound legacy record (v1, or v2 saved before the expiry binding):
+    // its expiry is only a locally editable number, so it cannot be
+    // trusted for another offline window. Discard it and surface the
+    // "sign in online" hint; the next online sign-in re-saves a bound
+    // record if offline unlock is still opted in.
+    if (consent && (record.version === 1 || record.version === 2)) {
+      clearOfflineUnlockRecord();
+      markOfflineUnlockExpired(consent, email);
+      return null;
     }
   } catch {
     // Unreadable or invalid data must never enable offline unlock.
@@ -155,9 +160,9 @@ export function getOfflineUnlockKdfConfig(email: string): PreloginKdfConfig | nu
   return { kdfType, kdfIterations, kdfMemory, kdfParallelism };
 }
 
-async function profileCipher(keys: VaultKeys, account: string, config: UnlockConfig) {
+async function profileCipher(keys: VaultKeys, account: string, config: UnlockConfig, expiresAt: number) {
   const { profileKey, kdfType, kdfIterations, kdfMemory, kdfParallelism } = config;
-  const context = JSON.stringify(['bitkey.offline.profile.v2', account, profileKey, kdfType, kdfIterations, kdfMemory, kdfParallelism]);
+  const context = JSON.stringify(['bitkey.offline.profile.v2', account, profileKey, kdfType, kdfIterations, kdfMemory, kdfParallelism, expiresAt]);
   const material = await hkdf(base64ToBytes(keys.symEncKey), base64ToBytes(keys.symMacKey), context, 48);
   return { enc: material.subarray(0, 32), kid: material.subarray(32) };
 }
@@ -175,11 +180,15 @@ export async function saveOfflineUnlockRecord(args: UnlockConfig & { email: stri
     const config = unlockConfig(args);
     const account = consent.includes('@') ? accountTag(args.email) : consent;
     const profile = offlineProfile(args.profile);
-    const { enc, kid } = await profileCipher(keys, account, config);
-    const encryptedProfile = await encryptStr(JSON.stringify(profile), enc, kid);
+    const expiresAt = args.expiresAt ?? offlineUnlockExpiresAt();
+    const { enc, kid } = await profileCipher(keys, account, config, expiresAt);
+    // The expiry lives inside the encrypted profile as well as in the
+    // cipher context: editing the outer expiresAt alone then fails
+    // decryption / the equality check at unlock instead of renewing.
+    const encryptedProfile = await encryptStr(JSON.stringify({ ...profile, expiresAt }), enc, kid);
     if (generation !== writeGeneration || consent !== localStorage.getItem(OFFLINE_UNLOCK_OPT_IN_KEY) ||
         previous !== localStorage.getItem(OFFLINE_UNLOCK_KEY)) return;
-    const record: OfflineRecord = { version: 2, account, ...config, encryptedProfile, expiresAt: args.expiresAt ?? offlineUnlockExpiresAt() };
+    const record: OfflineRecord = { version: 2, account, ...config, encryptedProfile, expiresAt, expiryBinding: 1 };
     localStorage.setItem(OFFLINE_UNLOCK_KEY, JSON.stringify(record));
     try { localStorage.removeItem(OFFLINE_UNLOCK_EXPIRED_KEY); } catch { /* ignore */ }
     if (account !== consent) localStorage.setItem(OFFLINE_UNLOCK_OPT_IN_KEY, account);
@@ -222,17 +231,28 @@ export async function unlockOfflineVaultWithMasterKey(
   const generation = writeGeneration;
   const keys = await unlockVaultKey(record.profileKey, masterKey);
   let details: OfflineProfile;
-  if (record.version === 2) {
-    const { enc, kid } = await profileCipher(keys, record.account, record);
-    details = offlineProfile(JSON.parse(await decryptStr(record.encryptedProfile, enc, kid)));
-  } else {
-    details = record.profile;
+  try {
+    const { enc, kid } = await profileCipher(keys, record.account, record, record.expiresAt);
+    const parsed = JSON.parse(await decryptStr(record.encryptedProfile, enc, kid)) as OfflineProfile & { expiresAt?: unknown };
+    // The bound expiry must match the outer one exactly and still be
+    // inside the window: a tampered outer expiresAt (the renewal
+    // attack) fails here even if it stays under the plausibility cap.
+    if (parsed.expiresAt !== record.expiresAt || isOfflineRecordExpired(parsed.expiresAt)) {
+      throw new Error('Offline unlock record expired');
+    }
+    details = offlineProfile(parsed);
+  } catch (error) {
+    // A record that decrypts under the vault key but fails the expiry
+    // binding was tampered with or predates the binding: drop it so it
+    // cannot be retried with different outer values, and require an
+    // online sign-in. A wrong master password fails earlier, inside
+    // unlockVaultKey, and leaves the record intact.
+    clearOfflineUnlockRecord();
+    try { markOfflineUnlockExpired(localStorage.getItem(OFFLINE_UNLOCK_OPT_IN_KEY), email); } catch { /* hint only */ }
+    throw error;
   }
   if (generation !== writeGeneration || !isOfflineUnlockEnabled(email)) throw new Error('Offline unlock cancelled');
   const unlocked = { ...details, email, key: record.profileKey, privateKey: null };
-  // Upgrading a legacy record during offline unlock must not extend its
-  // expiry; only an online sign-in starts a fresh 30-day window.
-  if (record.version === 1) await saveOfflineUnlockRecord({ ...record, profile: unlocked, expiresAt: record.expiresAt }, keys);
   return { session: { email, authMode: session.authMode, ...keys }, profile: unlocked };
 }
 

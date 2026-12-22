@@ -30,7 +30,7 @@ Object.defineProperty(globalThis, 'indexedDB', {
 
 const { loadVaultCoreSyncSnapshot, saveIncrementalVaultCoreSnapshot, getCachedVaultCoreSnapshot } =
   await import('../webapp/src/lib/api/vault-sync');
-const { isVaultSnapshotExpired, VAULT_SNAPSHOT_MAX_AGE_MS } = await import('../webapp/src/lib/vault-cache');
+const { isVaultSnapshotExpired, saveCachedVaultCoreSnapshot, VAULT_SNAPSHOT_MAX_AGE_MS } = await import('../webapp/src/lib/vault-cache');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -38,15 +38,11 @@ function snapshotOf(...cipherIds: string[]): any {
   return { ciphers: cipherIds.map((id) => ({ id })), folders: [], sends: [] };
 }
 
-function seedRecord(cacheKey: string, savedAt: number, revisionStamp = 1000) {
-  idbRecords.set(cacheKey, {
-    cacheKey,
-    revisionStamp,
-    stampVerified: true,
-    sendsEnabled: false,
-    savedAt,
-    snapshot: snapshotOf('a'),
-  });
+async function seedRecord(cacheKey: string, savedAt: number, revisionStamp = 1000) {
+  // Seed through the real save path so the record carries the
+  // integrity binding (deep360 #19); a hand-written legacy record
+  // would now be cleared on load instead of trusted as a base.
+  await saveCachedVaultCoreSnapshot(cacheKey, revisionStamp, snapshotOf('a'), true, savedAt);
 }
 
 function makeServer(revision: number, snapshot: any) {
@@ -70,7 +66,7 @@ async function flushWrites() {
 
 test('incremental patch inherits the base savedAt instead of renewing the 30-day clock', async () => {
   const baseSavedAt = Date.now() - 10 * DAY_MS;
-  seedRecord('patch-keeps-clock', baseSavedAt);
+  await seedRecord('patch-keeps-clock', baseSavedAt);
   await saveIncrementalVaultCoreSnapshot('patch-keeps-clock', snapshotOf('a', 'b'));
   const record = idbRecords.get('patch-keeps-clock');
   assert.equal(record.savedAt, baseSavedAt, 'patch must not restart the 30-day clock');
@@ -92,14 +88,14 @@ test('incremental patch with no proven base is stored already-expired, not fresh
 });
 
 test('incremental patch on an expired base does not resurrect it', async () => {
-  seedRecord('patch-expired-base', Date.now() - VAULT_SNAPSHOT_MAX_AGE_MS - DAY_MS);
+  await seedRecord('patch-expired-base', Date.now() - VAULT_SNAPSHOT_MAX_AGE_MS - DAY_MS);
   await saveIncrementalVaultCoreSnapshot('patch-expired-base', snapshotOf('a', 'b'));
   assert.equal(isVaultSnapshotExpired(idbRecords.get('patch-expired-base').savedAt), true);
 });
 
 test('full revision validation renews the 30-day clock without a re-sync', async () => {
   const { state, authedFetch } = makeServer(1000, snapshotOf('a'));
-  seedRecord('validate-renews', Date.now() - 29 * DAY_MS);
+  await seedRecord('validate-renews', Date.now() - 29 * DAY_MS);
   const loaded = await loadVaultCoreSyncSnapshot(authedFetch, 'validate-renews');
   assert.deepEqual(loaded.ciphers.map((c: any) => c.id), ['a']);
   assert.equal(state.syncCalls, 0, 'equal verified stamp validates without /api/sync');
@@ -113,7 +109,7 @@ test('full revision validation renews the 30-day clock without a re-sync', async
 test('validation renewal is throttled: a snapshot saved within a day is not rewritten', async () => {
   const { state, authedFetch } = makeServer(1000, snapshotOf('a'));
   const savedAt = Date.now() - 60 * 60 * 1000;
-  seedRecord('validate-throttled', savedAt);
+  await seedRecord('validate-throttled', savedAt);
   await loadVaultCoreSyncSnapshot(authedFetch, 'validate-throttled');
   await flushWrites();
   assert.equal(state.syncCalls, 0);
@@ -122,7 +118,7 @@ test('validation renewal is throttled: a snapshot saved within a day is not rewr
 
 test('full sync stamps the snapshot with a fresh 30-day clock', async () => {
   const { state, authedFetch } = makeServer(2000, snapshotOf('a', 'b'));
-  seedRecord('full-sync-stamps', Date.now() - 29 * DAY_MS, 1000);
+  await seedRecord('full-sync-stamps', Date.now() - 29 * DAY_MS, 1000);
   await loadVaultCoreSyncSnapshot(authedFetch, 'full-sync-stamps');
   assert.equal(state.syncCalls, 1, 'stale revision forces a full sync');
   await flushWrites();

@@ -53,7 +53,7 @@ export default function PasswordSecurityPage(props: PasswordSecurityPageProps) {
   const { report, scannedAt, scanning, progress, scanError } = securityState;
 
   const eligibleCount = useMemo(
-    () => props.ciphers.filter((cipher) => Number(cipher.type) === 1 && !cipher.deletedDate && !(cipher as { deletedAt?: string | null }).deletedAt && !!cipher.login?.decPassword).length,
+    () => props.ciphers.filter((cipher) => Number(cipher.type) === 1 && Number(cipher.reprompt || 0) !== 1 && !cipher.deletedDate && !(cipher as { deletedAt?: string | null }).deletedAt && !!cipher.login?.decPassword).length,
     [props.ciphers],
   );
   const ciphersById = useMemo(() => new Map(props.ciphers.map((cipher) => [cipher.id, cipher])), [props.ciphers]);

@@ -100,26 +100,32 @@ export async function deleteFolder(db: D1Database, id: string, userId: string): 
 // updated_at = MAX(now, updated_at + 1ms) here and in bulkDeleteFolders:
 // targeted cipher writes must strictly advance the CAS version so a
 // stale full-row snapshot cannot roll them back (see storage-cipher-repo).
+//
+// The folder match is split into one UPDATE per predicate instead of a
+// single OR: the OR form cannot use any index and scans every cipher
+// the user owns (json_extract per row) on each folder delete. Split,
+// folder_id uses idx_ciphers_user_folder and the legacy JSON
+// predicates use the expression indexes from storage-quota.ts
+// (deep360 #28). The statements are idempotent and order-independent:
+// the first match clears folder_id and both JSON keys.
+const CLEAR_FOLDER_SET =
+  "SET folder_id = NULL, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')), " +
+  "data = json_remove(data, '$.folderId', '$.folder_id', '$.updatedAt', '$.revisionDate')";
+
 export async function clearFolderFromCiphers(
   db: D1Database,
   userId: string,
   folderId: string
 ): Promise<void> {
   const now = new Date().toISOString();
-  await db
-    .prepare(
-      `UPDATE ciphers
-       SET folder_id = NULL, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
-           data = json_remove(data, '$.folderId', '$.folder_id', '$.updatedAt', '$.revisionDate')
-       WHERE user_id = ?
-         AND (
-           folder_id = ?
-           OR json_extract(data, '$.folderId') = ?
-           OR json_extract(data, '$.folder_id') = ?
-         )`
-    )
-    .bind(now, userId, folderId, folderId, folderId)
-    .run();
+  await db.batch([
+    db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND folder_id = ?`)
+      .bind(now, userId, folderId),
+    db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folderId') END) = ?`)
+      .bind(now, userId, folderId),
+    db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folder_id') END) = ?`)
+      .bind(now, userId, folderId),
+  ]);
 }
 
 export async function bulkDeleteFolders(
@@ -134,27 +140,19 @@ export async function bulkDeleteFolders(
   const now = new Date().toISOString();
   const statements: D1PreparedStatement[] = [];
 
-  // One json_each parameter per chunk feeds all three compatibility
-  // predicates, so a maximal 20000-id batch is 80 statements in a
-  // single atomic batch instead of 1250 (32 ids per statement when
-  // every id was bound three times against the 100-variable limit).
+  // One json_each parameter per chunk; the three compatibility
+  // predicates are separate statements so each can use its index
+  // (see clearFolderFromCiphers). A maximal 20000-id batch is 160
+  // statements in a single atomic batch.
   for (const chunk of chunks) {
     const idsJson = JSON.stringify(chunk);
     statements.push(
-      db.prepare(
-        `UPDATE ciphers
-         SET folder_id = NULL, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
-             data = json_remove(data, '$.folderId', '$.folder_id', '$.updatedAt', '$.revisionDate')
-         WHERE user_id = ?
-           AND (
-             folder_id IN (SELECT value FROM json_each(?))
-             OR json_extract(data, '$.folderId') IN (SELECT value FROM json_each(?))
-             OR json_extract(data, '$.folder_id') IN (SELECT value FROM json_each(?))
-           )`
-      )
-      .bind(now, userId, idsJson, idsJson, idsJson)
-    );
-    statements.push(
+      db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND folder_id IN (SELECT value FROM json_each(?))`)
+        .bind(now, userId, idsJson),
+      db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folderId') END) IN (SELECT value FROM json_each(?))`)
+        .bind(now, userId, idsJson),
+      db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folder_id') END) IN (SELECT value FROM json_each(?))`)
+        .bind(now, userId, idsJson),
       db.prepare('DELETE FROM folders WHERE user_id = ? AND id IN (SELECT value FROM json_each(?))')
         .bind(userId, idsJson)
     );

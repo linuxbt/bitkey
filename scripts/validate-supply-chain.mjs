@@ -15,7 +15,11 @@
  *    bound to the dependency graph. Every entry must be reachable
  *    from the root package's declared dependencies (resolved the way
  *    npm resolves: nested node_modules first, then hoisted ancestors)
- *    at a version satisfying the declared range, the root entry must
+ *    at a version satisfying the declared range (peerDependencies
+ *    included: a peer-only entry is bound to the peer range its
+ *    declarer stated, and an optional peer that is present must still
+ *    satisfy it — only a *missing* optional peer is tolerated), the
+ *    root entry must
  *    match package.json, and the local-code substitution shapes are
  *    refused outright: `link:`/workspace entries, `file:`/`git:`/
  *    `npm:`/URL dependency specifiers, and `inBundle` entries the
@@ -45,12 +49,19 @@
  *    regenerates it when the tracked template gains a binding,
  *    migration or compatibility change, so a stale copy silently
  *    deploys without them. `--config-drift` compares the structural
- *    surface (main, compatibility, build/assets, crons, bindings,
- *    migrations) of wrangler.my.toml against wrangler.kv.toml and
- *    fails on drift; instance identity (Worker name, database/KV/R2
- *    names and IDs, vars values, routes) may legitimately differ.
- *    The two tracked templates are also compared against each other
- *    in the default run.
+ *    surface (main, compatibility, workers_dev/preview_urls,
+ *    build/assets, crons, bindings, migrations) of wrangler.my.toml
+ *    against wrangler.kv.toml and fails on drift; instance identity
+ *    (Worker name, database/KV/R2 names, vars values, routes) may
+ *    legitimately differ, but the pinned IDs may not be absent: a
+ *    local copy must pin a real database_id and, while KV-bound, a
+ *    real KV id (placeholder values fail). Binding both
+ *    ATTACHMENTS_KV and ATTACHMENTS is the documented KV->R2
+ *    migration state and is allowed with a warning, not an error;
+ *    binding neither still fails. The two tracked templates are also
+ *    compared against each other in the default run (templates carry
+ *    no pinned IDs by design, so the pin requirement applies only to
+ *    the local copy).
  *
  * Usage: node scripts/validate-supply-chain.mjs
  *          [--lockfile|--domains [--baseline <path>]|--gitignore|--config-drift]
@@ -443,18 +454,33 @@ export function validateLockfilePackages(packages, overrides = {}) {
         }
       }
       // Peers resolve as siblings of the declaring package. Installs
-      // here use --legacy-peer-deps, so a missing or out-of-range peer
-      // is tolerated by npm; peers are traversed for reachability
-      // only, never version-bound.
+      // here use --legacy-peer-deps, so npm tolerates a missing or
+      // out-of-range peer — but the lockfile graph binding must not:
+      // a package reachable only through a peer edge would otherwise
+      // enter the graph at ANY version (the peer range was never
+      // checked), which is exactly the substitution shape this gate
+      // exists to refuse. Peer edges are therefore version-bound like
+      // every other edge. The one legacy-peer-deps tolerance kept is
+      // a *missing* peer explicitly marked optional in
+      // peerDependenciesMeta; a present peer must satisfy its range,
+      // and a missing non-optional peer is an incomplete graph.
       if (key !== '') {
-        for (const depName of Object.keys(entry.peerDependencies || {})) {
-          edges.push({ depName, spec: null, field: 'peerDependencies', fromKey: parentPathOfKey(key), bindVersion: false });
+        for (const [depName, spec] of Object.entries(entry.peerDependencies || {})) {
+          const optional = entry.peerDependenciesMeta?.[depName]?.optional === true;
+          edges.push({
+            depName,
+            spec,
+            field: 'peerDependencies',
+            fromKey: parentPathOfKey(key),
+            bindVersion: true,
+            allowMissing: optional,
+          });
         }
       }
       for (const edge of edges) {
         const targetKey = resolveDependencyKey(edge.fromKey, edge.depName, packages);
         if (!targetKey) {
-          if (edge.bindVersion) {
+          if (edge.bindVersion && !edge.allowMissing) {
             problems.push(
               `package-lock.json: ${key || '(root)'} ${edge.field}.${edge.depName}@${edge.spec} has no lockfile entry (graph is incomplete)`
             );
@@ -858,16 +884,26 @@ const unquote = (value) => (value || '').replace(/^["']|["']$/g, '');
 
 /**
  * Structural drift between a tracked template and a local copy.
- * Instance identity may differ (Worker name, database/KV/R2 names and
- * pinned IDs, vars values, routes, workers_dev/preview_urls); the
- * deploy shape may not: entrypoint, compatibility, build/assets,
- * crons, binding names/classes and DO migrations must match, or the
- * local copy is stale relative to the template. KV <-> R2 attachment
- * storage is an either/or choice, so exactly one of the two bindings
- * must be present on each side. Returns problem strings.
+ * Instance identity may differ (Worker name, database/KV/R2 names,
+ * vars values, routes); the deploy shape may not: entrypoint,
+ * compatibility, workers_dev/preview_urls, build/assets, crons,
+ * binding names/classes and DO migrations must match, or the local
+ * copy is stale relative to the template. Attachment storage may be
+ * KV-only, R2-only, or dual-bound (the documented KV->R2 migration
+ * state: writes to R2, reads fall back to KV, deletes cover both) —
+ * dual binding is allowed with a warning, binding neither fails, and
+ * a local copy that drops a storage binding the template still has
+ * (or switches KV<->R2 without mirroring the template) is drift.
+ * With `requirePinnedIds` (the local wrangler.my.toml only; tracked
+ * templates carry no production IDs by design) every D1 block must
+ * pin a real database_id and every KV block a real id — missing or
+ * placeholder IDs fail, because name-only resolution is how a second
+ * instance silently attaches to production data. Warnings are pushed
+ * to `options.warnings` when provided. Returns problem strings.
  */
-export function compareWranglerConfigs(templateText, localText, localLabel = 'wrangler.my.toml') {
+export function compareWranglerConfigs(templateText, localText, localLabel = 'wrangler.my.toml', options = {}) {
   const problems = [];
+  const warn = (msg) => { if (Array.isArray(options.warnings)) options.warnings.push(msg); };
   const template = parseTomlSurface(templateText);
   const local = parseTomlSurface(localText);
   const drift = (what, expected, actual) =>
@@ -882,7 +918,11 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
       if (t[key] !== l[key]) drift(`${section ? `[${section}] ` : ''}${key}`, t[key], l[key]);
     }
   };
-  compareKeys('', ['main', 'compatibility_date', 'compatibility_flags', 'keep_vars']);
+  // workers_dev/preview_urls decide whether the deployment is publicly
+  // reachable at all; a stale local copy silently re-enabling (or
+  // disabling) workers.dev is structural drift, not identity. The
+  // guides promise mirroring them, so they are compared like the rest.
+  compareKeys('', ['main', 'compatibility_date', 'compatibility_flags', 'keep_vars', 'workers_dev', 'preview_urls']);
   compareKeys('build', ['command']);
   compareKeys('assets', ['binding', 'directory', 'html_handling', 'not_found_handling', 'run_worker_first']);
   compareKeys('triggers', ['crons']);
@@ -893,7 +933,8 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
   if (JSON.stringify(templateVarKeys) !== JSON.stringify(localVarKeys)) {
     drift('[vars] keys', templateVarKeys.join(','), localVarKeys.join(','));
   }
-  // D1: binding name is structural; database_name/database_id are identity.
+  // D1: binding name is structural; database_name is identity, but the
+  // pinned database_id must exist in the local copy (see header).
   const d1Bindings = (cfg) => (cfg.get('d1_databases') || []).map((b) => unquote(b.binding)).sort();
   if (JSON.stringify(d1Bindings(template)) !== JSON.stringify(d1Bindings(local))) {
     drift('[[d1_databases]] bindings', d1Bindings(template).join(','), d1Bindings(local).join(','));
@@ -912,22 +953,87 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
   if (JSON.stringify(migrations(template)) !== JSON.stringify(migrations(local))) {
     drift('[[migrations]]', migrations(template).join(' | '), migrations(local).join(' | '));
   }
-  // Attachment storage: KV (ATTACHMENTS_KV) xor R2 (ATTACHMENTS).
-  const storageBindings = (cfg) => [
-    ...(cfg.get('kv_namespaces') || []).map((b) => `kv:${unquote(b.binding)}`),
-    ...(cfg.get('r2_buckets') || []).map((b) => `r2:${unquote(b.binding)}`),
-  ];
-  for (const [cfg, label] of [[template, 'template'], [local, localLabel]]) {
-    const bindings = storageBindings(cfg);
-    const hasKv = bindings.includes('kv:ATTACHMENTS_KV');
-    const hasR2 = bindings.includes('r2:ATTACHMENTS');
-    if (hasKv === hasR2) {
+  // Attachment storage: KV (ATTACHMENTS_KV), R2 (ATTACHMENTS), or both
+  // during migration. Dual binding must not block deploy:local — the
+  // migration order in the guides (add R2, keep KV, copy, verify, then
+  // drop KV) is impossible if the drift gate refuses the dual state.
+  const storageShape = (cfg) => {
+    const bindings = [
+      ...(cfg.get('kv_namespaces') || []).map((b) => `kv:${unquote(b.binding)}`),
+      ...(cfg.get('r2_buckets') || []).map((b) => `r2:${unquote(b.binding)}`),
+    ];
+    return {
+      bindings,
+      hasKv: bindings.includes('kv:ATTACHMENTS_KV'),
+      hasR2: bindings.includes('r2:ATTACHMENTS'),
+      extra: bindings.filter((b) => b !== 'kv:ATTACHMENTS_KV' && b !== 'r2:ATTACHMENTS'),
+    };
+  };
+  const templateStorage = storageShape(template);
+  const localStorage = storageShape(local);
+  for (const [shape, label] of [[templateStorage, 'template'], [localStorage, localLabel]]) {
+    if (!shape.hasKv && !shape.hasR2) {
       problems.push(
-        `${label}: attachment storage must bind exactly one of ATTACHMENTS_KV (KV) or ATTACHMENTS (R2), found [${bindings.join(', ')}]`
+        `${label}: attachment storage must bind ATTACHMENTS_KV (KV), ATTACHMENTS (R2), or both during KV->R2 migration, found [${shape.bindings.join(', ')}]`
+      );
+    } else if (shape.hasKv && shape.hasR2) {
+      warn(
+        `${label}: ATTACHMENTS_KV and ATTACHMENTS are both bound (KV->R2 migration state: writes go to R2, reads fall back to KV, deletes cover both). ` +
+          'Finish the copy, verify, then remove the KV binding from every config.'
       );
     }
-    const extra = bindings.filter((b) => b !== 'kv:ATTACHMENTS_KV' && b !== 'r2:ATTACHMENTS');
-    if (extra.length) problems.push(`${label}: unexpected storage bindings [${extra.join(', ')}]`);
+    if (shape.extra.length) problems.push(`${label}: unexpected storage bindings [${shape.extra.join(', ')}]`);
+  }
+  // Cross-shape drift: the local copy may be *ahead* into the dual
+  // migration state, but it may not silently drop a binding the
+  // template still relies on, nor complete a KV<->R2 switch the
+  // template does not show (deploy:local would then run a different
+  // storage shape than every other deploy path).
+  const shapeName = (shape) => (shape.hasKv && shape.hasR2 ? 'dual KV+R2' : shape.hasKv ? 'KV' : shape.hasR2 ? 'R2' : 'none');
+  if (templateStorage.hasKv && templateStorage.hasR2 && !(localStorage.hasKv && localStorage.hasR2)) {
+    problems.push(
+      `${localLabel} drift: attachment storage is ${shapeName(localStorage)} but the template is dual KV+R2 (migration in progress) — ` +
+        'mirror both bindings in the local copy, or finish the migration in the template first'
+    );
+  } else if (
+    (templateStorage.hasKv !== localStorage.hasKv || templateStorage.hasR2 !== localStorage.hasR2) &&
+    !(localStorage.hasKv && localStorage.hasR2)
+  ) {
+    problems.push(
+      `${localLabel} drift: attachment storage is ${shapeName(localStorage)} but the template is ${shapeName(templateStorage)} — mirror the storage binding in both files`
+    );
+  }
+  // Pinned IDs (local copy only): name-only resolution is a
+  // first-deploy bootstrap, not a steady state. A missing or
+  // placeholder database_id / KV id in wrangler.my.toml means
+  // deploy:local resolves by name and can attach to production data
+  // from a second instance, or provision an empty namespace on rename.
+  if (options.requirePinnedIds) {
+    const isPlaceholderId = (value) => {
+      const id = unquote(value).trim();
+      return !id || /\s/.test(id) || /replace|placeholder|your[_-]|xxx/i.test(id) || id.includes('替换');
+    };
+    for (const block of local.get('d1_databases') || []) {
+      if (isPlaceholderId(block.database_id)) {
+        problems.push(
+          `${localLabel}: [[d1_databases]] ${unquote(block.binding) || 'DB'} has no pinned database_id ` +
+            '(missing or placeholder) — pin the existing database ID; name-only resolution can attach to the production database'
+        );
+      }
+    }
+    for (const block of local.get('kv_namespaces') || []) {
+      if (isPlaceholderId(block.id)) {
+        problems.push(
+          `${localLabel}: [[kv_namespaces]] ${unquote(block.binding) || 'ATTACHMENTS_KV'} has no pinned id ` +
+            '(missing or placeholder) — pin the existing namespace ID; name-only resolution provisions an empty namespace on rename'
+        );
+      }
+    }
+    for (const block of local.get('r2_buckets') || []) {
+      if (!unquote(block.bucket_name).trim()) {
+        problems.push(`${localLabel}: [[r2_buckets]] ${unquote(block.binding) || 'ATTACHMENTS'} has no bucket_name`);
+      }
+    }
   }
   return problems;
 }
@@ -935,19 +1041,26 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
 function checkConfigDrift(requireLocal) {
   const template = readFileSync(path.join(ROOT, 'wrangler.kv.toml'), 'utf8');
   let checked = 0;
+  const warnings = [];
   // The two tracked templates must not drift from each other either.
+  // Templates carry no pinned production IDs by design, so the pin
+  // requirement applies only to the local copy below.
   const otherTemplate = readFileSync(path.join(ROOT, 'wrangler.toml'), 'utf8');
-  for (const p of compareWranglerConfigs(template, otherTemplate, 'wrangler.toml')) fail(p);
+  for (const p of compareWranglerConfigs(template, otherTemplate, 'wrangler.toml', { warnings })) fail(p);
   checked += 1;
   const localPath = path.join(ROOT, 'wrangler.my.toml');
   if (existsSync(localPath)) {
-    for (const p of compareWranglerConfigs(template, readFileSync(localPath, 'utf8'))) fail(p);
+    for (const p of compareWranglerConfigs(template, readFileSync(localPath, 'utf8'), 'wrangler.my.toml', {
+      requirePinnedIds: true,
+      warnings,
+    })) fail(p);
     checked += 1;
   } else if (requireLocal) {
     fail(
       'wrangler.my.toml is missing: copy wrangler.kv.toml to wrangler.my.toml, pin database_id and the KV id (or bind R2 ATTACHMENTS), then deploy with npm run deploy:local'
     );
   }
+  for (const w of warnings) console.warn(`Supply-chain validation WARNING: ${w}`);
   return checked;
 }
 

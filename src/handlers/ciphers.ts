@@ -1525,6 +1525,19 @@ export async function handleDeleteCipher(request: Request, env: Env, userId: str
     return errorResponse('Cipher not found', 404);
   }
 
+  // Single-item soft delete counts toward the bulk volume budget
+  // (deep360 #32); re-trashing an already-trashed item is a no-op and
+  // neither burns allowance nor demands proof.
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!cipher.deletedAt) {
+    const denied = await bulkCipherBudgetGate(
+      env, storage, userId, await readOptionalJsonBody(request), 1,
+      { action: 'Deleting vault items to the trash', webVaultHint: 'delete vault items to the trash' },
+      stepUpResult
+    );
+    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+  }
+
   // Soft delete
   const expectedUpdatedAt = cipher.updatedAt;
   cipher.deletedAt = nextUpdatedAtAfter(expectedUpdatedAt);
@@ -1542,9 +1555,9 @@ export async function handleDeleteCipher(request: Request, env: Env, userId: str
     folderId: cipher.folderId ?? null,
   });
 
-  return jsonResponse(
+  return attachRotatedRecoveryCode(jsonResponse(
     cipherToResponse(cipher, [], cipherResponseOptionsForRequest(request))
-  );
+  ), stepUpResult);
 }
 
 // Permanent delete removes rows before blobs: if the row delete fails,
@@ -1720,11 +1733,22 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
     return errorResponse('Invalid JSON', 400);
   }
 
+  const stepUpResult: TwoFactorStepUpResult = {};
   if (body.folderId !== undefined) {
     const folderId = normalizeOptionalId(body.folderId);
     if (folderId) {
       const folderOk = await verifyFolderOwnership(storage, folderId, userId);
       if (!folderOk) return errorResponse('Folder not found', 404);
+    }
+    // A folder move counts toward the bulk volume budget (deep360
+    // #32); favorite-only partial updates and no-op moves do not.
+    if (normalizeOptionalId(cipher.folderId) !== folderId) {
+      const denied = await bulkCipherBudgetGate(
+        env, storage, userId, body as Record<string, unknown>, 1,
+        { action: 'Moving vault items', webVaultHint: 'move vault items' },
+        stepUpResult
+      );
+      if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
     }
     cipher.folderId = folderId;
   }
@@ -1735,15 +1759,15 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
   syncCipherComputedAliases(cipher);
 
   if (!(await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt }))) {
-    return cipherCasFailureResponse(storage, id, userId);
+    return attachRotatedRecoveryCode(await cipherCasFailureResponse(storage, id, userId), stepUpResult);
   }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
 
-  return jsonResponse(
+  return attachRotatedRecoveryCode(jsonResponse(
     cipherToResponse(cipher, [], cipherResponseOptionsForRequest(request))
-  );
+  ), stepUpResult);
 }
 
 // Bulk move/archive/soft-delete volume budget, same allowance and window
@@ -1760,8 +1784,11 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
 // delete (20000) so a genuine bulk operation never needs chunking across
 // single-use proof codes. Fixed-window boundary bursts can reach twice
 // the allowance, as with the overwrite gate. Single-item move/archive/
-// soft-delete stay session-only, as do bulk unarchive/restore (the undo
-// directions).
+// soft-delete draw on the SAME budget one item at a time (deep360 #32):
+// looping the single-item endpoints cannot trash/archive/folder-scramble
+// the whole vault session-only either — past 20/hour they take the same
+// proof, and one proof resets the allowance for the next block. Bulk
+// unarchive/restore (the undo directions) stay session-only.
 const CIPHER_BULK_FREE_PER_HOUR = CIPHER_OVERWRITE_FREE_PER_HOUR;
 const CIPHER_BULK_WINDOW_SECONDS = CIPHER_OVERWRITE_WINDOW_SECONDS;
 const CIPHER_BULK_MAX_IDS = 20000;
@@ -1877,6 +1904,19 @@ export async function handleArchiveCipher(request: Request, env: Env, userId: st
     return errorResponse('Cannot archive a deleted cipher', 400);
   }
 
+  // Single-item archive counts toward the bulk volume budget
+  // (deep360 #32); re-archiving an archived item is a no-op for the
+  // budget. Proof may ride the optional JSON body.
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!cipher.archivedAt) {
+    const denied = await bulkCipherBudgetGate(
+      env, storage, userId, await readOptionalJsonBody(request), 1,
+      { action: 'Archiving vault items', webVaultHint: 'archive vault items' },
+      stepUpResult
+    );
+    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+  }
+
   const expectedUpdatedAt = cipher.updatedAt;
   cipher.archivedAt = nextUpdatedAtAfter(expectedUpdatedAt);
   cipher.updatedAt = cipher.archivedAt;
@@ -1889,9 +1929,9 @@ export async function handleArchiveCipher(request: Request, env: Env, userId: st
   notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
 
   const attachments = await storage.getAttachmentsByCipher(cipher.id);
-  return jsonResponse(
+  return attachRotatedRecoveryCode(jsonResponse(
     cipherToResponse(cipher, attachments, cipherResponseOptionsForRequest(request))
-  );
+  ), stepUpResult);
 }
 
 // PUT/POST /api/ciphers/:id/unarchive
@@ -2129,6 +2169,10 @@ export async function purgeExpiredTrash(env: Env, now: Date = new Date()): Promi
   }
   let purged = 0;
   for (const [userId, ids] of byUser) {
+    // Re-check the quiesce before every user batch, not only at
+    // entry: a restore starting mid-purge must stop further row and
+    // blob deletes (deep360 #9). Remaining batches drain next sweep.
+    if (await isRestoreQuiesceActive(env.DB)) break;
     const capturedByCipher = await captureAttachmentBlobsByCipher(storage, ids);
     // The cutoff is re-evaluated inside the DELETE: an item restored
     // (or restored and re-trashed) after the sweep's SELECT no longer
@@ -2136,7 +2180,12 @@ export async function purgeExpiredTrash(env: Env, now: Date = new Date()): Promi
     const { deletedIds, revisionDate } = await storage.bulkDeleteCiphers(ids, userId, {
       trashedBefore: cutoff,
     });
-    await deleteCapturedAttachmentBlobs(env, storage, mergeCapturedAttachmentBlobs(capturedByCipher, deletedIds));
+    // Rows are gone; if a restore started since, leave the blobs for
+    // the orphan sweep rather than deleting keys the restored
+    // instance may reference again.
+    if (!(await isRestoreQuiesceActive(env.DB))) {
+      await deleteCapturedAttachmentBlobs(env, storage, mergeCapturedAttachmentBlobs(capturedByCipher, deletedIds));
+    }
     if (revisionDate) notifyUserCiphersSync(env, userId, revisionDate, null);
     purged += deletedIds.length;
   }

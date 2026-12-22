@@ -411,7 +411,7 @@ Android、iOS 和桌面端尚待实测。浏览器扩展的双向编辑同步、
 
 1. Fork [Bitkey 仓库](https://github.com/linuxbt/bitkey)到自己的 GitHub 账号（Cloudflare 看不到仓库时改名，见常见问题）。
 2. 进入 [Cloudflare Workers & Pages](https://dash.cloudflare.com/?to=/:account/workers-and-pages/create)，选择 Continue with GitHub 并选择你的仓库。项目名用 `bitkey`；如出现资源选择，D1 创建/选择 `bitkey-db`，KV 创建/选择 `bitkey`。不需要 R2。
-3. 构建命令填 `npm run build:ci`，部署命令填 `npm run deploy`（默认 KV；`npm run deploy:kv` 等效），根目录 `/`，生产分支 `main`。先部署一次，让 Worker 存在。
+3. 构建命令填 `npm run build:ci`，部署命令填 `npm run deploy`（默认 KV；`npm run deploy:kv` 等效），根目录 `/`，生产分支 `main`。先部署一次，让 Worker 存在。注意 cron 触发器首次部署即生效；Secret 设置完成（无 dummy 值、`JWT_SECRET` 足够强）且首管理员注册完成之前，定时备份/清理都是 no-op，但注册前仍须核对绑定（第 6 步），并尽快走完第 4–7 步。
 4. 打开 Worker → **Settings → Variables and Secrets**，添加以下**运行时 Secret**（类型选 **Secret**，不是构建变量；各自独立生成、不要复用主密码、离线备份）：
    - `JWT_SECRET`——至少 32 字符的强随机字符串（建议 64 位十六进制）。
    - `ACCOUNT_ENCRYPTION_KEY`——32 个随机字节的标准 Base64（44 字符，末尾 `=`）。
@@ -423,10 +423,10 @@ Android、iOS 和桌面端尚待实测。浏览器扩展的双向编辑同步、
 5. 给 Worker 一个地址：**Settings → Domains & Routes → Add → Custom Domain** 绑定自定义域名，或在 `wrangler.kv.toml` 设 `workers_dev = true` 后重新部署（见[访问地址设置](#访问地址设置)）。两者都没有时，部署成功也没有公开地址。
 6. 核对 **Bindings**：`DB` → D1 `bitkey-db`，`ATTACHMENTS_KV` → KV `bitkey`（Durable Objects 与 `ASSETS` 来自配置）。然后在本地被 gitignore 的 `wrangler.my.toml` 中固定 D1/KV 的 ID（见下方 CLI 部署说明）。
 7. 打开 HTTPS 地址，用 `ADMIN_SETUP_KEY` 注册首位管理员，登录后创建、保存并重新打开一个测试条目。启用 2FA 并保存恢复码。
-8. 放入真实数据或启用备份计划前：**管理设置 → 备份中心 → 备份恢复密钥**生成恢复密钥、下载私钥文件离线保存、注册公钥。跑一次备份后，在**备份签名密钥**导出签名公钥、离线保存并点**固定刚导出的公钥**。依赖备份前先演练一次解密还原（见[备份恢复密钥](#备份恢复密钥)）。
+8. 放入真实数据或启用备份计划前：**管理设置 → 备份中心 → 备份恢复密钥**生成恢复密钥、下载私钥文件离线保存、注册公钥。跑一次备份后，在**备份签名密钥**导出签名公钥、离线保存并点**固定刚导出的公钥**。依赖备份前先在**隔离实例**（独立 Worker/D1/存储/Secret，绝不共用生产绑定）演练一次解密还原——把演练归档恢复回生产会清掉刚建的信任锚（恢复公钥、pinned 签名公钥、目的地凭据），若已发生须重新注册/重新 pin/重填并核对一次新备份（见[备份恢复密钥](#备份恢复密钥)）。
 
 - 页面提示缺少 `JWT_SECRET` 时，多半是加成了构建变量；运行时 Secret 在 **Workers → Settings → Variables and Secrets**。Secret 跨部署保留，普通明文变量可能不会。
-- 如需隐藏 Web Vault，在 Workers 的“设置 → 变量和机密”中添加文本变量 `HIDE_WEB_VAULT`，值设为 `1`。启用后服务器前端页面和静态资源返回 `404`，Bitwarden 客户端所需的登录、同步、附件、图标、通知等接口及官方客户端 Passkey connector 仍可用；已缓存的 PWA 可继续用本地前端。删除该变量（或改为非 `1`）即可恢复。
+- 如需隐藏 Web Vault，在 Workers 的“设置 → 变量和机密”中添加文本变量 `HIDE_WEB_VAULT`，值设为 `1`。启用后服务器前端页面和静态资源返回 `404`，Bitwarden 客户端所需的登录、同步、附件、图标、通知等接口及官方客户端 Passkey connector 仍可用；已安装的 PWA service worker 会被自毁 worker 退役，清缓存并把客户端刷新到 404。删除该变量（或改为非 `1`）即可恢复。
 - 分享新实例地址前先完成首管理员初始化：谁先用 `ADMIN_SETUP_KEY` 注册谁就是管理员，之后注册永久锁定。
 
 > [!TIP]
@@ -459,11 +459,11 @@ Android、iOS 和桌面端尚待实测。浏览器扩展的双向编辑同步、
 - 先确认要部署的提交在 GitHub Actions CI 全绿（CodeQL/Semgrep/Scorecard 门禁、`npm run i18n:validate`、测试、Worker 打包 dry-run；阈值见 `.github/CI.md`）。CI 永不部署，合并到 main 本身也不部署——但 Cloudflare Workers Builds 推送生产分支即自动部署、不等 CI，先推后查等于绕过门禁。定时 CI 变红须在下次部署前处理。
 - 手动：打开你 Fork 的 GitHub 仓库，看到顶部同步提示后先审查差异，再点击 `Sync fork` ➜ `Update branch`。保留本地 `wrangler.my.toml` 及其固定的资源 ID（它被 gitignore，同步 fork 不会动它）与 R2 配置。
 - 部署后核对绑定、登录、同步与附件上传；CI 全绿不证明您账号的绑定或密钥正确。
-- 行为须知：KV 与 R2 双绑时写 R2、读回退 KV、删两边——对象复制到 R2 并核对无误前保留 KV 绑定，否则旧附件成孤儿。R2 绑定、`workers_dev` 等结构项改动须同步本地 `wrangler.my.toml`，`deploy:local`/`dev:local` 对漂移或文件缺失直接报错中止。远程备份解压超过 64 MiB 时附件字节存目的地外部 blob（归档不自包含，须从同一目的地恢复），本地导出超限报错；批量移动/归档/软删除、文本 Send 覆写/延后超过 20 次/小时须在 Web Vault 做 step-up。详见[新手部署教程第 12 节](./Bitkey-新手部署教程.md#12-日常使用建议)。
+- 行为须知：KV 与 R2 双绑时写 R2、读回退 KV、删两边——对象复制到 R2 并核对无误前保留 KV 绑定，否则旧附件成孤儿；配置漂移检测允许这种双绑（只打印迁移警告、不中止 `deploy:local`）。R2 绑定、`workers_dev`、`preview_urls` 等结构项改动须同步本地 `wrangler.my.toml`，`deploy:local`/`dev:local` 对漂移、文件缺失、或 `database_id`/KV `id` 未固定/仍是占位符直接报错中止。cron 首次部署即生效，但 Secret 设置与管理员初始化完成前定时工作是 no-op。主密码正确后二步验证失败会写审计（采样、不记 token 材料），恢复码剥掉全部因子写 security 级审计，已签名账户密钥对只能与新 account signatures 成套轮换并清掉受信设备/Passkey PRF 的旧包裹。远程备份解压超过 64 MiB 时附件字节存目的地外部 blob（归档不自包含，须从同一目的地恢复），本地导出超限报错；批量移动/归档/软删除、文本 Send 覆写/延后超过 20 次/小时须在 Web Vault 做 step-up。Deep360：外部附件归档可在导入时选 blob 目的地恢复（服务器拉取并校验哈希）或用 CLI 合并（`--external-blobs-dir`）；旧签名 pin 须重新 pin；每用户行数上限（20000/2000/2000）与派生用量计数生效；离线解锁到期绑定在加密 profile 内（绑定前记录须联网登录一次），离线快照带完整性链，reprompt 条目排除在密码健康/重复检测之外，放宽自动锁须主密码证明且不重置空闲计时。详见[新手部署教程第 12 节](./Bitkey-新手部署教程.md#12-日常使用建议)。
 
 ## CLI 部署
 
-前置条件：Node.js 版本符合 `package.json` 的 `engines`、一个 Cloudflare 账号、已克隆本仓库。`npm run deploy` 每次先跑 `npm ci`、供应链校验、双 tsc（服务端 + webapp）与全测试，耗时数分钟，任一失败即中止部署。`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY` 任一为已知 dummy/占位值时全站返回 `500` 且 cron 全部跳过（含定时备份）；务必生成真随机密钥，注册后删除 `ADMIN_SETUP_KEY`，不要留占位。以下顺序可独立完成首次部署；Secret 用 Wrangler 设置，敏感值不进仓库。
+前置条件：Node.js 版本符合 `package.json` 的 `engines`、一个 Cloudflare 账号、已克隆本仓库。`npm run deploy` 每次先跑 `npm ci`、供应链校验、双 tsc（服务端 + webapp）与全测试，耗时数分钟，任一失败即中止部署。`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY` 任一为已知 dummy/占位值时全站返回 `500` 且 cron 全部跳过（含定时备份）；`JWT_SECRET` 缺失/太弱或首管理员初始化未完成时 cron 同样是 no-op，尽管触发器首次部署就已生效。务必生成真随机密钥，注册后删除 `ADMIN_SETUP_KEY`，不要留占位。以下顺序可独立完成首次部署；Secret 用 Wrangler 设置，敏感值不进仓库。
 
 ```powershell
 git clone https://github.com/linuxbt/bitkey.git
@@ -512,7 +512,7 @@ npm run dev:kv
 
 然后打开 `https://localhost:8787`（dev 脚本带 `--local-protocol https`，因为 Worker 拒绝明文 HTTP；对 localhost 的自签名证书警告选择继续访问），用 `.dev.vars` 里的 `ADMIN_SETUP_KEY` 注册首位管理员并登录。`npm run dev` 是对 `wrangler.toml` 的等效命令；`npm run dev:local` 使用被 gitignore 的 `wrangler.my.toml`（见下方固定 ID 说明）。功能开关与部署相同，例如 `$env:ENABLE_SEND = '1'; npm run dev:kv`（邀请注册同样需要 `ENABLE_INVITES=1`，默认关闭）。
 
-> **首次部署成功后必做：** 在**本地、被 gitignore 的**配置中固定真实的 `database_id` 和 KV 命名空间 `id`——把 `wrangler.kv.toml` 复制为 `wrangler.my.toml`，在其中填好占位 ID 行，用 `npm run deploy:local` 部署。生产 ID 不应被迫写进受跟踪模板或公开 fork。未固定前资源按名称解析：改 Worker 名会新建一个空 KV 命名空间（附件看起来全丢了），同一账号里用默认名部署的第二实例会悄悄连上生产数据库和生产 KV。第二实例必须有独立的 Worker 名、`database_name`/`database_id`、KV `id`、运行时密钥与恢复密钥，绝不能把固定好的生产 ID（或 `wrangler.my.toml`）抄过去。Git 集成（Workers Builds）部署只能看到仓库，需要把 ID 放在私有 fork 的模板里，或改用本地部署。详见[新手部署教程第 9 节](./Bitkey-新手部署教程.md#9-固定资源-id必做改名与第二实例)。
+> **首次部署成功后必做（本地部署强制）：** 在**本地、被 gitignore 的**配置中固定真实的 `database_id` 和 KV 命名空间 `id`——任一 ID 缺失或仍是占位符时 `deploy:local`/`dev:local` 直接报错中止————把 `wrangler.kv.toml` 复制为 `wrangler.my.toml`，在其中填好占位 ID 行，用 `npm run deploy:local` 部署。生产 ID 不应被迫写进受跟踪模板或公开 fork。未固定前资源按名称解析：改 Worker 名会新建一个空 KV 命名空间（附件看起来全丢了），同一账号里用默认名部署的第二实例会悄悄连上生产数据库和生产 KV。第二实例必须有独立的 Worker 名、`database_name`/`database_id`、KV `id`、运行时密钥与恢复密钥，绝不能把固定好的生产 ID（或 `wrangler.my.toml`）抄过去。Git 集成（Workers Builds）部署只能看到仓库，需要把 ID 放在私有 fork 的模板里，或改用本地部署。详见[新手部署教程第 9 节](./Bitkey-新手部署教程.md#9-固定资源-id必做改名与第二实例)。
 
 ---
 

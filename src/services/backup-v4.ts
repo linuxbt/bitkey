@@ -12,6 +12,7 @@ import { StorageService } from './storage';
 import {
   generateBackupSignerKey,
   buildAttachmentsDigestInput,
+  signBackupDigest,
   verifyBackupSignature,
   normalizeBackupDsa,
   resolveSignatureDsa,
@@ -674,14 +675,54 @@ export async function getBackupSignerPublicKeyExport(
 // instance signer itself must verify.
 const BACKUP_TRUSTED_SIGNER_KEYS_TABLE = 'backup_trusted_signer_keys';
 
+/**
+ * Pin authentication (deep360 #34): the pin table lives in the same D1
+ * database an attacker with a D1 write primitive can reach, so a bare
+ * (key_id, public_key) row is not a trust anchor — it can be injected
+ * wholesale and then "verify" a forged archive signed by the injected
+ * key. Every pin therefore carries an HMAC keyed by a Worker secret
+ * (ACCOUNT_ENCRYPTION_KEY, falling back to JWT_SECRET) over the pin
+ * contents. Rows without a valid MAC — including every pin registered
+ * before this change — are NOT trusted and are excluded from listing
+ * and verification; the admin re-registers (re-pins) the signer public
+ * key, which rewrites the row with a MAC. There is deliberately no
+ * silent migration of legacy rows: a legacy row is indistinguishable
+ * from an injected one.
+ */
+async function trustedSignerPinMac(env: Env, keyId: string, publicKey: string, createdAt: string): Promise<string | null> {
+  const secret = String(env.ACCOUNT_ENCRYPTION_KEY || env.JWT_SECRET || '');
+  if (!secret) return null;
+  const keyMaterial = await crypto.subtle.digest(
+    'SHA-256', new TextEncoder().encode(`bitkey.trusted-signer-pin.v1\0${secret}`));
+  const key = await crypto.subtle.importKey('raw', keyMaterial, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const mac = await crypto.subtle.sign(
+    'HMAC', key, new TextEncoder().encode(`${keyId}\n${publicKey}\n${createdAt}`));
+  return Array.from(new Uint8Array(mac), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function timingSafeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
 async function ensureTrustedSignerKeysTable(env: Env): Promise<void> {
   await env.DB.prepare(
     `CREATE TABLE IF NOT EXISTS ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} (
       key_id TEXT PRIMARY KEY,
       public_key TEXT NOT NULL,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      mac TEXT NOT NULL DEFAULT ''
     )`
   ).run();
+  const columns = await env.DB.prepare(`PRAGMA table_info(${BACKUP_TRUSTED_SIGNER_KEYS_TABLE})`)
+    .all<{ name: string }>();
+  if (!(columns.results || []).some((column) => column.name === 'mac')) {
+    await env.DB.prepare(
+      `ALTER TABLE ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} ADD COLUMN mac TEXT NOT NULL DEFAULT ''`
+    ).run();
+  }
 }
 
 export async function listTrustedBackupSignerKeys(
@@ -689,13 +730,23 @@ export async function listTrustedBackupSignerKeys(
 ): Promise<Array<{ keyId: string; publicKey: string; createdAt: string }>> {
   await ensureTrustedSignerKeysTable(env);
   const rows = await env.DB.prepare(
-    `SELECT key_id, public_key, created_at FROM ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} ORDER BY created_at ASC`
-  ).all<{ key_id: string; public_key: string; created_at: string }>();
-  return (rows.results || []).map((row) => ({
-    keyId: String(row.key_id || ''),
-    publicKey: String(row.public_key || ''),
-    createdAt: String(row.created_at || ''),
-  }));
+    `SELECT key_id, public_key, created_at, mac FROM ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} ORDER BY created_at ASC`
+  ).all<{ key_id: string; public_key: string; created_at: string; mac: string }>();
+  const authenticated: Array<{ keyId: string; publicKey: string; createdAt: string }> = [];
+  for (const row of rows.results || []) {
+    const keyId = String(row.key_id || '');
+    const publicKey = String(row.public_key || '');
+    const createdAt = String(row.created_at || '');
+    const expected = await trustedSignerPinMac(env, keyId, publicKey, createdAt);
+    if (!expected || !timingSafeEqualHex(String(row.mac || ''), expected)) {
+      // Legacy (pre-MAC) or injected/tampered pin: never trusted. The
+      // admin must re-pin the signer key explicitly to restore trust.
+      console.warn('Ignoring unauthenticated trusted signer pin (missing/invalid MAC); re-pin the signer key', { keyId });
+      continue;
+    }
+    authenticated.push({ keyId, publicKey, createdAt });
+  }
+  return authenticated;
 }
 
 export async function addTrustedBackupSignerKey(
@@ -731,9 +782,18 @@ export async function addTrustedBackupSignerKey(
     throw new Error('Signer key id does not match the SHA-256 fingerprint of the public key');
   }
   await ensureTrustedSignerKeysTable(env);
+  const createdAt = new Date().toISOString();
+  const mac = await trustedSignerPinMac(env, fingerprint, normalizedPublicKey, createdAt);
+  if (!mac) {
+    throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate signer pins');
+  }
+  // Upsert: re-pinning the same key rewrites a legacy/unauthenticated
+  // row with a MAC instead of failing on the primary key.
   await env.DB.prepare(
-    `INSERT INTO ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} (key_id, public_key, created_at) VALUES (?, ?, ?)`
-  ).bind(fingerprint, normalizedPublicKey, new Date().toISOString()).run();
+    `INSERT INTO ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} (key_id, public_key, created_at, mac) VALUES (?, ?, ?, ?)
+     ON CONFLICT(key_id) DO UPDATE SET public_key = excluded.public_key,
+       created_at = excluded.created_at, mac = excluded.mac`
+  ).bind(fingerprint, normalizedPublicKey, createdAt, mac).run();
 }
 
 export async function removeTrustedBackupSignerKey(env: Env, keyId: string): Promise<number> {
@@ -807,6 +867,55 @@ export async function assertPlaintextRestoreSignature(
     if (!name.startsWith('attachments/')) continue;
     attachmentEntries.push({ name, sha256Hex: await sha256Hex(bytes) });
   }
+  // External-attachment archives (deep360 MH2): the signed manifest
+  // carries each external blob's SHA-256, and new exports bind
+  // attachmentsHash to those manifest entries (not to whatever happens
+  // to be inline), so a CLI-merged archive — manifest and signature
+  // untouched, blobs added under attachments/ — still verifies, and a
+  // remote-fetch restore verifies before any blob is downloaded.
+  // Legacy external archives were signed over an empty inline set;
+  // that form is accepted only when every inline blob present matches
+  // the signed manifest hash/size exactly, so the binding still holds
+  // through the manifest. Extra inline files not in the manifest fail.
+  let manifestAttachmentStorage: string | null = null;
+  const manifestBlobEntries: Array<{ name: string; sha256Hex: string }> = [];
+  const manifestBlobByName = new Map<string, { sizeBytes: number; sha256Hex?: string }>();
+  try {
+    const manifest = JSON.parse(new TextDecoder().decode(manifestBytes)) as {
+      attachmentStorage?: unknown;
+      attachmentBlobs?: Array<{ blobName?: unknown; sizeBytes?: unknown; sha256Hex?: unknown }>;
+    };
+    manifestAttachmentStorage = typeof manifest.attachmentStorage === 'string'
+      ? manifest.attachmentStorage : null;
+    for (const blob of manifest.attachmentBlobs || []) {
+      const blobName = String(blob?.blobName || '').trim();
+      if (!blobName) continue;
+      const entryName = `attachments/${blobName}.bin`;
+      const blobSha = typeof blob.sha256Hex === 'string' ? blob.sha256Hex.trim().toLowerCase() : undefined;
+      manifestBlobByName.set(entryName, {
+        sizeBytes: Number(blob.sizeBytes) || 0,
+        ...(blobSha ? { sha256Hex: blobSha } : {}),
+      });
+      if (blobSha) manifestBlobEntries.push({ name: entryName, sha256Hex: blobSha });
+    }
+  } catch {
+    throw new Error('Backup archive manifest is malformed');
+  }
+  const isExternal = manifestAttachmentStorage === 'external';
+  if (isExternal) {
+    for (const entry of attachmentEntries) {
+      const declared = manifestBlobByName.get(entry.name);
+      if (!declared) {
+        throw new Error(`Backup archive contains an attachment not declared in the signed manifest: ${entry.name}`);
+      }
+      if (files[entry.name].byteLength !== declared.sizeBytes) {
+        throw new Error(`Backup attachment size does not match the signed manifest: ${entry.name}`);
+      }
+      if (declared.sha256Hex && entry.sha256Hex !== declared.sha256Hex) {
+        throw new Error(`Backup attachment content does not match the signed manifest: ${entry.name}`);
+      }
+    }
+  }
   const signatureKeyId = String(signature.signerKeyId || '').trim();
   const signatureBytesValue = String(signature.signature || '').trim();
   if (!/^[0-9a-f]{64}$/i.test(signatureKeyId)) {
@@ -818,14 +927,24 @@ export async function assertPlaintextRestoreSignature(
   if (String(signature.signedFields?.signerKeyId ?? '') !== signatureKeyId) {
     throw new Error('Backup signature signer key id does not match the signed fields');
   }
-  const signedFields = {
+  const attachmentsHashCandidates: string[] = [];
+  if (isExternal && manifestBlobEntries.length) {
+    attachmentsHashCandidates.push(
+      await sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput(manifestBlobEntries))));
+  }
+  attachmentsHashCandidates.push(
+    await sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput(
+      isExternal ? [] : attachmentEntries))));
+  const dbJsonHash = await sha256Hex(dbBytes);
+  const archiveManifestHash = await sha256Hex(manifestBytes);
+  const signedFieldsCandidates = attachmentsHashCandidates.map((attachmentsHash) => ({
     keyId: signature.signedFields?.keyId ?? '',
     signerKeyId: signature.signedFields?.signerKeyId ?? '',
     exportedAt: signature.signedFields?.exportedAt ?? '',
-    dbJsonHash: await sha256Hex(dbBytes),
-    archiveManifestHash: await sha256Hex(manifestBytes),
-    attachmentsHash: await sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput(attachmentEntries))),
-  };
+    dbJsonHash,
+    archiveManifestHash,
+    attachmentsHash,
+  }));
   const verifyAgainst = async (key: { keyId: string; publicKey: string }): Promise<boolean> => {
     if (key.keyId.toLowerCase() !== signatureKeyId.toLowerCase()) return false;
     let publicKeyBytes: Uint8Array;
@@ -837,7 +956,8 @@ export async function assertPlaintextRestoreSignature(
     // keyId must be the fingerprint of the key it names, including for
     // rows pinned before registration enforced the binding.
     if (await sha256Hex(publicKeyBytes) !== key.keyId.toLowerCase()) return false;
-    return verifyBackupSignature(publicKeyBytes, signatureBytesValue, signedFields, resolveSignatureDsa(signature.alg));
+    return signedFieldsCandidates.some((signedFields) =>
+      verifyBackupSignature(publicKeyBytes, signatureBytesValue, signedFields, resolveSignatureDsa(signature.alg)));
   };
 
   const ownSigner = await readExistingSignerPublicKey(env);
@@ -863,6 +983,109 @@ export async function assertPlaintextRestoreSignature(
   if (!ownSigner || !await verifyAgainst(ownSigner)) {
     throw new Error('Backup signature does not match this instance signer key; the archive may be forged or tampered with');
   }
+}
+
+/**
+ * Remote attachment index authentication. The index lives on the backup
+ * destination, where a write-only storage attacker could otherwise
+ * tamper with it to make attachment sync skip blobs that are not really
+ * there, or to drop archive->blob references so retention pruning
+ * deletes blobs a retained archive still needs. The index payload is
+ * therefore signed with the Worker-held backup signer (domain-separated
+ * from archive signatures via the keyId field, which is never a real
+ * recovery key id) and verified against this instance's signer or any
+ * pinned signer before its contents are trusted for skipping/pruning.
+ */
+export interface RemoteAttachmentIndexSignature {
+  signerKeyId: string;
+  signedAt: string;
+  signature: string;
+}
+
+const REMOTE_ATTACHMENT_INDEX_DOMAIN = 'remote-attachment-index-v1';
+
+function remoteAttachmentIndexSignedFields(
+  signerKeyId: string,
+  signedAt: string,
+  payloadSha256Hex: string
+): BackupSignature['signedFields'] {
+  return {
+    keyId: REMOTE_ATTACHMENT_INDEX_DOMAIN,
+    signerKeyId,
+    exportedAt: signedAt,
+    dbJsonHash: payloadSha256Hex,
+    archiveManifestHash: '',
+    attachmentsHash: '',
+  };
+}
+
+/**
+ * Destination binding for the remote attachment index (deep360 #3):
+ * the signed index payload carries this value so an index copied from
+ * another destination (or another instance pointing at a different
+ * bucket/path/credentials) never authenticates here. Keyed by a Worker
+ * secret so the value stored on the destination does not leak a
+ * dictionary-attackable hash of the destination credentials. Rotating
+ * the secret invalidates the binding and the index is rebuilt
+ * (fail-safe: pruning skipped that round).
+ */
+export async function remoteAttachmentIndexDestinationBinding(
+  env: Env,
+  destinationIdentity: string
+): Promise<string> {
+  const secret = String(env.ACCOUNT_ENCRYPTION_KEY || env.JWT_SECRET || '');
+  return sha256Hex(new TextEncoder().encode(
+    `bitkey.remote-attachment-index.destination.v1\0${secret}\0${destinationIdentity}`));
+}
+
+export async function signRemoteAttachmentIndex(
+  env: Env,
+  canonicalPayload: string
+): Promise<RemoteAttachmentIndexSignature> {
+  const signer = await ensureBackupSignerKey(env);
+  const signedAt = new Date().toISOString();
+  const payloadSha256Hex = await sha256Hex(new TextEncoder().encode(canonicalPayload));
+  return {
+    signerKeyId: signer.keyId,
+    signedAt,
+    signature: signBackupDigest(
+      signer.privateKey,
+      remoteAttachmentIndexSignedFields(signer.keyId, signedAt, payloadSha256Hex),
+      signer.alg
+    ),
+  };
+}
+
+export async function verifyRemoteAttachmentIndexSignature(
+  env: Env,
+  canonicalPayload: string,
+  signature: RemoteAttachmentIndexSignature | null | undefined
+): Promise<boolean> {
+  const signerKeyId = String(signature?.signerKeyId || '').trim();
+  const signedAt = String(signature?.signedAt || '').trim();
+  const signatureValue = String(signature?.signature || '').trim();
+  if (!/^[0-9a-f]{64}$/i.test(signerKeyId) || !signedAt || !signatureValue) return false;
+  const payloadSha256Hex = await sha256Hex(new TextEncoder().encode(canonicalPayload));
+  const signedFields = remoteAttachmentIndexSignedFields(signerKeyId, signedAt, payloadSha256Hex);
+  const candidates: Array<{ keyId: string; publicKey: string }> = [];
+  const ownSigner = await readExistingSignerPublicKey(env).catch(() => null);
+  if (ownSigner) candidates.push(ownSigner);
+  for (const pinned of await listTrustedBackupSignerKeys(env).catch(() => [])) {
+    candidates.push({ keyId: pinned.keyId, publicKey: pinned.publicKey });
+  }
+  for (const candidate of candidates) {
+    if (candidate.keyId.toLowerCase() !== signerKeyId.toLowerCase()) continue;
+    let publicKeyBytes: Uint8Array;
+    try {
+      publicKeyBytes = base64UrlToBytes(candidate.publicKey);
+    } catch {
+      continue;
+    }
+    // keyId must be the fingerprint of the key it names.
+    if (await sha256Hex(publicKeyBytes) !== candidate.keyId.toLowerCase()) continue;
+    if (verifyBackupSignature(publicKeyBytes, signatureValue, signedFields)) return true;
+  }
+  return false;
 }
 
 /**

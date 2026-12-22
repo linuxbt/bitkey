@@ -69,6 +69,7 @@ export interface CipherLogin {
   uris?: CipherLoginUri[] | null;
   fido2Credentials?: CipherLoginPasskey[] | null;
   autofillOnPageLoad?: boolean | null;
+  httpAuthenticationEnabled?: boolean | null;
   uri?: string | null;
   passwordRevisionDate?: string | null;
   response?: unknown | null;
@@ -351,6 +352,11 @@ export interface VaultDraft {
   loginTotp: string;
   loginUris: VaultDraftLoginUri[];
   loginFido2Credentials: Array<Record<string, unknown>>;
+  // Login settings carried through import/edit so they are not
+  // silently reset; absent means "keep existing / server default".
+  loginAutofillOnPageLoad?: boolean | null;
+  loginHttpAuthenticationEnabled?: boolean | null;
+  loginPasswordRevisionDate?: string | null;
   cardholderName: string;
   cardNumber: string;
   cardBrand: string;

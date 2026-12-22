@@ -1631,6 +1631,12 @@ Object.assign(zhCN, {
   "txt_bulk_overwrite_proof_title": "确认批量操作",
   "txt_bulk_overwrite_proof_message": "你在一小时内已进行多次批量改动，本次操作须输入主密码，启用两步验证时还须 step-up 码（当前 TOTP 或恢复码）。确认后继续；一次证明覆盖接下来一批。",
   "txt_remove_devices_one_by_one_step_up": "step-up 码为一次性，一个码无法同时删除多台设备。请逐台删除，或使用删除全部设备。",
+  "txt_log_action_auth_login_failed_bad_two_factor": "登录失败：两步验证码错误",
+  "txt_log_action_auth_two_factor_recovery_code_used": "已使用恢复码：全部两步验证因素已移除",
+  "txt_import_additional_groupings_preserved": "注意：{count} 个额外的标签/文件夹/集合已保留为自定义字段；只有第一个分组变成了文件夹。",
+  "txt_timeout_relax_requires_password": "延长超时（包括“永不”）或把超时动作从退出登录改成锁定，需要输入主密码；缩短不需要。更改此设置不会重置空闲计时。",
+  "txt_backup_external_attachments_destination": "存放外部附件文件的备份目的地",
+  "txt_backup_external_attachments_help": "此档案把 {count} 个附件文件作为外部 blob 存在备份目的地上，档案本身不含附件。选择该目的地，服务器会在恢复时拉取并校验哈希；或先用恢复 CLI 合并（--external-blobs-dir）。",
 });
 
 export default zhCN;

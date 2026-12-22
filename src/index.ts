@@ -11,10 +11,13 @@ import { purgeAllExpiredSends } from './handlers/sends-shared';
 import { purgeExpiredTrash } from './handlers/ciphers';
 import { sweepOrphanedAttachmentBlobs } from './handlers/attachments';
 import { knownDummyServerSecretName } from './config/known-dummy-secrets';
+import { LIMITS } from './config/limits';
 import { isRestoreQuiesceActive } from './services/backup-import';
 import { runMaintenanceSweep } from './services/maintenance-sweep';
 import {
+  hiddenWebVaultServiceWorkerResponse,
   isBackendRequestPath,
+  isServiceWorkerRequestPath,
   isWebVaultHidden,
   webVaultNotFoundResponse,
 } from './web-vault-visibility';
@@ -112,6 +115,12 @@ export default {
     const requestPath = new URL(normalizedRequest.url).pathname;
 
     if (isWebVaultHidden(env) && !isBackendRequestPath(requestPath)) {
+      // A previously installed PWA worker would keep serving its
+      // cached shell over this 404; /sw.js gets the self-destroying
+      // worker so the next update check retires it (deep360 #20).
+      if (isServiceWorkerRequestPath(requestPath)) {
+        return hiddenWebVaultServiceWorkerResponse(normalizedRequest);
+      }
       return webVaultNotFoundResponse(normalizedRequest);
     }
 
@@ -159,12 +168,24 @@ export default {
 
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     void controller;
-    // Same fail-closed dummy-secret guard as the fetch path: a scheduled
-    // backup/purge must not run (and encrypt/sign with known public
-    // placeholder secrets) on an instance the router refuses to serve.
+    // The cron trigger goes live with the very first deploy, before the
+    // operator has necessarily set the runtime Secrets, verified the
+    // D1/KV/R2 bindings, or registered the first administrator. Deletion
+    // class work (trash/expired-Send purges, maintenance caps, orphan
+    // blob sweep, backup pruning) must never run against a database the
+    // operator has not confirmed is theirs, so scheduled work is gated
+    // on the same readiness the fetch path demands, in this order:
+    // (1) no known dummy/placeholder secret, (2) JWT_SECRET present and
+    // strong enough for the router to serve, (3) database initialized,
+    // (4) first-administrator setup completed. Until then every tick is
+    // a no-op; the first tick after setup drains any backlog.
     const dummySecretName = knownDummyServerSecretName(env);
     if (dummySecretName) {
       console.error(`Skipping scheduled work: ${dummySecretName} is a known public dummy/placeholder value`);
+      return;
+    }
+    if ((env.JWT_SECRET || '').trim().length < LIMITS.auth.jwtSecretMinLength) {
+      console.error('Skipping scheduled work: JWT_SECRET is not set or too weak (setup incomplete)');
       return;
     }
     await ensureDatabaseInitialized(env);
@@ -172,6 +193,12 @@ export default {
       console.error('Skipping scheduled backup because DB init failed:', dbInitError);
       return;
     }
+    const setupStorage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+    if (!await setupStorage.isRegistered()) {
+      console.warn('Skipping scheduled work: administrator setup not completed yet');
+      return;
+    }
+    initializedVaults.add(env.DB);
     // Restore quiesce: purges, scheduled backup and maintenance sweeps
     // all write/delete; running them across the table swap would delete
     // or resurrect rows in the restored instance. The next cron tick

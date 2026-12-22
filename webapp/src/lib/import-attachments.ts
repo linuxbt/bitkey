@@ -105,6 +105,36 @@ export function remapImportAttachmentsAfterDedupe<T extends ImportAttachmentFile
   });
 }
 
+// Partition attachments before chunked import. An id-only attachment
+// (ZIP bundle shape) whose source id matches more than one cipher in
+// the whole payload is ambiguous and must fail loudly. Chunking
+// destroyed that detection: routing picked the first cipher with the
+// id, sent the attachment with only that cipher's chunk, and the
+// per-chunk resolver then saw a unique match and mounted the file on
+// a guessed item. Ambiguous attachments are therefore held back from
+// every chunk and reported as failed by the caller. Attachments
+// carrying a source index are precise and never ambiguous here.
+export function partitionAmbiguousIdOnlyAttachments<T extends ImportAttachmentFileLike>(
+  attachments: T[],
+  ciphers: Array<Record<string, unknown>>
+): { mountable: T[]; ambiguous: T[] } {
+  const countBySourceId = new Map<string, number>();
+  for (const cipher of ciphers) {
+    const id = String(cipher?.id || '').trim();
+    if (id) countBySourceId.set(id, (countBySourceId.get(id) || 0) + 1);
+  }
+  const mountable: T[] = [];
+  const ambiguous: T[] = [];
+  for (const attachment of attachments) {
+    const rawIndex = attachment.sourceCipherIndex;
+    const hasIndex = typeof rawIndex === 'number' && Number.isInteger(rawIndex) && rawIndex >= 0;
+    const sourceId = String(attachment.sourceCipherId || '').trim();
+    if (!hasIndex && sourceId && (countBySourceId.get(sourceId) || 0) > 1) ambiguous.push(attachment);
+    else mountable.push(attachment);
+  }
+  return { mountable, ambiguous };
+}
+
 export interface ExistingAttachmentRef {
   id: string;
   fileName: string;

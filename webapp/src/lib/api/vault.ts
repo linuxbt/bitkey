@@ -22,6 +22,7 @@ import {
 import { readResponseBytesWithProgress } from '../download';
 import { loadVaultCoreSyncSnapshot } from './vault-sync';
 import { cipherFieldMetadata } from '../cipher-fields';
+import { uriDedupeKey } from '../import-format-shared';
 import { t } from '../i18n';
 
 type CipherLoginData = NonNullable<Cipher['login']>;
@@ -165,6 +166,12 @@ export interface CiphersImportPayload {
   // being silently discarded; never sent to the server.
   unsupportedSectionCount?: number;
   unsupportedSections?: string[];
+  // Client-side only: additional tags/folders/collections beyond the
+  // one folder an item can live in, preserved as custom fields and
+  // counted for their own summary line (they were imported, unlike
+  // unsupported sections). Also included in unsupportedSectionCount
+  // for backward-compatible warning totals; never sent to the server.
+  additionalGroupingCount?: number;
   // Sent as the Idempotency-Key header, never in the body. The import
   // page mints one key per selected file + import options and reuses it
   // when the same import is retried after a failure, so the server can
@@ -806,6 +813,9 @@ function draftFromDecryptedCipher(cipher: Cipher): VaultDraft {
     draft.loginFido2Credentials = Array.isArray(cipher.login.fido2Credentials)
       ? cipher.login.fido2Credentials.filter((item): item is Record<string, unknown> => !!item && typeof item === 'object')
       : [];
+    draft.loginAutofillOnPageLoad = typeof cipher.login.autofillOnPageLoad === 'boolean' ? cipher.login.autofillOnPageLoad : null;
+    draft.loginHttpAuthenticationEnabled = typeof cipher.login.httpAuthenticationEnabled === 'boolean' ? cipher.login.httpAuthenticationEnabled : null;
+    draft.loginPasswordRevisionDate = cipher.login.passwordRevisionDate ?? null;
     const seenUris = new Set<string>();
     const uris = (cipher.login.uris || [])
       .map((entry) => {
@@ -824,7 +834,9 @@ function draftFromDecryptedCipher(cipher: Cipher): VaultDraft {
       })
       .filter((entry) => {
         if (!entry.uri) return false;
-        const key = entry.uri.toLowerCase();
+        // Only scheme/host are case-insensitive, and the same URI
+        // with a different match type is a distinct setting.
+        const key = `${uriDedupeKey(entry.uri)}\n${entry.match ?? ''}`;
         if (seenUris.has(key)) return false;
         seenUris.add(key);
         return true;
@@ -978,7 +990,7 @@ async function encryptUris(
   for (const entry of uris || []) {
     const trimmed = String(entry?.uri || '').trim();
     if (!trimmed) continue;
-    const key = trimmed.toLowerCase();
+    const key = `${uriDedupeKey(trimmed)}\n${typeof entry?.match === 'number' && Number.isFinite(entry.match) ? entry.match : ''}`;
     if (seen.has(key)) continue;
     seen.add(key);
     const preservedExtra =
@@ -1478,7 +1490,16 @@ async function buildCipherPayload(
       username: await encryptTextValue(draft.loginUsername, keys.enc, keys.mac),
       password: await encryptTextValue(draft.loginPassword, keys.enc, keys.mac),
       totp: await encryptTextValue(draft.loginTotp, keys.enc, keys.mac),
-      passwordRevisionDate: passwordChanged ? now : existingLogin.passwordRevisionDate ?? null,
+      // Login settings carried by the draft (import) win over the
+      // defaults; an actual password change on an existing item
+      // still stamps the revision date at edit time. Previously an
+      // imported autofillOnPageLoad/passwordRevisionDate was reset
+      // here even when the parser preserved it.
+      autofillOnPageLoad: draft.loginAutofillOnPageLoad ?? existingLogin.autofillOnPageLoad ?? null,
+      httpAuthenticationEnabled: draft.loginHttpAuthenticationEnabled ?? existingLogin.httpAuthenticationEnabled ?? null,
+      passwordRevisionDate: cipher && passwordChanged
+        ? now
+        : draft.loginPasswordRevisionDate ?? existingLogin.passwordRevisionDate ?? (passwordChanged ? now : null),
       fido2Credentials: await normalizeFido2Credentials(existingFido2, keys.enc, keys.mac),
       uris: await encryptUris(draft.loginUris || [], keys.enc, keys.mac),
     };

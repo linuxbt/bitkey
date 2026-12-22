@@ -1,5 +1,6 @@
 import { hkdf } from '@/lib/crypto';
 import { cipherFieldMetadata } from './cipher-fields';
+import { uriDedupeKey } from './import-format-shared';
 import { t } from '@/lib/i18n';
 import type { VaultDraft } from '@/lib/types';
 import type { ImportResultSummary } from '@/components/ImportPage';
@@ -82,7 +83,8 @@ export function summarizeImportResult(
   droppedHistoryCount = 0,
   serverSkippedItems: Array<{ index: number; reason: string }> = [],
   unsupportedSectionCount = 0,
-  unsupportedSections: string[] = []
+  unsupportedSections: string[] = [],
+  additionalGroupingCount = 0
 ): ImportResultSummary {
   const typeLabel = (type: number): string => {
     if (type === 1) return t('txt_login');
@@ -122,6 +124,7 @@ export function summarizeImportResult(
     serverSkippedItems: Array.isArray(serverSkippedItems) ? serverSkippedItems : [],
     unsupportedSectionCount: Math.max(0, unsupportedSectionCount || 0),
     unsupportedSections: Array.isArray(unsupportedSections) ? unsupportedSections : [],
+    additionalGroupingCount: Math.max(0, additionalGroupingCount || 0),
   };
 }
 
@@ -277,7 +280,9 @@ export function importCipherToDraft(cipher: Record<string, unknown>, folderId: s
       })
       .filter((u) => {
         if (!u.uri) return false;
-        const key = u.uri.toLowerCase();
+        // Only scheme/host are case-insensitive; URIs differing in
+        // path/query case are distinct and both must survive.
+        const key = `${uriDedupeKey(u.uri)}\n${u.match ?? ''}`;
         if (seenUris.has(key)) return false;
         seenUris.add(key);
         return true;
@@ -293,6 +298,9 @@ export function importCipherToDraft(cipher: Record<string, unknown>, folderId: s
     draft.loginFido2Credentials = Array.isArray(login.fido2Credentials)
       ? login.fido2Credentials.filter((item): item is Record<string, unknown> => !!item && typeof item === 'object')
       : [];
+    draft.loginAutofillOnPageLoad = typeof login.autofillOnPageLoad === 'boolean' ? login.autofillOnPageLoad : null;
+    draft.loginHttpAuthenticationEnabled = typeof login.httpAuthenticationEnabled === 'boolean' ? login.httpAuthenticationEnabled : null;
+    draft.loginPasswordRevisionDate = asText(login.passwordRevisionDate).trim() || null;
   } else if (type === 3) {
     const card = (cipher.card || {}) as Record<string, unknown>;
     draft.cardholderName = asText(card.cardholderName);

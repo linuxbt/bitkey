@@ -491,6 +491,7 @@ export function chunkImportPayload(
       chunkPayload.droppedHistoryCount = payload.droppedHistoryCount;
       chunkPayload.unsupportedSectionCount = payload.unsupportedSectionCount;
       chunkPayload.unsupportedSections = payload.unsupportedSections;
+      chunkPayload.additionalGroupingCount = payload.additionalGroupingCount;
     }
     return {
       payload: chunkPayload,
@@ -539,19 +540,82 @@ export interface ImportDedupeResult {
   indexMap: Map<number, number>;
 }
 
-export function dedupeImportPayload(payload: CiphersImportPayload): ImportDedupeResult {
-  const seen = new Map<string, number>();
+export interface ImportDedupeOptions {
+  // When true (default), identical content filed in different
+  // folders is NOT a duplicate: each folder attribution is kept.
+  // The import page turns this off when folders are dropped or
+  // replaced by a single target folder, where every copy would land
+  // in the same place anyway.
+  folderDistinction?: boolean;
+}
+
+// Folder attribution of one cipher, for dedupe distinction: the
+// folder relationship(s) resolved to folder names, falling back to
+// raw folderId/folder/collectionIds markers when no relationship
+// exists. Null means unfiled.
+function importCipherFolderKey(
+  relationshipNames: Map<number, string[]>,
+  cipher: Record<string, unknown>,
+  index: number
+): string | null {
+  const names = relationshipNames.get(index) || [];
+  if (names.length) return [...new Set(names)].sort().join('\n');
+  const folderId = String(cipher?.folderId || '').trim();
+  if (folderId) return `folderId:${folderId}`;
+  const folder = String(cipher?.folder || '').trim();
+  if (folder) return `folder:${folder}`;
+  const collectionIds = Array.isArray(cipher?.collectionIds)
+    ? cipher.collectionIds.map((id) => String(id || '').trim()).filter(Boolean)
+    : [];
+  if (collectionIds.length) return `collections:${[...new Set(collectionIds)].sort().join('\n')}`;
+  return null;
+}
+
+export function dedupeImportPayload(
+  payload: CiphersImportPayload,
+  options: ImportDedupeOptions = {}
+): ImportDedupeResult {
+  const folderDistinction = options.folderDistinction !== false;
+  // Per content fingerprint, the kept copies and the folder each one
+  // carries. A repeat is a duplicate only when its folder attribution
+  // is already represented by a kept copy, or can be merged onto one
+  // without conflict (unfiled copy + filed copy merge, and the kept
+  // copy inherits the folder via the relationship remap below).
+  // Identical content in two different folders keeps both copies:
+  // previously the second folder attribution was silently swallowed.
+  const relationshipNames = new Map<number, string[]>();
+  if (folderDistinction) {
+    for (const rel of payload.folderRelationships || []) {
+      if (!Number.isInteger(rel?.key)) continue;
+      const folder = (payload.folders || [])[rel.value];
+      const name = folder?.name ? `folder:${folder.name}` : `folder-index:${rel.value}`;
+      relationshipNames.set(rel.key, [...(relationshipNames.get(rel.key) || []), name]);
+    }
+  }
+  const seen = new Map<string, Array<{ keptIndex: number; folderKey: string | null }>>();
   const indexMap = new Map<number, number>();
   const keptIndexes: number[] = [];
   let duplicateCount = 0;
   (payload.ciphers || []).forEach((cipher, index) => {
     const fingerprint = importCipherFingerprint(cipher);
-    const kept = seen.get(fingerprint);
-    if (kept !== undefined) {
+    const folderKey = folderDistinction ? importCipherFolderKey(relationshipNames, cipher, index) : null;
+    const entries = seen.get(fingerprint) || [];
+    let mergeTarget: { keptIndex: number; folderKey: string | null } | undefined;
+    if (entries.length) {
+      if (!folderDistinction) mergeTarget = entries[0];
+      else if (folderKey === null) mergeTarget = entries[0];
+      else {
+        mergeTarget = entries.find((entry) => entry.folderKey === folderKey)
+          || entries.find((entry) => entry.folderKey === null);
+        if (mergeTarget && mergeTarget.folderKey === null) mergeTarget.folderKey = folderKey;
+      }
+    }
+    if (mergeTarget) {
       duplicateCount += 1;
-      indexMap.set(index, kept);
+      indexMap.set(index, mergeTarget.keptIndex);
     } else {
-      seen.set(fingerprint, keptIndexes.length);
+      entries.push({ keptIndex: keptIndexes.length, folderKey });
+      seen.set(fingerprint, entries);
       indexMap.set(index, keptIndexes.length);
       keptIndexes.push(index);
     }
@@ -576,8 +640,11 @@ export function dedupeImportPayload(payload: CiphersImportPayload): ImportDedupe
   };
 }
 
-export function countImportDuplicates(payload: CiphersImportPayload): number {
-  return dedupeImportPayload(payload).duplicateCount;
+export function countImportDuplicates(
+  payload: CiphersImportPayload,
+  options: ImportDedupeOptions = {}
+): number {
+  return dedupeImportPayload(payload, options).duplicateCount;
 }
 
 // Server per-field caps are on EncString length (src/handlers/ciphers.ts

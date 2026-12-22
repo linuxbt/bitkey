@@ -13,6 +13,15 @@
  *      only when you deliberately retire the old key)
  *   npx --no-install tsx scripts/bitkey-recovery.ts verify --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey
  *   npx --no-install tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_xxx.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --signer-key $HOME\BitkeyRecovery\backup-signer-public.json --out-dir .\restored
+ *   External-attachment archives (attachmentStorage: external, blobs on
+ *   the backup destination): add --external-blobs-dir DIR where DIR is
+ *   the downloaded destination folder containing attachments/<cipher>/<id>
+ *   blobs; each blob is size/SHA-256 verified against the signed
+ *   manifest and merged into the restore archive. Without it the
+ *   decrypted archive alone does NOT contain the attachments: import
+ *   it with that destination selected so the server fetches the blobs,
+ *   which is also the only path when the merged archive would exceed
+ *   the 64 MiB local import limit.
  *
  * Registration imports the recovery file itself (Backup center ->
  * Backup Recovery Key -> Register an existing recovery key, select
@@ -165,6 +174,13 @@ export interface DecryptBackupOptions {
   passphrase: string;
   /** Pinned signer public key (JSON) used to verify a signed archive. */
   signerKeyJson?: string;
+  /**
+   * External attachment blobs downloaded from the backup destination,
+   * keyed by blobName (<cipherId>/<attachmentId>). Required to merge
+   * an external-attachment archive into a self-contained restore
+   * archive; verified against the signed manifest before merging.
+   */
+  externalBlobs?: Map<string, Uint8Array>;
 }
 
 /** Refuse files that are obviously not ZIP archives before any parsing. */
@@ -178,6 +194,20 @@ export interface DecryptBackupOutput {
   /** Plaintext restore archive (manifest.json + db.json + attachment entries). */
   restoreArchive: Uint8Array;
   manifest: unknown;
+  /** True when attachments live as external blobs on the destination. */
+  externalAttachments: boolean;
+  /** External blobs declared by the signed manifest. */
+  externalBlobCount: number;
+  /** True when external blobs were verified and merged inline. */
+  mergedExternalBlobs: boolean;
+  /**
+   * True when restoreArchive can be imported by itself: inline
+   * archive, or external archive with every blob merged and the
+   * merged size within the 64 MiB local import limit. False means
+   * import with the destination selected (server fetches blobs).
+   */
+  importableAlone: boolean;
+  warnings: string[];
 }
 
 /**
@@ -253,6 +283,78 @@ interface PinnedSignerKey {
   publicKey?: string;
 }
 
+
+interface ArchiveManifestShape {
+  attachmentStorage?: unknown;
+  attachmentBlobs?: Array<{ blobName?: unknown; sizeBytes?: unknown; sha256Hex?: unknown }>;
+}
+
+function parseArchiveManifest(manifestBytes: Uint8Array): ArchiveManifestShape {
+  try {
+    return JSON.parse(new TextDecoder().decode(manifestBytes)) as ArchiveManifestShape;
+  } catch {
+    throw new Error('Backup archive manifest is malformed');
+  }
+}
+
+/**
+ * attachmentsHash candidates mirroring the server (deep360 MH2):
+ * external archives bind the hash to the signed manifest's blob
+ * entries (new exports) or to the empty inline set (legacy exports,
+ * safe only because inline blobs are checked against the manifest
+ * hashes); inline archives bind the inline files themselves.
+ */
+function attachmentsHashCandidates(
+  files: Record<string, Uint8Array>,
+  manifest: ArchiveManifestShape
+): string[] {
+  const inlineEntries = Object.entries(files)
+    .filter(([name]) => name.startsWith('attachments/'))
+    .map(([name, bytes]) => ({ name, sha256Hex: sha256Hex(bytes) }));
+  if (manifest.attachmentStorage !== 'external') {
+    return [sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput(inlineEntries)))];
+  }
+  const manifestByName = new Map<string, { sizeBytes: number; sha256Hex?: string }>();
+  const manifestEntries: Array<{ name: string; sha256Hex: string }> = [];
+  for (const blob of manifest.attachmentBlobs || []) {
+    const blobName = String(blob?.blobName || '').trim();
+    if (!blobName) continue;
+    const entryName = `attachments/${blobName}.bin`;
+    const blobSha = typeof blob.sha256Hex === 'string' ? blob.sha256Hex.trim().toLowerCase() : undefined;
+    manifestByName.set(entryName, { sizeBytes: Number(blob.sizeBytes) || 0, ...(blobSha ? { sha256Hex: blobSha } : {}) });
+    if (blobSha) manifestEntries.push({ name: entryName, sha256Hex: blobSha });
+  }
+  for (const entry of inlineEntries) {
+    const declared = manifestByName.get(entry.name);
+    if (!declared) {
+      throw new Error(`Backup archive contains an attachment not declared in the signed manifest: ${entry.name}`);
+    }
+    if (files[entry.name].byteLength !== declared.sizeBytes) {
+      throw new Error(`Backup attachment size does not match the signed manifest: ${entry.name}`);
+    }
+    if (declared.sha256Hex && entry.sha256Hex !== declared.sha256Hex) {
+      throw new Error(`Backup attachment content does not match the signed manifest: ${entry.name}`);
+    }
+  }
+  const candidates: string[] = [];
+  if (manifestEntries.length) {
+    candidates.push(sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput(manifestEntries))));
+  }
+  candidates.push(sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput([]))));
+  return candidates;
+}
+
+function verifyArchiveSignatureWithCandidates(
+  pinnedPublicKey: string,
+  signature: BackupSignature,
+  baseFields: { keyId: string; signerKeyId: string; exportedAt: string; dbJsonHash: string; archiveManifestHash: string },
+  candidates: string[]
+): boolean {
+  return candidates.some((attachmentsHash) => verifyBackupSignature(
+    base64UrlToBytes(pinnedPublicKey), signature.signature,
+    { ...baseFields, attachmentsHash }, resolveSignatureDsa(signature.alg)));
+}
+
 async function assertBackupArchiveSignature(
   files: Record<string, Uint8Array>,
   dbBytes: Uint8Array,
@@ -284,18 +386,16 @@ async function assertBackupArchiveSignature(
   if (pinned.keyId && pinned.keyId !== signatureKeyId) {
     throw new Error('Backup signature does not match the pinned signer key');
   }
-  const verified = verifyBackupSignature(base64UrlToBytes(pinned.publicKey), signature.signature, {
-    keyId: signature.signedFields.keyId,
-    signerKeyId: signature.signedFields.signerKeyId,
-    exportedAt: signature.signedFields.exportedAt,
-    dbJsonHash: sha256Hex(dbBytes),
-    archiveManifestHash: sha256Hex(manifestBytes),
-    attachmentsHash: sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput(
-      Object.entries(files)
-        .filter(([name]) => name.startsWith('attachments/'))
-        .map(([name, bytes]) => ({ name, sha256Hex: sha256Hex(bytes) })),
-    ))),
-  }, resolveSignatureDsa(signature.alg));
+  const verified = verifyArchiveSignatureWithCandidates(
+    pinned.publicKey, signature,
+    {
+      keyId: signature.signedFields.keyId,
+      signerKeyId: signature.signedFields.signerKeyId,
+      exportedAt: signature.signedFields.exportedAt,
+      dbJsonHash: sha256Hex(dbBytes),
+      archiveManifestHash: sha256Hex(manifestBytes),
+    },
+    attachmentsHashCandidates(files, parseArchiveManifest(manifestBytes)));
   if (!verified) {
     throw new Error('Backup signature verification failed; the archive may be forged or tampered with');
   }
@@ -334,18 +434,16 @@ export async function assertPlaintextRestoreSignature(
   if (pinned.keyId && pinned.keyId !== signatureKeyId) {
     throw new Error('Backup signature does not match the pinned signer key');
   }
-  const verified = verifyBackupSignature(base64UrlToBytes(pinned.publicKey), signature.signature, {
-    keyId: signature.signedFields.keyId,
-    signerKeyId: signature.signedFields.signerKeyId,
-    exportedAt: signature.signedFields.exportedAt,
-    dbJsonHash: sha256Hex(dbBytes),
-    archiveManifestHash: sha256Hex(manifestBytes),
-    attachmentsHash: sha256Hex(new TextEncoder().encode(buildAttachmentsDigestInput(
-      Object.entries(files)
-        .filter(([name]) => name.startsWith('attachments/'))
-        .map(([name, bytes]) => ({ name, sha256Hex: sha256Hex(bytes) })),
-    ))),
-  }, resolveSignatureDsa(signature.alg));
+  const verified = verifyArchiveSignatureWithCandidates(
+    pinned.publicKey, signature,
+    {
+      keyId: signature.signedFields.keyId,
+      signerKeyId: signature.signedFields.signerKeyId,
+      exportedAt: signature.signedFields.exportedAt,
+      dbJsonHash: sha256Hex(dbBytes),
+      archiveManifestHash: sha256Hex(manifestBytes),
+    },
+    attachmentsHashCandidates(files, parseArchiveManifest(manifestBytes)));
   if (!verified) {
     throw new Error('Backup signature verification failed; the archive may be forged or tampered with');
   }
@@ -409,7 +507,76 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
     if (name === 'db.enc' || name === 'manifest.json' || name === 'signature.json') continue;
     restoredFiles[name] = bytes;
   }
-  return { restoreArchive: zipSync(restoredFiles), manifest };
+
+  // External attachments (deep360 MH2): never silently emit an
+  // archive that looks importable but lacks the attachment bytes.
+  const archiveManifest = parseArchiveManifest(manifestBytes);
+  const externalAttachments = archiveManifest.attachmentStorage === 'external';
+  const declaredBlobs = (archiveManifest.attachmentBlobs || [])
+    .map((blob) => ({
+      blobName: String(blob?.blobName || '').trim(),
+      sizeBytes: Number(blob?.sizeBytes) || 0,
+      sha256Hex: typeof blob?.sha256Hex === 'string' ? blob.sha256Hex.trim().toLowerCase() : undefined,
+    }))
+    .filter((blob) => blob.blobName);
+  const warnings: string[] = [];
+  let mergedExternalBlobs = false;
+  if (externalAttachments && options.externalBlobs) {
+    let legacySizeOnly = 0;
+    for (const blob of declaredBlobs) {
+      const entryName = `attachments/${blob.blobName}.bin`;
+      if (restoredFiles[entryName]) continue;
+      const bytes = options.externalBlobs.get(blob.blobName);
+      if (!bytes) {
+        throw new Error(
+          `External attachment blob is missing from --external-blobs-dir: attachments/${blob.blobName} ` +
+          '(download the whole attachments/ folder from the backup destination)');
+      }
+      if (bytes.byteLength !== blob.sizeBytes) {
+        throw new Error(`External attachment blob size does not match the signed manifest: attachments/${blob.blobName}`);
+      }
+      if (blob.sha256Hex) {
+        if (sha256Hex(bytes) !== blob.sha256Hex) {
+          throw new Error(`External attachment blob content does not match the signed manifest: attachments/${blob.blobName}`);
+        }
+      } else {
+        legacySizeOnly += 1;
+      }
+      restoredFiles[entryName] = bytes;
+    }
+    mergedExternalBlobs = true;
+    if (legacySizeOnly) {
+      warnings.push(
+        `${legacySizeOnly} external blob(s) had no SHA-256 in the signed manifest (legacy archive) ` +
+        'and were merged with size-only verification');
+    }
+  } else if (externalAttachments) {
+    warnings.push(
+      `This archive stores ${declaredBlobs.length} attachment(s) as external blobs on the backup ` +
+      'destination; the decrypted archive alone does NOT contain them and importing it by itself ' +
+      'will be rejected. Either re-run with --external-blobs-dir pointing at the downloaded ' +
+      'attachments/ folder to merge them, or import this archive with that destination selected ' +
+      'so the server fetches and hash-verifies the blobs.');
+  }
+  const extractedBytes = Object.values(restoredFiles)
+    .reduce((sum, bytes) => sum + bytes.byteLength, 0);
+  const withinImportLimit = extractedBytes <= CLI_MAX_BACKUP_EXTRACTED_BYTES;
+  if (mergedExternalBlobs && !withinImportLimit) {
+    warnings.push(
+      `The merged archive expands to ${Math.ceil(extractedBytes / (1024 * 1024))} MiB, beyond the ` +
+      '64 MiB local import limit, so it cannot be imported by itself. Import the unmerged ' +
+      'decrypted archive (re-run without --external-blobs-dir) with the backup destination ' +
+      'selected so the server fetches the external blobs instead.');
+  }
+  return {
+    restoreArchive: zipSync(restoredFiles),
+    manifest,
+    externalAttachments,
+    externalBlobCount: declaredBlobs.length,
+    mergedExternalBlobs,
+    importableAlone: (!externalAttachments || mergedExternalBlobs) && withinImportLimit,
+    warnings,
+  };
 }
 
 /**
@@ -566,6 +733,7 @@ async function main(): Promise<void> {
     const outDir = options.get('out-dir');
     if (!backupPath || !recoveryPath || !outDir) throw new Error('--backup-file, --recovery-file and --out-dir are required');
     const signerKeyPath = options.get('signer-key');
+    const externalBlobsDir = options.get('external-blobs-dir');
     const passphrase = await readHidden('Recovery passphrase (hidden): ');
     // Bounded reads: a huge file must not be buffered in memory, and the size
     // check must apply to the same opened file that is read.
@@ -574,11 +742,45 @@ async function main(): Promise<void> {
     const signerKeyJson = signerKeyPath
       ? new TextDecoder().decode(readBoundedFile(signerKeyPath, MAX_LOCAL_SIGNER_KEY_BYTES))
       : undefined;
+    // External blobs are loaded lazily by manifest declaration inside
+    // decryptBackupArchive via this map; read the manifest first to
+    // know which files to load (bounded per declared size).
+    let externalBlobs: Map<string, Uint8Array> | undefined;
+    if (externalBlobsDir) {
+      externalBlobs = new Map();
+      const sourceFiles = unzipSync(backupBytes, {
+        filter: (file) => file.name === 'manifest.json',
+      });
+      const declared = sourceFiles['manifest.json']
+        ? parseArchiveManifest(sourceFiles['manifest.json']).attachmentBlobs || []
+        : [];
+      let totalExternalBytes = 0;
+      for (const blob of declared) {
+        const blobName = String(blob?.blobName || '').trim();
+        if (!blobName || blobName.includes('..') || blobName.startsWith('/')) continue;
+        const sizeBytes = Number(blob?.sizeBytes) || 0;
+        totalExternalBytes += sizeBytes;
+        if (totalExternalBytes > 512 * 1024 * 1024) {
+          throw new Error('External attachment blobs exceed the 512 MiB local merge limit; import with the destination selected instead');
+        }
+        // Accept both the destination layout (DIR/attachments/<blob>)
+        // and a bare attachments folder (DIR/<blob>).
+        const candidates = [
+          join(externalBlobsDir, 'attachments', ...blobName.split('/')),
+          join(externalBlobsDir, ...blobName.split('/')),
+        ];
+        const found = candidates.find((candidate) => existsSync(candidate));
+        if (found) {
+          externalBlobs.set(blobName, readBoundedFile(found, Math.max(sizeBytes, 1)));
+        }
+      }
+    }
     const result = await decryptBackupArchive({
       backupFile: backupBytes,
       recoveryFile,
       passphrase,
       signerKeyJson,
+      externalBlobs,
     });
     mkdirSync(outDir, { recursive: true, mode: 0o700 });
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -589,14 +791,19 @@ async function main(): Promise<void> {
     writeFileSync(outFile, result.restoreArchive, { mode: 0o600, flag: 'wx' });
     chmodSync(outFile, 0o600);
     console.log(`Decrypted restore archive written to ${outFile} (mode 0600; plaintext vault data)`);
-    console.log('Import it in Bitkey: Administration settings, Backup, Restore backup, then delete the archive.');
+    for (const warning of result.warnings) console.log(`WARNING: ${warning}`);
+    if (result.importableAlone) {
+      console.log('Import it in Bitkey: Administration settings, Backup, Restore backup, then delete the archive.');
+    } else {
+      console.log('Do NOT import this archive by itself: follow the warning above (destination-selected import or CLI merge), then delete the archive.');
+    }
     console.log('Note: restoring preserves the existing account encryption (user) key; it is not a key rotation.');
     return;
   }
   console.log('Commands: keygen | verify | export-public | decrypt');
   console.log('Run with --help-style options: keygen --out-dir DIR [--force-overwrite], verify --recovery-file FILE,');
   console.log('export-public --recovery-file FILE --out-file FILE,');
-  console.log('decrypt --backup-file FILE --recovery-file FILE --out-dir DIR --signer-key FILE');
+  console.log('decrypt --backup-file FILE --recovery-file FILE --out-dir DIR --signer-key FILE [--external-blobs-dir DIR]');
 }
 
 if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || process.argv[1]?.endsWith('bitkey-recovery.ts')) {

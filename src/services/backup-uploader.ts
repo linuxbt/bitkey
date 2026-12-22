@@ -1134,14 +1134,43 @@ export async function uploadRemoteBackupFile(
   await createRemoteBackupTransferSession(destination, allowedHosts).putFile(normalized, bytes, options);
 }
 
-function compareBackupItemsByRecency(a: RemoteBackupItem, b: RemoteBackupItem, preferredFileName?: string): number {
+/**
+ * Archive recency for retention pruning (deep360 #4). Remote mtime is
+ * attacker/storage-controlled: touching an old archive used to make
+ * it "newest" and push genuinely newer history into the excess set.
+ * Order by (1) the just-uploaded archive, (2) registration time from
+ * the signed attachment index when both are known, (3) the timestamp
+ * embedded in the archive file name at export. Remote mtime is never
+ * consulted.
+ */
+export function backupArchiveFileNameTimeMs(name: string): number {
+  const match = String(name || '').match(/bitkey_backup_(\d{8})_(\d{6})/i);
+  if (!match) return 0;
+  const [, date, time] = match;
+  const ms = Date.UTC(
+    Number(date.slice(0, 4)), Number(date.slice(4, 6)) - 1, Number(date.slice(6, 8)),
+    Number(time.slice(0, 2)), Number(time.slice(2, 4)), Number(time.slice(4, 6)));
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+export function compareBackupItemsByRecency(
+  a: RemoteBackupItem,
+  b: RemoteBackupItem,
+  preferredFileName?: string,
+  registeredAtMs?: ReadonlyMap<string, number>
+): number {
   if (preferredFileName) {
     const aPreferred = a.name === preferredFileName ? 1 : 0;
     const bPreferred = b.name === preferredFileName ? 1 : 0;
     if (aPreferred !== bPreferred) return bPreferred - aPreferred;
   }
-  const aTime = a.modifiedAt ? new Date(a.modifiedAt).getTime() : 0;
-  const bTime = b.modifiedAt ? new Date(b.modifiedAt).getTime() : 0;
+  const aRegistered = registeredAtMs?.get(a.name);
+  const bRegistered = registeredAtMs?.get(b.name);
+  if (aRegistered !== undefined && bRegistered !== undefined && aRegistered !== bRegistered) {
+    return bRegistered - aRegistered;
+  }
+  const aTime = backupArchiveFileNameTimeMs(a.name);
+  const bTime = backupArchiveFileNameTimeMs(b.name);
   if (aTime !== bTime) return bTime - aTime;
   return b.name.localeCompare(a.name, 'en');
 }
@@ -1184,6 +1213,9 @@ export interface PruneRemoteBackupArchivesOptions {
    * same-pattern file with a future timestamp cannot push real history
    * into the excess set. Unregistered files are ignored entirely. */
   registeredArchiveNames?: ReadonlySet<string>;
+  /** Registration time (ms) per archive from the signed index; prune
+   * ordering uses this / the file-name timestamp, never remote mtime. */
+  archiveRegisteredAtMs?: ReadonlyMap<string, number>;
   /**
    * Lease renewal hook, awaited between scan/delete batches. The orphan
    * scan walks one remote directory per cipher, so on a large vault it
@@ -1299,7 +1331,7 @@ export async function pruneRemoteBackupArchives(
       && (!options.registeredArchiveNames
         || options.registeredArchiveNames.has(item.name)
         || item.name === preferredFileName))
-    .sort((a, b) => compareBackupItemsByRecency(a, b, preferredFileName));
+    .sort((a, b) => compareBackupItemsByRecency(a, b, preferredFileName, options.archiveRegisteredAtMs));
   const retained = backupFiles.slice(0, retentionCount);
   const excess = backupFiles.slice(retentionCount);
 

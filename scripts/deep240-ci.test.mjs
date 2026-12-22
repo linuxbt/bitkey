@@ -475,12 +475,17 @@ test('15: identity differences pass, structural drift fails', () => {
     .replace('DISABLE_ICON_DOWNLOAD = "1"', 'DISABLE_ICON_DOWNLOAD = "0"');
   assert.deepEqual(compareWranglerConfigs(template, local), []);
 
-  // R2 instead of KV is a legitimate either/or choice.
+  // Completing a KV->R2 switch only locally (template still KV) is
+  // drift: the storage binding must be mirrored in both files
+  // (deep360 group 5). Dual binding during migration is allowed.
   const r2Local = local.replace(
     `[[kv_namespaces]]\nbinding = "ATTACHMENTS_KV"\nid = "${ID}"`,
     '[[r2_buckets]]\nbinding = "ATTACHMENTS"\nbucket_name = "my-attachments"'
   );
-  assert.deepEqual(compareWranglerConfigs(template, r2Local), []);
+  assert.ok(compareWranglerConfigs(template, r2Local).length > 0);
+  // Dual KV+R2 binding is the documented migration state: allowed.
+  const dualLocal = `${local}\n[[r2_buckets]]\nbinding = "ATTACHMENTS"\nbucket_name = "x"\n`;
+  assert.deepEqual(compareWranglerConfigs(template, dualLocal), []);
 
   for (const [label, mutated] of [
     ['compatibility_date', local.replace(/compatibility_date = "[^"]+"/, 'compatibility_date = "2020-01-01"')],
@@ -488,7 +493,6 @@ test('15: identity differences pass, structural drift fails', () => {
     ['DO binding dropped', local.replace(/\[\[durable_objects\.bindings\]\]\nname = "BACKUP_TRANSFER_RUNNER"\nclass_name = "BackupTransferRunner"/, '')],
     ['build command', local.replace('command = "npm run build"', 'command = "true"')],
     ['new template var missing locally', local.replace(/DISABLE_ICON_DOWNLOAD = "0"\n/, '')],
-    ['both storages bound', `${local}\n[[r2_buckets]]\nbinding = "ATTACHMENTS"\nbucket_name = "x"\n`],
     ['no storage bound', local.replace(/\[\[kv_namespaces\]\]\nbinding = "ATTACHMENTS_KV"\nid = "[^"]+"/, '')],
   ]) {
     const problems = compareWranglerConfigs(template, mutated);

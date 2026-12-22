@@ -10,7 +10,8 @@ import { jsonResponse, errorResponse } from '../utils/response';
 import { readActingDeviceIdentifier } from '../utils/device';
 import { LIMITS } from '../config/limits';
 import { protectSendPasswordHash, verifyProtectedSendPasswordHash } from '../services/send-password';
-import { deleteBlobObject, getSendFileObjectKey } from '../services/blob-store';
+import { deleteBlobObject, getBlobObject, getSendFileObjectKey } from '../services/blob-store';
+import { isRestoreQuiesceActive } from '../services/backup-import';
 
 export const SEND_INACCESSIBLE_MSG = 'Send does not exist or is no longer available';
 const SEND_PASSWORD_ITERATIONS = 100_000;
@@ -257,41 +258,153 @@ async function deleteSendFileBlob(env: Env, send: Send): Promise<void> {
   }
 }
 
+// Conditional row delete for purge: the exact deletion_date read by
+// the caller is re-evaluated inside the DELETE, so an owner edit that
+// pushed the date into the future (or any other change to it) after
+// the read wins and the live Send — and its blob — survive (deep360
+// #26). RETURNING distinguishes "deleted" from trigger side-effects
+// in the D1 change count.
+async function deleteSendIfStillDue(env: Env, send: Send): Promise<boolean> {
+  const row = await env.DB
+    .prepare('DELETE FROM sends WHERE id = ? AND user_id = ? AND deletion_date = ? AND deletion_date <= ? RETURNING id')
+    .bind(send.id, send.userId, send.deletionDate, new Date().toISOString())
+    .first<{ id: string }>();
+  return row?.id === send.id;
+}
+
 // Row first, blob second: a failed row delete leaves the Send intact
 // for a retry instead of stranding a live row without its file.
+// With deferNotify, the caller coalesces revision/notify work across
+// a batch instead of paying it per Send.
 export async function purgeExpiredSend(
   env: Env,
   storage: StorageService,
   send: Send,
-  request?: Request
+  request?: Request,
+  options: { deferNotify?: boolean } = {}
 ): Promise<boolean> {
   if (!isSendDeletionDue(send)) return false;
-  await storage.deleteSend(send.id, send.userId);
+  if (!(await deleteSendIfStillDue(env, send))) return false;
   await deleteSendFileBlob(env, send);
-  const revisionDate = await storage.updateRevisionDate(send.userId);
-  const contextId = request ? readActingDeviceIdentifier(request) : null;
-  notifyUserVaultSync(env, send.userId, revisionDate, contextId);
-  notifyUserSendDelete(env, { userId: send.userId, sendId: send.id, revisionDate, contextId });
+  if (!options.deferNotify) {
+    const revisionDate = await storage.updateRevisionDate(send.userId);
+    const contextId = request ? readActingDeviceIdentifier(request) : null;
+    notifyUserVaultSync(env, send.userId, revisionDate, contextId);
+    notifyUserSendDelete(env, { userId: send.userId, sendId: send.id, revisionDate, contextId });
+  }
   return true;
 }
 
+// Per-user purge is bounded and index-driven: only due rows are read
+// (never the user's whole Send list), at most one batch per call, and
+// revision/notification work is coalesced to one vault sync plus one
+// delete event per purged Send in the batch. A larger backlog drains
+// over successive calls instead of fanning out unboundedly inside a
+// single request (deep360 #26).
+const SEND_PURGE_BATCH_LIMIT = 100;
 export async function purgeExpiredSendsForUser(
   env: Env,
   storage: StorageService,
   userId: string,
   request?: Request
 ): Promise<number> {
-  const sends = await storage.getAllSends(userId);
-  let purged = 0;
-  for (const send of sends) {
-    if (await purgeExpiredSend(env, storage, send, request)) purged++;
+  const rows = await env.DB
+    .prepare('SELECT id FROM sends WHERE user_id = ? AND deletion_date <= ? ORDER BY deletion_date ASC LIMIT ?')
+    .bind(userId, new Date().toISOString(), SEND_PURGE_BATCH_LIMIT)
+    .all<{ id: string }>();
+  const purgedIds: string[] = [];
+  for (const row of rows.results || []) {
+    const send = await storage.getSend(row.id);
+    if (send && send.userId === userId
+      && await purgeExpiredSend(env, storage, send, request, { deferNotify: true })) {
+      purgedIds.push(send.id);
+    }
   }
-  return purged;
+  if (purgedIds.length) {
+    const revisionDate = await storage.updateRevisionDate(userId);
+    const contextId = request ? readActingDeviceIdentifier(request) : null;
+    notifyUserVaultSync(env, userId, revisionDate, contextId);
+    for (const sendId of purgedIds) {
+      notifyUserSendDelete(env, { userId, sendId, revisionDate, contextId });
+    }
+  }
+  return purgedIds.length;
+}
+
+// Abandoned pending/claimed file-Send uploads hold file-quota
+// reservations; reclaim them from the cron sweep instead of only when
+// a backup export happens to run (deep360 #24). Pending rows past the
+// TTL never received bytes and are deleted. Claimed rows are
+// reconciled against the blob store: a blob at the declared size
+// promotes the row to completed, a missing/mismatched blob deletes
+// the row and any stray blob. Bounded per call; the quiesce is
+// re-checked before each row so a restore starting mid-sweep stops
+// further deletes (deep360 #9).
+export async function reclaimExpiredPendingSendUploads(
+  env: Env,
+  nowMs: number = Date.now(),
+  limit: number = SEND_PURGE_BATCH_LIMIT
+): Promise<number> {
+  const cutoff = nowMs - LIMITS.storage.pendingUploadTtlMs;
+  const rows = await env.DB
+    .prepare(
+      'SELECT id, user_id, data, file_upload_pending FROM sends ' +
+      'WHERE type = 1 AND file_upload_pending IN (1, 2) ' +
+      'AND file_upload_pending_since IS NOT NULL AND file_upload_pending_since <= ? ' +
+      'ORDER BY file_upload_pending_since ASC LIMIT ?'
+    )
+    .bind(cutoff, Math.max(1, Math.min(limit, 500)))
+    .all<{ id: string; user_id: string; data: string; file_upload_pending: number }>();
+  let reclaimed = 0;
+  for (const row of rows.results || []) {
+    if (await isRestoreQuiesceActive(env.DB)) break;
+    let data: Record<string, unknown> = {};
+    try { data = JSON.parse(row.data) as Record<string, unknown>; } catch { /* treated as no file id */ }
+    const fileId = typeof data.id === 'string' ? data.id : null;
+    const declaredSize = typeof data.size === 'number' ? data.size : Number(data.size);
+    if (row.file_upload_pending === 2 && fileId) {
+      const object = await getBlobObject(env, getSendFileObjectKey(row.id, fileId)).catch(() => null);
+      if (object && object.size === declaredSize) {
+        await object.body?.cancel().catch(() => undefined);
+        const promoted = await env.DB
+          .prepare('UPDATE sends SET file_upload_pending = 0, file_upload_pending_since = NULL WHERE id = ? AND file_upload_pending = 2 AND file_upload_pending_since <= ? RETURNING id')
+          .bind(row.id, cutoff)
+          .first<{ id: string }>();
+        if (promoted) reclaimed += 1;
+        continue;
+      }
+      await object?.body?.cancel().catch(() => undefined);
+    }
+    if (await isRestoreQuiesceActive(env.DB)) break;
+    const deleted = await env.DB
+      .prepare('DELETE FROM sends WHERE id = ? AND file_upload_pending IN (1, 2) AND file_upload_pending_since IS NOT NULL AND file_upload_pending_since <= ? RETURNING id')
+      .bind(row.id, cutoff)
+      .first<{ id: string }>();
+    if (deleted) {
+      reclaimed += 1;
+      if (fileId) {
+        await deleteBlobObject(env, getSendFileObjectKey(row.id, fileId)).catch(() => undefined);
+      }
+    }
+  }
+  return reclaimed;
 }
 
 // Instance-wide sweep for the scheduled trigger; bounded per call so a
 // backlog drains over successive runs instead of one long invocation.
 export async function purgeAllExpiredSends(env: Env, limit: number = 100): Promise<number> {
+  // Never purge against a half-swapped database: rows deleted here would
+  // be resurrected (or their blobs orphaned) by the restore swap. The
+  // next scheduled sweep after the quiesce lifts drains the backlog.
+  // The quiesce is re-checked before every batch item, not only at
+  // entry: a restore starting mid-sweep must stop further row/blob
+  // deletes immediately (deep360 #9).
+  if (await isRestoreQuiesceActive(env.DB)) return 0;
+  await reclaimExpiredPendingSendUploads(env).catch((error) => {
+    console.warn('Pending Send upload reclaim failed; will retry next sweep', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  });
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const now = new Date().toISOString();
   const rows = await env.DB
@@ -299,9 +412,24 @@ export async function purgeAllExpiredSends(env: Env, limit: number = 100): Promi
     .bind(now, Math.max(1, Math.min(limit, 500)))
     .all<{ id: string }>();
   let purged = 0;
+  const purgedByUser = new Map<string, string[]>();
   for (const row of rows.results || []) {
+    if (await isRestoreQuiesceActive(env.DB)) break;
     const send = await storage.getSend(row.id);
-    if (send && await purgeExpiredSend(env, storage, send)) purged++;
+    if (send && await purgeExpiredSend(env, storage, send, undefined, { deferNotify: true })) {
+      purged++;
+      const list = purgedByUser.get(send.userId) ?? [];
+      list.push(send.id);
+      purgedByUser.set(send.userId, list);
+    }
+  }
+  // One revision bump + vault sync per affected user, not per Send.
+  for (const [userId, sendIds] of purgedByUser) {
+    const revisionDate = await storage.updateRevisionDate(userId);
+    notifyUserVaultSync(env, userId, revisionDate, null);
+    for (const sendId of sendIds) {
+      notifyUserSendDelete(env, { userId, sendId, revisionDate, contextId: null });
+    }
   }
   return purged;
 }
@@ -392,6 +520,16 @@ export async function verifySendPasswordHashB64(send: Send, passwordHashB64: str
 }
 
 export function validateDeletionDate(date: Date): Response | null {
+  // Lower bound, same on create (text + file) and update: the deletion
+  // date must be in the future. A past/now date would create a Send that
+  // is already expired (purged on first touch) or, on update, silently
+  // kill a live Send without the delete proof.
+  if (date.getTime() <= Date.now()) {
+    return errorResponse(
+      'The Send deletion date must be in the future. Adjust the Deletion Date to a value after now and try again.',
+      400
+    );
+  }
   const maxMs = Date.now() + LIMITS.send.maxDeletionDays * 24 * 60 * 60 * 1000;
   if (date.getTime() > maxMs) {
     return errorResponse(

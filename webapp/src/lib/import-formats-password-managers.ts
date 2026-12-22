@@ -8,6 +8,7 @@ import {
   parseCardExpiry,
   parseCsv,
   parseCsvRows,
+  preserveAdditionalGroupings,
   processKvp,
   secretVal,
   setLoginPassword,
@@ -195,8 +196,24 @@ export function parseEnpassJson(textRaw: string): CiphersImportPayload {
     }
 
     const idx = result.ciphers.push(cipher) - 1;
-    const folderId = Array.isArray(item?.folders) && item.folders.length ? String(item.folders[0]) : '';
-    if (folderId && folderTitleById.has(folderId)) addFolder(result, folderTitleById.get(folderId) || '', idx);
+    // An Enpass item can sit in several folders; only the first can
+    // become its folder here. The rest (and folder ids with no known
+    // title) are preserved as custom fields and counted, not dropped.
+    const folderIds: string[] = Array.isArray(item?.folders)
+      ? [...new Set<string>(item.folders.map((id: unknown) => String(id || '').trim()).filter((id: string) => !!id))]
+      : [];
+    const folderNames = folderIds.map((id) => folderTitleById.get(id) || '');
+    const primaryIndex = folderNames.findIndex(Boolean);
+    if (primaryIndex >= 0) addFolder(result, folderNames[primaryIndex], idx);
+    preserveAdditionalGroupings(
+      result,
+      cipher,
+      'Additional folders',
+      folderIds
+        .filter((_, i) => i !== primaryIndex)
+        .map((id) => folderTitleById.get(id) || `folder id ${id}`)
+        .filter((name) => name !== folderNames[primaryIndex])
+    );
   }
   return result;
 }
@@ -297,6 +314,32 @@ export function parseMeldiumCsv(textRaw: string): CiphersImportPayload {
   return result;
 }
 
+// Proton Pass extra fields (recovery codes, PINs, hidden notes) hang
+// off data.extraFields for every item type, and identity items also
+// carry data.content.extraSections[].sectionFields. Only the login
+// branch used to read extraFields, so a note/card/identity item's
+// extra fields were silently lost. Read them for every type.
+function processProtonExtraFields(cipher: Record<string, unknown>, item: any): void {
+  const extras: any[] = [];
+  if (Array.isArray(item?.data?.extraFields)) extras.push(...item.data.extraFields);
+  const sections = item?.data?.content?.extraSections;
+  if (Array.isArray(sections)) {
+    for (const section of sections) {
+      if (Array.isArray(section?.sectionFields)) extras.push(...section.sectionFields);
+    }
+  }
+  for (const extra of extras) {
+    const t = txt(extra?.type);
+    const rawContent = extra?.data?.content;
+    const fieldValue = t === 'totp'
+      ? val(extra?.data?.totpUri) || (typeof rawContent === 'string' ? rawContent : val(rawContent))
+      : typeof rawContent === 'string' ? rawContent
+        : typeof rawContent === 'number' || typeof rawContent === 'boolean' ? String(rawContent)
+          : val(rawContent);
+    processKvp(cipher, txt(extra?.fieldName), fieldValue || '', t !== 'text');
+  }
+}
+
 export function parseProtonPassJson(textRaw: string): CiphersImportPayload {
   const parsed = JSON.parse(textRaw) as { encrypted?: boolean; vaults?: Record<string, any> };
   if (parsed?.encrypted) throw new Error('Unable to import an encrypted Proton Pass export.');
@@ -328,13 +371,6 @@ export function parseProtonPassJson(textRaw: string): CiphersImportPayload {
         if (username && email) processKvp(cipher, 'email', email, false);
         login.password = secretVal(content?.password);
         login.totp = val(content?.totpUri);
-        for (const extra of item?.data?.extraFields || []) {
-          const t = txt(extra?.type);
-          const fieldValue = t === 'totp'
-            ? val(extra?.data?.totpUri)
-            : typeof extra?.data?.content === 'string' ? extra.data.content : val(extra?.data?.content);
-          processKvp(cipher, txt(extra?.fieldName), fieldValue || '', t !== 'text');
-        }
       } else if (itemType === 'note') {
         cipher.type = 2;
         cipher.login = null;
@@ -401,14 +437,7 @@ export function parseProtonPassJson(textRaw: string): CiphersImportPayload {
           ) {
             continue;
           }
-          if (key === 'extraSections' && Array.isArray(content[key])) {
-            for (const section of content[key]) {
-              for (const extra of section?.sectionFields || []) {
-                processKvp(cipher, txt(extra?.fieldName), typeof extra?.data?.content === 'string' ? extra.data.content : txt(extra?.data?.content), txt(extra?.type) === 'hidden');
-              }
-            }
-            continue;
-          }
+          if (key === 'extraSections') continue; // handled by processProtonExtraFields
           if (Array.isArray(content[key])) {
             for (const extra of content[key]) {
               processKvp(cipher, txt(extra?.fieldName), typeof extra?.data?.content === 'string' ? extra.data.content : txt(extra?.data?.content), txt(extra?.type) === 'hidden');
@@ -417,14 +446,12 @@ export function parseProtonPassJson(textRaw: string): CiphersImportPayload {
           }
           processKvp(cipher, key, typeof content[key] === 'string' ? content[key] : txt(content[key]), false);
         }
-        for (const extra of item?.data?.extraFields || []) {
-          processKvp(cipher, txt(extra?.fieldName), typeof extra?.data?.content === 'string' ? extra.data.content : txt(extra?.data?.content), txt(extra?.type) === 'hidden');
-        }
       } else {
         skipImportItem(result);
         continue;
       }
 
+      processProtonExtraFields(cipher, item);
       const idx = result.ciphers.push(cipher) - 1;
       if (vaultName) addFolder(result, vaultName, idx);
     }

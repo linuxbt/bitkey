@@ -176,9 +176,20 @@ export interface BackupFileIntegrityCheckResult {
 
 /** Guidance shown instead of attempting a server-side V4 restore. */
 export const ENCRYPTED_V4_RESTORE_GUIDANCE =
-  'This is an encrypted Backup V4 archive: the server holds no recovery private key and cannot restore it directly. ' +
+  'Encrypted Backup V4 archives cannot be restored by the server: it holds no recovery private key. ' +
   'Download the archive, decrypt it locally with the Bitkey recovery CLI and your recovery file, ' +
-  'then import the resulting plaintext restore archive.';
+  'then import the resulting plaintext restore archive. If the archive stores attachments as external ' +
+  'blobs on the backup destination (attachmentStorage: external), either merge the downloaded ' +
+  'attachments/ blobs with the CLI (--external-blobs-dir) or import the decrypted archive with that ' +
+  'destination selected so the server fetches and hash-verifies the external blobs; the archive alone ' +
+  'does not contain the attachment bytes.';
+
+export const EXTERNAL_ATTACHMENT_RESTORE_GUIDANCE =
+  'This backup archive stores attachment bytes as external blobs on the backup destination; ' +
+  'the archive alone does not contain them and importing it by itself would lose the attachments. ' +
+  'Restore by importing the decrypted archive with the backup destination selected (the server ' +
+  'fetches and hash-verifies each external blob), or merge the blobs downloaded from the ' +
+  'destination into the archive with the recovery CLI (--external-blobs-dir) and import the merged archive.';
 
 /** Archives older than this get an explicit stale-archive warning. */
 export const BACKUP_EXPORTED_AT_STALE_DAYS = 7;
@@ -355,6 +366,23 @@ function readArchiveExportedAt(bytes: Uint8Array): {
  */
 export function isEncryptedV4BackupArchive(bytes: Uint8Array): boolean {
   return readArchiveExportedAt(bytes).encryptedV4;
+}
+
+/**
+ * Read only manifest.json from an archive (works for V4 archives too:
+ * the manifest is plaintext). Returns null when unreadable. Used to
+ * surface external-attachment storage before a restore is attempted.
+ */
+export function readBackupArchiveManifest(bytes: Uint8Array): BackupManifest | null {
+  try {
+    const files = unzipSync(bytes, {
+      filter: (file) => file.name === 'manifest.json' && Number(file.originalSize) <= 16 * 1024 * 1024,
+    });
+    if (!files['manifest.json']) return null;
+    return JSON.parse(new TextDecoder().decode(files['manifest.json'])) as BackupManifest;
+  } catch {
+    return null;
+  }
 }
 
 export function describeBackupExportedAt(
@@ -602,10 +630,7 @@ export async function parseBackupArchive(
     // The server never holds the recovery private key, so it cannot decrypt
     // them. Users decrypt locally with the recovery CLI and import the
     // resulting plaintext restore archive.
-    throw new Error(
-      'Encrypted Backup V4 archives cannot be restored by the server. ' +
-      'Decrypt the archive locally with the Bitkey recovery CLI, then import the plaintext restore archive.'
-    );
+    throw new Error(ENCRYPTED_V4_RESTORE_GUIDANCE);
   }
   const dbJson = zipped['db.json'];
   if (!dbJson) {
@@ -629,11 +654,29 @@ export async function parseBackupArchive(
   const db = normalizeParsedBackupDb(rawDb);
 
   if (manifest.attachmentStorage === 'external' && !options.allowExternalAttachmentBlobs) {
-    throw new Error(
-      'This backup archive stores attachment bytes as external blobs on the backup destination; ' +
-      'the archive alone does not contain them. Restore from that destination so the external ' +
-      'blobs are fetched and hash-verified, instead of importing the archive file by itself'
-    );
+    // A CLI-merged external archive (deep360 MH2) carries every blob
+    // inline under attachments/ while keeping the signed manifest
+    // untouched; that archive IS self-contained and importable. Only
+    // an external archive with blobs actually missing is rejected,
+    // with the complete restore paths named instead of a dead end.
+    const missingExternal = (manifest.attachmentBlobs || []).filter((item) => {
+      const entry = `attachments/${String(item.cipherId || '').trim()}/${String(item.attachmentId || '').trim()}.bin`;
+      const inline = zipped[entry];
+      return !inline || inline.byteLength !== item.sizeBytes;
+    });
+    // Attachment rows with no manifest blob entry cannot be merged.
+    const manifestKeys = new Set((manifest.attachmentBlobs || []).map(
+      (item) => `${String(item.cipherId || '').trim()}/${String(item.attachmentId || '').trim()}`));
+    const undeclaredRows = (db.attachments || []).filter((row) => {
+      const key = `${String(row.cipher_id || '').trim()}/${String(row.id || '').trim()}`;
+      return !manifestKeys.has(key) && !zipped[`attachments/${key}.bin`];
+    });
+    if (missingExternal.length || undeclaredRows.length) {
+      throw new Error(
+        `${EXTERNAL_ATTACHMENT_RESTORE_GUIDANCE} ` +
+        `(${missingExternal.length + undeclaredRows.length} attachment blob(s) are not inside this archive.)`
+      );
+    }
   }
   const externalAttachmentKeys = new Set<string>(
     options.allowExternalAttachmentBlobs
@@ -1063,9 +1106,24 @@ export async function buildBackupArchive(
   // encrypted container stays bound to the exact manifest it was created with.
   const signer = await ensureBackupSignerKey(env);
   const attachmentDigestEntries: Array<{ name: string; sha256Hex: string }> = [];
-  for (const [name, bytes] of Object.entries(files)) {
-    if (!name.startsWith('attachments/')) continue;
-    attachmentDigestEntries.push({ name, sha256Hex: await sha256Hex(bytes) });
+  if (externalAttachments) {
+    // Bind attachmentsHash to the manifest's external blob hashes
+    // (deep360 MH2): the signature then covers the external bytes
+    // wherever they are fetched from, and a CLI-merged archive keeps
+    // verifying without touching manifest or signature.
+    for (const blob of attachmentBlobs) {
+      if (blob.sha256Hex) {
+        attachmentDigestEntries.push({
+          name: `attachments/${blob.blobName}.bin`,
+          sha256Hex: blob.sha256Hex,
+        });
+      }
+    }
+  } else {
+    for (const [name, bytes] of Object.entries(files)) {
+      if (!name.startsWith('attachments/')) continue;
+      attachmentDigestEntries.push({ name, sha256Hex: await sha256Hex(bytes) });
+    }
   }
   const signedFields = {
     keyId: activeKeyRecord.keyId,

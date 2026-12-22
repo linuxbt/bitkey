@@ -64,14 +64,14 @@ export default function useBackupActions(options: UseBackupActionsOptions) {
         });
       },
 
-      async importBackup(masterPasswordHash: string, file: File, replaceExisting: boolean = false, stepUpCode?: string) {
-        const result = await importAdminBackup(authedFetch, masterPasswordHash, file, replaceExisting, false, stepUpProofFromInput(stepUpCode));
+      async importBackup(masterPasswordHash: string, file: File, replaceExisting: boolean = false, stepUpCode?: string, externalDestinationId?: string | null) {
+        const result = await importAdminBackup(authedFetch, masterPasswordHash, file, replaceExisting, false, stepUpProofFromInput(stepUpCode), externalDestinationId);
         onImported?.();
         return result;
       },
 
-      async importBackupAllowingChecksumMismatch(masterPasswordHash: string, file: File, replaceExisting: boolean = false, stepUpCode?: string) {
-        const result = await importAdminBackup(authedFetch, masterPasswordHash, file, replaceExisting, true, stepUpProofFromInput(stepUpCode));
+      async importBackupAllowingChecksumMismatch(masterPasswordHash: string, file: File, replaceExisting: boolean = false, stepUpCode?: string, externalDestinationId?: string | null) {
+        const result = await importAdminBackup(authedFetch, masterPasswordHash, file, replaceExisting, true, stepUpProofFromInput(stepUpCode), externalDestinationId);
         onImported?.();
         return result;
       },
@@ -88,8 +88,8 @@ export default function useBackupActions(options: UseBackupActionsOptions) {
         return runAdminBackupNow(authedFetch, masterPasswordHash, destinationId, stepUpProofFromInput(stepUpCode));
       },
 
-      async listRemoteBackups(destinationId: string, path: string) {
-        return listRemoteBackups(authedFetch, destinationId, path);
+      async listRemoteBackups(masterPasswordHash: string, destinationId: string, path: string) {
+        return listRemoteBackups(authedFetch, masterPasswordHash, destinationId, path);
       },
 
       async downloadRemoteBackup(masterPasswordHash: string, destinationId: string, path: string, onProgress?: (percent: number | null) => void, stepUpCode?: string) {

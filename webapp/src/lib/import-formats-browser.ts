@@ -150,6 +150,12 @@ function filterNodeWardenObject(raw: unknown, prefix: NodeWardenCsvObjectPrefix)
 interface NodeWardenCsvData {
   fields: Array<{ name: string | null; value: string | null; type: number; linkedId: number | null }>;
   object: Record<string, unknown> | null;
+  login: {
+    autofillOnPageLoad: boolean | null;
+    passwordRevisionDate: string | null;
+    httpAuthenticationEnabled: boolean | null;
+    uriMatches: Array<number | null>;
+  } | null;
 }
 
 // Parse the nodewarden_data_json column written by current exports.
@@ -183,7 +189,20 @@ function parseNodeWardenCsvData(row: Record<string, string>): NodeWardenCsvData 
     const object = parsed.object && typeof parsed.object === 'object'
       ? (parsed.object as Record<string, unknown>)
       : null;
-    return { fields, object };
+    const rawLogin = parsed.login && typeof parsed.login === 'object'
+      ? (parsed.login as Record<string, unknown>)
+      : null;
+    const login = rawLogin
+      ? {
+          autofillOnPageLoad: typeof rawLogin.autofillOnPageLoad === 'boolean' ? rawLogin.autofillOnPageLoad : null,
+          passwordRevisionDate: txt(rawLogin.passwordRevisionDate) || null,
+          httpAuthenticationEnabled: typeof rawLogin.httpAuthenticationEnabled === 'boolean' ? rawLogin.httpAuthenticationEnabled : null,
+          uriMatches: Array.isArray(rawLogin.uriMatches)
+            ? rawLogin.uriMatches.map((match) => (typeof match === 'number' && Number.isFinite(match) ? match : null))
+            : [],
+        }
+      : null;
+    return { fields, object, login };
   } catch {
     return 'invalid';
   }
@@ -374,7 +393,17 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
       setLoginPassword(cipher, 'password', row.password);
       login.totp = val(row.login_totp, val(row.totp));
       const uris = parseSerializedUris(row.login_uri || row.uri || '');
-      login.uris = uris.length ? uris.map((uri) => ({ uri, match: null })) : null;
+      // Login settings + per-URI match types ride in the extension
+      // JSON (no CSV columns exist for them); restore both.
+      const csvLogin = nodeWardenData.login;
+      if (csvLogin) {
+        login.autofillOnPageLoad = csvLogin.autofillOnPageLoad;
+        login.passwordRevisionDate = csvLogin.passwordRevisionDate;
+        login.httpAuthenticationEnabled = csvLogin.httpAuthenticationEnabled;
+      }
+      login.uris = uris.length
+        ? uris.map((uri, i) => ({ uri, match: csvLogin?.uriMatches[i] ?? null }))
+        : null;
       const idx = result.ciphers.push(attachState(cipher)) - 1;
       addFolder(result, row.folder, idx);
       continue;

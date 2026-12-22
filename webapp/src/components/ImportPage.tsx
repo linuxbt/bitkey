@@ -1,6 +1,6 @@
 ﻿import { useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
-import { strFromU8, unzipSync, type UnzipFileInfo } from 'fflate';
+import { unzipSync, type UnzipFileInfo } from 'fflate';
 import { BlobReader, ZipReader, configure as configureZipJs } from '@zip.js/zip.js';
 import { Download, FileUp } from 'lucide-preact';
 import ConfirmDialog, { useDialogLifecycle } from '@/components/ConfirmDialog';
@@ -27,7 +27,8 @@ import {
   normalizeBitwardenImport,
 } from '@/lib/import-formats-bitwarden';
 import { base64ToBytes, decryptLegacyStr, decryptStr, parseLegacyBw } from '@/lib/crypto';
-import { parseNodeWardenAttachmentArray, remapImportAttachmentsAfterDedupe } from '@/lib/import-attachments';
+import { parseNodeWardenAttachmentArray, partitionAmbiguousIdOnlyAttachments, remapImportAttachmentsAfterDedupe } from '@/lib/import-attachments';
+import { decodeImportTextBytes } from '@/lib/import-format-shared';
 import { t } from '@/lib/i18n';
 import { validateExportPasswordStrength } from '@/lib/password-security';
 import type { Folder } from '@/lib/types';
@@ -80,6 +81,9 @@ export interface ImportResultSummary {
   // Source sections the importer does not support (count + section names).
   unsupportedSectionCount: number;
   unsupportedSections: string[];
+  // Additional groupings preserved as custom fields (subset of
+  // unsupportedSectionCount); reported with their own message.
+  additionalGroupingCount?: number;
   // Exact duplicates detected inside the source file, and whether
   // they were skipped (user option) or imported anyway.
   duplicateCount?: number;
@@ -290,11 +294,11 @@ function readZipText(bytes: Uint8Array, source: ImportSourceId): { text: string;
   const preferred = source === 'onepassword_1pux' ? ['export.data', 'export.json'] : ['protonpass.json', 'export.json'];
   for (const p of preferred) {
     const hit = fileNames.find((n) => n.toLowerCase().endsWith(p.toLowerCase()));
-    if (hit) return { text: strFromU8(unzipped[hit]), droppedAttachmentCount };
+    if (hit) return { text: decodeImportTextBytes(unzipped[hit]), droppedAttachmentCount };
   }
 
   const firstJson = fileNames.find((n) => n.toLowerCase().endsWith('.json') || n.toLowerCase().endsWith('.data'));
-  if (firstJson) return { text: strFromU8(unzipped[firstJson]), droppedAttachmentCount };
+  if (firstJson) return { text: decodeImportTextBytes(unzipped[firstJson]), droppedAttachmentCount };
   throw new Error(t('txt_import_no_json_found_in_zip'));
 }
 
@@ -307,13 +311,16 @@ async function readImportText(
       file.size,
       source === 'nodewarden_json' ? NODEWARDEN_JSON_MAX_IMPORT_BYTES : MAX_IMPORT_TEXT_ENTRY_BYTES
     );
-    return { text: await file.text(), droppedAttachmentCount: 0 };
+    // Decode from bytes, not file.text(): UTF-16 CSV/JSON exports
+    // must be detected and decoded (or rejected), not turned into
+    // NUL-riddled garbage items reported as a successful import.
+    return { text: decodeImportTextBytes(new Uint8Array(await file.arrayBuffer())), droppedAttachmentCount: 0 };
   }
   assertImportZipSize(file.size);
   const bytes = new Uint8Array(await file.arrayBuffer());
   if (isZipPayload(bytes)) return readZipText(bytes, source);
   assertImportTextFileSize(bytes.byteLength);
-  return { text: new TextDecoder().decode(bytes), droppedAttachmentCount: 0 };
+  return { text: decodeImportTextBytes(bytes), droppedAttachmentCount: 0 };
 }
 
 interface PendingPasswordImportContext {
@@ -409,7 +416,7 @@ export async function readBitwardenZipPayload(
       for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
       if (lower === 'data.json') {
         assertImportEntrySize(bytes.byteLength, MAX_IMPORT_TEXT_ENTRY_BYTES);
-        jsonText = new TextDecoder().decode(bytes);
+        jsonText = decodeImportTextBytes(bytes);
         continue;
       }
 
@@ -540,8 +547,13 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     let working = payload;
     let workingAttachments = attachments;
     let duplicateCount = 0;
+    // Same content filed in different folders is two attributions,
+    // not a duplicate — but only when folders are actually imported.
+    // In 'none'/'target' mode every copy lands in the same place, so
+    // folder distinction must not keep true duplicates apart.
+    const dedupeOptions = { folderDistinction: folderMode === 'original' };
     if (skipDuplicates) {
-      const deduped = dedupeImportPayload(payload);
+      const deduped = dedupeImportPayload(payload, dedupeOptions);
       working = deduped.payload;
       duplicateCount = deduped.duplicateCount;
       if (duplicateCount > 0) {
@@ -556,8 +568,17 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         );
       }
     } else {
-      duplicateCount = countImportDuplicates(payload);
+      duplicateCount = countImportDuplicates(payload, dedupeOptions);
     }
+
+    // Hold back id-only attachments whose source id matches several
+    // ciphers in the whole payload: chunk routing would otherwise
+    // send them with the first match's chunk, where the per-chunk
+    // resolver sees a unique id and mounts the file on a guess.
+    // They are reported as failed attachments below instead.
+    const partitioned = partitionAmbiguousIdOnlyAttachments(workingAttachments, working.ciphers);
+    workingAttachments = partitioned.mountable;
+    const ambiguousAttachments = partitioned.ambiguous;
 
     const chunks = chunkImportPayload(working);
     const baseKey = currentImportIdempotencyKey();
@@ -615,10 +636,21 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           serverSkippedItems: [...aggregate.serverSkippedItems, ...shiftedSkipped],
           unsupportedSectionCount: aggregate.unsupportedSectionCount + summary.unsupportedSectionCount,
           unsupportedSections: [...new Set([...aggregate.unsupportedSections, ...summary.unsupportedSections])],
+          additionalGroupingCount: (aggregate.additionalGroupingCount || 0) + (summary.additionalGroupingCount || 0),
         };
       }
     }
     const result = aggregate!;
+    if (ambiguousAttachments.length) {
+      result.attachmentCount += ambiguousAttachments.length;
+      result.failedAttachments = [
+        ...result.failedAttachments,
+        ...ambiguousAttachments.map((attachment) => ({
+          fileName: String(attachment.fileName || '').trim() || 'attachment.bin',
+          reason: t('txt_import_attachment_target_not_found'),
+        })),
+      ];
+    }
     result.duplicateCount = duplicateCount;
     result.duplicatesSkipped = skipDuplicates;
     result.oversizedWarnings = oversizedWarnings;
@@ -1294,11 +1326,20 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
                 {t('txt_import_dropped_history_warning', { count: String(importSummary.droppedHistoryCount) })}
               </div>
             )}
-            {importSummary.unsupportedSectionCount > 0 && (
+            {(importSummary.additionalGroupingCount || 0) > 0 && (
+              <div className="dialog-message import-summary-warning" role="alert">
+                {t('txt_import_additional_groupings_preserved', {
+                  count: String(importSummary.additionalGroupingCount),
+                })}
+              </div>
+            )}
+            {importSummary.unsupportedSectionCount - (importSummary.additionalGroupingCount || 0) > 0 && (
               <div className="dialog-message import-summary-warning" role="alert">
                 {t('txt_import_unsupported_sections_warning', {
-                  count: String(importSummary.unsupportedSectionCount),
-                  sections: importSummary.unsupportedSections.join(', '),
+                  count: String(importSummary.unsupportedSectionCount - (importSummary.additionalGroupingCount || 0)),
+                  sections: importSummary.unsupportedSections
+                    .filter((section) => !section.includes('preserved as custom fields'))
+                    .join(', '),
                 })}
               </div>
             )}

@@ -128,7 +128,7 @@ test('a patch landing during an in-flight sync is neither overwritten nor stampe
   assert.deepEqual(cipherIds(loaded), ['a', 'b', 'c']);
 });
 
-test('legacy and unverified IndexedDB stamps are untrusted but the snapshot is preserved', async () => {
+test('legacy IndexedDB snapshots without an integrity binding are cleared; unverified stamps stay dirty', async () => {
   idbRecords.set('legacy-stamp', {
     cacheKey: 'legacy-stamp',
     revisionStamp: 123,
@@ -138,9 +138,11 @@ test('legacy and unverified IndexedDB stamps are untrusted but the snapshot is p
     savedAt: Date.now(),
     snapshot: snapshotOf('a'),
   });
+  // No integrity binding (deep360 #19): unverifiable local state is
+  // cleared rather than trusted; the next online sync re-creates it.
   const legacy = await loadCachedVaultCoreSnapshot('legacy-stamp');
-  assert.equal(legacy?.revisionStamp, 0, 'pre-flag stamp may have been legitimized by a patch; force revalidation');
-  assert.deepEqual(cipherIds(legacy?.snapshot), ['a'], 'offline snapshot must still be available');
+  assert.equal(legacy, null, 'pre-binding snapshot must not be trusted');
+  assert.equal(idbRecords.has('legacy-stamp'), false, 'pre-binding snapshot is cleared');
 
   await saveCachedVaultCoreSnapshot('verified-record', 123, snapshotOf('a'), true);
   assert.equal((await loadCachedVaultCoreSnapshot('verified-record'))?.revisionStamp, 123);
@@ -175,7 +177,7 @@ test('App wiring: no stamp-refresh path, per-tab context check, resync on reconn
   assert.equal(app.includes('refreshVaultRevisionStamp'), false, 'local mutations must not re-stamp the snapshot');
   assert.equal(hook.includes('refreshVaultRevisionStamp'), false);
   assert.equal(app.includes('saveVaultCoreSyncSnapshot'), false);
-  assert.ok(app.includes('saveIncrementalVaultCoreSnapshot(vaultCacheKey, nextSnapshot)'));
+  assert.ok(app.includes('saveIncrementalVaultCoreSnapshot(vaultCacheKey, nextSnapshot, sessionRef.current.symMacKey)'), 'incremental patches carry session key material for the snapshot MAC (deep360 #19)');
   assert.ok(vaultSync.includes('DIRTY_REVISION_STAMP = 0'));
 
   assert.ok(app.includes('isOwnNotificationContext(contextId)'));

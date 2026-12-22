@@ -414,6 +414,14 @@ async function mapCipherPlain(
 
   if (cipher.login) {
     out.login = {
+      // Login settings are not encrypted fields, but dropping them
+      // here silently reset autofill behaviour / password age on
+      // every plaintext export -> re-import round trip.
+      autofillOnPageLoad: typeof cipher.login.autofillOnPageLoad === 'boolean' ? cipher.login.autofillOnPageLoad : null,
+      passwordRevisionDate: normalizeString(cipher.login.passwordRevisionDate),
+      httpAuthenticationEnabled: typeof (cipher.login as Record<string, unknown>).httpAuthenticationEnabled === 'boolean'
+        ? (cipher.login as Record<string, unknown>).httpAuthenticationEnabled as boolean
+        : null,
       username: await decryptMaybe(cipher.login.username ?? null, keyParts.enc, keyParts.mac, localFailures, 'login.username'),
       password: await decryptMaybe(cipher.login.password ?? null, keyParts.enc, keyParts.mac, localFailures, 'login.password'),
       totp: await decryptMaybe(cipher.login.totp ?? null, keyParts.enc, keyParts.mac, localFailures, 'login.totp'),
@@ -711,7 +719,27 @@ function buildBitwardenCsvNodeWardenData(item: Record<string, unknown>, type: nu
       }
     }
   }
-  return JSON.stringify({ v: 1, fields, object });
+  // Login settings + per-URI match types have no Bitwarden CSV
+  // columns; carry them in the extension JSON so our own CSV
+  // round-trips them instead of silently resetting them. uriMatches
+  // aligns with the (non-empty) login_uri cell entries, in order.
+  let login: Record<string, unknown> | null = null;
+  if (type === 1 && isRecord(item.login)) {
+    const rawLogin = item.login as Record<string, unknown>;
+    const uriMatches = (Array.isArray(rawLogin.uris) ? rawLogin.uris : [])
+      .filter((uri) => isRecord(uri) && csvText(uri.uri).trim())
+      .map((uri) => {
+        const match = (uri as Record<string, unknown>).match;
+        return typeof match === 'number' && Number.isFinite(match) ? match : null;
+      });
+    login = {
+      autofillOnPageLoad: typeof rawLogin.autofillOnPageLoad === 'boolean' ? rawLogin.autofillOnPageLoad : null,
+      passwordRevisionDate: typeof rawLogin.passwordRevisionDate === 'string' ? rawLogin.passwordRevisionDate : null,
+      httpAuthenticationEnabled: typeof rawLogin.httpAuthenticationEnabled === 'boolean' ? rawLogin.httpAuthenticationEnabled : null,
+      uriMatches,
+    };
+  }
+  return JSON.stringify({ v: 1, fields, object, login });
 }
 
 function buildFolderNameById(foldersRaw: unknown): Map<string, string> {

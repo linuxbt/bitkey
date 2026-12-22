@@ -48,14 +48,17 @@ export class AuthService {
 
   async verifyPassword(inputHash: string, storedHash: string | null, email: string, userId?: string): Promise<boolean> {
     // Authenticated master-password checks are a guessing oracle for a
-    // stolen session, so they draw on the same cross-IP per-account budget
-    // as password login (30 retained failures/hour, progressive delay)
-    // instead of a separate 10-per-2-minutes bucket (300/hour). The bucket
-    // key matches identity's accountRateLimitKey('password', email), so
-    // login and authenticated guessing share one ceiling. Reserve before
-    // hashing so simultaneous guesses are bounded; success refunds only
-    // this attempt's reservation. Callers without userId (login itself,
-    // public recovery) already reserve their own budgets.
+    // stolen session, so they draw on a cross-IP per-account budget
+    // (30 retained failures/hour, progressive delay) instead of a
+    // separate 10-per-2-minutes bucket (300/hour). The bucket key
+    // matches identity's accountRateLimitKey('password', email), but
+    // the authenticated flag puts these attempts on their own row
+    // (deep360 #33): unauthenticated login guessing can no longer
+    // exhaust the budget and lock the owner out of step-up proof, and
+    // vice versa. Reserve before hashing so simultaneous guesses are
+    // bounded; success refunds only this attempt's reservation.
+    // Callers without userId (login itself, public recovery) already
+    // reserve their own budgets.
     const limiter = userId ? new RateLimitService(this.env.DB) : null;
     let budgetKey: string | null = null;
     if (limiter) {
@@ -63,14 +66,14 @@ export class AuthService {
       const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`password:${subject}`));
       const subjectHash = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
       budgetKey = `account:login:password:${subjectHash}`;
-      const budget = await limiter.reserveAccountLoginAttempt(budgetKey);
+      const budget = await limiter.reserveAccountLoginAttempt(budgetKey, { authenticated: true });
       if (!budget.allowed) return false;
       if (budget.delayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, budget.delayMs));
       }
     }
     const valid = await verifyPasswordVerifier(inputHash, storedHash, email);
-    if (valid && limiter && budgetKey) await limiter.refundAccountLoginAttempt(budgetKey);
+    if (valid && limiter && budgetKey) await limiter.refundAccountLoginAttempt(budgetKey, { authenticated: true });
     return valid;
   }
 

@@ -9,6 +9,7 @@ import {
   normalizeUri,
   parseCsv,
   parseCsvRows,
+  preserveAdditionalGroupings,
   processKvp,
   secretVal,
   setLoginPassword,
@@ -307,14 +308,26 @@ export function parseDashlaneCsv(textRaw: string): CiphersImportPayload {
       const cipher = makeLoginCipher();
       cipher.name = val(row.title, '--');
       const login = cipher.login as Record<string, unknown>;
-      login.username = val(row.username);
+      // Dashlane credentials.csv is
+      // username,username2,username3,title,password,note,url,category,otpSecret
+      // (newer exports may name the grouping column "collections" and
+      // the TOTP column otpUrl/totp). username2/username3 are alternate
+      // logins for the same site: promote the first non-empty one when
+      // username is blank, preserve the rest as custom fields instead
+      // of silently dropping them.
+      const usernames = [row.username, row.username2, row.username3]
+        .map((u) => txt(u)).filter(Boolean);
+      login.username = val(usernames[0]);
+      for (const [i, extra] of usernames.slice(1).entries()) {
+        if (extra !== usernames[0]) processKvp(cipher, `username${i + 2}`, extra, false);
+      }
       login.password = secretVal(row.password);
-      login.totp = val(row.otpUrl || row.otpSecret);
+      login.totp = val(row.otpUrl || row.otpSecret || row.totp);
       const uri = normalizeUri(row.url || '');
       login.uris = uri ? [{ uri, match: null }] : null;
       cipher.notes = val(row.note);
       const idx = result.ciphers.push(cipher) - 1;
-      addFolder(result, row.category, idx);
+      addFolder(result, row.category || row.collections, idx);
       continue;
     }
     if (keys[0] === 'title' && keys[1] === 'note') {
@@ -378,10 +391,31 @@ export function parseDashlaneJson(textRaw: string): CiphersImportPayload {
         processKvp(cipher, 'email', String(row.email), false);
       }
       setLoginPassword(cipher, 'password', row.password);
-      const uri = normalizeUri(String(row.domain ?? ''));
+      // TOTP secret/URL and category were silently dropped: carry the
+      // secret into login.totp and the category into a folder.
+      login.totp = val(row.otpSecret ?? row.otpUrl ?? row.otp ?? row.totp);
+      const uri = normalizeUri(String(row.domain ?? row.url ?? ''));
       login.uris = uri ? [{ uri, match: null }] : null;
       cipher.notes = val(row.note);
-      result.ciphers.push(cipher);
+      const idx = result.ciphers.push(cipher) - 1;
+      // Category + every collection are groupings; only the first
+      // can become the folder. The rest are preserved as custom
+      // fields and counted instead of keeping collections[0] only.
+      const collectionName = (entry: unknown): string => {
+        if (entry && typeof entry === 'object') {
+          const record = entry as Record<string, unknown>;
+          return txt(record.name ?? record.title ?? record.id);
+        }
+        return txt(entry);
+      };
+      const groupings = [...new Set([
+        txt(row.category),
+        ...(Array.isArray(row.collections)
+          ? row.collections.map(collectionName)
+          : [collectionName(row.collections)]),
+      ].filter(Boolean))];
+      if (groupings.length) addFolder(result, groupings[0], idx);
+      preserveAdditionalGroupings(result, cipher, 'Additional collections', groupings.slice(1));
     }
   }
   return result;

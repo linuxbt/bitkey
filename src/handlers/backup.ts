@@ -11,6 +11,7 @@ import {
   ENCRYPTED_V4_RESTORE_GUIDANCE,
   isSafeBackupAttachmentBlobName,
   parseBackupArchive,
+  readBackupArchiveManifest,
   verifyBackupArchiveFileNameChecksum,
 } from '../services/backup-archive';
 import {
@@ -203,6 +204,17 @@ const REMOTE_ATTACHMENT_INDEX_PATH = 'attachments/.nodewarden-attachment-index.v
 
 interface RemoteAttachmentIndexPayload {
   version: 1;
+  /** Destination binding (deep360 #3): HMAC-like keyed hash of the
+   * destination identity; an index from another destination never
+   * authenticates here. Absent on pre-binding indexes (untrusted). */
+  destinationBinding?: string;
+  /** Monotonic generation (deep360 #3 anti-rollback): the highest
+   * generation seen is recorded in D1; replaying an older signed
+   * index is rejected as unauthenticated. */
+  generation?: number;
+  /** Archive registration time (ISO) per archive file name, used for
+   * retention ordering instead of remote mtime (deep360 #4). */
+  archiveRegisteredAt?: Record<string, string>;
   blobs: Record<string, { sizeBytes: number; sha256Hex?: string; updatedAt: string }>;
   /**
    * ML-DSA signature over the canonical index contents (see
@@ -224,6 +236,9 @@ interface RemoteAttachmentIndexPayload {
 interface RemoteAttachmentIndex {
   blobs: Map<string, { sizeBytes: number; sha256Hex?: string }>;
   archives: Map<string, string[]>;
+  archiveRegisteredAt: Map<string, string>;
+  destinationBinding: string;
+  generation: number;
   /** True when an index file was actually present on the destination. */
   present: boolean;
   /**
@@ -238,7 +253,19 @@ interface RemoteAttachmentIndex {
 }
 
 function emptyRemoteAttachmentIndex(): RemoteAttachmentIndex {
-  return { blobs: new Map(), archives: new Map(), present: false, authenticated: true };
+  return {
+    blobs: new Map(), archives: new Map(), archiveRegisteredAt: new Map(),
+    destinationBinding: '', generation: 0, present: false, authenticated: true,
+  };
+}
+
+/** Canonical destination identity: everything that decides where bytes go. */
+export function backupDestinationIdentity(record: BackupDestinationRecord): string {
+  return JSON.stringify({
+    type: record.type,
+    includeAttachments: record.includeAttachments,
+    destination: record.destination,
+  });
 }
 
 // Hard caps so a hostile or corrupted index cannot exhaust Worker memory
@@ -251,20 +278,33 @@ const REMOTE_ATTACHMENT_INDEX_MAX_REFS = 100_000;
 const REMOTE_ATTACHMENT_INDEX_MAX_KEY_LENGTH = 512;
 
 /** Deterministic serialization the index signature binds. */
-function canonicalRemoteAttachmentIndex(index: Pick<RemoteAttachmentIndex, 'blobs' | 'archives'>): string {
+function canonicalRemoteAttachmentIndex(
+  index: Pick<RemoteAttachmentIndex, 'blobs' | 'archives' | 'archiveRegisteredAt' | 'destinationBinding' | 'generation'>
+): string {
   const blobs = Array.from(index.blobs.entries())
     .sort(([a], [b]) => a.localeCompare(b, 'en'))
     .map(([blobName, entry]) => [blobName, entry.sizeBytes, entry.sha256Hex || '']);
   const archives = Array.from(index.archives.entries())
     .sort(([a], [b]) => a.localeCompare(b, 'en'))
     .map(([fileName, refs]) => [fileName, [...refs].sort()]);
-  return JSON.stringify({ version: 1, blobs, archives });
+  const archiveRegisteredAt = Array.from((index.archiveRegisteredAt || new Map()).entries())
+    .sort(([a], [b]) => a.localeCompare(b, 'en'));
+  return JSON.stringify({
+    version: 1,
+    destinationBinding: index.destinationBinding || '',
+    generation: index.generation || 0,
+    blobs,
+    archives,
+    archiveRegisteredAt,
+  });
 }
 
 const REMOTE_ATTACHMENT_SYNC_EXTERNAL_SUBREQUEST_LIMIT = 50;
 const REMOTE_ATTACHMENT_SYNC_SUBREQUEST_RESERVE = 6;
 const REMOTE_ATTACHMENT_SYNC_MAX_WEB_DAV_BATCH_SIZE = 18;
-const REMOTE_ATTACHMENT_SYNC_MAX_S3_BATCH_SIZE = 40;
+// Each blob now costs a stat (existence check before sync-skip) plus
+// a possible put, so batches halve versus the old put-only sizing.
+const REMOTE_ATTACHMENT_SYNC_MAX_S3_BATCH_SIZE = 22;
 const REMOTE_ATTACHMENT_RESTORE_BATCH_SIZE = 40;
 
 function countRemotePathSegments(value: string): number {
@@ -355,6 +395,26 @@ function parseRemoteAttachmentIndex(bytes: Uint8Array): {
     }
     archives.set(key, [...value]);
   }
+  const rawBinding = (payload as { destinationBinding?: unknown }).destinationBinding;
+  const rawGeneration = (payload as { generation?: unknown }).generation;
+  const rawRegisteredAt = (payload as { archiveRegisteredAt?: unknown }).archiveRegisteredAt;
+  if ((rawBinding !== undefined && (typeof rawBinding !== 'string' || rawBinding.length > 128))
+    || (rawGeneration !== undefined
+      && (typeof rawGeneration !== 'number' || !Number.isSafeInteger(rawGeneration) || rawGeneration < 0))
+    || (rawRegisteredAt !== undefined && !isPlainRecord(rawRegisteredAt))) {
+    throw new Error('Remote attachment index is corrupt (invalid binding/generation)');
+  }
+  const archiveRegisteredAt = new Map<string, string>();
+  for (const [key, value] of Object.entries(rawRegisteredAt || {})) {
+    if (!key.trim() || key.length > REMOTE_ATTACHMENT_INDEX_MAX_KEY_LENGTH
+      || typeof value !== 'string' || !Number.isFinite(Date.parse(value))) {
+      throw new Error('Remote attachment index is corrupt (invalid archive registration time)');
+    }
+    archiveRegisteredAt.set(key, value);
+  }
+  if (archiveRegisteredAt.size > REMOTE_ATTACHMENT_INDEX_MAX_ARCHIVES) {
+    throw new Error('Remote attachment index is corrupt (too many archive entries)');
+  }
   const rawSignature = (payload as { signature?: unknown }).signature;
   const signature = isPlainRecord(rawSignature)
     && typeof rawSignature.signerKeyId === 'string'
@@ -367,7 +427,15 @@ function parseRemoteAttachmentIndex(bytes: Uint8Array): {
     }
     : undefined;
   return {
-    index: { blobs, archives, present: true, authenticated: false },
+    index: {
+      blobs,
+      archives,
+      archiveRegisteredAt,
+      destinationBinding: typeof rawBinding === 'string' ? rawBinding : '',
+      generation: typeof rawGeneration === 'number' ? rawGeneration : 0,
+      present: true,
+      authenticated: false,
+    },
     signature,
   };
 }
@@ -385,9 +453,35 @@ function parseRemoteAttachmentIndex(bytes: Uint8Array): {
  * to overwrite the archive registry and prune attachment blobs that
  * retained older archives still referenced.
  */
+const REMOTE_ATTACHMENT_INDEX_STATE_PREFIX = 'backup.remote-attachment-index-state.v1.';
+
+interface RemoteAttachmentIndexState { generation: number; payloadHash: string }
+
+async function readRemoteAttachmentIndexState(
+  env: Env, binding: string
+): Promise<RemoteAttachmentIndexState | null> {
+  try {
+    const row = await env.DB.prepare('SELECT value FROM config WHERE key = ?')
+      .bind(REMOTE_ATTACHMENT_INDEX_STATE_PREFIX + binding.slice(0, 32))
+      .first<{ value: string }>();
+    if (!row?.value) return null;
+    const parsed = JSON.parse(row.value) as Partial<RemoteAttachmentIndexState>;
+    if (!Number.isSafeInteger(parsed.generation) || typeof parsed.payloadHash !== 'string') return null;
+    return { generation: Number(parsed.generation), payloadHash: parsed.payloadHash };
+  } catch {
+    return null;
+  }
+}
+
+async function expectedIndexBinding(env: Env, destinationIdentity?: string): Promise<string> {
+  const { remoteAttachmentIndexDestinationBinding } = await import('../services/backup-v4');
+  return remoteAttachmentIndexDestinationBinding(env, destinationIdentity || '');
+}
+
 export async function loadRemoteAttachmentIndex(
   session: RemoteBackupTransferSession,
-  env?: Env
+  env?: Env,
+  destinationIdentity?: string
 ): Promise<RemoteAttachmentIndex> {
   let file: Awaited<ReturnType<RemoteBackupTransferSession['download']>>;
   try {
@@ -398,7 +492,14 @@ export async function loadRemoteAttachmentIndex(
     if (/(?:^|\D)404(?:\D|$)/.test(normalized)
       || normalized.includes('not found')
       || normalized.includes('does not exist')) {
-      return emptyRemoteAttachmentIndex();
+      const empty = emptyRemoteAttachmentIndex();
+      if (env) {
+        // Carry the recorded generation forward so the next save is
+        // still monotonic even if the index file was deleted.
+        empty.destinationBinding = await expectedIndexBinding(env, destinationIdentity);
+        empty.generation = (await readRemoteAttachmentIndexState(env, empty.destinationBinding))?.generation || 0;
+      }
+      return empty;
     }
     // Ambiguous (403 can mean "missing key, no list permission" on S3
     // or a real permission failure; some WebDAV providers answer 530
@@ -417,7 +518,14 @@ export async function loadRemoteAttachmentIndex(
         confirmedAbsent = false;
       }
     }
-    if (confirmedAbsent) return emptyRemoteAttachmentIndex();
+    if (confirmedAbsent) {
+      const empty = emptyRemoteAttachmentIndex();
+      if (env) {
+        empty.destinationBinding = await expectedIndexBinding(env, destinationIdentity);
+        empty.generation = (await readRemoteAttachmentIndexState(env, empty.destinationBinding))?.generation || 0;
+      }
+      return empty;
+    }
     throw new Error(`Remote attachment index could not be read: ${message}`);
   }
   const { index, signature } = parseRemoteAttachmentIndex(file.bytes);
@@ -426,6 +534,22 @@ export async function loadRemoteAttachmentIndex(
     index.authenticated = await verifyRemoteAttachmentIndexSignature(
       env, canonicalRemoteAttachmentIndex(index), signature
     ).catch(() => false);
+    if (index.authenticated) {
+      // Destination binding + anti-rollback (deep360 #3): a validly
+      // signed index from another destination, or an older generation
+      // replayed over a newer one, must not drive sync-skip/pruning.
+      const binding = await expectedIndexBinding(env, destinationIdentity);
+      if (index.destinationBinding !== binding) {
+        index.authenticated = false;
+      } else {
+        const state = await readRemoteAttachmentIndexState(env, binding);
+        if (state && (index.generation < state.generation
+          || (index.generation === state.generation
+            && await sha256HexOfBytes(file.bytes) !== state.payloadHash))) {
+          index.authenticated = false;
+        }
+      }
+    }
   }
   return index;
 }
@@ -433,12 +557,20 @@ export async function loadRemoteAttachmentIndex(
 export async function saveRemoteAttachmentIndex(
   session: RemoteBackupTransferSession,
   index: RemoteAttachmentIndex,
-  env: Env
+  env: Env,
+  destinationIdentity?: string
 ): Promise<void> {
+  index.archiveRegisteredAt = index.archiveRegisteredAt || new Map();
+  index.destinationBinding = await expectedIndexBinding(env, destinationIdentity);
+  const state = await readRemoteAttachmentIndexState(env, index.destinationBinding);
+  index.generation = Math.max(index.generation || 0, state?.generation || 0) + 1;
   const { signRemoteAttachmentIndex } = await import('../services/backup-v4');
   const signature = await signRemoteAttachmentIndex(env, canonicalRemoteAttachmentIndex(index));
   const payload: RemoteAttachmentIndexPayload = {
     version: 1,
+    destinationBinding: index.destinationBinding,
+    generation: index.generation,
+    archiveRegisteredAt: Object.fromEntries(index.archiveRegisteredAt.entries()),
     signature,
     blobs: Object.fromEntries(
       Array.from(index.blobs.entries()).map(([blobName, entry]) => [
@@ -456,12 +588,106 @@ export async function saveRemoteAttachmentIndex(
   await session.putFile(REMOTE_ATTACHMENT_INDEX_PATH, bytes, {
     contentType: 'application/json; charset=utf-8',
   });
+  // Record the generation only after the put succeeds. If this write
+  // fails the save reports failure (blob pruning then skips); a later
+  // load of the newer index still authenticates (generation ahead of
+  // the recorded state is fine, behind it is a rollback).
+  await env.DB.prepare(
+    'INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+  ).bind(
+    REMOTE_ATTACHMENT_INDEX_STATE_PREFIX + index.destinationBinding.slice(0, 32),
+    JSON.stringify({ generation: index.generation, payloadHash: await sha256HexOfBytes(bytes) })
+  ).run();
+}
+
+export interface RemoteAttachmentSyncItem {
+  blobName: string;
+  sizeBytes: number;
+  sha256Hex?: string;
+  /** Index entry the skip decision would rely on, if any. */
+  indexSizeBytes?: number;
+  indexSha256Hex?: string;
+}
+
+/**
+ * Fencing token for attachment chunk uploads (deep360 #5): the chunk
+ * runs in a different Durable Object than the backup job lease, so it
+ * revalidates destination/key/schedule/quiesce itself before every
+ * blob write instead of trusting the snapshot it was handed.
+ */
+export interface BackupRunFencing {
+  destinationId: string;
+  destinationIdentity: string;
+  trigger: 'manual' | 'scheduled';
+  archiveKeyId: string;
+  signerKeyId: string;
+}
+
+/**
+ * In-flight revalidation shared by the backup run and the attachment
+ * chunk runner: abort when a restore started, the destination was
+ * removed/changed, the schedule was disabled (scheduled runs), the
+ * recovery key was retired/replaced, or the signer was reset without
+ * pinning the archive's signer.
+ */
+export async function assertBackupRunStillValid(
+  env: Env,
+  storage: StorageService,
+  fencing: BackupRunFencing,
+  phase: string
+): Promise<BackupDestinationRecord> {
+  if (await isRestoreQuiesceActive(env.DB)) {
+    throw new BackupRunInvalidatedError(
+      `Instance restore started during the backup run; aborting before ${phase}`);
+  }
+  const freshSettings = await loadBackupSettings(storage, env, 'UTC');
+  const fresh = freshSettings.destinations.find((record) => record.id === fencing.destinationId);
+  if (!fresh) {
+    throw new BackupRunInvalidatedError(`Backup destination was removed during the run; aborting before ${phase}`);
+  }
+  if (backupDestinationIdentity(fresh) !== fencing.destinationIdentity) {
+    throw new BackupRunInvalidatedError(`Backup destination was changed during the run; aborting before ${phase} so nothing is uploaded to or pruned on the old destination`);
+  }
+  if (fencing.trigger === 'scheduled' && !fresh.schedule.enabled) {
+    throw new BackupRunInvalidatedError(`Backup schedule was disabled during the run; aborting before ${phase}`);
+  }
+  // Lightweight direct reads: this runs before every attachment blob
+  // write and prune delete, so it must not re-run table-ensure DDL.
+  let activeKeyId: string | null = null;
+  let signerKeyId: string | null = null;
+  try {
+    const keyRow = await env.DB.prepare(
+      "SELECT key_id FROM backup_public_keys WHERE status = 'active' LIMIT 1"
+    ).first<{ key_id: string }>();
+    activeKeyId = keyRow?.key_id || null;
+    const signerRow = await env.DB.prepare(
+      'SELECT key_id FROM backup_signer_key WHERE singleton = 1'
+    ).first<{ key_id: string }>();
+    signerKeyId = signerRow?.key_id || null;
+  } catch {
+    const { getActiveBackupPublicKey, readExistingSignerPublicKey } =
+      await import('../services/backup-v4');
+    activeKeyId = (await getActiveBackupPublicKey(env))?.keyId || null;
+    signerKeyId = (await readExistingSignerPublicKey(env))?.keyId || null;
+  }
+  if (!activeKeyId || activeKeyId !== fencing.archiveKeyId) {
+    throw new BackupRunInvalidatedError(`Active backup recovery key was retired or replaced during the run; aborting before ${phase}`);
+  }
+  if (signerKeyId !== fencing.signerKeyId) {
+    const { listTrustedBackupSignerKeys } = await import('../services/backup-v4');
+    const pinned = await listTrustedBackupSignerKeys(env).catch(() => []);
+    if (!pinned.some((key) => key.keyId === fencing.signerKeyId)) {
+      throw new BackupRunInvalidatedError(`Backup signer key was reset during the run; aborting before ${phase}`);
+    }
+  }
+  return fresh;
 }
 
 async function uploadRemoteAttachmentChunk(
   env: Env,
   destination: BackupDestinationRecord,
-  attachments: Array<{ blobName: string }>
+  attachments: RemoteAttachmentSyncItem[],
+  fencing: BackupRunFencing
 ): Promise<void> {
   if (!attachments.length) return;
   const id = env.BACKUP_TRANSFER_RUNNER.idFromName('remote-attachment-sync');
@@ -474,6 +700,7 @@ async function uploadRemoteAttachmentChunk(
     body: JSON.stringify({
       destination,
       attachments,
+      fencing,
     }),
   });
   if (!response.ok) {
@@ -604,46 +831,15 @@ export async function executeConfiguredBackup(
     // externally visible step, not just phase boundaries: each
     // attachment sync chunk, each archive upload attempt, each index
     // persist, and (via prune's assertStillValid) each prune delete.
-    const destinationIdentity = (record: BackupDestinationRecord): string => JSON.stringify({
-      type: record.type,
-      includeAttachments: record.includeAttachments,
-      destination: record.destination,
-    });
-    const snapshotDestinationIdentity = destinationIdentity(destination);
-    const assertRunStillValid = async (phase: string): Promise<BackupDestinationRecord> => {
-      // A restore starting mid-run swaps the database under this run:
-      // uploading/pruning from the pre-restore snapshot (and writing
-      // runtime/audit rows afterwards) must stop at the next checkpoint.
-      if (await isRestoreQuiesceActive(env.DB)) {
-        throw new BackupRunInvalidatedError(
-          `Instance restore started during the backup run; aborting before ${phase}`);
-      }
-      const freshSettings = await loadBackupSettings(storage, env, 'UTC');
-      const fresh = freshSettings.destinations.find((record) => record.id === destination.id);
-      if (!fresh) {
-        throw new BackupRunInvalidatedError(`Backup destination was removed during the run; aborting before ${phase}`);
-      }
-      if (destinationIdentity(fresh) !== snapshotDestinationIdentity) {
-        throw new BackupRunInvalidatedError(`Backup destination was changed during the run; aborting before ${phase} so nothing is uploaded to or pruned on the old destination`);
-      }
-      if (trigger === 'scheduled' && !fresh.schedule.enabled) {
-        throw new BackupRunInvalidatedError(`Backup schedule was disabled during the run; aborting before ${phase}`);
-      }
-      const { getActiveBackupPublicKey, readExistingSignerPublicKey, listTrustedBackupSignerKeys } =
-        await import('../services/backup-v4');
-      const activeKey = await getActiveBackupPublicKey(env);
-      if (!activeKey || activeKey.keyId !== archive.keyId) {
-        throw new BackupRunInvalidatedError(`Active backup recovery key was retired or replaced during the run; aborting before ${phase}`);
-      }
-      const signer = await readExistingSignerPublicKey(env);
-      if (signer?.keyId !== archive.signerKeyId) {
-        const pinned = await listTrustedBackupSignerKeys(env).catch(() => []);
-        if (!pinned.some((key) => key.keyId === archive.signerKeyId)) {
-          throw new BackupRunInvalidatedError(`Backup signer key was reset during the run; aborting before ${phase}`);
-        }
-      }
-      return fresh;
+    const fencing: BackupRunFencing = {
+      destinationId: destination.id,
+      destinationIdentity: backupDestinationIdentity(destination),
+      trigger,
+      archiveKeyId: archive.keyId,
+      signerKeyId: archive.signerKeyId,
     };
+    const assertRunStillValid = (phase: string) =>
+      assertBackupRunStillValid(env, storage, fencing, phase);
     await touchLease();
     await assertRunStillValid('attachment sync');
     await progress?.({
@@ -671,7 +867,7 @@ export async function executeConfiguredBackup(
     let remoteAttachmentIndexError: string | null = null;
     try {
       await touchLease();
-      remoteAttachmentIndex = await loadRemoteAttachmentIndex(remoteSession, env);
+      remoteAttachmentIndex = await loadRemoteAttachmentIndex(remoteSession, env, fencing.destinationIdentity);
       if (remoteAttachmentIndex.authenticated) {
         remoteAttachmentIndexTrusted = true;
       } else {
@@ -699,27 +895,31 @@ export async function executeConfiguredBackup(
     }
     if (destination.includeAttachments) {
       const index = remoteAttachmentIndex;
-      // Hash, not just size: a same-size replacement blob on the
-      // destination must be re-uploaded, and legacy index entries without
-      // a recorded hash are refreshed once.
-      const pendingAttachments = (archive.manifest.attachmentBlobs || [])
-        .filter((attachment) => {
-          const entry = index.blobs.get(attachment.blobName);
-          return !entry
-            || entry.sizeBytes !== attachment.sizeBytes
-            || !attachment.sha256Hex
-            || entry.sha256Hex !== attachment.sha256Hex.toLowerCase();
-        });
+      // Every blob goes through the chunk runner (deep360 #3/#5): a
+      // sync-skip is only taken when the index entry matches AND the
+      // blob actually exists on the destination at the declared size
+      // (stat-verified in the chunk DO, which also revalidates the
+      // run fencing before each write). Hash, not just size: a
+      // same-size replacement must be re-uploaded, and legacy index
+      // entries without a recorded hash are refreshed once.
+      const syncAttachments = (archive.manifest.attachmentBlobs || []).map((attachment) => {
+        const entry = index.blobs.get(attachment.blobName);
+        return {
+          blobName: attachment.blobName,
+          sizeBytes: attachment.sizeBytes,
+          sha256Hex: attachment.sha256Hex?.toLowerCase(),
+          indexSizeBytes: entry?.sizeBytes,
+          indexSha256Hex: entry?.sha256Hex,
+        };
+      });
       const attachmentSyncBatchSize = getRemoteAttachmentSyncBatchSize(destination);
-      for (let i = 0; i < pendingAttachments.length; i += attachmentSyncBatchSize) {
+      for (let i = 0; i < syncAttachments.length; i += attachmentSyncBatchSize) {
         await touchLease();
         await assertRunStillValid('attachment sync chunk');
-        const chunk = pendingAttachments
-          .slice(i, i + attachmentSyncBatchSize)
-          .map((attachment) => ({ blobName: attachment.blobName }));
-        await uploadRemoteAttachmentChunk(env, destination, chunk);
+        await uploadRemoteAttachmentChunk(
+          env, destination, syncAttachments.slice(i, i + attachmentSyncBatchSize), fencing);
       }
-      for (const attachment of pendingAttachments) {
+      for (const attachment of archive.manifest.attachmentBlobs || []) {
         index.blobs.set(attachment.blobName, {
           sizeBytes: attachment.sizeBytes,
           sha256Hex: attachment.sha256Hex?.toLowerCase(),
@@ -780,12 +980,15 @@ export async function executeConfiguredBackup(
         archive.fileName,
         (archive.manifest.attachmentBlobs || []).map((attachment) => attachment.blobName)
       );
+      if (!remoteAttachmentIndex.archiveRegisteredAt.has(archive.fileName)) {
+        remoteAttachmentIndex.archiveRegisteredAt.set(archive.fileName, archive.manifest.exportedAt);
+      }
       // Revalidation failure aborts the run; only index-save failures
       // are swallowed below (blob pruning then skips, fail-closed).
       await assertRunStillValid('attachment index persist');
       try {
         await touchLease();
-        await saveRemoteAttachmentIndex(remoteSession, remoteAttachmentIndex, env);
+        await saveRemoteAttachmentIndex(remoteSession, remoteAttachmentIndex, env, fencing.destinationIdentity);
         indexPersisted = true;
       } catch (error) {
         console.warn('Remote attachment index could not be saved; orphan blob cleanup skipped', {
@@ -839,6 +1042,11 @@ export async function executeConfiguredBackup(
             ...remoteAttachmentIndex.archives.keys(),
             archive.fileName,
           ]),
+          archiveRegisteredAtMs: new Map(
+            Array.from(remoteAttachmentIndex.archiveRegisteredAt.entries())
+              .map(([name, iso]) => [name, Date.parse(iso)] as const)
+              .filter(([, ms]) => Number.isFinite(ms))
+          ),
           // The orphan-blob scan walks one remote directory per cipher;
           // renew the runner lease between its batches.
           keepAlive: touchLease,
@@ -859,11 +1067,14 @@ export async function executeConfiguredBackup(
             }
             const retained = new Set(result.retainedArchiveNames);
             for (const fileName of Array.from(remoteAttachmentIndex.archives.keys())) {
-              if (!retained.has(fileName)) remoteAttachmentIndex.archives.delete(fileName);
+              if (!retained.has(fileName)) {
+                remoteAttachmentIndex.archives.delete(fileName);
+                remoteAttachmentIndex.archiveRegisteredAt.delete(fileName);
+              }
             }
             await touchLease();
             await assertRunStillValid('attachment index persist after pruning');
-            await saveRemoteAttachmentIndex(remoteSession, remoteAttachmentIndex, env);
+            await saveRemoteAttachmentIndex(remoteSession, remoteAttachmentIndex, env, fencing.destinationIdentity);
           },
         }
       );
@@ -1539,6 +1750,78 @@ export async function runImportAndAudit(
   return imported;
 }
 
+/**
+ * Local import of a decrypted external-attachment archive (deep360
+ * MH2): the archive bytes come from the admin's upload (CLI-decrypted
+ * V4), the attachment blobs are fetched from the selected backup
+ * destination and hash-verified against the signed manifest by the
+ * remote import path. This is the complete restore path for
+ * >64 MiB attachment sets, which can never fit a single merged
+ * archive under the local import cap.
+ */
+export async function importAndAuditLocalExternalBackupFile(
+  env: Env,
+  request: Request,
+  actorUser: User,
+  archiveBytes: Uint8Array,
+  fileName: string,
+  replaceExisting: boolean,
+  destinationId: string,
+  metadata: Record<string, unknown>,
+  keepAlive?: () => Promise<void>
+): Promise<BackupImportExecutionResult> {
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  const settings = await loadBackupSettings(storage, env, 'UTC');
+  const destination = requireBackupDestination(settings, destinationId || null);
+  const manifest = readBackupArchiveManifest(archiveBytes);
+  if (manifest?.attachmentStorage !== 'external') {
+    throw new Error(
+      'This archive does not store attachments externally; import it without a destination, ' +
+      'or select the destination that holds the external blobs for an external-attachment archive');
+  }
+  const externalAttachmentBlobSizes = await collectExternalRemoteAttachmentBlobSizes(archiveBytes, env);
+  const loader = createRemoteAttachmentLoader({
+    blobNames: Array.from(externalAttachmentBlobSizes.keys()),
+    blobSizes: externalAttachmentBlobSizes,
+    downloadBatch: (batchNames) =>
+      downloadRemoteAttachmentBatchViaDurableObject(env, destination, batchNames, externalAttachmentBlobSizes),
+    downloadSingle: (blobName) => downloadRemoteAttachmentViaDurableObject(env, destination, blobName),
+  });
+  const targetDeviceIdentifier = String(request.headers.get('X-NodeWarden-Acting-Device-Id') || '').trim() || null;
+  const progress: BackupRestoreProgressReporter = async (event) => {
+    await keepAlive?.();
+    await notifyUserBackupRestoreProgress(
+      env, actorUser.id, { operation: 'backup-restore', ...event }, targetDeviceIdentifier);
+  };
+  const imported = await importRemoteBackupArchiveBytes(
+    archiveBytes, env, actorUser.id, replaceExisting,
+    {
+      loadAttachment: async (blobName) => {
+        await keepAlive?.();
+        const bytes = await loader.loadAttachment(blobName);
+        await keepAlive?.();
+        return bytes;
+      },
+    },
+    progress, fileName
+  );
+  await writeAuditLog(storage, imported.auditActorUserId, 'admin.backup.import', 'backup', null, {
+    users: imported.result.imported.users,
+    ciphers: imported.result.imported.ciphers,
+    attachments: imported.result.imported.attachmentFiles,
+    skippedAttachments: imported.result.skipped.attachments,
+    skippedReason: imported.result.skipped.reason,
+    restoreWarnings: imported.result.warnings || [],
+    replaceExisting,
+    userKeyPreserved: imported.result.userKeyPreserved,
+    runtimeAuthStateCleared: true,
+    ...getBackupDestinationSummary(destination),
+    trigger: 'local-external',
+    ...metadata,
+  }, request);
+  return imported;
+}
+
 export async function runScheduledBackupIfDue(env: Env): Promise<void> {
   // Never snapshot a half-swapped instance; the next cron tick retries.
   if (await isRestoreQuiesceActive(env.DB)) return;
@@ -1840,12 +2123,26 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
     } catch {
       legacyExternalAttachmentsWithoutHash = null;
     }
+    const archiveManifest = readBackupArchiveManifest(remoteFile.bytes);
+    const externalAttachments = archiveManifest?.attachmentStorage === 'external';
     return jsonResponse({
       object: 'backup-remote-integrity',
       destinationId: destination.id,
       path,
       fileName: remoteFile.fileName || path.split('/').pop() || path,
       integrity,
+      attachmentStorage: archiveManifest?.attachmentStorage || 'inline',
+      externalAttachmentCount: externalAttachments
+        ? (archiveManifest?.attachmentBlobs || []).length : 0,
+      ...(externalAttachments
+        ? {
+          externalAttachmentGuidance:
+            'Attachment bytes are external blobs on this destination. Decrypt the archive with the ' +
+            'recovery CLI, then import it with this destination selected (server fetches and ' +
+            'hash-verifies the blobs) or merge the downloaded attachments/ blobs via the CLI ' +
+            '(--external-blobs-dir). The archive alone does not contain the attachments.',
+        }
+        : {}),
       legacyExternalAttachmentsWithoutHash,
       ...(legacyExternalAttachmentsWithoutHash
         ? {
@@ -2163,6 +2460,11 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
   }
 
   const replaceExisting = String(formData.get('replaceExisting') || '').trim() === '1';
+  // External-attachment archives (CLI-decrypted V4 with blobs on the
+  // destination): the UI sends the destination holding the blobs and
+  // the server fetches/hash-verifies them during import (deep360 MH2).
+  const externalDestinationId = String(
+    formData.get('externalDestinationId') || formData.get('destinationId') || '').trim();
   const allowChecksumMismatch = String(formData.get('allowChecksumMismatch') || '').trim() === '1';
   let archiveBytes: Uint8Array;
   try {
@@ -2193,6 +2495,9 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
       'X-Backup-File': encodeURIComponent(fileName || 'bitkey_backup.zip'),
         'X-Backup-Replace': replaceExisting ? '1' : '0',
         'X-Backup-Checksum-Mismatch': !checksumOk ? '1' : '0',
+        ...(externalDestinationId
+          ? { 'X-Backup-External-Destination': encodeURIComponent(externalDestinationId) }
+          : {}),
       },
       body: archiveBytes,
     });

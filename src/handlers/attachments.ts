@@ -722,19 +722,99 @@ export async function deleteAllAttachmentsForCiphers(
 // cron ticks walk the whole keyspace), and deletes two-segment
 // `<cipherId>/<attachmentId>` keys with no matching attachment row.
 // Send files (`sends/...`) and restore staging keys are never touched.
-// Safety: an in-flight upload's row exists before its blob lands, a
-// restore promotion runs under the quiesce (cron skips, and the sweep
-// re-checks), and R2 keys younger than an hour are left alone.
+//
+// Safety (deep360 MH1): pointing a fresh/empty D1 at an old KV/R2
+// namespace makes every stored blob look orphaned, and the sweep must
+// not bulk-delete a previous vault's attachments. Therefore:
+// - setup incomplete (no registered admin / no users) deletes nothing;
+// - an empty vault (no ciphers, no attachment rows) with candidate
+//   blobs is treated as a mismatched backend pairing, not cleanup;
+// - every candidate needs an age proof: R2 upload time at least an
+//   hour old, or — KV listings carry no upload time — a first sighting
+//   recorded by an earlier sweep at least an hour ago (two-phase);
+// - a restore promotion runs under the quiesce (cron skips, and the
+//   sweep re-checks before each delete).
 const ORPHAN_SWEEP_CURSOR_KEY = 'maintenance.attachment-orphan-sweep.v1';
+const ORPHAN_SWEEP_FIRST_SEEN_KEY = 'maintenance.attachment-orphan-first-seen.v1';
 const ORPHAN_SWEEP_MAX_KEYS_PER_RUN = 1000;
 const ORPHAN_SWEEP_MAX_DELETES_PER_RUN = 100;
 const ORPHAN_SWEEP_MIN_AGE_MS = 60 * 60 * 1000;
+const ORPHAN_FIRST_SEEN_MAX_ENTRIES = 5000;
+const ORPHAN_FIRST_SEEN_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const SAFE_BLOB_SEGMENT = /^[A-Za-z0-9._-]+$/;
 
 export interface OrphanSweepResult {
   scanned: number;
   deleted: number;
   skipped: boolean;
+  /** Expired pending/claimed attachment rows reclaimed this run. */
+  reclaimed?: number;
+}
+
+async function sweepSetupComplete(env: Env): Promise<boolean> {
+  try {
+    const registered = await env.DB
+      .prepare("SELECT value FROM config WHERE key = 'registered'")
+      .first<{ value: string }>();
+    if (registered?.value !== 'true') return false;
+    const users = await env.DB
+      .prepare('SELECT COUNT(*) AS n FROM users')
+      .first<{ n: number }>();
+    return Number(users?.n ?? 0) > 0;
+  } catch {
+    return false;
+  }
+}
+
+// Abandoned pending/claimed attachment uploads hold file-quota
+// reservations; reclaim them from the cron sweep instead of only when
+// a backup export happens to run (deep360 #24). Pending rows past the
+// TTL never received bytes. Claimed rows are reconciled against the
+// blob store: a blob at the declared size promotes the row to
+// completed, a missing/mismatched blob deletes the row and any stray
+// blob. Bounded per call; quiesce re-checked before each row (#9).
+export async function reclaimExpiredPendingAttachments(
+  env: Env,
+  nowMs: number = Date.now(),
+  limit: number = ORPHAN_SWEEP_MAX_DELETES_PER_RUN
+): Promise<number> {
+  const cutoff = nowMs - LIMITS.storage.pendingUploadTtlMs;
+  const rows = await env.DB
+    .prepare(
+      'SELECT id, cipher_id, size, upload_pending FROM attachments ' +
+      'WHERE upload_pending IN (1, 2) AND upload_pending_since IS NOT NULL AND upload_pending_since <= ? ' +
+      'ORDER BY upload_pending_since ASC LIMIT ?'
+    )
+    .bind(cutoff, Math.max(1, Math.min(limit, 500)))
+    .all<{ id: string; cipher_id: string; size: number; upload_pending: number }>();
+  let reclaimed = 0;
+  for (const row of rows.results || []) {
+    if (await isRestoreQuiesceActive(env.DB)) break;
+    const key = getAttachmentObjectKey(row.cipher_id, row.id);
+    if (row.upload_pending === 2) {
+      const object = await getBlobObject(env, key).catch(() => null);
+      if (object && object.size === Number(row.size)) {
+        await object.body?.cancel().catch(() => undefined);
+        const promoted = await env.DB
+          .prepare('UPDATE attachments SET upload_pending = 0, upload_pending_since = NULL WHERE id = ? AND upload_pending = 2 AND upload_pending_since <= ? RETURNING id')
+          .bind(row.id, cutoff)
+          .first<{ id: string }>();
+        if (promoted) reclaimed += 1;
+        continue;
+      }
+      await object?.body?.cancel().catch(() => undefined);
+    }
+    if (await isRestoreQuiesceActive(env.DB)) break;
+    const deleted = await env.DB
+      .prepare('DELETE FROM attachments WHERE id = ? AND upload_pending IN (1, 2) AND upload_pending_since IS NOT NULL AND upload_pending_since <= ? RETURNING id')
+      .bind(row.id, cutoff)
+      .first<{ id: string }>();
+    if (deleted) {
+      reclaimed += 1;
+      await deleteBlobObject(env, key).catch(() => undefined);
+    }
+  }
+  return reclaimed;
 }
 
 export async function sweepOrphanedAttachmentBlobs(
@@ -747,6 +827,15 @@ export async function sweepOrphanedAttachmentBlobs(
   if (await isRestoreQuiesceActive(env.DB)) {
     return { scanned: 0, deleted: 0, skipped: true };
   }
+  if (!(await sweepSetupComplete(env))) {
+    return { scanned: 0, deleted: 0, skipped: true };
+  }
+  const reclaimed = await reclaimExpiredPendingAttachments(env, nowMs).catch((error) => {
+    console.warn('Pending attachment reclaim failed; will retry next sweep', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return 0;
+  });
   let cursor: string | null = null;
   let cursorBackend: string | null = null;
   try {
@@ -764,7 +853,7 @@ export async function sweepOrphanedAttachmentBlobs(
     cursorBackend = null;
   }
   const page = await listBlobKeys(env, { limit: maxKeys, cursor });
-  if (!page) return { scanned: 0, deleted: 0, skipped: true };
+  if (!page) return { scanned: 0, deleted: 0, skipped: true, reclaimed };
   if (cursorBackend && cursorBackend !== page.backend) {
     // Backend switched (KV->R2 migration): restart from the beginning
     // of the new keyspace next run instead of trusting a foreign cursor.
@@ -773,17 +862,44 @@ export async function sweepOrphanedAttachmentBlobs(
       .bind(ORPHAN_SWEEP_CURSOR_KEY)
       .run()
       .catch(() => undefined);
-    return { scanned: 0, deleted: 0, skipped: true };
+    return { scanned: 0, deleted: 0, skipped: true, reclaimed };
   }
 
-  const candidates = page.keys.filter(({ key, uploadedAtMs }) => {
+  // First-sighting ledger for backends without upload times (KV).
+  let firstSeen: Record<string, number> = {};
+  try {
+    const row = await env.DB
+      .prepare('SELECT value FROM config WHERE key = ?')
+      .bind(ORPHAN_SWEEP_FIRST_SEEN_KEY)
+      .first<{ value: string }>();
+    if (row?.value) {
+      const parsed = JSON.parse(row.value) as { backend?: string; seen?: Record<string, unknown> };
+      if (parsed.backend === page.backend && parsed.seen && typeof parsed.seen === 'object') {
+        for (const [key, ts] of Object.entries(parsed.seen)) {
+          if (typeof ts === 'number' && Number.isFinite(ts)) firstSeen[key] = ts;
+        }
+      }
+    }
+  } catch {
+    firstSeen = {};
+  }
+
+  const shapeOk = page.keys.filter(({ key }) => {
     const parts = key.split('/');
     if (parts.length !== 2) return false;
     if (parts[0] === 'sends' || parts[0] === 'restore-staging') return false;
-    if (!parts.every((part) => part !== '.' && part !== '..' && SAFE_BLOB_SEGMENT.test(part))) return false;
-    if (uploadedAtMs !== null && nowMs - uploadedAtMs < ORPHAN_SWEEP_MIN_AGE_MS) return false;
-    return true;
+    return parts.every((part) => part !== '.' && part !== '..' && SAFE_BLOB_SEGMENT.test(part));
   });
+  // Age gate: known upload time must be old enough; unknown age (KV)
+  // must have been sighted by an earlier sweep at least an hour ago.
+  const candidates = shapeOk.filter(({ key, uploadedAtMs }) => {
+    if (uploadedAtMs !== null) return nowMs - uploadedAtMs >= ORPHAN_SWEEP_MIN_AGE_MS;
+    const seenAt = firstSeen[key];
+    return seenAt !== undefined && nowMs - seenAt >= ORPHAN_SWEEP_MIN_AGE_MS;
+  });
+  const unknownAgeKeys = shapeOk
+    .filter(({ uploadedAtMs }) => uploadedAtMs === null)
+    .map(({ key }) => key);
 
   // Row existence in bounded chunks; a key is orphaned only when no
   // attachment row matches BOTH ids.
@@ -799,10 +915,27 @@ export async function sweepOrphanedAttachmentBlobs(
     for (const row of res.results || []) livePairs.add(`${row.cipher_id}/${row.id}`);
   }
 
+  // Empty-vault mismatch guard: candidate blobs against a vault with
+  // no ciphers and no attachment rows almost certainly means the blob
+  // backend belongs to a different (previous) vault. Delete nothing.
+  const orphans = candidates.filter(({ key }) => !livePairs.has(key));
+  if (orphans.length > 0) {
+    const counts = await env.DB
+      .prepare('SELECT (SELECT COUNT(*) FROM ciphers) AS ciphers, (SELECT COUNT(*) FROM attachments) AS attachments')
+      .first<{ ciphers: number; attachments: number }>()
+      .catch(() => null);
+    if (counts && Number(counts.ciphers) === 0 && Number(counts.attachments) === 0) {
+      console.warn('Orphan sweep skipped: candidate blobs against an empty vault (possible blob-backend mismatch)', {
+        candidates: orphans.length,
+      });
+      return { scanned: page.keys.length, deleted: 0, skipped: true, reclaimed };
+    }
+  }
+
   let deleted = 0;
   let deleteCapHit = false;
-  for (const { key } of candidates) {
-    if (livePairs.has(key)) continue;
+  const deletedKeys = new Set<string>();
+  for (const { key } of orphans) {
     if (deleted >= maxDeletes) {
       deleteCapHit = true;
       break;
@@ -810,17 +943,44 @@ export async function sweepOrphanedAttachmentBlobs(
     // A restore starting mid-sweep stops further deletes; the cursor
     // stays put so this page is re-examined after the quiesce lifts.
     if (await isRestoreQuiesceActive(env.DB)) {
-      return { scanned: page.keys.length, deleted, skipped: true };
+      return { scanned: page.keys.length, deleted, skipped: true, reclaimed };
     }
     try {
       await deleteBlobObject(env, key);
       deleted += 1;
+      deletedKeys.add(key);
     } catch (error) {
       console.warn('Orphaned attachment blob delete failed; will retry next sweep', {
         key,
         error: error instanceof Error ? error.message : String(error),
       });
     }
+  }
+
+  // Persist first sightings: record unknown-age keys seen this page
+  // (keeping their earliest sighting), drop deleted/live keys, prune
+  // stale entries, and bound the ledger size.
+  try {
+    const liveUnknown = new Set(unknownAgeKeys.filter((key) => livePairs.has(key)));
+    for (const key of unknownAgeKeys) {
+      if (deletedKeys.has(key) || liveUnknown.has(key)) {
+        delete firstSeen[key];
+      } else if (firstSeen[key] === undefined) {
+        firstSeen[key] = nowMs;
+      }
+    }
+    const entries = Object.entries(firstSeen)
+      .filter(([key, ts]) => unknownAgeKeys.includes(key) || nowMs - ts < ORPHAN_FIRST_SEEN_RETENTION_MS)
+      .sort((a, b) => a[1] - b[1])
+      .slice(0, ORPHAN_FIRST_SEEN_MAX_ENTRIES);
+    await env.DB
+      .prepare('INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .bind(ORPHAN_SWEEP_FIRST_SEEN_KEY, JSON.stringify({ backend: page.backend, seen: Object.fromEntries(entries) }))
+      .run();
+  } catch (error) {
+    console.warn('Orphan sweep first-seen persist failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
   }
 
   // Advance the cursor only when this page was fully processed; when
@@ -843,5 +1003,5 @@ export async function sweepOrphanedAttachmentBlobs(
       error: error instanceof Error ? error.message : String(error),
     });
   }
-  return { scanned: page.keys.length, deleted, skipped: false };
+  return { scanned: page.keys.length, deleted, skipped: false, reclaimed };
 }

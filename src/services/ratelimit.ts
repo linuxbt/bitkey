@@ -25,11 +25,22 @@ const LOGIN_ATTEMPT_STALE_RESET_MS = 60 * 60 * 1000;
 // backlog cannot turn a single request into an unbounded DELETE.
 const CLEANUP_MAX_ROWS_PER_RUN = 500;
 
+// Authenticated-session verification draws on a sibling row so
+// unauthenticated guessing cannot lock out the owner's step-up proof.
+function accountBudgetRowKey(accountKey: string, authenticated?: boolean): string {
+  const key = accountKey.trim() || 'unknown';
+  return authenticated ? `${key}:auth` : key;
+}
+
 export class RateLimitService {
   // Keyed by database handle: a bare boolean would skip table creation
   // for a different database in the same isolate (tests, DB rebinding).
   private static loginIpTableReadyFor = new WeakSet<D1Database>();
   private static strictBudgetTableReadyFor = new WeakSet<D1Database>();
+  // Cleanup scheduling is claimed in D1 (see claimCleanupSlot), not in
+  // per-isolate statics: a fresh isolate used to re-run the cleanup
+  // DELETEs on its first public request, so isolate churn amplified
+  // unauthenticated traffic into repeated table scans (deep360 #27).
   private static lastLoginIpCleanupAt = 0;
   private static lastStrictBudgetCleanupAt = 0;
 
@@ -49,13 +60,66 @@ export class RateLimitService {
 
   private shouldRunCleanup(lastRunAt: number, intervalMs: number): boolean {
     const now = Date.now();
-    // Deterministic interval gate (no probability): cleanup is guaranteed
-    // to run once the interval elapses on the next relevant request.
+    // In-isolate fast path only; the authoritative gate is the D1
+    // claim below, shared across isolates and locations.
     return now - lastRunAt >= intervalMs;
   }
 
-  private async maybeCleanupLoginAttemptsIp(nowMs: number): Promise<void> {
-    if (!this.shouldRunCleanup(RateLimitService.lastLoginIpCleanupAt, RateLimitService.LOGIN_IP_CLEANUP_INTERVAL_MS)) {
+  /**
+   * Atomically claim one cleanup slot in rate_limit_buckets. The claim
+   * row's expires_at is the next time cleanup may run again; exactly
+   * one caller (across isolates) wins per interval. Claim rows are
+   * excluded from bucket cleanup/trimming. A cheap PK read first keeps
+   * the common path write-free; the upsert's WHERE makes the claim
+   * itself atomic when the slot is due.
+   */
+  private async claimCleanupSlot(kind: 'login' | 'strict', nowMs: number, intervalMs: number): Promise<boolean> {
+    if (kind === 'login') {
+      // Login-path claim lives in the login table itself (locked_until
+      // = next cleanup time), so a login check never writes the
+      // bucket table. The retention/trim deletes skip it while its
+      // lock is in the future; after expiry it is simply re-claimed.
+      await this.ensureLoginIpTable();
+      const key = '__cleanup__:login';
+      const existing = await this.db
+        .prepare('SELECT locked_until FROM login_attempts_ip WHERE ip = ?')
+        .bind(key)
+        .first<{ locked_until: number | null }>();
+      if (existing?.locked_until && Number(existing.locked_until) > nowMs) return false;
+      const claimed = await this.db
+        .prepare(
+          'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at) VALUES(?, 0, ?, ?) ' +
+          'ON CONFLICT(ip) DO UPDATE SET locked_until = excluded.locked_until, updated_at = excluded.updated_at ' +
+          'WHERE login_attempts_ip.locked_until IS NULL OR login_attempts_ip.locked_until <= ? RETURNING ip'
+        )
+        .bind(key, nowMs + intervalMs, nowMs, nowMs)
+        .first<{ ip: string }>();
+      return !!claimed;
+    }
+    await this.ensureStrictBudgetTable();
+    const key = `__cleanup__:${kind}`;
+    const existing = await this.db
+      .prepare('SELECT expires_at FROM rate_limit_buckets WHERE bucket_key = ?')
+      .bind(key)
+      .first<{ expires_at: number }>();
+    if (existing && Number(existing.expires_at) > nowMs) return false;
+    const claimed = await this.db
+      .prepare(
+        'INSERT INTO rate_limit_buckets(bucket_key, count, expires_at, updated_at) VALUES(?, 0, ?, ?) ' +
+        'ON CONFLICT(bucket_key) DO UPDATE SET expires_at = excluded.expires_at, updated_at = excluded.updated_at ' +
+        'WHERE rate_limit_buckets.expires_at <= ? RETURNING bucket_key'
+      )
+      .bind(key, nowMs + intervalMs, nowMs, nowMs)
+      .first<{ bucket_key: string }>();
+    return !!claimed;
+  }
+
+  private async maybeCleanupLoginAttemptsIp(nowMs: number, force = false): Promise<void> {
+    if (!force && !this.shouldRunCleanup(RateLimitService.lastLoginIpCleanupAt, RateLimitService.LOGIN_IP_CLEANUP_INTERVAL_MS)) {
+      return;
+    }
+    if (!force && !(await this.claimCleanupSlot('login', nowMs, RateLimitService.LOGIN_IP_CLEANUP_INTERVAL_MS))) {
+      RateLimitService.lastLoginIpCleanupAt = nowMs;
       return;
     }
 
@@ -118,6 +182,10 @@ export class RateLimitService {
     if (!this.shouldRunCleanup(RateLimitService.lastStrictBudgetCleanupAt, RateLimitService.STRICT_BUDGET_CLEANUP_INTERVAL_MS)) {
       return;
     }
+    if (!(await this.claimCleanupSlot('strict', nowMs, RateLimitService.STRICT_BUDGET_CLEANUP_INTERVAL_MS))) {
+      RateLimitService.lastStrictBudgetCleanupAt = nowMs;
+      return;
+    }
     await this.cleanupStrictBudgets(nowMs);
     RateLimitService.lastStrictBudgetCleanupAt = nowMs;
   }
@@ -143,7 +211,7 @@ export class RateLimitService {
       const result = await this.db
         .prepare(
           'DELETE FROM rate_limit_buckets WHERE bucket_key IN (' +
-          'SELECT bucket_key FROM rate_limit_buckets WHERE expires_at < ? ' +
+          "SELECT bucket_key FROM rate_limit_buckets WHERE expires_at < ? AND bucket_key NOT LIKE '__cleanup__:%' " +
           'ORDER BY expires_at LIMIT ?)'
         )
         .bind(nowMs, CLEANUP_MAX_ROWS_PER_RUN)
@@ -153,7 +221,7 @@ export class RateLimitService {
     await this.db.prepare(
       'DELETE FROM rate_limit_buckets WHERE bucket_key IN (' +
       'SELECT bucket_key FROM rate_limit_buckets ' +
-      "WHERE bucket_key NOT LIKE 'instance:%' " +
+      "WHERE bucket_key NOT LIKE 'instance:%' AND bucket_key NOT LIKE '__cleanup__:%' " +
       'ORDER BY expires_at DESC, updated_at DESC LIMIT ? OFFSET ?)'
     ).bind(CLEANUP_MAX_ROWS_PER_RUN * 10, LIMITS.storage.maxUnauthenticatedTempRows).run();
   }
@@ -162,7 +230,8 @@ export class RateLimitService {
   async cleanupLoginAttemptsIp(nowMs: number): Promise<void> {
     await this.ensureLoginIpTable();
     RateLimitService.lastLoginIpCleanupAt = 0;
-    await this.maybeCleanupLoginAttemptsIp(nowMs);
+    await this.maybeCleanupLoginAttemptsIp(nowMs, true);
+    RateLimitService.lastLoginIpCleanupAt = nowMs;
   }
 
   // Reserve one verification slot by incrementing the failure row
@@ -259,43 +328,62 @@ export class RateLimitService {
 
   // Cross-IP account budget: same table, keyed by account instead of
   // IP+account, so rotating source IPs cannot multiply the guess budget.
-  // No hard lockout — progressive delay first, then an hourly cap that
-  // decays one hour after the last recorded attempt.
+  // No hard lockout — progressive delay first, then an hourly cap.
   //
   // Reservation-based: the attempt is counted atomically BEFORE
   // verification, so a concurrent burst cannot all pass a read-only
   // check before failures land. Success refunds the caller's own
   // reservation; failure keeps it. The hourly cap is therefore a hard
   // ceiling on retained (failed) attempts plus in-flight reservations.
-  async reserveAccountLoginAttempt(accountKey: string): Promise<{
+  //
+  // The window is anchored at the first retained failure of the window
+  // (stored in locked_until for these rows) instead of sliding with
+  // every attempt: a failure near the end of the window no longer
+  // renews the lock for another hour (deep360 #33).
+  //
+  // Authenticated verification (master-password re-check / step-up for
+  // an already signed-in session) counts in a separate row from
+  // unauthenticated login guessing, so an attacker who only knows the
+  // account email cannot exhaust the budget the owner's step-up proof
+  // draws on and keep every sensitive operation locked. Callers that
+  // verify for an authenticated session must pass
+  // { authenticated: true } to both reserve and refund; the default
+  // (unauthenticated) row is unchanged for login/recovery/Send paths.
+  async reserveAccountLoginAttempt(
+    accountKey: string,
+    options: { authenticated?: boolean } = {}
+  ): Promise<{
     allowed: boolean;
     delayMs: number;
     retryAfterSeconds?: number;
   }> {
     await this.ensureLoginIpTable();
-    const key = accountKey.trim() || 'unknown';
+    const key = accountBudgetRowKey(accountKey, options.authenticated);
     const now = Date.now();
     const windowMs = 60 * 60 * 1000;
     const max = LIMITS.rateLimit.accountLoginMaxAttemptsPerHour;
+    // Window anchor: locked_until when set, else the legacy row's
+    // updated_at (pre-anchor rows slide one last time, then anchor).
+    const anchor = 'COALESCE(locked_until, updated_at)';
     const row = await this.db
       .prepare(
-        'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at) VALUES(?, 1, NULL, ?) ' +
+        'INSERT INTO login_attempts_ip(ip, attempts, locked_until, updated_at) VALUES(?, 1, ?, ?) ' +
         'ON CONFLICT(ip) DO UPDATE SET ' +
-        'attempts = CASE WHEN ? - updated_at >= ? THEN 1 ELSE attempts + 1 END, ' +
-        'locked_until = NULL, updated_at = excluded.updated_at ' +
-        'WHERE ? - updated_at >= ? OR attempts < ? ' +
+        `attempts = CASE WHEN ? - ${anchor} >= ? THEN 1 ELSE attempts + 1 END, ` +
+        `locked_until = CASE WHEN ? - ${anchor} >= ? THEN excluded.locked_until ELSE ${anchor} END, ` +
+        'updated_at = excluded.updated_at ' +
+        `WHERE ? - ${anchor} >= ? OR attempts < ? ` +
         'RETURNING attempts'
       )
-      .bind(key, now, now, windowMs, now, windowMs, max)
+      .bind(key, now, now, now, windowMs, now, windowMs, now, windowMs, max)
       .first<{ attempts: number }>();
     if (!row) {
       const existing = await this.db
-        .prepare('SELECT updated_at FROM login_attempts_ip WHERE ip = ?')
+        .prepare('SELECT locked_until, updated_at FROM login_attempts_ip WHERE ip = ?')
         .bind(key)
-        .first<{ updated_at: number }>();
-      const retryAfterSeconds = existing
-        ? Math.max(1, Math.ceil((existing.updated_at + windowMs - now) / 1000))
-        : 60;
+        .first<{ locked_until: number | null; updated_at: number }>();
+      const windowStart = existing ? (existing.locked_until ?? existing.updated_at) : now;
+      const retryAfterSeconds = Math.max(1, Math.ceil((windowStart + windowMs - now) / 1000));
       return { allowed: false, delayMs: 0, retryAfterSeconds };
     }
     // Delay is driven by failures already retained before this attempt.
@@ -308,12 +396,16 @@ export class RateLimitService {
 
   // Refund one reservation after a successful verification. Only the
   // caller's own slot is released; retained failures from other
-  // attempts stay counted until the window decays.
-  async refundAccountLoginAttempt(accountKey: string): Promise<void> {
+  // attempts stay counted until the window decays. Must be passed the
+  // same authenticated flag as the reserve it refunds.
+  async refundAccountLoginAttempt(
+    accountKey: string,
+    options: { authenticated?: boolean } = {}
+  ): Promise<void> {
     await this.ensureLoginIpTable();
     await this.db
       .prepare('UPDATE login_attempts_ip SET attempts = MAX(0, attempts - 1) WHERE ip = ?')
-      .bind(accountKey.trim() || 'unknown')
+      .bind(accountBudgetRowKey(accountKey, options.authenticated))
       .run();
   }
 

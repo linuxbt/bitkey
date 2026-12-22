@@ -109,7 +109,7 @@ test('M1: bulk delete clears all folder reference forms in bounded statements', 
     ...Array.from({ length: 1196 }, (_, i) => `missing-${i}`)];
   const revision = await bulkDeleteFolders(f.db, 'owner', ids, async () => 'rev-1');
   assert.equal(revision, 'rev-1');
-  assert.deepEqual(f.batchSizes, [6], '1200 ids = 3 chunks x 2 statements in one batch');
+  assert.deepEqual(f.batchSizes, [12], '1200 ids = 3 chunks x 4 statements (legacy JSON folder refs cleared too, deep360 #28) in one batch');
 
   assert.equal(f.one('SELECT id FROM folders WHERE id=?', 'f1'), undefined);
   assert.equal(f.one('SELECT id FROM folders WHERE id=?', 'f2'), undefined);

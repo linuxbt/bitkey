@@ -1678,6 +1678,12 @@ const zhTW: Record<string, string> = {
   "txt_bulk_overwrite_proof_title": "確認批次操作",
   "txt_bulk_overwrite_proof_message": "你在一小時內已進行多次批次改動，本次操作須輸入主密碼，啟用兩步驟驗證時還須 step-up 碼（目前 TOTP 或復原碼）。確認後繼續；一次證明覆蓋接下來一批。",
   "txt_remove_devices_one_by_one_step_up": "step-up 碼為一次性，一個碼無法同時刪除多台裝置。請逐台刪除，或使用刪除全部裝置。",
+  "txt_log_action_auth_login_failed_bad_two_factor": "登入失敗：兩步驗證碼錯誤",
+  "txt_log_action_auth_two_factor_recovery_code_used": "已使用復原碼：全部兩步驗證因素已移除",
+  "txt_import_additional_groupings_preserved": "注意：{count} 個額外的標籤/資料夾/集合已保留為自訂欄位；只有第一個分組變成了資料夾。",
+  "txt_timeout_relax_requires_password": "延長逾時（包括「永不」）或把逾時動作從登出改成鎖定，需要輸入主密碼；縮短不需要。更改此設定不會重置閒置計時。",
+  "txt_backup_external_attachments_destination": "存放外部附件檔案的備份目的地",
+  "txt_backup_external_attachments_help": "此封存把 {count} 個附件檔案作為外部 blob 存在備份目的地上，封存本身不含附件。選擇該目的地，伺服器會在還原時拉取並校驗雜湊；或先用復原 CLI 合併（--external-blobs-dir）。",
 };
 
 export default zhTW;

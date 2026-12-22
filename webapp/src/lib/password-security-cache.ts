@@ -48,7 +48,7 @@ export function startPasswordSecurityScan(fingerprint: string, ciphers: Cipher[]
   const current = ensurePasswordSecurityState(fingerprint);
   current.controller?.abort();
   const controller = new AbortController();
-  const total = ciphers.filter((cipher) => Number(cipher.type) === 1 && !cipher.deletedDate && !(cipher as { deletedAt?: string | null }).deletedAt && !!cipher.login?.decPassword).length;
+  const total = ciphers.filter((cipher) => Number(cipher.type) === 1 && Number(cipher.reprompt || 0) !== 1 && !cipher.deletedDate && !(cipher as { deletedAt?: string | null }).deletedAt && !!cipher.login?.decPassword).length;
   state = { ...current, report: null, scannedAt: null, scanning: true, progress: { checked: 0, total }, scanError: false, controller };
   notify();
 
