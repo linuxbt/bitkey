@@ -11,7 +11,7 @@ interface SecurityDevicesPageProps {
   loading: boolean;
   error: string;
   onRefresh: () => void;
-  onRenameDevice: (device: AuthorizedDevice, name: string) => Promise<void>;
+  onRenameDevice: (device: AuthorizedDevice, name: string, masterPassword?: string, stepUpCode?: string) => Promise<void>;
   onRevokeTrust: (device: AuthorizedDevice) => void;
   onTrustPermanently: (device: AuthorizedDevice) => void;
   onRemoveDevice: (device: AuthorizedDevice) => void;
@@ -57,6 +57,8 @@ function mapDeviceTypeName(type: number): string {
 export default function SecurityDevicesPage(props: SecurityDevicesPageProps) {
   const [editingDevice, setEditingDevice] = useState<AuthorizedDevice | null>(null);
   const [deviceNote, setDeviceNote] = useState('');
+  const [renamePassword, setRenamePassword] = useState('');
+  const [renameStepUpCode, setRenameStepUpCode] = useState('');
   const [savingNote, setSavingNote] = useState(false);
   const [selectedDeviceIds, setSelectedDeviceIds] = useState<string[]>([]);
   const currentDeviceIdentifier = props.currentDeviceIdentifier;
@@ -71,9 +73,11 @@ export default function SecurityDevicesPage(props: SecurityDevicesPageProps) {
     if (!editingDevice || savingNote) return;
     setSavingNote(true);
     try {
-      await props.onRenameDevice(editingDevice, deviceNote);
+      await props.onRenameDevice(editingDevice, deviceNote, renamePassword, renameStepUpCode);
       setEditingDevice(null);
       setDeviceNote('');
+      setRenamePassword('');
+      setRenameStepUpCode('');
     } finally {
       setSavingNote(false);
     }
@@ -280,13 +284,16 @@ export default function SecurityDevicesPage(props: SecurityDevicesPageProps) {
         confirmText={t('txt_save')}
         cancelText={t('txt_cancel')}
         showIcon={false}
-        confirmDisabled={savingNote}
+        confirmDisabled={savingNote
+          || (!!editingDevice && editingDevice.identifier !== currentDeviceIdentifier && !renamePassword.trim())}
         cancelDisabled={savingNote}
         onConfirm={() => void handleSaveDeviceNote()}
         onCancel={() => {
           if (savingNote) return;
           setEditingDevice(null);
           setDeviceNote('');
+          setRenamePassword('');
+          setRenameStepUpCode('');
         }}
       >
         <label className="field">
@@ -298,6 +305,30 @@ export default function SecurityDevicesPage(props: SecurityDevicesPageProps) {
             onInput={(e) => setDeviceNote((e.currentTarget as HTMLInputElement).value)}
           />
         </label>
+        {!!editingDevice && editingDevice.identifier !== currentDeviceIdentifier && (
+          <>
+            <label className="field">
+              <span>{t('txt_master_password')}</span>
+              <input
+                className="input"
+                type="password"
+                autoComplete="current-password"
+                value={renamePassword}
+                onInput={(e) => setRenamePassword((e.currentTarget as HTMLInputElement).value)}
+              />
+            </label>
+            <label className="field">
+              <span>{`${t('txt_verification_code')} / ${t('txt_recovery_code')}`}</span>
+              <input
+                className="input"
+                type="password"
+                autoComplete="one-time-code"
+                value={renameStepUpCode}
+                onInput={(e) => setRenameStepUpCode((e.currentTarget as HTMLInputElement).value)}
+              />
+            </label>
+          </>
+        )}
       </ConfirmDialog>
     </>
   );

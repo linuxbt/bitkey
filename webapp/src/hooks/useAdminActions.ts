@@ -3,6 +3,7 @@ import { createInvite, deleteAllInvites, deleteInvalidInvites, deleteInvite, del
 import { deriveLoginHash, stepUpProofFromInput } from '@/lib/api/auth';
 import { t } from '@/lib/i18n';
 import { copyTextToClipboard } from '@/lib/clipboard';
+import { getLockGeneration } from '@/lib/lock-generation';
 import type { AppConfirmState } from '@/components/AppGlobalOverlays';
 import type { AuthedFetch } from '@/lib/api/shared';
 
@@ -56,6 +57,7 @@ export default function useAdminActions(options: UseAdminActionsOptions) {
           requireStepUpCode: !!stepUpRequired,
           onConfirm: (masterPassword, stepUpCode) => {
             onSetConfirm(null);
+            const lockGeneration = getLockGeneration();
             void (async () => {
               try {
                 const hash = await withMasterPasswordHash(masterPassword);
@@ -63,7 +65,7 @@ export default function useAdminActions(options: UseAdminActionsOptions) {
                 await refetchInvites();
                 // The link is revealed only here; the list shows a masked code.
                 if (invite?.inviteLink) {
-                  await copyTextToClipboard(invite.inviteLink, { successMessage: t('txt_link_copied') });
+                  await copyTextToClipboard(invite.inviteLink, { successMessage: t('txt_link_copied'), lockGeneration });
                 } else {
                   onNotify('success', t('txt_invite_created'));
                 }

@@ -474,6 +474,12 @@ export interface Send {
   updatedAt: string;
   expirationDate: string | null;
   deletionDate: string;
+  // Internal file-upload state (sends.file_upload_pending): 0 completed /
+  // closed, 1 pending (metadata created, bytes never claimed), 2 claimed
+  // (one upload won the D1 claim and may be writing the blob). Only set
+  // at creation; never part of the API response.
+  fileUploadPending?: number;
+  fileUploadPendingSince?: number | null;
 }
 
 export interface SendResponse {

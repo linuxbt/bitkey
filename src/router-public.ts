@@ -435,10 +435,11 @@ export async function handlePublicRoute(
     return handleToken(gated, env);
   }
 
-  const clearDeviceTokenMatch = path.match(/^\/api\/devices\/identifier\/([^/]+)\/clear-token$/i);
-  if (clearDeviceTokenMatch && (method === 'PUT' || method === 'POST')) {
-    return new Response(null, { status: 200 });
-  }
+  // No public clear-token stub: PUT/POST
+  // /api/devices/identifier/:id/clear-token falls through to the
+  // authenticated device route, which requires master-password +
+  // step-up proof. An unauthenticated 200 stub here would shadow that
+  // gate (and silently never clear anything).
 
   if ((path === '/identity/connect/revocation' || path === '/identity/connect/revoke') && method === 'POST') {
     const gated = await gatePublicBody('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);

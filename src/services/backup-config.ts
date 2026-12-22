@@ -367,7 +367,7 @@ function normalizeS3Destination(value: unknown, allowIncomplete = false): S3Back
   };
 }
 
-function normalizeWebDavDestination(value: unknown, allowIncomplete = false): WebDavBackupDestination {
+function normalizeWebDavDestination(value: unknown, allowIncomplete = false, rejectColonUsername = false): WebDavBackupDestination {
   const source = isPlainObject(value) ? value : {};
   const baseUrl = asTrimmedString(source.baseUrl);
   const username = asTrimmedString(source.username);
@@ -380,6 +380,13 @@ function normalizeWebDavDestination(value: unknown, allowIncomplete = false): We
   }
   if (!allowIncomplete || username) {
     if (!username) throw new Error('WebDAV username is required');
+  }
+  // RFC 7617 Basic auth splits on the first colon, so a colon in the
+  // username can never authenticate. Reject it on user input; stored or
+  // restored legacy values still load (so the admin can open the panel
+  // and fix them) and are refused at use time instead.
+  if (rejectColonUsername && username.includes(':')) {
+    throw new Error('WebDAV username must not contain a colon');
   }
   if (!allowIncomplete || password) {
     if (!password) throw new Error('WebDAV password is required');
@@ -396,10 +403,11 @@ function normalizeWebDavDestination(value: unknown, allowIncomplete = false): We
 function normalizeDestination(
   destinationType: BackupDestinationType,
   destination: unknown,
-  allowIncomplete = false
+  allowIncomplete = false,
+  rejectColonUsername = false
 ): BackupDestinationConfig {
   if (destinationType === 's3') return normalizeS3Destination(destination, allowIncomplete);
-  return normalizeWebDavDestination(destination, allowIncomplete);
+  return normalizeWebDavDestination(destination, allowIncomplete, rejectColonUsername);
 }
 
 function shouldPreserveBackupSecret(value: unknown): boolean {
@@ -468,7 +476,8 @@ function normalizeDestinationRecord(
   input: unknown,
   previousById: Map<string, BackupDestinationRecord>,
   index: number,
-  fallbackTimezone: string
+  fallbackTimezone: string,
+  rejectColonUsername = false
 ): BackupDestinationRecord {
   if (!isPlainObject(input)) {
     throw new Error('Backup destination is invalid');
@@ -501,7 +510,8 @@ function normalizeDestinationRecord(
   const destination = normalizeDestination(
     type,
     withPreservedDestinationSecret(type, input.destination, previous),
-    !schedule.enabled
+    !schedule.enabled,
+    rejectColonUsername
   );
   // New S3 destinations default to a dedicated prefix so retention pruning
   // never scans a shared bucket root. Existing destinations keep their
@@ -572,7 +582,8 @@ function parseLegacyBackupSettings(rawValue: Record<string, unknown>, fallbackTi
 function parseDestinations(
   rawDestinations: unknown,
   previousById: Map<string, BackupDestinationRecord>,
-  fallbackTimezone: string
+  fallbackTimezone: string,
+  rejectColonUsername = false
 ): BackupDestinationRecord[] {
   if (!Array.isArray(rawDestinations)) {
     throw new Error('Backup destinations are invalid');
@@ -581,7 +592,7 @@ function parseDestinations(
     throw new Error(`You can save up to ${MAX_BACKUP_DESTINATIONS} backup destinations`);
   }
 
-  const destinations = rawDestinations.map((entry, index) => normalizeDestinationRecord(entry, previousById, index, fallbackTimezone));
+  const destinations = rawDestinations.map((entry, index) => normalizeDestinationRecord(entry, previousById, index, fallbackTimezone, rejectColonUsername));
   const ids = new Set<string>();
   for (const destination of destinations) {
     if (ids.has(destination.id)) {
@@ -693,7 +704,7 @@ export function normalizeBackupSettingsInput(
 
   const previousById = mapDestinationsById(previous.destinations);
   const rawDestinations = input.destinations ?? previous.destinations;
-  const destinations = parseDestinations(rawDestinations, previousById, BACKUP_DEFAULT_TIMEZONE);
+  const destinations = parseDestinations(rawDestinations, previousById, BACKUP_DEFAULT_TIMEZONE, true);
   for (const record of destinations) {
     const config = record.destination;
     if ('endpoint' in config ? config.endpoint : config.baseUrl) allowedBackupOrigin(record, allowedHosts);

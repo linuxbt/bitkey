@@ -1,4 +1,6 @@
 import ConfirmDialog from '@/components/ConfirmDialog';
+import SensitiveProofFields from '@/components/SensitiveProofFields';
+import type { SensitiveProofInput } from '@/lib/api/shared';
 import type { CustomFieldType, Folder } from '@/lib/types';
 import { getFieldTypeOptions, toBooleanFieldValue } from '@/components/vault/vault-page-helpers';
 import { t } from '@/lib/i18n';
@@ -12,7 +14,20 @@ interface VaultDialogsProps {
   archiveConfirmOpen: boolean;
   bulkArchiveOpen: boolean;
   pendingDeleteOpen: boolean;
+  pendingDeleteTrashed: boolean;
   bulkDeleteOpen: boolean;
+  sensitiveProof: SensitiveProofInput;
+  onSensitiveProofChange: (next: SensitiveProofInput) => void;
+  attachmentRepairProofOpen: boolean;
+  attachmentRepairProof: SensitiveProofInput;
+  onAttachmentRepairProofChange: (next: SensitiveProofInput) => void;
+  onConfirmAttachmentRepairProof: () => void;
+  onCancelAttachmentRepairProof: () => void;
+  bulkOverwriteProofOpen: boolean;
+  bulkOverwriteProof: SensitiveProofInput;
+  onBulkOverwriteProofChange: (next: SensitiveProofInput) => void;
+  onConfirmBulkOverwriteProof: () => void;
+  onCancelBulkOverwriteProof: () => void;
   sidebarTrashMode: boolean;
   selectedCount: number;
   moveOpen: boolean;
@@ -139,11 +154,19 @@ export default function VaultDialogs(props: VaultDialogsProps) {
         title={t('txt_delete_item')}
         message={t('txt_are_you_sure_you_want_to_delete_this_item')}
         danger
-        confirmDisabled={props.busy}
+        confirmDisabled={props.busy || (props.pendingDeleteTrashed && !props.sensitiveProof.masterPassword)}
         cancelDisabled={props.busy}
         onConfirm={props.onConfirmDelete}
         onCancel={props.onCancelDelete}
-      />
+      >
+        {props.pendingDeleteTrashed && (
+          <SensitiveProofFields
+            value={props.sensitiveProof}
+            onChange={props.onSensitiveProofChange}
+            disabled={props.busy}
+          />
+        )}
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={props.bulkDeleteOpen}
@@ -154,11 +177,51 @@ export default function VaultDialogs(props: VaultDialogsProps) {
             : t('txt_are_you_sure_you_want_to_delete_count_selected_items', { count: props.selectedCount })
         }
         danger
-        confirmDisabled={props.busy}
+        confirmDisabled={props.busy || (props.sidebarTrashMode && !props.sensitiveProof.masterPassword)}
         cancelDisabled={props.busy}
         onConfirm={props.onConfirmBulkDelete}
         onCancel={props.onCancelBulkDelete}
-      />
+      >
+        {props.sidebarTrashMode && (
+          <SensitiveProofFields
+            value={props.sensitiveProof}
+            onChange={props.onSensitiveProofChange}
+            disabled={props.busy}
+          />
+        )}
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        open={props.attachmentRepairProofOpen}
+        title={t('txt_attachment_repair_proof_title')}
+        message={t('txt_attachment_repair_proof_message')}
+        confirmText={t('txt_confirm')}
+        cancelText={t('txt_cancel')}
+        confirmDisabled={!props.attachmentRepairProof.masterPassword}
+        onConfirm={props.onConfirmAttachmentRepairProof}
+        onCancel={props.onCancelAttachmentRepairProof}
+      >
+        <SensitiveProofFields
+          value={props.attachmentRepairProof}
+          onChange={props.onAttachmentRepairProofChange}
+        />
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        open={props.bulkOverwriteProofOpen}
+        title={t('txt_bulk_overwrite_proof_title')}
+        message={t('txt_bulk_overwrite_proof_message')}
+        confirmText={t('txt_confirm')}
+        cancelText={t('txt_cancel')}
+        confirmDisabled={!props.bulkOverwriteProof.masterPassword}
+        onConfirm={props.onConfirmBulkOverwriteProof}
+        onCancel={props.onCancelBulkOverwriteProof}
+      >
+        <SensitiveProofFields
+          value={props.bulkOverwriteProof}
+          onChange={props.onBulkOverwriteProofChange}
+        />
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={props.moveOpen}
@@ -227,11 +290,17 @@ export default function VaultDialogs(props: VaultDialogsProps) {
         confirmText={t('txt_delete')}
         cancelText={t('txt_cancel')}
         danger
-        confirmDisabled={props.busy}
+        confirmDisabled={props.busy || !props.sensitiveProof.masterPassword}
         cancelDisabled={props.busy}
         onConfirm={props.onConfirmDeleteFolder}
         onCancel={props.onCancelDeleteFolder}
-      />
+      >
+        <SensitiveProofFields
+          value={props.sensitiveProof}
+          onChange={props.onSensitiveProofChange}
+          disabled={props.busy}
+        />
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={props.deleteAllFoldersOpen}
@@ -240,11 +309,17 @@ export default function VaultDialogs(props: VaultDialogsProps) {
         confirmText={t('txt_delete')}
         cancelText={t('txt_cancel')}
         danger
-        confirmDisabled={props.busy}
+        confirmDisabled={props.busy || !props.sensitiveProof.masterPassword}
         cancelDisabled={props.busy}
         onConfirm={props.onConfirmDeleteAllFolders}
         onCancel={props.onCancelDeleteAllFolders}
-      />
+      >
+        <SensitiveProofFields
+          value={props.sensitiveProof}
+          onChange={props.onSensitiveProofChange}
+          disabled={props.busy}
+        />
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={props.repromptOpen}

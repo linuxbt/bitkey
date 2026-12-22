@@ -141,6 +141,22 @@ export async function verifyTotpToken(secretRaw: string, tokenRaw: string, nowMs
   return (await findMatchingTotpCounter(secretRaw, tokenRaw, nowMs)) != null;
 }
 
+// Enrollment floor: at least 80 bits (10 bytes) of secret material, i.e.
+// a 16-character base32 secret. Shorter secrets are brute-forceable
+// offline once a single code is observed. This gates *enrollment* only;
+// isTotpEnabled/verification stay permissive so an already-enrolled
+// legacy secret keeps working for login and disable.
+export const TOTP_MIN_SECRET_BYTES = 10;
+
+export function totpSecretByteLength(secretRaw: string | undefined | null): number {
+  if (!secretRaw) return 0;
+  return base32Decode(parseTotpInput(secretRaw).secret)?.length ?? 0;
+}
+
+export function isTotpSecretStrongEnough(secretRaw: string | undefined | null): boolean {
+  return totpSecretByteLength(secretRaw) >= TOTP_MIN_SECRET_BYTES;
+}
+
 export function isTotpEnabled(secretRaw: string | undefined | null): boolean {
   if (!secretRaw) return false;
   return Boolean(base32Decode(parseTotpInput(secretRaw).secret));

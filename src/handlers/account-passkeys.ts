@@ -30,8 +30,11 @@ import {
 } from '../utils/account-passkeys';
 import { auditRequestMetadata, safeWriteAuditEvent } from '../services/audit-events';
 import { createRecoveryCode } from '../utils/recovery-code';
+import { isTotpEnabled } from '../utils/totp';
+import { isYubiKeyEnabled } from '../utils/yubico-otp';
 import {
   attachRotatedRecoveryCode,
+  recordMintedRecoveryCode,
   twoFactorStateFingerprint,
   verifyExistingTwoFactorStepUp,
   verifyPasskeyRegistrationStepUpRecheck,
@@ -537,8 +540,21 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
   // Mutate freshUser, not the pre-step-up `user` snapshot: a recovery-code
   // rotation was saved through freshUser, so saving the stale object would
   // CAS-conflict (and, absent CAS, resurrect the presented code).
-  if (!freshUser.totpRecoveryCode) {
+  // First-factor enrollment always mints a fresh recovery code: a code
+  // left on a factor-less account (e.g. minted by an older recovery
+  // flow) must never be inherited by the factor being enrolled now,
+  // however long it lingered or wherever it was shown. With a factor
+  // already enrolled the existing code stands (minting only if somehow
+  // missing). The minted code rides the step-up sink so the response
+  // header surfaces it; it can also be re-read via the recovery-code
+  // endpoint under master-password + step-up proof.
+  const hadFactorBefore = isTotpEnabled(freshUser.totpSecret)
+    || isYubiKeyEnabled(freshUser)
+    || await storage.countAccountPasskeyCredentialsByUserId(userId, 'twoFactor') > 0;
+  if (!hadFactorBefore || !freshUser.totpRecoveryCode) {
     freshUser.totpRecoveryCode = createRecoveryCode();
+    stepUpResult.newRecoveryCode = freshUser.totpRecoveryCode;
+    recordMintedRecoveryCode(freshUser.totpRecoveryCode);
   }
   freshUser.securityStamp = generateUUID();
   freshUser.apiKey = null;

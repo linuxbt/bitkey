@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { StorageService } from '../src/services/storage';
+import { AuthService } from '../src/services/auth';
 import { handleAuthenticatedRoute } from '../src/router-authenticated';
 import { handlePublicUploadAttachment, handleUploadAttachment } from '../src/handlers/attachments';
 import { handleUploadSendFile } from '../src/handlers/sends-private';
@@ -82,6 +83,12 @@ async function fixture(ctx: TestContext) {
       file_name TEXT, size INTEGER, size_name TEXT, key TEXT, upload_pending INTEGER NOT NULL DEFAULT 0, upload_pending_since INTEGER);
     CREATE TABLE folders(id TEXT PRIMARY KEY, user_id TEXT, name TEXT,
       created_at TEXT, updated_at TEXT);
+    CREATE TABLE sends(id TEXT PRIMARY KEY, user_id TEXT, type INTEGER, name TEXT, notes TEXT, data TEXT, key TEXT,
+      password_hash TEXT, password_salt TEXT, password_iterations INTEGER, auth_type INTEGER, emails TEXT,
+      max_access_count INTEGER, access_count INTEGER, disabled INTEGER, hide_email INTEGER,
+      created_at TEXT, updated_at TEXT, expiration_date TEXT, deletion_date TEXT,
+      file_upload_pending INTEGER NOT NULL DEFAULT 0, file_upload_pending_since INTEGER);
+    CREATE TABLE domain_settings(user_id TEXT PRIMARY KEY, equivalent_domains TEXT, custom_equivalent_domains TEXT, excluded_global_equivalent_domains TEXT);
     CREATE TABLE devices(user_id TEXT, push_token TEXT);
     CREATE TABLE rate_limit_buckets(bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
   `);
@@ -99,6 +106,12 @@ async function fixture(ctx: TestContext) {
     },
   };
   ctx.mock.method(StorageService.prototype, 'updateRevisionDate', async () => revision);
+  // Permanent delete takes master-password + step-up proof (no 2FA here).
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => ({
+    id: owner, email: 'owner@example.test', status: 'active', masterPasswordHash: 'verifier',
+  } as any));
+  ctx.mock.method(AuthService.prototype, 'verifyPassword', async (hash: string) => hash === 'proof-hash');
+  ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 0);
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogs', async () => {});
@@ -172,10 +185,14 @@ test('SDK import retains the sealed item through sync, web decryption, export an
   assert.equal((await decryptSingleCipher({ ...synced, type: 2 }, enc, mac)).unresolved, true);
   const draft = draftFromCipher(opened);
   draft.name = 'Edited';
+  // Expanding the sealed legacy item generated a fresh per-item key,
+  // so the first Web Vault save rewrites the stored key and carries
+  // master-password proof (no 2FA in this fixture).
+  assert.equal(opened.expandedKeyReplaced, true);
   const updated = await updateCipher(async (path, init) => {
     assert.doesNotMatch(String(init?.body), /synthetic|web-test|Edited/);
     return f.route(path, 'PUT', JSON.parse(String(init?.body)));
-  }, session, opened, draft);
+  }, session, opened, draft, undefined, { proof: { masterPasswordHash: 'proof-hash' } });
   assert.equal(updated.data, null);
   const again = await decryptSingleCipher(updated, enc, mac);
   assert.equal(again.decName, 'Edited');
@@ -404,7 +421,10 @@ test('attachment and Send share the daily upload limit and a denied upload remai
   f.env.ATTACHMENTS.get = async () => null;
   f.env.ATTACHMENTS.put = async (_key: string, body: ReadableStream) => writes.push(await new Response(body).text());
   const request = () => new Request(metadata.url, { method: 'PUT', body: 'payload', headers: { 'Content-Length': '7' } });
-  ctx.mock.method(StorageService.prototype, 'getSendForUser', async () => ({ id, userId: otherOwner, type: 1, data: JSON.stringify({ id, size: 7 }) }));
+  // A real pending file Send row: the upload must win its D1 claim.
+  f.sqlite.prepare(
+    'INSERT INTO sends(id,user_id,type,name,data,key,file_upload_pending) VALUES(?,?,1,?,?,?,1)'
+  ).run(id, otherOwner, 'enc', JSON.stringify({ id, size: 7 }), 'enc');
   await enforceInstanceDailyLimit(f.env.DB, 'fileUploads', LIMITS.instanceDaily.fileUploads - 1);
   assert.equal((await handleUploadSendFile(request(), f.env, otherOwner, id, id)).status, 201);
   assert.equal((await handlePublicUploadAttachment(request(), f.env, id, metadata.attachmentId)).status, 429);
@@ -490,7 +510,7 @@ for (const [path, method] of [['/api/ciphers', 'DELETE'], ['/api/ciphers/delete-
     await f.storage.saveAttachment({ ...f.attachment, id: otherId, cipherId: otherId });
     // Permanent delete only applies to items already in the trash.
     assert.equal((await f.route('/api/ciphers/delete', 'POST', { ids: [id] })).status, 204);
-    assert.equal((await f.route(path, method, { ids: [id, otherId, id] })).status, 204);
+    assert.equal((await f.route(path, method, { ids: [id, otherId, id], masterPasswordHash: 'proof-hash' })).status, 204);
     assert.equal(await f.storage.getCipherForUser(id, owner), null);
     assert.ok(await f.storage.getCipherForUser(otherId, otherOwner));
     assert.equal(await f.storage.getAttachment(attachmentId), null);
@@ -503,7 +523,7 @@ test('single POST delete alias is permanent; existing root DELETE still moves an
   const f = await fixture(ctx);
   assert.equal((await f.route(`/api/ciphers/${id}`, 'DELETE')).status, 200);
   assert.ok((await f.storage.getCipherForUser(id, owner))?.deletedAt);
-  assert.equal((await f.route(`/api/ciphers/${id}/delete`, 'POST')).status, 204);
+  assert.equal((await f.route(`/api/ciphers/${id}/delete`, 'POST', { masterPasswordHash: 'proof-hash' })).status, 204);
   assert.equal(await f.storage.getCipherForUser(id, owner), null);
   assert.equal((await f.route(`/api/ciphers/${otherId}/delete`, 'POST')).status, 404);
 });

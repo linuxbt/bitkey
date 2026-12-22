@@ -122,7 +122,7 @@ for (const entry of ['account recovery', 'recovery-code login'] as const) {
     assert.equal(row.totp_secret, null);
     assert.equal(row.yubikey_key1, null);
     assert.equal(row.api_key, null);
-    assert.match(row.totp_recovery_code, /^aesgcm:v1:/);
+    assert.equal(row.totp_recovery_code, null, 'no residual recovery code after recovery strips all factors');
     // Revocation closes live notification sockets, not just tokens.
     await new Promise((resolve) => setTimeout(resolve, 10));
     assert.deepEqual(logoutNotifications, [11]);

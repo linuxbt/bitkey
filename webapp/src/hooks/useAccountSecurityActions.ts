@@ -3,8 +3,6 @@ import {
   changeMasterPassword,
   bootstrapYubiKeyOtpApiCredentials,
   deleteAllAuthorizedDevices,
-  deleteAuthorizedDevice,
-  deleteAuthorizedDevices,
   deriveLoginHash,
   deleteAccountPasskey as deleteAccountPasskeyApi,
   deleteTwoFactorPasskey as deleteTwoFactorPasskeyApi,
@@ -441,14 +439,19 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
         await refetchAuthorizedDevices();
       },
 
-      async renameAuthorizedDevice(device: AuthorizedDevice, name: string) {
+      async renameAuthorizedDevice(device: AuthorizedDevice, name: string, masterPassword?: string, stepUpCode?: string) {
         const normalized = String(name || '').trim();
         if (!normalized) {
           onNotify('error', t('txt_device_note_required'));
           return;
         }
         try {
-          await updateAuthorizedDeviceName(authedFetch, device.identifier, normalized);
+          let masterPasswordHash: string | undefined;
+          if (device.identifier !== getCurrentDeviceIdentifier()) {
+            if (!profile || !masterPassword) throw new Error(t('txt_master_password_is_required'));
+            masterPasswordHash = (await deriveLoginHash(profile.email, masterPassword, defaultKdfIterations)).hash;
+          }
+          await updateAuthorizedDeviceName(authedFetch, device.identifier, normalized, masterPasswordHash, stepUpCode);
           await refetchAuthorizedDevices();
           onNotify('success', t('txt_device_note_updated'));
         } catch (error) {
@@ -461,11 +464,15 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
           title: t('txt_revoke_device_authorization'),
           message: t('txt_revoke_30_day_totp_trust_for_name', { name: device.name }),
           danger: true,
-          onConfirm: () => {
+          requireMasterPassword: true,
+          requireStepUpCode: true,
+          onConfirm: (masterPassword, stepUpCode) => {
             onSetConfirm(null);
             void (async () => {
               try {
-                await revokeAuthorizedDeviceTrust(authedFetch, device.identifier);
+                if (!profile || !masterPassword) throw new Error(t('txt_master_password_is_required'));
+                const derived = await deriveLoginHash(profile.email, masterPassword, defaultKdfIterations);
+                await revokeAuthorizedDeviceTrust(authedFetch, device.identifier, derived.hash, stepUpCode);
                 await refetchAuthorizedDevices();
                 onNotify('success', t('txt_device_authorization_revoked'));
               } catch (error) {
@@ -506,13 +513,21 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
           message: t('txt_remove_device_and_sign_out_name', { name: device.name }),
           danger: true,
           requireMasterPassword: true,
-          onConfirm: (masterPassword) => {
+          // Single-device delete/deactivate takes master password +
+          // step-up (when 2FA is enrolled), same as revoking trust.
+          requireStepUpCode: true,
+          onConfirm: (masterPassword, stepUpCode) => {
             onSetConfirm(null);
             void (async () => {
               try {
                 if (!profile || !masterPassword) throw new Error(t('txt_master_password_is_required'));
                 const derived = await deriveLoginHash(profile.email, masterPassword, defaultKdfIterations);
-                await deleteAuthorizedDevice(authedFetch, device.identifier, derived.hash);
+                const resp = await authedFetch(`/api/devices/${encodeURIComponent(device.identifier)}`, {
+                  method: 'DELETE',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ masterPasswordHash: derived.hash, ...stepUpProofFromInput(stepUpCode) }),
+                });
+                if (!resp.ok) throw new Error(t('txt_remove_device_failed'));
                 if (device.identifier === getCurrentDeviceIdentifier()) {
                   onNotify('success', t('txt_device_removed'));
                   onLogoutNow();
@@ -542,13 +557,45 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
             : t('txt_remove_selected_devices_confirm', { count: selectedDevices.length }),
           danger: true,
           requireMasterPassword: true,
-          onConfirm: (masterPassword) => {
+          // Every removal now takes master password + step-up: one
+          // bulk-untrust call for trust-only placeholders, one DELETE
+          // per stored device. Step-up codes are single-use and there
+          // is no bulk-delete endpoint, so a supplied code can cover
+          // only one of those calls; refuse multi-call selections up
+          // front instead of deleting some devices and failing rest.
+          requireStepUpCode: true,
+          onConfirm: (masterPassword, stepUpCode) => {
             onSetConfirm(null);
             void (async () => {
               try {
                 if (!profile || !masterPassword) throw new Error(t('txt_master_password_is_required'));
+                const trustOnly = selectedDevices.filter((device) => device.hasStoredDevice === false);
+                const stored = selectedDevices.filter((device) => device.hasStoredDevice !== false);
+                const proofCalls = stored.length + (trustOnly.length ? 1 : 0);
+                if (String(stepUpCode || '').trim() && proofCalls > 1) {
+                  throw new Error(t('txt_remove_devices_one_by_one_step_up'));
+                }
                 const derived = await deriveLoginHash(profile.email, masterPassword, defaultKdfIterations);
-                await deleteAuthorizedDevices(authedFetch, selectedDevices, derived.hash);
+                const proof = { masterPasswordHash: derived.hash, ...stepUpProofFromInput(stepUpCode) };
+                // Untrust first so a bad proof fails before any stored
+                // device is removed; sequential deletes stop at the
+                // first refusal (e.g. 2FA on but no code entered).
+                if (trustOnly.length) {
+                  const resp = await authedFetch('/api/devices/untrust', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ devices: trustOnly.map((device) => device.identifier), ...proof }),
+                  });
+                  if (!resp.ok) throw new Error(t('txt_remove_selected_devices_failed'));
+                }
+                for (const device of stored) {
+                  const resp = await authedFetch(`/api/devices/${encodeURIComponent(device.identifier)}`, {
+                    method: 'DELETE',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(proof),
+                  });
+                  if (!resp.ok) throw new Error(t('txt_remove_selected_devices_failed'));
+                }
                 onNotify('success', t('txt_selected_devices_removed', { count: selectedDevices.length }));
                 if (includesCurrentDevice) {
                   onLogoutNow();
@@ -568,11 +615,15 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
           title: t('txt_revoke_all_trusted_devices'),
           message: t('txt_revoke_30_day_totp_trust_from_all_devices'),
           danger: true,
-          onConfirm: () => {
+          requireMasterPassword: true,
+          requireStepUpCode: true,
+          onConfirm: (masterPassword, stepUpCode) => {
             onSetConfirm(null);
             void (async () => {
               try {
-                await revokeAllAuthorizedDeviceTrust(authedFetch);
+                if (!profile || !masterPassword) throw new Error(t('txt_master_password_is_required'));
+                const derived = await deriveLoginHash(profile.email, masterPassword, defaultKdfIterations);
+                await revokeAllAuthorizedDeviceTrust(authedFetch, derived.hash, stepUpCode);
                 await refetchAuthorizedDevices();
                 onNotify('success', t('txt_all_device_authorizations_revoked'));
               } catch (error) {
@@ -589,7 +640,8 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
           message: `${t('txt_remove_all_devices_and_sign_out_all_sessions')}\n${t('txt_enter_master_password_to_continue')}`,
           danger: true,
           requireMasterPassword: true,
-          onConfirm: (masterPassword) => {
+          requireStepUpCode: true,
+          onConfirm: (masterPassword, stepUpCode) => {
             onSetConfirm(null);
             void (async () => {
               try {
@@ -597,7 +649,7 @@ export default function useAccountSecurityActions(options: UseAccountSecurityAct
                 const normalizedPassword = String(masterPassword || '');
                 if (!normalizedPassword.trim()) throw new Error(t('txt_master_password_is_required'));
                 const derived = await deriveLoginHash(profile.email, normalizedPassword, defaultKdfIterations);
-                await deleteAllAuthorizedDevices(authedFetch, derived.hash);
+                await deleteAllAuthorizedDevices(authedFetch, derived.hash, stepUpCode);
                 onNotify('success', t('txt_all_devices_removed'));
                 onLogoutNow();
               } catch (error) {

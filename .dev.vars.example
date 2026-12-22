@@ -1,29 +1,37 @@
 # Local development secrets for `npm run dev` / `npm run dev:kv`.
 #
-# Copy this file to `.dev.vars` (gitignored) and replace every value
-# with a locally generated throwaway one (the shipped dummies only make
-# a first local boot possible; they are public and protect nothing):
+# Copy this file to `.dev.vars` (gitignored) and generate a fresh random
+# value for EVERY entry below before first boot:
 #   PowerShell: Copy-Item .dev.vars.example .dev.vars
 #   POSIX:      cp .dev.vars.example .dev.vars
 #
+# The placeholders shipped here are intentionally invalid: the server
+# rejects known dummy/placeholder secret values fail-closed, so copying
+# this file unchanged (locally or, worse, into production Secrets) does
+# not boot a usable instance. Generate values with e.g.:
+#   node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+#   openssl rand -base64 32
+#
 # NEVER copy production values into .dev.vars, and never commit .dev.vars.
-# Production uses Cloudflare Secrets (Settings > Variables and Secrets);
-# this file is only read by `wrangler dev` on your own machine.
+# Production uses Cloudflare Secrets (Settings > Variables and Secrets)
+# with independently generated values; this file is only read by
+# `wrangler dev` on your own machine.
 
 # Strong random string, at least 32 characters (local-only value).
-JWT_SECRET=replace-with-a-local-random-string-at-least-32-chars
+JWT_SECRET=CHANGE-ME-generate-a-random-value
 
 # Independent random 32-byte value in standard Base64 (44 chars, ends "=").
 # Encrypts stored 2FA secrets/recovery codes in the local database.
-ACCOUNT_ENCRYPTION_KEY=TE9DQUwtREVWLU9OTFktYWNjb3VudC1rZXktMDAwMDA=
+ACCOUNT_ENCRYPTION_KEY=CHANGE-ME-generate-a-random-value
 
 # Third independent 32-byte standard-Base64 value. Required before saving
 # WebDAV/S3 backup destination settings locally.
-BACKUP_SETTINGS_ENCRYPTION_KEY=TE9DQUwtREVWLU9OTFktYmFja3VwLWtleS0wMDAwMDA=
+BACKUP_SETTINGS_ENCRYPTION_KEY=CHANGE-ME-generate-a-random-value
 
-# One-time first-administrator setup key you choose yourself. Paste it into
-# the registration form on first local sign-up; delete the line afterwards.
-ADMIN_SETUP_KEY=replace-with-a-local-one-time-setup-key
+# One-time first-administrator setup key you choose yourself (at least 32
+# characters). Paste it into the registration form on first local sign-up;
+# delete the line afterwards.
+ADMIN_SETUP_KEY=CHANGE-ME-generate-a-random-value
 
 # Web-vault passkeys on localhost (exact origin, no trailing slash).
 # Matches the default dev address (https via --local-protocol https);

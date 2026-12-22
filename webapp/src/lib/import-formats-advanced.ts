@@ -296,13 +296,56 @@ export function parseZohoVaultCsv(textRaw: string): CiphersImportPayload {
   return result;
 }
 
+// Real NordPass CSV export header:
+// name,url,additional_urls,username,password,note,cardholdername,
+// cardnumber,cvc,pin,expirydate,zipcode,folder,full_name,phone_number,
+// email,address1,address2,city,country,state,type,custom_fields
+// with type in password|note|credit_card|identity|folder. The previous
+// parser expected invented columns (expiry_month/expiry_year,
+// first_name/..., type "personal_info"), so identity rows were skipped
+// whole and card expiry/PIN were silently dropped.
+function parseNordpassExpiry(raw: string): { expMonth: string | null; expYear: string | null } {
+  const value = txt(raw);
+  if (!value) return { expMonth: null, expYear: null };
+  const expandYear = (y: string) => (y.length === 2 ? `20${y}` : y);
+  let m = value.match(/^(\d{1,2})\s*[/\-]\s*(\d{2}|\d{4})$/); // MM/YY, MM/YYYY
+  if (m) return { expMonth: String(Number(m[1])), expYear: expandYear(m[2]) };
+  m = value.match(/^(\d{4})\s*[/\-]\s*(\d{1,2})$/); // YYYY-MM
+  if (m) return { expMonth: String(Number(m[2])), expYear: m[1] };
+  m = value.match(/^(\d{2})(\d{2})$/); // MMYY
+  if (m) return { expMonth: String(Number(m[1])), expYear: expandYear(m[2]) };
+  return { expMonth: null, expYear: null };
+}
+
+function applyNordpassCustomFields(cipher: Record<string, unknown>, raw: string): void {
+  if (!txt(raw)) return;
+  try {
+    const cfs = JSON.parse(raw) as Array<Record<string, unknown>>;
+    if (!Array.isArray(cfs)) throw new Error('custom_fields is not a list');
+    for (const cf of cfs) {
+      processKvp(cipher, String(cf?.label ?? ''), String(cf?.value ?? ''), cf?.type === 'hidden');
+    }
+  } catch {
+    // Unparseable custom_fields are preserved verbatim as a field
+    // instead of being silently discarded.
+    processKvp(cipher, 'custom_fields', raw, false);
+  }
+}
+
 export function parseNordpassCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const r of rows) {
     if (isDeletedOrArchivedImportItem(r)) { skipImportItem(result); continue; }
-    const t = txt(r.type);
+    const t = txt(r.type).toLowerCase();
     if (!t) { skipImportItem(result); continue; }
+    if (t === 'folder') {
+      // Folder rows define (possibly empty) folders; keep them so an
+      // empty folder is not lost. No cipher is created.
+      const name = txt(r.name || r.folder).replace(/\\/g, '/');
+      if (name && !result.folders.some((f) => f.name === name)) result.folders.push({ name });
+      continue;
+    }
     if (t === 'password') {
       const cipher = makeLoginCipher();
       cipher.name = val(r.name, '--');
@@ -320,99 +363,107 @@ export function parseNordpassCsv(textRaw: string): CiphersImportPayload {
             const n = normalizeUri(u || '');
             if (n) uris.push(n);
           }
-        } catch {}
+        } catch {
+          // Preserve the raw value instead of silently dropping URLs.
+          processKvp(cipher, 'additional_urls', r.additional_urls, false);
+        }
       }
       login.uris = uris.length ? uris.map((u) => ({ uri: u, match: null })) : null;
-      if (txt(r.custom_fields)) {
-        try {
-          const cfs = JSON.parse(r.custom_fields) as any[];
-          for (const cf of cfs || []) processKvp(cipher, cf.label || '', cf.value || '', cf.type === 'hidden');
-        } catch {}
-      }
+      applyNordpassCustomFields(cipher, r.custom_fields);
       const idx = result.ciphers.push(cipher) - 1;
       addFolder(result, r.folder, idx);
       continue;
     }
     if (t === 'note') {
-      const idx =
-        result.ciphers.push({
-          type: 2,
-          name: val(r.name, '--'),
-          notes: val(r.note),
-          favorite: false,
-          reprompt: 0,
-          key: null,
-          login: null,
-          card: null,
-          identity: null,
-          secureNote: { type: 0 },
-          fields: null,
-          passwordHistory: null,
-          sshKey: null,
-        }) - 1;
+      const cipher: Record<string, unknown> = {
+        type: 2,
+        name: val(r.name, '--'),
+        notes: val(r.note),
+        favorite: false,
+        reprompt: 0,
+        key: null,
+        login: null,
+        card: null,
+        identity: null,
+        secureNote: { type: 0 },
+        fields: [],
+        passwordHistory: null,
+        sshKey: null,
+      };
+      applyNordpassCustomFields(cipher, r.custom_fields);
+      const idx = result.ciphers.push(cipher) - 1;
       addFolder(result, r.folder, idx);
       continue;
     }
     if (t === 'credit_card') {
-      const idx =
-        result.ciphers.push({
-          type: 3,
-          name: val(r.name, '--'),
-          notes: val(r.note),
-          favorite: false,
-          reprompt: 0,
-          key: null,
-          login: null,
-          card: {
-            cardholderName: val(r.cardholdername),
-            number: val(r.cardnumber),
-            brand: cardBrand(val(r.cardnumber)),
-            code: val(r.cvc),
-            expMonth: val(r.expiry_month),
-            expYear: val(r.expiry_year),
-          },
-          identity: null,
-          secureNote: null,
-          fields: null,
-          passwordHistory: null,
-          sshKey: null,
-        }) - 1;
+      const expiry = parseNordpassExpiry(r.expirydate || '');
+      const cipher: Record<string, unknown> = {
+        type: 3,
+        name: val(r.name, '--'),
+        notes: val(r.note),
+        favorite: false,
+        reprompt: 0,
+        key: null,
+        login: null,
+        card: {
+          cardholderName: val(r.cardholdername),
+          number: val(r.cardnumber),
+          brand: cardBrand(val(r.cardnumber)),
+          code: val(r.cvc),
+          // expiry_month/expiry_year kept as fallback for hand-made files.
+          expMonth: expiry.expMonth ?? val(r.expiry_month),
+          expYear: expiry.expYear ?? val(r.expiry_year),
+        },
+        identity: null,
+        secureNote: null,
+        fields: [],
+        passwordHistory: null,
+        sshKey: null,
+      };
+      // Card has no PIN/ZIP slots: preserve both as fields (PIN hidden).
+      if (txt(r.pin)) processKvp(cipher, 'PIN', r.pin, true);
+      if (txt(r.zipcode)) processKvp(cipher, 'zipcode', r.zipcode, false);
+      if (txt(r.expirydate) && !expiry.expMonth) processKvp(cipher, 'expirydate', r.expirydate, false);
+      applyNordpassCustomFields(cipher, r.custom_fields);
+      const idx = result.ciphers.push(cipher) - 1;
       addFolder(result, r.folder, idx);
       continue;
     }
-    if (t === 'personal_info') {
+    if (t === 'identity' || t === 'personal_info') {
+      const fullNameParts = txt(r.full_name).split(/\s+/).filter(Boolean);
       const identity = {
         title: val(r.title),
-        firstName: val(r.first_name),
-        middleName: val(r.middle_name),
-        lastName: val(r.last_name),
+        firstName: val(r.first_name) ?? val(fullNameParts[0]),
+        middleName: val(r.middle_name) ?? val(fullNameParts.length > 2 ? fullNameParts.slice(1, -1).join(' ') : ''),
+        lastName: val(r.last_name) ?? val(fullNameParts.length > 1 ? fullNameParts[fullNameParts.length - 1] : ''),
         phone: val(r.phone_number),
         email: val(r.email),
         address1: val(r.address1),
         address2: val(r.address2),
         city: val(r.city),
         state: val(r.state),
-        postalCode: val(r.postal_code),
+        postalCode: val(r.postal_code) ?? val(r.zipcode),
         country: val(r.country),
         username: val(r.username),
         company: val(r.company),
       };
-      const idx =
-        result.ciphers.push({
-          type: 4,
-          name: val(r.name, '--'),
-          notes: val(r.note),
-          favorite: false,
-          reprompt: 0,
-          key: null,
-          login: null,
-          card: null,
-          identity,
-          secureNote: null,
-          fields: null,
-          passwordHistory: null,
-          sshKey: null,
-        }) - 1;
+      const cipher: Record<string, unknown> = {
+        type: 4,
+        name: val(r.name, '--'),
+        notes: val(r.note),
+        favorite: false,
+        reprompt: 0,
+        key: null,
+        login: null,
+        card: null,
+        identity,
+        secureNote: null,
+        fields: [],
+        passwordHistory: null,
+        sshKey: null,
+      };
+      applyNordpassCustomFields(cipher, r.custom_fields);
+      const idx = result.ciphers.push(cipher) - 1;
       addFolder(result, r.folder, idx);
       continue;
     }

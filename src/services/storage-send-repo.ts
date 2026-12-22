@@ -5,6 +5,18 @@ type SafeBind = (stmt: D1PreparedStatement, ...values: any[]) => D1PreparedState
 type SqlChunkSize = (fixedBindCount: number) => number;
 type UpdateRevisionDate = (userId: string) => Promise<string>;
 
+/**
+ * Send file upload state (sends.file_upload_pending), mirroring the
+ * attachment claim: 0 completed/closed, 1 pending (file Send created,
+ * bytes never claimed), 2 claimed (one upload won the D1 claim and may
+ * be writing the blob). Existing rows default to 0, so a Send created
+ * before this column existed — or restored — can never be (re)uploaded
+ * over its stored blob; only newly issued file Sends are writable.
+ */
+export const SEND_FILE_UPLOAD_COMPLETED = 0;
+export const SEND_FILE_UPLOAD_PENDING = 1;
+export const SEND_FILE_UPLOAD_CLAIMED = 2;
+
 function mapSendRow(row: any): Send {
   return {
     id: row.id,
@@ -147,8 +159,11 @@ export async function saveSend(
     return result.meta.changes === 1;
   }
   const stmt = db.prepare(
-    'INSERT INTO sends(id, user_id, type, name, notes, data, key, password_hash, password_salt, password_iterations, auth_type, emails, max_access_count, access_count, disabled, hide_email, created_at, updated_at, expiration_date, deletion_date) ' +
-    'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
+    // file_upload_pending is creation-only state: the upsert below
+    // deliberately never updates it, so a full-row save cannot reopen
+    // a completed upload or steal a claim.
+    'INSERT INTO sends(id, user_id, type, name, notes, data, key, password_hash, password_salt, password_iterations, auth_type, emails, max_access_count, access_count, disabled, hide_email, created_at, updated_at, expiration_date, deletion_date, file_upload_pending, file_upload_pending_since) ' +
+    'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
     'ON CONFLICT(id) DO UPDATE SET ' +
     'type=excluded.type, name=excluded.name, notes=excluded.notes, data=excluded.data, key=excluded.key, ' +
     'password_hash=excluded.password_hash, password_salt=excluded.password_salt, password_iterations=excluded.password_iterations, auth_type=excluded.auth_type, emails=excluded.emails, ' +
@@ -178,8 +193,64 @@ export async function saveSend(
     send.createdAt,
     send.updatedAt,
     send.expirationDate,
-    send.deletionDate
+    send.deletionDate,
+    send.fileUploadPending ?? SEND_FILE_UPLOAD_COMPLETED,
+    send.fileUploadPendingSince ?? null
   ).run();
+  return result.meta.changes === 1;
+}
+
+/**
+ * Atomically claim the one upload slot for a pending file Send
+ * (pending 1 -> claimed 2). Both upload routes (authenticated and
+ * signed-token) consume the same D1 permit, so concurrent uploads
+ * cannot both pass a stale blob-exists read and overwrite each other:
+ * exactly one wins, the rest get 409. The guard also binds owner, file
+ * type and the file id inside the stored data, so a claim can never be
+ * spent on a different file than the metadata describes.
+ */
+export async function claimSendFileUpload(
+  db: D1Database,
+  sendId: string,
+  userId: string,
+  fileId: string
+): Promise<boolean> {
+  const result = await db.prepare(
+    'UPDATE sends SET file_upload_pending = 2, file_upload_pending_since = ? ' +
+    "WHERE id = ? AND user_id = ? AND type = 1 AND file_upload_pending = 1 " +
+    "AND json_extract(data, '$.id') = ?"
+  ).bind(Date.now(), sendId, userId, fileId).run();
+  return result.meta.changes === 1;
+}
+
+/** Release a claim back to pending so the client can retry the upload
+ * after a confirmed-failed blob write. A completed row (0) is never
+ * reopened here. */
+export async function retrySendFileUpload(
+  db: D1Database,
+  sendId: string,
+  userId: string,
+  fileId: string
+): Promise<void> {
+  await db.prepare(
+    'UPDATE sends SET file_upload_pending = 1, file_upload_pending_since = ? ' +
+    "WHERE id = ? AND user_id = ? AND type = 1 AND file_upload_pending = 2 " +
+    "AND json_extract(data, '$.id') = ?"
+  ).bind(Date.now(), sendId, userId, fileId).run();
+}
+
+/** Promote a claimed row to completed after the blob write succeeds. */
+export async function completeClaimedSendFileUpload(
+  db: D1Database,
+  sendId: string,
+  userId: string,
+  fileId: string
+): Promise<boolean> {
+  const result = await db.prepare(
+    'UPDATE sends SET file_upload_pending = 0, file_upload_pending_since = NULL ' +
+    "WHERE id = ? AND user_id = ? AND type = 1 AND file_upload_pending = 2 " +
+    "AND json_extract(data, '$.id') = ?"
+  ).bind(sendId, userId, fileId).run();
   return result.meta.changes === 1;
 }
 

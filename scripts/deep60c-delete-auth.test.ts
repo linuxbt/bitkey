@@ -108,7 +108,7 @@ test('permanent delete losing the restore race keeps the live cipher', async (ct
     f.sqlite.prepare("UPDATE ciphers SET deleted_at = NULL WHERE id = 'cipher-1'").run();
     return new Map();
   });
-  const resp = await handlePermanentDeleteCipher(req(), f.env, 'owner', 'cipher-1');
+  const resp = await handlePermanentDeleteCipher(req({ masterPasswordHash: f.clientHash }), f.env, 'owner', 'cipher-1');
   assert.equal(resp.status, 409);
   assert.equal(f.count('SELECT COUNT(*) AS n FROM ciphers'), 1);
   // Repo-level conditional delete agrees on a live cipher.
@@ -125,7 +125,7 @@ test('bulk permanent delete skips ciphers restored mid-flight', async (ctx) => {
     f.sqlite.prepare("UPDATE ciphers SET deleted_at = NULL WHERE id = 'back'").run();
     return new Map();
   });
-  const resp = await handleBulkPermanentDeleteCiphers(req({ ids: ['gone', 'back'] }, 'POST'), f.env, 'owner');
+  const resp = await handleBulkPermanentDeleteCiphers(req({ ids: ['gone', 'back'], masterPasswordHash: f.clientHash }, 'POST'), f.env, 'owner');
   assert.equal(resp.status, 204);
   const ids = f.sqlite.prepare('SELECT id FROM ciphers').all().map((r: any) => r.id);
   assert.deepEqual(ids, ['back']);

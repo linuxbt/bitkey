@@ -152,8 +152,12 @@ test('(15) plaintext attachment fileName/key are rejected on create, metadata up
     f.request({ fileName: 'renamed.pdf' }, 'PUT'), f.env, 'owner', cipher.id, attachmentId)).status, 400);
   assert.equal((await handleUpdateAttachmentMetadata(
     f.request({ key: 'raw' }, 'PUT'), f.env, 'owner', cipher.id, attachmentId)).status, 400);
+  // Echoing the stored metadata is session-only; an actual fileName
+  // rewrite takes master-password + step-up proof (loop7).
   assert.equal((await handleUpdateAttachmentMetadata(
-    f.request({ fileName: enc(9) }, 'PUT'), f.env, 'owner', cipher.id, attachmentId)).status, 200);
+    f.request({ fileName: enc(2), key: enc(3) }, 'PUT'), f.env, 'owner', cipher.id, attachmentId)).status, 200);
+  assert.equal((await handleUpdateAttachmentMetadata(
+    f.request({ fileName: enc(9) }, 'PUT'), f.env, 'owner', cipher.id, attachmentId)).status, 400);
 
   // Embedded metadata in a full cipher update is held to the same rule.
   const embedded = await handleUpdateCipher(f.request({
@@ -162,7 +166,7 @@ test('(15) plaintext attachment fileName/key are rejected on create, metadata up
   }, 'PUT'), f.env, 'owner', cipher.id);
   assert.equal(embedded.status, 400);
   const stored = f.sqlite.prepare('SELECT file_name FROM attachments WHERE id = ?').get(attachmentId) as any;
-  assert.equal(stored.file_name, enc(9));
+  assert.equal(stored.file_name, enc(2));
 });
 
 test('(16) Send past deletion date is purged (row + blob) and cannot be edited back to life', async (ctx) => {
@@ -294,6 +298,9 @@ test('bulk permanent delete removes cipher rows before attachment blobs', async 
   const blobKey = getAttachmentObjectKey(cipher.id, attachmentId);
   await putBlobObject(f.env, blobKey, 'abc', { size: 3 });
 
+  const clientHash = Buffer.alloc(32, 7).toString('base64');
+  const verifier = await new AuthService(f.env).hashPasswordServer(clientHash);
+  f.sqlite.prepare('UPDATE users SET master_password_hash = ? WHERE id = ?').run(verifier, 'owner');
   // Permanent delete requires trash first.
   assert.equal((await handleDeleteCipherCompat(f.request(undefined, 'DELETE'), f.env, 'owner', cipher.id)).status, 200);
   // If the row delete fails, blobs must survive (delete is retryable).
@@ -302,12 +309,12 @@ test('bulk permanent delete removes cipher rows before attachment blobs', async 
     throw new Error('simulated row-delete failure');
   });
   await assert.rejects(
-    handleBulkPermanentDeleteCiphers(f.request({ ids: [cipher.id] }), f.env, 'owner'));
+    handleBulkPermanentDeleteCiphers(f.request({ ids: [cipher.id], masterPasswordHash: clientHash }), f.env, 'owner'));
   assert.ok(f.blobs.has(blobKey), 'blob intact after failed row delete');
   assert.equal(f.count('SELECT COUNT(*) AS n FROM ciphers WHERE id = ?', cipher.id), 1);
   ctx.mock.method(StorageService.prototype, 'bulkDeleteCiphers', originalBulkDelete);
 
-  const ok = await handleBulkPermanentDeleteCiphers(f.request({ ids: [cipher.id] }), f.env, 'owner');
+  const ok = await handleBulkPermanentDeleteCiphers(f.request({ ids: [cipher.id], masterPasswordHash: clientHash }), f.env, 'owner');
   assert.equal(ok.status, 204);
   assert.equal(f.count('SELECT COUNT(*) AS n FROM ciphers WHERE id = ?', cipher.id), 0);
   assert.equal(f.count('SELECT COUNT(*) AS n FROM attachments WHERE id = ?', attachmentId), 0);

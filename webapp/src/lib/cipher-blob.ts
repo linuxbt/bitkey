@@ -29,6 +29,7 @@ export async function expandSealedCipher(cipher: Cipher, userEnc: Uint8Array, us
   ));
   const result: Cipher = {
     ...cipher, key, data: null, name: await seal(content.name), notes: await seal(content.notes),
+    expandedKeyReplaced: replaceKey,
     login: null, card: null, identity: null, secureNote: null, sshKey: null, bankAccount: null, driversLicense: null, passport: null,
     fields: await Promise.all((content.fields ?? []).map(async (field: CipherField) => ({
       type: field.type, linkedId: field.linkedId, name: await seal(field.name), value: await seal(field.value),

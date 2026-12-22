@@ -11,6 +11,14 @@ interface CopyTextOptions {
   onError?: () => void;
   /** Milliseconds before the copied secret is cleared. 0 disables. */
   clearAfterMs?: number;
+  /**
+   * Lock generation captured when the async action that produced this
+   * value started (Send/invite creation). If the vault locked since, the
+   * copy is dropped instead of landing a share link on the clipboard
+   * behind the lock screen. Capturing at copy time alone is too late:
+   * the lock may already have happened while the request was in flight.
+   */
+  lockGeneration?: number;
 }
 
 export const CLIPBOARD_CLEAR_AFTER_MS = 60_000;
@@ -178,8 +186,11 @@ export async function copyTextToClipboard(value: string, options: CopyTextOption
 
   // Lock-generation gate: a copy that resolves after the vault was
   // locked/logged out must not land its secret on the clipboard behind
-  // the lock screen (the lock-time clear already ran by then).
-  const generation = getLockGeneration();
+  // the lock screen (the lock-time clear already ran by then). Callers
+  // whose value came from an async action pass the generation captured
+  // when that action started; a stale one drops the copy before writing.
+  const generation = options.lockGeneration ?? getLockGeneration();
+  if (!isLockGenerationCurrent(generation)) return false;
   try {
     await navigator.clipboard.writeText(text);
   } catch {

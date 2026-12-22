@@ -175,7 +175,7 @@ const newKeys = {
   encryptedPrivateKey: 'new-private-key',
 };
 
-test('deactivate takes the same master-password gate as delete-device', async (ctx) => {
+test('deactivate takes the same master-password + step-up gate as delete-device', async (ctx) => {
   const f = deviceFixture(ctx);
   const deactivate = (body: unknown) =>
     handleDeactivateDevice(f.request('/api/devices/device-a/deactivate', body, 'device-a'), f.env, 'owner', 'device-a');
@@ -186,7 +186,9 @@ test('deactivate takes the same master-password gate as delete-device', async (c
   assert.ok(f.devices.has('device-a'), 'device survives rejected deactivations');
   assert.deepEqual(f.deletedWithStamps, [], 'nothing deleted without proof');
 
-  assert.equal((await deactivate({ masterPasswordHash: 'good-hash' })).status, 200);
+  assert.equal((await deactivate({ masterPasswordHash: 'good-hash' })).status, 400, 'password alone no longer deactivates');
+  assert.ok(f.devices.has('device-a'), 'device survives password-only attempt');
+  assert.equal((await deactivate(proof)).status, 200);
   assert.ok(!f.devices.has('device-a'));
   assert.deepEqual(f.deletedWithStamps, ['stamp-1', 'stamp-1', 'stamp-1'], 'security-stamp CAS like delete');
 });

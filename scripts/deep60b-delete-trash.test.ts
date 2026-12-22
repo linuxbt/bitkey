@@ -10,6 +10,7 @@ import {
   purgeExpiredTrash,
   validateCipherEncryptedFieldsForCompatibility,
 } from '../src/handlers/ciphers';
+import { AuthService } from '../src/services/auth';
 import type { Cipher, Env } from '../src/types';
 
 async function fixture(ctx: test.TestContext) {
@@ -39,6 +40,7 @@ async function fixture(ctx: test.TestContext) {
   sqlite.prepare("INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,security_stamp,created_at,updated_at) VALUES('owner','owner@example.test','verifier','key',0,600000,'stamp','now','now')").run();
   const safeBind = (stmt: D1PreparedStatement, ...values: any[]) => stmt.bind(...values.map((v) => v === undefined ? null : v));
   const env = { DB: db, JWT_SECRET: 'x'.repeat(40), ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64') } as unknown as Env;
+  ctx.mock.method(AuthService.prototype, 'verifyPassword', async (hash: string) => hash === 'proof-hash');
   return { sqlite, db, safeBind, env };
 }
 
@@ -69,7 +71,11 @@ test('permanent delete requires trash first', async (ctx) => {
   assert.equal(active.status, 400);
   assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS n FROM ciphers').get().n, 1);
   await handleDeleteCipherCompat(req(), f.env, 'owner', 'cipher-1');
-  const trashed = await handlePermanentDeleteCipher(req(), f.env, 'owner', 'cipher-1');
+  const trashed = await handlePermanentDeleteCipher(
+    new Request('https://vault.example.test/api/ciphers/cipher-1/delete', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ masterPasswordHash: 'proof-hash' }),
+    }), f.env, 'owner', 'cipher-1');
   assert.equal(trashed.status, 204);
   assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS n FROM ciphers').get().n, 0);
 });

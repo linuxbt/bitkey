@@ -214,6 +214,28 @@ export async function deleteAttachmentForUser(db: D1Database, id: string, userId
     .run();
 }
 
+/**
+ * Delete a still-pending upload row (metadata created, bytes never
+ * claimed). Atomic on upload_pending = 1: a row whose upload has been
+ * claimed or completed is untouched and returns false. This is the
+ * upload-rollback path — no blob was ever confirmed, so it needs no
+ * sensitive-operation proof.
+ */
+export async function deletePendingAttachmentForUser(db: D1Database, id: string, userId: string): Promise<boolean> {
+  const result = await db
+    .prepare(
+      `DELETE FROM attachments
+       WHERE id = ? AND upload_pending = 1
+         AND EXISTS (
+           SELECT 1 FROM ciphers c
+           WHERE c.id = attachments.cipher_id AND c.user_id = ?
+         )`
+    )
+    .bind(id, userId)
+    .run();
+  return result.meta.changes === 1;
+}
+
 export async function bulkDeleteAttachmentsByIds(
   db: D1Database,
   sqlChunkSize: SqlChunkSize,

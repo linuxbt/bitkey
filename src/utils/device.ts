@@ -1,11 +1,26 @@
+import { LIMITS } from '../config/limits';
+
 const DEFAULT_DEVICE_NAME = 'Unknown device';
 const DEFAULT_DEVICE_TYPE = 14;
+
+// Official clients use UUID device identifiers. Accept the UUID shape plus
+// the separators other Bitwarden-compatible clients use, but never
+// whitespace, slashes or control characters, and never silently truncate:
+// two distinct over-long identifiers must not collapse onto one device row
+// (and its trust material) by sharing a 128-char prefix.
+const DEVICE_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+
+export function isValidDeviceIdentifier(value: unknown): value is string {
+  return typeof value === 'string'
+    && value.length > 0
+    && value.length <= LIMITS.device.maxIdentifierLength
+    && DEVICE_IDENTIFIER_RE.test(value);
+}
 
 function normalizeDeviceIdentifier(value: string | undefined | null): string | null {
   if (!value) return null;
   const normalized = String(value).trim();
-  if (!normalized) return null;
-  return normalized.slice(0, 128);
+  return isValidDeviceIdentifier(normalized) ? normalized : null;
 }
 
 function normalizeDeviceName(value: string | undefined | null): string {

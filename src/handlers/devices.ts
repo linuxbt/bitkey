@@ -11,7 +11,10 @@ import {
   type TwoFactorStepUpResult,
 } from '../services/two-factor-step-up';
 import { errorResponse, jsonResponse } from '../utils/response';
-import { readAuthRequestDeviceInfo } from '../utils/device';
+import { isValidDeviceIdentifier, readAuthRequestDeviceInfo } from '../utils/device';
+import { parseBulkIds } from '../utils/bulk-ids';
+import { encodeContinuationToken, parsePagination } from '../utils/pagination';
+import { LIMITS } from '../config/limits';
 import { generateUUID } from '../utils/uuid';
 
 const PERMANENT_TRUST_EXPIRES_AT_MS = Date.UTC(2099, 11, 31, 23, 59, 59);
@@ -234,12 +237,16 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
   if (!body) return errorResponse('Invalid request payload', 400);
 
   const identifier = normalizeIdentifier(body.identifier ?? body.Identifier ?? body.deviceIdentifier ?? body.DeviceIdentifier);
-  const name = parseDeviceName(body.name ?? body.Name ?? body.deviceName ?? body.DeviceName) || 'Unknown device';
+  const suppliedName = parseDeviceName(body.name ?? body.Name ?? body.deviceName ?? body.DeviceName);
   const type = parseDeviceType(body.type ?? body.Type ?? body.deviceType ?? body.DeviceType);
   if (!identifier || type == null) return errorResponse('Device identifier and type are required', 400);
+  if (!isValidDeviceIdentifier(identifier)) return errorResponse('Invalid device identifier', 400);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const existing = await storage.getDevice(userId, identifier);
+  // An omitted name keeps the stored one instead of counting as a rename
+  // to the placeholder.
+  const name = suppliedName || existing?.name || 'Unknown device';
   const keys = parseKeysBody(body);
   const pushToken = String(body.pushToken ?? body.PushToken ?? '').trim();
   // upsertDevice COALESCEs null key fields (keeps stored material), so only
@@ -253,7 +260,58 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
     // a session must not redirect another device's push delivery.
     return attachRotatedRecoveryCode(errorResponse('Push token updates must come from the acting device', 403), stepUpResult);
   }
-  await storage.upsertDevice(userId, identifier, name, type, undefined, keys);
+  // Renaming or re-typing an existing device is bound to that device: a
+  // stolen session must not relabel another device (e.g. make an attacker
+  // device look like the owner's phone, or flip its type so push/trust UI
+  // misleads). Byte-identical re-registration stays session-only, and the
+  // Web Vault note rename goes through the name endpoint's proof path.
+  if (existing && (existing.name !== name || existing.type !== type)
+    && actingDeviceIdentifier(request) !== identifier) {
+    return attachRotatedRecoveryCode(errorResponse('Device name and type changes must come from the acting device', 403), stepUpResult);
+  }
+  // CAS the upsert against the row the gates above just read: a
+  // concurrent untrust/delete/rename between that read and this write
+  // must not let this (possibly proof-free echo) request resurrect
+  // cleared trust material or the deleted row. The expectation rides
+  // the keys object, which the storage wrapper forwards unchanged.
+  const expected = existing
+    ? {
+        exists: true,
+        name: existing.name,
+        type: existing.type,
+        createdAt: existing.createdAt,
+        encryptedUserKey: existing.encryptedUserKey ?? null,
+        encryptedPublicKey: existing.encryptedPublicKey ?? null,
+        encryptedPrivateKey: existing.encryptedPrivateKey ?? null,
+      }
+    : { exists: false };
+  const keysWithExpectation: typeof keys & { expected: typeof expected } = { ...keys, expected };
+  const saved = await storage.upsertDevice(userId, identifier, name, type, undefined, keysWithExpectation);
+  if (saved === false) {
+    const current = await storage.getDevice(userId, identifier);
+    // A concurrent registration that landed exactly this state is the
+    // idempotent re-register official clients do; treat it as success.
+    const concurrentIdentical = !existing && !!current
+      && current.name === name && current.type === type
+      && TRUST_KEY_FIELDS.every((field) => keys[field] == null || keys[field] === current[field]);
+    if (!concurrentIdentical) {
+      const stateMoved = !!existing !== !!current
+        || (!!existing && !!current && (
+          existing.name !== current.name || existing.type !== current.type
+          || existing.createdAt !== current.createdAt
+          || TRUST_KEY_FIELDS.some((field) => (existing[field] ?? null) !== (current[field] ?? null))
+        ));
+      return attachRotatedRecoveryCode(
+        errorResponse(
+          stateMoved
+            ? 'Device changed concurrently; retry'
+            : `Device limit reached (${LIMITS.device.maxDevicesPerUser} per user); remove a device first`,
+          409
+        ),
+        stepUpResult
+      );
+    }
+  }
 
   if (pushToken) {
     const device = await storage.getDevice(userId, identifier);
@@ -316,14 +374,20 @@ export async function handleReportLostTrust(request: Request, env: Env, userId: 
 
 // GET /api/devices
 export async function handleGetDevices(request: Request, env: Env, userId: string): Promise<Response> {
-  void request;
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const devices = await storage.getDevicesByUserId(userId);
+  // Even without pagination parameters the list is capped at the server
+  // page-size maximum, with a continuation token for the rest; a legacy
+  // account over the device cap must not get an unbounded response.
+  const pagination = parsePagination(new URL(request.url))
+    ?? { limit: LIMITS.pagination.maxPageSize, offset: 0 };
+  const rows = await storage.getDevicesByUserId(userId, pagination.limit + 1, pagination.offset);
+  const hasNext = rows.length > pagination.limit;
+  const devices = hasNext ? rows.slice(0, pagination.limit) : rows;
 
   return jsonResponse({
     data: devices.map((device) => buildDeviceResponse(device)),
     object: 'list',
-    continuationToken: null,
+    continuationToken: hasNext ? encodeContinuationToken(pagination.offset + devices.length) : null,
   });
 }
 
@@ -360,13 +424,15 @@ export async function handleGetDevice(
 // GET /api/devices/authorized
 // Returns known devices together with active 2FA remember-token expiry.
 export async function handleGetAuthorizedDevices(request: Request, env: Env, userId: string): Promise<Response> {
-  void request;
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const [devices, trusted, onlineDeviceIdentifiers] = await Promise.all([
-    storage.getDevicesByUserId(userId),
-    storage.getTrustedDeviceTokenSummariesByUserId(userId),
+  const pagination = parsePagination(new URL(request.url))
+    ?? { limit: LIMITS.pagination.maxPageSize, offset: 0 };
+  const [deviceRows, trusted, onlineDeviceIdentifiers] = await Promise.all([
+    storage.getDevicesByUserId(userId, pagination.limit + 1, pagination.offset),
+    storage.getTrustedDeviceTokenSummariesByUserId(userId, pagination.limit + 1),
     getOnlineUserDevices(env, userId),
   ]);
+  const devices = deviceRows.slice(0, pagination.limit);
   const onlineSet = new Set(onlineDeviceIdentifiers);
 
   const trustedByIdentifier = new Map(trusted.map(row => [row.deviceIdentifier, row]));
@@ -418,19 +484,38 @@ export async function handleGetAuthorizedDevices(request: Request, env: Env, use
     });
   }
 
+  const hasNext = deviceRows.length > pagination.limit
+    || trusted.length > pagination.limit
+    || data.length > pagination.limit;
   return jsonResponse({
-    data,
+    data: data.slice(0, pagination.limit),
     object: 'list',
-    continuationToken: null,
+    continuationToken: hasNext ? encodeContinuationToken(pagination.offset + pagination.limit) : null,
   });
 }
 
 // DELETE /api/devices/authorized
+// Revoking device trust is a security change at the same water level as
+// granting permanent trust: a stolen session alone must not be able to
+// strip every device's 2FA remember token (lockout / forced re-2FA DoS),
+// so it takes fresh master-password proof plus existing-factor step-up.
 export async function handleRevokeAllTrustedDevices(request: Request, env: Env, userId: string): Promise<Response> {
-  void request;
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const verification = await verifyDeviceSecurityChange(request, env, userId, true, stepUpResult);
+  if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
+
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const removed = await storage.deleteTrustedTwoFactorTokensByUserId(userId);
-  return jsonResponse({ success: true, removed });
+  await writeAuditEvent(storage, {
+    actorUserId: userId,
+    action: 'device.trust.revoke_all',
+    category: 'device',
+    level: 'security',
+    targetType: 'user',
+    targetId: userId,
+    metadata: { removed, ...auditRequestMetadata(request) },
+  });
+  return attachRotatedRecoveryCode(jsonResponse({ success: true, removed }), stepUpResult);
 }
 
 // DELETE /api/devices/authorized/:deviceIdentifier
@@ -440,12 +525,14 @@ export async function handleRevokeTrustedDevice(
   userId: string,
   deviceIdentifier: string
 ): Promise<Response> {
-  void request;
   const normalized = String(deviceIdentifier || '').trim();
   if (!normalized) return errorResponse('Invalid device identifier', 400);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const verification = await verifyDeviceSecurityChange(request, env, userId, true, stepUpResult);
+  if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const removed = await storage.deleteTrustedTwoFactorTokensByDevice(userId, normalized);
+  const removed = await storage.deleteTrustedTwoFactorTokensByDevice(userId, normalized, verification);
   await writeAuditEvent(storage, {
     actorUserId: userId,
     action: 'device.trust.revoke',
@@ -455,7 +542,7 @@ export async function handleRevokeTrustedDevice(
     targetId: normalized,
     metadata: { removed, ...auditRequestMetadata(request) },
   });
-  return jsonResponse({ success: true, removed });
+  return attachRotatedRecoveryCode(jsonResponse({ success: true, removed }), stepUpResult);
 }
 
 // POST /api/devices/authorized/:deviceIdentifier/permanent
@@ -501,8 +588,14 @@ export async function handleDeleteDevice(
 ): Promise<Response> {
   const normalized = String(deviceIdentifier || '').trim();
   if (!normalized) return errorResponse('Invalid device identifier', 400);
-  const verification = await verifyDeviceSecurityChange(request, env, userId);
-  if (verification instanceof Response) return verification;
+  // Single-device delete strips that device's trust material, remember
+  // tokens and sessions — the same security change as delete-all, so it
+  // takes the same master-password + existing-factor step-up. Password
+  // alone (leaked hash + stolen session) must not be enough to kick the
+  // owner's device off the account one device at a time.
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const verification = await verifyDeviceSecurityChange(request, env, userId, true, stepUpResult);
+  if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const device = await storage.getDevice(userId, normalized);
@@ -522,7 +615,7 @@ export async function handleDeleteDevice(
     targetId: normalized,
     metadata: { deleted, ...auditRequestMetadata(request) },
   });
-  return jsonResponse({ success: deleted });
+  return attachRotatedRecoveryCode(jsonResponse({ success: deleted }), stepUpResult);
 }
 
 // PUT /api/devices/:deviceIdentifier/name
@@ -536,15 +629,25 @@ export async function handleUpdateDeviceName(
   if (!normalized) return errorResponse('Invalid device identifier', 400);
 
   const body = await readJsonBody(request);
-  const name = parseDeviceName(body?.name);
+  const name = parseDeviceName(body?.name ?? body?.Name);
   if (!name) return errorResponse('Device name is required', 400);
+
+  // Renaming the acting device itself is session-only; renaming any other
+  // device (the Web Vault device-management case) takes the same
+  // master-password + step-up proof as trust revocation, so a stolen
+  // session cannot relabel devices to mislead the owner.
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (actingDeviceIdentifier(request) !== normalized) {
+    const verification = await verifyDeviceSecurityChangeBody(body, env, userId, true, stepUpResult);
+    if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
+  }
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const updated = await storage.updateDeviceName(userId, normalized, name);
-  if (!updated) return errorResponse('Device not found', 404);
+  if (!updated) return attachRotatedRecoveryCode(errorResponse('Device not found', 404), stepUpResult);
 
   const device = await storage.getDevice(userId, normalized);
-  if (!device) return errorResponse('Device not found', 404);
+  if (!device) return attachRotatedRecoveryCode(errorResponse('Device not found', 404), stepUpResult);
   await writeAuditEvent(storage, {
     actorUserId: userId,
     action: 'device.name.update',
@@ -554,30 +657,25 @@ export async function handleUpdateDeviceName(
     targetId: normalized,
     metadata: { name, ...auditRequestMetadata(request) },
   });
-  return jsonResponse(buildDeviceResponse(device));
+  return attachRotatedRecoveryCode(jsonResponse(buildDeviceResponse(device)), stepUpResult);
 }
 
 // DELETE /api/devices
+// Wipes every device, session and trust token and rotates the security
+// stamp: master password alone (e.g. leaked hash + stolen session) must
+// not be enough, so existing-factor step-up is required on top, at the
+// same water level as permanent trust.
 export async function handleDeleteAllDevices(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const user = await storage.getUserById(userId);
-  if (!user) return errorResponse('User not found', 404);
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const verification = await verifyDeviceSecurityChange(request, env, userId, true, stepUpResult);
+  if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
 
-  let masterPasswordHash = '';
-  try {
-    const body = await request.json() as { masterPasswordHash?: string };
-    masterPasswordHash = String(body?.masterPasswordHash || '').trim();
-  } catch {
-    masterPasswordHash = '';
-  }
-  if (!masterPasswordHash) {
-    return errorResponse('masterPasswordHash is required', 400);
-  }
-  const auth = new AuthService(env);
-  const passwordValid = await auth.verifyPassword(masterPasswordHash, user.masterPasswordHash, user.email, user.id);
-  if (!passwordValid) {
-    return errorResponse('Invalid password', 400);
-  }
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // Re-read after verification: a recovery-code step-up rotates the code
+  // and persists it, and the stamp rotation below must not resurrect the
+  // consumed code from a stale copy.
+  const user = await storage.getUserById(userId);
+  if (!user) return attachRotatedRecoveryCode(errorResponse('User not found', 404), stepUpResult);
 
   const [removedTrusted, removedSessions, removedDevices] = await Promise.all([
     storage.deleteTrustedTwoFactorTokensByUserId(userId),
@@ -598,7 +696,7 @@ export async function handleDeleteAllDevices(request: Request, env: Env, userId:
     targetId: userId,
     metadata: { removedTrusted, removedSessions, removedDevices, ...auditRequestMetadata(request) },
   });
-  return jsonResponse({ success: true, removedTrusted, removedSessions: removedSessions ?? 0, removedDevices });
+  return attachRotatedRecoveryCode(jsonResponse({ success: true, removedTrusted, removedSessions: removedSessions ?? 0, removedDevices }), stepUpResult);
 }
 
 // PUT/POST /api/devices/identifier/:deviceIdentifier/keys
@@ -696,10 +794,22 @@ export async function handleUpdateDeviceTrust(
     }
   }
 
-  if (Array.isArray(body?.otherDevices)) {
+  if (body?.otherDevices !== undefined) {
+    if (!Array.isArray(body.otherDevices)) return errorResponse('Invalid otherDevices', 400);
+    // Same bulk-id discipline as every other bulk endpoint, plus the
+    // per-user device cap: each entry costs a device lookup, so an
+    // unbounded array is a query-amplification vector.
+    const otherIds = parseBulkIds(body.otherDevices.map(
+      (item: any) => normalizeIdentifier(item?.deviceId ?? item?.DeviceId)
+    ));
+    if (!otherIds || otherIds.length > LIMITS.device.maxDevicesPerUser) {
+      return errorResponse('Invalid otherDevices', 400);
+    }
+    const seen = new Set<string>();
     for (const item of body.otherDevices) {
       const deviceIdentifier = normalizeIdentifier(item?.deviceId ?? item?.DeviceId);
-      if (!deviceIdentifier) continue;
+      if (!deviceIdentifier || seen.has(deviceIdentifier)) continue;
+      seen.add(deviceIdentifier);
       await collect(deviceIdentifier, item, deviceIdentifier === acting);
     }
   }
@@ -749,12 +859,25 @@ export async function handleUntrustDevices(
   userId: string
 ): Promise<Response> {
   const body = await readJsonBody(request);
+  // Untrust clears trust material and remember tokens in bulk — the same
+  // security change as revoking trust device by device, so the same
+  // master-password + step-up proof is required. One proof covers the
+  // whole batch (step-up codes are single-use and cannot be replayed
+  // per device).
+  // Validate the bulk array before consuming the single-use step-up proof.
+  const devices = parseBulkIds(body?.devices);
+  if (!devices || devices.length > LIMITS.device.maxDevicesPerUser
+    || devices.some((id) => !isValidDeviceIdentifier(id))) {
+    return errorResponse('Invalid devices', 400);
+  }
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const verification = await verifyDeviceSecurityChangeBody(body, env, userId, true, stepUpResult);
+  if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
+
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const devices = Array.isArray(body?.devices) ? body.devices.map((id: unknown) => normalizeIdentifier(String(id))) : [];
   const removed = await storage.clearDeviceKeys(userId, devices);
   for (const deviceIdentifier of devices) {
-    if (!deviceIdentifier) continue;
-    await storage.deleteTrustedTwoFactorTokensByDevice(userId, deviceIdentifier);
+    await storage.deleteTrustedTwoFactorTokensByDevice(userId, deviceIdentifier, verification);
   }
   await writeAuditEvent(storage, {
     actorUserId: userId,
@@ -765,7 +888,7 @@ export async function handleUntrustDevices(
     targetId: userId,
     metadata: { requested: devices.length, removed, ...auditRequestMetadata(request) },
   });
-  return jsonResponse({ success: true, removed });
+  return attachRotatedRecoveryCode(jsonResponse({ success: true, removed }), stepUpResult);
 }
 
 // POST /api/devices/:deviceIdentifier/retrieve-keys
@@ -799,11 +922,12 @@ export async function handleDeactivateDevice(
   if (!normalized) return errorResponse('Invalid device identifier', 400);
   // Deactivate deletes the device row, its refresh tokens and its trusted
   // tokens — exactly what handleDeleteDevice does — so it takes the same
-  // master-password gate (and security-stamp CAS) instead of being a
-  // session-only bypass around it. Clients that omit the proof are
-  // rejected; local logout is unaffected.
-  const verification = await verifyDeviceSecurityChange(request, env, userId);
-  if (verification instanceof Response) return verification;
+  // master-password + existing-factor step-up gate (and security-stamp
+  // CAS) instead of being a password-only bypass around it. Clients that
+  // omit the proof are rejected; local logout is unaffected.
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const verification = await verifyDeviceSecurityChange(request, env, userId, true, stepUpResult);
+  if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const device = await storage.getDevice(userId, normalized);
@@ -823,7 +947,7 @@ export async function handleDeactivateDevice(
     targetId: normalized,
     metadata: { deleted, ...auditRequestMetadata(request) },
   });
-  return jsonResponse({ success: deleted });
+  return attachRotatedRecoveryCode(jsonResponse({ success: deleted }), stepUpResult);
 }
 
 // PUT /api/devices/identifier/{deviceIdentifier}/token
@@ -885,16 +1009,33 @@ export async function handleClearDeviceToken(
   userId: string,
   deviceIdentifier: string
 ): Promise<Response> {
-  void request;
   const normalized = normalizeIdentifier(deviceIdentifier);
   if (!normalized) return errorResponse('Invalid device identifier', 400);
+  // Clearing a device's push token silences its sync notifications; a
+  // stolen session must not be able to do that to any device, so this
+  // takes the same master-password + step-up proof as trust revocation.
+  // Official clients that call this on logout without proof are refused
+  // (local logout is unaffected; the token is cleared from the Web Vault
+  // or by removing the device).
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const verification = await verifyDeviceSecurityChange(request, env, userId, true, stepUpResult);
+  if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cleared = await storage.clearDevicePushToken(userId, normalized);
   if (cleared?.pushUuid) {
     await unregisterMobilePushDevice(env, cleared.pushUuid);
   }
+  await writeAuditEvent(storage, {
+    actorUserId: userId,
+    action: 'device.push_token.clear',
+    category: 'device',
+    level: 'security',
+    targetType: 'device',
+    targetId: normalized,
+    metadata: { cleared: !!cleared, ...auditRequestMetadata(request) },
+  });
 
-  return new Response(null, { status: 200 });
+  return attachRotatedRecoveryCode(new Response(null, { status: 200 }), stepUpResult);
 }
 

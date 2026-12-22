@@ -2,11 +2,12 @@ import { Env, Cipher, Folder, CipherType } from '../types';
 import { notifyUserVaultSync } from '../durable/notifications-hub';
 import { StorageService } from '../services/storage';
 import { enforceInstanceDailyLimit } from '../services/ratelimit';
+import { exceedsVaultDataQuota, getUserVaultDataBytes, VAULT_DATA_QUOTA_ERROR, vaultDataRowBytes } from '../services/storage-quota';
 import { errorResponse, jsonResponse } from '../utils/response';
 import { readActingDeviceIdentifier } from '../utils/device';
 import { LIMITS } from '../config/limits';
 import { parseSealedCipherBlob } from '../../shared/cipher-blob';
-import { normalizeCipherLoginForStorage, normalizeCipherSshKeyForCompatibility, validateCipherEncryptedFieldsForCompatibility } from './ciphers';
+import { isValidEncString, normalizeCipherLoginForStorage, normalizeCipherSshKeyForCompatibility, validateCipherEncryptedFieldsForCompatibility } from './ciphers';
 
 // Bitwarden client import request format
 interface CiphersImportRequest {
@@ -80,6 +81,67 @@ interface CiphersImportRequest {
     key: number;   // cipher index
     value: number; // folder index
   }>;
+}
+
+// Imported attachment metadata is stored inside the cipher payload, so
+// it is whitelisted and validated before storage: only the fields sync
+// understands survive, ids are bounded, fileName/key must be EncStrings
+// within the same caps as live attachment metadata, and the entry count
+// is capped. Anything else (arbitrary nested junk, plaintext names,
+// megabyte strings) is dropped instead of riding into sync and backups.
+// The blobs themselves are mounted separately by the Web Vault import.
+function sanitizeImportedAttachmentMetadata(value: unknown): Array<Record<string, unknown>> | null {
+  const entries: Array<[string, unknown]> = [];
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (!item || typeof item !== 'object') continue;
+      const row = item as Record<string, unknown>;
+      entries.push([String(row.id ?? row.Id ?? '').trim(), row]);
+    }
+  } else if (value && typeof value === 'object') {
+    for (const [rawId, rawValue] of Object.entries(value as Record<string, unknown>)) {
+      entries.push([String(rawId || '').trim(), rawValue]);
+    }
+  } else {
+    return null;
+  }
+  const out: Array<Record<string, unknown>> = [];
+  const seen = new Set<string>();
+  for (const [id, rawValue] of entries) {
+    if (out.length >= LIMITS.request.cipherMaxAttachments) break;
+    if (!id || id.length > 128 || seen.has(id)) continue;
+    // Legacy map form: { attachmentId: encryptedFileName }.
+    const row: Record<string, unknown> = typeof rawValue === 'string'
+      ? { fileName: rawValue }
+      : rawValue && typeof rawValue === 'object' && !Array.isArray(rawValue)
+        ? rawValue as Record<string, unknown>
+        : {};
+    const fileNameRaw = row.fileName ?? row.FileName;
+    const keyRaw = row.key ?? row.Key;
+    const sizeRaw = row.size ?? row.Size ?? row.fileSize ?? row.FileSize;
+    const fileName = typeof fileNameRaw === 'string' ? fileNameRaw.trim() : '';
+    const key = typeof keyRaw === 'string' ? keyRaw.trim() : '';
+    if (fileName && (!isValidEncString(fileName)
+      || fileName.length > LIMITS.request.attachmentFileNameMaxLength)) continue;
+    if (key && (!isValidEncString(key)
+      || key.length > LIMITS.request.attachmentKeyMaxLength)) continue;
+    const sizeNumber = typeof sizeRaw === 'number' ? sizeRaw
+      : typeof sizeRaw === 'string' && /^\d+$/.test(sizeRaw.trim()) ? Number(sizeRaw.trim())
+      : NaN;
+    const size = Number.isSafeInteger(sizeNumber) && sizeNumber >= 0
+      && sizeNumber <= LIMITS.attachment.maxFileSizeBytes
+      ? String(sizeNumber)
+      : '0';
+    seen.add(id);
+    out.push({
+      id,
+      fileName: fileName || null,
+      key: key || null,
+      size,
+      object: 'attachment',
+    });
+  }
+  return out.length ? out : null;
 }
 
 function bindNull(v: any): any {
@@ -214,6 +276,15 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     ? `key:${idempotencyKeyHeader}`
     : `body:${await sha256Hex(JSON.stringify({ folders, ciphers, folderRelationships }))}`;
 
+  // Oversized folder names reject the whole import before any write or
+  // budget reservation, like the quota precheck below.
+  if (folders.some((folder) => folder && typeof folder === 'object'
+    && typeof folder.name === 'string'
+    && folder.name.length > LIMITS.request.folderNameMaxLength)) {
+    return errorResponse(
+      `Folder name must be ${LIMITS.request.folderNameMaxLength} characters or fewer`, 400);
+  }
+
   const now = new Date().toISOString();
   const batchChunkSize = LIMITS.performance.bulkMoveChunkSize;
 
@@ -229,7 +300,9 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     const folder: Folder = {
       id: folderId,
       userId: userId,
-      name: typeof importedFolder?.name === 'string' && importedFolder.name ? importedFolder.name : 'Folder',
+      name: typeof importedFolder?.name === 'string' && importedFolder.name
+        ? importedFolder.name
+        : 'Folder',
       createdAt: now,
       updatedAt: now,
     };
@@ -372,6 +445,16 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       archivedDate: archivedAt,
     };
     delete cipher.Login;
+    // Whitelist imported attachment metadata (both spellings collapse to
+    // the sanitized attachments list; attachments2 is not stored raw).
+    (cipher as any).attachments = sanitizeImportedAttachmentMetadata(
+      readAliasedImportProp(c, ['attachments', 'Attachments'])
+    ) ?? sanitizeImportedAttachmentMetadata(
+      readAliasedImportProp(c, ['attachments2', 'Attachments2'])
+    );
+    delete (cipher as any).Attachments;
+    delete (cipher as any).attachments2;
+    delete (cipher as any).Attachments2;
     const compatibilityError = validateCipherEncryptedFieldsForCompatibility(cipher);
     if (compatibilityError) {
       skippedCiphers.push({ index: i, sourceId, reason: compatibilityError });
@@ -421,6 +504,21 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   const missingItems = missingFolders.length + missingCiphers.length;
   const replayedItems = folderRows.length + cipherRows.length - missingItems;
   if (missingItems > 0) {
+    // Vault-data quota precheck for the whole batch, before any budget
+    // is reserved or any row is written: without it the quota trigger
+    // would abort a later chunk after earlier chunks (and the daily
+    // import budget) already committed. Only missing rows count, so an
+    // idempotent replay is never charged or rejected for rows it
+    // already stored. Concurrent writes can still trip the trigger
+    // mid-import; the router maps that to the same 413 and a retry
+    // resumes from the rows that committed.
+    const newRowBytes = [
+      ...missingFolders.map((folder) => vaultDataRowBytes([folder.name])),
+      ...missingCiphers.map((cipher) => vaultDataRowBytes([JSON.stringify(cipher), cipher.name, cipher.notes, cipher.key])),
+    ];
+    if (exceedsVaultDataQuota(await getUserVaultDataBytes(env.DB, userId), newRowBytes)) {
+      return errorResponse(VAULT_DATA_QUOTA_ERROR, 413);
+    }
     // Reserve the whole request before any folder or cipher batch can commit.
     const denied = await enforceInstanceDailyLimit(env.DB, 'imports');
     if (denied) return denied;

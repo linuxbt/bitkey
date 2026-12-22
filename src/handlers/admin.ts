@@ -1,5 +1,6 @@
 import { Env, User, Invite } from '../types';
 import { generateUUID } from '../utils/uuid';
+import { inviteId } from '../utils/invite-id';
 import { AuthService } from '../services/auth';
 import { StorageService } from '../services/storage';
 import { jsonResponse, errorResponse } from '../utils/response';
@@ -85,14 +86,9 @@ async function writeAuditLog(
   });
 }
 
-// Opaque invite identifier for list/delete: SHA-256 of the code. The code
-// itself is a bearer credential, so the session-only list endpoint must not
-// return it (or the invite link); it is revealed once, in the step-up-gated
-// create response.
-async function inviteId(code: string): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(code));
-  return Array.from(new Uint8Array(digest)).map(v => v.toString(16).padStart(2, '0')).join('');
-}
+// Invite list/delete use the opaque inviteId (SHA-256 of the code): the
+// session-only list endpoint must not return the code or invite link; the
+// code is revealed once, in the step-up-gated create response.
 
 async function toInviteResponse(request: Request, invite: Invite, revealCode = false): Promise<Record<string, unknown>> {
   return {
@@ -291,6 +287,9 @@ export async function handleAdminCreateInvite(
 
   await storage.createInvite(invite);
   await writeAuditLog(storage, actorUser.id, 'admin.invite.create', 'invite', null, {
+    // Hash only: the code is a bearer credential and must not land in
+    // the audit log; the opaque id correlates create/register/delete.
+    inviteId: await inviteId(invite.code),
     expiresInHours,
   }, request);
 

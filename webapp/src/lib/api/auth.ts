@@ -1195,9 +1195,14 @@ export async function getAuthorizedDevices(authedFetch: AuthedFetch): Promise<Au
 
 export async function revokeAuthorizedDeviceTrust(
   authedFetch: AuthedFetch,
-  deviceIdentifier: string
+  deviceIdentifier: string,
+  masterPasswordHash: string,
+  stepUpCode?: string
 ): Promise<void> {
-  const resp = await authedFetch(`/api/devices/authorized/${encodeURIComponent(deviceIdentifier)}`, { method: 'DELETE' });
+  const resp = await authedFetch(`/api/devices/authorized/${encodeURIComponent(deviceIdentifier)}`, {
+    method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ masterPasswordHash, ...stepUpProofFromInput(stepUpCode) }),
+  });
   if (!resp.ok) throw new Error(t('txt_revoke_device_trust_failed'));
 }
 
@@ -1214,9 +1219,33 @@ export async function trustAuthorizedDevicePermanently(
   if (!resp.ok) throw new Error(t('txt_trust_device_permanently_failed'));
 }
 
-export async function revokeAllAuthorizedDeviceTrust(authedFetch: AuthedFetch): Promise<void> {
-  const resp = await authedFetch('/api/devices/authorized', { method: 'DELETE' });
+export async function revokeAllAuthorizedDeviceTrust(
+  authedFetch: AuthedFetch,
+  masterPasswordHash: string,
+  stepUpCode?: string
+): Promise<void> {
+  const resp = await authedFetch('/api/devices/authorized', {
+    method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ masterPasswordHash, ...stepUpProofFromInput(stepUpCode) }),
+  });
   if (!resp.ok) throw new Error(t('txt_revoke_all_device_trust_failed'));
+}
+
+// Bulk untrust: one master-password + step-up proof covers the whole
+// batch. Step-up codes are single-use, so trust-only devices in a batch
+// removal must go through this single call instead of one revoke call
+// per device replaying the same code.
+export async function untrustAuthorizedDevices(
+  authedFetch: AuthedFetch,
+  deviceIdentifiers: string[],
+  masterPasswordHash: string,
+  stepUpCode?: string
+): Promise<void> {
+  const resp = await authedFetch('/api/devices/untrust', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ devices: deviceIdentifiers, masterPasswordHash, ...stepUpProofFromInput(stepUpCode) }),
+  });
+  if (!resp.ok) throw new Error(t('txt_revoke_device_trust_failed'));
 }
 
 export async function deleteAuthorizedDevice(
@@ -1233,38 +1262,61 @@ export async function deleteAuthorizedDevice(
 export async function deleteAuthorizedDevices(
   authedFetch: AuthedFetch,
   devices: Array<Pick<AuthorizedDevice, 'identifier' | 'hasStoredDevice'>>,
-  masterPasswordHash: string
+  masterPasswordHash: string,
+  stepUpCode?: string
 ): Promise<void> {
   const uniqueDevices = Array.from(
     new Map(devices.map((device) => [String(device.identifier || '').trim(), device])).values()
   ).filter((device) => String(device.identifier || '').trim());
-  await Promise.all(uniqueDevices.map((device) => (
-    device.hasStoredDevice === false
-      ? revokeAuthorizedDeviceTrust(authedFetch, device.identifier)
-      : deleteAuthorizedDevice(authedFetch, device.identifier, masterPasswordHash)
-  )));
+  // Trust-only placeholders have no device row to delete; revoking their
+  // trust needs step-up proof, and one proof covers one call — batch
+  // them into a single untrust request, first, so a bad proof fails
+  // before any stored device is removed.
+  const trustOnly = uniqueDevices.filter((device) => device.hasStoredDevice === false);
+  if (trustOnly.length) {
+    await untrustAuthorizedDevices(
+      authedFetch,
+      trustOnly.map((device) => device.identifier),
+      masterPasswordHash,
+      stepUpCode
+    );
+  }
+  await Promise.all(uniqueDevices
+    .filter((device) => device.hasStoredDevice !== false)
+    .map((device) => deleteAuthorizedDevice(authedFetch, device.identifier, masterPasswordHash)));
 }
 
 export async function updateAuthorizedDeviceName(
   authedFetch: AuthedFetch,
   deviceIdentifier: string,
-  name: string
+  name: string,
+  masterPasswordHash?: string,
+  stepUpCode?: string
 ): Promise<void> {
   const normalized = String(name || '').trim();
   if (!normalized) throw new Error(t('txt_device_note_required'));
+  // Renaming another device takes master-password + step-up proof (the
+  // acting device may rename itself session-only); the server decides.
   const resp = await authedFetch(`/api/devices/${encodeURIComponent(deviceIdentifier)}/name`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: normalized }),
+    body: JSON.stringify({
+      name: normalized,
+      ...(masterPasswordHash ? { masterPasswordHash, ...stepUpProofFromInput(stepUpCode) } : {}),
+    }),
   });
   if (!resp.ok) throw new Error(t('txt_update_device_note_failed'));
 }
 
-export async function deleteAllAuthorizedDevices(authedFetch: AuthedFetch, masterPasswordHash: string): Promise<void> {
+export async function deleteAllAuthorizedDevices(
+  authedFetch: AuthedFetch,
+  masterPasswordHash: string,
+  stepUpCode?: string
+): Promise<void> {
   const resp = await authedFetch('/api/devices', {
     method: 'DELETE',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ masterPasswordHash }),
+    body: JSON.stringify({ masterPasswordHash, ...stepUpProofFromInput(stepUpCode) }),
   });
   if (!resp.ok) throw new Error(t('txt_remove_all_devices_failed'));
 }

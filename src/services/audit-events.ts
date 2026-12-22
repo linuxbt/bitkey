@@ -17,6 +17,18 @@ export interface AuditEventInput {
 
 const SENSITIVE_KEY_RE = /(token|secret|password|key|hash|code|private)/i;
 const MAX_METADATA_BYTES = 2048;
+// Audit rows are attacker-influencable (device identifiers, user agents,
+// paths): cap every stored string so one event cannot bloat the log or
+// smuggle a multi-KB targetId past the metadata byte cap.
+const MAX_TARGET_ID_LENGTH = 128;
+const MAX_TARGET_TYPE_LENGTH = 64;
+const MAX_METADATA_VALUE_LENGTH = 256;
+
+function truncateAuditString(value: string | null | undefined, maxLength: number): string | null {
+  if (value == null) return null;
+  const text = String(value);
+  return text.length > maxLength ? text.slice(0, maxLength) : text;
+}
 const AUDIT_CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const AUDIT_CLEANUP_PROBABILITY = 0.02;
 const AUDIT_LOG_SETTINGS_KEY = 'audit.logs.settings.v1';
@@ -86,6 +98,8 @@ const ALLOWED_METADATA_KEYS = new Set([
   'uploadVerificationAttempts',
   'error',
   'expiresInHours',
+  // SHA-256 of the invite code (never the code itself).
+  'inviteId',
   'checksumMismatchAccepted',
 ]);
 
@@ -135,7 +149,9 @@ function sanitizeMetadata(metadata: Record<string, unknown>): Record<string, unk
       continue;
     }
     if (typeof value === 'object') continue;
-    clean[key] = value;
+    clean[key] = typeof value === 'string' && value.length > MAX_METADATA_VALUE_LENGTH
+      ? value.slice(0, MAX_METADATA_VALUE_LENGTH)
+      : value;
   }
   return clean;
 }
@@ -185,12 +201,12 @@ async function insertAuditEvent(storage: StorageService, event: AuditEventInput)
 
   await storage.createAuditLog({
     id: generateUUID(),
-    actorUserId: event.actorUserId ?? null,
+    actorUserId: truncateAuditString(event.actorUserId, MAX_TARGET_ID_LENGTH),
     action: event.action,
     category: event.category,
     level: event.level || 'info',
-    targetType: event.targetType ?? null,
-    targetId: event.targetId ?? null,
+    targetType: truncateAuditString(event.targetType, MAX_TARGET_TYPE_LENGTH),
+    targetId: truncateAuditString(event.targetId, MAX_TARGET_ID_LENGTH),
     metadata: metadataJson,
     createdAt: new Date().toISOString(),
   });

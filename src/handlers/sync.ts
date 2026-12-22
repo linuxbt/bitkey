@@ -37,14 +37,29 @@ function buildSyncCacheRequest(
   return new Request(cacheUrl.toString(), { method: 'GET' });
 }
 
+// The Cache API is an optimization only: a match/put failure (or a
+// runtime without caches) must degrade to an uncached sync, never fail
+// a sync that otherwise succeeded.
 async function readSyncCache(cacheRequest: Request): Promise<Response | null> {
-  const hit = await caches.default.match(cacheRequest);
-  if (!hit) return null;
-  return new Response(hit.body, hit);
+  try {
+    const hit = await caches.default.match(cacheRequest);
+    if (!hit) return null;
+    return new Response(hit.body, hit);
+  } catch {
+    return null;
+  }
 }
 
-async function writeSyncCache(cacheRequest: Request, response: Response): Promise<void> {
-  await caches.default.put(cacheRequest, response.clone());
+async function writeSyncCache(cacheRequest: Request, body: string, headers: HeadersInit): Promise<void> {
+  // Oversized bodies are served normally but not stored: an unbounded
+  // put of a multi-megabyte vault response can fail or evict the whole
+  // cache, and the size cap keeps the stored entry predictable.
+  if (new TextEncoder().encode(body).byteLength > LIMITS.cache.syncResponseMaxBodyBytes) return;
+  try {
+    await caches.default.put(cacheRequest, new Response(body, { status: 200, headers }));
+  } catch {
+    // Degrade to uncached; the caller still returns the fresh response.
+  }
 }
 
 // GET /api/sync
@@ -157,13 +172,11 @@ export async function handleSync(request: Request, env: Env, userId: string): Pr
     object: 'sync',
   };
 
-  const response = new Response(JSON.stringify(syncResponse), {
-    status: 200,
-    headers: {
-      'Content-Type': 'application/json',
-      'Cache-Control': `private, max-age=${Math.max(1, Math.floor(LIMITS.cache.syncResponseTtlMs / 1000))}`,
-    },
-  });
-  await writeSyncCache(cacheRequest, response);
-  return response;
+  const body = JSON.stringify(syncResponse);
+  const headers = {
+    'Content-Type': 'application/json',
+    'Cache-Control': `private, max-age=${Math.max(1, Math.floor(LIMITS.cache.syncResponseTtlMs / 1000))}`,
+  };
+  await writeSyncCache(cacheRequest, body, headers);
+  return new Response(body, { status: 200, headers });
 }

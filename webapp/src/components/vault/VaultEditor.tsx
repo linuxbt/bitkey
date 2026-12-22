@@ -5,6 +5,8 @@ import jsQR from 'jsqr';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useDialogLifecycle } from '@/components/ConfirmDialog';
 import SecretInput from '@/components/SecretInput';
+import SensitiveProofFields from '@/components/SensitiveProofFields';
+import type { SensitiveProofInput } from '@/lib/api/shared';
 import { normalizeTotpInput } from '@/lib/crypto';
 import type { Cipher, Folder, VaultDraft, VaultDraftField } from '@/lib/types';
 import { t } from '@/lib/i18n';
@@ -31,6 +33,8 @@ interface VaultEditorProps {
   editExistingAttachments: Array<any>;
   removedAttachmentIds: Record<string, boolean>;
   removedAttachmentCount: number;
+  sensitiveProof: SensitiveProofInput;
+  onSensitiveProofChange: (next: SensitiveProofInput) => void;
   attachmentQueue: File[];
   attachmentInputRef: RefObject<HTMLInputElement>;
   localError: string;
@@ -134,6 +138,14 @@ function WebsiteRow(props: WebsiteRowProps) {
 }
 
 export default function VaultEditor(props: VaultEditorProps) {
+  // Turning reprompt off on an item that has it on is protection
+  // removal: the server requires master-password + step-up proof.
+  const repromptRemoved = !props.isCreating
+    && Number(props.selectedCipher?.reprompt || 0) === 1
+    && !props.draft.reprompt;
+  // First save of an expanded sealed legacy item rewrites its key.
+  const keyReplaced = !props.isCreating && !!props.selectedCipher?.expandedKeyReplaced;
+  const updateNeedsProof = repromptRemoved || keyReplaced;
   const createTypeOptions = getCreateTypeOptions();
   const normalizedDraftCardBrand = normalizeCardBrand(props.draft.cardBrand);
   const cardBrandOptions = normalizedDraftCardBrand && !CARD_BRAND_OPTIONS.includes(normalizedDraftCardBrand as any)
@@ -705,6 +717,13 @@ export default function VaultEditor(props: VaultEditorProps) {
           </div>
         )}
         {!!props.removedAttachmentCount && <div className="detail-sub">{t('txt_marked_for_removal_count', { count: props.removedAttachmentCount })}</div>}
+        {!!props.removedAttachmentCount && !updateNeedsProof && (
+          <SensitiveProofFields
+            value={props.sensitiveProof}
+            onChange={props.onSensitiveProofChange}
+            disabled={props.busy}
+          />
+        )}
         <input
           ref={props.attachmentInputRef}
           type="file"
@@ -751,6 +770,13 @@ export default function VaultEditor(props: VaultEditorProps) {
           <input type="checkbox" checked={props.draft.reprompt} onInput={(e) => props.onUpdateDraft({ reprompt: (e.currentTarget as HTMLInputElement).checked })} />
           {t('txt_master_password_reprompt')}
         </label>
+        {updateNeedsProof && (
+          <SensitiveProofFields
+            value={props.sensitiveProof}
+            onChange={props.onSensitiveProofChange}
+            disabled={props.busy}
+          />
+        )}
         <div className="section-head">
           <h4>{t('txt_custom_fields')}</h4>
           <button type="button" className="btn btn-secondary small" onClick={props.onOpenFieldModal}>

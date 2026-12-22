@@ -20,6 +20,25 @@ export function captureRotatedRecoveryCode(resp: Response): void {
 }
 export type SessionSetter = (next: SessionState | null) => void;
 
+/** Fresh proof for destructive / protection-removing operations
+ * (permanent delete, attachment delete, attachment fileName/key
+ * rewrite, folder deletion, reprompt removal, Send password/auth
+ * change):
+ * the master password hash plus a step-up code when 2FA is enrolled.
+ * The server refuses these operations without it, including from
+ * official Bitwarden clients. */
+export interface SensitiveOperationProof {
+  masterPasswordHash: string;
+  currentTotpToken?: string;
+  recoveryCode?: string;
+}
+
+/** UI-collected proof input; the action layer derives the hash. */
+export interface SensitiveProofInput {
+  masterPassword: string;
+  stepUpCode: string;
+}
+
 export const BULK_API_CHUNK_SIZE = 200;
 
 export function chunkArray<T>(items: T[], size: number): T[][] {

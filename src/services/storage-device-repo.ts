@@ -1,5 +1,6 @@
 import type { Device, TrustedDeviceTokenSummary } from '../types';
 import { generateUUID } from '../utils/uuid';
+import { LIMITS } from '../config/limits';
 
 function mapDeviceRow(row: any): Device {
   return {
@@ -20,6 +21,25 @@ function mapDeviceRow(row: any): Device {
   };
 }
 
+// Snapshot of the device row the caller based its authorization decision
+// on (register handler: trust-material / rename gates read the row first,
+// then upsert). When supplied, the upsert is a CAS against that snapshot:
+// a concurrent untrust (keys cleared), delete (row gone), delete+recreate
+// (created_at moved) or rename/re-type makes the statement a no-op
+// (returns false) instead of letting a stale echo resurrect cleared trust
+// material or the whole deleted row. `exists: false` means the caller
+// saw no row: the insert then only lands while the row is still absent,
+// so a concurrent registration is never overwritten sight-unseen.
+export interface DeviceUpsertExpectation {
+  exists: boolean;
+  name?: string;
+  type?: number;
+  createdAt?: string;
+  encryptedUserKey?: string | null;
+  encryptedPublicKey?: string | null;
+  encryptedPrivateKey?: string | null;
+}
+
 export async function upsertDevice(
   db: D1Database,
   getDeviceById: (userId: string, deviceIdentifier: string) => Promise<Device | null>,
@@ -32,24 +52,80 @@ export async function upsertDevice(
     encryptedUserKey?: string | null;
     encryptedPublicKey?: string | null;
     encryptedPrivateKey?: string | null;
+    // Rides the keys object so the StorageService wrapper forwards it
+    // unchanged; callers that pass no expectation (identity login, which
+    // never writes trust material) keep the plain upsert.
+    expected?: DeviceUpsertExpectation | null;
   }
-): Promise<void> {
+): Promise<boolean> {
   const now = new Date().toISOString();
   const existingDevice = await getDeviceById(userId, deviceIdentifier);
   const effectiveSessionStamp = String(sessionStamp || '').trim() || existingDevice?.sessionStamp || '';
   const effectiveName = String(name || '').trim() || String(existingDevice?.name || '').trim();
   const effectivePushUuid = String(existingDevice?.pushUuid || '').trim() || generateUUID();
-  await db
+  const expected = keys?.expected ?? null;
+  // The per-user cap is enforced inside the INSERT itself: a new row is
+  // only minted while the user is below the cap, while re-registering an
+  // existing identifier always updates. Checking the count in a separate
+  // query first would let concurrent registrations race past the cap.
+  const casPredicate = 'name = ? AND type = ? AND created_at = ? ' +
+    'AND encrypted_user_key IS ? AND encrypted_public_key IS ? AND encrypted_private_key IS ?';
+  const casBinds = expected?.exists
+    ? [
+        expected.name ?? '',
+        expected.type ?? 0,
+        expected.createdAt ?? '',
+        expected.encryptedUserKey ?? null,
+        expected.encryptedPublicKey ?? null,
+        expected.encryptedPrivateKey ?? null,
+      ]
+    : [];
+  let selectWhere: string;
+  let selectBinds: unknown[];
+  let conflictClause: string;
+  let conflictBinds: unknown[];
+  if (!expected) {
+    selectWhere = 'WHERE EXISTS (SELECT 1 FROM devices WHERE user_id = ? AND device_identifier = ?) ' +
+      'OR (SELECT COUNT(*) FROM devices WHERE user_id = ?) < ? ';
+    selectBinds = [userId, deviceIdentifier, userId, LIMITS.device.maxDevicesPerUser];
+    conflictClause = 'ON CONFLICT(user_id, device_identifier) DO UPDATE SET name=excluded.name, type=excluded.type, ' +
+      'session_stamp=CASE WHEN devices.session_stamp IS NULL OR devices.session_stamp = ? THEN excluded.session_stamp ELSE devices.session_stamp END, ' +
+      'encrypted_user_key=COALESCE(excluded.encrypted_user_key, encrypted_user_key), ' +
+      'encrypted_public_key=COALESCE(excluded.encrypted_public_key, encrypted_public_key), ' +
+      'encrypted_private_key=COALESCE(excluded.encrypted_private_key, encrypted_private_key), ' +
+      'push_uuid=COALESCE(push_uuid, excluded.push_uuid), ' +
+      'last_seen_at=excluded.last_seen_at, ' +
+      'updated_at=excluded.updated_at';
+    conflictBinds = [''];
+  } else if (!expected.exists) {
+    selectWhere = 'WHERE NOT EXISTS (SELECT 1 FROM devices WHERE user_id = ? AND device_identifier = ?) ' +
+      'AND (SELECT COUNT(*) FROM devices WHERE user_id = ?) < ? ';
+    selectBinds = [userId, deviceIdentifier, userId, LIMITS.device.maxDevicesPerUser];
+    conflictClause = 'ON CONFLICT(user_id, device_identifier) DO NOTHING';
+    conflictBinds = [];
+  } else {
+    selectWhere = 'WHERE EXISTS (SELECT 1 FROM devices WHERE user_id = ? AND device_identifier = ? AND ' +
+      casPredicate + ') ';
+    selectBinds = [userId, deviceIdentifier, ...casBinds];
+    conflictClause = 'ON CONFLICT(user_id, device_identifier) DO UPDATE SET name=excluded.name, type=excluded.type, ' +
+      'session_stamp=CASE WHEN devices.session_stamp IS NULL OR devices.session_stamp = ? THEN excluded.session_stamp ELSE devices.session_stamp END, ' +
+      'encrypted_user_key=COALESCE(excluded.encrypted_user_key, encrypted_user_key), ' +
+      'encrypted_public_key=COALESCE(excluded.encrypted_public_key, encrypted_public_key), ' +
+      'encrypted_private_key=COALESCE(excluded.encrypted_private_key, encrypted_private_key), ' +
+      'push_uuid=COALESCE(push_uuid, excluded.push_uuid), ' +
+      'last_seen_at=excluded.last_seen_at, ' +
+      'updated_at=excluded.updated_at ' +
+      'WHERE devices.name = ? AND devices.type = ? AND devices.created_at = ? ' +
+      'AND devices.encrypted_user_key IS ? AND devices.encrypted_public_key IS ? ' +
+      'AND devices.encrypted_private_key IS ?';
+    conflictBinds = ['', ...casBinds];
+  }
+  const result = await db
     .prepare(
-      'INSERT INTO devices(user_id, device_identifier, name, type, session_stamp, encrypted_user_key, encrypted_public_key, encrypted_private_key, push_uuid, banned, banned_at, device_note, last_seen_at, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?) ' +
-        'ON CONFLICT(user_id, device_identifier) DO UPDATE SET name=excluded.name, type=excluded.type, ' +
-        'session_stamp=CASE WHEN devices.session_stamp IS NULL OR devices.session_stamp = ? THEN excluded.session_stamp ELSE devices.session_stamp END, ' +
-        'encrypted_user_key=COALESCE(excluded.encrypted_user_key, encrypted_user_key), ' +
-        'encrypted_public_key=COALESCE(excluded.encrypted_public_key, encrypted_public_key), ' +
-        'encrypted_private_key=COALESCE(excluded.encrypted_private_key, encrypted_private_key), ' +
-        'push_uuid=COALESCE(push_uuid, excluded.push_uuid), ' +
-        'last_seen_at=excluded.last_seen_at, ' +
-        'updated_at=excluded.updated_at'
+      'INSERT INTO devices(user_id, device_identifier, name, type, session_stamp, encrypted_user_key, encrypted_public_key, encrypted_private_key, push_uuid, banned, banned_at, device_note, last_seen_at, created_at, updated_at) ' +
+        'SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ? ' +
+        selectWhere +
+        conflictClause
     )
     .bind(
       userId,
@@ -65,9 +141,11 @@ export async function upsertDevice(
       now,
       now,
       now,
-      ''
+      ...selectBinds,
+      ...conflictBinds
     )
     .run();
+  return Number(result.meta.changes ?? 0) > 0;
 }
 
 export async function updateDeviceName(
@@ -162,28 +240,41 @@ export async function clearDeviceKeys(
   );
   if (!uniqueIds.length) return 0;
 
-  const placeholders = uniqueIds.map(() => '?').join(',');
-  const result = await db
-    .prepare(
-      `UPDATE devices
-       SET encrypted_user_key = NULL,
-           encrypted_public_key = NULL,
-           encrypted_private_key = NULL,
-           updated_at = ?
-       WHERE user_id = ? AND device_identifier IN (${placeholders})`
-    )
-    .bind(new Date().toISOString(), userId, ...uniqueIds)
-    .run();
-  return Number(result.meta.changes ?? 0);
+  // D1 caps bound variables per statement (100); chunk well below it.
+  let removed = 0;
+  for (let i = 0; i < uniqueIds.length; i += 90) {
+    const chunk = uniqueIds.slice(i, i + 90);
+    const placeholders = chunk.map(() => '?').join(',');
+    const result = await db
+      .prepare(
+        `UPDATE devices
+         SET encrypted_user_key = NULL,
+             encrypted_public_key = NULL,
+             encrypted_private_key = NULL,
+             updated_at = ?
+         WHERE user_id = ? AND device_identifier IN (${placeholders})`
+      )
+      .bind(new Date().toISOString(), userId, ...chunk)
+      .run();
+    removed += Number(result.meta.changes ?? 0);
+  }
+  return removed;
 }
 
-export async function getDevicesByUserId(db: D1Database, userId: string): Promise<Device[]> {
+export async function getDevicesByUserId(
+  db: D1Database,
+  userId: string,
+  limit: number = LIMITS.pagination.maxPageSize,
+  offset: number = 0
+): Promise<Device[]> {
+  const boundedLimit = Math.max(1, Math.min(Math.floor(limit) || 1, LIMITS.pagination.maxPageSize + 1));
+  const boundedOffset = Math.max(0, Math.floor(offset) || 0);
   const res = await db
     .prepare(
       'SELECT user_id, device_identifier, name, type, session_stamp, encrypted_user_key, encrypted_public_key, encrypted_private_key, push_uuid, push_token, banned, banned_at, device_note, last_seen_at, created_at, updated_at ' +
-        'FROM devices WHERE user_id = ? ORDER BY COALESCE(last_seen_at, created_at) DESC, updated_at DESC'
+        'FROM devices WHERE user_id = ? ORDER BY COALESCE(last_seen_at, created_at) DESC, updated_at DESC LIMIT ? OFFSET ?'
     )
-    .bind(userId)
+    .bind(userId, boundedLimit, boundedOffset)
     .all<any>();
   return (res.results || []).map(mapDeviceRow);
 }
@@ -269,16 +360,20 @@ export async function deleteDevicesByUserId(db: D1Database, userId: string): Pro
   return Number(result.meta.changes ?? 0);
 }
 
-export async function getTrustedDeviceTokenSummariesByUserId(db: D1Database, userId: string): Promise<TrustedDeviceTokenSummary[]> {
+export async function getTrustedDeviceTokenSummariesByUserId(
+  db: D1Database,
+  userId: string,
+  limit: number = LIMITS.pagination.maxPageSize
+): Promise<TrustedDeviceTokenSummary[]> {
   const now = Date.now();
   await db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE expires_at <= ?').bind(now).run();
 
   const res = await db
     .prepare(
       "SELECT device_identifier, MAX(expires_at) AS expires_at, COUNT(*) AS token_count, MAX(token GLOB 'client:sha256:*') AS can_extend " +
-        'FROM trusted_two_factor_device_tokens WHERE user_id = ? GROUP BY device_identifier ORDER BY expires_at DESC'
+        'FROM trusted_two_factor_device_tokens WHERE user_id = ? GROUP BY device_identifier ORDER BY expires_at DESC LIMIT ?'
     )
-    .bind(userId)
+    .bind(userId, Math.max(1, Math.min(Math.floor(limit) || 1, LIMITS.pagination.maxPageSize + 1)))
     .all<any>();
 
   return (res.results || []).map((row) => ({
@@ -328,15 +423,27 @@ export async function saveTrustedTwoFactorDeviceToken(
   userId: string,
   deviceIdentifier: string,
   expiresAtMs: number
-): Promise<void> {
+): Promise<boolean> {
   await db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE expires_at < ?').bind(Date.now()).run();
-  await db
+  // Remember tokens create trust-only placeholder devices in the list, so
+  // distinct trusted identifiers are capped at the same per-user device
+  // limit; refreshing an already-trusted identifier always works. The
+  // check lives inside the INSERT so concurrent logins cannot race it.
+  const result = await db
     .prepare(
-      'INSERT INTO trusted_two_factor_device_tokens(token, user_id, device_identifier, expires_at) VALUES(?, ?, ?, ?) ' +
+      'INSERT INTO trusted_two_factor_device_tokens(token, user_id, device_identifier, expires_at) ' +
+        'SELECT ?, ?, ?, ? ' +
+        'WHERE EXISTS (SELECT 1 FROM trusted_two_factor_device_tokens WHERE token = ?) ' +
+        'OR EXISTS (SELECT 1 FROM trusted_two_factor_device_tokens WHERE user_id = ? AND device_identifier = ?) ' +
+        'OR (SELECT COUNT(DISTINCT device_identifier) FROM trusted_two_factor_device_tokens WHERE user_id = ?) < ? ' +
         'ON CONFLICT(token) DO UPDATE SET user_id=excluded.user_id, device_identifier=excluded.device_identifier, expires_at=excluded.expires_at'
     )
-    .bind(tokenKey, userId, deviceIdentifier, expiresAtMs)
+    .bind(
+      tokenKey, userId, deviceIdentifier, expiresAtMs,
+      tokenKey, userId, deviceIdentifier, userId, LIMITS.device.maxDevicesPerUser
+    )
     .run();
+  return Number(result.meta.changes ?? 0) > 0;
 }
 
 export async function getTrustedTwoFactorDeviceTokenUserId(
