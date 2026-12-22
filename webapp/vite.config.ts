@@ -184,7 +184,13 @@ self.addEventListener('install', (event) => {
       .then(async (cache) => {
         await Promise.all(CRITICAL_SHELL_URLS.map((url) => precacheUrl(cache, url)));
         const nonCriticalUrls = PRECACHE_URLS.filter((url) => !CRITICAL_SHELL_URLS.includes(url));
-        await Promise.allSettled(nonCriticalUrls.map((url) => precacheUrl(cache, url)));
+        // Sequential, not a parallel burst: on first visit the install
+        // runs while the user is logging in, and ~40 simultaneous
+        // downloads starved the login requests and Argon2id of
+        // bandwidth/CPU (first login felt stuck for many seconds).
+        for (const url of nonCriticalUrls) {
+          try { await precacheUrl(cache, url); } catch { /* best effort */ }
+        }
       })
       .then(() => self.skipWaiting())
   );
@@ -450,6 +456,11 @@ function pwaServiceWorkerPlugin(isDemo: boolean): Plugin {
         if (output.type !== 'chunk' && output.type !== 'asset') continue;
         if (fileName === 'sw.js' || fileName === 'robots.txt') continue;
         if (fileName.endsWith('.map')) continue;
+        // Locale chunks are ~40% of the precache bytes and only one
+        // language is ever used; the used one is runtime-cached when
+        // loaded through the service worker. Precaching all of them
+        // on first visit competed with the first login.
+        if (/^assets\/i18n-[^/]+\.js$/.test(fileName)) continue;
         buildUrls.add(`/${fileName}`);
       }
 

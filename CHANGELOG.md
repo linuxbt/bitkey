@@ -7,6 +7,17 @@ All notable changes to Bitkey are recorded here. Version history before
 
 ### Fixed
 
+- First sign-in is faster and no longer triggers a clipboard
+  permission prompt: the Web Vault derives the fixed account KDF
+  locally instead of waiting on a prelogin round trip, Argon2id yields
+  less often (same parameters/output), independent sign-in database
+  steps run concurrently, the profile fetch overlaps vault unlock,
+  and first PWA install precaches sequentially without every locale
+  (the used locale is runtime-cached; opening offline right after the
+  very first visit may show English until opened online once). The
+  timed clipboard clear of a copied secret only reads the clipboard
+  when read permission is already granted — it never prompts — and
+  otherwise defers to the unconditional lock/logout/page-close clear.
 - First-administrator setup no longer deadlocks when a reused D1 database
   still carries the stale `registered` flag but has zero accounts: setup
   opens again, gated by `ADMIN_SETUP_KEY` as before. The create-account

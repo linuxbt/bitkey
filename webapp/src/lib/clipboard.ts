@@ -100,11 +100,34 @@ function settlePending(): void {
  * and we stop tracking it. Returns false when the clipboard could not be
  * read, in which case the clear stays pending and is retried.
  */
+// readText() with permission still at "prompt" makes the browser show
+// a clipboard-permission dialog — and the timed clear/retry tends to
+// fire exactly when the user next pastes or focuses the login form,
+// so the dialog appears to be caused by pasting. Never request the
+// permission: only read when it is already granted. Querying the
+// Permissions API does not prompt. When it is not granted the clear
+// stays pending (retried on focus/visibility) and lock/logout/
+// page-hide still overwrite unconditionally via clearCopiedClipboardNow.
+async function clipboardReadGranted(): Promise<boolean> {
+  try {
+    const permissions = (navigator as Navigator & {
+      permissions?: { query?: (descriptor: { name: string }) => Promise<{ state: string }> };
+    }).permissions;
+    if (!permissions?.query) return false;
+    const status = await permissions.query({ name: 'clipboard-read' });
+    return status.state === 'granted';
+  } catch {
+    // Browsers without a clipboard-read permission descriptor
+    // (Firefox/Safari) throw here; treat as not granted.
+    return false;
+  }
+}
+
 async function attemptPendingClear(): Promise<boolean> {
   const text = pendingSecret;
   if (!text) return true;
-  if (!clipboardAvailable()) {
-    armRetry();
+  if (!clipboardAvailable() || !(await clipboardReadGranted())) {
+    if (pendingSecret === text) armRetry();
     return false;
   }
   try {

@@ -492,6 +492,13 @@ export async function completeLogin(
   if (!profile.key) {
     throw new Error('Missing profile key');
   }
+  // Start the profile fetch (with its anchor-pin check) now so its
+  // round trip overlaps vault-key unlock/enrollment below instead of
+  // starting only after them; finalizeLogin still awaits it before
+  // entering the app. The catch branch only prevents an unhandled
+  // rejection if unlock throws first.
+  const profilePromise = getProfile(tempFetch);
+  profilePromise.catch(() => undefined);
   const keys = await unlockVaultKey(profile.key, masterKey);
   if (freshMasterPasswordHash) {
     try {
@@ -513,7 +520,7 @@ export async function completeLogin(
   return {
     session: { ...baseSession, ...keys },
     profile,
-    profilePromise: getProfile(tempFetch),
+    profilePromise,
     freshMasterPasswordHash: freshMasterPasswordHash || null,
     freshUserVerificationToken: readTokenUserVerificationToken(token),
   };
@@ -544,6 +551,8 @@ async function completeLoginWithVaultKeys(
     () => {}
   );
   const profile = buildTransientProfile(token, normalizedEmail, fallbackProfile);
+  const profilePromise = getProfile(tempFetch);
+  profilePromise.catch(() => undefined);
   await saveOfflineUnlockRecord({
     email: normalizedEmail,
     profile,
@@ -556,7 +565,7 @@ async function completeLoginWithVaultKeys(
   return {
     session: { ...baseSession, ...keys },
     profile,
-    profilePromise: getProfile(tempFetch),
+    profilePromise,
     freshMasterPasswordHash: freshMasterPasswordHash || null,
     freshUserVerificationToken: readTokenUserVerificationToken(token),
   };

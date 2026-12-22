@@ -208,22 +208,14 @@ export async function deriveLoginHashLocally(
   return { ...kdf, hash: bytesToBase64(hash), masterKey };
 }
 
-export async function getPreloginKdfConfig(email: string, fallbackIterations: number): Promise<PreloginKdfConfig> {
-  const normalized = String(email || '').trim().toLowerCase();
-  if (!normalized) throw new Error('Email is required');
-  const pre = await fetch('/identity/accounts/prelogin', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email: normalized }),
-  });
-  if (!pre.ok) throw new Error('prelogin failed');
-  const data = (await parseJson<{ kdf?: number; kdfIterations?: number; kdfMemory?: number | null; kdfParallelism?: number | null }>(pre)) || {};
-  const kdf = {
-    kdfType: data.kdf ?? ACCOUNT_KDF.kdfType,
-    kdfIterations: data.kdfIterations ?? fallbackIterations,
-    kdfMemory: data.kdfMemory ?? ACCOUNT_KDF.kdfMemory,
-    kdfParallelism: data.kdfParallelism ?? ACCOUNT_KDF.kdfParallelism,
-  };
+export async function getPreloginKdfConfig(email: string, _fallbackIterations: number): Promise<PreloginKdfConfig> {
+  if (!String(email || '').trim()) throw new Error('Email is required');
+  // The account KDF is fixed (validateKdfConfig rejects every other
+  // parameter set) and the prelogin endpoint returns exactly
+  // ACCOUNT_KDF without looking the account up, so the round trip
+  // only delayed the start of Argon2id on every login/unlock/step-up.
+  // Derive locally; the server endpoint stays for official clients.
+  const kdf = { ...ACCOUNT_KDF };
   assertValidKdfConfig(kdf);
   return kdf;
 }

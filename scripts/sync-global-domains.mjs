@@ -437,6 +437,9 @@ async function main() {
   await mkdir(OUTPUT_DIR, { recursive: true });
   // codeql[js/http-to-file-access]
   await writeFile(OUT_FILE, `${rulesJson}\n`, 'utf8');
+  // Each suppression comment covers only the single line below it;
+  // the meta write needs its own (alert #91 was this line).
+  // codeql[js/http-to-file-access]
   await writeFile(META_FILE, `${formatMetaJson(meta)}\n`, 'utf8');
 
   console.log(`Wrote ${rules.length} global domain rules (${domainsCount} domains) from bitwarden/server@${ref} (${resolvedSha}).`);

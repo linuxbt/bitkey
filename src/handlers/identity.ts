@@ -515,6 +515,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
 
     const user = await storage.getUser(email);
     let valid = false;
+    let effectiveWebAuthnCredentials: Awaited<ReturnType<typeof storage.getAccountPasskeyCredentialsByUserId>> = [];
     const normalizedAuthRequestId = String(authRequestId || '').trim();
     if (normalizedAuthRequestId) {
       // Auth-request (login approval) key exchange was RSA-based and
@@ -523,7 +524,14 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       await auth.performDummyPasswordWork(passwordHash);
       valid = false;
     } else {
-      const passwordValid = await auth.verifyPassword(passwordHash, user?.masterPasswordHash ?? null, user?.email ?? email);
+      // The 2FA passkey lookup overlaps the PBKDF2 verification
+      // instead of adding a serial D1 round trip after it; it runs
+      // under the KDF's timing shadow either way.
+      const [passwordValid, credentials] = await Promise.all([
+        auth.verifyPassword(passwordHash, user?.masterPasswordHash ?? null, user?.email ?? email),
+        user ? storage.getAccountPasskeyCredentialsByUserId(user.id, 'twoFactor') : Promise.resolve([]),
+      ]);
+      effectiveWebAuthnCredentials = credentials;
       valid = !!user && user.status === 'active' && passwordValid;
     }
     if (!valid || !user || validateKdfConfig(user)) {
@@ -555,7 +563,6 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     let passedByRememberToken = false;
     const effectiveTotpSecret = resolveTotpSecret(user.totpSecret);
     const effectiveYubiKeyPublicIds = userYubiKeyPublicIds(user);
-    const effectiveWebAuthnCredentials = await storage.getAccountPasskeyCredentialsByUserId(user.id, 'twoFactor');
     if (effectiveTotpSecret || effectiveYubiKeyPublicIds.length > 0 || effectiveWebAuthnCredentials.length > 0) {
       const normalizedTwoFactorProvider = String(twoFactorProvider ?? '').trim();
       const usingRememberProvider = normalizedTwoFactorProvider === String(TWO_FACTOR_PROVIDER_REMEMBER);
@@ -745,12 +752,15 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       await persistIdentityDevicePushToken(env, storage, user.id, deviceSession, deviceInfo.deviceType, body);
     }
 
-    // Successful login - clear failed attempts
-    await rateLimit.clearLoginAttempts(loginIdentifier, loginCheck.reservationKey);
-    await rateLimit.refundAccountLoginAttempt(accountIdentifier);
-
-    const accessToken = await auth.generateAccessToken(user, deviceSession);
-    const refreshToken = await auth.generateRefreshToken(user, deviceSession, resolveRefreshClientType(request, body));
+    // Successful login - clear failed attempts and mint tokens.
+    // Independent rows/writes, so they run concurrently instead of
+    // four serial D1 round trips.
+    const [, , accessToken, refreshToken] = await Promise.all([
+      rateLimit.clearLoginAttempts(loginIdentifier, loginCheck.reservationKey),
+      rateLimit.refundAccountLoginAttempt(accountIdentifier),
+      auth.generateAccessToken(user, deviceSession),
+      auth.generateRefreshToken(user, deviceSession, resolveRefreshClientType(request, body)),
+    ]);
     const accountKeys = buildAccountKeys(user);
     const userDecryptionOptions = buildUserDecryptionOptions(user);
     await safeWriteAuditEvent(env, {
