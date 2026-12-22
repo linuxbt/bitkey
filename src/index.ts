@@ -138,7 +138,7 @@ export async function runScheduledWorkChain(deps: {
       try {
         await purge();
       } catch (error) {
-        console.error(`Scheduled ${name} failed:`, error);
+        console.error('Scheduled %s failed:', name, error);
       }
     }));
   } finally {
@@ -258,7 +258,7 @@ export default {
     // a no-op; the first tick after setup drains any backlog.
     const dummySecretName = knownDummyServerSecretName(env);
     if (dummySecretName) {
-      console.error(`Skipping scheduled work: ${dummySecretName} is a known public dummy/placeholder value`);
+      console.error('Skipping scheduled work: %s is a known public dummy/placeholder value', dummySecretName);
       return;
     }
     if ((env.JWT_SECRET || '').trim().length < LIMITS.auth.jwtSecretMinLength) {

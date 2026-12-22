@@ -246,7 +246,7 @@ test('21: comment markers inside string literals do not eat code', () => {
   const stripped = stripCSharpComments(
     'var u = "https://example.com"; var v = @"C:\\x//y"; // real comment\nvar w = 1;'
   );
-  assert.ok(stripped.includes('https://example.com'));
+  assert.ok(stripped.startsWith('var u = "https://example.com";'));
   assert.match(stripped, /var w = 1;/);
   assert.doesNotMatch(stripped, /real comment/);
 });

@@ -878,12 +878,6 @@ async function signerRowAuthenticated(env: Env, row: BackupSignerRow): Promise<b
   return false;
 }
 
-/** MAC + anti-rollback state: the row must be the current generation. */
-async function signerRowCurrent(env: Env, row: BackupSignerRow): Promise<boolean> {
-  return await signerRowAuthenticated(env, row)
-    && await trustAnchorStateMatches(
-      env, TRUST_ANCHOR_STATE_SIGNER, Number(row.epoch) || 0, row.key_id);
-}
 
 const UNAUTHENTICATED_SIGNER_ERROR =
   'Backup signer key row is not authenticated (invalid MAC): the stored signer ' +

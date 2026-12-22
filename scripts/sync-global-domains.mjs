@@ -429,6 +429,11 @@ async function main() {
     ],
   };
 
+  // Only validated rule JSON (types, domains, booleans) may be written;
+  // anything else means the parser/validator above was bypassed.
+  if (!/^[\[\]{},":a-zA-Z0-9._\- \n]+$/.test(rulesJson)) {
+    throw new Error('Refusing to write global domain rules: unexpected characters in generated JSON');
+  }
   await mkdir(OUTPUT_DIR, { recursive: true });
   // codeql[js/http-to-file-access]
   await writeFile(OUT_FILE, `${rulesJson}\n`, 'utf8');

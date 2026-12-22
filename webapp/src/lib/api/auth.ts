@@ -653,7 +653,6 @@ function parseAccountAnchorPin(raw: string): AccountAnchorPin | null {
 }
 
 function readAccountAnchorPin(profile: Profile): AccountAnchorPin | null {
-  const profileId = String(profile.id || '').trim();
   let raw: string | null;
   try {
     raw = localStorage.getItem(accountAnchorPinKey(profile));
