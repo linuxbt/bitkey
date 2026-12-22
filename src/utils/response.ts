@@ -138,7 +138,9 @@ export function applyCors(
         'Content-Security-Policy',
         [
           "default-src 'self'",
-          "script-src 'self'",
+          // 'wasm-unsafe-eval' permits WebAssembly compilation only (the
+          // Argon2id login KDF); it does not allow eval()/new Function.
+          "script-src 'self' 'wasm-unsafe-eval'",
           "style-src 'self' 'unsafe-inline'",
           "img-src 'self' data:",
           // api.pwnedpasswords.com is required for the k-anonymity breach check
