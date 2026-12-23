@@ -12,6 +12,7 @@ import {
 import {
   getPublicKey,
   computeHybridKeyId,
+  probeMlkemPublicKey,
   validatePublicKey,
   validatePrivateKey,
 } from './mlkem.js';
@@ -167,6 +168,9 @@ export async function encryptBackup(options: BackupEncryptOptions): Promise<Uint
   if (options.chunks.length > BACKUP_V4.maxChunkCount) throw new Error('Too many backup chunks');
   const chunkSize = BACKUP_V4.defaultChunkSize;
   for (const chunk of options.chunks) {
+    // deep1320: empty chunks are never produced by the splitter and
+    // would make the manifest chunk hashes ambiguous.
+    if (!chunk || chunk.length === 0) throw new Error('Backup chunk must not be empty');
     if (chunk.length > chunkSize) throw new Error('Backup chunk exceeds the maximum chunk size');
   }
 
@@ -477,6 +481,9 @@ export async function importPublicKey(json: string): Promise<ImportPublicKeyResu
     throw new Error('Invalid classical public key length');
   }
   await probeEcdhPublicKey(ecdhPublicKey);
+  // deep1320: probe the ML-KEM leg too (encapsulation rejects a
+  // malformed public key at registration, not at first backup).
+  probeMlkemPublicKey(publicKey);
   const keyId = await computeHybridKeyId(publicKey, ecdhPublicKey);
   if (keyId !== record.keyId) throw new Error('Public key fingerprint mismatch');
   return {

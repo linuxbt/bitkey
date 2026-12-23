@@ -428,6 +428,10 @@ export async function handleCreateSend(request: Request, env: Env, userId: strin
   if (expirationDate && expirationDate.getTime() > deletionDate.getTime()) {
     return errorResponse('expirationDate must not be after deletionDate', 400);
   }
+  // deep1320: a Send cannot be created already expired.
+  if (expirationDate && expirationDate.getTime() <= Date.now()) {
+    return errorResponse('expirationDate must be in the future', 400);
+  }
 
   const disabledRaw = getAliasedProp(body, ['disabled', 'Disabled']);
   const hideEmailRaw = getAliasedProp(body, ['hideEmail', 'HideEmail']);
@@ -575,6 +579,10 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
   }
   if (expirationDate && expirationDate.getTime() > deletionDate.getTime()) {
     return errorResponse('expirationDate must not be after deletionDate', 400);
+  }
+  // deep1320: a Send cannot be created already expired.
+  if (expirationDate && expirationDate.getTime() <= Date.now()) {
+    return errorResponse('expirationDate must be in the future', 400);
   }
 
   const disabledRaw = getAliasedProp(body, ['disabled', 'Disabled']);
@@ -852,6 +860,13 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
     } else {
       const expiration = parseDate(expirationRaw.value);
       if (!expiration) return errorResponse('Invalid expirationDate', 400);
+      // deep1320: moving expiration into the past kills the Send
+      // without deletion proof; echoing the stored past value is
+      // allowed so legacy rows stay editable.
+      if (expiration.getTime() <= Date.now()
+        && expiration.getTime() !== originalExpirationMs) {
+        return errorResponse('expirationDate must be in the future', 400);
+      }
       // Strictly later than stored widens; equal/earlier, or setting a
       // first expiration where none was stored, tightens or matches.
       if (Number.isFinite(originalExpirationMs)
@@ -916,7 +931,10 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
 
   const maxAccessRaw = getAliasedProp(body, ['maxAccessCount', 'MaxAccessCount']);
   if (maxAccessRaw.present) {
-    const parsedMax = parseMaxAccessCount(maxAccessRaw.value);
+    // Echoing a legacy stored value (e.g. 0) stays allowed.
+    const parsedMax = maxAccessRaw.value === originalMaxAccessCount
+      ? { ok: true as const, value: originalMaxAccessCount }
+      : parseMaxAccessCount(maxAccessRaw.value);
     if (!parsedMax.ok) return parsedMax.response;
     // Raising a finite cap, or clearing it to unlimited (null/''),
     // widens access; lowering/equal, or any cap where unlimited was

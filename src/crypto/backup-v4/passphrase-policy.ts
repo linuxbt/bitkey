@@ -8,6 +8,10 @@
  * not enforced here.)
  */
 export const RECOVERY_PASSPHRASE_MIN_LENGTH = 16;
+// deep1320: creation cap; verification accepts up to the higher
+// bound below so a legacy overlong passphrase keeps working.
+export const RECOVERY_PASSPHRASE_MAX_LENGTH = 1024;
+export const RECOVERY_PASSPHRASE_VERIFY_MAX_LENGTH = 4096;
 
 /** Returns an error message, or null when the passphrase satisfies the policy. */
 export function validateRecoveryPassphrase(passphrase: string): string | null {
@@ -25,6 +29,9 @@ export function validateRecoveryPassphrase(passphrase: string): string | null {
     return 'Recovery passphrase must not start or end with whitespace';
   }
   const trimmed = passphrase.trim();
+  if (trimmed.length > RECOVERY_PASSPHRASE_MAX_LENGTH) {
+    return `Recovery passphrase must be at most ${RECOVERY_PASSPHRASE_MAX_LENGTH} characters`;
+  }
   if (trimmed.length < RECOVERY_PASSPHRASE_MIN_LENGTH) {
     return `Recovery passphrase must be at least ${RECOVERY_PASSPHRASE_MIN_LENGTH} characters`;
   }

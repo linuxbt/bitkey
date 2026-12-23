@@ -46,7 +46,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_ENABLE_SUMMARY: "true"
-          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "true"
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
           # 如果仓库属于 GitHub Organization，需要在 Settings -> Secrets 里加 GITLEAKS_LICENSE
           # GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
 
@@ -83,7 +83,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
         with:
-          node-version: "22.23.4"
+          node-version-file: ".node-version"
 
       - name: Run npm audit
         shell: bash
@@ -103,7 +103,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
         with:
-          node-version: "22.23.4"
+          node-version-file: ".node-version"
           cache: npm
       # Supply-chain gate BEFORE install: every lockfile tarball must
       # resolve to registry.npmjs.org with sha512 integrity, the global
@@ -156,7 +156,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
         with:
-          node-version: "22.23.4"
+          node-version-file: ".node-version"
           cache: npm
       # Supply-chain gate BEFORE install (deep600 #12): offline lockfile
       # identity plus registry-bound metadata, fail-closed, so no job
@@ -206,7 +206,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
         with:
-          node-version: "22.23.4"
+          node-version-file: ".node-version"
           cache: npm
       # Supply-chain gate BEFORE install (deep600 #12): offline lockfile
       # identity plus registry-bound metadata, fail-closed, so no job

@@ -14,6 +14,10 @@ let kdfWorker: Worker | null = null;
 let kdfWorkerBroken = false;
 let nextJobId = 1;
 const pending = new Map<number, { resolve: (v: Uint8Array) => void; reject: (e: Error) => void }>();
+// deep1320: a hung worker must not hang login forever; generous
+// bound (slow devices take tens of seconds), then fall back to the
+// main-thread paths in deriveMasterKey.
+const KDF_WORKER_TIMEOUT_MS = 180_000;
 
 function getKdfWorker(): Worker | null {
   if (kdfWorkerBroken || typeof Worker === 'undefined') return null;
@@ -48,7 +52,17 @@ function deriveInWorker(password: string, salt: Uint8Array, kdf: KdfConfig): Pro
   if (!worker) return Promise.reject(new Error('KDF worker unavailable'));
   const id = nextJobId++;
   return new Promise<Uint8Array>((resolve, reject) => {
-    pending.set(id, { resolve, reject });
+    const timer = setTimeout(() => {
+      if (!pending.delete(id)) return;
+      try { worker.terminate(); } catch { /* already gone */ }
+      if (kdfWorker === worker) kdfWorker = null;
+      kdfWorkerBroken = true;
+      reject(new Error('KDF worker timed out'));
+    }, KDF_WORKER_TIMEOUT_MS);
+    pending.set(id, {
+      resolve: (value) => { clearTimeout(timer); resolve(value); },
+      reject: (error) => { clearTimeout(timer); reject(error); },
+    });
     worker.postMessage({
       id,
       password,

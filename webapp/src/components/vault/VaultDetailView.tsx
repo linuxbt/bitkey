@@ -33,7 +33,7 @@ interface VaultDetailViewProps {
   showPassword: boolean;
   totpLive: TotpCodeResult | null;
   passkeyCreatedAt: string | null;
-  hiddenFieldVisibleMap: Record<number, boolean>;
+  hiddenFieldVisibleMap: Record<string, boolean>;
   folderName: (id: string | null | undefined) => string;
   downloadingAttachmentKey: string;
   attachmentDownloadPercent: number | null;
@@ -447,7 +447,7 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
                   const fieldType = parseFieldType(field.type);
                   const fieldName = field.decName || t('txt_field');
                   const rawValue = field.decValue || '';
-                  const isHiddenVisible = !!props.hiddenFieldVisibleMap[index];
+                  const isHiddenVisible = !!props.hiddenFieldVisibleMap[`${props.selectedCipher.id}:${index}`];
                   if (fieldType === 2) {
                     const checked = toBooleanFieldValue(rawValue);
                     return (

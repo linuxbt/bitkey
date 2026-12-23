@@ -32,7 +32,8 @@ interface SelectedRecoveryFile {
 }
 
 /** Recovery files are a few KiB of JSON; anything larger is not one. */
-const MAX_RECOVERY_FILE_BYTES = 1024 * 1024;
+// deep1320: unified with the CLI / private-key-file bound (64 KiB).
+const MAX_RECOVERY_FILE_BYTES = 64 * 1024;
 
 async function readSelectedRecoveryFile(file: File): Promise<SelectedRecoveryFile> {
   if (file.size > MAX_RECOVERY_FILE_BYTES) {
@@ -277,15 +278,26 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
     }
   }
 
-  function resetEverything() {
+  // deep1320: every secret-bearing state is cleared on close and on
+  // start-over, not just the registration fields.
+  function clearSecrets() {
+    setPassphrase('');
+    setPassphraseConfirm('');
     setMaterial(null);
     setMasterPassword('');
     setRegisterPassphrase('');
     setStepUpCode('');
-    setError('');
-    setDownloaded(false);
     setReadBackFile(null);
     setReadBackVerifiedKeyId('');
+    setImportFile(null);
+    setImportPassphrase('');
+    setImportVerified(null);
+  }
+
+  function resetEverything() {
+    clearSecrets();
+    setError('');
+    setDownloaded(false);
   }
 
   const stepUpField = props.stepUpRequired ? (
@@ -293,7 +305,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
       <span className="field-label">{`${t('txt_verification_code')} / ${t('txt_recovery_code')}`}</span>
       <input
         type="password"
-        autoComplete="one-time-code"
+        autoComplete="off"
         value={stepUpCode}
         onInput={(event) => setStepUpCode((event.currentTarget as HTMLInputElement).value)}
       />
@@ -305,7 +317,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
       <span className="field-label">{t('txt_master_password')}</span>
       <input
         type="password"
-        autoComplete="current-password"
+        autoComplete="off"
         value={masterPassword}
         disabled={disabled}
         onInput={(event) => setMasterPassword((event.currentTarget as HTMLInputElement).value)}
@@ -320,7 +332,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
           <h3>{t('txt_backup_recovery_key_title')}</h3>
           <p className="backup-recovery-intro">{t('txt_backup_recovery_key_intro')}</p>
         </div>
-        <button type="button" className="btn btn-secondary small" onClick={() => setOpen((current) => !current)}>
+        <button type="button" className="btn btn-secondary small" onClick={() => { if (open) clearSecrets(); setOpen((current) => !current); }}>
           <KeyRound size={14} className="btn-icon" />
           {open ? t('txt_backup_recovery_key_close') : t('txt_backup_recovery_key_open')}
         </button>
@@ -359,7 +371,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                 <span className="field-label">{t('txt_backup_recovery_key_passphrase')}</span>
                 <input
                   type="password"
-                  autoComplete="new-password"
+                  autoComplete="off"
                   value={passphrase}
                   disabled={generating}
                   onInput={(event) => setPassphrase((event.currentTarget as HTMLInputElement).value)}
@@ -372,7 +384,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                 <span className="field-label">{t('txt_backup_recovery_key_passphrase_confirm')}</span>
                 <input
                   type="password"
-                  autoComplete="new-password"
+                  autoComplete="off"
                   value={passphraseConfirm}
                   disabled={generating}
                   onInput={(event) => setPassphraseConfirm((event.currentTarget as HTMLInputElement).value)}
@@ -407,7 +419,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                 <span className="field-label">{t('txt_backup_recovery_key_passphrase')}</span>
                 <input
                   type="password"
-                  autoComplete="current-password"
+                  autoComplete="off"
                   value={importPassphrase}
                   disabled={verifyingImport || registering}
                   onInput={(event) => {
@@ -482,7 +494,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                   <span className="field-label">{t('txt_backup_recovery_key_passphrase_reenter')}</span>
                   <input
                     type="password"
-                    autoComplete="current-password"
+                    autoComplete="off"
                     value={registerPassphrase}
                     disabled={verifyingReadBack || registering}
                     onInput={(event) => {

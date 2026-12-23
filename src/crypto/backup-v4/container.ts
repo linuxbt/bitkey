@@ -234,6 +234,10 @@ export function validateHeader(header: V4Header): void {
  * leaves the process, so JSON is used for its strict, dependency-free parser.
  */
 export function encodeManifest(manifest: V4Manifest): Uint8Array {
+  // deep1320: backupId is exactly the suite length, both directions.
+  if (!manifest.backupId || manifest.backupId.length !== BACKUP_V4.backupIdBytes) {
+    throw new Error('Invalid manifest backupId length');
+  }
   const serializable = {
     formatVersion: manifest.formatVersion,
     suiteId: manifest.suiteId,
@@ -264,7 +268,9 @@ export function decodeManifest(bytes: Uint8Array): V4Manifest {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid manifest');
   const obj = parsed as Record<string, unknown>;
   const backupId = typeof obj.backupId === 'string' ? hexToBytes(obj.backupId) : null;
-  if (!backupId) throw new Error('Invalid manifest backupId');
+  if (!backupId || backupId.length !== BACKUP_V4.backupIdBytes) {
+    throw new Error('Invalid manifest backupId');
+  }
   const chunks = obj.chunks as Record<string, unknown> | undefined;
   if (!chunks || typeof chunks !== 'object' || !Array.isArray(chunks.hashes) ||
       !Number.isSafeInteger(chunks.count) || !Number.isSafeInteger(chunks.size) ||

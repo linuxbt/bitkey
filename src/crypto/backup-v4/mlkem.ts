@@ -60,6 +60,13 @@ export async function getPublicKey(kem: BackupKemId, privateKey: Uint8Array): Pr
 
 
 
+/** deep1320: encapsulation probe; throws on a malformed public key. */
+export function probeMlkemPublicKey(publicKey: Uint8Array): void {
+  const { cipherText, sharedSecret } = kemFor('ML-KEM-1024').encapsulate(publicKey);
+  cipherText.fill(0);
+  sharedSecret.fill(0);
+}
+
 /** Validate a public key for the given suite. */
 export function validatePublicKey(kem: BackupKemId, publicKey: Uint8Array): boolean {
   return publicKey instanceof Uint8Array && publicKey.length === BACKUP_KEM_PARAMS[kem].publicKeyBytes;

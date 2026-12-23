@@ -47,6 +47,10 @@ export class AuthService {
   }
 
   async verifyPassword(inputHash: string, storedHash: string | null, email: string, userId?: string): Promise<boolean> {
+    // deep1320: credential length cap at the single choke point, so
+    // every master-password check rejects oversized input before any
+    // hashing/KDF work. Real client hashes are ~44 chars.
+    if (typeof inputHash !== 'string' || inputHash.length > 1024) return false;
     // Authenticated master-password checks are a guessing oracle for a
     // stolen session, so they draw on a cross-IP per-account budget
     // (30 retained failures/hour, progressive delay) instead of a

@@ -567,7 +567,9 @@ export function parseMaxAccessCount(value: unknown): { ok: true; value: number |
   if (value === undefined || value === null || value === '') {
     return { ok: true, value: null };
   }
-  if (parsed === null || parsed < 0) {
+  // deep1320: 0 would make the Send permanently inaccessible and an
+  // unbounded count is meaningless; require 1..1_000_000.
+  if (parsed === null || parsed < 1 || parsed > 1_000_000) {
     return { ok: false, response: errorResponse('Invalid maxAccessCount', 400) };
   }
   return { ok: true, value: parsed };

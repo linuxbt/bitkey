@@ -958,6 +958,19 @@ export class RateLimitService {
     ];
   }
 
+  // deep1320: refund only the IP reservation, keeping the account
+  // reservation counted (invalid remember-token probing must stay
+  // charged to the cross-IP account budget).
+  loginIpRefundStatements(
+    loginIdentifier: string,
+    reservationKey: string | undefined
+  ): D1PreparedStatement[] {
+    return [
+      this.releaseLoginAttemptSlotStatement(loginRowKey(loginIdentifier)),
+      ...this.legacyReservationRefundStatement(reservationKey),
+    ];
+  }
+
   // Refund one reservation after a successful verification. Only the
   // caller's own slot is released; retained failures from other
   // attempts stay counted until the window decays. Must be passed the

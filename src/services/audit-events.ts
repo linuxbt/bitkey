@@ -102,6 +102,23 @@ const ALLOWED_METADATA_KEYS = new Set([
   'inviteId',
   'checksumMismatchAccepted',
   'selfDelete',
+  // deep1320: backup operation metadata actually emitted by the
+  // backup handlers (counts/flags only, no secrets).
+  'uploadVerificationMethod',
+  'prunedAttachmentBlobCount',
+  'pruneFailedFileCount',
+  'pruneFailedAttachmentBlobCount',
+  'sizeWarnings',
+  'disabledScheduleCount',
+  'reactivated',
+  'operation',
+  'source',
+  'success',
+  'enabled',
+  'formatVersion',
+  'pinPreviousSigner',
+  'externalAttachmentCount',
+  'legacyExternalAttachmentsWithoutHash',
 ]);
 
 const AUDIT_RETENTION_DAY_OPTIONS = [7, 30, 90, 180, 365] as const;
@@ -182,7 +199,9 @@ export function auditRequestMetadata(request: Request): Record<string, unknown> 
   const url = new URL(request.url);
   return {
     method: request.method,
-    path: url.pathname,
+    // deep1320: the invite code/id in the path is a bearer secret;
+    // never land it in the audit log.
+    path: url.pathname.replace(/^(\/api\/admin\/invites)\/[^/]+/, '$1/[redacted]'),
     // Only CF-Connecting-IP is trustworthy; X-Forwarded-For is
     // client-spoofable and must not land in the audit log as fact.
     ip: request.headers.get('CF-Connecting-IP') || null,

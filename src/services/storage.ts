@@ -592,6 +592,7 @@ export class StorageService {
   }
 
   async listAdminUserSummaries() {
+    await ensureAccountPasskeySchema(this.db);
     return listStoredAdminUserSummaries(this.db);
   }
 
@@ -638,16 +639,16 @@ export class StorageService {
     await applyStoredTwoFactorRecovery(this.db, user, previousSecurityStamp, this.accountEncryptionKey);
   }
 
-  async createInvite(invite: Invite): Promise<void> {
-    await createStoredInvite(this.db, invite);
+  async createInvite(invite: Invite): Promise<boolean> {
+    return createStoredInvite(this.db, invite);
   }
 
   async getInvite(code: string): Promise<Invite | null> {
     return findStoredInvite(this.db, code);
   }
 
-  async listInvites(includeInactive: boolean = false): Promise<Invite[]> {
-    return listStoredInvites(this.db, includeInactive);
+  async listInvites(includeInactive: boolean = false, limit?: number, offset: number = 0): Promise<Invite[]> {
+    return listStoredInvites(this.db, includeInactive, limit, offset);
   }
 
   async markInviteUsed(code: string, userId: string): Promise<boolean> {

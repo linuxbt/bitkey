@@ -115,9 +115,12 @@ export function applyCors(
     const isConnector = new URL(request.url).pathname === '/webauthn-connector.html'
       || new URL(request.url).pathname === '/webauthn-fallback-connector.html'
       || new URL(request.url).pathname === '/webauthn-mobile-connector.html';
+    // deep1320: deny the remaining powerful features the vault
+    // never uses (camera/publickey carve-outs above unchanged).
+    const deniedFeatures = 'microphone=(), geolocation=(), payment=(), usb=(), serial=(), hid=(), bluetooth=(), midi=(), display-capture=(), autoplay=(), accelerometer=(), gyroscope=(), magnetometer=(), idle-detection=(), screen-wake-lock=(), xr-spatial-tracking=(), clipboard-read=()';
     headers.set('Permissions-Policy', isConnector
-      ? 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), publickey-credentials-get=*, publickey-credentials-create=*'
-      : 'camera=(self), microphone=(), geolocation=(), payment=(), usb=(), publickey-credentials-get=(self), publickey-credentials-create=(self)');
+      ? `camera=(), ${deniedFeatures}, publickey-credentials-get=*, publickey-credentials-create=*`
+      : `camera=(self), ${deniedFeatures}, publickey-credentials-get=(self), publickey-credentials-create=(self)`);
   }
   // A password manager must only ever be reached over TLS. Only advertise HSTS on
   // HTTPS responses (local `wrangler dev` over http stays usable) and do not
@@ -163,6 +166,9 @@ export function applyCors(
           // without opening every host on the internet.
           "connect-src 'self' https://api.pwnedpasswords.com",
           "worker-src 'self'",
+          "font-src 'self'",
+          "manifest-src 'self'",
+          "frame-src 'none'",
           "object-src 'none'",
           "base-uri 'none'",
           "form-action 'none'",

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -94,8 +94,10 @@ test('wrangler: unknown section fails, shipped templates pass the allowlist', ()
     problems.some((p: string) => p.includes('unknown wrangler section [observability]')),
     problems.join('\n')
   );
+  // deep1320: [[routes]] is a known section now, but a route
+  // without custom_domain = true is rejected.
   assert.ok(
-    problems.some((p: string) => p.includes('unknown wrangler section [routes]')),
+    problems.some((p: string) => p.includes('must set custom_domain = true')),
     problems.join('\n')
   );
   const clean = compareWranglerConfigs(template, read('wrangler.toml'), 'wrangler.toml');
@@ -186,10 +188,10 @@ test('textarea: every webapp textarea disables spellcheck', () => {
   let textareas = 0;
   let spellcheckOff = 0;
   const walk = (dir: string) => {
-    for (const name of readdirSync(dir)) {
-      const full = path.join(dir, name);
-      if (statSync(full).isDirectory()) walk(full);
-      else if (name.endsWith('.tsx')) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith('.tsx')) {
         const src = readFileSync(full, 'utf8');
         for (const match of src.matchAll(/<textarea\b/g)) {
           textareas += 1;

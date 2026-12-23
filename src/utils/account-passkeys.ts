@@ -151,6 +151,10 @@ export async function verifyAccountPasskeyToken(
     const payload = decodeJson<AccountPasskeyTokenPayload>(parts[1]);
     if (!payload || payload.typ !== ACCOUNT_PASSKEY_TOKEN_TYPE || payload.scope !== scope) return null;
     if (!payload.challenge || !payload.rpId || !Number.isFinite(payload.exp)) return null;
+    // deep1320: iat must exist, not be in the future, and the
+    // lifetime must not exceed the scope TTL (+ skew).
+    if (!Number.isFinite(payload.iat) || payload.iat > Date.now() + 30_000) return null;
+    if (payload.exp - payload.iat > accountPasskeyTokenTtlMs(scope) + 30_000) return null;
     if (payload.exp < Date.now()) return null;
     return payload;
   } catch {

@@ -372,6 +372,13 @@ export async function deleteAccountPasskeyCredential(
 // options endpoint mints a row per call; without a cap it is an
 // unbounded D1 write amplifier. Callers surface false as 429.
 export const MAX_LIVE_PASSKEY_CHALLENGES = 1024;
+// deep1320: per-scope sub-caps inside the global cap, so the
+// unauthenticated Authentication scope cannot fill the whole table
+// and starve authenticated registration/step-up scopes (and vice
+// versa). A per-user sub-cap bounds one account's live rows.
+export const MAX_LIVE_PASSKEY_CHALLENGES_UNAUTHENTICATED = 256;
+export const MAX_LIVE_PASSKEY_CHALLENGES_PER_SCOPE = 512;
+export const MAX_LIVE_PASSKEY_CHALLENGES_PER_USER = 64;
 
 export async function saveAccountPasskeyChallenge(
   db: D1Database,
@@ -389,11 +396,16 @@ export async function saveAccountPasskeyChallenge(
   // other-user/scope) row (deep1080), and changes === 0 — cap
   // reached or collision — now reports false instead of claiming
   // a challenge was stored when none was.
+  const scopeCap = challenge.scope === 'Authentication'
+    ? MAX_LIVE_PASSKEY_CHALLENGES_UNAUTHENTICATED
+    : MAX_LIVE_PASSKEY_CHALLENGES_PER_SCOPE;
   const result = await db
     .prepare(
       'INSERT INTO webauthn_challenges(challenge_hash, scope, user_id, expires_at, used_at, created_at, factor_state) ' +
         'SELECT ?, ?, ?, ?, ?, ?, ? ' +
         'WHERE (SELECT COUNT(*) FROM webauthn_challenges WHERE expires_at >= ? AND used_at IS NULL) < ? ' +
+        'AND (SELECT COUNT(*) FROM webauthn_challenges WHERE expires_at >= ? AND used_at IS NULL AND scope = ?) < ? ' +
+        'AND (? IS NULL OR (SELECT COUNT(*) FROM webauthn_challenges WHERE expires_at >= ? AND used_at IS NULL AND user_id = ?) < ?) ' +
         'ON CONFLICT(challenge_hash) DO NOTHING'
     )
     .bind(
@@ -405,7 +417,14 @@ export async function saveAccountPasskeyChallenge(
       challenge.createdAt,
       challenge.factorState ?? null,
       now,
-      MAX_LIVE_PASSKEY_CHALLENGES
+      MAX_LIVE_PASSKEY_CHALLENGES,
+      now,
+      challenge.scope,
+      scopeCap,
+      challenge.userId,
+      now,
+      challenge.userId,
+      MAX_LIVE_PASSKEY_CHALLENGES_PER_USER
     )
     .run();
   return Number(result.meta.changes || 0) > 0;

@@ -68,13 +68,20 @@ function buildAuditWhere(options: AuditLogListOptions): { where: string; params:
   };
 }
 
-export async function createInvite(db: D1Database, invite: Invite): Promise<void> {
-  await db
+export const MAX_ACTIVE_INVITES = 100;
+
+export async function createInvite(db: D1Database, invite: Invite): Promise<boolean> {
+  // deep1320: atomic active-invite cap inside the INSERT.
+  const now = new Date().toISOString();
+  const result = await db
     .prepare(
-      'INSERT INTO invites(code, created_by, used_by, expires_at, status, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?)'
+      'INSERT INTO invites(code, created_by, used_by, expires_at, status, created_at, updated_at) ' +
+      'SELECT ?, ?, ?, ?, ?, ?, ? ' +
+      "WHERE (SELECT COUNT(*) FROM invites WHERE status = 'active' AND expires_at > ?) < ?"
     )
-    .bind(invite.code, invite.createdBy, invite.usedBy, invite.expiresAt, invite.status, invite.createdAt, invite.updatedAt)
+    .bind(invite.code, invite.createdBy, invite.usedBy, invite.expiresAt, invite.status, invite.createdAt, invite.updatedAt, now, MAX_ACTIVE_INVITES)
     .run();
+  return Number(result.meta.changes ?? 0) > 0;
 }
 
 export async function getInvite(db: D1Database, code: string): Promise<Invite | null> {
@@ -94,17 +101,23 @@ export async function getInvite(db: D1Database, code: string): Promise<Invite | 
   };
 }
 
-export async function listInvites(db: D1Database, includeInactive: boolean = false): Promise<Invite[]> {
+export async function listInvites(
+  db: D1Database,
+  includeInactive: boolean = false,
+  limit?: number,
+  offset: number = 0
+): Promise<Invite[]> {
   const now = new Date().toISOString();
   const predicate = includeInactive
     ? '1 = 1'
     : "(status = 'active' AND expires_at > ?)";
+  const page = limit === undefined ? '' : ' LIMIT ? OFFSET ?';
   const query =
     'SELECT code, created_by, used_by, expires_at, status, created_at, updated_at FROM invites ' +
-    `WHERE ${predicate} ORDER BY created_at DESC, code DESC`;
-  const res = includeInactive
-    ? await db.prepare(query).all<any>()
-    : await db.prepare(query).bind(now).all<any>();
+    `WHERE ${predicate} ORDER BY created_at DESC, code DESC${page}`;
+  const binds: unknown[] = includeInactive ? [] : [now];
+  if (limit !== undefined) binds.push(limit, offset);
+  const res = await db.prepare(query).bind(...binds).all<any>();
 
   return (res.results || []).map((row) => ({
     code: row.code,

@@ -830,6 +830,15 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
       setSelectedDestinationId(selectedDestination.id);
       await loadRemoteBrowser(masterPassword, selectedDestination.id, currentRemoteBrowserPath, { force: true });
       props.onNotify('success', t('txt_backup_remote_run_success_verified', { name: result.result.fileName }));
+      // deep1320: prune/size warnings are surfaced, not hidden
+      // behind the success toast.
+      const pruneWarnings = [
+        result.result.pruneError || '',
+        ...(result.result.sizeWarnings || []),
+      ].filter(Boolean);
+      if (pruneWarnings.length) {
+        props.onNotify('warning', t('txt_backup_remote_run_prune_warning', { detail: pruneWarnings.join(' | ') }));
+      }
       return true;
     } catch (error) {
       showActionError(error, t('txt_backup_remote_run_failed'));

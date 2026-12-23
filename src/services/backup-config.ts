@@ -94,8 +94,14 @@ export function assertSafeBackupRootPath(value: string, label: string): void {
   }
 }
 
+// deep1320: input length caps (real values are far below these).
+function assertBackupFieldLength(value: string, label: string, max: number): void {
+  if (value.length > max) throw new Error(`${label} must be ${max} characters or fewer`);
+}
+
 function normalizePath(value: unknown, label: string): string {
   const normalized = asTrimmedString(value).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  assertBackupFieldLength(normalized, label, 1024);
   assertSafeBackupRootPath(normalized, label);
   return normalized;
 }
@@ -152,6 +158,7 @@ function assertBackupEndpointHostAllowed(hostname: string, label: string): void 
 }
 
 export function normalizeBackupEndpointUrl(value: string, label: string, allowedHosts?: string): string {
+  assertBackupFieldLength(String(value || ''), label, 2048);
   let parsed: URL;
   try {
     parsed = new URL(value);
@@ -204,6 +211,7 @@ export function allowedBackupOrigin(record: BackupDestinationRecord, allowedHost
 }
 
 function assertValidTimeZone(timezone: string): string {
+  assertBackupFieldLength(timezone, 'Backup timezone', 64);
   try {
     new Intl.DateTimeFormat('en-US', { timeZone: timezone }).format(new Date());
     return timezone;
@@ -260,6 +268,9 @@ function normalizeS3Destination(value: unknown, allowIncomplete = false): S3Back
   if (!/^[a-z0-9][a-z0-9-]{0,31}$/i.test(region)) {
     throw new Error('S3 region is invalid');
   }
+  assertBackupFieldLength(bucket, 'S3 bucket', 255);
+  assertBackupFieldLength(accessKeyId, 'S3 access key', 512);
+  assertBackupFieldLength(secretAccessKey, 'S3 secret key', 4096);
   const rootPath = normalizePath(source.rootPath, 'S3 root path');
 
   if (!allowIncomplete || endpoint) {
@@ -292,6 +303,8 @@ function normalizeWebDavDestination(value: unknown, allowIncomplete = false, rej
   const baseUrl = asTrimmedString(source.baseUrl);
   const username = asTrimmedString(source.username);
   const password = String(source.password ?? '');
+  assertBackupFieldLength(username, 'WebDAV username', 512);
+  assertBackupFieldLength(password, 'WebDAV password', 4096);
   const remotePath = normalizePath(source.remotePath, 'WebDAV remote path');
 
   if (!allowIncomplete || baseUrl) {
@@ -374,10 +387,11 @@ function normalizeRuntime(value: unknown): BackupRuntimeState {
     lastAttemptLocalDate: asTrimmedString(source.lastAttemptLocalDate) || null,
     lastSuccessAt: asIso(source.lastSuccessAt),
     lastErrorAt: asIso(source.lastErrorAt),
-    lastErrorMessage: asTrimmedString(source.lastErrorMessage) || null,
-    lastUploadedFileName: asTrimmedString(source.lastUploadedFileName) || null,
+    // Runtime strings are truncated, never rejected (legacy rows).
+    lastErrorMessage: asTrimmedString(source.lastErrorMessage).slice(0, 1024) || null,
+    lastUploadedFileName: asTrimmedString(source.lastUploadedFileName).slice(0, 512) || null,
     lastUploadedSizeBytes: asMaybeNumber(source.lastUploadedSizeBytes),
-    lastUploadedDestination: asTrimmedString(source.lastUploadedDestination) || null,
+    lastUploadedDestination: asTrimmedString(source.lastUploadedDestination).slice(0, 1024) || null,
   };
 }
 
@@ -404,10 +418,12 @@ function normalizeDestinationRecord(
   }
 
   const id = asTrimmedString(input.id) || createBackupRandomId();
+  assertBackupFieldLength(id, 'Backup destination id', 128);
   const type = getDestinationType(input.type);
   const previous = previousById.get(id);
   const runtime = previous?.runtime ? normalizeRuntime(previous.runtime) : normalizeRuntime(input.runtime);
   const name = asTrimmedString(input.name) || previous?.name || defaultDestinationName(type, index + 1);
+  assertBackupFieldLength(name, 'Backup destination name', 200);
   const scheduleSource = isPlainObject(input.schedule) ? input.schedule : {};
   const previousSchedule = previous?.schedule || defaultScheduleConfig(fallbackTimezone);
   const retentionSource = Object.prototype.hasOwnProperty.call(scheduleSource, 'retentionCount')

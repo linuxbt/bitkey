@@ -1303,7 +1303,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           : undefined;
         const serverSkipped = new Set(importResult.skippedIndexes);
         const importedCiphers = payload.ciphers.filter((_, index) => !serverSkipped.has(index));
-        return summarizeImportResult(importedCiphers, mode === 'original' ? nextPayload.folders.length : 0, attachmentSummary, (payload.skippedCount || 0) + importResult.skippedCount, payload.droppedAttachmentCount || 0, payload.droppedPasskeyCount || 0, payload.droppedHistoryCount || 0, importResult.skippedItems, payload.unsupportedSectionCount || 0, payload.unsupportedSections || [], payload.additionalGroupingCount || 0);
+        return summarizeImportResult(importedCiphers, mode === 'original' ? nextPayload.folders.length : 0, attachmentSummary, payload.skippedCount || 0, payload.droppedAttachmentCount || 0, payload.droppedPasskeyCount || 0, payload.droppedHistoryCount || 0, importResult.skippedItems, payload.unsupportedSectionCount || 0, payload.unsupportedSections || [], payload.additionalGroupingCount || 0);
       },
 
       async importEncryptedRaw(
@@ -1337,7 +1337,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           nextPayload.ciphers.filter((_, index) => !serverSkipped.has(index)),
           mode === 'original' ? nextPayload.folders.length : 0,
           attachmentSummary,
-          (payload.skippedCount || 0) + importResult.skippedCount,
+          payload.skippedCount || 0,
           payload.droppedAttachmentCount || 0,
           payload.droppedPasskeyCount || 0,
           payload.droppedHistoryCount || 0,
@@ -1487,11 +1487,11 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
               const fileNameRaw = String(info.fileName || attachment?.fileName || '').trim();
               let fileName = fileNameRaw || `attachment-${attachmentId}`;
               if (fileNameRaw && looksLikeCipherString(fileNameRaw)) {
-                try {
-                  fileName = (await decryptStr(fileNameRaw, itemEnc, itemMac)) || fileName;
-                } catch {
-                  // fallback to raw encrypted name
-                }
+                // deep1320: an undecryptable attachment name aborts
+                // the ZIP export instead of shipping the raw
+                // EncString as a filename in a misleading archive.
+                fileName = await decryptStr(fileNameRaw, itemEnc, itemMac).catch(() => '');
+                if (!fileName.trim()) throw new Error(t('txt_export_attachment_name_decrypt_failed'));
               }
 
               out.push({ cipherId, attachmentId, fileName, bytes: plainBytes });

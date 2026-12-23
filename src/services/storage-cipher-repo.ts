@@ -536,22 +536,28 @@ export async function bulkMoveCiphers(
   const uniqueIds = sanitizeIds(ids);
   const chunkSize = sqlChunkSize(4);
 
+  let changed = 0;
   for (let i = 0; i < uniqueIds.length; i += chunkSize) {
     const chunk = uniqueIds.slice(i, i + chunkSize);
     const placeholders = chunk.map(() => '?').join(',');
-    await db
+    const result = await db
       .prepare(
         `UPDATE ciphers
          SET folder_id = ?, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
              data = ${cipherJsonRemove("'$.folderId', '$.folder_id', '$.updatedAt', '$.revisionDate'")}
          WHERE user_id = ? AND id IN (${placeholders}) AND ${NOT_TRASHED_CIPHER_PREDICATE}
-           AND folder_id IS NOT ?`
+           AND folder_id IS NOT ?
+           AND (? IS NULL OR EXISTS (SELECT 1 FROM folders WHERE folders.id = ? AND folders.user_id = ?))`
       )
-      .bind(normalizedFolderId, now, userId, ...chunk, normalizedFolderId)
+      .bind(normalizedFolderId, now, userId, ...chunk, normalizedFolderId, normalizedFolderId, normalizedFolderId, userId)
       .run();
+    changed += Number(result.meta.changes ?? 0);
   }
 
-  return updateRevisionDate(userId);
+  // deep1320: no-op move does not bump the revision date; the folder
+  // EXISTS guard above prevents a dangling folder_id when the folder
+  // was deleted after the handler's ownership check.
+  return changed ? updateRevisionDate(userId) : null;
 }
 
 export async function bulkArchiveCiphers(

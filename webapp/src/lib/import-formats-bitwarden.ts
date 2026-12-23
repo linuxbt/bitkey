@@ -147,6 +147,12 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
   let droppedHistoryCount = 0;
   let extraCollectionCount = 0;
   for (const item of itemsRaw) {
+    // deep1320: non-object entries are skipped and counted, never
+    // imported as an empty 'Untitled' cipher.
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      skippedCount += 1;
+      continue;
+    }
     // Vault caps (cipherMaxFido2Credentials / cipherMaxPasswordHistory):
     // excess entries are counted for the summary warning instead of
     // being silently truncated downstream or failing the whole import.
@@ -292,7 +298,18 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
   );
   let droppedPasskeyCount = 0;
   let droppedHistoryCount = 0;
-  const ciphers = itemsRaw.map((x) => {
+  // deep1320: non-object entries are skipped and counted; folder
+  // relationships below remap through keptIndexByRawIndex.
+  const keptIndexByRawIndex = new Map<number, number>();
+  const keptItemsRaw = itemsRaw.filter((x, index) => {
+    if (!x || typeof x !== 'object' || Array.isArray(x)) {
+      skippedCount += 1;
+      return false;
+    }
+    keptIndexByRawIndex.set(index, keptIndexByRawIndex.size);
+    return true;
+  });
+  const ciphers = keptItemsRaw.map((x) => {
     const cipher = { ...(x as Record<string, unknown>) };
     const login = cipher.login as Record<string, unknown> | null;
     if (login && Array.isArray(login.fido2Credentials) && login.fido2Credentials.length > 50) {
@@ -325,7 +342,10 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
       if (folderIndex === undefined) folderIndex = idx;
       else if (idx !== folderIndex) extraCollectionCount += 1;
     }
-    if (folderIndex !== undefined) folderRelationships.push({ key: i, value: folderIndex });
+    const keptIndex = keptIndexByRawIndex.get(i);
+    if (folderIndex !== undefined && keptIndex !== undefined) {
+      folderRelationships.push({ key: keptIndex, value: folderIndex });
+    }
   }
   return {
     ciphers,

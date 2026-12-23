@@ -179,9 +179,12 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
   if (typeof body.name === 'string' && body.name.length > LIMITS.request.folderNameMaxLength) {
     return errorResponse(`Name must be ${LIMITS.request.folderNameMaxLength} characters or fewer`, 400);
   }
-  if (body.name) {
-    folder.name = body.name;
+  // deep1320: no-op rename (absent or identical name) writes nothing
+  // and does not bump the revision date.
+  if (!body.name || body.name === folder.name) {
+    return jsonResponse(folderToResponse(folder));
   }
+  folder.name = body.name;
   // Strictly newer than the version read: exact-match CAS below then
   // cannot pass on a same-ms race or resurrect a deleted folder.
   const parsedExpected = Date.parse(expectedUpdatedAt);

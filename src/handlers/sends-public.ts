@@ -208,8 +208,16 @@ export async function handleAccessSend(request: Request, env: Env, accessId: str
     return jsonResponse(sendToAccessResponse(current, creatorIdentifier));
   }
 
-  const creatorIdentifier = await getCreatorIdentifier(storage, send);
-  return jsonResponse(sendToAccessResponse(send, creatorIdentifier));
+  // deep1320: file metadata returns a fresh row, re-validated after
+  // password verification (disabled/rotated mid-request).
+  const passwordVersion = await sendPasswordVersion(send);
+  const current = await storage.getSend(send.id);
+  if (!current || await sendPasswordVersion(current) !== passwordVersion
+    || !isSendAvailable(current) || !await isFileSendReady(env, current)) {
+    return errorResponse(SEND_INACCESSIBLE_MSG, 404);
+  }
+  const creatorIdentifier = await getCreatorIdentifier(storage, current);
+  return jsonResponse(sendToAccessResponse(current, creatorIdentifier));
 }
 
 export async function handleAccessSendFile(
@@ -292,8 +300,13 @@ export async function handleAccessSendFile(
   // deep840: full availability re-check on a fresh read before the
   // download token is minted (disabled/expired/deleted mid-request).
   const current = await storage.getSend(send.id);
+  const currentFileId = current
+    ? (typeof parseStoredSendData(current).id === 'string'
+      ? parseStoredSendData(current).id as string : null)
+    : null;
   if (!current || !isSendAvailable(current, { ignoreMaxAccessCount: true })
-    || current.type !== SendType.File || !await isFileSendReady(env, current)) {
+    || current.type !== SendType.File || !await isFileSendReady(env, current)
+    || currentFileId !== fileId) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
   const revisionDate = await storage.updateRevisionDate(send.userId);
@@ -352,8 +365,13 @@ export async function handleAccessSendV2(request: Request, env: Env): Promise<Re
     return jsonResponse(sendToAccessResponse(current, creatorIdentifier));
   }
 
-  const creatorIdentifier = await getCreatorIdentifier(storage, send);
-  return jsonResponse(sendToAccessResponse(send, creatorIdentifier));
+  const current = await storage.getSend(send.id);
+  if (!current || claims.passwordVersion !== await sendPasswordVersion(current)
+    || !isSendAvailable(current) || !await isFileSendReady(env, current)) {
+    return errorResponse(SEND_INACCESSIBLE_MSG, 404);
+  }
+  const creatorIdentifier = await getCreatorIdentifier(storage, current);
+  return jsonResponse(sendToAccessResponse(current, creatorIdentifier));
 }
 
 export async function handleAccessSendFileV2(request: Request, env: Env, fileId: string): Promise<Response> {

@@ -22,7 +22,10 @@ const TOTP_RING_RADIUS = 14;
 const TOTP_RING_CIRCUMFERENCE = 2 * Math.PI * TOTP_RING_RADIUS;
 const TOTP_REFRESH_BATCH_SIZE = 16;
 
-function TotpListIcon({ cipher }: { cipher: Cipher }) {
+function TotpListIcon({ cipher, repromptSatisfied }: { cipher: Cipher; repromptSatisfied: boolean }) {
+  // deep1320: no website favicon for a gated item (it would also
+  // send the host to the icon service), matching the vault list.
+  if (!repromptSatisfied) return <Globe size={18} />;
   return <WebsiteIcon cipher={cipher} fallback={<Globe size={18} />} />;
 }
 
@@ -37,7 +40,8 @@ interface TotpRowProps {
 
 function TotpRow(props: TotpRowProps) {
   const name = props.cipher.decName || props.cipher.name || t('txt_no_name');
-  const username = props.cipher.login?.decUsername || '';
+  // deep1320: username stays masked until reprompt is satisfied.
+  const username = props.repromptSatisfied ? props.cipher.login?.decUsername || '' : '';
   const period = Math.max(1, props.live?.period || 30);
   const progress = props.live ? Math.max(0, Math.min(period, props.live.remain)) / period : 0;
 
@@ -45,7 +49,7 @@ function TotpRow(props: TotpRowProps) {
     <div className="totp-code-row">
       <div className="totp-code-info">
         <div className="list-icon-wrap">
-          <TotpListIcon cipher={props.cipher} />
+          <TotpListIcon cipher={props.cipher} repromptSatisfied={props.repromptSatisfied} />
         </div>
         <div className="totp-code-meta">
           <div className="totp-code-name" title={name}>{name}</div>

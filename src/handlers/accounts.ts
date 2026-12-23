@@ -114,11 +114,13 @@ async function totpKeyDigest(env: Env, key: string): Promise<string> {
 }
 
 async function createTotpUserVerificationToken(env: Env, user: User, key: string): Promise<string> {
+  const now = Date.now();
   const payload = {
     sub: user.id,
     keyDigest: await totpKeyDigest(env, key),
     stamp: user.securityStamp,
-    exp: Date.now() + TOTP_USER_VERIFICATION_TOKEN_TTL_MS,
+    iat: now,
+    exp: now + TOTP_USER_VERIFICATION_TOKEN_TTL_MS,
   };
   const payloadB64 = base64UrlEncodeBytes(new TextEncoder().encode(JSON.stringify(payload)));
   const signatureB64 = base64UrlEncodeBytes(await hmacSha256(env.JWT_SECRET, payloadB64));
@@ -138,6 +140,7 @@ async function verifyTotpUserVerificationToken(env: Env, user: User, key: string
       sub?: string;
       keyDigest?: string;
       stamp?: string;
+      iat?: number;
       exp?: number;
     };
     return (
@@ -145,7 +148,10 @@ async function verifyTotpUserVerificationToken(env: Env, user: User, key: string
       typeof payload.keyDigest === 'string' &&
       constantTimeEquals(payload.keyDigest, await totpKeyDigest(env, key)) &&
       payload.stamp === user.securityStamp &&
+      typeof payload.iat === 'number' &&
+      payload.iat <= Date.now() + 30_000 &&
       typeof payload.exp === 'number' &&
+      payload.exp - payload.iat <= TOTP_USER_VERIFICATION_TOKEN_TTL_MS + 30_000 &&
       payload.exp >= Date.now()
     );
   } catch {
@@ -1686,6 +1692,16 @@ export async function handleDisableTwoFactorProvider(
   const secret = readBodyString(body, ['masterPasswordHash', 'MasterPasswordHash', 'otp', 'OTP', 'secret', 'Secret']);
   const verified = await verifyUserSecret(auth, user, secret);
   if (!verified) return errorResponse('User verification failed.', 400);
+  // deep1320: disabling a provider that is not enabled is a no-op —
+  // no stamp rotation, no forced logout, no step-up consumption.
+  const providerEnabled = type === TWO_FACTOR_PROVIDER_AUTHENTICATOR
+    ? isTotpEnabled(user.totpSecret)
+    : type === TWO_FACTOR_PROVIDER_YUBIKEY
+      ? isYubiKeyEnabled(user)
+      : await storage.countAccountPasskeyCredentialsByUserId(user.id, 'twoFactor') > 0;
+  if (!providerEnabled) {
+    return jsonResponse({ ...twoFactorProviderResponse(type, false), recoveryCodeCleared: false });
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
   if (!await verifyExistingTwoFactorStepUp(env, storage, user, body, stepUpResult)) {
     return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);

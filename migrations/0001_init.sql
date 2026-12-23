@@ -345,6 +345,8 @@ CREATE TABLE IF NOT EXISTS used_attachment_download_tokens (
   jti TEXT PRIMARY KEY,
   expires_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_used_attachment_download_tokens_expires
+  ON used_attachment_download_tokens(expires_at);
 
 CREATE TABLE IF NOT EXISTS used_user_verification_tokens (
   jti TEXT PRIMARY KEY,

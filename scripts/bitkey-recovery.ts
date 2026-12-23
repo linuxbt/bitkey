@@ -30,7 +30,7 @@
  */
 import { createHash } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { unzipSync, zipSync } from 'fflate';
 import {
   decryptBackup,
@@ -57,13 +57,26 @@ function sha256Hex(bytes: Uint8Array): string {
 
 const BOOLEAN_FLAGS = new Set(['force-overwrite']);
 
+// deep1320: per-command option whitelist; unknown commands/options
+// fail nonzero instead of being silently ignored.
+const COMMAND_OPTIONS: Record<string, ReadonlySet<string>> = {
+  keygen: new Set(['out-dir', 'force-overwrite']),
+  verify: new Set(['recovery-file', 'out-file']),
+  'export-public': new Set(['recovery-file', 'out-file']),
+  decrypt: new Set(['backup-file', 'recovery-file', 'out-dir', 'signer-key', 'external-blobs-dir']),
+};
+
 function parseArgs(argv: string[]): { command: string; options: Map<string, string> } {
   const [command = '', ...rest] = argv;
   const options = new Map<string, string>();
+  const allowed = COMMAND_OPTIONS[command];
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i];
     if (!arg.startsWith('--')) throw new Error(`Unexpected argument: ${arg}`);
     const name = arg.slice(2);
+    if (allowed && !allowed.has(name)) {
+      throw new Error(`Unknown option --${name} for command ${command}`);
+    }
     if (BOOLEAN_FLAGS.has(name)) {
       options.set(name, 'true');
       continue;
@@ -761,7 +774,23 @@ async function main(): Promise<void> {
     const passphrase = await readHidden('Recovery passphrase (hidden): ');
     const result = await verifyRecovery(new TextDecoder().decode(readBoundedFile(recoveryPath, MAX_LOCAL_RECOVERY_FILE_BYTES)), passphrase);
     const outFile = options.get('out-file');
-    if (outFile) writeFileSync(outFile, result.publicKeyJson);
+    if (outFile) {
+      // deep1320: never overwrite the recovery private file (or any
+      // file that parses as one) with the public key JSON.
+      if (resolve(outFile) === resolve(recoveryPath)) {
+        throw new Error('--out-file must not be the recovery file itself');
+      }
+      if (existsSync(outFile)) {
+        try {
+          parseRecoveryFile(new TextDecoder().decode(readBoundedFile(outFile, MAX_LOCAL_RECOVERY_FILE_BYTES)));
+          throw new Error('--out-file already contains a recovery private file; refusing to overwrite it');
+        } catch (error) {
+          if (error instanceof Error && error.message.includes('refusing to overwrite')) throw error;
+          // Not a recovery file: ordinary overwrite stays allowed.
+        }
+      }
+      writeFileSync(outFile, result.publicKeyJson);
+    }
     console.log(`Key fingerprint: ${result.keyId}`);
     if (!outFile) console.log(result.publicKeyJson);
     return;
@@ -798,11 +827,29 @@ async function main(): Promise<void> {
       const declared = sourceFiles['manifest.json']
         ? parseArchiveManifest(sourceFiles['manifest.json']).attachmentBlobs || []
         : [];
+      // deep1320: validate declarations before reading anything:
+      // count, duplicate names, path shape and non-negative safe
+      // integer sizes (a negative/NaN size must not bypass the
+      // cumulative cap).
+      if (declared.length > 100000) {
+        throw new Error('External attachment blob count exceeds the local merge limit');
+      }
+      const seenBlobNames = new Set<string>();
       let totalExternalBytes = 0;
       for (const blob of declared) {
         const blobName = String(blob?.blobName || '').trim();
-        if (!blobName || blobName.includes('..') || blobName.startsWith('/')) continue;
-        const sizeBytes = Number(blob?.sizeBytes) || 0;
+        if (!blobName || blobName.length > 512 || blobName.includes('\\')
+          || blobName.startsWith('/') || blobName.split('/').some((seg) => !seg || seg === '.' || seg === '..')) {
+          throw new Error(`Invalid external attachment blob name: ${blobName || '(empty)'}`);
+        }
+        if (seenBlobNames.has(blobName)) {
+          throw new Error(`Duplicate external attachment blob name: ${blobName}`);
+        }
+        seenBlobNames.add(blobName);
+        const sizeBytes = Number(blob?.sizeBytes);
+        if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0) {
+          throw new Error(`Invalid external attachment blob size for ${blobName}`);
+        }
         totalExternalBytes += sizeBytes;
         if (totalExternalBytes > 512 * 1024 * 1024) {
           throw new Error('External attachment blobs exceed the 512 MiB local merge limit; import with the destination selected instead');
@@ -848,6 +895,9 @@ async function main(): Promise<void> {
   console.log('Run with --help-style options: keygen --out-dir DIR [--force-overwrite], verify --recovery-file FILE,');
   console.log('export-public --recovery-file FILE --out-file FILE,');
   console.log('decrypt --backup-file FILE --recovery-file FILE --out-dir DIR --signer-key FILE [--external-blobs-dir DIR]');
+  if (command && command !== 'help' && command !== '--help' && command !== '-h') {
+    throw new Error(`Unknown command: ${command}`);
+  }
 }
 
 if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || process.argv[1]?.endsWith('bitkey-recovery.ts')) {

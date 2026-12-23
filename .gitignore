@@ -230,3 +230,6 @@ wallet.dat
 *.wallet
 *recovery-code*.json
 *recovery-code*.txt
+
+# deep1320: ensure-kv atomic-write temp files (contain pinned IDs)
+*.toml.tmp-*

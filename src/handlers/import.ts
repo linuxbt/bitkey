@@ -401,9 +401,16 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   const cipherFolderMap = new Map<number, string>();
   for (const rel of folderRelationships) {
     if (!rel || typeof rel !== 'object') continue;
-    const folderId = folderIdMap.get(rel.value);
+    // deep1320: integer in-range indices only (Key/Value aliases
+    // accepted); a duplicate cipher key keeps the first relation.
+    const key = (rel as any).key ?? (rel as any).Key;
+    const value = (rel as any).value ?? (rel as any).Value;
+    if (!Number.isInteger(key) || !Number.isInteger(value)) continue;
+    if (key < 0 || key >= ciphers.length || value < 0 || value >= folders.length) continue;
+    if (cipherFolderMap.has(key)) continue;
+    const folderId = folderIdMap.get(value);
     if (folderId) {
-      cipherFolderMap.set(rel.key, folderId);
+      cipherFolderMap.set(key, folderId);
     }
   }
   const existingFolderIds = new Set((await storage.getAllFolders(userId)).map((folder) => folder.id));

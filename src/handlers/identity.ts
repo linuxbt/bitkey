@@ -78,8 +78,10 @@ function resolveRefreshClientType(request: Request, body: Record<string, string>
   if (shouldUseWebSession(request)) return 'web';
   const clientId = String(body.client_id || '').trim().toLowerCase();
   if (clientId === 'mobile') return 'mobile';
-  if (clientId === 'browser' || clientId === 'desktop' || clientId === 'cli') return clientId;
-  return clientId || 'other';
+  if (clientId === 'browser' || clientId === 'desktop' || clientId === 'cli' || clientId === 'web') return clientId;
+  // deep1320: whitelist only; an arbitrary client_id must not be
+  // stored verbatim on the refresh-token record.
+  return 'other';
 }
 
 async function persistAndResolveDeviceSession(
@@ -454,6 +456,35 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
   if (httpsCheck) return httpsCheck;
 
   const grantType = body.grant_type;
+  // deep1320: web-session Origin check unified for every grant
+  // (password, webauthn, refresh, client_credentials, send_access):
+  // an explicit cross-origin Origin/Referer is refused. Absent
+  // headers stay allowed (non-browser clients, existing tests).
+  if (shouldUseWebSession(request)) {
+    const selfOrigin = new URL(request.url).origin;
+    const origin = request.headers.get('Origin');
+    const referer = request.headers.get('Referer');
+    let refererOrigin: string | null = null;
+    if (referer) {
+      try { refererOrigin = new URL(referer).origin; } catch { refererOrigin = 'invalid'; }
+    }
+    if ((origin && origin !== selfOrigin) || (refererOrigin && refererOrigin !== selfOrigin)) {
+      return identityErrorResponse('Invalid web origin', 'invalid_request', 403);
+    }
+  }
+  // deep1320: credential field length caps before hashing/parsing.
+  const credentialCaps: Array<[unknown, number]> = [
+    [body.twoFactorToken ?? body.TwoFactorToken, 16384],
+    [body.refresh_token, 4096],
+    [body.client_secret, 4096],
+    [body.token, 8192],
+    [body.client_id, 128],
+  ];
+  for (const [value, cap] of credentialCaps) {
+    if (typeof value === 'string' && value.length > cap) {
+      return identityErrorResponse('Invalid request payload', 'invalid_request', 400);
+    }
+  }
   const clientIdentifier = getClientIdentifier(request);
   if (!clientIdentifier && grantType !== 'refresh_token') {
     await safeWriteAuditEventSampled(env, {
@@ -474,10 +505,6 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
   if (grantType === 'password') {
     // Login with password
     const webSession = shouldUseWebSession(request);
-    const origin = request.headers.get('Origin');
-    if (webSession && origin && origin !== new URL(request.url).origin) {
-      return identityErrorResponse('Invalid web origin', 'invalid_request', 403);
-    }
     const trustCookie = webSession ? parseCookieValue(request, WEB_TRUST_COOKIE) : null;
     const email = typeof body.username === 'string' ? body.username.trim().toLowerCase() : undefined;
     const passwordHash = typeof body.password === 'string' ? body.password : undefined;
@@ -647,9 +674,13 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
               ...auditRequestMetadata(request),
             },
           }, `auth.login.failed.bad_two_factor:${user.id}:${normalizedTwoFactorProvider}`);
+          // deep1320: an invalid remember token keeps the account
+          // reservation charged; only the IP slot is refunded, so
+          // forged/expired remember probing across IPs still counts
+          // against the account budget.
           const [, challenge] = await Promise.all([
             storage.batchStatements(
-              rateLimit.loginRefundStatements(loginIdentifier, loginCheck.reservationKey, accountIdentifier, accountCheck.windowAnchor)
+              rateLimit.loginIpRefundStatements(loginIdentifier, loginCheck.reservationKey)
             ),
             twoFactorRequiredResponse(request, env, storage, user, 'Two factor required.', effectiveWebAuthnCredentials),
           ]);

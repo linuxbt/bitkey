@@ -1228,7 +1228,9 @@ export async function executeConfiguredBackup(
     // deep1080: if an archive with this name already existed, a failed
     // verification must not delete the older good copy.
     const archivePreExisted = await remoteSession.exists(archive.fileName).catch(() => true);
+    let uploadVerificationAttempts = 0;
     for (let attempt = 1; attempt <= maxArchiveUploadAttempts; attempt++) {
+      uploadVerificationAttempts = attempt;
       await touchLease();
       // Every attempt, not just the first: a retirement/destination
       // change during a failed attempt's verification must not let the
@@ -1425,7 +1427,7 @@ export async function executeConfiguredBackup(
       remotePath: upload.remotePath,
       fileName: archive.fileName,
       fileBytes: archive.bytes.byteLength,
-      uploadVerificationAttempts: maxArchiveUploadAttempts,
+      uploadVerificationAttempts,
       uploadVerificationMethod,
       prunedFileCount,
       prunedAttachmentBlobCount,
@@ -2445,6 +2447,9 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
     stepUp: false,
   });
   if (verificationError) return verificationError;
+  if (String(body.destinationId || '').length > 128 || String(body.path || '').length > 1024) {
+    return errorResponse('Remote backup integrity payload is too large', 400);
+  }
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   try {
@@ -2467,6 +2472,13 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
     }
     const archiveManifest = readBackupArchiveManifest(remoteFile.bytes);
     const externalAttachments = archiveManifest?.attachmentStorage === 'external';
+    await writeAuditLog(storage, actorUser.id, 'admin.backup.remote.inspect', 'backup', destination.id, {
+      ...getBackupDestinationSummary(destination),
+      remotePath: path,
+      fileName: remoteFile.fileName || path.split('/').pop() || path,
+      externalAttachmentCount: externalAttachments ? (archiveManifest?.attachmentBlobs || []).length : 0,
+      legacyExternalAttachmentsWithoutHash,
+    }, request);
     return jsonResponse({
       object: 'backup-remote-integrity',
       destinationId: destination.id,
@@ -2894,6 +2906,10 @@ export async function handleRegisterBackupPublicKey(request: Request, env: Env, 
 
   const publicKeyJson = String(body?.publicKeyJson || '').trim();
   if (!publicKeyJson) return errorResponse('publicKeyJson is required', 400);
+  if (publicKeyJson.length > 16384 || String(body?.popResponse || '').length > 8192
+    || String(body?.popChallengeId || '').length > 256) {
+    return errorResponse('Backup public key payload is too large', 400);
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
   const identityError = await requireBackupRepairVerification(actorUser, body || {}, env, stepUpResult, { stepUp: false });
   if (identityError) return attachRotatedRecoveryCode(identityError, stepUpResult);
@@ -2936,6 +2952,15 @@ export async function handleRegisterBackupPublicKey(request: Request, env: Env, 
       ), stepUpResult);
     }
     const result = await registerBackupPublicKey(env, publicKeyJson, actorUser.id);
+    await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
+      actorUserId: actorUser.id,
+      action: 'backup_public_key_registered',
+      category: 'security',
+      level: 'security',
+      targetType: 'backup_public_key',
+      targetId: result.keyId,
+      metadata: { reactivated: result.reactivated, ...auditRequestMetadata(request) },
+    });
     return attachRotatedRecoveryCode(
       jsonResponse({ object: 'backup-public-key', keyId: result.keyId, reactivated: result.reactivated, reauthenticated: !!result.reauthenticated }),
       stepUpResult);
@@ -3011,6 +3036,15 @@ export async function handleResetBackupSignerKey(request: Request, env: Env, act
     const result = await resetBackupSignerKey(env, actorUser.id, {
       pinPreviousSigner: body?.pinPreviousSigner === true,
     });
+    await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
+      actorUserId: actorUser.id,
+      action: 'backup_signer_key_reset',
+      category: 'security',
+      level: 'security',
+      targetType: 'backup_signer_key',
+      targetId: (result as { keyId?: string })?.keyId || null,
+      metadata: { pinPreviousSigner: body?.pinPreviousSigner === true, ...auditRequestMetadata(request) },
+    });
     return attachRotatedRecoveryCode(
       jsonResponse({ object: 'backup-signer-key', ...result }), stepUpResult);
   } catch (error) {
@@ -3037,6 +3071,9 @@ export async function handleRetireBackupPublicKey(request: Request, env: Env, ac
   const keyId = String(body?.keyId || '').trim();
   if (!keyId) {
     return attachRotatedRecoveryCode(errorResponse('keyId is required', 400), stepUpResult);
+  }
+  if (keyId.length > 128) {
+    return attachRotatedRecoveryCode(errorResponse('keyId is too long', 400), stepUpResult);
   }
 
   // Serialize against settings saves (see withBackupSettingsLock) and
@@ -3074,6 +3111,15 @@ export async function handleRetireBackupPublicKey(request: Request, env: Env, ac
         throw error;
       }
       return disabled.disabledCount;
+    });
+    await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
+      actorUserId: actorUser.id,
+      action: 'backup_public_key_retired',
+      category: 'security',
+      level: 'security',
+      targetType: 'backup_public_key',
+      targetId: keyId,
+      metadata: { disabledScheduleCount: disabledCount, ...auditRequestMetadata(request) },
     });
     return attachRotatedRecoveryCode(
       jsonResponse({ object: 'backup-public-key', retired: keyId, disabledScheduleCount: disabledCount }),

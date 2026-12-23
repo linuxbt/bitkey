@@ -104,6 +104,7 @@ export interface AdminUserSummary {
   status: string;
   hasTotp: boolean;
   hasYubiKey: boolean;
+  hasTwoFactorPasskey: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -118,7 +119,9 @@ export async function listAdminUserSummaries(db: D1Database): Promise<AdminUserS
       "(totp_secret IS NOT NULL AND totp_secret <> '') AS has_totp, " +
       "((yubikey_key1 IS NOT NULL AND yubikey_key1 <> '') OR (yubikey_key2 IS NOT NULL AND yubikey_key2 <> '') " +
       "OR (yubikey_key3 IS NOT NULL AND yubikey_key3 <> '') OR (yubikey_key4 IS NOT NULL AND yubikey_key4 <> '') " +
-      "OR (yubikey_key5 IS NOT NULL AND yubikey_key5 <> '')) AS has_yubikey " +
+      "OR (yubikey_key5 IS NOT NULL AND yubikey_key5 <> '')) AS has_yubikey, " +
+      // deep1320: one EXISTS instead of a per-user count query (N+1).
+      "EXISTS (SELECT 1 FROM webauthn_credentials WHERE webauthn_credentials.user_id = users.id AND purpose = 'twoFactor') AS has_two_factor_passkey " +
       'FROM users ORDER BY created_at ASC, id ASC'
     )
     .all<any>();
@@ -130,6 +133,7 @@ export async function listAdminUserSummaries(db: D1Database): Promise<AdminUserS
     status: row.status === 'banned' ? 'banned' : 'active',
     hasTotp: !!row.has_totp,
     hasYubiKey: !!row.has_yubikey,
+    hasTwoFactorPasskey: !!row.has_two_factor_passkey,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }));

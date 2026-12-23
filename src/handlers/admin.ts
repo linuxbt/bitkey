@@ -118,20 +118,19 @@ export async function handleAdminListUsers(
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const users = await storage.listAdminUserSummaries();
-  const data = await Promise.all(users.map(async user => {
-    const hasTwoFactorPasskey = await storage.countAccountPasskeyCredentialsByUserId(user.id, 'twoFactor') > 0;
+  const data = users.map(user => {
     return {
       id: user.id,
       email: user.email,
       name: user.name,
       role: user.role,
       status: user.status,
-      twoFactorEnabled: user.hasTotp || user.hasYubiKey || hasTwoFactorPasskey,
+      twoFactorEnabled: user.hasTotp || user.hasYubiKey || user.hasTwoFactorPasskey,
       creationDate: user.createdAt,
       revisionDate: user.updatedAt,
       object: 'user',
     };
-  }));
+  });
   return jsonResponse({
     data,
     object: 'list',
@@ -163,8 +162,19 @@ export async function handleAdminListAuditLogs(
   const category = String(url.searchParams.get('category') || '').trim() || null;
   const level = String(url.searchParams.get('level') || '').trim() || null;
   const q = String(url.searchParams.get('q') || '').trim().toLowerCase() || null;
-  const from = String(url.searchParams.get('from') || '').trim() || null;
-  const to = String(url.searchParams.get('to') || '').trim() || null;
+  const fromRaw = String(url.searchParams.get('from') || '').trim() || null;
+  const toRaw = String(url.searchParams.get('to') || '').trim() || null;
+  // deep1320: normalize to ISO instants (created_at is ISO-Z); a
+  // date-only `to` means end of that day, not its first instant.
+  const normalizeAuditDate = (raw: string | null, endOfDay: boolean): string | null => {
+    if (!raw) return null;
+    const ms = Date.parse(raw);
+    if (Number.isNaN(ms)) return raw;
+    const extra = endOfDay && /^\d{4}-\d{2}-\d{2}$/.test(raw) ? 24 * 60 * 60 * 1000 - 1 : 0;
+    return new Date(ms + extra).toISOString();
+  };
+  const from = normalizeAuditDate(fromRaw, false);
+  const to = normalizeAuditDate(toRaw, true);
   if ((category && category.length > 64) || (level && level.length > 64)
     || (q && q.length > 200)
     || (from && Number.isNaN(Date.parse(from)))
@@ -309,7 +319,11 @@ export async function handleAdminCreateInvite(
     updatedAt: now.toISOString(),
   };
 
-  await storage.createInvite(invite);
+  await storage.deleteInvalidInvites().catch(() => 0);
+  if (!await storage.createInvite(invite)) {
+    return attachRotatedRecoveryCode(
+      errorResponse('Too many active invites; delete some before creating more', 409), stepUpResult);
+  }
   await writeAuditLog(storage, actorUser.id, 'admin.invite.create', 'invite', null, {
     // Hash only: the code is a bearer credential and must not land in
     // the audit log; the opaque id correlates create/register/delete.
@@ -333,7 +347,15 @@ export async function handleAdminListInvites(
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const url = new URL(request.url);
   const includeInactive = url.searchParams.get('includeInactive') === 'true';
-  const invites = await storage.listInvites(includeInactive);
+  const limitRaw = url.searchParams.get('limit');
+  const offsetRaw = url.searchParams.get('offset');
+  const limit = limitRaw === null ? 100 : Number(limitRaw);
+  const offset = offsetRaw === null ? 0 : Number(offsetRaw);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 500
+    || !Number.isInteger(offset) || offset < 0 || offset > 1_000_000) {
+    return errorResponse('limit must be 1-500 and offset a nonnegative integer', 400);
+  }
+  const invites = await storage.listInvites(includeInactive, limit, offset);
   return jsonResponse({
     data: await Promise.all(invites.map(invite => toInviteResponse(request, invite))),
     object: 'list',
@@ -448,6 +470,10 @@ export async function handleAdminSetUserStatus(
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const target = await storage.getUserById(targetUserId);
   if (!target) return errorResponse('User not found', 404);
+  // deep1320: an admin cannot ban another admin.
+  if (nextStatus === 'banned' && target.role === 'admin' && target.id !== actorUser.id) {
+    return errorResponse('Administrators cannot ban another administrator', 409);
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
   const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
   if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
@@ -515,6 +541,11 @@ export async function handleAdminDeleteUser(
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const target = await storage.getUserById(targetUserId);
   if (!target) return errorResponse('User not found', 404);
+  // deep1320: an admin cannot delete another admin (self-delete
+  // keeps its existing continuity rules).
+  if (!isSelfDelete && target.role === 'admin') {
+    return errorResponse('Administrators cannot delete another administrator', 409);
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
   const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
   if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);

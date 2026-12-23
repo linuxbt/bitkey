@@ -724,7 +724,8 @@ export function draftFromCipher(cipher: Cipher): VaultDraft {
 
 export function maskSecret(value: string): string {
   if (!value) return '';
-  return '*'.repeat(Math.max(8, Math.min(24, value.length)));
+  // deep1320: fixed-length mask; length must not leak secret length.
+  return '********';
 }
 
 export function formatTotp(code: string): string {

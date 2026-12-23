@@ -491,6 +491,48 @@ export function normalizeCipherForStorage(cipher: Cipher): Cipher {
     }
   }
   cipher.sshKey = normalizeCipherSshKeyForCompatibility(cipher.sshKey);
+  // deep1320: strip decrypted/proof fields and normalize scalars and
+  // dates so stored shape is canonical (content snapshot runs this
+  // same normalization, so it is not miscounted as a rewrite).
+  stripDecAndProofFieldsDeep(cipher);
+  (cipher as any).favorite = !!(cipher as any).favorite;
+  (cipher as any).reprompt = Number((cipher as any).reprompt) === 1 ? 1 : 0;
+  const typeInt = normalizeScalarInt((cipher as any).type);
+  if (typeInt !== null) (cipher as any).type = typeInt;
+  if (cipher.secureNote && typeof cipher.secureNote === 'object') {
+    (cipher.secureNote as any).type = normalizeScalarInt((cipher.secureNote as any).type) ?? 0;
+  }
+  if (Array.isArray(cipher.fields)) {
+    for (const field of cipher.fields) {
+      if (field && typeof field === 'object') {
+        (field as any).type = normalizeScalarInt((field as any).type) ?? 0;
+        (field as any).linkedId = normalizeScalarInt((field as any).linkedId);
+      }
+    }
+  }
+  if (Array.isArray(cipher.passwordHistory)) {
+    for (const entry of cipher.passwordHistory) {
+      if (entry && typeof entry === 'object') {
+        (entry as any).lastUsedDate = normalizeCipherTimestamp((entry as any).lastUsedDate);
+      }
+    }
+  }
+  if (cipher.login && typeof cipher.login === 'object') {
+    const login = cipher.login as any;
+    if (login.autofillOnPageLoad !== undefined) {
+      login.autofillOnPageLoad = login.autofillOnPageLoad == null ? null : !!login.autofillOnPageLoad;
+    }
+    if (login.passwordRevisionDate !== undefined) {
+      login.passwordRevisionDate = normalizeCipherTimestamp(login.passwordRevisionDate);
+    }
+    if (Array.isArray(login.uris)) {
+      for (const uri of login.uris) {
+        if (uri && typeof uri === 'object' && uri.match !== undefined) {
+          uri.match = normalizeScalarInt(uri.match);
+        }
+      }
+    }
+  }
   cipher.folderId = normalizeOptionalId(cipher.folderId);
   const hasArchivedAt = Object.prototype.hasOwnProperty.call(cipher as object, 'archivedAt');
   cipher.archivedAt = hasArchivedAt
@@ -1036,6 +1078,31 @@ export function stripSensitiveProofFields(cipher: Cipher): void {
   }
 }
 
+// deep1320: decrypted plaintext fields (decName/decPassword/...) and
+// sensitive proof fields must never ride the opaque passthrough into
+// storage or back out in a response, at any nesting level.
+const DEC_FIELD_RE = /^dec[A-Z]/;
+export function stripDecAndProofFieldsDeep(value: unknown, depth = 0): void {
+  if (!value || typeof value !== 'object' || depth > 6) return;
+  if (Array.isArray(value)) {
+    for (const item of value) stripDecAndProofFieldsDeep(item, depth + 1);
+    return;
+  }
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (DEC_FIELD_RE.test(key) || (SENSITIVE_PROOF_FIELDS as readonly string[]).includes(key)) {
+      delete record[key];
+    } else {
+      stripDecAndProofFieldsDeep(record[key], depth + 1);
+    }
+  }
+}
+
+function normalizeScalarInt(value: unknown): number | null {
+  const num = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
+  return Number.isFinite(num) ? Math.trunc(num) : null;
+}
+
 // Mirror syncIncomingAttachmentMetadata's change detection without
 // writing: an embedded fileName/key that differs from the stored
 // attachment row is a destructive-class rewrite (the blob would no
@@ -1203,6 +1270,15 @@ export function cipherToResponse(
 ): CipherResponse {
   // Strip internal-only fields that must not appear in the API response
   const { userId, createdAt, updatedAt, archivedAt, deletedAt, Login: _loginAlias, ...passthrough } = cipher;
+  // deep1320: legacy stored rows must not echo PascalCase aliases,
+  // attachments2, decrypted plaintext or proof fields.
+  for (const key of CIPHER_PASCAL_ALIASES) {
+    delete (passthrough as any)[key.charAt(0).toUpperCase() + key.slice(1)];
+  }
+  for (const alias of ['Card', 'Identity', 'BankAccount', 'DriversLicense', 'Passport', 'SecureNote', 'SshKey', 'Fields', 'PasswordHistory', 'Attachments', 'Attachments2', 'attachments2']) {
+    delete (passthrough as any)[alias];
+  }
+  stripDecAndProofFieldsDeep(passthrough);
   const responseCipherKey = optionalEncString(cipher.key);
   const normalizedLogin = normalizeCipherLoginForCompatibility(
     readCipherProp(cipher, ['login', 'Login']).value,
@@ -1793,7 +1869,13 @@ export async function handleDeleteCipher(
   // (deep360 #32); re-trashing an already-trashed item is a no-op and
   // neither burns allowance nor demands proof.
   const stepUpResult: TwoFactorStepUpResult = {};
-  if (!cipher.deletedAt) {
+  // deep1320: re-trashing an already-trashed item is a true no-op:
+  // no write, no revision bump, no duplicate audit event.
+  if (cipher.deletedAt) {
+    const attachments = await storage.getAttachmentsByCipher(cipher.id);
+    return jsonResponse(cipherToResponse(cipher, attachments, cipherResponseOptionsForRequest(request)));
+  }
+  {
     const denied = await bulkCipherBudgetGate(
       env, storage, userId, await readOptionalJsonBody(request), 1,
       { action: 'Deleting vault items to the trash', webVaultHint: 'delete vault items to the trash' },
@@ -2023,6 +2105,14 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
   }
 
   const stepUpResult: TwoFactorStepUpResult = {};
+  const originalFolderId = normalizeOptionalId(cipher.folderId);
+  const originalFavorite = !!cipher.favorite;
+  // deep1320: trashed items cannot be moved (bulk move already
+  // excludes them); a same-folder no-op stays allowed.
+  if (body?.folderId !== undefined && cipher.deletedAt
+    && originalFolderId !== normalizeOptionalId(body.folderId)) {
+    return errorResponse('Trashed items cannot be moved', 400);
+  }
   if (body?.folderId !== undefined) {
     const folderId = normalizeOptionalId(body.folderId);
     if (folderId) {
@@ -2044,6 +2134,16 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
   if (body.favorite !== undefined) {
     cipher.favorite = body.favorite;
   }
+  // deep1320: no-op partial update returns current state with real
+  // attachments, without a write or revision bump.
+  const partialChanged = normalizeOptionalId(cipher.folderId) !== originalFolderId
+    || !!cipher.favorite !== originalFavorite;
+  if (!partialChanged) {
+    const attachments = await storage.getAttachmentsByCipher(cipher.id);
+    return attachRotatedRecoveryCode(jsonResponse(
+      cipherToResponse(cipher, attachments, cipherResponseOptionsForRequest(request))
+    ), stepUpResult);
+  }
   cipher.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);
   syncCipherComputedAliases(cipher);
 
@@ -2054,8 +2154,9 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
 
+  const attachments = await storage.getAttachmentsByCipher(cipher.id);
   return attachRotatedRecoveryCode(jsonResponse(
-    cipherToResponse(cipher, [], cipherResponseOptionsForRequest(request))
+    cipherToResponse(cipher, attachments, cipherResponseOptionsForRequest(request))
   ), stepUpResult);
 }
 

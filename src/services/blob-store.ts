@@ -67,12 +67,22 @@ export function getBlobStorageMaxBytes(env: Env, configuredLimit: number): numbe
   return configuredLimit;
 }
 
+// deep1320: blob key segments are server-generated IDs; anything
+// with separators/traversal must never reach the object store key.
+function assertBlobKeySegment(value: string, label: string): string {
+  const segment = String(value || '');
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(segment) || segment.includes('..')) {
+    throw new Error(`Invalid ${label} for blob key`);
+  }
+  return segment;
+}
+
 export function getAttachmentObjectKey(cipherId: string, attachmentId: string): string {
-  return `${cipherId}/${attachmentId}`;
+  return `${assertBlobKeySegment(cipherId, 'cipher id')}/${assertBlobKeySegment(attachmentId, 'attachment id')}`;
 }
 
 export function getSendFileObjectKey(sendId: string, fileId: string): string {
-  return `sends/${sendId}/${fileId}`;
+  return `sends/${assertBlobKeySegment(sendId, 'send id')}/${assertBlobKeySegment(fileId, 'file id')}`;
 }
 
 export async function putBlobObject(

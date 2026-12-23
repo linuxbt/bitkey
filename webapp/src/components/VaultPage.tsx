@@ -115,7 +115,8 @@ export default function VaultPage(props: VaultPageProps) {
   const [pendingDeleteFolder, setPendingDeleteFolder] = useState<Folder | null>(null);
   const [deleteAllFoldersOpen, setDeleteAllFoldersOpen] = useState(false);
   const [totpLive, setTotpLive] = useState<TotpCodeResult | null>(null);
-  const [hiddenFieldVisibleMap, setHiddenFieldVisibleMap] = useState<Record<number, boolean>>({});
+  // deep1320: reveal state is keyed by cipher id + field index.
+  const [hiddenFieldVisibleMap, setHiddenFieldVisibleMap] = useState<Record<string, boolean>>({});
   const [attachmentQueue, setAttachmentQueue] = useState<File[]>([]);
   const [removedAttachmentIds, setRemovedAttachmentIds] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
@@ -1438,7 +1439,10 @@ const folderName = useCallback((id: string | null | undefined): string => {
                 folderName={folderName}
                 onOpenReprompt={() => setRepromptOpen(true)}
                 onToggleShowPassword={() => setShowPassword((value) => !value)}
-                onToggleHiddenField={(index) => setHiddenFieldVisibleMap((prev) => ({ ...prev, [index]: !prev[index] }))}
+                onToggleHiddenField={(index) => setHiddenFieldVisibleMap((prev) => {
+                  const key = `${selectedCipherId}:${index}`;
+                  return { ...prev, [key]: !prev[key] };
+                })}
                 onDownloadAttachment={downloadAttachment}
                 downloadingAttachmentKey={props.downloadingAttachmentKey}
                 attachmentDownloadPercent={props.attachmentDownloadPercent}

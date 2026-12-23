@@ -9,6 +9,12 @@ export async function ensureUsedAttachmentDownloadTokenTable(db: D1Database): Pr
         ')'
     )
     .run();
+  await db
+    .prepare(
+      'CREATE INDEX IF NOT EXISTS idx_used_attachment_download_tokens_expires ' +
+        'ON used_attachment_download_tokens(expires_at)'
+    )
+    .run();
 }
 
 export async function consumeAttachmentDownloadToken(

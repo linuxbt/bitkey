@@ -1,6 +1,7 @@
 import type { ProfileResponse, User } from '../types';
 import { buildAccountKeys } from './user-decryption';
 import { isYubiKeyEnabled } from './yubico-otp';
+import { isTotpEnabled } from './totp';
 
 export function buildProfileResponse(user: User, hasTwoFactorPasskey: boolean): ProfileResponse {
   const organizations: any[] = [];
@@ -16,7 +17,9 @@ export function buildProfileResponse(user: User, hasTwoFactorPasskey: boolean): 
     usesKeyConnector: false,
     masterPasswordHint: user.masterPasswordHint,
     culture: 'en-US',
-    twoFactorEnabled: !!user.totpSecret || isYubiKeyEnabled(user) || hasTwoFactorPasskey,
+    // deep1320: same validity口径 as login (a stored but invalid
+    // TOTP string is not an enabled factor).
+    twoFactorEnabled: isTotpEnabled(user.totpSecret) || isYubiKeyEnabled(user) || hasTwoFactorPasskey,
     yubikeyEnabled: isYubiKeyEnabled(user),
     key: user.key,
     privateKey: user.privateKey,

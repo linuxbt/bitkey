@@ -190,6 +190,11 @@ export async function decryptRecoveryPrivateKeys(
   recovery: RecoveryFile,
   passphrase: string
 ): Promise<RecoveryPrivateKeys> {
+  // deep1320: DoS bound before KDF (legacy passphrases up to this
+  // length still verify).
+  if (typeof passphrase !== 'string' || passphrase.length > 4096) {
+    throw new Error('Recovery passphrase is too long');
+  }
   const { header, ciphertext } = recovery;
   if (header.format !== 'bitkey-recovery-private') throw new Error('Unsupported recovery file format');
   if (header.formatVersion !== BACKUP_HYBRID_FORMAT_VERSION) {

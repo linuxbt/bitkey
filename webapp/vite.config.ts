@@ -505,6 +505,14 @@ function searchIndexPolicyPlugin(isDemo: boolean): Plugin {
   };
 }
 
+// deep1320: feature-flag values are exactly '1'/'0'/unset.
+for (const flag of ['ENABLE_API_KEY', 'ENABLE_SEND', 'ENABLE_INVITES']) {
+  const value = process.env[flag];
+  if (value !== undefined && value !== '0' && value !== '1') {
+    throw new Error(`${flag} must be '1', '0' or unset, got ${JSON.stringify(value)}`);
+  }
+}
+
 export default defineConfig(({ mode }) => {
   const isDemo = mode === 'demo';
 

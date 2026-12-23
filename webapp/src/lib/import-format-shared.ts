@@ -425,6 +425,9 @@ export function parseCsv(raw: string): CsvRow[] {
   let cell = '';
   let row: string[] = [];
   let inQuotes = false;
+  // deep1320: a quote only opens a quoted field at a field start;
+  // mid-field quotes (e.g. in a password) stay literal.
+  let fieldStart = true;
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
     if (inQuotes) {
@@ -436,13 +439,15 @@ export function parseCsv(raw: string): CsvRow[] {
       } else cell += ch;
       continue;
     }
-    if (ch === '"') {
+    if (ch === '"' && fieldStart) {
       inQuotes = true;
+      fieldStart = false;
       continue;
     }
     if (ch === ',') {
       row.push(cell);
       cell = '';
+      fieldStart = true;
       continue;
     }
     if (ch === '\n') {
@@ -450,9 +455,11 @@ export function parseCsv(raw: string): CsvRow[] {
       rows.push(row);
       row = [];
       cell = '';
+      fieldStart = true;
       continue;
     }
     if (ch === '\r') continue;
+    if (ch !== ' ' && ch !== '\t') fieldStart = false;
     cell += ch;
   }
   row.push(cell);
@@ -478,6 +485,9 @@ export function parseCsvRows(raw: string): string[][] {
   let cell = '';
   let row: string[] = [];
   let inQuotes = false;
+  // deep1320: a quote only opens a quoted field at a field start;
+  // mid-field quotes (e.g. in a password) stay literal.
+  let fieldStart = true;
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
     if (inQuotes) {
@@ -489,13 +499,15 @@ export function parseCsvRows(raw: string): string[][] {
       } else cell += ch;
       continue;
     }
-    if (ch === '"') {
+    if (ch === '"' && fieldStart) {
       inQuotes = true;
+      fieldStart = false;
       continue;
     }
     if (ch === ',') {
       row.push(cell);
       cell = '';
+      fieldStart = true;
       continue;
     }
     if (ch === '\n') {
@@ -503,9 +515,11 @@ export function parseCsvRows(raw: string): string[][] {
       rows.push(row);
       row = [];
       cell = '';
+      fieldStart = true;
       continue;
     }
     if (ch === '\r') continue;
+    if (ch !== ' ' && ch !== '\t') fieldStart = false;
     cell += ch;
   }
   row.push(cell);

@@ -95,6 +95,8 @@ export default function SendsPage(props: SendsPageProps) {
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState<SendDraft | null>(null);
   const [showPassword, setShowPassword] = useState(false);
+  // deep1320: reveal does not carry across sends / create-edit switch.
+  useEffect(() => { setShowPassword(false); }, [selectedId, isCreating, isEditing]);
   const [sensitiveProof, setSensitiveProof] = useState<SensitiveProofInput>(EMPTY_SENSITIVE_PROOF);
   const [deleteProof, setDeleteProof] = useState<SensitiveProofInput>(EMPTY_SENSITIVE_PROOF);
   const [pendingDelete, setPendingDelete] = useState<Send | null>(null);

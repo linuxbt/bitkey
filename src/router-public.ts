@@ -407,7 +407,9 @@ export async function handlePublicRoute(
 
   const sendAccessFileMatch = path.match(/^\/api\/sends\/([^/]+)\/access\/file\/([^/]+)\/?$/i);
   if (sendAccessFileMatch && method === 'POST') {
-    const gated = await gatePublicBody();
+    // deep1320: legacy file-access path shares the send-access gate
+    // (10/min), aligned with the V2 path above.
+    const gated = await gatePublicBody('send-access', LIMITS.rateLimit.sendAccessRequestsPerMinute);
     if (gated instanceof Response) return gated;
     return handleAccessSendFile(gated, env, sendAccessFileMatch[1], sendAccessFileMatch[2]);
   }

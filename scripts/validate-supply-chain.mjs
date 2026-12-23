@@ -758,7 +758,15 @@ async function checkLockfileRegistry() {
           headers: { accept: 'application/json' },
           signal: AbortSignal.timeout(30000),
         });
-        if (res.ok) return await res.json();
+        if (res.ok) {
+          // deep1320: bounded read; registry metadata for one
+          // version is far below 8 MiB.
+          const declared = Number(res.headers.get('content-length') || 0);
+          if (declared > 8 * 1024 * 1024) throw new Error('registry metadata too large');
+          const text = await res.text();
+          if (text.length > 8 * 1024 * 1024) throw new Error('registry metadata too large');
+          return JSON.parse(text);
+        }
         lastError = new Error(`HTTP ${res.status}`);
         if (res.status < 500) break;
       } catch (err) {
@@ -1176,9 +1184,31 @@ const KNOWN_WRANGLER_SECTIONS = new Set([
   'kv_namespaces',
   'migrations',
   'r2_buckets',
+  'routes',
   'triggers',
   'vars',
 ]);
+
+// deep1320: per-section key allowlists. Section allowlisting alone
+// let top-level inline tables (routes = [...], services = {...}),
+// dotted keys and unknown keys inside known sections deploy
+// unreviewed; every key must now be known, and inline-table /
+// array-of-table values are refused outside the array keys below.
+const KNOWN_WRANGLER_KEYS = {
+  '': new Set(['name', 'main', 'compatibility_date', 'compatibility_flags', 'keep_vars', 'workers_dev', 'preview_urls']),
+  assets: new Set(['binding', 'directory', 'html_handling', 'not_found_handling', 'run_worker_first']),
+  build: new Set(['command']),
+  d1_databases: new Set(['binding', 'database_name', 'database_id', 'migrations_dir', 'migrations_table']),
+  'durable_objects.bindings': new Set(['name', 'class_name', 'script_name', 'environment']),
+  kv_namespaces: new Set(['binding', 'id', 'preview_id']),
+  migrations: new Set(['tag', 'new_classes', 'new_sqlite_classes', 'deleted_classes', 'renamed_classes']),
+  r2_buckets: new Set(['binding', 'bucket_name', 'preview_bucket_name', 'jurisdiction']),
+  routes: new Set(['pattern', 'custom_domain', 'zone_name', 'zone_id']),
+  triggers: new Set(['crons']),
+  // vars keys are compared against the template separately.
+  vars: null,
+};
+const WRANGLER_ARRAY_VALUE_KEYS = new Set(['compatibility_flags', 'crons', 'new_classes', 'new_sqlite_classes', 'deleted_classes', 'renamed_classes']);
 
 export function compareWranglerConfigs(templateText, localText, localLabel = 'wrangler.my.toml', options = {}) {
   const problems = [];
@@ -1196,6 +1226,38 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
           `${label}: unknown wrangler section [${section}] is not on the section allowlist ` +
             `(${[...KNOWN_WRANGLER_SECTIONS].filter(Boolean).join(', ')})`
         );
+        continue;
+      }
+      const allowedKeys = KNOWN_WRANGLER_KEYS[section];
+      for (const block of cfg.get(section) || []) {
+        for (const [key, value] of Object.entries(block)) {
+          if (key.includes('.')) {
+            problems.push(`${label}: dotted wrangler key ${key} in [${section || 'top-level'}] is not allowed; use a section`);
+            continue;
+          }
+          if (allowedKeys && !allowedKeys.has(key)) {
+            problems.push(`${label}: unknown wrangler key ${key} in [${section || 'top-level'}] is not on the key allowlist`);
+            continue;
+          }
+          const trimmed = String(value).trim();
+          if (trimmed.startsWith('{') || (trimmed.startsWith('[') && !WRANGLER_ARRAY_VALUE_KEYS.has(key))) {
+            problems.push(`${label}: wrangler key ${key} in [${section || 'top-level'}] must not use an inline table/array value`);
+          }
+        }
+      }
+    }
+    // Custom-domain routes: exact hostname pattern + custom_domain.
+    for (const block of cfg.get('routes') || []) {
+      const pattern = unquote(block.pattern).trim().toLowerCase();
+      if (!/^(?=.{4,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(pattern)) {
+        problems.push(`${label}: [[routes]] pattern ${JSON.stringify(block.pattern || '')} is not a plain custom-domain hostname`);
+      }
+      if (String(block.custom_domain || '').trim() !== 'true') {
+        problems.push(`${label}: [[routes]] for ${pattern || '(missing pattern)'} must set custom_domain = true`);
+      }
+      const zoneName = unquote(block.zone_name).trim().toLowerCase();
+      if (zoneName && pattern && pattern !== zoneName && !pattern.endsWith(`.${zoneName}`)) {
+        problems.push(`${label}: [[routes]] pattern ${pattern} is not under zone_name ${zoneName}`);
       }
     }
   }

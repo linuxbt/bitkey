@@ -393,12 +393,18 @@ function validateBitwardenZipEntries(entries: Awaited<ReturnType<ZipReader<unkno
   }
 
   let totalAttachmentBytes = 0;
+  let dataJsonCount = 0;
   for (const entry of entries) {
     if (entry.directory) continue;
     const name = zipEntryName(entry.filename);
     assertSafeZipEntryName(name);
     const lower = name.toLowerCase();
     if (lower !== 'data.json' && !bitwardenZipAttachmentMatch(name)) continue;
+    // deep1320: duplicate data.json entries are ambiguous; refuse
+    // instead of silently letting the last one win.
+    if (lower === 'data.json' && ++dataJsonCount > 1) {
+      throw new Error(t('txt_import_zip_duplicate_data_json'));
+    }
     const size = zipJsEntrySize(entry);
     if (size == null) throw new Error(t('txt_import_zip_entry_too_large', { size: formatMiB(MAX_IMPORT_TEXT_ENTRY_BYTES) }));
     if (lower === 'data.json') {
@@ -717,6 +723,12 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       }
     }
     const result = aggregate!;
+    // deep1320: a folder spanning chunks rides in every chunk, so
+    // the summed per-chunk folderCount double-counts it; report the
+    // distinct source folders instead.
+    result.folderCount = folderMode === 'original'
+      ? new Set((working.folders || []).map((folder: any) => String(folder?.id || folder?.name || '').trim()).filter(Boolean)).size
+      : 0;
     const heldBackAttachments = [...ambiguousAttachments, ...outOfRangeAttachments];
     if (heldBackAttachments.length) {
       result.attachmentCount += heldBackAttachments.length;

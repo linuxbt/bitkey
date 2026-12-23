@@ -137,7 +137,7 @@ $env:ENABLE_INVITES = '0'
 npm run deploy
 ```
 
-To turn a feature off again, remove its variable or set it to `0` and rebuild and deploy. Only `1` enables it. With Send off, links stop working, `/api/sends` returns 404 and sync returns an empty Send list. With personal API keys off, existing keys cannot start new sessions. Disabling either feature preserves stored data and active sessions. Still-valid keys and links may work again after re-enabling.
+To turn a feature off again, remove its variable or set it to `0` and rebuild and deploy. Only `1` enables it. The build strictly validates these three flags: only `1`, `0`, or unset are accepted; any other value such as `true` fails the build instead of silently disabling the feature. With Send off, links stop working, `/api/sends` returns 404 and sync returns an empty Send list. With personal API keys off, existing keys cannot start new sessions. Disabling either feature preserves stored data and active sessions. Still-valid keys and links may work again after re-enabling.
 
 ## 5. Configure runtime secrets and sign in
 

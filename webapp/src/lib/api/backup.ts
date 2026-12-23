@@ -52,6 +52,7 @@ export interface AdminBackupRunResponse {
     pruneFailedFileCount?: number;
     pruneFailedAttachmentBlobCount?: number;
     pruneError?: string | null;
+    sizeWarnings?: string[];
   };
   settings: AdminBackupSettings;
 }
