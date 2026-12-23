@@ -2438,6 +2438,19 @@ export default function App() {
     if (location !== DEVICE_MANAGEMENT_ROUTE) navigate(DEVICE_MANAGEMENT_ROUTE);
   }, [phase, hashPath, normalizedHashPath, location, navigate]);
 
+  // deep2040: a path-form Send link (/send/<id>/<key>) puts the
+  // decryption key in the request path (server logs, history,
+  // referrers). Scrub it into the hash form the share URL already
+  // uses, preserving any query string.
+  useEffect(() => {
+    if (!publicSendMatch || hashPath.startsWith('/send/')) return;
+    if (typeof window === 'undefined' || typeof window.history?.replaceState !== 'function') return;
+    const [, accessId, keyPart] = publicSendMatch;
+    const next = `/#/send/${accessId}${keyPart ? `/${keyPart}` : ''}${window.location.search || ''}`;
+    window.history.replaceState(null, '', next);
+    setHashPathRaw(window.location.hash || '');
+  }, [publicSendMatch, hashPath]);
+
   useEffect(() => {
     if (phase === 'app' && location === '/' && !isPublicSendRoute) navigate('/vault');
   }, [phase, location, isPublicSendRoute, navigate]);

@@ -1216,6 +1216,8 @@ const ru: Record<string, string> = {
   "txt_import_data_json_not_found": "data.json не найден в zip-архиве.",
   "txt_import_zip_duplicate_data_json": "ZIP archive contains more than one data.json; import aborted.",
   "txt_export_attachment_name_decrypt_failed": "An attachment name could not be decrypted; ZIP export aborted.",
+  "txt_export_attachments_skipped_missing": "Экспорт завершён, но {count} файл(ов) вложений отсутствовало (404) и было пропущено.",
+  "txt_backup_archive_bounds_exceeded": "Архив резервной копии превышает пределы восстановления (слишком много записей, дубликаты или слишком большой) и был отклонён.",
   "txt_import_zip_password_required": "Требуется пароль ZIP.",
   "txt_import_invalid_json_file": "Неверный файл JSON",
   "txt_import_failed": "Импорт не удался",

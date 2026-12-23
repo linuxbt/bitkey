@@ -67,6 +67,36 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const payload = await readPayload(request);
 
+  // deep2040: shape validation before password/step-up — a
+  // non-array domains field used to normalize to [] (silently
+  // clearing every rule) after burning a one-time step-up code.
+  const shapeFields: Array<[string, unknown]> = [
+    ['equivalentDomains', firstPresent(payload, ['equivalentDomains', 'EquivalentDomains'])],
+    ['customEquivalentDomains', firstPresent(payload, ['customEquivalentDomains', 'CustomEquivalentDomains'])],
+    ['excludedGlobalEquivalentDomains', firstPresent(payload, [
+      'excludedGlobalEquivalentDomains', 'ExcludedGlobalEquivalentDomains',
+      'globalEquivalentDomains', 'GlobalEquivalentDomains',
+    ])],
+  ];
+  for (const [field, value] of shapeFields) {
+    if (value !== undefined && !Array.isArray(value)) {
+      return errorResponse(`${field} must be an array`, 400);
+    }
+  }
+  const equivalentRaw = shapeFields[0][1];
+  if (Array.isArray(equivalentRaw) && equivalentRaw.some((group) => !Array.isArray(group))) {
+    return errorResponse('equivalentDomains entries must be arrays', 400);
+  }
+  const customRaw = shapeFields[1][1];
+  if (Array.isArray(customRaw) && customRaw.some((item) => {
+    if (Array.isArray(item)) return false;
+    if (!item || typeof item !== 'object') return true;
+    const domains = firstPresent(item as Record<string, unknown>, ['domains', 'Domains']);
+    return domains !== undefined && !Array.isArray(domains);
+  })) {
+    return errorResponse('customEquivalentDomains domains must be arrays', 400);
+  }
+
   const user = await storage.getUserById(userId);
   if (!user || user.status !== 'active') return errorResponse('User not found', 404);
   const masterPasswordHashRaw = firstPresent(payload, ['masterPasswordHash', 'MasterPasswordHash']);

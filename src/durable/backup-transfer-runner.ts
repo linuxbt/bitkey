@@ -52,6 +52,8 @@ interface RemoteAttachmentChunkRequest {
 interface RemoteAttachmentDownloadRequest {
   destination: BackupDestinationRecord;
   blobName?: string | null;
+  /** Per-blob byte cap from the signed manifest (deep2040). */
+  maxBytes?: number | null;
 }
 
 interface RemoteAttachmentBatchDownloadRequest {
@@ -552,7 +554,9 @@ export class BackupTransferRunner {
       if (!body?.destination || !isSafeBackupAttachmentBlobName(blobName)) {
         return badRequest('Remote attachment download payload is invalid');
       }
-      const file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`, this.env.BACKUP_ALLOWED_HOSTS).catch(() => null);
+      const maxBytes = Number(body?.maxBytes);
+      const cap = Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : BACKUP_DOWNLOAD_MAX_BYTES;
+      const file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`, this.env.BACKUP_ALLOWED_HOSTS, cap).catch(() => null);
       if (!file) {
         return badRequest('Remote attachment not found', 404);
       }

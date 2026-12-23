@@ -851,13 +851,15 @@ export async function reclaimExpiredPendingAttachments(
   const cutoff = nowMs - LIMITS.storage.pendingUploadTtlMs;
   const rows = await env.DB
     .prepare(
-      'SELECT id, cipher_id, size, upload_pending FROM attachments ' +
-      'WHERE upload_pending IN (1, 2) AND upload_pending_since IS NOT NULL AND upload_pending_since <= ? ' +
-      'ORDER BY upload_pending_since ASC LIMIT ?'
+      'SELECT attachments.id, attachments.cipher_id, attachments.size, attachments.upload_pending, ciphers.user_id AS user_id ' +
+      'FROM attachments LEFT JOIN ciphers ON ciphers.id = attachments.cipher_id ' +
+      'WHERE attachments.upload_pending IN (1, 2) AND attachments.upload_pending_since IS NOT NULL AND attachments.upload_pending_since <= ? ' +
+      'ORDER BY attachments.upload_pending_since ASC LIMIT ?'
     )
     .bind(cutoff, Math.max(1, Math.min(limit, 500)))
-    .all<{ id: string; cipher_id: string; size: number; upload_pending: number }>();
+    .all<{ id: string; cipher_id: string; size: number; upload_pending: number; user_id: string | null }>();
   let reclaimed = 0;
+  const affectedUsers = new Set<string>();
   for (const row of rows.results || []) {
     if (await isRestoreQuiesceActive(env.DB)) break;
     const key = getAttachmentObjectKey(row.cipher_id, row.id);
@@ -877,7 +879,7 @@ export async function reclaimExpiredPendingAttachments(
           .prepare('UPDATE attachments SET upload_pending = 0, upload_pending_since = NULL WHERE id = ? AND upload_pending = 2 AND upload_pending_since <= ? RETURNING id')
           .bind(row.id, cutoff)
           .first<{ id: string }>();
-        if (promoted) reclaimed += 1;
+        if (promoted) { reclaimed += 1; if (row.user_id) affectedUsers.add(row.user_id); }
         continue;
       }
       await object?.body?.cancel().catch(() => undefined);
@@ -889,7 +891,17 @@ export async function reclaimExpiredPendingAttachments(
       .first<{ id: string }>();
     if (deleted) {
       reclaimed += 1;
+      if (row.user_id) affectedUsers.add(row.user_id);
       await deleteBlobObject(env, key).catch(() => undefined);
+    }
+  }
+  // deep2040: promotion/deletion changes the owner's sync payload;
+  // bump the revision (coalesced per user) like the Send reclaim.
+  if (affectedUsers.size) {
+    const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+    for (const userId of affectedUsers) {
+      const revisionDate = await storage.updateRevisionDate(userId);
+      notifyUserVaultSync(env, userId, revisionDate, null);
     }
   }
   return reclaimed;

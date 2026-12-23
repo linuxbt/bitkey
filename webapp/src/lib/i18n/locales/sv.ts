@@ -1216,6 +1216,8 @@ const sv: Record<string, string> = {
   "txt_import_data_json_not_found": "data.json hittades inte i zip-arkivet.",
   "txt_import_zip_duplicate_data_json": "ZIP archive contains more than one data.json; import aborted.",
   "txt_export_attachment_name_decrypt_failed": "An attachment name could not be decrypted; ZIP export aborted.",
+  "txt_export_attachments_skipped_missing": "Exporten slutfördes, men {count} bifogad(e) fil(er) saknades (404) och hoppades över.",
+  "txt_backup_archive_bounds_exceeded": "Säkerhetskopiearkivet överskrider återställningsgränserna (för många poster, dubbletter eller för stort) och avvisades.",
   "txt_import_zip_password_required": "ZIP-lösenord krävs.",
   "txt_import_invalid_json_file": "Ogiltig JSON-fil",
   "txt_import_failed": "Importen misslyckades",

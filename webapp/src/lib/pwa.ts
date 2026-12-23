@@ -15,6 +15,12 @@ export function registerNodeWardenServiceWorker(): void {
           lastUpdateCheck = Date.now();
           void registration.update().catch(() => undefined);
         });
+        // deep2040: a tab left open and visible for days also checks
+        // hourly, not only on foreground transitions.
+        window.setInterval(() => {
+          lastUpdateCheck = Date.now();
+          void registration.update().catch(() => undefined);
+        }, 60 * 60 * 1000);
         return registration.update();
       })
       .catch(() => {

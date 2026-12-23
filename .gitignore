@@ -281,3 +281,18 @@ wrangler.*.toml
 !wrangler.toml
 !wrangler.kv.toml
 *.har
+
+# deep2040: more credential/export shapes (data extensions and exact
+# names only, after the source negations like the blocks above).
+*.1pux
+*.psafe3
+*.kbx
+*.keytab
+*.jwk
+*.truststore
+.vault-token
+*seed-phrase*.txt
+*mnemonic*.txt
+*kubeconfig*
+*.agilekeychain/
+*.opvault/

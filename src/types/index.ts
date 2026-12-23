@@ -8,7 +8,8 @@ export interface Env {
   };
   // Set to "1" to return 404 for the Web Vault while keeping client APIs available.
   HIDE_WEB_VAULT?: string;
-  // Set to "1" to avoid sending vault website domains to icon providers.
+  // Website icons are off by default; only the exact value "0"
+  // enables sending vault website domains to icon providers.
   DISABLE_ICON_DOWNLOAD?: string;
   // Mobile push relay is opt-in: only "1" enables it. When enabled, the
   // server registers an installation with Bitwarden's push service and

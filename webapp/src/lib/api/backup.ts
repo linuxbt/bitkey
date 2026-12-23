@@ -548,15 +548,37 @@ function readLocalArchiveExportedAt(bytes: Uint8Array): {
   encryptedV4: boolean;
   attachmentStorage: 'inline' | 'external';
   externalAttachmentCount: number;
+  archiveBoundsExceeded: boolean;
 } {
   let signedExportedAt: string | null = null;
   let manifestExportedAt: string | null = null;
   let encryptedV4 = false;
   let attachmentStorage: 'inline' | 'external' = 'inline';
   let externalAttachmentCount = 0;
+  // deep2040: whole-archive precheck from the central directory
+  // (the filter sees every entry before anything inflates): entry
+  // count, duplicate names and cumulative sizes are bounded like
+  // the server import, so a duplicate manifest/signature cannot
+  // smuggle a fresher exportedAt past the stale check and a forged
+  // archive cannot make the browser walk unbounded metadata.
+  let archiveBoundsExceeded = false;
   try {
+    const seenNames = new Set<string>();
+    let entryCount = 0;
+    let totalOriginalSize = 0;
+    let totalCompressedSize = 0;
     const files = unzipSync(bytes, {
       filter: (file) => {
+        entryCount += 1;
+        totalOriginalSize += Number(file.originalSize) || 0;
+        totalCompressedSize += Number(file.size) || 0;
+        if (entryCount > 10_000 || seenNames.has(file.name)
+          || totalOriginalSize > 64 * 1024 * 1024
+          || totalCompressedSize > 64 * 1024 * 1024) {
+          archiveBoundsExceeded = true;
+          throw new Error('Backup archive exceeds restore bounds');
+        }
+        seenNames.add(file.name);
         if (file.name === 'db.enc') encryptedV4 = true;
         // Stored entries must declare size === originalSize, and the
         // compressed size is capped too (forged-header guard).
@@ -590,15 +612,24 @@ function readLocalArchiveExportedAt(bytes: Uint8Array): {
     }
   } catch {
     // Unreadable archive: exportedAt stays null and stale, never guessed.
+    if (archiveBoundsExceeded) {
+      return {
+        signedExportedAt: null, manifestExportedAt: null, encryptedV4,
+        attachmentStorage, externalAttachmentCount, archiveBoundsExceeded,
+      };
+    }
   }
-  return { signedExportedAt, manifestExportedAt, encryptedV4, attachmentStorage, externalAttachmentCount };
+  return { signedExportedAt, manifestExportedAt, encryptedV4, attachmentStorage, externalAttachmentCount, archiveBoundsExceeded };
 }
 
 export async function verifyBackupFileIntegrity(bytes: Uint8Array, fileName: string): Promise<BackupFileIntegrityCheckResult> {
   const expectedPrefix = extractBackupFileChecksumPrefix(fileName);
   const actualHash = await sha256Hex(bytes);
   const actualPrefix = actualHash.slice(0, BACKUP_FILE_HASH_PREFIX_LENGTH);
-  const { signedExportedAt, manifestExportedAt, encryptedV4, attachmentStorage, externalAttachmentCount } = readLocalArchiveExportedAt(bytes);
+  const { signedExportedAt, manifestExportedAt, encryptedV4, attachmentStorage, externalAttachmentCount, archiveBoundsExceeded } = readLocalArchiveExportedAt(bytes);
+  if (archiveBoundsExceeded) {
+    throw new Error(t('txt_backup_archive_bounds_exceeded'));
+  }
   if (encryptedV4) {
     // Fail here, before any password/step-up prompt: importing this file
     // server-side can only fail. The V4 flow is local decrypt first.

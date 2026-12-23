@@ -255,21 +255,31 @@ async function writeCipherAudit(
 
 export function isValidEncString(value: unknown): value is string {
   if (typeof value !== 'string') return false;
-  const trimmed = value.trim();
-  const dot = trimmed.indexOf('.');
+  // deep2040: no whitespace/control characters anywhere (trimming
+  // used to launder " 2. ... " and embedded newlines into storage,
+  // where strict clients then fail to parse the field), and the type
+  // prefix is the known EncString range 0-7 in canonical decimal
+  // form (no "+2", "02", "2e0"). Segment counts stay permissive for
+  // the newer types — not narrowed to 2/7 only.
+  if (/[\s\u0000-\u001f\u007f]/.test(value)) return false;
+  const dot = value.indexOf('.');
   if (dot <= 0) return false;
-  const type = Number(trimmed.slice(0, dot));
-  if (!Number.isInteger(type) || type < 0) return false;
-  const parts = trimmed.slice(dot + 1).split('|');
+  const typeText = value.slice(0, dot);
+  if (!/^[0-7]$/.test(typeText)) return false;
+  const type = Number(typeText);
+  const parts = value.slice(dot + 1).split('|');
   if (parts.some((part) => part.length === 0)) return false;
 
   // Bitwarden's legacy symmetric EncString variants require IV + data,
   // while the authenticated AES-CBC-HMAC variant requires IV + data + MAC.
-  if (type === 0 || type === 1 || type === 4) return parts.length >= 2;
+  if (type === 0 || type === 1) return parts.length >= 2 && parts.length <= 3;
   if (type === 2) return parts.length === 3;
+  // RSA variants: 3/4 are a single segment, 5/6 add a MAC segment.
+  if (type === 3 || type === 4) return parts.length === 1;
+  if (type === 5 || type === 6) return parts.length >= 1 && parts.length <= 2;
 
-  // Keep newer one-part formats, such as COSE Encrypt0, future-compatible.
-  return parts.length >= 1;
+  // Type 7 (COSE Encrypt0) is a single segment.
+  return parts.length === 1;
 }
 
 // deep1680: the opaque `data` field is only ever a sealed blob (or
@@ -490,6 +500,18 @@ export function normalizeCipherForStorage(cipher: Cipher): Cipher {
   (cipher as any).reprompt = Number((cipher as any).reprompt) === 1 ? 1 : 0;
   const typeInt = normalizeScalarInt((cipher as any).type);
   if (typeInt !== null) (cipher as any).type = typeInt;
+  // deep2040: a typed payload that does not match the item type is
+  // nulled on every write path (create/import previously stored it
+  // beside the real payload; update already nulled it). Clients key
+  // rendering/decryption off type, so the stray payload is dead
+  // weight at best and a plaintext hiding place at worst.
+  if (typeInt !== null && typeInt >= 1 && typeInt <= 8) {
+    const typedKeys = ['login', 'secureNote', 'card', 'identity',
+      'sshKey', 'bankAccount', 'driversLicense', 'passport'] as const;
+    typedKeys.forEach((key, index) => {
+      if (index + 1 !== typeInt) (cipher as any)[key] = null;
+    });
+  }
   if (cipher.secureNote && typeof cipher.secureNote === 'object') {
     (cipher.secureNote as any).type = normalizeScalarInt((cipher.secureNote as any).type) ?? 0;
   }
@@ -562,6 +584,12 @@ export function normalizeCipherLoginForStorage(login: any): any {
     ? normalized.fido2Credentials.map((credential) => {
       if (!credential || typeof credential !== 'object') return credential;
       const next = normalizeLoginAliases(credential, [...FIDO2_ENCRYPTED_KEYS, 'creationDate']);
+      // deep2040: canonicalize the plaintext creationDate like every
+      // other cipher timestamp (invalid/far-future values must not
+      // ride into storage/sync verbatim).
+      if ('creationDate' in next) {
+        next.creationDate = normalizeCipherTimestamp(next.creationDate);
+      }
       for (const key of FIDO2_OPTIONAL_ENCRYPTED_KEYS) {
         if (typeof next[key] === 'string' && next[key].trim() === '') next[key] = null;
       }
@@ -1119,7 +1147,11 @@ export function cipherPayloadShapeError(value: unknown): string | null {
 
 function normalizeScalarInt(value: unknown): number | null {
   const num = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
-  return Number.isFinite(num) ? Math.trunc(num) : null;
+  if (!Number.isFinite(num)) return null;
+  // deep2040: clamp to int32 — official clients parse these scalars
+  // (type/match/linkedId/field type) as 32-bit ints and a larger
+  // stored value breaks their sync parse for the whole item.
+  return Math.max(-2147483648, Math.min(2147483647, Math.trunc(num)));
 }
 
 // Mirror syncIncomingAttachmentMetadata's change detection without

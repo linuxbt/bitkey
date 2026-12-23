@@ -947,6 +947,11 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
       throw new Error('S3 listing item limit exceeded');
     }
     continuationToken = extractXmlFirst(xml, 'NextContinuationToken') || '';
+    // deep2040: a hostile/buggy endpoint must not make us echo an
+    // unbounded token back in the next signed request URL.
+    if (continuationToken.length > 8192) {
+      throw new Error('S3 listing continuation token too large');
+    }
     // deep1560: a truncated listing with no continuation token is an
     // incomplete listing, not the end — never present it as complete
     // (retention/pruning decisions rest on this list).

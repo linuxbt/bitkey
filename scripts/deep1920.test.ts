@@ -21,7 +21,7 @@ test('lost-trust for another device requires MP + step-up', () => {
   const src = read('src/handlers/devices.ts');
   const fn = src.slice(src.indexOf('handleReportLostTrust'));
   assert.ok(fn.includes('actingDeviceIdentifier(request) !== deviceInfo.deviceIdentifier'));
-  assert.ok(fn.includes('verifyDeviceSecurityChangeBody(body, env, userId, true)'));
+  assert.ok(fn.includes('verifyDeviceSecurityChangeBody(body, env, userId, true, stepUpResult)'));
 });
 
 test('import SSH shell and incomplete FIDO2 are skipped', () => {

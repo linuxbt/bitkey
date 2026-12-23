@@ -86,7 +86,6 @@ export function normalizeEquivalentDomains(input: unknown): string[][] {
     if (seenGroups.has(key)) continue;
     seenGroups.add(key);
     totalDomains += domains.length;
-    totalDomains += domains.length;
     groups.push(domains);
   }
   return groups;
@@ -168,12 +167,18 @@ export function normalizeCustomEquivalentDomains(input: unknown): CustomEquivale
         : null;
     if (!record) continue;
 
-    const domains = normalizeEquivalentDomains([record.domains ?? record.Domains])[0];
-    if (!domains) continue;
+    const normalized = normalizeEquivalentDomains([record.domains ?? record.Domains])[0];
+    if (!normalized) continue;
+    // deep2040: the cumulative cap actually accumulates across
+    // rules (it was checked but never incremented), truncating the
+    // rule that crosses it like normalizeEquivalentDomains does.
+    const domains = normalized.slice(0, MAX_TOTAL_DOMAINS - totalDomains);
+    if (domains.length < 2) break;
 
     const key = domains.slice().sort().join('\n');
     if (seenGroups.has(key)) continue;
     seenGroups.add(key);
+    totalDomains += domains.length;
 
     const rawId = String(record.id ?? record.Id ?? '').trim();
     rules.push({

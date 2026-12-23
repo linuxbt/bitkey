@@ -7,6 +7,8 @@ import { jsonResponse, errorResponse } from '../utils/response';
 import { deleteBlobObject, getAttachmentObjectKey, getSendFileObjectKey } from '../services/blob-store';
 import { auditRequestMetadata, getAuditLogSettings, normalizeAuditLogSettings, saveAuditLogSettings, validateAuditLogSettingsInput, writeAuditEvent } from '../services/audit-events';
 import { notifyUserLogout } from '../durable/notifications-hub';
+import { unregisterMobilePushDevice } from '../services/push-relay';
+import { LIMITS } from '../config/limits';
 import {
   attachRotatedRecoveryCode,
   verifyExistingTwoFactorStepUp,
@@ -60,7 +62,10 @@ function randomHex(bytes: number): string {
 
 function buildInviteLink(request: Request, code: string): string {
   const url = new URL(request.url);
-  return `${url.origin}/?invite=${encodeURIComponent(code)}`;
+  // deep2040: hash form — the invite code never reaches the server
+  // in a request line (logs/referrers); the Web Vault already parses
+  // and scrubs hash-form invite links.
+  return `${url.origin}/#/register?invite=${encodeURIComponent(code)}`;
 }
 
 async function writeAuditLog(
@@ -590,6 +595,11 @@ export async function handleAdminDeleteUser(
     }
   }
 
+  // deep2040: capture push registrations before the rows cascade
+  // away, so the relay stops delivering to the deleted user's
+  // devices (unregistered only after the delete succeeds).
+  const pushUuids = (await storage.getDevicesByUserId(
+    target.id, LIMITS.device.maxDevicesPerUser)).map((d) => d.pushUuid).filter(Boolean);
   // Refresh tokens cascade with the user row; deleting them first
   // would log the account out even if the guard below refuses.
   const deleted = await storage.deleteUserById(target.id, {
@@ -612,6 +622,7 @@ export async function handleAdminDeleteUser(
       console.warn('Admin user delete left an orphaned blob');
     }
   }
+  await Promise.all(pushUuids.map((uuid) => unregisterMobilePushDevice(env, uuid)));
   notifyUserLogout(env, target.id);
   // After a self-delete the actor row no longer exists, so the audit
   // entry must not reference it (FK); the email in metadata is the

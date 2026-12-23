@@ -1582,7 +1582,8 @@ async function runScheduledBackupsInDurableObject(env: Env): Promise<void> {
 async function downloadRemoteAttachmentViaDurableObject(
   env: Env,
   destination: BackupDestinationRecord,
-  blobName: string
+  blobName: string,
+  maxBytes?: number
 ): Promise<Uint8Array | null> {
   const id = env.BACKUP_TRANSFER_RUNNER.idFromName('remote-attachment-restore');
   const stub = env.BACKUP_TRANSFER_RUNNER.get(id);
@@ -1594,6 +1595,10 @@ async function downloadRemoteAttachmentViaDurableObject(
     body: JSON.stringify({
       destination,
       blobName,
+      // deep2040: the single-file fallback carries the signed
+        // per-blob cap like the batch path; without it a swapped
+        // huge blob was buffered whole before the size check.
+      ...(maxBytes && maxBytes > 0 ? { maxBytes } : {}),
     }),
   });
   if (response.status === 404) {
@@ -1867,7 +1872,7 @@ export function createRemoteAttachmentLoader(options: {
   blobNames: string[];
   blobSizes: Map<string, number>;
   downloadBatch: (blobNames: string[]) => Promise<Map<string, Uint8Array>>;
-  downloadSingle: (blobName: string) => Promise<Uint8Array | null>;
+  downloadSingle: (blobName: string, maxBytes?: number) => Promise<Uint8Array | null>;
   maxCachedBytes?: number;
   batchSize?: number;
 }): {
@@ -1933,7 +1938,11 @@ export function createRemoteAttachmentLoader(options: {
     } catch {
       // Batch failed or was truncated by the size budget: fetch only the
       // requested blob. Caching the whole batch here was the OOM path.
-      cacheSet(normalized, await options.downloadSingle(normalized).catch(() => null));
+      const declaredSingle = Number(options.blobSizes.get(normalized) || 0);
+      cacheSet(normalized, await options.downloadSingle(
+        normalized,
+        Number.isFinite(declaredSingle) && declaredSingle > 0 ? declaredSingle : undefined
+      ).catch(() => null));
     }
     return cacheTake(normalized) ?? null;
   };
@@ -1972,7 +1981,7 @@ export async function importAndAuditRemoteBackupFile(
     blobSizes: externalAttachmentBlobSizes,
     downloadBatch: (batchNames) =>
       downloadRemoteAttachmentBatchViaDurableObject(env, destination, batchNames, externalAttachmentBlobSizes),
-    downloadSingle: (blobName) => downloadRemoteAttachmentViaDurableObject(env, destination, blobName),
+    downloadSingle: (blobName, maxBytes) => downloadRemoteAttachmentViaDurableObject(env, destination, blobName, maxBytes),
   });
   const progress: BackupRestoreProgressReporter = async (event) => {
     await touchLease();
@@ -2147,7 +2156,7 @@ export async function importAndAuditLocalExternalBackupFile(
     blobSizes: externalAttachmentBlobSizes,
     downloadBatch: (batchNames) =>
       downloadRemoteAttachmentBatchViaDurableObject(env, destination, batchNames, externalAttachmentBlobSizes),
-    downloadSingle: (blobName) => downloadRemoteAttachmentViaDurableObject(env, destination, blobName),
+    downloadSingle: (blobName, maxBytes) => downloadRemoteAttachmentViaDurableObject(env, destination, blobName, maxBytes),
   });
   const targetDeviceIdentifier = String(request.headers.get('X-NodeWarden-Acting-Device-Id') || '').trim() || null;
   const progress: BackupRestoreProgressReporter = async (event) => {

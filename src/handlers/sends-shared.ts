@@ -234,6 +234,9 @@ export function sanitizeSendData(
   for (const key of SEND_DATA_FIELDS[kind]) {
     if (Object.prototype.hasOwnProperty.call(source, key)) data[key] = source[key];
   }
+  // deep2040: hidden is a boolean on the wire; a string/object value
+  // stored verbatim would read truthy in clients ("false" included).
+  if (kind === 'text' && 'hidden' in data) data.hidden = data.hidden === true;
   if (stored) {
     for (const [key, value] of Object.entries(source)) {
       if (!(key in data) && key !== 'response'
@@ -417,6 +420,7 @@ export async function reclaimExpiredPendingSendUploads(
     .bind(cutoff, Math.max(1, Math.min(limit, 500)))
     .all<{ id: string; user_id: string; data: string; file_upload_pending: number }>();
   let reclaimed = 0;
+  const affectedUsers = new Set<string>();
   for (const row of rows.results || []) {
     if (await isRestoreQuiesceActive(env.DB)) break;
     let data: Record<string, unknown> = {};
@@ -439,7 +443,7 @@ export async function reclaimExpiredPendingSendUploads(
           .prepare('UPDATE sends SET file_upload_pending = 0, file_upload_pending_since = NULL WHERE id = ? AND file_upload_pending = 2 AND file_upload_pending_since <= ? RETURNING id')
           .bind(row.id, cutoff)
           .first<{ id: string }>();
-        if (promoted) reclaimed += 1;
+        if (promoted) { reclaimed += 1; affectedUsers.add(row.user_id); }
         continue;
       }
       await object?.body?.cancel().catch(() => undefined);
@@ -451,9 +455,20 @@ export async function reclaimExpiredPendingSendUploads(
       .first<{ id: string }>();
     if (deleted) {
       reclaimed += 1;
+      affectedUsers.add(row.user_id);
       if (fileId) {
         await deleteBlobObject(env, getSendFileObjectKey(row.id, fileId)).catch(() => undefined);
       }
+    }
+  }
+  // deep2040: a promoted/deleted pending Send changes the owner's
+  // sync payload; bump the revision (coalesced per user) so clients
+  // do not keep showing the pending/gone Send until an unrelated edit.
+  if (affectedUsers.size) {
+    const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+    for (const userId of affectedUsers) {
+      const revisionDate = await storage.updateRevisionDate(userId);
+      notifyUserVaultSync(env, userId, revisionDate, null);
     }
   }
   return reclaimed;

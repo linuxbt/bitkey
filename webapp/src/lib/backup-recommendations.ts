@@ -76,8 +76,7 @@ export const RECOMMENDED_PROVIDERS: RecommendedProvider[] = [
     name: 'pCloud',
     capacity: '10G',
     protocol: 'webdav',
-    signupUrl: 'https://u.pcloud.com/#/register?invite=GITx7ZvEU1N7',
-    hasAffiliateLink: true,
+    signupUrl: 'https://u.pcloud.com/#/register',
   },
   {
     id: 'backblaze-b2',

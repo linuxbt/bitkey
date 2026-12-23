@@ -2015,7 +2015,12 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
   if (!clientIdentifier) {
     return errorResponse('Client IP is required', 403);
   }
-  const recoverLimitKey = `${clientIdentifier}:recover-2fa`;
+  // deep2040: the per-IP lock is scoped to the submitted account
+  // (hashed) too, so failures against one account do not lock a
+  // shared-NAT address out of recovering a different account. The
+  // cross-IP account budget below is unchanged.
+  const accountBudgetKey = await recoverAccountBudgetKey(email);
+  const recoverLimitKey = `${clientIdentifier}:recover-2fa:${accountBudgetKey.slice('account:recover2fa:'.length)}`;
 
   const recoverAttemptCheck = await rateLimit.checkLoginAttempt(recoverLimitKey);
   if (!recoverAttemptCheck.allowed) {
@@ -2032,7 +2037,6 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
   // reservation; failure keeps it counted. Keyed by the submitted email
   // (hashed), so unknown accounts draw from their own bucket and the
   // response does not reveal whether the account exists.
-  const accountBudgetKey = await recoverAccountBudgetKey(email);
   const accountCheck = await rateLimit.reserveAccountLoginAttempt(accountBudgetKey);
   if (!accountCheck.allowed) {
     await rateLimit.refundLoginReservation(recoverAttemptCheck.reservationKey);

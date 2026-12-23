@@ -279,7 +279,9 @@ export async function clearDeviceKeys(
              encrypted_public_key = NULL,
              encrypted_private_key = NULL,
              updated_at = ?
-         WHERE user_id = ? AND device_identifier IN (${placeholders})`
+         WHERE user_id = ? AND device_identifier IN (${placeholders})
+           AND (encrypted_user_key IS NOT NULL OR encrypted_public_key IS NOT NULL
+             OR encrypted_private_key IS NOT NULL)`
       )
       .bind(new Date().toISOString(), userId, ...chunk)
       .run();
@@ -487,6 +489,14 @@ export async function saveTrustedTwoFactorDeviceToken(
   // check lives inside the INSERT so concurrent logins cannot race it.
   // speedfix: expired-row cleanup and the insert ride one D1 batch
   // (one remote round trip instead of two serial ones at login).
+  // deep2040: issuing a new remember token retires the older ones for
+  // the same user + device + category (web cookie vs client token are
+  // separate categories): a copied older token must not stay valid
+  // alongside its replacement. A later expiry already granted to the
+  // device (permanent trust) carries over to the replacement so
+  // rotation does not silently shorten trust. The delete is guarded
+  // on the new row existing, so a cap-refused insert deletes nothing.
+  const category = tokenKey.startsWith('web:') ? 'web' : 'client';
   const statements = [
     db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE expires_at < ?').bind(Date.now()),
     db.prepare(
@@ -500,6 +510,17 @@ export async function saveTrustedTwoFactorDeviceToken(
       tokenKey, userId, deviceIdentifier, expiresAtMs,
       tokenKey, userId, deviceIdentifier, userId, LIMITS.device.maxDevicesPerUser
     ),
+    db.prepare(
+      'UPDATE trusted_two_factor_device_tokens SET expires_at = MAX(expires_at, COALESCE((' +
+        'SELECT MAX(expires_at) FROM trusted_two_factor_device_tokens ' +
+        'WHERE user_id = ? AND device_identifier = ? AND token GLOB ? AND token <> ?), expires_at)) ' +
+        'WHERE token = ?'
+    ).bind(userId, deviceIdentifier, `${category}:sha256:*`, tokenKey, tokenKey),
+    db.prepare(
+      'DELETE FROM trusted_two_factor_device_tokens ' +
+        'WHERE user_id = ? AND device_identifier = ? AND token GLOB ? AND token <> ? ' +
+        'AND EXISTS (SELECT 1 FROM trusted_two_factor_device_tokens WHERE token = ?)'
+    ).bind(userId, deviceIdentifier, `${category}:sha256:*`, tokenKey, tokenKey),
   ];
   let result: any;
   if (typeof db.batch === 'function') {
@@ -507,6 +528,8 @@ export async function saveTrustedTwoFactorDeviceToken(
   } else {
     await statements[0].run();
     result = await statements[1].run();
+    await statements[2].run();
+    await statements[3].run();
   }
   return Number(result?.meta?.changes ?? 0) > 0;
 }

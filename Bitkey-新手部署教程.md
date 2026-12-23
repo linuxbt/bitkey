@@ -205,6 +205,8 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
 
 在 Worker 的 **Settings → Variables and Secrets** 中添加运行时变量 `BACKUP_ALLOWED_HOSTS`，类型可选 `Text` 或 `Secret`。两种类型都直接填写可信的最终主机名，用英文逗号分隔，例如 `dav.example.com,vault.s3.example.com`。S3 虚拟主机模式要包含桶名。
 
+可选变量（同样建议用 **Secret** 类型）：`WEBAUTHN_RP_NAME` 是 Passkey 提示中显示的名称（默认 `NodeWarden`）；`YUBICO_VALIDATION_URLS` 是逗号分隔的 HTTPS Yubico 验证端点（自建镜像），不设置则用 Yubico 默认端点，非 HTTPS/私有/回环地址会被忽略。
+
 **如果优先考虑隐私，建议选择 `Secret`**。保存后，Cloudflare 控制台会隐藏白名单原文。Bitkey 中有权查看备份设置的管理员仍能看到已配置的备份地址。
 
 **没有 RSA 兼容开关**
@@ -778,6 +780,8 @@ id = "替换为你现有KV命名空间的真实ID"
 - Deep1560（行为变化）：Passkey 认证挑战有效期由 17 分钟缩短为 5 分钟（创建与 key-set 更新不变），请及时完成仪式或重新发起。Send 创建/更新时 password/notes 传非字符串值会被拒绝（`400`），不再静默丢弃，避免 Send 意外变成无保护。旧版每周/每月备份计划（168/720 小时）可再次保存，间隔上限改为 720 小时。原样回传附件已存元数据不再刷新保险库 revision，文件夹名存入前会 trim，畸形同步响应不再能把缓存保险库覆盖成空快照。恢复 CLI 拒绝重复 option，不再静默取最后一个。
 - Deep1680（行为变化）：Send 的 name/notes/key/text/file-name 与条目的 `data` 字段现在必须是加密/密封值——新写入的明文会被拒绝（`400`），原样回显旧存量值仍允许，旧行保持可编辑。被封禁（banned）的设备在登录、刷新令牌和已有访问令牌上都会被拒绝。同步不再列出已过删除日期的 Send（已过期但未到删除日期的仍显示，可继续编辑），回收站条目在恢复前也拒绝改 favorite。Passkey 登录只为 Web Vault 会话签发备份设置用的 user-verification token。恢复 CLI 现在要求 pinned signer 文件带 `keyId` 并按公钥重算指纹——旧文件没有 keyId 的请重新导出 signer 公钥。
 - Deep1800（行为变化）：被封禁用户的公开 Send 不再可访问（与过期 Send 相同的不可用响应），账号恢复 active 后才恢复。网站图标只由确切的 `DISABLE_ICON_DOWNLOAD=0` 开启——`false`/`no`/`off` 不再开启，与本教程一致。`HIDE_WEB_VAULT=1` 时官方客户端的 Passkey connector 页面可再次正常加载。用声明了非默认 `digits`/`period`（非 6/30）的 `otpauth://` URI 注册验证器会被拒绝。旧版 Web Vault 按邮箱存下的签名钥匙 pin 会在下次登录时自动迁移；若服务器随后出示不同的钥匙，会像任何钥匙变更一样要求你确认。
+
+- Deep2040（行为变化）：邀请链接改用 hash 形式（`/#/register?invite=…`），邀请码不再出现在发往服务器的请求行里——旧的 query 形式链接仍可用，打开时会被清理。路径形式的 Send 链接（`/send/<id>/<key>`）打开时自动改写为 hash 形式。签发新的 2FA remember token 会退役同一设备的旧 token（永久信任的到期时间会继承）。ZIP/JSON 导出遇到附件文件缺失（404）时跳过并提示数量，不再整单中止。等价域名更新若 domains 字段不是数组，会在消耗一步验证代码之前以 `400` 拒绝。应用外壳与 service worker 每次加载都会重新验证，长时间打开的标签页每小时检查新的 service worker。
 
 ## 13. 官方参考资料
 

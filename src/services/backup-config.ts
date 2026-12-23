@@ -189,6 +189,9 @@ export function normalizeBackupEndpointUrl(value: string, label: string, allowed
 export function s3BucketBaseUrl(config: S3BackupDestination): URL {
   const endpoint = new URL(normalizeBackupEndpointUrl(config.endpoint, 'S3 endpoint'));
   const bucket = config.bucket.trim();
+  // deep2040: '.'/'..' as a path-style bucket segment is collapsed
+  // by URL normalization, escaping the endpoint path prefix.
+  if (bucket === '.' || bucket === '..') throw new Error('Invalid S3 bucket');
   if (config.addressingStyle === 'virtual-hosted-style' && bucket) {
     const name = bucket.toLowerCase();
     if (!/^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/.test(name)) throw new Error('Invalid S3 bucket hostname');

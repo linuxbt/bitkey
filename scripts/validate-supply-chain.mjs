@@ -641,6 +641,38 @@ export function validateLockfileRoot(lockRoot, pkg) {
   if (pkg?.workspaces) {
     problems.push('package.json: workspaces are not allowed (link entries install local code)');
   }
+  // deep2040: root lifecycle scripts run on the deploy machine
+  // during npm ci/install; this package needs none, so any of them
+  // appearing is install-time code smuggled past the dependency
+  // allowlists above.
+  for (const hook of ['preinstall', 'install', 'postinstall', 'prepare',
+    'prepublish', 'prepublishOnly', 'prepack', 'postpack']) {
+    if (pkg?.scripts && Object.prototype.hasOwnProperty.call(pkg.scripts, hook)) {
+      problems.push(`package.json: lifecycle script "${hook}" is not allowed (install-time code)`);
+    }
+  }
+  return problems;
+}
+
+/**
+ * deep2040: a repo .npmrc is honored by npm ci before any gate
+ * output is read — registry redirects, script-shell, prefix/cache
+ * relocation and ignore-scripts=false all change what install
+ * does. Only inert keys are allowed; anything else fails.
+ * Exported for regression tests.
+ */
+export function validateNpmrc(content) {
+  const problems = [];
+  const SAFE_KEYS = new Set(['engine-strict', 'legacy-peer-deps', 'fund', 'audit', 'loglevel']);
+  for (const rawLine of String(content || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+    const eq = line.indexOf('=');
+    const key = (eq >= 0 ? line.slice(0, eq) : line).trim().toLowerCase();
+    if (!SAFE_KEYS.has(key)) {
+      problems.push(`.npmrc: "${key}" is not allowed (install behavior must come from the lockfile/CLI, not a repo config)`);
+    }
+  }
   return problems;
 }
 
@@ -796,6 +828,10 @@ function checkLockfile() {
   );
   for (const p of validateLockfilePackages(lock.packages, overrides)) fail(p);
   for (const p of validateLockfileRoot(lock.packages?.[''], pkg)) fail(p);
+  const npmrcPath = path.join(ROOT, '.npmrc');
+  if (existsSync(npmrcPath)) {
+    for (const p of validateNpmrc(readFileSync(npmrcPath, 'utf8'))) fail(p);
+  }
   return Object.keys(lock.packages || {}).filter(
     (k) => k !== '' && !lock.packages[k]?.link && !lock.packages[k]?.inBundle
   ).length;
@@ -1088,6 +1124,19 @@ const MUST_IGNORE = [
   'nested/vault-backup-20261223.zip',
   'export.json',
   'nested/vault-export.json',
+  // deep2040: more credential/export shapes.
+  'export.1pux',
+  'vault.psafe3',
+  'nested/pubring.kbx',
+  'krb5.keytab',
+  'private.jwk',
+  'app.truststore',
+  '.vault-token',
+  'seed-phrase.txt',
+  'wallet-mnemonic.txt',
+  'prod.kubeconfig',
+  'nested/vault.agilekeychain/data.js',
+  'nested/vault.opvault/profile.js',
   // deep1800: root-level restore-drill dumps.
   'db.json',
   'data.json',

@@ -1277,6 +1277,8 @@ const en: Record<string, string> = {
   "txt_import_data_json_not_found": "data.json not found in zip archive.",
   "txt_import_zip_duplicate_data_json": "ZIP archive contains more than one data.json; import aborted.",
   "txt_export_attachment_name_decrypt_failed": "An attachment name could not be decrypted; ZIP export aborted.",
+  "txt_export_attachments_skipped_missing": "Export finished, but {count} attachment file(s) were missing (404) and were skipped.",
+  "txt_backup_archive_bounds_exceeded": "Backup archive exceeds restore bounds (too many entries, duplicates, or too large) and was refused.",
   "txt_import_zip_password_required": "ZIP password is required.",
   "txt_import_invalid_json_file": "Invalid JSON file",
   "txt_import_failed": "Import failed",

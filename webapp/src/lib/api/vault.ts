@@ -286,7 +286,13 @@ export async function getAttachmentDownloadInfo(
   attachmentId: string
 ): Promise<AttachmentDownloadInfo> {
   const resp = await authedFetch(`/api/ciphers/${encodeURIComponent(cipherId)}/attachment/${encodeURIComponent(attachmentId)}`);
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Failed to load attachment'));
+  if (!resp.ok) {
+    // deep2040: carry the status so export can skip a 404 (blob gone)
+    // without masking other failures as skippable.
+    const error = new Error(await parseErrorMessage(resp, 'Failed to load attachment')) as Error & { status?: number };
+    error.status = resp.status;
+    throw error;
+  }
   const body =
     (await parseJson<{
       id?: string;

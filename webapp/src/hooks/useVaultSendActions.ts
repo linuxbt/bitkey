@@ -1411,6 +1411,10 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         let plainJsonDocCache: Record<string, unknown> | null = null;
         let encryptedJsonCache: string | null = null;
         let nodeWardenAttachmentsCache: Awaited<ReturnType<typeof buildNodeWardenAttachmentRecords>> | null = null;
+        // deep2040: attachments whose blob is gone (404) are skipped
+        // and counted, not fatal to the whole export; the count is
+        // surfaced as a warning after the download.
+        let skippedMissingAttachments = 0;
 
         const getPlainJson = async () => {
           if (!plainJsonCache) {
@@ -1447,6 +1451,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           const userEnc = base64ToBytes(session.symEncKey!);
           const userMac = base64ToBytes(session.symMacKey!);
           const out: ZipAttachmentEntry[] = [];
+          skippedMissingAttachments = 0;
           // deep1440: bound total attachment bytes held in memory
           // during ZIP export (per-file and aggregate).
           let totalAttachmentBytes = 0;
@@ -1478,12 +1483,25 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
               assertStillUnlocked();
               const attachmentId = String(attachment?.id || '').trim();
               if (!attachmentId) continue;
-              const info = await getAttachmentDownloadInfo(authedFetch, cipherId, attachmentId);
+              let info;
+              try {
+                info = await getAttachmentDownloadInfo(authedFetch, cipherId, attachmentId);
+              } catch (error) {
+                if ((error as { status?: number })?.status === 404) {
+                  skippedMissingAttachments += 1;
+                  continue;
+                }
+                throw error;
+              }
               const declaredSize = Number((attachment as { size?: unknown })?.size);
               if (Number.isFinite(declaredSize) && declaredSize > MAX_EXPORT_ATTACHMENT_BYTES) {
                 throw new Error('Attachment export exceeds the 128 MiB in-browser limit');
               }
               const fileResp = await fetch(info.url, { cache: 'no-store' });
+              if (fileResp.status === 404) {
+                skippedMissingAttachments += 1;
+                continue;
+              }
               if (!fileResp.ok) throw new Error(`Failed to download attachment ${attachmentId}`);
               const contentLength = Number(fileResp.headers.get('content-length'));
               if (Number.isFinite(contentLength)
@@ -1649,6 +1667,9 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         // built, the plaintext file must not land on the lock screen.
         assertStillUnlocked();
         downloadBytesAsFile(result.bytes, result.fileName, result.mimeType);
+        if (skippedMissingAttachments > 0) {
+          onNotify('warning', t('txt_export_attachments_skipped_missing', { count: skippedMissingAttachments }));
+        }
       },
       downloadingAttachmentKey,
       attachmentDownloadPercent,

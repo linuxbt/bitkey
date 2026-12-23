@@ -5,6 +5,18 @@ import { createXaesKey, decryptVaultItemEnvelope, encodeXaesKey, encryptBw, encr
 import type { Cipher, CipherField, CipherLoginUri, CipherPasswordHistoryEntry } from './types';
 
 const decoder = new Decoder({ mapsAsObjects: true });
+
+// deep2040: expanded-array caps mirror the server cipher limits
+// (cipherMaxFields/PasswordHistory/Uris/Fido2Credentials); a sealed
+// blob is authenticated, but a corrupt/hostile one must not make
+// the Web Vault seal unbounded entries on expand.
+function cappedArray<T>(value: unknown, cap: number): T[] {
+  if (value == null) return [];
+  if (!Array.isArray(value) || value.length > cap) {
+    throw new Error('Invalid vault item content');
+  }
+  return value as T[];
+}
 const itemTypes = ['', 'login', 'secureNote', 'card', 'identity', 'sshKey', 'bankAccount', 'driversLicense', 'passport'];
 
 // Convert the SDK's authenticated, whole-item format to the web vault's encrypted field model.
@@ -33,10 +45,10 @@ export async function expandSealedCipher(cipher: Cipher, userEnc: Uint8Array, us
     ...cipher, key, data: null, name: await seal(content.name), notes: await seal(content.notes),
     expandedKeyReplaced: replaceKey,
     login: null, card: null, identity: null, secureNote: null, sshKey: null, bankAccount: null, driversLicense: null, passport: null,
-    fields: await Promise.all((content.fields ?? []).map(async (field: CipherField) => ({
+    fields: await Promise.all(cappedArray<CipherField>(content.fields, 200).map(async (field: CipherField) => ({
       type: field.type, linkedId: field.linkedId, name: await seal(field.name), value: await seal(field.value),
     }))),
-    passwordHistory: await Promise.all((content.passwordHistory ?? []).map(async (entry: CipherPasswordHistoryEntry) => ({
+    passwordHistory: await Promise.all(cappedArray<CipherPasswordHistoryEntry>(content.passwordHistory, 100).map(async (entry: CipherPasswordHistoryEntry) => ({
       lastUsedDate: entry.lastUsedDate, password: await seal(entry.password),
     }))),
   };
@@ -45,10 +57,10 @@ export async function expandSealedCipher(cipher: Cipher, userEnc: Uint8Array, us
     const { uris, fido2Credentials, passwordRevisionDate, autofillOnPageLoad, httpAuthenticationEnabled, ...text } = fields;
     result.login = {
       ...await sealFields(text), passwordRevisionDate, autofillOnPageLoad, httpAuthenticationEnabled,
-      uris: await Promise.all((uris ?? []).map(async ({ uri, match }: CipherLoginUri) => ({
+      uris: await Promise.all(cappedArray<CipherLoginUri>(uris, 100).map(async ({ uri, match }: CipherLoginUri) => ({
         uri: await seal(uri), match, uriChecksum: uri ? await seal(await sha256Base64(uri)) : null,
       }))),
-      fido2Credentials: await Promise.all((fido2Credentials ?? []).map(async ({ creationDate, ...credential }: Record<string, unknown>) => ({
+      fido2Credentials: await Promise.all(cappedArray<Record<string, unknown>>(fido2Credentials, 50).map(async ({ creationDate, ...credential }: Record<string, unknown>) => ({
         ...await sealFields(credential), creationDate,
       }))),
     };

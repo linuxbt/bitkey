@@ -349,7 +349,14 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
 
   const device = await storage.getDevice(userId, identifier);
   if (!device) return attachRotatedRecoveryCode(errorResponse('Device registration failed', 500), stepUpResult);
-  await writeAuditEvent(storage, {
+  // deep2040: audit only an actual change — byte-identical
+  // re-registration (official clients do this routinely) is not an
+  // event, and flooding the log with it buries real registrations.
+  const registerChanged = saved !== false && (!existing
+    || existing.name !== name || existing.type !== type
+    || trustKeysChanged(existing, keys, true)
+    || (!!pushToken && pushToken !== String(existing.pushToken || '')));
+  if (registerChanged) await writeAuditEvent(storage, {
     actorUserId: userId,
     action: 'device.register',
     category: 'device',
@@ -376,17 +383,22 @@ export async function handleReportLostTrust(request: Request, env: Env, userId: 
   // deep1920: session-only only for the acting device itself;
   // clearing another device's trust needs MP + step-up, same as
   // revoke/untrust/delete.
+  // deep2040: pass the step-up sink so a recovery code consumed as
+  // proof is rotated and the replacement reaches the caller, like
+  // every other device security change.
+  const stepUpResult: TwoFactorStepUpResult = {};
   if (actingDeviceIdentifier(request) !== deviceInfo.deviceIdentifier) {
-    const verified = await verifyDeviceSecurityChangeBody(body, env, userId, true);
-    if (verified instanceof Response) return verified;
+    const verified = await verifyDeviceSecurityChangeBody(body, env, userId, true, stepUpResult);
+    if (verified instanceof Response) return attachRotatedRecoveryCode(verified, stepUpResult);
   }
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   // deep840 A7: reporting lost trust actually clears that device's
   // trust material and 2FA remember tokens, not just an audit row.
-  await storage.clearDeviceKeys(userId, [deviceInfo.deviceIdentifier]);
-  await storage.deleteTrustedTwoFactorTokensByDevice(userId, deviceInfo.deviceIdentifier);
-  await writeAuditEvent(storage, {
+  const clearedKeys = await storage.clearDeviceKeys(userId, [deviceInfo.deviceIdentifier]);
+  const clearedTokens = await storage.deleteTrustedTwoFactorTokensByDevice(userId, deviceInfo.deviceIdentifier);
+  // deep2040: audit only when something was actually cleared.
+  if (clearedKeys > 0 || clearedTokens > 0) await writeAuditEvent(storage, {
     actorUserId: userId,
     action: 'device.lost_trust',
     category: 'device',
@@ -399,7 +411,7 @@ export async function handleReportLostTrust(request: Request, env: Env, userId: 
       ...auditRequestMetadata(request),
     },
   });
-  return new Response(null, { status: 200 });
+  return attachRotatedRecoveryCode(new Response(null, { status: 200 }), stepUpResult);
 }
 
 // GET /api/devices
@@ -673,12 +685,15 @@ export async function handleUpdateDeviceName(
   }
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  const before = await storage.getDevice(userId, normalized);
   const updated = await storage.updateDeviceName(userId, normalized, name);
   if (!updated) return attachRotatedRecoveryCode(errorResponse('Device not found', 404), stepUpResult);
 
   const device = await storage.getDevice(userId, normalized);
   if (!device) return attachRotatedRecoveryCode(errorResponse('Device not found', 404), stepUpResult);
-  await writeAuditEvent(storage, {
+  // deep2040: renaming to the same name is not an audit event
+  // (D1 meta.changes counts the matched row either way).
+  if ((before?.deviceNote || '') !== name) await writeAuditEvent(storage, {
     actorUserId: userId,
     action: 'device.name.update',
     category: 'device',
@@ -719,11 +734,17 @@ export async function handleDeleteAllDevices(request: Request, env: Env, userId:
     return attachRotatedRecoveryCode(
       errorResponse('Account changed concurrently; retry', 409), stepUpResult);
   }
+  // deep2040: capture push registrations before the rows go, so the
+  // relay stops delivering to devices that no longer exist (single
+  // delete already unregisters; delete-all did not).
+  const pushUuids = (await storage.getDevicesByUserId(
+    userId, LIMITS.device.maxDevicesPerUser)).map((d) => d.pushUuid).filter(Boolean);
   const [removedTrusted, removedSessions, removedDevices] = await Promise.all([
     storage.deleteTrustedTwoFactorTokensByUserId(userId),
     storage.deleteRefreshTokensByUserId(userId),
     storage.deleteDevicesByUserId(userId),
   ]);
+  await Promise.all(pushUuids.map((uuid) => unregisterMobilePushDevice(env, uuid)));
   notifyUserLogout(env, userId, null);
   await writeAuditEvent(storage, {
     actorUserId: userId,

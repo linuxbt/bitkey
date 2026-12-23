@@ -198,6 +198,15 @@ export function applyCors(
       headers.set('Content-Security-Policy', "default-src 'none'; img-src 'self' data:; frame-ancestors 'none'; upgrade-insecure-requests");
     }
   }
+  // deep2040: the app shell (HTML) and the service worker script
+  // must revalidate on every load — a cached shell/sw.js pins the
+  // vault to a stale build (and a stale worker) after an upgrade.
+  // Hashed assets keep their cache headers.
+  const responsePath = new URL(request.url).pathname.toLowerCase();
+  if (responsePath === '/sw.js'
+    || String(headers.get('Content-Type') || '').toLowerCase().includes('text/html')) {
+    headers.set('Cache-Control', 'no-cache');
+  }
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,

@@ -1269,6 +1269,8 @@ const ja: Record<string, string> = {
   "txt_import_data_json_not_found": "ZIP アーカイブ内に data.json が見つかりません。",
   "txt_import_zip_duplicate_data_json": "ZIP archive contains more than one data.json; import aborted.",
   "txt_export_attachment_name_decrypt_failed": "An attachment name could not be decrypted; ZIP export aborted.",
+  "txt_export_attachments_skipped_missing": "エクスポートは完了しましたが、{count} 件の添付ファイルが見つからず (404)、スキップされました。",
+  "txt_backup_archive_bounds_exceeded": "バックアップアーカイブが復元上限（エントリ数超過、重複、またはサイズ超過）を超えているため拒否されました。",
   "txt_import_zip_password_required": "ZIP のパスワードが必要です。",
   "txt_import_invalid_json_file": "JSON ファイルが無効です",
   "txt_import_failed": "インポートに失敗しました",

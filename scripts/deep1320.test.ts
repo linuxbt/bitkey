@@ -49,7 +49,8 @@ test('deep1320 dec*/proof fields are stripped at any depth on storage', () => {
   assert.equal(cipher.fields[0].type, 1);
   assert.equal(cipher.fields[0].linkedId, null);
   assert.equal(cipher.passwordHistory[0].lastUsedDate, null);
-  assert.equal(cipher.secureNote.type, 2);
+  // deep2040: a typed payload mismatched with the item type is nulled.
+  assert.equal(cipher.secureNote, null);
 });
 
 test('deep1320 response passthrough drops aliases/attachments2/dec/proof', () => {

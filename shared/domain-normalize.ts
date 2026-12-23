@@ -185,6 +185,25 @@ const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
   'softr.app',
   'glide.page',
   'lovable.app',
+  // deep2040: more multi-tenant platform suffixes (PSL private
+  // section shapes): a tenant host must never collapse to the
+  // platform root as an equivalent-domain root.
+  'cloudfront.net',
+  'amazonaws.com',
+  'amplifyapp.com',
+  'elasticbeanstalk.com',
+  'awsapps.com',
+  'elb.amazonaws.com',
+  'a.run.app',
+  'r2.cloudflarestorage.com',
+  'azure-api.net',
+  'azurecontainer.io',
+  'digitaloceanspaces.com',
+  'linodeobjects.com',
+  'backblazeb2.com',
+  'wasabisys.com',
+  'githubpreview.dev',
+  'koyeb.app',
 ]);
 
 // Second-level labels that registries under a ccTLD reserve as
@@ -222,6 +241,15 @@ function publicSuffixLength(labels: string[]): number {
   const tld = labels[labels.length - 1];
   const second = labels[labels.length - 2];
   const third = labels[labels.length - 3];
+  // deep2040: regional AWS tenant suffixes whose region label varies:
+  // <api>.execute-api.<region>.amazonaws.com and
+  // <bucket>.s3-website-<region>.amazonaws.com /
+  // <bucket>.s3-website.<region>.amazonaws.com.
+  if (tld === 'com' && second === 'amazonaws') {
+    if (labels.length >= 4 && labels[labels.length - 4] === 'execute-api') length = Math.max(length, 4);
+    if (third?.startsWith('s3-website-')) length = Math.max(length, 3);
+    if (labels.length >= 4 && labels[labels.length - 4] === 's3-website') length = Math.max(length, 4);
+  }
   // US locality suffixes: k12.ca.us, cc.ca.us, lib.ca.us, state.ca.us.
   if (tld === 'us' && second?.length === 2 && third
     && ['k12', 'cc', 'lib', 'state', 'dst'].includes(third)) {

@@ -720,6 +720,7 @@ export function assertZipCentralDirectoryBounds(zip: Uint8Array): void {
   const centralDirectoryEnd = centralDirectoryOffset + centralDirectorySize;
   const seenNames = new Set<string>();
   let totalUncompressed = 0;
+  let totalCompressed = 0;
   let offset = centralDirectoryOffset;
   for (let index = 0; index < entryCount; index += 1) {
     if (offset + 46 > centralDirectoryEnd || view.getUint32(offset, true) !== 0x02014b50) {
@@ -733,6 +734,18 @@ export function assertZipCentralDirectoryBounds(zip: Uint8Array): void {
     totalUncompressed += uncompressedSize;
     if (totalUncompressed > CLI_MAX_BACKUP_EXTRACTED_BYTES) {
       throw new Error('Backup archive expands beyond the current restore limit');
+    }
+    // deep2040: cumulative compressed size is capped too, and a
+    // stored (method 0) entry must declare compressed ==
+    // uncompressed — a forged header otherwise makes the inflater
+    // read past the entry into neighbouring data.
+    totalCompressed += compressedSize;
+    if (totalCompressed > CLI_MAX_BACKUP_EXTRACTED_BYTES) {
+      throw new Error('Backup archive compressed size exceeds the current restore limit');
+    }
+    const method = view.getUint16(offset + 10, true);
+    if (method === 0 && compressedSize !== uncompressedSize) {
+      throw new Error('Invalid backup archive: stored entry size mismatch');
     }
     const nameLength = view.getUint16(offset + 28, true);
     const extraLength = view.getUint16(offset + 30, true);
