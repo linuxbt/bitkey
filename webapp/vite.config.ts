@@ -15,7 +15,7 @@ const RUNTIME_CACHE = \`\${CACHE_VERSION}-runtime\`;
 
 const PRECACHE_URLS = ${JSON.stringify(precacheUrls, null, 2)};
 const CRITICAL_SHELL_URLS = ['/', '/index.html'];
-const NEVER_CACHE_PATH_RE = /^\\/(?:api|identity|setup|config|notifications|icons|\\.well-known|cdn-cgi)(?:\\/|$)/;
+const NEVER_CACHE_PATH_RE = /^\\/(?:api|identity|setup|config|notifications|icons|\\.well-known|cdn-cgi|devices|auth-requests|webauthn|accounts|two-factor|fill-assist|web-bootstrap|v1)(?:\\/|$)/;
 // Only known application routes may write the cached shell. A
 // navigation anywhere else (a chunk, robots.txt, an unknown HTML
 // endpoint, a redirect target) is served from the network but never
@@ -74,7 +74,8 @@ function pathExtension(pathname) {
 }
 
 function isShellPath(pathname) {
-  return SHELL_PATHS.has(pathname)
+  const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, '') || '/' : pathname;
+  return SHELL_PATHS.has(normalized)
     || /^\\/send\\/[^/]+(?:\\/[^/]+)?\\/?$/.test(pathname);
 }
 

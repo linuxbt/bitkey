@@ -934,6 +934,13 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
       throw new Error('S3 listing item limit exceeded');
     }
     continuationToken = extractXmlFirst(xml, 'NextContinuationToken') || '';
+    // deep1560: a truncated listing with no continuation token is an
+    // incomplete listing, not the end — never present it as complete
+    // (retention/pruning decisions rest on this list).
+    if (!continuationToken
+      && (extractXmlFirst(xml, 'IsTruncated') || '').trim().toLowerCase() === 'true') {
+      throw new Error('S3 listing truncated without continuation token');
+    }
     if (continuationToken) {
       if (seenTokens.has(continuationToken) || seenTokens.size >= 100) {
         throw new Error('S3 listing pagination limit exceeded');

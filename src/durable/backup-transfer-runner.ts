@@ -128,7 +128,7 @@ async function remoteBlobHashMatches(
   session: ReturnType<typeof createRemoteBackupTransferSession>,
   path: string, sizeBytes: number, expectedSha256: string
 ): Promise<boolean> {
-  const remote = await session.download(path).catch(() => null);
+  const remote = await session.download(path, sizeBytes).catch(() => null);
   return !!remote && remote.bytes.byteLength === sizeBytes
     && sha256HexOfBytes(remote.bytes) === expectedSha256;
 }

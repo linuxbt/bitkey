@@ -511,13 +511,18 @@ export async function handleUpdateAttachmentMetadata(
     if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
   }
 
-  if (!(await storage.saveAttachment(attachment, { mustExist: true, userId, expected }))) {
+  // deep1560: echoing the stored values back unchanged writes
+  // nothing and does not bump the cipher revision.
+  if (metadataChanged
+    && !(await storage.saveAttachment(attachment, { mustExist: true, userId, expected }))) {
     const current = await storage.getAttachmentForUser(attachmentId, userId);
     return attachRotatedRecoveryCode(current && current.cipherId === cipherId
       ? errorResponse('The attachment was changed by another request. Resync and try again.', 409)
       : errorResponse('Attachment not found', 404), stepUpResult);
   }
-  const revisionInfo = await storage.updateCipherRevisionDate(cipherId);
+  const revisionInfo = metadataChanged
+    ? await storage.updateCipherRevisionDate(cipherId)
+    : null;
   if (revisionInfo) {
     notifyVaultSyncForRequest(request, env, revisionInfo.userId, revisionInfo.revisionDate);
     notifyCipherUpdateForRequest(request, env, cipher, revisionInfo.revisionDate);

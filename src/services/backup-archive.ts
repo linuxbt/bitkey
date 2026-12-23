@@ -454,7 +454,7 @@ function readArchiveExportedAt(bytes: Uint8Array): {
     // the catch below: exportedAt stays null, stale=true.
     const files = unzipBackupArchiveEntries(
       bytes,
-      { 'manifest.json': 1024 * 1024, 'signature.json': 1024 * 1024 },
+      { 'manifest.json': 16 * 1024 * 1024, 'signature.json': 1024 * 1024 },
       (name) => { if (name === 'db.enc') encryptedV4 = true; }
     );
     const decoder = new TextDecoder();

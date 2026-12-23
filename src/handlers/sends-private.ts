@@ -154,6 +154,24 @@ function sendUpdateProofWording(
 // Large-field caps for Send payloads. Name/notes/key are EncStrings and
 // the password field is a client hash (or short plaintext from older
 // clients); the caps sit far above real values.
+// deep1560: a present password/notes that is neither string nor null
+// is refused, never silently dropped — dropping a non-string password
+// used to create an unprotected Send the owner believed was protected.
+function invalidSendPasswordOrNotes(
+  passwordRaw: { present: boolean; value: unknown },
+  notesRaw: { present: boolean; value: unknown }
+): Response | null {
+  if (passwordRaw.present && passwordRaw.value !== null
+    && typeof passwordRaw.value !== 'string') {
+    return errorResponse('Invalid password', 400);
+  }
+  if (notesRaw.present && notesRaw.value !== null
+    && typeof notesRaw.value !== 'string') {
+    return errorResponse('Invalid notes', 400);
+  }
+  return null;
+}
+
 function textRawPresent(body: unknown): boolean {
   return getAliasedProp(body, ['text', 'Text']).present;
 }
@@ -445,6 +463,8 @@ export async function handleCreateSend(request: Request, env: Env, userId: strin
   }
   const notesRaw = getAliasedProp(body, ['notes', 'Notes']);
   const passwordRaw = getAliasedProp(body, ['password', 'Password']);
+  const passwordNotesError = invalidSendPasswordOrNotes(passwordRaw, notesRaw);
+  if (passwordNotesError) return passwordNotesError;
   const authTypeRaw = getAliasedProp(body, ['authType', 'AuthType']);
   const emailsRaw = getAliasedProp(body, ['emails', 'Emails']);
 
@@ -597,6 +617,8 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
   }
   const notesRaw = getAliasedProp(body, ['notes', 'Notes']);
   const passwordRaw = getAliasedProp(body, ['password', 'Password']);
+  const passwordNotesError = invalidSendPasswordOrNotes(passwordRaw, notesRaw);
+  if (passwordNotesError) return passwordNotesError;
   const authTypeRaw = getAliasedProp(body, ['authType', 'AuthType']);
   const emailsRaw = getAliasedProp(body, ['emails', 'Emails']);
 
@@ -900,6 +922,10 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   }
 
   const notesRaw = getAliasedProp(body, ['notes', 'Notes']);
+  const passwordNotesError = invalidSendPasswordOrNotes(
+    getAliasedProp(body, ['password', 'Password']), notesRaw
+  );
+  if (passwordNotesError) return passwordNotesError;
   if (notesRaw.present) {
     send.notes = typeof notesRaw.value === 'string' ? notesRaw.value : null;
   }

@@ -193,7 +193,7 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
                   <strong className="value-ellipsis" title={props.selectedCipher.login.decUsername || ''}>{props.selectedCipher.login.decUsername || ''}</strong>
                 </div>
                 <div className="kv-actions">
-                  <button type="button" className="btn btn-secondary small" onClick={() => copyToClipboard(props.selectedCipher.login?.decUsername || '')}>
+                  <button type="button" className="btn btn-secondary small" onClick={() => copyToClipboard(props.selectedCipher.login?.decUsername || '', { secret: false })}>
                     <Clipboard size={14} className="btn-icon" /> {t('txt_copy')}
                   </button>
                 </div>
@@ -374,7 +374,7 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
                   </strong>
                 </div>
                 <div className="kv-actions">
-                  <button type="button" className="btn btn-secondary small" onClick={() => copyToClipboard(props.selectedCipher.sshKey?.decFingerprint || '')}>
+                  <button type="button" className="btn btn-secondary small" onClick={() => copyToClipboard(props.selectedCipher.sshKey?.decFingerprint || '', { secret: false })}>
                     <Clipboard size={14} className="btn-icon" /> {t('txt_copy')}
                   </button>
                 </div>

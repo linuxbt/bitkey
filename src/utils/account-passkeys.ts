@@ -16,6 +16,9 @@ import { getConfiguredWebAuthnAllowedOrigins, isAllowedWebAuthnOrigin } from './
 
 const ACCOUNT_PASSKEY_TOKEN_TYPE = 'nodewarden.account-passkey.challenge.v1';
 const ACCOUNT_PASSKEY_TOKEN_TTL_MS = 17 * 60 * 1000;
+// deep1560: authentication ceremonies get 5 minutes (the WebAuthn
+// timeout itself is 60s); creation keeps 7 and UpdateKeySet keeps 17.
+const ACCOUNT_PASSKEY_AUTH_TOKEN_TTL_MS = 5 * 60 * 1000;
 const ACCOUNT_PASSKEY_CREATE_TOKEN_TTL_MS = 7 * 60 * 1000;
 const DEFAULT_RP_NAME = 'NodeWarden';
 
@@ -100,9 +103,13 @@ export async function sha256Base64Url(value: string): Promise<string> {
 }
 
 export function accountPasskeyTokenTtlMs(scope: AccountPasskeyChallengeScope): number {
-  return scope === 'CreateCredential' || scope === 'TwoFactorCreate'
-    ? ACCOUNT_PASSKEY_CREATE_TOKEN_TTL_MS
-    : ACCOUNT_PASSKEY_TOKEN_TTL_MS;
+  if (scope === 'CreateCredential' || scope === 'TwoFactorCreate') {
+    return ACCOUNT_PASSKEY_CREATE_TOKEN_TTL_MS;
+  }
+  if (scope === 'Authentication' || scope === 'TwoFactorAuthentication') {
+    return ACCOUNT_PASSKEY_AUTH_TOKEN_TTL_MS;
+  }
+  return ACCOUNT_PASSKEY_TOKEN_TTL_MS;
 }
 
 export async function createAccountPasskeyToken(

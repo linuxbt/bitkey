@@ -101,7 +101,7 @@ The Chrome and Firefox extension and CLI tests predate the removal of the public
 - The server verifies web and Bitwarden client trust separately. The upgrade invalidates all old remember tokens because the old records did not distinguish the two. **Before upgrading, make sure each team member has access to their second factor or recovery code.** They can opt in again at their next two-step login.
 - Signed and authenticated attachment uploads share a single-use D1 write permit for both KV and R2. D1 updates automatically. Existing and restored attachments stay intact. Finish uploads before deploying or start any unfinished uploads again afterward.
 - Added [instance quotas](#instance-quotas) shared across accounts on the same D1 database. Upgrades count existing files automatically and require no new Worker variables.
-- The web vault now encrypts the user ID, display name and role in offline unlock records with XAES-256-GCM. Startup removes the separate plaintext profile snapshot. Devices that opted in can still unlock offline. **The first successful unlock or sign-in in the updated web vault** upgrades an existing valid offline record to the encrypted format.
+- The web vault now encrypts the user ID, display name and role in offline unlock records with XAES-256-GCM. Startup removes the separate plaintext profile snapshot. Offline records saved before the expiry binding (including legacy v1 records) are discarded rather than upgraded: sign in online once to re-save them.
 
 ### 2.0 - 2026-12-14
 
@@ -257,7 +257,7 @@ Only the exact value `1` enables a feature. For local deployments, set the chose
 
 For offline unlock, opt in on a trusted device, sign in again online and finish syncing. Use your master password to unlock cached items while disconnected. After signing out or clearing site data, sign in online again.
 
-The offline record and opt-in preference use a randomly salted account hash to avoid duplicating the email address. The lock screen still reads the email from the separate session record. The Argon2id parameters needed for offline unlock remain visible. Older records may contain plaintext profile details until migration succeeds. Disabling offline unlock removes the record and preference. Locking the vault preserves offline access.
+The offline record and opt-in preference use a randomly salted account hash to avoid duplicating the email address. The lock screen still reads the email from the separate session record. The Argon2id parameters needed for offline unlock remain visible. Older records without the expiry binding are discarded on sight, never migrated. Disabling offline unlock removes the record and preference. Locking the vault preserves offline access.
 
 ## Security upgrade and backup compatibility
 
@@ -335,7 +335,7 @@ Instance backup restore requires a plaintext archive. Decrypt the format 4 archi
 
 Instance backups exclude Sends, devices, refresh sessions, API keys, push credentials and global Yubico credentials. **Replacement restore clears these existing records**, so preserve Sends separately. Restored outbound backup schedules require administrator reactivation. Backup destinations require HTTPS and cannot redirect. Restores check account and attachment quotas before writing files.
 
-The web vault requires fresh master-password + step-up proof to trust, deactivate or delete a device. Third-party clients that omit the proof may have those operations rejected. Offline unlock is opt-in and its encrypted local copy remains subject to offline password guessing. Rate limits trust only `CF-Connecting-IP`. Other deployments must supply it through a trusted ingress that overwrites client input. Website icon lookups are off by default (shipped `DISABLE_ICON_DOWNLOAD=1`; the code queries third-party icon services only when explicitly set to `0`). Both Wrangler configurations preserve dashboard text variables with `keep_vars = true`. Store sensitive values in Secrets.
+The web vault requires fresh master-password + step-up proof to trust, deactivate or delete a device. Third-party clients that omit the proof may have those operations rejected. Offline unlock is opt-in and its encrypted local copy remains subject to offline password guessing. Rate limits trust only `CF-Connecting-IP`. Other deployments must supply it through a trusted ingress that overwrites client input. Website icon lookups are off by default (no variable is shipped; the code queries third-party icon services only when `DISABLE_ICON_DOWNLOAD` is explicitly set to `0`). Both Wrangler configurations preserve dashboard text variables with `keep_vars = true`. Store sensitive values in Secrets.
 
 Cross-device login approvals and legacy RSA passkey unlock are deleted, not switchable. New direct unlock credentials created in the web vault store a PRF/XAES direct wrap plus an ML-KEM-1024+P-384 hybrid wrap; submitting legacy RSA wrap fields is rejected. Users with older passkeys can sign in with their master password and enable direct unlock again in the web vault. Offline unlock settings are unchanged. RSA remains only in the account key-pair fields required by the Bitwarden-compatible protocol.
 

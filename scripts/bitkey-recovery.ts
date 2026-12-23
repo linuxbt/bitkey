@@ -29,7 +29,7 @@
  * (backup-public.json) cannot register and must not be pasted anywhere.
  */
 import { createHash } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants as fsConstants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { unzipSync, zipSync } from 'fflate';
 import {
@@ -76,6 +76,12 @@ function parseArgs(argv: string[]): { command: string; options: Map<string, stri
     const name = arg.slice(2);
     if (allowed && !allowed.has(name)) {
       throw new Error(`Unknown option --${name} for command ${command}`);
+    }
+    // deep1560: a repeated option is an error, never last-wins — a
+    // duplicated --out-dir/--recovery-file must not silently redirect
+    // a key or a restore.
+    if (options.has(name)) {
+      throw new Error(`Duplicate option --${name} for command ${command}`);
     }
     if (BOOLEAN_FLAGS.has(name)) {
       options.set(name, 'true');
@@ -846,18 +852,17 @@ async function main(): Promise<void> {
       if (resolve(outFile) === resolve(recoveryPath)) {
         throw new Error('--out-file must not be the recovery file itself');
       }
-      // alerts6 (#135): check and write through one file descriptor so
-      // the file cannot be swapped between the recovery-file check and
-      // the overwrite (js/file-system-race). A missing file is created
-      // exclusively; an existing file is read, checked, truncated and
-      // written via the same fd.
-      let outFd: number;
-      try {
-        outFd = openSync(outFile, 'r+');
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-        outFd = openSync(outFile, 'wx');
-      }
+      // alerts7 (#136): one open for check and write so the file
+      // cannot be swapped between the recovery-file check and the
+      // overwrite (js/file-system-race). O_NOFOLLOW (where the
+      // platform has it) refuses a symlink target outright; a new
+      // file is created owner-only, an existing file is read,
+      // checked, truncated and written via the same fd.
+      const outFd = openSync(
+        outFile,
+        fsConstants.O_CREAT | fsConstants.O_RDWR | (fsConstants.O_NOFOLLOW ?? 0),
+        0o600
+      );
       try {
         const stat = fstatSync(outFd);
         if (!stat.isFile()) throw new Error(`Not a regular file: ${outFile}`);

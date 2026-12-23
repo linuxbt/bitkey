@@ -19,7 +19,7 @@ function toHex(bytes: ArrayBuffer): string {
 }
 
 export function isStoredApiKeyHash(value: string | null | undefined): boolean {
-  return String(value || '').startsWith(API_KEY_HASH_PREFIX);
+  return /^sha256:[0-9a-f]{64}$/.test(String(value || ''));
 }
 
 export async function hashApiKey(apiKey: string): Promise<string> {

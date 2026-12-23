@@ -289,7 +289,7 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
                     disabled={props.loadingSettings || props.disableWhileBusy}
                     onInput={(event) => {
                       const raw = (event.currentTarget as HTMLInputElement).value.replace(/[^\d]/g, '');
-                      const value = Math.min(99, Math.max(1, Number(raw || 1)));
+                      const value = Math.min(720, Math.max(1, Number(raw || 1)));
                       props.onUpdateDestination((destination) => ({
                         ...destination,
                         schedule: {

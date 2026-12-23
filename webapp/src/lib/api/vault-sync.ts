@@ -48,11 +48,16 @@ function bumpSnapshotGeneration(cacheKey: string): void {
 }
 
 function normalizeSnapshot(body: VaultSyncResponse | null | undefined): VaultCoreSnapshot {
-  return {
-    ciphers: Array.isArray(body?.ciphers) ? body!.ciphers! : [],
-    folders: Array.isArray(body?.folders) ? body!.folders! : [],
-    sends: Array.isArray(body?.sends) ? body!.sends! : [],
-  };
+  // deep1560: a malformed sync body (non-object, or a non-array
+  // ciphers/folders/sends) must throw, never normalize to an empty
+  // snapshot that then overwrites the cached vault on disk. The
+  // caller's catch falls back to the cached snapshot instead.
+  if (!body || typeof body !== 'object' || Array.isArray(body)
+    || !Array.isArray(body.ciphers) || !Array.isArray(body.folders)
+    || !Array.isArray(body.sends)) {
+    throw new Error('Malformed vault sync response');
+  }
+  return { ciphers: body.ciphers, folders: body.folders, sends: body.sends };
 }
 
 function normalizeCachedSnapshot(snapshot: Partial<VaultCoreSnapshot> | null | undefined): VaultCoreSnapshot {

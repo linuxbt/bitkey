@@ -232,8 +232,10 @@ function normalizeRetentionCount(value: unknown, fallback: number | null = 30): 
 
 function normalizeIntervalHours(value: unknown, fallback: number = BACKUP_DEFAULT_INTERVAL_HOURS): number {
   const raw = value === undefined || value === null || value === '' ? fallback : Number(value);
-  if (!Number.isInteger(raw) || raw < 1 || raw > 99) {
-    throw new Error('Backup interval hours must be between 1 and 99');
+  // deep1560: legacy weekly/monthly schedules are 168/720 hours and
+  // must stay saveable; the cap matches the monthly legacy value.
+  if (!Number.isInteger(raw) || raw < 1 || raw > 720) {
+    throw new Error('Backup interval hours must be between 1 and 720');
   }
   return raw;
 }

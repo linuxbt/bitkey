@@ -257,16 +257,22 @@ export function getLocale(): Locale {
 
 export async function setLocale(next: Locale): Promise<void> {
   let nextMessages: MessageTable;
+  let loaded = true;
   try {
     nextMessages = await loadLocaleMessages(next);
   } catch (error) {
     console.error('Failed to load selected locale, falling back to English:', error);
     next = 'en';
+    loaded = false;
     nextMessages = await loadFallbackMessages();
   }
   locale = next;
   activeMessages = nextMessages;
   syncDocumentLanguage();
+  // deep1560: a load failure falls back to English for this session
+  // only; persisting 'en' would erase the saved choice and the next
+  // visit would never retry the locale the user picked.
+  if (!loaded) return;
   try {
     localStorage.setItem(LOCALE_STORAGE_KEY, next);
   } catch {

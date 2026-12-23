@@ -132,7 +132,7 @@ export async function handleCreateFolder(request: Request, env: Env, userId: str
   const folder: Folder = {
     id: generateUUID(),
     userId: userId,
-    name: body.name,
+    name: body.name.trim(),
     createdAt: now,
     updatedAt: now,
   };
@@ -181,10 +181,10 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
   }
   // deep1320: no-op rename (absent or identical name) writes nothing
   // and does not bump the revision date.
-  if (!body.name || body.name === folder.name) {
+  if (!body.name || body.name.trim() === folder.name) {
     return jsonResponse(folderToResponse(folder));
   }
-  folder.name = body.name;
+  folder.name = body.name.trim();
   // Strictly newer than the version read: exact-match CAS below then
   // cannot pass on a same-ms race or resurrect a deleted folder.
   const parsedExpected = Date.parse(expectedUpdatedAt);

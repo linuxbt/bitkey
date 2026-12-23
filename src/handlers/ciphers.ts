@@ -1072,7 +1072,7 @@ export function stripSensitiveProofFields(cipher: Cipher): void {
 // storage or back out in a response, at any nesting level.
 const DEC_FIELD_RE = /^dec[A-Z]/;
 export function stripDecAndProofFieldsDeep(value: unknown, depth = 0): void {
-  if (!value || typeof value !== 'object' || depth > 6) return;
+  if (!value || typeof value !== 'object' || depth > 32) return;
   if (Array.isArray(value)) {
     for (const item of value) stripDecAndProofFieldsDeep(item, depth + 1);
     return;
@@ -1262,7 +1262,7 @@ function normalizePasswordHistoryForCompatibility(passwordHistory: any): Passwor
     .map((entry: any) => ({
       ...entry,
         password: String(entry.password).trim().slice(0, 10000),
-      lastUsedDate: normalizeCipherTimestamp(entry.lastUsedDate) ?? new Date().toISOString(),
+      lastUsedDate: normalizeCipherTimestamp(entry.lastUsedDate),
     }));
   return out.length ? out : null;
 }

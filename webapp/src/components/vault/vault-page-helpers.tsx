@@ -799,9 +799,9 @@ export function VaultListIcon({ cipher }: { cipher: Cipher }) {
   return <WebsiteIcon cipher={cipher} fallback={<TypeIcon type={Number(cipher.type || 1)} />} />;
 }
 
-export function copyToClipboard(value: string): void {
+export function copyToClipboard(value: string, options?: { secret?: boolean }): void {
   if (!value.trim()) return;
-  void copyTextToClipboard(value);
+  void copyTextToClipboard(value, options);
 }
 
 export function openUri(raw: string): void {
