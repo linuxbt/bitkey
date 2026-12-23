@@ -124,8 +124,7 @@ test('editfix full chain: all types, web and client consecutive edits', async (c
   const pass = createEmptyDraft(8); pass.name='pass-1'; pass.passportSurname='Sur'; pass.passportNumber='P123';
   ids.push((await createVaultCipher(f.authedFetch as any, session, pass)).id);
 
-  const syncResp = await f.authedFetch('/api/sync');
-  const syncBody: any = await syncResp.json();
+  await f.authedFetch('/api/sync');
   for (let round = 0; round < 3; round++) {
     const snapshot = await loadVaultCoreSyncSnapshot(f.authedFetch as any, `editfix-${round}`, { integritySecret: session.symEncKey });
     assert.equal(snapshot.ciphers.length, 17);
@@ -135,8 +134,8 @@ test('editfix full chain: all types, web and client consecutive edits', async (c
       assert.ok(d.decName, `decName for ${d.id} round ${round}: unresolved=${d.unresolved}`);
     }
     // background repairs like App.tsx after decrypt
-    const km = await repairCipherKeyMismatches(f.authedFetch as any, session, decrypted as any);
-    const uc = await repairCipherUriChecksums(f.authedFetch as any, session, decrypted as any);
+    await repairCipherKeyMismatches(f.authedFetch as any, session, decrypted as any);
+    await repairCipherUriChecksums(f.authedFetch as any, session, decrypted as any);
     // web edit every item
     for (const d of decrypted) {
       const draft = draftFromCipher(d as any);
@@ -165,7 +164,6 @@ test('editfix full chain: all types, web and client consecutive edits', async (c
     assert.equal(imp.status, 200, await imp.text());
     for (let round = 0; round < 2; round++) {
       const snap = await loadVaultCoreSyncSnapshot(f.authedFetch as any, `editfix-sealed-${round}`, { integritySecret: session.symEncKey, force: true } as any);
-      const sealed = (snap.ciphers as any[]).find((c) => c.data);
       const all = [];
       for (const c of snap.ciphers as any[]) all.push(await decryptSingleCipher(c, enc, mac));
       const target = all.find((c: any) => c.decName?.includes('Bitkey regression') || c.decName?.includes('sealed-edit'));
