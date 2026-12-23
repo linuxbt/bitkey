@@ -1,5 +1,5 @@
 import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
-import { Decoder, Encoder } from 'cbor-x';
+import { Encoder } from 'cbor-x';
 import type { AccountSignatures } from '../../../shared/account-signatures';
 import { base64ToBytes, bytesToBase64, decryptBw, decodeCborChecked, encryptBw, requireWebCrypto, toBufferSource, type XaesKeyParts } from './crypto';
 
@@ -10,7 +10,6 @@ const SIGNATURE_NAMESPACE_SECURITY_STATE = 2;
 const COSE_ALG_ML_DSA_44 = -48;
 
 function decodeCoseKey(encoded: string) {
-  const decoder = new Decoder({ mapsAsObjects: false });
   const value = decodeCborChecked(base64ToBytes(encoded), 64 * 1024);
   if (!(value instanceof Map)) throw new Error('Invalid COSE key');
   return value;
@@ -40,7 +39,6 @@ function verifyingPublicKey(verifyingKey: string): { kid: Uint8Array; publicKey:
 // signature for one purpose cannot be replayed as another.
 function verifyCoseSign1(encoded: string, verifyingKey: string, namespace: 1 | 2): unknown {
   const { kid, publicKey } = verifyingPublicKey(verifyingKey);
-  const decoder = new Decoder({ mapsAsObjects: false });
   const decoded = decodeCborChecked(base64ToBytes(encoded), 64 * 1024);
   if (!Array.isArray(decoded) || decoded.length !== 4) throw new Error('Invalid account signature');
   const [protectedBytes, , payload, signature] = decoded;
