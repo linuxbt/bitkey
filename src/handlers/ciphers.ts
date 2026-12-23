@@ -1673,29 +1673,19 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   if (rawNextType != null && (!Number.isInteger(Number(rawNextType)) || Number(rawNextType) < 1 || Number(rawNextType) > 8)) {
     return errorResponse('Unsupported cipher type', 400);
   }
-  const nextType = rawNextType == null ? existingCipher.type : Number(rawNextType);
-
-  // Old-client guard: clients that do not understand newer cipher types
-  // (SSH key and beyond) or per-item keys must not rewrite such items
-  // into a shape that drops their typed payload. Reject type downgrades
-  // and updates that omit the existing typed object.
-  const typedPayloadByType: Record<number, { present: boolean; existing: unknown }> = {
-    5: { present: incomingSshKey.present, existing: existingCipher.sshKey },
-    6: { present: incomingBankAccount.present, existing: (existingCipher as any).bankAccount },
-    7: { present: incomingDriversLicense.present, existing: (existingCipher as any).driversLicense },
-    8: { present: incomingPassport.present, existing: (existingCipher as any).passport },
-  };
-  if (existingCipher.type >= 5 && nextType !== existingCipher.type) {
-    return errorResponse('This item type requires a newer client. Update the client and try again.', 400);
-  }
+  // typefix: a client that does not carry newer cipher types (SSH
+  // key and beyond) reports a downgraded type and/or omits (or nulls)
+  // the typed payload. Refusing the whole edit made such items
+  // uneditable right after sync; the merge below already preserves
+  // the stored typed payload, so keep the stored type and payload
+  // and let the rest of the edit land.
+  const nextType = existingCipher.type >= 5
+    ? existingCipher.type
+    : (rawNextType == null ? existingCipher.type : Number(rawNextType));
   // deep1440: types 1-4 do not convert into each other either; a type
   // change silently nulls the old typed payload below.
   if (nextType !== existingCipher.type) {
     return errorResponse('Cipher type cannot be changed. Create a new item instead.', 400);
-  }
-  const typedPayload = typedPayloadByType[existingCipher.type];
-  if (typedPayload && typedPayload.existing && !typedPayload.present) {
-    return errorResponse('This item type requires a newer client. Update the client and try again.', 400);
   }
   if (existingCipher.key && incomingKey.present && !incomingKey.value) {
     return errorResponse('This item uses a per-item key and requires a newer client. Update the client and try again.', 400);
@@ -1735,10 +1725,12 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   cipher.secureNote = nextType === 2 ? (incomingSecureNote.present ? (incomingSecureNote.value ?? null) : (existingCipher.secureNote ?? null)) : null;
   cipher.card = nextType === 3 ? (incomingCard.present ? (incomingCard.value ?? null) : (existingCipher.card ?? null)) : null;
   cipher.identity = nextType === 4 ? (incomingIdentity.present ? (incomingIdentity.value ?? null) : (existingCipher.identity ?? null)) : null;
-  cipher.sshKey = nextType === 5 ? (incomingSshKey.present ? (incomingSshKey.value ?? null) : (existingCipher.sshKey ?? null)) : null;
-  cipher.bankAccount = nextType === 6 ? (incomingBankAccount.present ? (incomingBankAccount.value ?? null) : ((existingCipher as any).bankAccount ?? null)) : null;
-  cipher.driversLicense = nextType === 7 ? (incomingDriversLicense.present ? (incomingDriversLicense.value ?? null) : ((existingCipher as any).driversLicense ?? null)) : null;
-  cipher.passport = nextType === 8 ? (incomingPassport.present ? (incomingPassport.value ?? null) : ((existingCipher as any).passport ?? null)) : null;
+  // typefix: an omitted or null typed payload on a type >= 5 item
+  // preserves the stored one instead of dropping it.
+  cipher.sshKey = nextType === 5 ? (incomingSshKey.value ?? existingCipher.sshKey ?? null) : null;
+  cipher.bankAccount = nextType === 6 ? (incomingBankAccount.value ?? (existingCipher as any).bankAccount ?? null) : null;
+  cipher.driversLicense = nextType === 7 ? (incomingDriversLicense.value ?? (existingCipher as any).driversLicense ?? null) : null;
+  cipher.passport = nextType === 8 ? (incomingPassport.value ?? (existingCipher as any).passport ?? null) : null;
   if (incomingPasswordHistory.present) {
     cipher.passwordHistory = incomingPasswordHistory.value ?? null;
   }
