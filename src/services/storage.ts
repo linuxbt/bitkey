@@ -874,7 +874,7 @@ export class StorageService {
         'RETURNING revision_date'
       ).bind(cipher.userId, date, cipher.id, cipher.userId),
     ]);
-    if (Number(saveResult?.meta?.changes ?? 0) === 1) {
+    if (Number(saveResult?.meta?.changes ?? 0) >= 1) {
       return {
         cipher,
         created: true,
@@ -927,7 +927,7 @@ export class StorageService {
       statements.push(buildStoredAuditLogStatement(this.db, auditLog, trashedCondition));
     }
     const [saveResult, revisionResult] = await this.batchStatements(statements);
-    const saved = Number(saveResult?.meta?.changes ?? 0) === 1;
+    const saved = Number(saveResult?.meta?.changes ?? 0) >= 1;
     return {
       saved,
       revisionDate: saved ? (revisionResult?.results?.[0]?.revision_date ?? date) : null,

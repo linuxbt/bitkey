@@ -156,7 +156,7 @@ export async function saveSend(
       send.updatedAt, send.expirationDate, send.deletionDate,
       send.id, send.userId, options.expectedUpdatedAt
     ).run();
-    return result.meta.changes === 1;
+    return result.meta.changes >= 1;
   }
   const stmt = db.prepare(
     // file_upload_pending is creation-only state: the upsert below
@@ -197,7 +197,7 @@ export async function saveSend(
     send.fileUploadPending ?? SEND_FILE_UPLOAD_COMPLETED,
     send.fileUploadPendingSince ?? null
   ).run();
-  return result.meta.changes === 1;
+  return result.meta.changes >= 1;
 }
 
 /**
@@ -220,7 +220,7 @@ export async function claimSendFileUpload(
     "WHERE id = ? AND user_id = ? AND type = 1 AND file_upload_pending = 1 " +
     "AND json_extract(data, '$.id') = ?"
   ).bind(Date.now(), sendId, userId, fileId).run();
-  return result.meta.changes === 1;
+  return result.meta.changes >= 1;
 }
 
 /** Release a claim back to pending so the client can retry the upload
@@ -251,7 +251,7 @@ export async function completeClaimedSendFileUpload(
     "WHERE id = ? AND user_id = ? AND type = 1 AND file_upload_pending = 2 " +
     "AND json_extract(data, '$.id') = ?"
   ).bind(sendId, userId, fileId).run();
-  return result.meta.changes === 1;
+  return result.meta.changes >= 1;
 }
 
 export async function incrementSendAccessCount(db: D1Database, sendId: string): Promise<boolean> {

@@ -158,10 +158,10 @@ export async function saveCipher(
     // Fail closed when the caller did not supply the version it read.
     if (!options.expectedUpdatedAt) return false;
     const result = await cipherCasSaveStatement(db, safeBind, cipher, options.expectedUpdatedAt).run();
-    return result.meta.changes === 1;
+    return result.meta.changes >= 1;
   }
   const result = await cipherSaveStatement(db, safeBind, cipher).run();
-  return result.meta.changes === 1;
+  return result.meta.changes >= 1;
 }
 
 // Update-only CAS statement for read-modify-write handlers, in
@@ -309,6 +309,12 @@ export async function findIdenticalRecentCipher(
 
 // A single conditional UPDATE prevents a competing save or deletion between
 // the handler's read and write from being overwritten (or resurrected).
+// editfix3: D1 meta.changes counts trigger writes too (the vault-usage
+// AFTER UPDATE trigger fires whenever an edit changes the row's byte
+// length), so a landed CAS reports changes=2 in production while the
+// node:sqlite test harness reports 1. Success is changes >= 1 here and
+// in the sibling folder/send/attachment repos; === 1 made every
+// length-changing edit land yet report "out of date".
 export async function updateCipherIfUnchanged(
   db: D1Database,
   safeBind: SafeBind,
@@ -327,7 +333,7 @@ export async function updateCipherIfUnchanged(
     cipher.archivedAt ?? null, cipher.deletedAt, cipher.id, cipher.userId, expectedUpdatedAt,
     folderId, folderId, cipher.userId
   ).run();
-  return result.meta.changes === 1;
+  return result.meta.changes >= 1;
 }
 
 function sanitizeIds(ids: string[]): string[] {

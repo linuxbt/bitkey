@@ -120,7 +120,7 @@ export async function claimAttachmentUpload(db: D1Database, attachment: Attachme
     'UPDATE attachments SET upload_pending = 2, upload_pending_since = ? WHERE id = ? AND cipher_id = ? AND size = ? AND upload_pending = 1 ' +
     'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ?)'
   ).bind(Date.now(), attachment.id, attachment.cipherId, attachment.size, userId).run();
-  return result.meta.changes === 1;
+  return result.meta.changes >= 1;
 }
 
 export async function retryAttachmentUpload(db: D1Database, attachment: Attachment, userId: string): Promise<void> {
@@ -142,7 +142,7 @@ export async function completeClaimedAttachmentUpload(db: D1Database, attachment
   const result = await db.prepare(
     'UPDATE attachments SET upload_pending = 0, upload_pending_since = NULL WHERE id = ? AND upload_pending = 2'
   ).bind(attachmentId).run();
-  return result.meta.changes === 1;
+  return result.meta.changes >= 1;
 }
 
 /**
@@ -154,7 +154,7 @@ export async function deleteExpiredClaimedAttachment(db: D1Database, attachmentI
   const result = await db.prepare(
     'DELETE FROM attachments WHERE id = ? AND upload_pending = 2 AND upload_pending_since IS NOT NULL AND upload_pending_since <= ?'
   ).bind(attachmentId, cutoffMs).run();
-  return result.meta.changes === 1;
+  return result.meta.changes >= 1;
 }
 
 export async function saveAttachment(
@@ -184,7 +184,7 @@ export async function saveAttachment(
       options.expected.fileName, options.expected.sizeName, options.expected.key,
       options.userId
     ).run();
-    return result.meta.changes === 1;
+    return result.meta.changes >= 1;
   }
   const stmt = db.prepare(
     'INSERT INTO attachments(id, cipher_id, file_name, size, size_name, key) VALUES(?, ?, ?, ?, ?, ?) ' +
@@ -197,7 +197,7 @@ export async function saveAttachment(
     ')'
   );
   const result = await safeBind(stmt, attachment.id, attachment.cipherId, attachment.fileName, attachment.size, attachment.sizeName, attachment.key).run();
-  return result.meta.changes === 1;
+  return result.meta.changes >= 1;
 }
 
 export async function deleteAttachment(db: D1Database, id: string): Promise<void> {
@@ -237,7 +237,7 @@ export async function deletePendingAttachmentForUser(db: D1Database, id: string,
     )
     .bind(id, userId)
     .run();
-  return result.meta.changes === 1;
+  return result.meta.changes >= 1;
 }
 
 export async function bulkDeleteAttachmentsByIds(

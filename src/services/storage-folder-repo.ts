@@ -81,7 +81,7 @@ export async function saveFolder(
       .prepare('UPDATE folders SET name=?, updated_at=? WHERE id=? AND user_id=? AND updated_at=?')
       .bind(folder.name, folder.updatedAt, folder.id, folder.userId, options.expectedUpdatedAt)
       .run();
-    return result.meta.changes === 1;
+    return result.meta.changes >= 1;
   }
   const result = await db
     .prepare(
@@ -90,7 +90,7 @@ export async function saveFolder(
     )
     .bind(folder.id, folder.userId, folder.name, folder.createdAt, folder.updatedAt)
     .run();
-  return result.meta.changes === 1;
+  return result.meta.changes >= 1;
 }
 
 export async function deleteFolder(db: D1Database, id: string, userId: string): Promise<void> {
