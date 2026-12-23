@@ -87,9 +87,17 @@ export function attachRotatedRecoveryCode(
 // Proof attempts reserve a slot in the cross-IP per-account budget (the same
 // mechanism as failed logins, under a step-up-specific key) so the 6-digit
 // code cannot be guessed online by rotating source IPs: progressive delay
-// first, then an hourly cap. The budget check/record is best-effort — the
-// proof itself is the primary control and stays enforced even if the
-// limiter store errors.
+// first, then an hourly cap. Fail-closed (deep1200): if a
+// verification step throws (factor lookup, TOTP consumption,
+// fingerprint), the proof is refused rather than waved through on
+// the remaining checks or surfaced as a generic 500. The budget
+// reservation itself stays best-effort as before: the proof is
+// still fully verified without it, the TOTP path still needs its
+// DB-backed counter consumption, and refusing every sensitive
+// operation because only the limiter tables are broken would lock
+// the owner out for no practical guessing gain. Post-verification
+// bookkeeping (refund, audit) is likewise best-effort, because
+// failing there would burn an already-consumed one-time code.
 
 function readBodyString(body: Record<string, unknown>, names: string[]): string {
   for (const name of names) {
@@ -145,14 +153,40 @@ export async function verifyPasskeyRegistrationStepUpRecheck(
   issuanceFactorState: string | null | undefined,
   result?: TwoFactorStepUpResult
 ): Promise<boolean> {
-  if (issuanceFactorState) {
-    const current = await twoFactorStateFingerprint(storage, user);
-    if (current === issuanceFactorState) return true;
+  try {
+    if (issuanceFactorState) {
+      const current = await twoFactorStateFingerprint(storage, user);
+      if (current === issuanceFactorState) return true;
+    }
+    return await verifyExistingTwoFactorStepUp(env, storage, user, body, result);
+  } catch {
+    // Fail closed (deep1200): a fingerprint/lookup error must not
+    // turn into a pass or a generic 500 that callers might retry
+    // around; refuse and let the user retry the whole operation.
+    return false;
   }
-  return verifyExistingTwoFactorStepUp(env, storage, user, body, result);
 }
 
 export async function verifyExistingTwoFactorStepUp(
+  env: Env,
+  storage: StorageService,
+  user: User,
+  body: Record<string, unknown>,
+  result?: TwoFactorStepUpResult
+): Promise<boolean> {
+  try {
+    return await verifyExistingTwoFactorStepUpInner(env, storage, user, body, result);
+  } catch {
+    // Fail closed (deep1200): any verification-step error (factor
+    // lookup, TOTP consumption, ...) refuses the proof. If a
+    // recovery code was already rotated before the error, the
+    // replacement is in the caller's sink/tracked context and
+    // callers attach it to the refusal response, so it is not lost.
+    return false;
+  }
+}
+
+async function verifyExistingTwoFactorStepUpInner(
   env: Env,
   storage: StorageService,
   user: User,
@@ -185,7 +219,9 @@ export async function verifyExistingTwoFactorStepUp(
     reservedWindowAnchor = budget.windowAnchor;
     delayMs = budget.delayMs;
   } catch {
-    // Limiter unavailable: fall through to proof verification.
+    // Limiter unavailable: fall through to proof verification
+    // (see the fail-closed note above; the proof itself and its
+    // DB-backed one-time consumption are never skipped).
   }
 
   let verified = false;

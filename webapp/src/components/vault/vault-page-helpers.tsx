@@ -94,6 +94,8 @@ export function cardLast4(value: string | null | undefined): string {
 }
 
 export function cardListSubtitle(cipher: Cipher): string {
+  // deep1200: reprompt items show only the type label in the list.
+  if (cipherRequiresReprompt(cipher)) return cipherTypeLabel(3);
   const brand = displayCardBrand(cipher.card?.decBrand ?? cipher.card?.brand);
   const last4 = cardLast4(cipher.card?.decNumber ?? cipher.card?.number);
   if (brand && last4) return `${brand}, *${last4}`;
@@ -103,6 +105,7 @@ export function cardListSubtitle(cipher: Cipher): string {
 }
 
 export function bankAccountListSubtitle(cipher: Cipher): string {
+  if (cipherRequiresReprompt(cipher)) return cipherTypeLabel(6);
   const bankName = valueOrFallback(cipher.bankAccount?.decBankName ?? cipher.bankAccount?.bankName).trim();
   const accountType = valueOrFallback(cipher.bankAccount?.decAccountType ?? cipher.bankAccount?.accountType).trim();
   const accountNumber = valueOrFallback(cipher.bankAccount?.decAccountNumber ?? cipher.bankAccount?.accountNumber).replace(/\D/g, '');
@@ -110,14 +113,13 @@ export function bankAccountListSubtitle(cipher: Cipher): string {
   return [bankName, accountType, last4 ? `*${last4}` : ''].filter(Boolean).join(', ') || cipherTypeLabel(6);
 }
 
-// List subtitles are visible without opening the item, so a reprompt item
-// must not leak its full document number there: the master-password gate
-// on the detail view would be pointless if the list already showed the
-// whole license/passport number. Masked to the same `*last4` shape the
-// card and bank-account subtitles use; the holder name is dropped too, so
-// nothing from inside the gated item shows in the list. Approval in the
-// detail view does not unmask the list — reveal happens in the detail
-// view, not in a row that stays on screen afterwards.
+// List subtitles are visible without opening the item, so a reprompt
+// item shows only its type label there (deep1200): no username/URI,
+// card brand or last4, bank name, or document number fragment — the
+// master-password gate on the detail view would be pointless if the
+// list already showed gated contents. Approval in the detail view
+// does not unmask the list — reveal happens in the detail view, not
+// in a row that stays on screen afterwards.
 export function maskedDocumentNumber(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) return '';
@@ -127,7 +129,7 @@ export function maskedDocumentNumber(value: string): string {
 export function driversLicenseListSubtitle(cipher: Cipher): string {
   const licenseNumber = valueOrFallback(cipher.driversLicense?.decLicenseNumber ?? cipher.driversLicense?.licenseNumber).trim();
   if (cipherRequiresReprompt(cipher)) {
-    return maskedDocumentNumber(licenseNumber) || cipherTypeLabel(7);
+    return cipherTypeLabel(7);
   }
   const name = [
     valueOrFallback(cipher.driversLicense?.decFirstName ?? cipher.driversLicense?.firstName).trim(),
@@ -139,7 +141,7 @@ export function driversLicenseListSubtitle(cipher: Cipher): string {
 export function passportListSubtitle(cipher: Cipher): string {
   const passportNumber = valueOrFallback(cipher.passport?.decPassportNumber ?? cipher.passport?.passportNumber).trim();
   if (cipherRequiresReprompt(cipher)) {
-    return maskedDocumentNumber(passportNumber) || cipherTypeLabel(8);
+    return cipherTypeLabel(8);
   }
   const name = [
     valueOrFallback(cipher.passport?.decGivenName ?? cipher.passport?.givenName).trim(),
@@ -784,6 +786,12 @@ export function firstPasskeyCreationTime(cipher: Cipher | null): string | null {
 }
 
 export function VaultListIcon({ cipher }: { cipher: Cipher }) {
+  // deep1200: no card-brand logo and no website favicon (which would
+  // also send the gated item's host to the icon service) for reprompt
+  // items — generic type icon only.
+  if (cipherRequiresReprompt(cipher)) {
+    return <TypeIcon type={Number(cipher.type || 1)} />;
+  }
   if (Number(cipher.type || 1) === 3) {
     return <CardBrandIcon brand={cipher.card?.decBrand ?? cipher.card?.brand} />;
   }

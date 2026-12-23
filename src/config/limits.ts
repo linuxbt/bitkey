@@ -161,6 +161,13 @@
     // Hard per-user device-row cap. Re-registering an existing device is
     // always allowed; only minting a new row past the cap is refused.
     maxDevicesPerUser: 100,
+    // deep1200: per-field caps for device trust material and push
+    // tokens. Real values are far smaller (RSA-wrapped user key /
+    // SPKI / EncString-wrapped private key are each well under
+    // 4 KiB; APNs/FCM tokens are a few hundred chars), so these
+    // only stop megabyte junk from landing in D1/sync/backups.
+    maxTrustKeyLength: 8192,
+    maxPushTokenLength: 2048,
   },
   pagination: {
     // Default page size when client does not specify pageSize.

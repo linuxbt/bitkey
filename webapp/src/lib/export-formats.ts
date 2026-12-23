@@ -887,16 +887,30 @@ export async function buildPasswordProtectedBitwardenJsonString(args: PasswordPr
   return JSON.stringify(out, null, 2);
 }
 
-function sanitizeFileName(name: string): string {
-  const normalized = String(name || '').trim().replace(/[\\/]/g, '_').replace(/[\x00-\x1F\x7F]/g, '');
-  if (!normalized) return 'attachment.bin';
-  if (normalized.length > 240) {
+// deep1200: attachment names and cipher ids become ZIP entry paths.
+// Strip every path separator and Windows-illegal character, dot-only
+// names ('..' traversed out of attachments/<cipherId>/ on unzip),
+// trailing dots/spaces (Windows silently strips them, changing the
+// name) and reserved device names (CON/PRN/AUX/NUL/COMn/LPTn cannot
+// be extracted on Windows at all). Legitimate names pass unchanged.
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+function sanitizeFileName(name: string, fallback = 'attachment.bin'): string {
+  let normalized = String(name || '')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/[\x00-\x1F\x7F]/g, '')
+    .trim()
+    .replace(/[. ]+$/g, '');
+  if (!normalized || /^\.+$/.test(normalized)) return fallback;
+  if (WINDOWS_RESERVED_NAME.test(normalized)) normalized = `_${normalized}`;
+  const chars = Array.from(normalized);
+  if (chars.length > 240) {
     const dot = normalized.lastIndexOf('.');
     if (dot > 0 && dot > normalized.length - 16) {
       const ext = normalized.slice(dot);
-      return `${normalized.slice(0, 240 - ext.length)}${ext}`;
+      return `${Array.from(normalized.slice(0, dot)).slice(0, 240 - Array.from(ext).length).join('')}${ext}`;
     }
-    return normalized.slice(0, 240);
+    return chars.slice(0, 240).join('');
   }
   return normalized;
 }
@@ -931,8 +945,11 @@ export function buildBitwardenZipBytes(dataJson: string, attachments: ZipAttachm
   };
   const used = new Set<string>();
   for (const attachment of attachments) {
-    const cipherId = String(attachment.cipherId || '').trim();
-    if (!cipherId) continue;
+    const rawCipherId = String(attachment.cipherId || '').trim();
+    if (!rawCipherId) continue;
+    // The id is a path segment too: '../../x' must not escape
+    // attachments/ inside the archive.
+    const cipherId = sanitizeFileName(rawCipherId, 'cipher');
     const fileName = uniqueAttachmentFileName(cipherId, attachment.fileName || 'attachment.bin', used);
     files[`attachments/${cipherId}/${fileName}`] = attachment.bytes;
   }
@@ -962,9 +979,29 @@ export async function encryptZipBytesWithPassword(
   const zipWriter = new ZipWriter(new Uint8ArrayWriter(), { useWebWorkers: false });
   try {
     const entries = await zipReader.getEntries();
+    const usedNames = new Set<string>();
     for (const entry of entries) {
-      const filename = String(entry.filename || '').trim();
-      if (!filename) continue;
+      // Entry names are re-emitted into the encrypted archive: sanitize
+      // every path segment so a crafted source ZIP cannot plant
+      // '../' traversal names that escape on extraction, and dedupe
+      // names that collide after sanitizing.
+      const segments = String(entry.filename || '')
+        .split(/[\\/]+/)
+        .map((segment) => segment.trim())
+        .filter((segment) => segment && segment !== '.' && segment !== '..')
+        .map((segment) => sanitizeFileName(segment, 'file'));
+      if (!segments.length) continue;
+      let filename = segments.join('/');
+      if (entry.directory) filename = `${filename}/`;
+      if (usedNames.has(filename)) {
+        const dot = filename.lastIndexOf('.');
+        const base = dot > 0 ? filename.slice(0, dot) : filename;
+        const ext = dot > 0 ? filename.slice(dot) : '';
+        let idx = 1;
+        while (usedNames.has(`${base} (${idx})${ext}`)) idx += 1;
+        filename = `${base} (${idx})${ext}`;
+      }
+      usedNames.add(filename);
 
       if (entry.directory) {
         await zipWriter.add(filename, undefined, {

@@ -688,6 +688,11 @@ const folderName = useCallback((id: string | null | undefined): string => {
 }, [folderById]);
 
   const listSubtitle = useCallback((cipher: Cipher): string => {
+    // deep1200: reprompt items leak nothing in the list subtitle
+    // (no login username/URI either) — type label only.
+    if (Number(cipher.reprompt || 0) === 1) {
+      return cipherTypeLabel(Number(cipher.type || 1));
+    }
     if (Number(cipher.type || 1) === 1) {
       return cipher.login?.decUsername || cipherMetaById.get(cipher.id)?.firstUri || '';
     }

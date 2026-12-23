@@ -1234,7 +1234,7 @@ function legacySizeOnlyWarning(count: number): string {
     'blob on the backup destination would not have been detected';
 }
 
-async function restoreBlobFiles(
+export async function restoreBlobFiles(
   env: Env,
   db: BackupPayload['db'],
   files: Record<string, Uint8Array>,
@@ -1275,6 +1275,22 @@ async function restoreBlobFiles(
         sizeBytes: Number(row.size || 0) || 0,
       });
       continue;
+    }
+    // deep1200: re-verify size and (when the signed manifest carries
+    // one) SHA-256 at restore time, like the remote path. Payload
+    // validation checked inline bytes earlier, but pending-staged
+    // fallback bytes were only size-checked (and not at all for a
+    // zero-size row), so a swapped staged blob restored silently.
+    if (bytes.byteLength !== Number(row.size)) {
+      throw new Error(`Backup attachment size does not match metadata: ${key}`);
+    }
+    const manifestRef = manifestLookup?.get(`${cipherId}/${attachmentId}`);
+    if (manifestRef?.sha256Hex) {
+      const digest = await crypto.subtle.digest('SHA-256', bytes);
+      const actual = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+      if (actual !== manifestRef.sha256Hex.toLowerCase()) {
+        throw new Error(`Backup attachment content does not match the signed manifest: ${key}`);
+      }
     }
     try {
       await renewRestoreQuiesce(env.DB, quiesce);
@@ -1473,8 +1489,10 @@ async function restoreRemoteAttachmentFiles(
     }
     // External blobs are not part of the signed ZIP (the manifest is), so the
     // manifest must carry their hash; otherwise a write-only storage attacker
-    // could swap the blob bytes without invalidating the signature.
-    if (!inlineBytes && ref?.sha256Hex) {
+    // could swap the blob bytes without invalidating the signature. The
+    // hash is checked however the bytes arrived (downloaded, CLI-merged
+    // inline, or pending-staged fallback).
+    if (ref?.sha256Hex) {
       const digest = await crypto.subtle.digest('SHA-256', bytes);
       const actual = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
       if (actual !== ref.sha256Hex.toLowerCase()) {

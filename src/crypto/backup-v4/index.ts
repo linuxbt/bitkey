@@ -295,6 +295,17 @@ export async function decryptBackup(options: BackupDecryptOptions): Promise<Back
       const chunkKey = await deriveChunkKey(prk, headerBinding, i);
       try {
         const plaintext = await decryptChunk(i, decoded.chunks[i], chunkKey, headerBinding);
+        // deep1200: verify each chunk against the authenticated
+        // manifest hash list here, in the core decryptor, instead of
+        // relying on every caller to re-check (the CLI and server
+        // wrapper did; the Web Vault challenge path did not). AEAD
+        // already binds chunk index and header; this binds the
+        // plaintext to the manifest the signer/exporter committed to.
+        const digest = await crypto.subtle.digest('SHA-256', plaintext as BufferSource);
+        const actual = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+        if (actual !== manifest.chunks.hashes[i]) {
+          throw new Error(`Backup chunk ${i} failed hash verification`);
+        }
         chunks.push(plaintext);
         options.onProgress?.('chunks', i + 1, decoded.chunks.length);
       } finally {

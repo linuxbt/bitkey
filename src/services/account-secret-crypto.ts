@@ -28,6 +28,14 @@ export async function migrateAccountCredentials(db: D1Database, secret?: string)
       for (const field of ['totp_secret', 'totp_recovery_code', 'api_key'] as const) {
         const value = row[field];
         if (value === null || (field === 'api_key' ? isStoredApiKeyHash(value) : value.startsWith(PREFIX))) continue;
+        // deep1200: an empty legacy value is absence, not a secret
+        // to seal/hash — sealing '' made presence predicates report
+        // a factor/key that does not exist. Normalize to NULL.
+        if (value === '') {
+          await db.prepare(`UPDATE users SET ${field} = NULL WHERE id = ? AND ${field} = ''`)
+            .bind(row.id).run();
+          continue;
+        }
         const encrypted = field === 'api_key' ? await hashApiKey(value) : await sealAccountSecret(value, secret, row.id, field);
         // A concurrent credential change must never be overwritten by migration.
         await db.prepare(`UPDATE users SET ${field} = ? WHERE id = ? AND ${field} = ?`)
@@ -45,14 +53,16 @@ async function keyFor(secret: string | undefined): Promise<CryptoKey> {
 }
 
 export async function sealAccountSecret(value: string | null | undefined, secret: string | undefined, userId: string, field: string): Promise<string | null> {
-  if (value == null) return null;
+  // deep1200: '' means no secret; never seal it into a present value.
+  if (value == null || value === '') return null;
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const encrypted = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(`${userId}:${field}`) }, await keyFor(secret), new TextEncoder().encode(value)));
   return PREFIX + bytesToBase64Chunked(iv) + ':' + bytesToBase64Chunked(encrypted);
 }
 
 export async function openAccountSecret(value: string | null | undefined, secret: string | undefined, userId: string, field: string): Promise<string | null> {
-  if (value == null) return null;
+  // deep1200: a legacy '' is absence, not unencrypted secret material.
+  if (value == null || value === '') return null;
   if (!value.startsWith(PREFIX)) throw new AccountSecretConfigError('Stored account secret is unencrypted; restart the Worker so migration can seal it, or restore the original ACCOUNT_ENCRYPTION_KEY');
   const parts = value.slice(PREFIX.length).split(':');
   if (parts.length !== 2 || value.length > 8192) throw new AccountSecretConfigError('Invalid encrypted account secret');

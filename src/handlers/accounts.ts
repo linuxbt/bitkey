@@ -1,14 +1,14 @@
 import { Env, User } from '../types';
 import { StorageService } from '../services/storage';
 import { AuthService } from '../services/auth';
-import { RateLimitService, enforceInstanceDailyLimit, getClientIdentifier } from '../services/ratelimit';
+import { RateLimitService, enforceInstanceDailyLimit, refundInstanceDailyLimit, getClientIdentifier } from '../services/ratelimit';
 import {
   attachRotatedRecoveryCode,
   verifyExistingTwoFactorStepUp,
   type TwoFactorStepUpResult,
 } from '../services/two-factor-step-up';
 import { INSTANCE_ACCOUNT_QUOTA_ERROR } from '../services/storage-quota';
-import { auditRequestMetadata, writeAuditEvent, safeWriteAuditEvent } from '../services/audit-events';
+import { auditRequestMetadata, writeAuditEvent, safeWriteAuditEvent, safeWriteAuditEventSampled } from '../services/audit-events';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { generateUUID } from '../utils/uuid';
 import { inviteId } from '../utils/invite-id';
@@ -102,10 +102,21 @@ async function hmacSha256(secret: string, data: string): Promise<Uint8Array> {
   return new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(data)));
 }
 
+// The token payload is only base64url, so it must never carry the
+// TOTP secret itself (deep1200): anyone holding the token could
+// decode the secret and mint codes forever. Carry a keyed digest
+// of the secret instead and compare digests. Tokens minted before
+// this change carry the plaintext key and are refused; they live
+// at most TOTP_USER_VERIFICATION_TOKEN_TTL_MS, so an in-flight
+// enrollment simply restarts.
+async function totpKeyDigest(env: Env, key: string): Promise<string> {
+  return base64UrlEncodeBytes(await hmacSha256(env.JWT_SECRET, `totp-user-verification-key:${key}`));
+}
+
 async function createTotpUserVerificationToken(env: Env, user: User, key: string): Promise<string> {
   const payload = {
     sub: user.id,
-    key,
+    keyDigest: await totpKeyDigest(env, key),
     stamp: user.securityStamp,
     exp: Date.now() + TOTP_USER_VERIFICATION_TOKEN_TTL_MS,
   };
@@ -125,13 +136,14 @@ async function verifyTotpUserVerificationToken(env: Env, user: User, key: string
     if (!constantTimeEquals(expected, signatureB64)) return false;
     const payload = JSON.parse(new TextDecoder().decode(base64UrlDecodeBytes(payloadB64))) as {
       sub?: string;
-      key?: string;
+      keyDigest?: string;
       stamp?: string;
       exp?: number;
     };
     return (
       payload.sub === user.id &&
-      payload.key === key &&
+      typeof payload.keyDigest === 'string' &&
+      constantTimeEquals(payload.keyDigest, await totpKeyDigest(env, key)) &&
       payload.stamp === user.securityStamp &&
       typeof payload.exp === 'number' &&
       payload.exp >= Date.now()
@@ -510,14 +522,19 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     return errorResponse('Invite code is invalid or expired', 403);
   }
 
+  let registrationQuotaConsumed = false;
   try {
     const denied = await enforceInstanceDailyLimit(env.DB, 'registrations');
     if (denied) {
       await storage.revertInviteUsed(inviteCode, user.id);
       return denied;
     }
+    registrationQuotaConsumed = true;
     await storage.createUser(user);
   } catch (error) {
+    // deep1200: the account was not created; refund the daily
+    // registration unit alongside the invite revert.
+    if (registrationQuotaConsumed) await refundInstanceDailyLimit(env.DB, 'registrations');
     await storage.revertInviteUsed(inviteCode, user.id);
     if (String(error).includes(INSTANCE_ACCOUNT_QUOTA_ERROR)) return errorResponse(INSTANCE_ACCOUNT_QUOTA_ERROR, 409);
     const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
@@ -1994,18 +2011,35 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
     user && user.status === 'active' ? user.masterPasswordHash : null,
     user?.email ?? email
   );
-  if (!user || user.status !== 'active') {
+  // Failed recovery is audited like a failed login (deep1200):
+  // sampled per account (unknown accounts share one bucket, keyed
+  // by nothing attacker-controlled), reason only — never the
+  // submitted password hash or recovery code. The response stays
+  // the same generic error for every reason. Malformed/overlong
+  // requests and budget-exhausted 429s return earlier and are not
+  // logged per attempt, so this cannot become a write amplifier.
+  const failRecover = async (reason: string): Promise<Response> => {
     await rateLimit.recordFailedLogin(recoverLimitKey);
+    await safeWriteAuditEventSampled(env, {
+      actorUserId: user?.id ?? null,
+      action: 'account.totp.recover.failed',
+      category: 'security',
+      level: 'warn',
+      targetType: 'user',
+      targetId: user?.id ?? null,
+      metadata: { reason, ...auditRequestMetadata(request) },
+    }, `account.totp.recover.failed:${user?.id ?? 'unknown'}`);
     return errorResponse('Invalid credentials or recovery code', 400);
+  };
+  if (!user || user.status !== 'active') {
+    return failRecover(user ? 'user_inactive' : 'user_unknown');
   }
   if (!validPassword) {
-    await rateLimit.recordFailedLogin(recoverLimitKey);
-    return errorResponse('Invalid credentials or recovery code', 400);
+    return failRecover('bad_password');
   }
 
   if (!recoveryCodeEquals(recoveryCode, user.totpRecoveryCode)) {
-    await rateLimit.recordFailedLogin(recoverLimitKey);
-    return errorResponse('Invalid credentials or recovery code', 400);
+    return failRecover('bad_recovery_code');
   }
 
   const previousSecurityStamp = user.securityStamp;

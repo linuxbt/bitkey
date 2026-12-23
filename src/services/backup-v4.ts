@@ -158,11 +158,42 @@ async function writeTrustAnchorState(
   const mac = await trustAnchorMac(
     env, 'bitkey.trust-anchor-state.v1', [stateKey, String(epoch), subject]);
   if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate backup trust anchors');
-  await env.DB.prepare(
+  // deep1200: CAS guard — two concurrent mutations both compute
+  // epoch = current + 1; the unconditional upsert let the loser's
+  // state overwrite the winner's after the winner's anchor row was
+  // already written, bricking the signer/pin/recovery anchor
+  // (state subject no longer matched any row). Only a strictly
+  // newer epoch may replace the recorded state; an identical
+  // epoch+subject rewrite stays allowed (legacy signer upgrade
+  // re-records the state it just matched). The loser fails here,
+  // before touching its anchor row, and a retry recomputes a
+  // fresh epoch.
+  const result = await env.DB.prepare(
     `INSERT INTO ${BACKUP_TRUST_ANCHOR_STATE_TABLE} (state_key, epoch, subject, mac) VALUES (?, ?, ?, ?)
      ON CONFLICT(state_key) DO UPDATE SET epoch = excluded.epoch,
-       subject = excluded.subject, mac = excluded.mac`
+       subject = excluded.subject, mac = excluded.mac
+     WHERE ${BACKUP_TRUST_ANCHOR_STATE_TABLE}.epoch < excluded.epoch
+        OR (${BACKUP_TRUST_ANCHOR_STATE_TABLE}.epoch = excluded.epoch
+            AND ${BACKUP_TRUST_ANCHOR_STATE_TABLE}.subject = excluded.subject)`
   ).bind(stateKey, epoch, subject, mac).run();
+  if (Number(result.meta?.changes ?? 0) === 0) {
+    throw new Error('Backup trust anchor changed concurrently; retry the operation');
+  }
+}
+
+/**
+ * deep1200: PRAGMA-then-ALTER races a concurrent isolate doing the
+ * same migration — the loser used to throw "duplicate column name"
+ * and brick initialization. A duplicate column means the column
+ * now exists, which is exactly the postcondition wanted.
+ */
+async function addColumnIfMissing(env: Env, alterSql: string): Promise<void> {
+  try {
+    await env.DB.prepare(alterSql).run();
+  } catch (error) {
+    const message = error instanceof Error ? error.message.toLowerCase() : String(error);
+    if (!message.includes('duplicate column')) throw error;
+  }
 }
 
 /**
@@ -293,19 +324,13 @@ export async function ensureBackupPublicKeysTable(env: Env): Promise<void> {
   const columns = await env.DB.prepare(`PRAGMA table_info(${BACKUP_PUBLIC_KEY_TABLE})`)
     .all<{ name: string }>();
   if (!(columns.results || []).some((column) => column.name === 'ecdh_public_key')) {
-    await env.DB.prepare(
-      `ALTER TABLE ${BACKUP_PUBLIC_KEY_TABLE} ADD COLUMN ecdh_public_key TEXT NOT NULL DEFAULT ''`
-    ).run();
+    await addColumnIfMissing(env, `ALTER TABLE ${BACKUP_PUBLIC_KEY_TABLE} ADD COLUMN ecdh_public_key TEXT NOT NULL DEFAULT ''`);
   }
   if (!(columns.results || []).some((column) => column.name === 'mac')) {
-    await env.DB.prepare(
-      `ALTER TABLE ${BACKUP_PUBLIC_KEY_TABLE} ADD COLUMN mac TEXT NOT NULL DEFAULT ''`
-    ).run();
+    await addColumnIfMissing(env, `ALTER TABLE ${BACKUP_PUBLIC_KEY_TABLE} ADD COLUMN mac TEXT NOT NULL DEFAULT ''`);
   }
   if (!(columns.results || []).some((column) => column.name === 'epoch')) {
-    await env.DB.prepare(
-      `ALTER TABLE ${BACKUP_PUBLIC_KEY_TABLE} ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0`
-    ).run();
+    await addColumnIfMissing(env, `ALTER TABLE ${BACKUP_PUBLIC_KEY_TABLE} ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0`);
   }
   await env.DB.prepare(
     `CREATE INDEX IF NOT EXISTS idx_backup_public_keys_status ON ${BACKUP_PUBLIC_KEY_TABLE}(status)`
@@ -796,14 +821,20 @@ async function ensureSignerTableLayout(env: Env): Promise<void> {
       `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`
     ).bind(BACKUP_SIGNER_KEY_TABLE_V2).first<{ sql: string | null }>();
     if (leftover?.sql) {
-      await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE_V2} RENAME TO ${BACKUP_SIGNER_KEY_TABLE}`).run();
+      try {
+        await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE_V2} RENAME TO ${BACKUP_SIGNER_KEY_TABLE}`).run();
+      } catch (error) {
+        // deep1200: a concurrent isolate adopted/created the table
+        // first; proceed only if the singleton table now exists.
+        if (!await readSignerTableSql(env)) throw error;
+      }
       const columns = await env.DB.prepare(`PRAGMA table_info(${BACKUP_SIGNER_KEY_TABLE})`)
         .all<{ name: string }>();
       if (!(columns.results || []).some((column) => column.name === 'epoch')) {
-        await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE} ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0`).run();
+        await addColumnIfMissing(env, `ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE} ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0`);
       }
       if (!(columns.results || []).some((column) => column.name === 'mac')) {
-        await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE} ADD COLUMN mac TEXT NOT NULL DEFAULT ''`).run();
+        await addColumnIfMissing(env, `ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE} ADD COLUMN mac TEXT NOT NULL DEFAULT ''`);
       }
       return;
     }
@@ -814,7 +845,7 @@ async function ensureSignerTableLayout(env: Env): Promise<void> {
   if (normalized.includes('singleton')) {
     // Additive migration for deployments created before algorithm agility.
     if (!normalized.includes('alg')) {
-      await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE} ADD COLUMN alg TEXT NOT NULL DEFAULT ''`).run();
+      await addColumnIfMissing(env, `ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE} ADD COLUMN alg TEXT NOT NULL DEFAULT ''`);
     }
     // Additive migration for trust-anchor row authentication (deep480
     // #1). Legacy rows get mac='' and must prove themselves via the
@@ -822,10 +853,10 @@ async function ensureSignerTableLayout(env: Env): Promise<void> {
     const columns = await env.DB.prepare(`PRAGMA table_info(${BACKUP_SIGNER_KEY_TABLE})`)
       .all<{ name: string }>();
     if (!(columns.results || []).some((column) => column.name === 'mac')) {
-      await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE} ADD COLUMN mac TEXT NOT NULL DEFAULT ''`).run();
+      await addColumnIfMissing(env, `ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE} ADD COLUMN mac TEXT NOT NULL DEFAULT ''`);
     }
     if (!(columns.results || []).some((column) => column.name === 'epoch')) {
-      await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE} ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0`).run();
+      await addColumnIfMissing(env, `ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE} ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0`);
     }
     return;
   }
@@ -845,8 +876,17 @@ async function ensureSignerTableLayout(env: Env): Promise<void> {
       SELECT 1, key_id, '', public_key, private_key, created_at FROM ${BACKUP_SIGNER_KEY_TABLE} LIMIT 1
     `).run();
   }
+  // deep1200: re-check immediately before the destructive step — a
+  // concurrent migration may already have swapped in the singleton
+  // table, and dropping that would delete the migrated signer.
+  const currentSql = await readSignerTableSql(env);
+  if (currentSql && currentSql.replace(/\s+/g, ' ').toLowerCase().includes('singleton')) return;
   await env.DB.prepare(`DROP TABLE ${BACKUP_SIGNER_KEY_TABLE}`).run();
-  await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE_V2} RENAME TO ${BACKUP_SIGNER_KEY_TABLE}`).run();
+  try {
+    await env.DB.prepare(`ALTER TABLE ${BACKUP_SIGNER_KEY_TABLE_V2} RENAME TO ${BACKUP_SIGNER_KEY_TABLE}`).run();
+  } catch (error) {
+    if (!await readSignerTableSql(env)) throw error;
+  }
 }
 
 interface BackupSignerRow {
@@ -1268,14 +1308,10 @@ async function ensureTrustedSignerKeysTable(env: Env): Promise<void> {
   const columns = await env.DB.prepare(`PRAGMA table_info(${BACKUP_TRUSTED_SIGNER_KEYS_TABLE})`)
     .all<{ name: string }>();
   if (!(columns.results || []).some((column) => column.name === 'mac')) {
-    await env.DB.prepare(
-      `ALTER TABLE ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} ADD COLUMN mac TEXT NOT NULL DEFAULT ''`
-    ).run();
+    await addColumnIfMissing(env, `ALTER TABLE ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} ADD COLUMN mac TEXT NOT NULL DEFAULT ''`);
   }
   if (!(columns.results || []).some((column) => column.name === 'epoch')) {
-    await env.DB.prepare(
-      `ALTER TABLE ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0`
-    ).run();
+    await addColumnIfMissing(env, `ALTER TABLE ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0`);
   }
 }
 

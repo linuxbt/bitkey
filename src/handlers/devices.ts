@@ -79,7 +79,8 @@ function buildDevicePendingAuthRequest(value?: { id?: string | null; creationDat
 }
 
 function isTrustedDevice(device: Pick<Device, 'encryptedUserKey' | 'encryptedPublicKey'>): boolean {
-  return !!(device.encryptedUserKey && device.encryptedPublicKey);
+  // deep1200: whitespace-only legacy values are not trust material.
+  return !!(device.encryptedUserKey?.trim() && device.encryptedPublicKey?.trim());
 }
 
 function buildDeviceResponse(device: Device): DeviceResponse {
@@ -156,7 +157,21 @@ type DeviceTrustKeys = {
 const TRUST_KEY_FIELDS = ['encryptedUserKey', 'encryptedPublicKey', 'encryptedPrivateKey'] as const;
 
 function normalizeTrustKeyValue(value: unknown): string | null {
-  return typeof value === 'string' && value !== '' ? value : null;
+  // deep1200: empty/whitespace-only is absence, never a valid
+  // legacy trust value.
+  return typeof value === 'string' && value.trim() !== '' ? value : null;
+}
+
+// deep1200: supplied trust fields are length-capped before any
+// gate/write; stored fallback values are not re-judged, so echoing
+// existing material can never brick re-registration.
+function hasOversizedTrustKey(body: any): boolean {
+  return TRUST_KEY_FIELDS.some((field) => {
+    const pascalField = field[0].toUpperCase() + field.slice(1);
+    return [body?.[field], body?.[pascalField]].some(
+      (value) => typeof value === 'string' && value.length > LIMITS.device.maxTrustKeyLength
+    );
+  });
 }
 
 function parseKeysBody(body: any, fallback?: Device): DeviceTrustKeys {
@@ -247,8 +262,12 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
   // An omitted name keeps the stored one instead of counting as a rename
   // to the placeholder.
   const name = suppliedName || existing?.name || 'Unknown device';
+  if (hasOversizedTrustKey(body)) return errorResponse('Device trust key is too large', 400);
   const keys = parseKeysBody(body);
   const pushToken = String(body.pushToken ?? body.PushToken ?? '').trim();
+  if (pushToken.length > LIMITS.device.maxPushTokenLength) {
+    return errorResponse('Invalid push token', 400);
+  }
   // upsertDevice COALESCEs null key fields (keeps stored material), so only
   // a non-null differing field moves trust material here.
   const stepUpResult: TwoFactorStepUpResult = {};
@@ -728,6 +747,7 @@ export async function handleUpdateDeviceKeys(
     return errorResponse('Device not found', 404);
   }
 
+  if (hasOversizedTrustKey(body)) return errorResponse('Device trust key is too large', 400);
   const keys = parseKeysBody(body, device);
   const changed = trustKeysChanged(device, keys);
   const stepUpResult: TwoFactorStepUpResult = {};
@@ -798,6 +818,10 @@ export async function handleUpdateDeviceTrust(
     });
   };
 
+  if (hasOversizedTrustKey(body?.currentDevice)
+    || (Array.isArray(body?.otherDevices) && body.otherDevices.some((item: any) => hasOversizedTrustKey(item)))) {
+    return errorResponse('Device trust key is too large', 400);
+  }
   if (body?.currentDevice) {
     if (acting) {
       await collect(acting, body.currentDevice, true);
@@ -975,7 +999,9 @@ export async function handleUpdateDeviceToken(
 
   const body = await readJsonBody(request);
   const pushToken = String(body?.pushToken ?? body?.PushToken ?? '').trim();
-  if (!pushToken) return errorResponse('Invalid push token', 400);
+  if (!pushToken || pushToken.length > LIMITS.device.maxPushTokenLength) {
+    return errorResponse('Invalid push token', 400);
+  }
   // Only the device itself may (re)point its push token.
   if (actingDeviceIdentifier(request) !== normalized) {
     return errorResponse('Push token updates must come from the acting device', 403);

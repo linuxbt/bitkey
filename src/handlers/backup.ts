@@ -2404,6 +2404,14 @@ export async function handleDownloadAdminRemoteBackup(request: Request, env: Env
     const path = ensureRemoteRestoreCandidate(String(body.path || ''));
     const destination = requireBackupDestination(settings, body.destinationId || null);
     const remoteFile = await downloadRemoteBackupFile(destination, path, env.BACKUP_ALLOWED_HOSTS);
+    // deep1200: downloading a whole backup archive is as sensitive as
+    // exporting one (which is audited); record it before the bytes
+    // leave, mirroring admin.backup.export / remote.delete.
+    await writeAuditLog(storage, actorUser.id, 'admin.backup.remote.download', 'backup', null, {
+      ...getBackupDestinationSummary(destination),
+      remotePath: path,
+      bytes: remoteFile.bytes.byteLength,
+    }, request);
     return attachRotatedRecoveryCode(new Response(remoteFile.bytes, {
       status: 200,
       headers: {
@@ -2727,6 +2735,14 @@ export async function handleDownloadAdminBackupAttachment(request: Request, env:
     if (!object) {
       return attachRotatedRecoveryCode(errorResponse('Backup attachment blob not found', 404), stepUpResult);
     }
+    // deep1200: attachment blob downloads carry vault data out of the
+    // instance; audit them like backup export/remote download. The
+    // storage handle is only for the audit write.
+    await writeAuditLog(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY),
+      actorUser.id, 'admin.backup.attachment.download', 'backup', null, {
+        remotePath: blobName,
+        bytes: object.size,
+      }, request);
     return attachRotatedRecoveryCode(new Response(object.body, {
       status: 200,
       headers: {

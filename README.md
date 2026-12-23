@@ -109,7 +109,7 @@ The Chrome and Firefox extension and CLI tests predate the removal of the public
 
 - The web vault uses XAES-256-GCM for items, folders, attachments, Sends and account private keys. All account master keys use Argon2id with 6 iterations, 32 MiB and parallelism 4.
 - The master key still wraps the (XAES-256-GCM) user key with AES-256-CBC and HMAC-SHA256, as the Bitwarden client protocol requires for that field. PBKDF2 remains in login verification, Send passwords and external encrypted files. RSA remains only in the Bitwarden-protocol account key-pair fields; Bitkey's own surfaces are ML-KEM-1024+P-384 / ML-DSA-87 (see below).
-- Configure the `ADMIN_SETUP_KEY` Worker variable (or Secret) in Cloudflare before the first registration. Generate a strong random string (64 hex characters recommended) and set it once. The first administrator must submit this exact value when registering. After the first account exists, registration locks permanently: redeploying or changing the variable never reopens it. See the [beginner guide](./Bitkey-Beginners-Guide.md).
+- Configure the `ADMIN_SETUP_KEY` Worker variable (or Secret) in Cloudflare before the first registration. Generate a strong random string (64 hex characters recommended) and set it once. The first administrator must submit this exact value when registering. While any account exists, first-administrator registration stays closed: redeploying or changing the variable never reopens it. Only if every account is deleted does setup open again, still requiring the `ADMIN_SETUP_KEY`. See the [beginner guide](./Bitkey-Beginners-Guide.md).
 
 ### 1.0 - 2026-12-13
 
@@ -413,7 +413,7 @@ This section is self-contained for a first deployment. The [beginner guide](./Bi
 
 - If the site reports a missing `JWT_SECRET`, it was probably added as a build variable; runtime Secrets live under **Workers → Settings → Variables and Secrets**. Secrets persist across deployments; plain-text variables may not.
 - To hide the Web Vault, add text variable `HIDE_WEB_VAULT=1` under **Workers settings → Variables and Secrets**. Server-hosted frontend pages/assets then return `404`, while client APIs (login, sync, attachments, icons, notifications) and the official-client Passkey connector keep working; an already-installed PWA service worker is retired by a self-destroying worker that clears its caches and reloads clients onto the 404. Delete the variable (or set it to anything but `1`) to restore it.
-- Complete initial administrator setup before sharing a new instance URL: whoever registers first with the `ADMIN_SETUP_KEY` becomes administrator, and registration then locks permanently.
+- Complete initial administrator setup before sharing a new instance URL: whoever registers first with the `ADMIN_SETUP_KEY` becomes administrator, and registration then stays closed while any account exists.
 
 > [!TIP]
 > Default KV vs optional R2 (see the beginner guide for setup and migration):

@@ -173,6 +173,11 @@ export function loadPersistedRemoteBrowserState(userId?: string | null): Persist
 }
 
 export function persistRemoteBrowserState(userId: string | null | undefined, state: PersistedRemoteBrowserState): void {
+  // deep1200: never persist anonymously. On logout App clears the
+  // remote-browser cache and nulls the profile; the still-mounted
+  // backup page's persist effect then re-ran with a null user id and
+  // wrote the in-memory listing back under the unscoped key.
+  if (!String(userId || '').trim()) return;
   try {
     const storage = getRemoteBrowserStorage();
     storage?.setItem(getRemoteBrowserStorageKey(userId), JSON.stringify(state));

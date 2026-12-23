@@ -117,7 +117,7 @@ export default function VaultDialogs(props: VaultDialogsProps) {
             <textarea
               className={`input textarea custom-field-textarea ${props.fieldType === 1 ? 'secret-textarea' : ''}`}
               autoComplete={props.fieldType === 1 ? 'off' : undefined}
-              spellcheck={props.fieldType === 1 ? false : undefined}
+              spellcheck={false}
               value={props.fieldValue}
               onInput={(e) => props.onFieldValueChange((e.currentTarget as HTMLTextAreaElement).value)}
             />

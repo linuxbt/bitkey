@@ -114,9 +114,11 @@ export async function listAdminUserSummaries(db: D1Database): Promise<AdminUserS
   const res = await db
     .prepare(
       'SELECT id, email, name, role, status, created_at, updated_at, ' +
-      '(totp_secret IS NOT NULL) AS has_totp, ' +
-      '(yubikey_key1 IS NOT NULL OR yubikey_key2 IS NOT NULL OR yubikey_key3 IS NOT NULL ' +
-      'OR yubikey_key4 IS NOT NULL OR yubikey_key5 IS NOT NULL) AS has_yubikey ' +
+      // deep1200: legacy '' is absence, not an enrolled factor.
+      "(totp_secret IS NOT NULL AND totp_secret <> '') AS has_totp, " +
+      "((yubikey_key1 IS NOT NULL AND yubikey_key1 <> '') OR (yubikey_key2 IS NOT NULL AND yubikey_key2 <> '') " +
+      "OR (yubikey_key3 IS NOT NULL AND yubikey_key3 <> '') OR (yubikey_key4 IS NOT NULL AND yubikey_key4 <> '') " +
+      "OR (yubikey_key5 IS NOT NULL AND yubikey_key5 <> '')) AS has_yubikey " +
       'FROM users ORDER BY created_at ASC, id ASC'
     )
     .all<any>();

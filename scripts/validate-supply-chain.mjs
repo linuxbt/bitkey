@@ -26,6 +26,15 @@
  *    parent does not declare in `bundleDependencies`. A package that
  *    no declared dependency reaches ("graph-outside") would otherwise
  *    be installed by `npm ci` without ever appearing in package.json.
+ *    Install-time code is allowlisted too (deep1200): a package whose
+ *    lockfile entry carries `hasInstallScript`, or any `bin` entry,
+ *    must be on the explicit allowlists below with exactly the listed
+ *    bin name=path pairs — a new dependency's postinstall otherwise
+ *    runs on the deploy machine during `npm ci`, and a new bin lands
+ *    on PATH for later build steps. The registry check additionally
+ *    binds `bin` and the presence of preinstall/install/postinstall
+ *    scripts to registry metadata, so omitting `hasInstallScript`
+ *    from a forged lockfile entry cannot hide an install script.
  * 2. Global equivalent domains: the generated Bitwarden rules and their
  *    meta file must be structurally sane (unique types, hostname-shaped
  *    domains, counts matching meta, upstream source pinned to
@@ -61,7 +70,10 @@
  *    binding neither still fails. The two tracked templates are also
  *    compared against each other in the default run (templates carry
  *    no pinned IDs by design, so the pin requirement applies only to
- *    the local copy).
+ *    the local copy). Section headers are allowlisted (deep1200):
+ *    an unknown section in either file (e.g. an injected
+ *    `[observability]`, `[[routes]]` or `[[services]]` binding) fails
+ *    instead of being silently ignored by the drift comparison.
  *
  * Usage: node scripts/validate-supply-chain.mjs
  *          [--lockfile|--lockfile-registry|--domains [--baseline <path>]|--gitignore|--config-drift]
@@ -278,6 +290,83 @@ function resolveDependencyKey(fromKey, name, packages) {
   }
 }
 
+// deep1200: install-script / bin allowlists. Adding a dependency that
+// runs code at install time or ships a CLI must be a deliberate,
+// reviewed edit here — never a silent side effect of a lockfile bump.
+const ALLOWED_INSTALL_SCRIPT_PACKAGES = new Set([
+  'cbor-extract',
+  'esbuild',
+  'fsevents',
+  'workerd',
+]);
+const ALLOWED_BIN_PACKAGES = new Map(Object.entries({
+  '@babel/parser': ['parser=bin/babel-parser.js'],
+  'baseline-browser-mapping': ['baseline-browser-mapping=dist/cli.cjs'],
+  browserslist: ['browserslist=cli.js'],
+  'cbor-extract': ['download-cbor-prebuilds=bin/download-prebuilds.js'],
+  esbuild: ['esbuild=bin/esbuild'],
+  jiti: ['jiti=lib/jiti-cli.mjs'],
+  jsesc: ['jsesc=bin/jsesc'],
+  json5: ['json5=lib/cli.js'],
+  nanoid: ['nanoid=bin/nanoid.cjs'],
+  'node-gyp-build-optional-packages': [
+    'node-gyp-build-optional-packages=bin.js',
+    'node-gyp-build-optional-packages-optional=optional.js',
+    'node-gyp-build-optional-packages-test=build-test.js',
+  ],
+  rolldown: ['rolldown=bin/cli.mjs'],
+  semver: ['semver=bin/semver.js'],
+  tsx: ['tsx=dist/cli.mjs'],
+  typescript: ['tsc=bin/tsc', 'tsserver=bin/tsserver'],
+  'update-browserslist-db': ['update-browserslist-db=cli.js'],
+  vite: ['vite=bin/vite.js'],
+  workerd: ['workerd=bin/workerd'],
+  wrangler: ['cf-wrangler=bin/cf-wrangler.js', 'wrangler=bin/wrangler.js', 'wrangler2=bin/wrangler.js'],
+}));
+
+// Normalize a lockfile/registry `bin` value to sorted "name=path"
+// pairs (string form names the bin after the unscoped package name).
+// Returns null for a malformed shape.
+function normalizeBinPairs(bin, packageName) {
+  if (bin === undefined || bin === null) return [];
+  const clean = (v) => (typeof v === 'string' ? v.replace(/^\.\//, '') : null);
+  if (typeof bin === 'string') {
+    const target = clean(bin);
+    return target ? [`${packageName.split('/').pop()}=${target}`] : null;
+  }
+  if (typeof bin !== 'object' || Array.isArray(bin)) return null;
+  const pairs = [];
+  for (const [binName, target] of Object.entries(bin)) {
+    const cleaned = clean(target);
+    if (!binName || !cleaned) return null;
+    pairs.push(`${binName}=${cleaned}`);
+  }
+  return pairs.sort();
+}
+
+function installScriptProblems(name, entry, where) {
+  const problems = [];
+  if (entry.hasInstallScript && !ALLOWED_INSTALL_SCRIPT_PACKAGES.has(name)) {
+    problems.push(
+      `package-lock.json: ${where} has an install script but is not on the install-script allowlist ` +
+        '(its preinstall/install/postinstall would run on the deploy machine during npm ci)'
+    );
+  }
+  const binPairs = normalizeBinPairs(entry.bin, name);
+  if (binPairs === null) {
+    problems.push(`package-lock.json: ${where} has a malformed bin entry`);
+  } else if (binPairs.length) {
+    const allowed = ALLOWED_BIN_PACKAGES.get(name);
+    if (!allowed || JSON.stringify([...allowed].sort()) !== JSON.stringify(binPairs)) {
+      problems.push(
+        `package-lock.json: ${where} bin [${binPairs.join(', ')}] is not on the bin allowlist ` +
+          `(allowed for ${name}: ${allowed ? allowed.join(', ') : '(none)'})`
+      );
+    }
+  }
+  return problems;
+}
+
 /**
  * Validate lockfile `packages`: tarball identity per entry (see
  * header) plus dependency-graph binding — every entry reachable from
@@ -312,6 +401,7 @@ export function validateLockfilePackages(packages, overrides = {}) {
       problems.push(`package-lock.json: ${key} is not a node_modules/<package> path`);
       continue;
     }
+    problems.push(...installScriptProblems(name, entry, key));
     if (entry.link) {
       // A workspace/link entry installs local code under a package
       // name with no tarball identity at all. This repo has no
@@ -620,6 +710,31 @@ export async function validateLockfileRegistry(packages, fetchVersion) {
               `package-lock.json: ${where} ${field} differ from registry metadata (forged transitive edge?)`
             );
           }
+        }
+        // deep1200: bind install-time code to registry metadata. A
+        // forged lockfile entry that simply omits hasInstallScript
+        // (or invents/drops a bin) must not slip past the allowlists
+        // above: npm ci runs the tarball's scripts, not the flag.
+        const lockBin = normalizeBinPairs(entry.bin, name);
+        const regBin = normalizeBinPairs(doc.bin, name);
+        if (JSON.stringify(lockBin) !== JSON.stringify(regBin)) {
+          problems.push(
+            `package-lock.json: ${where} bin differs from registry metadata (forged bin?)`
+          );
+        }
+        const registryHasInstallScript = ['preinstall', 'install', 'postinstall'].some(
+          (script) => typeof doc.scripts?.[script] === 'string' && doc.scripts[script].trim()
+        );
+        if (registryHasInstallScript && !entry.hasInstallScript) {
+          problems.push(
+            `package-lock.json: ${where} registry metadata declares an install script ` +
+              'but the lockfile entry omits hasInstallScript (hidden install-time code)'
+          );
+        }
+        if (registryHasInstallScript && !ALLOWED_INSTALL_SCRIPT_PACKAGES.has(name)) {
+          problems.push(
+            `package-lock.json: ${where} has an install script but is not on the install-script allowlist`
+          );
         }
       }
     }
@@ -933,6 +1048,27 @@ const MUST_IGNORE = [
   'scripts/webdav-credentials.txt',
   'src/.env',
   'webapp/.env.local',
+  // deep1200: common credential shapes.
+  'id_rsa',
+  'nested/id_ed25519',
+  '.netrc',
+  '.git-credentials',
+  '.aws/credentials',
+  'service-account.json',
+  'nested/my-private-key.json',
+  'secrets.yaml',
+  'api-token.txt',
+  'nested/token.json',
+  'auth.json',
+  'cookies.txt',
+  'vault.kdbx',
+  'keystore.jks',
+  'signing.asc',
+  'backup-dump.sql',
+  'terraform.tfstate',
+  'client.ovpn',
+  'src/secrets.json',
+  'webapp/src/api-token.txt',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.
@@ -951,6 +1087,13 @@ const MUST_NOT_IGNORE = [
   'package-lock.json',
   'src/static/global_domains.bitwarden.json',
   'src/static/global_domains.custom.json',
+  // deep1200: credential-shaped names in source form stay committable.
+  'scripts/deep1200-frontend.test.ts',
+  'src/config/known-dummy-secrets.ts',
+  'src/crypto/backup-v4/private-key-file.ts',
+  'scripts/secret-storage-audit.test.ts',
+  'webapp/src/styles/tokens.css',
+  'migrations/0001_init.sql',
 ];
 
 function isIgnored(relPath) {
@@ -1024,11 +1167,38 @@ const unquote = (value) => (value || '').replace(/^["']|["']$/g, '');
  * instance silently attaches to production data. Warnings are pushed
  * to `options.warnings` when provided. Returns problem strings.
  */
+const KNOWN_WRANGLER_SECTIONS = new Set([
+  '',
+  'assets',
+  'build',
+  'd1_databases',
+  'durable_objects.bindings',
+  'kv_namespaces',
+  'migrations',
+  'r2_buckets',
+  'triggers',
+  'vars',
+]);
+
 export function compareWranglerConfigs(templateText, localText, localLabel = 'wrangler.my.toml', options = {}) {
   const problems = [];
   const warn = (msg) => { if (Array.isArray(options.warnings)) options.warnings.push(msg); };
   const template = parseTomlSurface(templateText);
   const local = parseTomlSurface(localText);
+  // deep1200: section allowlist. The drift comparison below only
+  // reads known sections, so an unknown one (injected routes,
+  // observability, service bindings, env overrides, ...) would
+  // otherwise deploy unreviewed.
+  for (const [cfg, label] of [[template, 'template'], [local, localLabel]]) {
+    for (const section of cfg.keys()) {
+      if (!KNOWN_WRANGLER_SECTIONS.has(section)) {
+        problems.push(
+          `${label}: unknown wrangler section [${section}] is not on the section allowlist ` +
+            `(${[...KNOWN_WRANGLER_SECTIONS].filter(Boolean).join(', ')})`
+        );
+      }
+    }
+  }
   const drift = (what, expected, actual) =>
     problems.push(
       `${localLabel} drift: ${what} is ${actual ?? '(missing)'} but the template has ${expected ?? '(missing)'} — re-copy the template and re-pin your IDs`

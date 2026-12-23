@@ -128,7 +128,9 @@ async function persistIdentityDevicePushToken(
 ): Promise<void> {
   if (!deviceSession) return;
   const pushToken = readDevicePushToken(body);
-  if (!pushToken) return;
+  // deep1200: oversized tokens are dropped, never stored/relayed;
+  // login itself is unaffected.
+  if (!pushToken || pushToken.length > LIMITS.device.maxPushTokenLength) return;
 
   const device = await storage.getDevice(userId, deviceSession.identifier);
   if (!device) return;
@@ -488,6 +490,15 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     if (!email || !passwordHash) {
       // Bitwarden clients expect OAuth-style error fields.
       return identityErrorResponse('Email and password are required', 'invalid_request', 400);
+    }
+    // Length caps before any rate-limit key hashing, user lookup or
+    // password KDF (deep1200), matching recover-2fa: a real email
+    // fits 254 chars and a real master-password hash is a short
+    // base64 string, so an overlong value can never authenticate —
+    // refuse it with the generic credential error instead of
+    // hashing/querying attacker-sized input.
+    if (email.length > 254 || passwordHash.length > 1024) {
+      return identityErrorResponse('Username or password is incorrect. Try again', 'invalid_grant', 400);
     }
     const loginIdentifier = await loginRateLimitKey(clientIdentifier!, grantType, email);
     const accountIdentifier = await accountRateLimitKey(grantType, email);
@@ -1372,6 +1383,11 @@ export async function handlePrelogin(request: Request): Promise<Response> {
   const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '';
   if (!email) {
     return errorResponse('Email is required', 400);
+  }
+  // Same cap as login (deep1200): the address is echoed back as
+  // the KDF salt, so an overlong value is pure reflection.
+  if (email.length > 254) {
+    return errorResponse('Email is too long', 400);
   }
 
   return identityJsonResponse(buildPreloginResponse(email));

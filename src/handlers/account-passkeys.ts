@@ -170,8 +170,14 @@ function mlkemBlobVersion(value: unknown): 3 | null {
 }
 
 function readPrfKeySet(body: Record<string, any>) {
+  // deep1200: length-cap every PRF key field (the ML-KEM blob was
+  // already capped at 8192 in mlkemBlobVersion). Real values:
+  // direct wrap ~200 chars, ML-KEM-1024 public key ~2092 base64
+  // chars, EncString-wrapped ML-KEM secret key ~4300 chars.
+  const MAX_PRF_KEY_FIELD_LENGTH = 8192;
   const encryptedDirectUserKey = body.encryptedDirectUserKey ?? null;
   if (encryptedDirectUserKey !== null && (typeof encryptedDirectUserKey !== 'string' ||
+      encryptedDirectUserKey.length > MAX_PRF_KEY_FIELD_LENGTH ||
       !encryptedDirectUserKey.startsWith('7.') || !isSerializedEncString(encryptedDirectUserKey))) {
     throw new Error('Invalid direct encrypted user key');
   }
@@ -184,11 +190,13 @@ function readPrfKeySet(body: Record<string, any>) {
   const encryptedPrivateKey = String(body.encryptedPrivateKey || '').trim() || null;
   const mlkemPublicKey = String(body.mlkemPublicKey || '').trim() || null;
   const mlkemEncryptedPrivateKey = String(body.mlkemEncryptedPrivateKey || '').trim() || null;
-  if (mlkemPublicKey !== null && !/^[A-Za-z0-9+/]+={0,2}$/.test(mlkemPublicKey)) {
+  if (mlkemPublicKey !== null && (mlkemPublicKey.length > MAX_PRF_KEY_FIELD_LENGTH ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(mlkemPublicKey))) {
     throw new Error('Invalid ML-KEM public key');
   }
   if (mlkemEncryptedPrivateKey !== null &&
-      (!mlkemEncryptedPrivateKey.startsWith('7.') || !isSerializedEncString(mlkemEncryptedPrivateKey))) {
+      (mlkemEncryptedPrivateKey.length > MAX_PRF_KEY_FIELD_LENGTH ||
+      !mlkemEncryptedPrivateKey.startsWith('7.') || !isSerializedEncString(mlkemEncryptedPrivateKey))) {
     throw new Error('Invalid ML-KEM encrypted private key');
   }
   // The RSA-wrapped user-key copy was deleted outright: any legacy RSA

@@ -159,6 +159,8 @@ export function BackupSignerKeyPanel(props: BackupSignerKeyPanelProps) {
         <label className="field">
           <span className="field-label">{t('txt_backup_signer_key_pin_paste_label')}</span>
           <textarea
+            spellcheck={false}
+            autoComplete="off"
             rows={4}
             value={pinJson}
             disabled={busy}

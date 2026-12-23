@@ -274,7 +274,13 @@ async function deriveXaesGcmKey(key: Uint8Array, nonce: Uint8Array): Promise<Cry
     await encryptAesBlock(key, xorAesBlocks(m1, cmacSubkey)),
     await encryptAesBlock(key, xorAesBlocks(m2, cmacSubkey))
   );
-  return requireWebCrypto().subtle.importKey('raw', toBufferSource(derivedKey), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  try {
+    return await requireWebCrypto().subtle.importKey('raw', toBufferSource(derivedKey), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  } finally {
+    // deep1200: zero the derived key bytes once imported (the
+    // caller's key and the cached CMAC subkey stay alive by design).
+    derivedKey.fill(0);
+  }
 }
 
 export async function xaes256GcmEncrypt(
@@ -352,6 +358,8 @@ export function createXaesKey(): XaesKeyParts & { encoded: Uint8Array } {
   const random = requireWebCrypto().getRandomValues(new Uint8Array(48));
   const enc = random.slice(0, 32);
   const kid = random.slice(32);
+  // deep1200: slices are copies; wipe the source buffer.
+  random.fill(0);
   return { enc, kid, encoded: encodeXaesKey(enc, kid) };
 }
 

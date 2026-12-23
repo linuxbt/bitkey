@@ -198,7 +198,8 @@ export function userHandleToUserId(userHandle: string | undefined): string | nul
 export function accountPasskeyPrfStatus(credential: AccountPasskeyCredential): AccountPasskeyPrfStatus {
   if (!credential.supportsPrf) return 2;
   if (credential.encryptedDirectUserKey?.startsWith('7.') && isSerializedEncString(credential.encryptedDirectUserKey)) return 0;
-  if (credential.mlkemEncryptedUserKey && credential.mlkemEncryptedPrivateKey) return 0;
+  // deep1200: whitespace-only legacy values are not PRF material.
+  if (credential.mlkemEncryptedUserKey?.trim() && credential.mlkemEncryptedPrivateKey?.trim()) return 0;
   return 1;
 }
 
@@ -209,7 +210,7 @@ export function buildWebAuthnPrfOption(
   if (!credential.supportsPrf) return null;
   const { encryptedDirectUserKey } = credential;
   const direct = bitkeyWeb && encryptedDirectUserKey?.startsWith('7.') && isSerializedEncString(encryptedDirectUserKey);
-  const mlkem = bitkeyWeb && credential.mlkemEncryptedUserKey && credential.mlkemEncryptedPrivateKey;
+  const mlkem = bitkeyWeb && credential.mlkemEncryptedUserKey?.trim() && credential.mlkemEncryptedPrivateKey?.trim();
   if (!direct && !mlkem) return null;
   return {
     // Bitkey Web unlock paths only: direct PRF/XAES wrap and the

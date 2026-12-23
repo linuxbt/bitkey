@@ -1,7 +1,7 @@
 import { Env, Cipher, Folder, CipherType } from '../types';
 import { notifyUserVaultSync } from '../durable/notifications-hub';
 import { StorageService } from '../services/storage';
-import { enforceInstanceDailyLimit } from '../services/ratelimit';
+import { enforceInstanceDailyLimit, refundInstanceDailyLimit } from '../services/ratelimit';
 import { exceedsVaultDataQuota, getUserVaultDataBytes, VAULT_DATA_QUOTA_ERROR, vaultDataRowBytes } from '../services/storage-quota';
 import { errorResponse, jsonResponse } from '../utils/response';
 import { readActingDeviceIdentifier } from '../utils/device';
@@ -148,6 +148,54 @@ function bindNull(v: any): any {
   return v === undefined ? null : v;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, any> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+// deep1200: imported ciphers are rebuilt from whitelists instead of
+// spreading the request object. The old passthrough let unknown nested
+// fields (login.custom, card.note, a top-level plaintext string, ...)
+// ride into storage/sync/backups unchecked, because validation only
+// covers the known encrypted fields. Only fields the sync format
+// understands survive an import; anything else is dropped, never
+// stored. Known fields keep their exact values (validation below
+// still rejects plaintext in them, skipping the item).
+function pickAliasedFields(source: any, keys: readonly string[]): Record<string, any> | null {
+  if (!isPlainRecord(source)) return null;
+  const out: Record<string, any> = {};
+  for (const key of keys) {
+    const alias = key.charAt(0).toUpperCase() + key.slice(1);
+    out[key] = readAliasedImportProp(source, [key, alias]) ?? null;
+  }
+  return out;
+}
+
+const IMPORT_CARD_KEYS = ['cardholderName', 'brand', 'number', 'expMonth', 'expYear', 'code'] as const;
+const IMPORT_IDENTITY_KEYS = [
+  'title', 'firstName', 'middleName', 'lastName', 'address1', 'address2', 'address3',
+  'city', 'state', 'postalCode', 'country', 'company', 'email', 'phone', 'ssn',
+  'username', 'passportNumber', 'licenseNumber',
+] as const;
+const IMPORT_BANK_ACCOUNT_KEYS = [
+  'bankName', 'nameOnAccount', 'accountType', 'accountNumber', 'routingNumber',
+  'branchNumber', 'pin', 'swiftCode', 'iban', 'bankContactPhone',
+] as const;
+const IMPORT_DRIVERS_LICENSE_KEYS = [
+  'firstName', 'middleName', 'lastName', 'dateOfBirth', 'licenseNumber',
+  'issuingCountry', 'issuingState', 'issueDate', 'expirationDate',
+  'issuingAuthority', 'licenseClass',
+] as const;
+const IMPORT_PASSPORT_KEYS = [
+  'surname', 'givenName', 'dateOfBirth', 'sex', 'birthPlace', 'nationality',
+  'issuingCountry', 'passportNumber', 'passportType',
+  'nationalIdentificationNumber', 'issuingAuthority', 'issueDate', 'expirationDate',
+] as const;
+const IMPORT_FIDO2_KEYS = [
+  'credentialId', 'keyType', 'keyAlgorithm', 'keyCurve', 'keyValue', 'rpId',
+  'counter', 'discoverable', 'userHandle', 'userName', 'rpName',
+  'userDisplayName', 'creationDate',
+] as const;
+
 function readAliasedImportProp<T = unknown>(source: any, aliases: string[]): T | undefined {
   if (!source || typeof source !== 'object') return undefined;
   for (const key of aliases) {
@@ -270,6 +318,14 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   if (!importData || typeof importData !== 'object' || Array.isArray(importData)) {
     return errorResponse('Invalid JSON', 400);
   }
+  // A present-but-non-array collection is a malformed request, not an
+  // empty import: silently importing nothing reported success for a
+  // payload the client believed carried items.
+  for (const key of ['folders', 'ciphers', 'folderRelationships'] as const) {
+    if (importData[key] != null && !Array.isArray(importData[key])) {
+      return errorResponse(`Import field ${key} must be an array`, 400);
+    }
+  }
   const folders = Array.isArray(importData.folders) ? importData.folders : [];
   const ciphers = Array.isArray(importData.ciphers) ? importData.ciphers : [];
   const folderRelationships = Array.isArray(importData.folderRelationships) ? importData.folderRelationships : [];
@@ -305,7 +361,7 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   const skippedFolders: Array<{ index: number; reason: string }> = [];
 
   for (let i = 0; i < folders.length; i++) {
-    const importedFolder = folders[i] && typeof folders[i] === 'object' ? folders[i] : null;
+    const importedFolder = isPlainRecord(folders[i]) ? folders[i] : null;
     const importedFolderName = readAliasedImportProp<string>(importedFolder, ['name', 'Name']);
     if (typeof importedFolderName === 'string'
       && importedFolderName.length > LIMITS.request.folderNameMaxLength) {
@@ -315,15 +371,25 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       });
       continue;
     }
+    // Folder names are EncStrings (same rule as folder create/update):
+    // a plaintext, empty or non-string name must not land in storage.
+    // Skip only that folder; its items import unfiled and the skip is
+    // reported, mirroring the oversized-name handling above. (The old
+    // fallback stored the plaintext literal 'Folder'.)
+    if (typeof importedFolderName !== 'string' || !isValidEncString(importedFolderName.trim())) {
+      skippedFolders.push({
+        index: i,
+        reason: 'Folder name must be an encrypted string; folder skipped, its items import unfiled.',
+      });
+      continue;
+    }
     const folderId = await deterministicImportId(userId, idempotencySeed, 'folder', i);
     folderIdMap.set(i, folderId);
 
     const folder: Folder = {
       id: folderId,
       userId: userId,
-      name: typeof importedFolderName === 'string' && importedFolderName
-        ? importedFolderName
-        : 'Folder',
+      name: importedFolderName.trim(),
       createdAt: now,
       updatedAt: now,
     };
@@ -351,12 +417,19 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   const cipherMapRows: Array<{ index: number; sourceId: string | null; id: string }> = [];
   const skippedCiphers: Array<{ index: number; sourceId: string | null; reason: string }> = [];
   for (let i = 0; i < ciphers.length; i++) {
-    const c = ciphers[i] && typeof ciphers[i] === 'object' ? ciphers[i] : {} as CiphersImportRequest['ciphers'][number];
+    // One malformed item must never 500 the whole batch: shape errors
+    // skip that item with a reported reason, the rest still import.
+    try {
+    if (!isPlainRecord(ciphers[i])) {
+      skippedCiphers.push({ index: i, sourceId: null, reason: 'Cipher entry is not an object.' });
+      continue;
+    }
+    const c = ciphers[i] as CiphersImportRequest['ciphers'][number];
     const importedFolderId = normalizeOptionalId(readAliasedImportProp<string | null>(c, ['folderId', 'FolderId']));
     const folderId = cipherFolderMap.get(i) || (importedFolderId && existingFolderIds.has(importedFolderId) ? importedFolderId : null);
-    const sourceIdRaw = String(c?.id ?? '').trim();
-    const sourceId = sourceIdRaw || null;
-    const login = normalizeCipherLoginForStorage(readAliasedImportProp<any | null>(c, ['login', 'Login']));
+    const rawSourceId = readAliasedImportProp<unknown>(c, ['id', 'Id']);
+    const sourceId = typeof rawSourceId === 'string' && rawSourceId.trim() ? rawSourceId.trim() : null;
+    const rawLogin = readAliasedImportProp<any | null>(c, ['login', 'Login']);
     const card = readAliasedImportProp<any | null>(c, ['card', 'Card']);
     const identity = readAliasedImportProp<any | null>(c, ['identity', 'Identity']);
     const secureNote = readAliasedImportProp<any | null>(c, ['secureNote', 'SecureNote']);
@@ -367,6 +440,28 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     const fields = readAliasedImportProp<any[] | null>(c, ['fields', 'Fields']);
     const passwordHistory = readAliasedImportProp<any[] | null>(c, ['passwordHistory', 'PasswordHistory']);
     const key = readAliasedImportProp<string | null>(c, ['key', 'Key']);
+    // Typed sub-objects must be objects when present; a string/array
+    // here previously spread into character-index junk or threw on
+    // nested .map (login.uris as a non-array crashed the batch).
+    const malformedTyped = [
+      ['login', rawLogin], ['card', card], ['identity', identity],
+      ['secureNote', secureNote], ['sshKey', sshKey],
+      ['bankAccount', bankAccount], ['driversLicense', driversLicense],
+      ['passport', passport],
+    ].find(([, value]) => value != null && !isPlainRecord(value));
+    if (malformedTyped) {
+      skippedCiphers.push({ index: i, sourceId, reason: `Cipher ${malformedTyped[0]} must be an object.` });
+      continue;
+    }
+    const login = normalizeCipherLoginForStorage(rawLogin);
+    const rawFido2 = isPlainRecord(rawLogin)
+      ? readAliasedImportProp(rawLogin, ['fido2Credentials', 'Fido2Credentials'])
+      : null;
+    if (login && ((login.uris != null && !Array.isArray(login.uris))
+      || (rawFido2 != null && !Array.isArray(rawFido2)))) {
+      skippedCiphers.push({ index: i, sourceId, reason: 'Login uris/fido2Credentials must be arrays.' });
+      continue;
+    }
     const deletedAt = normalizeImportedStateDate(
       readAliasedImportProp(c, ['deletedDate', 'DeletedDate', 'deletedAt', 'DeletedAt', 'deleted', 'trashed']),
       now
@@ -383,7 +478,8 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     const importedData = readAliasedImportProp<unknown>(c, ['data', 'Data']);
     const importedFavorite = readAliasedImportProp<unknown>(c, ['favorite', 'Favorite']);
     const importedReprompt = readAliasedImportProp<unknown>(c, ['reprompt', 'Reprompt']);
-    if (importedName == null && !parseSealedCipherBlob(importedData, key)) {
+    const sealedData = parseSealedCipherBlob(importedData, key) ? importedData as string : null;
+    if (importedName == null && !sealedData) {
       skippedCiphers.push({ index: i, sourceId, reason: 'Missing encrypted name or invalid sealed data.' });
       continue;
     }
@@ -405,76 +501,72 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       continue;
     }
 
+    // Rebuilt from whitelists (see pickAliasedFields): no request
+    // passthrough, so unknown top-level/nested plaintext cannot be
+    // stored. Malformed nested entries (null URI, string field, ...)
+    // are dropped individually instead of losing the whole item.
     const cipher: Cipher = {
-      ...c,
       id: await deterministicImportId(userId, idempotencySeed, 'cipher', i),
       userId: userId,
       type: Number(importedType) as CipherType,
       folderId: folderId,
+      organizationId: null,
+      collectionIds: [],
       name: importedName ?? null,
       notes: importedNotes ?? null,
       favorite: importedFavorite === true || importedFavorite === 1,
       login: login ? {
-        ...login,
         username: login.username ?? null,
         password: login.password ?? null,
-        uris: login.uris?.map((u: any) => ({
-          ...u,
-          uri: u.uri ?? null,
-          uriChecksum: u.uriChecksum ?? null,
-          match: u.match ?? null,
-        })) || null,
+        uris: Array.isArray(login.uris)
+          ? login.uris.filter(isPlainRecord).map((u: any) => ({
+            uri: u.uri ?? null,
+            uriChecksum: u.uriChecksum ?? null,
+            match: Number.isFinite(Number(u.match)) && u.match != null ? Number(u.match) : null,
+          }))
+          : null,
         totp: login.totp ?? null,
-        autofillOnPageLoad: login.autofillOnPageLoad ?? null,
-        fido2Credentials: Array.isArray(login.fido2Credentials) ? login.fido2Credentials : null,
+        autofillOnPageLoad: typeof login.autofillOnPageLoad === 'boolean' ? login.autofillOnPageLoad : null,
+        fido2Credentials: Array.isArray(login.fido2Credentials)
+          ? login.fido2Credentials.filter(isPlainRecord)
+            .map((cred: any) => pickAliasedFields(cred, IMPORT_FIDO2_KEYS))
+          : null,
         uri: login.uri ?? null,
-        passwordRevisionDate: login.passwordRevisionDate ?? null,
+        passwordRevisionDate: typeof login.passwordRevisionDate === 'string'
+          && !Number.isNaN(Date.parse(login.passwordRevisionDate))
+          ? login.passwordRevisionDate : null,
       } : null,
-      card: card ? {
-        ...card,
-        cardholderName: readAliasedImportProp(card, ['cardholderName', 'CardholderName']) ?? null,
-        brand: readAliasedImportProp(card, ['brand', 'Brand']) ?? null,
-        number: readAliasedImportProp(card, ['number', 'Number']) ?? null,
-        expMonth: readAliasedImportProp(card, ['expMonth', 'ExpMonth']) ?? null,
-        expYear: readAliasedImportProp(card, ['expYear', 'ExpYear']) ?? null,
-        code: readAliasedImportProp(card, ['code', 'Code']) ?? null,
-      } : null,
-      identity: identity ? {
-        ...identity,
-        title: readAliasedImportProp(identity, ['title', 'Title']) ?? null,
-        firstName: readAliasedImportProp(identity, ['firstName', 'FirstName']) ?? null,
-        middleName: readAliasedImportProp(identity, ['middleName', 'MiddleName']) ?? null,
-        lastName: readAliasedImportProp(identity, ['lastName', 'LastName']) ?? null,
-        address1: readAliasedImportProp(identity, ['address1', 'Address1']) ?? null,
-        address2: readAliasedImportProp(identity, ['address2', 'Address2']) ?? null,
-        address3: readAliasedImportProp(identity, ['address3', 'Address3']) ?? null,
-        city: readAliasedImportProp(identity, ['city', 'City']) ?? null,
-        state: readAliasedImportProp(identity, ['state', 'State']) ?? null,
-        postalCode: readAliasedImportProp(identity, ['postalCode', 'PostalCode']) ?? null,
-        country: readAliasedImportProp(identity, ['country', 'Country']) ?? null,
-        company: readAliasedImportProp(identity, ['company', 'Company']) ?? null,
-        email: readAliasedImportProp(identity, ['email', 'Email']) ?? null,
-        phone: readAliasedImportProp(identity, ['phone', 'Phone']) ?? null,
-        ssn: readAliasedImportProp(identity, ['ssn', 'Ssn']) ?? null,
-        username: readAliasedImportProp(identity, ['username', 'Username']) ?? null,
-        passportNumber: readAliasedImportProp(identity, ['passportNumber', 'PassportNumber']) ?? null,
-        licenseNumber: readAliasedImportProp(identity, ['licenseNumber', 'LicenseNumber']) ?? null,
-      } : null,
-      secureNote: secureNote ?? null,
-      fields: Array.isArray(fields) ? fields.map((f: any) => ({
-        ...(f && typeof f === 'object' ? f : {}),
-        name: readAliasedImportProp(f, ['name', 'Name']) ?? null,
-        value: readAliasedImportProp(f, ['value', 'Value']) ?? null,
-        type: readAliasedImportProp(f, ['type', 'Type']) ?? 0,
-        linkedId: readAliasedImportProp(f, ['linkedId', 'LinkedId']) ?? null,
-      })) : null,
-      passwordHistory: passwordHistory ?? null,
+      card: pickAliasedFields(card, IMPORT_CARD_KEYS),
+      identity: pickAliasedFields(identity, IMPORT_IDENTITY_KEYS),
+      secureNote: secureNote
+        ? { type: Number(readAliasedImportProp(secureNote, ['type', 'Type']) ?? 0) || 0 }
+        : null,
+      fields: Array.isArray(fields)
+        ? fields.filter(isPlainRecord).map((f: any) => ({
+          name: readAliasedImportProp(f, ['name', 'Name']) ?? null,
+          value: readAliasedImportProp(f, ['value', 'Value']) ?? null,
+          type: Number.isFinite(Number(readAliasedImportProp(f, ['type', 'Type']))) ? Number(readAliasedImportProp(f, ['type', 'Type'])) : 0,
+          linkedId: Number.isFinite(Number(readAliasedImportProp(f, ['linkedId', 'LinkedId']))) && readAliasedImportProp(f, ['linkedId', 'LinkedId']) != null ? Number(readAliasedImportProp(f, ['linkedId', 'LinkedId'])) : null,
+        }))
+        : null,
+      passwordHistory: Array.isArray(passwordHistory)
+        ? passwordHistory.filter(isPlainRecord).map((entry: any) => ({
+          password: readAliasedImportProp(entry, ['password', 'Password']) ?? null,
+          lastUsedDate: typeof readAliasedImportProp(entry, ['lastUsedDate', 'LastUsedDate']) === 'string'
+            && !Number.isNaN(Date.parse(readAliasedImportProp(entry, ['lastUsedDate', 'LastUsedDate']) as string))
+            ? readAliasedImportProp(entry, ['lastUsedDate', 'LastUsedDate']) : null,
+        }))
+        : null,
       reprompt: Number(importedReprompt) === 1 ? 1 : 0,
-      sshKey: normalizeCipherSshKeyForCompatibility(sshKey ?? null),
-      bankAccount: bankAccount ?? null,
-      driversLicense: driversLicense ?? null,
-      passport: passport ?? null,
+      sshKey: normalizeCipherSshKeyForCompatibility(
+        pickAliasedFields(sshKey, ['privateKey', 'publicKey', 'keyFingerprint', 'fingerprint'])),
+      bankAccount: pickAliasedFields(bankAccount, IMPORT_BANK_ACCOUNT_KEYS),
+      driversLicense: pickAliasedFields(driversLicense, IMPORT_DRIVERS_LICENSE_KEYS),
+      passport: pickAliasedFields(passport, IMPORT_PASSPORT_KEYS),
       key: key ?? null,
+      // Sealed blob only in its validated shape; arbitrary `data`
+      // strings are not stored beside a normal encrypted name.
+      data: sealedData,
       createdAt: now,
       updatedAt: now,
       archivedAt,
@@ -483,7 +575,7 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       // with the columns, whatever alias the client sent.
       deletedDate: deletedAt,
       archivedDate: archivedAt,
-    };
+    } as Cipher;
     // Whitelist imported attachment metadata (both spellings collapse to
     // the sanitized attachments list; attachments2 is not stored raw).
     (cipher as any).attachments = sanitizeImportedAttachmentMetadata(
@@ -513,6 +605,10 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
 
     cipherRows.push(cipher);
     cipherMapRows.push({ index: i, sourceId, id: cipher.id });
+    } catch {
+      // Unexpected per-item shape: skip and report, never 500 the batch.
+      skippedCiphers.push({ index: i, sourceId: null, reason: 'Cipher entry is malformed.' });
+    }
   }
 
   // A batch where every cipher was precheck-skipped imports nothing:
@@ -565,7 +661,11 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     const denied = await enforceInstanceDailyLimit(env.DB, 'imports');
     if (denied) return denied;
     const overLimit = await enforceInstanceDailyLimit(env.DB, 'importItems', missingItems);
-    if (overLimit) return overLimit;
+    if (overLimit) {
+      // deep1200: nothing was imported; refund the imports unit.
+      await refundInstanceDailyLimit(env.DB, 'imports');
+      return overLimit;
+    }
   }
 
   if (missingFolders.length > 0) {

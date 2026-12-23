@@ -175,3 +175,58 @@ src/**/*.env
 webapp/**/*.env
 shared/**/*.env
 scripts/**/*.env
+
+# deep1200: common credential file shapes. Data extensions / exact
+# filenames only, so source modules with credential-shaped names
+# (known-dummy-secrets.ts, private-key-file.ts, tokens.css, the
+# migrations/*.sql schema) stay committable. Placed after the source
+# negations above so credential data under source trees stays ignored.
+id_rsa
+id_rsa.pub
+id_ed25519
+id_ed25519.pub
+id_ecdsa
+id_ecdsa.pub
+id_dsa
+id_dsa.pub
+.netrc
+.git-credentials
+.pypirc
+.aws/
+.gnupg/
+.ssh/
+.docker/
+*service-account*.json
+*private-key*.json
+*private-key*.txt
+*secret*.json
+*secret*.txt
+*secret*.yaml
+*secret*.yml
+secrets.json
+secrets.txt
+secrets.yaml
+secrets.yml
+*token*.json
+*token*.txt
+auth.json
+*cookies*.json
+*cookies*.txt
+*.kdbx
+*.keystore
+*.jks
+*.der
+*.asc
+*.gpg
+*.pgp
+*.ovpn
+*wireguard*.conf
+*.tfstate
+*.tfstate.*
+*.tfvars
+*dump*.sql
+*backup*.sql
+wallet.dat
+*.wallet
+*recovery-code*.json
+*recovery-code*.txt

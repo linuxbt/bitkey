@@ -361,7 +361,18 @@ export async function ensureStorageSchema(db: D1Database): Promise<EnsureStorage
   });
 
   if (neededAlters.length) {
-    await db.batch(neededAlters.map((stmt) => db.prepare(stmt)));
+    try {
+      await db.batch(neededAlters.map((stmt) => db.prepare(stmt)));
+    } catch {
+      // deep1200: a concurrent isolate may have added some columns
+      // between the PRAGMA reads and this batch; the duplicate
+      // column rolls the whole batch back. Retry individually —
+      // executeSchemaStatement treats "duplicate column" as the
+      // postcondition already met, and genuine failures still throw.
+      for (const stmt of neededAlters) {
+        await executeSchemaStatement(db, stmt);
+      }
+    }
   }
   // The family_id unique index must exist before used_refresh_tokens
   // (in rest) can reference it; keep it best-effort like other

@@ -11,6 +11,11 @@ const MODHEX_RE = /^[cbdefghijklnrtuv]+$/;
 // Worker. The verify response is a few key=value lines; the getapikey
 // page is small HTML.
 export const YUBICO_FETCH_TIMEOUT_MS = 5_000;
+// Post-success burn of the OTP on the other mirrors (deep1200) gets a
+// shorter budget: it only runs with multiple validation URLs
+// configured, and a down mirror must not stall login for the full
+// verify timeout.
+export const YUBICO_BURN_TIMEOUT_MS = 2_000;
 export const YUBICO_VERIFY_MAX_RESPONSE_BYTES = 16 * 1024;
 export const YUBICO_GET_API_KEY_MAX_RESPONSE_BYTES = 64 * 1024;
 
@@ -136,7 +141,15 @@ function validationUrls(env: Env): URL[] {
   const urls = (configured.length > 0 ? configured : [YUBICO_DEFAULT_VALIDATION_URL])
     .map(parseYubicoValidationUrl)
     .filter((url): url is URL => url !== null);
-  return urls;
+  // De-duplicate: the same endpoint listed twice is one mirror, and
+  // the post-success burn below would otherwise see its own mark as
+  // a replay and refuse a legitimate login (deep1200).
+  const seen = new Set<string>();
+  return urls.filter((url) => {
+    if (seen.has(url.href)) return false;
+    seen.add(url.href);
+    return true;
+  });
 }
 
 // Read a response body with a hard byte cap; null when the cap is
@@ -173,13 +186,13 @@ async function readCappedText(response: Response, maxBytes: number): Promise<str
   return new TextDecoder().decode(bytes);
 }
 
-function yubicoFetchInit(init: RequestInit): RequestInit {
+function yubicoFetchInit(init: RequestInit, timeoutMs: number = YUBICO_FETCH_TIMEOUT_MS): RequestInit {
   return {
     ...init,
     // Never follow a redirect: an https endpoint answering 3xx to a
     // plaintext or foreign host would re-send the OTP there.
     redirect: 'manual',
-    signal: AbortSignal.timeout(YUBICO_FETCH_TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   };
 }
 
@@ -211,6 +224,47 @@ export async function requestYubicoApiCredentials(email: string, otpInput: strin
   return clientId ? { clientId, secretKey } : null;
 }
 
+type YubicoAttemptResult = 'ok' | 'replayed' | 'fail';
+
+// One signed verify request against one mirror, with a fresh nonce
+// per attempt (a nonce reused across mirrors reads as
+// REPLAYED_REQUEST on a shared backend). Only a response whose
+// signature verifies may report 'ok' or 'replayed'; anything else
+// (network error, bad signature, other status) is 'fail' and the
+// caller may try the next mirror.
+async function attemptYubicoVerify(
+  baseUrl: URL,
+  otp: string,
+  clientId: string,
+  secretKey: string,
+  timeoutMs: number
+): Promise<YubicoAttemptResult> {
+  try {
+    const nonce = randomNonce();
+    const params = new URLSearchParams({ id: clientId, nonce, otp });
+    params.set('h', await hmacSha1Base64(secretKey, canonicalQuery(params)));
+    const url = new URL(baseUrl.toString());
+    for (const [key, value] of params.entries()) url.searchParams.set(key, value);
+    const response = await fetch(url.toString(), yubicoFetchInit({ method: 'GET' }, timeoutMs));
+    if (!response.ok) return 'fail';
+    const text = await readCappedText(response, YUBICO_VERIFY_MAX_RESPONSE_BYTES);
+    if (text === null) return 'fail';
+    const parsed = parseYubicoResponse(text);
+    if (parsed.otp !== otp || parsed.nonce !== nonce || !parsed.h) return 'fail';
+    if (parsed.status !== 'OK' && parsed.status !== 'REPLAYED_OTP') return 'fail';
+    const signedParams = new URLSearchParams();
+    for (const [key, value] of Object.entries(parsed)) {
+      if (key !== 'h') signedParams.set(key, value);
+    }
+    if (!constantTimeStringEquals(await hmacSha1Base64(secretKey, canonicalQuery(signedParams)), parsed.h)) {
+      return 'fail';
+    }
+    return parsed.status === 'OK' ? 'ok' : 'replayed';
+  } catch {
+    return 'fail';
+  }
+}
+
 export async function verifyYubicoOtp(
   env: Env,
   otpInput: string,
@@ -223,38 +277,27 @@ export async function verifyYubicoOtp(
   const secretKey = String(credentials?.secretKey || '').trim();
   if (!clientId || !secretKey) return false;
 
-  const nonce = randomNonce();
-  const params = new URLSearchParams({
-    id: clientId,
-    nonce,
-    otp,
-  });
-  try {
-    params.set('h', await hmacSha1Base64(secretKey, canonicalQuery(params)));
-  } catch {
-    return false;
-  }
-
-  for (const baseUrl of validationUrls(env)) {
-    try {
-      const url = new URL(baseUrl.toString());
-      for (const [key, value] of params.entries()) url.searchParams.set(key, value);
-      const response = await fetch(url.toString(), yubicoFetchInit({ method: 'GET' }));
-      if (!response.ok) continue;
-      const text = await readCappedText(response, YUBICO_VERIFY_MAX_RESPONSE_BYTES);
-      if (text === null) continue;
-      const parsed = parseYubicoResponse(text);
-      if (parsed.otp !== otp || parsed.nonce !== nonce || parsed.status !== 'OK') continue;
-      if (!parsed.h) continue;
-      const signedParams = new URLSearchParams();
-      for (const [key, value] of Object.entries(parsed)) {
-        if (key !== 'h') signedParams.set(key, value);
-      }
-      if (!constantTimeStringEquals(await hmacSha1Base64(secretKey, canonicalQuery(signedParams)), parsed.h)) continue;
-      return true;
-    } catch {
-      continue;
-    }
+  // Cross-mirror replay (deep1200): with several validation URLs
+  // that do not sync OTP usage instantly, stopping at the first OK
+  // left the OTP live on every other mirror, and a replay that hit
+  // a mirror which had seen it (REPLAYED_OTP) fell through to one
+  // that had not. Now REPLAYED_OTP from any mirror is final, and a
+  // success is burned on all other mirrors before returning; a
+  // burn that reports REPLAYED_OTP means this presentation was
+  // itself a replay via a mirror that missed the original burn,
+  // so it is refused too. The default single-URL setup is
+  // unchanged: one request, no burn.
+  const urls = validationUrls(env);
+  for (let index = 0; index < urls.length; index += 1) {
+    const result = await attemptYubicoVerify(urls[index], otp, clientId, secretKey, YUBICO_FETCH_TIMEOUT_MS);
+    if (result === 'replayed') return false;
+    if (result !== 'ok') continue;
+    const others = urls.filter((_, otherIndex) => otherIndex !== index);
+    if (others.length === 0) return true;
+    const burns = await Promise.all(
+      others.map((url) => attemptYubicoVerify(url, otp, clientId, secretKey, YUBICO_BURN_TIMEOUT_MS))
+    );
+    return !burns.includes('replayed');
   }
 
   return false;

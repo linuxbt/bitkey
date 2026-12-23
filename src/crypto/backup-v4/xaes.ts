@@ -328,5 +328,7 @@ export function generateXaesKey() {
   const random = requireWebCrypto().getRandomValues(new Uint8Array(48));
   const enc = random.slice(0, 32);
   const kid = random.slice(32);
+  // deep1200: slices are copies; wipe the source buffer.
+  random.fill(0);
   return { enc, kid, encoded: encodeXaesKey(enc, kid) };
 }

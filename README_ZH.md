@@ -110,7 +110,7 @@ Chrome、Firefox 官方扩展和 CLI 的测试结果来自移除公开设备查�
 
 - 网页端条目、文件夹、附件、Send 和账户私钥使用 XAES-256-GCM。账户主密钥仅通过 Argon2id 派生，固定迭代 6 次、内存 32 MiB、并行度 4。
 - 主密钥仍以 AES-256-CBC 与 HMAC-SHA256 封装（XAES-256-GCM）用户密钥，这是 Bitwarden 客户端协议对该字段的要求。登录验证、Send 密码和外部加密文件格式仍有 PBKDF2 用途。RSA 仅剩 Bitwarden 协议账户密钥对字段；Bitkey 自有面为 ML-KEM-1024+P-384 / ML-DSA-87（见下）。
-- 请在 Cloudflare Worker 的变量或 Secret 中预先配置 `ADMIN_SETUP_KEY`。生成一把强随机字符串（建议 64 位十六进制）并一次性设置。首个管理员注册时必须提供这个确切值。首个账户创建成功后注册永久锁定；重新部署或修改变量都不会重新开启。详见[新手教程](./Bitkey-新手部署教程.md)。
+- 请在 Cloudflare Worker 的变量或 Secret 中预先配置 `ADMIN_SETUP_KEY`。生成一把强随机字符串（建议 64 位十六进制）并一次性设置。首个管理员注册时必须提供这个确切值。只要还有账户存在，首管理员注册就保持关闭；重新部署或修改变量都不会重新开启。只有账户被全部删除后初始化才会重新开放，且仍须凭 `ADMIN_SETUP_KEY`。详见[新手教程](./Bitkey-新手部署教程.md)。
 
 ### 1.0 - 2026-12-13
 
@@ -427,7 +427,7 @@ Android、iOS 和桌面端尚待实测。浏览器扩展的双向编辑同步、
 
 - 页面提示缺少 `JWT_SECRET` 时，多半是加成了构建变量；运行时 Secret 在 **Workers → Settings → Variables and Secrets**。Secret 跨部署保留，普通明文变量可能不会。
 - 如需隐藏 Web Vault，在 Workers 的“设置 → 变量和机密”中添加文本变量 `HIDE_WEB_VAULT`，值设为 `1`。启用后服务器前端页面和静态资源返回 `404`，Bitwarden 客户端所需的登录、同步、附件、图标、通知等接口及官方客户端 Passkey connector 仍可用；已安装的 PWA service worker 会被自毁 worker 退役，清缓存并把客户端刷新到 404。删除该变量（或改为非 `1`）即可恢复。
-- 分享新实例地址前先完成首管理员初始化：谁先用 `ADMIN_SETUP_KEY` 注册谁就是管理员，之后注册永久锁定。
+- 分享新实例地址前先完成首管理员初始化：谁先用 `ADMIN_SETUP_KEY` 注册谁就是管理员，之后只要还有账户存在注册就保持关闭。
 
 > [!TIP]
 > 默认 KV 与可选 R2 的区别（配置与迁移步骤见新手教程）：

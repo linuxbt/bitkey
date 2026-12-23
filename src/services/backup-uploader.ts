@@ -264,6 +264,18 @@ function normalizeRelativePath(path: string): string {
   return parts.join('/');
 }
 
+// deep1200: an empty (or whitespace/slashes-only) path is never a
+// valid backup file target. Listing the destination root with ''
+// stays legal; download/upload/delete/exists/stat must name a file,
+// otherwise the request silently targets the destination root/dir.
+function requireNonEmptyBackupPath(path: string): string {
+  const normalized = normalizeRelativePath(path);
+  if (!normalized || !normalized.trim()) {
+    throw new Error('Backup path is required');
+  }
+  return normalized;
+}
+
 function basename(path: string): string {
   const normalized = trimSlashes(path);
   if (!normalized) return '';
@@ -1029,7 +1041,7 @@ export function createRemoteBackupTransferSession(destination: BackupDestination
   const ensuredDirectories = adapter.provider === 'webdav' ? new Set<string>() : null;
 
   const putFile = async (relativePath: string, bytes: Uint8Array, options: RemoteBackupFilePutOptions = {}): Promise<void> => {
-    const normalized = normalizeRelativePath(relativePath);
+    const normalized = requireNonEmptyBackupPath(relativePath);
     if (adapter.provider === 'webdav' && ensuredDirectories) {
       await putToWebDav(adapter.config as WebDavBackupDestination, normalized, bytes, options, ensuredDirectories);
       return;
@@ -1050,10 +1062,11 @@ export function createRemoteBackupTransferSession(destination: BackupDestination
     },
     putFile,
     list: async (relativePath: string) => adapter.list(adapter.config, relativePath),
-    download: async (relativePath: string, maxBytes?: number) => adapter.download(adapter.config, relativePath, maxBytes),
-    deleteFile: async (relativePath: string) => adapter.deleteFile(adapter.config, normalizeRelativePath(relativePath)),
-    exists: async (relativePath: string) => adapter.exists(adapter.config, normalizeRelativePath(relativePath)),
-    stat: async (relativePath: string) => adapter.stat(adapter.config, normalizeRelativePath(relativePath)),
+    download: async (relativePath: string, maxBytes?: number) =>
+      adapter.download(adapter.config, requireNonEmptyBackupPath(relativePath), maxBytes),
+    deleteFile: async (relativePath: string) => adapter.deleteFile(adapter.config, requireNonEmptyBackupPath(relativePath)),
+    exists: async (relativePath: string) => adapter.exists(adapter.config, requireNonEmptyBackupPath(relativePath)),
+    stat: async (relativePath: string) => adapter.stat(adapter.config, requireNonEmptyBackupPath(relativePath)),
   };
 }
 
@@ -1071,7 +1084,7 @@ export async function listRemoteBackupEntries(destination: BackupDestinationReco
 }
 
 export async function downloadRemoteBackupFile(destination: BackupDestinationRecord, relativePath: string, allowedHosts: string | undefined): Promise<RemoteBackupFile> {
-  return createRemoteBackupTransferSession(destination, allowedHosts).download(relativePath);
+  return createRemoteBackupTransferSession(destination, allowedHosts).download(requireNonEmptyBackupPath(relativePath));
 }
 
 export async function deleteRemoteBackupFile(destination: BackupDestinationRecord, relativePath: string, allowedHosts: string | undefined): Promise<void> {
@@ -1080,7 +1093,7 @@ export async function deleteRemoteBackupFile(destination: BackupDestinationRecor
 }
 
 export async function remoteBackupFileExists(destination: BackupDestinationRecord, relativePath: string, allowedHosts: string | undefined): Promise<boolean> {
-  const normalized = normalizeRelativePath(relativePath);
+  const normalized = requireNonEmptyBackupPath(relativePath);
   return createRemoteBackupTransferSession(destination, allowedHosts).exists(normalized);
 }
 
@@ -1091,7 +1104,7 @@ export async function uploadRemoteBackupFile(
   allowedHosts: string | undefined,
   options: RemoteBackupFilePutOptions = {}
 ): Promise<void> {
-  const normalized = normalizeRelativePath(relativePath);
+  const normalized = requireNonEmptyBackupPath(relativePath);
   await createRemoteBackupTransferSession(destination, allowedHosts).putFile(normalized, bytes, options);
 }
 

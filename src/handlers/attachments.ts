@@ -1,7 +1,7 @@
 import { Env, Attachment, Cipher } from '../types';
 import { notifyUserCipherUpdate, notifyUserVaultSync } from '../durable/notifications-hub';
 import { StorageService } from '../services/storage';
-import { enforceInstanceDailyLimit } from '../services/ratelimit';
+import { enforceInstanceDailyLimit, refundInstanceDailyLimit } from '../services/ratelimit';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { buildDirectUploadUrl, getSafeJwtSecret, parseDirectUploadPayload } from '../utils/direct-upload';
 import { generateUUID } from '../utils/uuid';
@@ -151,6 +151,10 @@ async function processAttachmentUpload(
     if (error instanceof BlobCleanupError) {
       return errorResponse('Upload could not be confirmed. Start a new attachment upload.', 500);
     }
+    // deep1200: retryable write failure — refund the daily upload
+    // unit (a BlobCleanupError above may have left a partial blob,
+    // so that unit stays spent).
+    await refundInstanceDailyLimit(env.DB, 'fileUploads');
     await storage.retryAttachmentUpload(attachment, cipher.userId);
     const message = error instanceof Error ? error.message : String(error);
     if (message.includes('KV object too large')) {
@@ -190,6 +194,7 @@ async function processAttachmentUpload(
           error: error instanceof Error ? error.message : String(error),
         });
       });
+      await refundInstanceDailyLimit(env.DB, 'fileUploads');
       return errorResponse('Attachment not found', 404);
     }
   }

@@ -14,8 +14,16 @@ export function validateRecoveryPassphrase(passphrase: string): string | null {
   if (typeof passphrase !== 'string') {
     return `Recovery passphrase must be at least ${RECOVERY_PASSPHRASE_MIN_LENGTH} characters`;
   }
-  // Leading/trailing whitespace does not count toward the length, and
-  // whitespace alone does not satisfy the special-character class.
+  // deep1200: reject leading/trailing whitespace at creation time —
+  // it is almost always a paste/typing accident, and the exact
+  // bytes (spaces included) are what later verification derives
+  // from, so a stray space silently becomes part of the secret.
+  // This policy runs only when a recovery file is created;
+  // verification never calls it, so existing passphrases that do
+  // carry edge whitespace keep working byte-for-byte.
+  if (passphrase !== passphrase.trim()) {
+    return 'Recovery passphrase must not start or end with whitespace';
+  }
   const trimmed = passphrase.trim();
   if (trimmed.length < RECOVERY_PASSPHRASE_MIN_LENGTH) {
     return `Recovery passphrase must be at least ${RECOVERY_PASSPHRASE_MIN_LENGTH} characters`;

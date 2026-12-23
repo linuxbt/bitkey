@@ -2,7 +2,7 @@ import { Env } from './types';
 import { isSendEnabled } from '../shared/features';
 import { AuthService } from './services/auth';
 import { UserWriteConflictError } from './services/storage-user-repo';
-import { RateLimitService, enforceInstanceDailyLimit, getClientIdentifier } from './services/ratelimit';
+import { RateLimitService, enforceInstanceDailyLimit, refundInstanceDailyLimit, getClientIdentifier } from './services/ratelimit';
 import { handleCors, errorResponse } from './utils/response';
 import { LIMITS } from './config/limits';
 import { knownDummyServerSecretName } from './config/known-dummy-secrets';
@@ -354,13 +354,22 @@ async function handleRequestInner(
       return errorResponse('Account is disabled', 403);
     }
 
+    // deep1200: a vault-write daily-quota unit is refunded when the
+    // request demonstrably never reaches a write handler (rate
+    // denied, body too large, restore quiesce, no such route) —
+    // same principle as the delete-budget refund. Handler outcomes
+    // are not refunded: a partial write may have landed.
+    let vaultWriteQuotaConsumed = false;
+    const refundVaultWriteQuota = async (): Promise<void> => {
+      if (!vaultWriteQuotaConsumed) return;
+      vaultWriteQuotaConsumed = false;
+      await refundInstanceDailyLimit(env.DB, 'vaultWrites');
+    };
     {
       const rateLimit = new RateLimitService(env.DB);
       const importing = isImportRequest(request, path, method);
       // API budget and the vault-write daily quota are independent
       // buckets: consume in parallel (one sequential stage, not two).
-      // A request denied by one may still have consumed the other;
-      // both are coarse abuse quotas, not exact accounting.
       const [rateLimitCheck, dailyLimitDenied] = await Promise.all([
         rateLimit.consumeBudget(
           `${userId}:${importing ? 'import' : 'api'}`,
@@ -370,7 +379,9 @@ async function handleRequestInner(
           ? enforceInstanceDailyLimit(env.DB, 'vaultWrites')
           : Promise.resolve(null),
       ]);
+      vaultWriteQuotaConsumed = isVaultWrite(path, method) && !dailyLimitDenied;
       if (!rateLimitCheck.allowed) {
+        await refundVaultWriteQuota();
         return new Response(
           JSON.stringify({
             error: 'Too many requests',
@@ -390,14 +401,19 @@ async function handleRequestInner(
     }
     const bodyLimitResult = await enforceRequestBodyLimit(request, path, method, LIMITS.request.maxBodyBytes);
     if (bodyLimitResult instanceof Response) {
+      await refundVaultWriteQuota();
       return bodyLimitResult;
     }
     request = bodyLimitResult;
     const quiesceBlockedBeforeWrite = await restoreQuiesceBlocked();
-    if (quiesceBlockedBeforeWrite) return quiesceBlockedBeforeWrite;
+    if (quiesceBlockedBeforeWrite) {
+      await refundVaultWriteQuota();
+      return quiesceBlockedBeforeWrite;
+    }
     const authenticatedResponse = await handleAuthenticatedRoute(request, env, userId, currentUser, path, method);
     if (authenticatedResponse) return authenticatedResponse;
 
+    await refundVaultWriteQuota();
     return errorResponse('Not found', 404);
   } catch (error) {
     if (error instanceof RestoreQuiesceWriteBlockedError) {

@@ -3,6 +3,7 @@
  * XAES-256-GCM round-trips, recovery files and full container round-trips.
  */
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import {
   BACKUP_V4,
@@ -33,6 +34,10 @@ import {
   verifyBackupSignature,
   resolveSignatureDsa,
 } from '../src/crypto/backup-signing.js';
+
+// deep1200: decryptBackup verifies chunk hashes, so fixtures carry
+// the real SHA-256 of their chunk plaintext.
+const chunkHash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 
 function makeManifest(overrides: Partial<V4Manifest> = {}): V4Manifest {
   return {
@@ -83,7 +88,7 @@ test('V4 backup container round-trips through hybrid ML-KEM-1024+P-384 encapsula
   ];
   const manifest = makeManifest({
     keyId,
-    chunks: { count: chunks.length, size: BACKUP_V4.defaultChunkSize, hashes: ['b'.repeat(64), 'c'.repeat(64)] },
+    chunks: { count: chunks.length, size: BACKUP_V4.defaultChunkSize, hashes: chunks.map(chunkHash) },
   });
   const container = await encryptBackup({ publicKey, ecdhPublicKey: pair.ecdhPublicKey, manifest, chunks });
   const decoded = decodeContainer(container);
@@ -112,7 +117,7 @@ test('V4 container rejects tampering, wrong keys and truncated input', async () 
   const chunks = [new TextEncoder().encode('payload')];
   const manifest = makeManifest({
     keyId,
-    chunks: { count: 1, size: BACKUP_V4.defaultChunkSize, hashes: ['d'.repeat(64)] },
+    chunks: { count: 1, size: BACKUP_V4.defaultChunkSize, hashes: chunks.map(chunkHash) },
   });
   const container = await encryptBackup({ publicKey, ecdhPublicKey: pair.ecdhPublicKey, manifest, chunks });
   const decrypt = (overrides: object = {}) => decryptBackup({
@@ -296,7 +301,7 @@ test('recovery drill: hybrid keygen -> backup -> recovery-file restore', async (
   const chunks = [new TextEncoder().encode('drill payload')];
   const manifest = makeManifest({
     keyId: generated.keyId,
-    chunks: { count: 1, size: BACKUP_V4.defaultChunkSize, hashes: ['a'.repeat(64)] },
+    chunks: { count: 1, size: BACKUP_V4.defaultChunkSize, hashes: chunks.map(chunkHash) },
   });
   const container = await encryptBackup({
     publicKey: generated.publicKey,

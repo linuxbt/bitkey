@@ -508,7 +508,7 @@ export default function SendsPage(props: SendsPageProps) {
               ) : (
                 <label className="field field-span-2">
                   <span>{t('txt_text')}</span>
-                  <textarea autoComplete="off" className="input textarea" rows={8} value={draft.text} onInput={(e) => setDraft({ ...draft, text: (e.currentTarget as HTMLTextAreaElement).value })} />
+                  <textarea autoComplete="off" spellcheck={false} className="input textarea" rows={8} value={draft.text} onInput={(e) => setDraft({ ...draft, text: (e.currentTarget as HTMLTextAreaElement).value })} />
                 </label>
               )}
               <label className="field">
@@ -552,7 +552,7 @@ export default function SendsPage(props: SendsPageProps) {
               )}
               <label className="field field-span-2">
                 <span>{t('txt_notes')}</span>
-                <textarea autoComplete="off" className="input textarea" rows={5} value={draft.notes} onInput={(e) => setDraft({ ...draft, notes: (e.currentTarget as HTMLTextAreaElement).value })} />
+                <textarea autoComplete="off" spellcheck={false} className="input textarea" rows={5} value={draft.notes} onInput={(e) => setDraft({ ...draft, notes: (e.currentTarget as HTMLTextAreaElement).value })} />
               </label>
               <label className="field field-span-2">
                 <span>{t('txt_options')}</span>

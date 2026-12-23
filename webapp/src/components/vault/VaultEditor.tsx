@@ -605,6 +605,8 @@ export default function VaultEditor(props: VaultEditorProps) {
             <span>{t('txt_public_key')}</span>
             <textarea
               className="input textarea"
+              spellcheck={false}
+              autoComplete="off"
               value={props.draft.sshPublicKey}
               disabled={!props.isCreating}
               onInput={(e) => props.onUpdateSshPublicKey((e.currentTarget as HTMLTextAreaElement).value)}
@@ -773,7 +775,7 @@ export default function VaultEditor(props: VaultEditorProps) {
         <h4>{t('txt_additional_options')}</h4>
         <label className="field">
           <span>{t('txt_notes')}</span>
-          <textarea className="input textarea" value={props.draft.notes} onInput={(e) => props.onUpdateDraft({ notes: (e.currentTarget as HTMLTextAreaElement).value })} />
+          <textarea className="input textarea" spellcheck={false} autoComplete="off" value={props.draft.notes} onInput={(e) => props.onUpdateDraft({ notes: (e.currentTarget as HTMLTextAreaElement).value })} />
         </label>
         <label className="check-line">
           <input type="checkbox" checked={props.draft.reprompt} onInput={(e) => props.onUpdateDraft({ reprompt: (e.currentTarget as HTMLInputElement).checked })} />
@@ -816,7 +818,7 @@ export default function VaultEditor(props: VaultEditorProps) {
                     <textarea
                       className={`input textarea custom-field-textarea ${field.type === 1 ? 'secret-textarea' : ''}`}
                       autoComplete={field.type === 1 ? 'off' : undefined}
-                      spellcheck={field.type === 1 ? false : undefined}
+                      spellcheck={false}
                       value={field.value}
                       onInput={(e) => props.onPatchDraftCustomField(originalIndex, { value: (e.currentTarget as HTMLTextAreaElement).value })}
                     />

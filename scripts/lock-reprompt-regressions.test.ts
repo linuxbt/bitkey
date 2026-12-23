@@ -163,13 +163,14 @@ test('resume does not replay a lock that predates this tab', (ctx) => {
 
 // --- (12) reprompt subtitle masking ---
 
-test('reprompt license/passport subtitles mask the full document number', () => {
+test('reprompt license/passport subtitles show only the type label (deep1200)', () => {
   const license: any = {
     id: 'lic-1', type: 7, reprompt: 1,
     driversLicense: { decLicenseNumber: 'D123456789', decFirstName: 'Alice', decLastName: 'Example' },
   };
   const licenseSubtitle = driversLicenseListSubtitle(license);
-  assert.equal(licenseSubtitle, '*6789');
+  assert.ok(licenseSubtitle.length > 0);
+  assert.ok(!licenseSubtitle.includes('6789'));
   assert.ok(!licenseSubtitle.includes('D123456789'));
   assert.ok(!licenseSubtitle.includes('Alice'));
 
@@ -178,7 +179,8 @@ test('reprompt license/passport subtitles mask the full document number', () => 
     passport: { decPassportNumber: 'X987654321', decGivenName: 'Alice', decSurname: 'Example' },
   };
   const passportSubtitle = passportListSubtitle(passport);
-  assert.equal(passportSubtitle, '*4321');
+  assert.ok(passportSubtitle.length > 0);
+  assert.ok(!passportSubtitle.includes('4321'));
   assert.ok(!passportSubtitle.includes('X987654321'));
   assert.ok(!passportSubtitle.includes('Alice'));
 

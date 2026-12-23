@@ -205,6 +205,7 @@ function getBackupProgressTitleKey(state: BackupProgressState): string {
 
 export default function BackupCenterPage(props: BackupCenterPageProps) {
   const persistedRemoteStateRef = useRef(loadPersistedRemoteBrowserState(props.currentUserId));
+  const persistedRemoteStateUserIdRef = useRef(props.currentUserId);
   const persistedRemoteState = persistedRemoteStateRef.current;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const restoreProgressTimerRef = useRef<number | null>(null);
@@ -370,6 +371,11 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
   }, []);
 
   useEffect(() => {
+    // deep1200: only persist for the user this page mounted as. A
+    // logout/user switch must not re-write this user's cached remote
+    // listing under the next (or anonymous) identity after App's
+    // lock/logout sweep cleared it.
+    if (!props.currentUserId || props.currentUserId !== persistedRemoteStateUserIdRef.current) return;
     persistRemoteBrowserState(props.currentUserId, {
       cache: remoteBrowserCache,
       pathByDestination: remoteBrowserPathByDestination,

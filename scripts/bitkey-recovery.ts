@@ -218,6 +218,8 @@ export interface DecryptBackupOutput {
 // corrupt archive cannot exhaust the local process's memory during restore.
 const CLI_MAX_BACKUP_ENTRY_COUNT = 10_000;
 const CLI_MAX_BACKUP_EXTRACTED_BYTES = 64 * 1024 * 1024;
+// A manifest listing 10k attachment blobs is ~2 MiB; 16 MiB is ample.
+const CLI_MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
 // db.enc cap: MAX_BACKUP_DB_ENC_BYTES imported from backup-v4.ts (shared
 // formula with the server), not a CLI-private number.
 /** Local read limit for a compressed backup archive (server export limit is 64 MiB). */
@@ -585,7 +587,7 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
  * directory first (stored uncompressed at the end of the file) and reject
  * archives whose declared uncompressed total or entry count exceed the limits.
  */
-function assertZipCentralDirectoryBounds(zip: Uint8Array): void {
+export function assertZipCentralDirectoryBounds(zip: Uint8Array): void {
   const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
   // End of central directory record: 22 bytes + up to 64 KiB comment.
   const minEocdOffset = Math.max(0, zip.byteLength - 22 - 0xffff);
@@ -594,6 +596,13 @@ function assertZipCentralDirectoryBounds(zip: Uint8Array): void {
     if (view.getUint32(offset, true) === 0x06054b50) { eocd = offset; break; }
   }
   if (eocd < 0) throw new Error('Invalid backup archive: ZIP end record not found');
+  // Multi-disk archives are never produced by Bitkey export; the disk
+  // fields must be zero (a nonzero value also means the EOCD signature
+  // found above was inside a comment, not a real end record).
+  if (view.getUint16(eocd + 4, true) !== 0 || view.getUint16(eocd + 6, true) !== 0
+    || view.getUint16(eocd + 8, true) !== view.getUint16(eocd + 10, true)) {
+    throw new Error('Invalid backup archive: malformed ZIP end record');
+  }
   const entryCount = view.getUint16(eocd + 10, true);
   const centralDirectorySize = view.getUint32(eocd + 12, true);
   const centralDirectoryOffset = view.getUint32(eocd + 16, true);
@@ -603,17 +612,20 @@ function assertZipCentralDirectoryBounds(zip: Uint8Array): void {
   if (entryCount > CLI_MAX_BACKUP_ENTRY_COUNT) {
     throw new Error('Backup archive contains too many files');
   }
-  if (centralDirectoryOffset + centralDirectorySize > zip.byteLength) {
+  if (centralDirectoryOffset + centralDirectorySize > eocd) {
     throw new Error('Invalid backup archive: central directory is out of bounds');
   }
+  const centralDirectoryEnd = centralDirectoryOffset + centralDirectorySize;
+  const seenNames = new Set<string>();
   let totalUncompressed = 0;
   let offset = centralDirectoryOffset;
   for (let index = 0; index < entryCount; index += 1) {
-    if (offset + 46 > zip.byteLength || view.getUint32(offset, true) !== 0x02014b50) {
+    if (offset + 46 > centralDirectoryEnd || view.getUint32(offset, true) !== 0x02014b50) {
       throw new Error('Invalid backup archive: malformed central directory');
     }
+    const compressedSize = view.getUint32(offset + 20, true);
     const uncompressedSize = view.getUint32(offset + 24, true);
-    if (uncompressedSize === 0xffffffff) {
+    if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff) {
       throw new Error('Backup archive uses ZIP64 metadata and exceeds the current restore limit');
     }
     totalUncompressed += uncompressedSize;
@@ -623,7 +635,34 @@ function assertZipCentralDirectoryBounds(zip: Uint8Array): void {
     const nameLength = view.getUint16(offset + 28, true);
     const extraLength = view.getUint16(offset + 30, true);
     const commentLength = view.getUint16(offset + 32, true);
+    if (offset + 46 + nameLength + extraLength + commentLength > centralDirectoryEnd) {
+      throw new Error('Invalid backup archive: malformed central directory');
+    }
+    // deep1200: name safety, duplicates and per-entry caps are also
+    // decided from the central directory, before anything inflates.
+    // Duplicate names would silently overwrite each other in the
+    // unzip result (a second manifest.json/db.enc smuggling), and a
+    // traversal name must never reach the restore archive.
+    const name = new TextDecoder().decode(
+      zip.subarray(offset + 46, offset + 46 + nameLength));
+    if (!name || name.includes('\\') || name.includes('\0')
+      || name.startsWith('/') || name.split('/').includes('..')) {
+      throw new Error(`Backup archive contains an unsafe file name: ${name}`);
+    }
+    if (seenNames.has(name)) {
+      throw new Error(`Backup archive contains a duplicate file name: ${name}`);
+    }
+    seenNames.add(name);
+    if (name === 'db.enc' && uncompressedSize > MAX_BACKUP_DB_ENC_BYTES) {
+      throw new Error('Backup archive database payload is too large');
+    }
+    if (name === 'manifest.json' && uncompressedSize > CLI_MAX_MANIFEST_BYTES) {
+      throw new Error('Backup archive manifest is too large');
+    }
     offset += 46 + nameLength + extraLength + commentLength;
+  }
+  if (offset !== centralDirectoryEnd) {
+    throw new Error('Invalid backup archive: malformed central directory');
   }
 }
 
@@ -748,6 +787,11 @@ async function main(): Promise<void> {
     let externalBlobs: Map<string, Uint8Array> | undefined;
     if (externalBlobsDir) {
       externalBlobs = new Map();
+      // deep1200: bounds from the central directory BEFORE inflating
+      // even the manifest — a zip-bomb manifest must not decompress
+      // unbounded just to learn which external blobs to load.
+      assertZipMagic(backupBytes);
+      assertZipCentralDirectoryBounds(backupBytes);
       const sourceFiles = unzipSync(backupBytes, {
         filter: (file) => file.name === 'manifest.json',
       });

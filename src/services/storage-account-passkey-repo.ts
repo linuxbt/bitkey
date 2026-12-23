@@ -50,6 +50,17 @@ const ACCOUNT_PASSKEY_CHALLENGE_COLUMNS = [
   'factor_state',
 ] as const;
 
+// deep1200: PRAGMA-then-ALTER races a concurrent isolate; a
+// duplicate column means the postcondition already holds.
+async function addColumnIfMissing(db: D1Database, alterSql: string): Promise<void> {
+  try {
+    await db.prepare(alterSql).run();
+  } catch (error) {
+    const message = error instanceof Error ? error.message.toLowerCase() : String(error);
+    if (!message.includes('duplicate column')) throw error;
+  }
+}
+
 async function tableColumns(db: D1Database, tableName: 'webauthn_credentials' | 'webauthn_challenges'): Promise<Set<string>> {
   const result = await db.prepare(`PRAGMA table_info(${tableName})`).all<{ name: string }>();
   return new Set((result.results || []).map((row) => String(row.name || '').trim()).filter(Boolean));
@@ -71,7 +82,7 @@ export async function ensureAccountPasskeySchema(db: D1Database): Promise<void> 
   let credentialColumns = await tableColumns(db, 'webauthn_credentials');
   for (const column of ACCOUNT_PASSKEY_CREDENTIAL_COLUMN_DEFS) {
     if (!credentialColumns.has(column.name)) {
-      await db.prepare(`ALTER TABLE webauthn_credentials ADD COLUMN ${column.sql}`).run();
+      await addColumnIfMissing(db, `ALTER TABLE webauthn_credentials ADD COLUMN ${column.sql}`);
     }
   }
   credentialColumns = await tableColumns(db, 'webauthn_credentials');
@@ -91,7 +102,7 @@ export async function ensureAccountPasskeySchema(db: D1Database): Promise<void> 
     .run();
   let challengeColumns = await tableColumns(db, 'webauthn_challenges');
   if (!challengeColumns.has('factor_state')) {
-    await db.prepare('ALTER TABLE webauthn_challenges ADD COLUMN factor_state TEXT').run();
+    await addColumnIfMissing(db, 'ALTER TABLE webauthn_challenges ADD COLUMN factor_state TEXT');
     challengeColumns = await tableColumns(db, 'webauthn_challenges');
   }
   const challengeSchemaComplete = ACCOUNT_PASSKEY_CHALLENGE_COLUMNS.every((column) => challengeColumns.has(column));
@@ -367,14 +378,22 @@ export async function saveAccountPasskeyChallenge(
   challenge: AccountPasskeyChallenge
 ): Promise<boolean> {
   await ensureAccountPasskeySchema(db);
-  await db.prepare('DELETE FROM webauthn_challenges WHERE expires_at < ? OR used_at IS NOT NULL').bind(Date.now()).run();
-  const countRow = await db.prepare('SELECT COUNT(*) AS count FROM webauthn_challenges').first<{ count: number }>();
-  if (Number(countRow?.count || 0) >= MAX_LIVE_PASSKEY_CHALLENGES) return false;
-  await db
+  const now = Date.now();
+  await db.prepare('DELETE FROM webauthn_challenges WHERE expires_at < ? OR used_at IS NOT NULL').bind(now).run();
+  // Atomic cap (deep1200): the count check rides inside the INSERT
+  // as a single statement, so concurrent issuances cannot each
+  // pass a separate COUNT(*) and overshoot the cap together. The
+  // count only includes live rows, so expired/used rows a racing
+  // cleanup has not swept yet do not block issuance. A colliding
+  // challenge hash still never overwrites an existing (possibly
+  // other-user/scope) row (deep1080), and changes === 0 — cap
+  // reached or collision — now reports false instead of claiming
+  // a challenge was stored when none was.
+  const result = await db
     .prepare(
-      // deep1080: a colliding challenge hash must never overwrite an
-      // existing (possibly other-user/scope) challenge row.
-      'INSERT INTO webauthn_challenges(challenge_hash, scope, user_id, expires_at, used_at, created_at, factor_state) VALUES(?, ?, ?, ?, ?, ?, ?) ' +
+      'INSERT INTO webauthn_challenges(challenge_hash, scope, user_id, expires_at, used_at, created_at, factor_state) ' +
+        'SELECT ?, ?, ?, ?, ?, ?, ? ' +
+        'WHERE (SELECT COUNT(*) FROM webauthn_challenges WHERE expires_at >= ? AND used_at IS NULL) < ? ' +
         'ON CONFLICT(challenge_hash) DO NOTHING'
     )
     .bind(
@@ -384,10 +403,12 @@ export async function saveAccountPasskeyChallenge(
       challenge.expiresAt,
       challenge.usedAt,
       challenge.createdAt,
-      challenge.factorState ?? null
+      challenge.factorState ?? null,
+      now,
+      MAX_LIVE_PASSKEY_CHALLENGES
     )
     .run();
-  return true;
+  return Number(result.meta.changes || 0) > 0;
 }
 
 // deep840 A10: read a live challenge without consuming it, so the
