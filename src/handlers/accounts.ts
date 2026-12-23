@@ -1,5 +1,5 @@
 import { Env, User } from '../types';
-import { StorageService } from '../services/storage';
+import { StorageService, primaryConsistentDb } from '../services/storage';
 import { AuthService } from '../services/auth';
 import { RateLimitService, enforceInstanceDailyLimit, refundInstanceDailyLimit, getClientIdentifier } from '../services/ratelimit';
 import {
@@ -2142,7 +2142,11 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
 // GET /api/accounts/revision-date
 export async function handleGetRevisionDate(request: Request, env: Env, userId: string): Promise<Response> {
   void request;
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // editfix: the Web Vault validates its cached snapshot against this
+  // stamp; a lagging replica returning the old stamp legitimized a
+  // stale snapshot (old revisionDates, nameless items) indefinitely,
+  // so every edit then conflicted. Read from the primary, like sync.
+  const storage = new StorageService(primaryConsistentDb(env.DB), env.ACCOUNT_ENCRYPTION_KEY);
   const revisionDate = await storage.getRevisionDate(userId);
 
   // Return as milliseconds timestamp (Bitwarden format)

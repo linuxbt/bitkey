@@ -1411,7 +1411,8 @@ export function cipherToResponse(
 
 // GET /api/ciphers
 export async function handleGetCiphers(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // editfix: primary-consistent, like sync/update (see revision-date).
+  const storage = new StorageService(primaryConsistentDb(env.DB), env.ACCOUNT_ENCRYPTION_KEY);
   const url = new URL(request.url);
   const deletedParam = url.searchParams.get('deleted')?.toLowerCase();
   const includeDeleted = deletedParam === '1' || deletedParam === 'true' || deletedParam === 'yes';
@@ -1458,7 +1459,8 @@ export async function handleGetCiphers(request: Request, env: Env, userId: strin
 
 // GET /api/ciphers/:id
 export async function handleGetCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // editfix: primary-consistent, like sync/update (see revision-date).
+  const storage = new StorageService(primaryConsistentDb(env.DB), env.ACCOUNT_ENCRYPTION_KEY);
   const cipher = await storage.getCipherForUser(id, userId);
 
   if (!cipher || cipher.userId !== userId) {

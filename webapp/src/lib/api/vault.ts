@@ -1,5 +1,6 @@
 import { base64ToBytes, createXaesKey, decryptBw, decryptBwFileData, decryptStr, encodeXaesKey, encryptBw, encryptBwFileData, encryptStr, parseXaesKey, sha256Base64, unwrapXaesKey } from '../crypto';
 import { looksLikeCipherString } from '../app-support';
+import { decryptSingleCipher } from '../decrypt-cipher';
 import type {
   Cipher,
   CipherPasswordHistoryEntry,
@@ -1676,8 +1677,61 @@ export async function updateCipher(
     },
     body: JSON.stringify(payload),
   });
-  if (!resp.ok) throw createApiError(await parseErrorMessage(resp, t('txt_update_item_failed')), resp.status);
+  if (!resp.ok) {
+    const message = await parseErrorMessage(resp, t('txt_update_item_failed'));
+    // editfix: an out-of-date refusal whose fresh server copy still
+    // decrypts to exactly the content this edit started from (own
+    // background repair, key re-wrap, or a stale snapshot) is not a
+    // real conflict: retry once against the fresh revision instead
+    // of making the owner copy changes and reopen the item. If the
+    // fresh content differs, surface the conflict as before.
+    if (!options?.webRepair && message === t('txt_item_changed_elsewhere')
+      && session.symEncKey && session.symMacKey) {
+      const healed = await retryUpdateAfterStaleCopy(authedFetch, session, cipher, draft, extraPayload, options)
+        .catch(() => null);
+      if (healed) return healed;
+    }
+    throw createApiError(message, resp.status);
+  }
   return (await parseJson<Cipher>(resp))!;
+}
+
+function decryptedContentFingerprint(cipher: Cipher): string {
+  const draft = draftFromDecryptedCipher(cipher) as unknown as Record<string, unknown>;
+  delete draft.revisionDate;
+  delete draft.loginFido2Credentials;
+  delete draft.passwordHistory;
+  return JSON.stringify(draft);
+}
+
+async function retryUpdateAfterStaleCopy(
+  authedFetch: AuthedFetch,
+  session: SessionState,
+  cipher: Cipher,
+  draft: VaultDraft,
+  extraPayload?: Record<string, unknown>,
+  options?: { webRepair?: boolean; proof?: SensitiveOperationProof }
+): Promise<Cipher | null> {
+  const fresh = await getCipherById(authedFetch, cipher.id);
+  if (!fresh || fresh.id !== cipher.id || !fresh.revisionDate
+    || fresh.revisionDate === (draft.revisionDate ?? cipher.revisionDate)) {
+    return null;
+  }
+  const userEnc = base64ToBytes(session.symEncKey!);
+  const userMac = base64ToBytes(session.symMacKey!);
+  const freshDecrypted = await decryptSingleCipher(fresh, userEnc, userMac);
+  if (freshDecrypted.unresolved || hasUnresolvedEncryptedFields(freshDecrypted)) return null;
+  if (decryptedContentFingerprint(freshDecrypted) !== decryptedContentFingerprint(cipher)) {
+    return null;
+  }
+  return updateCipher(
+    authedFetch,
+    session,
+    freshDecrypted,
+    { ...draft, revisionDate: fresh.revisionDate },
+    extraPayload,
+    options
+  );
 }
 
 export async function deleteCipher(authedFetch: AuthedFetch, cipherId: string): Promise<Cipher> {

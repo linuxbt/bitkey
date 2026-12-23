@@ -88,6 +88,31 @@ export async function decryptSingleCipher(
   userEnc: Uint8Array,
   userMac: Uint8Array,
 ): Promise<Cipher> {
+  const decrypted = await decryptSingleCipherOnce(cipher, userEnc, userMac);
+  // editfix: a stored name/key mismatch (name encrypted under a key
+  // other than the recorded one, from the pre-itemfix2 retain-key
+  // save) rendered the item nameless/empty in the Web Vault even
+  // though the sealed SDK blob in `data` was intact and official
+  // clients read it fine. Expansion used to run only when name was
+  // null; fall back to expanding the sealed blob whenever field
+  // decryption failed and a blob is present.
+  if (decrypted.unresolved && cipher.data != null && cipher.name != null) {
+    try {
+      const expanded = await expandSealedCipher(cipher, userEnc, userMac);
+      const retry = await decryptSingleCipherOnce(expanded, userEnc, userMac);
+      if (!retry.unresolved) return retry;
+    } catch {
+      // Keep the unresolved result; the editor blocks saving it.
+    }
+  }
+  return decrypted;
+}
+
+async function decryptSingleCipherOnce(
+  cipher: Cipher,
+  userEnc: Uint8Array,
+  userMac: Uint8Array,
+): Promise<Cipher> {
   let itemEnc = userEnc;
   let itemMac = userMac;
   let usesItemKey = false;
