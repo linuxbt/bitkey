@@ -294,6 +294,13 @@ function requireNonEmptyBackupPath(path: string): string {
   return normalized;
 }
 
+// deep1800: a remote listing entry containing a '.'/'..' segment is
+// skipped individually; parentPath()/normalizeRelativePath() throw on
+// such segments, which used to fail the whole listing.
+function hasDotSegment(path: string): boolean {
+  return path.split('/').some((part) => part === '.' || part === '..');
+}
+
 function basename(path: string): string {
   const normalized = trimSlashes(path);
   if (!normalized) return '';
@@ -697,7 +704,7 @@ async function listWebDavEntries(config: WebDavBackupDestination, relativePath: 
         ? ''
         : fullPath.slice(rootFullPath.length + 1)
       : fullPath;
-    if (!relative) continue;
+    if (!relative || hasDotSegment(relative)) continue;
     const directParent = parentPath(relative);
     if ((directParent || '') !== currentPath) continue;
 
@@ -903,6 +910,7 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
       const normalizedRelative = trimSlashes(relative);
       if (!normalizedRelative) continue;
       const itemPath = trimTrailingSlashes(normalizedRelative);
+      if (hasDotSegment(itemPath)) continue;
       if ((parentPath(itemPath) || '') !== currentPath) continue;
       items.push({
         path: itemPath,
@@ -922,7 +930,8 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
           : ''
         : fullKey;
       const normalizedRelative = trimSlashes(relative);
-      if (!normalizedRelative || (parentPath(normalizedRelative) || '') !== currentPath) continue;
+      if (!normalizedRelative || hasDotSegment(normalizedRelative)
+        || (parentPath(normalizedRelative) || '') !== currentPath) continue;
       items.push({
         path: normalizedRelative,
         name: basename(normalizedRelative) || normalizedRelative,

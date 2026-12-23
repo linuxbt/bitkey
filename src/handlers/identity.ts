@@ -406,6 +406,11 @@ async function recordFailedTwoFactorAndBuildResponse(
   // sampled like bad-password failures — repeats coalesce into a
   // count, the locking failure always writes — with provider/reason
   // only: never the submitted token, OTP, recovery code or assertion.
+  // deep1800: the provider string is attacker-controlled; an unknown
+  // value must not mint unbounded audit sample keys / metadata.
+  const auditProvider = ['0', '3', '5', '7', '8', '-1', '100'].includes(provider.trim())
+    ? provider.trim()
+    : 'unsupported';
   await safeWriteAuditEventSampled(env, {
     actorUserId: user.id,
     action: 'auth.login.failed.bad_two_factor',
@@ -415,12 +420,12 @@ async function recordFailedTwoFactorAndBuildResponse(
     targetId: user.id,
     metadata: {
       grantType: 'password',
-      provider,
+      provider: auditProvider,
       reason,
       deviceIdentifier: deviceIdentifier ?? undefined,
       ...auditRequestMetadata(request),
     },
-  }, `auth.login.failed.bad_two_factor:${user.id}:${provider}`, { force: failed.locked });
+  }, `auth.login.failed.bad_two_factor:${user.id}:${auditProvider}`, { force: failed.locked });
   if (failed.locked) {
     return identityErrorResponse(
       `Too many failed login attempts. Account locked for ${Math.ceil(failed.retryAfterSeconds! / 60)} minutes.`,
@@ -572,6 +577,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     const lookup = await storage.getLoginLookup(email, deviceInfo.deviceIdentifier);
     const user = lookup.user;
     let valid = false;
+    let passwordValid = false;
     let effectiveWebAuthnCredentials = lookup.twoFactorCredentials;
     const normalizedAuthRequestId = String(authRequestId || '').trim();
     if (normalizedAuthRequestId) {
@@ -581,16 +587,20 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       await auth.performDummyPasswordWork(passwordHash);
       valid = false;
     } else {
-      const passwordValid =
+      passwordValid =
         await auth.verifyPassword(passwordHash, user?.masterPasswordHash ?? null, user?.email ?? email);
       valid = !!user && user.status === 'active' && passwordValid && !lookup.device?.banned;
     }
     if (!valid || !user || validateKdfConfig(user)) {
       if (accountDelay) await accountDelay;
       const failed = await rateLimit.recordFailedLogin(loginIdentifier);
+      // deep1800: a correct password from a banned device is its own
+      // audit signal, not a bad-password failure.
       const action = user && user.status !== 'active'
         ? 'auth.login.failed.user_inactive'
-        : normalizedAuthRequestId ? 'auth.login.failed.bad_auth_request' : 'auth.login.failed.bad_password';
+        : passwordValid && lookup.device?.banned
+          ? 'auth.login.failed.device_banned'
+          : normalizedAuthRequestId ? 'auth.login.failed.bad_auth_request' : 'auth.login.failed.bad_password';
       // Sampled: repeated failures against one account (or unknown
       // accounts as one bucket) coalesce into a count instead of one
       // D1 audit insert per guess; the locking failure always writes.
@@ -985,6 +995,16 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     const deviceSession = await persistAndResolveDeviceSession(storage, user.id, deviceInfo);
     if (deviceSession === 'banned') {
       await rateLimit.recordFailedLogin(loginIdentifier);
+      // deep1800: banned-device refusals are audit-visible.
+      await safeWriteAuditEventSampled(env, {
+        actorUserId: user.id,
+        action: 'auth.login.failed.device_banned',
+        category: 'auth',
+        level: 'warn',
+        targetType: 'user',
+        targetId: user.id,
+        metadata: { grantType, deviceIdentifier: deviceInfo.deviceIdentifier, ...auditRequestMetadata(request) },
+      }, `auth.login.failed.device_banned:${user.id}`);
       return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
     }
     if (deviceSession) {
@@ -1146,6 +1166,15 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     const deviceSession = await persistAndResolveDeviceSession(storage, user.id, deviceInfo);
     if (deviceSession === 'banned') {
       await rateLimit.recordFailedLogin(loginIdentifier);
+      await safeWriteAuditEventSampled(env, {
+        actorUserId: user.id,
+        action: 'auth.login.failed.device_banned',
+        category: 'auth',
+        level: 'warn',
+        targetType: 'user',
+        targetId: user.id,
+        metadata: { grantType, deviceIdentifier: deviceInfo.deviceIdentifier, ...auditRequestMetadata(request) },
+      }, `auth.login.failed.device_banned:${user.id}`);
       await new Promise((resolve) => setTimeout(resolve, 250));
       return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
     }

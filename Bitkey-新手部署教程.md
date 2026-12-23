@@ -777,6 +777,7 @@ id = "替换为你现有KV命名空间的真实ID"
 
 - Deep1560（行为变化）：Passkey 认证挑战有效期由 17 分钟缩短为 5 分钟（创建与 key-set 更新不变），请及时完成仪式或重新发起。Send 创建/更新时 password/notes 传非字符串值会被拒绝（`400`），不再静默丢弃，避免 Send 意外变成无保护。旧版每周/每月备份计划（168/720 小时）可再次保存，间隔上限改为 720 小时。原样回传附件已存元数据不再刷新保险库 revision，文件夹名存入前会 trim，畸形同步响应不再能把缓存保险库覆盖成空快照。恢复 CLI 拒绝重复 option，不再静默取最后一个。
 - Deep1680（行为变化）：Send 的 name/notes/key/text/file-name 与条目的 `data` 字段现在必须是加密/密封值——新写入的明文会被拒绝（`400`），原样回显旧存量值仍允许，旧行保持可编辑。被封禁（banned）的设备在登录、刷新令牌和已有访问令牌上都会被拒绝。同步不再列出已过删除日期的 Send（已过期但未到删除日期的仍显示，可继续编辑），回收站条目在恢复前也拒绝改 favorite。Passkey 登录只为 Web Vault 会话签发备份设置用的 user-verification token。恢复 CLI 现在要求 pinned signer 文件带 `keyId` 并按公钥重算指纹——旧文件没有 keyId 的请重新导出 signer 公钥。
+- Deep1800（行为变化）：被封禁用户的公开 Send 不再可访问（与过期 Send 相同的不可用响应），账号恢复 active 后才恢复。网站图标只由确切的 `DISABLE_ICON_DOWNLOAD=0` 开启——`false`/`no`/`off` 不再开启，与本教程一致。`HIDE_WEB_VAULT=1` 时官方客户端的 Passkey connector 页面可再次正常加载。用声明了非默认 `digits`/`period`（非 6/30）的 `otpauth://` URI 注册验证器会被拒绝。旧版 Web Vault 按邮箱存下的签名钥匙 pin 会在下次登录时自动迁移；若服务器随后出示不同的钥匙，会像任何钥匙变更一样要求你确认。
 
 ## 13. 官方参考资料
 

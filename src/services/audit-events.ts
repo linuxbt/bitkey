@@ -256,8 +256,16 @@ export async function getAuditLogSettings(storage: StorageService): Promise<Audi
 
 export async function saveAuditLogSettings(storage: StorageService, settings: AuditLogSettings): Promise<AuditLogSettings> {
   const normalized = normalizeAuditLogSettings(settings);
-  await storage.setConfigValue(AUDIT_LOG_SETTINGS_KEY, JSON.stringify(normalized));
-  await applyAuditLogRetention(storage, normalized);
+  const serialized = JSON.stringify(normalized);
+  await storage.setConfigValue(AUDIT_LOG_SETTINGS_KEY, serialized);
+  // deep1800: a concurrent save may have replaced these settings
+  // between our write and the prune; pruning with our stale (maybe
+  // tighter) retention would delete rows the newer settings keep.
+  // Only prune when the stored value is still exactly ours — the
+  // newer save prunes with its own settings.
+  if (await storage.getConfigValue(AUDIT_LOG_SETTINGS_KEY) === serialized) {
+    await applyAuditLogRetention(storage, normalized);
+  }
   return normalized;
 }
 

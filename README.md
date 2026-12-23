@@ -343,7 +343,7 @@ Cross-device login approvals and legacy RSA passkey unlock are deleted, not swit
 
 Bitkey defaults to `workers_dev = false` and `preview_urls = false`. After the first deployment, add a custom domain under **Settings → Domains & Routes → Add → Custom Domain** in your Worker. Without a custom domain or another route, a successful deployment has no public URL.
 
-`npm run deploy` uses [wrangler.kv.toml](./wrangler.kv.toml). For a direct `npx wrangler deploy`, edit [wrangler.toml](./wrangler.toml). Update the existing settings above `[build]` in the active file and redeploy.
+`npm run deploy` uses [wrangler.kv.toml](./wrangler.kv.toml). For a direct `npx --no-install wrangler deploy`, edit [wrangler.toml](./wrangler.toml). Update the existing settings above `[build]` in the active file and redeploy.
 
 - To enable the default hostname, set `workers_dev = true` and leave `preview_urls = false`.
 - To request Version URLs, set `preview_urls = true`. Cloudflare does not generate Version URLs for Workers that implement Durable Objects, including the current Bitkey Worker.
@@ -456,7 +456,7 @@ Prerequisites: Node.js matching `engines` in `package.json`, a Cloudflare accoun
 git clone https://github.com/linuxbt/bitkey.git
 cd bitkey
 npm ci
-npx wrangler login
+npx --no-install wrangler login
 
 # First deploy (KV default; creates/reuses D1 bitkey-db and KV bitkey).
 # workers_dev/preview_urls default to false: add a custom domain in the
@@ -467,16 +467,16 @@ npm run deploy
 Then set the runtime Secrets (each command prompts for the value; generate independently and keep offline copies). `JWT_SECRET` is a strong random string of at least 32 characters; the two encryption keys are 32 random bytes in standard Base64 (44 characters ending in `=`):
 
 ```powershell
-npx wrangler secret put JWT_SECRET -c wrangler.kv.toml
-npx wrangler secret put ACCOUNT_ENCRYPTION_KEY -c wrangler.kv.toml
+npx --no-install wrangler secret put JWT_SECRET -c wrangler.kv.toml
+npx --no-install wrangler secret put ACCOUNT_ENCRYPTION_KEY -c wrangler.kv.toml
 # Third permanent Secret; required before saving WebDAV/S3 backup settings:
-npx wrangler secret put BACKUP_SETTINGS_ENCRYPTION_KEY -c wrangler.kv.toml
+npx --no-install wrangler secret put BACKUP_SETTINGS_ENCRYPTION_KEY -c wrangler.kv.toml
 # One-time first-administrator key you choose; delete after registration:
-npx wrangler secret put ADMIN_SETUP_KEY -c wrangler.kv.toml
+npx --no-install wrangler secret put ADMIN_SETUP_KEY -c wrangler.kv.toml
 # Web-vault passkeys (exact origin, no trailing slash):
-npx wrangler secret put WEBAUTHN_ALLOWED_ORIGINS -c wrangler.kv.toml
+npx --no-install wrangler secret put WEBAUTHN_ALLOWED_ORIGINS -c wrangler.kv.toml
 # Only for remote backups, exact trusted hostnames, comma-separated:
-npx wrangler secret put BACKUP_ALLOWED_HOSTS -c wrangler.kv.toml
+npx --no-install wrangler secret put BACKUP_ALLOWED_HOSTS -c wrangler.kv.toml
 ```
 
 Redeploy (`npm run deploy`), verify the bindings and URL in the dashboard, register the first administrator with `ADMIN_SETUP_KEY`, then create/register the backup recovery key and pin the signer key in the admin UI before enabling backup schedules (see [backup recovery keys](#backup-recovery-keys)). Optional build features are enabled by setting `ENABLE_API_KEY` / `ENABLE_SEND` / `ENABLE_INVITES` to `1` in the shell running `npm run deploy` (see [optional build features](#optional-build-features)); direct `wrangler deploy` skips that flag handling.

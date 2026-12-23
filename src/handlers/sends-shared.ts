@@ -14,6 +14,22 @@ import { deleteBlobObject, getBlobObject, getSendFileObjectKey } from '../servic
 import { isRestoreQuiesceActive } from '../services/backup-import';
 
 export const SEND_INACCESSIBLE_MSG = 'Send does not exist or is no longer available';
+
+// deep1800: a banned (or deleted) owner's Sends stop being publicly
+// accessible immediately, like their login/sync do. Fail closed on a
+// lookup error; the caller answers the same 404 as an unavailable
+// Send so the owner's state is not leaked to link holders.
+export async function isSendOwnerActive(env: Env, send: { userId: string }): Promise<boolean> {
+  try {
+    const row = await env.DB
+      .prepare('SELECT status FROM users WHERE id = ? LIMIT 1')
+      .bind(send.userId)
+      .first<{ status: string | null }>();
+    return row?.status === 'active';
+  } catch {
+    return false;
+  }
+}
 const SEND_PASSWORD_ITERATIONS = 600_000; // deep1080: OWASP floor for new hashes
 // deep840: stored/imported iteration counts above this are refused
 // instead of burning Worker CPU on an attacker-chosen PBKDF2 cost.

@@ -1559,7 +1559,11 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
   user.yubikeyKey3 = publicIds[2] ?? null;
   user.yubikeyKey4 = publicIds[3] ?? null;
   user.yubikeyKey5 = publicIds[4] ?? null;
-  user.yubikeyNfc = !!(body.nfc ?? body.Nfc);
+  // deep1800: strict boolean — the string "false" must not enable NFC.
+  user.yubikeyNfc = [body.nfc, body.Nfc].some(
+    (value) => value === true || value === 1
+      || (typeof value === 'string' && ['true', '1'].includes(value.trim().toLowerCase()))
+  );
   user.securityStamp = generateUUID();
   user.apiKey = null;
   const mintedRecoveryCode = mintRecoveryCodeForEnable(user, hadFactorBefore);
@@ -1877,6 +1881,12 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
     }
     const valid = await auth.verifyPassword(body.masterPasswordHash, user.masterPasswordHash, user.email, user.id);
     if (!valid) return errorResponse('Invalid password', 400);
+    // deep1800: disabling TOTP that was never enrolled is a no-op —
+    // no step-up consumption, stamp rotation or forced logout (the
+    // provider-disable endpoint already behaves this way).
+    if (!user.totpSecret) {
+      return jsonResponse({ enabled: false, object: 'twoFactor', recoveryCodeCleared: false });
+    }
     const stepUpResult: TwoFactorStepUpResult = {};
     if (!await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>, stepUpResult)) {
       return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);

@@ -80,13 +80,15 @@ function buildCorsHeaders(request: Request, env: Env): Record<string, string> {
     'Access-Control-Max-Age': String(LIMITS.cors.preflightMaxAgeSeconds),
   };
 
+  // deep1800: Vary even when the origin is rejected, so a shared
+  // cache cannot replay this response to an allowed origin.
+  headers['Vary'] = 'Origin, Access-Control-Request-Headers';
   const corsPolicy = getCorsPolicy(request, env);
   if (corsPolicy.allowOrigin) {
     headers['Access-Control-Allow-Origin'] = corsPolicy.allowOrigin;
     if (corsPolicy.allowCredentials) {
       headers['Access-Control-Allow-Credentials'] = 'true';
     }
-    headers['Vary'] = 'Origin, Access-Control-Request-Headers';
   }
 
   return headers;
@@ -275,9 +277,15 @@ export function identityErrorResponse(
 
 // Handle CORS preflight
 export function handleCors(request: Request, env: Env): Response {
+  const headers = buildCorsHeaders(request, env);
+  // deep1800: preflight answers carry HSTS like every other HTTPS
+  // response (applyCors is not in this path).
+  if (new URL(request.url).protocol === 'https:') {
+    headers['Strict-Transport-Security'] = 'max-age=31536000';
+  }
   return new Response(null, {
     status: 204,
-    headers: buildCorsHeaders(request, env),
+    headers,
   });
 }
 

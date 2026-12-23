@@ -146,7 +146,7 @@ dependencies on other platforms.
 For most backend or shared changes:
 
 ```sh
-npx tsc -p tsconfig.json --noEmit
+npx --no-install tsc -p tsconfig.json --noEmit
 npm run build
 ```
 
@@ -154,7 +154,7 @@ For webapp text or locale changes:
 
 ```sh
 npm run i18n:validate
-npx tsc -p webapp/tsconfig.json --noEmit
+npx --no-install tsc -p webapp/tsconfig.json --noEmit
 npm run build
 ```
 

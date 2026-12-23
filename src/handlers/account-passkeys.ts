@@ -590,7 +590,6 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
   if (!hadFactorBefore || !freshUser.totpRecoveryCode) {
     freshUser.totpRecoveryCode = createRecoveryCode();
     stepUpResult.newRecoveryCode = freshUser.totpRecoveryCode;
-    recordMintedRecoveryCode(freshUser.totpRecoveryCode);
   }
   freshUser.securityStamp = generateUUID();
   freshUser.apiKey = null;
@@ -600,6 +599,10 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
   // fails the account is merely signed out everywhere (fail-closed) with
   // no half-enrolled factor.
   await storage.saveUser(freshUser);
+  // deep1800: record the minted code for the router error path only
+  // once it is persisted; recording before saveUser could surface a
+  // code that was never stored when the CAS save failed.
+  if (stepUpResult.newRecoveryCode) recordMintedRecoveryCode(stepUpResult.newRecoveryCode);
   await storage.saveAccountPasskeyCredential({
     id: generateUUID(),
     userId,

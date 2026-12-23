@@ -94,6 +94,16 @@ import type { VaultCoreSnapshot } from '@/lib/vault-cache';
 // lock/logout on a shared machine. Both storages are swept: the backup
 // browser falls back to sessionStorage when localStorage is unavailable,
 // so clearing only localStorage could leave a copy behind.
+// deep1800: a malformed percent-encoding in a Send link must land on
+// NotFound, not throw out of render.
+function safeDecodeURIComponent(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
 function clearBackupAndGeneratorCaches(): void {
   for (const getStorage of [() => window.localStorage, () => window.sessionStorage]) {
     try {
@@ -2667,9 +2677,19 @@ export default function App() {
   }
 
   if (publicSendMatch) {
+    const accessId = safeDecodeURIComponent(publicSendMatch[1]);
+    const keyPart = publicSendMatch[2] ? safeDecodeURIComponent(publicSendMatch[2]) : null;
+    if (!accessId || (publicSendMatch[2] && !keyPart)) {
+      return (
+        <>
+          <NotFoundPage />
+          {renderPassiveOverlays()}
+        </>
+      );
+    }
     return (
       <>
-        <PublicSendPage accessId={decodeURIComponent(publicSendMatch[1])} keyPart={publicSendMatch[2] ? decodeURIComponent(publicSendMatch[2]) : null} />
+        <PublicSendPage accessId={accessId} keyPart={keyPart} />
         {renderPassiveOverlays()}
       </>
     );

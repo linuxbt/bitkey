@@ -30,6 +30,14 @@ export function isSafeWebsiteIconContentType(contentType: string | null | undefi
   return SAFE_ICON_MEDIA_TYPES.has(normalizeMediaType(contentType));
 }
 
+// deep1800: the icon proxy echoes only the canonical whitelisted
+// media type, never the upstream header verbatim (parameters or
+// malformed values must not reach the response).
+export function canonicalWebsiteIconContentType(contentType: string | null | undefined): string | null {
+  const mediaType = normalizeMediaType(contentType);
+  return SAFE_ICON_MEDIA_TYPES.has(mediaType) ? mediaType : null;
+}
+
 export function sanitizeDownloadContentType(contentType: string | null | undefined): string {
   const mediaType = normalizeMediaType(contentType);
   if (!mediaType) return 'application/octet-stream';

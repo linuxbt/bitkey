@@ -199,13 +199,24 @@ function pinId(toml, id) {
   if (!block) {
     throw new Error(`[ensure-kv] no [[kv_namespaces]] block with binding "${BINDING}" in ${CONFIG_NAME}; refusing to pin`);
   }
-  const bindingLine = block.text.match(/^[^\n]*\bbinding\s*=\s*["'][^"']+["'][^\n]*\n?/m);
-  if (!bindingLine) {
-    throw new Error(`[ensure-kv] could not locate the binding line in ${CONFIG_NAME}; refusing to pin`);
+  // deep1800: an existing empty id = "" line is replaced in place;
+  // inserting a second id key would make the TOML invalid (duplicate
+  // key) and fail the deploy after provisioning.
+  const emptyIdLine = block.text.match(/^[^\n]*\bid\s*=\s*(["'])\1[^\n]*\n?/m);
+  let updated;
+  if (emptyIdLine) {
+    const at = block.start + emptyIdLine.index;
+    const eol = emptyIdLine[0].endsWith('\n') ? '\n' : '';
+    updated = `${toml.slice(0, at)}id = "${id}"${eol}${toml.slice(at + emptyIdLine[0].length)}`;
+  } else {
+    const bindingLine = block.text.match(/^[^\n]*\bbinding\s*=\s*["'][^"']+["'][^\n]*\n?/m);
+    if (!bindingLine) {
+      throw new Error(`[ensure-kv] could not locate the binding line in ${CONFIG_NAME}; refusing to pin`);
+    }
+    const insertAt = block.start + bindingLine.index + bindingLine[0].length;
+    const separator = bindingLine[0].endsWith('\n') ? '' : '\n';
+    updated = `${toml.slice(0, insertAt)}${separator}id = "${id}"\n${toml.slice(insertAt)}`;
   }
-  const insertAt = block.start + bindingLine.index + bindingLine[0].length;
-  const separator = bindingLine[0].endsWith('\n') ? '' : '\n';
-  const updated = `${toml.slice(0, insertAt)}${separator}id = "${id}"\n${toml.slice(insertAt)}`;
   const verifyBlock = findBindingBlock(updated, 'kv_namespaces', BINDING);
   if (!verifyBlock || bindingBlockId(verifyBlock.text) !== id) {
     throw new Error(`[ensure-kv] failed to pin namespace id into ${CONFIG_NAME}; deploy stopped instead of proceeding unpinned`);

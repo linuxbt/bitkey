@@ -160,7 +160,18 @@ export function totpSecretByteLength(secretRaw: string | undefined | null): numb
 
 export function isTotpSecretStrongEnough(secretRaw: string | undefined | null): boolean {
   const length = totpSecretByteLength(secretRaw);
-  return length >= TOTP_MIN_SECRET_BYTES && length <= TOTP_MAX_SECRET_BYTES;
+  if (length < TOTP_MIN_SECRET_BYTES || length > TOTP_MAX_SECRET_BYTES) return false;
+  // deep1800: verification only ever computes 6-digit/30s codes, so
+  // an otpauth URI declaring other digits/period would enroll a
+  // factor the authenticator app and this server disagree on.
+  const match = String(secretRaw || '').trim().match(/^otpauth:\/\/[^?]*\?([^#]*)/i);
+  if (match) {
+    const digits = otpauthParam(match[1], 'digits');
+    if (digits !== null && digits.trim() !== String(TOTP_DIGITS)) return false;
+    const period = otpauthParam(match[1], 'period');
+    if (period !== null && period.trim() !== String(TOTP_STEP_SECONDS)) return false;
+  }
+  return true;
 }
 
 export function isTotpEnabled(secretRaw: string | undefined | null): boolean {

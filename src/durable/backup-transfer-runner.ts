@@ -138,6 +138,7 @@ export class BackupTransferRunner {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private heartbeatToken: string | null = null;
   private leaseLostError: Error | null = null;
+  private touchInFlight: Promise<void> | null = null;
 
   constructor(
     private readonly state: DurableObjectState,
@@ -172,7 +173,22 @@ export class BackupTransferRunner {
    * previous implementation returned quietly on token mismatch, so a
    * long run whose lease lapsed never noticed.
    */
-  private async touchJob(token: string, force = false): Promise<void> {
+  // deep1800: concurrent touches (interval heartbeat vs keepAlive
+  // checkpoints) share one in-flight renewal, and releaseJob awaits
+  // it before deleting the lease row — otherwise a renewal that read
+  // the row before release could put it back after the delete,
+  // resurrecting a lease that blocks the next run until expiry.
+  private touchJob(token: string, force = false): Promise<void> {
+    if (this.touchInFlight) return this.touchInFlight;
+    const pending = this.touchJobInner(token, force);
+    this.touchInFlight = pending;
+    void pending.catch(() => undefined).finally(() => {
+      if (this.touchInFlight === pending) this.touchInFlight = null;
+    });
+    return pending;
+  }
+
+  private async touchJobInner(token: string, force = false): Promise<void> {
     if (this.leaseLostError && this.heartbeatToken === token) {
       throw this.leaseLostError;
     }
@@ -236,6 +252,8 @@ export class BackupTransferRunner {
 
   private async releaseJob(token: string): Promise<void> {
     if (this.heartbeatToken === token) this.stopJobHeartbeat();
+    // Let an in-flight renewal settle before deleting (see touchJob).
+    if (this.touchInFlight) await this.touchInFlight.catch(() => undefined);
     const current = await this.state.storage.get<BackupJobState>(BACKUP_JOB_STATE_KEY);
     if (current?.token === token) {
       await this.state.storage.delete(BACKUP_JOB_STATE_KEY);
@@ -254,6 +272,12 @@ export class BackupTransferRunner {
     const actorUserId = String(body.actorUserId || '').trim() || null;
     if (trigger === 'manual' && !actorUserId) {
       return badRequest('Manual backup run requires an actor');
+    }
+    // deep1800: re-verify the actor at the DO boundary, not only in
+    // the HTTP handler that forwarded the request.
+    if (trigger === 'manual' && actorUserId) {
+      const actor = await new StorageService(this.env.DB, this.env.ACCOUNT_ENCRYPTION_KEY).getUserById(actorUserId);
+      if (!actor || actor.role !== 'admin' || actor.status !== 'active') return badRequest('Forbidden', 403);
     }
 
     const token = await this.acquireJob(`${trigger}:${actorUserId || 'system'}`);
@@ -388,6 +412,11 @@ export class BackupTransferRunner {
     const actorUserId = String(body.actorUserId || '').trim() || null;
     if (!actorUserId) {
       return badRequest('Remote restore requires an actor');
+    }
+    // deep1800: same DO-boundary actor re-verification as manual backup.
+    {
+      const actor = await new StorageService(this.env.DB, this.env.ACCOUNT_ENCRYPTION_KEY).getUserById(actorUserId);
+      if (!actor || actor.role !== 'admin' || actor.status !== 'active') return badRequest('Forbidden', 403);
     }
 
     const token = await this.acquireJob(`restore:${actorUserId}`);

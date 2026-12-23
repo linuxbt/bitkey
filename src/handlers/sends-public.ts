@@ -1,4 +1,4 @@
-import { Env, SendType } from '../types';
+import { Env, SendAuthType, SendType } from '../types';
 import { StorageService } from '../services/storage';
 import { RateLimitService, getClientIdentifier } from '../services/ratelimit';
 import { jsonResponse, errorResponse } from '../utils/response';
@@ -23,6 +23,7 @@ import {
   getSafeJwtSecret,
   hasEmailAuth,
   isSendAvailable,
+  isSendOwnerActive,
   notifySendUpdateForRequest,
   notifyVaultSyncForRequest,
   parseStoredSendData,
@@ -122,7 +123,8 @@ async function isFileSendReady(env: Env, send: { id: string; type: SendType; fil
       .prepare('SELECT file_upload_pending FROM sends WHERE id = ? LIMIT 1')
       .bind(send.id)
       .first<{ file_upload_pending: number | null }>();
-    if (!row) return true;
+    // deep1800: the Send row vanished mid-request; not ready.
+    if (!row) return false;
     return row.file_upload_pending !== 1 && row.file_upload_pending !== 2;
   } catch {
     // State cannot be determined: fail closed rather than count an
@@ -139,7 +141,7 @@ export async function handleAccessSend(request: Request, env: Env, accessId: str
   }
 
   const send = await storage.getSend(sendId);
-  if (!send || await purgeExpiredSend(env, storage, send, request) || !isSendAvailable(send) || !await isFileSendReady(env, send)) {
+  if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send, request) || !isSendAvailable(send) || !await isFileSendReady(env, send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
 
@@ -232,7 +234,7 @@ export async function handleAccessSendFile(
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await resolveSendFromIdOrAccessId(storage, idOrAccessId);
-  if (!send || await purgeExpiredSend(env, storage, send, request)
+  if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send, request)
     || !isSendAvailable(send) || send.type !== SendType.File
     || !await isFileSendReady(env, send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
@@ -346,7 +348,7 @@ export async function handleAccessSendV2(request: Request, env: Env): Promise<Re
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSend(claims.sub);
-  if (!send || await purgeExpiredSend(env, storage, send, request) || !isSendAvailable(send)
+  if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send, request) || !isSendAvailable(send)
     || !await isFileSendReady(env, send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
@@ -396,7 +398,7 @@ export async function handleAccessSendFileV2(request: Request, env: Env, fileId:
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSend(claims.sub);
-  if (!send || await purgeExpiredSend(env, storage, send, request)
+  if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send, request)
     || !isSendAvailable(send) || send.type !== SendType.File
     || !await isFileSendReady(env, send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
@@ -473,7 +475,7 @@ export async function handleDownloadSendFile(
   // one fewer download than configured (maxAccessCount=1 could never
   // download). Expiration/deletion/disabled are still enforced, and
   // the token itself is single-use.
-  if (!send || await purgeExpiredSend(env, storage, send, request)
+  if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send, request)
     || !isSendAvailable(send, { ignoreMaxAccessCount: true }) || send.type !== SendType.File) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
@@ -529,7 +531,7 @@ export async function issueSendAccessToken(
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await resolveSendFromIdOrAccessId(storage, sendIdOrAccessId);
 
-  if (!send || await purgeExpiredSend(env, storage, send) || !isSendAvailable(send)
+  if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send) || !isSendAvailable(send)
     || !await isFileSendReady(env, send)) {
     return {
       error: jsonResponse(
@@ -547,6 +549,37 @@ export async function issueSendAccessToken(
     };
   }
 
+  // deep1800: mirror validatePublicSendAccess — an unknown authType,
+  // or password auth with the hash missing, must not fall through to
+  // an open token grant.
+  if (send.authType !== SendAuthType.None && send.authType !== SendAuthType.Password
+    && send.authType !== SendAuthType.Email) {
+    const message = 'Send authorization is not supported.';
+    return {
+      error: jsonResponse(
+        {
+          error: 'invalid_grant',
+          error_description: message,
+          send_access_error_type: 'send_not_available',
+          ErrorModel: { Message: message, Object: 'error' },
+        },
+        501
+      ),
+    };
+  }
+  if (send.authType === SendAuthType.Password && !send.passwordHash) {
+    return {
+      error: jsonResponse(
+        {
+          error: 'invalid_grant',
+          error_description: 'Password not provided',
+          send_access_error_type: 'password_missing',
+          ErrorModel: { Message: 'Password not provided', Object: 'error' },
+        },
+        400
+      ),
+    };
+  }
   if (hasEmailAuth(send)) {
     const message = 'Email verification for this Send is not supported by this server.';
     return {

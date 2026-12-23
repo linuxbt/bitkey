@@ -1088,6 +1088,10 @@ const MUST_IGNORE = [
   'nested/vault-backup-20261223.zip',
   'export.json',
   'nested/vault-export.json',
+  // deep1800: root-level restore-drill dumps.
+  'db.json',
+  'data.json',
+  'attachments/blob.bin',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.

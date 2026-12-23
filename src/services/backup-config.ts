@@ -377,7 +377,14 @@ function normalizeRuntime(value: unknown): BackupRuntimeState {
     const raw = asTrimmedString(input);
     if (!raw) return null;
     const date = new Date(raw);
-    return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+    if (!Number.isFinite(date.getTime())) return null;
+    // deep1800: a future runtime stamp (clock skew / tampered row)
+    // would suppress due backups until that date; clamp to now
+    // (small skew tolerated as-is).
+    const nowMs = Date.now();
+    return date.getTime() > nowMs + 5 * 60 * 1000
+      ? new Date(nowMs).toISOString()
+      : date.toISOString();
   };
   const asMaybeNumber = (input: unknown): number | null => {
     if (input === null || input === undefined || input === '') return null;

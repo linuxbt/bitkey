@@ -22,6 +22,7 @@ import {
   isServiceWorkerRequestPath,
   isWebVaultHidden,
   webVaultNotFoundResponse,
+  WEBAUTHN_CONNECTOR_ASSET_PATHS,
 } from './web-vault-visibility';
 
 // Only settled state is cached at module level, never a promise:
@@ -85,7 +86,11 @@ async function maybeServeAsset(request: Request, env: Env): Promise<Response | n
   if (!env.ASSETS) return null;
   if (request.method !== 'GET' && request.method !== 'HEAD') return null;
   const url = new URL(request.url);
-  if (isBackendRequestPath(url.pathname)) return null;
+  // deep1800: connector pages/scripts are backend paths for the
+  // HIDE_WEB_VAULT check but static assets on disk; serve exactly
+  // those six files instead of falling through to the router 404.
+  if (isBackendRequestPath(url.pathname)
+    && !WEBAUTHN_CONNECTOR_ASSET_PATHS.has(url.pathname)) return null;
 
   const response = await env.ASSETS.fetch(request);
   return addSearchIndexHeaders(request, response);

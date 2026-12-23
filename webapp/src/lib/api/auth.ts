@@ -672,6 +672,62 @@ function readAccountAnchorPin(profile: Profile): AccountAnchorPin | null {
     // A corrupt pin must not silently re-open TOFU.
     throw accountAnchorPinError('The pinned account signing key record is corrupt; refusing to trust server-supplied account keys. Clear this site\'s data only if you are sure the server is yours.');
   }
+  // deep1800: migrate a pin written by an older build under an
+  // email-keyed slot. Without this scan the id slot starts empty and
+  // the first presented anchor is silently re-TOFU'd, exactly what
+  // the id-slot change was meant to prevent. A legacy pin is only
+  // adopted when its recorded profileId matches this account; a
+  // corrupt legacy slot for this account's email fails closed like
+  // a corrupt id slot instead of re-opening TOFU.
+  const profileId = String(profile.id || '').trim();
+  const email = String(profile.email || '').trim().toLowerCase();
+  const legacyKeys: string[] = [];
+  try {
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith(ACCOUNT_ANCHOR_PIN_PREFIX) && key !== accountAnchorPinKey(profile)) {
+        legacyKeys.push(key);
+      }
+    }
+  } catch {
+    throw accountAnchorPinError('Cannot read the pinned account signing key from local storage; refusing to trust server-supplied account keys.');
+  }
+  let migrated: AccountAnchorPin | null = null;
+  for (const key of legacyKeys) {
+    let legacyRaw: string | null = null;
+    try {
+      legacyRaw = localStorage.getItem(key);
+    } catch {
+      throw accountAnchorPinError('Cannot read the pinned account signing key from local storage; refusing to trust server-supplied account keys.');
+    }
+    if (!legacyRaw) continue;
+    const pin = parseAccountAnchorPin(legacyRaw);
+    if (!pin) {
+      const slot = key.slice(ACCOUNT_ANCHOR_PIN_PREFIX.length);
+      let decodedSlot = slot;
+      try { decodedSlot = decodeURIComponent(slot); } catch { /* keep raw */ }
+      if (email && decodedSlot.trim().toLowerCase() === email) {
+        throw accountAnchorPinError('The pinned account signing key record is corrupt; refusing to trust server-supplied account keys. Clear this site\'s data only if you are sure the server is yours.');
+      }
+      continue;
+    }
+    if (pin.profileId !== profileId) continue;
+    if (migrated && (migrated.publicKey !== pin.publicKey || migrated.verifyingKey !== pin.verifyingKey)) {
+      throw accountAnchorPinError('Conflicting pinned account signing keys were found in local storage; refusing to trust server-supplied account keys.');
+    }
+    migrated = pin;
+  }
+  if (migrated) {
+    writeAccountAnchorPin(profile, migrated);
+    for (const key of legacyKeys) {
+      try {
+        const legacyRaw = localStorage.getItem(key);
+        const pin = legacyRaw ? parseAccountAnchorPin(legacyRaw) : null;
+        if (pin && pin.profileId === profileId) localStorage.removeItem(key);
+      } catch { /* id slot is written; a stale legacy copy is harmless */ }
+    }
+    return migrated;
+  }
   return null;
 }
 

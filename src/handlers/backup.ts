@@ -1786,13 +1786,16 @@ export async function stashRemoteRestoreConfirmation(
   return value;
 }
 
-/** Delete the stash only if it is still the exact value we wrote. */
-export async function clearRemoteRestoreConfirmation(env: Env, value: string): Promise<void> {
-  await env.DB
+/** Delete the stash only if it is still the exact value we wrote.
+ * Returns true when exactly that row was deleted. Errors propagate:
+ * the consume path must fail closed, not proceed on a stash that may
+ * still be replayable (deep1800). */
+export async function clearRemoteRestoreConfirmation(env: Env, value: string): Promise<boolean> {
+  const result = await env.DB
     .prepare('DELETE FROM config WHERE key = ? AND value = ?')
     .bind(REMOTE_RESTORE_CONFIRMATION_CONFIG_KEY, value)
-    .run()
-    .catch(() => undefined);
+    .run();
+  return Number(result.meta?.changes ?? 0) === 1;
 }
 
 async function consumeAndVerifyRemoteRestoreConfirmation(
@@ -1820,8 +1823,14 @@ async function consumeAndVerifyRemoteRestoreConfirmation(
       'Restore confirmation is missing for this remote archive; inspect the backup and confirm its exportedAt again');
   }
   // Single-use: consume before verifying so a failed attempt cannot be
-  // replayed against a later swap of the remote object.
-  await clearRemoteRestoreConfirmation(env, raw);
+  // replayed against a later swap of the remote object. deep1800:
+  // the delete must actually remove exactly this row — a concurrent
+  // consumer winning the race (changes=0) means this confirmation is
+  // already spent.
+  if (!await clearRemoteRestoreConfirmation(env, raw)) {
+    throw new Error(
+      'Restore confirmation was already consumed; inspect the backup and confirm its exportedAt again');
+  }
   if (!Number.isFinite(confirmation.expiresAt) || confirmation.expiresAt <= Date.now()) {
     throw new Error(
       'Restore confirmation has expired; inspect the backup and confirm its exportedAt again');
@@ -2646,7 +2655,9 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
     } finally {
       // No-op once the runner consumed it (or the restore swap cleared
       // config); removes the stash when the runner never started.
-      await clearRemoteRestoreConfirmation(env, confirmationValue);
+      // Cleanup failure must not mask the restore result here; the
+      // stash is short-lived and exact-value bound.
+      await clearRemoteRestoreConfirmation(env, confirmationValue).catch(() => undefined);
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Remote backup restore failed';

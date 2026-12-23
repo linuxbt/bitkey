@@ -17,6 +17,18 @@ const BACKEND_PATH_PREFIXES = [
   '/two-factor',
 ] as const;
 
+// The six official-client Passkey connector files are static assets;
+// maybeServeAsset must let exactly these through its backend-path
+// exclusion or they 404 (deep1800).
+export const WEBAUTHN_CONNECTOR_ASSET_PATHS = new Set([
+  '/webauthn-connector.html',
+  '/webauthn-connector.js',
+  '/webauthn-fallback-connector.html',
+  '/webauthn-fallback-connector.js',
+  '/webauthn-mobile-connector.html',
+  '/webauthn-mobile-connector.js',
+]);
+
 const BACKEND_EXACT_PATHS = new Set([
   // Official-client Passkey connector pages/scripts: these are part of the
   // client protocol surface, not the web vault UI, so HIDE_WEB_VAULT must
@@ -53,6 +65,11 @@ export function webVaultNotFoundResponse(request: Request): Response {
   return new Response(body, {
     status: 404,
     headers: {
+      // deep1800: HSTS on hidden-vault answers too (applyCors is not
+      // in this path).
+      ...(new URL(request.url).protocol === 'https:'
+        ? { 'Strict-Transport-Security': 'max-age=31536000' }
+        : {}),
       'Cache-Control': 'no-store, max-age=0',
       'Content-Type': 'text/plain; charset=utf-8',
       'X-Content-Type-Options': 'nosniff',
@@ -96,6 +113,9 @@ export function hiddenWebVaultServiceWorkerResponse(request: Request): Response 
   return new Response(body, {
     status: 200,
     headers: {
+      ...(new URL(request.url).protocol === 'https:'
+        ? { 'Strict-Transport-Security': 'max-age=31536000' }
+        : {}),
       'Cache-Control': 'no-store, max-age=0',
       'Content-Type': 'application/javascript; charset=utf-8',
       'Service-Worker-Allowed': '/',

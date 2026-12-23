@@ -1,4 +1,3 @@
-import { parseEnvBoolean } from './utils/env-bool';
 import { LIMITS } from './config/limits';
 import { normalizeBackupEndpointUrl } from './services/backup-config';
 import {
@@ -32,7 +31,7 @@ import {
   handleNotificationsNegotiate,
 } from './handlers/notifications';
 import { handlePublicUploadSendFile } from './handlers/sends';
-import { isSafeWebsiteIconContentType } from './utils/content-type';
+import { canonicalWebsiteIconContentType } from './utils/content-type';
 import { jsonResponse, unsupportedResponse } from './utils/response';
 import { StorageService } from './services/storage';
 import type { Env } from './types';
@@ -57,8 +56,11 @@ export interface WebBootstrapResponse {
 }
 
 function isWebsiteIconProxyEnabled(env: Env): boolean {
-  // Fail closed: only a recognized false value enables downloads.
-  return parseEnvBoolean(env.DISABLE_ICON_DOWNLOAD) === false;
+  // deep1800: only the exact documented opt-in '0' enables icon
+  // downloads. 'false'/'no'/'off' used to enable them too, contrary
+  // to every guide/README, which promise only DISABLE_ICON_DOWNLOAD=0
+  // sends vault domains to third-party icon services.
+  return String(env.DISABLE_ICON_DOWNLOAD || '').trim() === '0';
 }
 
 function isSameOriginWriteRequest(request: Request): boolean {
@@ -252,8 +254,8 @@ async function handleWebsiteIcon(env: Env, host: string, fallbackMode: 'default'
       const resp = await fetchIconSource(source);
 
       if (!resp.ok) continue;
-      const contentType = String(resp.headers.get('Content-Type') || '').toLowerCase();
-      if (!isSafeWebsiteIconContentType(contentType)) continue;
+      const contentType = canonicalWebsiteIconContentType(resp.headers.get('Content-Type'));
+      if (!contentType) continue;
 
       const contentLength = getPositiveContentLength(resp.headers);
       if (contentLength !== null && contentLength > ICON_MAX_BUFFER_BYTES) continue;
@@ -268,7 +270,7 @@ async function handleWebsiteIcon(env: Env, host: string, fallbackMode: 'default'
         continue;
       }
 
-      return iconResponse(bytes, resp.headers.get('Content-Type'));
+      return iconResponse(bytes, contentType);
     } catch {
       continue;
     }

@@ -354,7 +354,10 @@ function parseArchiveManifest(manifestBytes: Uint8Array): ArchiveManifestShape {
           let j = i + 1;
           while (j < text.length && /\s/.test(text[j])) j += 1;
           if (text[j] === ':') {
-            const key = text.slice(stringStart + 1, i);
+            // deep1800: compare the JSON-decoded key, so an escaped
+            // spelling ("\u0065xportedAt") cannot duplicate a plain one.
+            let key = text.slice(stringStart + 1, i);
+            try { key = JSON.parse(text.slice(stringStart, i + 1)) as string; } catch { /* raw */ }
             if (seen.has(key)) throw new Error('Backup archive manifest has duplicate keys');
             seen.add(key);
           }

@@ -260,3 +260,10 @@ vault-backup*.zip
 export.json
 nested-export.json
 *-export.json
+
+# deep1800: root-level vault dumps / extracted attachment trees from
+# a local restore drill (root-anchored so source fixtures elsewhere
+# named db.json/data.json stay committable).
+/db.json
+/data.json
+/attachments/

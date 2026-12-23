@@ -357,7 +357,7 @@ npx --no-install tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_b
 
 Bitkey 默认使用 `workers_dev = false` 和 `preview_urls = false`。首次部署后，在 Worker 的 **Settings → Domains & Routes → Add → Custom Domain** 绑定自己的域名。没有自定义域名或其他路由时，部署成功也没有公开访问地址。
 
-`npm run deploy` 使用 [wrangler.kv.toml](./wrangler.kv.toml)。直接使用 `npx wrangler deploy` 时修改 [wrangler.toml](./wrangler.toml)。在所用文件的 `[build]` 之前修改已有设置，然后重新部署。
+`npm run deploy` 使用 [wrangler.kv.toml](./wrangler.kv.toml)。直接使用 `npx --no-install wrangler deploy` 时修改 [wrangler.toml](./wrangler.toml)。在所用文件的 `[build]` 之前修改已有设置，然后重新部署。
 
 - 需要默认域名时，设置 `workers_dev = true`，保留 `preview_urls = false`。
 - 支持版本预览地址的 Worker 可设置 `preview_urls = true`。当前 Bitkey 实现了 Durable Objects，Cloudflare 不为此类 Worker 生成版本地址。
@@ -469,7 +469,7 @@ Android、iOS 和桌面端尚待实测。浏览器扩展的双向编辑同步、
 git clone https://github.com/linuxbt/bitkey.git
 cd bitkey
 npm ci
-npx wrangler login
+npx --no-install wrangler login
 
 # 首次部署（默认 KV；创建/复用 D1 bitkey-db 与 KV bitkey）。
 # workers_dev/preview_urls 默认 false：之后在控制台绑定自定义域名，
@@ -480,16 +480,16 @@ npm run deploy
 然后设置运行时 Secret（每条命令会提示输入值；各自独立生成并离线备份）。`JWT_SECRET` 为至少 32 字符的强随机字符串；两个加密密钥为 32 个随机字节的标准 Base64（44 字符，末尾 `=`）：
 
 ```powershell
-npx wrangler secret put JWT_SECRET -c wrangler.kv.toml
-npx wrangler secret put ACCOUNT_ENCRYPTION_KEY -c wrangler.kv.toml
+npx --no-install wrangler secret put JWT_SECRET -c wrangler.kv.toml
+npx --no-install wrangler secret put ACCOUNT_ENCRYPTION_KEY -c wrangler.kv.toml
 # 第三个长期 Secret；保存 WebDAV/S3 备份设置前必需：
-npx wrangler secret put BACKUP_SETTINGS_ENCRYPTION_KEY -c wrangler.kv.toml
+npx --no-install wrangler secret put BACKUP_SETTINGS_ENCRYPTION_KEY -c wrangler.kv.toml
 # 自选的一次性首管理员密钥；注册后删除：
-npx wrangler secret put ADMIN_SETUP_KEY -c wrangler.kv.toml
+npx --no-install wrangler secret put ADMIN_SETUP_KEY -c wrangler.kv.toml
 # Web Vault Passkey（确切来源，不带尾部斜杠）：
-npx wrangler secret put WEBAUTHN_ALLOWED_ORIGINS -c wrangler.kv.toml
+npx --no-install wrangler secret put WEBAUTHN_ALLOWED_ORIGINS -c wrangler.kv.toml
 # 仅远程备份需要：逗号分隔的可信最终主机名：
-npx wrangler secret put BACKUP_ALLOWED_HOSTS -c wrangler.kv.toml
+npx --no-install wrangler secret put BACKUP_ALLOWED_HOSTS -c wrangler.kv.toml
 ```
 
 重新部署（`npm run deploy`），在控制台核对绑定与地址，用 `ADMIN_SETUP_KEY` 注册首位管理员，然后在启用备份计划前于管理 UI 创建/注册备份恢复密钥并固定签名公钥（见[备份恢复密钥](#备份恢复密钥)）。可选功能开关在运行 `npm run deploy` 的终端里把 `ENABLE_API_KEY` / `ENABLE_SEND` / `ENABLE_INVITES` 设为 `1`（见[可选功能开关](#可选功能开关)）；直接 `wrangler deploy` 会跳过开关处理。

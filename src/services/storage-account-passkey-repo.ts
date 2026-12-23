@@ -252,7 +252,7 @@ export async function listAccountPasskeyCredentialsByUserId(
 ): Promise<AccountPasskeyCredential[]> {
   await ensureAccountPasskeySchema(db);
   const rows = await db
-    .prepare('SELECT * FROM webauthn_credentials WHERE user_id = ? AND purpose = ? ORDER BY created_at ASC')
+    .prepare('SELECT * FROM webauthn_credentials WHERE user_id = ? AND purpose = ? ORDER BY created_at ASC, id ASC')
     .bind(userId, purpose)
     .all<any>();
   return (rows.results || []).map(mapCredentialRow);
@@ -264,7 +264,7 @@ export async function listAllAccountPasskeyCredentialsByUserId(
 ): Promise<AccountPasskeyCredential[]> {
   await ensureAccountPasskeySchema(db);
   const rows = await db
-    .prepare('SELECT * FROM webauthn_credentials WHERE user_id = ? ORDER BY created_at ASC')
+    .prepare('SELECT * FROM webauthn_credentials WHERE user_id = ? ORDER BY created_at ASC, id ASC')
     .bind(userId)
     .all<any>();
   return (rows.results || []).map(mapCredentialRow);

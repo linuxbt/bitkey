@@ -304,15 +304,40 @@ async function ensureAdminUserExists(db: D1Database): Promise<void> {
   const admin = await db.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").first<{ id: string }>();
   if (admin?.id) return;
 
+  // deep1800: only an active user is promoted — auto-promoting a
+  // banned first user would silently undo the ban's effect the next
+  // time the schema bootstrap runs with no admin row present.
   const firstUser = await db
-    .prepare('SELECT id FROM users ORDER BY created_at ASC LIMIT 1')
-    .first<{ id: string }>();
+    .prepare("SELECT id, role FROM users WHERE status = 'active' ORDER BY created_at ASC LIMIT 1")
+    .first<{ id: string; role: string | null }>();
   if (!firstUser?.id) return;
 
+  const now = new Date().toISOString();
+  const promoted = await db
+    .prepare("UPDATE users SET role = 'admin', updated_at = ? WHERE id = ? AND status = 'active' RETURNING id")
+    .bind(now, firstUser.id)
+    .first<{ id: string }>();
+  if (!promoted) return;
+  // Security audit: an automatic privilege grant must leave a trace.
+  // Best-effort — the promotion already landed, and failing schema
+  // init over the audit row would brick the vault.
   await db
-    .prepare("UPDATE users SET role = 'admin', updated_at = ? WHERE id = ?")
-    .bind(new Date().toISOString(), firstUser.id)
-    .run();
+    .prepare(
+      'INSERT INTO audit_logs(id, actor_user_id, action, category, level, target_type, target_id, metadata, created_at) ' +
+      'VALUES(?, NULL, ?, ?, ?, ?, ?, ?, ?)'
+    )
+    .bind(
+      crypto.randomUUID(),
+      'system.admin.auto_promote',
+      'security',
+      'security',
+      'user',
+      firstUser.id,
+      JSON.stringify({ previousRole: firstUser.role || 'user' }),
+      now
+    )
+    .run()
+    .catch((error) => console.error('Admin auto-promotion audit write failed', error));
 }
 
 const ALTER_ADD_COLUMN = /^ALTER TABLE (\w+) ADD COLUMN (\w+)/i;

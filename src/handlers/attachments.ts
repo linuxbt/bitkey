@@ -862,7 +862,15 @@ export async function reclaimExpiredPendingAttachments(
     if (await isRestoreQuiesceActive(env.DB)) break;
     const key = getAttachmentObjectKey(row.cipher_id, row.id);
     if (row.upload_pending === 2) {
-      const object = await getBlobObject(env, key).catch(() => null);
+      // deep1800: a blob-store ERROR is not a missing blob. Treating
+      // it as missing deleted the row and the (possibly intact) blob;
+      // skip the row this run and let the next sweep retry.
+      let object: Awaited<ReturnType<typeof getBlobObject>>;
+      try {
+        object = await getBlobObject(env, key);
+      } catch {
+        continue;
+      }
       if (object && object.size === Number(row.size)) {
         await object.body?.cancel().catch(() => undefined);
         const promoted = await env.DB
