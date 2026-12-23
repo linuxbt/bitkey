@@ -585,6 +585,11 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
   }
 
   async function inspectLocalBackupFile(file: File): Promise<BackupFileIntegrityCheckResult> {
+    // deep1440: reject oversize local files before reading them
+    // whole (server archive cap is 64 MiB).
+    if (file.size > 64 * 1024 * 1024) {
+      throw new Error(t('txt_import_file_too_large', { size: 64 }));
+    }
     const bytes = new Uint8Array(await file.arrayBuffer());
     return verifyBackupFileIntegrity(bytes, file.name || '');
   }

@@ -1220,11 +1220,17 @@ function buildInsertStatements(db: D1Database, table: string, columns: string[],
 
 async function runInsertBatch(db: D1Database, table: string, statements: D1PreparedStatement[]): Promise<void> {
   if (!statements.length) return;
-  try {
-    await db.batch(statements);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Restore insert failed for ${table}: ${message}`);
+  // deep1440: chunk shadow-table inserts so a large restore does not
+  // hand D1 one unbounded batch. Shadow tables are validated by
+  // count before the swap, so a mid-way failure still aborts safely.
+  const CHUNK = 100;
+  for (let i = 0; i < statements.length; i += CHUNK) {
+    try {
+      await db.batch(statements.slice(i, i + CHUNK));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`Restore insert failed for ${table}: ${message}`);
+    }
   }
 }
 

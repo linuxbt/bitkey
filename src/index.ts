@@ -364,6 +364,9 @@ export default {
       // themselves, so a restore starting mid-sweep stops deletes.
       purges: [
         ['expired-send purge', () => purgeAllExpiredSends(env)],
+        // deep1440: expired/used invites are cleaned on cron, not
+        // only when an admin creates or deletes invites.
+        ['invalid-invite cleanup', () => new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY).deleteInvalidInvites()],
         ['trash purge', () => purgeExpiredTrash(env)],
         ['maintenance sweep', () => runMaintenanceSweep(env)],
         ['orphaned attachment sweep', () => sweepOrphanedAttachmentBlobs(env)],

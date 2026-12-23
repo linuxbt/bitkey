@@ -395,6 +395,48 @@ export function unzipBackupArchiveEntries(
   });
 }
 
+
+// deep1440: duplicate top-level keys in manifest.json are refused
+// (JSON.parse would silently keep the last), and exportedAt is
+// length-capped. Unknown fields stay tolerated for legacy archives.
+export function assertManifestShape(manifestBytes: Uint8Array, manifest: unknown): void {
+  const text = new TextDecoder().decode(manifestBytes);
+  const seen = new Set<string>();
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let stringStart = -1;
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') {
+        inString = false;
+        if (depth === 1 && stringStart >= 0) {
+          let j = i + 1;
+          while (j < text.length && /\s/.test(text[j])) j += 1;
+          if (text[j] === ':') {
+            const key = text.slice(stringStart + 1, i);
+            if (seen.has(key)) throw new Error('Backup archive manifest has duplicate keys');
+            seen.add(key);
+          }
+        }
+        stringStart = -1;
+      }
+      continue;
+    }
+    if (char === '"') { inString = true; stringStart = i; }
+    else if (char === '{' || char === '[') depth += 1;
+    else if (char === '}' || char === ']') depth -= 1;
+  }
+  const exportedAt = (manifest as { exportedAt?: unknown } | null)?.exportedAt;
+  if (exportedAt !== undefined
+    && (typeof exportedAt !== 'string' || exportedAt.length > 64)) {
+    throw new Error('Backup archive manifest exportedAt is invalid');
+  }
+}
+
 function readArchiveExportedAt(bytes: Uint8Array): {
   signedExportedAt: string | null;
   manifestExportedAt: string | null;
@@ -729,6 +771,7 @@ export async function parseBackupArchive(
   let rawDb: unknown;
   try {
     manifest = JSON.parse(decoder.decode(manifestBytes)) as BackupManifest;
+    assertManifestShape(manifestBytes, manifest);
     rawDb = JSON.parse(decoder.decode(dbBytes));
   } catch {
     throw new Error('Backup archive contains invalid JSON metadata');

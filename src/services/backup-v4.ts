@@ -742,15 +742,29 @@ async function openSignerPrivateKey(
   if (envelopeParts.length !== 2) throw new Error('Backup signer key envelope is malformed'); // deep1080: exactly iv.ciphertext
   const [ivPart, ciphertextPart] = envelopeParts;
   if (!ivPart || !ciphertextPart) throw new Error('Backup signer key envelope is malformed');
+  // deep1440: exact IV/ciphertext lengths before decrypting
+  // (ML-DSA-87 private key + GCM tag).
+  let ivBytes: Uint8Array;
+  let ciphertextBytes: Uint8Array;
+  try {
+    ivBytes = base64UrlToBytes(ivPart);
+    ciphertextBytes = base64UrlToBytes(ciphertextPart);
+  } catch {
+    throw new Error('Backup signer key envelope is malformed');
+  }
+  if (ivBytes.length !== 12
+    || ciphertextBytes.length !== BACKUP_DSA_PARAMS['ML-DSA-87'].privateKeyBytes + 16) {
+    throw new Error('Backup signer key envelope is malformed');
+  }
   const key = legacy
     ? await deriveSignerKeyEncryptionKey(env.JWT_SECRET, 'bitkey.backup-signer.private-key.v1')
     : await deriveSignerKeyEncryptionKey(env.ACCOUNT_ENCRYPTION_KEY, 'bitkey.backup-signer.private-key.v2');
   let plaintext: ArrayBuffer;
   try {
     plaintext = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: base64UrlToBytes(ivPart) },
+      { name: 'AES-GCM', iv: ivBytes },
       key,
-      base64UrlToBytes(ciphertextPart)
+      ciphertextBytes
     );
   } catch {
     // Deterministic authentication failure: the sealing secret changed

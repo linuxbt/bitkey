@@ -43,14 +43,18 @@ async function getHmacKey(rawSecret: string): Promise<CryptoKey> {
   // deep1080: trim uniformly (router/config checks trim; signing with
   // an untrimmed secret diverged from every other consumer).
   const secret = String(rawSecret || '').trim();
-  const cached = hmacKeyCache.get(secret);
-  if (cached) return cached;
   const secretBytes = encoder.encode(secret);
   try {
+    // deep1440: cache by digest, never by the raw secret string, so
+    // the long-lived map does not retain secret material as keys.
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', secretBytes));
+    const cacheKey = [...digest].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+    const cached = hmacKeyCache.get(cacheKey);
+    if (cached) return cached;
     const key = await crypto.subtle.importKey('raw', secretBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
     // deep840: bound the cache so rotated secrets do not accumulate.
     if (hmacKeyCache.size >= 4) hmacKeyCache.clear();
-    hmacKeyCache.set(secret, key);
+    hmacKeyCache.set(cacheKey, key);
     return key;
   } finally {
     secretBytes.fill(0);

@@ -48,16 +48,19 @@ const base64urlDecode = base64UrlToBytes;
 async function deriveKek(passphrase: string, salt: Uint8Array): Promise<Uint8Array> {
   const normalized = passphrase.normalize('NFC');
   const passwordBytes = new TextEncoder().encode(normalized);
-  const key = await argon2idAsync(passwordBytes, salt, {
-    t: BACKUP_V4.localKdfIterations,
-    m: BACKUP_V4.localKdfMemoryKiB,
-    p: BACKUP_V4.localKdfParallelism,
-    dkLen: BACKUP_V4.localKeyBytes,
-    maxmem: BACKUP_V4.localKdfMemoryKiB * 1024 + 1024 * 1024,
-    asyncTick: 10,
-  });
-  passwordBytes.fill(0);
-  return key;
+  try {
+    return await argon2idAsync(passwordBytes, salt, {
+      t: BACKUP_V4.localKdfIterations,
+      m: BACKUP_V4.localKdfMemoryKiB,
+      p: BACKUP_V4.localKdfParallelism,
+      dkLen: BACKUP_V4.localKeyBytes,
+      maxmem: BACKUP_V4.localKdfMemoryKiB * 1024 + 1024 * 1024,
+      asyncTick: 10,
+    });
+  } finally {
+    // deep1440: zero even when Argon2 throws.
+    passwordBytes.fill(0);
+  }
 }
 
 /**

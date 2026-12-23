@@ -123,7 +123,7 @@ async function createTotpUserVerificationToken(env: Env, user: User, key: string
     exp: now + TOTP_USER_VERIFICATION_TOKEN_TTL_MS,
   };
   const payloadB64 = base64UrlEncodeBytes(new TextEncoder().encode(JSON.stringify(payload)));
-  const signatureB64 = base64UrlEncodeBytes(await hmacSha256(env.JWT_SECRET, payloadB64));
+  const signatureB64 = base64UrlEncodeBytes(await hmacSha256(env.JWT_SECRET, `bitkey:totp-user-verification-token:v1:${payloadB64}`));
   return `${payloadB64}.${signatureB64}`;
 }
 
@@ -134,7 +134,7 @@ async function verifyTotpUserVerificationToken(env: Env, user: User, key: string
     if (segments.length !== 2) return false; // deep1080: exactly 2
     const [payloadB64, signatureB64] = segments;
     if (!payloadB64 || !signatureB64) return false;
-    const expected = base64UrlEncodeBytes(await hmacSha256(env.JWT_SECRET, payloadB64));
+    const expected = base64UrlEncodeBytes(await hmacSha256(env.JWT_SECRET, `bitkey:totp-user-verification-token:v1:${payloadB64}`));
     if (!constantTimeEquals(expected, signatureB64)) return false;
     const payload = JSON.parse(new TextDecoder().decode(base64UrlDecodeBytes(payloadB64))) as {
       sub?: string;
@@ -412,6 +412,12 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     || (typeof body.adminSetupKey === 'string' && body.adminSetupKey.length > 1024)) {
     return errorResponse('Registration field too long', 400);
   }
+  // deep1440: the client master-password hash is canonically 44-char
+  // base64 (32 bytes, one pad). Anything else is not a real client
+  // hash; refuse before it is stored as the account verifier input.
+  if (!/^[A-Za-z0-9+/]{43}=$/.test(masterPasswordHash)) {
+    return errorResponse('masterPasswordHash is not a valid client hash', 400);
+  }
   // SECURITY FIX [P5]: enforce RFC 5322 basic structure; reject empty local,
   // bare @domain, and obviously invalid forms.
   if (!isBasicEmailAddress(email)) {
@@ -529,8 +535,9 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
   }
 
   let registrationQuotaConsumed = false;
+  const registrationReservation: { bucketKey?: string } = {};
   try {
-    const denied = await enforceInstanceDailyLimit(env.DB, 'registrations');
+    const denied = await enforceInstanceDailyLimit(env.DB, 'registrations', 1, registrationReservation);
     if (denied) {
       await storage.revertInviteUsed(inviteCode, user.id);
       return denied;
@@ -540,7 +547,7 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
   } catch (error) {
     // deep1200: the account was not created; refund the daily
     // registration unit alongside the invite revert.
-    if (registrationQuotaConsumed) await refundInstanceDailyLimit(env.DB, 'registrations');
+    if (registrationQuotaConsumed) await refundInstanceDailyLimit(env.DB, 'registrations', 1, registrationReservation.bucketKey);
     await storage.revertInviteUsed(inviteCode, user.id);
     if (String(error).includes(INSTANCE_ACCOUNT_QUOTA_ERROR)) return errorResponse(INSTANCE_ACCOUNT_QUOTA_ERROR, 409);
     const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
@@ -578,7 +585,6 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
 
 // POST /api/accounts/password-hint
 export async function handleGetPasswordHint(request: Request, env: Env): Promise<Response> {
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const clientIdentifier = getClientIdentifier(request);
   if (!clientIdentifier) {
     return errorResponse('Client IP is required', 403);
@@ -596,6 +602,11 @@ export async function handleGetPasswordHint(request: Request, env: Env): Promise
     : '';
   if (!email) {
     return errorResponse('Email is required', 400);
+  }
+  // deep1440: overlong addresses get the same generic answer without
+  // touching budgets or storage (no enumeration oracle either way).
+  if (email.length > 254) {
+    return jsonResponse({ object: 'passwordHint', hasHint: false, masterPasswordHint: null });
   }
 
   const rateLimit = new RateLimitService(env.DB);
@@ -644,8 +655,9 @@ export async function handleGetPasswordHint(request: Request, env: Env): Promise
   }
 
   // SECURITY FIX [P4]: always return hasHint=false to prevent email
-  // enumeration. Whether the account exists or has a hint is not disclosed.
-  await storage.getUser(email);
+  // enumeration. Whether the account exists or has a hint is not
+  // disclosed. deep1440: the former getUser() result was discarded;
+  // the lookup only cost a D1 round trip, so it is gone.
   return jsonResponse({
     object: 'passwordHint',
     hasHint: false,
@@ -1158,6 +1170,11 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
     return attachRotatedIfCurrent(errorResponse('masterPasswordHint must be 120 characters or fewer', 400), stepUpResult, user);
   }
 
+  // deep1440: same canonical 44-char base64 shape as registration.
+  if (!/^[A-Za-z0-9+/]{43}=$/.test(newMasterPasswordHash)) {
+    return attachRotatedIfCurrent(errorResponse('newMasterPasswordHash is not a valid client hash', 400), stepUpResult, user);
+  }
+
   // Changing the master password rotates the security stamp and clears
   // every session: with a second factor enrolled, require proof of it
   // so a leaked password hash + session cannot lock the owner out.
@@ -1267,7 +1284,7 @@ function deviceVerificationSettingsResponse(_user: User): Record<string, unknown
 
 async function yubiKeySettingsResponse(storage: StorageService, env: Env, user: User): Promise<Record<string, unknown>> {
   void storage;
-  const credentials = await getYubicoCredentials(env.DB);
+  const credentials = await getYubicoCredentials(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const canManageCredentials = user.role === 'admin' && user.status === 'active';
   return {
     ...yubiKeyResponse(user),
@@ -1506,7 +1523,7 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
     readBodyString(body, ['key5', 'Key5']),
   ];
   const publicIds: Array<string | null> = [];
-  let credentials = await getYubicoCredentials(env.DB);
+  let credentials = await getYubicoCredentials(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   let apiKeyBootstrapOtpIndex: number | null = null;
   for (const key of keys) {
     const trimmed = key.trim();
@@ -1525,7 +1542,7 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
     }
     if (!credentials) {
       if (user.role !== 'admin') return attachRotatedIfCurrent(errorResponse('An administrator must configure Yubico validation credentials.', 403), stepUpResult, user);
-      const initialized = await initializeYubicoCredentialsOnce(env.DB, user.email, trimmed);
+      const initialized = await initializeYubicoCredentialsOnce(env.DB, user.email, trimmed, env.ACCOUNT_ENCRYPTION_KEY);
       if (!initialized) return attachRotatedIfCurrent(errorResponse('Unable to initialize Yubico validation credentials.', 400), stepUpResult, user);
       credentials = initialized.credentials;
       if (initialized.created) apiKeyBootstrapOtpIndex = publicIds.length;
@@ -1595,7 +1612,7 @@ export async function handlePutTwoFactorYubiKeyConfig(request: Request, env: Env
   const secretKey = readBodyString(body, ['yubicoSecretKey', 'YubicoSecretKey', 'secretKey', 'SecretKey']).trim();
   if (!clientId || !secretKey) return attachRotatedIfCurrent(errorResponse('Yubico Client ID and Secret Key are required.', 400), stepUpResult, user);
 
-  await replaceYubicoCredentials(env.DB, { clientId, secretKey });
+  await replaceYubicoCredentials(env.DB, { clientId, secretKey }, env.ACCOUNT_ENCRYPTION_KEY);
   await writeAuditEvent(storage, {
     actorUserId: user.id,
     action: 'system.yubico.credentials.update',
@@ -1641,7 +1658,7 @@ export async function handleBootstrapTwoFactorYubiKeyConfig(request: Request, en
   if (!credentials?.clientId || !credentials.secretKey) {
     return attachRotatedIfCurrent(errorResponse('Unable to initialize Yubico validation credentials.', 400), stepUpResult, user);
   }
-  await replaceYubicoCredentials(env.DB, credentials);
+  await replaceYubicoCredentials(env.DB, credentials, env.ACCOUNT_ENCRYPTION_KEY);
 
   await writeAuditEvent(storage, {
     actorUserId: user.id,

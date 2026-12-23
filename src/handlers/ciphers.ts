@@ -86,22 +86,6 @@ function normalizeResponseFolderId(folderId: unknown, validFolderIds?: ReadonlyS
   return validFolderIds && !validFolderIds.has(normalized) ? null : normalized;
 }
 
-function readBooleanOrFallback(value: unknown, fallback: boolean): boolean {
-  return typeof value === 'boolean' ? value : fallback;
-}
-
-function buildCipherPermissions(passthrough: Record<string, unknown>): { delete: boolean; restore: boolean } {
-  const raw = passthrough.permissions;
-  const source = raw && typeof raw === 'object' && !Array.isArray(raw)
-    ? raw as Record<string, unknown>
-    : null;
-
-  return {
-    delete: readBooleanOrFallback(source?.delete, true),
-    restore: readBooleanOrFallback(source?.restore, true),
-  };
-}
-
 function notifyVaultSyncForRequest(
   request: Request,
   env: Env,
@@ -927,18 +911,23 @@ function readIncomingAttachmentMetadata(source: any): IncomingAttachmentMetadata
 // fileName/key is rejected outright instead of being silently dropped
 // (fileName) or stored as a nulled key. Official clients round-trip the
 // EncStrings from sync, so this only fires on hand-crafted payloads.
-function validateIncomingAttachmentMetadata(cipherData: any): string | null {
+function validateIncomingAttachmentMetadata(cipherData: any, storedAttachments: Attachment[] = []): string | null {
   const items = readIncomingAttachmentMetadata(cipherData);
   if (items.length > LIMITS.request.cipherMaxAttachments) {
     return `Attachment metadata exceeds the maximum of ${LIMITS.request.cipherMaxAttachments} entries.`;
   }
   for (const item of items) {
     if (item.id.length > 128) return 'Attachment id is too long.';
+    // deep1440: caps are 2048 now, but echoing the stored value back
+    // unchanged stays allowed so legacy over-cap rows remain editable.
+    const stored = storedAttachments.find((a) => a.id === item.id);
     if (item.hasFileName && item.fileName != null && item.fileName !== ''
+      && String(item.fileName).trim() !== String(stored?.fileName || '').trim()
       && !optionalEncStringWithin(item.fileName, LIMITS.request.attachmentFileNameMaxLength)) {
       return `Attachment fileName must be an encrypted string up to ${LIMITS.request.attachmentFileNameMaxLength} characters.`;
     }
     if (item.hasKey && item.key != null && item.key !== ''
+      && String(item.key).trim() !== String(stored?.key || '').trim()
       && !optionalEncStringWithin(item.key, LIMITS.request.attachmentKeyMaxLength)) {
       return `Attachment key must be an encrypted string up to ${LIMITS.request.attachmentKeyMaxLength} characters.`;
     }
@@ -1096,6 +1085,29 @@ export function stripDecAndProofFieldsDeep(value: unknown, depth = 0): void {
       stripDecAndProofFieldsDeep(record[key], depth + 1);
     }
   }
+}
+
+
+// deep1440: unknown passthrough fields are preserved, but their shape
+// is bounded: nesting deeper than 32 or more than 8192 total keys /
+// array entries is refused before recursive normalization, content
+// hashing or storage ever walks it. Iterative so the check itself
+// cannot stack-overflow on the payload it rejects.
+export function cipherPayloadShapeError(value: unknown): string | null {
+  let total = 0;
+  const stack: Array<{ node: unknown; depth: number }> = [{ node: value, depth: 0 }];
+  while (stack.length) {
+    const { node, depth } = stack.pop()!;
+    if (!node || typeof node !== 'object') continue;
+    if (depth > 32) return 'Cipher payload is nested too deeply.';
+    const entries = Array.isArray(node) ? node : Object.values(node as Record<string, unknown>);
+    total += entries.length;
+    if (total > 8192) return 'Cipher payload has too many fields.';
+    for (const entry of entries) {
+      if (entry && typeof entry === 'object') stack.push({ node: entry, depth: depth + 1 });
+    }
+  }
+  return null;
 }
 
 function normalizeScalarInt(value: unknown): number | null {
@@ -1463,6 +1475,8 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
   if (!cipherData || typeof cipherData !== 'object' || Array.isArray(cipherData)) {
     return errorResponse('Invalid JSON', 400);
   }
+  const createShapeError = cipherPayloadShapeError(cipherData);
+  if (createShapeError) return errorResponse(createShapeError, 400);
   const createTypedError = invalidTypedCipherField(cipherData);
   if (createTypedError) return errorResponse(createTypedError, 400);
   const createFolderId = readCipherProp<string | null>(cipherData, ['folderId', 'FolderId']);
@@ -1584,6 +1598,13 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
     return jsonResponse(cipherToResponse(
       existingCipher, attachments, cipherResponseOptionsForRequest(request)));
   }
+  // deep1440: a trashed cipher is read-only until restored; editing
+  // it in place (or archiving it) bypassed trash semantics.
+  if (existingCipher.deletedAt) {
+    return errorResponse('Cannot edit a deleted cipher. Restore it first.', 400);
+  }
+  const updateShapeError = cipherPayloadShapeError(cipherData);
+  if (updateShapeError) return errorResponse(updateShapeError, 400);
   const updateTypedError = invalidTypedCipherField(cipherData);
   if (updateTypedError) return errorResponse(updateTypedError, 400);
   const incomingKey = readCipherProp<string | null>(cipherData, ['key', 'Key']);
@@ -1628,6 +1649,11 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   };
   if (existingCipher.type >= 5 && nextType !== existingCipher.type) {
     return errorResponse('This item type requires a newer client. Update the client and try again.', 400);
+  }
+  // deep1440: types 1-4 do not convert into each other either; a type
+  // change silently nulls the old typed payload below.
+  if (nextType !== existingCipher.type) {
+    return errorResponse('Cipher type cannot be changed. Create a new item instead.', 400);
   }
   const typedPayload = typedPayloadByType[existingCipher.type];
   if (typedPayload && typedPayload.existing && !typedPayload.present) {
@@ -1703,7 +1729,10 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   }
   const compatibilityError = validateCipherEncryptedFieldsForCompatibility(cipher);
   if (compatibilityError) return errorResponse(compatibilityError, 400);
-  const attachmentMetadataError = validateIncomingAttachmentMetadata(cipherData);
+  const storedForEcho = (cipherData.attachments || cipherData.Attachments || cipherData.attachments2 || cipherData.Attachments2)
+    ? await storage.getAttachmentsByCipher(existingCipher.id)
+    : [];
+  const attachmentMetadataError = validateIncomingAttachmentMetadata(cipherData, storedForEcho);
   if (attachmentMetadataError) return errorResponse(attachmentMetadataError, 400);
   // deep960: same total-size precheck as import, before any budget
   // consumption or write, so an oversized item is refused up front.
@@ -1734,6 +1763,15 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
     && normalizeCipherKeyForStorage(incomingKey.value)
       !== normalizeCipherKeyForStorage(existingCipher.key);
   const attachmentMetadataChanged = await attachmentMetadataChangePending(storage, cipher.id, cipherData);
+  // deep1440: a full update that changes nothing writes nothing: no
+  // updated_at churn, no revision bump, no overwrite-budget burn.
+  if (!attachmentMetadataChanged && !repromptRemoved && !keyRewritten
+    && (cipher.archivedAt ?? null) === (existingCipher.archivedAt ?? null)
+    && !cipherContentChanged(existingCipher, cipher)) {
+    const attachments = await storage.getAttachmentsByCipher(existingCipher.id);
+    return jsonResponse(cipherToResponse(
+      existingCipher, attachments, cipherResponseOptionsForRequest(request)));
+  }
   // Abnormal-volume overwrite gate (see CIPHER_OVERWRITE_FREE_PER_HOUR):
   // counted only when stored content actually moves, after every other
   // validation so a refused update never burns allowance or a one-time
@@ -1787,10 +1825,9 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   }
   const stepUpResult: TwoFactorStepUpResult = {};
   if (repromptRemoved || keyRewritten || attachmentMetadataChanged || bulkOverwrite || bulkArchive) {
-    const proofBody = {
-      ...(body && typeof body === 'object' ? body : {}),
-      ...(cipherData && typeof cipherData === 'object' ? cipherData : {}),
-    };
+    // alerts6 (#131): body/cipherData were already validated as plain
+    // objects above, so the conditional spreads were useless.
+    const proofBody = { ...body, ...cipherData };
     const denied = await verifySensitiveOperationProof(
       env, storage, userId, proofBody,
       cipherUpdateProofWording(repromptRemoved, keyRewritten, attachmentMetadataChanged, bulkOverwrite, bulkArchive),
@@ -1875,6 +1912,7 @@ export async function handleDeleteCipher(
     const attachments = await storage.getAttachmentsByCipher(cipher.id);
     return jsonResponse(cipherToResponse(cipher, attachments, cipherResponseOptionsForRequest(request)));
   }
+  const attachmentsPromise = storage.getAttachmentsByCipher(cipher.id).catch(() => []);
   {
     const denied = await bulkCipherBudgetGate(
       env, storage, userId, await readOptionalJsonBody(request), 1,
@@ -1908,8 +1946,9 @@ export async function handleDeleteCipher(
   notifyCipherDeleteForRequest(request, env, cipher, revisionDate);
   await maybePruneAuditLogsAfterWrite(storage);
 
+  // deep1440: same attachments口径 as the re-trash no-op above.
   return attachRotatedRecoveryCode(jsonResponse(
-    cipherToResponse(cipher, [], cipherResponseOptionsForRequest(request))
+    cipherToResponse(cipher, await attachmentsPromise, cipherResponseOptionsForRequest(request))
   ), stepUpResult);
 }
 

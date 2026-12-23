@@ -478,7 +478,9 @@ function normalizeDestinationRecord(
         ? prev.accessKeyId !== next.accessKeyId || prev.bucket !== next.bucket
         : prev.username !== next.username;
       const pathChanged = 'endpoint' in destination
-        ? (prev.rootPath || '') !== (next.rootPath || '')
+        // deep1440: the preserved S3 secret binds to the full
+        // endpoint URL, not only its origin.
+        ? (prev.rootPath || '') !== (next.rootPath || '') || prev.endpoint !== next.endpoint
         : (prev.remotePath || '') !== (next.remotePath || '')
           || prev.baseUrl !== next.baseUrl;
       if (accountChanged || pathChanged) {

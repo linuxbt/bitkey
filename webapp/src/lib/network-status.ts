@@ -68,7 +68,7 @@ export async function probeNodeWardenService(): Promise<boolean> {
     : 0;
 
   pendingProbe = (async () => {
-    await fetch(`/api/web-bootstrap?statusProbe=${Date.now()}`, {
+    const resp = await fetch(`/api/web-bootstrap?statusProbe=${Date.now()}`, {
       method: 'GET',
       cache: 'no-store',
       headers: {
@@ -78,9 +78,18 @@ export async function probeNodeWardenService(): Promise<boolean> {
       },
       signal: controller?.signal,
     });
-    // Any same-origin HTTP response proves the server is reachable. A 4xx/5xx
-    // response may be an application problem, but it is not offline mode.
-    return true;
+    // deep1440: a captive portal / wrong service answering 200
+    // HTML must not count as reachable — require the bootstrap
+    // JSON shape. A real 4xx/5xx from this server still proves
+    // reachability (application problem, not offline mode).
+    if (resp.ok) {
+      const body = await resp.json().catch(() => null) as
+        { defaultKdfIterations?: unknown; registrationEnabled?: unknown } | null;
+      return !!body
+        && typeof body.defaultKdfIterations === 'number'
+        && typeof body.registrationEnabled === 'boolean';
+    }
+    return resp.status >= 400 && resp.status < 600;
   })()
     .catch(() => false)
     .then((result) => {

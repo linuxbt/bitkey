@@ -176,7 +176,7 @@ export async function handleAdminListAuditLogs(
   const from = normalizeAuditDate(fromRaw, false);
   const to = normalizeAuditDate(toRaw, true);
   if ((category && category.length > 64) || (level && level.length > 64)
-    || (q && q.length > 200)
+    || (q && q.length > 400)
     || (from && Number.isNaN(Date.parse(from)))
     || (to && Number.isNaN(Date.parse(to)))
     || (from && to && Date.parse(from) > Date.parse(to))) {
@@ -380,12 +380,13 @@ export async function handleAdminDeleteInvite(
   if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  // The list endpoint only exposes the opaque invite id; resolve it (or a
-  // legacy raw code) back to the stored code server-side.
+  // deep1440: only the opaque invite id is accepted here; the raw
+  // bearer code no longer works as a delete handle (it would land
+  // in URLs/logs).
   const invites = await storage.listInvites(true);
   let target: Invite | undefined;
   for (const invite of invites) {
-    if (invite.code === code || await inviteId(invite.code) === code) {
+    if (await inviteId(invite.code) === code) {
       target = invite;
       break;
     }

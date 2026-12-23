@@ -1290,20 +1290,23 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
   }
   // D1: binding name is structural; database_name is identity, but the
   // pinned database_id must exist in the local copy (see header).
-  const d1Bindings = (cfg) => (cfg.get('d1_databases') || []).map((b) => unquote(b.binding)).sort();
+  // deep1440: migrations_dir/table are structural too.
+  const d1Bindings = (cfg) => (cfg.get('d1_databases') || [])
+    .map((b) => `${unquote(b.binding)}:${unquote(b.migrations_dir)}:${unquote(b.migrations_table)}`).sort();
   if (JSON.stringify(d1Bindings(template)) !== JSON.stringify(d1Bindings(local))) {
     drift('[[d1_databases]] bindings', d1Bindings(template).join(','), d1Bindings(local).join(','));
   }
   // Durable Objects + migrations: a stale copy missing a new class or
   // migration deploys a Worker that cannot construct its DOs.
   const doBindings = (cfg) =>
-    (cfg.get('durable_objects.bindings') || []).map((b) => `${unquote(b.name)}=${unquote(b.class_name)}`).sort();
+    (cfg.get('durable_objects.bindings') || [])
+      .map((b) => `${unquote(b.name)}=${unquote(b.class_name)}:${unquote(b.script_name)}:${unquote(b.environment)}`).sort();
   if (JSON.stringify(doBindings(template)) !== JSON.stringify(doBindings(local))) {
     drift('[[durable_objects.bindings]]', doBindings(template).join(','), doBindings(local).join(','));
   }
   const migrations = (cfg) =>
     (cfg.get('migrations') || []).map(
-      (m) => `${unquote(m.tag)}:${m.new_sqlite_classes || m.new_classes || ''}:${m.deleted_classes || ''}`
+      (m) => `${unquote(m.tag)}:${m.new_sqlite_classes || m.new_classes || ''}:${m.deleted_classes || ''}:${m.renamed_classes || ''}`
     );
   if (JSON.stringify(migrations(template)) !== JSON.stringify(migrations(local))) {
     drift('[[migrations]]', migrations(template).join(' | '), migrations(local).join(' | '));
@@ -1315,13 +1318,13 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
   const storageShape = (cfg) => {
     const bindings = [
       ...(cfg.get('kv_namespaces') || []).map((b) => `kv:${unquote(b.binding)}`),
-      ...(cfg.get('r2_buckets') || []).map((b) => `r2:${unquote(b.binding)}`),
+      ...(cfg.get('r2_buckets') || []).map((b) => `r2:${unquote(b.binding)}:${unquote(b.jurisdiction)}`),
     ];
     return {
       bindings,
       hasKv: bindings.includes('kv:ATTACHMENTS_KV'),
-      hasR2: bindings.includes('r2:ATTACHMENTS'),
-      extra: bindings.filter((b) => b !== 'kv:ATTACHMENTS_KV' && b !== 'r2:ATTACHMENTS'),
+      hasR2: bindings.some((b) => b.startsWith('r2:ATTACHMENTS:')),
+      extra: bindings.filter((b) => b !== 'kv:ATTACHMENTS_KV' && !b.startsWith('r2:ATTACHMENTS:')),
     };
   };
   const templateStorage = storageShape(template);

@@ -262,7 +262,8 @@ async function processSendFileUpload(
     return errorResponse('Send file has already been uploaded', 409);
   }
 
-  const denied = await enforceInstanceDailyLimit(env.DB, 'fileUploads').catch(async error => {
+  const uploadReservation: { bucketKey?: string } = {};
+  const denied = await enforceInstanceDailyLimit(env.DB, 'fileUploads', 1, uploadReservation).catch(async error => {
     await storage.retrySendFileUpload(send.id, send.userId, fileId);
     throw error;
   });
@@ -293,7 +294,7 @@ async function processSendFileUpload(
     }
     // deep1200: retryable write failure — refund the daily upload
     // unit (BlobCleanupError above stays spent: partial blob).
-    await refundInstanceDailyLimit(env.DB, 'fileUploads');
+    await refundInstanceDailyLimit(env.DB, 'fileUploads', 1, uploadReservation.bucketKey);
     await storage.retrySendFileUpload(send.id, send.userId, fileId);
     const message = error instanceof Error ? error.message : String(error);
     if (message.includes('KV object too large')) {
@@ -316,7 +317,7 @@ async function processSendFileUpload(
     // as gone. The mirror race — delete landing after a successful
     // promotion — is covered by the delete side removing the blob.
     await deleteBlobObject(env, path).catch(() => undefined);
-    await refundInstanceDailyLimit(env.DB, 'fileUploads');
+    await refundInstanceDailyLimit(env.DB, 'fileUploads', 1, uploadReservation.bucketKey);
     return errorResponse('Send not found. Unable to save the file.', 404);
   }
   const revisionDate = await storage.updateRevisionDate(send.userId);

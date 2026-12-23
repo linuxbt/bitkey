@@ -106,7 +106,7 @@ test('1: unknown nested/top-level plaintext is dropped, known fields import inta
       username: await encrypt('alice'), password: await encrypt('pw'),
       uris: [{ uri: await encrypt('https://x.test'), uriChecksum: null, match: null, note: 'URI-SECRET' }, null],
       totp: null, customPlain: 'LOGIN-SECRET',
-      fido2Credentials: [{ credentialId: await encrypt('cred'), extra: 'FIDO-SECRET' }],
+      fido2Credentials: [{ credentialId: await encrypt('cred'), keyValue: await encrypt('kv'), rpId: await encrypt('x.test'), extra: 'FIDO-SECRET' }],
     },
     card: { number: await encrypt('4111'), note: 'CARD-SECRET' },
     fields: [{ name: await encrypt('Hint'), value: await encrypt('blue'), type: 0, linkedId: null, junk: 'FIELD-SECRET' }, 'bogus'],

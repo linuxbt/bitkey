@@ -61,10 +61,16 @@ function getCorsPolicy(request: Request, env: Env): { allowOrigin: string | null
 }
 
 function buildCorsHeaders(request: Request, env: Env): Record<string, string> {
+  // deep1440: echo only plausible client headers, bounded in count
+  // and length; arbitrary preflight header names are not reflected.
   const requestedHeaders = String(request.headers.get('Access-Control-Request-Headers') || '')
+    .slice(0, 2048)
     .split(',')
     .map((value) => value.trim())
-    .filter(Boolean);
+    .filter((value) => value.length > 0 && value.length <= 64
+      && /^[A-Za-z0-9-]+$/.test(value)
+      && /^(x-|bitwarden-|device-|is-prerelease$|content-type$|authorization$|accept$)/i.test(value))
+    .slice(0, 32);
   const allowHeaders = Array.from(new Set([...DEFAULT_CORS_HEADERS, ...requestedHeaders]));
 
   const headers: Record<string, string> = {
@@ -104,7 +110,7 @@ export function applyCors(
   }
   // Security headers applied to every response.
   headers.set('X-Content-Type-Options', 'nosniff');
-  headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+  headers.set('Referrer-Policy', 'no-referrer');
   if (!headers.has('Permissions-Policy')) {
     // deep840/deep960: deny powerful features the vault never uses;
     // camera stays allowed for self only (the Web Vault TOTP QR
@@ -112,15 +118,24 @@ export function applyCors(
     // connector pages; passkeys stay allowed for self (Web Vault)
     // and the connector iframe is cross-origin, so it needs the
     // wildcard form on that one page.
-    const isConnector = new URL(request.url).pathname === '/webauthn-connector.html'
-      || new URL(request.url).pathname === '/webauthn-fallback-connector.html'
-      || new URL(request.url).pathname === '/webauthn-mobile-connector.html';
+    const connectorPath = new URL(request.url).pathname;
+    const isConnector = connectorPath === '/webauthn-connector.html'
+      || connectorPath === '/webauthn-fallback-connector.html'
+      || connectorPath === '/webauthn-mobile-connector.html';
+    // deep1440: only the framed connector needs the wildcard
+    // publickey form; the top-level fallback/mobile pages are
+    // same-origin and get (self).
     // deep1320: deny the remaining powerful features the vault
     // never uses (camera/publickey carve-outs above unchanged).
-    const deniedFeatures = 'microphone=(), geolocation=(), payment=(), usb=(), serial=(), hid=(), bluetooth=(), midi=(), display-capture=(), autoplay=(), accelerometer=(), gyroscope=(), magnetometer=(), idle-detection=(), screen-wake-lock=(), xr-spatial-tracking=(), clipboard-read=()';
-    headers.set('Permissions-Policy', isConnector
-      ? `camera=(), ${deniedFeatures}, publickey-credentials-get=*, publickey-credentials-create=*`
-      : `camera=(self), ${deniedFeatures}, publickey-credentials-get=(self), publickey-credentials-create=(self)`);
+    const deniedFeatures = 'microphone=(), geolocation=(), payment=(), usb=(), serial=(), hid=(), bluetooth=(), midi=(), display-capture=(), autoplay=(), accelerometer=(), gyroscope=(), magnetometer=(), idle-detection=(), screen-wake-lock=(), xr-spatial-tracking=()';
+    // deep1440: clipboard-read=(self) on the vault itself — the
+    // timed clipboard clear must read back before wiping a copied
+    // secret; connectors never read the clipboard.
+    headers.set('Permissions-Policy', connectorPath === '/webauthn-connector.html'
+      ? `camera=(), ${deniedFeatures}, clipboard-read=(), publickey-credentials-get=*, publickey-credentials-create=*`
+      : isConnector
+        ? `camera=(), ${deniedFeatures}, clipboard-read=(), publickey-credentials-get=(self), publickey-credentials-create=(self)`
+        : `camera=(self), ${deniedFeatures}, clipboard-read=(self), publickey-credentials-get=(self), publickey-credentials-create=(self)`);
   }
   // A password manager must only ever be reached over TLS. Only advertise HSTS on
   // HTTPS responses (local `wrangler dev` over http stays usable) and do not

@@ -485,6 +485,8 @@ export async function handleGetTwoFactorWebAuthnChallenge(request: Request, env:
     userName: user.email,
     userDisplayName: user.name || user.email,
     attestationType: 'none',
+      // deep1440: Ed25519/ES256 only; no RS256 (-257) passkeys.
+      supportedAlgorithmIDs: [-8, -7],
     timeout: 60000,
     excludeCredentials: credentials.map((credential) => ({
       id: credential.credentialId,
@@ -496,7 +498,7 @@ export async function handleGetTwoFactorWebAuthnChallenge(request: Request, env:
       userVerification: 'required',
     },
   });
-  if (!await saveChallenge(storage, 'TwoFactorCreate', options.challenge, userId, await twoFactorStateFingerprint(storage, user))) {
+  if (!await saveChallenge(storage, 'TwoFactorCreate', options.challenge, userId, await twoFactorStateFingerprint(storage, user, env.JWT_SECRET))) {
     return attachRotatedRecoveryCode(errorResponse('Too many passkey challenges in flight. Try again shortly.', 429), stepUpResult);
   }
   return attachRotatedRecoveryCode(jsonResponse(options), stepUpResult);
@@ -548,6 +550,7 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
       expectedRPID: rpId,
       requireUserPresence: true,
       requireUserVerification: true,
+      supportedAlgorithmIDs: [-8, -7],
     });
   } catch {
     return errorResponse('Passkey registration could not be verified', 400);
@@ -725,6 +728,8 @@ export async function handleGetAccountPasskeyAttestationOptions(request: Request
       userName: user.email,
       userDisplayName: user.name || user.email,
       attestationType: 'none',
+      // deep1440: Ed25519/ES256 only; no RS256 (-257) passkeys.
+      supportedAlgorithmIDs: [-8, -7],
       timeout: 60000,
       excludeCredentials: credentials.map((credential) => ({
         id: credential.credentialId,
@@ -741,7 +746,7 @@ export async function handleGetAccountPasskeyAttestationOptions(request: Request
       prf: {},
     };
     stage = 'save_challenge';
-    if (!await saveChallenge(storage, 'CreateCredential', options.challenge, userId, await twoFactorStateFingerprint(storage, user))) {
+    if (!await saveChallenge(storage, 'CreateCredential', options.challenge, userId, await twoFactorStateFingerprint(storage, user, env.JWT_SECRET))) {
       return attachRotatedRecoveryCode(errorResponse('Too many passkey challenges in flight. Try again shortly.', 429), stepUpResult);
     }
     stage = 'create_token';
@@ -843,6 +848,7 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
       expectedRPID: payload.rpId,
       requireUserPresence: true,
       requireUserVerification: true,
+      supportedAlgorithmIDs: [-8, -7],
     });
   } catch {
     return errorResponse('Passkey registration could not be verified', 400);

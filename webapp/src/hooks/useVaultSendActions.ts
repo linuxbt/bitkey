@@ -1438,6 +1438,10 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           const userEnc = base64ToBytes(session.symEncKey!);
           const userMac = base64ToBytes(session.symMacKey!);
           const out: ZipAttachmentEntry[] = [];
+          // deep1440: bound total attachment bytes held in memory
+          // during ZIP export (per-file and aggregate).
+          let totalAttachmentBytes = 0;
+          const MAX_EXPORT_ATTACHMENT_BYTES = 128 * 1024 * 1024;
           // Organization items are exported too (collections become folders);
           // only trashed items are excluded from attachment collection.
           const activeCiphers = rawCiphers.filter((cipher) => !cipher.deletedDate);
@@ -1466,9 +1470,22 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
               const attachmentId = String(attachment?.id || '').trim();
               if (!attachmentId) continue;
               const info = await getAttachmentDownloadInfo(authedFetch, cipherId, attachmentId);
+              const declaredSize = Number((attachment as { size?: unknown })?.size);
+              if (Number.isFinite(declaredSize) && declaredSize > MAX_EXPORT_ATTACHMENT_BYTES) {
+                throw new Error('Attachment export exceeds the 128 MiB in-browser limit');
+              }
               const fileResp = await fetch(info.url, { cache: 'no-store' });
               if (!fileResp.ok) throw new Error(`Failed to download attachment ${attachmentId}`);
+              const contentLength = Number(fileResp.headers.get('content-length'));
+              if (Number.isFinite(contentLength)
+                && totalAttachmentBytes + contentLength > MAX_EXPORT_ATTACHMENT_BYTES) {
+                throw new Error('Attachment export exceeds the 128 MiB in-browser limit');
+              }
               const encryptedBytes = new Uint8Array(await fileResp.arrayBuffer());
+              totalAttachmentBytes += encryptedBytes.length;
+              if (totalAttachmentBytes > MAX_EXPORT_ATTACHMENT_BYTES) {
+                throw new Error('Attachment export exceeds the 128 MiB in-browser limit');
+              }
 
               let fileEnc = itemEnc;
               let fileMac = itemMac;

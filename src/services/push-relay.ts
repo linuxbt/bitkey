@@ -1,5 +1,6 @@
 import type { Env } from '../types';
 import { openAccountSecret, sealAccountSecret } from './account-secret-crypto';
+import { envBooleanOr } from '../utils/env-bool';
 
 // Mobile push relay (Bitwarden's push service) is opt-in via
 // ENABLE_PUSH_RELAY=1 and off by default: a fresh or upgraded deployment
@@ -33,7 +34,8 @@ interface CachedPushAccessToken {
 let cachedPushAccessToken: CachedPushAccessToken | null = null;
 
 export function isPushRelayEnabled(env: Pick<Env, 'ENABLE_PUSH_RELAY'>): boolean {
-  return String(env.ENABLE_PUSH_RELAY || '').trim() === '1';
+  // Fail closed: only a recognized true value enables the relay.
+  return envBooleanOr(env.ENABLE_PUSH_RELAY, false);
 }
 
 async function fetchPushEndpoint(url: string, init: RequestInit, errorMessage: string): Promise<Response | null> {

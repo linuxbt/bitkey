@@ -625,6 +625,17 @@ export async function saveRemoteAttachmentIndex(
       .slice(0, index.rebuildFailures.size - REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_FAILURES);
     for (const [name] of oldest) index.rebuildFailures.delete(name);
   }
+  // deep1440: never write an index the loader would refuse (caps
+  // mirror parseRemoteAttachmentIndex): fail the save instead of
+  // persisting an unreadable registry.
+  const totalRefs = Array.from(index.archives.values()).reduce((sum, refs) => sum + refs.length, 0);
+  if (index.blobs.size > REMOTE_ATTACHMENT_INDEX_MAX_BLOBS
+    || index.archives.size > REMOTE_ATTACHMENT_INDEX_MAX_ARCHIVES
+    || totalRefs > REMOTE_ATTACHMENT_INDEX_MAX_REFS
+    || Array.from(index.blobs.keys()).some((key) => !key.trim() || key.length > REMOTE_ATTACHMENT_INDEX_MAX_KEY_LENGTH)
+    || Array.from(index.archives.keys()).some((key) => !key.trim() || key.length > REMOTE_ATTACHMENT_INDEX_MAX_KEY_LENGTH)) {
+    throw new Error('Remote attachment index exceeds size limits; refusing to save');
+  }
   index.destinationBinding = await expectedIndexBinding(env, destinationIdentity);
   const state = await readRemoteAttachmentIndexState(env, index.destinationBinding);
   index.generation = Math.max(index.generation || 0, state?.generation || 0) + 1;
@@ -652,6 +663,9 @@ export async function saveRemoteAttachmentIndex(
     archives: Object.fromEntries(index.archives.entries()),
   };
   const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  if (bytes.byteLength > REMOTE_ATTACHMENT_INDEX_MAX_BYTES) {
+    throw new Error('Remote attachment index exceeds size limits; refusing to save');
+  }
   await session.putFile(REMOTE_ATTACHMENT_INDEX_PATH, bytes, {
     contentType: 'application/json; charset=utf-8',
   });
@@ -811,8 +825,14 @@ export async function rebuildRemoteArchiveRegistry(
       break;
     }
     attempts += 1;
+    // deep1440: a keepAlive failure (lease lost) aborts the rebuild;
+    // it is not this archive's fault and must not negative-cache it.
     try {
       await options.keepAlive?.();
+    } catch {
+      break;
+    }
+    try {
       const remainingBudget = REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_BYTES_PER_RUN - downloadedBytes;
       const file = await session.download(
         fileName, Math.min(MAX_BACKUP_ARCHIVE_BYTES, remainingBudget));
@@ -2593,7 +2613,8 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
     const stepUpError = await requireStepUpProof(
       actorUser, env, body as Record<string, unknown>, stepUpResult);
     if (stepUpError) return attachRotatedRecoveryCode(stepUpError, stepUpResult);
-    const denied = await enforceInstanceDailyLimit(env.DB, 'restores');
+    const restoreReservation: { bucketKey?: string } = {};
+    const denied = await enforceInstanceDailyLimit(env.DB, 'restores', 1, restoreReservation);
     if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
     const targetDeviceIdentifier = String(request.headers.get('X-NodeWarden-Acting-Device-Id') || '').trim() || null;
     // Bind the confirmation to the exact bytes verified here. The durable
@@ -2617,7 +2638,7 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
         targetDeviceIdentifier,
       });
       if (!imported) {
-        await refundInstanceDailyLimit(env.DB, 'restores');
+        await refundInstanceDailyLimit(env.DB, 'restores', 1, restoreReservation.bucketKey);
         return attachRotatedRecoveryCode(
           errorResponse('Another backup or restore run is already in progress', 409), stepUpResult);
       }
@@ -2852,7 +2873,8 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
       return attachRotatedRecoveryCode(
         errorResponse('Backup file checksum does not match its filename', 400), stepUpResult);
     }
-    const denied = await enforceInstanceDailyLimit(env.DB, 'restores');
+    const restoreReservation: { bucketKey?: string } = {};
+    const denied = await enforceInstanceDailyLimit(env.DB, 'restores', 1, restoreReservation);
     if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
     const id = env.BACKUP_TRANSFER_RUNNER.idFromName('configured-backup-runner');
     const response = await env.BACKUP_TRANSFER_RUNNER.get(id).fetch('https://backup-transfer/internal/restore-local-backup', {
@@ -2869,7 +2891,7 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
       },
       body: archiveBytes,
     });
-    if (response.status === 409) await refundInstanceDailyLimit(env.DB, 'restores');
+    if (response.status === 409) await refundInstanceDailyLimit(env.DB, 'restores', 1, restoreReservation.bucketKey);
     return attachRotatedRecoveryCode(response, stepUpResult);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Backup import failed';

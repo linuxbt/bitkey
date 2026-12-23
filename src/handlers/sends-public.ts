@@ -292,6 +292,11 @@ export async function handleAccessSendFile(
   if (!await isFileSendReady(env, send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
+  // deep1440: capture the password version that was just verified;
+  // the fresh-row re-check below must compare against it, or a
+  // password rotation mid-request is honored under the old password
+  // (the V2 path already compared; this legacy path did not).
+  const verifiedPasswordVersion = await sendPasswordVersion(send);
   const updated = await storage.incrementSendAccessCount(send.id);
   if (!updated) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
@@ -306,7 +311,8 @@ export async function handleAccessSendFile(
     : null;
   if (!current || !isSendAvailable(current, { ignoreMaxAccessCount: true })
     || current.type !== SendType.File || !await isFileSendReady(env, current)
-    || currentFileId !== fileId) {
+    || currentFileId !== fileId
+    || verifiedPasswordVersion !== await sendPasswordVersion(current)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
   const revisionDate = await storage.updateRevisionDate(send.userId);

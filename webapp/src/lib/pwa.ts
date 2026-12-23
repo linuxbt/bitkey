@@ -5,7 +5,18 @@ export function registerNodeWardenServiceWorker(): void {
 
   const register = () => {
     void navigator.serviceWorker.register('/sw.js', { scope: '/' })
-      .then((registration) => registration.update())
+      .then((registration) => {
+        // deep1440: long-lived tabs check for a new worker when
+        // they return to the foreground, throttled to hourly.
+        let lastUpdateCheck = Date.now();
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState !== 'visible') return;
+          if (Date.now() - lastUpdateCheck < 60 * 60 * 1000) return;
+          lastUpdateCheck = Date.now();
+          void registration.update().catch(() => undefined);
+        });
+        return registration.update();
+      })
       .catch(() => {
         // PWA support is progressive enhancement; the vault still works
         // without it. When HIDE_WEB_VAULT is on, /sw.js is a

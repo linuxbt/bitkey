@@ -1,4 +1,5 @@
 import type { Env } from './types';
+import { envBooleanOr } from './utils/env-bool';
 
 const BACKEND_PATH_PREFIXES = [
   '/api',
@@ -43,7 +44,8 @@ export function isBackendRequestPath(pathname: string): boolean {
 }
 
 export function isWebVaultHidden(env: Env): boolean {
-  return String(env.HIDE_WEB_VAULT || '').trim() === '1';
+  // Fail closed: an unrecognized value hides the vault.
+  return envBooleanOr(env.HIDE_WEB_VAULT, String(env.HIDE_WEB_VAULT || '').trim() !== '');
 }
 
 export function webVaultNotFoundResponse(request: Request): Response {
@@ -55,6 +57,9 @@ export function webVaultNotFoundResponse(request: Request): Response {
       'Content-Type': 'text/plain; charset=utf-8',
       'X-Content-Type-Options': 'nosniff',
       'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer',
+      'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), clipboard-read=(), publickey-credentials-get=(), publickey-credentials-create=()',
+      'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'", 
       'X-Robots-Tag': 'noindex, nofollow, noarchive, nosnippet',
     },
   });
@@ -98,6 +103,8 @@ export function hiddenWebVaultServiceWorkerResponse(request: Request): Response 
       // worker from running and strand the cached shell.
       'X-Content-Type-Options': 'nosniff',
       'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer',
+      'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), clipboard-read=(), publickey-credentials-get=(), publickey-credentials-create=()',
       'X-Robots-Tag': 'noindex, nofollow, noarchive, nosnippet',
     },
   });

@@ -134,8 +134,18 @@ async function fetchBackup(
 ): Promise<Response> {
   const url = new URL(input);
   if (url.origin !== approvedOrigin || url.username || url.password) throw new Error('Unexpected backup destination');
-  await assertResolvedAddressesPublic(url, dnsOptions.resolve);
-  const response = await fetch(url, { ...init, redirect: 'manual', signal: AbortSignal.timeout(BACKUP_TRANSFER_TIMEOUT_MS) });
+  // deep1440: one deadline covers DNS verification + transfer; a
+  // slow resolver must not extend the total beyond the transfer cap.
+  const deadlineMs = Date.now() + BACKUP_TRANSFER_TIMEOUT_MS;
+  await Promise.race([
+    assertResolvedAddressesPublic(url, dnsOptions.resolve),
+    new Promise<never>((_resolve, reject) => {
+      setTimeout(() => reject(new Error('Backup destination DNS verification timed out')),
+        BACKUP_TRANSFER_TIMEOUT_MS);
+    }),
+  ]);
+  const remainingMs = Math.max(1, deadlineMs - Date.now());
+  const response = await fetch(url, { ...init, redirect: 'manual', signal: AbortSignal.timeout(remainingMs) });
   if (response.status >= 300 && response.status < 400) {
     await response.body?.cancel();
     throw new Error('Backup endpoint redirected; configure its final HTTPS URL');
@@ -229,11 +239,19 @@ function isBackupArchiveName(name: string): boolean {
   return /^bitkey_backup_.+\.zip$/i.test(String(name || '').trim());
 }
 
+// deep1440: AWS SigV4 URI encoding — everything except
+// A-Za-z0-9-_.~ is percent-encoded (encodeURIComponent leaves
+// !'()* bare, which S3 canonicalization does not accept).
+export function awsUriEncode(value: string): string {
+  return encodeURIComponent(value).replace(/[!'()*]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`);
+}
+
 function encodePathSegments(path: string): string {
   return path
     .split('/')
     .filter(Boolean)
-    .map((segment) => encodeURIComponent(segment))
+    .map((segment) => awsUriEncode(segment))
     .join('/');
 }
 
@@ -302,6 +320,9 @@ function sortRemoteItems(items: RemoteBackupItem[]): RemoteBackupItem[] {
 }
 
 function decodeXmlText(value: string): string {
+  // deep1440: CDATA sections carry literal text; strip the wrapper
+  // instead of returning it as part of the value.
+  value = value.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
   // deep1080: full predefined set + numeric character references
   // (decimal/hex), bounded to valid scalar values.
   return value.replace(/&(amp|lt|gt|quot|apos|#\d{1,7}|#x[0-9a-fA-F]{1,6});/g, (_match, entity: string) => {
@@ -447,7 +468,7 @@ function buildCanonicalQueryString(url: URL): string {
     return aKey.localeCompare(bKey);
   });
   return params
-    .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
+    .map(([key, value]) => `${awsUriEncode(key)}=${awsUriEncode(value)}`)
     .join('&');
 }
 
@@ -469,7 +490,10 @@ async function buildAwsV4Authorization(
   const signedHeaders = headerEntries.map(([name]) => name).join(';');
   const canonicalRequest = [
     method.toUpperCase(),
-    url.pathname || '/',
+    // pathname is already percent-encoded; only the sub-delims
+    // encodeURIComponent/URL leave bare still need encoding.
+    (url.pathname || '/').replace(/[!'()*]/g,
+      (char) => `%${char.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`),
     buildCanonicalQueryString(url),
     `${canonicalHeaders}\n`,
     signedHeaders,
@@ -614,6 +638,9 @@ async function uploadToWebDav(config: WebDavBackupDestination, archive: Uint8Arr
 function parseWebDavResponsePath(baseUrl: string, href: string): string {
   const base = new URL(baseUrl);
   const target = new URL(href, base);
+  // deep1440: an href pointing at another origin is not an entry of
+  // this destination, whatever its path looks like.
+  if (target.origin !== base.origin) throw new Error('WebDAV href origin mismatch');
   const basePath = trimSlashes(decodeURIComponent(base.pathname));
   const entryPath = trimSlashes(decodeURIComponent(target.pathname));
   if (!basePath) return entryPath;
@@ -1083,8 +1110,8 @@ export async function listRemoteBackupEntries(destination: BackupDestinationReco
   return createRemoteBackupTransferSession(destination, allowedHosts).list(relativePath);
 }
 
-export async function downloadRemoteBackupFile(destination: BackupDestinationRecord, relativePath: string, allowedHosts: string | undefined): Promise<RemoteBackupFile> {
-  return createRemoteBackupTransferSession(destination, allowedHosts).download(requireNonEmptyBackupPath(relativePath));
+export async function downloadRemoteBackupFile(destination: BackupDestinationRecord, relativePath: string, allowedHosts: string | undefined, maxBytes?: number): Promise<RemoteBackupFile> {
+  return createRemoteBackupTransferSession(destination, allowedHosts).download(requireNonEmptyBackupPath(relativePath), maxBytes);
 }
 
 export async function deleteRemoteBackupFile(destination: BackupDestinationRecord, relativePath: string, allowedHosts: string | undefined): Promise<void> {

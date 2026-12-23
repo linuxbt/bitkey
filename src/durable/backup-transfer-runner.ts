@@ -567,10 +567,12 @@ export class BackupTransferRunner {
        let truncated = false;
        for (let i = 0; i < blobNames.length; i += 1) {
          const blobName = blobNames[i];
-         const file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`, this.env.BACKUP_ALLOWED_HOSTS).catch(() => null);
-         if (!file) continue;
          const ownCap = Number(blobSizes[blobName]);
          const cap = Number.isFinite(ownCap) && ownCap > 0 ? ownCap : perBlobCap;
+         // deep1440: enforce the per-blob cap during the download,
+         // not after the whole blob is already buffered.
+         const file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`, this.env.BACKUP_ALLOWED_HOSTS, cap).catch(() => null);
+         if (!file) continue;
          if (file.bytes.byteLength > cap) {
            truncated = true;
            continue;

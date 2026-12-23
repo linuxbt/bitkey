@@ -382,7 +382,15 @@ export async function reclaimExpiredPendingSendUploads(
     const fileId = typeof data.id === 'string' ? data.id : null;
     const declaredSize = typeof data.size === 'number' ? data.size : Number(data.size);
     if (row.file_upload_pending === 2 && fileId) {
-      const object = await getBlobObject(env, getSendFileObjectKey(row.id, fileId)).catch(() => null);
+      // deep1440: a transient blob-store error is not "blob missing":
+      // skip the row this sweep instead of deleting a Send whose
+      // upload may have landed.
+      let object;
+      try {
+        object = await getBlobObject(env, getSendFileObjectKey(row.id, fileId));
+      } catch {
+        continue;
+      }
       if (object && object.size === declaredSize) {
         await object.body?.cancel().catch(() => undefined);
         const promoted = await env.DB
@@ -720,6 +728,16 @@ export function sendPasswordLockedOAuthResponse(retryAfterSeconds: number): Resp
 }
 
 export async function validatePublicSendAccess(send: Send, body: unknown): Promise<PublicSendAccessValidationResult> {
+  // deep1440: fail closed on an unknown authType, and on a
+  // password-protected Send whose hash is missing (previously both
+  // fell through to open access).
+  if (send.authType !== SendAuthType.None && send.authType !== SendAuthType.Password
+    && send.authType !== SendAuthType.Email) {
+    return { ok: false, response: errorResponse('Send authorization is not supported.', 501), reason: 'email_auth_unsupported' };
+  }
+  if (send.authType === SendAuthType.Password && !send.passwordHash) {
+    return { ok: false, response: errorResponse('Password not provided', 401), reason: 'password_missing' };
+  }
   if (hasEmailAuth(send)) {
     return {
       ok: false,
@@ -740,8 +758,14 @@ export async function validatePublicSendAccess(send: Send, body: unknown): Promi
 
   let validPassword = false;
   if (send.passwordSalt && send.passwordIterations) {
-    if (typeof passwordRaw.value !== 'string') {
+    // deep1440: an empty password is "missing", not a failed attempt
+    // (it must not burn the password budget), and overlong
+    // candidates are refused before any PBKDF2 work.
+    if (typeof passwordRaw.value !== 'string' || passwordRaw.value === '') {
       return { ok: false, response: errorResponse('Password not provided', 401), reason: 'password_missing' };
+    }
+    if (passwordRaw.value.length > 1024) {
+      return { ok: false, response: errorResponse('Invalid password', 400), reason: 'invalid_password' };
     }
     validPassword = await verifySendPassword(send, passwordRaw.value);
   } else {
@@ -752,6 +776,9 @@ export async function validatePublicSendAccess(send: Send, body: unknown): Promi
           ? passwordRaw.value
           : '';
     if (!candidate) return { ok: false, response: errorResponse('Password not provided', 401), reason: 'password_missing' };
+    if (candidate.length > 256) {
+      return { ok: false, response: errorResponse('Invalid password', 400), reason: 'invalid_password' };
+    }
     validPassword = await verifySendPasswordHashB64(send, candidate);
   }
   if (!validPassword) {

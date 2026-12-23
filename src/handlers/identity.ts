@@ -704,13 +704,13 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         if (!publicId || !effectiveYubiKeyPublicIds.includes(publicId)) {
           return failTwoFactor('yubikey_unknown_key');
         }
-        let credentials = await getYubicoCredentials(env.DB);
+        let credentials = await getYubicoCredentials(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
         let initializedWithCurrentOtp = false;
         if (!credentials) {
           if (user.role !== 'admin') {
             return failTwoFactor('yubikey_init_requires_admin');
           }
-          const initialized = await initializeYubicoCredentialsOnce(env.DB, user.email, normalizedTwoFactorToken);
+          const initialized = await initializeYubicoCredentialsOnce(env.DB, user.email, normalizedTwoFactorToken, env.ACCOUNT_ENCRYPTION_KEY);
           if (!initialized) {
             return failTwoFactor('yubikey_init_failed');
           }

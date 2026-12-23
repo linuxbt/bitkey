@@ -225,9 +225,19 @@ export async function exportAdminBackup(
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_export_failed')));
 
+  // deep1440: server archives cap at 64 MiB; refuse a larger
+  // response before buffering it whole.
+  const MAX_BACKUP_EXPORT_BYTES = 64 * 1024 * 1024;
+  const contentLength = Number(resp.headers.get('content-length'));
+  if (Number.isFinite(contentLength) && contentLength > MAX_BACKUP_EXPORT_BYTES) {
+    throw new Error(t('txt_backup_export_failed'));
+  }
   const mimeType = String(resp.headers.get('Content-Type') || 'application/zip').trim() || 'application/zip';
   const fileName = parseContentDispositionFileName(resp, 'bitkey_backup.zip');
   const bytes = new Uint8Array(await resp.arrayBuffer());
+  if (bytes.length > MAX_BACKUP_EXPORT_BYTES) {
+    throw new Error(t('txt_backup_export_failed'));
+  }
   return { fileName, mimeType, bytes };
 }
 

@@ -107,6 +107,8 @@ export function isAllowedWebAuthnOrigin(rawValue: unknown): boolean {
   return !isBlockedHostname(parsed.hostname);
 }
 
+let lastWarnedWebAuthnOrigins: string | null = null;
+
 export function getConfiguredWebAuthnAllowedOrigins(
   env: Pick<Env, 'WEBAUTHN_ALLOWED_ORIGINS'>
 ): string[] {
@@ -114,10 +116,20 @@ export function getConfiguredWebAuthnAllowedOrigins(
     ...OFFICIAL_BITWARDEN_BROWSER_EXTENSION_ORIGINS,
     ...OFFICIAL_BITWARDEN_DESKTOP_ORIGINS,
   ]);
+  let invalidCount = 0;
   for (const item of String(env.WEBAUTHN_ALLOWED_ORIGINS || '').split(',')) {
+    if (!item.trim()) continue;
     const origin = normalizeOrigin(item);
     // Only add user-provided origins that pass the security check.
     if (origin && isAllowedWebAuthnOrigin(item)) seen.add(origin);
+    else invalidCount += 1;
+  }
+  // deep1440: surface misconfiguration as a count (never the values),
+  // once per distinct config string so requests do not spam the log.
+  const configKey = String(env.WEBAUTHN_ALLOWED_ORIGINS || '');
+  if (invalidCount > 0 && lastWarnedWebAuthnOrigins !== configKey) {
+    lastWarnedWebAuthnOrigins = configKey;
+    console.warn('WEBAUTHN_ALLOWED_ORIGINS contains invalid entries', { invalidCount });
   }
   return Array.from(seen);
 }

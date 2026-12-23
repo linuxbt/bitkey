@@ -378,8 +378,11 @@ export async function ensureStorageSchema(db: D1Database): Promise<EnsureStorage
   // The family_id unique index must exist before used_refresh_tokens
   // (in rest) can reference it; keep it best-effort like other
   // indexes so duplicate legacy values cannot roll back the batch.
+  // deep1440: a failed family unique index is critical (refresh-token
+  // family reuse detection depends on it), not best-effort.
+  const criticalFailures: string[] = [];
   for (const stmt of indexesAndTriggers.filter((s) => s.includes('idx_refresh_tokens_family'))) {
-    await executeSchemaStatement(db, stmt);
+    if (!await executeSchemaStatement(db, stmt)) criticalFailures.push(stmt);
   }
   for (let i = 0; i < rest.length; i += 100) {
     await db.batch(rest.slice(i, i + 100).map((stmt) => db.prepare(stmt)));
@@ -390,7 +393,6 @@ export async function ensureStorageSchema(db: D1Database): Promise<EnsureStorage
     ...STORAGE_QUOTA_TRIGGERS,
     ...VAULT_DATA_QUOTA_TRIGGERS,
   ];
-  const criticalFailures: string[] = [];
   try {
     await db.batch(indexStatements.map((stmt) => db.prepare(stmt)));
   } catch {

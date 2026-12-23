@@ -165,6 +165,10 @@ export async function hybridEncapsulate(
   ecdhPublicKey: Uint8Array,
   purpose: HybridKemPurpose
 ): Promise<HybridKemResult> {
+  // deep1440: exact field lengths before any KEM work.
+  if (mlkemPublicKey.length !== 1568 || ecdhPublicKey.length !== P384_SPKI_BYTES) {
+    throw new Error('Invalid hybrid public key length');
+  }
   const { cipherText: mlkemCiphertext, sharedSecret: mlkemSecret } = ml_kem1024.encapsulate(mlkemPublicKey);
   let ecdhSecret: Uint8Array | undefined;
   try {
@@ -202,6 +206,14 @@ export async function hybridDecapsulate(
   ecdhPrivateKey: Uint8Array,
   purpose: HybridKemPurpose
 ): Promise<Uint8Array> {
+  if (input.mlkemCiphertext.length !== 1568
+    || input.ecdhCiphertext.length !== P384_SPKI_BYTES
+    || input.mlkemPublicKey.length !== 1568
+    || input.ecdhPublicKey.length !== P384_SPKI_BYTES
+    || mlkemSecretKey.length !== 3168
+    || ecdhPrivateKey.length !== P384_PKCS8_BYTES) {
+    throw new Error('Invalid hybrid encapsulation length');
+  }
   const mlkemSecret = ml_kem1024.decapsulate(input.mlkemCiphertext, mlkemSecretKey);
   let ecdhSecret: Uint8Array | undefined;
   try {
@@ -252,6 +264,8 @@ export async function deriveEcdhPublicKey(ecdhPrivateKey: Uint8Array): Promise<U
   };
   const x = decode(jwk.x);
   const y = decode(jwk.y);
+  // Coordinates are public, but wipe the decoded copies anyway once
+  // they are copied into the SPKI below (deep1440).
   if (x.length !== 48 || y.length !== 48) throw new Error('Invalid P-384 private key coordinates');
   // SPKI prefix for id-ecPublicKey + prime384v1, then BIT STRING header.
   const prefix = new Uint8Array([
@@ -263,6 +277,8 @@ export async function deriveEcdhPublicKey(ecdhPrivateKey: Uint8Array): Promise<U
   spki[prefix.length] = 0x04;
   spki.set(x, prefix.length + 1);
   spki.set(y, prefix.length + 49);
+  x.fill(0);
+  y.fill(0);
   // Round-trip through importKey so a malformed point fails closed here.
   await importEcdhPublicKey(spki);
   return spki;

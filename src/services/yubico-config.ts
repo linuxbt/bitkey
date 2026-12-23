@@ -2,6 +2,7 @@ import {
   requestYubicoApiCredentials,
   type YubicoApiCredentials,
 } from '../utils/yubico-otp';
+import { openAccountSecret, sealAccountSecret } from './account-secret-crypto';
 
 export const YUBICO_CLIENT_ID_CONFIG_KEY = 'globalSettings__yubico__clientId';
 export const YUBICO_SECRET_KEY_CONFIG_KEY = 'globalSettings__yubico__key';
@@ -14,24 +15,47 @@ export interface YubicoCredentialInitializationResult {
   created: boolean;
 }
 
-export async function getYubicoCredentials(db: D1Database): Promise<YubicoApiCredentials | null> {
+export async function getYubicoCredentials(
+  db: D1Database,
+  encryptionKey?: string
+): Promise<YubicoApiCredentials | null> {
   const result = await db
     .prepare('SELECT key, value FROM config WHERE key IN (?, ?)')
     .bind(YUBICO_CLIENT_ID_CONFIG_KEY, YUBICO_SECRET_KEY_CONFIG_KEY)
     .all<{ key: string; value: string }>();
   const values = new Map((result.results || []).map((row) => [row.key, String(row.value || '').trim()]));
   const clientId = values.get(YUBICO_CLIENT_ID_CONFIG_KEY) || '';
-  const secretKey = values.get(YUBICO_SECRET_KEY_CONFIG_KEY) || '';
-  return clientId && secretKey ? { clientId, secretKey } : null;
+  const storedSecret = values.get(YUBICO_SECRET_KEY_CONFIG_KEY) || '';
+  if (!clientId || !storedSecret) return null;
+  // deep1440: the Yubico secret is sealed at rest with
+  // ACCOUNT_ENCRYPTION_KEY (same envelope as account secrets). A
+  // legacy plaintext row is migrated in place on first read; a
+  // migration failure still returns the working plaintext rather
+  // than breaking YubiKey login.
+  if (storedSecret.startsWith('aesgcm:v1:')) {
+    const secretKey = await openAccountSecret(storedSecret, encryptionKey, 'yubico', 'secretKey');
+    return secretKey ? { clientId, secretKey } : null;
+  }
+  try {
+    const sealed = await sealAccountSecret(storedSecret, encryptionKey, 'yubico', 'secretKey');
+    if (sealed) {
+      await db.prepare('UPDATE config SET value = ? WHERE key = ? AND value = ?')
+        .bind(sealed, YUBICO_SECRET_KEY_CONFIG_KEY, storedSecret).run();
+    }
+  } catch { /* keep serving the legacy plaintext */ }
+  return { clientId, secretKey: storedSecret };
 }
 
 export async function replaceYubicoCredentials(
   db: D1Database,
-  credentials: YubicoApiCredentials
+  credentials: YubicoApiCredentials,
+  encryptionKey?: string
 ): Promise<void> {
   const clientId = String(credentials.clientId || '').trim();
-  const secretKey = String(credentials.secretKey || '').trim();
-  if (!clientId || !secretKey) throw new Error('Yubico credentials are incomplete');
+  const plainSecret = String(credentials.secretKey || '').trim();
+  if (!clientId || !plainSecret) throw new Error('Yubico credentials are incomplete');
+  const secretKey = await sealAccountSecret(plainSecret, encryptionKey, 'yubico', 'secretKey');
+  if (!secretKey) throw new Error('Yubico credentials are incomplete');
   await db.batch([
     db.prepare(
       'INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
@@ -66,30 +90,31 @@ async function releaseBootstrapClaim(db: D1Database, claim: string): Promise<voi
 export async function initializeYubicoCredentialsOnce(
   db: D1Database,
   email: string,
-  otp: string
+  otp: string,
+  encryptionKey?: string
 ): Promise<YubicoCredentialInitializationResult | null> {
-  const existing = await getYubicoCredentials(db);
+  const existing = await getYubicoCredentials(db, encryptionKey);
   if (existing) return { credentials: existing, created: false };
 
   const claim = await acquireBootstrapClaim(db);
   if (!claim) {
-    const concurrentlyCreated = await getYubicoCredentials(db);
+    const concurrentlyCreated = await getYubicoCredentials(db, encryptionKey);
     return concurrentlyCreated ? { credentials: concurrentlyCreated, created: false } : null;
   }
 
   try {
-    const rechecked = await getYubicoCredentials(db);
+    const rechecked = await getYubicoCredentials(db, encryptionKey);
     if (rechecked) return { credentials: rechecked, created: false };
 
     const issued = await requestYubicoApiCredentials(email, otp);
     if (!issued?.clientId || !issued.secretKey) return null;
 
-    const configuredDuringRequest = await getYubicoCredentials(db);
+    const configuredDuringRequest = await getYubicoCredentials(db, encryptionKey);
     if (configuredDuringRequest) {
       return { credentials: configuredDuringRequest, created: false };
     }
 
-    await replaceYubicoCredentials(db, issued);
+    await replaceYubicoCredentials(db, issued, encryptionKey);
     return { credentials: issued, created: true };
   } finally {
     await releaseBootstrapClaim(db, claim).catch(() => undefined);

@@ -1,4 +1,5 @@
 import { LIMITS } from './config/limits';
+import { isInviteEnabled } from '../shared/features';
 
 function buildIconServiceTemplate(origin: string): string {
   return `${origin}/icons/{}/icon.png`;
@@ -30,7 +31,9 @@ export function buildConfigResponse(origin: string) {
     },
     communication: null,
     settings: {
-      disableUserRegistration: false,
+      // deep1440: reflect the invite switch; with invites off,
+      // self-registration is disabled for official clients too.
+      disableUserRegistration: !isInviteEnabled(),
       suppressOnboardingInterstitials: false,
     },
     _icon_service_url: buildIconServiceTemplate(origin),

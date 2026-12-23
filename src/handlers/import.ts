@@ -83,66 +83,6 @@ interface CiphersImportRequest {
   }>;
 }
 
-// Imported attachment metadata is stored inside the cipher payload, so
-// it is whitelisted and validated before storage: only the fields sync
-// understands survive, ids are bounded, fileName/key must be EncStrings
-// within the same caps as live attachment metadata, and the entry count
-// is capped. Anything else (arbitrary nested junk, plaintext names,
-// megabyte strings) is dropped instead of riding into sync and backups.
-// The blobs themselves are mounted separately by the Web Vault import.
-function sanitizeImportedAttachmentMetadata(value: unknown): Array<Record<string, unknown>> | null {
-  const entries: Array<[string, unknown]> = [];
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      if (!item || typeof item !== 'object') continue;
-      const row = item as Record<string, unknown>;
-      entries.push([String(row.id ?? row.Id ?? '').trim(), row]);
-    }
-  } else if (value && typeof value === 'object') {
-    for (const [rawId, rawValue] of Object.entries(value as Record<string, unknown>)) {
-      entries.push([String(rawId || '').trim(), rawValue]);
-    }
-  } else {
-    return null;
-  }
-  const out: Array<Record<string, unknown>> = [];
-  const seen = new Set<string>();
-  for (const [id, rawValue] of entries) {
-    if (out.length >= LIMITS.request.cipherMaxAttachments) break;
-    if (!id || id.length > 128 || seen.has(id)) continue;
-    // Legacy map form: { attachmentId: encryptedFileName }.
-    const row: Record<string, unknown> = typeof rawValue === 'string'
-      ? { fileName: rawValue }
-      : rawValue && typeof rawValue === 'object' && !Array.isArray(rawValue)
-        ? rawValue as Record<string, unknown>
-        : {};
-    const fileNameRaw = row.fileName ?? row.FileName;
-    const keyRaw = row.key ?? row.Key;
-    const sizeRaw = row.size ?? row.Size ?? row.fileSize ?? row.FileSize;
-    const fileName = typeof fileNameRaw === 'string' ? fileNameRaw.trim() : '';
-    const key = typeof keyRaw === 'string' ? keyRaw.trim() : '';
-    if (fileName && (!isValidEncString(fileName)
-      || fileName.length > LIMITS.request.attachmentFileNameMaxLength)) continue;
-    if (key && (!isValidEncString(key)
-      || key.length > LIMITS.request.attachmentKeyMaxLength)) continue;
-    const sizeNumber = typeof sizeRaw === 'number' ? sizeRaw
-      : typeof sizeRaw === 'string' && /^\d+$/.test(sizeRaw.trim()) ? Number(sizeRaw.trim())
-      : NaN;
-    const size = Number.isSafeInteger(sizeNumber) && sizeNumber >= 0
-      && sizeNumber <= LIMITS.attachment.maxFileSizeBytes
-      ? String(sizeNumber)
-      : '0';
-    seen.add(id);
-    out.push({
-      id,
-      fileName: fileName || null,
-      key: key || null,
-      size,
-      object: 'attachment',
-    });
-  }
-  return out.length ? out : null;
-}
 
 function bindNull(v: any): any {
   return v === undefined ? null : v;
@@ -508,6 +448,28 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       continue;
     }
 
+    // deep1440: an SSH item without its key material, or a FIDO2
+    // credential missing identity/key fields, would import as a
+    // broken shell that looks present but cannot be used. Skip and
+    // report it instead of storing the shell.
+    if (Number(importedType) === 5) {
+      const ssh = pickAliasedFields(sshKey, ['privateKey', 'publicKey', 'keyFingerprint', 'fingerprint']);
+      if (!ssh || !(ssh as any).privateKey || !(ssh as any).publicKey) {
+        skippedCiphers.push({ index: i, sourceId, reason: 'SSH key item is missing privateKey/publicKey.' });
+        continue;
+      }
+    }
+    if (Array.isArray(login?.fido2Credentials)) {
+      const incomplete = login.fido2Credentials.filter(isPlainRecord).some((cred: any) => {
+        const picked = pickAliasedFields(cred, IMPORT_FIDO2_KEYS) as any;
+        return !picked?.credentialId || !picked?.keyValue || !picked?.rpId;
+      });
+      if (incomplete) {
+        skippedCiphers.push({ index: i, sourceId, reason: 'FIDO2 credential is missing credentialId/keyValue/rpId.' });
+        continue;
+      }
+    }
+
     // Rebuilt from whitelists (see pickAliasedFields): no request
     // passthrough, so unknown top-level/nested plaintext cannot be
     // stored. Malformed nested entries (null URI, string field, ...)
@@ -583,14 +545,15 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       deletedDate: deletedAt,
       archivedDate: archivedAt,
     } as Cipher;
-    // Whitelist imported attachment metadata (both spellings collapse to
-    // the sanitized attachments list; attachments2 is not stored raw).
-    (cipher as any).attachments = sanitizeImportedAttachmentMetadata(
-      readAliasedImportProp(c, ['attachments', 'Attachments'])
-    ) ?? sanitizeImportedAttachmentMetadata(
-      readAliasedImportProp(c, ['attachments2', 'Attachments2'])
-    );
+    // deep1440: imported attachment metadata is stripped entirely
+    // (both spellings). The blobs are not in the import payload;
+    // storing the metadata created phantom attachments pointing at
+    // blobs that do not exist. Real attachments arrive as rows via
+    // the Web Vault attachment upload after import.
+    delete (cipher as any).attachments;
     delete (cipher as any).attachments2;
+    delete (cipher as any).Attachments;
+    delete (cipher as any).Attachments2;
     // Same alias folding/stripping and proof-field removal as the live
     // create/update paths, so PascalCase plaintext cannot ride the
     // import passthrough past validation.
@@ -665,16 +628,18 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       return errorResponse(VAULT_DATA_QUOTA_ERROR, 413);
     }
     // Reserve the whole request before any folder or cipher batch can commit.
-    const denied = await enforceInstanceDailyLimit(env.DB, 'imports');
+    const importReservation: { bucketKey?: string } = {};
+    const denied = await enforceInstanceDailyLimit(env.DB, 'imports', 1, importReservation);
     if (denied) return denied;
     const overLimit = await enforceInstanceDailyLimit(env.DB, 'importItems', missingItems);
     if (overLimit) {
       // deep1200: nothing was imported; refund the imports unit.
-      await refundInstanceDailyLimit(env.DB, 'imports');
+      await refundInstanceDailyLimit(env.DB, 'imports', 1, importReservation.bucketKey);
       return overLimit;
     }
   }
 
+  try {
   if (missingFolders.length > 0) {
     const folderStatements = missingFolders.map(folder =>
       env.DB
@@ -716,9 +681,23 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     await runBatchInChunks(env.DB, cipherStatements, batchChunkSize);
   }
 
-  // Update revision date
-  const revisionDate = await storage.updateRevisionDate(userId);
-  notifyUserVaultSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
+  } catch (error) {
+    // deep1440: a chunk failure after earlier chunks committed must
+    // still bump the revision so clients sync the partial import
+    // instead of trusting a stale snapshot.
+    if (missingItems > 0) {
+      const partialRevision = await storage.updateRevisionDate(userId).catch(() => null);
+      if (partialRevision) notifyUserVaultSync(env, userId, partialRevision, readActingDeviceIdentifier(request));
+    }
+    throw error;
+  }
+
+  // deep1440: an empty / fully replayed import changes nothing and
+  // must not bump the revision (every client would resync for free).
+  if (missingItems > 0) {
+    const revisionDate = await storage.updateRevisionDate(userId);
+    notifyUserVaultSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
+  }
 
   const replayHeaders = {
     'X-Import-Replayed-Items': String(replayedItems),

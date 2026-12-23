@@ -29,7 +29,7 @@
  * (backup-public.json) cannot register and must not be pasted anywhere.
  */
 import { createHash } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { unzipSync, zipSync } from 'fflate';
 import {
@@ -146,16 +146,38 @@ export async function keygen(options: KeygenOptions): Promise<KeygenOutput> {
       ecdhPublicKey: pair.ecdhPublicKey,
     });
     mkdirSync(options.outDir, { recursive: true, mode: 0o700 });
-    // 'wx' makes the no-overwrite check atomic with the write itself; mode
-    // only applies at creation, so chmod afterwards also tightens a
-    // pre-existing file replaced under --force-overwrite. (POSIX modes are
-    // largely ignored on Windows; keep the directory itself private there.)
-    const flag = options.forceOverwrite ? 'w' : 'wx';
-    const privatePath = join(options.outDir, 'backup-private.bitkey');
-    writeFileSync(privatePath, serializeRecoveryFile(recoveryFile), { mode: 0o600, flag });
-    chmodSync(privatePath, 0o600);
-    writeFileSync(join(options.outDir, 'backup-public.json'), exported.json, { flag });
-    writeFileSync(join(options.outDir, 'fingerprint.txt'), keyId + '\n', { flag });
+    // deep1440: write each file to a temp name in the same directory
+    // and rename over the target, so a crash mid-write never leaves a
+    // truncated recovery file. Under --force-overwrite a symlinked
+    // target is refused outright: following it would write the new
+    // private key wherever the link points. (POSIX modes are largely
+    // ignored on Windows; keep the directory itself private there.)
+    const writeAtomic = (name: string, contents: string, mode?: number): void => {
+      const target = join(options.outDir, name);
+      if (options.forceOverwrite) {
+        try {
+          if (lstatSync(target).isSymbolicLink()) {
+            throw new Error(`Refusing to overwrite symlinked file: ${target}`);
+          }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+      } else if (existsSync(target)) {
+        throw new Error(`Refusing to overwrite existing file: ${target}`);
+      }
+      const temp = join(options.outDir, `.${name}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`);
+      try {
+        writeFileSync(temp, contents, { mode: mode ?? 0o644, flag: 'wx' });
+        if (mode) chmodSync(temp, mode);
+        renameSync(temp, target);
+      } catch (error) {
+        try { unlinkSync(temp); } catch { /* already gone */ }
+        throw error;
+      }
+    };
+    writeAtomic('backup-private.bitkey', serializeRecoveryFile(recoveryFile), 0o600);
+    writeAtomic('backup-public.json', exported.json);
+    writeAtomic('fingerprint.txt', keyId + '\n');
     return { publicKeyJson: exported.json, fingerprint: keyId, recoveryFile: serializeRecoveryFile(recoveryFile) };
   } finally {
     pair.mlkemSecretKey.fill(0);
@@ -305,11 +327,45 @@ interface ArchiveManifestShape {
 }
 
 function parseArchiveManifest(manifestBytes: Uint8Array): ArchiveManifestShape {
+  let manifest: ArchiveManifestShape;
   try {
-    return JSON.parse(new TextDecoder().decode(manifestBytes)) as ArchiveManifestShape;
+    manifest = JSON.parse(new TextDecoder().decode(manifestBytes)) as ArchiveManifestShape;
   } catch {
     throw new Error('Backup archive manifest is malformed');
   }
+  // deep1440: duplicate top-level keys refused; exportedAt capped.
+  const text = new TextDecoder().decode(manifestBytes);
+  const seen = new Set<string>();
+  let depth = 0; let inString = false; let escaped = false; let stringStart = -1;
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') {
+        inString = false;
+        if (depth === 1 && stringStart >= 0) {
+          let j = i + 1;
+          while (j < text.length && /\s/.test(text[j])) j += 1;
+          if (text[j] === ':') {
+            const key = text.slice(stringStart + 1, i);
+            if (seen.has(key)) throw new Error('Backup archive manifest has duplicate keys');
+            seen.add(key);
+          }
+        }
+        stringStart = -1;
+      }
+      continue;
+    }
+    if (char === '"') { inString = true; stringStart = i; }
+    else if (char === '{' || char === '[') depth += 1;
+    else if (char === '}' || char === ']') depth -= 1;
+  }
+  const exportedAt = (manifest as { exportedAt?: unknown }).exportedAt;
+  if (exportedAt !== undefined && (typeof exportedAt !== 'string' || exportedAt.length > 64)) {
+    throw new Error('Backup archive manifest exportedAt is invalid');
+  }
+  return manifest;
 }
 
 /**
@@ -518,8 +574,13 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
     'db.json': dbBytes,
     'signature.json': files['signature.json'],
   };
+  // deep1440: a plaintext db.json in the source archive must never
+  // overwrite the decrypted database in the restore archive.
+  if (files['db.json']) {
+    throw new Error('Backup archive contains an unexpected plaintext db.json; refusing to restore');
+  }
   for (const [name, bytes] of Object.entries(files)) {
-    if (name === 'db.enc' || name === 'manifest.json' || name === 'signature.json') continue;
+    if (name === 'db.enc' || name === 'db.json' || name === 'manifest.json' || name === 'signature.json') continue;
     restoredFiles[name] = bytes;
   }
 
@@ -723,7 +784,12 @@ async function readHidden(prompt: string): Promise<string> {
     stdin.resume();
     stdin.setEncoding('utf8');
     const onData = (data: string) => {
-      for (const char of data) {
+      // deep1440: swallow escape sequences (arrow/function keys) and
+      // other control characters instead of folding them into the
+      // passphrase.
+      const cleaned = data.replace(/\u001b(\[[0-9;]*[A-Za-z~]|O[A-Za-z]|.)/g, '');
+      for (const char of cleaned) {
+        if (char < ' ' && char !== '\r' && char !== '\n' && char !== '\u0003' && char !== '\b') continue;
         if (char === '\r' || char === '\n') {
           stdin.setRawMode(false);
           stdin.pause();
@@ -780,16 +846,37 @@ async function main(): Promise<void> {
       if (resolve(outFile) === resolve(recoveryPath)) {
         throw new Error('--out-file must not be the recovery file itself');
       }
-      if (existsSync(outFile)) {
-        try {
-          parseRecoveryFile(new TextDecoder().decode(readBoundedFile(outFile, MAX_LOCAL_RECOVERY_FILE_BYTES)));
-          throw new Error('--out-file already contains a recovery private file; refusing to overwrite it');
-        } catch (error) {
-          if (error instanceof Error && error.message.includes('refusing to overwrite')) throw error;
-          // Not a recovery file: ordinary overwrite stays allowed.
-        }
+      // alerts6 (#135): check and write through one file descriptor so
+      // the file cannot be swapped between the recovery-file check and
+      // the overwrite (js/file-system-race). A missing file is created
+      // exclusively; an existing file is read, checked, truncated and
+      // written via the same fd.
+      let outFd: number;
+      try {
+        outFd = openSync(outFile, 'r+');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        outFd = openSync(outFile, 'wx');
       }
-      writeFileSync(outFile, result.publicKeyJson);
+      try {
+        const stat = fstatSync(outFd);
+        if (!stat.isFile()) throw new Error(`Not a regular file: ${outFile}`);
+        if (stat.size > 0 && stat.size <= MAX_LOCAL_RECOVERY_FILE_BYTES) {
+          const existing = Buffer.alloc(stat.size);
+          readSync(outFd, existing, 0, existing.length, 0);
+          try {
+            parseRecoveryFile(new TextDecoder().decode(existing));
+            throw new Error('--out-file already contains a recovery private file; refusing to overwrite it');
+          } catch (error) {
+            if (error instanceof Error && error.message.includes('refusing to overwrite')) throw error;
+            // Not a recovery file: ordinary overwrite stays allowed.
+          }
+        }
+        ftruncateSync(outFd, 0);
+        writeFileSync(outFd, result.publicKeyJson);
+      } finally {
+        closeSync(outFd);
+      }
     }
     console.log(`Key fingerprint: ${result.keyId}`);
     if (!outFile) console.log(result.publicKeyJson);

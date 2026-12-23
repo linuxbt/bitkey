@@ -185,11 +185,14 @@ export function cipherCasSaveStatement(
   return safeBind(
     db.prepare(
       'UPDATE ciphers SET type=?, folder_id=?, name=?, notes=?, favorite=?, data=?, reprompt=?, key=?, updated_at=?, archived_at=?, deleted_at=? ' +
-      'WHERE id=? AND user_id=? AND updated_at=?'
+      // deep1440: folder must still exist (owned) at write time, not
+      // only at the handler's earlier ownership check.
+      'WHERE id=? AND user_id=? AND updated_at=? AND (? IS NULL OR EXISTS (SELECT 1 FROM folders WHERE id = ? AND user_id = ?))'
     ),
     Number(cipher.type) || 1, folderId, cipher.name, cipher.notes, cipher.favorite ? 1 : 0,
     data, cipher.reprompt ?? 0, cipher.key, cipher.updatedAt,
-    cipher.archivedAt ?? null, cipher.deletedAt, cipher.id, cipher.userId, expectedUpdatedAt
+    cipher.archivedAt ?? null, cipher.deletedAt, cipher.id, cipher.userId, expectedUpdatedAt,
+    folderId, folderId, cipher.userId
   );
 }
 
@@ -201,7 +204,8 @@ export function cipherSaveStatement(db: D1Database, safeBind: SafeBind, cipher: 
   assertCipherTotalSize(cipher, data);
   const stmt = db.prepare(
     'INSERT INTO ciphers(id, user_id, type, folder_id, name, notes, favorite, data, reprompt, key, created_at, updated_at, archived_at, deleted_at) ' +
-    'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
+    'SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? ' +
+    'WHERE (? IS NULL OR EXISTS (SELECT 1 FROM folders WHERE id = ? AND user_id = ?)) ' +
     'ON CONFLICT(id) DO UPDATE SET ' +
     'type=excluded.type, folder_id=excluded.folder_id, name=excluded.name, notes=excluded.notes, favorite=excluded.favorite, data=excluded.data, reprompt=excluded.reprompt, key=excluded.key, updated_at=excluded.updated_at, archived_at=excluded.archived_at, deleted_at=excluded.deleted_at ' +
     'WHERE user_id=excluded.user_id AND updated_at<=excluded.updated_at'
@@ -221,7 +225,10 @@ export function cipherSaveStatement(db: D1Database, safeBind: SafeBind, cipher: 
     cipher.createdAt,
     cipher.updatedAt,
     cipher.archivedAt ?? null,
-    cipher.deletedAt
+    cipher.deletedAt,
+    folderId,
+    folderId,
+    cipher.userId
   );
 }
 
@@ -238,11 +245,12 @@ export async function updateCipherIfUnchanged(
   const result = await safeBind(
     db.prepare(
       'UPDATE ciphers SET type=?, folder_id=?, name=?, notes=?, favorite=?, data=?, reprompt=?, key=?, updated_at=?, archived_at=?, deleted_at=? ' +
-      'WHERE id=? AND user_id=? AND updated_at=?'
+      'WHERE id=? AND user_id=? AND updated_at=? AND (? IS NULL OR EXISTS (SELECT 1 FROM folders WHERE id = ? AND user_id = ?))'
     ),
     Number(cipher.type) || 1, folderId, cipher.name, cipher.notes, cipher.favorite ? 1 : 0,
     buildCipherData(cipher, folderId), cipher.reprompt ?? 0, cipher.key, cipher.updatedAt,
-    cipher.archivedAt ?? null, cipher.deletedAt, cipher.id, cipher.userId, expectedUpdatedAt
+    cipher.archivedAt ?? null, cipher.deletedAt, cipher.id, cipher.userId, expectedUpdatedAt,
+    folderId, folderId, cipher.userId
   ).run();
   return result.meta.changes === 1;
 }

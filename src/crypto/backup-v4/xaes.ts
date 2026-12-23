@@ -314,8 +314,14 @@ export function parseXaesKey(encoded: Uint8Array, padded = true): { enc: Uint8Ar
   const enc = key.get(-1);
   const kid = key.get(2);
   const ops = key.get(4);
-  if (key.get(1) !== 4 || key.get(3) !== COSE_XAES_256_GCM || !Array.isArray(ops) || !ops.includes(3) || !ops.includes(4) ||
-      !(enc instanceof Uint8Array) || enc.length !== 32 || !(kid instanceof Uint8Array) || kid.length !== 16) {
+  // deep1440: strict shape — exact encoded length (68 unpadded /
+  // 69 padded), exactly the five known entries, exact ops list.
+  if (encoded.length !== (padded ? 69 : 68) || key.size !== 5
+      || key.get(1) !== 4 || key.get(3) !== COSE_XAES_256_GCM
+      || !Array.isArray(ops) || ops.length !== 4
+      || ops[0] !== 3 || ops[1] !== 4 || ops[2] !== 5 || ops[3] !== 6
+      || !(enc instanceof Uint8Array) || enc.length !== 32
+      || !(kid instanceof Uint8Array) || kid.length !== 16) {
     throw new Error('Invalid COSE symmetric key');
   }
   return { enc, kid };

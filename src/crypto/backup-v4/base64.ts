@@ -22,5 +22,11 @@ export function base64UrlToBytes(value: string): Uint8Array {
   for (let index = 0; index < binary.length; index += 1) {
     bytes[index] = binary.charCodeAt(index);
   }
+  // deep1440: canonical form only — reject non-zero trailing bits
+  // and impossible lengths instead of accepting aliases of the
+  // same bytes.
+  if (value.length % 4 === 1 || bytesToBase64Url(bytes) !== value) {
+    throw new Error('Invalid base64url input');
+  }
   return bytes;
 }

@@ -1,3 +1,4 @@
+import { parseEnvBoolean } from './utils/env-bool';
 import { LIMITS } from './config/limits';
 import { normalizeBackupEndpointUrl } from './services/backup-config';
 import {
@@ -56,7 +57,8 @@ export interface WebBootstrapResponse {
 }
 
 function isWebsiteIconProxyEnabled(env: Env): boolean {
-  return env.DISABLE_ICON_DOWNLOAD === '0';
+  // Fail closed: only a recognized false value enables downloads.
+  return parseEnvBoolean(env.DISABLE_ICON_DOWNLOAD) === false;
 }
 
 function isSameOriginWriteRequest(request: Request): boolean {

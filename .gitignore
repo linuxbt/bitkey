@@ -233,3 +233,11 @@ wallet.dat
 
 # deep1320: ensure-kv atomic-write temp files (contain pinned IDs)
 *.toml.tmp-*
+
+# deep1440: age-encrypted files, PKCS#8 keys, direnv, credential
+# directories and recovery-key text dumps (root-anchored file shapes)
+*.age
+*.p8
+.envrc
+credentials/
+*recovery-key*.txt

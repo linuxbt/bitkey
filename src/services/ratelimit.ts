@@ -923,8 +923,21 @@ export class RateLimitService {
     accountIdentifier: string,
     accountWindowAnchor?: number
   ): D1PreparedStatement[] {
+    const accountKey = accountBudgetRowKey(accountIdentifier);
     return [
       this.releaseLoginAttemptSlotStatement(loginRowKey(loginIdentifier)),
+      // deep1440: deleting the account budget row must decrement the
+      // login row counter in the same batch (runs before the DELETE,
+      // guarded by the same row/window predicate).
+      accountWindowAnchor == null
+        ? this.db.prepare(
+            "UPDATE rate_limit_counters SET row_count = MAX(0, row_count - 1) WHERE name = 'login' " +
+            'AND EXISTS (SELECT 1 FROM login_attempts_ip WHERE ip = ?)')
+          .bind(accountKey)
+        : this.db.prepare(
+            "UPDATE rate_limit_counters SET row_count = MAX(0, row_count - 1) WHERE name = 'login' " +
+            'AND EXISTS (SELECT 1 FROM login_attempts_ip WHERE ip = ? AND COALESCE(locked_until, updated_at) = ?)')
+          .bind(accountKey, accountWindowAnchor),
       // Only clear the window this login reserved in; failures
       // recorded in a newer window are not this login's to erase.
       accountWindowAnchor == null
@@ -1009,10 +1022,14 @@ export class RateLimitService {
     options: { authenticated?: boolean } = {}
   ): Promise<void> {
     await this.ensureLoginIpTable();
-    await this.db
+    const result = await this.db
       .prepare('DELETE FROM login_attempts_ip WHERE ip = ?')
       .bind(accountBudgetRowKey(accountKey, options.authenticated))
       .run();
+    // deep1440: keep the login row counter in sync with the delete.
+    if (Number(result.meta.changes || 0) > 0) {
+      await this.adjustCounter('login', -Number(result.meta.changes || 0));
+    }
   }
 
   // Release one reserved slot without touching concurrent attempts or
@@ -1179,10 +1196,15 @@ export class RateLimitService {
 export async function enforceInstanceDailyLimit(
   db: D1Database,
   category: keyof typeof LIMITS.instanceDaily,
-  units = 1
+  units = 1,
+  // deep1440: filled with the reservation's bucketKey so a refund
+  // after the UTC day rolls lands in the day that was charged, not
+  // the new day.
+  reservation?: { bucketKey?: string }
 ): Promise<Response | null> {
   const max = LIMITS.instanceDaily[category];
   const result = await new RateLimitService(db).consumeStrictBudgetWithWindow(`instance:${category}`, max, 86400, units);
+  if (reservation && result.allowed) reservation.bucketKey = result.bucketKey;
   if (!result.allowed) {
     const response = errorResponse(`Daily instance quota exceeded (${category})`, 429);
     response.headers.set('Retry-After', String(result.retryAfterSeconds));
@@ -1203,10 +1225,11 @@ export async function enforceInstanceDailyLimit(
 export async function refundInstanceDailyLimit(
   db: D1Database,
   category: keyof typeof LIMITS.instanceDaily,
-  units = 1
+  units = 1,
+  bucketKey?: string
 ): Promise<void> {
   await new RateLimitService(db)
-    .refundBudgetWithWindow(`instance:${category}`, 86400, units)
+    .refundBudgetWithWindow(`instance:${category}`, 86400, units, bucketKey)
     .catch(() => undefined);
 }
 

@@ -121,6 +121,29 @@ function canonicalQuery(params: URLSearchParams): string {
 // scheme) entry is dropped, never fetched — a plaintext endpoint
 // would leak a live OTP and its HMAC to any on-path observer.
 // Credential-bearing and fragment-bearing URLs are likewise refused.
+
+export function isNonPublicHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return true;
+  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    if ([a, b, Number(v4[3]), Number(v4[4])].some((n) => n > 255)) return true;
+    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254)
+      || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+      || (a === 100 && b >= 64 && b <= 127) || (a === 192 && b === 0)
+      || (a === 198 && (b === 18 || b === 19)) || a >= 224;
+  }
+  if (host.includes(':')) {
+    if (host === '::' || host === '::1') return true;
+    if (/^fe[89ab]/.test(host) || /^f[cd]/.test(host) || host.startsWith('ff')) return true;
+    const mapped = host.match(/::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mapped) return isNonPublicHost(mapped[1]);
+    return false;
+  }
+  return false;
+}
+
 export function parseYubicoValidationUrl(value: string): URL | null {
   let url: URL;
   try {
@@ -130,6 +153,12 @@ export function parseYubicoValidationUrl(value: string): URL | null {
   }
   if (url.protocol !== 'https:' || !url.hostname) return null;
   if (url.username || url.password || url.hash) return null;
+  // deep1440: a configured validation URL must not point at loopback,
+  // private, link-local or otherwise non-public addresses (SSRF via
+  // operator config / config injection). Hostnames that merely
+  // resolve privately cannot be checked here; IP literals and local
+  // names can, and are refused.
+  if (isNonPublicHost(url.hostname)) return null;
   return url;
 }
 

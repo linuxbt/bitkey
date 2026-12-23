@@ -172,10 +172,10 @@ test('quota failure refunds', async (ctx) => {
 
   // Failure paths refund; handler outcomes are not blanket-refunded.
   assert.ok(read('src/router.ts').includes('refundVaultWriteQuota'));
-  assert.ok(read('src/handlers/accounts.ts').includes("refundInstanceDailyLimit(env.DB, 'registrations')"));
-  assert.ok(read('src/handlers/attachments.ts').includes("refundInstanceDailyLimit(env.DB, 'fileUploads')"));
-  assert.ok(read('src/handlers/sends-private.ts').includes("refundInstanceDailyLimit(env.DB, 'fileUploads')"));
-  assert.ok(read('src/handlers/import.ts').includes("refundInstanceDailyLimit(env.DB, 'imports')"));
+  assert.ok(read('src/handlers/accounts.ts').includes("refundInstanceDailyLimit(env.DB, 'registrations', 1, registrationReservation.bucketKey)"));
+  assert.ok(read('src/handlers/attachments.ts').includes("refundInstanceDailyLimit(env.DB, 'fileUploads', 1, uploadReservation.bucketKey)"));
+  assert.ok(read('src/handlers/sends-private.ts').includes("refundInstanceDailyLimit(env.DB, 'fileUploads', 1, uploadReservation.bucketKey)"));
+  assert.ok(read('src/handlers/import.ts').includes("refundInstanceDailyLimit(env.DB, 'imports', 1, importReservation.bucketKey)"));
 });
 
 test('concurrent ALTER TABLE migration does not brick init', async (ctx) => {

@@ -120,7 +120,8 @@ async function stepUpBudgetKey(userId: string): Promise<string> {
 // proof no longer covers the current factor set. Only the hash is stored.
 export async function twoFactorStateFingerprint(
   storage: StorageService,
-  user: User
+  user: User,
+  secret?: string
 ): Promise<string> {
   const twoFactorPasskeys = await storage.getAccountPasskeyCredentialsByUserId(user.id, 'twoFactor');
   const state = JSON.stringify([
@@ -134,7 +135,14 @@ export async function twoFactorStateFingerprint(
     user.yubikeyNfc ? 1 : 0,
     twoFactorPasskeys.map((credential) => credential.credentialId).sort(),
   ]);
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(state));
+  // deep1440: keyed HMAC, not a bare hash of factor secrets: the
+  // fingerprint is stored in the challenge row and must not be an
+  // offline oracle for the TOTP/recovery values it binds.
+  const key = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(String(secret || '')),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const digest = await crypto.subtle.sign(
+    'HMAC', key, new TextEncoder().encode(`bitkey:two-factor-state:v1:${state}`));
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
@@ -155,7 +163,7 @@ export async function verifyPasskeyRegistrationStepUpRecheck(
 ): Promise<boolean> {
   try {
     if (issuanceFactorState) {
-      const current = await twoFactorStateFingerprint(storage, user);
+      const current = await twoFactorStateFingerprint(storage, user, env.JWT_SECRET);
       if (current === issuanceFactorState) return true;
     }
     return await verifyExistingTwoFactorStepUp(env, storage, user, body, result);

@@ -209,6 +209,23 @@ export function auditRequestMetadata(request: Request): Record<string, unknown> 
   };
 }
 
+// deep1440: metadata values are attacker-influencable (paths, remote
+// paths, error strings): strip URL userinfo/query/fragment and
+// redact ID-looking path segments before anything is stored.
+export function redactAuditMetadataValue(value: string): string {
+  let out = value.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/@\s]+@/g, '$1[redacted]@');
+  out = out.replace(/([?#])[^\s]*/g, '');
+  out = out.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '[redacted]');
+  out = out.replace(/\b[0-9a-f]{32,}\b/gi, '[redacted]');
+  out = out.split('/').map((segment) => {
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(segment)) return '[redacted]';
+    if (/^[0-9a-f]{32,}$/i.test(segment)) return '[redacted]';
+    if (/^[A-Za-z0-9_-]{40,}$/.test(segment) && /[0-9]/.test(segment) && /[A-Za-z]/.test(segment)) return '[redacted]';
+    return segment;
+  }).join('/');
+  return out;
+}
+
 function sanitizeMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
   const clean: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(metadata)) {
@@ -220,8 +237,8 @@ function sanitizeMetadata(metadata: Record<string, unknown>): Record<string, unk
       continue;
     }
     if (typeof value === 'object') continue;
-    clean[key] = typeof value === 'string' && value.length > MAX_METADATA_VALUE_LENGTH
-      ? value.slice(0, MAX_METADATA_VALUE_LENGTH)
+    clean[key] = typeof value === 'string'
+      ? redactAuditMetadataValue(value).slice(0, MAX_METADATA_VALUE_LENGTH)
       : value;
   }
   return clean;

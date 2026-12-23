@@ -48,7 +48,7 @@ export async function createWebSocketConnectionToken(
   const signature = await crypto.subtle.sign(
     'HMAC',
     await getSigningKey(secret),
-    new TextEncoder().encode(payload)
+    new TextEncoder().encode(`bitkey:websocket-connection-token:v1:${payload}`)
   );
   return `${payload}.${base64UrlEncode(new Uint8Array(signature))}`;
 }
@@ -66,7 +66,7 @@ export async function verifyWebSocketConnectionToken(
       'HMAC',
       await getSigningKey(secret),
       base64UrlDecode(encodedSignature),
-      new TextEncoder().encode(payload)
+      new TextEncoder().encode(`bitkey:websocket-connection-token:v1:${payload}`)
     );
     if (!valid) return null;
 

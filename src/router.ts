@@ -359,11 +359,12 @@ async function handleRequestInner(
     // denied, body too large, restore quiesce, no such route) —
     // same principle as the delete-budget refund. Handler outcomes
     // are not refunded: a partial write may have landed.
+    const vaultWriteReservation: { bucketKey?: string } = {};
     let vaultWriteQuotaConsumed = false;
     const refundVaultWriteQuota = async (): Promise<void> => {
       if (!vaultWriteQuotaConsumed) return;
       vaultWriteQuotaConsumed = false;
-      await refundInstanceDailyLimit(env.DB, 'vaultWrites');
+      await refundInstanceDailyLimit(env.DB, 'vaultWrites', 1, vaultWriteReservation.bucketKey);
     };
     {
       const rateLimit = new RateLimitService(env.DB);
@@ -376,7 +377,7 @@ async function handleRequestInner(
           importing ? LIMITS.rateLimit.importRequestsPerMinute : LIMITS.rateLimit.apiRequestsPerMinute
         ),
         isVaultWrite(path, method)
-          ? enforceInstanceDailyLimit(env.DB, 'vaultWrites')
+          ? enforceInstanceDailyLimit(env.DB, 'vaultWrites', 1, vaultWriteReservation)
           : Promise.resolve(null),
       ]);
       vaultWriteQuotaConsumed = isVaultWrite(path, method) && !dailyLimitDenied;

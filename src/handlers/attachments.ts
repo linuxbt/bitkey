@@ -22,6 +22,7 @@ import {
   deleteBlobObject,
   getAttachmentObjectKey,
   getBlobObject,
+  getBlobStorageKind,
   getBlobStorageMaxBytes,
   listBlobKeys,
   putBlobObject,
@@ -130,7 +131,8 @@ async function processAttachmentUpload(
     return errorResponse('Attachment file has already been uploaded', 409);
   }
 
-  const denied = await enforceInstanceDailyLimit(env.DB, 'fileUploads').catch(async error => {
+  const uploadReservation: { bucketKey?: string } = {};
+  const denied = await enforceInstanceDailyLimit(env.DB, 'fileUploads', 1, uploadReservation).catch(async error => {
     await storage.retryAttachmentUpload(attachment, cipher.userId);
     throw error;
   });
@@ -154,7 +156,7 @@ async function processAttachmentUpload(
     // deep1200: retryable write failure — refund the daily upload
     // unit (a BlobCleanupError above may have left a partial blob,
     // so that unit stays spent).
-    await refundInstanceDailyLimit(env.DB, 'fileUploads');
+    await refundInstanceDailyLimit(env.DB, 'fileUploads', 1, uploadReservation.bucketKey);
     await storage.retryAttachmentUpload(attachment, cipher.userId);
     const message = error instanceof Error ? error.message : String(error);
     if (message.includes('KV object too large')) {
@@ -194,7 +196,7 @@ async function processAttachmentUpload(
           error: error instanceof Error ? error.message : String(error),
         });
       });
-      await refundInstanceDailyLimit(env.DB, 'fileUploads');
+      await refundInstanceDailyLimit(env.DB, 'fileUploads', 1, uploadReservation.bucketKey);
       return errorResponse('Attachment not found', 404);
     }
   }
@@ -257,6 +259,15 @@ export async function handleCreateAttachment(
   if (!Number.isSafeInteger(fileSize) || fileSize < 0 || fileSize > maxFileSize) {
     return errorResponse('Invalid attachment file size or file exceeds storage limit', 400);
   }
+  // deep1440: trashed ciphers take no new attachments, and with no
+  // blob backend configured the upload could never land — fail
+  // before creating a stranded metadata row.
+  if (cipher.deletedAt) {
+    return errorResponse('Cannot add attachments to a deleted cipher. Restore it first.', 400);
+  }
+  if (!getBlobStorageKind(env)) {
+    return errorResponse('Attachment storage is not configured', 500);
+  }
   // Fail before creating the row: without a usable JWT secret no
   // upload token can be minted, and a stranded metadata row would
   // count against the attachment limit with no way to upload.
@@ -318,6 +329,9 @@ export async function handleUploadAttachment(
     return errorResponse('Cipher not found', 404);
   }
 
+  if (cipher.deletedAt) {
+    return errorResponse('Cannot upload attachments to a deleted cipher. Restore it first.', 400);
+  }
   // Verify attachment exists
   const attachment = await storage.getAttachmentForUser(attachmentId, userId);
   if (!attachment || attachment.cipherId !== cipherId) {
@@ -357,6 +371,9 @@ export async function handlePublicUploadAttachment(
     return errorResponse('Cipher not found', 404);
   }
 
+  if (cipher.deletedAt) {
+    return errorResponse('Cannot upload attachments to a deleted cipher. Restore it first.', 400);
+  }
   const attachment = await storage.getAttachmentForUser(attachmentId, claims.userId);
   if (!attachment || attachment.cipherId !== cipherId) {
     return errorResponse('Attachment not found', 404);
@@ -437,6 +454,9 @@ export async function handleUpdateAttachmentMetadata(
     return errorResponse('Cipher not found', 404);
   }
 
+  if (cipher.deletedAt) {
+    return errorResponse('Cannot edit attachments of a deleted cipher. Restore it first.', 400);
+  }
   const attachment = await storage.getAttachmentForUser(attachmentId, userId);
   if (!attachment || attachment.cipherId !== cipherId) {
     return errorResponse('Attachment not found', 404);
@@ -462,14 +482,19 @@ export async function handleUpdateAttachmentMetadata(
   if (Object.prototype.hasOwnProperty.call(body, 'fileName')) {
     const fileName = String(body.fileName || '').trim();
     if (!fileName) return errorResponse('fileName is required', 400);
-    if (!isValidEncString(fileName) || fileName.length > LIMITS.request.attachmentFileNameMaxLength) {
+    // deep1440: 2048 cap, echoing the stored value stays allowed.
+    if (!isValidEncString(fileName)
+      || (fileName !== String(expected.fileName || '').trim()
+        && fileName.length > LIMITS.request.attachmentFileNameMaxLength)) {
       return errorResponse(`fileName must be an encrypted string up to ${LIMITS.request.attachmentFileNameMaxLength} characters`, 400);
     }
     attachment.fileName = fileName;
   }
   if (Object.prototype.hasOwnProperty.call(body, 'key')) {
     const key = body.key == null ? null : String(body.key || '').trim();
-    if (key && (!isValidEncString(key) || key.length > LIMITS.request.attachmentKeyMaxLength)) {
+    if (key && (!isValidEncString(key)
+      || (key !== String(expected.key || '').trim()
+        && key.length > LIMITS.request.attachmentKeyMaxLength))) {
       return errorResponse(`key must be an encrypted string up to ${LIMITS.request.attachmentKeyMaxLength} characters`, 400);
     }
     attachment.key = key || null;
@@ -696,11 +721,22 @@ export async function handleBulkDeleteAttachments(
     return errorResponse('Attachment not found', 404);
   }
   const stepUpResult: TwoFactorStepUpResult = {};
-  const denied = await verifySensitiveOperationProof(
-    env, storage, userId, body, ATTACHMENT_DELETE_WORDING, stepUpResult
-  );
-  if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
-  await deleteAttachmentRowsThenBlobs(env, storage, cipherId, ids);
+  // deep1440: rolling back still-pending uploads needs no proof
+  // (same as single delete); only completed attachments in the batch
+  // take proof. Pending rows removed here stay removed even if the
+  // proof for the rest is refused — nothing was stored for them.
+  const remaining: string[] = [];
+  for (const id of ids) {
+    if (!await storage.deletePendingAttachmentForUser(id, userId)) remaining.push(id);
+    else await deleteBlobObject(env, getAttachmentObjectKey(cipherId, id)).catch(() => {});
+  }
+  if (remaining.length) {
+    const denied = await verifySensitiveOperationProof(
+      env, storage, userId, body, ATTACHMENT_DELETE_WORDING, stepUpResult
+    );
+    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+    await deleteAttachmentRowsThenBlobs(env, storage, cipherId, remaining);
+  }
   return finishAttachmentDelete(
     request, env, storage, cipher, cipherId, targets as Attachment[], stepUpResult
   );
