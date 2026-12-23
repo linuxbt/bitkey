@@ -281,7 +281,15 @@ function sanitizeSnapshotForCache(snapshot: VaultCoreSnapshot): VaultCoreSnapsho
   return {
     ciphers: stripDecryptedCacheFields(Array.isArray(snapshot.ciphers) ? snapshot.ciphers : []),
     folders: stripDecryptedCacheFields(Array.isArray(snapshot.folders) ? snapshot.folders : []),
-    sends: isSendEnabled() && Array.isArray(snapshot.sends) ? stripDecryptedCacheFields(snapshot.sends) : [],
+    // deep1920: never persist the Send password verifier or email
+    // list in the IndexedDB snapshot; the UI only needs truthiness.
+    sends: isSendEnabled() && Array.isArray(snapshot.sends)
+      ? stripDecryptedCacheFields(snapshot.sends).map((send: any) => {
+          if (!send || typeof send !== 'object') return send;
+          const { emails: _emails, ...rest } = send;
+          return { ...rest, password: send.password ? '1' : null };
+        })
+      : [],
   };
 }
 

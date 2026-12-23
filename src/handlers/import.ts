@@ -462,10 +462,14 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     if (Array.isArray(login?.fido2Credentials)) {
       const incomplete = login.fido2Credentials.filter(isPlainRecord).some((cred: any) => {
         const picked = pickAliasedFields(cred, IMPORT_FIDO2_KEYS) as any;
-        return !picked?.credentialId || !picked?.keyValue || !picked?.rpId;
+        // deep1920: sync drops credentials missing any required
+        // field, so importing them would silently lose the passkey.
+        return !picked?.credentialId || !picked?.keyValue || !picked?.rpId
+          || !picked?.keyType || !picked?.keyAlgorithm || !picked?.keyCurve
+          || picked?.counter == null || picked?.discoverable == null;
       });
       if (incomplete) {
-        skippedCiphers.push({ index: i, sourceId, reason: 'FIDO2 credential is missing credentialId/keyValue/rpId.' });
+        skippedCiphers.push({ index: i, sourceId, reason: 'FIDO2 credential is missing required fields.' });
         continue;
       }
     }
@@ -559,6 +563,13 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     // import passthrough past validation.
     stripSensitiveProofFields(cipher);
     normalizeCipherForStorage(cipher);
+    // deep1920: SSH item whose key material normalized away
+    // (missing/plaintext fingerprint or keys) must not import as
+    // an empty shell reported as success.
+    if (Number(importedType) === 5 && !cipher.sshKey) {
+      skippedCiphers.push({ index: i, sourceId, reason: 'SSH key item is missing valid key material.' });
+      continue;
+    }
     const compatibilityError = validateCipherEncryptedFieldsForCompatibility(cipher);
     if (compatibilityError) {
       skippedCiphers.push({ index: i, sourceId, reason: compatibilityError });

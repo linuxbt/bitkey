@@ -441,7 +441,7 @@ export async function handleCreateSend(request: Request, env: Env, userId: strin
   if (deletionValidation) return deletionValidation;
 
   const sendData = sanitizeSendData(textRaw.value, 'text');
-  if (!sendData) {
+  if (!sendData || typeof sendData.text !== 'string' || !sendData.text) {
     return errorResponse('Send data not provided', 400);
   }
   const createEncError = invalidSendEncStringFields([
@@ -597,7 +597,7 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
   if (deletionValidation) return deletionValidation;
 
   const fileData = sanitizeSendData(fileRaw.value, 'file');
-  if (!fileData) {
+  if (!fileData || typeof fileData.fileName !== 'string' || !fileData.fileName) {
     return errorResponse('Send data not provided', 400);
   }
   const fileEncError = invalidSendEncStringFields([

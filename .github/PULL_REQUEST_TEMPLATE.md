@@ -21,8 +21,8 @@
 
 ## Checks
 
-- [ ] `npx tsc -p tsconfig.json --noEmit`
-- [ ] `npx tsc -p webapp/tsconfig.json --noEmit`
+- [ ] `npx --no-install tsc -p tsconfig.json --noEmit`
+- [ ] `npx --no-install tsc -p webapp/tsconfig.json --noEmit`
 - [ ] `npm run i18n:validate`
 - [ ] `npm run build`
 - [ ] Node version matches `engines` in `package.json` (CI pins 22.23.4).

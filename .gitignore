@@ -267,3 +267,17 @@ nested-export.json
 /db.json
 /data.json
 /attachments/
+
+# deep1920: D1 exports, SQLite sidecars, renamed wrangler configs,
+# browser HAR captures (contain Authorization headers).
+*.sql
+!migrations/**/*.sql
+*.sqlite-wal
+*.sqlite-shm
+*.db-wal
+*.db-shm
+*.db-journal
+wrangler.*.toml
+!wrangler.toml
+!wrangler.kv.toml
+*.har

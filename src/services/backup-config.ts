@@ -798,6 +798,15 @@ async function readBackupSettingsSnapshot(
   if (!raw) return { settings: getDefaultBackupSettings(fallbackTimezone), raw: null };
 
   const envelope = parseBackupSettingsEnvelope(raw);
+  // deep1920: a plaintext (non-envelope) settings row is never
+  // trusted on load. Accepting and auto-migrating it would let a
+  // D1 write inject a backup destination past the envelope's
+  // authentication. Signed-archive import has its own path.
+  if (!envelope) {
+    throw new BackupSettingsUnreadableError(
+      'Backup settings are not in the encrypted envelope format; re-enter the provider credentials to overwrite them'
+    );
+  }
   let plaintext = raw;
   if (envelope) {
     try {
@@ -811,7 +820,7 @@ async function readBackupSettingsSnapshot(
   }
   const settings = parseBackupSettings(plaintext, fallbackTimezone);
   let currentRaw = raw;
-  if (!envelope || envelope.version === 2 || envelope.hasLegacyPortableField) {
+  if (envelope.version === 2 || envelope.hasLegacyPortableField) {
     // Migrate plaintext/v2 settings and drop any legacy portable field.
     // The compare-and-swap write never overwrites a concurrent edit.
     const upgraded = await encryptBackupSettingsEnvelope(plaintext, env);

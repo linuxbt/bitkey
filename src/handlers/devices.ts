@@ -373,6 +373,13 @@ export async function handleReportLostTrust(request: Request, env: Env, userId: 
     request
   );
   if (!deviceInfo.deviceIdentifier) return errorResponse('Please provide a device identifier', 400);
+  // deep1920: session-only only for the acting device itself;
+  // clearing another device's trust needs MP + step-up, same as
+  // revoke/untrust/delete.
+  if (actingDeviceIdentifier(request) !== deviceInfo.deviceIdentifier) {
+    const verified = await verifyDeviceSecurityChangeBody(body, env, userId, true);
+    if (verified instanceof Response) return verified;
+  }
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   // deep840 A7: reporting lost trust actually clears that device's

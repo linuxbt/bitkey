@@ -234,6 +234,11 @@ export async function copyTextToClipboard(value: string, options: CopyTextOption
   }
   if (options.secret !== false) {
     scheduleClipboardClear(text, options.clearAfterMs ?? CLIPBOARD_CLEAR_AFTER_MS);
+  } else {
+    // deep1920: this write overwrote the clipboard, so any pending
+    // secret is no longer there; settle instead of retrying forever
+    // and later clearing unrelated content on lock.
+    settlePending();
   }
   options.onSuccess?.();
   if (options.notify !== false) {
