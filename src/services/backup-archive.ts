@@ -800,6 +800,50 @@ export function validateBackupPayloadContents(
   const attachmentRows = ensureRowArray(payload.db.attachments, 'attachments');
   const accountPasskeyRows = ensureRowArray(payload.db.webauthn_credentials || [], 'webauthn_credentials');
   validateBackupFileQuota({ users: userRows, ciphers: cipherRows, attachments: attachmentRows });
+  // deep840: manifest counts must match the payload rows, and the
+  // external blob manifest must not repeat entries or point at a
+  // blobName that disagrees with its cipher/attachment ids.
+  const tableCounts = payload.manifest.tableCounts || {};
+  const actualCounts: Record<string, number> = {
+    config: configRows.length,
+    users: userRows.length,
+    domain_settings: domainSettingsRows.length,
+    user_revisions: revisionRows.length,
+    folders: folderRows.length,
+    ciphers: cipherRows.length,
+    attachments: attachmentRows.length,
+    webauthn_credentials: accountPasskeyRows.length,
+  };
+  for (const [table, actual] of Object.entries(actualCounts)) {
+    const declared = tableCounts[table];
+    if (declared !== undefined && declared !== actual) {
+      throw new Error(`Backup archive table count mismatch for ${table}`);
+    }
+  }
+  const manifestBlobs = payload.manifest.attachmentBlobs || [];
+  const seenBlobKeys = new Set<string>();
+  for (const blob of manifestBlobs) {
+    const cipherId = String(blob?.cipherId || '').trim();
+    const attachmentId = String(blob?.attachmentId || '').trim();
+    const blobName = String(blob?.blobName || '').trim();
+    if (!cipherId || !attachmentId || blobName !== `${cipherId}/${attachmentId}`) {
+      throw new Error('Backup archive contains an inconsistent attachment blob manifest entry');
+    }
+    if (seenBlobKeys.has(blobName)) {
+      throw new Error(`Backup archive contains duplicate attachment blob manifest entry: ${blobName}`);
+    }
+    seenBlobKeys.add(blobName);
+  }
+  const blobSummary = payload.manifest.blobSummary;
+  if (blobSummary) {
+    const totalBytes = manifestBlobs.reduce((sum, blob) => sum + (Number(blob.sizeBytes) || 0), 0);
+    const largest = manifestBlobs.reduce((max, blob) => Math.max(max, Number(blob.sizeBytes) || 0), 0);
+    if (blobSummary.attachmentFiles !== manifestBlobs.length
+      || blobSummary.totalBytes !== totalBytes
+      || blobSummary.largestObjectBytes !== largest) {
+      throw new Error('Backup archive blob summary does not match the attachment blob manifest');
+    }
+  }
   const externalAttachmentKeys = new Set<string>(
     options.allowExternalAttachmentBlobs
       ? (payload.manifest.attachmentBlobs || []).map((item) => `attachments/${String(item.cipherId || '').trim()}/${String(item.attachmentId || '').trim()}.bin`)
@@ -807,6 +851,7 @@ export function validateBackupPayloadContents(
   );
 
   const userIds = new Set<string>();
+  const userEmails = new Set<string>();
   for (const row of userRows) {
     const id = String(row.id || '').trim();
     const email = String(row.email || '').trim();
@@ -824,18 +869,29 @@ export function validateBackupPayloadContents(
     }
     if (userIds.has(id)) throw new Error(`Backup archive contains duplicate user id: ${id}`);
     userIds.add(id);
+    const emailKey = email.trim().toLowerCase();
+    if (userEmails.has(emailKey)) throw new Error(`Backup archive contains duplicate user email: ${emailKey}`);
+    userEmails.add(emailKey);
   }
 
+  const configKeys = new Set<string>();
   for (const row of configRows) {
     const key = String(row.key || '').trim();
     if (!key) throw new Error('Backup archive contains an invalid config row');
+    if (configKeys.has(key)) throw new Error(`Backup archive contains duplicate config key: ${key}`);
+    configKeys.add(key);
   }
 
+  const revisionUserIds = new Set<string>();
   for (const row of revisionRows) {
     const userId = String(row.user_id || '').trim();
     if (!userId || !userIds.has(userId)) {
       throw new Error(`Backup archive contains a revision for an unknown user: ${userId || '(empty)'}`);
     }
+    if (revisionUserIds.has(userId)) {
+      throw new Error(`Backup archive contains duplicate revision for user: ${userId}`);
+    }
+    revisionUserIds.add(userId);
   }
 
   const domainSettingUserIds = new Set<string>();
@@ -872,9 +928,12 @@ export function validateBackupPayloadContents(
     cipherIds.add(id);
   }
 
+  const attachmentIds = new Set<string>();
   for (const row of attachmentRows) {
     const id = String(row.id || '').trim();
     const cipherId = String(row.cipher_id || '').trim();
+    if (attachmentIds.has(id)) throw new Error(`Backup archive contains duplicate attachment id: ${id}`);
+    attachmentIds.add(id);
     if (!id || !cipherId || !isSafeBackupPathSegment(id) || !isSafeBackupPathSegment(cipherId) || !cipherIds.has(cipherId)) {
       throw new Error('Backup archive contains an invalid attachment row');
     }

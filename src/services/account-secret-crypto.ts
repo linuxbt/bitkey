@@ -2,6 +2,14 @@ import { hashApiKey, isStoredApiKeyHash } from '../utils/api-key';
 
 const PREFIX = 'aesgcm:v1:';
 
+function bytesToBase64Chunked(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
 // Configuration/data errors that must surface verbatim to the operator
 // instead of a generic "Internal server error": a wrong or rotated
 // ACCOUNT_ENCRYPTION_KEY otherwise locks every login with no hint.
@@ -40,17 +48,27 @@ export async function sealAccountSecret(value: string | null | undefined, secret
   if (value == null) return null;
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const encrypted = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(`${userId}:${field}`) }, await keyFor(secret), new TextEncoder().encode(value)));
-  return PREFIX + btoa(String.fromCharCode(...iv)) + ':' + btoa(String.fromCharCode(...encrypted));
+  return PREFIX + bytesToBase64Chunked(iv) + ':' + bytesToBase64Chunked(encrypted);
 }
 
 export async function openAccountSecret(value: string | null | undefined, secret: string | undefined, userId: string, field: string): Promise<string | null> {
   if (value == null) return null;
   if (!value.startsWith(PREFIX)) throw new AccountSecretConfigError('Stored account secret is unencrypted; restart the Worker so migration can seal it, or restore the original ACCOUNT_ENCRYPTION_KEY');
   const parts = value.slice(PREFIX.length).split(':');
-  if (parts.length !== 2) throw new AccountSecretConfigError('Invalid encrypted account secret');
-  const iv = Uint8Array.from(atob(parts[0]), c => c.charCodeAt(0));
-  const encrypted = Uint8Array.from(atob(parts[1]), c => c.charCodeAt(0));
-  if (iv.length !== 12) throw new AccountSecretConfigError('Invalid encrypted account secret');
+  if (parts.length !== 2 || value.length > 8192) throw new AccountSecretConfigError('Invalid encrypted account secret');
+  let iv: Uint8Array;
+  let encrypted: Uint8Array;
+  try {
+    iv = Uint8Array.from(atob(parts[0]), c => c.charCodeAt(0));
+    encrypted = Uint8Array.from(atob(parts[1]), c => c.charCodeAt(0));
+  } catch {
+    throw new AccountSecretConfigError('Invalid encrypted account secret');
+  }
+  // deep840: canonical base64, exact IV, at least a GCM tag.
+  if (iv.length !== 12 || encrypted.length < 16
+    || bytesToBase64Chunked(iv) !== parts[0] || bytesToBase64Chunked(encrypted) !== parts[1]) {
+    throw new AccountSecretConfigError('Invalid encrypted account secret');
+  }
   try {
     return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(`${userId}:${field}`) }, await keyFor(secret), encrypted));
   } catch (error) {

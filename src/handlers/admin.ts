@@ -117,7 +117,7 @@ export async function handleAdminListUsers(
   }
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const users = await storage.getAllUsers();
+  const users = await storage.listAdminUserSummaries();
   const data = await Promise.all(users.map(async user => {
     const hasTwoFactorPasskey = await storage.countAccountPasskeyCredentialsByUserId(user.id, 'twoFactor') > 0;
     return {
@@ -126,7 +126,7 @@ export async function handleAdminListUsers(
       name: user.name,
       role: user.role,
       status: user.status,
-      twoFactorEnabled: !!user.totpSecret || Boolean(user.yubikeyKey1 || user.yubikeyKey2 || user.yubikeyKey3 || user.yubikeyKey4 || user.yubikeyKey5) || hasTwoFactorPasskey,
+      twoFactorEnabled: user.hasTotp || user.hasYubiKey || hasTwoFactorPasskey,
       creationDate: user.createdAt,
       revisionDate: user.updatedAt,
       object: 'user',
@@ -406,17 +406,17 @@ export async function handleAdminSetUserStatus(
   }
 
   const body = await readJsonBody(request);
+  // deep840: parameter validation before password/step-up.
+  const nextStatus = body.status === 'banned' ? 'banned' : body.status === 'active' ? 'active' : null;
+  if (!nextStatus) {
+    return errorResponse('status must be active or banned', 400);
+  }
+  if (targetUserId === actorUser.id && nextStatus !== 'active') {
+    return errorResponse('You cannot ban yourself', 400);
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
   const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
   if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
-
-  const nextStatus = body.status === 'banned' ? 'banned' : body.status === 'active' ? 'active' : null;
-  if (!nextStatus) {
-    return attachRotatedRecoveryCode(errorResponse('status must be active or banned', 400), stepUpResult);
-  }
-  if (targetUserId === actorUser.id && nextStatus !== 'active') {
-    return attachRotatedRecoveryCode(errorResponse('You cannot ban yourself', 400), stepUpResult);
-  }
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const target = await storage.getUserById(targetUserId);
@@ -475,19 +475,18 @@ export async function handleAdminDeleteUser(
   const isSelfDelete = targetUserId === actorUser.id;
 
   const body = await readJsonBody(request);
-  const stepUpResult: TwoFactorStepUpResult = {};
-  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
-  if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
-
   if (isSelfDelete) {
     const confirmEmail = typeof body.confirmEmail === 'string' ? body.confirmEmail.trim().toLowerCase() : '';
     if (body.confirmSelfDelete !== true || confirmEmail !== actorUser.email.trim().toLowerCase()) {
-      return attachRotatedRecoveryCode(errorResponse(
+      return errorResponse(
         'Self-deletion requires confirmSelfDelete: true and confirmEmail matching your account email',
         400
-      ), stepUpResult);
+      );
     }
   }
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
+  if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const target = await storage.getUserById(targetUserId);
@@ -499,7 +498,7 @@ export async function handleAdminDeleteUser(
     // Fast-fail the lockout case before touching anything; the DELETE
     // itself re-checks the same condition atomically
     // (requireAdminContinuity), so this read is advisory only.
-    const users = await storage.getAllUsers();
+    const users = await storage.listAdminUserSummaries();
     const others = users.filter((user) => user.id !== actorUser.id);
     const otherActiveAdmin = others.some((user) => user.role === 'admin' && user.status === 'active');
     if (others.length > 0 && !otherActiveAdmin) {

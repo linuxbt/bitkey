@@ -1,3 +1,5 @@
+import { sanitizeDownloadFileName } from '@shared/download-filename';
+
 export function downloadBytesAsFile(bytes: Uint8Array, fileName: string, mimeType: string): void {
   const payload = bytes.slice();
   const blob = new Blob([payload], { type: mimeType || 'application/octet-stream' });
@@ -13,7 +15,7 @@ function downloadBlobAsFile(blob: Blob, fileName: string): void {
   const objectUrl = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = objectUrl;
-  anchor.download = fileName || 'download.bin';
+  anchor.download = sanitizeDownloadFileName(fileName);
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();

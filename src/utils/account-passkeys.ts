@@ -137,6 +137,7 @@ export async function verifyAccountPasskeyToken(
   scope: AccountPasskeyChallengeScope
 ): Promise<AccountPasskeyTokenPayload | null> {
   try {
+    if (String(token || '').length > 4096) return null;
     const parts = String(token || '').split('.');
     if (parts.length !== 3) return null;
     const data = `${parts[0]}.${parts[1]}`;

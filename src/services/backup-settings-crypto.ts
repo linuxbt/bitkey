@@ -120,9 +120,23 @@ export function parseBackupSettingsEnvelope(raw: string | null): BackupSettingsE
         (parsed.version === undefined || parsed.version === 1) &&
         (Array.isArray(parsed.destinations) || isPlainObject(parsed.destination))) return null;
     if (parsed.version !== 2 && parsed.version !== 3) throw new Error();
+    // deep840: strict envelope — no unknown fields beyond the legacy
+    // portable marker, canonical base64, exact IV, bounded ciphertext.
+    for (const key of Object.keys(parsed)) {
+      if (!['version', 'runtime', 'portable', 'portableOnly'].includes(key)) throw new Error();
+    }
     const runtime = parsed.runtime;
     if (!isPlainObject(runtime)) throw new Error();
+    for (const key of Object.keys(runtime)) {
+      if (!['iv', 'ciphertext'].includes(key)) throw new Error();
+    }
     if (typeof runtime.iv !== 'string' || typeof runtime.ciphertext !== 'string') throw new Error();
+    if (runtime.ciphertext.length > 4 * 1024 * 1024) throw new Error();
+    const ivBytes = base64ToBytes(runtime.iv);
+    const ciphertextBytes = base64ToBytes(runtime.ciphertext);
+    if (ivBytes.length !== AES_GCM_IV_BYTES || ciphertextBytes.length < 16
+      || bytesToBase64(ivBytes) !== runtime.iv
+      || bytesToBase64(ciphertextBytes) !== runtime.ciphertext) throw new Error();
     return {
       version: parsed.version,
       runtime: {

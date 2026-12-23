@@ -6,6 +6,7 @@
  */
 import { Encoder, Decoder } from 'cbor-x';
 import { BACKUP_V4 } from './suite.js';
+import { assertCborStructure } from '../../../shared/cbor-precheck';
 
 export interface XaesEncryptionResult {
   ciphertext: Uint8Array;
@@ -306,7 +307,9 @@ export function encodeXaesKey(enc: Uint8Array, kid: Uint8Array, padded = true): 
  */
 export function parseXaesKey(encoded: Uint8Array, padded = true): { enc: Uint8Array; kid: Uint8Array } {
   if (padded && (encoded.length <= 64 || encoded[encoded.length - 1] !== 1)) throw new Error('Invalid XAES key padding');
-  const key = coseDecoder.decode(padded ? encoded.subarray(0, -1) : encoded);
+  const coseBytes = padded ? encoded.subarray(0, -1) : encoded;
+  assertCborStructure(coseBytes, { maxBytes: 4096 });
+  const key = coseDecoder.decode(coseBytes);
   if (!(key instanceof Map)) throw new Error('Invalid COSE symmetric key');
   const enc = key.get(-1);
   const kid = key.get(2);

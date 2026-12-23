@@ -100,7 +100,7 @@ export async function listInvites(db: D1Database, includeInactive: boolean = fal
     : "(status = 'active' AND expires_at > ?)";
   const query =
     'SELECT code, created_by, used_by, expires_at, status, created_at, updated_at FROM invites ' +
-    `WHERE ${predicate} ORDER BY created_at DESC`;
+    `WHERE ${predicate} ORDER BY created_at DESC, code DESC`;
   const res = includeInactive
     ? await db.prepare(query).all<any>()
     : await db.prepare(query).bind(now).all<any>();
@@ -241,7 +241,7 @@ export async function listAuditLogs(db: D1Database, options: AuditLogListOptions
         'FROM audit_logs l ' +
         'LEFT JOIN users actor ON actor.id = l.actor_user_id ' +
         "LEFT JOIN users target ON l.target_type = 'user' AND target.id = l.target_id " +
-        `${where} ORDER BY l.created_at DESC LIMIT ? OFFSET ?`
+        `${where} ORDER BY l.created_at DESC, l.id DESC LIMIT ? OFFSET ?`
     )
     .bind(...params, limit + 1, offset)
     .all<any>();

@@ -896,6 +896,8 @@ function buildResetImportTargetStatements(db: D1Database): D1PreparedStatement[]
     // wrapped user keys / session stamps for the old instance. None of
     // these tables is part of a backup, so nothing re-inserts them.
     'DELETE FROM auth_requests',
+    // deep840: pre-restore passkey challenges must not survive the swap.
+    'DELETE FROM webauthn_challenges',
     'DELETE FROM devices',
     'DELETE FROM invites',
     'DELETE FROM users',

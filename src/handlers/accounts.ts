@@ -74,7 +74,11 @@ function randomBase32Secret(length: number = 32): string {
 }
 
 function base64UrlEncodeBytes(data: Uint8Array): string {
-  const base64 = btoa(String.fromCharCode(...data));
+  let binary = '';
+  for (let i = 0; i < data.length; i += 0x8000) {
+    binary += String.fromCharCode(...data.subarray(i, i + 0x8000));
+  }
+  const base64 = btoa(binary);
   return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
@@ -112,6 +116,7 @@ async function createTotpUserVerificationToken(env: Env, user: User, key: string
 
 async function verifyTotpUserVerificationToken(env: Env, user: User, key: string, token: string): Promise<boolean> {
   try {
+    if (String(token || '').length > 4096) return false;
     const [payloadB64, signatureB64] = String(token || '').split('.');
     if (!payloadB64 || !signatureB64) return false;
     const expected = base64UrlEncodeBytes(await hmacSha256(env.JWT_SECRET, payloadB64));
@@ -361,7 +366,7 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     return errorResponse('Request body must be a JSON object', 400);
   }
 
-  const email = typeof body.email === 'string' ? body.email.toLowerCase().trim() : undefined;
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : undefined;
   const name = (typeof body.name === 'string' ? body.name.trim() : '') || email;
   const masterPasswordHash = typeof body.masterPasswordHash === 'string' ? body.masterPasswordHash : undefined;
   const key = typeof body.key === 'string' ? body.key : undefined;
@@ -379,6 +384,13 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
 
   if (!email || !masterPasswordHash || !key) {
     return errorResponse('Email, masterPasswordHash, and key are required', 400);
+  }
+  // deep840 A6: credential field length caps before any hashing.
+  if (email.length > 254 || masterPasswordHash.length > 1024 || key.length > 8192
+    || (privateKey?.length ?? 0) > 16384 || (publicKey?.length ?? 0) > 4096
+    || inviteCode.length > 256 || (typeof body.name === 'string' && body.name.length > 256)
+    || (typeof body.adminSetupKey === 'string' && body.adminSetupKey.length > 1024)) {
+    return errorResponse('Registration field too long', 400);
   }
   // SECURITY FIX [P5]: enforce RFC 5322 basic structure; reject empty local,
   // bare @domain, and obviously invalid forms.
@@ -431,6 +443,13 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     return errorResponse('Registration is disabled', 403);
   } else if (!inviteCode) {
     return errorResponse('Invite code is required', 403);
+  } else {
+    // deep840 A6: read-only invite pre-check before the expensive
+    // password hashing; markInviteUsed below stays authoritative.
+    const invite = await storage.getInvite(inviteCode);
+    if (!invite || invite.status !== 'active' || Date.parse(invite.expiresAt) <= Date.now()) {
+      return errorResponse('Invite code is invalid or expired', 403);
+    }
   }
 
   const now = new Date().toISOString();
@@ -783,22 +802,10 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
     return errorResponse('Invalid JSON', 400);
   }
 
-  // Require password verification before allowing key replacement.
-  if (!body.masterPasswordHash) {
-    return errorResponse('masterPasswordHash is required', 400);
-  }
-  const passwordValid = await auth.verifyPassword(body.masterPasswordHash, user.masterPasswordHash, user.email, user.id);
-  if (!passwordValid) {
-    return errorResponse('Invalid password', 400);
-  }
-  // Replacing the wrapped user key / account key pair is as sensitive
-  // as factor management: with a second factor enrolled, the master
-  // password alone must not be enough (garbage keys lock the vault).
-  const stepUpResult: TwoFactorStepUpResult = {};
-  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>, stepUpResult)) {
-    return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
-  }
 
+  // deep840 A4: parameter validation runs before password/step-up so
+  // a malformed request never burns a one-time code.
+  const stepUpResult: TwoFactorStepUpResult = {};
   // Validate the whole rotation before mutating anything: a
   // half-rotated account (new private key with the old public key, or
   // vice versa) cannot decrypt or verify anything, so the key pair is
@@ -868,6 +875,21 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
     return attachRotatedIfCurrent(errorResponse(
       'Cannot replace a signed key pair or wrapped user key without fresh account signatures', 400
     ), stepUpResult, user);
+  }
+
+  // Require password verification before allowing key replacement.
+  if (!body.masterPasswordHash) {
+    return errorResponse('masterPasswordHash is required', 400);
+  }
+  const passwordValid = await auth.verifyPassword(body.masterPasswordHash, user.masterPasswordHash, user.email, user.id);
+  if (!passwordValid) {
+    return errorResponse('Invalid password', 400);
+  }
+  // Replacing the wrapped user key / account key pair is as sensitive
+  // as factor management: with a second factor enrolled, the master
+  // password alone must not be enough (garbage keys lock the vault).
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>, stepUpResult)) {
+    return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
 
   const nextKey = body.key ?? user.key;
@@ -974,13 +996,8 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
   if (!currentHash) return errorResponse('Current password hash is required', 400);
   const valid = await auth.verifyPassword(currentHash, user.masterPasswordHash, user.email, user.id);
   if (!valid) return errorResponse('Invalid password', 400);
-  // Changing the master password rotates the security stamp and clears
-  // every session: with a second factor enrolled, require proof of it
-  // so a leaked password hash + session cannot lock the owner out.
+  // deep840 A4: all parameter validation below runs before step-up.
   const stepUpResult: TwoFactorStepUpResult = {};
-  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>, stepUpResult)) {
-    return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
-  }
   const kdfError = validateKdfConfig(user);
   if (kdfError) return attachRotatedIfCurrent(errorResponse(kdfError, 400), stepUpResult, user);
 
@@ -1082,6 +1099,16 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
   if (nextPrivateKey && !looksLikeXaesEncString(nextPrivateKey)) {
     return attachRotatedIfCurrent(errorResponse('new encryptedPrivateKey is not a valid encrypted string', 400), stepUpResult, user);
   }
+  // deep840 A5: key pair only as a unit, publicKey format checked
+  // (same rule as POST /api/accounts/keys).
+  if (!!nextPrivateKey !== !!nextPublicKey) {
+    return attachRotatedIfCurrent(errorResponse(
+      'encryptedPrivateKey and publicKey must be provided together', 400
+    ), stepUpResult, user);
+  }
+  if (nextPublicKey && (!/^[A-Za-z0-9+/]+={0,2}$/.test(nextPublicKey) || nextPublicKey.length < 64 || nextPublicKey.length > 4096)) {
+    return attachRotatedIfCurrent(errorResponse('publicKey is not a valid base64 public key', 400), stepUpResult, user);
+  }
 
   if (
     (typeof body.kdf === 'number' && body.kdf !== user.kdfType) ||
@@ -1095,6 +1122,13 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
   const nextMasterPasswordHint = shouldUpdateHint ? normalizeMasterPasswordHint(body.masterPasswordHint) : undefined;
   if (nextMasterPasswordHint && nextMasterPasswordHint.length > 120) {
     return attachRotatedIfCurrent(errorResponse('masterPasswordHint must be 120 characters or fewer', 400), stepUpResult, user);
+  }
+
+  // Changing the master password rotates the security stamp and clears
+  // every session: with a second factor enrolled, require proof of it
+  // so a leaked password hash + session cannot lock the owner out.
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>, stepUpResult)) {
+    return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
 
   user.masterPasswordHash = await auth.hashPasswordServer(newMasterPasswordHash);
@@ -1751,7 +1785,7 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
     user.totpSecret = normalizedSecret;
     user.securityStamp = generateUUID();
     user.apiKey = null;
-    mintRecoveryCodeForEnable(user, hadFactorBefore);
+    const mintedRecoveryCode = mintRecoveryCodeForEnable(user, hadFactorBefore);
     user.updatedAt = new Date().toISOString();
     await storage.saveUser(user);
     await storage.deleteRefreshTokensByUserId(user.id);
@@ -1768,7 +1802,9 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
     });
     return attachRotatedIfCurrent(jsonResponse({
       enabled: true,
-      recoveryCode: user.totpRecoveryCode,
+      // deep840 A1: only a freshly minted code is returned; an existing
+      // code is never re-disclosed by the legacy enable endpoint.
+      ...(mintedRecoveryCode ? { recoveryCode: user.totpRecoveryCode } : {}),
       object: 'twoFactor',
       ...rotatedRecoveryCodeField(stepUpResult, user),
     }), stepUpResult, user);
@@ -1896,6 +1932,14 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
   const masterPasswordHash = readBodyString(bodyRecord, ['masterPasswordHash', 'password']).trim();
   const recoveryCode = normalizeRecoveryCodeInput(
     readBodyString(bodyRecord, ['recoveryCode', 'twoFactorToken', 'recovery_code']));
+  // deep840 A8: field validation before any rate-limit reservation.
+  if (!email || !masterPasswordHash || !recoveryCode) {
+    return errorResponse('Email, masterPasswordHash and recoveryCode are required', 400);
+  }
+  if (email.length > 254 || masterPasswordHash.length > 1024 || recoveryCode.length > 256
+    || !isBasicEmailAddress(email)) {
+    return errorResponse('Invalid credentials or recovery code', 400);
+  }
   const clientIdentifier = getClientIdentifier(request);
   if (!clientIdentifier) {
     return errorResponse('Client IP is required', 403);
@@ -1908,10 +1952,6 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
       `Too many failed recovery attempts. Try again in ${Math.ceil((recoverAttemptCheck.retryAfterSeconds || 60) / 60)} minutes.`,
       429
     );
-  }
-
-  if (!email || !masterPasswordHash || !recoveryCode) {
-    return errorResponse('Email, masterPasswordHash and recoveryCode are required', 400);
   }
 
   // Cross-IP account budget, reserved atomically BEFORE verification

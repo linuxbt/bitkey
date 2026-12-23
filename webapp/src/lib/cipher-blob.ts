@@ -1,5 +1,6 @@
 import { Decoder } from 'cbor-x';
 import { parseSealedCipherBlob } from '@shared/cipher-blob';
+import { assertCborStructure } from '@shared/cbor-precheck';
 import { createXaesKey, decryptVaultItemEnvelope, encodeXaesKey, encryptBw, encryptStr, sha256Base64, unwrapXaesKey } from './crypto';
 import type { Cipher, CipherField, CipherLoginUri, CipherPasswordHistoryEntry } from './types';
 
@@ -12,6 +13,7 @@ export async function expandSealedCipher(cipher: Cipher, userEnc: Uint8Array, us
   const blob = parseSealedCipherBlob(cipher.data, cipher.key);
   if (!blob || !cipher.key) throw new Error('Invalid sealed vault item');
   const bytes = await decryptVaultItemEnvelope(cipher.key, blob.wrapped_cek, blob.envelope, userEnc, userKid);
+  assertCborStructure(bytes, { maxBytes: 4 * 1024 * 1024 });
   const { version, content } = decoder.decode(bytes);
   const kind = itemTypes[cipher.type];
   if (version !== '1' || typeof content?.name !== 'string' || !kind || content.typeData?.type !== kind) {

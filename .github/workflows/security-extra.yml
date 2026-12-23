@@ -21,10 +21,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   gitleaks:
     name: Gitleaks Secret Scan
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     permissions:
       contents: read
@@ -64,6 +69,7 @@ jobs:
   npm-audit:
     name: npm audit
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     permissions:
       contents: read
@@ -86,6 +92,7 @@ jobs:
   regression:
     name: Type checks, security regression and build
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
@@ -120,6 +127,7 @@ jobs:
   feature-flags:
     name: Feature-flag matrix (${{ matrix.name }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     strategy:
@@ -169,6 +177,7 @@ jobs:
   worker-dry-run:
     name: Worker bundle dry-run (${{ matrix.config }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     strategy:
@@ -213,6 +222,7 @@ jobs:
   semgrep:
     name: Semgrep CE Scan
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     permissions:
       contents: read
@@ -286,6 +296,7 @@ jobs:
   actionlint:
     name: GitHub Actions Syntax Scan
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     permissions:
       contents: read
@@ -307,6 +318,7 @@ jobs:
   zizmor:
     name: GitHub Actions Security Scan
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     permissions:
       contents: read
@@ -333,6 +345,7 @@ jobs:
   scorecard:
     name: OpenSSF Scorecard
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     if: github.ref == 'refs/heads/main'
 
     permissions:

@@ -12,8 +12,13 @@ export function parsePagination(url: URL): PaginationRequest | null {
   const continuationToken = url.searchParams.get('continuationToken');
   if (!pageSizeRaw && !continuationToken) return null;
 
-  const pageSize = pageSizeRaw ? Number(pageSizeRaw) : LIMITS.pagination.defaultPageSize;
-  if (!Number.isInteger(pageSize) || pageSize <= 0) return null;
+  const parsedPageSize = pageSizeRaw ? Number(pageSizeRaw) : LIMITS.pagination.defaultPageSize;
+  // deep840 M4: an invalid pageSize clamps to the default instead of
+  // dropping pagination entirely (which returned the whole vault) or
+  // 400ing clients that send a sloppy value.
+  const pageSize = Number.isInteger(parsedPageSize) && parsedPageSize > 0
+    ? parsedPageSize
+    : LIMITS.pagination.defaultPageSize;
 
   const limit = Math.min(pageSize, MAX_PAGE_SIZE);
   const offset = decodeContinuationToken(continuationToken);

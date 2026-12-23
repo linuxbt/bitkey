@@ -213,9 +213,9 @@ async function saveChallenge(
   challenge: string,
   userId: string | null,
   factorState?: string | null
-): Promise<void> {
+): Promise<boolean> {
   const now = Date.now();
-  await storage.saveAccountPasskeyChallenge({
+  return storage.saveAccountPasskeyChallenge({
     challengeHash: await sha256Base64Url(challenge),
     scope,
     userId,
@@ -235,7 +235,9 @@ export async function handleGetAccountPasskeyAssertionOptions(request: Request, 
     userVerification: 'required',
     timeout: 60000,
   });
-  await saveChallenge(storage, 'Authentication', options.challenge, null);
+  if (!await saveChallenge(storage, 'Authentication', options.challenge, null)) {
+    return errorResponse('Too many passkey challenges in flight. Try again shortly.', 429);
+  }
   const token = await createAccountPasskeyToken(env, {
     scope: 'Authentication',
     challenge: options.challenge,
@@ -270,13 +272,13 @@ export async function assertAccountPasskeyCredential(
   }
 
   const challengeHash = await sha256Base64Url(payload.challenge);
-  const consumed = await storage.consumeAccountPasskeyChallenge(
+  const peeked = await storage.peekAccountPasskeyChallenge(
     challengeHash,
     input.scope,
     payload.userId,
     Date.now()
   );
-  if (!consumed) {
+  if (!peeked) {
     throw new Error('Passkey challenge has expired or was already used');
   }
 
@@ -314,6 +316,10 @@ export async function assertAccountPasskeyCredential(
   });
   if (!verification.verified || !verification.authenticationInfo.userVerified) {
     throw new Error('Passkey assertion could not be verified');
+  }
+  // deep840 A10: consume only after successful verification.
+  if (!await storage.consumeAccountPasskeyChallenge(challengeHash, input.scope, payload.userId, Date.now())) {
+    throw new Error('Passkey challenge has expired or was already used');
   }
 
   await storage.updateAccountPasskeyCounter(
@@ -365,7 +371,9 @@ export async function buildTwoFactorPasskeyAssertionOptions(
     userVerification: 'required',
     timeout: 60000,
   });
-  await saveChallenge(storage, 'TwoFactorAuthentication', options.challenge, user.id);
+  if (!await saveChallenge(storage, 'TwoFactorAuthentication', options.challenge, user.id)) {
+    return null;
+  }
   return options as unknown as Record<string, unknown>;
 }
 
@@ -390,13 +398,14 @@ export async function assertTwoFactorPasskeyCredential(
   if (!challenge) {
     throw new Error('Passkey assertion challenge is missing');
   }
-  const consumed = await storage.consumeAccountPasskeyChallenge(
-    await sha256Base64Url(challenge),
+  const challengeHash = await sha256Base64Url(challenge);
+  const peeked = await storage.peekAccountPasskeyChallenge(
+    challengeHash,
     'TwoFactorAuthentication',
     user.id,
     Date.now()
   );
-  if (!consumed) {
+  if (!peeked) {
     throw new Error('Passkey challenge has expired or was already used');
   }
 
@@ -412,6 +421,9 @@ export async function assertTwoFactorPasskeyCredential(
   });
   if (!verification.verified || !verification.authenticationInfo.userVerified) {
     throw new Error('Passkey assertion could not be verified');
+  }
+  if (!await storage.consumeAccountPasskeyChallenge(challengeHash, 'TwoFactorAuthentication', user.id, Date.now())) {
+    throw new Error('Passkey challenge has expired or was already used');
   }
 
   await storage.updateAccountPasskeyCounter(
@@ -476,7 +488,9 @@ export async function handleGetTwoFactorWebAuthnChallenge(request: Request, env:
       userVerification: 'required',
     },
   });
-  await saveChallenge(storage, 'TwoFactorCreate', options.challenge, userId, await twoFactorStateFingerprint(storage, user));
+  if (!await saveChallenge(storage, 'TwoFactorCreate', options.challenge, userId, await twoFactorStateFingerprint(storage, user))) {
+    return attachRotatedRecoveryCode(errorResponse('Too many passkey challenges in flight. Try again shortly.', 429), stepUpResult);
+  }
   return attachRotatedRecoveryCode(jsonResponse(options), stepUpResult);
 }
 
@@ -504,8 +518,9 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
   if (!challenge) {
     return errorResponse('Passkey challenge is missing', 400);
   }
-  const consumed = await storage.consumeAccountPasskeyChallenge(
-    await sha256Base64Url(challenge),
+  const challengeHash = await sha256Base64Url(challenge);
+  const consumed = await storage.peekAccountPasskeyChallenge(
+    challengeHash,
     'TwoFactorCreate',
     userId,
     Date.now()
@@ -540,6 +555,12 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
   const existing = await storage.getAccountPasskeyCredentialByCredentialId(verification.registrationInfo.credential.id);
   if (existing) {
     return attachRotatedRecoveryCode(errorResponse('Passkey is already registered', 409), stepUpResult);
+  }
+  if (!await storage.consumeAccountPasskeyChallenge(challengeHash, 'CreateCredential', userId, Date.now())) {
+    return attachRotatedRecoveryCode(errorResponse('Passkey challenge has expired or was already used', 400), stepUpResult);
+  }
+  if (!await storage.consumeAccountPasskeyChallenge(challengeHash, 'TwoFactorCreate', userId, Date.now())) {
+    return attachRotatedRecoveryCode(errorResponse('Passkey challenge has expired or was already used', 400), stepUpResult);
   }
 
   const now = new Date().toISOString();
@@ -715,7 +736,9 @@ export async function handleGetAccountPasskeyAttestationOptions(request: Request
       prf: {},
     };
     stage = 'save_challenge';
-    await saveChallenge(storage, 'CreateCredential', options.challenge, userId, await twoFactorStateFingerprint(storage, user));
+    if (!await saveChallenge(storage, 'CreateCredential', options.challenge, userId, await twoFactorStateFingerprint(storage, user))) {
+      return attachRotatedRecoveryCode(errorResponse('Too many passkey challenges in flight. Try again shortly.', 429), stepUpResult);
+    }
     stage = 'create_token';
     const token = await createAccountPasskeyToken(env, {
       scope: 'CreateCredential',
@@ -756,7 +779,9 @@ export async function handleGetAccountPasskeyUpdateAssertionOptions(request: Req
     userVerification: 'required',
     timeout: 60000,
   });
-  await saveChallenge(storage, 'UpdateKeySet', options.challenge, userId);
+  if (!await saveChallenge(storage, 'UpdateKeySet', options.challenge, userId)) {
+    return errorResponse('Too many passkey challenges in flight. Try again shortly.', 429);
+  }
   const token = await createAccountPasskeyToken(env, {
     scope: 'UpdateKeySet',
     challenge: options.challenge,
@@ -780,7 +805,7 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
   }
 
   const challengeHash = await sha256Base64Url(payload.challenge);
-  const consumed = await storage.consumeAccountPasskeyChallenge(challengeHash, 'CreateCredential', userId, Date.now());
+  const consumed = await storage.peekAccountPasskeyChallenge(challengeHash, 'CreateCredential', userId, Date.now());
   if (!consumed) {
     return errorResponse('Passkey challenge has expired or was already used', 400);
   }

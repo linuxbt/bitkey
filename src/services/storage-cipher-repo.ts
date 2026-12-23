@@ -336,7 +336,7 @@ export async function bulkSoftDeleteCiphers(
         `UPDATE ciphers
          SET deleted_at = ?, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
              data = ${cipherJsonRemove("'$.deletedAt', '$.deletedDate', '$.updatedAt', '$.revisionDate'")}
-         WHERE user_id = ? AND id IN (${placeholders})`
+         WHERE user_id = ? AND id IN (${placeholders}) AND ${NOT_TRASHED_CIPHER_PREDICATE}`
       )
       .bind(now, now, userId, ...chunk));
   }
@@ -452,7 +452,7 @@ export async function bulkDeleteCiphers(
 // into one round trip instead of five parallel queries.
 export function allCiphersStatement(db: D1Database, userId: string): D1PreparedStatement {
   return db
-    .prepare(`SELECT ${selectCipherColumns()} FROM ciphers WHERE user_id = ? ORDER BY updated_at DESC`)
+    .prepare(`SELECT ${selectCipherColumns()} FROM ciphers WHERE user_id = ? ORDER BY updated_at DESC, id DESC`)
     .bind(userId);
 }
 
@@ -483,7 +483,7 @@ export async function getCiphersPage(
       `SELECT ${selectCipherColumns()} FROM ciphers
        WHERE user_id = ?
        ${whereDeleted}
-       ORDER BY updated_at DESC
+       ORDER BY updated_at DESC, id DESC
        LIMIT ? OFFSET ?`
     )
     .bind(userId, limit, offset)
@@ -533,7 +533,7 @@ export async function bulkMoveCiphers(
   const now = new Date().toISOString();
   const normalizedFolderId = normalizeOptionalId(folderId);
   const uniqueIds = sanitizeIds(ids);
-  const chunkSize = sqlChunkSize(3);
+  const chunkSize = sqlChunkSize(4);
 
   for (let i = 0; i < uniqueIds.length; i += chunkSize) {
     const chunk = uniqueIds.slice(i, i + chunkSize);
@@ -543,9 +543,10 @@ export async function bulkMoveCiphers(
         `UPDATE ciphers
          SET folder_id = ?, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
              data = ${cipherJsonRemove("'$.folderId', '$.folder_id', '$.updatedAt', '$.revisionDate'")}
-         WHERE user_id = ? AND id IN (${placeholders})`
+         WHERE user_id = ? AND id IN (${placeholders}) AND ${NOT_TRASHED_CIPHER_PREDICATE}
+           AND folder_id IS NOT ?`
       )
-      .bind(normalizedFolderId, now, userId, ...chunk)
+      .bind(normalizedFolderId, now, userId, ...chunk, normalizedFolderId)
       .run();
   }
 
@@ -612,7 +613,7 @@ export async function bulkUnarchiveCiphers(
         `UPDATE ciphers
          SET archived_at = NULL, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
              data = ${cipherJsonRemove("'$.archivedAt', '$.archivedDate', '$.updatedAt', '$.revisionDate'")}
-         WHERE user_id = ? AND id IN (${placeholders}) AND ${ARCHIVED_CIPHER_PREDICATE}`
+         WHERE user_id = ? AND id IN (${placeholders}) AND ${ARCHIVED_CIPHER_PREDICATE} AND ${NOT_TRASHED_CIPHER_PREDICATE}`
       )
       .bind(now, userId, ...chunk)
       .run();

@@ -352,12 +352,19 @@ export async function deleteAccountPasskeyCredential(
   return Number(result.meta.changes || 0) > 0;
 }
 
+// deep840 A3: total live-challenge cap. The unauthenticated assertion
+// options endpoint mints a row per call; without a cap it is an
+// unbounded D1 write amplifier. Callers surface false as 429.
+export const MAX_LIVE_PASSKEY_CHALLENGES = 1024;
+
 export async function saveAccountPasskeyChallenge(
   db: D1Database,
   challenge: AccountPasskeyChallenge
-): Promise<void> {
+): Promise<boolean> {
   await ensureAccountPasskeySchema(db);
   await db.prepare('DELETE FROM webauthn_challenges WHERE expires_at < ? OR used_at IS NOT NULL').bind(Date.now()).run();
+  const countRow = await db.prepare('SELECT COUNT(*) AS count FROM webauthn_challenges').first<{ count: number }>();
+  if (Number(countRow?.count || 0) >= MAX_LIVE_PASSKEY_CHALLENGES) return false;
   await db
     .prepare(
       'INSERT INTO webauthn_challenges(challenge_hash, scope, user_id, expires_at, used_at, created_at, factor_state) VALUES(?, ?, ?, ?, ?, ?, ?) ' +
@@ -373,6 +380,30 @@ export async function saveAccountPasskeyChallenge(
       challenge.factorState ?? null
     )
     .run();
+  return true;
+}
+
+// deep840 A10: read a live challenge without consuming it, so the
+// assertion/registration can be verified first and the challenge
+// consumed only on success (a failed attempt must not burn it).
+export async function peekAccountPasskeyChallenge(
+  db: D1Database,
+  challengeHash: string,
+  scope: AccountPasskeyChallengeScope,
+  userId: string | null,
+  nowMs: number
+): Promise<AccountPasskeyChallenge | null> {
+  await ensureAccountPasskeySchema(db);
+  const row = await db
+    .prepare('SELECT * FROM webauthn_challenges WHERE challenge_hash = ? AND scope = ? LIMIT 1')
+    .bind(challengeHash, scope)
+    .first<any>();
+  if (!row) return null;
+  const challenge = mapChallengeRow(row);
+  if (challenge.usedAt != null || challenge.expiresAt < nowMs) return null;
+  if (userId !== null && challenge.userId !== userId) return null;
+  if (userId === null && challenge.userId !== null) return null;
+  return challenge;
 }
 
 export async function consumeAccountPasskeyChallenge(

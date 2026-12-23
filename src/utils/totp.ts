@@ -17,10 +17,15 @@ function normalizeBase32(input: string): string {
   return out;
 }
 
+// deep840: cap secret size (128 bytes decoded) so a hostile stored
+// secret cannot make every login decode megabytes.
+export const TOTP_MAX_SECRET_BYTES = 128;
+
 function base32Decode(input: string): Uint8Array | null {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  if (String(input || '').length > 1024) return null;
   const normalized = normalizeBase32(input);
-  if (!normalized) return null;
+  if (!normalized || normalized.length > Math.ceil(TOTP_MAX_SECRET_BYTES * 8 / 5)) return null;
 
   let bits = 0;
   let value = 0;
@@ -154,7 +159,8 @@ export function totpSecretByteLength(secretRaw: string | undefined | null): numb
 }
 
 export function isTotpSecretStrongEnough(secretRaw: string | undefined | null): boolean {
-  return totpSecretByteLength(secretRaw) >= TOTP_MIN_SECRET_BYTES;
+  const length = totpSecretByteLength(secretRaw);
+  return length >= TOTP_MIN_SECRET_BYTES && length <= TOTP_MAX_SECRET_BYTES;
 }
 
 export function isTotpEnabled(secretRaw: string | undefined | null): boolean {

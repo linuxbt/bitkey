@@ -330,7 +330,7 @@ export async function bulkDeleteSends(
 export function allSendsStatement(db: D1Database, userId: string): D1PreparedStatement {
   return db
     .prepare(
-      'SELECT id, user_id, type, name, notes, data, key, password_hash, password_salt, password_iterations, auth_type, emails, max_access_count, access_count, disabled, hide_email, created_at, updated_at, expiration_date, deletion_date FROM sends WHERE user_id = ? ORDER BY updated_at DESC'
+      'SELECT id, user_id, type, name, notes, data, key, password_hash, password_salt, password_iterations, auth_type, emails, max_access_count, access_count, disabled, hide_email, created_at, updated_at, expiration_date, deletion_date FROM sends WHERE user_id = ? ORDER BY updated_at DESC, id DESC'
     )
     .bind(userId);
 }
@@ -351,7 +351,7 @@ export async function countSends(db: D1Database, userId: string): Promise<number
 export async function getSendsPage(db: D1Database, userId: string, limit: number, offset: number): Promise<Send[]> {
   const res = await db
     .prepare(
-      'SELECT id, user_id, type, name, notes, data, key, password_hash, password_salt, password_iterations, auth_type, emails, max_access_count, access_count, disabled, hide_email, created_at, updated_at, expiration_date, deletion_date FROM sends WHERE user_id = ? ORDER BY updated_at DESC LIMIT ? OFFSET ?'
+      'SELECT id, user_id, type, name, notes, data, key, password_hash, password_salt, password_iterations, auth_type, emails, max_access_count, access_count, disabled, hide_email, created_at, updated_at, expiration_date, deletion_date FROM sends WHERE user_id = ? ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?'
     )
     .bind(userId, limit, offset)
     .all<any>();

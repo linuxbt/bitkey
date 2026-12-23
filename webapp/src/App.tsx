@@ -1118,6 +1118,17 @@ export default function App() {
     // wrapped key) and decrypted vault data from before the lock.
     queryClient.clear();
     clearPasswordSecurityCache();
+    // deep840: backup-browser cache and generator settings do not
+    // survive logout on a shared machine.
+    try {
+      for (let i = window.localStorage.length - 1; i >= 0; i -= 1) {
+        const key = window.localStorage.key(i) || '';
+        if (key.startsWith('nodewarden.backup.remote-browser')
+          || key.startsWith('nodewarden.passwordGenerator.settings')) {
+          window.localStorage.removeItem(key);
+        }
+      }
+    } catch { /* storage unavailable */ }
     if (options.broadcast !== false && !IS_DEMO_MODE) broadcastLockSync('lock');
     // Drop any pending confirm (its closure may capture entered passwords,
     // e.g. change-master-password) and the disable-TOTP dialog so neither

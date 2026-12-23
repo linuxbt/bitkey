@@ -444,6 +444,20 @@ function normalizeDestinationRecord(
       if (!from || !to || new URL(from).origin !== new URL(to).origin) {
         throw new Error('Re-enter the backup credentials when changing hosts');
       }
+      // deep840: a preserved secret also binds to the account and
+      // path it was entered for, not just the host.
+      const prev = previous.destination as S3BackupDestination & WebDavBackupDestination;
+      const next = destination as S3BackupDestination & WebDavBackupDestination;
+      const accountChanged = 'endpoint' in destination
+        ? prev.accessKeyId !== next.accessKeyId || prev.bucket !== next.bucket
+        : prev.username !== next.username;
+      const pathChanged = 'endpoint' in destination
+        ? (prev.rootPath || '') !== (next.rootPath || '')
+        : (prev.remotePath || '') !== (next.remotePath || '')
+          || prev.baseUrl !== next.baseUrl;
+      if (accountChanged || pathChanged) {
+        throw new Error('Re-enter the backup credentials when changing account or path');
+      }
     }
   }
 
@@ -832,15 +846,22 @@ export async function updateBackupDestinationRuntime(
   destinationId: string,
   mutator: (runtime: BackupRuntimeState) => BackupRuntimeState
 ): Promise<BackupRuntimeState> {
-  const runtimes = await loadBackupRuntimeStates(storage);
-  const current = runtimes.get(destinationId) || normalizeRuntime(null);
-  const next = normalizeRuntime(mutator(current));
-  runtimes.set(destinationId, next);
-  await storage.setConfigValue(BACKUP_RUNTIME_CONFIG_KEY, JSON.stringify({
-    version: 1,
-    destinations: Object.fromEntries(runtimes.entries()),
-  }));
-  return next;
+  // deep840: CAS retry so concurrent runs updating different
+  // destinations cannot lose each other's runtime state.
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const raw = await storage.getConfigValue(BACKUP_RUNTIME_CONFIG_KEY);
+    const runtimes = await loadBackupRuntimeStates(storage);
+    const current = runtimes.get(destinationId) || normalizeRuntime(null);
+    const next = normalizeRuntime(mutator(current));
+    runtimes.set(destinationId, next);
+    const written = await storage.compareAndSwapConfigValue(
+      BACKUP_RUNTIME_CONFIG_KEY,
+      raw,
+      JSON.stringify({ version: 1, destinations: Object.fromEntries(runtimes.entries()) })
+    );
+    if (written) return next;
+  }
+  throw new Error('Backup runtime state changed concurrently; retry');
 }
 
 export async function normalizeImportedBackupSettingsValue(

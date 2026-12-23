@@ -160,3 +160,11 @@ backup-private*
 !src/**/*.json
 !webapp/**/*.json
 !shared/**/*.json
+
+# deep840: local dumps / databases / npm credentials (migrations stay committable)
+.npmrc
+*.dump
+*.sqlite
+*.sqlite3
+*.db
+!migrations/**/*.sql

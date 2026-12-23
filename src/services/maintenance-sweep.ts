@@ -322,6 +322,25 @@ export async function runMaintenanceSweep(
   // counter reconciliation COUNT(*) scans only on the daily slot
   // (deep600 #10) — the counters drive eviction meanwhile and any
   // drift is corrected within a day.
+  // deep840: expired-row deletes for the four temp tables the sweep
+  // previously never touched.
+  await runBoundedDeleteBatches(db,
+    'DELETE FROM used_attachment_download_tokens WHERE jti IN (' +
+    'SELECT jti FROM used_attachment_download_tokens WHERE expires_at < ? LIMIT ?)',
+    [nowMs, maxDeletes], deleted, 'usedAttachmentTokensExpired');
+  await runBoundedDeleteBatches(db,
+    'DELETE FROM used_user_verification_tokens WHERE jti IN (' +
+    'SELECT jti FROM used_user_verification_tokens WHERE expires_at < ? LIMIT ?)',
+    [nowMs, maxDeletes], deleted, 'usedUserVerificationTokensExpired');
+  await runBoundedDeleteBatches(db,
+    'DELETE FROM totp_login_replays WHERE (user_id, time_counter) IN (' +
+    'SELECT user_id, time_counter FROM totp_login_replays WHERE consumed_at < ? LIMIT ?)',
+    [nowMs - 24 * 60 * 60 * 1000, maxDeletes], deleted, 'totpReplaysExpired');
+  await runBoundedDeleteBatches(db,
+    'DELETE FROM auth_requests WHERE id IN (' +
+    'SELECT id FROM auth_requests WHERE creation_date < ? LIMIT ?)',
+    [new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString(), maxDeletes], deleted, 'authRequestsExpired');
+
   await cleanupRateLimitTables(db, nowMs, { reconcile: dailyCapsRun });
 
   return { skipped: false, deleted, heavyCapsRun, dailyCapsRun };

@@ -69,7 +69,7 @@ export async function mapUserRow(row: any, secret?: string): Promise<User> {
 export async function getUser(db: D1Database, email: string, secret?: string): Promise<User | null> {
   const row = await db
     .prepare(`SELECT ${USER_SELECT_COLUMNS} FROM users WHERE email = ?`)
-    .bind(email.toLowerCase())
+    .bind(email.trim().toLowerCase())
     .first<any>();
   if (!row) return null;
   return mapUserRow(row, secret);
@@ -91,9 +91,46 @@ export async function getUserCount(db: D1Database): Promise<number> {
 
 export async function getAllUsers(db: D1Database, secret?: string): Promise<User[]> {
   const res = await db
-    .prepare(`SELECT ${USER_SELECT_COLUMNS} FROM users ORDER BY created_at ASC`)
+    .prepare(`SELECT ${USER_SELECT_COLUMNS} FROM users ORDER BY created_at ASC, id ASC`)
     .all<any>();
   return Promise.all((res.results || []).map((row) => mapUserRow(row, secret)));
+}
+
+export interface AdminUserSummary {
+  id: string;
+  email: string;
+  name: string;
+  role: string;
+  status: string;
+  hasTotp: boolean;
+  hasYubiKey: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// deep840: admin listing must not decrypt (or even read) account
+// secrets; presence flags are computed in SQL.
+export async function listAdminUserSummaries(db: D1Database): Promise<AdminUserSummary[]> {
+  const res = await db
+    .prepare(
+      'SELECT id, email, name, role, status, created_at, updated_at, ' +
+      '(totp_secret IS NOT NULL) AS has_totp, ' +
+      '(yubikey_key1 IS NOT NULL OR yubikey_key2 IS NOT NULL OR yubikey_key3 IS NOT NULL ' +
+      'OR yubikey_key4 IS NOT NULL OR yubikey_key5 IS NOT NULL) AS has_yubikey ' +
+      'FROM users ORDER BY created_at ASC, id ASC'
+    )
+    .all<any>();
+  return (res.results || []).map((row) => ({
+    id: row.id,
+    email: row.email,
+    name: row.name,
+    role: row.role === 'admin' ? 'admin' : 'user',
+    status: row.status === 'banned' ? 'banned' : 'active',
+    hasTotp: !!row.has_totp,
+    hasYubiKey: !!row.has_yubikey,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }));
 }
 
 export async function saveUser(db: D1Database, safeBind: SafeBind, user: User, secret?: string): Promise<void> {

@@ -194,7 +194,10 @@ export class AuthService {
   // Refresh access token
   async refreshAccessTokenDetailed(refreshToken: string): Promise<RefreshAccessTokenResult> {
     const record = await this.storage.getRefreshTokenRecord(refreshToken);
-    if (!record?.userId) return { ok: false, reason: await this.storage.rejectSpentRefreshToken(refreshToken) };
+    if (!record?.userId) {
+      const rejected = await this.storage.rejectSpentRefreshTokenDetailed(refreshToken);
+      return { ok: false, reason: rejected.reason, userId: rejected.userId ?? undefined, deviceIdentifier: rejected.deviceIdentifier };
+    }
     if (!record.securityStamp || !record.absoluteExpiresAt || record.absoluteExpiresAt <= Date.now() ||
         (record.deviceIdentifier && !record.deviceSessionStamp)) {
       await this.storage.deleteRefreshToken(refreshToken);
@@ -238,7 +241,8 @@ export class AuthService {
     const accessToken = await this.generateAccessToken(user, device);
     const next = createRefreshToken();
     if (!await this.storage.rotateRefreshToken(refreshToken, next, expiresAt, now)) {
-      return { ok: false, reason: await this.storage.rejectSpentRefreshToken(refreshToken), userId: user.id, deviceIdentifier: record.deviceIdentifier };
+      const rejected = await this.storage.rejectSpentRefreshTokenDetailed(refreshToken);
+      return { ok: false, reason: rejected.reason, userId: user.id, deviceIdentifier: record.deviceIdentifier };
     }
     return { ok: true, accessToken, refreshToken: next, user, device, expiresAt };
   }

@@ -173,8 +173,8 @@ export async function getBlobObject(env: Env, key: string): Promise<BlobObject |
     const result = await env.ATTACHMENTS_KV.getWithMetadata<KVBlobMetadata>(key, 'arrayBuffer');
     if (!result.value) return null;
 
-    const sizeFromMeta = Number(result.metadata?.size || 0);
-    const size = sizeFromMeta > 0 ? sizeFromMeta : result.value.byteLength;
+    // deep840: actual byte length wins over stored metadata.
+    const size = result.value.byteLength;
     const body = new Response(result.value).body;
 
     return {

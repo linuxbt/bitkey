@@ -541,7 +541,7 @@ export async function loadRemoteAttachmentIndex(
 ): Promise<RemoteAttachmentIndex> {
   let file: Awaited<ReturnType<RemoteBackupTransferSession['download']>>;
   try {
-    file = await session.download(REMOTE_ATTACHMENT_INDEX_PATH);
+    file = await session.download(REMOTE_ATTACHMENT_INDEX_PATH, REMOTE_ATTACHMENT_INDEX_MAX_BYTES);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const normalized = message.toLowerCase();
@@ -618,6 +618,13 @@ export async function saveRemoteAttachmentIndex(
 ): Promise<void> {
   index.archiveRegisteredAt = index.archiveRegisteredAt || new Map();
   index.rebuildFailures = index.rebuildFailures || new Map();
+  // deep840: the rebuild-failure ledger keeps only the newest entries.
+  if (index.rebuildFailures.size > REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_FAILURES) {
+    const oldest = Array.from(index.rebuildFailures.entries())
+      .sort((a, b) => a[1].failedAt.localeCompare(b[1].failedAt, 'en'))
+      .slice(0, index.rebuildFailures.size - REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_FAILURES);
+    for (const [name] of oldest) index.rebuildFailures.delete(name);
+  }
   index.destinationBinding = await expectedIndexBinding(env, destinationIdentity);
   const state = await readRemoteAttachmentIndexState(env, index.destinationBinding);
   index.generation = Math.max(index.generation || 0, state?.generation || 0) + 1;
@@ -794,14 +801,21 @@ export async function rebuildRemoteArchiveRegistry(
       skipped.push(fileName);
       continue;
     }
-    if (attempts > 0
-        && downloadedBytes + listedSize > REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_BYTES_PER_RUN) {
+    // deep840: budget on actual bytes, not the listing's claimed
+    // size (a hostile listing can claim 0). The download itself is
+    // capped at the remaining budget; hitting the cap defers the
+    // archive to the next run instead of negative-caching it.
+    if (downloadedBytes >= REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_BYTES_PER_RUN
+        || (listedSize > 0
+          && downloadedBytes + listedSize > REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_BYTES_PER_RUN)) {
       break;
     }
     attempts += 1;
     try {
       await options.keepAlive?.();
-      const file = await session.download(fileName);
+      const remainingBudget = REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_BYTES_PER_RUN - downloadedBytes;
+      const file = await session.download(
+        fileName, Math.min(MAX_BACKUP_ARCHIVE_BYTES, remainingBudget));
       downloadedBytes += file.bytes.byteLength;
       if (file.bytes.byteLength > MAX_BACKUP_ARCHIVE_BYTES
           || !await verifyBackupArchiveFileNameChecksum(file.bytes, fileName)) {
@@ -860,7 +874,11 @@ export async function rebuildRemoteArchiveRegistry(
         seenGenerations.add(generationKey);
         registered.push(fileName);
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof Error && /exceeds size limit/.test(error.message)
+          && downloadedBytes >= REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_BYTES_PER_RUN - MAX_BACKUP_ARCHIVE_BYTES) {
+        break;
+      }
       recordFailure(fileName, listedSize);
       skipped.push(fileName);
     }
@@ -3141,8 +3159,12 @@ export async function handleDeleteTrustedBackupSignerKey(request: Request, env: 
         metadata: { keyId },
       });
     }
+    if (removed === 0) {
+      return attachRotatedRecoveryCode(
+        errorResponse('Trusted signer key not found', 404), stepUpResult);
+    }
     return attachRotatedRecoveryCode(
-      jsonResponse({ object: 'backup-trusted-signer-key', keyId, deleted: true }), stepUpResult);
+      jsonResponse({ object: 'backup-trusted-signer-key', keyId: keyId.toLowerCase(), deleted: true }), stepUpResult);
   } catch (error) {
     return attachRotatedRecoveryCode(
       errorResponse(error instanceof Error ? error.message : 'Trusted signer key deletion failed', 409),

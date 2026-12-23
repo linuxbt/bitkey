@@ -192,7 +192,7 @@ export async function bulkDeleteFolders(
 
 export function allFoldersStatement(db: D1Database, userId: string): D1PreparedStatement {
   return db
-    .prepare('SELECT id, user_id, name, created_at, updated_at FROM folders WHERE user_id = ? ORDER BY updated_at DESC')
+    .prepare('SELECT id, user_id, name, created_at, updated_at FROM folders WHERE user_id = ? ORDER BY updated_at DESC, id DESC')
     .bind(userId);
 }
 
@@ -208,7 +208,7 @@ export async function getAllFolders(db: D1Database, userId: string): Promise<Fol
 export async function getFoldersPage(db: D1Database, userId: string, limit: number, offset: number): Promise<Folder[]> {
   const res = await db
     .prepare(
-      'SELECT id, user_id, name, created_at, updated_at FROM folders WHERE user_id = ? ORDER BY updated_at DESC LIMIT ? OFFSET ?'
+      'SELECT id, user_id, name, created_at, updated_at FROM folders WHERE user_id = ? ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?'
     )
     .bind(userId, limit, offset)
     .all<any>();

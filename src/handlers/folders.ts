@@ -114,7 +114,7 @@ export async function handleCreateFolder(request: Request, env: Env, userId: str
     return errorResponse('Invalid JSON', 400);
   }
 
-  if (typeof body.name !== 'string' || !body.name) {
+  if (!body || typeof body !== 'object' || typeof body.name !== 'string' || !body.name.trim()) {
     return errorResponse('Name is required', 400);
   }
   if (body.name.length > LIMITS.request.folderNameMaxLength) {
@@ -159,9 +159,12 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
     return errorResponse('Invalid JSON', 400);
   }
 
+  if (!body || typeof body !== 'object') {
+    return errorResponse('Invalid JSON', 400);
+  }
   const expectedUpdatedAt = folder.updatedAt;
-  if (body.name !== undefined && typeof body.name !== 'string') {
-    return errorResponse('Name must be a string', 400);
+  if (body.name !== undefined && (typeof body.name !== 'string' || !body.name.trim())) {
+    return errorResponse('Name must be a nonempty string', 400);
   }
   if (typeof body.name === 'string' && body.name.length > LIMITS.request.folderNameMaxLength) {
     return errorResponse(`Name must be ${LIMITS.request.folderNameMaxLength} characters or fewer`, 400);

@@ -51,7 +51,13 @@ function parseArgs(argv) {
       args.ref = arg.slice('--ref='.length);
     } else if (arg === '--allow-large-change') {
       args.allowLargeChange = true;
+    } else {
+      // deep840: unknown arguments fail loudly instead of being ignored.
+      throw new Error(`Unknown argument: ${arg} (expected --ref <ref> or --allow-large-change)`);
     }
+  }
+  if (!args.ref || !String(args.ref).trim()) {
+    throw new Error('--ref requires a non-empty value');
   }
   return args;
 }
@@ -81,11 +87,36 @@ async function fetchText(url, accept = 'text/plain') {
   if (!response.ok) {
     throw new Error(`Failed to fetch ${url}: HTTP ${response.status}`);
   }
-  const text = await response.text();
-  if (text.length > MAX_SOURCE_BYTES) {
-    throw new Error(`Refusing oversized upstream source (${text.length} bytes): ${url}`);
+  // deep840: stream with a hard cap instead of buffering the whole
+  // body first and measuring afterwards.
+  const declared = Number(response.headers.get('content-length') || 0);
+  if (declared > MAX_SOURCE_BYTES) {
+    throw new Error(`Refusing oversized upstream source (${declared} bytes): ${url}`);
   }
-  return text;
+  if (!response.body) {
+    const text = await response.text();
+    if (text.length > MAX_SOURCE_BYTES) {
+      throw new Error(`Refusing oversized upstream source (${text.length} bytes): ${url}`);
+    }
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_SOURCE_BYTES) {
+      await reader.cancel().catch(() => {});
+      throw new Error(`Refusing oversized upstream source (>${MAX_SOURCE_BYTES} bytes): ${url}`);
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return new TextDecoder().decode(bytes);
 }
 
 // A branch/tag name is mutable: whatever it points at when the files are
@@ -444,11 +475,13 @@ async function main() {
   }
   await mkdir(OUTPUT_DIR, { recursive: true });
   // codeql[js/http-to-file-access]
+  // codeql[js/http-to-file-access]
   await writeFile(OUT_FILE, `${rulesJson}\n`, 'utf8');
   // Each suppression comment covers only the single line below it;
   // the meta write needs its own (alert #91 was this line). The
   // charset guard above is the real fix; the directive stays as a
   // second line of defence if the analyzer does not credit the guard.
+  // codeql[js/http-to-file-access]
   // codeql[js/http-to-file-access]
   await writeFile(META_FILE, `${metaJson}\n`, 'utf8');
 

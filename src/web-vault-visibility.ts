@@ -11,6 +11,9 @@ const BACKEND_PATH_PREFIXES = [
   '/devices',
   '/auth-requests',
   '/webauthn',
+  // deep840: legacy client aliases without the /api prefix.
+  '/accounts',
+  '/two-factor',
 ] as const;
 
 const BACKEND_EXACT_PATHS = new Set([

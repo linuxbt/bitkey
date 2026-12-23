@@ -163,7 +163,11 @@ export function getOfflineUnlockKdfConfig(email: string): PreloginKdfConfig | nu
 async function profileCipher(keys: VaultKeys, account: string, config: UnlockConfig, expiresAt: number) {
   const { profileKey, kdfType, kdfIterations, kdfMemory, kdfParallelism } = config;
   const context = JSON.stringify(['bitkey.offline.profile.v2', account, profileKey, kdfType, kdfIterations, kdfMemory, kdfParallelism, expiresAt]);
-  const material = await hkdf(base64ToBytes(keys.symEncKey), base64ToBytes(keys.symMacKey), context, 48);
+  const encKey = base64ToBytes(keys.symEncKey);
+  const macKey = base64ToBytes(keys.symMacKey);
+  // deep840: exact key material lengths (32-byte enc key, 16-byte kid).
+  if (encKey.length !== 32 || macKey.length !== 16) throw new Error('Invalid offline unlock key material');
+  const material = await hkdf(encKey, macKey, context, 48);
   return { enc: material.subarray(0, 32), kid: material.subarray(32) };
 }
 

@@ -1,4 +1,5 @@
 import { Decoder, Encoder } from 'cbor-x';
+import { assertCborStructure } from '@shared/cbor-precheck';
 
 export const WEB_CRYPTO_UNAVAILABLE_MESSAGE =
   'Secure browser cryptography is unavailable. Open NodeWarden over HTTPS in a supported browser.';
@@ -111,7 +112,8 @@ export async function pbkdf2(
   iterations: number,
   keyLen: number
 ): Promise<Uint8Array> {
-  if (!Number.isSafeInteger(iterations) || iterations < 1 || iterations > 2000000) {
+  if (!Number.isSafeInteger(iterations) || iterations < 1 || iterations > 2000000
+    || !Number.isSafeInteger(keyLen) || keyLen < 16 || keyLen > 128) {
     throw new Error('Invalid PBKDF2 parameters');
   }
   const pwdBytes = typeof passwordOrBytes === 'string' ? new TextEncoder().encode(passwordOrBytes) : passwordOrBytes;
@@ -127,6 +129,10 @@ export async function pbkdf2(
 }
 
 export async function hkdfExpand(prk: Uint8Array, info: string, length: number): Promise<Uint8Array> {
+  if (prk.length < 16 || prk.length > 128 || !Number.isSafeInteger(length) || length < 1 || length > 8160
+    || String(info || '').length > 1024) {
+    throw new Error('Invalid HKDF parameters');
+  }
   const infoBytes = new TextEncoder().encode(info || '');
   const subtle = requireWebCrypto().subtle;
   const key = await subtle.importKey('raw', toBufferSource(prk), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
@@ -158,6 +164,10 @@ export async function hkdf(
 ): Promise<Uint8Array> {
   const saltBytes = typeof salt === 'string' ? new TextEncoder().encode(salt) : salt;
   const infoBytes = typeof info === 'string' ? new TextEncoder().encode(info) : info;
+  if (!ikm.length || ikm.length > 4096 || saltBytes.length > 4096 || infoBytes.length > 4096
+    || !Number.isSafeInteger(outputByteSize) || outputByteSize < 1 || outputByteSize > 8160) {
+    throw new Error('Invalid HKDF parameters');
+  }
   const params: HkdfParams = {
     name: 'HKDF',
     salt: toBufferSource(saltBytes),
@@ -298,6 +308,11 @@ export async function xaes256GcmDecrypt(
 
 const coseEncoder = new Encoder({ useRecords: false, structuredClone: false, pack: false, mapsAsObjects: false, tagUint8Array: false });
 const coseDecoder = new Decoder({ mapsAsObjects: false });
+// deep840: size/depth pre-check before every COSE decode.
+export function decodeCborChecked(bytes: Uint8Array, maxBytes = 1024 * 1024): any {
+  assertCborStructure(bytes, { maxBytes });
+  return coseDecoder.decode(bytes);
+}
 const COSE_XAES_256_GCM = -70010;
 const PADDED_TEXT = 'application/x.bitwarden.utf8-padded';
 const LEGACY_ITEM_KEY = 'application/x.bitwarden.legacy-key';
@@ -321,7 +336,7 @@ export function encodeXaesKey(enc: Uint8Array, kid: Uint8Array, padded = true): 
 
 export function parseXaesKey(encoded: Uint8Array, padded = true): XaesKeyParts {
   if (padded && (encoded.length <= 64 || encoded[encoded.length - 1] !== 1)) throw new Error('Invalid XAES key padding');
-  const key = coseDecoder.decode(padded ? encoded.subarray(0, -1) : encoded);
+  const key = decodeCborChecked(padded ? encoded.subarray(0, -1) : encoded);
   if (!(key instanceof Map)) throw new Error('Invalid COSE symmetric key');
   const enc = key.get(-1);
   const kid = key.get(2);
@@ -349,12 +364,12 @@ interface CoseEncrypt0 {
 }
 
 function parseCoseEncrypt0(encoded: Uint8Array): CoseEncrypt0 {
-  const cose = coseDecoder.decode(encoded);
+  const cose = decodeCborChecked(encoded);
   if (!Array.isArray(cose) || cose.length !== 3 || !(cose[0] instanceof Uint8Array) ||
       !(cose[1] instanceof Map) || !(cose[2] instanceof Uint8Array)) {
     throw new Error('Invalid COSE_Encrypt0 structure');
   }
-  const protectedHeaders = coseDecoder.decode(cose[0]);
+  const protectedHeaders = decodeCborChecked(cose[0]);
   const nonce = cose[1].get(5);
   const kid = protectedHeaders instanceof Map ? protectedHeaders.get(4) : null;
   const contentType = protectedHeaders instanceof Map ? protectedHeaders.get(3) : null;
@@ -451,13 +466,13 @@ export async function decryptVaultItemEnvelope(
     const item = await unwrapXaesKey(key, userEnc, userKid);
     encodedCek = await decryptBw(wrappedCek, item.enc, item.kid, 'coseKey');
   }
-  const cek = coseDecoder.decode(encodedCek);
-  const box = coseDecoder.decode(base64ToBytes(envelope));
+  const cek = decodeCborChecked(encodedCek);
+  const box = decodeCborChecked(base64ToBytes(envelope));
   if (!(cek instanceof Map) || cek.get(1) !== 4 || cek.get(3) !== 3 || !Array.isArray(cek.get(4)) || !cek.get(4).includes(4) ||
       !(cek.get(-1) instanceof Uint8Array) || cek.get(-1).length !== 32 || !(cek.get(2) instanceof Uint8Array) || cek.get(2).length !== 16 ||
       !Array.isArray(box) || box.length !== 3 || !(box[0] instanceof Uint8Array) || !(box[1] instanceof Map) ||
       box[1].size !== 1 || !(box[2] instanceof Uint8Array) || box[2].length < 16) throw new Error('Invalid vault item envelope');
-  const headers = coseDecoder.decode(box[0]);
+  const headers = decodeCborChecked(box[0]);
   const iv = box[1].get(5);
   // The protected namespaces bind this envelope to DataEnvelope / VaultItem.
   if (!(headers instanceof Map) || headers.size !== 5 || headers.get(1) !== 3 || headers.get(3) !== 'application/x.bitwarden.cbor-padded' ||

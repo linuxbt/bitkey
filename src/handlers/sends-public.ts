@@ -189,7 +189,8 @@ export async function handleAccessSend(request: Request, env: Env, accessId: str
     // delivering the text now would honor the old password. Re-read
     // and compare before the content leaves (the count stays spent).
     const current = await storage.getSend(send.id);
-    if (!current || await sendPasswordVersion(current) !== passwordVersion) {
+    if (!current || await sendPasswordVersion(current) !== passwordVersion
+      || !isSendAvailable(current, { ignoreMaxAccessCount: true })) {
       return errorResponse('Send authorization changed', 401);
     }
     send.accessCount += 1;
@@ -275,11 +276,18 @@ export async function handleAccessSendFile(
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
   send.accessCount += 1;
+  // deep840: full availability re-check on a fresh read before the
+  // download token is minted (disabled/expired/deleted mid-request).
+  const current = await storage.getSend(send.id);
+  if (!current || !isSendAvailable(current, { ignoreMaxAccessCount: true })
+    || current.type !== SendType.File || !await isFileSendReady(env, current)) {
+    return errorResponse(SEND_INACCESSIBLE_MSG, 404);
+  }
   const revisionDate = await storage.updateRevisionDate(send.userId);
   notifyVaultSyncForRequest(request, env, send.userId, revisionDate);
   notifySendUpdateForRequest(request, env, send.id, send.userId, revisionDate);
 
-  const token = await createSendFileDownloadToken(send.id, fileId, secret, await sendPasswordVersion(send));
+  const token = await createSendFileDownloadToken(send.id, fileId, secret, await sendPasswordVersion(current));
   const url = new URL(request.url);
   const downloadUrl = `${url.origin}/api/sends/${send.id}/${fileId}?t=${token}`;
 
@@ -320,7 +328,8 @@ export async function handleAccessSendV2(request: Request, env: Env): Promise<Re
     // Re-read after counting: a password rotation landing mid-request
     // must not let the old authorization deliver the text.
     const current = await storage.getSend(send.id);
-    if (!current || claims.passwordVersion !== await sendPasswordVersion(current)) {
+    if (!current || claims.passwordVersion !== await sendPasswordVersion(current)
+      || !isSendAvailable(current, { ignoreMaxAccessCount: true })) {
       return errorResponse('Send authorization changed', 401);
     }
     send.accessCount += 1;
@@ -370,11 +379,17 @@ export async function handleAccessSendFileV2(request: Request, env: Env, fileId:
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
   send.accessCount += 1;
+  const current = await storage.getSend(send.id);
+  if (!current || !isSendAvailable(current, { ignoreMaxAccessCount: true })
+    || current.type !== SendType.File || !await isFileSendReady(env, current)
+    || claims.passwordVersion !== await sendPasswordVersion(current)) {
+    return errorResponse(SEND_INACCESSIBLE_MSG, 404);
+  }
   const revisionDate = await storage.updateRevisionDate(send.userId);
   notifyVaultSyncForRequest(request, env, send.userId, revisionDate);
   notifySendUpdateForRequest(request, env, send.id, send.userId, revisionDate);
 
-  const downloadToken = await createSendFileDownloadToken(send.id, fileId, jwt.secret, await sendPasswordVersion(send));
+  const downloadToken = await createSendFileDownloadToken(send.id, fileId, jwt.secret, await sendPasswordVersion(current));
   const url = new URL(request.url);
   const downloadUrl = `${url.origin}/api/sends/${send.id}/${fileId}?t=${downloadToken}`;
 
@@ -449,7 +464,7 @@ export async function handleDownloadSendFile(
       'Content-Type': sanitizeDownloadContentType(object.contentType),
       'Content-Length': String(object.size),
       'Content-Disposition': contentDispositionAttachment(fileName, 'send-file'),
-      'Cache-Control': 'private, no-cache',
+      'Cache-Control': 'private, no-store',
       'X-Content-Type-Options': 'nosniff',
     },
   });

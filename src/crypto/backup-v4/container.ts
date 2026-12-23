@@ -167,12 +167,19 @@ export function decodeHeader(bytes: Uint8Array): V4Header {
   const suiteIdLength = bytes[offset]; offset += 1;
   if (suiteIdLength === 0 || suiteIdLength > SUITE_ID_SLOT) throw new Error('Invalid suiteId length');
   const suiteId = new TextDecoder().decode(bytes.subarray(offset, offset + suiteIdLength));
+  // deep840: slot padding must be zero, not smuggled bytes.
+  if (bytes.subarray(offset + suiteIdLength, offset + SUITE_ID_SLOT).some((b) => b !== 0)) {
+    throw new Error('Invalid suiteId padding');
+  }
   offset += SUITE_ID_SLOT;
   if (!isHybridSuiteId(suiteId)) throw new Error(`Unsupported backup suite: ${suiteId}`);
   const suite = backupSuiteFor('ML-KEM-1024');
   const keyIdLength = bytes[offset]; offset += 1;
   if (keyIdLength === 0 || keyIdLength > KEY_ID_SLOT) throw new Error('Invalid keyId length');
   const keyId = new TextDecoder().decode(bytes.subarray(offset, offset + keyIdLength));
+  if (bytes.subarray(offset + keyIdLength, offset + KEY_ID_SLOT).some((b) => b !== 0)) {
+    throw new Error('Invalid keyId padding');
+  }
   offset += KEY_ID_SLOT;
   const backupId = bytes.slice(offset, offset + suite.backupIdBytes); offset += suite.backupIdBytes;
   const kdfSalt = bytes.slice(offset, offset + suite.kdfSaltBytes); offset += suite.kdfSaltBytes;
@@ -264,12 +271,28 @@ export function decodeManifest(bytes: Uint8Array): V4Manifest {
       chunks.hashes.some((hash) => typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash))) {
     throw new Error('Invalid manifest chunks');
   }
-  if (typeof obj.exportedAt !== 'string' || typeof obj.appVersion !== 'string' ||
-      typeof obj.suiteId !== 'string' || typeof obj.keyId !== 'string' ||
-      !Number.isSafeInteger(obj.formatVersion) ||
-      !obj.tableCounts || typeof obj.tableCounts !== 'object' ||
-      !obj.includes || typeof obj.includes !== 'object') {
+  if (typeof obj.exportedAt !== 'string' || !Number.isFinite(Date.parse(obj.exportedAt))
+      || typeof obj.appVersion !== 'string' || obj.appVersion.length > 64
+      || typeof obj.suiteId !== 'string' || typeof obj.keyId !== 'string'
+      || !/^[0-9a-f]{64}$/.test(obj.keyId)
+      || !Number.isSafeInteger(obj.formatVersion)
+      || !obj.tableCounts || typeof obj.tableCounts !== 'object' || Array.isArray(obj.tableCounts)
+      || Object.values(obj.tableCounts as Record<string, unknown>)
+        .some((v) => !Number.isSafeInteger(v) || (v as number) < 0 || (v as number) > 10_000_000)
+      || !obj.includes || typeof obj.includes !== 'object'
+      || typeof (obj.includes as Record<string, unknown>).attachments !== 'boolean'
+      || (chunks.count as number) < 1 || (chunks.count as number) > BACKUP_V4.maxChunkCount
+      || (chunks.size as number) < 1024 || (chunks.size as number) > 64 * 1024 * 1024
+      || chunks.hashes.length !== chunks.count) {
     throw new Error('Invalid manifest fields');
+  }
+  if (obj.blobSummary != null) {
+    const summary = obj.blobSummary as Record<string, unknown>;
+    if (typeof summary !== 'object' || Array.isArray(summary)
+      || ['attachmentFiles', 'totalBytes', 'largestObjectBytes']
+        .some((k) => !Number.isSafeInteger(summary[k]) || (summary[k] as number) < 0)) {
+      throw new Error('Invalid manifest blob summary');
+    }
   }
   return {
     formatVersion: obj.formatVersion as number,
@@ -429,6 +452,12 @@ export function decodeContainer(bytes: Uint8Array): V4DecodedContainer {
   const chunks: V4EncryptedBlob[] = [];
   for (let i = 0; i < header.chunkCount; i += 1) {
     const chunkRead = readBlob(bytes, view, offset);
+    // deep840: chunk plaintext is 1..chunkSize; anything else is
+    // corrupt (producers split at chunkSize, short chunks are legal).
+    const plaintextLength = chunkRead.blob.ciphertext.length - BACKUP_V4.xaesTagBytes;
+    if (plaintextLength < 1 || plaintextLength > header.chunkSize) {
+      throw new Error('Invalid chunk length');
+    }
     chunks.push(chunkRead.blob);
     offset = chunkRead.offset;
   }

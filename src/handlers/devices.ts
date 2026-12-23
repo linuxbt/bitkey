@@ -356,6 +356,10 @@ export async function handleReportLostTrust(request: Request, env: Env, userId: 
   if (!deviceInfo.deviceIdentifier) return errorResponse('Please provide a device identifier', 400);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // deep840 A7: reporting lost trust actually clears that device's
+  // trust material and 2FA remember tokens, not just an audit row.
+  await storage.clearDeviceKeys(userId, [deviceInfo.deviceIdentifier]);
+  await storage.deleteTrustedTwoFactorTokensByDevice(userId, deviceInfo.deviceIdentifier);
   await writeAuditEvent(storage, {
     actorUserId: userId,
     action: 'device.lost_trust',

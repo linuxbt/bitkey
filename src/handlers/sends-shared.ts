@@ -15,6 +15,9 @@ import { isRestoreQuiesceActive } from '../services/backup-import';
 
 export const SEND_INACCESSIBLE_MSG = 'Send does not exist or is no longer available';
 const SEND_PASSWORD_ITERATIONS = 100_000;
+// deep840: stored/imported iteration counts above this are refused
+// instead of burning Worker CPU on an attacker-chosen PBKDF2 cost.
+const MAX_SEND_PASSWORD_ITERATIONS = 1_000_000;
 export const SEND_PASSWORD_LIMIT_SCOPE = 'send-password';
 
 export function notifyVaultSyncForRequest(
@@ -83,7 +86,11 @@ export function getAliasedProp(source: unknown, aliases: string[]): { present: b
 }
 
 export function base64UrlEncode(data: Uint8Array): string {
-  const base64 = btoa(String.fromCharCode(...data));
+  let binary = '';
+  for (let i = 0; i < data.length; i += 0x8000) {
+    binary += String.fromCharCode(...data.subarray(i, i + 0x8000));
+  }
+  const base64 = btoa(binary);
   return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
@@ -218,13 +225,14 @@ export function isSendAvailable(
 
   if (send.expirationDate) {
     const expirationMs = new Date(send.expirationDate).getTime();
-    if (!Number.isNaN(expirationMs) && now >= expirationMs) {
+    // deep840: an unparseable date fails closed, never open.
+    if (Number.isNaN(expirationMs) || now >= expirationMs) {
       return false;
     }
   }
 
   const deletionMs = new Date(send.deletionDate).getTime();
-  if (!Number.isNaN(deletionMs) && now >= deletionMs) {
+  if (Number.isNaN(deletionMs) || now >= deletionMs) {
     return false;
   }
 
@@ -241,7 +249,7 @@ export function isSendAvailable(
 // back to life by pushing the date out again.
 export function isSendDeletionDue(send: Send, nowMs: number = Date.now()): boolean {
   const deletionMs = new Date(send.deletionDate).getTime();
-  return !Number.isNaN(deletionMs) && nowMs >= deletionMs;
+  return Number.isNaN(deletionMs) || nowMs >= deletionMs;
 }
 
 async function deleteSendFileBlob(env: Env, send: Send): Promise<void> {
@@ -504,6 +512,9 @@ export async function verifySendPassword(send: Send, password: string): Promise<
     return verifySendPasswordHashB64(send, password);
   }
 
+  if (!Number.isInteger(send.passwordIterations)
+    || send.passwordIterations < 1
+    || send.passwordIterations > MAX_SEND_PASSWORD_ITERATIONS) return false;
   const salt = base64UrlDecode(send.passwordSalt);
   const expected = base64UrlDecode(send.passwordHash);
   if (!salt || !expected) return false;

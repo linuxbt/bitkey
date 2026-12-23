@@ -655,15 +655,23 @@ async function listWebDavEntries(config: WebDavBackupDestination, relativePath: 
     });
   }
 
+  // deep840: a hostile/buggy server repeating entries must not
+  // multiply retention or orphan-scan work.
+  const seenPaths = new Set<string>();
+  const deduped = items.filter((item) => {
+    if (seenPaths.has(item.path)) return false;
+    seenPaths.add(item.path);
+    return true;
+  });
   return {
     provider: 'webdav',
     currentPath,
     parentPath: parentPath(currentPath),
-    items: sortRemoteItems(items),
+    items: sortRemoteItems(deduped),
   };
 }
 
-async function downloadFromWebDav(config: WebDavBackupDestination, relativePath: string): Promise<RemoteBackupFile> {
+async function downloadFromWebDav(config: WebDavBackupDestination, relativePath: string, maxBytes?: number): Promise<RemoteBackupFile> {
   const normalized = normalizeRelativePath(relativePath);
   if (!normalized || normalized.endsWith('/')) {
     throw new Error('Please select a backup file');
@@ -684,7 +692,7 @@ async function downloadFromWebDav(config: WebDavBackupDestination, relativePath:
     remotePath: normalized,
     fileName: basename(normalized) || 'backup.zip',
     contentType: String(response.headers.get('Content-Type') || 'application/zip').trim() || 'application/zip',
-    bytes: await readBackupResponse(response, BACKUP_DOWNLOAD_MAX_BYTES),
+    bytes: await readBackupResponse(response, Math.min(BACKUP_DOWNLOAD_MAX_BYTES, maxBytes ?? BACKUP_DOWNLOAD_MAX_BYTES)),
   };
 }
 
@@ -886,7 +894,7 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
   };
 }
 
-async function downloadFromS3(config: S3BackupDestination, relativePath: string): Promise<RemoteBackupFile> {
+async function downloadFromS3(config: S3BackupDestination, relativePath: string, maxBytes?: number): Promise<RemoteBackupFile> {
   const normalized = normalizeRelativePath(relativePath);
   if (!normalized || normalized.endsWith('/')) {
     throw new Error('Please select a backup file');
@@ -902,7 +910,7 @@ async function downloadFromS3(config: S3BackupDestination, relativePath: string)
     remotePath: normalized,
     fileName: basename(normalized) || 'backup.zip',
     contentType: String(response.headers.get('Content-Type') || 'application/zip').trim() || 'application/zip',
-    bytes: await readBackupResponse(response, BACKUP_DOWNLOAD_MAX_BYTES),
+    bytes: await readBackupResponse(response, Math.min(BACKUP_DOWNLOAD_MAX_BYTES, maxBytes ?? BACKUP_DOWNLOAD_MAX_BYTES)),
   };
 }
 
@@ -942,7 +950,7 @@ interface ConfiguredDestinationAdapter {
   upload: (config: WebDavBackupDestination | S3BackupDestination, archive: Uint8Array, fileName: string) => Promise<BackupUploadResult>;
   putFile: (config: WebDavBackupDestination | S3BackupDestination, relativePath: string, bytes: Uint8Array, options?: RemoteBackupFilePutOptions) => Promise<void>;
   list: (config: WebDavBackupDestination | S3BackupDestination, relativePath: string) => Promise<RemoteBackupListResult>;
-  download: (config: WebDavBackupDestination | S3BackupDestination, relativePath: string) => Promise<RemoteBackupFile>;
+  download: (config: WebDavBackupDestination | S3BackupDestination, relativePath: string, maxBytes?: number) => Promise<RemoteBackupFile>;
   deleteFile: (config: WebDavBackupDestination | S3BackupDestination, relativePath: string) => Promise<void>;
   exists: (config: WebDavBackupDestination | S3BackupDestination, relativePath: string) => Promise<boolean>;
   stat: (config: WebDavBackupDestination | S3BackupDestination, relativePath: string) => Promise<RemoteBackupFileStat | null>;
@@ -953,7 +961,7 @@ export interface RemoteBackupTransferSession {
   uploadArchive(archive: Uint8Array, fileName: string): Promise<BackupUploadResult>;
   putFile(relativePath: string, bytes: Uint8Array, options?: RemoteBackupFilePutOptions): Promise<void>;
   list(relativePath: string): Promise<RemoteBackupListResult>;
-  download(relativePath: string): Promise<RemoteBackupFile>;
+  download(relativePath: string, maxBytes?: number): Promise<RemoteBackupFile>;
   deleteFile(relativePath: string): Promise<void>;
   exists(relativePath: string): Promise<boolean>;
   stat(relativePath: string): Promise<RemoteBackupFileStat | null>;
@@ -973,7 +981,7 @@ function resolveConfiguredDestinationAdapter(
       upload: (config, archive, fileName) => uploadToWebDav(config as WebDavBackupDestination, archive, fileName),
       putFile: (config, relativePath, bytes, options) => putToWebDav(config as WebDavBackupDestination, relativePath, bytes, options),
       list: (config, relativePath) => listWebDavEntries(config as WebDavBackupDestination, relativePath),
-      download: (config, relativePath) => downloadFromWebDav(config as WebDavBackupDestination, relativePath),
+      download: (config, relativePath, maxBytes) => downloadFromWebDav(config as WebDavBackupDestination, relativePath, maxBytes),
       deleteFile: (config, relativePath) => deleteFromWebDav(config as WebDavBackupDestination, relativePath),
       exists: (config, relativePath) => existsInWebDav(config as WebDavBackupDestination, relativePath),
       stat: (config, relativePath) => statWebDavFile(config as WebDavBackupDestination, relativePath),
@@ -986,7 +994,7 @@ function resolveConfiguredDestinationAdapter(
       upload: (config, archive, fileName) => uploadToS3(config as S3BackupDestination, archive, fileName),
       putFile: (config, relativePath, bytes, options) => putToS3(config as S3BackupDestination, relativePath, bytes, options),
       list: (config, relativePath) => listS3Entries(config as S3BackupDestination, relativePath),
-      download: (config, relativePath) => downloadFromS3(config as S3BackupDestination, relativePath),
+      download: (config, relativePath, maxBytes) => downloadFromS3(config as S3BackupDestination, relativePath, maxBytes),
       deleteFile: (config, relativePath) => deleteFromS3(config as S3BackupDestination, relativePath),
       exists: (config, relativePath) => existsInS3(config as S3BackupDestination, relativePath),
       stat: (config, relativePath) => statS3File(config as S3BackupDestination, relativePath),
@@ -1022,7 +1030,7 @@ export function createRemoteBackupTransferSession(destination: BackupDestination
     },
     putFile,
     list: async (relativePath: string) => adapter.list(adapter.config, relativePath),
-    download: async (relativePath: string) => adapter.download(adapter.config, relativePath),
+    download: async (relativePath: string, maxBytes?: number) => adapter.download(adapter.config, relativePath, maxBytes),
     deleteFile: async (relativePath: string) => adapter.deleteFile(adapter.config, normalizeRelativePath(relativePath)),
     exists: async (relativePath: string) => adapter.exists(adapter.config, normalizeRelativePath(relativePath)),
     stat: async (relativePath: string) => adapter.stat(adapter.config, normalizeRelativePath(relativePath)),

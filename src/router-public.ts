@@ -82,12 +82,15 @@ function getDefaultWebsiteIconSvg(): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96" role="img" aria-label="Globe icon"><circle cx="48" cy="48" r="34" fill="none" stroke="#8ea9c7" stroke-width="6"/><path d="M14 48h68M48 14c10 10 16 21.5 16 34s-6 24-16 34c-10-10-16-21.5-16-34s6-24 16-34zm-24 10c8 5 17 8 24 8s16-3 24-8m-48 48c8-5 17-8 24-8s16 3 24 8" fill="none" stroke="#8ea9c7" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 }
 
-function handleNwFavicon(): Response {
+function handleNwFavicon(fallback = false): Response {
   return new Response(getDefaultWebsiteIconSvg(), {
     status: 200,
     headers: {
       'Content-Type': 'image/svg+xml; charset=utf-8',
-      'Cache-Control': `public, max-age=${LIMITS.cache.iconTtlSeconds}, immutable`,
+      // deep840 M6: the generic-globe fallback must not be cached
+      // immutably for the full icon TTL, or a host that later gains a
+      // real icon (or icons being enabled) stays masked.
+      'Cache-Control': fallback ? 'public, max-age=300' : `public, max-age=${LIMITS.cache.iconTtlSeconds}, immutable`,
     },
   });
 }
@@ -217,11 +220,11 @@ function iconResponse(body: BodyInit | null, contentType: string | null): Respon
 
 async function handleWebsiteIcon(env: Env, host: string, fallbackMode: 'default' | 'not-found' = 'default'): Promise<Response> {
   if (!isWebsiteIconProxyEnabled(env)) {
-    return fallbackMode === 'not-found' ? handleMissingWebsiteIcon() : handleNwFavicon();
+    return fallbackMode === 'not-found' ? handleMissingWebsiteIcon() : handleNwFavicon(true);
   }
 
   const normalizedHost = normalizeIconHost(host);
-  if (!normalizedHost) return fallbackMode === 'not-found' ? handleMissingWebsiteIcon() : handleNwFavicon();
+  if (!normalizedHost) return fallbackMode === 'not-found' ? handleMissingWebsiteIcon() : handleNwFavicon(true);
 
   const encodedHost = encodeURIComponent(normalizedHost);
   const requestHeaders = { 'User-Agent': 'NodeWarden/1.0' };
@@ -269,7 +272,7 @@ async function handleWebsiteIcon(env: Env, host: string, fallbackMode: 'default'
     }
   }
 
-  return fallbackMode === 'not-found' ? handleMissingWebsiteIcon() : handleNwFavicon();
+  return fallbackMode === 'not-found' ? handleMissingWebsiteIcon() : handleNwFavicon(true);
 }
 
 export async function buildWebBootstrapResponse(env: Env): Promise<WebBootstrapResponse> {
@@ -354,7 +357,7 @@ export async function handlePublicRoute(
     // Proxy disabled: answer with the local fallback immediately, without
     // consuming a D1-backed rate-limit bucket (no D1 write per request).
     if (!isWebsiteIconProxyEnabled(env)) {
-      return fallbackMode === 'not-found' ? handleMissingWebsiteIcon() : handleNwFavicon();
+      return fallbackMode === 'not-found' ? handleMissingWebsiteIcon() : handleNwFavicon(true);
     }
     const blocked = await enforcePublicRateLimit('public-icon', LIMITS.rateLimit.publicIconRequestsPerMinute);
     if (blocked) return blocked;

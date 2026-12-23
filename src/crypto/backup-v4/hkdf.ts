@@ -98,6 +98,7 @@ export async function extractPrk(sharedSecret: Uint8Array, kdfSalt: Uint8Array):
  * K_manifest = HKDF-Expand(PRK, "BitkeyBackup/V4/manifest" || headerBinding, 32)
  */
 export async function deriveManifestKey(prk: Uint8Array, headerBinding: Uint8Array): Promise<Uint8Array> {
+  if (prk.length !== 32 || headerBinding.length !== 32) throw new Error('Invalid HKDF input length');
   const info = new Uint8Array(
     new TextEncoder().encode(BACKUP_V4.manifestLabel).length + headerBinding.length
   );
@@ -115,6 +116,10 @@ export async function deriveChunkKey(
   headerBinding: Uint8Array,
   chunkIndex: number
 ): Promise<Uint8Array> {
+  if (prk.length !== 32 || headerBinding.length !== 32
+    || !Number.isSafeInteger(chunkIndex) || chunkIndex < 0 || chunkIndex > 0xffffffff) {
+    throw new Error('Invalid HKDF input');
+  }
   const labelBytes = new TextEncoder().encode(BACKUP_V4.chunkLabelPrefix);
   const indexBytes = new Uint8Array(4);
   indexBytes[0] = (chunkIndex >> 24) & 0xff;

@@ -6,12 +6,13 @@ interface SealedCipherBlob {
 
 // Even without the COSE headers, a wrapped 32-byte key needs a 24-byte nonce and a 16-byte tag.
 function isWrappedKey(value: unknown): value is string {
-  return typeof value === 'string' && value.length >= 98 && (value.length - 2) % 4 === 0 && /^7\.[A-Za-z0-9+/]+={0,2}$/.test(value);
+  return typeof value === 'string' && value.length >= 98 && value.length <= 4096 && (value.length - 2) % 4 === 0 && /^7\.[A-Za-z0-9+/]+={0,2}$/.test(value);
 }
 
 // The server can validate the transport shape only. Authentication happens in the unlocked client.
 export function parseSealedCipherBlob(data: unknown, key: unknown): SealedCipherBlob | null {
-  if (typeof data !== 'string' || !isWrappedKey(key)) return null;
+  // deep840: parse caps before JSON/regex work.
+  if (typeof data !== 'string' || data.length > 4 * 1024 * 1024 || !isWrappedKey(key)) return null;
   try {
     const blob = JSON.parse(data);
     if (blob?.format_version !== 1 || typeof blob.wrapped_cek !== 'string' || typeof blob.envelope !== 'string') return null;

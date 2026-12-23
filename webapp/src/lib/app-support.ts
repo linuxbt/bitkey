@@ -53,20 +53,36 @@ function isImportTotpFieldName(value: unknown): boolean {
   ].includes(name);
 }
 
+let cachedInviteCode = '';
+
 export function readInviteCodeFromUrl(): string {
   if (typeof window === 'undefined') return '';
 
-  const searchInvite = new URLSearchParams(window.location.search || '').get('invite');
-  if (searchInvite && searchInvite.trim()) return searchInvite.trim();
-
+  const searchParams = new URLSearchParams(window.location.search || '');
+  const searchInvite = searchParams.get('invite');
   const rawHash = String(window.location.hash || '');
   const queryIndex = rawHash.indexOf('?');
-  if (queryIndex >= 0) {
-    const hashInvite = new URLSearchParams(rawHash.slice(queryIndex + 1)).get('invite');
-    if (hashInvite && hashInvite.trim()) return hashInvite.trim();
-  }
+  const hashParams = queryIndex >= 0 ? new URLSearchParams(rawHash.slice(queryIndex + 1)) : null;
+  const hashInvite = hashParams?.get('invite');
+  const code = (searchInvite || hashInvite || '').trim() || cachedInviteCode;
+  if (code) cachedInviteCode = code;
 
-  return '';
+  // deep840: always scrub the invite code from the visible URL (history,
+  // screenshots, referrers), whatever phase the app is in.
+  if (searchParams.has('invite') || hashParams?.has('invite')) {
+    try {
+      searchParams.delete('invite');
+      hashParams?.delete('invite');
+      const search = searchParams.toString();
+      const hashBase = queryIndex >= 0 ? rawHash.slice(0, queryIndex) : rawHash;
+      const hashQuery = hashParams?.toString() || '';
+      const next = `${window.location.pathname}${search ? `?${search}` : ''}${hashBase}${hashQuery ? `?${hashQuery}` : ''}`;
+      window.history.replaceState(null, '', next);
+    } catch {
+      // History unavailable; the code is still returned for registration.
+    }
+  }
+  return code;
 }
 
 export function summarizeImportResult(

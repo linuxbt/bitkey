@@ -183,7 +183,11 @@ function normalizeCipherTimestamp(value: unknown): string | null {
   if (value == null || value === '') return null;
   const parsed = new Date(String(value));
   if (Number.isNaN(parsed.getTime())) return null;
-  return parsed.toISOString();
+  // deep840 L3: clamp far-future client timestamps to now (5 min of
+  // clock skew allowed) so a bogus archived/lastUsed date cannot pin
+  // ordering or retention logic years ahead.
+  const maxMs = Date.now() + 5 * 60 * 1000;
+  return new Date(Math.min(parsed.getTime(), maxMs)).toISOString();
 }
 
 function readCipherArchivedAt(source: any, fallback: string | null = null): string | null {
@@ -1362,6 +1366,12 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
     return errorResponse('Cipher key encryption is not supported by this server. Resync the client and try again.', 400);
   }
 
+  // deep840 M2: type must be an integer 1-8 when present (import
+  // already enforces this); absent keeps the legacy default of 1.
+  const rawCreateType = cipherData.type ?? cipherData.Type;
+  if (rawCreateType != null && (!Number.isInteger(Number(rawCreateType)) || Number(rawCreateType) < 1 || Number(rawCreateType) > 8)) {
+    return errorResponse('Unsupported cipher type', 400);
+  }
   const now = new Date().toISOString();
   // Opaque passthrough: spread ALL client fields to preserve unknown/future ones,
   // then override only server-controlled fields.
@@ -1393,6 +1403,11 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
   cipher.fields = createFields.present ? (createFields.value ?? null) : (cipher.fields ?? null);
   stripSensitiveProofFields(cipher);
   normalizeCipherForStorage(cipher);
+  // deep840 M1: a null name is only acceptable with a sealed data
+  // blob (same rule as import); otherwise the item is unusable.
+  if (cipher.name == null && !parseSealedCipherBlob(cipher.data, cipher.key)) {
+    return errorResponse('Cipher name is required', 400);
+  }
   const compatibilityError = validateCipherEncryptedFieldsForCompatibility(cipher);
   if (compatibilityError) return errorResponse(compatibilityError, 400);
   const attachmentMetadataError = validateIncomingAttachmentMetadata(cipherData);
@@ -1458,7 +1473,11 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
     return errorResponse('The client copy of this cipher is out of date. Resync the client and try again.', 400);
   }
 
-  const nextType = Number(cipherData.type ?? cipherData.Type) || existingCipher.type;
+  const rawNextType = cipherData.type ?? cipherData.Type;
+  if (rawNextType != null && (!Number.isInteger(Number(rawNextType)) || Number(rawNextType) < 1 || Number(rawNextType) > 8)) {
+    return errorResponse('Unsupported cipher type', 400);
+  }
+  const nextType = rawNextType == null ? existingCipher.type : Number(rawNextType);
 
   // Old-client guard: clients that do not understand newer cipher types
   // (SSH key and beyond) or per-item keys must not rewrite such items
@@ -1497,8 +1516,9 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
     id: existingCipher.id,
     userId: existingCipher.userId,
     type: nextType,
-    favorite: cipherData.favorite ?? cipherData.Favorite ?? existingCipher.favorite,
-    reprompt: incomingReprompt.value ?? existingCipher.reprompt,
+    // deep840 L4: normalize to boolean / 0|1 on every write path.
+    favorite: !!(cipherData.favorite ?? cipherData.Favorite ?? existingCipher.favorite),
+    reprompt: Number(incomingReprompt.value ?? existingCipher.reprompt) === 1 ? 1 : 0,
     createdAt: existingCipher.createdAt,
     updatedAt: preserveRevisionDate ? existingCipher.updatedAt : new Date(Math.max(Date.now(), Date.parse(existingCipher.updatedAt) + 1)).toISOString(),
     archivedAt: readCipherArchivedAt(cipherData, existingCipher.archivedAt ?? null),
@@ -1541,6 +1561,9 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   }
   stripSensitiveProofFields(cipher);
   normalizeCipherForStorage(cipher);
+  if (cipher.name == null && !parseSealedCipherBlob(cipher.data, cipher.key)) {
+    return errorResponse('Cipher name is required', 400);
+  }
   const compatibilityError = validateCipherEncryptedFieldsForCompatibility(cipher);
   if (compatibilityError) return errorResponse(compatibilityError, 400);
   const attachmentMetadataError = validateIncomingAttachmentMetadata(cipherData);
@@ -1885,6 +1908,10 @@ export async function handleRestoreCipher(request: Request, env: Env, userId: st
     return errorResponse('Cipher not found', 404);
   }
 
+  // deep840 L1: restoring a live item is an idempotent no-op.
+  if (!cipher.deletedAt) {
+    return jsonResponse(cipherToResponse(cipher, [], cipherResponseOptionsForRequest(request)));
+  }
   const expectedUpdatedAt = cipher.updatedAt;
   cipher.deletedAt = null;
   cipher.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);
@@ -1919,7 +1946,7 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
   }
 
   const stepUpResult: TwoFactorStepUpResult = {};
-  if (body.folderId !== undefined) {
+  if (body?.folderId !== undefined) {
     const folderId = normalizeOptionalId(body.folderId);
     if (folderId) {
       const folderOk = await verifyFolderOwnership(storage, folderId, userId);
@@ -1937,8 +1964,8 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
     }
     cipher.folderId = folderId;
   }
-  if (body.favorite !== undefined) {
-    cipher.favorite = body.favorite;
+  if (body?.favorite !== undefined) {
+    cipher.favorite = !!body.favorite;
   }
   cipher.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);
   syncCipherComputedAliases(cipher);
@@ -2104,6 +2131,12 @@ export async function handleArchiveCipher(request: Request, env: Env, userId: st
     if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
   }
 
+  if (cipher.archivedAt) {
+    const attachments = await storage.getAttachmentsByCipher(cipher.id);
+    return attachRotatedRecoveryCode(jsonResponse(
+      cipherToResponse(cipher, attachments, cipherResponseOptionsForRequest(request))
+    ), stepUpResult);
+  }
   const expectedUpdatedAt = cipher.updatedAt;
   cipher.archivedAt = nextUpdatedAtAfter(expectedUpdatedAt);
   cipher.updatedAt = cipher.archivedAt;
@@ -2133,6 +2166,10 @@ export async function handleUnarchiveCipher(request: Request, env: Env, userId: 
     return errorResponse('Cannot unarchive a deleted cipher', 400);
   }
 
+  if (!cipher.archivedAt) {
+    const attachments = await storage.getAttachmentsByCipher(cipher.id);
+    return jsonResponse(cipherToResponse(cipher, attachments, cipherResponseOptionsForRequest(request)));
+  }
   const expectedUpdatedAt = cipher.updatedAt;
   cipher.archivedAt = null;
   cipher.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);

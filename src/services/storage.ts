@@ -7,12 +7,14 @@ import {
   getConfigValue as getStoredConfigValue,
   isRegistered as getRegisteredFlag,
   setConfigValue as saveConfigValue,
+  compareAndSwapConfigValue as compareAndSwapStoredConfigValue,
 } from './storage-config-repo';
 import {
   createFirstUser as createFirstStoredUser,
   createUser as createStoredUser,
   deleteUserById as deleteStoredUserById,
   getAllUsers as listStoredUsers,
+  listAdminUserSummaries as listStoredAdminUserSummaries,
   getUser as findStoredUserByEmail,
   getUserById as findStoredUserById,
   getUserCount as countStoredUsers,
@@ -125,6 +127,7 @@ import {
   deleteRefreshTokensByDevice as deleteStoredRefreshTokensByDevice,
   deleteRefreshTokensByUserId as deleteStoredRefreshTokensByUserId,
   rejectSpentRefreshToken as rejectStoredSpentRefreshToken,
+  rejectSpentRefreshTokenDetailed as rejectStoredSpentRefreshTokenDetailed,
   rotateRefreshToken as rotateStoredRefreshToken,
   getRefreshTokenRecord as findStoredRefreshTokenRecord,
   saveRefreshToken as saveStoredRefreshToken,
@@ -176,6 +179,7 @@ import {
 } from './storage-domain-rules-repo';
 import {
   consumeAccountPasskeyChallenge as consumeStoredAccountPasskeyChallenge,
+  peekAccountPasskeyChallenge as peekStoredAccountPasskeyChallenge,
   countAccountPasskeyCredentialsByUserId as countStoredAccountPasskeyCredentialsByUserId,
   deleteAccountPasskeyCredential as deleteStoredAccountPasskeyCredential,
   getAccountPasskeyCredentialByCredentialId as findStoredAccountPasskeyCredentialByCredentialId,
@@ -430,6 +434,10 @@ export class StorageService {
     await saveConfigValue(this.db, key, value);
   }
 
+  async compareAndSwapConfigValue(key: string, expected: string | null, value: string): Promise<boolean> {
+    return compareAndSwapStoredConfigValue(this.db, key, expected, value);
+  }
+
   // --- Users ---
 
   async getUser(email: string): Promise<User | null> {
@@ -581,6 +589,10 @@ export class StorageService {
 
   async getUserCount(): Promise<number> {
     return countStoredUsers(this.db);
+  }
+
+  async listAdminUserSummaries() {
+    return listStoredAdminUserSummaries(this.db);
   }
 
   async getAllUsers(): Promise<User[]> {
@@ -781,8 +793,17 @@ export class StorageService {
     return deleteStoredAccountPasskeyCredential(this.db, userId, id, purpose);
   }
 
-  async saveAccountPasskeyChallenge(challenge: AccountPasskeyChallenge): Promise<void> {
-    await saveStoredAccountPasskeyChallenge(this.db, challenge);
+  async saveAccountPasskeyChallenge(challenge: AccountPasskeyChallenge): Promise<boolean> {
+    return saveStoredAccountPasskeyChallenge(this.db, challenge);
+  }
+
+  async peekAccountPasskeyChallenge(
+    challengeHash: string,
+    scope: AccountPasskeyChallengeScope,
+    userId: string | null,
+    nowMs: number
+  ): Promise<AccountPasskeyChallenge | null> {
+    return peekStoredAccountPasskeyChallenge(this.db, challengeHash, scope, userId, nowMs);
   }
 
   async consumeAccountPasskeyChallenge(
@@ -1205,6 +1226,10 @@ export class StorageService {
 
   async rejectSpentRefreshToken(token: string) {
     return rejectStoredSpentRefreshToken(this.db, await this.refreshTokenKey(token));
+  }
+
+  async rejectSpentRefreshTokenDetailed(token: string) {
+    return rejectStoredSpentRefreshTokenDetailed(this.db, await this.refreshTokenKey(token));
   }
 
   async refreshTokenBudgetKey(token: string): Promise<string> {

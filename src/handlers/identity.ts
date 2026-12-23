@@ -37,6 +37,7 @@ const TWO_FACTOR_PROVIDER_REMEMBER = 5;
 const TWO_FACTOR_PROVIDER_WEBAUTHN = 7;
 const TWO_FACTOR_PROVIDER_RECOVERY_CODE = 8;
 const WEB_REFRESH_COOKIE = 'nodewarden_web_refresh';
+const DUMMY_API_KEY_HASH = 'sha256:0000000000000000000000000000000000000000000000000000000000000000';
 const WEB_TRUST_COOKIE = '__Secure-bitkey_2fa';
 // Some UI surfaces use -1 for the recovery-code settings dialog. Login itself follows
 // the official Identity provider enum (RecoveryCode = 8), while request parsing remains
@@ -476,7 +477,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       return identityErrorResponse('Invalid web origin', 'invalid_request', 403);
     }
     const trustCookie = webSession ? parseCookieValue(request, WEB_TRUST_COOKIE) : null;
-    const email = typeof body.username === 'string' ? body.username.toLowerCase() : undefined;
+    const email = typeof body.username === 'string' ? body.username.trim().toLowerCase() : undefined;
     const passwordHash = typeof body.password === 'string' ? body.password : undefined;
     const authRequestId = readBodyValue(body, ['authRequest', 'AuthRequest']);
     const twoFactorToken = readBodyValue(body, ['twoFactorToken', 'TwoFactorToken']);
@@ -929,7 +930,8 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     const { user, credential } = asserted;
     if (user.status !== 'active' || validateKdfConfig(user)) {
       await rateLimit.recordFailedLogin(loginIdentifier);
-      return identityErrorResponse('Account is disabled', 'invalid_grant', 400);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
     }
 
     const deviceInfo = readAuthRequestDeviceInfo(body, request);
@@ -1001,7 +1003,12 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
 
     const parmValid = checkClientCredentialsParam(clientId, clientSecret, scope);
     if (!parmValid) {
-      return identityErrorResponse('Parameter error', 'invalid_request', 400);
+      // deep840 A9: one uniform failure for every client_credentials
+      // rejection, with dummy work + delay, so responses do not reveal
+      // which part was wrong or whether the account exists.
+      await verifyApiKey(String(clientSecret || ''), DUMMY_API_KEY_HASH);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
     }
     const uid = clientId.slice(5);
     const loginIdentifier = await loginRateLimitKey(clientIdentifier!, grantType, uid);
@@ -1031,7 +1038,9 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
 
     const user = await storage.getUserById(uid);
     if (!user || validateKdfConfig(user)) {
+      await verifyApiKey(clientSecret, DUMMY_API_KEY_HASH);
       await rateLimit.recordFailedLogin(loginIdentifier);
+      await new Promise((resolve) => setTimeout(resolve, 250));
       return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
     }
     if (user.status !== 'active') {
@@ -1053,6 +1062,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     }
 
     if (!user.apiKey || !(await verifyApiKey(clientSecret, user.apiKey))) {
+      if (!user.apiKey) await verifyApiKey(clientSecret, DUMMY_API_KEY_HASH);
       const failed = await rateLimit.recordFailedLogin(loginIdentifier);
       await safeWriteAuditEventSampled(env, {
         actorUserId: user.id,
@@ -1067,6 +1077,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
           ...auditRequestMetadata(request),
         },
       }, `auth.login.failed.bad_api_key:${user.id}`, { force: failed.locked });
+      await new Promise((resolve) => setTimeout(resolve, 250));
       return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
     }
 
@@ -1288,6 +1299,16 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
           ...auditRequestMetadata(request),
         },
       }, `auth.refresh.failed.${result.reason}:${result.userId ?? 'unknown'}`);
+      if (result.reason === 'token_reused' && result.userId) {
+        // deep840 A2: a reused refresh token is a compromise signal —
+        // kill the device session stamp and push logout, not just the
+        // token family.
+        if (result.deviceIdentifier) {
+          await storage.rotateDeviceSessionStamp(result.userId, result.deviceIdentifier, generateUUID())
+            .catch(() => undefined);
+        }
+        notifyUserLogout(env, result.userId, result.deviceIdentifier ?? null);
+      }
       const invalidResponse = identityErrorResponse('Invalid refresh token', 'invalid_grant', 400);
       return shouldUseWebSession(request)
         ? withWebRefreshCookie(request, invalidResponse, null)
@@ -1376,7 +1397,17 @@ export async function handleRevocation(request: Request, env: Env): Promise<Resp
       : ''
   );
   if (token) {
+    // deep840 A2: revoking a refresh token also rotates the device
+    // session stamp (access tokens die immediately) and pushes logout.
+    const record = await storage.getRefreshTokenRecord(token).catch(() => null);
     await storage.deleteRefreshToken(token);
+    if (record?.userId) {
+      if (record.deviceIdentifier) {
+        await storage.rotateDeviceSessionStamp(record.userId, record.deviceIdentifier, generateUUID())
+          .catch(() => undefined);
+      }
+      notifyUserLogout(env, record.userId, record.deviceIdentifier ?? null);
+    }
   }
 
   const baseResponse = new Response(null, {

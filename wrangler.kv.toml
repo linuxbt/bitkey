@@ -12,7 +12,6 @@ command = "npm run build"
 [vars]
 # Icon lookups send vault website domains to third-party services. They stay
 # off unless a deployer explicitly opts in with "0".
-DISABLE_ICON_DOWNLOAD = "1"
 
 [assets]
 binding = "ASSETS"

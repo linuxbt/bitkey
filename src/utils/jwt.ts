@@ -20,7 +20,11 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 function base64UrlEncode(data: Uint8Array): string {
-  const base64 = btoa(String.fromCharCode(...data));
+  let binary = '';
+  for (let i = 0; i < data.length; i += 0x8000) {
+    binary += String.fromCharCode(...data.subarray(i, i + 0x8000));
+  }
+  const base64 = btoa(binary);
   return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
@@ -38,9 +42,16 @@ function base64UrlDecode(str: string): Uint8Array {
 async function getHmacKey(secret: string): Promise<CryptoKey> {
   const cached = hmacKeyCache.get(secret);
   if (cached) return cached;
-  const key = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
-  hmacKeyCache.set(secret, key);
-  return key;
+  const secretBytes = encoder.encode(secret);
+  try {
+    const key = await crypto.subtle.importKey('raw', secretBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+    // deep840: bound the cache so rotated secrets do not accumulate.
+    if (hmacKeyCache.size >= 4) hmacKeyCache.clear();
+    hmacKeyCache.set(secret, key);
+    return key;
+  } finally {
+    secretBytes.fill(0);
+  }
 }
 
 function tokenLifetime(purpose: Purpose): number {
@@ -64,8 +75,11 @@ function validId(value: unknown): value is string {
 
 async function verifyToken<T>(token: string, secret: string, purpose: Purpose): Promise<T | null> {
   try {
+    // deep840: length cap before any decoding/verification work.
+    if (typeof token !== 'string' || token.length === 0 || token.length > 8192) return null;
     const parts = token.split('.');
     if (parts.length !== 3) return null;
+    if (parts[0].length > 256 || parts[1].length > 4096 || parts[2].length !== 43) return null;
     const [headerB64, payloadB64, signatureB64] = parts;
     const header = JSON.parse(decoder.decode(base64UrlDecode(headerB64)));
     if (header?.alg !== 'HS256' || header.typ !== 'JWT') return null;

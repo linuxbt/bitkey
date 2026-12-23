@@ -12,7 +12,6 @@ command = "npm run build"
 [vars]
 # Icon lookups send vault website domains to third-party services. They stay
 # off unless a deployer explicitly opts in with "0".
-DISABLE_ICON_DOWNLOAD = "1"
 # Bitkey's own crypto surfaces are fixed at ML-KEM-1024 + P-384 / ML-DSA-87;
 # there is no downgrade configuration. Bitwarden's official client protocol
 # (RSA account keys, COSE ML-DSA-44 signatures) is unaffected.

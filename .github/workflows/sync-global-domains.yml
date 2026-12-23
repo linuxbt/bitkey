@@ -16,6 +16,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   # Job 1 (read-only): fetch + validate upstream rules and run the full
   # regression gate. This job executes dependency code (npm ci lifecycle
@@ -24,6 +28,7 @@ jobs:
   # Its only output is an artifact with the two generated files.
   sync-and-validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -121,6 +126,7 @@ jobs:
   create-pull-request:
     needs: sync-and-validate
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
       pull-requests: write

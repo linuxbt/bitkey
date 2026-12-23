@@ -86,6 +86,7 @@ export function normalizeEquivalentDomains(input: unknown): string[][] {
     if (seenGroups.has(key)) continue;
     seenGroups.add(key);
     totalDomains += domains.length;
+    totalDomains += domains.length;
     groups.push(domains);
   }
   return groups;
@@ -156,8 +157,10 @@ export function normalizeCustomEquivalentDomains(input: unknown): CustomEquivale
 
   const rules: CustomEquivalentDomain[] = [];
   const seenGroups = new Set<string>();
+  let totalDomains = 0;
   for (const [index, item] of input.entries()) {
-    if (rules.length >= MAX_DOMAIN_GROUPS) break;
+    // deep840 L5: cumulative cap across rules, not just per rule.
+    if (rules.length >= MAX_DOMAIN_GROUPS || totalDomains >= MAX_TOTAL_DOMAINS) break;
     const record = Array.isArray(item)
       ? { domains: item, excluded: false, id: '' }
       : item && typeof item === 'object'

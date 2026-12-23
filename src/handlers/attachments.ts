@@ -555,7 +555,7 @@ export async function handlePublicDownloadAttachment(
       'Content-Type': sanitizeDownloadContentType(object.contentType),
       'Content-Length': String(object.size),
       'Content-Disposition': contentDispositionAttachment(attachment.fileName),
-      'Cache-Control': 'private, no-cache',
+      'Cache-Control': 'private, no-store',
       'X-Content-Type-Options': 'nosniff',
     },
   });

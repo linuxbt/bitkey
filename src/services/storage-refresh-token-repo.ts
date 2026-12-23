@@ -130,14 +130,31 @@ export async function rotateRefreshToken(
 }
 
 export async function rejectSpentRefreshToken(db: D1Database, tokenKey: string) {
+  return (await rejectSpentRefreshTokenDetailed(db, tokenKey)).reason;
+}
+
+// deep840 A2: reuse also reports whose session family died, so the
+// caller can rotate the device stamp and push a logout.
+export async function rejectSpentRefreshTokenDetailed(db: D1Database, tokenKey: string): Promise<{
+  reason: 'token_not_found_or_expired' | 'refresh_in_progress' | 'token_reused';
+  userId: string | null;
+  deviceIdentifier: string | null;
+}> {
   const spent = await db.prepare('SELECT family_id, used_at FROM used_refresh_tokens WHERE token = ?')
     .bind(tokenKey).first<{ family_id: string; used_at: number }>();
-  if (!spent) return 'token_not_found_or_expired' as const;
-  // Never issue credentials for a duplicate. Allow concurrent tabs ten seconds
-  // to receive the winning response before treating reuse as a compromise.
-  if (Date.now() - spent.used_at < 10_000) return 'refresh_in_progress' as const;
+  if (!spent) return { reason: 'token_not_found_or_expired', userId: null, deviceIdentifier: null };
+  if (Date.now() - spent.used_at < 10_000) {
+    return { reason: 'refresh_in_progress', userId: null, deviceIdentifier: null };
+  }
+  const family = await db.prepare(
+    'SELECT user_id, device_identifier FROM refresh_tokens WHERE family_id = ? LIMIT 1'
+  ).bind(spent.family_id).first<{ user_id: string; device_identifier: string | null }>();
   await db.prepare('DELETE FROM refresh_tokens WHERE family_id = ?').bind(spent.family_id).run();
-  return 'token_reused' as const;
+  return {
+    reason: 'token_reused',
+    userId: family?.user_id ?? null,
+    deviceIdentifier: family?.device_identifier ?? null,
+  };
 }
 
 export async function bindRefreshTokenSecurityStamp(

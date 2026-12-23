@@ -130,9 +130,23 @@ function expectedTitle(toml) {
 
 function resolveId(title) {
   const list = JSON.parse(wrangler(['kv', 'namespace', 'list']));
+  // deep840: duplicate titles are ambiguous — never guess which
+  // namespace holds the attachments.
+  for (const candidate of [title, `${title}-${BINDING.toLowerCase().replace(/_/g, '-')}`]) {
+    const matches = list.filter((namespace) => namespace.title === candidate);
+    if (matches.length > 1) {
+      throw new Error(
+        `[ensure-kv] ${matches.length} KV namespaces share the title "${candidate}"; ` +
+          'refusing to guess. Pin the correct id in your local gitignored wrangler.my.toml.'
+      );
+    }
+  }
   const hit =
     list.find((namespace) => namespace.title === title) ||
     list.find((namespace) => namespace.title === `${title}-${BINDING.toLowerCase().replace(/_/g, '-')}`);
+  if (hit && !/^[0-9a-fA-F]{32}$/.test(String(hit.id || ''))) {
+    throw new Error(`[ensure-kv] namespace "${hit.title}" has a malformed id; refusing to pin it`);
+  }
   if (hit) {
     console.log(`[ensure-kv] reusing existing namespace "${hit.title}" (${hit.id})`);
     warn(
@@ -216,6 +230,12 @@ function main() {
 
   const pinnedId = bindingBlockId(kvBlock.text);
   if (pinnedId) {
+    if (!/^[0-9a-fA-F]{32}$/.test(pinnedId)) {
+      throw new Error(
+        `[ensure-kv] ${BINDING} id in ${CONFIG_NAME} is not a 32-hex KV namespace id: "${pinnedId}"; ` +
+          'fill in the real namespace id (or remove the id line to resolve by name on first deploy).'
+      );
+    }
     if (/REPLACE|PLACEHOLDER|YOUR_/i.test(pinnedId)) {
       throw new Error(
         `[ensure-kv] ${BINDING} id in ${CONFIG_NAME} is still the placeholder "${pinnedId}"; ` +
@@ -236,7 +256,11 @@ function main() {
         'instead of committing production IDs.'
     );
   }
-  fs.writeFileSync(CONFIG, updated);
+  // deep840: atomic write so an interrupted build cannot leave a
+  // truncated config behind.
+  const tmpConfig = `${CONFIG}.tmp-${process.pid}`;
+  fs.writeFileSync(tmpConfig, updated);
+  fs.renameSync(tmpConfig, CONFIG);
   // Re-read and verify what is actually on disk: a write that did not
   // persist the pin must fail the deploy, not be reported as pinned.
   const onDisk = findBindingBlock(fs.readFileSync(CONFIG, 'utf8'), 'kv_namespaces', BINDING);

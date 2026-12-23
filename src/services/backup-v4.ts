@@ -1360,7 +1360,9 @@ export async function addTrustedBackupSignerKey(
 
 export async function removeTrustedBackupSignerKey(env: Env, keyId: string): Promise<number> {
   await ensureTrustedSignerKeysTable(env);
-  const normalizedKeyId = String(keyId || '').trim();
+  // deep840: pins are stored under the lowercase fingerprint; an
+  // uppercase keyId must still unpin (and tombstone) the same pin.
+  const normalizedKeyId = String(keyId || '').trim().toLowerCase();
   const existingPin = await env.DB.prepare(
     `SELECT epoch FROM ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} WHERE key_id = ?`
   ).bind(normalizedKeyId).first<{ epoch: number }>();

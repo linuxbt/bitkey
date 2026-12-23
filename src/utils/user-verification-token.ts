@@ -74,6 +74,7 @@ export async function verifyPasskeyUserVerificationToken(
 , consumeJti?: (jti: string) => Promise<boolean>
 ): Promise<boolean> {
   try {
+    if (String(token || '').length > 4096) return false;
     const parts = String(token || '').split('.');
     if (parts.length !== 3) return false;
     const data = `${parts[0]}.${parts[1]}`;
