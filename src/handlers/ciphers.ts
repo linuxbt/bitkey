@@ -1554,13 +1554,19 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
     if (!folderOk) return errorResponse('Folder not found', 404);
   }
 
-  const revisionDate = await storage.saveCipherAndBumpRevision(cipher);
-  notifyVaultSyncForRequest(request, env, userId, revisionDate);
-  notifyCipherCreateForRequest(request, env, cipher, revisionDate);
+  // dupfix: a byte-identical replay (client retry after a lost/slow
+  // response) returns the original item instead of minting a twin.
+  const { cipher: storedCipher, created, revisionDate } =
+    await storage.saveCipherAndBumpRevision(cipher);
+  if (!storedCipher) return errorResponse('Folder not found', 404);
+  if (created && revisionDate) {
+    notifyVaultSyncForRequest(request, env, userId, revisionDate);
+    notifyCipherCreateForRequest(request, env, storedCipher, revisionDate);
+  }
   const responseOptions = cipherResponseOptionsForRequest(request);
 
   return jsonResponse(
-    cipherToResponse(cipher, [], responseOptions),
+    cipherToResponse(storedCipher, [], responseOptions),
     200
   );
 }

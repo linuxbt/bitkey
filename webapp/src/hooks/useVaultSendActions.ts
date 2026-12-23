@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'preact/hooks';
+import { useMemo, useRef, useState } from 'preact/hooks';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { cipherFieldMetadata } from '@/lib/cipher-fields';
 import type { ImportAttachmentFile, ImportResultSummary } from '@/components/ImportPage';
@@ -266,6 +266,10 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
   const [attachmentUploadPercent, setAttachmentUploadPercent] = useState<number | null>(null);
   const [uploadingSendFileName, setUploadingSendFileName] = useState('');
   const [sendUploadPercent, setSendUploadPercent] = useState<number | null>(null);
+  // dupfix: a slow create invites a second save tap; each submit
+  // re-encrypts, so the server cannot tell it from a deliberate
+  // identical item. One create at a time from this client.
+  const createInFlightRef = useRef(false);
 
   return useMemo(() => {
     const refetchVault = async () => {
@@ -569,10 +573,12 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
       },
 
       async createVaultItem(draft: VaultDraft, attachments: File[] = []) {
-        if (!session) return;
+        if (!session || createInFlightRef.current) return;
+        createInFlightRef.current = true;
         try {
           requireOnlineWrite();
         } catch (error) {
+          createInFlightRef.current = false;
           onNotify('error', error instanceof Error ? error.message : t('txt_offline_vault_readonly'));
           throw error;
         }
@@ -593,6 +599,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           onNotify('error', error instanceof Error ? error.message : t('txt_create_item_failed'));
           throw error;
         } finally {
+          createInFlightRef.current = false;
           setUploadingAttachmentName('');
           setAttachmentUploadPercent(null);
         }

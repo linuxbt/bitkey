@@ -232,6 +232,81 @@ export function cipherSaveStatement(db: D1Database, safeBind: SafeBind, cipher: 
   );
 }
 
+// Create-path idempotency (dupfix): a client whose create response
+// was lost or slow retries with the byte-identical encrypted payload
+// (same ciphertext, same passwordRevisionDate). A deliberate second
+// create re-encrypts with a fresh IV, so byte-identity is a safe
+// replay signal. The INSERT ... WHERE NOT EXISTS makes the dedupe
+// atomic in one statement — concurrent retries cannot both land.
+function identicalCipherBinds(cipher: Cipher, folderId: string | null, data: string, sinceIso: string): any[] {
+  return [
+    cipher.userId, Number(cipher.type) || 1, folderId,
+    cipher.name ?? null, cipher.notes ?? null, cipher.favorite ? 1 : 0,
+    data, cipher.reprompt ?? 0, cipher.key ?? null,
+    cipher.archivedAt ?? null, sinceIso,
+  ];
+}
+
+const IDENTICAL_CIPHER_WHERE =
+  'user_id=? AND type=? AND folder_id IS ? AND name IS ? AND notes IS ? ' +
+  'AND favorite=? AND data=? AND reprompt IS ? AND key IS ? ' +
+  'AND archived_at IS ? AND deleted_at IS NULL AND created_at >= ?';
+
+export function cipherCreateDedupedStatement(
+  db: D1Database,
+  safeBind: SafeBind,
+  cipher: Cipher,
+  sinceIso: string
+): D1PreparedStatement {
+  const folderId = normalizeOptionalId(cipher.folderId);
+  const data = buildCipherData(cipher, folderId);
+  assertCipherTotalSize(cipher, data);
+  const stmt = db.prepare(
+    'INSERT INTO ciphers(id, user_id, type, folder_id, name, notes, favorite, data, reprompt, key, created_at, updated_at, archived_at, deleted_at) ' +
+    'SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? ' +
+    'WHERE (? IS NULL OR EXISTS (SELECT 1 FROM folders WHERE id = ? AND user_id = ?)) ' +
+    `AND NOT EXISTS (SELECT 1 FROM ciphers WHERE ${IDENTICAL_CIPHER_WHERE})`
+  );
+  return safeBind(
+    stmt,
+    cipher.id,
+    cipher.userId,
+    Number(cipher.type) || 1,
+    folderId,
+    cipher.name ?? null,
+    cipher.notes ?? null,
+    cipher.favorite ? 1 : 0,
+    data,
+    cipher.reprompt ?? 0,
+    cipher.key ?? null,
+    cipher.createdAt,
+    cipher.updatedAt,
+    cipher.archivedAt ?? null,
+    cipher.deletedAt ?? null,
+    folderId,
+    folderId,
+    cipher.userId,
+    ...identicalCipherBinds(cipher, folderId, data, sinceIso)
+  );
+}
+
+export async function findIdenticalRecentCipher(
+  db: D1Database,
+  cipher: Cipher,
+  sinceIso: string
+): Promise<Cipher | null> {
+  const folderId = normalizeOptionalId(cipher.folderId);
+  const data = buildCipherData(cipher, folderId);
+  const row = await db
+    .prepare(
+      `SELECT ${selectCipherColumns()} FROM ciphers WHERE ${IDENTICAL_CIPHER_WHERE} ` +
+      'ORDER BY created_at ASC LIMIT 1'
+    )
+    .bind(...identicalCipherBinds(cipher, folderId, data, sinceIso))
+    .first<CipherRow>();
+  return parseCipherRow(row);
+}
+
 // A single conditional UPDATE prevents a competing save or deletion between
 // the handler's read and write from being overwritten (or resurrected).
 export async function updateCipherIfUnchanged(

@@ -99,12 +99,13 @@ test('cipher save and revision bump share one round trip', async () => {
   ).run('user-1', 'owner@example.com', 'hash', 'key', 1, 6, 'stamp', now, now);
   const storage = new StorageService(db);
   trips = 0;
-  const revision = await storage.saveCipherAndBumpRevision({
+  const { revisionDate: revision, created } = await storage.saveCipherAndBumpRevision({
     id: 'cipher-1', userId: 'user-1', type: 1, name: '2.enc', favorite: false,
     createdAt: now, updatedAt: now, deletedAt: null,
   } as any);
   assert.equal(trips, 1, 'save + revision in one batch');
-  assert.ok(revision >= now);
+  assert.equal(created, true);
+  assert.ok(revision && revision >= now);
   const row = sqlite.prepare('SELECT id FROM ciphers WHERE id = ?').get('cipher-1') as any;
   assert.equal(row.id, 'cipher-1');
   sqlite.close();

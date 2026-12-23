@@ -75,7 +75,9 @@ import {
   getCiphersPage as listStoredCiphersPage,
   allCiphersStatement,
   cipherCasSaveStatement,
+  cipherCreateDedupedStatement,
   cipherSaveStatement,
+  findIdenticalRecentCipher,
   mapCipherRows,
   saveCipher as saveStoredCipher,
   updateCipherIfUnchanged as updateStoredCipherIfUnchanged,
@@ -830,16 +832,41 @@ export class StorageService {
     return saveStoredCipher(this.db, this.safeBind.bind(this), cipher, options);
   }
 
-  // Create path: cipher upsert + revision bump in ONE batch round
-  // trip (atomic, so the revision never becomes visible before the
-  // cipher it announces). Returns the stored revision date.
-  async saveCipherAndBumpRevision(cipher: Cipher): Promise<string> {
+  // Create path: deduped cipher insert + revision bump in ONE batch
+  // round trip (atomic, so the revision never becomes visible before
+  // the cipher it announces). A byte-identical replay inside the
+  // dedupe window (client retry after a lost/slow response) inserts
+  // nothing, bumps nothing, and returns the original item; a
+  // deliberate second create re-encrypts, so it never collides.
+  // cipher is null only when the folder vanished mid-create.
+  async saveCipherAndBumpRevision(cipher: Cipher): Promise<{
+    cipher: Cipher | null;
+    created: boolean;
+    revisionDate: string | null;
+  }> {
     const date = new Date().toISOString();
-    const [, revisionResult] = await this.batchStatements([
-      cipherSaveStatement(this.db, this.safeBind.bind(this), cipher),
-      revisionBumpStatement(this.db, cipher.userId, date),
+    const sinceIso = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const [saveResult, revisionResult] = await this.batchStatements([
+      cipherCreateDedupedStatement(this.db, this.safeBind.bind(this), cipher, sinceIso),
+      this.db.prepare(
+        'INSERT INTO user_revisions(user_id, revision_date) ' +
+        'SELECT ?, ? WHERE EXISTS(SELECT 1 FROM ciphers WHERE id = ? AND user_id = ?) ' +
+        'ON CONFLICT(user_id) DO UPDATE SET revision_date = ' +
+        'CASE WHEN user_revisions.revision_date >= excluded.revision_date ' +
+        "THEN strftime('%Y-%m-%dT%H:%M:%fZ', user_revisions.revision_date, '+0.001 seconds') " +
+        'ELSE excluded.revision_date END ' +
+        'RETURNING revision_date'
+      ).bind(cipher.userId, date, cipher.id, cipher.userId),
     ]);
-    return revisionResult?.results?.[0]?.revision_date ?? date;
+    if (Number(saveResult?.meta?.changes ?? 0) === 1) {
+      return {
+        cipher,
+        created: true,
+        revisionDate: revisionResult?.results?.[0]?.revision_date ?? date,
+      };
+    }
+    const existing = await findIdenticalRecentCipher(this.db, cipher, sinceIso);
+    return { cipher: existing, created: false, revisionDate: null };
   }
 
   async updateCipherIfUnchanged(cipher: Cipher, expectedUpdatedAt: string): Promise<boolean> {
