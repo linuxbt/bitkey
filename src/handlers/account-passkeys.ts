@@ -46,7 +46,7 @@ const MAX_ACCOUNT_PASSKEYS = 5;
 const MAX_TWO_FACTOR_PASSKEYS = 5;
 
 function parseBodyObject(body: unknown): Record<string, any> {
-  return body && typeof body === 'object' ? body as Record<string, any> : {};
+  return body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, any> : {};
 }
 
 async function readJsonBody(request: Request): Promise<Record<string, any> | null> {
@@ -528,12 +528,8 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
   if (!consumed) {
     return errorResponse('Passkey challenge has expired or was already used', 400);
   }
-  const freshUser = await storage.getUserById(userId) ?? user;
-  const stepUpResult: TwoFactorStepUpResult = {};
-  if (!await verifyPasskeyRegistrationStepUpRecheck(env, storage, freshUser, body, consumed.factorState, stepUpResult)) {
-    return attachRotatedRecoveryCode(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult);
-  }
-
+  // deep1080: every validation that can fail runs BEFORE step-up, so
+  // a malformed/duplicate registration never burns a one-time code.
   const { origins, rpId } = getAccountPasskeyRpConfig(request, env);
   let verification: Awaited<ReturnType<typeof verifyRegistrationResponse>>;
   try {
@@ -546,15 +542,19 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
       requireUserVerification: true,
     });
   } catch {
-    return attachRotatedRecoveryCode(errorResponse('Passkey registration could not be verified', 400), stepUpResult);
+    return errorResponse('Passkey registration could not be verified', 400);
   }
   if (!verification.verified) {
-    return attachRotatedRecoveryCode(errorResponse('Passkey registration could not be verified', 400), stepUpResult);
+    return errorResponse('Passkey registration could not be verified', 400);
   }
-
   const existing = await storage.getAccountPasskeyCredentialByCredentialId(verification.registrationInfo.credential.id);
   if (existing) {
-    return attachRotatedRecoveryCode(errorResponse('Passkey is already registered', 409), stepUpResult);
+    return errorResponse('Passkey is already registered', 409);
+  }
+  const freshUser = await storage.getUserById(userId) ?? user;
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!await verifyPasskeyRegistrationStepUpRecheck(env, storage, freshUser, body, consumed.factorState, stepUpResult)) {
+    return attachRotatedRecoveryCode(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult);
   }
   if (!await storage.consumeAccountPasskeyChallenge(challengeHash, 'TwoFactorCreate', userId, Date.now())) {
     return attachRotatedRecoveryCode(errorResponse('Passkey challenge has expired or was already used', 400), stepUpResult);
@@ -810,28 +810,21 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
   if (!freshUser) {
     return errorResponse('Passkey challenge token is invalid or expired', 400);
   }
-  const stepUpResult: TwoFactorStepUpResult = {};
-  if (!await verifyPasskeyRegistrationStepUpRecheck(env, storage, freshUser, body, consumed.factorState, stepUpResult)) {
-    return attachRotatedRecoveryCode(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult);
-  }
-
+  // deep1080: count/key-set/registration validation BEFORE step-up.
   const currentCount = await storage.countAccountPasskeyCredentialsByUserId(userId);
   if (currentCount >= MAX_ACCOUNT_PASSKEYS) {
-    return attachRotatedRecoveryCode(errorResponse('Maximum passkey count reached', 400), stepUpResult);
+    return errorResponse('Maximum passkey count reached', 400);
   }
-
   let prfKeySet: ReturnType<typeof readPrfKeySet>;
   try {
     prfKeySet = readPrfKeySet(body);
   } catch {
-    return attachRotatedRecoveryCode(errorResponse('Invalid encrypted passkey key set', 400), stepUpResult);
+    return errorResponse('Invalid encrypted passkey key set', 400);
   }
-
   const registrationResponse = normalizeRegistrationResponse(body.deviceResponse);
   if (!registrationResponse) {
-    return attachRotatedRecoveryCode(errorResponse('Invalid passkey registration response', 400), stepUpResult);
+    return errorResponse('Invalid passkey registration response', 400);
   }
-
   const { origins } = getAccountPasskeyRpConfig(request, env);
   let verification: Awaited<ReturnType<typeof verifyRegistrationResponse>>;
   try {
@@ -844,15 +837,18 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
       requireUserVerification: true,
     });
   } catch {
-    return attachRotatedRecoveryCode(errorResponse('Passkey registration could not be verified', 400), stepUpResult);
+    return errorResponse('Passkey registration could not be verified', 400);
   }
   if (!verification.verified) {
-    return attachRotatedRecoveryCode(errorResponse('Passkey registration could not be verified', 400), stepUpResult);
+    return errorResponse('Passkey registration could not be verified', 400);
   }
-
   const existing = await storage.getAccountPasskeyCredentialByCredentialId(verification.registrationInfo.credential.id);
   if (existing) {
-    return attachRotatedRecoveryCode(errorResponse('Passkey is already registered', 409), stepUpResult);
+    return errorResponse('Passkey is already registered', 409);
+  }
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!await verifyPasskeyRegistrationStepUpRecheck(env, storage, freshUser, body, consumed.factorState, stepUpResult)) {
+    return attachRotatedRecoveryCode(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult);
   }
   if (!await storage.consumeAccountPasskeyChallenge(challengeHash, 'CreateCredential', userId, Date.now())) {
     return attachRotatedRecoveryCode(errorResponse('Passkey challenge has expired or was already used', 400), stepUpResult);

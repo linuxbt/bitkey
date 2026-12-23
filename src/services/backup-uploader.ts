@@ -290,22 +290,33 @@ function sortRemoteItems(items: RemoteBackupItem[]): RemoteBackupItem[] {
 }
 
 function decodeXmlText(value: string): string {
-  return value.replace(/&(amp|lt|gt|quot|#39);/g, (_match, entity) => {
+  // deep1080: full predefined set + numeric character references
+  // (decimal/hex), bounded to valid scalar values.
+  return value.replace(/&(amp|lt|gt|quot|apos|#\d{1,7}|#x[0-9a-fA-F]{1,6});/g, (_match, entity: string) => {
     switch (entity) {
-      case 'amp':
-        return '&';
-      case 'lt':
-        return '<';
-      case 'gt':
-        return '>';
-      case 'quot':
-        return '"';
-      case '#39':
-        return "'";
-      default:
-        return _match;
+      case 'amp': return '&';
+      case 'lt': return '<';
+      case 'gt': return '>';
+      case 'quot': return '"';
+      case 'apos': return "'";
+      default: {
+        const code = entity.startsWith('#x')
+          ? parseInt(entity.slice(2), 16)
+          : parseInt(entity.slice(1), 10);
+        return Number.isInteger(code) && code > 0 && code <= 0x10ffff
+          && !(code >= 0xd800 && code <= 0xdfff)
+          ? String.fromCodePoint(code)
+          : _match;
+      }
     }
   });
+}
+
+function parseContentLengthHeader(response: Response): number | null {
+  const raw = response.headers.get('Content-Length');
+  if (raw === null || raw.trim() === '') return null;
+  const size = Number(raw);
+  return Number.isSafeInteger(size) && size >= 0 ? size : null;
 }
 
 function parseHttpDate(value: string): string | null {
@@ -629,7 +640,12 @@ async function listWebDavEntries(config: WebDavBackupDestination, relativePath: 
   for (const block of extractXmlBlocks(xml, 'response')) {
     const href = extractXmlFirst(block, 'href');
     if (!href) continue;
-    const fullPath = trimSlashes(parseWebDavResponsePath(config.baseUrl, href));
+    let fullPath: string;
+    try {
+      fullPath = trimSlashes(parseWebDavResponsePath(config.baseUrl, href));
+    } catch {
+      continue; // deep1080: one malformed href must not fail the listing
+    }
     if (!fullPath) continue;
     if (fullPath === targetFullPath) continue;
     if (rootFullPath && !(fullPath === rootFullPath || fullPath.startsWith(`${rootFullPath}/`))) continue;
@@ -650,7 +666,9 @@ async function listWebDavEntries(config: WebDavBackupDestination, relativePath: 
       path: relative,
       name: basename(relative) || relative,
       isDirectory,
-      size: !isDirectory && sizeRaw && Number.isFinite(Number(sizeRaw)) ? Number(sizeRaw) : null,
+      size: !isDirectory && sizeRaw && sizeRaw.trim() !== ''
+        && Number.isSafeInteger(Number(sizeRaw)) && Number(sizeRaw) >= 0
+        ? Number(sizeRaw) : null,
       modifiedAt: modifiedAtRaw ? parseHttpDate(modifiedAtRaw) : null,
     });
   }
@@ -727,11 +745,11 @@ async function statWebDavFile(config: WebDavBackupDestination, relativePath: str
   if (!response.ok) {
     throw new Error(`WebDAV existence check failed: ${response.status}`);
   }
-  const size = Number(response.headers.get('Content-Length') || '');
+  const size = parseContentLengthHeader(response);
   return {
     provider: 'webdav',
     remotePath: normalizeRelativePath(relativePath),
-    size: Number.isFinite(size) ? size : null,
+    size,
     modifiedAt: parseHttpDate(response.headers.get('Last-Modified') || ''),
   };
 }
@@ -866,7 +884,9 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
         path: normalizedRelative,
         name: basename(normalizedRelative) || normalizedRelative,
         isDirectory: false,
-        size: Number(extractXmlFirst(content, 'Size') || 0) || null,
+        size: (() => { const raw = extractXmlFirst(content, 'Size');
+          const n = raw === null || raw.trim() === '' ? NaN : Number(raw);
+          return Number.isSafeInteger(n) && n >= 0 ? n : null; })(),
         modifiedAt: parseHttpDate(extractXmlFirst(content, 'LastModified') || '') || null,
       });
     }
@@ -935,11 +955,11 @@ async function statS3File(config: S3BackupDestination, relativePath: string): Pr
   if (!response.ok) {
     throw new Error(`S3 existence check failed: ${response.status}`);
   }
-  const size = Number(response.headers.get('Content-Length') || '');
+  const size = parseContentLengthHeader(response);
   return {
     provider: 's3',
     remotePath: normalizeRelativePath(relativePath),
-    size: Number.isFinite(size) ? size : null,
+    size,
     modifiedAt: parseHttpDate(response.headers.get('Last-Modified') || ''),
   };
 }

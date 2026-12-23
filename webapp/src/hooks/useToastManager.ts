@@ -16,9 +16,14 @@ export function useToastManager() {
     }, 4500);
   }
 
+  function clearToasts() {
+    setToasts([]);
+  }
+
   return {
     toasts,
     pushToast,
     removeToast,
+    clearToasts,
   };
 }

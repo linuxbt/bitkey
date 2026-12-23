@@ -252,8 +252,14 @@ function normalizeS3Destination(value: unknown, allowIncomplete = false): S3Back
   const addressingStyle: S3BackupAddressingStyle =
     addressingStyleRaw === 'virtual-hosted-style' ? 'virtual-hosted-style' : 'path-style';
   const accessKeyId = asTrimmedString(source.accessKeyId);
-  const secretAccessKey = asTrimmedString(source.secretAccessKey);
+  // deep1080: secrets are opaque — never trim (a trailing space may be
+  // part of the credential); emptiness is judged on the trimmed form.
+  const secretAccessKey = typeof source.secretAccessKey === 'string'
+    ? source.secretAccessKey : String(source.secretAccessKey ?? '');
   const region = asTrimmedString(source.region) || 'auto';
+  if (!/^[a-z0-9][a-z0-9-]{0,31}$/i.test(region)) {
+    throw new Error('S3 region is invalid');
+  }
   const rootPath = normalizePath(source.rootPath, 'S3 root path');
 
   if (!allowIncomplete || endpoint) {
@@ -267,7 +273,7 @@ function normalizeS3Destination(value: unknown, allowIncomplete = false): S3Back
     if (!accessKeyId) throw new Error('S3 access key is required');
   }
   if (!allowIncomplete || secretAccessKey) {
-    if (!secretAccessKey) throw new Error('S3 secret key is required');
+    if (!secretAccessKey.trim()) throw new Error('S3 secret key is required');
   }
 
   return {

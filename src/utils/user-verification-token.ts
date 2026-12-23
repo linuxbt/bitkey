@@ -22,7 +22,7 @@ function textBytes(value: string): Uint8Array {
 }
 
 async function importHmacKey(secret: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey('raw', textBytes(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+  return crypto.subtle.importKey('raw', textBytes(String(secret || '').trim()), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
 }
 
 async function hmacSha256(secret: string, data: string): Promise<Uint8Array> {

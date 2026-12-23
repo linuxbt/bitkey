@@ -661,6 +661,13 @@ async function checkLockfileRegistry() {
 function checkLockfile() {
   const lock = readJson('package-lock.json');
   const pkg = readJson('package.json');
+  // deep1080: a non-string override (nested object form) must fail
+  // loudly, not be silently dropped from validation.
+  for (const [depName, spec] of Object.entries(pkg.overrides || {})) {
+    if (typeof spec !== 'string') {
+      fail(`package.json: overrides.${depName} must be a plain semver range string`);
+    }
+  }
   const overrides = Object.fromEntries(
     Object.entries(pkg.overrides || {}).filter(([, spec]) => typeof spec === 'string')
   );
@@ -919,6 +926,13 @@ const MUST_IGNORE = [
   '.dev.vars.local',
   'wrangler.my.toml',
   'recovery-codes.txt',
+  // deep1080: credential data under source trees (negation guard).
+  'src/backup-credentials.json',
+  'webapp/src/credentials.json',
+  'shared/s3-credential.json',
+  'scripts/webdav-credentials.txt',
+  'src/.env',
+  'webapp/.env.local',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.
@@ -935,6 +949,8 @@ const MUST_NOT_IGNORE = [
   'wrangler.toml',
   'wrangler.kv.toml',
   'package-lock.json',
+  'src/static/global_domains.bitwarden.json',
+  'src/static/global_domains.custom.json',
 ];
 
 function isIgnored(relPath) {

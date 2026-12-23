@@ -556,6 +556,9 @@ export class BackupTransferRunner {
        // blob and OOM this runner. The total buffered batch is capped as well.
        const maxBlobBytes = Number(body?.maxBlobBytes);
        const perBlobCap = Number.isFinite(maxBlobBytes) && maxBlobBytes > 0 ? maxBlobBytes : BACKUP_DOWNLOAD_MAX_BYTES;
+       // deep1080: per-blob caps from the signed sizes — the batch max
+       // must not let a small blob be swapped for a much larger one.
+       const blobSizes = (body as { blobSizes?: Record<string, unknown> })?.blobSizes || {};
        const batchBudget = MAX_BACKUP_ARCHIVE_BYTES;
        const encoder = new TextEncoder();
        const entries: Array<{ blobName: string; path: string; sizeBytes: number }> = [];
@@ -566,7 +569,9 @@ export class BackupTransferRunner {
          const blobName = blobNames[i];
          const file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`, this.env.BACKUP_ALLOWED_HOSTS).catch(() => null);
          if (!file) continue;
-         if (file.bytes.byteLength > perBlobCap) {
+         const ownCap = Number(blobSizes[blobName]);
+         const cap = Number.isFinite(ownCap) && ownCap > 0 ? ownCap : perBlobCap;
+         if (file.bytes.byteLength > cap) {
            truncated = true;
            continue;
          }

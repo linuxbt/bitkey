@@ -11,6 +11,8 @@ interface CopyTextOptions {
   onError?: () => void;
   /** Milliseconds before the copied secret is cleared. 0 disables. */
   clearAfterMs?: number;
+  /** deep1080: false for non-secret copies (no auto-clear scheduled). */
+  secret?: boolean;
   /**
    * Lock generation captured when the async action that produced this
    * value started (Send/invite creation). If the vault locked since, the
@@ -230,7 +232,9 @@ export async function copyTextToClipboard(value: string, options: CopyTextOption
     await clearCopiedClipboardNow();
     return false;
   }
-  scheduleClipboardClear(text, options.clearAfterMs ?? CLIPBOARD_CLEAR_AFTER_MS);
+  if (options.secret !== false) {
+    scheduleClipboardClear(text, options.clearAfterMs ?? CLIPBOARD_CLEAR_AFTER_MS);
+  }
   options.onSuccess?.();
   if (options.notify !== false) {
     dispatchAppNotify('success', options.successMessage || t('txt_copied'));

@@ -164,17 +164,24 @@ function readAliasedImportProp<T = unknown>(source: any, aliases: string[]): T |
 // vault entry. Unparseable values are ignored; a boolean true marker
 // without a date uses the import time.
 function normalizeImportedStateDate(value: unknown, now: string): string | null {
+  // deep1080: clamp to [2000-01-01, now] — a far-future deletedDate
+  // would pin the item in trash forever, a pre-epoch one would make
+  // it instantly purge-eligible.
+  const clamp = (date: Date): string | null => {
+    if (Number.isNaN(date.getTime())) return null;
+    const min = Date.UTC(2000, 0, 1);
+    const max = Date.parse(now);
+    return new Date(Math.min(Math.max(date.getTime(), min), max)).toISOString();
+  };
   if (value === true) return now;
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-    const date = new Date(value >= 1_000_000_000_000 ? value : value * 1000);
-    return Number.isNaN(date.getTime()) ? null : date.toISOString();
+    return clamp(new Date(value >= 1_000_000_000_000 ? value : value * 1000));
   }
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (!trimmed || trimmed.toLowerCase() === 'false' || trimmed === '0') return null;
   if (trimmed.toLowerCase() === 'true') return now;
-  const date = new Date(trimmed);
-  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+  return clamp(new Date(trimmed));
 }
 
 function normalizeOptionalId(value: unknown): string | null {
@@ -260,6 +267,9 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     return errorResponse('Invalid JSON', 400);
   }
 
+  if (!importData || typeof importData !== 'object' || Array.isArray(importData)) {
+    return errorResponse('Invalid JSON', 400);
+  }
   const folders = Array.isArray(importData.folders) ? importData.folders : [];
   const ciphers = Array.isArray(importData.ciphers) ? importData.ciphers : [];
   const folderRelationships = Array.isArray(importData.folderRelationships) ? importData.folderRelationships : [];

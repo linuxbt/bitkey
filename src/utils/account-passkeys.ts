@@ -74,7 +74,7 @@ function normalizeWebAuthnBase64(value: unknown): string {
 }
 
 async function importHmacKey(secret: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey('raw', textBytes(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+  return crypto.subtle.importKey('raw', textBytes(String(secret || '').trim()), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
 }
 
 async function hmacSha256(secret: string, data: string): Promise<Uint8Array> {
@@ -303,9 +303,17 @@ export function normalizeAccountPasskeyName(value: unknown): string {
   return (normalized || 'Account passkey').slice(0, 128);
 }
 
+const AUTHENTICATOR_TRANSPORTS = new Set([
+  'usb', 'nfc', 'ble', 'internal', 'hybrid', 'smart-card', 'cable',
+]);
+
 export function normalizeTransports(value: unknown): string[] | null {
   if (!Array.isArray(value)) return null;
-  const transports = value.map((item) => String(item || '').trim()).filter(Boolean);
+  // deep1080: whitelist only; arbitrary client strings must not be
+  // stored and echoed back into WebAuthn allowCredentials.
+  const transports = [...new Set(value
+    .map((item) => String(item || '').trim().toLowerCase())
+    .filter((item) => AUTHENTICATOR_TRANSPORTS.has(item)))];
   return transports.length ? transports.slice(0, 12) : null;
 }
 

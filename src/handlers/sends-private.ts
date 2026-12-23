@@ -421,9 +421,19 @@ export async function handleCreateSend(request: Request, env: Env, userId: strin
   if (expirationRaw.value !== null && expirationRaw.value !== undefined && !expirationDate) {
     return errorResponse('Invalid expirationDate', 400);
   }
+  if (expirationDate && expirationDate.getTime() > deletionDate.getTime()) {
+    return errorResponse('expirationDate must not be after deletionDate', 400);
+  }
 
   const disabledRaw = getAliasedProp(body, ['disabled', 'Disabled']);
   const hideEmailRaw = getAliasedProp(body, ['hideEmail', 'HideEmail']);
+  if (disabledRaw.present && typeof disabledRaw.value !== 'boolean') {
+    return errorResponse('Invalid disabled', 400);
+  }
+  if (hideEmailRaw.present && hideEmailRaw.value !== null
+    && typeof hideEmailRaw.value !== 'boolean') {
+    return errorResponse('Invalid hideEmail', 400);
+  }
   const notesRaw = getAliasedProp(body, ['notes', 'Notes']);
   const passwordRaw = getAliasedProp(body, ['password', 'Password']);
   const authTypeRaw = getAliasedProp(body, ['authType', 'AuthType']);
@@ -559,9 +569,19 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
   if (expirationRaw.value !== null && expirationRaw.value !== undefined && !expirationDate) {
     return errorResponse('Invalid expirationDate', 400);
   }
+  if (expirationDate && expirationDate.getTime() > deletionDate.getTime()) {
+    return errorResponse('expirationDate must not be after deletionDate', 400);
+  }
 
   const disabledRaw = getAliasedProp(body, ['disabled', 'Disabled']);
   const hideEmailRaw = getAliasedProp(body, ['hideEmail', 'HideEmail']);
+  if (disabledRaw.present && typeof disabledRaw.value !== 'boolean') {
+    return errorResponse('Invalid disabled', 400);
+  }
+  if (hideEmailRaw.present && hideEmailRaw.value !== null
+    && typeof hideEmailRaw.value !== 'boolean') {
+    return errorResponse('Invalid hideEmail', 400);
+  }
   const notesRaw = getAliasedProp(body, ['notes', 'Notes']);
   const passwordRaw = getAliasedProp(body, ['password', 'Password']);
   const authTypeRaw = getAliasedProp(body, ['authType', 'AuthType']);
@@ -662,6 +682,19 @@ export async function handleGetSendFileUpload(
   const expectedFileId = typeof sendData.id === 'string' ? sendData.id : null;
   if (!expectedFileId || expectedFileId !== fileId) {
     return errorResponse('Send file does not match send data.', 400);
+  }
+  // deep1080: only a pending upload may (re)issue a token; a claimed
+  // or completed file must not get a fresh upload URL.
+  const stateRow = await env.DB
+    .prepare('SELECT file_upload_pending FROM sends WHERE id = ? LIMIT 1')
+    .bind(send.id)
+    .first<{ file_upload_pending: number | null }>()
+    .catch(() => null);
+  if (stateRow && stateRow.file_upload_pending !== 1) {
+    return errorResponse('Send file has already been uploaded', 409);
+  }
+  if (await blobObjectExists(env, getSendFileObjectKey(send.id, fileId))) {
+    return errorResponse('Send file has already been uploaded', 409);
   }
   const jwtSecret = getSafeJwtSecret(env);
   if (!jwtSecret) {
@@ -825,6 +858,10 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
     }
   }
 
+  if (send.expirationDate
+    && Date.parse(send.expirationDate) > Date.parse(send.deletionDate)) {
+    return errorResponse('expirationDate must not be after deletionDate', 400);
+  }
   const nameRaw = getAliasedProp(body, ['name', 'Name']);
   if (nameRaw.present) {
     if (typeof nameRaw.value !== 'string' || !nameRaw.value.trim()) {
@@ -1024,6 +1061,12 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
 
   send.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);
   if (!(await storage.saveSend(send, { mustExist: true, expectedUpdatedAt }))) {
+    // deep1080: a failed CAS must not burn the overwrite allowance.
+    if ((textOverwritten || deletionMovedLater) && !sensitiveChange && !bulkOverwrite) {
+      await new RateLimitService(env.DB).refundBudgetWithWindow(
+        overwriteBudgetKey, SEND_OVERWRITE_WINDOW_SECONDS, 1, overwriteBucketKey
+      ).catch(() => undefined);
+    }
     return attachRotatedRecoveryCode(await sendCasFailureResponse(storage, sendId, userId), stepUpResult);
   }
   const revisionDate = await storage.updateRevisionDate(userId);

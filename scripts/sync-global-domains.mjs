@@ -22,7 +22,7 @@
  *     --allow-large-change after human review of the upstream diff;
  *     the scheduled workflow never passes that flag.
  */
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assessDomainChange, validateDomainRules } from './validate-supply-chain.mjs';
@@ -34,7 +34,9 @@ import { assessDomainChange, validateDomainRules } from './validate-supply-chain
 export { assessDomainChange, DOMAIN_CHANGE_LIMITS } from './validate-supply-chain.mjs';
 
 const DEFAULT_REF = 'main';
-const OUTPUT_DIR = path.join(process.cwd(), 'src', 'static');
+// deep1080: anchor to the repo root (script dir), never cwd — running
+// from elsewhere must not write rules into a stray src/static tree.
+const OUTPUT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'static');
 const OUT_FILE = path.join(OUTPUT_DIR, 'global_domains.bitwarden.json');
 const META_FILE = path.join(OUTPUT_DIR, 'global_domains.bitwarden.meta.json');
 const ENUM_PATH = 'src/Core/Enums/GlobalEquivalentDomainsType.cs';
@@ -427,6 +429,11 @@ async function main() {
 
   const existingRules = await readJsonFile(OUT_FILE);
   const existingMeta = await readJsonFile(META_FILE);
+  // deep1080: missing/unreadable committed rules must fail, not skip
+  // the content-diff caps (assessDomainChange treats empty as no-op).
+  if (!Array.isArray(existingRules) || !existingRules.length || !existingMeta) {
+    throw new Error('Committed global domain rules/meta are missing or unreadable; refusing to sync without a baseline');
+  }
   const unchangedRules = JSON.stringify(existingRules) === JSON.stringify(rules);
   const unchangedRef = existingMeta?.ref === ref && existingMeta?.resolvedSha === resolvedSha;
 
@@ -474,16 +481,23 @@ async function main() {
     throw new Error('Refusing to write global domain meta: unexpected characters in generated JSON');
   }
   await mkdir(OUTPUT_DIR, { recursive: true });
+  // deep1080: atomic writes (tmp + rename) so an interrupted sync
+  // cannot leave a truncated rules/meta pair behind.
+  const writeAtomic = async (file, content) => {
+    const tmp = `${file}.tmp-${process.pid}`;
+    await writeFile(tmp, content, 'utf8');
+    await rename(tmp, file);
+  };
   // codeql[js/http-to-file-access]
   // codeql[js/http-to-file-access]
-  await writeFile(OUT_FILE, `${rulesJson}\n`, 'utf8');
+  await writeAtomic(OUT_FILE, `${rulesJson}\n`);
   // Each suppression comment covers only the single line below it;
   // the meta write needs its own (alert #91 was this line). The
   // charset guard above is the real fix; the directive stays as a
   // second line of defence if the analyzer does not credit the guard.
   // codeql[js/http-to-file-access]
   // codeql[js/http-to-file-access]
-  await writeFile(META_FILE, `${metaJson}\n`, 'utf8');
+  await writeAtomic(META_FILE, `${metaJson}\n`);
 
   console.log(`Wrote ${rules.length} global domain rules (${domainsCount} domains) from bitwarden/server@${ref} (${resolvedSha}).`);
 }

@@ -41,9 +41,14 @@ function parseContentLength(response: Response): number | null {
 
 export async function readResponseBytesWithProgress(
   response: Response,
-  onProgress?: ProgressCallback
+  onProgress?: ProgressCallback,
+  // deep1080: hard cap so an oversized response cannot OOM the tab.
+  maxBytes = 512 * 1024 * 1024
 ): Promise<Uint8Array> {
   const total = parseContentLength(response);
+  if (total !== null && total > maxBytes) {
+    throw new Error('Download exceeds the maximum allowed size');
+  }
   const report = (loaded: number) => {
     onProgress?.({
       loaded,
@@ -54,6 +59,9 @@ export async function readResponseBytesWithProgress(
 
   if (!response.body) {
     const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      throw new Error('Download exceeds the maximum allowed size');
+    }
     report(bytes.byteLength);
     return bytes;
   }
@@ -67,8 +75,12 @@ export async function readResponseBytesWithProgress(
     const { done, value } = await reader.read();
     if (done) break;
     if (!value) continue;
-    chunks.push(value);
     loaded += value.byteLength;
+    if (loaded > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error('Download exceeds the maximum allowed size');
+    }
+    chunks.push(value);
     report(loaded);
   }
 

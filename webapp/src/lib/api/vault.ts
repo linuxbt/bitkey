@@ -330,6 +330,11 @@ export async function uploadCipherAttachment(
 
   const attachmentRawKey = createXaesKey();
   const attachmentWrappedKey = await encryptBw(encodeXaesKey(attachmentRawKey.enc, attachmentRawKey.kid, false), itemKeys.enc, itemKeys.mac, 'coseKey');
+  // deep1080: reject oversized files before reading into memory
+  // (server attachment cap is 100 MiB).
+  if (file.size > 100 * 1024 * 1024) {
+    throw new Error('Attachment exceeds the 100 MiB limit');
+  }
   const fileBytes = new Uint8Array(await file.arrayBuffer());
   const encryptedBytes = await encryptBwFileData(fileBytes, attachmentRawKey.enc, attachmentRawKey.kid);
 

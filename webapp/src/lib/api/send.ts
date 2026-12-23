@@ -220,6 +220,10 @@ export async function createSend(
 
   const deletionIso = toIsoDateFromDays(draft.deletionDays, true)!;
   const expirationIso = toIsoDateFromDays(draft.expirationDays, false);
+  // deep1080: mirror the server rule before burning a round trip.
+  if (expirationIso && Date.parse(expirationIso) > Date.parse(deletionIso)) {
+    throw new Error('Expiration must not be after deletion');
+  }
   const maxAccessCount = parseMaxAccessCountRaw(draft.maxAccessCount);
   const password = String(draft.password || '');
   const passwordHash = password ? await hashSendPasswordB64(password, sendKeyMaterial) : null;

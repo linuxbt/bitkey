@@ -327,7 +327,7 @@ export default function App() {
   // bootstrap resolves; bootstrap must not yank them to the other form.
   const manualAuthPhaseRef = useRef<'login' | 'register' | null>(null);
   const loginHintRequestSeqRef = useRef(0);
-  const { toasts, pushToast, removeToast } = useToastManager();
+  const { toasts, pushToast, removeToast, clearToasts } = useToastManager();
 
   useEffect(() => {
     const handleAppNotify = (event: Event) => {
@@ -1155,6 +1155,7 @@ export default function App() {
     setUnlockPreparing(false);
     setLockedSessionRefreshError('');
     clearAuthFormState();
+    clearToasts(); // deep1080: no vault-content toast survives lock
     setPhase('locked');
     navigate('/lock');
   }

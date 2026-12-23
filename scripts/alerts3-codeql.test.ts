@@ -32,14 +32,14 @@ test('#91 both global-domain writes sit behind charset guards and their own supp
   assert.match(sync, /Refusing to write global domain meta: unexpected characters/);
   assert.match(
     sync,
-    /\/\/ codeql\[js\/http-to-file-access\]\n\s+await writeFile\(OUT_FILE,/,
+    /\/\/ codeql\[js\/http-to-file-access\]\n\s+await writeAtomic\(OUT_FILE,/,
   );
   assert.match(
     sync,
-    /\/\/ codeql\[js\/http-to-file-access\]\n\s+await writeFile\(META_FILE, `\$\{metaJson\}\\n`, 'utf8'\);/,
+    /\/\/ codeql\[js\/http-to-file-access\]\n\s+await writeAtomic\(META_FILE, `\$\{metaJson\}\\n`\);/,
   );
   // The guard must run before either write.
-  assert.ok(sync.indexOf('Refusing to write global domain meta') < sync.indexOf('writeFile(META_FILE'));
+  assert.ok(sync.indexOf('Refusing to write global domain meta') < sync.indexOf('writeAtomic(META_FILE'));
 });
 
 test('#126 reserveAccountLoginAttempt has no unused budget ceiling local', () => {

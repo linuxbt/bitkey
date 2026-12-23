@@ -165,6 +165,32 @@ function notifyCipherDeleteForRequest(
   });
 }
 
+// deep1080: typed payloads must be plain objects (fields/history
+// arrays); a string/number here is plaintext riding into storage.
+function invalidTypedCipherField(cipherData: any): string | null {
+  for (const key of ['login', 'card', 'identity', 'secureNote', 'sshKey',
+    'bankAccount', 'driversLicense', 'passport']) {
+    const prop = getAliasedProp(cipherData, [key, key.charAt(0).toUpperCase() + key.slice(1)]);
+    if (prop.present && prop.value !== null && prop.value !== undefined
+      && (typeof prop.value !== 'object' || Array.isArray(prop.value))) {
+      return `Cipher ${key} must be an object`;
+    }
+  }
+  for (const key of ['fields', 'passwordHistory']) {
+    const prop = getAliasedProp(cipherData, [key, key.charAt(0).toUpperCase() + key.slice(1)]);
+    if (prop.present && prop.value !== null && prop.value !== undefined && !Array.isArray(prop.value)) {
+      return `Cipher ${key} must be an array`;
+    }
+  }
+  for (const key of ['name', 'notes', 'folderId', 'key', 'data']) {
+    const prop = getAliasedProp(cipherData, [key, key.charAt(0).toUpperCase() + key.slice(1)]);
+    if (prop.present && prop.value !== null && prop.value !== undefined && typeof prop.value !== 'string') {
+      return `Cipher ${key} must be a string`;
+    }
+  }
+  return null;
+}
+
 function getAliasedProp(source: any, aliases: string[]): { present: boolean; value: any } {
   if (!source || typeof source !== 'object') return { present: false, value: undefined };
   for (const key of aliases) {
@@ -1229,7 +1255,6 @@ export function cipherToResponse(
     ? normalizeCipherSecureNoteForCompatibility((passthrough as any).secureNote ?? null) ?? { type: 0 }
     : null;
   const responseAttachments = applyCipherEmbeddedAttachmentMetadata(cipher, attachments);
-  const responsePermissions = buildCipherPermissions(passthrough);
 
   return {
     // Pass through ALL stored cipher fields (known + unknown)
@@ -1237,17 +1262,19 @@ export function cipherToResponse(
     // Server-computed / enforced fields (always override)
     folderId: normalizeResponseFolderId(cipher.folderId, options.validFolderIds),
     type: responseType,
-    organizationId: normalizeOptionalId((passthrough as any).organizationId ?? null),
-    organizationUseTotp: !!((passthrough as any).organizationUseTotp ?? false),
+    // deep1080: single-user instance has no organizations; never echo
+    // client-claimed org/collection/permission state back.
+    organizationId: null,
+    organizationUseTotp: false,
     creationDate: createdAt,
     revisionDate: updatedAt,
     deletedDate: deletedAt,
     archivedDate: archivedAt ?? null,
-    edit: readBooleanOrFallback((passthrough as any).edit, true),
-    viewPassword: readBooleanOrFallback((passthrough as any).viewPassword, true),
-    permissions: responsePermissions,
+    edit: true,
+    viewPassword: true,
+    permissions: { delete: true, restore: true },
     object: 'cipherDetails',
-    collectionIds: Array.isArray((passthrough as any).collectionIds) ? (passthrough as any).collectionIds : [],
+    collectionIds: [],
     attachments: formatAttachments(responseAttachments),
     name: isValidEncString(cipher.name) ? cipher.name.trim() : null,
     notes: optionalEncString(cipher.notes),
@@ -1263,7 +1290,7 @@ export function cipherToResponse(
     passport: responseType === 8 ? normalizedPassport : null,
     key: responseCipherKey,
     data: typeof (passthrough as any).data === 'string' ? (passthrough as any).data : null,
-    encryptedFor: (passthrough as any).encryptedFor ?? null,
+    encryptedFor: null,
   };
 }
 
@@ -1324,7 +1351,10 @@ export async function handleGetCipher(request: Request, env: Env, userId: string
   }
 
   const attachments = await storage.getAttachmentsByCipher(cipher.id);
-  const responseOptions = cipherResponseOptionsForRequest(request);
+  // deep1080: same folderId validation as list/sync (dangling folder
+  // ids must not echo back on the single-item read either).
+  const validFolderIds = new Set((await storage.getAllFolders(userId)).map((f) => f.id));
+  const responseOptions = { ...cipherResponseOptionsForRequest(request), validFolderIds };
   return jsonResponse(
     cipherToResponse(cipher, attachments, responseOptions)
   );
@@ -1354,6 +1384,11 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
   // Handle nested cipher object (from some clients)
   // Android client sends PascalCase "Cipher" for organization ciphers
   const cipherData = body.Cipher || body.cipher || body;
+  if (!cipherData || typeof cipherData !== 'object' || Array.isArray(cipherData)) {
+    return errorResponse('Invalid JSON', 400);
+  }
+  const createTypedError = invalidTypedCipherField(cipherData);
+  if (createTypedError) return errorResponse(createTypedError, 400);
   const createFolderId = readCipherProp<string | null>(cipherData, ['folderId', 'FolderId']);
   const createKey = readCipherProp<string | null>(cipherData, ['key', 'Key']);
   const createLogin = readCipherProp<CipherLogin | null>(cipherData, ['login', 'Login']);
@@ -1463,6 +1498,18 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   // Handle nested cipher object
   // Android client sends PascalCase "Cipher" for organization ciphers
   const cipherData = body.Cipher || body.cipher || body;
+  if (!cipherData || typeof cipherData !== 'object' || Array.isArray(cipherData)) {
+    return errorResponse('Invalid JSON', 400);
+  }
+  // deep1080: an empty full-update must not clear folder/notes/fields/
+  // typed payload via replacement semantics; return current as no-op.
+  if (Object.keys(cipherData).length === 0) {
+    const attachments = await storage.getAttachmentsByCipher(existingCipher.id);
+    return jsonResponse(cipherToResponse(
+      existingCipher, attachments, cipherResponseOptionsForRequest(request)));
+  }
+  const updateTypedError = invalidTypedCipherField(cipherData);
+  if (updateTypedError) return errorResponse(updateTypedError, 400);
   const incomingKey = readCipherProp<string | null>(cipherData, ['key', 'Key']);
   const incomingReprompt = readCipherProp(cipherData, ['reprompt', 'Reprompt']);
   const incomingLogin = readCipherProp<CipherLogin | null>(cipherData, ['login', 'Login']);
@@ -1929,7 +1976,8 @@ export async function handleRestoreCipher(request: Request, env: Env, userId: st
 
   // deep840 L1: restoring a live item is an idempotent no-op.
   if (!cipher.deletedAt) {
-    return jsonResponse(cipherToResponse(cipher, [], cipherResponseOptionsForRequest(request)));
+    const attachments = await storage.getAttachmentsByCipher(cipher.id);
+    return jsonResponse(cipherToResponse(cipher, attachments, cipherResponseOptionsForRequest(request)));
   }
   const expectedUpdatedAt = cipher.updatedAt;
   cipher.deletedAt = null;
@@ -1942,8 +1990,9 @@ export async function handleRestoreCipher(request: Request, env: Env, userId: st
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
 
+  const attachments = await storage.getAttachmentsByCipher(cipher.id);
   return jsonResponse(
-    cipherToResponse(cipher, [], cipherResponseOptionsForRequest(request))
+    cipherToResponse(cipher, attachments, cipherResponseOptionsForRequest(request))
   );
 }
 
@@ -1962,6 +2011,15 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
     body = await request.json();
   } catch {
     return errorResponse('Invalid JSON', 400);
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return errorResponse('Invalid JSON', 400);
+  }
+  if (body.favorite !== undefined && typeof body.favorite !== 'boolean') {
+    return errorResponse('favorite must be a boolean', 400);
+  }
+  if (body.folderId !== undefined && body.folderId !== null && typeof body.folderId !== 'string') {
+    return errorResponse('folderId must be a string or null', 400);
   }
 
   const stepUpResult: TwoFactorStepUpResult = {};
@@ -1983,8 +2041,8 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
     }
     cipher.folderId = folderId;
   }
-  if (body?.favorite !== undefined) {
-    cipher.favorite = !!body.favorite;
+  if (body.favorite !== undefined) {
+    cipher.favorite = body.favorite;
   }
   cipher.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);
   syncCipherComputedAliases(cipher);
@@ -2082,8 +2140,10 @@ export async function handleBulkMoveCiphers(request: Request, env: Env, userId: 
   }
 
   const owned = await storage.getCiphersByIds(ids, userId);
+  // deep1080: trashed items are not movable and must not burn the
+  // bulk budget (or demand proof) for a no-visible-effect move.
   const affectedIds = owned
-    .filter((cipher) => normalizeOptionalId(cipher.folderId) !== folderId)
+    .filter((cipher) => !cipher.deletedAt && normalizeOptionalId(cipher.folderId) !== folderId)
     .map((cipher) => cipher.id);
   const stepUpResult: TwoFactorStepUpResult = {};
   const denied = await bulkCipherBudgetGate(
@@ -2407,8 +2467,11 @@ export async function purgeExpiredTrash(env: Env, now: Date = new Date()): Promi
   // next scheduled sweep after the quiesce lifts drains the backlog.
   if (await isRestoreQuiesceActive(env.DB)) return 0;
   const cutoff = new Date(now.getTime() - TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  // deep1080: same trashed predicate as permanent delete (legacy JSON
+  // deletedAt/deletedDate rows included), nonempty timestamps only.
+  const trashedAt = "COALESCE(deleted_at, CASE WHEN json_valid(data) THEN json_extract(data, '$.deletedAt') END, CASE WHEN json_valid(data) THEN json_extract(data, '$.deletedDate') END)";
   const rows = await env.DB.prepare(
-    'SELECT id, user_id FROM ciphers WHERE deleted_at IS NOT NULL AND deleted_at < ? ORDER BY deleted_at ASC LIMIT 200'
+    `SELECT id, user_id FROM ciphers WHERE ${trashedAt} IS NOT NULL AND ${trashedAt} <> '' AND ${trashedAt} < ? ORDER BY ${trashedAt} ASC LIMIT 200`
   ).bind(cutoff).all<{ id: string; user_id: string }>();
   const expired = rows.results ?? [];
   if (!expired.length) return 0;

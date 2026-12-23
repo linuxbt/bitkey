@@ -39,7 +39,10 @@ function base64UrlDecode(str: string): Uint8Array {
   return bytes;
 }
 
-async function getHmacKey(secret: string): Promise<CryptoKey> {
+async function getHmacKey(rawSecret: string): Promise<CryptoKey> {
+  // deep1080: trim uniformly (router/config checks trim; signing with
+  // an untrimmed secret diverged from every other consumer).
+  const secret = String(rawSecret || '').trim();
   const cached = hmacKeyCache.get(secret);
   if (cached) return cached;
   const secretBytes = encoder.encode(secret);
@@ -90,7 +93,7 @@ async function verifyToken<T>(token: string, secret: string, purpose: Purpose): 
     if (claims?.iss !== ISSUER || claims.aud !== AUDIENCES[purpose] || claims.typ !== purpose) return null;
     const now = Math.floor(Date.now() / 1000);
     if (!Number.isSafeInteger(claims.iat) || !Number.isSafeInteger(claims.exp) ||
-        claims.iat < 0 || claims.iat > now || claims.exp <= now || claims.exp - claims.iat > tokenLifetime(purpose)) return null;
+        claims.iat < 0 || claims.iat > now + 30 || claims.exp <= now || claims.exp - claims.iat > tokenLifetime(purpose) + 30) return null; // deep1080: 30s clock-skew leeway
     return claims;
   } catch {
     return null;

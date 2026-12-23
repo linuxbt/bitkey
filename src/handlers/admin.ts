@@ -150,13 +150,28 @@ export async function handleAdminListAuditLogs(
   }
 
   const url = new URL(request.url);
-  const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit') || 50)));
-  const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
+  // deep1080: strict parameter validation (NaN/fractional/oversized
+  // values previously clamped silently or reached SQL as NaN).
+  const limitRaw = url.searchParams.get('limit');
+  const offsetRaw = url.searchParams.get('offset');
+  const limit = limitRaw === null ? 50 : Number(limitRaw);
+  const offset = offsetRaw === null ? 0 : Number(offsetRaw);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200
+    || !Number.isInteger(offset) || offset < 0 || offset > 1_000_000) {
+    return errorResponse('limit must be 1-200 and offset a nonnegative integer', 400);
+  }
   const category = String(url.searchParams.get('category') || '').trim() || null;
   const level = String(url.searchParams.get('level') || '').trim() || null;
   const q = String(url.searchParams.get('q') || '').trim().toLowerCase() || null;
   const from = String(url.searchParams.get('from') || '').trim() || null;
   const to = String(url.searchParams.get('to') || '').trim() || null;
+  if ((category && category.length > 64) || (level && level.length > 64)
+    || (q && q.length > 200)
+    || (from && Number.isNaN(Date.parse(from)))
+    || (to && Number.isNaN(Date.parse(to)))
+    || (from && to && Date.parse(from) > Date.parse(to))) {
+    return errorResponse('Invalid audit log filter', 400);
+  }
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const result = await storage.listAuditLogs({ limit, offset, category, level, q, from, to });
@@ -429,15 +444,13 @@ export async function handleAdminSetUserStatus(
   if (targetUserId === actorUser.id && nextStatus !== 'active') {
     return errorResponse('You cannot ban yourself', 400);
   }
+  // deep1080: target existence before proof (admin-only surface).
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  const target = await storage.getUserById(targetUserId);
+  if (!target) return errorResponse('User not found', 404);
   const stepUpResult: TwoFactorStepUpResult = {};
   const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
   if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
-
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const target = await storage.getUserById(targetUserId);
-  if (!target) {
-    return attachRotatedRecoveryCode(errorResponse('User not found', 404), stepUpResult);
-  }
 
   target.status = nextStatus;
   target.updatedAt = new Date().toISOString();
@@ -499,15 +512,12 @@ export async function handleAdminDeleteUser(
       );
     }
   }
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  const target = await storage.getUserById(targetUserId);
+  if (!target) return errorResponse('User not found', 404);
   const stepUpResult: TwoFactorStepUpResult = {};
   const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
   if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
-
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const target = await storage.getUserById(targetUserId);
-  if (!target) {
-    return attachRotatedRecoveryCode(errorResponse('User not found', 404), stepUpResult);
-  }
 
   if (isSelfDelete) {
     // Fast-fail the lockout case before touching anything; the DELETE

@@ -10,7 +10,7 @@ tests/selfcheck.ts
 /problem.md
 
 # Build output
-dist/
+/dist/
 /build/
 
 # IDE
@@ -157,9 +157,6 @@ backup-private*
 !scripts/**/*.mjs
 !scripts/**/*.cjs
 !shared/**/*.ts
-!src/**/*.json
-!webapp/**/*.json
-!shared/**/*.json
 
 # deep840: local dumps / databases / npm credentials (migrations stay committable)
 .npmrc
@@ -168,3 +165,13 @@ backup-private*
 *.sqlite3
 *.db
 !migrations/**/*.sql
+
+# deep1080: credential/export data files stay ignored even under
+# source trees (negations above must never re-include them).
+*credential*.json
+*credential*.txt
+*credential*.env
+src/**/*.env
+webapp/**/*.env
+shared/**/*.env
+scripts/**/*.env

@@ -170,7 +170,7 @@ export async function hybridEncapsulate(
   try {
     const ephemeral = await crypto.subtle.generateKey(
       { name: 'ECDH', namedCurve: 'P-384' },
-      true,
+      false, // deep1080: ephemeral private key never exportable
       ['deriveBits']
     ) as CryptoKeyPair;
     const ecdhCiphertext = new Uint8Array(await crypto.subtle.exportKey('spki', ephemeral.publicKey) as ArrayBuffer);

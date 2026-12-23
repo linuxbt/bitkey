@@ -277,6 +277,9 @@ export function decodeManifest(bytes: Uint8Array): V4Manifest {
       || !/^[0-9a-f]{64}$/.test(obj.keyId)
       || !Number.isSafeInteger(obj.formatVersion)
       || !obj.tableCounts || typeof obj.tableCounts !== 'object' || Array.isArray(obj.tableCounts)
+      || Object.keys(obj.tableCounts as Record<string, unknown>).length > 64
+      || Object.keys(obj.tableCounts as Record<string, unknown>)
+        .some((k) => k.length > 64)
       || Object.values(obj.tableCounts as Record<string, unknown>)
         .some((v) => !Number.isSafeInteger(v) || (v as number) < 0 || (v as number) > 10_000_000)
       || !obj.includes || typeof obj.includes !== 'object'

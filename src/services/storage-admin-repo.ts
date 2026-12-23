@@ -54,9 +54,10 @@ function buildAuditWhere(options: AuditLogListOptions): { where: string; params:
   }
   if (options.q) {
     const q = options.q.toLowerCase().slice(0, 48);
-    const like = `%${q}%`;
+    // deep1080: escape LIKE wildcards so %/_ search literally.
+    const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
     conditions.push(
-      '(LOWER(l.action) LIKE ? OR LOWER(COALESCE(l.actor_user_id, \'\')) LIKE ? OR LOWER(COALESCE(l.target_type, \'\')) LIKE ? OR LOWER(COALESCE(l.target_id, \'\')) LIKE ? OR LOWER(COALESCE(actor.email, \'\')) LIKE ? OR LOWER(COALESCE(target.email, \'\')) LIKE ?)'
+      "(LOWER(l.action) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(l.actor_user_id, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(l.target_type, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(l.target_id, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(actor.email, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(target.email, '')) LIKE ? ESCAPE '\\')"
     );
     params.push(like, like, like, like, like, like);
   }
@@ -217,7 +218,9 @@ export async function pruneAuditLogsToMax(db: D1Database, maxEntries: number): P
   const result = await db
     .prepare(
       'DELETE FROM audit_logs WHERE id IN (' +
-        'SELECT id FROM audit_logs ORDER BY created_at DESC LIMIT -1 OFFSET ?' +
+        // deep1080: id tiebreaker matches list ordering, so same-ms
+        // rows prune deterministically instead of arbitrarily.
+        'SELECT id FROM audit_logs ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?' +
       ')'
     )
     .bind(limit)
@@ -248,10 +251,20 @@ export async function listAuditLogs(db: D1Database, options: AuditLogListOptions
   const results = rows.results || [];
   const logs = results.slice(0, limit).map(auditLogFromRow);
   const hasMore = results.length > limit;
+  // deep1080: real total via COUNT with the same filters/joins.
+  const countRow = await db
+    .prepare(
+      'SELECT COUNT(*) AS total FROM audit_logs l ' +
+        'LEFT JOIN users actor ON actor.id = l.actor_user_id ' +
+        "LEFT JOIN users target ON l.target_type = 'user' AND target.id = l.target_id " +
+        `${where}`
+    )
+    .bind(...params)
+    .first<{ total: number }>();
 
   return {
     logs,
-    total: offset + logs.length + (hasMore ? 1 : 0),
+    total: Number(countRow?.total ?? logs.length),
     hasMore,
   };
 }

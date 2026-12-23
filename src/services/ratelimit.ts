@@ -1185,6 +1185,18 @@ export async function enforceInstanceDailyLimit(
   return null;
 }
 
+// deep1080: give back a daily-limit unit when the operation never ran
+// (e.g. restore runner busy -> 409), so retries are not starved.
+export async function refundInstanceDailyLimit(
+  db: D1Database,
+  category: keyof typeof LIMITS.instanceDaily,
+  units = 1
+): Promise<void> {
+  await new RateLimitService(db)
+    .refundBudgetWithWindow(`instance:${category}`, 86400, units)
+    .catch(() => undefined);
+}
+
 function parseIpv4Octets(input: string): number[] | null {
   const parts = input.split('.');
   if (parts.length !== 4) return null;

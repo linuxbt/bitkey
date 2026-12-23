@@ -12,6 +12,7 @@ import { generateUUID } from '../utils/uuid';
 import { parsePagination, encodeContinuationToken } from '../utils/pagination';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 import { parseBulkIds } from '../utils/bulk-ids';
+import { isValidEncString } from './ciphers';
 import { LIMITS } from '../config/limits';
 import { readOptionalJsonBody, verifySensitiveOperationProof } from '../services/sensitive-operation';
 import { attachRotatedRecoveryCode, type TwoFactorStepUpResult } from '../services/two-factor-step-up';
@@ -114,8 +115,14 @@ export async function handleCreateFolder(request: Request, env: Env, userId: str
     return errorResponse('Invalid JSON', 400);
   }
 
-  if (!body || typeof body !== 'object' || typeof body.name !== 'string' || !body.name.trim()) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)
+    || typeof body.name !== 'string' || !body.name.trim()) {
     return errorResponse('Name is required', 400);
+  }
+  // deep1080: folder names are EncStrings; plaintext must not land in
+  // storage/sync/backups (same rule as cipher names).
+  if (!isValidEncString(body.name.trim())) {
+    return errorResponse('Folder name must be an encrypted string', 400);
   }
   if (body.name.length > LIMITS.request.folderNameMaxLength) {
     return errorResponse(`Name must be ${LIMITS.request.folderNameMaxLength} characters or fewer`, 400);
@@ -165,6 +172,9 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
   const expectedUpdatedAt = folder.updatedAt;
   if (body.name !== undefined && (typeof body.name !== 'string' || !body.name.trim())) {
     return errorResponse('Name must be a nonempty string', 400);
+  }
+  if (typeof body.name === 'string' && body.name.trim() && !isValidEncString(body.name.trim())) {
+    return errorResponse('Folder name must be an encrypted string', 400);
   }
   if (typeof body.name === 'string' && body.name.length > LIMITS.request.folderNameMaxLength) {
     return errorResponse(`Name must be ${LIMITS.request.folderNameMaxLength} characters or fewer`, 400);

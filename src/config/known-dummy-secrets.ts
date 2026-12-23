@@ -15,9 +15,12 @@ function containsDummyMarker(value: string): boolean {
   if (DUMMY_MARKERS.some((marker) => lower.includes(marker))) return true;
   // Base64-encoded placeholder (e.g. a 32-byte key whose plaintext is a
   // labelled dummy). Only try canonical-looking base64 to avoid noise.
-  if (/^[A-Za-z0-9+/]+={0,2}$/.test(value) && value.length % 4 === 0) {
+  // deep1080: base64url alphabet too (dummy keys may be url-encoded).
+  if (/^[A-Za-z0-9+/_-]+={0,2}$/.test(value) && value.length % 4 !== 1) {
     try {
-      const decoded = atob(value).toLowerCase();
+      const normalized = value.replace(/-/g, '+').replace(/_/g, '/')
+        .padEnd(Math.ceil(value.length / 4) * 4, '=');
+      const decoded = atob(normalized).toLowerCase();
       if (DUMMY_MARKERS.some((marker) => decoded.includes(marker))) return true;
     } catch {
       // Not decodable base64; the raw-value check above already ran.

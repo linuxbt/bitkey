@@ -115,7 +115,11 @@ function parseTransports(value: string | null): string[] | null {
   try {
     const parsed = JSON.parse(value);
     if (!Array.isArray(parsed)) return null;
-    return parsed.map((item) => String(item || '').trim()).filter(Boolean);
+    const allowed = new Set(['usb', 'nfc', 'ble', 'internal', 'hybrid', 'smart-card', 'cable']);
+    const transports = [...new Set(parsed
+      .map((item) => String(item || '').trim().toLowerCase())
+      .filter((item) => allowed.has(item)))];
+    return transports.length ? transports : null;
   } catch {
     return null;
   }
@@ -368,8 +372,10 @@ export async function saveAccountPasskeyChallenge(
   if (Number(countRow?.count || 0) >= MAX_LIVE_PASSKEY_CHALLENGES) return false;
   await db
     .prepare(
+      // deep1080: a colliding challenge hash must never overwrite an
+      // existing (possibly other-user/scope) challenge row.
       'INSERT INTO webauthn_challenges(challenge_hash, scope, user_id, expires_at, used_at, created_at, factor_state) VALUES(?, ?, ?, ?, ?, ?, ?) ' +
-        'ON CONFLICT(challenge_hash) DO UPDATE SET scope=excluded.scope, user_id=excluded.user_id, expires_at=excluded.expires_at, used_at=excluded.used_at, created_at=excluded.created_at, factor_state=excluded.factor_state'
+        'ON CONFLICT(challenge_hash) DO NOTHING'
     )
     .bind(
       challenge.challengeHash,

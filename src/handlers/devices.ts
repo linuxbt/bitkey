@@ -681,15 +681,23 @@ export async function handleDeleteAllDevices(request: Request, env: Env, userId:
   const user = await storage.getUserById(userId);
   if (!user) return attachRotatedRecoveryCode(errorResponse('User not found', 404), stepUpResult);
 
+  // deep1080: rotate the stamp (CAS) FIRST. Deleting sessions/devices
+  // before the stamp moved left a window where a concurrent login
+  // could mint fresh tokens under the old stamp that then survived.
+  user.securityStamp = generateUUID();
+  user.apiKey = null;
+  user.updatedAt = new Date().toISOString();
+  try {
+    await storage.saveUser(user); // full-row CAS snapshot
+  } catch {
+    return attachRotatedRecoveryCode(
+      errorResponse('Account changed concurrently; retry', 409), stepUpResult);
+  }
   const [removedTrusted, removedSessions, removedDevices] = await Promise.all([
     storage.deleteTrustedTwoFactorTokensByUserId(userId),
     storage.deleteRefreshTokensByUserId(userId),
     storage.deleteDevicesByUserId(userId),
   ]);
-  user.securityStamp = generateUUID();
-  user.apiKey = null;
-  user.updatedAt = new Date().toISOString();
-  await storage.saveUser(user);
   notifyUserLogout(env, userId, null);
   await writeAuditEvent(storage, {
     actorUserId: userId,

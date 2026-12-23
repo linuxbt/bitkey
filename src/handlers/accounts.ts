@@ -94,7 +94,7 @@ function base64UrlDecodeBytes(input: string): Uint8Array {
 async function hmacSha256(secret: string, data: string): Promise<Uint8Array> {
   const key = await crypto.subtle.importKey(
     'raw',
-    new TextEncoder().encode(secret),
+    new TextEncoder().encode(String(secret || '').trim()),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign']
@@ -117,7 +117,9 @@ async function createTotpUserVerificationToken(env: Env, user: User, key: string
 async function verifyTotpUserVerificationToken(env: Env, user: User, key: string, token: string): Promise<boolean> {
   try {
     if (String(token || '').length > 4096) return false;
-    const [payloadB64, signatureB64] = String(token || '').split('.');
+    const segments = String(token || '').split('.');
+    if (segments.length !== 2) return false; // deep1080: exactly 2
+    const [payloadB64, signatureB64] = segments;
     if (!payloadB64 || !signatureB64) return false;
     const expected = base64UrlEncodeBytes(await hmacSha256(env.JWT_SECRET, payloadB64));
     if (!constantTimeEquals(expected, signatureB64)) return false;
@@ -302,7 +304,7 @@ function masterPasswordPolicyResponse(): Record<string, unknown> {
     requireUpper: true,
     requireLower: true,
     requireNumbers: true,
-    requireSpecial: false,
+    requireSpecial: true,
     enforceOnLogin: false,
     object: 'masterPasswordPolicy',
   };
@@ -671,14 +673,23 @@ export async function handleUpdateProfile(request: Request, env: Env, userId: st
     return errorResponse('Invalid JSON', 400);
   }
 
+  if (!body || typeof body !== 'object' || Array.isArray(body)
+    || (body.masterPasswordHint !== undefined && body.masterPasswordHint !== null
+      && typeof body.masterPasswordHint !== 'string')) {
+    return errorResponse('Invalid JSON', 400);
+  }
   const masterPasswordHint = normalizeMasterPasswordHint(body.masterPasswordHint);
   if (masterPasswordHint && masterPasswordHint.length > 120) {
     return errorResponse('masterPasswordHint must be 120 characters or fewer', 400);
   }
 
+  const hintChanged = user.masterPasswordHint !== masterPasswordHint;
   user.masterPasswordHint = masterPasswordHint;
   user.updatedAt = new Date().toISOString();
   await storage.saveUser(user);
+  // deep1080: profile is part of sync; bump revision so the cached
+  // sync body cannot keep serving the old hint.
+  if (hintChanged) await storage.updateRevisionDate(userId);
   await writeAuditEvent(storage, {
     actorUserId: user.id,
     action: 'account.profile.update',
@@ -1177,7 +1188,7 @@ export async function handleGetTotpStatus(request: Request, env: Env, userId: st
   if (!user) return errorResponse('User not found', 404);
 
   return jsonResponse({
-    enabled: !!user.totpSecret,
+    enabled: isTotpEnabled(user.totpSecret),
     object: 'twoFactor',
   });
 }
@@ -1293,7 +1304,7 @@ export async function handleGetTwoFactorAuthenticator(request: Request, env: Env
   const key = normalizeTotpSecret(user.totpSecret || '') || randomBase32Secret();
   const userVerificationToken = await createTotpUserVerificationToken(env, user, key);
   return attachRotatedIfCurrent(jsonResponse({
-    ...twoFactorAuthenticatorResponse(!!user.totpSecret, key, userVerificationToken),
+    ...twoFactorAuthenticatorResponse(isTotpEnabled(user.totpSecret), key, userVerificationToken),
     ...rotatedRecoveryCodeField(stepUpResult, user),
   }), stepUpResult, user);
 }

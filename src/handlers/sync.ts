@@ -44,7 +44,11 @@ async function readSyncCache(cacheRequest: Request): Promise<Response | null> {
   try {
     const hit = await caches.default.match(cacheRequest);
     if (!hit) return null;
-    return new Response(hit.body, hit);
+    // Stored copy carries a TTL for the Cache API; clients still get
+    // no-store so a pre-delete body is never served from HTTP cache.
+    const headers = new Headers(hit.headers);
+    headers.set('Cache-Control', 'private, no-store');
+    return new Response(hit.body, { status: hit.status, headers });
   } catch {
     return null;
   }
@@ -178,6 +182,11 @@ export async function handleSync(request: Request, env: Env, userId: string, cur
     'Content-Type': 'application/json',
     'Cache-Control': 'private, no-store',
   };
-  await writeSyncCache(cacheRequest, body, headers);
+  await writeSyncCache(cacheRequest, body, {
+    'Content-Type': 'application/json',
+    // deep1080: explicit TTL bounds orphaned revision-keyed entries;
+    // without it the no-store header could keep the copy unstored.
+    'Cache-Control': 'private, max-age=3600',
+  });
   return new Response(body, { status: 200, headers });
 }

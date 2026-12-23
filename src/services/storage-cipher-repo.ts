@@ -265,8 +265,9 @@ function cipherJsonRemove(paths: string): string {
   return `CASE WHEN json_valid(data) THEN json_remove(data, ${paths}) ELSE data END`;
 }
 const TRASHED_CIPHER_PREDICATE =
-  `(deleted_at IS NOT NULL OR ${cipherJsonExtract('$.deletedAt')} IS NOT NULL ` +
-  `OR ${cipherJsonExtract('$.deletedDate')} IS NOT NULL)`;
+  `((deleted_at IS NOT NULL AND deleted_at <> '') ` +
+  `OR (${cipherJsonExtract('$.deletedAt')} IS NOT NULL AND ${cipherJsonExtract('$.deletedAt')} <> '') ` +
+  `OR (${cipherJsonExtract('$.deletedDate')} IS NOT NULL AND ${cipherJsonExtract('$.deletedDate')} <> ''))`;
 const TRASHED_AT_EXPRESSION =
   `COALESCE(deleted_at, ${cipherJsonExtract('$.deletedAt')}, ${cipherJsonExtract('$.deletedDate')})`;
 const ARCHIVED_CIPHER_PREDICATE =

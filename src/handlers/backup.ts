@@ -1,6 +1,6 @@
 import type { Env, User } from '../types';
 import { errorResponse, jsonResponse } from '../utils/response';
-import { enforceInstanceDailyLimit } from '../services/ratelimit';
+import { enforceInstanceDailyLimit, refundInstanceDailyLimit } from '../services/ratelimit';
 import {
   type BackupArchiveBundle,
   MAX_BACKUP_ARCHIVE_BYTES,
@@ -1225,6 +1225,9 @@ export async function executeConfiguredBackup(
     await assertRunStillValid('archive upload');
     let upload: Awaited<ReturnType<typeof uploadBackupArchive>> | null = null;
     let uploadVerificationMethod: 'download' | null = null;
+    // deep1080: if an archive with this name already existed, a failed
+    // verification must not delete the older good copy.
+    const archivePreExisted = await remoteSession.exists(archive.fileName).catch(() => true);
     for (let attempt = 1; attempt <= maxArchiveUploadAttempts; attempt++) {
       await touchLease();
       // Every attempt, not just the first: a retirement/destination
@@ -1253,7 +1256,9 @@ export async function executeConfiguredBackup(
         uploadVerificationMethod = await verifyUploadedBackupArchive(remoteSession, archive);
         break;
       } catch (error) {
-        await remoteSession.deleteFile(archive.fileName).catch(() => undefined);
+        if (!archivePreExisted) {
+          await remoteSession.deleteFile(archive.fileName).catch(() => undefined);
+        }
         if (attempt === maxArchiveUploadAttempts) {
           const message = error instanceof Error ? error.message : 'Remote backup ZIP verification failed';
           throw new Error(`Backup archive upload verification failed after ${maxArchiveUploadAttempts} attempts: ${message}`);
@@ -1607,7 +1612,7 @@ async function downloadRemoteAttachmentBatchViaDurableObject(
     body: JSON.stringify({
       destination,
       blobNames: names,
-      ...(sizes.size ? { maxBlobBytes } : {}),
+      ...(sizes.size ? { maxBlobBytes, blobSizes: Object.fromEntries(sizes) } : {}),
     }),
   });
   if (!response.ok) {
@@ -2592,6 +2597,7 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
         targetDeviceIdentifier,
       });
       if (!imported) {
+        await refundInstanceDailyLimit(env.DB, 'restores');
         return attachRotatedRecoveryCode(
           errorResponse('Another backup or restore run is already in progress', 409), stepUpResult);
       }
@@ -2728,6 +2734,8 @@ export async function handleDownloadAdminBackupAttachment(request: Request, env:
         // let it become an active same-origin document.
         'Content-Type': sanitizeDownloadContentType(object.contentType),
         'Content-Length': String(object.size),
+        'Content-Disposition': contentDispositionAttachment(
+          blobName.split('/').pop() || 'attachment.bin', 'attachment.bin'),
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
       },
@@ -2833,6 +2841,7 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
       },
       body: archiveBytes,
     });
+    if (response.status === 409) await refundInstanceDailyLimit(env.DB, 'restores');
     return attachRotatedRecoveryCode(response, stepUpResult);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Backup import failed';

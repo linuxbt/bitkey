@@ -263,9 +263,9 @@ export async function incrementSendAccessCount(db: D1Database, sendId: string): 
       // to a stale snapshot's version would let that snapshot's CAS pass.
       "UPDATE sends SET access_count = access_count + 1, updated_at = MAX(COALESCE(updated_at, ''), ?) " +
       'WHERE id = ? ' +
-      'AND disabled = 0 ' +
+      'AND COALESCE(disabled, 0) = 0 ' +
       'AND (max_access_count IS NULL OR access_count < max_access_count) ' +
-      'AND (expiration_date IS NULL OR expiration_date > ?) ' +
+      "AND (expiration_date IS NULL OR expiration_date = '' OR expiration_date > ?) " +
       'AND deletion_date > ?'
     )
     .bind(now, sendId, now, now)

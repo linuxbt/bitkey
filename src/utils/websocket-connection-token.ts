@@ -26,7 +26,7 @@ function base64UrlDecode(value: string): Uint8Array {
 async function getSigningKey(secret: string): Promise<CryptoKey> {
   return crypto.subtle.importKey(
     'raw',
-    new TextEncoder().encode(secret),
+    new TextEncoder().encode(String(secret || '').trim()),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign', 'verify']

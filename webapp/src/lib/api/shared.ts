@@ -111,6 +111,16 @@ interface DirectEncryptedUploadOptions {
   onProgress?: (percent: number | null) => void;
 }
 
+// deep1080: bearer token only travels to same-origin upload URLs.
+function isSameOriginUrl(input: string): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return new URL(input, window.location.origin).origin === window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
 function toAbsoluteUrl(input: string): string {
   if (typeof window === 'undefined') return input;
   return new URL(input, window.location.origin).toString();
@@ -131,7 +141,7 @@ function parseXhrHeaders(raw: string): Headers {
 export async function uploadWithProgress(input: string, options: UploadWithProgressOptions = {}): Promise<Response> {
   if (typeof XMLHttpRequest === 'undefined') {
     const headers = new Headers(options.headers || {});
-    if (options.accessToken) headers.set('Authorization', `Bearer ${options.accessToken}`);
+    if (options.accessToken && isSameOriginUrl(input)) headers.set('Authorization', `Bearer ${options.accessToken}`);
     return fetch(input, {
       method: options.method || 'POST',
       headers,
@@ -144,7 +154,7 @@ export async function uploadWithProgress(input: string, options: UploadWithProgr
     xhr.open(options.method || 'POST', toAbsoluteUrl(input), true);
 
     const headers = new Headers(options.headers || {});
-    if (options.accessToken) headers.set('Authorization', `Bearer ${options.accessToken}`);
+    if (options.accessToken && isSameOriginUrl(input)) headers.set('Authorization', `Bearer ${options.accessToken}`);
     headers.forEach((value, key) => xhr.setRequestHeader(key, value));
 
     xhr.upload.onprogress = (event) => {

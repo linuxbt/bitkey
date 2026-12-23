@@ -1308,8 +1308,10 @@ export async function buildBackupArchive(
     );
   }
   const fileHashPrefix = (await sha256Hex(bytes)).slice(0, BACKUP_FILE_HASH_PREFIX_LENGTH);
-  const backupTimeZone = options.timeZone || 'UTC';
-  const fileName = buildBackupFileNameInTimeZone(date, fileHashPrefix, backupTimeZone);
+  // deep1080: filename timestamp is always UTC so retention ordering
+  // by name stays chronological across schedule-timezone changes.
+  void options.timeZone;
+  const fileName = buildBackupFileNameInTimeZone(date, fileHashPrefix, 'UTC');
   await options.progress?.({
     step: 'archive_ready',
     fileName,

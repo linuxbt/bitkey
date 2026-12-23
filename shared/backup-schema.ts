@@ -75,7 +75,9 @@ export function createBackupRandomId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
   }
-  return `backup-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const hex = Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `backup-${hex}`;
 }
 
 export function createDefaultBackupRuntimeState(): BackupRuntimeState {

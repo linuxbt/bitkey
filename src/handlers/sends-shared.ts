@@ -14,7 +14,7 @@ import { deleteBlobObject, getBlobObject, getSendFileObjectKey } from '../servic
 import { isRestoreQuiesceActive } from '../services/backup-import';
 
 export const SEND_INACCESSIBLE_MSG = 'Send does not exist or is no longer available';
-const SEND_PASSWORD_ITERATIONS = 100_000;
+const SEND_PASSWORD_ITERATIONS = 600_000; // deep1080: OWASP floor for new hashes
 // deep840: stored/imported iteration counts above this are refused
 // instead of burning Worker CPU on an attacker-chosen PBKDF2 cost.
 const MAX_SEND_PASSWORD_ITERATIONS = 1_000_000;
@@ -166,6 +166,17 @@ export function formatSize(bytes: number): string {
 export function parseDate(raw: unknown): Date | null {
   if (typeof raw !== 'string' || !raw.trim()) return null;
   let value = raw.trim();
+  // deep1080: component validation — Date() silently rolls 2026-02-30
+  // into March and 25:00 into the next day.
+  const parts = value.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?)?$/i);
+  if (parts) {
+    const [, y, mo, d, h, mi, sec] = parts;
+    const month = Number(mo); const day = Number(d);
+    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+    const probe = new Date(Date.UTC(Number(y), month - 1, day));
+    if (probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) return null;
+    if (h !== undefined && (Number(h) > 23 || Number(mi) > 59 || (sec !== undefined && Number(sec) > 59))) return null;
+  }
   if (!/[zZ]$/.test(value) && !/[+\-]\d{2}:?\d{2}$/.test(value)) {
     if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value)) {
       value += 'Z';

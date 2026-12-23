@@ -22,9 +22,9 @@ function isKnownAdminPath(path: string): boolean {
     path === '/api/admin/logs' ||
     path === '/api/admin/logs/settings' ||
     path === '/api/admin/invites' ||
-    path.startsWith('/api/admin/backup') ||
+    path === '/api/admin/backup' || path.startsWith('/api/admin/backup/') ||
     /^\/api\/admin\/invites\/[^/]+$/i.test(path) ||
-    /^\/api\/admin\/users\/[a-f0-9-]+(?:\/status)?$/i.test(path)
+    /^\/api\/admin\/users\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\/status)?$/i.test(path)
   );
 }
 
@@ -61,7 +61,7 @@ export async function handleAdminRoute(
   if (path === '/api/admin/logs/settings') {
     if (method === 'GET') return handleAdminGetAuditLogSettings(request, env, actorUser);
     if (method === 'PUT' || method === 'POST') return handleAdminUpdateAuditLogSettings(request, env, actorUser);
-    return null;
+    return errorResponse('Method not allowed', 405);
   }
 
   const adminBackupResponse = await handleAdminBackupRoute(request, env, actorUser, path, method);
@@ -75,7 +75,7 @@ export async function handleAdminRoute(
     if (method === 'GET') return handleAdminListInvites(request, env, actorUser);
     if (method === 'POST') return handleAdminCreateInvite(request, env, actorUser);
     if (method === 'DELETE') return handleAdminDeleteAllInvites(request, env, actorUser);
-    return null;
+    return errorResponse('Method not allowed', 405);
   }
 
   const adminInviteMatch = path.match(/^\/api\/admin\/invites\/([^/]+)$/i);
@@ -89,15 +89,20 @@ export async function handleAdminRoute(
     return handleAdminDeleteInvite(request, env, actorUser, inviteCode);
   }
 
-  const adminUserStatusMatch = path.match(/^\/api\/admin\/users\/([a-f0-9-]+)\/status$/i);
+  const adminUserStatusMatch = path.match(/^\/api\/admin\/users\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/status$/i);
   if (adminUserStatusMatch && (method === 'PUT' || method === 'POST')) {
     return handleAdminSetUserStatus(request, env, actorUser, adminUserStatusMatch[1]);
   }
 
-  const adminUserDeleteMatch = path.match(/^\/api\/admin\/users\/([a-f0-9-]+)$/i);
+  const adminUserDeleteMatch = path.match(/^\/api\/admin\/users\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
   if (adminUserDeleteMatch && method === 'DELETE') {
     return handleAdminDeleteUser(request, env, actorUser, adminUserDeleteMatch[1]);
   }
 
+  // deep1080: known admin path with a wrong method is 405, not 404.
+  if (path === '/api/admin/users' || path === '/api/admin/logs'
+    || adminInviteMatch || adminUserStatusMatch || adminUserDeleteMatch) {
+    return errorResponse('Method not allowed', 405);
+  }
   return null;
 }

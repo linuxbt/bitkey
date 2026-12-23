@@ -176,7 +176,9 @@ export default function AdminPage(props: AdminPageProps) {
           <tbody>
             {pagedInvites.map((invite) => (
               <tr key={invite.id || invite.code}>
-                <td data-label={t('txt_code')}>{invite.code}</td>
+                <td data-label={t('txt_code')}>{invite.code && invite.code.length > 8
+                        ? `${invite.code.slice(0, 4)}…${invite.code.slice(-4)}`
+                        : invite.code}</td>
                 <td data-label={t('txt_status')}>{statusText(invite.status)}</td>
                 <td data-label={t('txt_expires_at')}>{formatExpiresAt(invite.expiresAt)}</td>
                 <td data-label={t('txt_actions')}>

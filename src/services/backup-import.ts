@@ -529,6 +529,9 @@ async function promoteStagedBlobs(env: Env, stagedBlobs: StagedBlob[], quiesce?:
     if (!object?.body) {
       throw new Error(`Staged attachment blob is missing: ${staged.stagedKey}`);
     }
+    if (object.size !== staged.size) {
+      throw new Error(`Staged attachment blob size mismatch: ${staged.stagedKey}`);
+    }
     await putBlobObject(env, staged.liveKey, object.body, {
       size: staged.size,
       contentType: 'application/octet-stream',
@@ -574,12 +577,12 @@ function parsePendingStagedBlobs(raw: unknown): StagedBlob[] | null {
   for (const item of raw) {
     const stagedKey = String((item as StagedBlob)?.stagedKey || '');
     const liveKey = String((item as StagedBlob)?.liveKey || '');
-    const size = Number((item as StagedBlob)?.size);
+    const size = (item as StagedBlob)?.size; // deep1080: no coercion
     // Merged records span several staging prefixes; each staged key
     // must still be a restore-staging key, never an arbitrary blob.
     if (!/^restore-staging\/[A-Za-z0-9-]+\//.test(stagedKey) || stagedKey.length > 512) return null;
     if (!liveKey || liveKey.length > 512 || liveKey.includes('..')) return null;
-    if (!Number.isSafeInteger(size) || size < 0) return null;
+    if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0) return null;
     stagedBlobs.push({ stagedKey, liveKey, size });
   }
   return stagedBlobs;
@@ -1766,8 +1769,12 @@ export async function importBackupArchiveBytes(
         },
         skipped: {
           reason: restored.skipped.reason || prepared.skipped.reason,
-          attachments: prepared.skipped.attachments + restored.skipped.attachments,
-          items: [...prepared.skipped.items, ...restored.skipped.items],
+          attachments: new Map(
+            [...prepared.skipped.items, ...restored.skipped.items]
+              .map((item) => [item.path, item] as const)).size,
+          items: [...new Map(
+            [...prepared.skipped.items, ...restored.skipped.items]
+              .map((item) => [item.path, item] as const)).values()],
         },
         ...(restored.warnings.length ? { warnings: restored.warnings } : {}),
       },
@@ -1959,7 +1966,11 @@ export async function importRemoteBackupArchiveBytes(
       done: true,
       ok: true,
     })).catch(() => undefined);
-    const finalSkippedItems = [...preparedRemote.skipped.items, ...restored.skipped.items];
+    // deep1080: prepare+restore can both report the same attachment;
+    // count each skipped path once.
+    const finalSkippedItems = [...new Map(
+      [...preparedRemote.skipped.items, ...restored.skipped.items]
+        .map((item) => [item.path, item] as const)).values()];
     const finalSkippedReason = finalSkippedItems.length
       ? restored.skipped.reason || preparedRemote.skipped.reason
       : null;

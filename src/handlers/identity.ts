@@ -880,7 +880,9 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
 
   } else if (grantType === 'webauthn') {
     const token = readBodyStringField(body, 'token');
-    const loginIdentifier = await loginRateLimitKey(clientIdentifier!, grantType, token || 'missing-token');
+    // deep1080: constant subject — keying by the per-challenge token
+    // gave every attempt a fresh failure budget.
+    const loginIdentifier = await loginRateLimitKey(clientIdentifier!, grantType, 'passkey');
     const loginCheck = await rateLimit.checkLoginAttempt(loginIdentifier);
     if (!loginCheck.allowed) {
       return identityErrorResponse(
@@ -1058,7 +1060,11 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
           ...auditRequestMetadata(request),
         },
       }, `auth.login.failed.user_inactive:${user.id}`, { force: failed.locked });
-      return identityErrorResponse('Account is disabled', 'invalid_grant', 400);
+      // deep1080: uniform failure (same as bad key) so a disabled
+      // account is not distinguishable before credentials verify.
+      await verifyApiKey(clientSecret, DUMMY_API_KEY_HASH);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
     }
 
     if (!user.apiKey || !(await verifyApiKey(clientSecret, user.apiKey))) {

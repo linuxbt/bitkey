@@ -296,7 +296,7 @@ export async function ensurePushInstallationCredentials(env: Env): Promise<PushI
   if (!response) return null;
 
   if (!response.ok) {
-    console.error('Failed to request Bitwarden push installation:', response.status, await response.text().catch(() => ''));
+    console.error('Failed to request Bitwarden push installation:', response.status, (await response.text().catch(() => '')).slice(0, 200));
     return null;
   }
 
@@ -343,7 +343,7 @@ async function getPushAccessToken(env: Env, allowReinstall = true): Promise<stri
   if (!response) return null;
 
   if (!response.ok) {
-    const detail = await response.text().catch(() => '');
+    const detail = (await response.text().catch(() => '')).slice(0, 200);
     // Self-check: a definitive invalid_client means the stored pair does
     // not belong together (e.g. a mismatched legacy id/key left by the
     // old two-statement write) or was revoked upstream. Drop exactly
@@ -397,7 +397,7 @@ async function postToPushRelay(env: Env, path: string, body?: unknown): Promise<
   if (!response) return false;
 
   if (!response.ok) {
-    console.error('Bitwarden push relay request failed:', path, response.status, await response.text().catch(() => ''));
+    console.error('Bitwarden push relay request failed:', path, response.status, (await response.text().catch(() => '')).slice(0, 200));
     return false;
   }
 

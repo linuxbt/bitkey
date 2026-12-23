@@ -95,7 +95,10 @@ async function settleSendPasswordFailure(budget: SendPasswordBudget): Promise<nu
 // Non-password failures (e.g. missing password) must not burn the global
 // budget; the IP reservation behavior is unchanged from before.
 async function refundSendPasswordGlobalBudget(budget: SendPasswordBudget): Promise<void> {
+  // deep1080: missing-password/email-auth failures refund BOTH the
+  // global and the IP reservation — they are not guesses.
   await budget.rateLimit.refundAccountLoginAttempt(budget.globalKey, { windowAnchor: budget.globalWindowAnchor });
+  await budget.rateLimit.refundLoginReservation(budget.ipReservationKey);
 }
 
 // A file Send whose upload is still pending (1) or claimed (2) has no
@@ -147,6 +150,10 @@ export async function handleAccessSend(request: Request, env: Env, accessId: str
     body = {};
   }
 
+  // deep1080: email-auth precheck before any password budget reserve.
+  if (hasEmailAuth(send)) {
+    return errorResponse('Send email verification is not supported by this server.', 501);
+  }
   let sendPasswordBudget: SendPasswordBudget | null = null;
   if (send.passwordHash) {
     const clientIdentifier = getClientIdentifier(request);
@@ -193,10 +200,12 @@ export async function handleAccessSend(request: Request, env: Env, accessId: str
       || !isSendAvailable(current, { ignoreMaxAccessCount: true })) {
       return errorResponse('Send authorization changed', 401);
     }
-    send.accessCount += 1;
     const revisionDate = await storage.updateRevisionDate(send.userId);
     notifyVaultSyncForRequest(request, env, send.userId, revisionDate);
     notifySendUpdateForRequest(request, env, send.id, send.userId, revisionDate);
+    // deep1080: deliver the fresh row, not the pre-count snapshot.
+    const creatorIdentifier = await getCreatorIdentifier(storage, current);
+    return jsonResponse(sendToAccessResponse(current, creatorIdentifier));
   }
 
   const creatorIdentifier = await getCreatorIdentifier(storage, send);
@@ -234,6 +243,10 @@ export async function handleAccessSendFile(
     body = {};
   }
 
+  // deep1080: email-auth precheck before any password budget reserve.
+  if (hasEmailAuth(send)) {
+    return errorResponse('Send email verification is not supported by this server.', 501);
+  }
   let sendPasswordBudget: SendPasswordBudget | null = null;
   if (send.passwordHash) {
     const clientIdentifier = getClientIdentifier(request);
@@ -332,10 +345,11 @@ export async function handleAccessSendV2(request: Request, env: Env): Promise<Re
       || !isSendAvailable(current, { ignoreMaxAccessCount: true })) {
       return errorResponse('Send authorization changed', 401);
     }
-    send.accessCount += 1;
     const revisionDate = await storage.updateRevisionDate(send.userId);
     notifyVaultSyncForRequest(request, env, send.userId, revisionDate);
     notifySendUpdateForRequest(request, env, send.id, send.userId, revisionDate);
+    const creatorIdentifier = await getCreatorIdentifier(storage, current);
+    return jsonResponse(sendToAccessResponse(current, creatorIdentifier));
   }
 
   const creatorIdentifier = await getCreatorIdentifier(storage, send);
@@ -380,8 +394,13 @@ export async function handleAccessSendFileV2(request: Request, env: Env, fileId:
   }
   send.accessCount += 1;
   const current = await storage.getSend(send.id);
+  const currentFileId = current
+    ? (typeof parseStoredSendData(current).id === 'string'
+      ? parseStoredSendData(current).id as string : null)
+    : null;
   if (!current || !isSendAvailable(current, { ignoreMaxAccessCount: true })
     || current.type !== SendType.File || !await isFileSendReady(env, current)
+    || currentFileId !== fileId
     || claims.passwordVersion !== await sendPasswordVersion(current)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
@@ -522,6 +541,20 @@ export async function issueSendAccessToken(
     };
   }
 
+  if (send.passwordHash && !passwordHashB64 && !password) {
+    // deep1080: missing password is not a guess; no budget burned.
+    return {
+      error: jsonResponse(
+        {
+          error: 'invalid_grant',
+          error_description: 'Password not provided',
+          send_access_error_type: 'password_missing',
+          ErrorModel: { Message: 'Password not provided', Object: 'error' },
+        },
+        400
+      ),
+    };
+  }
   if (send.passwordHash) {
     // The cross-IP per-Send budget applies even when no client identifier
     // is available for the IP+Send lockout.

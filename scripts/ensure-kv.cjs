@@ -35,13 +35,18 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
+const REPO_ROOT = path.resolve(__dirname, '..');
 const CONFIG = path.resolve(
-  __dirname,
-  '..',
+  REPO_ROOT,
   (process.argv && process.argv[2]) ||
     (process.env && process.env.BITKEY_WRANGLER_CONFIG) ||
     'wrangler.kv.toml'
 );
+// deep1080: config path is confined to a .toml file in the repo root;
+// an argument/env value must not point the pin-write elsewhere.
+if (path.dirname(CONFIG) !== REPO_ROOT || !CONFIG.endsWith('.toml')) {
+  throw new Error('[ensure-kv] config path must be a .toml file in the repository root');
+}
 const CONFIG_NAME = path.basename(CONFIG);
 const BINDING = 'ATTACHMENTS_KV';
 const R2_BINDING = 'ATTACHMENTS';
@@ -259,7 +264,9 @@ function main() {
   // deep840: atomic write so an interrupted build cannot leave a
   // truncated config behind.
   const tmpConfig = `${CONFIG}.tmp-${process.pid}`;
-  fs.writeFileSync(tmpConfig, updated);
+  // deep1080: O_EXCL ('wx') so a pre-planted symlink at the tmp path
+  // cannot redirect the write.
+  fs.writeFileSync(tmpConfig, updated, { flag: 'wx' });
   fs.renameSync(tmpConfig, CONFIG);
   // Re-read and verify what is actually on disk: a write that did not
   // persist the pin must fail the deploy, not be reported as pinned.

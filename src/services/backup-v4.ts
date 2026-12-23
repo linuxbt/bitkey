@@ -713,7 +713,9 @@ async function openSignerPrivateKey(
   const legacy = stored.startsWith(SIGNER_PRIVATE_KEY_LEGACY_ENVELOPE_PREFIX);
   const prefix = legacy ? SIGNER_PRIVATE_KEY_LEGACY_ENVELOPE_PREFIX : SIGNER_PRIVATE_KEY_ENVELOPE_PREFIX;
   if (!stored.startsWith(prefix)) throw new Error('Backup signer key envelope is malformed');
-  const [ivPart, ciphertextPart] = stored.slice(prefix.length).split('.');
+  const envelopeParts = stored.slice(prefix.length).split('.');
+  if (envelopeParts.length !== 2) throw new Error('Backup signer key envelope is malformed'); // deep1080: exactly iv.ciphertext
+  const [ivPart, ciphertextPart] = envelopeParts;
   if (!ivPart || !ciphertextPart) throw new Error('Backup signer key envelope is malformed');
   const key = legacy
     ? await deriveSignerKeyEncryptionKey(env.JWT_SECRET, 'bitkey.backup-signer.private-key.v1')
@@ -1708,8 +1710,15 @@ export async function remoteAttachmentIndexDestinationBinding(
   destinationIdentity: string
 ): Promise<string> {
   const secret = String(env.ACCOUNT_ENCRYPTION_KEY || env.JWT_SECRET || '');
-  return sha256Hex(new TextEncoder().encode(
-    `bitkey.remote-attachment-index.destination.v1\0${secret}\0${destinationIdentity}`));
+  // deep1080: HMAC instead of secret-prefix hash (length-extension /
+  // concatenation ambiguity); old bindings simply fail and rebuild.
+  const key = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(
+    `bitkey.remote-attachment-index.destination.v2\0${destinationIdentity}`));
+  return Array.from(new Uint8Array(mac))
+    .map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 export async function signRemoteAttachmentIndex(

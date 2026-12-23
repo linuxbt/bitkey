@@ -80,13 +80,13 @@ export async function handleAdminBackupRoute(
         405
       );
     }
-    return null;
+    return errorResponse('Method not allowed', 405);
   }
 
   if (path === '/api/admin/backup/settings') {
     if (method === 'GET') return handleGetAdminBackupSettings(request, env, actorUser);
     if (method === 'PUT') return handleUpdateAdminBackupSettings(request, env, actorUser);
-    return null;
+    return errorResponse('Method not allowed', 405);
   }
 
   if (path === '/api/admin/backup/run' && method === 'POST') {
@@ -107,7 +107,7 @@ export async function handleAdminBackupRoute(
         405
       );
     }
-    return null;
+    return errorResponse('Method not allowed', 405);
   }
 
   if (path === '/api/admin/backup/remote/download' && method === 'POST') {
@@ -130,5 +130,15 @@ export async function handleAdminBackupRoute(
     return handleAdminImportBackup(request, env, actorUser);
   }
 
+  // deep1080: known backup path, wrong method -> 405.
+  const KNOWN_BACKUP_PATHS = new Set([
+    '/api/admin/backup/public-key/challenge', '/api/admin/backup/public-key',
+    '/api/admin/backup/signer-key/reset', '/api/admin/backup/signer-public-key',
+    '/api/admin/backup/trusted-signer-keys', '/api/admin/backup/export',
+    '/api/admin/backup/run', '/api/admin/backup/remote/download',
+    '/api/admin/backup/remote/integrity', '/api/admin/backup/remote/file',
+    '/api/admin/backup/remote/restore', '/api/admin/backup/import',
+  ]);
+  if (KNOWN_BACKUP_PATHS.has(path)) return errorResponse('Method not allowed', 405);
   return null;
 }

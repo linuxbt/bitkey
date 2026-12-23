@@ -491,7 +491,22 @@ export function createAuthedFetch(
     // 5xx: the server may already have applied a POST/PATCH whose response
     // was lost, and replaying it could duplicate the write.
     const method = String(init.method || 'GET').toUpperCase();
-    const idempotent = method === 'GET' || method === 'HEAD' || method === 'PUT' || method === 'DELETE';
+    // deep1080: bodies carrying one-time codes / master-password proofs
+    // must never be replayed (401-refresh or 5xx retry burns the code).
+    const ONE_TIME_KEYS = ['masterPasswordHash', 'master_password_hash',
+      'currentPasswordHash', 'totp', 'otp', 'recoveryCode',
+      'twoFactorToken', 'two_factor_token', 'webauthnResponse',
+      'registrationResponse', 'stepUpCode'];
+    let carriesOneTimeCode = false;
+    if (typeof init.body === 'string') {
+      try {
+        const parsed = JSON.parse(init.body) as Record<string, unknown>;
+        carriesOneTimeCode = !!parsed && typeof parsed === 'object'
+          && ONE_TIME_KEYS.some((key) => key in parsed);
+      } catch { /* non-JSON body */ }
+    }
+    const idempotent = !carriesOneTimeCode
+      && (method === 'GET' || method === 'HEAD' || method === 'PUT' || method === 'DELETE');
     const session = getSession();
     if (!session?.accessToken) throw new Error(t('txt_offline_vault_readonly'));
     const generationAtStart = options.getSessionGeneration?.();
@@ -532,7 +547,7 @@ export function createAuthedFetch(
     headers.set('Authorization', `Bearer ${session.accessToken}`);
 
     let resp = await retryableRequest(headers);
-    if (resp.status !== 401 || (!session.refreshToken && session.authMode !== 'web-cookie')) return resp;
+    if (resp.status !== 401 || carriesOneTimeCode || (!session.refreshToken && session.authMode !== 'web-cookie')) return resp;
     // Locked or logged out while the request was in flight: do not refresh
     // (that would resurrect the session) and do not replay the request.
     if (!sessionStillCurrent()) throw new Error(t('txt_session_refresh_failed'));
