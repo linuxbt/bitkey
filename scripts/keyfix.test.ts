@@ -7,13 +7,14 @@ import { AuthService } from '../src/services/auth';
 import { ensureStorageSchema } from '../src/services/storage-schema';
 import type { Env } from '../src/types';
 
-// keyfix: official clients re-wrap the per-item key with a fresh IV on
-// every save, so the key ciphertext differs on every ordinary edit even
-// though the plaintext item key is unchanged. Comparing ciphertexts
-// misread that as a key rewrite and refused every client edit of a
-// keyed item. Without proof the stored key is retained (it is not
-// rewritten) and the edit lands; a genuine re-key still needs proof,
-// and first-setting a key on a keyless item (client upgrade) is allowed.
+// keyfix/itemfix2: official clients re-wrap the per-item key with a
+// fresh IV on every save, so the key ciphertext differs on every
+// ordinary edit; the server cannot tell a re-wrap from a re-key.
+// Retaining the stored key while accepting the content mismatched
+// key and fields whenever the content used a new key (item rendered
+// nameless/empty), so the incoming key is accepted with its content.
+// Presented proof is verified, a key change riding reprompt removal
+// still needs proof, and first-setting a key stays session-only.
 
 const OWNER = 'owner';
 const RECOVERY = 'ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567';
@@ -86,7 +87,7 @@ async function fixture(ctx: test.TestContext) {
 
 const base = { type: 1, name: enc(1), login: { username: enc(2), password: enc(4) } };
 
-test('client re-wrap edit lands, stored key retained', async (ctx) => {
+test('client re-wrap edit lands, incoming key accepted with content', async (ctx) => {
   const f = await fixture(ctx);
   f.seedCipher('c1', { key: enc(3) });
   // Same plaintext item key, fresh-IV ciphertext, edited password.
@@ -94,8 +95,8 @@ test('client re-wrap edit lands, stored key retained', async (ctx) => {
     ...base, login: { username: enc(2), password: enc(6) }, key: enc(9),
   }), f.env, OWNER, 'c1');
   assert.equal(res.status, 200, await res.clone().text());
-  assert.equal(f.one('SELECT key FROM ciphers WHERE id=?', 'c1').key, enc(3),
-    'stored key not rewritten without proof');
+  assert.equal(f.one('SELECT key FROM ciphers WHERE id=?', 'c1').key, enc(9),
+    'incoming key stored with the content encrypted under it');
 });
 
 test('genuine re-key with proof lands; bad proof refused', async (ctx) => {

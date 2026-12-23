@@ -72,7 +72,14 @@ export function assertCborStructure(bytes: Uint8Array, limits: CborPrecheckLimit
       }
       stack.pop();
       if (!stack.length) rootDone = true;
-      else completeItem();
+      else {
+        completeItem();
+        // itemfix2: an indefinite container/string can be the final
+        // leaf that closes every definite parent; without this the
+        // root was never marked done and valid sealed items were
+        // rejected as truncated (rendered nameless/empty).
+        if (!stack.length) rootDone = true;
+      }
       continue;
     }
     if (major === 7) {

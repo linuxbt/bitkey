@@ -1420,6 +1420,11 @@ export async function repairCipherKeyMismatches(
 
   for (const cipher of ciphers) {
     if (!cipher?.id || !looksLikeCipherString(cipher.key)) continue;
+    // itemfix2: expanding a legacy sealed item generated a fresh
+    // per-item key that is not stored yet; an unattended repair
+    // rewrite must not be the write that installs it (the editor
+    // collects proof for that save). Leave it for a user edit.
+    if (cipher.expandedKeyReplaced) continue;
     if (hasUnresolvedEncryptedFields(cipher) || hasEncryptedPasskeyFields(cipher)) continue;
     if (!(await hasItemKeyFieldMismatch(cipher, userEnc, userMac))) continue;
     const draft = draftFromDecryptedCipher(cipher);
