@@ -84,7 +84,14 @@ export function assertCborStructure(bytes: Uint8Array, limits: CborPrecheckLimit
       else if (additional >= 28) throw new Error('Invalid CBOR simple value');
       if (offset > bytes.length) throw new Error('Truncated CBOR');
       if (!stack.length) rootDone = true;
-      else completeItem();
+      else {
+        completeItem();
+        // itemfix: a simple value/float can be the final leaf that
+        // closes every container; without this the root was never
+        // marked done and valid payloads ending in null/bool/float
+        // were rejected as truncated.
+        if (!stack.length) rootDone = true;
+      }
       continue;
     }
     const argument = readArgument(additional);
