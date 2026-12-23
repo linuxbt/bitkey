@@ -8,7 +8,7 @@ export default function SecretInput(props: JSX.InputHTMLAttributes<HTMLInputElem
   const action = t(visible ? 'txt_hide' : 'txt_reveal');
   return (
     <div className="password-wrap">
-      <input className="input" autoComplete="off" {...props} type={visible ? 'text' : 'password'} spellcheck={false} />
+      <input className="input" autoComplete="off" {...props} type={visible ? 'text' : 'password'} autoCapitalize="none" autoCorrect="off" spellcheck={false} />
       <button type="button" className="eye-btn" title={action} aria-label={action} onClick={() => setVisible(!visible)}>
         {visible ? <EyeOff size={16} /> : <Eye size={16} />}
       </button>

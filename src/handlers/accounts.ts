@@ -2021,8 +2021,18 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
   // the previous stamp makes a concurrent change abort the whole batch.
   await storage.applyTwoFactorRecovery(user, previousSecurityStamp);
   notifyUserLogout(env, user.id);
-  await rateLimit.clearLoginAttempts(recoverLimitKey, recoverAttemptCheck.reservationKey);
-  await rateLimit.refundAccountLoginAttempt(accountBudgetKey, { windowAnchor: accountCheck.windowAnchor });
+  // Recovery has already landed: clearing/refunding the attempt budgets
+  // is best-effort and must not turn a successful recovery into an error.
+  try {
+    await rateLimit.clearLoginAttempts(recoverLimitKey, recoverAttemptCheck.reservationKey);
+  } catch {
+    // Best-effort only; the budget expires on its own window.
+  }
+  try {
+    await rateLimit.refundAccountLoginAttempt(accountBudgetKey, { windowAnchor: accountCheck.windowAnchor });
+  } catch {
+    // Best-effort only; the budget expires on its own window.
+  }
   await safeWriteAuditEvent(env, {
     actorUserId: user.id,
     action: 'account.totp.recover',

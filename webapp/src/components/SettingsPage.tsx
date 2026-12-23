@@ -99,7 +99,7 @@ function randomBase32Secret(length: number): string {
 }
 
 function buildOtpUri(email: string, secret: string): string {
-  const issuer = 'NodeWarden';
+  const issuer = 'Bitkey';
   return `otpauth://totp/${encodeURIComponent(`${issuer}:${email}`)}?secret=${encodeURIComponent(secret)}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
 }
 
@@ -699,7 +699,7 @@ export default function SettingsPage(props: SettingsPageProps) {
               <section className="settings-submodule">
                 <label className="field">
                   <span>{t('txt_theme')}</span>
-                  <select
+                  <select autoComplete="off"
                     className="input"
                     value={props.themePreference}
                     onInput={(e) => props.onThemePreferenceChange((e.currentTarget as HTMLSelectElement).value as ThemePreference)}
@@ -715,7 +715,7 @@ export default function SettingsPage(props: SettingsPageProps) {
               <section className="settings-submodule">
                 <label className="field">
                   <span>{t('txt_display_language')}</span>
-                  <select
+                  <select autoComplete="off"
                     className="input"
                     value={selectedLocale}
                     onInput={(e) => void changeLocale((e.currentTarget as HTMLSelectElement).value as Locale)}
@@ -736,7 +736,7 @@ export default function SettingsPage(props: SettingsPageProps) {
             <div className="settings-section-stack">
               <section className="settings-submodule">
                 <label className="field">
-                  <span><input type="checkbox" checked={offlineUnlock} onChange={(event) => {
+                  <span><input autoComplete="off" type="checkbox" checked={offlineUnlock} onChange={(event) => {
                     setOfflineUnlockEnabled(props.profile.email, event.currentTarget.checked);
                     setOfflineUnlock(event.currentTarget.checked);
                   }} /> {t('txt_offline_unlock_opt_in')}</span>
@@ -747,7 +747,7 @@ export default function SettingsPage(props: SettingsPageProps) {
                 <div className="session-timeout-fields">
                   <label className="field">
                     <span>{t('txt_timeout_time')}</span>
-                    <select
+                    <select autoComplete="off"
                       className="input"
                       value={String(props.lockTimeoutMinutes)}
                       onInput={(e) => handleLockTimeoutChange(Number((e.currentTarget as HTMLSelectElement).value) as 0 | 1 | 5 | 15 | 30)}
@@ -761,7 +761,7 @@ export default function SettingsPage(props: SettingsPageProps) {
                   </label>
                   <label className="field">
                     <span>{t('txt_timeout_action')}</span>
-                    <select
+                    <select autoComplete="off"
                       className="input"
                       value={props.sessionTimeoutAction}
                       onInput={(e) => handleSessionTimeoutActionChange((e.currentTarget as HTMLSelectElement).value === 'logout' ? 'logout' : 'lock')}
@@ -783,7 +783,7 @@ export default function SettingsPage(props: SettingsPageProps) {
                 <h3>{t('txt_change_master_password')}</h3>
                 <label className="field">
                   <span>{t('txt_current_password')}</span>
-                  <input
+                  <input autoComplete="current-password"
                     className="input"
                     type="password"
                     value={currentPassword}
@@ -793,11 +793,11 @@ export default function SettingsPage(props: SettingsPageProps) {
                 <div className="settings-vertical-fields">
                   <label className="field">
                     <span>{t('txt_new_password')}</span>
-                    <input className="input" type="password" value={newPassword} onInput={(e) => setNewPassword((e.currentTarget as HTMLInputElement).value)} />
+                    <input autoComplete="new-password" className="input" type="password" value={newPassword} onInput={(e) => setNewPassword((e.currentTarget as HTMLInputElement).value)} />
                   </label>
                   <label className="field">
                     <span>{t('txt_confirm_password')}</span>
-                    <input className="input" type="password" value={newPassword2} onInput={(e) => setNewPassword2((e.currentTarget as HTMLInputElement).value)} />
+                    <input autoComplete="new-password" className="input" type="password" value={newPassword2} onInput={(e) => setNewPassword2((e.currentTarget as HTMLInputElement).value)} />
                   </label>
                 </div>
                 {stepUpField}
@@ -814,7 +814,7 @@ export default function SettingsPage(props: SettingsPageProps) {
               <section className="settings-submodule">
                 <label className="field">
                   <span>{t('txt_password_hint_optional')}</span>
-                  <input
+                  <input autoComplete="off"
                     className="input"
                     maxLength={120}
                     value={passwordHint}
@@ -1183,11 +1183,11 @@ export default function SettingsPage(props: SettingsPageProps) {
                   <div className="settings-vertical-fields">
                     <label className="field">
                       <span>Client ID</span>
-                      <input className="input" value={yubiKeyYubicoClientId} onInput={(e) => setYubiKeyYubicoClientId((e.currentTarget as HTMLInputElement).value)} />
+                      <input autoComplete="off" className="input" value={yubiKeyYubicoClientId} onInput={(e) => setYubiKeyYubicoClientId((e.currentTarget as HTMLInputElement).value)} />
                     </label>
                     <label className="field">
                       <span>Secret key</span>
-                      <SecretInput value={yubiKeyYubicoSecretKey} onInput={(e) => setYubiKeyYubicoSecretKey(e.currentTarget.value)} />
+                      <SecretInput autoComplete="off" value={yubiKeyYubicoSecretKey} onInput={(e) => setYubiKeyYubicoSecretKey(e.currentTarget.value)} />
                     </label>
                     <label className="field">
                       <span>{t('txt_otp_from_yubikey')}</span>
@@ -1262,7 +1262,7 @@ export default function SettingsPage(props: SettingsPageProps) {
               <div className="settings-checkbox-block">
                 <strong>{t('txt_nfc_support')}</strong>
                 <label className="checkbox-inline">
-                  <input type="checkbox" checked={yubiKeyNfc} onInput={(e) => setYubiKeyNfc((e.currentTarget as HTMLInputElement).checked)} />
+                  <input autoComplete="off" type="checkbox" checked={yubiKeyNfc} onInput={(e) => setYubiKeyNfc((e.currentTarget as HTMLInputElement).checked)} />
                   <span>{t('txt_yubikey_supports_nfc')}</span>
                 </label>
                 {t('txt_yubikey_supports_nfc_desc') && <div className="field-help">{t('txt_yubikey_supports_nfc_desc')}</div>}
@@ -1286,7 +1286,7 @@ export default function SettingsPage(props: SettingsPageProps) {
           <div className="field">
             <label htmlFor="two-factor-passkey-name">{t('txt_passkey_name')}</label>
             <div className="two-factor-passkey-register-row">
-              <input
+              <input autoComplete="off"
                 id="two-factor-passkey-name"
                 className="input"
                 maxLength={128}
@@ -1373,7 +1373,7 @@ export default function SettingsPage(props: SettingsPageProps) {
         )}
       >
         <div className="two-step-recovery-code-dialog-value">
-          <SecretInput readOnly aria-label={t('txt_recovery_code')} value={recoveryCode} />
+          <SecretInput autoComplete="off" readOnly aria-label={t('txt_recovery_code')} value={recoveryCode} />
         </div>
       </ConfirmDialog>
       <ConfirmDialog
@@ -1389,7 +1389,7 @@ export default function SettingsPage(props: SettingsPageProps) {
       >
         <label className="field">
           <span>{t('txt_passkey_name')}</span>
-          <input
+          <input autoComplete="off"
             className="input"
             maxLength={128}
             value={accountPasskeyName}
@@ -1402,7 +1402,7 @@ export default function SettingsPage(props: SettingsPageProps) {
         <div className="field account-passkey-mode-field">
           <span>{t('txt_account_passkey_mode')}</span>
           <label className="account-passkey-toggle">
-            <input
+            <input autoComplete="off"
               type="checkbox"
               checked={accountPasskeyDirectUnlock}
               onInput={(e) => setAccountPasskeyDirectUnlock((e.currentTarget as HTMLInputElement).checked)}
@@ -1443,8 +1443,8 @@ export default function SettingsPage(props: SettingsPageProps) {
             <label key={label} className="field">
               <span>{label}</span>
               <div className="api-key-credential-row">
-                {sensitive ? <SecretInput readOnly value={value} onFocus={(e) => e.currentTarget.select()} /> : (
-                  <input className="input" readOnly value={value} onFocus={(e) => e.currentTarget.select()} />
+                {sensitive ? <SecretInput autoComplete="off" readOnly value={value} onFocus={(e) => e.currentTarget.select()} /> : (
+                  <input autoComplete="off" className="input" readOnly value={value} onFocus={(e) => e.currentTarget.select()} />
                 )}
                 <button
                   type="button"

@@ -19,7 +19,9 @@ function downloadBlobAsFile(blob: Blob, fileName: string): void {
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+  // deep960: revoking on the next tick can cancel the download in
+  // some browsers before they have read the blob; give them a second.
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }
 
 export interface DownloadProgressState {

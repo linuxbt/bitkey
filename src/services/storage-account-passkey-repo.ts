@@ -201,10 +201,11 @@ export async function saveAccountPasskeyCredential(
         'mlkem_public_key, mlkem_encrypted_private_key, mlkem_encrypted_user_key, supports_prf, created_at, updated_at' +
         ') VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
         'ON CONFLICT(id) DO UPDATE SET ' +
-        'purpose=excluded.purpose, name=excluded.name, public_key=excluded.public_key, credential_id=excluded.credential_id, counter=excluded.counter, ' +
+        'name=excluded.name, public_key=excluded.public_key, credential_id=excluded.credential_id, counter=MAX(webauthn_credentials.counter, excluded.counter), ' +
         'type=excluded.type, aa_guid=excluded.aa_guid, transports=excluded.transports, encrypted_user_key=excluded.encrypted_user_key, ' +
         'encrypted_public_key=excluded.encrypted_public_key, encrypted_private_key=excluded.encrypted_private_key, encrypted_direct_user_key=excluded.encrypted_direct_user_key, ' +
-        'mlkem_public_key=excluded.mlkem_public_key, mlkem_encrypted_private_key=excluded.mlkem_encrypted_private_key, mlkem_encrypted_user_key=excluded.mlkem_encrypted_user_key, supports_prf=excluded.supports_prf, updated_at=excluded.updated_at'
+        'mlkem_public_key=excluded.mlkem_public_key, mlkem_encrypted_private_key=excluded.mlkem_encrypted_private_key, mlkem_encrypted_user_key=excluded.mlkem_encrypted_user_key, supports_prf=excluded.supports_prf, updated_at=excluded.updated_at ' +
+        'WHERE webauthn_credentials.user_id = excluded.user_id AND webauthn_credentials.purpose = excluded.purpose'
     ),
     credential.id,
     credential.userId,

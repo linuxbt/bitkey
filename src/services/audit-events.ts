@@ -158,6 +158,20 @@ export function validateAuditLogSettingsInput(value: unknown): string | null {
   if (retentionError) return retentionError;
   const maxEntriesError = check('maxEntries', AUDIT_MAX_ENTRY_OPTIONS);
   if (maxEntriesError) return maxEntriesError;
+  // The two caps are alternatives, not a combination: normalize would
+  // keep retentionDays and silently drop maxEntries, so a request
+  // setting both positive values must be rejected, not half-applied.
+  // (One positive value plus an unlimited marker for the other is
+  // unambiguous and stays accepted.)
+  const isPositiveOption = (field: string, allowed: readonly number[]): boolean => {
+    const raw = input[field];
+    const parsed = typeof raw === 'number' || typeof raw === 'string' ? Number(raw) : NaN;
+    return Number.isInteger(parsed) && allowed.includes(parsed);
+  };
+  if (isPositiveOption('retentionDays', AUDIT_RETENTION_DAY_OPTIONS)
+    && isPositiveOption('maxEntries', AUDIT_MAX_ENTRY_OPTIONS)) {
+    return 'Invalid audit log settings: retentionDays and maxEntries cannot both be set';
+  }
   if (!('retentionDays' in input) && !('maxEntries' in input)) {
     return 'Invalid audit log settings: retentionDays or maxEntries is required';
   }

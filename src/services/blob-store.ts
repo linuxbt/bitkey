@@ -258,6 +258,9 @@ export async function listBlobKeys(
       limit,
       ...(options.cursor ? { cursor: options.cursor } : {}),
     });
+    // Truncated without a cursor cannot be continued; reporting a null
+    // cursor would look complete, so fail the listing instead.
+    if (page.truncated && !page.cursor) return null;
     return {
       keys: page.objects.map((object) => ({
         key: object.key,
@@ -273,6 +276,7 @@ export async function listBlobKeys(
       limit,
       ...(options.cursor ? { cursor: options.cursor } : {}),
     });
+    if (!page.list_complete && !page.cursor) return null;
     return {
       // KV list carries no upload time; callers must not age-gate on it.
       keys: page.keys.map((entry) => ({ key: entry.name, uploadedAtMs: null })),

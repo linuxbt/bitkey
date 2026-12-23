@@ -257,8 +257,10 @@ jobs:
       # with `// nosemgrep: <rule-id>` plus a reason, which keeps them out
       # of the SARIF results and therefore out of this gate. Runs after
       # the SARIF upload so findings are visible even on a failing run.
+      # No hashFiles guard: a missing SARIF must fail this gate closed
+      # (the open() below throws), not skip it green.
       - name: Fail on ERROR-level Semgrep findings
-        if: always() && hashFiles('semgrep.sarif') != ''
+        if: always()
         shell: bash
         run: |
           python3 - <<'PY'
@@ -381,8 +383,10 @@ jobs:
       # binary artifact is always a regression, never a posture tradeoff.
       # Expand this list only for checks whose baseline is already clean,
       # one check per change, so the gate never starts out red.
+      # No hashFiles guard: a missing SARIF must fail this gate closed
+      # (the open() below throws), not skip it green.
       - name: Fail on gated Scorecard checks
-        if: always() && hashFiles('scorecard.sarif') != ''
+        if: always()
         shell: bash
         run: |
           python3 - <<'PY'

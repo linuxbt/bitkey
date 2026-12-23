@@ -790,11 +790,21 @@ export async function performRecoverTwoFactorLogin(
   const normalizedEmail = email.trim().toLowerCase();
   const derived = await deriveLoginHash(normalizedEmail, password, fallbackIterations);
   const recovered = await recoverTwoFactor(normalizedEmail, derived.hash, recoveryCode.trim());
-  const token = await loginWithPassword(normalizedEmail, derived.hash, { useRememberToken: false });
+  // Recovery has already landed server-side: a failure in the follow-up
+  // login must not lose the new recovery code, so surface it with a null
+  // login instead of throwing.
+  try {
+    const token = await loginWithPassword(normalizedEmail, derived.hash, { useRememberToken: false });
 
-  if ('access_token' in token && token.access_token) {
+    if ('access_token' in token && token.access_token) {
+      return {
+        login: await completeLogin(token, normalizedEmail, derived.masterKey, derived.kdfIterations, derived.hash),
+        newRecoveryCode: recovered.newRecoveryCode || null,
+      };
+    }
+  } catch {
     return {
-      login: await completeLogin(token, normalizedEmail, derived.masterKey, derived.kdfIterations, derived.hash),
+      login: null,
       newRecoveryCode: recovered.newRecoveryCode || null,
     };
   }

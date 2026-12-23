@@ -1077,7 +1077,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         <div className="field-grid">
           <label className="field field-span-2">
             <span>{t('txt_format')}</span>
-            <select className="input" value={source} onChange={(e) => setSource((e.currentTarget as HTMLSelectElement).value as ImportSourceId)}>
+            <select autoComplete="off" className="input" value={source} onChange={(e) => setSource((e.currentTarget as HTMLSelectElement).value as ImportSourceId)}>
               {commonSources.map((item) => (
                 <option key={item.id} value={item.id}>
                   {item.label}
@@ -1098,7 +1098,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
 
           <label className="field field-span-2">
             <span>{t('txt_source_file')}</span>
-            <input
+            <input autoComplete="off"
               className="input"
               type="file"
               accept={getFileAcceptBySource(source)}
@@ -1111,7 +1111,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
 
           <label className="field field-span-2">
             <span>{t('txt_folder_handling')}</span>
-            <select
+            <select autoComplete="off"
               className="input"
               value={folderMode}
               onChange={(e) => setFolderMode((e.currentTarget as HTMLSelectElement).value as 'original' | 'none' | 'target')}
@@ -1124,7 +1124,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
 
           <label className="field field-span-2">
             <span>
-              <input
+              <input autoComplete="off"
                 type="checkbox"
                 checked={skipDuplicates}
                 onChange={(e) => setSkipDuplicates((e.currentTarget as HTMLInputElement).checked)}
@@ -1139,7 +1139,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           {folderMode === 'target' && (
             <label className="field field-span-2">
               <span>{t('txt_target_folder')}</span>
-              <select className="input" value={targetFolderId} onChange={(e) => setTargetFolderId((e.currentTarget as HTMLSelectElement).value)}>
+              <select autoComplete="off" className="input" value={targetFolderId} onChange={(e) => setTargetFolderId((e.currentTarget as HTMLSelectElement).value)}>
                 <option value="">{t('txt_select_folder_placeholder')}</option>
                 {folders
                   .slice()
@@ -1173,7 +1173,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         <div className="field-grid">
           <label className="field field-span-2">
             <span>{t('txt_format')}</span>
-            <select
+            <select autoComplete="off"
               className="input"
               value={exportFormat}
               onChange={(e) => {
@@ -1192,7 +1192,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           {exportNeedsMode && (
             <label className="field field-span-2">
               <span>{t('txt_encrypted_mode')}</span>
-              <select
+              <select autoComplete="off"
                 className="input"
                 value={encryptedJsonMode}
                 onChange={(e) => setEncryptedJsonMode((e.currentTarget as HTMLSelectElement).value as EncryptedJsonMode)}
@@ -1304,7 +1304,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         )}
         <label className="field">
           <span>{t('txt_master_password')}</span>
-          <input
+          <input autoComplete="current-password"
             className="input"
             type="password"
             value={exportAuthPassword}
@@ -1332,7 +1332,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       >
         <label className="field">
           <span>{t('txt_file_password')}</span>
-          <input
+          <input autoComplete="off"
             className="input"
             type="password"
             value={importPassword}

@@ -64,7 +64,10 @@
  *    the local copy).
  *
  * Usage: node scripts/validate-supply-chain.mjs
- *          [--lockfile|--domains [--baseline <path>]|--gitignore|--config-drift]
+ *          [--lockfile|--lockfile-registry|--domains [--baseline <path>]|--gitignore|--config-drift]
+ * Arguments are a strict whitelist: exactly one of the forms above,
+ * nothing else. Unknown, duplicate or extra arguments fail before any
+ * check runs, so a typo'd flag can never silently narrow the gate.
  * Default runs all checks (config drift: templates always, plus
  * wrangler.my.toml when it exists). Exit code is non-zero on failure.
  */
@@ -1171,28 +1174,42 @@ function checkConfigDrift(requireLocal) {
 /* ---------------- main ---------------- */
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-const mode = isMain ? process.argv[2] || 'all' : 'import';
+// Strict argv whitelist, checked before any gate runs: no arguments
+// (all checks), one known mode flag, or --domains with exactly one
+// --baseline <path>. Anything else — unknown/duplicate/extra flags,
+// --baseline in another mode or without a path, a flag-like baseline
+// path, a bare positional — fails closed instead of being ignored
+// while a narrower check than intended passes.
+const SINGLE_MODES = ['--lockfile', '--lockfile-registry', '--domains', '--gitignore', '--config-drift'];
+let mode = 'import';
+let baselinePath = null;
+if (isMain) {
+  const args = process.argv.slice(2);
+  const [first, ...rest] = args;
+  const isBaselineForm = first === '--domains' && rest.length === 2
+    && rest[0] === '--baseline' && Boolean(rest[1]) && !rest[1].startsWith('-');
+  if (!(args.length === 0 || (args.length === 1 && SINGLE_MODES.includes(first)) || isBaselineForm)) {
+    console.error(
+      'Supply-chain validation FAILED:\n'
+      + '  - unknown arguments; expected no arguments, one of '
+      + `${SINGLE_MODES.join('|')}, or --domains --baseline <path>`
+    );
+    process.exit(1);
+  }
+  mode = first || 'all';
+  if (isBaselineForm) baselinePath = rest[1];
+}
 const summary = [];
 if (mode === 'all' || mode === '--lockfile') summary.push(`${checkLockfile()} lockfile tarballs`);
 if (mode === 'all' || mode === '--lockfile-registry') {
   summary.push(`${await checkLockfileRegistry()} registry-bound packages`);
 }
 if (mode === 'all' || mode === '--domains') {
-  const baselineAt = process.argv.indexOf('--baseline');
-  const baselinePath = baselineAt === -1 ? null : process.argv[baselineAt + 1];
-  if (baselineAt !== -1 && !baselinePath) {
-    console.error('Supply-chain validation FAILED:\n  - --baseline requires a path');
-    process.exit(1);
-  }
   summary.push(`${checkDomains(baselinePath)} equivalent domains`);
 }
 if (mode === 'all' || mode === '--gitignore') summary.push(`${checkGitignore()} gitignore anchors`);
 if (mode === 'all' || mode === '--config-drift') {
   summary.push(`${checkConfigDrift(mode === '--config-drift')} wrangler configs`);
-}
-if (isMain && !['all', '--lockfile', '--lockfile-registry', '--domains', '--gitignore', '--config-drift'].includes(mode)) {
-  console.error(`Supply-chain validation FAILED:\n  - unknown mode ${mode}`);
-  process.exit(1);
 }
 
 if (mode !== 'import' && failures.length) {

@@ -200,7 +200,7 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // Bump this whenever src/services/storage-schema.ts or migrations/0001_init.sql
 // changes. Existing D1 installs only rerun ensureStorageSchema() when this value
 // differs from config.schema.version.
-const STORAGE_SCHEMA_VERSION = '2026-12-23-deep720';
+const STORAGE_SCHEMA_VERSION = '2026-12-23-deep960';
 const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'used_refresh_tokens', 'instance_file_usage', 'user_vault_usage', 'login_attempts_ip', 'rate_limit_buckets', 'rate_limit_counters'] as const;
 const REQUIRED_WEBAUTHN_CREDENTIAL_COLUMNS = [
   'purpose', 'credential_id', 'counter', 'encrypted_direct_user_key',

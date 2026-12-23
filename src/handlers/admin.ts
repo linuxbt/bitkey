@@ -77,8 +77,8 @@ async function writeAuditLog(
     action,
     targetType,
     targetId,
-    category: action.startsWith('admin.user.') ? 'security' : 'system',
-    level: action.startsWith('admin.user.') ? 'security' : 'info',
+    category: action.startsWith('admin.') ? 'security' : 'system',
+    level: action.startsWith('admin.') ? 'security' : 'info',
     metadata: {
       ...(metadata || {}),
       ...(request ? auditRequestMetadata(request) : {}),
@@ -271,13 +271,17 @@ export async function handleAdminCreateInvite(
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const body = await readJsonBody(request);
+  // Validate before password/step-up so a bad value neither burns a
+  // one-time step-up code nor silently clamps/defaults to a different
+  // expiry than the admin asked for.
+  const expiresInHours = body.expiresInHours === undefined ? 24 * 7 : body.expiresInHours;
+  if (typeof expiresInHours !== 'number' || !Number.isInteger(expiresInHours)
+    || expiresInHours < 1 || expiresInHours > 24 * 30) {
+    return errorResponse('expiresInHours must be an integer between 1 and 720', 400);
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
   const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
   if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
-
-  const expiresInHours = Number.isFinite(Number(body.expiresInHours))
-    ? Math.max(1, Math.min(24 * 30, Math.floor(Number(body.expiresInHours))))
-    : 24 * 7;
   const now = new Date();
   const expiresAt = new Date(now.getTime() + expiresInHours * 60 * 60 * 1000);
   const invite: Invite = {
@@ -370,14 +374,25 @@ export async function handleAdminDeleteAllInvites(
     return errorResponse('Forbidden', 403);
   }
 
+  // Validate scope before password/step-up: only an absent scope
+  // (delete all) or a single scope=invalid (delete invalid only) is
+  // accepted. Any other value, duplicate, or extra query parameter is
+  // a 400 — never silently fall through to deleting every invite, and
+  // never burn a one-time step-up code on a malformed request.
+  const queryEntries = [...new URL(request.url).searchParams.entries()];
+  const scopeInvalidOnly = queryEntries.length === 1
+    && queryEntries[0][0] === 'scope' && queryEntries[0][1] === 'invalid';
+  if (queryEntries.length !== 0 && !scopeInvalidOnly) {
+    return errorResponse('scope must be omitted or invalid, with no other query parameters', 400);
+  }
+
   const body = await readJsonBody(request);
   const stepUpResult: TwoFactorStepUpResult = {};
   const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
   if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const url = new URL(request.url);
-  if (url.searchParams.get('scope') === 'invalid') {
+  if (scopeInvalidOnly) {
     const deleted = await storage.deleteInvalidInvites();
     await writeAuditLog(storage, actorUser.id, 'admin.invite.delete_invalid', 'invite', null, {
       deleted,

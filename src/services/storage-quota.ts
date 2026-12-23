@@ -11,7 +11,7 @@ function usage(user: string, excludedAttachment = "''", excludedSend = "''"): { 
   const attachments = 'FROM attachments a JOIN ciphers c ON c.id = a.cipher_id WHERE c.user_id = ' + user + ' AND a.id <> ' + excludedAttachment;
   const sends = 'FROM sends s WHERE s.user_id = ' + user + ' AND s.type = 1 AND s.id <> ' + excludedSend;
   return {
-    bytes: '(SELECT COALESCE(SUM(MAX(0, a.size)), 0) ' + attachments + ") + (SELECT COALESCE(SUM(MAX(0, COALESCE(json_extract(s.data, '$.size'), 0))), 0) " + sends + ')',
+    bytes: '(SELECT COALESCE(SUM(MAX(0, a.size)), 0) ' + attachments + ") + (SELECT COALESCE(SUM(MAX(0, COALESCE(CASE WHEN json_valid(s.data) THEN json_extract(s.data, '$.size') END, 0))), 0) " + sends + ')',
     objects: '(SELECT COUNT(*) ' + attachments + ') + (SELECT COUNT(*) ' + sends + ')',
   };
 }
@@ -20,8 +20,8 @@ function check(size: string, existing: ReturnType<typeof usage>): string {
   return "SELECT CASE WHEN typeof(" + size + ") <> 'integer' OR " + size + ' < 0 OR ' + existing.bytes + ' + ' + size + ' > ' + LIMITS.storage.maxUserFileBytes + ' OR ' + existing.objects + ' + 1 > ' + LIMITS.storage.maxUserFileObjects + " THEN RAISE(ABORT, '" + STORAGE_QUOTA_ERROR + "') END;";
 }
 
-const newSendBytes = "CASE WHEN NEW.type = 1 THEN json_extract(NEW.data, '$.size') ELSE 0 END";
-const oldSendBytes = "CASE WHEN OLD.type = 1 THEN COALESCE(json_extract(OLD.data, '$.size'), 0) ELSE 0 END";
+const newSendBytes = "CASE WHEN NEW.type = 1 AND json_valid(NEW.data) THEN json_extract(NEW.data, '$.size') ELSE 0 END";
+const oldSendBytes = "CASE WHEN OLD.type = 1 THEN COALESCE(CASE WHEN json_valid(OLD.data) THEN json_extract(OLD.data, '$.size') END, 0) ELSE 0 END";
 
 export const STORAGE_QUOTA_TRIGGERS = [
   // Replace (not CREATE IF NOT EXISTS): an existing install must not
@@ -41,7 +41,7 @@ export const STORAGE_QUOTA_TRIGGERS = [
   'DROP TRIGGER IF EXISTS instance_sends_delete',
   'DROP TRIGGER IF EXISTS instance_sends_update',
   ...['INSERT', 'UPDATE'].map(event => 'CREATE TRIGGER quota_attachments_' + event.toLowerCase() + ' BEFORE ' + event + ' ON attachments BEGIN ' + check('NEW.size', usage('(SELECT user_id FROM ciphers WHERE id = NEW.cipher_id)', 'NEW.id')) + ' END'),
-  ...['INSERT', 'UPDATE'].map(event => 'CREATE TRIGGER quota_sends_' + event.toLowerCase() + ' BEFORE ' + event + ' ON sends WHEN NEW.type = 1 BEGIN ' + check("json_extract(NEW.data, '$.size')", usage('NEW.user_id', "''", 'NEW.id')) + ' END'),
+  ...['INSERT', 'UPDATE'].map(event => 'CREATE TRIGGER quota_sends_' + event.toLowerCase() + ' BEFORE ' + event + ' ON sends WHEN NEW.type = 1 BEGIN ' + check("(CASE WHEN json_valid(NEW.data) THEN json_extract(NEW.data, '$.size') END)", usage('NEW.user_id', "''", 'NEW.id')) + ' END'),
   'CREATE TRIGGER quota_cipher_owner BEFORE UPDATE OF user_id ON ciphers WHEN NEW.user_id <> OLD.user_id BEGIN SELECT CASE WHEN ' + usage('NEW.user_id').bytes + ' + (SELECT COALESCE(SUM(size), 0) FROM attachments WHERE cipher_id = OLD.id) > ' + LIMITS.storage.maxUserFileBytes + ' OR ' + usage('NEW.user_id').objects + ' + (SELECT COUNT(*) FROM attachments WHERE cipher_id = OLD.id) > ' + LIMITS.storage.maxUserFileObjects + " THEN RAISE(ABORT, '" + STORAGE_QUOTA_ERROR + "') END; END",
   `CREATE TRIGGER instance_users_insert BEFORE INSERT ON users WHEN (SELECT COUNT(*) FROM users) >= ${LIMITS.storage.maxInstanceUsers} BEGIN SELECT RAISE(ABORT, '${INSTANCE_ACCOUNT_QUOTA_ERROR}'); END`,
   'CREATE TABLE IF NOT EXISTS instance_file_usage (id INTEGER PRIMARY KEY CHECK(id = 1), bytes INTEGER NOT NULL, objects INTEGER NOT NULL)',
@@ -60,7 +60,7 @@ export const STORAGE_QUOTA_TRIGGERS = [
     `UPDATE instance_file_usage SET bytes = bytes + ${newSendBytes} - ${oldSendBytes}, objects = objects + (NEW.type = 1) - (OLD.type = 1); END`,
   // Derived state, never imported from a backup. Preserve over-limit installations and allow cleanup.
   'INSERT OR REPLACE INTO instance_file_usage(id, bytes, objects) SELECT 1, ' +
-    "(SELECT COALESCE(SUM(size), 0) FROM attachments) + (SELECT COALESCE(SUM(json_extract(data, '$.size')), 0) FROM sends WHERE type = 1), " +
+    "(SELECT COALESCE(SUM(size), 0) FROM attachments) + (SELECT COALESCE(SUM(CASE WHEN json_valid(data) THEN json_extract(data, '$.size') END), 0) FROM sends WHERE type = 1), " +
     '(SELECT COUNT(*) FROM attachments) + (SELECT COUNT(*) FROM sends WHERE type = 1)',
 ];
 

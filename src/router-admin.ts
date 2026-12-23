@@ -80,7 +80,12 @@ export async function handleAdminRoute(
 
   const adminInviteMatch = path.match(/^\/api\/admin\/invites\/([^/]+)$/i);
   if (adminInviteMatch && method === 'DELETE') {
-    const inviteCode = decodeURIComponent(adminInviteMatch[1]);
+    let inviteCode: string;
+    try {
+      inviteCode = decodeURIComponent(adminInviteMatch[1]);
+    } catch {
+      return errorResponse('Invalid invite code encoding', 400);
+    }
     return handleAdminDeleteInvite(request, env, actorUser, inviteCode);
   }
 

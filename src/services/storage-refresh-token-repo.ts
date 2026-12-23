@@ -90,7 +90,7 @@ export async function getRefreshTokenRecord(
     }>();
 
   if (!row) return null;
-  if ((row.expires_at && row.expires_at < now) || (row.absolute_expires_at && row.absolute_expires_at < now)) {
+  if (!row.expires_at || row.expires_at < now || !row.absolute_expires_at || row.absolute_expires_at < now) {
     await deleteRefreshTokenRecord(token);
     return null;
   }

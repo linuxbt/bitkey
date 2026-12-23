@@ -106,15 +106,18 @@ export function applyCors(
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
   if (!headers.has('Permissions-Policy')) {
-    // deep840: deny powerful features the vault never uses; passkeys
-    // stay allowed for self (Web Vault) and the connector iframe is
-    // cross-origin, so it needs the wildcard form on that one page.
+    // deep840/deep960: deny powerful features the vault never uses;
+    // camera stays allowed for self only (the Web Vault TOTP QR
+    // scanner in VaultEditor uses getUserMedia) and denied on the
+    // connector pages; passkeys stay allowed for self (Web Vault)
+    // and the connector iframe is cross-origin, so it needs the
+    // wildcard form on that one page.
     const isConnector = new URL(request.url).pathname === '/webauthn-connector.html'
       || new URL(request.url).pathname === '/webauthn-fallback-connector.html'
       || new URL(request.url).pathname === '/webauthn-mobile-connector.html';
     headers.set('Permissions-Policy', isConnector
       ? 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), publickey-credentials-get=*, publickey-credentials-create=*'
-      : 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), publickey-credentials-get=(self), publickey-credentials-create=(self)');
+      : 'camera=(self), microphone=(), geolocation=(), payment=(), usb=(), publickey-credentials-get=(self), publickey-credentials-create=(self)');
   }
   // A password manager must only ever be reached over TLS. Only advertise HSTS on
   // HTTPS responses (local `wrangler dev` over http stays usable) and do not

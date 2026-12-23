@@ -556,9 +556,6 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
   if (existing) {
     return attachRotatedRecoveryCode(errorResponse('Passkey is already registered', 409), stepUpResult);
   }
-  if (!await storage.consumeAccountPasskeyChallenge(challengeHash, 'CreateCredential', userId, Date.now())) {
-    return attachRotatedRecoveryCode(errorResponse('Passkey challenge has expired or was already used', 400), stepUpResult);
-  }
   if (!await storage.consumeAccountPasskeyChallenge(challengeHash, 'TwoFactorCreate', userId, Date.now())) {
     return attachRotatedRecoveryCode(errorResponse('Passkey challenge has expired or was already used', 400), stepUpResult);
   }
@@ -856,6 +853,9 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
   const existing = await storage.getAccountPasskeyCredentialByCredentialId(verification.registrationInfo.credential.id);
   if (existing) {
     return attachRotatedRecoveryCode(errorResponse('Passkey is already registered', 409), stepUpResult);
+  }
+  if (!await storage.consumeAccountPasskeyChallenge(challengeHash, 'CreateCredential', userId, Date.now())) {
+    return attachRotatedRecoveryCode(errorResponse('Passkey challenge has expired or was already used', 400), stepUpResult);
   }
 
   const now = new Date().toISOString();

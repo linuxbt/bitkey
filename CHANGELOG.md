@@ -7,6 +7,14 @@ All notable changes to Bitkey are recorded here. Version history before
 
 ### Fixed
 
+- Passkey 2FA registration no longer always fails (challenge scope
+  mix-up), login-passkey registration now consumes its challenge,
+  recovery-code sign-in lands in the vault instead of a 404 page,
+  Send remove-auth also clears the password, deleting invites with a
+  mistyped scope no longer deletes all invites, the Web Vault camera
+  permission allows TOTP QR scanning again, and logout clears backup/
+  generator caches and the vault snapshot. New TOTP bindings show the
+  Bitkey issuer name.
 - SSRF address classification is now one shared fail-closed classifier
   for backup destinations, the icon proxy, WebAuthn allowed origins and
   DNS-resolved backup addresses: special-purpose IPv4/IPv6 ranges and

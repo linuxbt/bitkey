@@ -447,7 +447,9 @@ export async function bulkDeleteSends(
 
 async function buildPublicSendAccessPayload(password?: string, keyPart?: string | null): Promise<Record<string, unknown>> {
   const payload: Record<string, unknown> = {};
-  const plainPassword = String(password || '').trim();
+  // No trim: creation hashes the password verbatim, so leading/trailing
+  // spaces are part of the password here too.
+  const plainPassword = String(password || '');
   if (!plainPassword) return payload;
 
   if (keyPart) {

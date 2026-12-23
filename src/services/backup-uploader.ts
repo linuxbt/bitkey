@@ -1088,10 +1088,27 @@ export function backupArchiveFileNameTimeMs(name: string): number {
   const match = String(name || '').match(/bitkey_backup_(\d{8})_(\d{6})/i);
   if (!match) return 0;
   const [, date, time] = match;
-  const ms = Date.UTC(
-    Number(date.slice(0, 4)), Number(date.slice(4, 6)) - 1, Number(date.slice(6, 8)),
-    Number(time.slice(0, 2)), Number(time.slice(2, 4)), Number(time.slice(4, 6)));
-  return Number.isFinite(ms) ? ms : 0;
+  const year = Number(date.slice(0, 4));
+  const month = Number(date.slice(4, 6));
+  const day = Number(date.slice(6, 8));
+  const hour = Number(time.slice(0, 2));
+  const minute = Number(time.slice(2, 4));
+  const second = Number(time.slice(4, 6));
+  // Date.UTC silently rolls overflows over (month 13, Feb 30, hour 24),
+  // which would let a forged name claim a different recency. Reject
+  // out-of-range components, then round-trip to catch impossible dates
+  // (Feb 29/30, Apr 31) and years Date.UTC remaps (0-99 -> 19xx).
+  if (month < 1 || month > 12 || day < 1 || day > 31
+    || hour > 23 || minute > 59 || second > 59) return 0;
+  const parsed = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (!Number.isFinite(parsed.getTime())
+    || parsed.getUTCFullYear() !== year
+    || parsed.getUTCMonth() !== month - 1
+    || parsed.getUTCDate() !== day
+    || parsed.getUTCHours() !== hour
+    || parsed.getUTCMinutes() !== minute
+    || parsed.getUTCSeconds() !== second) return 0;
+  return parsed.getTime();
 }
 
 export function compareBackupItemsByRecency(

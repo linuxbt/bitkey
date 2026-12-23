@@ -262,7 +262,7 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
           <div className="backup-name-row">
             <label className="field backup-name-field">
               <span>{t('txt_backup_destination_name')}</span>
-              <input
+              <input autoComplete="off"
                 className="input"
                 value={props.selectedDestination.name}
                 disabled={props.loadingSettings || props.disableWhileBusy}
@@ -271,7 +271,7 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
             </label>
             <label className="field backup-type-field">
               <span>{t('txt_backup_type')}</span>
-              <input className="input" value={getDestinationTypeLabel(props.selectedDestination.type)} disabled />
+              <input autoComplete="off" className="input" value={getDestinationTypeLabel(props.selectedDestination.type)} disabled />
             </label>
           </div>
 
@@ -280,7 +280,7 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
               <span>{t('txt_backup_interval_hours')}</span>
               <div className="backup-interval-row">
                 <div className="backup-inline-suffix-wrap">
-                  <input
+                  <input autoComplete="off"
                     className="input backup-inline-suffix-input"
                     type="text"
                     inputMode="numeric"
@@ -327,7 +327,7 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
             </label>
             <label className="field">
               <span>{t('txt_backup_start_time')}</span>
-              <input
+              <input autoComplete="off"
                 className="input"
                 type="time"
                 step={300}
@@ -344,7 +344,7 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
             </label>
             <label className="field">
               <span>{t('txt_backup_timezone')}</span>
-              <select
+              <select autoComplete="off"
                 className="input"
                 value={props.selectedDestination.schedule.timezone}
                 disabled={props.loadingSettings || props.disableWhileBusy}
@@ -364,7 +364,7 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
             <label className="field">
               <span>{t('txt_backup_retention_count')}</span>
               <div className="backup-inline-suffix-wrap">
-                <input
+                <input autoComplete="off"
                   className="input backup-inline-suffix-input"
                   type="text"
                   inputMode="numeric"
@@ -403,7 +403,7 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
             <div className="field-grid">
               <label className="field field-span-2">
                 <span>{t('txt_backup_webdav_url')}</span>
-                <input
+                <input autoComplete="off"
                   className="input"
                   value={(props.selectedDestination.destination as WebDavBackupDestination).baseUrl}
                   disabled={props.loadingSettings || props.disableWhileBusy}
@@ -419,7 +419,7 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
               </label>
               <label className="field">
                 <span>{t('txt_backup_webdav_username')}</span>
-                <input
+                <input autoComplete="off"
                   className="input"
                   value={(props.selectedDestination.destination as WebDavBackupDestination).username}
                   disabled={props.loadingSettings || props.disableWhileBusy}
@@ -434,7 +434,7 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
               </label>
               <label className="field">
                 <span>{t('txt_backup_webdav_password')}</span>
-                <input
+                <input autoComplete="off"
                   className="input"
                   type="password"
                   value={(props.selectedDestination.destination as WebDavBackupDestination).password}
@@ -450,7 +450,7 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
               </label>
               <label className="field field-span-2">
                 <span>{t('txt_backup_webdav_path')}</span>
-                <input
+                <input autoComplete="off"
                   className="input"
                   value={(props.selectedDestination.destination as WebDavBackupDestination).remotePath}
                   disabled={props.loadingSettings || props.disableWhileBusy}
@@ -471,7 +471,7 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
             <div className="field-grid">
               <label className="field">
                 <span>{t('txt_backup_s3_endpoint')}</span>
-                <input
+                <input autoComplete="off"
                   className="input"
                   value={(props.selectedDestination.destination as S3BackupDestination).endpoint}
                   disabled={props.loadingSettings || props.disableWhileBusy}
@@ -487,7 +487,7 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
               </label>
               <label className="field">
                 <span>{t('txt_backup_s3_addressing_style')}</span>
-                <select
+                <select autoComplete="off"
                   className="input"
                   value={(props.selectedDestination.destination as S3BackupDestination).addressingStyle || 'path-style'}
                   disabled={props.loadingSettings || props.disableWhileBusy}
@@ -505,7 +505,7 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
               </label>
               <label className="field">
                 <span>{t('txt_backup_s3_bucket')}</span>
-                <input
+                <input autoComplete="off"
                   className="input"
                   value={(props.selectedDestination.destination as S3BackupDestination).bucket}
                   disabled={props.loadingSettings || props.disableWhileBusy}
@@ -520,7 +520,7 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
               </label>
               <label className="field">
                 <span>{t('txt_backup_s3_region')}</span>
-                <input
+                <input autoComplete="off"
                   className="input"
                   value={(props.selectedDestination.destination as S3BackupDestination).region}
                   disabled={props.loadingSettings || props.disableWhileBusy}
@@ -536,7 +536,7 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
               </label>
               <label className="field">
                 <span>{t('txt_backup_s3_access_key')}</span>
-                <input
+                <input autoComplete="off"
                   className="input"
                   value={(props.selectedDestination.destination as S3BackupDestination).accessKeyId}
                   disabled={props.loadingSettings || props.disableWhileBusy}
@@ -551,7 +551,7 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
               </label>
               <label className="field">
                 <span>{t('txt_backup_s3_secret_key')}</span>
-                <input
+                <input autoComplete="off"
                   className="input"
                   type="password"
                   value={(props.selectedDestination.destination as S3BackupDestination).secretAccessKey}
@@ -567,7 +567,7 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
               </label>
               <label className="field field-span-2">
                 <span>{t('txt_backup_s3_path')}</span>
-                <input
+                <input autoComplete="off"
                   className="input"
                   value={(props.selectedDestination.destination as S3BackupDestination).rootPath}
                   disabled={props.loadingSettings || props.disableWhileBusy}

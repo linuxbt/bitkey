@@ -90,7 +90,7 @@ export default function VaultDialogs(props: VaultDialogsProps) {
       >
         <label className="field">
           <span>{t('txt_field_type')}</span>
-          <select className="input" value={props.fieldType} onInput={(e) => props.onFieldTypeChange(Number((e.currentTarget as HTMLSelectElement).value) as CustomFieldType)}>
+          <select autoComplete="off" className="input" value={props.fieldType} onInput={(e) => props.onFieldTypeChange(Number((e.currentTarget as HTMLSelectElement).value) as CustomFieldType)}>
             {fieldTypeOptions.map((option) => (
               <option key={option.value} value={option.value}>
                 {option.label}
@@ -100,11 +100,11 @@ export default function VaultDialogs(props: VaultDialogsProps) {
         </label>
         <label className="field">
           <span>{t('txt_field_label')}</span>
-          <input className="input" value={props.fieldLabel} onInput={(e) => props.onFieldLabelChange((e.currentTarget as HTMLInputElement).value)} />
+          <input autoComplete="off" className="input" value={props.fieldLabel} onInput={(e) => props.onFieldLabelChange((e.currentTarget as HTMLInputElement).value)} />
         </label>
         {props.fieldType === 2 ? (
           <label className="check-line">
-            <input
+            <input autoComplete="off"
               type="checkbox"
               checked={toBooleanFieldValue(props.fieldValue)}
               onInput={(e) => props.onFieldValueChange((e.currentTarget as HTMLInputElement).checked ? 'true' : 'false')}
@@ -236,7 +236,7 @@ export default function VaultDialogs(props: VaultDialogsProps) {
       >
         <label className="field">
           <span>{t('txt_folder')}</span>
-          <select className="input" value={props.moveFolderId} onInput={(e) => props.onMoveFolderIdChange((e.currentTarget as HTMLSelectElement).value)}>
+          <select autoComplete="off" className="input" value={props.moveFolderId} onInput={(e) => props.onMoveFolderIdChange((e.currentTarget as HTMLSelectElement).value)}>
             <option value="__none__">{t('txt_no_folder')}</option>
             {props.folders.map((folder) => (
               <option key={folder.id} value={folder.id}>
@@ -260,7 +260,7 @@ export default function VaultDialogs(props: VaultDialogsProps) {
       >
         <label className="field">
           <span>{t('txt_folder_name')}</span>
-          <input className="input" value={props.newFolderName} onInput={(e) => props.onNewFolderNameChange((e.currentTarget as HTMLInputElement).value)} />
+          <input autoComplete="off" className="input" value={props.newFolderName} onInput={(e) => props.onNewFolderNameChange((e.currentTarget as HTMLInputElement).value)} />
           <span className="field-help">{t('txt_nested_folder_help')}</span>
         </label>
       </ConfirmDialog>
@@ -278,7 +278,7 @@ export default function VaultDialogs(props: VaultDialogsProps) {
       >
         <label className="field">
           <span>{t('txt_folder_name')}</span>
-          <input className="input" value={props.renameFolderName} onInput={(e) => props.onRenameFolderNameChange((e.currentTarget as HTMLInputElement).value)} />
+          <input autoComplete="off" className="input" value={props.renameFolderName} onInput={(e) => props.onRenameFolderNameChange((e.currentTarget as HTMLInputElement).value)} />
           <span className="field-help">{t('txt_nested_folder_help')}</span>
         </label>
       </ConfirmDialog>
@@ -335,7 +335,7 @@ export default function VaultDialogs(props: VaultDialogsProps) {
       >
         <label className="field">
           <span>{t('txt_master_password')}</span>
-          <input className="input" type="password" value={props.repromptPassword} onInput={(e) => props.onRepromptPasswordChange((e.currentTarget as HTMLInputElement).value)} />
+          <input autoComplete="current-password" className="input" type="password" value={props.repromptPassword} onInput={(e) => props.onRepromptPasswordChange((e.currentTarget as HTMLInputElement).value)} />
         </label>
       </ConfirmDialog>
 

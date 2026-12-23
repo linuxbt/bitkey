@@ -231,6 +231,9 @@ export async function handleCreateAttachment(
     return errorResponse('Invalid JSON', 400);
   }
 
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return errorResponse('Invalid JSON', 400);
+  }
   if (!body.fileName || !body.key) {
     return errorResponse('fileName and key are required', 400);
   }
@@ -262,10 +265,10 @@ export async function handleCreateAttachment(
   const attachment: Attachment = {
     id: attachmentId,
     cipherId: cipherId,
-    fileName: body.fileName,
+    fileName: body.fileName.trim(),
     size: fileSize,
     sizeName: formatSize(fileSize),
-    key: body.key,
+    key: body.key.trim(),
   };
 
   if (!await storage.createAttachmentForUpload(attachment, userId, LIMITS.request.cipherMaxAttachments)) {

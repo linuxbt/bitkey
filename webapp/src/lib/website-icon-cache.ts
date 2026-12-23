@@ -65,6 +65,27 @@ function notifyRecord(host: string, status: WebsiteIconStatus): void {
   }
 }
 
+// deep960: drop every cached host/icon record on lock/logout so the
+// hostnames of vault entries do not linger in memory on the lock or
+// login screen. In-flight loaders are detached and their tokens
+// invalidated; subscribers are notified back to idle before the
+// records (and their listener sets) are discarded.
+export function clearWebsiteIconCache(): void {
+  for (const [host, record] of Array.from(iconRecords.entries())) {
+    clearLoadTimer(record);
+    record.loadToken += 1;
+    if (record.loader) {
+      record.loader.onload = null;
+      record.loader.onerror = null;
+      record.loader = null;
+    }
+    record.imageUrl = null;
+    notifyRecord(host, 'idle');
+    record.listeners.clear();
+  }
+  iconRecords.clear();
+}
+
 export function getWebsiteIconStatus(host: string): WebsiteIconStatus {
   if (!host) return 'idle';
   const record = ensureRecord(host);

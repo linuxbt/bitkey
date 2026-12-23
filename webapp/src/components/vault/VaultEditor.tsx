@@ -307,13 +307,22 @@ export default function VaultEditor(props: VaultEditorProps) {
         }
         totpQrStreamRef.current = stream;
         const video = totpQrVideoRef.current;
-        if (!video) return;
+        if (!video) {
+          // deep960: no video element to attach to — stop the camera
+          // instead of leaving the stream running unseen.
+          stopTotpQrScanner();
+          setTotpQrBusy(false);
+          setTotpQrStatus(t('txt_totp_qr_camera_unavailable'));
+          return;
+        }
         video.srcObject = stream;
         setTotpQrStatus(t('txt_totp_qr_point_camera'));
         void video.play().then(() => {
           setTotpQrBusy(false);
           totpQrFrameRef.current = window.requestAnimationFrame(scan);
         }).catch(() => {
+          // deep960: playback failed — release the camera too.
+          stopTotpQrScanner();
           setTotpQrBusy(false);
           setTotpQrStatus(t('txt_totp_qr_camera_unavailable'));
         });

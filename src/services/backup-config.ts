@@ -408,7 +408,11 @@ function normalizeDestinationRecord(
     ? scheduleSource.retentionCount
     : previousSchedule.retentionCount;
   const schedule: BackupScheduleConfig = {
-    enabled: !!(scheduleSource.enabled ?? previousSchedule.enabled),
+    // Strict boolean: a non-boolean (e.g. the string "false") falls
+    // back to the previous value instead of truthiness-enabling.
+    enabled: typeof scheduleSource.enabled === 'boolean'
+      ? scheduleSource.enabled
+      : previousSchedule.enabled,
     intervalHours: normalizeIntervalHours(
       scheduleSource.intervalHours ?? previousSchedule.intervalHours,
       previousSchedule.intervalHours || BACKUP_DEFAULT_INTERVAL_HOURS
@@ -493,7 +497,7 @@ function parseLegacyBackupSettings(rawValue: Record<string, unknown>, fallbackTi
     includeAttachments: false,
     destination: normalizeDestination(destinationType, rawValue.destination),
     schedule: {
-      enabled: !!rawValue.enabled,
+      enabled: rawValue.enabled === true,
       intervalHours,
       startTime: BACKUP_DEFAULT_START_TIME,
       timezone: assertValidTimeZone(asTrimmedString(rawValue.timezone) || fallbackTimezone || BACKUP_DEFAULT_TIMEZONE),
@@ -586,7 +590,7 @@ export function parseBackupSettings(raw: string | null, fallbackTimezone: string
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (Array.isArray(parsed.destinations)) {
       const globalTimezone = assertValidTimeZone(asTrimmedString(parsed.timezone) || fallbackTimezone || BACKUP_DEFAULT_TIMEZONE);
-      const globalEnabled = !!parsed.enabled;
+      const globalEnabled = parsed.enabled === true;
       const activeDestinationIdRaw = asTrimmedString(parsed.activeDestinationId);
       const globalFrequency = asTrimmedString(parsed.frequency).toLowerCase();
       const globalIntervalHours = globalFrequency === 'weekly'

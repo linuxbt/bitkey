@@ -69,6 +69,7 @@ import { clearCopiedClipboardNow } from '@/lib/clipboard';
 import { browserReportsOffline, setCurrentNetworkStatus } from '@/lib/network-status';
 import { bumpLockGeneration, getLockGeneration, isLockGenerationCurrent } from '@/lib/lock-generation';
 import { clearPasswordSecurityCache } from '@/lib/password-security-cache';
+import { clearWebsiteIconCache } from '@/lib/website-icon-cache';
 import { validateMasterPasswordBreached, validateMasterPasswordStrength } from '@/lib/password-security';
 import { decryptSends, decryptVaultCore } from '@/lib/vault-decrypt';
 import { decryptSendsInWorker, decryptVaultCoreInWorker } from '@/lib/vault-worker';
@@ -88,6 +89,25 @@ import {
 import type { AdminBackupSettings } from '@/lib/api/backup';
 import type { AdminInvite, AdminUser, AppPhase, AuditLogSettings, AuthorizedDevice, Cipher, CustomEquivalentDomain, DomainRules, Folder as VaultFolder, Profile, Send, SessionState } from '@/lib/types';
 import type { VaultCoreSnapshot } from '@/lib/vault-cache';
+
+// deep960: backup-browser cache and generator settings do not survive
+// lock/logout on a shared machine. Both storages are swept: the backup
+// browser falls back to sessionStorage when localStorage is unavailable,
+// so clearing only localStorage could leave a copy behind.
+function clearBackupAndGeneratorCaches(): void {
+  for (const getStorage of [() => window.localStorage, () => window.sessionStorage]) {
+    try {
+      const storage = getStorage();
+      for (let i = storage.length - 1; i >= 0; i -= 1) {
+        const key = storage.key(i) || '';
+        if (key.startsWith('nodewarden.backup.remote-browser')
+          || key.startsWith('nodewarden.passwordGenerator.settings')) {
+          storage.removeItem(key);
+        }
+      }
+    } catch { /* storage unavailable */ }
+  }
+}
 
 function isBackupProgressDetail(value: unknown): value is BackupProgressDetail {
   if (!value || typeof value !== 'object') return false;
@@ -715,7 +735,7 @@ export default function App() {
     setPasskeyPassword('');
     setUnlockPassword('');
     setPhase('app');
-    if (location === '/' || location === '/login' || location === '/register' || location === '/lock') {
+    if (location === '/' || location === '/login' || location === '/register' || location === '/lock' || location === '/recover-2fa') {
       navigate('/vault');
     }
   }
@@ -1118,17 +1138,8 @@ export default function App() {
     // wrapped key) and decrypted vault data from before the lock.
     queryClient.clear();
     clearPasswordSecurityCache();
-    // deep840: backup-browser cache and generator settings do not
-    // survive logout on a shared machine.
-    try {
-      for (let i = window.localStorage.length - 1; i >= 0; i -= 1) {
-        const key = window.localStorage.key(i) || '';
-        if (key.startsWith('nodewarden.backup.remote-browser')
-          || key.startsWith('nodewarden.passwordGenerator.settings')) {
-          window.localStorage.removeItem(key);
-        }
-      }
-    } catch { /* storage unavailable */ }
+    clearBackupAndGeneratorCaches();
+    clearWebsiteIconCache();
     if (options.broadcast !== false && !IS_DEMO_MODE) broadcastLockSync('lock');
     // Drop any pending confirm (its closure may capture entered passwords,
     // e.g. change-master-password) and the disable-TOTP dialog so neither
@@ -1174,6 +1185,11 @@ export default function App() {
     clearOfflineUnlockRecord();
     clearRememberTwoFactorToken();
     clearPasswordSecurityCache();
+    clearBackupAndGeneratorCaches();
+    clearWebsiteIconCache();
+    // deep960: the encrypted vault snapshot must not outlive logout
+    // (lock keeps it for fast unlock; logout drops it entirely).
+    void invalidateVaultCoreSyncSnapshot(vaultCacheKey);
     setProfile(null);
     setUnlockPreparing(false);
     setPendingTotp(null);

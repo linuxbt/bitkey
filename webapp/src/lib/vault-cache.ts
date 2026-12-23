@@ -69,7 +69,7 @@ function bytesToHex(bytes: Uint8Array): string {
   return [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-// Session key material is base64 (16-byte vault key id or longer).
+// Session key material is base64 (32-byte vault encryption key or longer).
 // Anything missing, malformed, or too short is "no key material":
 // the caller must neither write nor trust a snapshot with it.
 function integritySecretBytes(value: string | null | undefined): Uint8Array | null {
@@ -81,7 +81,7 @@ function integritySecretBytes(value: string | null | undefined): Uint8Array | nu
     const binary = atob(value);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-    return bytes.length >= 16 ? bytes : null;
+    return bytes.length >= 32 ? bytes : null;
   } catch {
     return null;
   }
@@ -113,6 +113,9 @@ async function computeIntegrityMac(
 ): Promise<string> {
   if (typeof crypto === 'undefined' || !crypto.subtle) {
     throw new Error('WebCrypto unavailable for snapshot integrity');
+  }
+  if (secretBytes.length < 32) {
+    throw new Error('Snapshot MAC key must be at least 32 bytes');
   }
   // Domain-separated subkey: the snapshot MAC key is derived from the
   // vault encryption key, never the encryption key itself and never
@@ -289,7 +292,7 @@ function supportsIndexedDb(): boolean {
 function openDatabase(): Promise<IDBDatabase | null> {
   if (!supportsIndexedDb()) return Promise.resolve(null);
   if (dbPromise) return dbPromise;
-  dbPromise = new Promise((resolve) => {
+  const promise = new Promise<IDBDatabase | null>((resolve) => {
     try {
       const request = indexedDB.open(DB_NAME, DB_VERSION);
       request.onupgradeneeded = () => {
@@ -304,6 +307,12 @@ function openDatabase(): Promise<IDBDatabase | null> {
     } catch {
       resolve(null);
     }
+  });
+  dbPromise = promise;
+  // A failed/blocked open must not poison the cache for the page's
+  // lifetime: drop the settled-null promise so the next call retries.
+  void promise.then((db) => {
+    if (!db && dbPromise === promise) dbPromise = null;
   });
   return dbPromise;
 }

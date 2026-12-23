@@ -2237,7 +2237,8 @@ export async function handleUpdateAdminBackupSettings(request: Request, env: Env
 
   let body: BackupSettingsInput & { masterPasswordHash?: string };
   try {
-    body = await request.json<BackupSettingsInput & { masterPasswordHash?: string }>();
+    const parsed = await request.json<BackupSettingsInput & { masterPasswordHash?: string }>();
+    body = parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
     return errorResponse('Backup settings payload is invalid', 400);
   }
@@ -2382,7 +2383,8 @@ export async function handleDownloadAdminRemoteBackup(request: Request, env: Env
 
   let body: { destinationId?: string; path?: string; masterPasswordHash?: string };
   try {
-    body = await request.json<{ destinationId?: string; path?: string; masterPasswordHash?: string }>();
+    const parsed = await request.json<{ destinationId?: string; path?: string; masterPasswordHash?: string }>();
+    body = parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
     return errorResponse('Remote backup download payload is invalid', 400);
   }
@@ -2416,7 +2418,8 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
 
   let body: { destinationId?: string; path?: string; masterPasswordHash?: string };
   try {
-    body = await request.json<{ destinationId?: string; path?: string; masterPasswordHash?: string }>();
+    const parsed = await request.json<{ destinationId?: string; path?: string; masterPasswordHash?: string }>();
+    body = parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
     return errorResponse('Remote backup integrity payload is invalid', 400);
   }
@@ -2489,7 +2492,8 @@ export async function handleDeleteAdminRemoteBackup(request: Request, env: Env, 
 
   let body: { destinationId?: string; path?: string; masterPasswordHash?: string };
   try {
-    body = await request.json<{ destinationId?: string; path?: string; masterPasswordHash?: string }>();
+    const parsed = await request.json<{ destinationId?: string; path?: string; masterPasswordHash?: string }>();
+    body = parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
     return errorResponse('Remote backup delete payload is invalid', 400);
   }
@@ -2526,7 +2530,8 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
     masterPasswordHash?: string;
   };
   try {
-    body = await request.json<{ destinationId?: string; path?: string; replaceExisting?: boolean }>();
+    const parsed = await request.json<{ destinationId?: string; path?: string; replaceExisting?: boolean }>();
+    body = parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
     return errorResponse('Remote restore payload is invalid', 400);
   }
@@ -2579,11 +2584,11 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
     try {
       const imported = await restoreRemoteBackupInDurableObject(env, {
         actorUserId: actorUser.id,
-        allowChecksumMismatch: !!body.allowChecksumMismatch,
+        allowChecksumMismatch: body.allowChecksumMismatch === true,
         auditMetadata: auditRequestMetadata(request),
         destinationId: body.destinationId || null,
         path,
-        replaceExisting: !!body.replaceExisting,
+        replaceExisting: body.replaceExisting === true,
         targetDeviceIdentifier,
       });
       if (!imported) {
@@ -2643,7 +2648,7 @@ export async function handleAdminExportBackup(request: Request, env: Env, actorU
       );
     };
     archive = await buildBackupArchive(env, new Date(), {
-      includeAttachments: !!body?.includeAttachments,
+      includeAttachments: body?.includeAttachments === true,
       progress,
     });
   } catch (error) {
@@ -2696,7 +2701,8 @@ export async function handleDownloadAdminBackupAttachment(request: Request, env:
     // captured by request logs, browser history and Referer headers.
     let input: { blobName?: unknown; masterPasswordHash?: unknown };
     try {
-      input = await request.json<{ blobName?: unknown; masterPasswordHash?: unknown }>();
+      const parsed = await request.json<{ blobName?: unknown; masterPasswordHash?: unknown }>();
+      input = parsed && typeof parsed === 'object' ? parsed : {};
     } catch {
       return errorResponse('Backup attachment download payload is invalid', 400);
     }
@@ -3098,7 +3104,8 @@ export async function handleAddTrustedBackupSignerKey(request: Request, env: Env
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
   let body: { keyId?: unknown; publicKey?: unknown; masterPasswordHash?: string; userVerificationToken?: string };
   try {
-    body = await request.json();
+    const parsed = await request.json();
+    body = parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
     return errorResponse('Invalid JSON body', 400);
   }
@@ -3136,7 +3143,8 @@ export async function handleDeleteTrustedBackupSignerKey(request: Request, env: 
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
   let body: { keyId?: unknown; masterPasswordHash?: string; userVerificationToken?: string };
   try {
-    body = await request.json();
+    const parsed = await request.json();
+    body = parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
     return errorResponse('Invalid JSON body', 400);
   }

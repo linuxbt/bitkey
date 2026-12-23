@@ -333,7 +333,7 @@ export default function SendsPage(props: SendsPageProps) {
 
       <section className="list-col">
         <div className="list-head">
-          <input
+          <input autoComplete="off"
             className="search-input"
             placeholder={t('txt_search_sends')}
             value={search}
@@ -401,7 +401,7 @@ export default function SendsPage(props: SendsPageProps) {
                 setMobileSidebarOpen(false);
               }}
             >
-              <input
+              <input autoComplete="off"
                 type="checkbox"
                 className="row-check"
                 checked={!!selectedMap[send.id]}
@@ -475,13 +475,13 @@ export default function SendsPage(props: SendsPageProps) {
               <div className="field-grid">
               <label className="field field-span-2">
                 <span>{t('txt_name')}</span>
-                <input className="input" value={draft.name} onInput={(e) => setDraft({ ...draft, name: (e.currentTarget as HTMLInputElement).value })} />
+                <input autoComplete="off" className="input" value={draft.name} onInput={(e) => setDraft({ ...draft, name: (e.currentTarget as HTMLInputElement).value })} />
               </label>
               <label className="field field-span-2">
                 <span>{t('txt_type')}</span>
                 <div className="send-options">
                   <label>
-                    <input
+                    <input autoComplete="off"
                       type="radio"
                       checked={draft.type === 'file'}
                       disabled={!isCreating}
@@ -490,7 +490,7 @@ export default function SendsPage(props: SendsPageProps) {
                     {t('txt_file')}
                   </label>
                   <label>
-                    <input
+                    <input autoComplete="off"
                       type="radio"
                       checked={draft.type === 'text'}
                       disabled={!isCreating}
@@ -503,31 +503,31 @@ export default function SendsPage(props: SendsPageProps) {
               {draft.type === 'file' ? (
                 <label className="field field-span-2">
                   <span>{t('txt_file')}</span>
-                  <input className="input" type="file" onInput={(e) => setDraft({ ...draft, file: (e.currentTarget as HTMLInputElement).files?.[0] || null })} />
+                  <input autoComplete="off" className="input" type="file" onInput={(e) => setDraft({ ...draft, file: (e.currentTarget as HTMLInputElement).files?.[0] || null })} />
                 </label>
               ) : (
                 <label className="field field-span-2">
                   <span>{t('txt_text')}</span>
-                  <textarea className="input textarea" rows={8} value={draft.text} onInput={(e) => setDraft({ ...draft, text: (e.currentTarget as HTMLTextAreaElement).value })} />
+                  <textarea autoComplete="off" className="input textarea" rows={8} value={draft.text} onInput={(e) => setDraft({ ...draft, text: (e.currentTarget as HTMLTextAreaElement).value })} />
                 </label>
               )}
               <label className="field">
                 <span>{t('txt_deletion_days')}</span>
-                <input className="input" type="number" min="1" max="31" value={draft.deletionDays} onInput={(e) => setDraft({ ...draft, deletionDays: (e.currentTarget as HTMLInputElement).value })} />
+                <input autoComplete="off" className="input" type="number" min="1" max="31" value={draft.deletionDays} onInput={(e) => setDraft({ ...draft, deletionDays: (e.currentTarget as HTMLInputElement).value })} />
               </label>
               <label className="field">
                 <span>{t('txt_expiration_days_0_never')}</span>
-                <input className="input" type="number" min="0" max="3650" value={draft.expirationDays} onInput={(e) => setDraft({ ...draft, expirationDays: (e.currentTarget as HTMLInputElement).value })} />
+                <input autoComplete="off" className="input" type="number" min="0" max="3650" value={draft.expirationDays} onInput={(e) => setDraft({ ...draft, expirationDays: (e.currentTarget as HTMLInputElement).value })} />
               </label>
               <label className="field">
                 <span>{t('txt_max_access_count')}</span>
-                <input className="input" value={draft.maxAccessCount} onInput={(e) => setDraft({ ...draft, maxAccessCount: (e.currentTarget as HTMLInputElement).value })} />
+                <input autoComplete="off" className="input" value={draft.maxAccessCount} onInput={(e) => setDraft({ ...draft, maxAccessCount: (e.currentTarget as HTMLInputElement).value })} />
               </label>
               <label className="field">
                 <span>{t('txt_password')}</span>
                 {draft.hasPassword ? (
                   <div className="password-wrap">
-                    <input className="input" type="password" value="••••••••" disabled />
+                    <input autoComplete="off" className="input" type="password" value="••••••••" disabled />
                     {!isCreating && (
                       <button type="button" className="password-toggle text-red-600 hover:text-red-700" onClick={() => setDraft({ ...draft, hasPassword: false, password: '' })} title={t('txt_remove')}>
                         <Trash2 size={16} />
@@ -536,7 +536,7 @@ export default function SendsPage(props: SendsPageProps) {
                   </div>
                 ) : (
                   <div className="password-wrap">
-                    <input className="input" type={showPassword ? 'text' : 'password'} value={draft.password} onInput={(e) => setDraft({ ...draft, password: (e.currentTarget as HTMLInputElement).value })} />
+                    <input autoComplete="off" className="input" type={showPassword ? 'text' : 'password'} value={draft.password} onInput={(e) => setDraft({ ...draft, password: (e.currentTarget as HTMLInputElement).value })} />
                     <button type="button" className="password-toggle" onClick={() => setShowPassword((v) => !v)}>
                       {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
                     </button>
@@ -552,13 +552,13 @@ export default function SendsPage(props: SendsPageProps) {
               )}
               <label className="field field-span-2">
                 <span>{t('txt_notes')}</span>
-                <textarea className="input textarea" rows={5} value={draft.notes} onInput={(e) => setDraft({ ...draft, notes: (e.currentTarget as HTMLTextAreaElement).value })} />
+                <textarea autoComplete="off" className="input textarea" rows={5} value={draft.notes} onInput={(e) => setDraft({ ...draft, notes: (e.currentTarget as HTMLTextAreaElement).value })} />
               </label>
               <label className="field field-span-2">
                 <span>{t('txt_options')}</span>
                 <div className="send-options">
-                  <label><input type="checkbox" checked={draft.disabled} onInput={(e) => setDraft({ ...draft, disabled: (e.currentTarget as HTMLInputElement).checked })} /> {t('txt_disable_this_send')}</label>
-                  <label><input type="checkbox" checked={autoCopyLink} onInput={(e) => setAutoCopyLink((e.currentTarget as HTMLInputElement).checked)} /> {t('txt_auto_copy_link_after_save')}</label>
+                  <label><input autoComplete="off" type="checkbox" checked={draft.disabled} onInput={(e) => setDraft({ ...draft, disabled: (e.currentTarget as HTMLInputElement).checked })} /> {t('txt_disable_this_send')}</label>
+                  <label><input autoComplete="off" type="checkbox" checked={autoCopyLink} onInput={(e) => setAutoCopyLink((e.currentTarget as HTMLInputElement).checked)} /> {t('txt_auto_copy_link_after_save')}</label>
                 </div>
               </label>
               </div>

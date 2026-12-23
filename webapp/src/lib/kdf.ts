@@ -28,8 +28,11 @@ function getKdfWorker(): Worker | null {
     const job = pending.get(event.data.id);
     if (!job) return;
     pending.delete(event.data.id);
-    if (event.data.ok && event.data.result) job.resolve(new Uint8Array(event.data.result));
-    else job.reject(new Error(event.data.error || 'KDF worker failed'));
+    if (event.data.ok && event.data.result) {
+      const result = new Uint8Array(event.data.result);
+      if (result.length === 32) job.resolve(result);
+      else job.reject(new Error('KDF worker returned an invalid result length'));
+    } else job.reject(new Error(event.data.error || 'KDF worker failed'));
   });
   kdfWorker.addEventListener('error', () => {
     for (const [, job] of pending) job.reject(new Error('KDF worker failed'));

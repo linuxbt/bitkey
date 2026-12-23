@@ -1249,7 +1249,7 @@ export function cipherToResponse(
     object: 'cipherDetails',
     collectionIds: Array.isArray((passthrough as any).collectionIds) ? (passthrough as any).collectionIds : [],
     attachments: formatAttachments(responseAttachments),
-    name: isValidEncString(cipher.name) ? cipher.name.trim() : cipher.name,
+    name: isValidEncString(cipher.name) ? cipher.name.trim() : null,
     notes: optionalEncString(cipher.notes),
     login: normalizedLogin,
     card: normalizedCard,
@@ -1271,7 +1271,8 @@ export function cipherToResponse(
 export async function handleGetCiphers(request: Request, env: Env, userId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const url = new URL(request.url);
-  const includeDeleted = url.searchParams.get('deleted') === 'true';
+  const deletedParam = url.searchParams.get('deleted')?.toLowerCase();
+  const includeDeleted = deletedParam === '1' || deletedParam === 'true' || deletedParam === 'yes';
   const pagination = parsePagination(url);
 
   let filteredCiphers: Cipher[];
@@ -1346,6 +1347,10 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
     return errorResponse('Invalid JSON', 400);
   }
 
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return errorResponse('Invalid JSON', 400);
+  }
+
   // Handle nested cipher object (from some clients)
   // Android client sends PascalCase "Cipher" for organization ciphers
   const cipherData = body.Cipher || body.cipher || body;
@@ -1412,6 +1417,11 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
   if (compatibilityError) return errorResponse(compatibilityError, 400);
   const attachmentMetadataError = validateIncomingAttachmentMetadata(cipherData);
   if (attachmentMetadataError) return errorResponse(attachmentMetadataError, 400);
+  // deep960: same total-size precheck as import, before any budget
+  // consumption or write, so an oversized item is refused up front.
+  if (new TextEncoder().encode(JSON.stringify(cipher)).byteLength > LIMITS.request.cipherMaxTotalBytes) {
+    return errorResponse(`Exceeds the maximum total size of ${LIMITS.request.cipherMaxTotalBytes} bytes.`, 400);
+  }
 
   // Prevent referencing a folder owned by another user.
   if (cipher.folderId) {
@@ -1443,6 +1453,10 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   try {
     body = await request.json();
   } catch {
+    return errorResponse('Invalid JSON', 400);
+  }
+
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return errorResponse('Invalid JSON', 400);
   }
 
@@ -1568,6 +1582,11 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   if (compatibilityError) return errorResponse(compatibilityError, 400);
   const attachmentMetadataError = validateIncomingAttachmentMetadata(cipherData);
   if (attachmentMetadataError) return errorResponse(attachmentMetadataError, 400);
+  // deep960: same total-size precheck as import, before any budget
+  // consumption or write, so an oversized item is refused up front.
+  if (new TextEncoder().encode(JSON.stringify(cipher)).byteLength > LIMITS.request.cipherMaxTotalBytes) {
+    return errorResponse(`Exceeds the maximum total size of ${LIMITS.request.cipherMaxTotalBytes} bytes.`, 400);
+  }
 
   // Prevent referencing a folder owned by another user.
   if (cipher.folderId) {
@@ -2179,6 +2198,7 @@ export async function handleUnarchiveCipher(request: Request, env: Env, userId: 
   }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
+  notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
 
   const attachments = await storage.getAttachmentsByCipher(cipher.id);
   return jsonResponse(

@@ -621,14 +621,16 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
     send.emails = null;
   }
 
-  await storage.saveSend(send);
-  const revisionDate = await storage.updateRevisionDate(userId);
-  notifyVaultSyncForRequest(request, env, userId, revisionDate);
-  notifySendCreateForRequest(request, env, send.id, userId, revisionDate);
+  // Fail before persisting: a missing JWT secret must not leave a
+  // saved file Send whose upload token can never be issued.
   const jwtSecret = getSafeJwtSecret(env);
   if (!jwtSecret) {
     return errorResponse('Server configuration error', 500);
   }
+  await storage.saveSend(send);
+  const revisionDate = await storage.updateRevisionDate(userId);
+  notifyVaultSyncForRequest(request, env, userId, revisionDate);
+  notifySendCreateForRequest(request, env, send.id, userId, revisionDate);
   const uploadToken = await createSendFileUploadToken(userId, send.id, fileId, jwtSecret);
 
   return jsonResponse({
@@ -928,6 +930,12 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
     }
   }
 
+  // Explicit authType=None removes protection entirely: any stored
+  // password is cleared below, after the password field is applied, so
+  // a round-tripped verifier cannot resurrect it.
+  const explicitAuthTypeNone = authTypeRaw.present
+    && parseSendAuthType(authTypeRaw.value) === SendAuthType.None;
+
   const passwordRaw = getAliasedProp(body, ['password', 'Password']);
   const updateLengthError = validateSendFieldLengths({
     name: nameRaw.present ? nameRaw.value : undefined,
@@ -952,12 +960,19 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
     await setSendPassword(send, passwordRaw.value);
   }
 
+  if (explicitAuthTypeNone) {
+    await setSendPassword(send, null);
+    send.authType = SendAuthType.None;
+    send.emails = null;
+  }
+
   if (send.authType === SendAuthType.Password && !send.passwordHash) {
     return errorResponse('Password is required for password auth', 400);
   }
 
   const protectionChange = passwordChange
     || (Number(originalAuthType) !== SendAuthType.None && Number(send.authType) === SendAuthType.None)
+    || (explicitAuthTypeNone && !!originalPasswordHash)
     || (!!originalEmails && !send.emails);
   const sensitiveChange = protectionChange || deletionMovedEarlier
     || accessWidened || emailRevealed || keyRewritten;
@@ -1151,7 +1166,7 @@ export async function handleRemoveSendAuth(request: Request, env: Env, userId: s
     return errorResponse('Send not found', 404);
   }
   const stepUpResult: TwoFactorStepUpResult = {};
-  if (Number(send.authType) !== SendAuthType.None || send.emails) {
+  if (Number(send.authType) !== SendAuthType.None || send.emails || send.passwordHash) {
     const denied = await verifySensitiveOperationProof(
       env, storage, userId, await readOptionalJsonBody(request), SEND_PROTECTION_WORDING, stepUpResult
     );
@@ -1159,6 +1174,7 @@ export async function handleRemoveSendAuth(request: Request, env: Env, userId: s
   }
 
   const expectedUpdatedAt = send.updatedAt;
+  await setSendPassword(send, null);
   send.authType = SendAuthType.None;
   send.emails = null;
   send.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);
