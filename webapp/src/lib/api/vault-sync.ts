@@ -182,16 +182,22 @@ function renewValidatedSnapshot(
 export async function loadVaultCoreSyncSnapshot(
   authedFetch: AuthedFetch,
   cacheKey: string,
-  options?: { strict?: boolean; integritySecret?: string | null }
+  options?: { strict?: boolean; force?: boolean; integritySecret?: string | null }
 ): Promise<VaultCoreSnapshot> {
   const strict = options?.strict === true;
+  // conflictfix: after an edit conflict the caller knows the snapshot
+  // is stale even if its stamp still equals the server revision (a row
+  // can move without the user revision moving). Force skips stamp
+  // validation and always re-syncs, so reopening the item gets the
+  // current revision instead of failing forever on the cached one.
+  const force = options?.force === true;
   const normalizedKey = String(cacheKey || '').trim();
   if (!normalizedKey) {
     if (strict) throw new Error('Vault snapshot unavailable');
     return { ciphers: [], folders: [], sends: [] };
   }
 
-  const existing = strict ? undefined : pendingVaultCoreRequests.get(normalizedKey);
+  const existing = strict || force ? undefined : pendingVaultCoreRequests.get(normalizedKey);
   if (existing) return existing;
 
   const request = (async () => {
@@ -213,7 +219,7 @@ export async function loadVaultCoreSyncSnapshot(
       // itself (server reads the revision before fetching ciphers, so
       // the stamp stays conservative). With a snapshot to validate,
       // the revision is read before /api/sync on purpose as before.
-      const hasSnapshotToValidate = !!(freshMemorySnapshot(normalizedKey)?.snapshot || cached?.snapshot);
+      const hasSnapshotToValidate = !force && !!(freshMemorySnapshot(normalizedKey)?.snapshot || cached?.snapshot);
       const revisionStamp = hasSnapshotToValidate ? await getVaultRevisionDate(authedFetch) : 0;
       if (!generationUnchanged()) {
         // Patched while validating: keep the newer local snapshot dirty so
@@ -279,7 +285,7 @@ export async function loadVaultCoreSyncSnapshot(
     }
   })();
 
-  if (strict) return request;
+  if (strict || force) return request;
   pendingVaultCoreRequests.set(normalizedKey, request);
   const generation = (pendingVaultCoreGenerations.get(normalizedKey) || 0) + 1;
   pendingVaultCoreGenerations.set(normalizedKey, generation);

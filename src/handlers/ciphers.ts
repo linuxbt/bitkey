@@ -206,10 +206,15 @@ function readCipherArchivedAt(source: any, fallback: string | null = null): stri
 }
 
 function isStaleCipherUpdate(existingUpdatedAt: string, clientRevisionDate: unknown): boolean {
-  const normalizedRevisionDate = normalizeCipherTimestamp(clientRevisionDate);
-  if (!normalizedRevisionDate) return false;
+  // conflictfix: parse without the far-future clamp used for stored
+  // timestamps. Clamping the client's known revision to now+5min made
+  // any row whose updated_at sits further ahead (clock step back,
+  // monotonic +1ms bumps) reject even its exact current revision,
+  // permanently, for every item.
+  if (clientRevisionDate == null || clientRevisionDate === '') return false;
+  const clientTs = Date.parse(String(clientRevisionDate));
+  if (Number.isNaN(clientTs)) return false;
   const existingTs = Date.parse(existingUpdatedAt);
-  const clientTs = Date.parse(normalizedRevisionDate);
   // The Bitwarden SDK sends whole seconds. An explicit fractional part, including .000, keeps its precision.
   const wholeSeconds = typeof clientRevisionDate === 'string'
     && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$/i.test(clientRevisionDate);

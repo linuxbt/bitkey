@@ -120,6 +120,10 @@ export default function VaultPage(props: VaultPageProps) {
   const [attachmentQueue, setAttachmentQueue] = useState<File[]>([]);
   const [removedAttachmentIds, setRemovedAttachmentIds] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
+  // conflictfix: busy state lands after render, so a fast double-click
+  // could submit twice; the second save then conflicts with the first
+  // (own) save and sticks the editor on "changed in another client".
+  const saveInFlightRef = useRef(false);
   const [repromptOpen, setRepromptOpen] = useState(false);
   const [repromptPassword, setRepromptPassword] = useState('');
   const [repromptApprovedCipherId, setRepromptApprovedCipherId] = useState<string | null>(null);
@@ -887,6 +891,16 @@ const folderName = useCallback((id: string | null | undefined): string => {
   }
 
   async function saveDraft(): Promise<void> {
+    if (!draft || saveInFlightRef.current) return;
+    saveInFlightRef.current = true;
+    try {
+      await saveDraftOnce();
+    } finally {
+      saveInFlightRef.current = false;
+    }
+  }
+
+  async function saveDraftOnce(): Promise<void> {
     if (!draft) return;
     let nextDraft = draft;
     if (nextDraft.type === 5) {

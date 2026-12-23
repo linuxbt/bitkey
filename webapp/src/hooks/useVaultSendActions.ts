@@ -83,7 +83,7 @@ interface UseVaultSendActionsOptions {
   // or null when freshness cannot be proven (offline, sync failure, or a
   // local patch racing the refresh). Never a stale cache fallback.
   refreshVaultSnapshot: () => Promise<{ folders: VaultFolder[]; ciphers: Cipher[] } | null>;
-  refetchCiphers: () => Promise<{ data?: Cipher[] | undefined } | unknown>;
+  refetchCiphers: (options?: { force?: boolean }) => Promise<{ data?: Cipher[] | undefined } | unknown>;
   refetchFolders: () => Promise<{ data?: VaultFolder[] | undefined } | unknown>;
   refetchSends: () => Promise<unknown>;
   onNotify: Notify;
@@ -697,7 +697,9 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           patchCipherBatch([cipher.id], () => previousCipher, { patchEncrypted: false });
           if (error instanceof Error && error.message === t('txt_item_changed_elsewhere')) {
             // Fetch the current item for reopening; the editor keeps the draft.
-            await refetchCiphers().catch(() => {});
+            // Force a full sync: stamp validation can return the same
+            // stale snapshot that caused the conflict, forever.
+            await refetchCiphers({ force: true }).catch(() => {});
           }
           onNotify('error', error instanceof Error ? error.message : t('txt_update_item_failed'));
           throw error;

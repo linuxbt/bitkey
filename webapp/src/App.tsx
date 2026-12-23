@@ -2279,7 +2279,13 @@ export default function App() {
         return null;
       }
     },
-    refetchCiphers: async () => {
+    refetchCiphers: async (options?: { force?: boolean }) => {
+      if (options?.force && vaultCacheKey) {
+        const snapshot = await loadVaultCoreSyncSnapshot(authedFetch, vaultCacheKey, { force: true, integritySecret: session?.symEncKey });
+        queryClient.setQueryData(['vault-core', vaultCacheKey], snapshot);
+        setCachedVaultCore(snapshot);
+        return { data: snapshot.ciphers };
+      }
       const result = await refetchVaultCoreData() as { data?: VaultCoreSnapshot };
       return { data: result.data?.ciphers };
     },
