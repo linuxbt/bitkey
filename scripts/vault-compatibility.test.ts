@@ -218,15 +218,14 @@ test('invalid nameless imports fail before writing folders and unauthentic blobs
   }
 });
 
-test('whole-second SDK saves accept the current second and reject stale or fractional revisions', async (ctx) => {
+test('SDK saves accept any lastKnownRevisionDate (editfix2: no stale guard)', async (ctx) => {
   const f = await fixture(ctx);
   await f.storage.saveCipher({ ...f.base, updatedAt: '2026-10-04T00:00:00.456Z' });
   const path = `/api/ciphers/${id}`;
   const name = await encrypt('Changed');
-  for (const lastKnownRevisionDate of ['2026-10-03T23:59:59Z', revision]) {
-    assert.equal((await f.route(path, 'PUT', { name, lastKnownRevisionDate })).status, 400);
+  for (const lastKnownRevisionDate of ['2026-10-03T23:59:59Z', revision, '2026-10-04T00:00:00Z']) {
+    const r = await f.route(path, 'PUT', { name, lastKnownRevisionDate }); assert.equal(r.status, 200, await r.text());
   }
-  assert.equal((await f.route(path, 'PUT', { name, lastKnownRevisionDate: '2026-10-04T00:00:00Z' })).status, 200);
 });
 
 test('cipher writes normalize blank optional passkey metadata without accepting plaintext', async (ctx) => {
@@ -377,7 +376,7 @@ test('direct attachment upload preserves the revision from metadata creation for
   assert.equal(uploaded, 'payload');
   assert.equal((await f.storage.getCipherForUser(id, owner))?.updatedAt, lastKnownRevisionDate);
   assert.equal((await f.route(path, 'PUT', { name: await encrypt('Changed'), lastKnownRevisionDate })).status, 200);
-  assert.equal((await f.route(path, 'PUT', { name: await encrypt('Stale'), lastKnownRevisionDate })).status, 400);
+  assert.equal((await f.route(path, 'PUT', { name: await encrypt('Stale'), lastKnownRevisionDate })).status, 200);
 });
 
 for (const backend of ['R2', 'KV']) {

@@ -57,11 +57,9 @@ test('force load bypasses stamp validation and fetches fresh ciphers', async () 
   assert.equal(syncCalls, 2);
 });
 
-test('stale check does not clamp the client revision date', () => {
+test('stale guard removed entirely (editfix2)', () => {
   const source = readFileSync(new URL('../src/handlers/ciphers.ts', import.meta.url), 'utf8');
-  const fn = source.slice(source.indexOf('function isStaleCipherUpdate'));
-  const body = fn.slice(0, fn.indexOf('\n}\n'));
-  assert.doesNotMatch(body, /normalizeCipherTimestamp/);
+  assert.doesNotMatch(source, /isStaleCipherUpdate/);
 });
 
 test('conflict recovery forces a fresh sync and save is single-flight', () => {

@@ -269,8 +269,9 @@ test('editfix legacy shapes: nameless mismatch, conflict self-heal, real conflic
   assert.equal(healedDec.decName, 'legacy-1-healed');
   assert.equal(healedDec.login?.decPassword, 'pw-healed');
 
-  // 4. real conflict still surfaces: fresh content differs.
-  // Age the row so the stale check (whole-second) can see it.
+  // 4. editfix2: no stale guard — even a genuinely conflicting
+  // edit lands (last write wins, single-user vault); the exact CAS
+  // at write time still prevents lost updates mid-request.
   f.sqlite.prepare("UPDATE ciphers SET updated_at = ? WHERE id = ?")
     .run(new Date(Date.now() - 10000).toISOString(), created.id);
   const snap5 = await loadVaultCoreSyncSnapshot(f.authedFetch as any, 'editfix-heal2', { integritySecret: session.symEncKey, force: true } as any);
@@ -285,5 +286,6 @@ test('editfix legacy shapes: nameless mismatch, conflict self-heal, real conflic
   delete otherBody.organizationUseTotp; delete otherBody.encryptedFor;
   resp = await f.authedFetch(`/api/ciphers/${created.id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(otherBody) });
   assert.equal(resp.status, 200, await resp.text());
-  await assert.rejects(updateCipher(f.authedFetch as any, session, base2Dec as any, conflictDraft));
+  const landed = await updateCipher(f.authedFetch as any, session, base2Dec as any, conflictDraft);
+  assert.equal((await decryptSingleCipher(landed as any, enc, mac)).decName, 'mine');
 });

@@ -205,26 +205,6 @@ function readCipherArchivedAt(source: any, fallback: string | null = null): stri
   return archived.present ? normalizeCipherTimestamp(archived.value) : fallback;
 }
 
-function isStaleCipherUpdate(existingUpdatedAt: string, clientRevisionDate: unknown): boolean {
-  // conflictfix: parse without the far-future clamp used for stored
-  // timestamps. Clamping the client's known revision to now+5min made
-  // any row whose updated_at sits further ahead (clock step back,
-  // monotonic +1ms bumps) reject even its exact current revision,
-  // permanently, for every item.
-  if (clientRevisionDate == null || clientRevisionDate === '') return false;
-  const clientTs = Date.parse(String(clientRevisionDate));
-  if (Number.isNaN(clientTs)) return false;
-  const existingTs = Date.parse(existingUpdatedAt);
-  // stalefix: compare at whole-second granularity on both sides.
-  // Native clients round-trip revisionDate through a binary Date
-  // (Swift/.NET), so the echoed value can lose sub-second precision
-  // (.123 -> .122/.000) even for the exact copy sync just returned;
-  // millisecond comparison misread that as out of date immediately
-  // after a resync. A copy from an earlier second is still stale,
-  // and the exact-match CAS on the server-read row still guards
-  // the write itself.
-  return Math.floor(existingTs / 1000) > Math.floor(clientTs / 1000);
-}
 
 function syncCipherComputedAliases(cipher: Cipher): Cipher {
   cipher.archivedDate = cipher.archivedAt ?? null;
@@ -1658,7 +1638,6 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   const incomingDriversLicense = readCipherProp<CipherDriversLicense | null>(cipherData, ['driversLicense', 'DriversLicense']);
   const incomingPassport = readCipherProp<CipherPassport | null>(cipherData, ['passport', 'Passport']);
   const incomingPasswordHistory = readCipherProp<PasswordHistory[] | null>(cipherData, ['passwordHistory', 'PasswordHistory']);
-  const incomingRevisionDate = readCipherProp(cipherData, ['lastKnownRevisionDate', 'LastKnownRevisionDate']).value;
   const preserveRevisionDate =
     shouldPreserveRepairableCipherUris(request)
     && (body.preserveRevisionDate === true || cipherData.preserveRevisionDate === true);
@@ -1667,9 +1646,13 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
     return errorResponse('Cipher key encryption is not supported by this server. Resync the client and try again.', 400);
   }
 
-  if (isStaleCipherUpdate(existingCipher.updatedAt, incomingRevisionDate)) {
-    return errorResponse('The client copy of this cipher is out of date. Resync the client and try again.', 400);
-  }
+  // editfix2: no lastKnownRevisionDate optimistic-concurrency guard.
+  // It kept misreading legitimate single-user edits as stale
+  // (snapshot/repair/re-wrap bumps move updated_at past the copy the
+  // editor opened), so Web Vault showed the conflict toast and
+  // official clients got "out of date" right after sync. Like the
+  // official server, accept the edit; the exact-match CAS on the
+  // server-read row at write time still prevents lost updates.
 
   const rawNextType = cipherData.type ?? cipherData.Type;
   if (rawNextType != null && (!Number.isInteger(Number(rawNextType)) || Number(rawNextType) < 1 || Number(rawNextType) > 8)) {

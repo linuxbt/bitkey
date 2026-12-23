@@ -118,12 +118,11 @@ test('sync-then-edit with sub-second-truncated revision lands', async (ctx) => {
   assert.equal(zeroed.status, 200, await zeroed.text());
 });
 
-test('genuinely stale copy from an earlier second is still refused', async (ctx) => {
+test('stale copy from an earlier second lands (editfix2: no stale guard)', async (ctx) => {
   const f = await fixture(ctx);
   f.seedCipher('a', '2026-01-01T00:00:05.123Z');
   const stale = await f.put('a', '2026-01-01T00:00:00.123Z');
-  assert.equal(stale.status, 400);
-  assert.match(await stale.text(), /out of date/);
+  assert.equal(stale.status, 200, await stale.text());
 });
 
 test('update reads anchor to the D1 primary when sessions exist', async (ctx) => {
