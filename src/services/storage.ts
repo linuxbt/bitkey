@@ -215,6 +215,23 @@ const REQUIRED_WEBAUTHN_CREDENTIAL_COLUMNS = [
 // - Uses SQL constraints (PK/unique/FK) to avoid KV-style index race conditions.
 // - Revision date is maintained per user for Bitwarden sync.
 
+// stalefix: with D1 read replication enabled, an unanchored read may
+// be served by a lagging replica. For sync and cipher update that
+// manufactures "client copy out of date" right after a resync (the
+// sync body, or the update handler's cipher read, trails the row the
+// client just synced). Anchor those paths to the primary; without
+// replication (or in local/test runtimes without sessions) this is
+// the same database as before.
+export function primaryConsistentDb(db: D1Database): D1Database {
+  const withSession = (db as { withSession?: unknown }).withSession;
+  if (typeof withSession !== 'function') return db;
+  try {
+    return (db as D1Database).withSession('first-primary') as unknown as D1Database;
+  } catch {
+    return db;
+  }
+}
+
 export class StorageService {
   private static attachmentTokenTableReady = false;
   private static schemaVerified = false;

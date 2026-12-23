@@ -13,7 +13,7 @@ import {
   Attachment,
   PasswordHistory,
 } from '../types';
-import { StorageService } from '../services/storage';
+import { StorageService, primaryConsistentDb } from '../services/storage';
 import {
   notifyUserCipherCreate,
   notifyUserCipherDelete,
@@ -215,11 +215,15 @@ function isStaleCipherUpdate(existingUpdatedAt: string, clientRevisionDate: unkn
   const clientTs = Date.parse(String(clientRevisionDate));
   if (Number.isNaN(clientTs)) return false;
   const existingTs = Date.parse(existingUpdatedAt);
-  // The Bitwarden SDK sends whole seconds. An explicit fractional part, including .000, keeps its precision.
-  const wholeSeconds = typeof clientRevisionDate === 'string'
-    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$/i.test(clientRevisionDate);
-  if (wholeSeconds) return Math.floor(existingTs / 1000) * 1000 > clientTs;
-  return existingTs > clientTs;
+  // stalefix: compare at whole-second granularity on both sides.
+  // Native clients round-trip revisionDate through a binary Date
+  // (Swift/.NET), so the echoed value can lose sub-second precision
+  // (.123 -> .122/.000) even for the exact copy sync just returned;
+  // millisecond comparison misread that as out of date immediately
+  // after a resync. A copy from an earlier second is still stale,
+  // and the exact-match CAS on the server-read row still guards
+  // the write itself.
+  return Math.floor(existingTs / 1000) > Math.floor(clientTs / 1000);
 }
 
 function syncCipherComputedAliases(cipher: Cipher): Cipher {
@@ -1598,7 +1602,10 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
 
 // PUT /api/ciphers/:id
 export async function handleUpdateCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // stalefix: read the row from the primary so a lagging replica
+  // cannot make a just-synced client copy look out of date (or fail
+  // the CAS against a version the client already has).
+  const storage = new StorageService(primaryConsistentDb(env.DB), env.ACCOUNT_ENCRYPTION_KEY);
   const existingCipher = await storage.getCipherForUser(id, userId);
 
   if (!existingCipher || existingCipher.userId !== userId) {
@@ -1781,21 +1788,41 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
 
   // Embedded attachment fileName/key rewrites take the same proof as
   // the dedicated metadata endpoint; removing reprompt (stored 1 ->
-  // anything else, either alias) and rewriting the per-item key
-  // (including first setting one where none was stored) take it too.
-  // Without proof the whole update is refused before anything is
-  // written. Every other validation above runs first so an invalid
-  // update never burns a one-time code. Proof may ride the flat body
-  // or beside a nested Cipher object.
+  // anything else, either alias) takes it too. Without proof the
+  // whole update is refused before anything is written. Every other
+  // validation above runs first so an invalid update never burns a
+  // one-time code. Proof may ride the flat body or beside a nested
+  // Cipher object.
   const repromptRemoved = Number(existingCipher.reprompt) === 1
     && incomingReprompt.present
     && incomingReprompt.value !== null
     && incomingReprompt.value !== undefined
     && Number(incomingReprompt.value) !== 1;
-  const keyRewritten = incomingKey.present
-    && normalizeCipherKeyForStorage(incomingKey.value)
-      !== normalizeCipherKeyForStorage(existingCipher.key);
   const attachmentMetadataChanged = await attachmentMetadataChangePending(storage, cipher.id, cipherData);
+  // keyfix: official clients re-wrap the per-item key with a fresh IV
+  // on every save, so its ciphertext differs on every ordinary edit
+  // even though the plaintext item key is unchanged; the server
+  // cannot tell a re-wrap from a genuine re-key. Without proof the
+  // stored key is retained — it is not rewritten — and the edit
+  // lands (fields stay decryptable under the recorded key). A genuine
+  // re-key still requires proof: presenting proof fields opts into
+  // verification, and a key change riding a reprompt removal or
+  // attachment metadata rewrite takes that proof too. First-setting
+  // a key on a keyless item destroys no recorded key and is how
+  // clients upgrade legacy items, so it stays session-only.
+  const storedKey = normalizeCipherKeyForStorage(existingCipher.key);
+  const incomingKeyNormalized = incomingKey.present
+    ? normalizeCipherKeyForStorage(incomingKey.value)
+    : storedKey;
+  const proofPresented = [body.masterPasswordHash, body.MasterPasswordHash,
+    cipherData.masterPasswordHash, cipherData.MasterPasswordHash]
+    .some((value) => typeof value === 'string' && value.trim() !== '');
+  let keyRewritten = incomingKey.present && incomingKeyNormalized !== storedKey
+    && storedKey !== null;
+  if (keyRewritten && !proofPresented && !repromptRemoved && !attachmentMetadataChanged) {
+    cipher.key = storedKey;
+    keyRewritten = false;
+  }
   // deep1440: a full update that changes nothing writes nothing: no
   // updated_at churn, no revision bump, no overwrite-budget burn.
   if (!attachmentMetadataChanged && !repromptRemoved && !keyRewritten

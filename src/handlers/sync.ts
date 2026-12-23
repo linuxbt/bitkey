@@ -1,6 +1,6 @@
 import { Env, SyncResponse, CipherResponse, FolderResponse, ProfileResponse, User } from '../types';
 import { isSendEnabled } from '../../shared/features';
-import { StorageService } from '../services/storage';
+import { StorageService, primaryConsistentDb } from '../services/storage';
 import { errorResponse } from '../utils/response';
 import { cipherToResponse, isCipherResponseSyncCompatible, shouldPreserveRepairableCipherUris } from './ciphers';
 import { isSendDeletionDue, sendToResponse } from './sends';
@@ -31,7 +31,9 @@ function buildSyncCacheRequest(
 ): Request {
   const url = new URL(request.url);
   const cacheUrl = new URL(
-    `/__nodewarden/cache/sync/v2/${encodeURIComponent(userId)}/${encodeURIComponent(revisionDate)}/${encodeURIComponent(securityStampHash)}/${encodeURIComponent(accountPasskeyCacheTag)}/${hasTwoFactorPasskey ? '1' : '0'}/${excludeDomains ? '1' : '0'}/${excludeSends ? '1' : '0'}/${preserveRepairableUris ? '1' : '0'}`,
+    // stalefix: v3 abandons any v2 entry cached from a lagging
+    // replica read under the then-current revision key.
+    `/__nodewarden/cache/sync/v3/${encodeURIComponent(userId)}/${encodeURIComponent(revisionDate)}/${encodeURIComponent(securityStampHash)}/${encodeURIComponent(accountPasskeyCacheTag)}/${hasTwoFactorPasskey ? '1' : '0'}/${excludeDomains ? '1' : '0'}/${excludeSends ? '1' : '0'}/${preserveRepairableUris ? '1' : '0'}`,
     url.origin
   );
   return new Request(cacheUrl.toString(), { method: 'GET' });
@@ -68,7 +70,11 @@ async function writeSyncCache(cacheRequest: Request, body: string, headers: Head
 
 // GET /api/sync
 export async function handleSync(request: Request, env: Env, userId: string, currentUser?: User): Promise<Response> {
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // stalefix: bootstrap revision and vault payload must come from
+  // the primary; a lagging replica body cached under the current
+  // revision key would keep handing clients stale revisionDates
+  // (edit -> "out of date" -> resync -> same body) for the TTL.
+  const storage = new StorageService(primaryConsistentDb(env.DB), env.ACCOUNT_ENCRYPTION_KEY);
   const url = new URL(request.url);
   const excludeDomainsParam = url.searchParams.get('excludeDomains');
   const excludeDomains = excludeDomainsParam !== null && /^(1|true|yes)$/i.test(excludeDomainsParam);
