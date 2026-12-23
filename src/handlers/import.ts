@@ -2,7 +2,7 @@ import { Env, Cipher, Folder, CipherType } from '../types';
 import { notifyUserVaultSync } from '../durable/notifications-hub';
 import { StorageService } from '../services/storage';
 import { enforceInstanceDailyLimit, refundInstanceDailyLimit } from '../services/ratelimit';
-import { exceedsVaultDataQuota, getUserVaultDataBytes, VAULT_DATA_QUOTA_ERROR, vaultDataRowBytes } from '../services/storage-quota';
+import { exceedsVaultDataQuota, exceedsVaultRowQuota, getUserVaultDataBytes, VAULT_DATA_QUOTA_ERROR, vaultDataRowBytes } from '../services/storage-quota';
 import { errorResponse, jsonResponse } from '../utils/response';
 import { readActingDeviceIdentifier } from '../utils/device';
 import { LIMITS } from '../config/limits';
@@ -625,6 +625,19 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       ...missingCiphers.map((cipher) => vaultDataRowBytes([JSON.stringify(cipher), cipher.name, cipher.notes, cipher.key])),
     ];
     if (exceedsVaultDataQuota(await getUserVaultDataBytes(env.DB, userId), newRowBytes)) {
+      return errorResponse(VAULT_DATA_QUOTA_ERROR, 413);
+    }
+    // deep1680: row-count caps get the same whole-batch precheck as
+    // bytes — without it the row-quota trigger aborted a later chunk
+    // after earlier chunks (and the daily budget) already committed.
+    const rowCounts = await env.DB.prepare(
+      'SELECT (SELECT COUNT(*) FROM ciphers WHERE user_id = ?) AS ciphers, ' +
+      '(SELECT COUNT(*) FROM folders WHERE user_id = ?) AS folders'
+    ).bind(userId, userId).first<{ ciphers: number; folders: number }>();
+    if (exceedsVaultRowQuota(
+      { ciphers: Number(rowCounts?.ciphers ?? 0), folders: Number(rowCounts?.folders ?? 0) },
+      { ciphers: missingCiphers.length, folders: missingFolders.length }
+    )) {
       return errorResponse(VAULT_DATA_QUOTA_ERROR, 413);
     }
     // Reserve the whole request before any folder or cipher batch can commit.

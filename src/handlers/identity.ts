@@ -88,9 +88,12 @@ async function persistAndResolveDeviceSession(
   storage: StorageService,
   userId: string,
   deviceInfo: ReturnType<typeof readAuthRequestDeviceInfo>
-): Promise<{ identifier: string; sessionStamp: string } | null> {
+): Promise<{ identifier: string; sessionStamp: string } | null | 'banned'> {
   if (!deviceInfo.deviceIdentifier) return null;
   const existing = await storage.getDevice(userId, deviceInfo.deviceIdentifier);
+  // deep1680: banned devices are refused at login issuance too
+  // (access/refresh refusal lives in AuthService).
+  if (existing?.banned) return 'banned';
   const sessionStamp = String(existing?.sessionStamp || '').trim() || generateUUID();
   const saved = await storage.upsertDevice(
     userId,
@@ -580,7 +583,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     } else {
       const passwordValid =
         await auth.verifyPassword(passwordHash, user?.masterPasswordHash ?? null, user?.email ?? email);
-      valid = !!user && user.status === 'active' && passwordValid;
+      valid = !!user && user.status === 'active' && passwordValid && !lookup.device?.banned;
     }
     if (!valid || !user || validateKdfConfig(user)) {
       if (accountDelay) await accountDelay;
@@ -980,6 +983,10 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
 
     const deviceInfo = readAuthRequestDeviceInfo(body, request);
     const deviceSession = await persistAndResolveDeviceSession(storage, user.id, deviceInfo);
+    if (deviceSession === 'banned') {
+      await rateLimit.recordFailedLogin(loginIdentifier);
+      return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
+    }
     if (deviceSession) {
       await persistIdentityDevicePushToken(env, storage, user.id, deviceSession, deviceInfo.deviceType, body);
     }
@@ -988,7 +995,12 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
 
     const accessToken = await auth.generateAccessToken(user, deviceSession);
     const refreshToken = await auth.generateRefreshToken(user, deviceSession, resolveRefreshClientType(request, body));
-    const userVerificationToken = await createPasskeyUserVerificationToken(env, user.id, 'backup.settings.repair');
+    // deep1680: the passkey UVT is a Web Vault step-up shortcut
+    // (backup.settings.repair); only mint it for web sessions, never
+    // hand it to official-client logins that have no use for it.
+    const userVerificationToken = shouldUseWebSession(request)
+      ? await createPasskeyUserVerificationToken(env, user.id, 'backup.settings.repair')
+      : null;
     const accountKeys = buildAccountKeys(user);
     const webAuthnPrfOption = buildAccountPasskeyTokenUserDecryptionOption(credential, shouldUseWebSession(request));
     const userDecryptionOptions = buildUserDecryptionOptions(user, webAuthnPrfOption);
@@ -1027,8 +1039,9 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       ApiUseKeyConnector: false,
       scope: 'api offline_access',
       unofficialServer: true,
-      UserVerificationToken: userVerificationToken,
-      userVerificationToken,
+      ...(userVerificationToken
+        ? { UserVerificationToken: userVerificationToken, userVerificationToken }
+        : {}),
       UserDecryptionOptions: userDecryptionOptions,
       userDecryptionOptions: userDecryptionOptions,
     };
@@ -1131,6 +1144,11 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
 
     // Persist device only after successful client credential verification.
     const deviceSession = await persistAndResolveDeviceSession(storage, user.id, deviceInfo);
+    if (deviceSession === 'banned') {
+      await rateLimit.recordFailedLogin(loginIdentifier);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
+    }
     if (deviceSession) {
       await persistIdentityDevicePushToken(env, storage, user.id, deviceSession, deviceInfo.deviceType, body);
     }

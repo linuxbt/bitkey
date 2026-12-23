@@ -42,7 +42,9 @@ async function fetchPushEndpoint(url: string, init: RequestInit, errorMessage: s
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), PUSH_REQUEST_TIMEOUT_MS);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    // deep1680: never follow redirects — installation credentials in
+    // the request must not be re-sent to a redirect target.
+    return await fetch(url, { ...init, redirect: 'manual', signal: controller.signal });
   } catch (error) {
     console.error(errorMessage, error);
     return null;

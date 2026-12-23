@@ -74,6 +74,11 @@ interface WebsiteRowProps {
 }
 
 const TOTP_QR_IMAGE_MAX_BYTES = 8 * 1024 * 1024;
+// deep1680: byte cap alone lets a tiny compressed file expand to a
+// huge bitmap (decompression bomb) and a synchronous full-frame
+// jsQR decode over hundreds of megapixels. Cap decoded pixels too;
+// real QR screenshots/photos are far below this.
+const TOTP_QR_IMAGE_MAX_PIXELS = 16 * 1024 * 1024;
 
 function WebsiteRow(props: WebsiteRowProps) {
   const websiteMatchOptions = getWebsiteMatchOptions();
@@ -191,7 +196,7 @@ export default function VaultEditor(props: VaultEditorProps) {
   const decodeTotpQrCanvas = (source: ImageBitmap | HTMLVideoElement): string => {
     const width = 'videoWidth' in source ? source.videoWidth : source.width;
     const height = 'videoHeight' in source ? source.videoHeight : source.height;
-    if (!width || !height) return '';
+    if (!width || !height || width * height > TOTP_QR_IMAGE_MAX_PIXELS) return '';
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
@@ -237,6 +242,10 @@ export default function VaultEditor(props: VaultEditorProps) {
     let bitmap: ImageBitmap | null = null;
     try {
       bitmap = await createImageBitmap(file);
+      if (bitmap.width * bitmap.height > TOTP_QR_IMAGE_MAX_PIXELS) {
+        setTotpQrStatus(t('txt_totp_qr_image_too_large'));
+        return;
+      }
       const found = await decodeTotpQrImage(bitmap);
       if (!found) setTotpQrStatus(t('txt_totp_qr_not_found'));
     } catch {

@@ -338,23 +338,26 @@ async function trimRuntimeCache(cache, maxEntries) {
 
 async function cacheFirst(request) {
   const pathname = new URL(request.url).pathname;
+  // deep1680: key by pathname only (like connectorNavigation) — a
+  // query string on a static asset must not persist in Cache Storage
+  // keys, and query variants of one asset share one entry.
   const shellCache = await caches.open(APP_SHELL_CACHE);
-  const cachedShell = await shellCache.match(request);
+  const cachedShell = await shellCache.match(pathname);
   if (cachedShell) {
     if (isExpectedStaticResponse(pathname, cachedShell)) return cachedShell;
-    try { await shellCache.delete(request); } catch { /* refetch below */ }
+    try { await shellCache.delete(pathname); } catch { /* refetch below */ }
   }
 
   const runtimeCache = await caches.open(RUNTIME_CACHE);
-  const cachedRuntime = await runtimeCache.match(request);
+  const cachedRuntime = await runtimeCache.match(pathname);
   if (cachedRuntime) {
     if (isExpectedStaticResponse(pathname, cachedRuntime)) return cachedRuntime;
-    try { await runtimeCache.delete(request); } catch { /* refetch below */ }
+    try { await runtimeCache.delete(pathname); } catch { /* refetch below */ }
   }
 
   const response = await fetch(request);
   if (isExpectedStaticResponse(pathname, response)) {
-    void runtimeCache.put(request, response.clone()).then(() => trimRuntimeCache(runtimeCache, 120));
+    void runtimeCache.put(pathname, response.clone()).then(() => trimRuntimeCache(runtimeCache, 120));
   }
   return response;
 }

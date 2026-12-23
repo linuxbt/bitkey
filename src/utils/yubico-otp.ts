@@ -1,4 +1,5 @@
 import type { Env, User } from '../types';
+import { isBlockedIpLiteral } from './ip-address';
 
 const YUBIKEY_PUBLIC_ID_LENGTH = 12;
 const YUBIKEY_MIN_OTP_LENGTH = 32;
@@ -125,25 +126,14 @@ function canonicalQuery(params: URLSearchParams): string {
 export function isNonPublicHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return true;
-  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (v4) {
-    const [a, b] = [Number(v4[1]), Number(v4[2])];
-    if ([a, b, Number(v4[3]), Number(v4[4])].some((n) => n > 255)) return true;
-    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254)
-      || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
-      || (a === 100 && b >= 64 && b <= 127) || (a === 192 && b === 0)
-      || (a === 198 && (b === 18 || b === 19)) || a >= 224;
-  }
-  if (host.includes(':')) {
-    if (host === '::' || host === '::1') return true;
-    if (/^fe[89ab]/.test(host) || /^f[cd]/.test(host) || host.startsWith('ff')) return true;
-    const mapped = host.match(/::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-    if (mapped) return isNonPublicHost(mapped[1]);
-    return false;
-  }
-  return false;
+  // deep1680: IP literals go through the shared classifier (same one
+  // backup destinations / icon proxy use) instead of a local copy that
+  // drifted (it missed e.g. documentation/benchmark/6to4 ranges and
+  // accepted malformed dotted quads the shared parser rejects).
+  // null = hostname, not an IP literal: allowed here, DNS rebinding
+  // remains a known limitation (see audit notes).
+  return isBlockedIpLiteral(host) === true;
 }
-
 export function parseYubicoValidationUrl(value: string): URL | null {
   let url: URL;
   try {

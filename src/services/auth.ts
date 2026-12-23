@@ -24,7 +24,8 @@ export type RefreshAccessTokenFailureReason =
   | 'user_inactive'
   | 'security_stamp_mismatch'
   | 'device_missing'
-  | 'device_session_mismatch';
+  | 'device_session_mismatch'
+  | 'device_banned';
 
 export type RefreshAccessTokenResult =
   | { ok: true; accessToken: string; refreshToken: string; user: User; device: { identifier: string; sessionStamp: string } | null; expiresAt: number }
@@ -183,6 +184,9 @@ export class AuthService {
 
     if (payload.did) {
       if (!device) return null;
+      // deep1680: a banned device loses access immediately, not only
+      // at next login.
+      if (device.banned) return null;
       if (!payload.dstamp || payload.dstamp !== device.sessionStamp) return null;
     }
 
@@ -229,6 +233,10 @@ export class AuthService {
       if (!boundDevice) {
         await this.storage.deleteRefreshToken(refreshToken);
         return { ok: false, reason: 'device_missing', userId: user.id, deviceIdentifier: record.deviceIdentifier };
+      }
+      if (boundDevice.banned) {
+        await this.storage.deleteRefreshToken(refreshToken);
+        return { ok: false, reason: 'device_banned', userId: user.id, deviceIdentifier: record.deviceIdentifier };
       }
       if (record.deviceSessionStamp && boundDevice.sessionStamp !== record.deviceSessionStamp) {
         await this.storage.deleteRefreshToken(refreshToken);

@@ -101,7 +101,9 @@ export async function createAttachmentForUpload(db: D1Database, attachment: Atta
   // concurrent creates cannot race past the quota.
   const result = await db.prepare(
     'INSERT INTO attachments(id, cipher_id, file_name, size, size_name, key, upload_pending, upload_pending_since) ' +
-    'SELECT ?, c.id, ?, ?, ?, ?, 1, ? FROM ciphers c WHERE c.id = ? AND c.user_id = ? ' +
+    // deep1680: a trashed cipher takes no new attachments (the
+    // handler read may race a soft-delete landing first).
+    'SELECT ?, c.id, ?, ?, ?, ?, 1, ? FROM ciphers c WHERE c.id = ? AND c.user_id = ? AND c.deleted_at IS NULL ' +
     'AND (SELECT COUNT(*) FROM attachments a WHERE a.cipher_id = c.id) < ? RETURNING id'
   ).bind(attachment.id, attachment.fileName, attachment.size, attachment.sizeName, attachment.key, Date.now(), attachment.cipherId, userId, maxPerCipher).first<{ id: string }>();
   return result?.id === attachment.id;
@@ -189,7 +191,9 @@ export async function saveAttachment(
     'ON CONFLICT(id) DO UPDATE SET cipher_id=excluded.cipher_id, file_name=excluded.file_name, size=excluded.size, size_name=excluded.size_name, key=excluded.key ' +
     'WHERE EXISTS (' +
     'SELECT 1 FROM ciphers current_cipher INNER JOIN ciphers next_cipher ON next_cipher.id = excluded.cipher_id ' +
-    'WHERE current_cipher.id = attachments.cipher_id AND current_cipher.user_id = next_cipher.user_id' +
+    'WHERE current_cipher.id = attachments.cipher_id AND current_cipher.user_id = next_cipher.user_id ' +
+    // deep1680: never (re)attach onto a trashed cipher.
+    'AND current_cipher.deleted_at IS NULL AND next_cipher.deleted_at IS NULL' +
     ')'
   );
   const result = await safeBind(stmt, attachment.id, attachment.cipherId, attachment.fileName, attachment.size, attachment.sizeName, attachment.key).run();

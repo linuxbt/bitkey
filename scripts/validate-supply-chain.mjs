@@ -1077,6 +1077,17 @@ const MUST_IGNORE = [
   'client.ovpn',
   'src/secrets.json',
   'webapp/src/api-token.txt',
+  // deep1680: remaining credential/export shapes.
+  'prod.env',
+  'nested/prod.env',
+  'src/prod.env',
+  'putty.ppk',
+  'cert.pkcs12',
+  'wrangler.my.toml.bak',
+  'vault-backup.zip',
+  'nested/vault-backup-20261223.zip',
+  'export.json',
+  'nested/vault-export.json',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.
@@ -1102,6 +1113,11 @@ const MUST_NOT_IGNORE = [
   'scripts/secret-storage-audit.test.ts',
   'webapp/src/styles/tokens.css',
   'migrations/0001_init.sql',
+  // deep1680: the new shapes must not swallow source/templates.
+  '.env.example',
+  'src/services/export.ts',
+  'webapp/src/lib/vault-backup.ts',
+  'scripts/deep1680.test.ts',
 ];
 
 function isIgnored(relPath) {

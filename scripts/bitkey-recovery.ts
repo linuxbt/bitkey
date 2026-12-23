@@ -432,6 +432,35 @@ function verifyArchiveSignatureWithCandidates(
     { ...baseFields, attachmentsHash }, resolveSignatureDsa(signature.alg)));
 }
 
+// deep1680: the pinned signer file must carry its keyId, and that
+// keyId must recompute from the pinned public key itself
+// (sha256 of the raw ML-DSA public key, same derivation the server
+// uses). Previously keyId was optional and never bound to the key,
+// so a swapped publicKey with a stale/absent keyId verified against
+// whatever key was in the file.
+function assertPinnedSigner(pinned: PinnedSignerKey, signatureKeyId: string): string {
+  if (!pinned.publicKey) {
+    throw new Error('Signer key file is missing its public key');
+  }
+  const pinnedKeyId = String(pinned.keyId ?? '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(pinnedKeyId)) {
+    throw new Error('Signer key file is missing its keyId; re-export the signer public key');
+  }
+  let fingerprint: string;
+  try {
+    fingerprint = sha256Hex(base64UrlToBytes(pinned.publicKey));
+  } catch {
+    throw new Error('Signer key file public key is not valid base64url');
+  }
+  if (fingerprint !== pinnedKeyId) {
+    throw new Error('Signer key file keyId does not match its public key fingerprint');
+  }
+  if (pinnedKeyId !== signatureKeyId.toLowerCase()) {
+    throw new Error('Backup signature does not match the pinned signer key');
+  }
+  return pinned.publicKey;
+}
+
 async function assertBackupArchiveSignature(
   files: Record<string, Uint8Array>,
   dbBytes: Uint8Array,
@@ -450,9 +479,6 @@ async function assertBackupArchiveSignature(
     throw new Error('Unsupported backup signature scheme');
   }
   const pinned = JSON.parse(options.signerKeyJson) as PinnedSignerKey;
-  if (!pinned.publicKey) {
-    throw new Error('Signer key file is missing its public key');
-  }
   const signatureKeyId = String(signature.signerKeyId ?? '').trim();
   if (!/^[0-9a-f]{64}$/i.test(signatureKeyId)) {
     throw new Error('Backup signature has an invalid signer key id');
@@ -460,11 +486,9 @@ async function assertBackupArchiveSignature(
   if (String(signature.signedFields?.signerKeyId ?? '') !== signatureKeyId) {
     throw new Error('Backup signature signer key id does not match the signed fields');
   }
-  if (pinned.keyId && pinned.keyId !== signatureKeyId) {
-    throw new Error('Backup signature does not match the pinned signer key');
-  }
+  const pinnedPublicKey = assertPinnedSigner(pinned, signatureKeyId);
   const verified = verifyArchiveSignatureWithCandidates(
-    pinned.publicKey, signature,
+    pinnedPublicKey, signature,
     {
       keyId: signature.signedFields.keyId,
       signerKeyId: signature.signedFields.signerKeyId,
@@ -498,9 +522,6 @@ export async function assertPlaintextRestoreSignature(
     throw new Error('Unsupported backup signature scheme');
   }
   const pinned = JSON.parse(signerKeyJson) as PinnedSignerKey;
-  if (!pinned.publicKey) {
-    throw new Error('Signer key file is missing its public key');
-  }
   const signatureKeyId = String(signature.signerKeyId ?? '').trim();
   if (!/^[0-9a-f]{64}$/i.test(signatureKeyId)) {
     throw new Error('Backup signature has an invalid signer key id');
@@ -508,11 +529,9 @@ export async function assertPlaintextRestoreSignature(
   if (String(signature.signedFields?.signerKeyId ?? '') !== signatureKeyId) {
     throw new Error('Backup signature signer key id does not match the signed fields');
   }
-  if (pinned.keyId && pinned.keyId !== signatureKeyId) {
-    throw new Error('Backup signature does not match the pinned signer key');
-  }
+  const pinnedPublicKey = assertPinnedSigner(pinned, signatureKeyId);
   const verified = verifyArchiveSignatureWithCandidates(
-    pinned.publicKey, signature,
+    pinnedPublicKey, signature,
     {
       keyId: signature.signedFields.keyId,
       signerKeyId: signature.signedFields.signerKeyId,

@@ -309,6 +309,9 @@ export interface Device {
   encryptedPrivateKey: string | null;
   pushUuid: string | null;
   pushToken: string | null;
+  // deep1680: surfaced so auth paths can refuse banned devices
+  // (the column existed but mapDeviceRow dropped it).
+  banned?: boolean;
   devicePendingAuthRequest?: DevicePendingAuthRequest | null;
   lastSeenAt: string | null;
   createdAt: string;

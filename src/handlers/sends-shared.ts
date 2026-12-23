@@ -196,10 +196,36 @@ export function parseInteger(raw: unknown): number | null {
   return value;
 }
 
-export function sanitizeSendData(raw: unknown): Record<string, unknown> | null {
+// deep1680: whitelist, not passthrough. Text Sends carry {text, hidden};
+// file Sends carry {fileName} plus the server-written {id, size,
+// sizeName}. Arbitrary client fields used to land in storage/sync/
+// backups verbatim. On update, a field that echoes the stored value
+// byte-for-byte is kept (legacy rows stay editable); anything new
+// outside the whitelist is dropped.
+const SEND_DATA_FIELDS: Record<'text' | 'file', readonly string[]> = {
+  text: ['text', 'hidden'],
+  file: ['fileName', 'id', 'size', 'sizeName'],
+};
+
+export function sanitizeSendData(
+  raw: unknown,
+  kind: 'text' | 'file' = 'text',
+  stored?: Record<string, unknown> | null
+): Record<string, unknown> | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const data = { ...(raw as Record<string, unknown>) };
-  delete data.response;
+  const source = raw as Record<string, unknown>;
+  const data: Record<string, unknown> = {};
+  for (const key of SEND_DATA_FIELDS[kind]) {
+    if (Object.prototype.hasOwnProperty.call(source, key)) data[key] = source[key];
+  }
+  if (stored) {
+    for (const [key, value] of Object.entries(source)) {
+      if (!(key in data) && key !== 'response'
+        && JSON.stringify(value) === JSON.stringify(stored[key])) {
+        data[key] = value;
+      }
+    }
+  }
   return data;
 }
 

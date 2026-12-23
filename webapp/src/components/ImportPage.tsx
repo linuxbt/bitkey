@@ -1221,7 +1221,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
               <input
                 className="input"
                 type="password"
-                autoComplete="new-password"
+                autoComplete="off"
                 value={exportPassword}
                 onInput={(e) => setExportPassword((e.currentTarget as HTMLInputElement).value)}
               />
@@ -1234,7 +1234,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
               <input
                 className="input"
                 type="password"
-                autoComplete="new-password"
+                autoComplete="off"
                 value={exportPasswordConfirm}
                 onInput={(e) => setExportPasswordConfirm((e.currentTarget as HTMLInputElement).value)}
               />
@@ -1247,7 +1247,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
               <input
                 className="input"
                 type="password"
-                autoComplete="new-password"
+                autoComplete="off"
                 value={zipPassword}
                 onInput={(e) => setZipPassword((e.currentTarget as HTMLInputElement).value)}
               />
@@ -1268,7 +1268,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
               <input
                 className="input"
                 type="password"
-                autoComplete="new-password"
+                autoComplete="off"
                 value={zipPasswordConfirm}
                 onInput={(e) => setZipPasswordConfirm((e.currentTarget as HTMLInputElement).value)}
               />

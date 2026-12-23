@@ -580,6 +580,28 @@ export async function issueSendAccessToken(
     };
   }
   if (send.passwordHash) {
+    // deep1680: same candidate length caps as the public access path
+    // (validatePublicSendAccess) — overlong candidates are refused
+    // before any budget reserve or PBKDF2 work, not hashed at
+    // attacker-chosen length.
+    const candidate = passwordHashB64 || password || '';
+    const candidateCap = send.passwordSalt && send.passwordIterations ? 1024 : 256;
+    if (candidate.length > candidateCap) {
+      return {
+        error: jsonResponse(
+          {
+            error: 'invalid_grant',
+            error_description: 'Invalid password.',
+            send_access_error_type: 'invalid_password',
+            ErrorModel: {
+              Message: 'Invalid password.',
+              Object: 'error',
+            },
+          },
+          400
+        ),
+      };
+    }
     // The cross-IP per-Send budget applies even when no client identifier
     // is available for the IP+Send lockout.
     const reserved = await reserveSendPasswordBudget(

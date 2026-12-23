@@ -241,3 +241,22 @@ wallet.dat
 .envrc
 credentials/
 *recovery-key*.txt
+
+# deep1680: remaining credential/export shapes (data extensions and
+# exact names only; source negations above keep .ts/.tsx committable,
+# and these patterns sit after them so data files under source trees
+# stay ignored). prod.env-style names, PuTTY/PKCS#12 keys, wrangler
+# config backups (pinned IDs), and plainly-named vault exports.
+*.env
+!*.env.example
+*.ppk
+*.pkcs12
+wrangler.my.toml.bak
+wrangler.my.toml.*
+!wrangler.toml
+!wrangler.kv.toml
+vault-backup.zip
+vault-backup*.zip
+export.json
+nested-export.json
+*-export.json

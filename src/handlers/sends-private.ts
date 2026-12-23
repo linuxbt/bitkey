@@ -39,6 +39,7 @@ import {
   validateDeletionDate,
 } from './sends-shared';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
+import { isValidEncString } from './ciphers';
 import { readOptionalJsonBody, verifySensitiveOperationProof } from '../services/sensitive-operation';
 import { attachRotatedRecoveryCode, type TwoFactorStepUpResult } from '../services/two-factor-step-up';
 
@@ -168,6 +169,25 @@ function invalidSendPasswordOrNotes(
   if (notesRaw.present && notesRaw.value !== null
     && typeof notesRaw.value !== 'string') {
     return errorResponse('Invalid notes', 400);
+  }
+  return null;
+}
+
+// deep1680: Send name/notes/key and the data payload (text/fileName)
+// are EncStrings, same rule as folder names — plaintext must not land
+// in storage/sync/backups. A value echoing the stored row verbatim is
+// exempt so legacy plaintext rows stay editable (and can be fixed by
+// writing a real EncString); any new plaintext is refused.
+function invalidSendEncStringFields(
+  fields: Array<[string, unknown, unknown]>
+): Response | null {
+  for (const [label, value, stored] of fields) {
+    if (value === undefined || value === null || value === '') continue;
+    if (typeof value !== 'string') return errorResponse(`Invalid ${label}`, 400);
+    if (value === stored) continue;
+    if (!isValidEncString(value.trim())) {
+      return errorResponse(`Send ${label} must be an encrypted string`, 400);
+    }
   }
   return null;
 }
@@ -420,10 +440,17 @@ export async function handleCreateSend(request: Request, env: Env, userId: strin
   const deletionValidation = validateDeletionDate(deletionDate);
   if (deletionValidation) return deletionValidation;
 
-  const sendData = sanitizeSendData(textRaw.value);
+  const sendData = sanitizeSendData(textRaw.value, 'text');
   if (!sendData) {
     return errorResponse('Send data not provided', 400);
   }
+  const createEncError = invalidSendEncStringFields([
+    ['name', nameRaw.value, undefined],
+    ['notes', getAliasedProp(body, ['notes', 'Notes']).value, undefined],
+    ['key', keyRaw.value, undefined],
+    ['text', sendData.text, undefined],
+  ]);
+  if (createEncError) return createEncError;
   const createLengthError = validateSendFieldLengths({
     name: nameRaw.value,
     notes: getAliasedProp(body, ['notes', 'Notes']).value,
@@ -569,10 +596,17 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
   const deletionValidation = validateDeletionDate(deletionDate);
   if (deletionValidation) return deletionValidation;
 
-  const fileData = sanitizeSendData(fileRaw.value);
+  const fileData = sanitizeSendData(fileRaw.value, 'file');
   if (!fileData) {
     return errorResponse('Send data not provided', 400);
   }
+  const fileEncError = invalidSendEncStringFields([
+    ['name', nameRaw.value, undefined],
+    ['notes', getAliasedProp(body, ['notes', 'Notes']).value, undefined],
+    ['key', keyRaw.value, undefined],
+    ['fileName', fileData.fileName, undefined],
+  ]);
+  if (fileEncError) return fileEncError;
   const fileLengthError = validateSendFieldLengths({
     name: nameRaw.value,
     notes: getAliasedProp(body, ['notes', 'Notes']).value,
@@ -828,6 +862,8 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   // stored values, hiding the email, or omitting the fields does not.
   const originalHideEmail = send.hideEmail;
   const originalKey = send.key;
+  const originalSendName = send.name;
+  const originalSendNotes = send.notes;
   // Stored text data, likewise: rewriting it (or extending the deletion
   // date) counts against the volume budget below.
   const originalData = send.data;
@@ -929,6 +965,17 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   if (notesRaw.present) {
     send.notes = typeof notesRaw.value === 'string' ? notesRaw.value : null;
   }
+  // deep1680: stored values captured pre-mutation are the echo
+  // exemption; original name/notes are read from the row as loaded
+  // (name/notes above only mutate the in-memory copy after capture
+  // of originalKey; name/notes originals are re-read here from the
+  // pre-edit snapshot fields below).
+  const updateEncError = invalidSendEncStringFields([
+    ['name', nameRaw.present ? nameRaw.value : undefined, originalSendName],
+    ['notes', notesRaw.present ? notesRaw.value : undefined, originalSendNotes],
+    ['key', keyRaw.present ? keyRaw.value : undefined, originalKey],
+  ]);
+  if (updateEncError) return updateEncError;
 
   const disabledRaw = getAliasedProp(body, ['disabled', 'Disabled']);
   if (disabledRaw.present) {
@@ -976,10 +1023,15 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   if (send.type === SendType.Text) {
     const textRaw = getAliasedProp(body, ['text', 'Text']);
     if (textRaw.present) {
-      const textData = sanitizeSendData(textRaw.value);
+      const storedTextData = parseStoredSendData({ ...send, data: originalData });
+      const textData = sanitizeSendData(textRaw.value, 'text', storedTextData);
       if (!textData) {
         return errorResponse('Send data not provided', 400);
       }
+      const textEncError = invalidSendEncStringFields([
+        ['text', textData.text, storedTextData.text],
+      ]);
+      if (textEncError) return textEncError;
       textOverwritten = stableSendDataStringify(textData)
         !== stableSendDataStringify(parseStoredSendData({ ...send, data: originalData }));
       send.data = JSON.stringify(textData);

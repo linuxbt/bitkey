@@ -370,6 +370,7 @@ const XML_KNOWN_TAG_LIST = [
   'size',
   'lastmodified',
   'nextcontinuationtoken',
+  'istruncated',
 ] as const;
 type XmlKnownTag = (typeof XML_KNOWN_TAG_LIST)[number];
 const XML_KNOWN_TAGS: ReadonlySet<string> = new Set(XML_KNOWN_TAG_LIST);
@@ -394,6 +395,9 @@ const XML_TAG_PATTERNS: Record<XmlKnownTag, { open: RegExp; close: RegExp }> = {
   size: { open: /<(?:[^:>\s]+:)?size(?=[\s>])/gi, close: /<\/(?:[^:>\s]+:)?size\s*>/gi },
   lastmodified: { open: /<(?:[^:>\s]+:)?lastmodified(?=[\s>])/gi, close: /<\/(?:[^:>\s]+:)?lastmodified\s*>/gi },
   nextcontinuationtoken: { open: /<(?:[^:>\s]+:)?nextcontinuationtoken(?=[\s>])/gi, close: /<\/(?:[^:>\s]+:)?nextcontinuationtoken\s*>/gi },
+  // deep1680: without this entry extractXmlFirst('IsTruncated') always
+  // returned null and the truncated-without-token check below was dead.
+  istruncated: { open: /<(?:[^:>\s]+:)?istruncated(?=[\s>])/gi, close: /<\/(?:[^:>\s]+:)?istruncated\s*>/gi },
 };
 
 // Linear scan: find each opening tag, then the next matching closing tag.

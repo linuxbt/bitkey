@@ -3,7 +3,7 @@ import { isSendEnabled } from '../../shared/features';
 import { StorageService } from '../services/storage';
 import { errorResponse } from '../utils/response';
 import { cipherToResponse, isCipherResponseSyncCompatible, shouldPreserveRepairableCipherUris } from './ciphers';
-import { sendToResponse } from './sends';
+import { isSendDeletionDue, sendToResponse } from './sends';
 import { LIMITS } from '../config/limits';
 import {
   buildUserDecryptionCompat,
@@ -139,7 +139,11 @@ export async function handleSync(request: Request, env: Env, userId: string, cur
     });
   }
 
-  const sendResponses = sends.map(sendToResponse);
+  // deep1680: deletion-due Sends are dead (purge-on-access elsewhere);
+  // do not keep shipping them in every sync until a purge path runs.
+  // Expiration-due but not deletion-due Sends stay: the owner may
+  // still edit them back. Response-layer only, no write here.
+  const sendResponses = sends.filter((send) => !isSendDeletionDue(send)).map(sendToResponse);
   const syncResponse: SyncResponse = {
     revisionStamp: new Date(revisionDate).getTime() || 0,
     profile,

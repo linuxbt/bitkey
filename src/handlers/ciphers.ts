@@ -283,6 +283,24 @@ export function isValidEncString(value: unknown): value is string {
   return parts.length >= 1;
 }
 
+// deep1680: the opaque `data` field is only ever a sealed blob (or
+// null). An arbitrary string/object used to land in storage/sync/
+// backups verbatim beside the validated EncString fields. Echoing
+// the stored value verbatim stays allowed so legacy rows remain
+// editable; unknown sibling fields keep their passthrough (compat).
+function invalidCipherDataField(cipher: Cipher, storedData: unknown): string | null {
+  const data = (cipher as any).data;
+  if (data == null || data === '') {
+    (cipher as any).data = null;
+    return null;
+  }
+  if (data === storedData) return null;
+  if (!parseSealedCipherBlob(data, cipher.key)) {
+    return 'Cipher data must be a sealed blob or null.';
+  }
+  return null;
+}
+
 function optionalEncString(value: unknown): string | null {
   if (value == null || value === '') return null;
   return isValidEncString(value) ? value.trim() : null;
@@ -1533,6 +1551,8 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
   cipher.fields = createFields.present ? (createFields.value ?? null) : (cipher.fields ?? null);
   stripSensitiveProofFields(cipher);
   normalizeCipherForStorage(cipher);
+  const createDataError = invalidCipherDataField(cipher, undefined);
+  if (createDataError) return errorResponse(createDataError, 400);
   // deep840 M1: a null name is only acceptable with a sealed data
   // blob (same rule as import); otherwise the item is unusable.
   if (cipher.name == null && !parseSealedCipherBlob(cipher.data, cipher.key)) {
@@ -1730,6 +1750,8 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   }
   stripSensitiveProofFields(cipher);
   normalizeCipherForStorage(cipher);
+  const updateDataError = invalidCipherDataField(cipher, existingCipher.data);
+  if (updateDataError) return errorResponse(updateDataError, 400);
   if (cipher.name == null && !parseSealedCipherBlob(cipher.data, cipher.key)) {
     return errorResponse('Cipher name is required', 400);
   }
@@ -2157,6 +2179,12 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
   if (body?.folderId !== undefined && cipher.deletedAt
     && originalFolderId !== normalizeOptionalId(body.folderId)) {
     return errorResponse('Trashed items cannot be moved', 400);
+  }
+  // deep1680: same for favorite — a trashed item is read-only until
+  // restored; echoing the stored flag stays a no-op.
+  if (body?.favorite !== undefined && cipher.deletedAt
+    && body.favorite !== originalFavorite) {
+    return errorResponse('Trashed items cannot be favorited', 400);
   }
   if (body?.folderId !== undefined) {
     const folderId = normalizeOptionalId(body.folderId);

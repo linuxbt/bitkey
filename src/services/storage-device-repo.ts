@@ -15,6 +15,7 @@ export function mapDeviceRow(row: any): Device {
     encryptedPrivateKey: row.encrypted_private_key ?? null,
     pushUuid: row.push_uuid ?? null,
     pushToken: row.push_token ?? null,
+    banned: !!row.banned,
     lastSeenAt: row.last_seen_at ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
