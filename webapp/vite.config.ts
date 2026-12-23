@@ -309,7 +309,10 @@ async function connectorNavigation(request) {
   try {
     const response = await fetch(request);
     if (isHtmlResponse(response) && finalUrlPathIs(response, pathname)) {
-      await runtimeCache.put(request, response.clone());
+      // Key by pathname only: connector URLs can carry sensitive query
+      // parameters that must not persist in Cache Storage. The offline
+      // fallback below already matches with ignoreSearch.
+      await runtimeCache.put(pathname, response.clone());
       await trimRuntimeCache(runtimeCache, 120);
     }
     return response;

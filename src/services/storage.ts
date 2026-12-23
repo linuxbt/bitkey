@@ -18,6 +18,8 @@ import {
   getUserCount as countStoredUsers,
   saveUser as saveStoredUser,
   setUserKeyId as setStoredUserKeyId,
+  replaceUserKeyId as replaceStoredUserKeyId,
+  clearUserKeyId as clearStoredUserKeyId,
   upgradePasswordVerifier as upgradeStoredPasswordVerifier,
   applyTwoFactorRecovery as applyStoredTwoFactorRecovery,
   USER_SELECT_COLUMNS,
@@ -45,6 +47,7 @@ import {
   bulkDeleteFolders as deleteStoredFolders,
   clearFolderFromCiphers as clearStoredFolderFromCiphers,
   deleteFolder as deleteStoredFolder,
+  deleteFolderAtomic as deleteStoredFolderAtomic,
   getAllFolders as listStoredFolders,
   getFolder as findStoredFolder,
   getFolderForUser as findStoredFolderForUser,
@@ -193,8 +196,13 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // Bump this whenever src/services/storage-schema.ts or migrations/0001_init.sql
 // changes. Existing D1 installs only rerun ensureStorageSchema() when this value
 // differs from config.schema.version.
-const STORAGE_SCHEMA_VERSION = '2026-12-22-login-perf3-ratelimit-schema';
-const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'used_refresh_tokens', 'instance_file_usage', 'user_vault_usage'] as const;
+const STORAGE_SCHEMA_VERSION = '2026-12-23-deep720';
+const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'used_refresh_tokens', 'instance_file_usage', 'user_vault_usage', 'login_attempts_ip', 'rate_limit_buckets', 'rate_limit_counters'] as const;
+const REQUIRED_WEBAUTHN_CREDENTIAL_COLUMNS = [
+  'purpose', 'credential_id', 'counter', 'encrypted_direct_user_key',
+  'mlkem_public_key', 'mlkem_encrypted_private_key', 'mlkem_encrypted_user_key',
+  'supports_prf',
+] as const;
 
 // D1-backed storage.
 // Contract:
@@ -241,19 +249,32 @@ export class StorageService {
     // 2FA challenge. Verify the columns the login path selects.
     // Version + tables + columns ride one batch: one round trip.
     try {
-      const [versionResult, tableResult, columnResult] = await this.batchStatements([
-        this.db.prepare('SELECT value FROM config WHERE key = ?').bind(STORAGE_SCHEMA_VERSION_KEY),
-        this.db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`)
-          .bind(...REQUIRED_SCHEMA_TABLES),
-        this.db.prepare('PRAGMA table_info(users)'),
-      ]);
+      // All shape probes ride the same batch (one round trip):
+      // version, required tables, and the columns the login /
+      // rate-limit paths select unconditionally.
+      const [versionResult, tableResult, columnResult, webauthnResult, loginAttemptsResult, bucketsResult] =
+        await this.batchStatements([
+          this.db.prepare('SELECT value FROM config WHERE key = ?').bind(STORAGE_SCHEMA_VERSION_KEY),
+          this.db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`)
+            .bind(...REQUIRED_SCHEMA_TABLES),
+          this.db.prepare('PRAGMA table_info(users)'),
+          this.db.prepare('PRAGMA table_info(webauthn_credentials)'),
+          this.db.prepare('PRAGMA table_info(login_attempts_ip)'),
+          this.db.prepare('PRAGMA table_info(rate_limit_buckets)'),
+        ]);
       const versionRow = versionResult.results?.[0] ?? null;
       const schemaVersion = typeof versionRow?.value === 'string' ? versionRow.value : null;
       const found = new Set((tableResult.results || []).map((row: any) => row.name));
       if (!REQUIRED_SCHEMA_TABLES.every((table) => found.has(table))) return [schemaVersion, false];
-      const present = new Set((columnResult.results || []).map((row: any) => row.name));
+      const columnNames = (result: any) =>
+        new Set((result?.results || []).map((row: any) => row.name));
+      const present = columnNames(columnResult);
+      const webauthnColumns = columnNames(webauthnResult);
       const hasRequiredTables = ['account_signatures', 'user_key_id', 'totp_secret', 'totp_recovery_code', 'verify_devices']
-        .every((column) => present.has(column));
+        .every((column) => present.has(column))
+        && REQUIRED_WEBAUTHN_CREDENTIAL_COLUMNS.every((column) => webauthnColumns.has(column))
+        && columnNames(loginAttemptsResult).has('version')
+        && columnNames(bucketsResult).has('version');
       return [schemaVersion, hasRequiredTables];
     } catch {
       return [null, false];
@@ -337,9 +358,21 @@ export class StorageService {
       ? !hasRequiredTables
       : true;
     const schemaReran = schemaVersion !== STORAGE_SCHEMA_VERSION || schemaMissingRequiredTables;
+    let criticalSchemaFailures: string[] = [];
     if (schemaReran) {
-      await ensureStorageSchema(this.db);
-      await saveConfigValue(this.db, STORAGE_SCHEMA_VERSION_KEY, STORAGE_SCHEMA_VERSION);
+      const ensured = await ensureStorageSchema(this.db);
+      criticalSchemaFailures = ensured.criticalFailures;
+      if (criticalSchemaFailures.length) {
+        // A unique index / trigger could not be built. Do not stamp
+        // schema.version: the next cold isolate must retry instead of
+        // running forever without the guarantee. This isolate still
+        // serves (schemaVerified below) so one bad legacy row cannot
+        // brick every request.
+        console.error(
+          'Critical schema statements failed; schema.version not stamped:',
+          criticalSchemaFailures.map((stmt) => stmt.slice(0, 80))
+        );
+      }
     }
     // Local-only sealing of any pre-existing plaintext push installation
     // credentials. Registration with Bitwarden happens only when the
@@ -357,15 +390,27 @@ export class StorageService {
     // on the way in. Running their scans on every cold isolate put
     // ~6 serial remote-D1 round trips in front of the first login.
     if (schemaReran) {
-      await Promise.all([
-        migratePushInstallationCredentials(this.db, this.accountEncryptionKey)
-          .catch((error) => console.error('Push credential migration failed:', error)),
-        migrateAccountCredentials(this.db, this.accountEncryptionKey)
-          .catch((error) => console.error('Account credential migration failed:', error)),
+      const [pushMigration, accountMigration] = await Promise.allSettled([
+        migratePushInstallationCredentials(this.db, this.accountEncryptionKey),
+        migrateAccountCredentials(this.db, this.accountEncryptionKey),
         // Schema (and the auth_requests table) exists by now; clear any
         // legacy login-approval rows left from before the feature removal.
         this.maybePruneExpiredAuthRequests(true),
       ]);
+      const migrationFailed = [pushMigration, accountMigration]
+        .some((result) => result.status === 'rejected');
+      for (const result of [pushMigration, accountMigration]) {
+        if (result.status === 'rejected') {
+          console.error('Credential sealing migration failed:', result.reason);
+        }
+      }
+      // Stamp the version only after the schema fully applied AND the
+      // plaintext-sealing migrations succeeded; otherwise the next
+      // cold isolate retries both instead of skipping them forever
+      // behind a current version marker.
+      if (!criticalSchemaFailures.length && !migrationFailed) {
+        await saveConfigValue(this.db, STORAGE_SCHEMA_VERSION_KEY, STORAGE_SCHEMA_VERSION);
+      }
     }
 
     StorageService.schemaVerified = true;
@@ -556,6 +601,14 @@ export class StorageService {
 
   async setUserKeyId(userId: string, userKeyId: string): Promise<boolean> {
     return setStoredUserKeyId(this.db, userId, userKeyId);
+  }
+
+  async replaceUserKeyId(userId: string, expectedUserKeyId: string, userKeyId: string): Promise<boolean> {
+    return replaceStoredUserKeyId(this.db, userId, expectedUserKeyId, userKeyId);
+  }
+
+  async clearUserKeyId(userId: string): Promise<boolean> {
+    return clearStoredUserKeyId(this.db, userId);
   }
 
   async createFirstUser(user: User): Promise<boolean> {
@@ -899,6 +952,15 @@ export class StorageService {
 
   async deleteFolder(id: string, userId: string): Promise<void> {
     await deleteStoredFolder(this.db, id, userId);
+  }
+
+  // Clear + delete + revision bump in one atomic batch; returns the
+  // stored revision date.
+  async deleteFolderAtomic(id: string, userId: string): Promise<string> {
+    const date = new Date().toISOString();
+    return deleteStoredFolderAtomic(
+      this.db, id, userId, revisionBumpStatement(this.db, userId, date), date
+    );
   }
 
   async bulkDeleteFolders(ids: string[], userId: string): Promise<string | null> {

@@ -49,6 +49,7 @@ interface SendPasswordBudget {
   ipKey: string | null;
   ipReservationKey?: string;
   globalKey: string;
+  globalWindowAnchor?: number;
 }
 
 async function reserveSendPasswordBudget(
@@ -74,14 +75,14 @@ async function reserveSendPasswordBudget(
     await rateLimit.refundLoginReservation(ipReservationKey);
     return { retryAfterSeconds: globalCheck.retryAfterSeconds || 60 };
   }
-  return { budget: { rateLimit, ipKey, ipReservationKey, globalKey } };
+  return { budget: { rateLimit, ipKey, ipReservationKey, globalKey, globalWindowAnchor: globalCheck.windowAnchor } };
 }
 
 async function settleSendPasswordSuccess(budget: SendPasswordBudget): Promise<void> {
   if (budget.ipKey) {
     await budget.rateLimit.clearLoginAttempts(budget.ipKey, budget.ipReservationKey);
   }
-  await budget.rateLimit.refundAccountLoginAttempt(budget.globalKey);
+  await budget.rateLimit.refundAccountLoginAttempt(budget.globalKey, { windowAnchor: budget.globalWindowAnchor });
 }
 
 // Returns retry-after seconds when the IP lockout just tripped.
@@ -94,7 +95,7 @@ async function settleSendPasswordFailure(budget: SendPasswordBudget): Promise<nu
 // Non-password failures (e.g. missing password) must not burn the global
 // budget; the IP reservation behavior is unchanged from before.
 async function refundSendPasswordGlobalBudget(budget: SendPasswordBudget): Promise<void> {
-  await budget.rateLimit.refundAccountLoginAttempt(budget.globalKey);
+  await budget.rateLimit.refundAccountLoginAttempt(budget.globalKey, { windowAnchor: budget.globalWindowAnchor });
 }
 
 // A file Send whose upload is still pending (1) or claimed (2) has no
@@ -179,9 +180,17 @@ export async function handleAccessSend(request: Request, env: Env, accessId: str
   }
 
   if (send.type === SendType.Text) {
+    const passwordVersion = await sendPasswordVersion(send);
     const updated = await storage.incrementSendAccessCount(send.id);
     if (!updated) {
       return errorResponse(SEND_INACCESSIBLE_MSG, 404);
+    }
+    // The password may have rotated while access was being counted;
+    // delivering the text now would honor the old password. Re-read
+    // and compare before the content leaves (the count stays spent).
+    const current = await storage.getSend(send.id);
+    if (!current || await sendPasswordVersion(current) !== passwordVersion) {
+      return errorResponse('Send authorization changed', 401);
     }
     send.accessCount += 1;
     const revisionDate = await storage.updateRevisionDate(send.userId);
@@ -308,6 +317,12 @@ export async function handleAccessSendV2(request: Request, env: Env): Promise<Re
     if (!updated) {
       return errorResponse(SEND_INACCESSIBLE_MSG, 404);
     }
+    // Re-read after counting: a password rotation landing mid-request
+    // must not let the old authorization deliver the text.
+    const current = await storage.getSend(send.id);
+    if (!current || claims.passwordVersion !== await sendPasswordVersion(current)) {
+      return errorResponse('Send authorization changed', 401);
+    }
     send.accessCount += 1;
     const revisionDate = await storage.updateRevisionDate(send.userId);
     notifyVaultSyncForRequest(request, env, send.userId, revisionDate);
@@ -416,14 +431,16 @@ export async function handleDownloadSendFile(
   if (!await isFileSendReady(env, send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
-  const firstUse = await storage.consumeAttachmentDownloadToken(`send:${claims.jti}`, claims.exp);
-  if (!firstUse) {
-    return errorResponse('Invalid or expired token', 401);
-  }
-
+  // Fetch the blob before consuming the single-use token: a missing
+  // blob must not burn the recipient's only download.
   const object = await getBlobObject(env, getSendFileObjectKey(sendId, fileId));
   if (!object) {
     return errorResponse('Send file not found', 404);
+  }
+  const firstUse = await storage.consumeAttachmentDownloadToken(`send:${claims.jti}`, claims.exp);
+  if (!firstUse) {
+    await object.body?.cancel().catch(() => undefined);
+    return errorResponse('Invalid or expired token', 401);
   }
   const fileName = typeof data.fileName === 'string' ? data.fileName : fileId;
 

@@ -187,6 +187,39 @@ export async function getBlobObject(env: Env, key: string): Promise<BlobObject |
   return null;
 }
 
+/**
+ * Existence check without loading the object body. The upload paths
+ * only need to know whether a blob is already present; a full KV get
+ * would materialize up to 25MB just to answer that. R2 uses head, KV
+ * uses a one-key prefix list; backends (or test doubles) without those
+ * fall back to get + cancel. Both bound backends are checked, matching
+ * getBlobObject's read fallback.
+ */
+export async function blobObjectExists(env: Env, key: string): Promise<boolean> {
+  warnDualBlobStorageOnce(env);
+  if (hasR2Storage(env)) {
+    if (typeof env.ATTACHMENTS.head === 'function') {
+      if (await env.ATTACHMENTS.head(key)) return true;
+    } else {
+      const object = await env.ATTACHMENTS.get(key);
+      if (object) {
+        await object.body?.cancel().catch(() => undefined);
+        return true;
+      }
+    }
+    if (!hasKvStorage(env)) return false;
+  }
+  if (hasKvStorage(env)) {
+    if (typeof env.ATTACHMENTS_KV.list === 'function') {
+      const page = await env.ATTACHMENTS_KV.list({ prefix: key, limit: 1 });
+      return page.keys.some((entry) => entry.name === key);
+    }
+    const result = await env.ATTACHMENTS_KV.getWithMetadata<KVBlobMetadata>(key, 'arrayBuffer');
+    return !!result.value;
+  }
+  return false;
+}
+
 export async function deleteBlobObject(env: Env, key: string): Promise<void> {
   warnDualBlobStorageOnce(env);
   // Delete from every bound backend: with both bound, removing only the

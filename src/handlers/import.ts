@@ -7,7 +7,7 @@ import { errorResponse, jsonResponse } from '../utils/response';
 import { readActingDeviceIdentifier } from '../utils/device';
 import { LIMITS } from '../config/limits';
 import { parseSealedCipherBlob } from '../../shared/cipher-blob';
-import { isValidEncString, normalizeCipherLoginForStorage, normalizeCipherSshKeyForCompatibility, validateCipherEncryptedFieldsForCompatibility } from './ciphers';
+import { isValidEncString, normalizeCipherForStorage, normalizeCipherLoginForStorage, normalizeCipherSshKeyForCompatibility, stripSensitiveProofFields, validateCipherEncryptedFieldsForCompatibility } from './ciphers';
 
 // Bitwarden client import request format
 interface CiphersImportRequest {
@@ -267,6 +267,10 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   if (folders.length + ciphers.length > LIMITS.performance.importItemLimit) {
     return errorResponse(`Import exceeds maximum of ${LIMITS.performance.importItemLimit} items`, 400);
   }
+  // Checked before the idempotency hash below hashes the whole array.
+  if (folderRelationships.length > LIMITS.performance.importItemLimit) {
+    return errorResponse(`Import exceeds maximum of ${LIMITS.performance.importItemLimit} folder relationships`, 400);
+  }
 
   const idempotencyKeyHeader = (request.headers.get('Idempotency-Key') || '').trim();
   if (idempotencyKeyHeader.length > 200 || /[^\x21-\x7e]/.test(idempotencyKeyHeader)) {
@@ -292,8 +296,9 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
 
   for (let i = 0; i < folders.length; i++) {
     const importedFolder = folders[i] && typeof folders[i] === 'object' ? folders[i] : null;
-    if (typeof importedFolder?.name === 'string'
-      && importedFolder.name.length > LIMITS.request.folderNameMaxLength) {
+    const importedFolderName = readAliasedImportProp<string>(importedFolder, ['name', 'Name']);
+    if (typeof importedFolderName === 'string'
+      && importedFolderName.length > LIMITS.request.folderNameMaxLength) {
       skippedFolders.push({
         index: i,
         reason: `Folder name must be ${LIMITS.request.folderNameMaxLength} characters or fewer; folder skipped, its items import unfiled.`,
@@ -306,8 +311,8 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     const folder: Folder = {
       id: folderId,
       userId: userId,
-      name: typeof importedFolder?.name === 'string' && importedFolder.name
-        ? importedFolder.name
+      name: typeof importedFolderName === 'string' && importedFolderName
+        ? importedFolderName
         : 'Folder',
       createdAt: now,
       updatedAt: now,
@@ -362,12 +367,31 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
           readAliasedImportProp(c, ['archivedDate', 'ArchivedDate', 'archivedAt', 'ArchivedAt', 'archived']),
           now
         );
-    if (c.name == null && !parseSealedCipherBlob(c.data, key)) {
+    const importedName = readAliasedImportProp<string | null>(c, ['name', 'Name']);
+    const importedNotes = readAliasedImportProp<string | null>(c, ['notes', 'Notes']);
+    const importedType = readAliasedImportProp<unknown>(c, ['type', 'Type']);
+    const importedData = readAliasedImportProp<unknown>(c, ['data', 'Data']);
+    const importedFavorite = readAliasedImportProp<unknown>(c, ['favorite', 'Favorite']);
+    const importedReprompt = readAliasedImportProp<unknown>(c, ['reprompt', 'Reprompt']);
+    if (importedName == null && !parseSealedCipherBlob(importedData, key)) {
       skippedCiphers.push({ index: i, sourceId, reason: 'Missing encrypted name or invalid sealed data.' });
       continue;
     }
-    if (!Number.isInteger(Number(c.type)) || Number(c.type) < 1 || Number(c.type) > 8) {
-      skippedCiphers.push({ index: i, sourceId, reason: `Unsupported cipher type ${String(c.type)}.` });
+    if (!Number.isInteger(Number(importedType)) || Number(importedType) < 1 || Number(importedType) > 8) {
+      skippedCiphers.push({ index: i, sourceId, reason: `Unsupported cipher type ${String(importedType)}.` });
+      continue;
+    }
+    // Nested array bounds are checked before any .map over them, and
+    // non-array shapes skip the item instead of throwing mid-import.
+    const nestedTooLarge =
+      (fields != null && (!Array.isArray(fields) || fields.length > LIMITS.request.cipherMaxFields))
+      || (passwordHistory != null
+        && (!Array.isArray(passwordHistory) || passwordHistory.length > LIMITS.request.cipherMaxPasswordHistory))
+      || (Array.isArray(login?.uris) && login.uris.length > LIMITS.request.cipherMaxUris)
+      || (Array.isArray(login?.fido2Credentials)
+        && login.fido2Credentials.length > LIMITS.request.cipherMaxFido2Credentials);
+    if (nestedTooLarge) {
+      skippedCiphers.push({ index: i, sourceId, reason: 'Nested cipher arrays exceed the maximum entries.' });
       continue;
     }
 
@@ -375,11 +399,11 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       ...c,
       id: await deterministicImportId(userId, idempotencySeed, 'cipher', i),
       userId: userId,
-      type: c.type as CipherType,
+      type: Number(importedType) as CipherType,
       folderId: folderId,
-      name: c.name ?? null,
-      notes: c.notes ?? null,
-      favorite: c.favorite ?? false,
+      name: importedName ?? null,
+      notes: importedNotes ?? null,
+      favorite: importedFavorite === true || importedFavorite === 1,
       login: login ? {
         ...login,
         username: login.username ?? null,
@@ -398,44 +422,44 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       } : null,
       card: card ? {
         ...card,
-        cardholderName: card.cardholderName ?? null,
-        brand: card.brand ?? null,
-        number: card.number ?? null,
-        expMonth: card.expMonth ?? null,
-        expYear: card.expYear ?? null,
-        code: card.code ?? null,
+        cardholderName: readAliasedImportProp(card, ['cardholderName', 'CardholderName']) ?? null,
+        brand: readAliasedImportProp(card, ['brand', 'Brand']) ?? null,
+        number: readAliasedImportProp(card, ['number', 'Number']) ?? null,
+        expMonth: readAliasedImportProp(card, ['expMonth', 'ExpMonth']) ?? null,
+        expYear: readAliasedImportProp(card, ['expYear', 'ExpYear']) ?? null,
+        code: readAliasedImportProp(card, ['code', 'Code']) ?? null,
       } : null,
       identity: identity ? {
         ...identity,
-        title: identity.title ?? null,
-        firstName: identity.firstName ?? null,
-        middleName: identity.middleName ?? null,
-        lastName: identity.lastName ?? null,
-        address1: identity.address1 ?? null,
-        address2: identity.address2 ?? null,
-        address3: identity.address3 ?? null,
-        city: identity.city ?? null,
-        state: identity.state ?? null,
-        postalCode: identity.postalCode ?? null,
-        country: identity.country ?? null,
-        company: identity.company ?? null,
-        email: identity.email ?? null,
-        phone: identity.phone ?? null,
-        ssn: identity.ssn ?? null,
-        username: identity.username ?? null,
-        passportNumber: identity.passportNumber ?? null,
-        licenseNumber: identity.licenseNumber ?? null,
+        title: readAliasedImportProp(identity, ['title', 'Title']) ?? null,
+        firstName: readAliasedImportProp(identity, ['firstName', 'FirstName']) ?? null,
+        middleName: readAliasedImportProp(identity, ['middleName', 'MiddleName']) ?? null,
+        lastName: readAliasedImportProp(identity, ['lastName', 'LastName']) ?? null,
+        address1: readAliasedImportProp(identity, ['address1', 'Address1']) ?? null,
+        address2: readAliasedImportProp(identity, ['address2', 'Address2']) ?? null,
+        address3: readAliasedImportProp(identity, ['address3', 'Address3']) ?? null,
+        city: readAliasedImportProp(identity, ['city', 'City']) ?? null,
+        state: readAliasedImportProp(identity, ['state', 'State']) ?? null,
+        postalCode: readAliasedImportProp(identity, ['postalCode', 'PostalCode']) ?? null,
+        country: readAliasedImportProp(identity, ['country', 'Country']) ?? null,
+        company: readAliasedImportProp(identity, ['company', 'Company']) ?? null,
+        email: readAliasedImportProp(identity, ['email', 'Email']) ?? null,
+        phone: readAliasedImportProp(identity, ['phone', 'Phone']) ?? null,
+        ssn: readAliasedImportProp(identity, ['ssn', 'Ssn']) ?? null,
+        username: readAliasedImportProp(identity, ['username', 'Username']) ?? null,
+        passportNumber: readAliasedImportProp(identity, ['passportNumber', 'PassportNumber']) ?? null,
+        licenseNumber: readAliasedImportProp(identity, ['licenseNumber', 'LicenseNumber']) ?? null,
       } : null,
       secureNote: secureNote ?? null,
-      fields: fields?.map((f: any) => ({
-        ...f,
-        name: f.name ?? null,
-        value: f.value ?? null,
-        type: f.type,
-        linkedId: f.linkedId ?? null,
-      })) || null,
+      fields: Array.isArray(fields) ? fields.map((f: any) => ({
+        ...(f && typeof f === 'object' ? f : {}),
+        name: readAliasedImportProp(f, ['name', 'Name']) ?? null,
+        value: readAliasedImportProp(f, ['value', 'Value']) ?? null,
+        type: readAliasedImportProp(f, ['type', 'Type']) ?? 0,
+        linkedId: readAliasedImportProp(f, ['linkedId', 'LinkedId']) ?? null,
+      })) : null,
       passwordHistory: passwordHistory ?? null,
-      reprompt: c.reprompt ?? 0,
+      reprompt: Number(importedReprompt) === 1 ? 1 : 0,
       sshKey: normalizeCipherSshKeyForCompatibility(sshKey ?? null),
       bankAccount: bankAccount ?? null,
       driversLicense: driversLicense ?? null,
@@ -450,7 +474,6 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       deletedDate: deletedAt,
       archivedDate: archivedAt,
     };
-    delete cipher.Login;
     // Whitelist imported attachment metadata (both spellings collapse to
     // the sanitized attachments list; attachments2 is not stored raw).
     (cipher as any).attachments = sanitizeImportedAttachmentMetadata(
@@ -458,9 +481,12 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     ) ?? sanitizeImportedAttachmentMetadata(
       readAliasedImportProp(c, ['attachments2', 'Attachments2'])
     );
-    delete (cipher as any).Attachments;
     delete (cipher as any).attachments2;
-    delete (cipher as any).Attachments2;
+    // Same alias folding/stripping and proof-field removal as the live
+    // create/update paths, so PascalCase plaintext cannot ride the
+    // import passthrough past validation.
+    stripSensitiveProofFields(cipher);
+    normalizeCipherForStorage(cipher);
     const compatibilityError = validateCipherEncryptedFieldsForCompatibility(cipher);
     if (compatibilityError) {
       skippedCiphers.push({ index: i, sourceId, reason: compatibilityError });

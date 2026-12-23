@@ -58,6 +58,24 @@ const CIPHER_SCALAR_DATA_KEYS = new Set([
   'deletedAt',
   'deleted_at',
   'deletedDate',
+  // PascalCase spellings of the scalar columns (defense in depth:
+  // handlers fold/strip these, but a scalar must never persist in the
+  // data payload under either spelling).
+  'Id',
+  'UserId',
+  'Type',
+  'FolderId',
+  'Name',
+  'Notes',
+  'Favorite',
+  'Reprompt',
+  'Key',
+  'CreationDate',
+  'RevisionDate',
+  'ArchivedAt',
+  'ArchivedDate',
+  'DeletedAt',
+  'DeletedDate',
 ]);
 
 function buildCipherData(cipher: Cipher, folderId: string | null): string {
@@ -238,11 +256,28 @@ function sanitizeIds(ids: string[]): string[] {
 // cover legacy rows trashed before the column existed. A restore clears
 // all three, so a permanent delete that loses the race against a
 // restore matches nothing instead of deleting a live cipher.
+// json_valid guard: a legacy/opaque non-JSON data value must not make
+// these predicates throw (SQLite json_extract raises on invalid JSON).
+function cipherJsonExtract(path: string): string {
+  return `(CASE WHEN json_valid(data) THEN json_extract(data, '${path}') END)`;
+}
+function cipherJsonRemove(paths: string): string {
+  return `CASE WHEN json_valid(data) THEN json_remove(data, ${paths}) ELSE data END`;
+}
 const TRASHED_CIPHER_PREDICATE =
-  "(deleted_at IS NOT NULL OR json_extract(data, '$.deletedAt') IS NOT NULL " +
-  "OR json_extract(data, '$.deletedDate') IS NOT NULL)";
+  `(deleted_at IS NOT NULL OR ${cipherJsonExtract('$.deletedAt')} IS NOT NULL ` +
+  `OR ${cipherJsonExtract('$.deletedDate')} IS NOT NULL)`;
 const TRASHED_AT_EXPRESSION =
-  "COALESCE(deleted_at, json_extract(data, '$.deletedAt'), json_extract(data, '$.deletedDate'))";
+  `COALESCE(deleted_at, ${cipherJsonExtract('$.deletedAt')}, ${cipherJsonExtract('$.deletedDate')})`;
+const ARCHIVED_CIPHER_PREDICATE =
+  `(archived_at IS NOT NULL OR ${cipherJsonExtract('$.archivedAt')} IS NOT NULL ` +
+  `OR ${cipherJsonExtract('$.archivedDate')} IS NOT NULL)`;
+const NOT_TRASHED_CIPHER_PREDICATE =
+  `(deleted_at IS NULL AND ${cipherJsonExtract('$.deletedAt')} IS NULL ` +
+  `AND ${cipherJsonExtract('$.deletedDate')} IS NULL)`;
+const NOT_ARCHIVED_CIPHER_PREDICATE =
+  `(archived_at IS NULL AND ${cipherJsonExtract('$.archivedAt')} IS NULL ` +
+  `AND ${cipherJsonExtract('$.archivedDate')} IS NULL)`;
 
 export interface DeleteCipherOptions {
   /** Only delete while the cipher is still in the trash. */
@@ -300,7 +335,7 @@ export async function bulkSoftDeleteCiphers(
       .prepare(
         `UPDATE ciphers
          SET deleted_at = ?, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
-             data = json_remove(data, '$.deletedAt', '$.deletedDate', '$.updatedAt', '$.revisionDate')
+             data = ${cipherJsonRemove("'$.deletedAt', '$.deletedDate', '$.updatedAt', '$.revisionDate'")}
          WHERE user_id = ? AND id IN (${placeholders})`
       )
       .bind(now, now, userId, ...chunk));
@@ -344,22 +379,26 @@ export async function bulkRestoreCiphers(
 
   const now = new Date().toISOString();
   const chunkSize = sqlChunkSize(2);
+  let changed = 0;
 
   for (let i = 0; i < uniqueIds.length; i += chunkSize) {
     const chunk = uniqueIds.slice(i, i + chunkSize);
     const placeholders = chunk.map(() => '?').join(',');
-    await db
+    // Only rows actually in the trash move; restoring live items is a
+    // no-op that must not stamp updated_at or bump the revision.
+    const result = await db
       .prepare(
         `UPDATE ciphers
          SET deleted_at = NULL, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
-             data = json_remove(data, '$.deletedAt', '$.deletedDate', '$.updatedAt', '$.revisionDate')
-         WHERE user_id = ? AND id IN (${placeholders})`
+             data = ${cipherJsonRemove("'$.deletedAt', '$.deletedDate', '$.updatedAt', '$.revisionDate'")}
+         WHERE user_id = ? AND id IN (${placeholders}) AND ${TRASHED_CIPHER_PREDICATE}`
       )
       .bind(now, userId, ...chunk)
       .run();
+    changed += Number(result.meta.changes ?? 0);
   }
 
-  return updateRevisionDate(userId);
+  return changed ? updateRevisionDate(userId) : null;
 }
 
 export interface BulkDeleteTrashedResult {
@@ -438,7 +477,7 @@ export async function getCiphersPage(
 ): Promise<Cipher[]> {
   const whereDeleted = includeDeleted
     ? ''
-    : "AND deleted_at IS NULL AND json_extract(data, '$.deletedAt') IS NULL AND json_extract(data, '$.deletedDate') IS NULL";
+    : `AND ${NOT_TRASHED_CIPHER_PREDICATE}`;
   const res = await db
     .prepare(
       `SELECT ${selectCipherColumns()} FROM ciphers
@@ -503,7 +542,7 @@ export async function bulkMoveCiphers(
       .prepare(
         `UPDATE ciphers
          SET folder_id = ?, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
-             data = json_remove(data, '$.folderId', '$.folder_id', '$.updatedAt', '$.revisionDate')
+             data = ${cipherJsonRemove("'$.folderId', '$.folder_id', '$.updatedAt', '$.revisionDate'")}
          WHERE user_id = ? AND id IN (${placeholders})`
       )
       .bind(normalizedFolderId, now, userId, ...chunk)
@@ -526,25 +565,26 @@ export async function bulkArchiveCiphers(
 
   const now = new Date().toISOString();
   const chunkSize = sqlChunkSize(3);
+  let changed = 0;
 
   for (let i = 0; i < uniqueIds.length; i += chunkSize) {
     const chunk = uniqueIds.slice(i, i + chunkSize);
     const placeholders = chunk.map(() => '?').join(',');
-    await db
+    const result = await db
       .prepare(
         `UPDATE ciphers
          SET archived_at = ?, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
-             data = json_remove(data, '$.archivedAt', '$.archivedDate', '$.updatedAt', '$.revisionDate')
+             data = ${cipherJsonRemove("'$.archivedAt', '$.archivedDate', '$.updatedAt', '$.revisionDate'")}
          WHERE user_id = ? AND id IN (${placeholders})
-           AND deleted_at IS NULL
-           AND json_extract(data, '$.deletedAt') IS NULL
-           AND json_extract(data, '$.deletedDate') IS NULL`
+           AND ${NOT_TRASHED_CIPHER_PREDICATE}
+           AND ${NOT_ARCHIVED_CIPHER_PREDICATE}`
       )
       .bind(now, now, userId, ...chunk)
       .run();
+    changed += Number(result.meta.changes ?? 0);
   }
 
-  return updateRevisionDate(userId);
+  return changed ? updateRevisionDate(userId) : null;
 }
 
 export async function bulkUnarchiveCiphers(
@@ -560,20 +600,24 @@ export async function bulkUnarchiveCiphers(
 
   const now = new Date().toISOString();
   const chunkSize = sqlChunkSize(2);
+  let changed = 0;
 
   for (let i = 0; i < uniqueIds.length; i += chunkSize) {
     const chunk = uniqueIds.slice(i, i + chunkSize);
     const placeholders = chunk.map(() => '?').join(',');
-    await db
+    // Only rows actually archived move; unarchiving live items is a
+    // no-op that must not stamp updated_at or bump the revision.
+    const result = await db
       .prepare(
         `UPDATE ciphers
          SET archived_at = NULL, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
-             data = json_remove(data, '$.archivedAt', '$.archivedDate', '$.updatedAt', '$.revisionDate')
-         WHERE user_id = ? AND id IN (${placeholders})`
+             data = ${cipherJsonRemove("'$.archivedAt', '$.archivedDate', '$.updatedAt', '$.revisionDate'")}
+         WHERE user_id = ? AND id IN (${placeholders}) AND ${ARCHIVED_CIPHER_PREDICATE}`
       )
       .bind(now, userId, ...chunk)
       .run();
+    changed += Number(result.meta.changes ?? 0);
   }
 
-  return updateRevisionDate(userId);
+  return changed ? updateRevisionDate(userId) : null;
 }

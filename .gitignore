@@ -11,7 +11,7 @@ tests/selfcheck.ts
 
 # Build output
 dist/
-build/
+/build/
 
 # IDE
 .vscode/
@@ -39,8 +39,8 @@ npm-debug.log*
 # Package lock (optional - remove if you want to commit it)
 # package-lock.json
 
-tmp/
-.tmp/
+/tmp/
+/.tmp/
 .tmp-bitwarden-clients/
 
 /nodewarden-wiki/
@@ -62,7 +62,7 @@ bitwarden-upstream/
 
 # Compatibility analysis documents
 BITWARDEN_COMPATIBILITY_ANALYSIS.md
-security-audits/
+/security-audits/
 .mcp.json
 opencode.jsonc
 .cursor/
@@ -157,3 +157,6 @@ backup-private*
 !scripts/**/*.mjs
 !scripts/**/*.cjs
 !shared/**/*.ts
+!src/**/*.json
+!webapp/**/*.json
+!shared/**/*.json

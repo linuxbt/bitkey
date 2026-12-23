@@ -547,8 +547,12 @@ function readLocalArchiveExportedAt(bytes: Uint8Array): {
     const files = unzipSync(bytes, {
       filter: (file) => {
         if (file.name === 'db.enc') encryptedV4 = true;
+        // Stored entries must declare size === originalSize, and the
+        // compressed size is capped too (forged-header guard).
+        if (file.compression === 0 && Number(file.size) !== Number(file.originalSize)) return false;
         return (file.name === 'manifest.json' || file.name === 'signature.json')
-          && Number(file.originalSize) <= 1024 * 1024;
+          && Number(file.originalSize) <= 1024 * 1024
+          && Number(file.size) <= 1024 * 1024;
       },
     });
     const decoder = new TextDecoder();

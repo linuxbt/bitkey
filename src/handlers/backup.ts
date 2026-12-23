@@ -14,6 +14,7 @@ import {
   readBackupArchiveManifest,
   verifyBackupArchiveFileNameChecksum,
   unzipBackupArchiveEntries,
+  validateZipEntrySizes,
 } from '../services/backup-archive';
 import {
   type BackupDestinationRecord,
@@ -1629,6 +1630,7 @@ async function downloadRemoteAttachmentBatchViaDurableObject(
 function createAttachmentBatchUnzipFilter(): (file: UnzipFileInfo) => boolean {
   let entryCount = 0;
   let totalOriginalBytes = 0;
+  let totalCompressedBytes = 0;
   const seen = new Set<string>();
   return (file: UnzipFileInfo): boolean => {
     entryCount += 1;
@@ -1639,15 +1641,15 @@ function createAttachmentBatchUnzipFilter(): (file: UnzipFileInfo) => boolean {
       throw new Error('Remote attachment batch archive contains a duplicate file');
     }
     seen.add(file.name);
-    const originalSize = Number(file.originalSize);
-    if (!Number.isFinite(originalSize) || originalSize < 0) {
-      throw new Error('Remote attachment batch archive contains an invalid file size');
-    }
+    const { originalSize, compressedSize } = validateZipEntrySizes(
+      file, 'Remote attachment batch archive');
     if (file.name !== 'manifest.json' && originalSize > MAX_BACKUP_ARCHIVE_BYTES) {
       throw new Error('Remote attachment batch archive entry is too large');
     }
     totalOriginalBytes += originalSize;
-    if (totalOriginalBytes > MAX_BACKUP_ARCHIVE_BYTES + 64 * 1024) {
+    totalCompressedBytes += compressedSize;
+    if (totalOriginalBytes > MAX_BACKUP_ARCHIVE_BYTES + 64 * 1024
+      || totalCompressedBytes > MAX_BACKUP_ARCHIVE_BYTES + 64 * 1024) {
       throw new Error('Remote attachment batch archive expands beyond the restore limit');
     }
     return true;
@@ -2380,7 +2382,7 @@ export async function handleDownloadAdminRemoteBackup(request: Request, env: Env
     return attachRotatedRecoveryCode(new Response(remoteFile.bytes, {
       status: 200,
       headers: {
-        'Content-Type': remoteFile.contentType || 'application/zip',
+        'Content-Type': sanitizeDownloadContentType(remoteFile.contentType || 'application/zip'),
         'Content-Disposition': contentDispositionAttachment(remoteFile.fileName, 'bitkey_backup.zip'),
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',

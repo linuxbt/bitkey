@@ -318,6 +318,30 @@ export function extractBackupFileChecksumPrefix(fileName: string): string | null
 }
 
 /**
+ * Validate one central-directory entry's declared sizes. A stored
+ * (uncompressed, method 0) entry must declare compressed size equal to
+ * its original size; a mismatch is a forged header that would let the
+ * inflated bytes exceed every cap computed from originalSize. Returns
+ * both sizes so callers can charge the compressed total against the
+ * same cap as the uncompressed total.
+ */
+export function validateZipEntrySizes(
+  file: UnzipFileInfo,
+  label: string
+): { originalSize: number; compressedSize: number } {
+  const originalSize = Number(file.originalSize);
+  const compressedSize = Number(file.size);
+  if (!Number.isFinite(originalSize) || originalSize < 0
+    || !Number.isFinite(compressedSize) || compressedSize < 0) {
+    throw new Error(`${label} contains an invalid file size: ${file.name}`);
+  }
+  if (file.compression === 0 && compressedSize !== originalSize) {
+    throw new Error(`${label} contains a stored entry with mismatched sizes: ${file.name}`);
+  }
+  return { originalSize, compressedSize };
+}
+
+/**
  * Guarded selective unzip (deep600 #15). The fflate filter runs per
  * central-directory entry BEFORE that entry is inflated, so rejecting
  * here bounds CPU: duplicate entry names are refused outright (a ZIP
@@ -336,6 +360,7 @@ export function unzipBackupArchiveEntries(
   const seen = new Set<string>();
   let entryCount = 0;
   let totalDeclaredBytes = 0;
+  let totalCompressedBytes = 0;
   let totalInflatedBytes = 0;
   const inflatedCap = Object.values(wanted).reduce((sum, cap) => sum + cap, 0);
   return unzipSync(bytes, {
@@ -351,12 +376,11 @@ export function unzipBackupArchiveEntries(
         throw new Error(`Backup archive contains a duplicate file: ${file.name}`);
       }
       seen.add(file.name);
-      const originalSize = Number(file.originalSize);
-      if (!Number.isFinite(originalSize) || originalSize < 0) {
-        throw new Error(`Backup archive contains an invalid file size: ${file.name}`);
-      }
+      const { originalSize, compressedSize } = validateZipEntrySizes(file, 'Backup archive');
       totalDeclaredBytes += originalSize;
-      if (totalDeclaredBytes > MAX_BACKUP_EXTRACTED_BYTES) {
+      totalCompressedBytes += compressedSize;
+      if (totalDeclaredBytes > MAX_BACKUP_EXTRACTED_BYTES
+        || totalCompressedBytes > MAX_BACKUP_EXTRACTED_BYTES) {
         throw new Error('Backup archive expands beyond the current restore limit');
       }
       onEntry?.(file.name);
@@ -570,6 +594,7 @@ function validateBackupEntryName(name: string): void {
 function createBackupUnzipFilter(): (file: UnzipFileInfo) => boolean {
   let entryCount = 0;
   let totalOriginalBytes = 0;
+  let totalCompressedBytes = 0;
   const seen = new Set<string>();
   return (file: UnzipFileInfo): boolean => {
     entryCount += 1;
@@ -586,15 +611,14 @@ function createBackupUnzipFilter(): (file: UnzipFileInfo) => boolean {
     }
     seen.add(file.name);
     validateBackupEntryName(file.name);
-    const originalSize = Number(file.originalSize);
-    if (!Number.isFinite(originalSize) || originalSize < 0) {
-      throw new Error(`Backup archive contains an invalid file size: ${file.name}`);
-    }
+    const { originalSize, compressedSize } = validateZipEntrySizes(file, 'Backup archive');
     if (file.name === 'db.enc' && originalSize > MAX_BACKUP_DB_ENC_BYTES) {
       throw new Error('Backup archive database payload is too large');
     }
     totalOriginalBytes += originalSize;
-    if (totalOriginalBytes > MAX_BACKUP_EXTRACTED_BYTES) {
+    totalCompressedBytes += compressedSize;
+    if (totalOriginalBytes > MAX_BACKUP_EXTRACTED_BYTES
+      || totalCompressedBytes > MAX_BACKUP_EXTRACTED_BYTES) {
       throw new Error('Backup archive expands beyond the current restore limit');
     }
     return true;

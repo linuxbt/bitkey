@@ -1516,10 +1516,10 @@ export default function App() {
   const twoFactorStatusQuery = useQuery({
     queryKey: ['two-factor-status', vaultCacheKey || session?.email],
     queryFn: () => getTwoFactorProviderStatus(authedFetch),
-    // Only settings/backup/logs surfaces read 2FA status; fetching
+    // Only settings/backup/logs/admin surfaces read 2FA status; fetching
     // it on vault entry added a remote round trip to every login.
     enabled: !IS_DEMO_MODE && phase === 'app' && !!session?.accessToken && vaultInitialDecryptDone
-      && (location.startsWith('/settings') || location === '/backup' || location === '/logs'),
+      && (location.startsWith('/settings') || location === '/backup' || location === '/logs' || location === '/admin'),
     staleTime: 30_000,
   });
   const authorizedDevicesQuery = useQuery({

@@ -61,6 +61,7 @@ export class AuthService {
     // reserve their own budgets.
     const limiter = userId ? new RateLimitService(this.env.DB) : null;
     let budgetKey: string | null = null;
+    let budgetWindowAnchor: number | undefined;
     let delayMs = 0;
     if (limiter) {
       const subject = String(email || '').trim().toLowerCase() || 'unknown';
@@ -69,6 +70,7 @@ export class AuthService {
       budgetKey = `account:login:password:${subjectHash}`;
       const budget = await limiter.reserveAccountLoginAttempt(budgetKey, { authenticated: true });
       if (!budget.allowed) return false;
+      budgetWindowAnchor = budget.windowAnchor;
       delayMs = budget.delayMs;
     }
     const valid = await verifyPasswordVerifier(inputHash, storedHash, email);
@@ -77,7 +79,9 @@ export class AuthService {
     if (!valid && delayMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
-    if (valid && limiter && budgetKey) await limiter.refundAccountLoginAttempt(budgetKey, { authenticated: true });
+    if (valid && limiter && budgetKey) {
+      await limiter.refundAccountLoginAttempt(budgetKey, { authenticated: true, windowAnchor: budgetWindowAnchor });
+    }
     return valid;
   }
 

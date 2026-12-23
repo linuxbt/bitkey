@@ -13,6 +13,8 @@ import { isBlockedIpLiteral } from '../utils/ip-address';
 const BACKUP_TRANSFER_TIMEOUT_MS = 120_000;
 export const BACKUP_DOWNLOAD_MAX_BYTES = Math.max(64 * 1024 * 1024, LIMITS.attachment.maxFileSizeBytes);
 const BACKUP_LIST_MAX_BYTES = 4 * 1024 * 1024;
+// Hard cap on S3 listing entries accumulated across pages.
+const MAX_S3_LIST_ITEMS = 10_000;
 
 type WebDavBackupDestination = WebDavConfig & { approvedOrigin: string };
 type S3BackupDestination = S3Config & { approvedOrigin: string };
@@ -132,7 +134,7 @@ async function fetchBackup(
 ): Promise<Response> {
   const url = new URL(input);
   if (url.origin !== approvedOrigin || url.username || url.password) throw new Error('Unexpected backup destination');
-  if (!dnsOptions.resolve) await assertResolvedAddressesPublic(url);
+  await assertResolvedAddressesPublic(url, dnsOptions.resolve);
   const response = await fetch(url, { ...init, redirect: 'manual', signal: AbortSignal.timeout(BACKUP_TRANSFER_TIMEOUT_MS) });
   if (response.status >= 300 && response.status < 400) {
     await response.body?.cancel();
@@ -807,6 +809,7 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
   do {
     const url = s3BucketBaseUrl(config);
     url.searchParams.set('list-type', '2');
+    url.searchParams.set('max-keys', '1000');
     url.searchParams.set('delimiter', '/');
     if (targetPrefix) url.searchParams.set('prefix', targetPrefix);
     if (continuationToken) url.searchParams.set('continuation-token', continuationToken);
@@ -860,6 +863,9 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
       });
     }
 
+    if (items.length > MAX_S3_LIST_ITEMS) {
+      throw new Error('S3 listing item limit exceeded');
+    }
     continuationToken = extractXmlFirst(xml, 'NextContinuationToken') || '';
     if (continuationToken) {
       if (seenTokens.has(continuationToken) || seenTokens.size >= 100) {

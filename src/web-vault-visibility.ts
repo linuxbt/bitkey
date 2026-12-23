@@ -50,6 +50,8 @@ export function webVaultNotFoundResponse(request: Request): Response {
     headers: {
       'Cache-Control': 'no-store, max-age=0',
       'Content-Type': 'text/plain; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
       'X-Robots-Tag': 'noindex, nofollow, noarchive, nosnippet',
     },
   });
@@ -89,6 +91,10 @@ export function hiddenWebVaultServiceWorkerResponse(request: Request): Response 
       'Cache-Control': 'no-store, max-age=0',
       'Content-Type': 'application/javascript; charset=utf-8',
       'Service-Worker-Allowed': '/',
+      // No CSP here: a blocking policy could stop the self-destroying
+      // worker from running and strand the cached shell.
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
       'X-Robots-Tag': 'noindex, nofollow, noarchive, nosnippet',
     },
   });

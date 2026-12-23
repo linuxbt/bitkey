@@ -1223,17 +1223,29 @@ async function runInsertBatch(db: D1Database, table: string, statements: D1Prepa
   }
 }
 
+function legacySizeOnlyWarning(count: number): string {
+  return `${count} external attachment blob(s) were restored with size-only verification: ` +
+    'the signed manifest of this legacy archive carries no attachment SHA-256, so a same-size replacement ' +
+    'blob on the backup destination would not have been detected';
+}
+
 async function restoreBlobFiles(
   env: Env,
   db: BackupPayload['db'],
   files: Record<string, Uint8Array>,
   quiesce: RestoreQuiesce,
-  pendingFallback: Map<string, string> = new Map()
+  pendingFallback: Map<string, string> = new Map(),
+  manifest?: BackupPayload['manifest']
 ): Promise<AttachmentRestoreResult> {
   const restoredAttachments: SqlRow[] = [];
   const stagedBlobs: StagedBlob[] = [];
   const skippedItems: BackupImportSkipSummary['items'] = [];
   let recoveredFromPending = 0;
+  // Legacy external blobs merged inline (recovery CLI) carry the same
+  // size-only downgrade as the remote path: count and warn identically
+  // instead of restoring them silently.
+  const manifestLookup = manifest ? buildAttachmentBlobLookup(manifest) : null;
+  let legacySizeOnlyCount = 0;
 
   for (const row of db.attachments || []) {
     const cipherId = String(row.cipher_id || '').trim();
@@ -1269,6 +1281,8 @@ async function restoreBlobFiles(
       });
       stagedBlobs.push({ stagedKey, liveKey, size: bytes.byteLength });
       restoredAttachments.push(row);
+      const ref = manifestLookup?.get(`${cipherId}/${attachmentId}`);
+      if (ref && !ref.sha256Hex) legacySizeOnlyCount += 1;
     } catch (error) {
       if (error instanceof Error && error.message.includes('quiesce lease was lost')) throw error;
       skippedItems.push({
@@ -1279,6 +1293,12 @@ async function restoreBlobFiles(
     }
   }
 
+  const warnings: string[] = [];
+  if (legacySizeOnlyCount) warnings.push(legacySizeOnlyWarning(legacySizeOnlyCount));
+  if (recoveredFromPending) {
+    warnings.push(
+      `${recoveredFromPending} attachment(s) were retrieved from the staged copies of a previous failed restore attempt`);
+  }
   return {
     imported: restoredAttachments.length,
     restoredAttachments,
@@ -1288,9 +1308,7 @@ async function restoreBlobFiles(
       attachments: skippedItems.length,
       items: skippedItems,
     },
-    warnings: recoveredFromPending
-      ? [`${recoveredFromPending} attachment(s) were retrieved from the staged copies of a previous failed restore attempt`]
-      : [],
+    warnings,
   };
 }
 
@@ -1457,11 +1475,12 @@ async function restoreRemoteAttachmentFiles(
       if (actual !== ref.sha256Hex.toLowerCase()) {
         throw new Error(`Backup attachment content does not match the signed manifest: ${inlinePath}`);
       }
-    } else if (!inlineBytes && ref && !ref.sha256Hex) {
+    } else if (ref && !ref.sha256Hex) {
       // Legacy archive: the signed manifest carries no blob hash, so this
-      // external blob can only be size-checked. That downgrade is counted
-      // and surfaced as an explicit warning in the restore result and
-      // audit log — never applied silently.
+      // external blob can only be size-checked. Counted whether the bytes
+      // arrived from the destination or were merged inline by the
+      // recovery CLI, matching the pre-restore integrity count — the
+      // downgrade is surfaced as an explicit warning, never silent.
       legacySizeOnlyCount += 1;
     }
     try {
@@ -1486,10 +1505,7 @@ async function restoreRemoteAttachmentFiles(
 
   const warnings: string[] = [];
   if (legacySizeOnlyCount) {
-    warnings.push(
-      `${legacySizeOnlyCount} external attachment blob(s) were restored with size-only verification: ` +
-      'the signed manifest of this legacy archive carries no attachment SHA-256, so a same-size replacement ' +
-      'blob on the backup destination would not have been detected');
+    warnings.push(legacySizeOnlyWarning(legacySizeOnlyCount));
   }
   if (recoveredFromPending) {
     warnings.push(
@@ -1654,7 +1670,7 @@ export async function importBackupArchiveBytes(
       stageDetail: 'txt_backup_restore_progress_local_files_detail',
       replaceExisting,
     });
-    const restored = await restoreBlobFiles(env, db, parsed.files, quiesce, pendingPromotionFallback(pendingPromotion));
+    const restored = await restoreBlobFiles(env, db, parsed.files, quiesce, pendingPromotionFallback(pendingPromotion), prepared.payload.manifest);
     stagedBlobs = restored.stagedBlobs;
     const restoredAttachmentKeys = new Set((restored.restoredAttachments || []).map(attachmentRowKey));
     const failedRestoreRows = (db.attachments || []).filter((row) => !restoredAttachmentKeys.has(attachmentRowKey(row)));

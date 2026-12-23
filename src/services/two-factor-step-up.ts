@@ -171,6 +171,7 @@ export async function verifyExistingTwoFactorStepUp(
   const rateLimit = new RateLimitService(env.DB);
   const budgetKey = await stepUpBudgetKey(user.id);
   let reserved = false;
+  let reservedWindowAnchor: number | undefined;
   let delayMs = 0;
   try {
     // Reserve before proof verification so concurrent guesses cannot
@@ -181,6 +182,7 @@ export async function verifyExistingTwoFactorStepUp(
     const budget = await rateLimit.reserveAccountLoginAttempt(budgetKey, { authenticated: true });
     if (!budget.allowed) return false;
     reserved = true;
+    reservedWindowAnchor = budget.windowAnchor;
     delayMs = budget.delayMs;
   } catch {
     // Limiter unavailable: fall through to proof verification.
@@ -250,7 +252,7 @@ export async function verifyExistingTwoFactorStepUp(
     // Success refunds this attempt's reservation; failure keeps it
     // counted against the hourly cap.
     if (verified && reserved) {
-      await rateLimit.refundAccountLoginAttempt(budgetKey, { authenticated: true });
+      await rateLimit.refundAccountLoginAttempt(budgetKey, { authenticated: true, windowAnchor: reservedWindowAnchor });
     }
   } catch {
     // Limiter unavailable: the proof result above still stands.

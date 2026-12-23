@@ -175,9 +175,16 @@ function parseCookieValue(request: Request, name: string): string | null {
 function readBodyValue(body: Record<string, string>, names: string[]): string | undefined {
   for (const name of names) {
     const value = body[name];
-    if (value != null) return value;
+    // JSON bodies can carry non-strings despite the Record type;
+    // downstream .trim()/comparisons must never see them.
+    if (typeof value === 'string') return value;
   }
   return undefined;
+}
+
+function readBodyStringField(body: Record<string, string>, name: string): string {
+  const value = body[name];
+  return typeof value === 'string' ? value.trim() : '';
 }
 
 async function sha256Hex(value: string): Promise<string> {
@@ -469,8 +476,8 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       return identityErrorResponse('Invalid web origin', 'invalid_request', 403);
     }
     const trustCookie = webSession ? parseCookieValue(request, WEB_TRUST_COOKIE) : null;
-    const email = body.username?.toLowerCase();
-    const passwordHash = body.password;
+    const email = typeof body.username === 'string' ? body.username.toLowerCase() : undefined;
+    const passwordHash = typeof body.password === 'string' ? body.password : undefined;
     const authRequestId = readBodyValue(body, ['authRequest', 'AuthRequest']);
     const twoFactorToken = readBodyValue(body, ['twoFactorToken', 'TwoFactorToken']);
     const twoFactorProvider = readBodyValue(body, ['twoFactorProvider', 'TwoFactorProvider']);
@@ -496,7 +503,9 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     if (!loginCheck.allowed || !accountCheck.allowed) {
       await Promise.all([
         loginCheck.allowed ? rateLimit.refundLoginReservation(loginCheck.reservationKey) : Promise.resolve(),
-        accountCheck.allowed ? rateLimit.refundAccountLoginAttempt(accountIdentifier) : Promise.resolve(),
+        accountCheck.allowed
+          ? rateLimit.refundAccountLoginAttempt(accountIdentifier, { windowAnchor: accountCheck.windowAnchor })
+          : Promise.resolve(),
       ]);
       const retryAfterSeconds = !loginCheck.allowed
         ? loginCheck.retryAfterSeconds!
@@ -581,7 +590,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         // response (which may save a passkey challenge row).
         const [, challenge] = await Promise.all([
           storage.batchStatements(
-            rateLimit.loginRefundStatements(loginIdentifier, loginCheck.reservationKey, accountIdentifier)
+            rateLimit.loginRefundStatements(loginIdentifier, loginCheck.reservationKey, accountIdentifier, accountCheck.windowAnchor)
           ),
           twoFactorRequiredResponse(request, env, storage, user, 'Two factor required.', effectiveWebAuthnCredentials),
         ]);
@@ -628,7 +637,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
           }, `auth.login.failed.bad_two_factor:${user.id}:${normalizedTwoFactorProvider}`);
           const [, challenge] = await Promise.all([
             storage.batchStatements(
-              rateLimit.loginRefundStatements(loginIdentifier, loginCheck.reservationKey, accountIdentifier)
+              rateLimit.loginRefundStatements(loginIdentifier, loginCheck.reservationKey, accountIdentifier, accountCheck.windowAnchor)
             ),
             twoFactorRequiredResponse(request, env, storage, user, 'Two factor required.', effectiveWebAuthnCredentials),
           ]);
@@ -773,7 +782,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       ));
     }
     finalStatements.push(
-      ...rateLimit.loginSuccessClearStatements(loginIdentifier, loginCheck.reservationKey, accountIdentifier)
+      ...rateLimit.loginSuccessClearStatements(loginIdentifier, loginCheck.reservationKey, accountIdentifier, accountCheck.windowAnchor)
     );
     // Refresh-token insert rides the same batch. Its device binding
     // uses the predicted session: the presenting row already exists,
@@ -869,7 +878,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     return webResponse;
 
   } else if (grantType === 'webauthn') {
-    const token = String(body.token || '').trim();
+    const token = readBodyStringField(body, 'token');
     const loginIdentifier = await loginRateLimitKey(clientIdentifier!, grantType, token || 'missing-token');
     const loginCheck = await rateLimit.checkLoginAttempt(loginIdentifier);
     if (!loginCheck.allowed) {
@@ -996,12 +1005,25 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     }
     const uid = clientId.slice(5);
     const loginIdentifier = await loginRateLimitKey(clientIdentifier!, grantType, uid);
+    const accountIdentifier = await accountRateLimitKey(grantType, uid);
 
-    // Check login lockout before user lookup to reduce user-enumeration signal
-    const loginCheck = await rateLimit.checkLoginAttempt(loginIdentifier);
-    if (!loginCheck.allowed) {
+    // Reserve both the per-IP slot and the cross-IP per-account budget
+    // before user lookup (same as the password grant): rotating source
+    // IPs must not multiply API-key guessing for one account.
+    const { login: loginCheck, account: accountCheck } =
+      await rateLimit.reserveLoginBudgets(loginIdentifier, accountIdentifier);
+    if (!loginCheck.allowed || !accountCheck.allowed) {
+      await Promise.all([
+        loginCheck.allowed ? rateLimit.refundLoginReservation(loginCheck.reservationKey) : Promise.resolve(),
+        accountCheck.allowed
+          ? rateLimit.refundAccountLoginAttempt(accountIdentifier, { windowAnchor: accountCheck.windowAnchor })
+          : Promise.resolve(),
+      ]);
+      const retryAfterSeconds = !loginCheck.allowed
+        ? loginCheck.retryAfterSeconds!
+        : accountCheck.retryAfterSeconds!;
       return identityErrorResponse(
-        `Too many failed login attempts. Try again in ${Math.ceil(loginCheck.retryAfterSeconds! / 60)} minutes.`,
+        `Too many failed login attempts. Try again in ${Math.ceil(retryAfterSeconds / 60)} minutes.`,
         'TooManyRequests',
         429
       );
@@ -1054,8 +1076,10 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       await persistIdentityDevicePushToken(env, storage, user.id, deviceSession, deviceInfo.deviceType, body);
     }
 
-    // Successful login - clear failed attempts
+    // Successful login - clear failed attempts and refund this
+    // attempt's account-budget reservation.
     await rateLimit.clearLoginAttempts(loginIdentifier, loginCheck.reservationKey);
+    await rateLimit.refundAccountLoginAttempt(accountIdentifier, { windowAnchor: accountCheck.windowAnchor });
 
     const accessToken = await auth.generateAccessToken(user, deviceSession);
     const refreshToken = await auth.generateRefreshToken(user, deviceSession, resolveRefreshClientType(request, body));
@@ -1161,7 +1185,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       unofficialServer: true,
     });
   } else if (grantType === 'refresh_token') {
-    const presentedToken = String(body.refresh_token || '').trim() || (
+    const presentedToken = readBodyStringField(body, 'refresh_token') || (
       shouldUseWebSession(request)
         ? parseCookieValue(request, WEB_REFRESH_COOKIE)
         : null
@@ -1344,7 +1368,9 @@ export async function handleRevocation(request: Request, env: Env): Promise<Resp
     return new Response(null, { status: 200, headers: { 'Cache-Control': 'no-store', Pragma: 'no-cache' } });
   }
 
-  const token = String(body.token || '').trim() || (
+  const token = (body && typeof body === 'object' && !Array.isArray(body)
+    ? readBodyStringField(body, 'token')
+    : '') || (
     shouldUseWebSession(request)
       ? (parseCookieValue(request, WEB_REFRESH_COOKIE) || '')
       : ''

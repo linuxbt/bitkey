@@ -101,7 +101,15 @@ const ALLOWED_METADATA_KEYS = new Set([
   // SHA-256 of the invite code (never the code itself).
   'inviteId',
   'checksumMismatchAccepted',
+  'selfDelete',
 ]);
+
+const AUDIT_RETENTION_DAY_OPTIONS = [7, 30, 90, 180, 365] as const;
+const AUDIT_MAX_ENTRY_OPTIONS = [1_000, 5_000, 10_000, 50_000] as const;
+
+function isUnlimitedAuditValue(value: unknown): boolean {
+  return value === null || value === 0 || value === '0' || value === 'forever' || value === 'unlimited';
+}
 
 function normalizePositiveInteger(value: unknown, allowed: readonly number[]): number | null {
   if (value === null || value === 0 || value === '0' || value === 'forever' || value === 'unlimited') return null;
@@ -111,15 +119,15 @@ function normalizePositiveInteger(value: unknown, allowed: readonly number[]): n
 
 export function normalizeAuditLogSettings(value: unknown): AuditLogSettings {
   const input = value && typeof value === 'object' ? value as Record<string, unknown> : {};
-  const retentionDays = normalizePositiveInteger(input.retentionDays, [7, 30, 90, 180, 365]);
-  const maxEntries = normalizePositiveInteger(input.maxEntries, [1_000, 5_000, 10_000, 50_000]);
+  const retentionDays = normalizePositiveInteger(input.retentionDays, AUDIT_RETENTION_DAY_OPTIONS);
+  const maxEntries = normalizePositiveInteger(input.maxEntries, AUDIT_MAX_ENTRY_OPTIONS);
 
   if (retentionDays) return { retentionDays, maxEntries: null };
   if (maxEntries) return { retentionDays: null, maxEntries };
-  if (input.retentionDays === null || input.retentionDays === 0 || input.retentionDays === '0') {
+  if (isUnlimitedAuditValue(input.retentionDays)) {
     return { retentionDays: null, maxEntries: null };
   }
-  if (input.maxEntries === null || input.maxEntries === 0 || input.maxEntries === '0') {
+  if (isUnlimitedAuditValue(input.maxEntries)) {
     return { retentionDays: null, maxEntries: null };
   }
 
@@ -128,12 +136,42 @@ export function normalizeAuditLogSettings(value: unknown): AuditLogSettings {
   };
 }
 
+// Strict input check for the admin save endpoint: a present field must
+// be one of the offered options (or an unlimited marker). Without this,
+// an invalid value silently normalized to the 90-day default and pruned
+// logs the admin never asked to prune. Returns an error message or null.
+export function validateAuditLogSettingsInput(value: unknown): string | null {
+  const input = value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+  if (!input) return 'Invalid audit log settings';
+  const check = (field: string, allowed: readonly number[]): string | null => {
+    if (!(field in input) || input[field] === undefined) return null;
+    const raw = input[field];
+    if (isUnlimitedAuditValue(raw)) return null;
+    const parsed = typeof raw === 'number' || typeof raw === 'string' ? Number(raw) : NaN;
+    return Number.isInteger(parsed) && allowed.includes(parsed)
+      ? null
+      : `Invalid ${field}: expected one of ${allowed.join(', ')} or unlimited`;
+  };
+  const retentionError = check('retentionDays', AUDIT_RETENTION_DAY_OPTIONS);
+  if (retentionError) return retentionError;
+  const maxEntriesError = check('maxEntries', AUDIT_MAX_ENTRY_OPTIONS);
+  if (maxEntriesError) return maxEntriesError;
+  if (!('retentionDays' in input) && !('maxEntries' in input)) {
+    return 'Invalid audit log settings: retentionDays or maxEntries is required';
+  }
+  return null;
+}
+
 export function auditRequestMetadata(request: Request): Record<string, unknown> {
   const url = new URL(request.url);
   return {
     method: request.method,
     path: url.pathname,
-    ip: request.headers.get('CF-Connecting-IP') || request.headers.get('X-Forwarded-For') || null,
+    // Only CF-Connecting-IP is trustworthy; X-Forwarded-For is
+    // client-spoofable and must not land in the audit log as fact.
+    ip: request.headers.get('CF-Connecting-IP') || null,
     userAgent: request.headers.get('User-Agent') || null,
   };
 }

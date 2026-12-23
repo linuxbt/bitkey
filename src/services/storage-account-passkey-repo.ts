@@ -300,9 +300,16 @@ export async function updateAccountPasskeyCounter(
   updatedAt: string
 ): Promise<void> {
   await ensureAccountPasskeySchema(db);
+  // Monotonic guard: a replayed/older assertion (or a racing request
+  // that verified first) must never roll the stored counter back.
+  // Counter 0 means the authenticator does not support counters;
+  // 0 -> 0 still refreshes updated_at, 0 never overwrites a real value.
   await db
-    .prepare('UPDATE webauthn_credentials SET counter = ?, updated_at = ? WHERE user_id = ? AND credential_id = ?')
-    .bind(counter, updatedAt, userId, credentialId)
+    .prepare(
+      'UPDATE webauthn_credentials SET counter = MAX(counter, ?), updated_at = ? ' +
+      'WHERE user_id = ? AND credential_id = ? AND (? > counter OR (? = 0 AND counter = 0))'
+    )
+    .bind(counter, updatedAt, userId, credentialId, counter, counter)
     .run();
 }
 

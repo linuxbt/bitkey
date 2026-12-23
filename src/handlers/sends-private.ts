@@ -11,7 +11,7 @@ import {
   BlobCleanupError,
   getBlobStorageMaxBytes,
   getSendFileObjectKey,
-  getBlobObject,
+  blobObjectExists,
   putBlobObject,
   deleteBlobObject,
 } from '../services/blob-store';
@@ -257,7 +257,7 @@ async function processSendFileUpload(
   // is stale: exactly one concurrent upload wins the pending -> claimed
   // transition, the rest are refused instead of overwriting the blob.
   // A completed/legacy Send (state 0) can never be claimed again.
-  if (await getBlobObject(env, path)
+  if (await blobObjectExists(env, path)
     || !(await storage.claimSendFileUpload(send.id, send.userId, fileId))) {
     return errorResponse('Send file has already been uploaded', 409);
   }
@@ -967,12 +967,14 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   // allowance; its successful proof resets the budget instead.
   const overwriteBudgetKey = `${userId}:send-overwrite`;
   let bulkOverwrite = false;
+  let overwriteBucketKey: string | undefined;
   if ((textOverwritten || deletionMovedLater) && !sensitiveChange) {
     try {
       const allowance = await new RateLimitService(env.DB).consumeBudgetWithWindow(
         overwriteBudgetKey, SEND_OVERWRITE_FREE_PER_HOUR, SEND_OVERWRITE_WINDOW_SECONDS
       );
       bulkOverwrite = !allowance.allowed;
+      overwriteBucketKey = allowance.bucketKey;
     } catch {
       // Limiter-store failure falls open, as with the cipher gate: the
       // counter lives in the same D1 as the Send write itself.
@@ -997,7 +999,7 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
       // One proof covers the next allowance block of overwrites/extensions.
       try {
         await new RateLimitService(env.DB).clearBudgetWithWindow(
-          overwriteBudgetKey, SEND_OVERWRITE_WINDOW_SECONDS
+          overwriteBudgetKey, SEND_OVERWRITE_WINDOW_SECONDS, overwriteBucketKey
         );
       } catch {
         // Allowance stays exhausted; the next overwrite proves again.
@@ -1036,7 +1038,11 @@ export async function handleDeleteSend(request: Request, env: Env, userId: strin
   const fileId = fileData && typeof fileData.id === 'string' ? fileData.id : null;
   await storage.deleteSend(sendId, userId);
   if (fileId) {
-    await deleteBlobObject(env, getSendFileObjectKey(send.id, fileId));
+    // The row is already gone; a blob-store failure only orphans the
+    // object (reconciliation cleans it) and must not 500 the delete.
+    await deleteBlobObject(env, getSendFileObjectKey(send.id, fileId)).catch((error) => {
+      console.warn('Send blob delete failed; object orphaned for reconciliation', error);
+    });
   }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
@@ -1088,7 +1094,9 @@ export async function handleBulkDeleteSends(request: Request, env: Env, userId: 
 
   const revisionDate = await storage.bulkDeleteSends(ids, userId);
   for (const blobKey of blobKeys) {
-    await deleteBlobObject(env, blobKey);
+    await deleteBlobObject(env, blobKey).catch((error) => {
+      console.warn('Send blob delete failed; object orphaned for reconciliation', error);
+    });
   }
   if (revisionDate) {
     notifyVaultSyncForRequest(request, env, userId, revisionDate);

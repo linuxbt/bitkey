@@ -200,10 +200,33 @@ export async function upgradePasswordVerifier(
 }
 
 export async function setUserKeyId(db: D1Database, userId: string, userKeyId: string): Promise<boolean> {
-  // Write-once like the Bitwarden server. saveUser() never touches this column.
+  // First write is session-only (Bitwarden-compatible). saveUser()
+  // never touches this column; replacement/clearing go through the
+  // dedicated functions below.
   const result = await db.prepare(
     'UPDATE users SET user_key_id = ? WHERE id = ? AND user_key_id IS NULL'
   ).bind(userKeyId, userId).run();
+  return (result.meta.changes ?? 0) > 0;
+}
+
+// Overwrite an existing id, CAS-guarded on the value the caller read
+// (and proof-verified against). The handler requires master-password
+// + step-up proof before calling this.
+export async function replaceUserKeyId(
+  db: D1Database, userId: string, expectedUserKeyId: string, userKeyId: string
+): Promise<boolean> {
+  const result = await db.prepare(
+    'UPDATE users SET user_key_id = ? WHERE id = ? AND user_key_id = ?'
+  ).bind(userKeyId, userId, expectedUserKeyId).run();
+  return (result.meta.changes ?? 0) > 0;
+}
+
+// Key-material rotation invalidates the recorded id: clear it so the
+// next client login records the new key's id session-only.
+export async function clearUserKeyId(db: D1Database, userId: string): Promise<boolean> {
+  const result = await db.prepare(
+    'UPDATE users SET user_key_id = NULL WHERE id = ? AND user_key_id IS NOT NULL'
+  ).bind(userId).run();
   return (result.meta.changes ?? 0) > 0;
 }
 

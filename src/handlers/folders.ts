@@ -210,9 +210,7 @@ export async function handleDeleteFolder(request: Request, env: Env, userId: str
   );
   if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
 
-  await storage.clearFolderFromCiphers(userId, id);
-  await storage.deleteFolder(id, userId);
-  const revisionDate = await storage.updateRevisionDate(userId);
+  const revisionDate = await storage.deleteFolderAtomic(id, userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyUserFolderDelete(env, {
     userId,

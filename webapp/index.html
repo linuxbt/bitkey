@@ -11,8 +11,10 @@
     img-src 'self' data:;
     connect-src 'self' https://api.pwnedpasswords.com;
     font-src 'self';
-    form-action 'self';
-    base-uri 'self';
+    worker-src 'self';
+    object-src 'none';
+    form-action 'none';
+    base-uri 'none';
   " />
 
     <link rel="icon" type="image/svg+xml" href="/nodewarden-logo-bg.svg" />

@@ -24,22 +24,38 @@ const newSendBytes = "CASE WHEN NEW.type = 1 THEN json_extract(NEW.data, '$.size
 const oldSendBytes = "CASE WHEN OLD.type = 1 THEN COALESCE(json_extract(OLD.data, '$.size'), 0) ELSE 0 END";
 
 export const STORAGE_QUOTA_TRIGGERS = [
-  ...['INSERT', 'UPDATE'].map(event => 'CREATE TRIGGER IF NOT EXISTS quota_attachments_' + event.toLowerCase() + ' BEFORE ' + event + ' ON attachments BEGIN ' + check('NEW.size', usage('(SELECT user_id FROM ciphers WHERE id = NEW.cipher_id)', 'NEW.id')) + ' END'),
-  ...['INSERT', 'UPDATE'].map(event => 'CREATE TRIGGER IF NOT EXISTS quota_sends_' + event.toLowerCase() + ' BEFORE ' + event + ' ON sends WHEN NEW.type = 1 BEGIN ' + check("json_extract(NEW.data, '$.size')", usage('NEW.user_id', "''", 'NEW.id')) + ' END'),
-  'CREATE TRIGGER IF NOT EXISTS quota_cipher_owner BEFORE UPDATE OF user_id ON ciphers WHEN NEW.user_id <> OLD.user_id BEGIN SELECT CASE WHEN ' + usage('NEW.user_id').bytes + ' + (SELECT COALESCE(SUM(size), 0) FROM attachments WHERE cipher_id = OLD.id) > ' + LIMITS.storage.maxUserFileBytes + ' OR ' + usage('NEW.user_id').objects + ' + (SELECT COUNT(*) FROM attachments WHERE cipher_id = OLD.id) > ' + LIMITS.storage.maxUserFileObjects + " THEN RAISE(ABORT, '" + STORAGE_QUOTA_ERROR + "') END; END",
-  `CREATE TRIGGER IF NOT EXISTS instance_users_insert BEFORE INSERT ON users WHEN (SELECT COUNT(*) FROM users) >= ${LIMITS.storage.maxInstanceUsers} BEGIN SELECT RAISE(ABORT, '${INSTANCE_ACCOUNT_QUOTA_ERROR}'); END`,
+  // Replace (not CREATE IF NOT EXISTS): an existing install must not
+  // keep stale quota definitions after limits/logic change. Drops and
+  // recreates ride the same schema batch, so no window is unguarded.
+  'DROP TRIGGER IF EXISTS quota_attachments_insert',
+  'DROP TRIGGER IF EXISTS quota_attachments_update',
+  'DROP TRIGGER IF EXISTS quota_sends_insert',
+  'DROP TRIGGER IF EXISTS quota_sends_update',
+  'DROP TRIGGER IF EXISTS quota_cipher_owner',
+  'DROP TRIGGER IF EXISTS instance_users_insert',
+  'DROP TRIGGER IF EXISTS instance_files_limit',
+  'DROP TRIGGER IF EXISTS instance_attachments_insert',
+  'DROP TRIGGER IF EXISTS instance_attachments_delete',
+  'DROP TRIGGER IF EXISTS instance_attachments_update',
+  'DROP TRIGGER IF EXISTS instance_sends_insert',
+  'DROP TRIGGER IF EXISTS instance_sends_delete',
+  'DROP TRIGGER IF EXISTS instance_sends_update',
+  ...['INSERT', 'UPDATE'].map(event => 'CREATE TRIGGER quota_attachments_' + event.toLowerCase() + ' BEFORE ' + event + ' ON attachments BEGIN ' + check('NEW.size', usage('(SELECT user_id FROM ciphers WHERE id = NEW.cipher_id)', 'NEW.id')) + ' END'),
+  ...['INSERT', 'UPDATE'].map(event => 'CREATE TRIGGER quota_sends_' + event.toLowerCase() + ' BEFORE ' + event + ' ON sends WHEN NEW.type = 1 BEGIN ' + check("json_extract(NEW.data, '$.size')", usage('NEW.user_id', "''", 'NEW.id')) + ' END'),
+  'CREATE TRIGGER quota_cipher_owner BEFORE UPDATE OF user_id ON ciphers WHEN NEW.user_id <> OLD.user_id BEGIN SELECT CASE WHEN ' + usage('NEW.user_id').bytes + ' + (SELECT COALESCE(SUM(size), 0) FROM attachments WHERE cipher_id = OLD.id) > ' + LIMITS.storage.maxUserFileBytes + ' OR ' + usage('NEW.user_id').objects + ' + (SELECT COUNT(*) FROM attachments WHERE cipher_id = OLD.id) > ' + LIMITS.storage.maxUserFileObjects + " THEN RAISE(ABORT, '" + STORAGE_QUOTA_ERROR + "') END; END",
+  `CREATE TRIGGER instance_users_insert BEFORE INSERT ON users WHEN (SELECT COUNT(*) FROM users) >= ${LIMITS.storage.maxInstanceUsers} BEGIN SELECT RAISE(ABORT, '${INSTANCE_ACCOUNT_QUOTA_ERROR}'); END`,
   'CREATE TABLE IF NOT EXISTS instance_file_usage (id INTEGER PRIMARY KEY CHECK(id = 1), bytes INTEGER NOT NULL, objects INTEGER NOT NULL)',
-  'CREATE TRIGGER IF NOT EXISTS instance_files_limit BEFORE UPDATE ON instance_file_usage ' +
+  'CREATE TRIGGER instance_files_limit BEFORE UPDATE ON instance_file_usage ' +
     `WHEN (NEW.bytes > OLD.bytes AND NEW.bytes > ${LIMITS.storage.maxInstanceFileBytes}) OR (NEW.objects > OLD.objects AND NEW.objects > ${LIMITS.storage.maxInstanceFileObjects}) ` +
     `BEGIN SELECT RAISE(ABORT, '${INSTANCE_FILE_QUOTA_ERROR}'); END`,
   // AFTER triggers count actual changes, including upserts and cascading deletes.
   // The aggregate changes in the same statement without scanning every user's files.
-  'CREATE TRIGGER IF NOT EXISTS instance_attachments_insert AFTER INSERT ON attachments BEGIN UPDATE instance_file_usage SET bytes = bytes + NEW.size, objects = objects + 1; END',
-  'CREATE TRIGGER IF NOT EXISTS instance_attachments_delete AFTER DELETE ON attachments BEGIN UPDATE instance_file_usage SET bytes = bytes - OLD.size, objects = objects - 1; END',
-  'CREATE TRIGGER IF NOT EXISTS instance_attachments_update AFTER UPDATE OF size ON attachments WHEN NEW.size <> OLD.size BEGIN UPDATE instance_file_usage SET bytes = bytes + NEW.size - OLD.size; END',
-  `CREATE TRIGGER IF NOT EXISTS instance_sends_insert AFTER INSERT ON sends WHEN NEW.type = 1 BEGIN UPDATE instance_file_usage SET bytes = bytes + ${newSendBytes}, objects = objects + 1; END`,
-  `CREATE TRIGGER IF NOT EXISTS instance_sends_delete AFTER DELETE ON sends WHEN OLD.type = 1 BEGIN UPDATE instance_file_usage SET bytes = bytes - ${oldSendBytes}, objects = objects - 1; END`,
-  'CREATE TRIGGER IF NOT EXISTS instance_sends_update AFTER UPDATE OF type, data ON sends ' +
+  'CREATE TRIGGER instance_attachments_insert AFTER INSERT ON attachments BEGIN UPDATE instance_file_usage SET bytes = bytes + NEW.size, objects = objects + 1; END',
+  'CREATE TRIGGER instance_attachments_delete AFTER DELETE ON attachments BEGIN UPDATE instance_file_usage SET bytes = bytes - OLD.size, objects = objects - 1; END',
+  'CREATE TRIGGER instance_attachments_update AFTER UPDATE OF size ON attachments WHEN NEW.size <> OLD.size BEGIN UPDATE instance_file_usage SET bytes = bytes + NEW.size - OLD.size; END',
+  `CREATE TRIGGER instance_sends_insert AFTER INSERT ON sends WHEN NEW.type = 1 BEGIN UPDATE instance_file_usage SET bytes = bytes + ${newSendBytes}, objects = objects + 1; END`,
+  `CREATE TRIGGER instance_sends_delete AFTER DELETE ON sends WHEN OLD.type = 1 BEGIN UPDATE instance_file_usage SET bytes = bytes - ${oldSendBytes}, objects = objects - 1; END`,
+  'CREATE TRIGGER instance_sends_update AFTER UPDATE OF type, data ON sends ' +
     `WHEN ${newSendBytes} <> ${oldSendBytes} OR NEW.type <> OLD.type BEGIN ` +
     `UPDATE instance_file_usage SET bytes = bytes + ${newSendBytes} - ${oldSendBytes}, objects = objects + (NEW.type = 1) - (OLD.type = 1); END`,
   // Derived state, never imported from a backup. Preserve over-limit installations and allow cleanup.

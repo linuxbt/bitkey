@@ -344,10 +344,26 @@ export async function clearDevicePushToken(
     .first<{ push_uuid: string | null }>();
   if (!existing) return null;
 
-  await db
-    .prepare('UPDATE devices SET push_token = NULL, updated_at = ? WHERE user_id = ? AND device_identifier = ?')
-    .bind(new Date().toISOString(), userId, deviceIdentifier)
+  // CAS on the push_uuid just read: a device that re-registered a
+  // fresh token concurrently must not have the new token cleared by
+  // this stale clear (nor its uuid unregistered by the caller).
+  const result = await db
+    .prepare(
+      'UPDATE devices SET push_token = NULL, updated_at = ? ' +
+      'WHERE user_id = ? AND device_identifier = ? AND push_uuid IS ?'
+    )
+    .bind(new Date().toISOString(), userId, deviceIdentifier, existing.push_uuid ?? null)
     .run();
+  if (Number(result.meta.changes ?? 0) === 0) {
+    const current = await db
+      .prepare('SELECT push_uuid FROM devices WHERE user_id = ? AND device_identifier = ? LIMIT 1')
+      .bind(userId, deviceIdentifier)
+      .first<{ push_uuid: string | null }>();
+    if (!current) return null;
+    // Nothing was cleared; report no uuid so the caller does not
+    // unregister the concurrently-registered token.
+    return { pushUuid: null };
+  }
 
   return { pushUuid: existing.push_uuid ?? null };
 }

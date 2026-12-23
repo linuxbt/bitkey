@@ -964,10 +964,25 @@ async function loadAuthenticatedSigner(env: Env, row: BackupSignerRow): Promise<
     const mac = await signerRowMac(env, { ...row, private_key: privateKeyEnvelope, epoch });
     if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup signer key');
     await writeTrustAnchorState(env, TRUST_ANCHOR_STATE_SIGNER, epoch, row.key_id);
-    await env.DB.prepare(
+    const upgrade = await env.DB.prepare(
       `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET private_key = ?, mac = ?, epoch = ?
        WHERE singleton = 1 AND key_id = ? AND mac = ?`
     ).bind(privateKeyEnvelope, mac, epoch, row.key_id, String(row.mac || '')).run();
+    if (Number(upgrade.meta?.changes ?? 0) === 0) {
+      // CAS lost: a concurrent request upgraded (or replaced) the row
+      // first. Accept only if the stored row is the same key, now
+      // MAC-authenticated; anything else is a signer swap — fail closed
+      // instead of signing with a key the row no longer holds.
+      const current = await env.DB.prepare(
+        `SELECT key_id, alg, public_key, private_key, created_at, mac, epoch FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
+      ).first<BackupSignerRow>();
+      if (!current || current.key_id !== row.key_id
+        || current.public_key !== row.public_key
+        || !String(current.mac || '').trim()
+        || !await signerRowAuthenticated(env, current)) {
+        throw new Error(UNAUTHENTICATED_SIGNER_ERROR);
+      }
+    }
   }
   const publicKey = base64UrlToBytes(row.public_key);
   return {

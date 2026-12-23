@@ -269,24 +269,34 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   'CREATE INDEX IF NOT EXISTS idx_used_user_verification_tokens_expires ON used_user_verification_tokens(expires_at)',
 ];
 
-async function executeSchemaStatement(db: D1Database, statement: string): Promise<void> {
+async function executeSchemaStatement(db: D1Database, statement: string): Promise<boolean> {
   try {
     await db.prepare(statement).run();
+    return true;
   } catch (error) {
     const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
     if (msg.includes('already exists') || msg.includes('duplicate column name')) {
-      return;
+      return true;
     }
     // A reused legacy D1 can make one index/trigger unbuildable
     // (missing column, duplicate values for a unique index). That
     // must never brick initialization for the whole vault: log and
-    // continue; tables/columns above still self-heal.
+    // continue; tables/columns above still self-heal. The caller
+    // decides whether the failure is critical (unique index /
+    // trigger) and must block the schema.version write.
     if (/^create (unique )?index|^create trigger/i.test(statement.trim())) {
       console.error('Schema index/trigger skipped:', statement.slice(0, 80), error);
-      return;
+      return false;
     }
     throw error;
   }
+}
+
+// Unique indexes and triggers carry integrity/quota guarantees;
+// silently skipping one and stamping schema.version would never
+// retry it. Plain indexes are performance-only.
+function isCriticalSchemaStatement(statement: string): boolean {
+  return /^create unique index|^create trigger/i.test(statement.trim());
 }
 
 async function ensureAdminUserExists(db: D1Database): Promise<void> {
@@ -308,7 +318,12 @@ const ALTER_ADD_COLUMN = /^ALTER TABLE (\w+) ADD COLUMN (\w+)/i;
 const CREATE_TABLE = /^CREATE TABLE IF NOT EXISTS /i;
 const CREATE_INDEX_OR_TRIGGER = /^CREATE (UNIQUE )?INDEX|^CREATE TRIGGER/i;
 
-export async function ensureStorageSchema(db: D1Database): Promise<void> {
+export interface EnsureStorageSchemaResult {
+  /** Critical statements (unique indexes / triggers) that failed. */
+  criticalFailures: string[];
+}
+
+export async function ensureStorageSchema(db: D1Database): Promise<EnsureStorageSchemaResult> {
   // ~200 idempotent statements run sequentially cost one D1 round
   // trip each: on a remote D1 that made the first request after a
   // schema-version bump take >10s (login appeared hung). Batch
@@ -363,12 +378,20 @@ export async function ensureStorageSchema(db: D1Database): Promise<void> {
     ...STORAGE_QUOTA_TRIGGERS,
     ...VAULT_DATA_QUOTA_TRIGGERS,
   ];
+  const criticalFailures: string[] = [];
   try {
     await db.batch(indexStatements.map((stmt) => db.prepare(stmt)));
   } catch {
     // One unbuildable index/trigger (legacy duplicates) must not
-    // brick init: retry individually, skipping failures.
-    await Promise.all(indexStatements.map((stmt) => executeSchemaStatement(db, stmt)));
+    // brick init: retry individually, skipping failures. Sequential,
+    // not parallel: DROP+CREATE trigger pairs and the usage-counter
+    // reconciliation must apply in order, and parallel DDL against
+    // one D1 can interleave destructively.
+    for (const stmt of indexStatements) {
+      const ok = await executeSchemaStatement(db, stmt);
+      if (!ok && isCriticalSchemaStatement(stmt)) criticalFailures.push(stmt);
+    }
   }
   await ensureAdminUserExists(db);
+  return { criticalFailures };
 }

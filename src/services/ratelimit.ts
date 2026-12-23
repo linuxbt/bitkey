@@ -406,7 +406,7 @@ export class RateLimitService {
         `locked_until = CASE WHEN ? - ${anchor} >= ? THEN excluded.locked_until ELSE ${anchor} END, ` +
         'updated_at = excluded.updated_at, version = version + 1 ' +
         `WHERE ? - ${anchor} >= ? OR attempts < ? ` +
-        'RETURNING attempts, version'
+        'RETURNING attempts, version, locked_until'
       )
       .bind(key, now, now, now, windowMs, now, windowMs, now, windowMs, max);
   }
@@ -788,6 +788,10 @@ export class RateLimitService {
     allowed: boolean;
     delayMs: number;
     retryAfterSeconds?: number;
+    /** Window anchor of this reservation; pass back on refund so a
+     *  refund landing after the window rolled cannot decrement the
+     *  next window's attempts. */
+    windowAnchor?: number;
   }> {
     await this.ensureLoginIpTable();
     const key = accountBudgetRowKey(accountKey, options.authenticated);
@@ -797,7 +801,7 @@ export class RateLimitService {
       this.accountReserveStatement(key, now),
       this.counterAdjustStatement('login', 'login_attempts_ip', 'ip', key, now),
     ]);
-    const row = (insertResult.results?.[0] ?? null) as { attempts: number; version: number } | null;
+    const row = (insertResult.results?.[0] ?? null) as { attempts: number; version: number; locked_until: number | null } | null;
     if (row && Number(row.version) === 0) {
       // A new budget row counts toward the ceiling and may evict the
       // oldest evictable IP rows, but is itself never evicted while
@@ -818,7 +822,7 @@ export class RateLimitService {
     const delayMs = over < 0
       ? 0
       : Math.min(LIMITS.rateLimit.accountLoginMaxDelayMs, 250 * 2 ** over);
-    return { allowed: true, delayMs };
+    return { allowed: true, delayMs, windowAnchor: row.locked_until ?? now };
   }
 
   // Merged login reserve: the IP row and the cross-IP account row
@@ -828,7 +832,7 @@ export class RateLimitService {
   // same batch so a refusal costs no extra trip either.
   async reserveLoginBudgets(loginIdentifier: string, accountIdentifier: string): Promise<{
     login: { allowed: boolean; remainingAttempts: number; reservationKey?: string; retryAfterSeconds?: number };
-    account: { allowed: boolean; delayMs: number; retryAfterSeconds?: number };
+    account: { allowed: boolean; delayMs: number; retryAfterSeconds?: number; windowAnchor?: number };
   }> {
     await this.ensureLoginIpTable();
     const loginKey = loginRowKey(loginIdentifier);
@@ -843,7 +847,7 @@ export class RateLimitService {
       this.db.prepare('SELECT locked_until, updated_at FROM login_attempts_ip WHERE ip = ?').bind(accountKey),
     ]);
     const loginRow = (loginResult.results?.[0] ?? null) as { attempts: number; version: number } | null;
-    const accountRow = (accountResult.results?.[0] ?? null) as { attempts: number; version: number } | null;
+    const accountRow = (accountResult.results?.[0] ?? null) as { attempts: number; version: number; locked_until: number | null } | null;
     if ((loginRow && Number(loginRow.version) === 0) || (accountRow && Number(accountRow.version) === 0)) {
       await this.noteLoginRowCreated(
         now,
@@ -871,7 +875,7 @@ export class RateLimitService {
       }
       login = { allowed: false, remainingAttempts: 0, retryAfterSeconds };
     }
-    let account: { allowed: boolean; delayMs: number; retryAfterSeconds?: number };
+    let account: { allowed: boolean; delayMs: number; retryAfterSeconds?: number; windowAnchor?: number };
     if (!accountRow) {
       const existing = (accountExistingResult.results?.[0] ?? null) as
         { locked_until: number | null; updated_at: number } | null;
@@ -886,6 +890,7 @@ export class RateLimitService {
       account = {
         allowed: true,
         delayMs: over < 0 ? 0 : Math.min(LIMITS.rateLimit.accountLoginMaxDelayMs, 250 * 2 ** over),
+        windowAnchor: accountRow.locked_until ?? now,
       };
     }
     return { login, account };
@@ -915,12 +920,19 @@ export class RateLimitService {
   loginSuccessClearStatements(
     loginIdentifier: string,
     reservationKey: string | undefined,
-    accountIdentifier: string
+    accountIdentifier: string,
+    accountWindowAnchor?: number
   ): D1PreparedStatement[] {
     return [
       this.releaseLoginAttemptSlotStatement(loginRowKey(loginIdentifier)),
-      this.db.prepare('DELETE FROM login_attempts_ip WHERE ip = ?')
-        .bind(accountBudgetRowKey(accountIdentifier)),
+      // Only clear the window this login reserved in; failures
+      // recorded in a newer window are not this login's to erase.
+      accountWindowAnchor == null
+        ? this.db.prepare('DELETE FROM login_attempts_ip WHERE ip = ?')
+          .bind(accountBudgetRowKey(accountIdentifier))
+        : this.db.prepare(
+            'DELETE FROM login_attempts_ip WHERE ip = ? AND COALESCE(locked_until, updated_at) = ?')
+          .bind(accountBudgetRowKey(accountIdentifier), accountWindowAnchor),
       ...this.legacyReservationRefundStatement(reservationKey),
     ];
   }
@@ -930,12 +942,18 @@ export class RateLimitService {
   loginRefundStatements(
     loginIdentifier: string,
     reservationKey: string | undefined,
-    accountIdentifier: string
+    accountIdentifier: string,
+    accountWindowAnchor?: number
   ): D1PreparedStatement[] {
     return [
       this.releaseLoginAttemptSlotStatement(loginRowKey(loginIdentifier)),
-      this.db.prepare('UPDATE login_attempts_ip SET attempts = MAX(0, attempts - 1) WHERE ip = ?')
-        .bind(accountBudgetRowKey(accountIdentifier)),
+      accountWindowAnchor == null
+        ? this.db.prepare('UPDATE login_attempts_ip SET attempts = MAX(0, attempts - 1) WHERE ip = ?')
+          .bind(accountBudgetRowKey(accountIdentifier))
+        : this.db.prepare(
+            'UPDATE login_attempts_ip SET attempts = MAX(0, attempts - 1) ' +
+            'WHERE ip = ? AND COALESCE(locked_until, updated_at) = ?')
+          .bind(accountBudgetRowKey(accountIdentifier), accountWindowAnchor),
       ...this.legacyReservationRefundStatement(reservationKey),
     ];
   }
@@ -946,12 +964,25 @@ export class RateLimitService {
   // same authenticated flag as the reserve it refunds.
   async refundAccountLoginAttempt(
     accountKey: string,
-    options: { authenticated?: boolean } = {}
+    options: { authenticated?: boolean; windowAnchor?: number } = {}
   ): Promise<void> {
     await this.ensureLoginIpTable();
+    // Bound to the reservation's window when the caller passes its
+    // anchor: a refund after the window rolled must not decrement
+    // attempts recorded in the new window.
+    if (options.windowAnchor == null) {
+      await this.db
+        .prepare('UPDATE login_attempts_ip SET attempts = MAX(0, attempts - 1) WHERE ip = ?')
+        .bind(accountBudgetRowKey(accountKey, options.authenticated))
+        .run();
+      return;
+    }
     await this.db
-      .prepare('UPDATE login_attempts_ip SET attempts = MAX(0, attempts - 1) WHERE ip = ?')
-      .bind(accountBudgetRowKey(accountKey, options.authenticated))
+      .prepare(
+        'UPDATE login_attempts_ip SET attempts = MAX(0, attempts - 1) ' +
+        'WHERE ip = ? AND COALESCE(locked_until, updated_at) = ?'
+      )
+      .bind(accountBudgetRowKey(accountKey, options.authenticated), options.windowAnchor)
       .run();
   }
 
@@ -1055,7 +1086,7 @@ export class RateLimitService {
     const count = Math.max(0, Number(row?.count || 0));
 
     if (!row) {
-      return { allowed: false, remaining: 0, retryAfterSeconds };
+      return { allowed: false, remaining: 0, retryAfterSeconds, bucketKey };
     }
     if (Number(row.version) === 0 && !bucketKey.startsWith('instance:')) {
       await this.noteStrictRowCreated(bucketKey, (counterResult.results?.[0] as any)?.row_count ?? null);
@@ -1078,18 +1109,26 @@ export class RateLimitService {
     identifier: string,
     maxRequests: number,
     windowSeconds: number
-  ): Promise<{ allowed: boolean; remaining: number; retryAfterSeconds?: number }> {
+  ): Promise<{ allowed: boolean; remaining: number; retryAfterSeconds?: number; bucketKey?: string }> {
     return this.consumeStrictBudgetWithWindow(identifier, maxRequests, windowSeconds);
   }
 
-  async clearBudgetWithWindow(identifier: string, windowSeconds: number): Promise<void> {
+  // bucketKey (from the consume that exhausted the allowance) binds
+  // the clear to that reservation's window: clearing after a boundary
+  // must not wipe the new window's count. Without it, the current
+  // window is cleared (proof-reset callers that never consumed).
+  async clearBudgetWithWindow(
+    identifier: string,
+    windowSeconds: number,
+    bucketKey?: string
+  ): Promise<void> {
     await this.ensureStrictBudgetTable();
     const windowSize = Math.max(1, Math.floor(windowSeconds));
     const nowSec = Math.floor(Date.now() / 1000);
     const windowStart = nowSec - (nowSec % windowSize);
     let key = identifier.trim() || 'unknown';
     if (key.startsWith('__')) key = `budget:${key}`;
-    const bucketKey = `${key}:${windowStart}`;
+    bucketKey = bucketKey || `${key}:${windowStart}`;
     const result = await this.db.prepare('DELETE FROM rate_limit_buckets WHERE bucket_key = ?')
       .bind(bucketKey).run();
     if (Number(result.meta.changes || 0) > 0 && !bucketKey.startsWith('instance:')) {
@@ -1101,16 +1140,22 @@ export class RateLimitService {
   // (e.g. a soft delete whose CAS lost): a failed attempt must not
   // burn the allowance a successful one would have used, or a run
   // of failures locks the owner out of ordinary single-item deletes
-  // for the rest of the window. Only the current window's bucket is
-  // touched and the count never drops below zero.
-  async refundBudgetWithWindow(identifier: string, windowSeconds: number, units = 1): Promise<void> {
+  // for the rest of the window. Pass the consume's bucketKey so the
+  // refund lands in the reservation's window even after a boundary;
+  // the count never drops below zero.
+  async refundBudgetWithWindow(
+    identifier: string,
+    windowSeconds: number,
+    units = 1,
+    bucketKey?: string
+  ): Promise<void> {
     await this.ensureStrictBudgetTable();
     const windowSize = Math.max(1, Math.floor(windowSeconds));
     const nowSec = Math.floor(Date.now() / 1000);
     const windowStart = nowSec - (nowSec % windowSize);
     let key = identifier.trim() || 'unknown';
     if (key.startsWith('__')) key = `budget:${key}`;
-    const bucketKey = `${key}:${windowStart}`;
+    bucketKey = bucketKey || `${key}:${windowStart}`;
     await this.db
       .prepare('UPDATE rate_limit_buckets SET count = MAX(0, count - ?) WHERE bucket_key = ?')
       .bind(Math.max(1, Math.floor(units)), bucketKey)

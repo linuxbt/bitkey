@@ -17,6 +17,15 @@ type RawGlobalDomain = Partial<GlobalEquivalentDomain> & {
   Excluded?: unknown;
 };
 
+// Generous sanity caps (orders of magnitude above any real rule set:
+// the bundled global list is 23 groups, largest 53 domains) so a
+// hostile or corrupt payload cannot bloat storage or the merge pass.
+// Excess groups/domains are dropped, never an error for normal input.
+const MAX_DOMAIN_GROUPS = 1_000;
+const MAX_DOMAINS_PER_GROUP = 1_000;
+const MAX_TOTAL_DOMAINS = 20_000;
+const MAX_CUSTOM_DOMAIN_ID_LENGTH = 512;
+
 function normalizeDomain(value: unknown): string {
   return normalizeEquivalentDomain(value);
 }
@@ -34,7 +43,7 @@ function normalizeGlobalDomain(entry: RawGlobalDomain): GlobalEquivalentDomain |
   return {
     type,
     domains,
-    excluded: Boolean(entry.excluded ?? entry.Excluded ?? false),
+    excluded: (entry.excluded ?? entry.Excluded) === true,
   };
 }
 
@@ -65,13 +74,18 @@ export function normalizeEquivalentDomains(input: unknown): string[][] {
 
   const groups: string[][] = [];
   const seenGroups = new Set<string>();
+  let totalDomains = 0;
   for (const group of input) {
+    if (groups.length >= MAX_DOMAIN_GROUPS || totalDomains >= MAX_TOTAL_DOMAINS) break;
     if (!Array.isArray(group)) continue;
-    const domains = Array.from(new Set(group.map(normalizeDomain).filter(Boolean)));
+    const domains = Array.from(new Set(
+      group.slice(0, MAX_DOMAINS_PER_GROUP).map(normalizeDomain).filter(Boolean)
+    )).slice(0, MAX_TOTAL_DOMAINS - totalDomains);
     if (domains.length < 2) continue;
     const key = domains.slice().sort().join('\n');
     if (seenGroups.has(key)) continue;
     seenGroups.add(key);
+    totalDomains += domains.length;
     groups.push(domains);
   }
   return groups;
@@ -143,6 +157,7 @@ export function normalizeCustomEquivalentDomains(input: unknown): CustomEquivale
   const rules: CustomEquivalentDomain[] = [];
   const seenGroups = new Set<string>();
   for (const [index, item] of input.entries()) {
+    if (rules.length >= MAX_DOMAIN_GROUPS) break;
     const record = Array.isArray(item)
       ? { domains: item, excluded: false, id: '' }
       : item && typeof item === 'object'
@@ -159,9 +174,14 @@ export function normalizeCustomEquivalentDomains(input: unknown): CustomEquivale
 
     const rawId = String(record.id ?? record.Id ?? '').trim();
     rules.push({
-      id: rawId || createCustomDomainId(domains, index),
+      // An overlong id is replaced with a generated one rather than
+      // dropping the rule or storing an unbounded string.
+      id: rawId && rawId.length <= MAX_CUSTOM_DOMAIN_ID_LENGTH
+        ? rawId
+        : createCustomDomainId(domains, index),
       domains,
-      excluded: Boolean(record.excluded ?? record.Excluded ?? false),
+      // Strict boolean: the string "false" must not exclude a rule.
+      excluded: (record.excluded ?? record.Excluded) === true,
     });
   }
   return rules;
@@ -182,7 +202,7 @@ export function normalizeExcludedGlobalTypes(input: unknown): number[] {
   for (const item of input) {
     const type = Number(typeof item === 'object' && item !== null ? (item as Record<string, unknown>).type : item);
     const excluded = typeof item === 'object' && item !== null
-      ? Boolean((item as Record<string, unknown>).excluded)
+      ? (item as Record<string, unknown>).excluded === true
       : true;
     if (!excluded || !Number.isInteger(type) || !validTypes.has(type) || seen.has(type)) continue;
     seen.add(type);

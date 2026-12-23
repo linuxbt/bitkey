@@ -18,6 +18,7 @@ import { LIMITS } from '../config/limits';
 import { readActingDeviceIdentifier } from '../utils/device';
 import {
   BlobCleanupError,
+  blobObjectExists,
   deleteBlobObject,
   getAttachmentObjectKey,
   getBlobObject,
@@ -125,7 +126,7 @@ async function processAttachmentUpload(
   const path = getAttachmentObjectKey(cipherId, attachment.id);
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   // Both upload routes consume the same D1 permit, even when a KV read is stale.
-  if (await getBlobObject(env, path) || !(await storage.claimAttachmentUpload(attachment, cipher.userId))) {
+  if (await blobObjectExists(env, path) || !(await storage.claimAttachmentUpload(attachment, cipher.userId))) {
     return errorResponse('Attachment file has already been uploaded', 409);
   }
 
@@ -248,6 +249,13 @@ export async function handleCreateAttachment(
   if (!Number.isSafeInteger(fileSize) || fileSize < 0 || fileSize > maxFileSize) {
     return errorResponse('Invalid attachment file size or file exceeds storage limit', 400);
   }
+  // Fail before creating the row: without a usable JWT secret no
+  // upload token can be minted, and a stranded metadata row would
+  // count against the attachment limit with no way to upload.
+  const jwtSecret = getSafeJwtSecret(env);
+  if (!jwtSecret) {
+    return errorResponse('Server configuration error', 500);
+  }
   const attachmentId = generateUUID();
 
   // Create attachment metadata
@@ -274,10 +282,6 @@ export async function handleCreateAttachment(
   // Get updated cipher for response
   const updatedCipher = await storage.getCipherForUser(cipherId, userId);
   const attachments = await storage.getAttachmentsByCipher(cipherId);
-  const jwtSecret = getSafeJwtSecret(env);
-  if (!jwtSecret) {
-    return errorResponse('Server configuration error', 500);
-  }
   const uploadToken = await createAttachmentUploadToken(userId, cipherId, attachmentId, jwtSecret);
 
   return jsonResponse({
@@ -285,7 +289,7 @@ export async function handleCreateAttachment(
     attachmentId: attachmentId,
     url: buildDirectUploadUrl(request, `/api/ciphers/${cipherId}/attachment/${attachmentId}`, uploadToken),
     fileUploadType: 1,
-    cipherResponse: cipherToResponse(updatedCipher!, attachments),
+    cipherResponse: cipherToResponse(updatedCipher ?? cipher, attachments),
   });
 }
 
@@ -377,8 +381,12 @@ export async function handleGetAttachment(
   }
   const responseAttachment = applyCipherEmbeddedAttachmentMetadata(cipher, [attachment])[0] || attachment;
 
-  // Generate short-lived download token
-  const token = await createFileDownloadToken(cipherId, attachmentId, env.JWT_SECRET);
+  // Generate short-lived download token (never with a raw/unsafe secret)
+  const jwtSecret = getSafeJwtSecret(env);
+  if (!jwtSecret) {
+    return errorResponse('Server configuration error', 500);
+  }
+  const token = await createFileDownloadToken(cipherId, attachmentId, jwtSecret);
   
   // Generate download URL with token
   const url = new URL(request.url);
@@ -530,14 +538,16 @@ export async function handlePublicDownloadAttachment(
   }
 
   const path = getAttachmentObjectKey(cipherId, attachmentId);
-  const firstUse = await storage.consumeAttachmentDownloadToken(claims.jti, claims.exp);
-  if (!firstUse) {
-    return errorResponse('Invalid or expired token', 401);
-  }
-
+  // Fetch the blob before consuming the single-use token: a missing
+  // blob must not burn the recipient's only download.
   const object = await getBlobObject(env, path);
   if (!object) {
     return errorResponse('Attachment file not found', 404);
+  }
+  const firstUse = await storage.consumeAttachmentDownloadToken(claims.jti, claims.exp);
+  if (!firstUse) {
+    await object.body?.cancel().catch(() => undefined);
+    return errorResponse('Invalid or expired token', 401);
   }
 
   return new Response(object.body, {
@@ -603,7 +613,10 @@ async function finishAttachmentDelete(
   }
   const updatedCipher = await storage.getCipherForUser(cipherId, cipher.userId);
   const attachments = await storage.getAttachmentsByCipher(cipherId);
-  const cipherResponse = cipherToResponse(updatedCipher!, attachments);
+  // The cipher may have been permanently deleted concurrently; the
+  // attachment deletion still succeeded, so report it with a null
+  // cipher instead of 500ing on the missing row.
+  const cipherResponse = updatedCipher ? cipherToResponse(updatedCipher, attachments) : null;
   return attachRotatedRecoveryCode(jsonResponse({
     cipher: cipherResponse,
     object: 'deleteAttachment',

@@ -357,15 +357,25 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
   } catch {
     return errorResponse('Invalid JSON', 400);
   }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return errorResponse('Request body must be a JSON object', 400);
+  }
 
-  const email = body.email?.toLowerCase().trim();
-  const name = body.name?.trim() || email;
-  const masterPasswordHash = body.masterPasswordHash;
-  const key = body.key;
-  const privateKey = body.keys?.encryptedPrivateKey;
-  const publicKey = body.keys?.publicKey;
-  const inviteCode = (body.inviteCode || '').trim();
-  const masterPasswordHint = normalizeMasterPasswordHint(body.masterPasswordHint);
+  const email = typeof body.email === 'string' ? body.email.toLowerCase().trim() : undefined;
+  const name = (typeof body.name === 'string' ? body.name.trim() : '') || email;
+  const masterPasswordHash = typeof body.masterPasswordHash === 'string' ? body.masterPasswordHash : undefined;
+  const key = typeof body.key === 'string' ? body.key : undefined;
+  const keysRecord = body.keys && typeof body.keys === 'object' && !Array.isArray(body.keys)
+    ? body.keys
+    : undefined;
+  const privateKey = typeof keysRecord?.encryptedPrivateKey === 'string'
+    ? keysRecord.encryptedPrivateKey
+    : undefined;
+  const publicKey = typeof keysRecord?.publicKey === 'string' ? keysRecord.publicKey : undefined;
+  const inviteCode = typeof body.inviteCode === 'string' ? body.inviteCode.trim() : '';
+  const masterPasswordHint = normalizeMasterPasswordHint(
+    typeof body.masterPasswordHint === 'string' ? body.masterPasswordHint : null
+  );
 
   if (!email || !masterPasswordHash || !key) {
     return errorResponse('Email, masterPasswordHash, and key are required', 400);
@@ -537,7 +547,9 @@ export async function handleGetPasswordHint(request: Request, env: Env): Promise
     return errorResponse('Invalid JSON', 400);
   }
 
-  const email = String(body.email || '').trim().toLowerCase();
+  const email = body && typeof body === 'object' && typeof body.email === 'string'
+    ? body.email.trim().toLowerCase()
+    : '';
   if (!email) {
     return errorResponse('Email is required', 400);
   }
@@ -891,6 +903,8 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
     // PRF) must not survive the rotation; see clearStaleKeyWrappings.
     try {
       staleWrappings = await clearStaleKeyWrappings(storage, user.id);
+      // The recorded user-key id describes the old key material.
+      await storage.clearUserKeyId(user.id);
     } catch (error) {
       staleWrappingClearFailed = true;
       console.error('Failed to clear stale key wrappings after rotation:', error);
@@ -1102,6 +1116,7 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
     // same stale wrappings as POST /api/accounts/keys.
     try {
       await clearStaleKeyWrappings(storage, user.id);
+      await storage.clearUserKeyId(user.id);
     } catch (error) {
       console.error('Failed to clear stale key wrappings after password-endpoint rotation:', error);
     }
@@ -1874,9 +1889,13 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
     return errorResponse('Invalid JSON', 400);
   }
 
-  const email = String(body.email || body.username || '').trim().toLowerCase();
-  const masterPasswordHash = String(body.masterPasswordHash || body.password || '').trim();
-  const recoveryCode = normalizeRecoveryCodeInput(String(body.recoveryCode || body.twoFactorToken || body.recovery_code || ''));
+  const bodyRecord = body && typeof body === 'object' && !Array.isArray(body)
+    ? body as Record<string, unknown>
+    : {};
+  const email = readBodyString(bodyRecord, ['email', 'username']).trim().toLowerCase();
+  const masterPasswordHash = readBodyString(bodyRecord, ['masterPasswordHash', 'password']).trim();
+  const recoveryCode = normalizeRecoveryCodeInput(
+    readBodyString(bodyRecord, ['recoveryCode', 'twoFactorToken', 'recovery_code']));
   const clientIdentifier = getClientIdentifier(request);
   if (!clientIdentifier) {
     return errorResponse('Client IP is required', 403);
@@ -1963,7 +1982,7 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
   await storage.applyTwoFactorRecovery(user, previousSecurityStamp);
   notifyUserLogout(env, user.id);
   await rateLimit.clearLoginAttempts(recoverLimitKey, recoverAttemptCheck.reservationKey);
-  await rateLimit.refundAccountLoginAttempt(accountBudgetKey);
+  await rateLimit.refundAccountLoginAttempt(accountBudgetKey, { windowAnchor: accountCheck.windowAnchor });
   await safeWriteAuditEvent(env, {
     actorUserId: user.id,
     action: 'account.totp.recover',
@@ -2017,20 +2036,56 @@ export async function handleSetUserKeyId(request: Request, env: Env, userId: str
   const user = await storage.getUserById(userId);
   if (!user) return errorResponse('User not found', 404);
   if (user.userKeyId === userKeyId) return new Response(null, { status: 200 });
+
+  const stepUpResult: TwoFactorStepUpResult = {};
   if (user.userKeyId) {
-    return errorResponse('User key id is already set.', 400);
-  }
-  if (!(await storage.setUserKeyId(userId, userKeyId))) {
+    // Overwriting a recorded id rebinds the account to a different
+    // user key: a stolen session must not do that, so it takes the
+    // master-password + step-up bar. Official clients send no proof
+    // and are refused with Web Vault guidance; the first recording
+    // (below) stays session-only so client login keeps working.
+    const masterPasswordHash = payload.masterPasswordHash ?? payload.MasterPasswordHash;
+    const auth = new AuthService(env);
+    const valid = typeof masterPasswordHash === 'string' && masterPasswordHash.trim()
+      ? await auth.verifyPassword(masterPasswordHash.trim(), user.masterPasswordHash, user.email, user.id)
+      : false;
+    if (!valid || !await verifyExistingTwoFactorStepUp(env, storage, user, payload, stepUpResult)) {
+      return attachRotatedRecoveryCode(errorResponse(
+        'User key id is already set. Replacing it requires master-password and two-factor proof in the Web Vault.',
+        400
+      ), stepUpResult);
+    }
+    if (!(await storage.replaceUserKeyId(userId, user.userKeyId, userKeyId))) {
+      const currentUser = await storage.getUserById(userId);
+      if (!currentUser) return attachRotatedRecoveryCode(errorResponse('User not found', 404), stepUpResult);
+      if (currentUser.userKeyId === userKeyId) {
+        return attachRotatedRecoveryCode(new Response(null, { status: 200 }), stepUpResult);
+      }
+      return attachRotatedRecoveryCode(errorResponse('User key id changed concurrently; retry.', 409), stepUpResult);
+    }
+    await writeAuditEvent(storage, {
+      actorUserId: user.id,
+      action: 'account.user_key_id.replace',
+      category: 'security',
+      level: 'security',
+      targetType: 'user',
+      targetId: user.id,
+      metadata: { changed: true, ...auditRequestMetadata(request) },
+    });
+  } else if (!(await storage.setUserKeyId(userId, userKeyId))) {
     // Another client may have recorded the same id after our initial read.
     const currentUser = await storage.getUserById(userId);
     if (!currentUser) return errorResponse('User not found', 404);
     if (currentUser.userKeyId === userKeyId) return new Response(null, { status: 200 });
-    return errorResponse('User key id is already set.', 400);
+    return errorResponse(
+      'User key id is already set. Replacing it requires master-password and two-factor proof in the Web Vault.',
+      400
+    );
   }
 
   // /api/sync is cached per revision date; bump it so the next sync carries the id.
   await storage.updateRevisionDate(userId);
-  return new Response(null, { status: 200 });
+  return attachRotatedRecoveryCode(new Response(null, { status: 200 }), stepUpResult);
 }
 
 // POST /api/accounts/verify-password

@@ -204,7 +204,15 @@ async function acquireScheduledMaintenanceLease(
 
 async function fetchInner(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (new URL(request.url).protocol !== 'https:') {
-      return new Response('HTTPS is required', { status: 403, headers: { 'Cache-Control': 'no-store' } });
+      return new Response('HTTPS is required', {
+        status: 403,
+        headers: {
+          'Cache-Control': 'no-store',
+          'Content-Type': 'text/plain; charset=utf-8',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+        },
+      });
     }
     const normalizedRequest = normalizeRequestUrl(request);
     const requestPath = new URL(normalizedRequest.url).pathname;

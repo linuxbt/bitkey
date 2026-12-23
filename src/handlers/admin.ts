@@ -5,7 +5,7 @@ import { AuthService } from '../services/auth';
 import { StorageService } from '../services/storage';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { deleteBlobObject, getAttachmentObjectKey, getSendFileObjectKey } from '../services/blob-store';
-import { auditRequestMetadata, getAuditLogSettings, normalizeAuditLogSettings, saveAuditLogSettings, writeAuditEvent } from '../services/audit-events';
+import { auditRequestMetadata, getAuditLogSettings, normalizeAuditLogSettings, saveAuditLogSettings, validateAuditLogSettingsInput, writeAuditEvent } from '../services/audit-events';
 import { notifyUserLogout } from '../durable/notifications-hub';
 import {
   attachRotatedRecoveryCode,
@@ -221,6 +221,11 @@ export async function handleAdminUpdateAuditLogSettings(
   const bodyRecord = body && typeof body === 'object' && !Array.isArray(body)
     ? body as Record<string, unknown>
     : {};
+  // Reject invalid values before proof verification so a typo neither
+  // burns a one-time step-up code nor silently falls back to the
+  // 90-day default (which would prune logs immediately).
+  const settingsError = validateAuditLogSettingsInput(bodyRecord);
+  if (settingsError) return errorResponse(settingsError, 400);
   const stepUpResult: TwoFactorStepUpResult = {};
   const verificationError = await requireMasterPasswordHash(env, actorUser, bodyRecord.masterPasswordHash, bodyRecord, stepUpResult);
   if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);

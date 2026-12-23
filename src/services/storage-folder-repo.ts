@@ -110,7 +110,7 @@ export async function deleteFolder(db: D1Database, id: string, userId: string): 
 // the first match clears folder_id and both JSON keys.
 const CLEAR_FOLDER_SET =
   "SET folder_id = NULL, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')), " +
-  "data = json_remove(data, '$.folderId', '$.folder_id', '$.updatedAt', '$.revisionDate')";
+  "data = CASE WHEN json_valid(data) THEN json_remove(data, '$.folderId', '$.folder_id', '$.updatedAt', '$.revisionDate') ELSE data END";
 
 export async function clearFolderFromCiphers(
   db: D1Database,
@@ -126,6 +126,33 @@ export async function clearFolderFromCiphers(
     db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folder_id') END) = ?`)
       .bind(now, userId, folderId),
   ]);
+}
+
+// Single-folder delete as ONE atomic batch: clear cipher references
+// (three indexed predicates), delete the folder row, and bump the
+// revision. The previous three sequential calls could strand cleared
+// ciphers with a live folder (or a deleted folder with stale
+// references) if the invocation died between steps.
+export async function deleteFolderAtomic(
+  db: D1Database,
+  id: string,
+  userId: string,
+  revisionStatement: D1PreparedStatement,
+  fallbackRevisionDate: string
+): Promise<string> {
+  const now = new Date().toISOString();
+  const results = await db.batch([
+    db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND folder_id = ?`)
+      .bind(now, userId, id),
+    db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folderId') END) = ?`)
+      .bind(now, userId, id),
+    db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folder_id') END) = ?`)
+      .bind(now, userId, id),
+    db.prepare('DELETE FROM folders WHERE id = ? AND user_id = ?').bind(id, userId),
+    revisionStatement,
+  ]);
+  return (results[4]?.results?.[0] as { revision_date?: string } | undefined)?.revision_date
+    ?? fallbackRevisionDate;
 }
 
 export async function bulkDeleteFolders(

@@ -299,11 +299,15 @@ function createImportTextZipFilter(
     }
 
     const originalSize = Number(entry.originalSize);
-    if (!Number.isFinite(originalSize) || originalSize < 0) {
+    const compressedSize = Number(entry.size);
+    if (!Number.isFinite(originalSize) || originalSize < 0
+      || !Number.isFinite(compressedSize) || compressedSize < 0
+      || (entry.compression === 0 && compressedSize !== originalSize)) {
       throw new Error(t('txt_import_zip_entry_too_large', { size: formatMiB(MAX_IMPORT_TEXT_ENTRY_BYTES) }));
     }
     assertImportEntrySize(originalSize, MAX_IMPORT_TEXT_ENTRY_BYTES);
-    totalTextBytes += originalSize;
+    assertImportEntrySize(compressedSize, MAX_IMPORT_TEXT_ENTRY_BYTES);
+    totalTextBytes += Math.max(originalSize, compressedSize);
     if (totalTextBytes > MAX_IMPORT_TEXT_ENTRY_BYTES) {
       throw new Error(t('txt_import_zip_expands_too_large', { size: formatMiB(MAX_IMPORT_TEXT_ENTRY_BYTES) }));
     }
