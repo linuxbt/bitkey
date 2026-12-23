@@ -1781,21 +1781,41 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
 
   // Embedded attachment fileName/key rewrites take the same proof as
   // the dedicated metadata endpoint; removing reprompt (stored 1 ->
-  // anything else, either alias) and rewriting the per-item key
-  // (including first setting one where none was stored) take it too.
-  // Without proof the whole update is refused before anything is
-  // written. Every other validation above runs first so an invalid
-  // update never burns a one-time code. Proof may ride the flat body
-  // or beside a nested Cipher object.
+  // anything else, either alias) takes it too. Without proof the
+  // whole update is refused before anything is written. Every other
+  // validation above runs first so an invalid update never burns a
+  // one-time code. Proof may ride the flat body or beside a nested
+  // Cipher object.
   const repromptRemoved = Number(existingCipher.reprompt) === 1
     && incomingReprompt.present
     && incomingReprompt.value !== null
     && incomingReprompt.value !== undefined
     && Number(incomingReprompt.value) !== 1;
-  const keyRewritten = incomingKey.present
-    && normalizeCipherKeyForStorage(incomingKey.value)
-      !== normalizeCipherKeyForStorage(existingCipher.key);
   const attachmentMetadataChanged = await attachmentMetadataChangePending(storage, cipher.id, cipherData);
+  // keyfix: official clients re-wrap the per-item key with a fresh IV
+  // on every save, so its ciphertext differs on every ordinary edit
+  // even though the plaintext item key is unchanged; the server
+  // cannot tell a re-wrap from a genuine re-key. Without proof the
+  // stored key is retained — it is not rewritten — and the edit
+  // lands (fields stay decryptable under the recorded key). A genuine
+  // re-key still requires proof: presenting proof fields opts into
+  // verification, and a key change riding a reprompt removal or
+  // attachment metadata rewrite takes that proof too. First-setting
+  // a key on a keyless item destroys no recorded key and is how
+  // clients upgrade legacy items, so it stays session-only.
+  const storedKey = normalizeCipherKeyForStorage(existingCipher.key);
+  const incomingKeyNormalized = incomingKey.present
+    ? normalizeCipherKeyForStorage(incomingKey.value)
+    : storedKey;
+  const proofPresented = [body.masterPasswordHash, body.MasterPasswordHash,
+    cipherData.masterPasswordHash, cipherData.MasterPasswordHash]
+    .some((value) => typeof value === 'string' && value.trim() !== '');
+  let keyRewritten = incomingKey.present && incomingKeyNormalized !== storedKey
+    && storedKey !== null;
+  if (keyRewritten && !proofPresented && !repromptRemoved && !attachmentMetadataChanged) {
+    cipher.key = storedKey;
+    keyRewritten = false;
+  }
   // deep1440: a full update that changes nothing writes nothing: no
   // updated_at churn, no revision bump, no overwrite-budget burn.
   if (!attachmentMetadataChanged && !repromptRemoved && !keyRewritten

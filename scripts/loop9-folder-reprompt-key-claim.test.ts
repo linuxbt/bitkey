@@ -289,8 +289,6 @@ test('M3: cipher reprompt removal and key rewrite require proof', async (ctx) =>
     { ...base, Reprompt: 0 },
     { ...base, reprompt: false },
     { ...base, reprompt: 2 },
-    { ...base, reprompt: 1, key: enc(9) },
-    { ...base, reprompt: 1, Key: enc(9) },
   ]) {
     const res = await handleUpdateCipher(f.req(body, 'PUT'), f.env, OWNER, 'c1');
     assert.equal(res.status, 400, JSON.stringify(body));
@@ -299,9 +297,12 @@ test('M3: cipher reprompt removal and key rewrite require proof', async (ctx) =>
   assert.equal(f.one('SELECT reprompt, key FROM ciphers WHERE id=?', 'c1').reprompt, 1);
   assert.equal(f.one('SELECT reprompt, key FROM ciphers WHERE id=?', 'c1').key, enc(3));
 
-  // Echoing stored reprompt/key, omitting both, and an ordinary edit
-  // stay session-only (official-client round-trip).
+  // Echoing stored reprompt/key, omitting both, an ordinary edit, and
+  // a client re-wrap of the item key (fresh-IV ciphertext, keyfix)
+  // stay session-only; the stored key is retained on a re-wrap.
   for (const body of [
+    { ...base, reprompt: 1, key: enc(9) },
+    { ...base, reprompt: 1, Key: enc(9) },
     { ...base, reprompt: 1, key: enc(3) },
     { ...base },
     { ...base, reprompt: null },
@@ -336,12 +337,13 @@ test('M3: cipher reprompt removal and key rewrite require proof', async (ctx) =>
   assert.equal(f.one('SELECT reprompt, key FROM ciphers WHERE id=?', 'c1').key, enc(9));
 
   // Turning reprompt back on and first-setting a key on a keyless item
-  // split: reprompt 0 -> 1 is session-only, null -> key is a rewrite.
+  // (client upgrade of a legacy item, keyfix) stay session-only.
   res = await handleUpdateCipher(f.req({ ...base, reprompt: 1, key: enc(9) }, 'PUT'), f.env, OWNER, 'c1');
   assert.equal(res.status, 200);
   f.seedCipher('c2', { reprompt: 0, key: null });
   res = await handleUpdateCipher(f.req({ ...base, reprompt: 0, key: enc(8) }, 'PUT'), f.env, OWNER, 'c2');
-  assert.equal(res.status, 400, 'first-setting a per-item key is a key rewrite');
+  assert.equal(res.status, 200, 'first-setting a per-item key is a client upgrade');
+  assert.equal(f.one('SELECT key FROM ciphers WHERE id=?', 'c2').key, enc(8));
   res = await handleUpdateCipher(f.req({ ...base, reprompt: 1 }, 'PUT'), f.env, OWNER, 'c2');
   assert.equal(res.status, 200, 'turning reprompt on stays session-only');
 });
