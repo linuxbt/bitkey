@@ -192,8 +192,11 @@ import {
   updateAccountPasskeyCounter as updateStoredAccountPasskeyCounter,
   updateAccountPasskeyEncryption as updateStoredAccountPasskeyEncryption,
   ensureAccountPasskeySchema,
+  accountPasskeySchemaReady,
+  markAccountPasskeySchemaReady,
   mapCredentialRow,
 } from './storage-account-passkey-repo';
+import { RateLimitService } from './ratelimit';
 
 const TWO_FACTOR_REMEMBER_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
@@ -226,7 +229,16 @@ export function primaryConsistentDb(db: D1Database): D1Database {
   const withSession = (db as { withSession?: unknown }).withSession;
   if (typeof withSession !== 'function') return db;
   try {
-    return (db as D1Database).withSession('first-primary') as unknown as D1Database;
+    const session = (db as D1Database).withSession('first-primary') as unknown as D1Database;
+    // speedfix: the session is a fresh handle identity every
+    // request, and the schema-ready marks are keyed by handle.
+    // Without the carry-over, getSyncBootstrap re-ran
+    // ensureAccountPasskeySchema's ~11 serial DDL round trips on
+    // every sync (5-12s over remote D1). Same database, same
+    // schema: inherit the base handle's marks, invent none.
+    if (accountPasskeySchemaReady(db)) markAccountPasskeySchemaReady(session);
+    if (RateLimitService.tablesReady(db)) RateLimitService.markTablesReady(session);
+    return session;
   } catch {
     return db;
   }

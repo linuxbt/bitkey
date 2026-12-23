@@ -285,7 +285,7 @@ async function fetchInner(request: Request, env: Env, ctx: ExecutionContext): Pr
       }
     }
     continuePasswordMigration(env, ctx);
-    const resp = await handleRequest(normalizedRequest, env);
+    const resp = await handleRequest(normalizedRequest, env, ctx);
     return applyCors(normalizedRequest, resp, env);
 }
 

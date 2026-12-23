@@ -545,8 +545,14 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     // budget: rotating source IPs must not multiply the guess budget
     // for one account; success refunds both slots.
     // One D1 batch for both reservations (one remote round trip).
-    const { login: loginCheck, account: accountCheck } =
-      await rateLimit.reserveLoginBudgets(loginIdentifier, accountIdentifier);
+    // speedfix: the user lookup is independent of the reservation
+    // outcome (verification below still waits for both, and a
+    // denied budget still refunds and refuses before any password
+    // work), so both ride one stage instead of two serial trips.
+    const [{ login: loginCheck, account: accountCheck }, lookup] = await Promise.all([
+      rateLimit.reserveLoginBudgets(loginIdentifier, accountIdentifier),
+      storage.getLoginLookup(email, deviceInfo.deviceIdentifier),
+    ]);
     if (!loginCheck.allowed || !accountCheck.allowed) {
       await Promise.all([
         loginCheck.allowed ? rateLimit.refundLoginReservation(loginCheck.reservationKey) : Promise.resolve(),
@@ -572,9 +578,6 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       ? new Promise((resolve) => setTimeout(resolve, accountCheck.delayMs))
       : null;
 
-    // User + 2FA passkey credentials + presenting device in one
-    // D1 batch (one remote round trip).
-    const lookup = await storage.getLoginLookup(email, deviceInfo.deviceIdentifier);
     const user = lookup.user;
     let valid = false;
     let passwordValid = false;

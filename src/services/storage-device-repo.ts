@@ -481,26 +481,34 @@ export async function saveTrustedTwoFactorDeviceToken(
   deviceIdentifier: string,
   expiresAtMs: number
 ): Promise<boolean> {
-  await db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE expires_at < ?').bind(Date.now()).run();
   // Remember tokens create trust-only placeholder devices in the list, so
   // distinct trusted identifiers are capped at the same per-user device
   // limit; refreshing an already-trusted identifier always works. The
   // check lives inside the INSERT so concurrent logins cannot race it.
-  const result = await db
-    .prepare(
+  // speedfix: expired-row cleanup and the insert ride one D1 batch
+  // (one remote round trip instead of two serial ones at login).
+  const statements = [
+    db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE expires_at < ?').bind(Date.now()),
+    db.prepare(
       'INSERT INTO trusted_two_factor_device_tokens(token, user_id, device_identifier, expires_at) ' +
         'SELECT ?, ?, ?, ? ' +
         'WHERE EXISTS (SELECT 1 FROM trusted_two_factor_device_tokens WHERE token = ?) ' +
         'OR EXISTS (SELECT 1 FROM trusted_two_factor_device_tokens WHERE user_id = ? AND device_identifier = ?) ' +
         'OR (SELECT COUNT(DISTINCT device_identifier) FROM trusted_two_factor_device_tokens WHERE user_id = ?) < ? ' +
         'ON CONFLICT(token) DO UPDATE SET user_id=excluded.user_id, device_identifier=excluded.device_identifier, expires_at=excluded.expires_at'
-    )
-    .bind(
+    ).bind(
       tokenKey, userId, deviceIdentifier, expiresAtMs,
       tokenKey, userId, deviceIdentifier, userId, LIMITS.device.maxDevicesPerUser
-    )
-    .run();
-  return Number(result.meta.changes ?? 0) > 0;
+    ),
+  ];
+  let result: any;
+  if (typeof db.batch === 'function') {
+    result = (await db.batch(statements))[1];
+  } else {
+    await statements[0].run();
+    result = await statements[1].run();
+  }
+  return Number(result?.meta?.changes ?? 0) > 0;
 }
 
 export async function getTrustedTwoFactorDeviceTokenUserId(

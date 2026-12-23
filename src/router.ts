@@ -175,7 +175,7 @@ async function enforceRequestBodyLimit(
   });
 }
 
-export async function handleRequest(request: Request, env: Env): Promise<Response> {
+export async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
   // Track any recovery code rotated/minted during this request so an
   // exception after rotation cannot lose the only copy of the new code.
   // Enter via AsyncLocalStorage.run(): workerd does not implement
@@ -183,13 +183,14 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
   // left first-visit users stuck on the login page.
   const rotatedTracking: TwoFactorStepUpResult = {};
   return runWithRotatedRecoveryCodeTracking(rotatedTracking, () =>
-    runWithQuiesceRequestMemo(() => handleRequestInner(request, env, rotatedTracking)));
+    runWithQuiesceRequestMemo(() => handleRequestInner(request, env, rotatedTracking, ctx)));
 }
 
 async function handleRequestInner(
   request: Request,
   env: Env,
-  rotatedTracking: TwoFactorStepUpResult
+  rotatedTracking: TwoFactorStepUpResult,
+  ctx?: ExecutionContext
 ): Promise<Response> {
   const url = new URL(request.url);
   if (url.protocol !== 'https:') return errorResponse('HTTPS is required', 403);
@@ -411,7 +412,7 @@ async function handleRequestInner(
       await refundVaultWriteQuota();
       return quiesceBlockedBeforeWrite;
     }
-    const authenticatedResponse = await handleAuthenticatedRoute(request, env, userId, currentUser, path, method);
+    const authenticatedResponse = await handleAuthenticatedRoute(request, env, userId, currentUser, path, method, ctx);
     if (authenticatedResponse) return authenticatedResponse;
 
     await refundVaultWriteQuota();

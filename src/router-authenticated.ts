@@ -108,7 +108,8 @@ export async function handleAuthenticatedRoute(
   userId: string,
   currentUser: User,
   path: string,
-  method: string
+  method: string,
+  ctx?: ExecutionContext
 ): Promise<Response | null> {
   if (method === 'POST' || method === 'PUT' || method === 'DELETE') {
     const blockedAccountPaths = new Set([
@@ -291,7 +292,7 @@ export async function handleAuthenticatedRoute(
   }
 
   if (path === '/api/sync' && method === 'GET') {
-    return handleSync(request, env, userId, currentUser);
+    return handleSync(request, env, userId, currentUser, ctx);
   }
 
   if (path.startsWith('/notifications/')) {

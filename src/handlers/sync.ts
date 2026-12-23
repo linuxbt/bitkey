@@ -69,7 +69,7 @@ async function writeSyncCache(cacheRequest: Request, body: string, headers: Head
 }
 
 // GET /api/sync
-export async function handleSync(request: Request, env: Env, userId: string, currentUser?: User): Promise<Response> {
+export async function handleSync(request: Request, env: Env, userId: string, currentUser?: User, ctx?: ExecutionContext): Promise<Response> {
   // stalefix: bootstrap revision and vault payload must come from
   // the primary; a lagging replica body cached under the current
   // revision key would keep handing clients stale revisionDates
@@ -88,9 +88,14 @@ export async function handleSync(request: Request, env: Env, userId: string, cur
     return errorResponse('User not found', 404);
   }
 
-  // One batch round trip for the cache-key inputs (was two
-  // parallel queries), one more below for the vault payload.
-  const { revisionDate, allPasskeys } = await storage.getSyncBootstrap(userId);
+  // speedfix: bootstrap (cache-key inputs) and the vault payload
+  // are independent reads; fetch both in one stage. A cache hit
+  // wastes the payload read but answers at the same latency, and
+  // a miss no longer pays bootstrap -> cache -> vault serially.
+  const [{ revisionDate, allPasskeys }, vaultData] = await Promise.all([
+    storage.getSyncBootstrap(userId),
+    storage.getSyncVaultData(userId, { excludeSends, excludeDomains }),
+  ]);
   const accountPasskeys = allPasskeys.filter((credential) => credential.purpose === 'login');
   const hasTwoFactorPasskey = allPasskeys.some((credential) => credential.purpose === 'twoFactor');
   const accountPasskeyCacheTag = accountPasskeys
@@ -116,8 +121,7 @@ export async function handleSync(request: Request, env: Env, userId: string, cur
     return cachedResponse;
   }
 
-  const { ciphers, folders, sends, attachmentsByCipher, domainSettings } =
-    await storage.getSyncVaultData(userId, { excludeSends, excludeDomains });
+  const { ciphers, folders, sends, attachmentsByCipher, domainSettings } = vaultData;
   const webAuthnPrfOptions = accountPasskeys
     .map((credential) => buildWebAuthnPrfOption(credential))
     .filter((option): option is NonNullable<typeof option> => !!option);
@@ -192,11 +196,15 @@ export async function handleSync(request: Request, env: Env, userId: string, cur
     'Content-Type': 'application/json',
     'Cache-Control': 'private, no-store',
   };
-  await writeSyncCache(cacheRequest, body, {
+  // speedfix: the cache copy is an optimization for the NEXT sync;
+  // never make this response wait for the put.
+  const cacheWrite = writeSyncCache(cacheRequest, body, {
     'Content-Type': 'application/json',
     // deep1080: explicit TTL bounds orphaned revision-keyed entries;
     // without it the no-store header could keep the copy unstored.
     'Cache-Control': 'private, max-age=3600',
   });
+  if (ctx) ctx.waitUntil(cacheWrite);
+  else void cacheWrite;
   return new Response(body, { status: 200, headers });
 }
