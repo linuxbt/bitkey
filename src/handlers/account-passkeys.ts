@@ -360,7 +360,9 @@ export async function buildTwoFactorPasskeyAssertionOptions(
       id: credential.credentialId,
       transports: (credential.transports || undefined) as any,
     })),
-    userVerification: 'discouraged',
+    // Passkey 2FA requires user verification (PIN/biometric), not a
+    // bare touch: a stolen authenticator alone must not pass 2FA.
+    userVerification: 'required',
     timeout: 60000,
   });
   await saveChallenge(storage, 'TwoFactorAuthentication', options.challenge, user.id);
@@ -405,9 +407,10 @@ export async function assertTwoFactorPasskeyCredential(
     expectedOrigin: origins,
     expectedRPID: rpId,
     credential: toSimpleWebAuthnCredential(credential),
-    requireUserVerification: false,
+    requireUserVerification: true,
+    advancedFIDOConfig: { userVerification: 'required' },
   });
-  if (!verification.verified) {
+  if (!verification.verified || !verification.authenticationInfo.userVerified) {
     throw new Error('Passkey assertion could not be verified');
   }
 
@@ -470,7 +473,7 @@ export async function handleGetTwoFactorWebAuthnChallenge(request: Request, env:
     authenticatorSelection: {
       residentKey: 'discouraged',
       requireResidentKey: false,
-      userVerification: 'discouraged',
+      userVerification: 'required',
     },
   });
   await saveChallenge(storage, 'TwoFactorCreate', options.challenge, userId, await twoFactorStateFingerprint(storage, user));
@@ -525,7 +528,7 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
       expectedOrigin: origins,
       expectedRPID: rpId,
       requireUserPresence: true,
-      requireUserVerification: false,
+      requireUserVerification: true,
     });
   } catch {
     return attachRotatedRecoveryCode(errorResponse('Passkey registration could not be verified', 400), stepUpResult);

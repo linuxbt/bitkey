@@ -7,6 +7,16 @@ All notable changes to Bitkey are recorded here. Version history before
 
 ### Fixed
 
+- SSRF address classification is now one shared fail-closed classifier
+  for backup destinations, the icon proxy, WebAuthn allowed origins and
+  DNS-resolved backup addresses: special-purpose IPv4/IPv6 ranges and
+  embedded-IPv4 forms (mapped/compatible/NAT64/6to4) are refused, IPv6
+  passes only for ordinary global-unicast addresses, and unparseable IP
+  forms fail closed. Passkey two-step login now requires user
+  verification (PIN/biometric) at registration and assertion, with the
+  server checking `userVerified`; touch-only legacy FIDO keys can no
+  longer serve as passkey 2FA. The unused NodeWarden logo files were
+  removed.
 - First sign-in is faster and no longer triggers a clipboard
   permission prompt: the Web Vault derives the fixed account KDF
   locally instead of waiting on a prelogin round trip, Argon2id yields

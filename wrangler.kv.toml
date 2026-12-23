@@ -50,6 +50,10 @@ class_name = "BackupTransferRunner"
 # attachments stay in the old one), while a second instance reusing the
 # default name reuses the production namespace. Pin your existing ID
 # in wrangler.my.toml:
+# Blob storage: bind EITHER this KV namespace OR an R2 bucket named
+# ATTACHMENTS, not both. If both are bound (e.g. mid KV->R2 migration),
+# writes go to R2, reads fall back to KV, deletes cover both, and the
+# Worker logs a migration warning; remove the unused binding afterwards.
 [[kv_namespaces]]
 binding = "ATTACHMENTS_KV"
 # id = "REPLACE_WITH_YOUR_EXISTING_KV_NAMESPACE_ID"
