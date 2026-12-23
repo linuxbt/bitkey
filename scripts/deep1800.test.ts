@@ -153,7 +153,7 @@ test('20 recovery code recorded only after saveUser', () => {
 });
 
 test('21 otpauth digits/period other than 6/30 refused at enrollment', () => {
-  const secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
+  const secret = 'JBSWY3DPEHPK3PXP'.repeat(2);
   assert.equal(isTotpSecretStrongEnough(secret), true);
   assert.equal(isTotpSecretStrongEnough(`otpauth://totp/x?secret=${secret}&digits=6&period=30`), true);
   assert.equal(isTotpSecretStrongEnough(`otpauth://totp/x?secret=${secret}&digits=8`), false);

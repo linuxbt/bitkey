@@ -76,7 +76,6 @@ import {
   allCiphersStatement,
   cipherCasSaveStatement,
   cipherCreateDedupedStatement,
-  cipherSaveStatement,
   findIdenticalRecentCipher,
   mapCipherRows,
   saveCipher as saveStoredCipher,
