@@ -266,46 +266,92 @@ export function toSimpleWebAuthnCredential(credential: AccountPasskeyCredential)
   };
 }
 
+// deep2880: every wire field must actually be a string within a
+// generous cap before it reaches the verifier / storage. Caps are
+// far above official-client sizes (credential ids <= 1024 bytes,
+// attestation objects a few KB with a cert chain) so no real
+// ceremony is refused; non-strings used to be String()-coerced
+// ("[object Object]") and unbounded strings rode into parsing.
+function boundedWebAuthnString(value: unknown, maxLength: number): string | null {
+  return typeof value === 'string' && value.length > 0 && value.length <= maxLength
+    ? normalizeWebAuthnBase64(value)
+    : null;
+}
+
+function normalizeClientExtensionResults(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  try {
+    return JSON.stringify(value).length <= 16384 ? value as Record<string, unknown> : {};
+  } catch {
+    return {};
+  }
+}
+
+function normalizeAuthenticatorAttachment(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length <= 64 ? value : undefined;
+}
+
 export function normalizeRegistrationResponse(raw: unknown): RegistrationResponseJSON | null {
-  const input = raw && typeof raw === 'object' ? raw as Record<string, any> : null;
-  const response = input?.response && typeof input.response === 'object' ? input.response as Record<string, any> : null;
+  const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, any> : null;
+  const response = input?.response && typeof input.response === 'object' && !Array.isArray(input.response)
+    ? input.response as Record<string, any> : null;
   if (!input || !response) return null;
-  const clientDataJSON = response.clientDataJSON || response.clientDataJson;
-  if (!input.id || !input.rawId || !clientDataJSON || !response.attestationObject) return null;
+  const id = boundedWebAuthnString(input.id, 4096);
+  const rawId = boundedWebAuthnString(input.rawId, 4096);
+  const clientDataJSON = boundedWebAuthnString(response.clientDataJSON ?? response.clientDataJson, 16384);
+  const attestationObject = boundedWebAuthnString(response.attestationObject, 131072);
+  if (!id || !rawId || !clientDataJSON || !attestationObject) return null;
+  const authenticatorData = response.authenticatorData == null
+    ? undefined : boundedWebAuthnString(response.authenticatorData, 16384);
+  const publicKey = response.publicKey == null
+    ? undefined : boundedWebAuthnString(response.publicKey, 16384);
+  if (authenticatorData === null || publicKey === null) return null;
   return {
-    id: normalizeWebAuthnBase64(input.id),
-    rawId: normalizeWebAuthnBase64(input.rawId),
+    id,
+    rawId,
     type: 'public-key',
-    authenticatorAttachment: input.authenticatorAttachment,
-    clientExtensionResults: input.clientExtensionResults || input.extensions || {},
+    authenticatorAttachment: normalizeAuthenticatorAttachment(input.authenticatorAttachment) as RegistrationResponseJSON['authenticatorAttachment'],
+    clientExtensionResults: normalizeClientExtensionResults(input.clientExtensionResults ?? input.extensions),
     response: {
-      attestationObject: normalizeWebAuthnBase64(response.attestationObject),
-      clientDataJSON: normalizeWebAuthnBase64(clientDataJSON),
-      authenticatorData: response.authenticatorData ? normalizeWebAuthnBase64(response.authenticatorData) : undefined,
-      transports: Array.isArray(response.transports) ? response.transports.map(String) as AuthenticatorTransportFuture[] : undefined,
-      publicKey: response.publicKey ? normalizeWebAuthnBase64(response.publicKey) : undefined,
-      publicKeyAlgorithm: typeof response.publicKeyAlgorithm === 'number' ? response.publicKeyAlgorithm : undefined,
+      attestationObject,
+      clientDataJSON,
+      authenticatorData,
+      // Truncate before mapping: a hostile array must not be walked whole.
+      transports: Array.isArray(response.transports)
+        ? response.transports.slice(0, 32)
+          .filter((item: unknown): item is string => typeof item === 'string' && item.length <= 64) as AuthenticatorTransportFuture[]
+        : undefined,
+      publicKey,
+      publicKeyAlgorithm: Number.isInteger(response.publicKeyAlgorithm) ? response.publicKeyAlgorithm : undefined,
     },
   };
 }
 
 export function normalizeAuthenticationResponse(raw: unknown): AuthenticationResponseJSON | null {
-  const input = raw && typeof raw === 'object' ? raw as Record<string, any> : null;
-  const response = input?.response && typeof input.response === 'object' ? input.response as Record<string, any> : null;
+  const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, any> : null;
+  const response = input?.response && typeof input.response === 'object' && !Array.isArray(input.response)
+    ? input.response as Record<string, any> : null;
   if (!input || !response) return null;
-  const clientDataJSON = response.clientDataJSON || response.clientDataJson;
-  if (!input.id || !input.rawId || !clientDataJSON || !response.authenticatorData || !response.signature) return null;
+  const id = boundedWebAuthnString(input.id, 4096);
+  const rawId = boundedWebAuthnString(input.rawId, 4096);
+  const clientDataJSON = boundedWebAuthnString(response.clientDataJSON ?? response.clientDataJson, 16384);
+  const authenticatorData = boundedWebAuthnString(response.authenticatorData, 16384);
+  const signature = boundedWebAuthnString(response.signature, 4096);
+  if (!id || !rawId || !clientDataJSON || !authenticatorData || !signature) return null;
+  const userHandle = response.userHandle == null
+    ? undefined : boundedWebAuthnString(response.userHandle, 4096);
+  if (userHandle === null) return null;
   return {
-    id: normalizeWebAuthnBase64(input.id),
-    rawId: normalizeWebAuthnBase64(input.rawId),
+    id,
+    rawId,
     type: 'public-key',
-    authenticatorAttachment: input.authenticatorAttachment,
-    clientExtensionResults: input.clientExtensionResults || input.extensions || {},
+    authenticatorAttachment: normalizeAuthenticatorAttachment(input.authenticatorAttachment) as AuthenticationResponseJSON['authenticatorAttachment'],
+    clientExtensionResults: normalizeClientExtensionResults(input.clientExtensionResults ?? input.extensions),
     response: {
-      authenticatorData: normalizeWebAuthnBase64(response.authenticatorData),
-      clientDataJSON: normalizeWebAuthnBase64(clientDataJSON),
-      signature: normalizeWebAuthnBase64(response.signature),
-      userHandle: response.userHandle ? normalizeWebAuthnBase64(response.userHandle) : undefined,
+      authenticatorData,
+      clientDataJSON,
+      signature,
+      userHandle,
     },
   };
 }
@@ -325,8 +371,10 @@ export function normalizeTransports(value: unknown): string[] | null {
   if (!Array.isArray(value)) return null;
   // deep1080: whitelist only; arbitrary client strings must not be
   // stored and echoed back into WebAuthn allowCredentials.
-  const transports = [...new Set(value
-    .map((item) => String(item || '').trim().toLowerCase())
+  // Truncate before mapping so a hostile array is never walked whole.
+  const transports = [...new Set(value.slice(0, 32)
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim().toLowerCase())
     .filter((item) => AUTHENTICATOR_TRANSPORTS.has(item)))];
   return transports.length ? transports.slice(0, 12) : null;
 }

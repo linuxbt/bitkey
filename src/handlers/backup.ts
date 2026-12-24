@@ -30,6 +30,7 @@ import {
   BACKUP_SETTINGS_CONFIG_KEY,
   BackupSettingsConflictError,
   BackupSettingsUnreadableError,
+  findBackupDestination,
   requireBackupDestination,
   saveBackupSettings,
   saveBackupSettingsCas,
@@ -625,15 +626,41 @@ export async function saveRemoteAttachmentIndex(
       .slice(0, index.rebuildFailures.size - REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_FAILURES);
     for (const [name] of oldest) index.rebuildFailures.delete(name);
   }
+  // deep2880: drop orphan registration times (archive no longer in
+  // the registry). They serve nothing — dedupe/ordering only read
+  // entries for registered archives — but they counted toward the
+  // loader's archive cap, so enough orphans eventually made every
+  // load refuse the index and pruning never recovered.
+  for (const fileName of Array.from(index.archiveRegisteredAt.keys())) {
+    if (!index.archives.has(fileName)) index.archiveRegisteredAt.delete(fileName);
+  }
   // deep1440: never write an index the loader would refuse (caps
   // mirror parseRemoteAttachmentIndex): fail the save instead of
-  // persisting an unreadable registry.
+  // persisting an unreadable registry. deep2880: the mirror now
+  // covers every section the loader validates — archiveRegisteredAt
+  // and rebuildFailures counts/entries and blob/archive entry shapes
+  // were previously unchecked here, so a save could persist an index
+  // the next load rejects as corrupt.
   const totalRefs = Array.from(index.archives.values()).reduce((sum, refs) => sum + refs.length, 0);
+  const invalidKey = (key: string) => !key.trim() || key.length > REMOTE_ATTACHMENT_INDEX_MAX_KEY_LENGTH;
   if (index.blobs.size > REMOTE_ATTACHMENT_INDEX_MAX_BLOBS
     || index.archives.size > REMOTE_ATTACHMENT_INDEX_MAX_ARCHIVES
+    || index.archiveRegisteredAt.size > REMOTE_ATTACHMENT_INDEX_MAX_ARCHIVES
+    || index.rebuildFailures.size > REMOTE_ATTACHMENT_INDEX_MAX_ARCHIVES
     || totalRefs > REMOTE_ATTACHMENT_INDEX_MAX_REFS
-    || Array.from(index.blobs.keys()).some((key) => !key.trim() || key.length > REMOTE_ATTACHMENT_INDEX_MAX_KEY_LENGTH)
-    || Array.from(index.archives.keys()).some((key) => !key.trim() || key.length > REMOTE_ATTACHMENT_INDEX_MAX_KEY_LENGTH)) {
+    || Array.from(index.blobs.entries()).some(([key, entry]) => invalidKey(key)
+      || typeof entry?.sizeBytes !== 'number' || !Number.isFinite(entry.sizeBytes)
+      || entry.sizeBytes < 0 || entry.sizeBytes > 2 ** 31
+      || (entry.sha256Hex !== undefined && !/^[0-9a-f]{64}$/i.test(entry.sha256Hex)))
+    || Array.from(index.archives.entries()).some(([key, refs]) => invalidKey(key)
+      || !Array.isArray(refs)
+      || refs.some((blobName) => typeof blobName !== 'string' || invalidKey(blobName)))
+    || Array.from(index.archiveRegisteredAt.entries()).some(([key, value]) => invalidKey(key)
+      || typeof value !== 'string' || !Number.isFinite(Date.parse(value)))
+    || Array.from(index.rebuildFailures.entries()).some(([key, entry]) => invalidKey(key)
+      || !Number.isSafeInteger(entry?.sizeBytes) || entry.sizeBytes < 0
+      || typeof entry?.failedAt !== 'string' || !Number.isFinite(Date.parse(entry.failedAt))
+      || !Number.isSafeInteger(entry?.attempts) || entry.attempts < 1)) {
     throw new Error('Remote attachment index exceeds size limits; refusing to save');
   }
   index.destinationBinding = await expectedIndexBinding(env, destinationIdentity);
@@ -1084,12 +1111,40 @@ export async function executeConfiguredBackup(
   pruneFailedAttachmentBlobCount: number;
   pruneError: string | null;
   sizeWarnings?: string[];
+  /** Scheduled run skipped before any attempt was recorded (deep2880). */
+  skipped?: boolean;
 }> {
   const maxArchiveUploadAttempts = 3;
   const touchLease = async () => {
     await keepAlive?.();
   };
   const currentSettings = await loadBackupSettings(storage, env, 'UTC');
+  // deep2880: a scheduled run re-checks existence + enabled against
+  // fresh settings before recording an attempt. The due list is a
+  // snapshot taken before earlier destinations ran; a destination
+  // disabled/deleted in between used to stamp lastAttemptAt (burning
+  // the slot) and only abort mid-run, or fail as "not found".
+  // Skipped means no attempt, no slot consumed — re-enabling runs at
+  // the next tick. Manual runs are unaffected.
+  if (trigger === 'scheduled') {
+    const scheduled = destinationId
+      ? findBackupDestination(currentSettings, destinationId)
+      : currentSettings.destinations[0] || null;
+    if (!scheduled || !scheduled.schedule.enabled) {
+      return {
+        fileName: '',
+        fileSize: 0,
+        remotePath: '',
+        provider: scheduled?.type || '',
+        prunedFileCount: 0,
+        prunedAttachmentBlobCount: 0,
+        pruneFailedFileCount: 0,
+        pruneFailedAttachmentBlobCount: 0,
+        pruneError: null,
+        skipped: true,
+      };
+    }
+  }
   const destination = requireBackupDestination(currentSettings, destinationId);
 
   const now = new Date();
@@ -1397,6 +1452,12 @@ export async function executeConfiguredBackup(
             await assertRunStillValid('retention pruning delete');
           },
           onPruned: async (result) => {
+            // deep2880: record the deleted-archive count first. The
+            // outer assignment only lands when prune returns, so an
+            // index-save failure below used to report prunedFileCount
+            // 0 in the audit/result despite the deletions having
+            // already happened.
+            prunedFileCount = result.prunedArchiveNames.length;
             prunedAttachmentBlobCount = result.deletedAttachmentBlobNames.length;
             pruneFailedFileCount = result.failedArchiveNames.length;
             pruneFailedAttachmentBlobCount = result.attachmentPruneFailedCount;
@@ -2632,6 +2693,17 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
     }
     const confirmedExportedAt = await assertBackupArchiveExportedAtConfirmed(
       remoteFile.bytes, body.confirmedExportedAt);
+    // deep2880: filename-checksum check on the bytes already
+    // downloaded, BEFORE the single-use step-up proof and the daily
+    // restore budget. It used to run only in the durable runner
+    // (after both were consumed), so a checksum mismatch burned the
+    // code and the day's restore slot on a guaranteed failure. The
+    // runner keeps its own check for the archive it re-downloads.
+    const checksumOk = await verifyBackupArchiveFileNameChecksum(
+      remoteFile.bytes, remoteFile.fileName || path);
+    if (!checksumOk && body.allowChecksumMismatch !== true) {
+      return errorResponse('Remote backup file checksum does not match its filename', 400);
+    }
     const stepUpError = await requireStepUpProof(
       actorUser, env, body as Record<string, unknown>, stepUpResult);
     if (stepUpError) return attachRotatedRecoveryCode(stepUpError, stepUpResult);

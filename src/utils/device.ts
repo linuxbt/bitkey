@@ -10,11 +10,19 @@ const DEFAULT_DEVICE_TYPE = 14;
 // (and its trust material) by sharing a 128-char prefix.
 const DEVICE_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 
+// deep2880: route segment names under /devices — a device registered
+// under one of these identifiers would be shadowed by (or shadow)
+// the static routes, so it can never be addressed reliably.
+const RESERVED_DEVICE_IDENTIFIERS = new Set([
+  'authorized', 'lost-trust', 'update-trust', 'untrust', 'identifier',
+]);
+
 export function isValidDeviceIdentifier(value: unknown): value is string {
   return typeof value === 'string'
     && value.length > 0
     && value.length <= LIMITS.device.maxIdentifierLength
-    && DEVICE_IDENTIFIER_RE.test(value);
+    && DEVICE_IDENTIFIER_RE.test(value)
+    && !RESERVED_DEVICE_IDENTIFIERS.has(value.toLowerCase());
 }
 
 function normalizeDeviceIdentifier(value: string | undefined | null): string | null {

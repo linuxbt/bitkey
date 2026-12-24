@@ -373,6 +373,7 @@ export class BackupTransferRunner {
     this.startJobHeartbeat(token);
 
     let completed = 0;
+    let skipped = 0;
     const failures: Array<{ destinationId: string; error: string }> = [];
     try {
       await this.touchJob(token);
@@ -391,7 +392,7 @@ export class BackupTransferRunner {
       for (const destination of dueDestinations) {
         await this.touchJob(token);
         try {
-          await executeConfiguredBackup(
+          const result = await executeConfiguredBackup(
             this.env,
             storage,
             null,
@@ -399,7 +400,10 @@ export class BackupTransferRunner {
             destination.id,
             () => this.touchJob(token)
           );
-          completed += 1;
+          // deep2880: disabled/deleted since the due snapshot —
+          // skipped without an attempt, not a completion or failure.
+          if (result.skipped) skipped += 1;
+          else completed += 1;
         } catch (error) {
           failures.push({
             destinationId: destination.id,
@@ -411,6 +415,7 @@ export class BackupTransferRunner {
       return new Response(JSON.stringify({
         ok: true,
         completed,
+        skipped,
         failed: failures.length,
         failures,
       }), {

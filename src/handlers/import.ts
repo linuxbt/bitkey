@@ -488,7 +488,12 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       }
     }
     if (Array.isArray(login?.fido2Credentials)) {
-      const incomplete = login.fido2Credentials.filter(isPlainRecord).some((cred: any) => {
+      const incomplete = login.fido2Credentials.some((cred: any) => {
+        // deep2880: a non-object entry used to be filtered out here
+        // and in the rebuild below, silently dropping the passkey
+        // while the item imported as a success. Skip and report it
+        // like any other incomplete credential.
+        if (!isPlainRecord(cred)) return true;
         const picked = pickAliasedFields(cred, IMPORT_FIDO2_KEYS) as any;
         // deep1920: sync drops credentials missing any required
         // field, so importing them would silently lose the passkey.

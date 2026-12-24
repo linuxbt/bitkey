@@ -92,7 +92,8 @@ export default function AdminPage(props: AdminPageProps) {
                     <button
                       type="button"
                       className="btn btn-secondary"
-                      disabled={user.id === props.currentUserId || !toggleableStatus}
+                      disabled={user.id === props.currentUserId || !toggleableStatus
+                        || (toggleableStatus === 'active' && String(user.role || '').toLowerCase() === 'admin')}
                       onClick={() => {
                         if (!toggleableStatus) return;
                         void props.onToggleUserStatus(user.id, toggleableStatus);

@@ -290,11 +290,21 @@ function sanitizeMetadata(metadata: Record<string, unknown>): Record<string, unk
 
 export async function getAuditLogSettings(storage: StorageService): Promise<AuditLogSettings> {
   const raw = await storage.getConfigValue(AUDIT_LOG_SETTINGS_KEY);
-  if (!raw) return { ...DEFAULT_AUDIT_LOG_SETTINGS };
+  // No setting stored yet: the 90-day default applies.
+  if (raw === null) return { ...DEFAULT_AUDIT_LOG_SETTINGS };
   try {
-    return normalizeAuditLogSettings(JSON.parse(raw));
+    const parsed: unknown = JSON.parse(raw);
+    // deep2880: a present but corrupt/illegal setting must not fall
+    // back to the 90-day default and prune logs nobody asked to
+    // prune. Report unlimited (no retention prune) until an admin
+    // re-saves valid settings; the maintenance sweep's per-actor
+    // 50,000-entry hard ceiling still applies either way.
+    if (validateAuditLogSettingsInput(parsed) !== null) {
+      return { retentionDays: null, maxEntries: null };
+    }
+    return normalizeAuditLogSettings(parsed);
   } catch {
-    return { ...DEFAULT_AUDIT_LOG_SETTINGS };
+    return { retentionDays: null, maxEntries: null };
   }
 }
 

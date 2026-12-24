@@ -1056,7 +1056,12 @@ async function main(): Promise<void> {
 
 if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || process.argv[1]?.endsWith('bitkey-recovery.ts')) {
   main().catch((error) => {
-    console.error(error instanceof Error ? error.message : String(error));
+    // deep2880: error text can embed attacker-controlled names from a
+    // crafted archive; strip C0/C1/ESC (and DEL) controls so they
+    // cannot drive the terminal. Newline and tab stay readable.
+    const message = (error instanceof Error ? error.message : String(error))
+      .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '?');
+    console.error(message);
     process.exitCode = 1;
   });
 }

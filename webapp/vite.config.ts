@@ -228,7 +228,9 @@ async function networkFirstNavigation(request) {
       return {
         response: new Response('This page is unavailable while offline.', {
           status: 503,
-          headers: { 'Content-Type': 'text/plain; charset=UTF-8' },
+          // deep2880: synthetic offline responses carry the same
+          // framing denial as server responses.
+          headers: { 'Content-Type': 'text/plain; charset=UTF-8', 'X-Frame-Options': 'DENY' },
         }),
         warming: Promise.resolve(),
       };
@@ -303,7 +305,7 @@ async function cachedAppShell(request, withOfflineFallback = true) {
   if (!withOfflineFallback) return null;
   return new Response(OFFLINE_FALLBACK_HTML, {
     status: 200,
-    headers: { 'Content-Type': 'text/html; charset=UTF-8' },
+    headers: { 'Content-Type': 'text/html; charset=UTF-8', 'X-Frame-Options': 'DENY' },
   });
 }
 
@@ -328,7 +330,7 @@ async function connectorNavigation(request) {
     }
     return new Response('WebAuthn connector is unavailable while offline.', {
       status: 503,
-      headers: { 'Content-Type': 'text/plain; charset=UTF-8' },
+      headers: { 'Content-Type': 'text/plain; charset=UTF-8', 'X-Frame-Options': 'DENY' },
     });
   }
 }

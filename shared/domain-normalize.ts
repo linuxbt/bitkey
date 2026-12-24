@@ -251,8 +251,12 @@ function publicSuffixLength(labels: string[]): number {
   // <api>.execute-api.<region>.amazonaws.com and
   // <bucket>.s3-website-<region>.amazonaws.com /
   // <bucket>.s3-website.<region>.amazonaws.com.
+  // deep2880: <bucket>.s3.<region>.amazonaws.com likewise — without
+  // this every bucket in a region collapsed to <region>.amazonaws.com
+  // as one equivalent-domain root.
   if (tld === 'com' && second === 'amazonaws') {
     if (labels.length >= 4 && labels[labels.length - 4] === 'execute-api') length = Math.max(length, 4);
+    if (labels.length >= 4 && labels[labels.length - 4] === 's3') length = Math.max(length, 4);
     if (third?.startsWith('s3-website-')) length = Math.max(length, 3);
     if (labels.length >= 4 && labels[labels.length - 4] === 's3-website') length = Math.max(length, 4);
   }

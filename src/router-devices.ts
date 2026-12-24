@@ -1,4 +1,5 @@
 import type { Env } from './types';
+import { errorResponse } from './utils/response';
 import {
   handleGetAuthorizedDevices,
   handleGetDevice,
@@ -37,6 +38,16 @@ const DEVICE_CLEAR_TOKEN_RE = /^\/(?:api\/)?devices\/identifier\/([^/]+)\/clear-
 const DEVICE_RETRIEVE_KEYS_RE = /^\/(?:api\/)?devices\/([^/]+)\/retrieve-keys$/i;
 const DEVICE_DEACTIVATE_RE = /^\/(?:api\/)?devices\/([^/]+)\/deactivate$/i;
 
+// deep2880: a malformed percent-escape in the path segment is a
+// client error (400), not an uncaught URIError (500).
+function decodeDeviceIdentifier(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
 export async function handleAuthenticatedDeviceRoute(
   request: Request,
   env: Env,
@@ -63,71 +74,83 @@ export async function handleAuthenticatedDeviceRoute(
 
   const authorizedDeviceMatch = path.match(DEVICE_AUTHORIZED_ONE_RE);
   if (authorizedDeviceMatch && method === 'DELETE') {
-    const deviceIdentifier = decodeURIComponent(authorizedDeviceMatch[1]);
+    const deviceIdentifier = decodeDeviceIdentifier(authorizedDeviceMatch[1]);
+    if (deviceIdentifier === null) return errorResponse('Invalid device identifier', 400);
     return handleRevokeTrustedDevice(request, env, userId, deviceIdentifier);
   }
 
   const permanentAuthorizedDeviceMatch = path.match(DEVICE_AUTHORIZED_PERMANENT_RE);
   if (permanentAuthorizedDeviceMatch && method === 'POST') {
-    const deviceIdentifier = decodeURIComponent(permanentAuthorizedDeviceMatch[1]);
+    const deviceIdentifier = decodeDeviceIdentifier(permanentAuthorizedDeviceMatch[1]);
+    if (deviceIdentifier === null) return errorResponse('Invalid device identifier', 400);
     return handleTrustDevicePermanently(request, env, userId, deviceIdentifier);
   }
 
   const deleteDeviceMatch = path.match(DEVICE_BY_ID_RE);
   if (deleteDeviceMatch && method === 'GET') {
-    const deviceIdentifier = decodeURIComponent(deleteDeviceMatch[1]);
+    const deviceIdentifier = decodeDeviceIdentifier(deleteDeviceMatch[1]);
+    if (deviceIdentifier === null) return errorResponse('Invalid device identifier', 400);
     return handleGetDevice(request, env, userId, deviceIdentifier);
   }
   if (deleteDeviceMatch && method === 'DELETE') {
-    const deviceIdentifier = decodeURIComponent(deleteDeviceMatch[1]);
+    const deviceIdentifier = decodeDeviceIdentifier(deleteDeviceMatch[1]);
+    if (deviceIdentifier === null) return errorResponse('Invalid device identifier', 400);
     return handleDeleteDevice(request, env, userId, deviceIdentifier);
   }
 
   const updateDeviceNameMatch = path.match(DEVICE_NAME_RE);
   if (updateDeviceNameMatch && method === 'PUT') {
-    const deviceIdentifier = decodeURIComponent(updateDeviceNameMatch[1]);
+    const deviceIdentifier = decodeDeviceIdentifier(updateDeviceNameMatch[1]);
+    if (deviceIdentifier === null) return errorResponse('Invalid device identifier', 400);
     return handleUpdateDeviceName(request, env, userId, deviceIdentifier);
   }
 
   const identifierMatch = path.match(DEVICE_IDENTIFIER_RE);
   if (identifierMatch && method === 'GET') {
-    const deviceIdentifier = decodeURIComponent(identifierMatch[1]);
+    const deviceIdentifier = decodeDeviceIdentifier(identifierMatch[1]);
+    if (deviceIdentifier === null) return errorResponse('Invalid device identifier', 400);
     return handleGetDeviceByIdentifier(request, env, userId, deviceIdentifier);
   }
 
   const deviceKeysMatch = path.match(DEVICE_KEYS_RE) || path.match(DEVICE_IDENTIFIER_KEYS_RE);
   if (deviceKeysMatch && (method === 'PUT' || method === 'POST')) {
-    const deviceIdentifier = decodeURIComponent(deviceKeysMatch[1]);
+    const deviceIdentifier = decodeDeviceIdentifier(deviceKeysMatch[1]);
+    if (deviceIdentifier === null) return errorResponse('Invalid device identifier', 400);
     return handleUpdateDeviceKeys(request, env, userId, deviceIdentifier);
   }
 
   const identifierTokenMatch = path.match(DEVICE_TOKEN_RE);
   if (identifierTokenMatch && (method === 'PUT' || method === 'POST')) {
-    const deviceIdentifier = decodeURIComponent(identifierTokenMatch[1]);
+    const deviceIdentifier = decodeDeviceIdentifier(identifierTokenMatch[1]);
+    if (deviceIdentifier === null) return errorResponse('Invalid device identifier', 400);
     return handleUpdateDeviceToken(request, env, userId, deviceIdentifier);
   }
 
   const identifierWebPushMatch = path.match(DEVICE_WEB_PUSH_RE);
   if (identifierWebPushMatch && (method === 'PUT' || method === 'POST')) {
-    const deviceIdentifier = decodeURIComponent(identifierWebPushMatch[1]);
+    const deviceIdentifier = decodeDeviceIdentifier(identifierWebPushMatch[1]);
+    if (deviceIdentifier === null) return errorResponse('Invalid device identifier', 400);
     return handleUpdateDeviceWebPushAuth(request, env, userId, deviceIdentifier);
   }
 
   const identifierClearTokenMatch = path.match(DEVICE_CLEAR_TOKEN_RE);
   if (identifierClearTokenMatch && (method === 'PUT' || method === 'POST')) {
-    const deviceIdentifier = decodeURIComponent(identifierClearTokenMatch[1]);
+    const deviceIdentifier = decodeDeviceIdentifier(identifierClearTokenMatch[1]);
+    if (deviceIdentifier === null) return errorResponse('Invalid device identifier', 400);
     return handleClearDeviceToken(request, env, userId, deviceIdentifier);
   }
 
   const identifierRetrieveKeysMatch = path.match(DEVICE_RETRIEVE_KEYS_RE);
   if (identifierRetrieveKeysMatch && method === 'POST') {
-    const deviceIdentifier = decodeURIComponent(identifierRetrieveKeysMatch[1]);
+    const deviceIdentifier = decodeDeviceIdentifier(identifierRetrieveKeysMatch[1]);
+    if (deviceIdentifier === null) return errorResponse('Invalid device identifier', 400);
     return handleRetrieveDeviceKeys(request, env, userId, deviceIdentifier);
   }
 
   const identifierDeactivateMatch = path.match(DEVICE_DEACTIVATE_RE);
   if (identifierDeactivateMatch && (method === 'POST' || method === 'DELETE')) {
-    const deviceIdentifier = decodeURIComponent(identifierDeactivateMatch[1]);
+    const deviceIdentifier = decodeDeviceIdentifier(identifierDeactivateMatch[1]);
+    if (deviceIdentifier === null) return errorResponse('Invalid device identifier', 400);
     return handleDeactivateDevice(request, env, userId, deviceIdentifier);
   }
 

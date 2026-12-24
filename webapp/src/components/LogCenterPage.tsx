@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
 import { ChevronLeft, ChevronRight, Database, RefreshCw, Save, Search, Server, Settings2, ShieldAlert, Smartphone, Trash2, UserRound } from 'lucide-preact';
 import LoadingState from '@/components/LoadingState';
 import type { AuditLogFilters } from '@/lib/api/admin';
-import { t } from '@/lib/i18n';
+import { getLocale, t } from '@/lib/i18n';
 import type { AuditLogCategory, AuditLogEntry, AuditLogLevel, AuditLogListResult, AuditLogSettings } from '@/lib/types';
 
 interface LogCenterPageProps {
@@ -58,6 +58,21 @@ const MAX_ENTRY_OPTIONS: Array<{ value: string; labelKey: string }> = [
   { value: '50000', labelKey: 'txt_log_max_50000' },
   { value: '0', labelKey: 'txt_log_max_unlimited' },
 ];
+
+// deep2880: 'forever'/'unlimited' still hit the maintenance sweep's
+// hard ceiling of the newest 50,000 entries per actor, so the option
+// labels say so. en/zh note is kept here; other locales get English.
+function auditHardCapNote(): string {
+  const locale = getLocale();
+  if (locale === 'zh-TW') return '（每位操作者最多保留 50,000 筆）';
+  if (locale.startsWith('zh')) return '（每位操作者最多保留 50,000 条）';
+  return ' (up to 50,000 entries per actor)';
+}
+
+function retentionOptionLabel(option: { value: string; labelKey: string }): string {
+  const label = t(option.labelKey);
+  return option.value === '0' ? `${label}${auditHardCapNote()}` : label;
+}
 
 function parseMetadata(log: AuditLogEntry): Record<string, unknown> {
   if (!log.metadata) return {};
@@ -456,7 +471,7 @@ export default function LogCenterPage(props: LogCenterPageProps) {
                       maxEntries: null,
                     })}
                   >
-                    {RETENTION_OPTIONS.map((option) => <option key={option.value} value={option.value}>{t(option.labelKey)}</option>)}
+                    {RETENTION_OPTIONS.map((option) => <option key={option.value} value={option.value}>{retentionOptionLabel(option)}</option>)}
                   </select>
                   <button type="button" className="btn btn-primary log-settings-save-btn" disabled={settingsLoading || settingsSaving || !settingsPassword} onClick={() => void saveSettings()}>
                     <Save size={14} className="btn-icon" />
@@ -478,7 +493,7 @@ export default function LogCenterPage(props: LogCenterPageProps) {
                       maxEntries: Number((event.currentTarget as HTMLSelectElement).value) || null,
                     })}
                   >
-                    {MAX_ENTRY_OPTIONS.map((option) => <option key={option.value} value={option.value}>{t(option.labelKey)}</option>)}
+                    {MAX_ENTRY_OPTIONS.map((option) => <option key={option.value} value={option.value}>{retentionOptionLabel(option)}</option>)}
                   </select>
                   <button type="button" className="btn btn-primary log-settings-save-btn" disabled={settingsLoading || settingsSaving || !settingsPassword} onClick={() => void saveSettings()}>
                     <Save size={14} className="btn-icon" />

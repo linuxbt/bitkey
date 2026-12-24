@@ -50,7 +50,7 @@ Instance backups now use **ML-KEM-1024 + P-384 hybrid KEM + XAES-256-GCM** end-t
 
 ### 2.1 security audit fixes - 2026-12-15
 
-**Personal API keys, Send and third-party website icon lookups now default to off.** Enable each with a [build variable](#optional-build-features) and redeploy. The first administrator now registers with an `ADMIN_SETUP_KEY` you configure yourself as a Worker variable, instead of a key printed to the deployment log.
+**Personal API keys, Send and third-party website icon lookups now default to off.** Enable each with a [build variable](#optional-build-features) and redeploy. The first administrator now registers with an `ADMIN_SETUP_KEY` you configure yourself as a Worker Secret (type **Secret**, not Text), instead of a key printed to the deployment log.
 
 **Before deploying with WebDAV or S3**, configure an independent `BACKUP_SETTINGS_ENCRYPTION_KEY` and set `BACKUP_ALLOWED_HOSTS`. Keep the original `JWT_SECRET` until you verify the settings migration and test a restore. Follow the [remote backup upgrade steps](#security-upgrade-and-backup-compatibility).
 
@@ -109,7 +109,7 @@ The Chrome and Firefox extension and CLI tests predate the removal of the public
 
 - The web vault uses XAES-256-GCM for items, folders, attachments, Sends and account private keys. All account master keys use Argon2id with 6 iterations, 32 MiB and parallelism 4.
 - The master key still wraps the (XAES-256-GCM) user key with AES-256-CBC and HMAC-SHA256, as the Bitwarden client protocol requires for that field. PBKDF2 remains in login verification, Send passwords and external encrypted files. RSA remains only in the Bitwarden-protocol account key-pair fields; Bitkey's own surfaces are ML-KEM-1024+P-384 / ML-DSA-87 (see below).
-- Configure the `ADMIN_SETUP_KEY` Worker variable (or Secret) in Cloudflare before the first registration. Generate a strong random string (64 hex characters recommended) and set it once. The first administrator must submit this exact value when registering. While any account exists, first-administrator registration stays closed: redeploying or changing the variable never reopens it. Only if every account is deleted does setup open again, still requiring the `ADMIN_SETUP_KEY`. See the [beginner guide](./Bitkey-Beginners-Guide.md).
+- Configure `ADMIN_SETUP_KEY` as a Worker Secret in Cloudflare before the first registration (type **Secret**, not Text). Generate a strong random string (64 hex characters recommended) and set it once. The first administrator must submit this exact value when registering. While any account exists, first-administrator registration stays closed: redeploying or changing the Secret never reopens it. Only if every account is deleted does setup open again, still requiring the `ADMIN_SETUP_KEY`. See the [beginner guide](./Bitkey-Beginners-Guide.md).
 
 ### 1.0 - 2026-12-13
 
@@ -120,7 +120,7 @@ Bitkey's first named release consolidates the security audit fixes and deploymen
 | Concurrent rate limits | Reserve verification budgets atomically before checking credentials, refund only the successful request's reservation, and apply budgets to token and signed public upload/download routes. Anonymous 2FA recovery cannot consume an authenticated user's sensitive-operation budget. |
 | Trusted client IP | Remove `X-Real-IP` / `X-Forwarded-For` fallbacks. Production rate limits use only `CF-Connecting-IP`; a forged `Host` header cannot enable the local development fallback. |
 | Account secrets and API keys | Encrypt stored TOTP secrets and recovery codes with an independent account key. Migrate old credentials; store API keys as hashes, show new keys once, and distinguish creation from rotation. Password/related 2FA changes and bans invalidate keys; rotation also revokes sessions. |
-| First administrator setup | Require a deployer-configured `ADMIN_SETUP_KEY` Worker variable and record setup in D1 (delete the key after registering; if every account is later deleted, setup reopens with the key). The key is never printed to deployment logs. |
+| First administrator setup | Require a deployer-configured `ADMIN_SETUP_KEY` Worker Secret and record setup in D1 (delete the key after registering; if every account is later deleted, setup reopens with the key). The key is never printed to deployment logs. |
 | Session invalidation | Read user and device security state from D1 when authorizing each access token, removing the per-isolate stale-state window. |
 | Signed tokens and refresh sessions | Require HS256/JWT headers and a finite, unexpired numeric expiration. Reject legacy refresh records missing security/device stamps or an absolute deadline. Rotate every refresh token atomically; replay of a spent token after the concurrent-request grace period revokes that login's token family. |
 | Login requests | Deleted outright (no switch to re-enable): cross-device login approval is not offered; sign in with the master password or an account passkey on each device. |
@@ -205,7 +205,7 @@ This describes the upstream code integrated into this branch and the current imp
 ### Remaining constraints
 
 - Third-party clients that require a successful public device lookup may fail to sign in. Test the client version you plan to deploy.
-- The first account in an empty database requires the deployer-configured `ADMIN_SETUP_KEY` Worker variable (delete it after registering — if every account is later deleted, first-admin setup reopens to whoever holds the key). Later accounts can only register via invite codes when `ENABLE_INVITES=1` was set at build time (off by default — with it off, registration returns 403).
+- The first account in an empty database requires the deployer-configured `ADMIN_SETUP_KEY` Worker Secret (delete it after registering — if every account is later deleted, first-admin setup reopens to whoever holds the key). Later accounts can only register via invite codes when `ENABLE_INVITES=1` was set at build time (off by default — with it off, registration returns 403).
 - Refresh tokens rotate on each refresh. Reusing a spent token during the 10-second concurrency grace period returns a retryable error; later replay revokes only that login's token family.
 - Unconverted legacy Send records retain the old storage risk until migration completes. Previously leaked or downloaded backups cannot be retroactively protected.
 - D1-backed limits add writes and latency; monitor quotas. KV and R2 have platform limits, and switching storage does not automatically migrate existing files.
@@ -343,9 +343,9 @@ Cross-device login approvals and legacy RSA passkey unlock are deleted, not swit
 
 Bitkey defaults to `workers_dev = false` and `preview_urls = false`. After the first deployment, add a custom domain under **Settings → Domains & Routes → Add → Custom Domain** in your Worker. Without a custom domain or another route, a successful deployment has no public URL.
 
-`npm run deploy` uses [wrangler.kv.toml](./wrangler.kv.toml). For a direct `npx --no-install wrangler deploy`, edit [wrangler.toml](./wrangler.toml). Update the existing settings above `[build]` in the active file and redeploy.
+`npm run deploy` deploys with [wrangler.kv.toml](./wrangler.kv.toml); a direct `npx --no-install wrangler deploy` uses [wrangler.toml](./wrangler.toml). Change the same setting above `[build]` in **both** templates — the config validator compares the two templates and fails on drift — and mirror it in your local `wrangler.my.toml` if you have one, then redeploy.
 
-- To enable the default hostname, set `workers_dev = true` and leave `preview_urls = false`.
+- To enable the default hostname, set `workers_dev = true` in both templates (and `wrangler.my.toml` if present) and leave `preview_urls = false` in all of them.
 - To request Version URLs, set `preview_urls = true`. Cloudflare does not generate Version URLs for Workers that implement Durable Objects, including the current Bitkey Worker.
 
 See [section 5.3 of the deployment guide](./Bitkey-Beginners-Guide.md#53-choose-a-worker-url).
@@ -402,11 +402,11 @@ This section is self-contained for a first deployment. The [beginner guide](./Bi
    - `JWT_SECRET` — strong random string, at least 32 characters (64 hex chars recommended).
    - `ACCOUNT_ENCRYPTION_KEY` — 32 random bytes as standard Base64 (44 characters ending in `=`).
    - `BACKUP_SETTINGS_ENCRYPTION_KEY` — third permanent Secret, another independent 32-byte standard-Base64 value; required before saving WebDAV/S3 backup settings, so set it now if remote backups are ever planned.
-   - `ADMIN_SETUP_KEY` — one-time first-administrator key you choose (strong random string); delete it after registration.
+   - `ADMIN_SETUP_KEY` — one-time first-administrator key you choose (strong random string; type **Secret**, not Text); delete it after registration.
    - `WEBAUTHN_ALLOWED_ORIGINS` — `https://<your-domain>` (no trailing slash), required for web-vault passkeys; or `WEBAUTHN_RP_ID` with the bare hostname.
    - Only for remote backups: `BACKUP_ALLOWED_HOSTS` — comma-separated exact trusted hostnames (Secret type recommended).
    Apply/deploy the configuration if the dashboard prompts.
-5. Give the Worker a URL: **Settings → Domains & Routes → Add → Custom Domain**, or set `workers_dev = true` in `wrangler.kv.toml` and redeploy (see [Worker URLs](#worker-urls)). Without one, a successful deployment has no public address.
+5. Give the Worker a URL: **Settings → Domains & Routes → Add → Custom Domain**, or set `workers_dev = true` in both Wrangler templates (`wrangler.kv.toml` and `wrangler.toml`, mirrored in `wrangler.my.toml` if you have one) and redeploy (see [Worker URLs](#worker-urls)). Without one, a successful deployment has no public address.
 6. Verify **Bindings**: `DB` → D1 `bitkey-db`, `ATTACHMENTS_KV` → KV `bitkey` (Durable Objects and `ASSETS` come from the config). Then pin the D1/KV IDs in your local gitignored `wrangler.my.toml` (see CLI deploy note below).
 7. Open the HTTPS URL, register the first administrator with the `ADMIN_SETUP_KEY` value, sign in, and create/save/reopen a test item. Enable 2FA and store recovery codes.
 8. Before adding real data or enabling backup schedules: **Administration settings → Backup center → Backup Recovery Key** — generate the recovery key, download the private file offline, register the public key. Run one backup, then in **Backup signer key** export the signer public key, save it offline, and **Pin exported key**. Rehearse a decrypt-and-restore in an **isolated instance** (separate Worker/D1/storage/Secrets, never production bindings) before relying on backups — restoring a rehearsal archive into production clears the trust anchors you just created (recovery public key, pinned signer, destination credentials), so if that happens re-register/re-pin/re-enter them and verify a fresh backup (see [backup recovery keys](#backup-recovery-keys)).
@@ -460,7 +460,9 @@ npx --no-install wrangler login
 
 # First deploy (KV default; creates/reuses D1 bitkey-db and KV bitkey).
 # workers_dev/preview_urls default to false: add a custom domain in the
-# dashboard afterwards, or set workers_dev = true in wrangler.kv.toml.
+# dashboard afterwards, or set workers_dev = true in both wrangler.kv.toml
+# and wrangler.toml (mirrored in wrangler.my.toml if present); the
+# config validator compares the two templates.
 npm run deploy
 ```
 

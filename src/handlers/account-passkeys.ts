@@ -45,6 +45,27 @@ import { notifyUserLogout } from '../durable/notifications-hub';
 const MAX_ACCOUNT_PASSKEYS = 5;
 const MAX_TWO_FACTOR_PASSKEYS = 5;
 
+// deep2880: the pre-insert duplicate check cannot close the race —
+// two concurrent registrations of the same credential both pass it
+// and the loser's INSERT hits the credential_id unique index. That
+// is a 409 (already registered), not an uncaught 500.
+function isPasskeyCredentialUniqueViolation(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /unique constraint/i.test(message) || /SQLITE_CONSTRAINT_UNIQUE/.test(message);
+}
+
+// deep2880: only an integer number or a canonical decimal string
+// ("1", "12") — Number() also accepted true, [1], "0x1", "1e0" and
+// padded/whitespace forms for the 1-based key id.
+function parseStrictKeyId(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? value : null;
+  if (typeof value === 'string' && /^(0|[1-9]\d*)$/.test(value)) {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+  return null;
+}
+
 function parseBodyObject(body: unknown): Record<string, any> {
   return body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, any> : {};
 }
@@ -603,25 +624,33 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
   // once it is persisted; recording before saveUser could surface a
   // code that was never stored when the CAS save failed.
   if (stepUpResult.newRecoveryCode) recordMintedRecoveryCode(stepUpResult.newRecoveryCode);
-  const savedTwoFactorPasskey = await storage.saveAccountPasskeyCredential({
-    id: generateUUID(),
-    userId,
-    purpose: 'twoFactor',
-    name: normalizeAccountPasskeyName(body.name || `Passkey ${currentCount + 1}`),
-    publicKey: bytesToBase64Url(verification.registrationInfo.credential.publicKey),
-    credentialId: verification.registrationInfo.credential.id,
-    counter: verification.registrationInfo.credential.counter,
-    type: verification.registrationInfo.credentialType || 'public-key',
-    aaGuid: verification.registrationInfo.aaguid || null,
-    transports,
-    encryptedUserKey: null,
-    encryptedPublicKey: null,
-    encryptedPrivateKey: null,
-    encryptedDirectUserKey: null,
-    supportsPrf: false,
-    createdAt: now,
-    updatedAt: now,
-  });
+  let savedTwoFactorPasskey: boolean;
+  try {
+    savedTwoFactorPasskey = await storage.saveAccountPasskeyCredential({
+      id: generateUUID(),
+      userId,
+      purpose: 'twoFactor',
+      name: normalizeAccountPasskeyName(body.name || `Passkey ${currentCount + 1}`),
+      publicKey: bytesToBase64Url(verification.registrationInfo.credential.publicKey),
+      credentialId: verification.registrationInfo.credential.id,
+      counter: verification.registrationInfo.credential.counter,
+      type: verification.registrationInfo.credentialType || 'public-key',
+      aaGuid: verification.registrationInfo.aaguid || null,
+      transports,
+      encryptedUserKey: null,
+      encryptedPublicKey: null,
+      encryptedPrivateKey: null,
+      encryptedDirectUserKey: null,
+      supportsPrf: false,
+      createdAt: now,
+      updatedAt: now,
+    });
+  } catch (error) {
+    if (isPasskeyCredentialUniqueViolation(error)) {
+      return attachRotatedRecoveryCode(errorResponse('Passkey is already registered', 409), stepUpResult);
+    }
+    throw error;
+  }
   if (!savedTwoFactorPasskey) {
     // Atomic cap lost a concurrent registration race; the stamp
     // already rotated (fail-closed sign-out), nothing was planted.
@@ -654,8 +683,8 @@ export async function handleDeleteTwoFactorWebAuthn(request: Request, env: Env, 
     return errorResponse('User verification failed.', 400);
   }
 
-  const requestedId = Number(body.id ?? body.Id);
-  if (!Number.isInteger(requestedId) || requestedId <= 0) {
+  const requestedId = parseStrictKeyId(body.id ?? body.Id);
+  if (requestedId === null || requestedId <= 0) {
     return errorResponse('Invalid key id', 400);
   }
 
@@ -906,7 +935,17 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
     updatedAt: now,
   };
 
-  if (freshUser.status !== 'active' || !await storage.saveAccountPasskeyCredential(credential)) {
+  let savedLoginPasskey = false;
+  try {
+    savedLoginPasskey = freshUser.status === 'active'
+      && await storage.saveAccountPasskeyCredential(credential);
+  } catch (error) {
+    if (isPasskeyCredentialUniqueViolation(error)) {
+      return attachRotatedRecoveryCode(errorResponse('Passkey is already registered', 409), stepUpResult);
+    }
+    throw error;
+  }
+  if (!savedLoginPasskey) {
     // deep2760: tell a lost account-state race apart from the cap.
     const currentUser = await storage.getUserById(userId).catch(() => null);
     if (!currentUser || currentUser.status !== 'active'

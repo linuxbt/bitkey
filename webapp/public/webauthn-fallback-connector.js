@@ -188,6 +188,22 @@
     if (!options || typeof options !== "object") throw new Error("Cannot parse data.");
     var copy = safeShallowCopy(options);
     copy.challenge = bytesFromBase64Url(copy.challenge);
+    // deep2880: align with the main connector — force user
+    // verification, and a supplied rpId must be a registrable
+    // suffix of this connector's hostname. The options arrive
+    // from the parent page, so they are not trusted as-is.
+    copy.userVerification = "required";
+    if (copy.rpId === null || copy.rpId === undefined || copy.rpId === "") {
+      delete copy.rpId;
+    } else {
+      if (typeof copy.rpId !== "string") throw new Error("Invalid rpId.");
+      var hostname = String(window.location.hostname || "").trim().toLowerCase().replace(/\.$/, "");
+      var rpId = copy.rpId.trim().toLowerCase().replace(/\.$/, "");
+      if (hostname && rpId !== hostname && (rpId.indexOf(".") < 0 || !hostname.endsWith("." + rpId))) {
+        throw new Error("Invalid rpId.");
+      }
+      copy.rpId = rpId;
+    }
     if (Array.isArray(copy.allowCredentials)) {
       copy.allowCredentials = copy.allowCredentials.map(function (credential) {
         var next = safeShallowCopy(credential);

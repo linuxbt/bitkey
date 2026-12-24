@@ -50,7 +50,7 @@
 
 ### 2.1 安全审计修复 - 2026-12-15
 
-**个人 API key、Send 和第三方网站图标查询默认关闭。** 如需启用，请分别添加[构建变量](#可选功能开关)，再重新构建并部署。首位管理员改用您在 Worker 变量中自行配置的 `ADMIN_SETUP_KEY` 注册，不再从部署日志读取。
+**个人 API key、Send 和第三方网站图标查询默认关闭。** 如需启用，请分别添加[构建变量](#可选功能开关)，再重新构建并部署。首位管理员改用您在 Worker Secret 中自行配置的 `ADMIN_SETUP_KEY` 注册（类型选 **Secret**，不要选 Text），不再从部署日志读取。
 
 **使用 WebDAV 或 S3 的管理员请在部署前**配置独立的 `BACKUP_SETTINGS_ENCRYPTION_KEY` 和 `BACKUP_ALLOWED_HOSTS`。保留原 `JWT_SECRET`，直到确认旧配置迁移成功并完成恢复测试。详见[远程备份升级步骤](#本次安全升级与备份兼容性)。
 
@@ -110,7 +110,7 @@ Chrome、Firefox 官方扩展和 CLI 的测试结果来自移除公开设备查�
 
 - 网页端条目、文件夹、附件、Send 和账户私钥使用 XAES-256-GCM。账户主密钥仅通过 Argon2id 派生，固定迭代 6 次、内存 32 MiB、并行度 4。
 - 主密钥仍以 AES-256-CBC 与 HMAC-SHA256 封装（XAES-256-GCM）用户密钥，这是 Bitwarden 客户端协议对该字段的要求。登录验证、Send 密码和外部加密文件格式仍有 PBKDF2 用途。RSA 仅剩 Bitwarden 协议账户密钥对字段；Bitkey 自有面为 ML-KEM-1024+P-384 / ML-DSA-87（见下）。
-- 请在 Cloudflare Worker 的变量或 Secret 中预先配置 `ADMIN_SETUP_KEY`。生成一把强随机字符串（建议 64 位十六进制）并一次性设置。首个管理员注册时必须提供这个确切值。只要还有账户存在，首管理员注册就保持关闭；重新部署或修改变量都不会重新开启。只有账户被全部删除后初始化才会重新开放，且仍须凭 `ADMIN_SETUP_KEY`。详见[新手教程](./Bitkey-新手部署教程.md)。
+- 请预先把 `ADMIN_SETUP_KEY` 配置为 Cloudflare Worker 的 Secret（类型选 **Secret**，不要选 Text）。生成一把强随机字符串（建议 64 位十六进制）并一次性设置。首个管理员注册时必须提供这个确切值。只要还有账户存在，首管理员注册就保持关闭；重新部署或修改该 Secret 都不会重新开启。只有账户被全部删除后初始化才会重新开放，且仍须凭 `ADMIN_SETUP_KEY`。详见[新手教程](./Bitkey-新手部署教程.md)。
 
 ### 1.0 - 2026-12-13
 
@@ -121,7 +121,7 @@ Chrome、Firefox 官方扩展和 CLI 的测试结果来自移除公开设备查�
 | 并发限流 | 在凭据校验前原子预占额度，成功仅退还本次请求的额度；令牌和公开签名上传/下载入口也受限流保护。匿名 2FA 恢复不能消耗已认证用户的敏感操作预算。 |
 | 客户端 IP 信任 | 移除 `X-Real-IP` / `X-Forwarded-For` 回退；生产限流只采用 `CF-Connecting-IP`，伪造 `Host` 不能触发本地开发回退。 |
 | 账户秘密与 API key | 使用独立账户密钥加密 TOTP 秘密和恢复码，并迁移旧凭据。API key 仅保存哈希，新建时只显示一次，区分创建与轮换；修改主密码、相关 2FA 设置及封禁会使 key 失效，轮换还会撤销会话。 |
-| 首次管理员初始化 | 首次注册需要部署者预配置的 `ADMIN_SETUP_KEY` Worker 变量，并在 D1 中永久记录初始化状态。密钥不会出现在部署日志中。 |
+| 首次管理员初始化 | 首次注册需要部署者预配置的 `ADMIN_SETUP_KEY` Worker Secret，并在 D1 中永久记录初始化状态。密钥不会出现在部署日志中。 |
 | 会话撤销 | 每次验证访问令牌时从 D1 读取最新用户及设备安全状态，消除 Worker 实例内缓存造成的撤销延迟。 |
 | 签名令牌与刷新会话 | 要求 HS256/JWT 头及有限数值、未过期的有效期；缺少安全戳、设备戳或绝对期限的旧刷新记录直接拒绝。每次刷新均原子轮换令牌；并发重试宽限期过后重放旧令牌会撤销该登录的令牌族。 |
 | 登录请求 | 已直接删除（无开关可恢复）：不再提供跨设备登录审批，每台设备用主密码或账号 Passkey 登录。 |
@@ -205,7 +205,7 @@ FROM sends WHERE password_hash = '$invalid$';
 ### 使用前需要了解的边界
 
 - 依赖公开设备查询成功的第三方客户端可能无法登录。部署前请用计划使用的客户端版本验证登录流程。
-- 空数据库的首个管理员必须提供部署者预配置的 `ADMIN_SETUP_KEY` Worker 变量。D1 会永久记录已完成初始化；后续账户仅在构建时开启邀请注册（`ENABLE_INVITES=1`，默认关闭）时才能凭邀请码注册，关闭时注册返回 403。
+- 空数据库的首个管理员必须提供部署者预配置的 `ADMIN_SETUP_KEY` Worker Secret。D1 会永久记录已完成初始化；后续账户仅在构建时开启邀请注册（`ENABLE_INVITES=1`，默认关闭）时才能凭邀请码注册，关闭时注册返回 403。
 - 每次刷新都会轮换刷新令牌。并发请求在 10 秒宽限期内重用旧令牌时返回可重试错误；宽限期后重放会撤销该登录的令牌族。
 - Send 旧记录迁移完成前，未转换的数据仍有旧存储格式风险；已经泄露或下载的历史备份无法追溯修复。
 - D1 限流增加写入和延迟；请监控配额。KV 与 R2 均受平台额度约束，切换存储不会自动搬迁旧附件。
@@ -357,9 +357,9 @@ npx --no-install tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_b
 
 Bitkey 默认使用 `workers_dev = false` 和 `preview_urls = false`。首次部署后，在 Worker 的 **Settings → Domains & Routes → Add → Custom Domain** 绑定自己的域名。没有自定义域名或其他路由时，部署成功也没有公开访问地址。
 
-`npm run deploy` 使用 [wrangler.kv.toml](./wrangler.kv.toml)。直接使用 `npx --no-install wrangler deploy` 时修改 [wrangler.toml](./wrangler.toml)。在所用文件的 `[build]` 之前修改已有设置，然后重新部署。
+`npm run deploy` 使用 [wrangler.kv.toml](./wrangler.kv.toml) 部署，直接使用 `npx --no-install wrangler deploy` 时使用 [wrangler.toml](./wrangler.toml)。同一项设置须在**两份模板** `[build]` 之前同步修改——配置校验器会比较两份模板，不一致直接报错——有本地 `wrangler.my.toml` 时也同步改同一项，然后重新部署。
 
-- 需要默认域名时，设置 `workers_dev = true`，保留 `preview_urls = false`。
+- 需要默认域名时，在两份模板（及 `wrangler.my.toml`，如有）中设置 `workers_dev = true`，各文件均保留 `preview_urls = false`。
 - 支持版本预览地址的 Worker 可设置 `preview_urls = true`。当前 Bitkey 实现了 Durable Objects，Cloudflare 不为此类 Worker 生成版本地址。
 
 详见[新手教程第 5.3 节](./Bitkey-新手部署教程.md#53-设置访问地址)。
@@ -416,11 +416,11 @@ Android、iOS 和桌面端尚待实测。浏览器扩展的双向编辑同步、
    - `JWT_SECRET`——至少 32 字符的强随机字符串（建议 64 位十六进制）。
    - `ACCOUNT_ENCRYPTION_KEY`——32 个随机字节的标准 Base64（44 字符，末尾 `=`）。
    - `BACKUP_SETTINGS_ENCRYPTION_KEY`——第三个长期 Secret，另一个独立的 32 字节标准 Base64 值；保存 WebDAV/S3 备份设置前必需，将来可能用远程备份的现在就设置。
-   - `ADMIN_SETUP_KEY`——您自选的一次性首管理员密钥（强随机字符串）；注册后删除。
+   - `ADMIN_SETUP_KEY`——您自选的一次性首管理员密钥（强随机字符串；类型选 **Secret**，不要选 Text）；注册后删除。
    - `WEBAUTHN_ALLOWED_ORIGINS`——`https://<您的域名>`（不带尾部 `/`），Web Vault Passkey 必需；或用 `WEBAUTHN_RP_ID` 填裸主机名。
    - 仅远程备份需要：`BACKUP_ALLOWED_HOSTS`——逗号分隔的可信最终主机名（建议 Secret 类型）。
    如控制台提示，应用/部署该配置。
-5. 给 Worker 一个地址：**Settings → Domains & Routes → Add → Custom Domain** 绑定自定义域名，或在 `wrangler.kv.toml` 设 `workers_dev = true` 后重新部署（见[访问地址设置](#访问地址设置)）。两者都没有时，部署成功也没有公开地址。
+5. 给 Worker 一个地址：**Settings → Domains & Routes → Add → Custom Domain** 绑定自定义域名，或在两份 Wrangler 模板（`wrangler.kv.toml` 与 `wrangler.toml`，有 `wrangler.my.toml` 时同步改同一项）中设 `workers_dev = true` 后重新部署（见[访问地址设置](#访问地址设置)）。两者都没有时，部署成功也没有公开地址。
 6. 核对 **Bindings**：`DB` → D1 `bitkey-db`，`ATTACHMENTS_KV` → KV `bitkey`（Durable Objects 与 `ASSETS` 来自配置）。然后在本地被 gitignore 的 `wrangler.my.toml` 中固定 D1/KV 的 ID（见下方 CLI 部署说明）。
 7. 打开 HTTPS 地址，用 `ADMIN_SETUP_KEY` 注册首位管理员，登录后创建、保存并重新打开一个测试条目。启用 2FA 并保存恢复码。
 8. 放入真实数据或启用备份计划前：**管理设置 → 备份中心 → 备份恢复密钥**生成恢复密钥、下载私钥文件离线保存、注册公钥。跑一次备份后，在**备份签名密钥**导出签名公钥、离线保存并点**固定刚导出的公钥**。依赖备份前先在**隔离实例**（独立 Worker/D1/存储/Secret，绝不共用生产绑定）演练一次解密还原——把演练归档恢复回生产会清掉刚建的信任锚（恢复公钥、pinned 签名公钥、目的地凭据），若已发生须重新注册/重新 pin/重填并核对一次新备份（见[备份恢复密钥](#备份恢复密钥)）。
@@ -473,7 +473,8 @@ npx --no-install wrangler login
 
 # 首次部署（默认 KV；创建/复用 D1 bitkey-db 与 KV bitkey）。
 # workers_dev/preview_urls 默认 false：之后在控制台绑定自定义域名，
-# 或在 wrangler.kv.toml 中设 workers_dev = true。
+# 或在 wrangler.kv.toml 与 wrangler.toml 两份模板中都设 workers_dev = true
+#（有 wrangler.my.toml 时同步改同一项）；校验器会比较两份模板。
 npm run deploy
 ```
 

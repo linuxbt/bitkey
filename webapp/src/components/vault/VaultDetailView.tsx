@@ -371,7 +371,7 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
                   </strong>
                 </div>
                 <div className="kv-actions">
-                  <button type="button" className="btn btn-secondary small" onClick={() => copyToClipboard(props.selectedCipher.sshKey?.decPublicKey || '')}>
+                  <button type="button" className="btn btn-secondary small" onClick={() => copyToClipboard(props.selectedCipher.sshKey?.decPublicKey || '', { secret: false })}>
                     <Clipboard size={14} className="btn-icon" /> {t('txt_copy')}
                   </button>
                 </div>

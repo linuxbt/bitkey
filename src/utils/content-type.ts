@@ -51,5 +51,10 @@ export function sanitizeDownloadContentType(contentType: string | null | undefin
   ) {
     return 'application/octet-stream';
   }
-  return contentType || mediaType;
+  // deep2880: echo only the canonical media type, never the stored
+  // header verbatim (same rule as the icon proxy above). Abnormal
+  // parameters in blob metadata (controls, non-ASCII) made the
+  // Response constructor throw AFTER the single-use download token
+  // was consumed, burning the recipient's only download.
+  return mediaType;
 }

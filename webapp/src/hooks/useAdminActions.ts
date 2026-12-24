@@ -1,13 +1,24 @@
 import { useMemo } from 'preact/hooks';
 import { createInvite, deleteAllInvites, deleteInvalidInvites, deleteInvite, deleteUser, setUserStatus } from '@/lib/api/admin';
 import { deriveLoginHash, stepUpProofFromInput } from '@/lib/api/auth';
-import { t } from '@/lib/i18n';
+import { getLocale, t } from '@/lib/i18n';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { getLockGeneration } from '@/lib/lock-generation';
 import type { AppConfirmState } from '@/components/AppGlobalOverlays';
 import type { AuthedFetch } from '@/lib/api/shared';
 
 type Notify = (type: 'success' | 'error' | 'warning', text: string) => void;
+
+// deep2880: the invite link is revealed only at creation (the list
+// shows a masked code), so a failed copy must say plainly that the
+// invite exists but its link was not copied and must be deleted and
+// recreated. en/zh copy is kept here; other locales get English.
+function inviteLinkCopyFailedMessage(): string {
+  const locale = getLocale();
+  if (locale === 'zh-TW') return '邀請已建立，但連結未能複製（列表中只顯示遮罩碼）。請刪除該邀請後重新建立。';
+  if (locale.startsWith('zh')) return '邀请已创建，但链接未能复制（列表中只显示遮罩码）。请删除该邀请后重新创建。';
+  return 'Invite created, but the link could not be copied (the list only shows a masked code). Delete this invite and create a new one.';
+}
 
 interface UseAdminActionsOptions {
   authedFetch: AuthedFetch;
@@ -62,12 +73,24 @@ export default function useAdminActions(options: UseAdminActionsOptions) {
               try {
                 const hash = await withMasterPasswordHash(masterPassword);
                 const invite = await createInvite(authedFetch, hours, hash, stepUpProofFromInput(stepUpCode));
-                await refetchInvites();
-                // The link is revealed only here; the list shows a masked code.
+                // The link is revealed only here; the list shows a
+                // masked code. Copy it before refetching, so a slow
+                // or failed list refresh cannot lose the only copy
+                // or mask that the invite was already created.
+                let linkCopied = false;
                 if (invite?.inviteLink) {
-                  await copyTextToClipboard(invite.inviteLink, { successMessage: t('txt_link_copied'), lockGeneration });
-                } else {
+                  linkCopied = await copyTextToClipboard(invite.inviteLink, { lockGeneration, notify: false });
+                }
+                await refetchInvites().catch(() => {
+                  // The list can be refreshed manually; do not mask
+                  // the created/copied state reported below.
+                });
+                if (!invite?.inviteLink) {
                   onNotify('success', t('txt_invite_created'));
+                } else if (linkCopied) {
+                  onNotify('success', t('txt_link_copied'));
+                } else {
+                  onNotify('error', inviteLinkCopyFailedMessage());
                 }
               } catch (error) {
                 onNotify('error', error instanceof Error ? error.message : t('txt_create_invite_failed'));

@@ -241,9 +241,15 @@ function parseDeviceName(value: unknown): string {
 }
 
 function parseDeviceType(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, Math.floor(value));
+  // deep2880: same 0-64 range the identity side accepts
+  // (utils/device parseDeviceType); an uncapped type stored here
+  // would not round-trip through login device tracking.
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const floored = Math.floor(value);
+    return floored >= 0 && floored <= 64 ? floored : null;
+  }
   const parsed = Number.parseInt(String(value ?? ''), 10);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+  return Number.isFinite(parsed) && parsed >= 0 && parsed <= 64 ? parsed : null;
 }
 
 // POST /api/devices

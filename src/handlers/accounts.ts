@@ -313,7 +313,24 @@ async function readRequestBody(request: Request): Promise<Record<string, unknown
     const formData = await request.formData();
     return Object.fromEntries(formData.entries()) as Record<string, unknown>;
   }
-  return await request.json();
+  const body: unknown = await request.json();
+  // deep2880: a JSON null/array/scalar body is a client error; every
+  // caller catches this throw as 'Invalid JSON' (400) instead of
+  // dereferencing null into a 500.
+  if (!isRecord(body)) throw new Error('Request body must be a JSON object');
+  return body;
+}
+
+// deep2880: only an integer number or a canonical decimal string —
+// parseInt also accepted "0junk", [0], " 0 " and "0x0" as a
+// two-factor provider type.
+function parseStrictProviderType(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? value : null;
+  if (typeof value === 'string' && /^(0|[1-9]\d*)$/.test(value)) {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+  return null;
 }
 
 function masterPasswordPolicyResponse(): Record<string, unknown> {
@@ -867,7 +884,9 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
   } catch {
     return errorResponse('Invalid JSON', 400);
   }
-
+  if (!isRecord(body)) {
+    return errorResponse('Invalid JSON', 400);
+  }
 
   // deep840 A4: parameter validation runs before password/step-up so
   // a malformed request never burns a one-time code.
@@ -1055,6 +1074,9 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
   try {
     body = await request.json();
   } catch {
+    return errorResponse('Invalid JSON', 400);
+  }
+  if (!isRecord(body)) {
     return errorResponse('Invalid JSON', 400);
   }
 
@@ -1728,8 +1750,8 @@ export async function handleDisableTwoFactorProvider(
   }
 
   const typeRaw = forcedType ?? body.type ?? body.Type ?? TWO_FACTOR_PROVIDER_AUTHENTICATOR;
-  const type = typeof typeRaw === 'number' ? typeRaw : Number.parseInt(String(typeRaw), 10);
-  if (![TWO_FACTOR_PROVIDER_AUTHENTICATOR, TWO_FACTOR_PROVIDER_YUBIKEY, TWO_FACTOR_PROVIDER_WEBAUTHN].includes(type)) {
+  const type = parseStrictProviderType(typeRaw);
+  if (type === null || ![TWO_FACTOR_PROVIDER_AUTHENTICATOR, TWO_FACTOR_PROVIDER_YUBIKEY, TWO_FACTOR_PROVIDER_WEBAUTHN].includes(type)) {
     return errorResponse('Two-factor provider is not supported by this server.', 400);
   }
 
@@ -1846,6 +1868,9 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
   } catch {
     return errorResponse('Invalid JSON', 400);
   }
+  if (!isRecord(body)) {
+    return errorResponse('Invalid JSON', 400);
+  }
 
   if (body.enabled === true) {
     const stepUpResult: TwoFactorStepUpResult = {};
@@ -1856,7 +1881,7 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
     if (!isTotpSecretStrongEnough(normalizedSecret)) {
       return errorResponse('Invalid TOTP secret: at least 16 base32 characters (80 bits) are required', 400);
     }
-    if (!body.token) {
+    if (typeof body.token !== 'string' || !body.token) {
       return errorResponse('TOTP token is required', 400);
     }
     let verifiedUser = false;
@@ -1998,6 +2023,9 @@ export async function handleGetTotpRecoveryCode(request: Request, env: Env, user
     return errorResponse('Invalid JSON', 400);
   }
 
+  if (!isRecord(body)) {
+    return errorResponse('Invalid JSON', 400);
+  }
   const currentHash = String(body.masterPasswordHash || body.master_password_hash || body.password || '').trim();
   if (!currentHash) return errorResponse('masterPasswordHash is required', 400);
   const valid = await auth.verifyPassword(currentHash, user.masterPasswordHash, user.email, user.id);
@@ -2306,6 +2334,9 @@ export async function handleVerifyPassword(request: Request, env: Env, userId: s
     return errorResponse('Invalid JSON', 400);
   }
 
+  if (!isRecord(body)) {
+    return errorResponse('Invalid JSON', 400);
+  }
   const masterPasswordHash =
     body.masterPasswordHash ||
     readNestedString(body, ['authenticationData', 'masterPasswordAuthenticationHash']);
@@ -2350,6 +2381,9 @@ async function apiKey(request: Request, env: Env, userId: string, rotate: boolea
     return errorResponse('Invalid JSON', 400);
   }
 
+  if (!isRecord(body)) {
+    return errorResponse('Invalid JSON', 400);
+  }
   const currentHash = String(body.masterPasswordHash || body.master_password_hash || body.password || '').trim();
   if (!currentHash) return errorResponse('masterPasswordHash is required', 400);
   const valid = await auth.verifyPassword(currentHash, user.masterPasswordHash, user.email, user.id);

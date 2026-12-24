@@ -202,7 +202,15 @@ function normalizeCipherTimestamp(value: unknown): string | null {
 
 function readCipherArchivedAt(source: any, fallback: string | null = null): string | null {
   const archived = getAliasedProp(source, ['archivedAt', 'ArchivedAt', 'archivedDate', 'ArchivedDate']);
-  return archived.present ? normalizeCipherTimestamp(archived.value) : fallback;
+  if (!archived.present) return fallback;
+  const normalized = normalizeCipherTimestamp(archived.value);
+  // deep2880: an already-archived item keeps its stored archive
+  // timestamp — clients that stamp "now" on every full update must
+  // not churn archivedAt (and with it revision/ordering) on each
+  // edit. An explicit null still unarchives; archiving a live item
+  // (no fallback) still takes the supplied timestamp.
+  if (fallback && normalized) return fallback;
+  return normalized;
 }
 
 
@@ -701,7 +709,18 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
     if (Array.isArray(login.fido2Credentials)) {
       if (login.fido2Credentials.length > LIMITS.request.cipherMaxFido2Credentials) return `FIDO2 credentials exceed the maximum of ${LIMITS.request.cipherMaxFido2Credentials} entries.`;
       for (const cred of login.fido2Credentials) {
-        if (!cred || typeof cred !== 'object') continue;
+        // deep2880: same bar as import — a non-object entry or a
+        // credential missing a required field is a broken shell
+        // that sync would silently drop. Refuse the live
+        // create/update (400) instead of storing it.
+        if (!cred || typeof cred !== 'object' || Array.isArray(cred)) {
+          return 'FIDO2 credential must be an object.';
+        }
+        for (const key of FIDO2_REQUIRED_ENCRYPTED_KEYS) {
+          if (cred[key] == null || cred[key] === '') {
+            return `FIDO2 credential is missing required field ${key}.`;
+          }
+        }
         for (const key of FIDO2_ENCRYPTED_KEYS) {
           if (cred[key] != null && cred[key] !== '' && !optionalEncStringWithin(cred[key], 10000)) return `FIDO2 credential ${key} must be an encrypted string.`;
         }
@@ -1077,6 +1096,11 @@ const CIPHER_OVERWRITE_WINDOW_SECONDS = 3600;
 // under a field the server does not know cannot bypass the allowance.
 const CIPHER_CONTENT_EXCLUDED_FIELDS = new Set([
   'id', 'userId', 'createdAt', 'updatedAt', 'creationDate', 'revisionDate',
+  // deep2880: a pure re-wrap/rekey of the per-item key (content
+  // ciphertext unchanged) is not a content overwrite and must not
+  // burn the overwrite allowance. Official clients re-wrap the key
+  // with a fresh IV on ordinary saves too.
+  'key',
   'lastKnownRevisionDate', 'LastKnownRevisionDate',
   'archivedAt', 'archivedDate', 'deletedAt', 'deletedDate',
   'attachments', 'attachments2', 'Attachments', 'Attachments2',
@@ -1533,7 +1557,11 @@ export async function handleGetCipher(request: Request, env: Env, userId: string
 async function verifyFolderOwnership(storage: StorageService, folderId: string | null | undefined, userId: string): Promise<boolean> {
   if (!folderId) return true;
   const folder = await storage.getFolderForUser(folderId, userId);
-  return !!folder;
+  // deep2880: a folder whose stored name is not a valid EncString is
+  // filtered out of sync/list responses, so filing an item into it
+  // would make the item vanish from folder views. Refuse the move
+  // like a missing folder instead.
+  return !!folder && isValidEncString(folder.name);
 }
 
 // POST /api/ciphers

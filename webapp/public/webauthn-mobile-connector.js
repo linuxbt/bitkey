@@ -119,12 +119,28 @@ export function parseConnectorRequest(search, hostname = '') {
   };
 }
 
-export function normalizePublicKeyOptions(webauthnJson) {
+export function normalizePublicKeyOptions(webauthnJson, connectorHostname) {
   const source = typeof webauthnJson === 'string' ? JSON.parse(webauthnJson) : webauthnJson;
   if (!source || typeof source !== 'object' || !source.challenge) {
     throw new Error('The WebAuthn challenge is invalid.');
   }
-  const publicKey = { ...source, challenge: bytesFromBase64Url(source.challenge) };
+  // deep2880: align with the main connector — user verification is
+  // forced, and a supplied rpId must be a registrable suffix of the
+  // connector hostname; the options arrive in the URL, so they are
+  // not trusted as-is.
+  const publicKey = { ...source, challenge: bytesFromBase64Url(source.challenge), userVerification: 'required' };
+  if (publicKey.rpId === null || publicKey.rpId === undefined || publicKey.rpId === '') {
+    delete publicKey.rpId;
+  } else {
+    if (typeof publicKey.rpId !== 'string') throw new Error('Invalid rpId.');
+    const hostname = String(connectorHostname ?? globalThis.location?.hostname ?? '')
+      .trim().toLowerCase().replace(/\.$/, '');
+    const rpId = publicKey.rpId.trim().toLowerCase().replace(/\.$/, '');
+    if (hostname && rpId !== hostname && (!rpId.includes('.') || !hostname.endsWith(`.${rpId}`))) {
+      throw new Error('Invalid rpId.');
+    }
+    publicKey.rpId = rpId;
+  }
   if (Array.isArray(source.allowCredentials)) {
     publicKey.allowCredentials = source.allowCredentials.map((credential) => ({
       ...credential,
@@ -251,7 +267,7 @@ function initializePage() {
 
   try {
     request = parseConnectorRequest(window.location.search, window.location.hostname);
-    publicKey = normalizePublicKeyOptions(request.webauthnJson);
+    publicKey = normalizePublicKeyOptions(request.webauthnJson, window.location.hostname);
     header.textContent = request.headerText || text.title;
     setButton(request.buttonText || text.button, 'ready', executeWebAuthn);
   } catch (error) {

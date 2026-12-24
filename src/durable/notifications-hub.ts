@@ -112,7 +112,14 @@ function encodeMsgPackString(value: string): Uint8Array {
   if (len <= 0xff) {
     return concatBytes([new Uint8Array([0xd9, len]), bytes]);
   }
-  return concatBytes([new Uint8Array([0xda, (len >> 8) & 0xff, len & 0xff]), bytes]);
+  if (len <= 0xffff) {
+    return concatBytes([new Uint8Array([0xda, (len >> 8) & 0xff, len & 0xff]), bytes]);
+  }
+  // deep2880: str32 — a >64KiB string used to wrap the str16 length
+  // header while emitting all bytes, corrupting the whole frame.
+  return concatBytes([new Uint8Array([
+    0xdb, (len >>> 24) & 0xff, (len >>> 16) & 0xff, (len >>> 8) & 0xff, len & 0xff,
+  ]), bytes]);
 }
 
 function encodeMsgPackTimestamp(date: Date): Uint8Array {
