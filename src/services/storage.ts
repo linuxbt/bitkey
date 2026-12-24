@@ -73,6 +73,7 @@ import {
   getAllCiphers as listStoredCiphers,
   getCipher as findStoredCipher,
   getCipherForUser as findStoredCipherForUser,
+  getCipherForDelete as findStoredCipherForDelete,
   getCiphersByIds as listStoredCiphersByIds,
   getCiphersPage as listStoredCiphersPage,
   getCiphersPageCursor as listStoredCiphersPageCursor,
@@ -904,6 +905,20 @@ export class StorageService {
     return findStoredCipherForUser(this.db, id, userId);
   }
 
+  async getCipherForDelete(id: string, userId: string): Promise<Cipher | null> {
+    return findStoredCipherForDelete(this.db, id, userId);
+  }
+
+  // deep4800: column-only soft delete for a corrupt-data row; never
+  // rewrites the data payload.
+  async softDeleteCorruptCipher(id: string, userId: string, expectedUpdatedAt: string, deletedAt: string): Promise<boolean> {
+    const result = await this.db
+      .prepare('UPDATE ciphers SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ? AND updated_at = ?')
+      .bind(deletedAt, deletedAt, id, userId, expectedUpdatedAt)
+      .run();
+    return Number(result.meta?.changes ?? 0) >= 1;
+  }
+
   async saveCipher(cipher: Cipher, options: { mustExist?: boolean; expectedUpdatedAt?: string } = {}): Promise<boolean> {
     return saveStoredCipher(this.db, this.safeBind.bind(this), cipher, options);
   }
@@ -1010,14 +1025,19 @@ export class StorageService {
     auditLog: AuditLog | null = null,
     changedOut?: { changed: number }
   ): Promise<string | null> {
+    // deep4800: revision/audit only when rows actually changed. The
+    // old same-batch tail bumped revision (and audited) even when
+    // every id was already trashed/gone by the time chunks ran.
+    const localChanged = changedOut ?? { changed: 0 };
+    const result = await softDeleteStoredCiphers(
+      this.db, this.sqlChunkSize.bind(this), async () => '', ids, userId, [], localChanged
+    );
+    if (!result || localChanged.changed === 0) return null;
     const date = new Date().toISOString();
     const tail: D1PreparedStatement[] = [revisionBumpStatement(this.db, userId, date)];
     if (auditLog) tail.push(buildStoredAuditLogStatement(this.db, auditLog));
-    const result = await softDeleteStoredCiphers(
-      this.db, this.sqlChunkSize.bind(this), this.updateRevisionDate.bind(this), ids, userId, tail, changedOut
-    );
-    if (!result) return null;
-    return result.tailResults[0]?.results?.[0]?.revision_date ?? result.revisionDate ?? date;
+    const tailResults = await this.batchStatements(tail);
+    return tailResults[0]?.results?.[0]?.revision_date ?? date;
   }
 
   async bulkRestoreCiphers(ids: string[], userId: string): Promise<string | null> {

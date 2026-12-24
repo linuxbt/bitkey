@@ -2383,7 +2383,7 @@ export async function handleDeleteCipher(
   prefetchedCipher?: Cipher
 ): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const cipher = prefetchedCipher ?? await storage.getCipherForUser(id, userId);
+  const cipher = prefetchedCipher ?? await storage.getCipherForDelete(id, userId);
 
   if (!cipher || cipher.userId !== userId) {
     return errorResponse('Cipher not found', 404);
@@ -2420,6 +2420,24 @@ export async function handleDeleteCipher(
   syncCipherComputedAliases(cipher);
   let saved: boolean;
   let revisionDate: string | null;
+  if ((cipher as any).__corruptCipherData) {
+    // deep4800: corrupt-data row — column-only trash, data untouched.
+    saved = await storage.softDeleteCorruptCipher(id, userId, expectedUpdatedAt, cipher.deletedAt);
+    if (!saved) {
+      await refundBulkBudget(env, userId, budgetReservation, 0);
+      return cipherCasFailureResponse(storage, id, userId);
+    }
+    revisionDate = await storage.bumpRevisionAndAudit(
+      userId,
+      cipherAuditLog(request, userId, 'cipher.delete.soft', { id: cipher.id, type: cipher.type, folderId: cipher.folderId ?? null })
+    );
+    notifyVaultSyncForRequest(request, env, userId, revisionDate);
+    notifyCipherDeleteForRequest(request, env, cipher, revisionDate);
+    await maybePruneAuditLogsAfterWrite(storage);
+    return attachRotatedRecoveryCode(jsonResponse(
+      cipherToResponse(cipher, await attachmentsPromise, cipherResponseOptionsForRequest(request))
+    ), stepUpResult);
+  }
   try {
     ({ saved, revisionDate } = await storage.softDeleteCipherWithRevisionAndAudit(
       cipher,
@@ -2518,7 +2536,7 @@ async function deleteCapturedAttachmentBlobs(
 // only for items already in the trash.
 export async function handleDeleteCipherCompat(request: Request, env: Env, userId: string, id: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const cipher = await storage.getCipherForUser(id, userId);
+  const cipher = await storage.getCipherForDelete(id, userId);
   if (!cipher || cipher.userId !== userId) {
     return errorResponse('Cipher not found', 404);
   }
@@ -2539,7 +2557,7 @@ const PERMANENT_DELETE_WORDING = {
 // Soft delete and restore stay session-only.
 export async function handlePermanentDeleteCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const cipher = await storage.getCipherForUser(id, userId);
+  const cipher = await storage.getCipherForDelete(id, userId);
 
   if (!cipher || cipher.userId !== userId) {
     return errorResponse('Cipher not found', 404);

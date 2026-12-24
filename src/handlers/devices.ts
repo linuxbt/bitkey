@@ -5,6 +5,7 @@ import { AuthService } from '../services/auth';
 import { auditRequestMetadata, safeWriteAuditEventSampled, writeAuditEvent } from '../services/audit-events';
 import { registerMobilePushDevice, unregisterMobilePushDevice } from '../services/push-relay';
 import { StorageService } from '../services/storage';
+import { RateLimitService } from '../services/ratelimit';
 import {
   attachRotatedRecoveryCode,
   verifyExistingTwoFactorStepUp,
@@ -463,6 +464,19 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
       }
     : { exists: false };
   const keysWithExpectation: typeof keys & { expected: typeof expected } = { ...keys, expected };
+  // deep4800: minting a NEW device row is volume-budgeted (10/day).
+  // A stolen session could otherwise fill the 100-row cap with fake
+  // devices in seconds and lock the owner's real devices out of
+  // registering. Re-registering an existing device is untouched.
+  if (!existing) {
+    const allowance = await new RateLimitService(env.DB).consumeStrictBudgetWithWindow(
+      `${userId}:device-register-new`, 10, 24 * 60 * 60
+    );
+    if (!allowance.allowed) {
+      return attachRotatedRecoveryCode(
+        errorResponse('Too many new devices registered; try again later', 429), stepUpResult);
+    }
+  }
   const saved = await storage.upsertDevice(userId, identifier, name, type, undefined, keysWithExpectation);
   if (saved === false) {
     const current = await storage.getDevice(userId, identifier);

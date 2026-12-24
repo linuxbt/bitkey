@@ -648,6 +648,12 @@ async function putToWebDav(
     body: bytes,
   });
 
+  // deep4800: 207 multistatus can carry per-resource failures (same
+  // as DELETE below); response.ok covers 207, so without this an
+  // unstored archive/blob/index was reported as uploaded.
+  if (response.status === 207) {
+    throw new Error('WebDAV upload failed: 207 multistatus');
+  }
   if (!response.ok) {
     throw new Error(`WebDAV upload failed: ${response.status}`);
   }
@@ -1551,14 +1557,16 @@ export async function pruneRemoteBackupArchives(
   // deep3240: ANY unregistered root .zip (renamed copy, other tool's
   // archive) may reference external blobs; not only the canonical
   // bitkey_backup_* pattern.
-  const unregisteredArchivesPresent = listing.items.some((item) =>
-    !item.isDirectory && /\.zip$/i.test(item.name)
-    && item.path === item.name && !item.name.includes('/')
-    && item.name !== preferredFileName
-    && !(options.registeredArchiveNames?.has(item.name) ?? false)
-    && !(refs?.has(item.name) ?? false)
-    && !prunedArchiveNames.includes(item.name));
-  if (refs && !unregisteredArchivesPresent && stillRetained.every((item) => refs.has(item.name))) {
+  const unregisteredArchiveNames = listing.items
+    .filter((item) =>
+      !item.isDirectory && /\.zip$/i.test(item.name)
+      && item.path === item.name && !item.name.includes('/')
+      && item.name !== preferredFileName
+      && !(options.registeredArchiveNames?.has(item.name) ?? false)
+      && !(refs?.has(item.name) ?? false)
+      && !prunedArchiveNames.includes(item.name))
+    .map((item) => item.name);
+  if (refs && unregisteredArchiveNames.length === 0 && stillRetained.every((item) => refs.has(item.name))) {
     const referenced = new Set<string>();
     for (const item of stillRetained) {
       for (const blobName of refs.get(item.name) || []) {
@@ -1595,6 +1603,24 @@ export async function pruneRemoteBackupArchives(
       attachmentPruneError = pruneErrorMessage(error, 'Remote attachment blob cleanup failed');
       console.warn('Remote attachment blob prune failed', { error: attachmentPruneError });
     }
+  } else if (refs && unregisteredArchiveNames.length > 0) {
+    // deep4800: fail-closed above stays (the ZIP may reference
+    // external blobs), but it must not be silent — a stray/renamed
+    // ZIP otherwise disabled orphan-blob reclaim forever while every
+    // run reported a clean prune. Surface it through the same
+    // prune-error channel the caller audits, naming the blockers so
+    // the owner can remove or register them. One failed cleanup
+    // operation, however many ZIPs block it.
+    const sample = unregisteredArchiveNames.slice(0, 3)
+      .map((name) => name.slice(0, 128)).join(', ');
+    attachmentPruneFailedCount = Math.max(1, attachmentPruneFailedCount);
+    attachmentPruneError =
+      `Attachment blob cleanup skipped: ${unregisteredArchiveNames.length} unregistered ZIP archive(s) `
+      + `on the destination may reference external blobs (${sample}`
+      + `${unregisteredArchiveNames.length > 3 ? ', …' : ''})`;
+    console.warn('Remote attachment blob prune skipped: unregistered ZIP archive(s) present', {
+      error: attachmentPruneError,
+    });
   }
   await options.onPruned?.({
     prunedArchiveNames,

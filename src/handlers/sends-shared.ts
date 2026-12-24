@@ -345,10 +345,19 @@ async function deleteSendFileBlob(env: Env, send: Send): Promise<void> {
 // the read wins and the live Send — and its blob — survive (deep360
 // #26). RETURNING distinguishes "deleted" from trigger side-effects
 // in the D1 change count.
+//
+// deep4800: exact equality is the whole guard — purgeExpiredSend has
+// already established the read value is due (past, or unparseable and
+// therefore fail-closed), and any change to the stored value breaks
+// the equality. The old extra ISO-GLOB + lexical-<= predicate made a
+// garbage/empty deletion_date (legacy default '', restore damage)
+// permanently unpurgeable: unavailable to recipients and hidden from
+// the owner, yet holding its row and file blob forever. `IS ?`
+// instead of `= ?` also matches a stored NULL.
 async function deleteSendIfStillDue(env: Env, send: Send): Promise<boolean> {
   const row = await env.DB
-    .prepare('DELETE FROM sends WHERE id = ? AND user_id = ? AND deletion_date = ? AND deletion_date GLOB \'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*\' AND deletion_date <= ? RETURNING id')
-    .bind(send.id, send.userId, send.deletionDate, new Date().toISOString())
+    .prepare('DELETE FROM sends WHERE id = ? AND user_id = ? AND deletion_date IS ? RETURNING id')
+    .bind(send.id, send.userId, send.deletionDate ?? null)
     .first<{ id: string }>();
   return row?.id === send.id;
 }
@@ -389,8 +398,13 @@ export async function purgeExpiredSendsForUser(
   userId: string,
   request?: Request
 ): Promise<number> {
+  // deep4800: also select rows whose deletion_date SQLite cannot
+  // parse at all (garbage/empty/NULL — due by the fail-closed rule
+  // above); the per-row purgeExpiredSend check still has the final
+  // say, so a JS-parseable future date SQLite rejects is selected
+  // but never deleted.
   const rows = await env.DB
-    .prepare('SELECT id FROM sends WHERE user_id = ? AND deletion_date GLOB \'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*\' AND deletion_date <= ? ORDER BY deletion_date ASC LIMIT ?')
+    .prepare('SELECT id FROM sends WHERE user_id = ? AND ((deletion_date GLOB \'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*\' AND deletion_date <= ?) OR date(deletion_date) IS NULL) ORDER BY deletion_date ASC LIMIT ?')
     .bind(userId, new Date().toISOString(), SEND_PURGE_BATCH_LIMIT)
     .all<{ id: string }>();
   const purgedIds: string[] = [];
@@ -508,8 +522,10 @@ export async function purgeAllExpiredSends(env: Env, limit: number = 100): Promi
   });
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const now = new Date().toISOString();
+  // deep4800: unparseable deletion_date rows are purge candidates
+  // too (see purgeExpiredSendsForUser); purgeExpiredSend re-checks.
   const rows = await env.DB
-    .prepare('SELECT id FROM sends WHERE deletion_date GLOB \'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*\' AND deletion_date <= ? ORDER BY deletion_date ASC LIMIT ?')
+    .prepare('SELECT id FROM sends WHERE ((deletion_date GLOB \'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*\' AND deletion_date <= ?) OR date(deletion_date) IS NULL) ORDER BY deletion_date ASC LIMIT ?')
     .bind(now, Math.max(1, Math.min(limit, 500)))
     .all<{ id: string }>();
   let purged = 0;

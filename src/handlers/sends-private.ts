@@ -355,22 +355,51 @@ async function processSendFileUpload(
     return errorResponse('Attachment storage is not configured', 500);
   }
 
-  // Blob write succeeded: promote the claimed row to completed. If the
-  // promotion itself fails the row stays claimed and the blob-exists
-  // check above still refuses any overwrite.
+  // Blob write succeeded: promote the claimed row to completed. A
+  // claimed (2) row is not publicly ready, so an unconfirmed
+  // promotion must never report 201 (deep4800): the recipient would
+  // be refused until the pending-upload reclaim promotes the row up
+  // to a day later, while the uploader was told the Send is live.
   const completed = await storage.completeClaimedSendFileUpload(send.id, send.userId, fileId)
     .catch(() => null);
-  if (completed === false && !await storage.getSendForUser(send.id, send.userId)) {
-    // The Send was deleted/purged while the blob was being written: the
-    // delete side already removed (or never saw) this blob, so without
-    // reconciliation the just-written bytes would be orphaned forever.
-    // The row is definitively gone (a promotion error above reads as
-    // null and keeps the blob), so remove the blob and report the Send
-    // as gone. The mirror race — delete landing after a successful
-    // promotion — is covered by the delete side removing the blob.
-    await deleteBlobObject(env, path).catch(() => undefined);
-    await refundInstanceDailyLimit(env.DB, 'fileUploads', 1, uploadReservation.bucketKey);
-    return errorResponse('Send not found. Unable to save the file.', 404);
+  if (!completed) {
+    // Promotion did not land (false) or its outcome is unknown
+    // (null, a database error). Read the row state back: only a row
+    // already completed for this exact file (promoted by a racing
+    // reclaim) may still report success.
+    let stateRow: { type: number; data: string; file_upload_pending: number | null } | null;
+    try {
+      stateRow = await env.DB
+        .prepare('SELECT type, data, file_upload_pending FROM sends WHERE id = ? AND user_id = ?')
+        .bind(send.id, send.userId)
+        .first<{ type: number; data: string; file_upload_pending: number | null }>();
+    } catch {
+      // Cannot prove the row state: keep the blob and the claim for
+      // the reclaim sweep, and say so instead of faking success.
+      return errorResponse('Send file upload could not be confirmed. Start a new Send file upload.', 500);
+    }
+    if (!stateRow) {
+      // The Send was deleted/purged while the blob was being written: the
+      // delete side already removed (or never saw) this blob, so without
+      // reconciliation the just-written bytes would be orphaned forever.
+      // The row is definitively gone, so remove the blob and report the
+      // Send as gone. The mirror race — delete landing after a successful
+      // promotion — is covered by the delete side removing the blob.
+      await deleteBlobObject(env, path).catch(() => undefined);
+      await refundInstanceDailyLimit(env.DB, 'fileUploads', 1, uploadReservation.bucketKey);
+      return errorResponse('Send not found. Unable to save the file.', 404);
+    }
+    let storedFileId: unknown = null;
+    try {
+      storedFileId = (JSON.parse(stateRow.data) as Record<string, unknown>)?.id;
+    } catch { /* unparseable data cannot confirm completion */ }
+    if (stateRow.type !== 1 || Number(stateRow.file_upload_pending) !== 0 || storedFileId !== fileId) {
+      // Still claimed/pending, or the row now describes a different
+      // file: keep the blob and claim (the reclaim sweep promotes a
+      // size-matching claimed row, or deletes it past the TTL) and
+      // report the upload as unconfirmed rather than live.
+      return errorResponse('Send file upload could not be confirmed. Start a new Send file upload.', 500);
+    }
   }
   const revisionDate = await storage.updateRevisionDate(send.userId);
   notifyVaultSyncForRequest(request, env, send.userId, revisionDate);

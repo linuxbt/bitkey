@@ -136,10 +136,13 @@ function encodeMsgPackTimestamp(date: Date): Uint8Array {
 function encodeMsgPackArray(values: unknown[]): Uint8Array {
   const items = values.map(encodeMsgPack);
   const len = items.length;
+  // deep4800: array32 — >64k entries wrapped the array16 header.
   const header =
     len < 16
       ? new Uint8Array([0x90 | len])
-      : new Uint8Array([0xdc, (len >> 8) & 0xff, len & 0xff]);
+      : len <= 0xffff
+        ? new Uint8Array([0xdc, (len >> 8) & 0xff, len & 0xff])
+        : new Uint8Array([0xdd, (len >>> 24) & 0xff, (len >>> 16) & 0xff, (len >>> 8) & 0xff, len & 0xff]);
   return concatBytes([header, ...items]);
 }
 
@@ -149,7 +152,9 @@ function encodeMsgPackMap(value: Record<string, unknown>): Uint8Array {
   const header =
     len < 16
       ? new Uint8Array([0x80 | len])
-      : new Uint8Array([0xde, (len >> 8) & 0xff, len & 0xff]);
+      : len <= 0xffff
+        ? new Uint8Array([0xde, (len >> 8) & 0xff, len & 0xff])
+        : new Uint8Array([0xdf, (len >>> 24) & 0xff, (len >>> 16) & 0xff, (len >>> 8) & 0xff, len & 0xff]);
   const chunks: Uint8Array[] = [header];
   for (const [key, entryValue] of entries) {
     chunks.push(encodeMsgPackString(key), encodeMsgPack(entryValue));
@@ -167,7 +172,8 @@ function encodeMsgPack(value: unknown): Uint8Array {
   if (value instanceof Uint8Array) {
     const len = value.length;
     if (len <= 0xff) return concatBytes([new Uint8Array([0xc4, len]), value]);
-    return concatBytes([new Uint8Array([0xc5, (len >> 8) & 0xff, len & 0xff]), value]);
+    if (len <= 0xffff) return concatBytes([new Uint8Array([0xc5, (len >> 8) & 0xff, len & 0xff]), value]);
+    return concatBytes([new Uint8Array([0xc6, (len >>> 24) & 0xff, (len >>> 16) & 0xff, (len >>> 8) & 0xff, len & 0xff]), value]);
   }
   return encodeMsgPackMap(value as Record<string, unknown>);
 }

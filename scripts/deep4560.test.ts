@@ -105,7 +105,10 @@ test('deep4560: cross-site origin guard precedes login budget gate', () => {
 
 test('deep4560: send purge, restore promotion, quiesce window, supply shapes', () => {
   const sends = read('src/handlers/sends-shared.ts');
-  assert.equal(sends.split('deletion_date GLOB').length - 1, 3);
+  // deep4800: the conditional delete dropped its GLOB predicate
+  // (exact-equality guard) so garbage deletion_dates can purge;
+  // the two selection queries keep theirs.
+  assert.equal(sends.split('deletion_date GLOB').length - 1, 2);
   const imp = read('src/services/backup-import.ts');
   assert.ok(imp.indexOf('promoted = true;') < imp.indexOf('await clearBackupTrustAnchorsVerified(env);'));
   assert.match(imp, /do not re-run the restore/);

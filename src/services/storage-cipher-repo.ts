@@ -145,6 +145,40 @@ export async function getCipherForUser(db: D1Database, id: string, userId: strin
   return parseCipherRow(row);
 }
 
+// deep4800: delete paths must reach a row whose data JSON is corrupt
+// (parseCipherRow returns null, so soft/permanent delete answered
+// 404 forever and the row could never be removed). Returns the
+// parsed cipher normally; for a corrupt row, a column-only stub
+// flagged __corruptCipherData so the handler soft-deletes by direct
+// column update instead of a CAS save that would overwrite data.
+export async function getCipherForDelete(db: D1Database, id: string, userId: string): Promise<Cipher | null> {
+  const row = await db
+    .prepare(`SELECT ${selectCipherColumns()} FROM ciphers WHERE id = ? AND user_id = ?`)
+    .bind(id, userId)
+    .first<CipherRow>();
+  if (!row) return null;
+  const parsed = parseCipherRow(row);
+  if (parsed) return parsed;
+  return {
+    id: row.id,
+    userId: row.user_id,
+    type: Number(row.type) || 1,
+    folderId: normalizeOptionalId(row.folder_id),
+    name: row.name ?? null,
+    notes: row.notes ?? null,
+    favorite: !!row.favorite,
+    login: null, card: null, identity: null, secureNote: null, sshKey: null,
+    fields: null, passwordHistory: null,
+    reprompt: row.reprompt ?? 0,
+    key: row.key ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    archivedAt: typeof row.archived_at === 'string' && row.archived_at.trim() !== '' ? row.archived_at : null,
+    deletedAt: typeof row.deleted_at === 'string' && row.deleted_at.trim() !== '' ? row.deleted_at : null,
+    __corruptCipherData: true,
+  } as Cipher;
+}
+
 export function assertCipherTotalSize(cipher: Cipher, data: string): void {
   const total = new TextEncoder().encode(
     data + String(cipher.name || '') + String(cipher.notes || '') + String(cipher.key || '')
@@ -501,11 +535,21 @@ export async function bulkSoftDeleteCiphers(
   };
 
   if (!tailStatements.length) {
-    if (chunkStatements.length <= 50) noteChanged(await runBatch(chunkStatements));
+    const localChanged = changedOut ?? { changed: 0 };
+    const note = (results: any[], offset = 0) => {
+      results.forEach((result, index) => {
+        localChanged.changed += countChangedRows(result, chunkLengths[offset + index] ?? 0);
+      });
+    };
+    if (chunkStatements.length <= 50) note(await runBatch(chunkStatements));
     else for (const [index, statement] of chunkStatements.entries()) {
-      noteChanged([await statement.run()], index);
+      note([await statement.run()], index);
     }
-    return { revisionDate: await updateRevisionDate(userId), tailResults: [] };
+    // deep4800: no rows changed -> no revision bump.
+    return {
+      revisionDate: localChanged.changed > 0 ? await updateRevisionDate(userId) : null,
+      tailResults: [],
+    };
   }
   // One batch for the common small bulk delete; a huge id list keeps
   // chunked execution and batches only the tail.
