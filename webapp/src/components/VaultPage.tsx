@@ -93,6 +93,10 @@ export default function VaultPage(props: VaultPageProps) {
   const [selectedMap, setSelectedMap] = useState<Record<string, boolean>>({});
   const pendingFocusCipherIdRef = useRef<string | null>(null);
   const [showPassword, setShowPassword] = useState(false);
+  // deep2760: reveal state is bound to the cipher revision it was
+  // granted on; a sync that rotates the secret bumps revisionDate and
+  // the new secret must not inherit the old reveal (see gating below).
+  const [revealRevisionKey, setRevealRevisionKey] = useState('');
   const [createMenuOpen, setCreateMenuOpen] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
@@ -558,7 +562,17 @@ export default function VaultPage(props: VaultPageProps) {
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const focusId = String(new URLSearchParams(window.location.search || '').get('cipher') || '').trim();
+    const params = new URLSearchParams(window.location.search || '');
+    const focusId = String(params.get('cipher') || '').trim();
+    // deep2760: scrub ?cipher= from the address bar as soon as it is
+    // read, not only after the item is found and selected — an unknown
+    // id (or a slow load) otherwise leaves it in history/on screen.
+    if (params.has('cipher') && typeof window.history?.replaceState === 'function') {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('cipher');
+      const next = `${url.pathname}${url.search}${url.hash}`;
+      window.history.replaceState(null, '', next || '/vault');
+    }
     if (!focusId) return;
     pendingFocusCipherIdRef.current = focusId;
   }, []);
@@ -619,6 +633,15 @@ export default function VaultPage(props: VaultPageProps) {
   }, [filteredCiphers, filteredCipherIds, selectedCipherId, isCreating, isMobileLayout]);
 
   const selectedCipher = useMemo(() => cipherById.get(selectedCipherId) || null, [cipherById, selectedCipherId]);
+  // deep2760: gate reveal on the current revision during render (an
+  // effect-only reset would paint the rotated secret for one frame),
+  // and clear the stored state when the revision moves on.
+  const selectedRevisionKey = selectedCipher ? `${selectedCipher.id}:${selectedCipher.revisionDate || ''}` : '';
+  const revealCurrent = !!selectedRevisionKey && revealRevisionKey === selectedRevisionKey;
+  useEffect(() => {
+    setShowPassword(false);
+    setHiddenFieldVisibleMap({});
+  }, [selectedCipherId, selectedCipher?.revisionDate]);
   const virtualRange = useMemo(() => {
     if (!filteredCiphers.length) {
       return { start: 0, end: 0, padTop: 0, padBottom: 0 };
@@ -1446,17 +1469,24 @@ const folderName = useCallback((id: string | null | undefined): string => {
               <VaultDetailView
                 selectedCipher={selectedCipher}
                 repromptApprovedCipherId={repromptApprovedCipherId}
-                showPassword={showPassword}
+                showPassword={showPassword && revealCurrent}
                 totpLive={totpLive}
                 passkeyCreatedAt={firstPasskeyCreationTime(selectedCipher)}
-                hiddenFieldVisibleMap={hiddenFieldVisibleMap}
+                hiddenFieldVisibleMap={revealCurrent ? hiddenFieldVisibleMap : {}}
                 folderName={folderName}
                 onOpenReprompt={() => setRepromptOpen(true)}
-                onToggleShowPassword={() => setShowPassword((value) => !value)}
-                onToggleHiddenField={(index) => setHiddenFieldVisibleMap((prev) => {
-                  const key = `${selectedCipherId}:${index}`;
-                  return { ...prev, [key]: !prev[key] };
-                })}
+                onToggleShowPassword={() => {
+                  setRevealRevisionKey(selectedRevisionKey);
+                  setShowPassword((value) => (revealCurrent ? !value : true));
+                }}
+                onToggleHiddenField={(index) => {
+                  setRevealRevisionKey(selectedRevisionKey);
+                  setHiddenFieldVisibleMap((prev) => {
+                    const base = revealCurrent ? prev : {};
+                    const key = `${selectedCipherId}:${index}`;
+                    return { ...base, [key]: !base[key] };
+                  });
+                }}
                 onDownloadAttachment={downloadAttachment}
                 downloadingAttachmentKey={props.downloadingAttachmentKey}
                 attachmentDownloadPercent={props.attachmentDownloadPercent}

@@ -124,14 +124,14 @@ test('deep2640: source guards for the rest of the round', () => {
   assert.match(ciphers, /Ciphers could not be moved/);
   const hub = read('src/durable/notifications-hub.ts');
   assert.match(hub, /entityUpdate/);
-  assert.equal((hub.match(/getWebSockets\(\)\.length >= 32/g) || []).length, 2);
+  assert.equal((hub.match(/getWebSockets\(\)\.length >= (?:32|WEBSOCKET_MAX_SOCKETS)/g) || []).length, 2);
   assert.match(read('src/handlers/notifications.ts'), /'access_token'/);
   const imp = read('src/services/backup-import.ts');
   assert.match(imp, /key !== 'audit\.logs\.settings\.v1'/);
   assert.doesNotMatch(imp, /normalizeImportedBackupSettingsValue\(/);
   const archive = read('src/services/backup-archive.ts');
   assert.match(archive, /no active administrator/);
-  assert.match(archive, /attachmentBlobs\.length \* 384/);
+  assert.match(archive, /attachmentBlobs\.length \* \(384 \+ 192\)/);
   assert.match(read('scripts/bitkey-recovery.ts'), /blobSegs\.length !== 2/);
   assert.match(read('src/handlers/backup.ts'), /isEncryptedV4BackupArchive\(archiveBytes\)/);
   assert.match(read('src/handlers/devices.ts'), /safeWriteAuditEventSampled\(env, \{\s+actorUserId: userId,\s+action: 'device\.name\.update'/);

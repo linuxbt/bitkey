@@ -325,3 +325,8 @@ wrangler*.toml.bak
 *.sqlite3-wal
 *.sqlite3-shm
 *.sqlite3-journal
+
+# deep2760: wrangler JSON/JSONC configs (pinned IDs) and editor backups
+wrangler*.json
+wrangler*.jsonc
+*.bak

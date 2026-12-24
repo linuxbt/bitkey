@@ -114,10 +114,13 @@ export default function VaultDialogs(props: VaultDialogsProps) {
         ) : (
           <label className="field">
             <span>{t('txt_field_value')}</span>
+            {/* deep2760: non-hidden custom fields hold vault data too. */}
             <textarea
               className={`input textarea custom-field-textarea ${props.fieldType === 1 ? 'secret-textarea' : ''}`}
-              autoComplete={props.fieldType === 1 ? 'off' : undefined}
+              autoComplete="off"
               spellcheck={false}
+              autoCapitalize="none"
+              autoCorrect="off"
               value={props.fieldValue}
               onInput={(e) => props.onFieldValueChange((e.currentTarget as HTMLTextAreaElement).value)}
             />

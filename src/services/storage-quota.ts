@@ -246,7 +246,7 @@ export function exceedsVaultRowQuota(
     || (existing.sends ?? 0) + (added.sends ?? 0) > LIMITS.storage.maxUserSendRows;
 }
 
-export function validateBackupFileQuota(db: { users?: unknown[]; ciphers: Record<string, any>[]; attachments: Record<string, any>[] }): void {
+export function validateBackupFileQuota(db: { users?: unknown[]; ciphers: Record<string, any>[]; attachments: Record<string, any>[]; folderRows?: Record<string, any>[]; domainSettingsRows?: Record<string, any>[] }): void {
   if ((db.users?.length ?? 0) > LIMITS.storage.maxInstanceUsers) throw new Error(INSTANCE_ACCOUNT_QUOTA_ERROR);
   if (db.attachments.length > LIMITS.storage.maxInstanceFileObjects) throw new Error(INSTANCE_FILE_QUOTA_ERROR);
   let bytes = 0;
@@ -263,6 +263,26 @@ export function validateBackupFileQuota(db: { users?: unknown[]; ciphers: Record
     if (total > LIMITS.storage.maxUserVaultDataBytes) throw new Error(VAULT_DATA_QUOTA_ERROR);
     vaultTotals.set(owner, total);
   }
+  // deep2760: folders/domain_settings share the per-user vault byte
+  // budget and their row caps (2000 folders, 1 domain row per user,
+  // matching vaultRowCap); restore precheck previously ignored them
+  // and only failed mid-restore at the triggers.
+  const addVaultRows = (rows: Record<string, any>[] | undefined, fields: string[], rowCap: number) => {
+    const counts = new Map<string, number>();
+    for (const row of rows || []) {
+      const rowBytes = fields.reduce((n, k) => n + new TextEncoder().encode(String(row[k] ?? '')).length, 0);
+      if (rowBytes > LIMITS.storage.maxVaultRowBytes) throw new Error(VAULT_DATA_QUOTA_ERROR);
+      const owner = String(row.user_id ?? '');
+      const ownerRows = (counts.get(owner) || 0) + 1;
+      if (ownerRows > rowCap) throw new Error(VAULT_DATA_QUOTA_ERROR);
+      counts.set(owner, ownerRows);
+      const total = (vaultTotals.get(owner) || 0) + rowBytes;
+      if (total > LIMITS.storage.maxUserVaultDataBytes) throw new Error(VAULT_DATA_QUOTA_ERROR);
+      vaultTotals.set(owner, total);
+    }
+  };
+  addVaultRows(db.folderRows, ['name'], LIMITS.storage.maxUserFolderRows);
+  addVaultRows(db.domainSettingsRows, ['equivalent_domains', 'custom_equivalent_domains', 'excluded_global_equivalent_domains'], 1);
   const owners = new Map(db.ciphers.map(row => [String(row.id), String(row.user_id)]));
   const totals = new Map<string, { bytes: number; objects: number }>();
   for (const attachment of db.attachments) {

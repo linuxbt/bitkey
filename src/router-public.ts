@@ -91,6 +91,7 @@ function handleNwFavicon(fallback = false): Response {
     status: 200,
     headers: {
       'Content-Type': 'image/svg+xml; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
       // deep840 M6: the generic-globe fallback must not be cached
       // immutably for the full icon TTL, or a host that later gains a
       // real icon (or icons being enabled) stays masked.
@@ -116,6 +117,8 @@ function normalizeIconHost(rawHost: string): string | null {
     return null;
   }
   if (!decoded || decoded.includes('/') || decoded.includes('\\')) return null;
+  // deep2760: DNS length limits (total 253, label 63).
+  if (decoded.length > 253 || decoded.split('.').some((label) => label.length > 63)) return null;
   try {
     const parsed = new URL(`https://${decoded}`);
     normalizeBackupEndpointUrl(parsed.toString(), 'Icon source');
@@ -217,6 +220,9 @@ function iconResponse(body: BodyInit | null, contentType: string | null): Respon
     status: 200,
     headers: {
       'Content-Type': contentType || 'image/png',
+      // deep2760: proxied upstream bytes must not be sniffed into
+      // another type than the canonical one declared here.
+      'X-Content-Type-Options': 'nosniff',
       'Cache-Control': `public, max-age=${LIMITS.cache.iconTtlSeconds}, immutable`,
       'Content-Security-Policy': "default-src 'none'; img-src 'self' data:; sandbox",
     },

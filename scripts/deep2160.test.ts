@@ -126,7 +126,7 @@ test('folder delete bump/audit count is the actual deleted count', async (ctx) =
 
 test('passkey cap is atomic in the insert', async (ctx) => {
   const { sqlite, db } = sqliteDb(ctx);
-  sqlite.exec("CREATE TABLE users(id TEXT PRIMARY KEY); INSERT INTO users VALUES('owner')");
+  sqlite.exec("CREATE TABLE users(id TEXT PRIMARY KEY, status TEXT, security_stamp TEXT); INSERT INTO users VALUES('owner','active','stamp')");
   const safeBind = (stmt: any, ...values: any[]) => stmt.bind(...values.map((v) => v ?? null));
   const cred = (n: number): any => ({
     id: `id-${n}`, userId: 'owner', purpose: 'login', name: 'k',

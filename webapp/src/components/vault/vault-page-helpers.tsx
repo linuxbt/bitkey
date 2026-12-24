@@ -135,7 +135,8 @@ export function driversLicenseListSubtitle(cipher: Cipher): string {
     valueOrFallback(cipher.driversLicense?.decFirstName ?? cipher.driversLicense?.firstName).trim(),
     valueOrFallback(cipher.driversLicense?.decLastName ?? cipher.driversLicense?.lastName).trim(),
   ].filter(Boolean).join(' ');
-  return licenseNumber || name || cipherTypeLabel(7);
+  // deep2760: list row shows only the last four, never the full number.
+  return maskedDocumentNumber(licenseNumber) || name || cipherTypeLabel(7);
 }
 
 export function passportListSubtitle(cipher: Cipher): string {
@@ -147,7 +148,8 @@ export function passportListSubtitle(cipher: Cipher): string {
     valueOrFallback(cipher.passport?.decGivenName ?? cipher.passport?.givenName).trim(),
     valueOrFallback(cipher.passport?.decSurname ?? cipher.passport?.surname).trim(),
   ].filter(Boolean).join(' ');
-  return passportNumber || name || cipherTypeLabel(8);
+  // deep2760: list row shows only the last four, never the full number.
+  return maskedDocumentNumber(passportNumber) || name || cipherTypeLabel(8);
 }
 
 // Plaintext search index for one cipher. For a reprompt item only the id
@@ -800,7 +802,8 @@ export function VaultListIcon({ cipher }: { cipher: Cipher }) {
 }
 
 export function copyToClipboard(value: string, options?: { secret?: boolean }): void {
-  if (!value.trim()) return;
+  // deep2760: whitespace-only values are copyable; only '' is empty.
+  if (!value) return;
   void copyTextToClipboard(value, options);
 }
 

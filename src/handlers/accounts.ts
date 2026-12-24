@@ -546,17 +546,33 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     registrationQuotaConsumed = true;
     await storage.createUser(user);
   } catch (error) {
-    // deep1200: the account was not created; refund the daily
-    // registration unit alongside the invite revert.
-    if (registrationQuotaConsumed) await refundInstanceDailyLimit(env.DB, 'registrations', 1, registrationReservation.bucketKey);
-    await storage.revertInviteUsed(inviteCode, user.id);
-    if (String(error).includes(INSTANCE_ACCOUNT_QUOTA_ERROR)) return errorResponse(INSTANCE_ACCOUNT_QUOTA_ERROR, 409);
-    const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-    if (msg.includes('unique') || msg.includes('constraint')) {
-      return errorResponse('Email already registered', 409);
+    // deep2760: createUser may have landed despite the error
+    // (uncertain outcome). If this user row exists, the invite
+    // stays consumed and used_by is assigned below — reverting
+    // would hand the invite to a second registration. If the
+    // existence check itself fails, do not revert either.
+    let landed: User | null = null;
+    let existenceCheckFailed = false;
+    try {
+      landed = await storage.getUserById(user.id) ?? await storage.getUser(user.email);
+    } catch {
+      existenceCheckFailed = true;
     }
-    console.error('Registration failed after invite reservation:', error);
-    throw error;
+    if (landed?.id !== user.id) {
+      if (existenceCheckFailed) throw error;
+      // deep1200: the account was not created; refund the daily
+      // registration unit alongside the invite revert.
+      if (registrationQuotaConsumed) await refundInstanceDailyLimit(env.DB, 'registrations', 1, registrationReservation.bucketKey);
+      await storage.revertInviteUsed(inviteCode, user.id);
+      if (String(error).includes(INSTANCE_ACCOUNT_QUOTA_ERROR)) return errorResponse(INSTANCE_ACCOUNT_QUOTA_ERROR, 409);
+      const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+      if (msg.includes('unique') || msg.includes('constraint')) {
+        return errorResponse('Email already registered', 409);
+      }
+      console.error('Registration failed after invite reservation:', error);
+      throw error;
+    }
+    console.error('Registration createUser outcome uncertain but user row exists; keeping invite consumed:', error);
   }
 
   try {
@@ -1753,9 +1769,14 @@ export async function handleDisableTwoFactorProvider(
   const passkeyFactorRemains = type === TWO_FACTOR_PROVIDER_WEBAUTHN
     ? false
     : await storage.countAccountPasskeyCredentialsByUserId(user.id, 'twoFactor') > 0;
-  const recoveryCodeCleared = !isTotpEnabled(user.totpSecret)
+  let recoveryCodeCleared = !isTotpEnabled(user.totpSecret)
     && !isYubiKeyEnabled(user) && !passkeyFactorRemains;
-  if (recoveryCodeCleared) user.totpRecoveryCode = null;
+  // deep2760: when passkey rows still have to be deleted, the
+  // recovery code is cleared only after every deletion succeeds —
+  // a failed delete keeps the code (and the retry path) instead of
+  // stranding a live factor with no recovery code.
+  const deferRecoveryCodeClear = recoveryCodeCleared && webAuthnCredentials.length > 0;
+  if (recoveryCodeCleared && !deferRecoveryCodeClear) user.totpRecoveryCode = null;
   user.securityStamp = generateUUID();
   user.apiKey = null;
   user.updatedAt = new Date().toISOString();
@@ -1765,6 +1786,20 @@ export async function handleDisableTwoFactorProvider(
   await storage.saveUser(user);
   for (const credential of webAuthnCredentials) {
     await storage.deleteAccountPasskeyCredential(user.id, credential.id, 'twoFactor');
+  }
+  if (deferRecoveryCodeClear) {
+    user.totpRecoveryCode = null;
+    user.updatedAt = new Date().toISOString();
+    try {
+      await storage.saveUser(user);
+    } catch (error) {
+      // Credentials are already gone; a lingering code on a
+      // factor-less account is never inherited (first-factor
+      // enrollment mints fresh), so report it, do not fail the
+      // completed disable.
+      recoveryCodeCleared = false;
+      console.error('Recovery code clear after passkey disable failed:', error);
+    }
   }
   await storage.deleteRefreshTokensByUserId(user.id);
   await storage.deleteTrustedTwoFactorTokensByUserId(user.id);

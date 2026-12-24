@@ -210,7 +210,11 @@ export const MAX_ACCOUNT_PASSKEY_CREDENTIALS_PER_PURPOSE = 5;
 export async function saveAccountPasskeyCredential(
   db: D1Database,
   safeBind: SafeBindFn,
-  credential: AccountPasskeyCredential
+  // deep2760: login-passkey registration passes the security stamp
+  // it verified against; the INSERT then only lands while the user
+  // is still active with that stamp (a ban / password or factor
+  // change mid-registration must not leave a planted login factor).
+  credential: AccountPasskeyCredential & { expectedSecurityStamp?: string }
 ): Promise<boolean> {
   await ensureAccountPasskeySchema(db);
   const result = await safeBind(
@@ -220,8 +224,9 @@ export async function saveAccountPasskeyCredential(
         'encrypted_user_key, encrypted_public_key, encrypted_private_key, encrypted_direct_user_key, ' +
         'mlkem_public_key, mlkem_encrypted_private_key, mlkem_encrypted_user_key, supports_prf, created_at, updated_at' +
         ') SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? ' +
-        'WHERE EXISTS (SELECT 1 FROM webauthn_credentials WHERE id = ? AND user_id = ? AND purpose = ?) ' +
-        'OR (SELECT COUNT(*) FROM webauthn_credentials WHERE user_id = ? AND purpose = ?) < ? ' +
+        'WHERE (EXISTS (SELECT 1 FROM webauthn_credentials WHERE id = ? AND user_id = ? AND purpose = ?) ' +
+        'OR (SELECT COUNT(*) FROM webauthn_credentials WHERE user_id = ? AND purpose = ?) < ?) ' +
+        "AND (? IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active' AND security_stamp = ?)) " +
         'ON CONFLICT(id) DO UPDATE SET ' +
         'name=excluded.name, public_key=excluded.public_key, credential_id=excluded.credential_id, counter=MAX(webauthn_credentials.counter, excluded.counter), ' +
         'type=excluded.type, aa_guid=excluded.aa_guid, transports=excluded.transports, encrypted_user_key=excluded.encrypted_user_key, ' +
@@ -254,7 +259,10 @@ export async function saveAccountPasskeyCredential(
     credential.purpose,
     credential.userId,
     credential.purpose,
-    MAX_ACCOUNT_PASSKEY_CREDENTIALS_PER_PURPOSE
+    MAX_ACCOUNT_PASSKEY_CREDENTIALS_PER_PURPOSE,
+    credential.expectedSecurityStamp ?? null,
+    credential.userId,
+    credential.expectedSecurityStamp ?? null
   ).run();
   // D1 meta.changes counts trigger writes too; success is >= 1.
   return Number(result.meta?.changes ?? 0) >= 1;

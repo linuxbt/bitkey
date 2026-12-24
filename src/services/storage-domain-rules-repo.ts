@@ -1,5 +1,5 @@
 import type { UserDomainSettings } from '../types';
-import { normalizeCustomEquivalentDomains, normalizeEquivalentDomains } from './domain-rules';
+import { normalizeCustomEquivalentDomains, normalizeEquivalentDomains, normalizeExcludedGlobalTypes } from './domain-rules';
 
 // Storage adapter for the domain_settings table.
 //
@@ -41,7 +41,11 @@ export function mapUserDomainSettingsRow(userId: string, row: {
     userId,
     equivalentDomains,
     customEquivalentDomains,
-    excludedGlobalEquivalentDomains: parseJsonArray<number>(row?.excluded_global_equivalent_domains, []),
+    // deep2760: legacy rows may hold non-number/object entries;
+    // normalize on read like the write path does.
+    excludedGlobalEquivalentDomains: normalizeExcludedGlobalTypes(
+      parseJsonArray<unknown>(row?.excluded_global_equivalent_domains, [])
+    ),
     updatedAt: row?.updated_at || null,
   };
 }

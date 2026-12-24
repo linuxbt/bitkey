@@ -440,12 +440,13 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       readAliasedImportProp(c, ['deletedDate', 'DeletedDate', 'deletedAt', 'DeletedAt', 'deleted', 'trashed']),
       now
     );
-    const archivedAt = deletedAt
-      ? null
-      : normalizeImportedStateDate(
-          readAliasedImportProp(c, ['archivedDate', 'ArchivedDate', 'archivedAt', 'ArchivedAt', 'archived']),
-          now
-        );
+    // deep2760: deleted and archived are independent states; a
+    // trashed-then-archived (or archived-then-trashed) import keeps
+    // both stamps instead of clearing archivedAt.
+    const archivedAt = normalizeImportedStateDate(
+      readAliasedImportProp(c, ['archivedDate', 'ArchivedDate', 'archivedAt', 'ArchivedAt', 'archived']),
+      now
+    );
     const importedName = readAliasedImportProp<string | null>(c, ['name', 'Name']);
     const importedNotes = readAliasedImportProp<string | null>(c, ['notes', 'Notes']);
     const importedType = readAliasedImportProp<unknown>(c, ['type', 'Type']);

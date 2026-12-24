@@ -112,12 +112,13 @@ async function persistAndResolveDeviceSession(
     // deep2520: first login of this device — a concurrent first
     // login may have won the upsert and preserved ITS stamp over
     // this candidate; re-read the stored stamp (first login only).
+    // deep2760: a row deleted, banned or stamp-less at re-read is
+    // a revocation — never fall back to the candidate stamp, which
+    // no stored row backs.
     const persisted = await storage.getDevice(userId, deviceInfo.deviceIdentifier);
     const storedStamp = String(persisted?.sessionStamp || '').trim();
-    if (storedStamp) {
-      return { identifier: deviceInfo.deviceIdentifier, sessionStamp: storedStamp };
-    }
-    return { identifier: deviceInfo.deviceIdentifier, sessionStamp };
+    if (!persisted || persisted.banned || !storedStamp) return 'revoked';
+    return { identifier: deviceInfo.deviceIdentifier, sessionStamp: storedStamp };
   }
   const persisted = await storage.getDevice(userId, deviceInfo.deviceIdentifier);
   // deep2640: the row existed at lookup but the guarded upsert did
@@ -125,6 +126,8 @@ async function persistAndResolveDeviceSession(
   // Refuse instead of issuing an unbound session that outlives the
   // revocation.
   if (existing && (!persisted || persisted.createdAt !== existing.createdAt)) return 'revoked';
+  // deep2760: banned mid-login is refused the same way.
+  if (persisted?.banned) return 'banned';
   // At the per-user device cap a brand-new device gets no device row (and
   // therefore no trust material or acting-device binding), but login
   // itself still succeeds: filling the cap must not lock the owner out
@@ -641,6 +644,9 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     // Optional 2FA: enabled by any supported per-user provider.
     let trustedTwoFactorTokenToReturn: string | undefined;
     let passedByRememberToken = false;
+    // deep2760: remember-token issuance is deferred until the
+    // device session is resolved below.
+    let rememberTokenPending = false;
     const effectiveTotpSecret = resolveTotpSecret(user.totpSecret);
     const effectiveYubiKeyPublicIds = userYubiKeyPublicIds(user);
     if (effectiveTotpSecret || effectiveYubiKeyPublicIds.length > 0 || effectiveWebAuthnCredentials.length > 0) {
@@ -823,18 +829,12 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       }
 
       // Upstream behavior: do not issue a new remember token when auth itself used remember provider.
+      // deep2760: only mark it pending here — the device row is not
+      // upserted yet, so saving now could mint trust for a device
+      // that is deleted/banned (or never lands) before the session
+      // is resolved. Issuance happens after deviceSession below.
       if (rememberRequested && !passedByRememberToken && deviceInfo.deviceIdentifier) {
-        trustedTwoFactorTokenToReturn = await createRememberToken(user.securityStamp);
-        const rememberSaved = await storage.saveTrustedTwoFactorDeviceToken(
-          trustedTwoFactorTokenToReturn,
-          user.id,
-          deviceInfo.deviceIdentifier,
-          Date.now() + TWO_FACTOR_REMEMBER_TTL_MS,
-          webSession
-        );
-        // Trusted-identifier cap reached: do not hand out a remember
-        // token that was never stored.
-        if (rememberSaved === false) trustedTwoFactorTokenToReturn = undefined;
+        rememberTokenPending = true;
       }
     }
 
@@ -906,14 +906,28 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         // (first login only) and rebind the refresh token to it.
         const persisted = await storage.getDevice(user.id, deviceInfo.deviceIdentifier);
         const storedStamp = String(persisted?.sessionStamp || '').trim();
-        if (storedStamp) {
-          deviceSession = { identifier: deviceInfo.deviceIdentifier, sessionStamp: storedStamp };
-          if (storedStamp !== candidateStamp) {
-            await storage.rebindRefreshTokenDeviceStamp(
-              preparedRefresh.token, candidateStamp, storedStamp
-            ).catch(() => undefined);
-          }
+        // deep2760: deleted, banned or stamp-less at re-read is a
+        // revocation — drop the refresh token minted in the batch
+        // and refuse instead of issuing an unbound access token.
+        if (!persisted || persisted.banned || !storedStamp) {
+          await storage.deleteRefreshToken(preparedRefresh.token).catch(() => undefined);
+          return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
         }
+        if (storedStamp !== candidateStamp) {
+          // deep2760: confirm the row being rebound to is still the
+          // same row (created_at + stamp, not banned) — a delete +
+          // recreate in between must not inherit this refresh token.
+          const confirm = await storage.getDevice(user.id, deviceInfo.deviceIdentifier);
+          if (!confirm || confirm.banned || confirm.createdAt !== persisted.createdAt
+            || String(confirm.sessionStamp || '').trim() !== storedStamp) {
+            await storage.deleteRefreshToken(preparedRefresh.token).catch(() => undefined);
+            return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
+          }
+          await storage.rebindRefreshTokenDeviceStamp(
+            preparedRefresh.token, candidateStamp, storedStamp
+          ).catch(() => undefined);
+        }
+        deviceSession = { identifier: deviceInfo.deviceIdentifier, sessionStamp: storedStamp };
       } else if (lookup.device) {
         // Row vanished mid-login (concurrent delete): re-read once.
         // deep2640: if it is gone (or recreated), the delete was a
@@ -925,14 +939,57 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
           await storage.deleteRefreshToken(preparedRefresh.token).catch(() => undefined);
           return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
         }
-        if (persisted.sessionStamp) {
-          deviceSession = { identifier: persisted.deviceIdentifier, sessionStamp: persisted.sessionStamp };
+        // deep2760: banned or stamp-less after the batch refuses
+        // the same way instead of issuing an unbound session.
+        if (persisted.banned || !String(persisted.sessionStamp || '').trim()) {
+          await storage.deleteRefreshToken(preparedRefresh.token).catch(() => undefined);
+          return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
         }
+        deviceSession = { identifier: persisted.deviceIdentifier, sessionStamp: persisted.sessionStamp };
       }
       // At the per-user device cap a brand-new device gets no device
       // row (and therefore no trust material or acting-device
       // binding), but login itself still succeeds: filling the cap
       // must not lock the owner out of a new client.
+    }
+    // deep2760: remember token issuance, now that the device
+    // session is resolved. Guard on fresh state — user still
+    // active with the stamp the token is bound to, device row
+    // present, not banned, session stamp matching this login.
+    // Any miss (including no device row at the cap) simply skips
+    // the token; the login itself is unaffected.
+    if (rememberTokenPending && deviceSession) {
+      const guardHolds = async (): Promise<boolean> => {
+        const [freshUser, freshDevice] = await Promise.all([
+          storage.getUserById(user.id),
+          storage.getDevice(user.id, deviceSession.identifier),
+        ]);
+        return !!freshUser && freshUser.status === 'active'
+          && freshUser.securityStamp === user.securityStamp
+          && !!freshDevice && !freshDevice.banned
+          && String(freshDevice.sessionStamp || '').trim() === deviceSession.sessionStamp;
+      };
+      if (await guardHolds().catch(() => false)) {
+        const rememberToken = await createRememberToken(user.securityStamp);
+        const rememberSaved = await storage.saveTrustedTwoFactorDeviceToken(
+          rememberToken,
+          user.id,
+          deviceSession.identifier,
+          Date.now() + TWO_FACTOR_REMEMBER_TTL_MS,
+          webSession
+        ).catch(() => false);
+        if (rememberSaved) {
+          // Re-check after the save: state that flipped during it
+          // (ban/delete/stamp rotation) retires the token just
+          // minted instead of leaving live trust behind.
+          if (await guardHolds().catch(() => false)) {
+            trustedTwoFactorTokenToReturn = rememberToken;
+          } else {
+            await storage.deleteTrustedTwoFactorTokensByDevice(user.id, deviceSession.identifier)
+              .catch(() => undefined);
+          }
+        }
+      }
     }
     if (deviceSession) {
       await persistIdentityDevicePushToken(env, storage, user.id, deviceSession, deviceInfo.deviceType, body);

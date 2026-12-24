@@ -1172,6 +1172,11 @@ const MUST_IGNORE = [
   'prod.kubeconfig',
   'nested/vault.agilekeychain/data.js',
   'nested/vault.opvault/profile.js',
+  // deep2760: wrangler JSON/JSONC configs and editor backups.
+  'wrangler.json',
+  'wrangler.my.jsonc',
+  'nested/wrangler.prod.json',
+  'nested/config.bak',
   // deep1800: root-level restore-drill dumps.
   'db.json',
   'data.json',

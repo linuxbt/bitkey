@@ -845,7 +845,7 @@ export function validateBackupPayloadContents(
   const cipherRows = ensureRowArray(payload.db.ciphers, 'ciphers');
   const attachmentRows = ensureRowArray(payload.db.attachments, 'attachments');
   const accountPasskeyRows = ensureRowArray(payload.db.webauthn_credentials || [], 'webauthn_credentials');
-  validateBackupFileQuota({ users: userRows, ciphers: cipherRows, attachments: attachmentRows });
+  validateBackupFileQuota({ users: userRows, ciphers: cipherRows, attachments: attachmentRows, folderRows, domainSettingsRows });
   // deep840: manifest counts must match the payload rows, and the
   // external blob manifest must not repeat entries or point at a
   // blobName that disagrees with its cipher/attachment ids.
@@ -1164,8 +1164,9 @@ export async function buildBackupArchive(
   // deep2640: manifest grows ~384B per attachment blob; without it
   // many-attachment archives near the cap estimated inline, then
   // failed the hard check every run instead of going external.
+  // deep2760: +~192B per attachment for ZIP local/central headers.
   const estimatedExtractedBytes = dbJsonByteLength + 64 * 1024
-    + (includeAttachments ? attachmentBlobs.length * 384 : 0)
+    + (includeAttachments ? attachmentBlobs.length * (384 + 192) : 0)
     + declaredAttachmentBytes;
   // Envelope alignment: one attachment may be 100 MiB and the file quota
   // 256 MiB, but an inline archive caps at 64 MiB extracted — inlining

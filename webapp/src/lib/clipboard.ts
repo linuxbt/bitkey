@@ -202,7 +202,8 @@ export function scheduleClipboardClear(text: string, clearAfterMs: number = CLIP
 
 export async function copyTextToClipboard(value: string, options: CopyTextOptions = {}): Promise<boolean> {
   const text = String(value || '');
-  if (!text.trim()) {
+  // deep2760: whitespace-only values are real secrets; only '' is empty.
+  if (!text) {
     if (options.notify !== false) {
       dispatchAppNotify('warning', options.emptyMessage || t('txt_nothing_to_copy'));
     }

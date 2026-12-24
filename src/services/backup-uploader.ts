@@ -1219,13 +1219,10 @@ export function compareBackupItemsByRecency(
     const bPreferred = b.name === preferredFileName ? 1 : 0;
     if (aPreferred !== bPreferred) return bPreferred - aPreferred;
   }
-  const aRegistered = registeredAtMs?.get(a.name);
-  const bRegistered = registeredAtMs?.get(b.name);
-  if (aRegistered !== undefined && bRegistered !== undefined && aRegistered !== bRegistered) {
-    return bRegistered - aRegistered;
-  }
-  const aTime = backupArchiveFileNameTimeMs(a.name);
-  const bTime = backupArchiveFileNameTimeMs(b.name);
+  // deep2760: one effective time per item (registered, else filename)
+  // so the order is transitive; mixing sources pairwise was not.
+  const aTime = registeredAtMs?.get(a.name) ?? backupArchiveFileNameTimeMs(a.name);
+  const bTime = registeredAtMs?.get(b.name) ?? backupArchiveFileNameTimeMs(b.name);
   if (aTime !== bTime) return bTime - aTime;
   return b.name.localeCompare(a.name, 'en');
 }
@@ -1391,7 +1388,10 @@ export async function pruneRemoteBackupArchives(
   const backupFiles = listing.items
     .filter((item) => {
       if (item.isDirectory || !isBackupArchiveName(item.name)) return false;
-      if (item.name !== item.name.trim() || item.name.includes('/')
+      // deep2760: path must be exactly the canonical name, so a
+      // listing row cannot redirect the delete to another object.
+      if (item.path !== item.name
+        || item.name !== item.name.trim() || item.name.includes('/')
         || item.name.includes('\\') || item.name.includes('\0')) return false;
       if (seenArchiveNames.has(item.name)) return false;
       seenArchiveNames.add(item.name);

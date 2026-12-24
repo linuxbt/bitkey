@@ -107,11 +107,6 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
   if (!await new AuthService(env).verifyPassword(masterPasswordHash, user.masterPasswordHash, user.email, user.id)) {
     return errorResponse(`Invalid password. ${DOMAIN_RULES_WEB_VAULT_GUIDANCE}`, 400);
   }
-  // Exact wording: errorResponse appends the Web Vault guidance for it.
-  const stepUpResult: TwoFactorStepUpResult = {};
-  if (!await verifyExistingTwoFactorStepUp(env, storage, user, payload, stepUpResult)) {
-    return attachRotatedRecoveryCode(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult);
-  }
   const current = await storage.getUserDomainSettings(userId);
   const equivalentDomainsRaw = firstPresent(payload, [
     'equivalentDomains',
@@ -137,6 +132,23 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
   const excludedGlobalEquivalentDomains = excludedGlobalEquivalentDomainsRaw === undefined
     ? current.excludedGlobalEquivalentDomains
     : normalizeExcludedGlobalTypes(excludedGlobalEquivalentDomainsRaw);
+  // deep2760: a normalized no-op saves nothing, bumps nothing,
+  // audits nothing — and, compared before step-up, burns no
+  // one-time code. (Password above still gates the route.)
+  const sortedExcluded = (types: number[]) => [...types].sort((a, b) => a - b);
+  if (JSON.stringify([equivalentDomains, customEquivalentDomains, sortedExcluded(excludedGlobalEquivalentDomains)])
+    === JSON.stringify([current.equivalentDomains, current.customEquivalentDomains, sortedExcluded(current.excludedGlobalEquivalentDomains)])) {
+    return jsonResponse(buildDomainsResponse(
+      current.equivalentDomains,
+      current.customEquivalentDomains,
+      current.excludedGlobalEquivalentDomains
+    ));
+  }
+  // Exact wording: errorResponse appends the Web Vault guidance for it.
+  const stepUpResult: TwoFactorStepUpResult = {};
+  if (!await verifyExistingTwoFactorStepUp(env, storage, user, payload, stepUpResult)) {
+    return attachRotatedRecoveryCode(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult);
+  }
 
   await storage.saveUserDomainSettings(userId, equivalentDomains, customEquivalentDomains, excludedGlobalEquivalentDomains);
   // Domain rules ride the sync payload, so a change (including revoking

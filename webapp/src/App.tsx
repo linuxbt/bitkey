@@ -1202,7 +1202,17 @@ export default function App() {
     clearWebsiteIconCache();
     // deep960: the encrypted vault snapshot must not outlive logout
     // (lock keeps it for fast unlock; logout drops it entirely).
-    void invalidateVaultCoreSyncSnapshot(vaultCacheKey);
+    // deep2760: vaultCacheKey is profile.id once the profile loads but
+    // the email before that, so a snapshot may sit under either key;
+    // invalidate both or the email-keyed copy survives logout.
+    for (const cacheKey of new Set([
+      vaultCacheKey,
+      String(profile?.id || '').trim(),
+      String(session?.email || '').trim(),
+      String(profile?.email || '').trim(),
+    ])) {
+      if (cacheKey) void invalidateVaultCoreSyncSnapshot(cacheKey);
+    }
     setProfile(null);
     setUnlockPreparing(false);
     setPendingTotp(null);

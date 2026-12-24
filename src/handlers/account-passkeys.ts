@@ -880,10 +880,13 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
   const now = new Date().toISOString();
   const supportsPrf = !!(body.supportsPrf || prfKeySet.encryptedDirectUserKey || prfKeySet.mlkemEncryptedUserKey);
   const transports = normalizeTransports(registrationResponse.response.transports);
-  const credential: AccountPasskeyCredential = {
+  // deep2760: bind the INSERT to the account state step-up was
+  // verified against — still active, security stamp unchanged.
+  const credential: AccountPasskeyCredential & { expectedSecurityStamp: string } = {
     id: generateUUID(),
     userId,
     purpose: 'login',
+    expectedSecurityStamp: freshUser.securityStamp,
     name: normalizeAccountPasskeyName(body.name),
     publicKey: bytesToBase64Url(verification.registrationInfo.credential.publicKey),
     credentialId: verification.registrationInfo.credential.id,
@@ -903,7 +906,14 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
     updatedAt: now,
   };
 
-  if (!await storage.saveAccountPasskeyCredential(credential)) {
+  if (freshUser.status !== 'active' || !await storage.saveAccountPasskeyCredential(credential)) {
+    // deep2760: tell a lost account-state race apart from the cap.
+    const currentUser = await storage.getUserById(userId).catch(() => null);
+    if (!currentUser || currentUser.status !== 'active'
+      || currentUser.securityStamp !== freshUser.securityStamp) {
+      return attachRotatedRecoveryCode(
+        errorResponse('Account state changed; retry passkey registration', 409), stepUpResult);
+    }
     return attachRotatedRecoveryCode(
       errorResponse('Maximum passkey count reached', 400), stepUpResult);
   }

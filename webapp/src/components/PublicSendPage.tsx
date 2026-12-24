@@ -146,6 +146,9 @@ export default function PublicSendPage(props: PublicSendPageProps) {
       if (!parsed) throw new Error(t('txt_send_unavailable'));
       setSendData(parsed);
       setNeedPassword(false);
+      // deep2760: a text Send needs the password no more once unlocked;
+      // a file Send still needs it for the download request.
+      if (parsed.type !== 1) setPassword('');
     } catch (e) {
       if (controller.signal.aborted || requestId !== loadRequestRef.current) return;
       const err = e as Error & { status?: number };

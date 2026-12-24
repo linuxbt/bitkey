@@ -506,7 +506,10 @@ export async function handleCreateSend(request: Request, env: Env, userId: strin
   }
 
   const normalizedEmails = normalizeEmails(emailsRaw.value);
-  if (emailsRaw.present && emailsRaw.value !== null && normalizedEmails === null) {
+  // deep2760: emails ''/[] mean "none" and normalize to null, not 400.
+  if (emailsRaw.present && emailsRaw.value !== null && emailsRaw.value !== ''
+    && !(Array.isArray(emailsRaw.value) && emailsRaw.value.length === 0)
+    && normalizedEmails === null) {
     return errorResponse('Invalid emails', 400);
   }
   if (normalizedEmails) {
@@ -667,7 +670,10 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
   }
 
   const normalizedEmails = normalizeEmails(emailsRaw.value);
-  if (emailsRaw.present && emailsRaw.value !== null && normalizedEmails === null) {
+  // deep2760: emails ''/[] mean "none" and normalize to null, not 400.
+  if (emailsRaw.present && emailsRaw.value !== null && emailsRaw.value !== ''
+    && !(Array.isArray(emailsRaw.value) && emailsRaw.value.length === 0)
+    && normalizedEmails === null) {
     return errorResponse('Invalid emails', 400);
   }
   if (normalizedEmails) {
@@ -927,11 +933,18 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
 
   const expirationRaw = getAliasedProp(body, ['expirationDate', 'ExpirationDate']);
   if (expirationRaw.present) {
-    if (expirationRaw.value === null || expirationRaw.value === '') {
+    // deep2760: echoing an unparseable legacy stored value verbatim
+    // keeps it as-is instead of 400ing every edit of the row.
+    if (typeof expirationRaw.value === 'string' && expirationRaw.value !== ''
+      && expirationRaw.value === originalSendSnapshot.expirationDate) {
+      // unchanged; send.expirationDate already holds the stored value
+    } else if (expirationRaw.value === null || expirationRaw.value === '') {
       // Clearing a stored expiration widens access (even an already
       // past one: clearing revives the Send until its deletion date);
       // clearing when none is stored is an equal round-trip.
-      if (Number.isFinite(originalExpirationMs)) accessWidened = true;
+      // deep2760: a non-empty unparseable legacy value counts too —
+      // clearing it removes whatever limit it represented.
+      if (originalSendSnapshot.expirationDate) accessWidened = true;
       send.expirationDate = null;
     } else {
       const expiration = parseDate(expirationRaw.value);
@@ -945,8 +958,11 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
       }
       // Strictly later than stored widens; equal/earlier, or setting a
       // first expiration where none was stored, tightens or matches.
-      if (Number.isFinite(originalExpirationMs)
-        && expiration.getTime() > originalExpirationMs) {
+      // deep2760: replacing a non-empty unparseable legacy value
+      // cannot be shown to tighten, so it widens for proof purposes.
+      if (originalSendSnapshot.expirationDate
+        && (!Number.isFinite(originalExpirationMs)
+          || expiration.getTime() > originalExpirationMs)) {
         accessWidened = true;
       }
       send.expirationDate = expiration.toISOString();
@@ -1071,7 +1087,10 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   const emailsRaw = getAliasedProp(body, ['emails', 'Emails']);
   if (emailsRaw.present) {
     const normalizedEmails = normalizeEmails(emailsRaw.value);
-    if (emailsRaw.value !== null && normalizedEmails === null) {
+    // deep2760: emails ''/[] mean "none" and normalize to null, not 400.
+    if (emailsRaw.value !== null && emailsRaw.value !== ''
+      && !(Array.isArray(emailsRaw.value) && emailsRaw.value.length === 0)
+      && normalizedEmails === null) {
       return errorResponse('Invalid emails', 400);
     }
     if (normalizedEmails) {

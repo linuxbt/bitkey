@@ -222,32 +222,56 @@ export async function createAuditLog(db: D1Database, log: AuditLog): Promise<voi
   await createAuditLogStatement(db, log).run();
 }
 
+// deep2760: audit prune/clear delete in bounded 5000-row batches
+// (same batch size as the ratelimit cron cleanup) instead of one
+// unbounded DELETE over a potentially huge table.
+const AUDIT_DELETE_BATCH_ROWS = 5000;
+
 export async function pruneAuditLogs(db: D1Database, beforeIso: string): Promise<number> {
-  const result = await db
-    .prepare('DELETE FROM audit_logs WHERE created_at < ?')
-    .bind(beforeIso)
-    .run();
-  return Number(result.meta.changes ?? 0);
+  let total = 0;
+  for (;;) {
+    const result = await db
+      .prepare('DELETE FROM audit_logs WHERE id IN (SELECT id FROM audit_logs WHERE created_at < ? LIMIT ?)')
+      .bind(beforeIso, AUDIT_DELETE_BATCH_ROWS)
+      .run();
+    const changes = Number(result.meta.changes ?? 0);
+    total += changes;
+    if (changes < AUDIT_DELETE_BATCH_ROWS) return total;
+  }
 }
 
 export async function pruneAuditLogsToMax(db: D1Database, maxEntries: number): Promise<number> {
   const limit = Math.max(1, Math.floor(maxEntries));
-  const result = await db
-    .prepare(
-      'DELETE FROM audit_logs WHERE id IN (' +
-        // deep1080: id tiebreaker matches list ordering, so same-ms
-        // rows prune deterministically instead of arbitrarily.
-        'SELECT id FROM audit_logs ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?' +
-      ')'
-    )
-    .bind(limit)
-    .run();
-  return Number(result.meta.changes ?? 0);
+  let total = 0;
+  for (;;) {
+    const result = await db
+      .prepare(
+        'DELETE FROM audit_logs WHERE id IN (' +
+          // deep1080: id tiebreaker matches list ordering, so same-ms
+          // rows prune deterministically instead of arbitrarily.
+          // deep2760: bounded batch past the retained window.
+          'SELECT id FROM audit_logs ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?' +
+        ')'
+      )
+      .bind(AUDIT_DELETE_BATCH_ROWS, limit)
+      .run();
+    const changes = Number(result.meta.changes ?? 0);
+    total += changes;
+    if (changes < AUDIT_DELETE_BATCH_ROWS) return total;
+  }
 }
 
 export async function clearAuditLogs(db: D1Database): Promise<number> {
-  const result = await db.prepare('DELETE FROM audit_logs').run();
-  return Number(result.meta.changes ?? 0);
+  let total = 0;
+  for (;;) {
+    const result = await db
+      .prepare('DELETE FROM audit_logs WHERE id IN (SELECT id FROM audit_logs LIMIT ?)')
+      .bind(AUDIT_DELETE_BATCH_ROWS)
+      .run();
+    const changes = Number(result.meta.changes ?? 0);
+    total += changes;
+    if (changes < AUDIT_DELETE_BATCH_ROWS) return total;
+  }
 }
 
 export async function listAuditLogs(db: D1Database, options: AuditLogListOptions): Promise<AuditLogListResult> {

@@ -41,6 +41,16 @@ async function requireMasterPasswordHash(
   if (!await verifyExistingTwoFactorStepUp(env, storage, actorUser, body, stepUpResult)) {
     return errorResponse('Two-factor step-up verification is required', 400);
   }
+  // deep2760: proof was checked against the auth-time snapshot;
+  // re-read the actor so a ban, demotion, password change or stamp
+  // rotation landing during proof verification refuses the write
+  // instead of riding the stale snapshot.
+  const freshActor = await storage.getUserById(actorUser.id);
+  if (!freshActor || !isAdmin(freshActor)
+    || freshActor.securityStamp !== actorUser.securityStamp
+    || freshActor.masterPasswordHash !== actorUser.masterPasswordHash) {
+    return errorResponse('Forbidden', 403);
+  }
   return null;
 }
 

@@ -1,10 +1,14 @@
 # CI gates and deployment linkage
 
 CI is a gate, not a deployment pipeline. No workflow in this repository
-holds Cloudflare credentials, and no workflow deploys the Worker. Merging
-to `main` does not deploy anything; deployment stays a manual step taken
-after CI is green, following the deployment guide. The only build proof
-CI produces for the Worker itself is a credential-free bundle dry-run.
+holds Cloudflare credentials, and no workflow deploys the Worker; merging
+to `main` deploys nothing by itself. Deployment is separate — and note
+(deep2760, matching the deployment guides): Cloudflare Workers Builds
+deploys automatically on every push to the production branch, without
+waiting for CI. Pushing or syncing a fork first and checking CI later
+therefore bypasses this gate, so confirm CI is green on the commit
+before pushing it. The only build proof CI produces for the Worker
+itself is a credential-free bundle dry-run.
 
 ## What blocks, and at what threshold
 
@@ -47,18 +51,23 @@ next deployment", even if the last push was green.
 
 ## Deployment linkage
 
-1. Merge only with green CI. Recommended required status checks for
+1. Merge and push only with green CI: Workers Builds deploys on push
+   to the production branch without waiting for CI (deep2760), so the
+   green check must happen before the push, not after. Recommended
+   required status checks for
    branch protection are the pull-request jobs: CodeQL Analyze (both
    languages), Semgrep CE Scan, Gitleaks, OSV, npm audit, actionlint,
    zizmor, the type-check/regression job, both feature-flag legs and
    both Worker dry-run legs. Do not require OpenSSF Scorecard on pull
    requests: it only runs on `main` and the schedule, where its gate
    blocks those runs instead.
-2. Deploy manually after merging, per the deployment guide. CI green
-   proves the Worker bundles and the gates pass; it does not prove the
-   target Cloudflare account, bindings or secrets are correct, so keep
-   the guide's post-deploy checks (bindings page, first sign-in, sync,
-   attachment upload) as part of every deployment.
+2. Deployment itself follows the deployment guide: Workers Builds
+   auto-deploys the pushed production branch, or deploy manually with
+   the guide's local commands. CI green proves the Worker bundles and
+   the gates pass; it does not prove the target Cloudflare account,
+   bindings or secrets are correct, so keep the guide's post-deploy
+   checks (bindings page, first sign-in, sync, attachment upload) as
+   part of every deployment.
 3. Never add Cloudflare credentials or a real `wrangler deploy` step to
    these workflows to "automate" deployment. If deployment automation is
    ever wanted, it belongs in a separate, manually dispatched workflow

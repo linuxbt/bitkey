@@ -416,6 +416,20 @@ async function mapCipherPlain(
     : [];
 
   if (cipher.login) {
+    const plainUris = Array.isArray(cipher.login.uris)
+      ? await Promise.all(
+          cipher.login.uris.map(async (uri, index) => ({
+            uri: await decryptMaybe(uri?.uri ?? null, keyParts.enc, keyParts.mac, localFailures, `login.uris[${index}].uri`),
+            match: (uri as { match?: unknown })?.match ?? null,
+          }))
+        )
+      : [];
+    // deep2760: legacy login.uri (pre-uris single-URI field) was dropped
+    // here, so a plaintext export silently lost the only URI of an old
+    // item. Decrypt and write it back, and fold it into uris when uris
+    // carries nothing usable so importers/CSV that only read uris keep it.
+    const legacyUri = await decryptMaybe(cipher.login.uri ?? null, keyParts.enc, keyParts.mac, localFailures, 'login.uri');
+    const hasUsableUri = plainUris.some((entry) => typeof entry.uri === 'string' && entry.uri.trim());
     out.login = {
       // Login settings are not encrypted fields, but dropping them
       // here silently reset autofill behaviour / password age on
@@ -428,14 +442,10 @@ async function mapCipherPlain(
       username: await decryptMaybe(cipher.login.username ?? null, keyParts.enc, keyParts.mac, localFailures, 'login.username'),
       password: await decryptMaybe(cipher.login.password ?? null, keyParts.enc, keyParts.mac, localFailures, 'login.password'),
       totp: await decryptMaybe(cipher.login.totp ?? null, keyParts.enc, keyParts.mac, localFailures, 'login.totp'),
-      uris: Array.isArray(cipher.login.uris)
-        ? await Promise.all(
-            cipher.login.uris.map(async (uri, index) => ({
-              uri: await decryptMaybe(uri?.uri ?? null, keyParts.enc, keyParts.mac, localFailures, `login.uris[${index}].uri`),
-              match: (uri as { match?: unknown })?.match ?? null,
-            }))
-          )
-        : [],
+      uri: legacyUri,
+      uris: !hasUsableUri && legacyUri && legacyUri.trim()
+        ? [{ uri: legacyUri, match: null }]
+        : plainUris,
       fido2Credentials: Array.isArray(cipher.login.fido2Credentials)
         ? await Promise.all(
             cipher.login.fido2Credentials.map((credential, index) => deepDecryptUnknown(credential, keyParts.enc, keyParts.mac, localFailures, `login.fido2Credentials[${index}]`))

@@ -95,6 +95,11 @@ function PasswordHistoryDialog(props: {
 export default function VaultDetailView(props: VaultDetailViewProps) {
   const selectedAttachments = Array.isArray(props.selectedCipher.attachments) ? props.selectedCipher.attachments : [];
   const [showSshPrivateKey, setShowSshPrivateKey] = useState(false);
+  // deep2760: SSH reveal is bound to the cipher revision it was granted
+  // on, so a synced key rotation is not shown already-revealed.
+  const [sshRevealRevisionKey, setSshRevealRevisionKey] = useState('');
+  const sshRevisionKey = `${props.selectedCipher.id}:${props.selectedCipher.revisionDate || ''}`;
+  const sshPrivateKeyVisible = showSshPrivateKey && sshRevealRevisionKey === sshRevisionKey;
   const [passwordHistoryOpen, setPasswordHistoryOpen] = useState(false);
   const [breachResult, setBreachResult] = useState<PasswordBreachResult | null>(null);
   const [checkingBreach, setCheckingBreach] = useState(false);
@@ -122,7 +127,7 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
       breachControllerRef.current?.abort();
       breachControllerRef.current = null;
     };
-  }, [props.selectedCipher.id, props.selectedCipher.login?.decPassword]);
+  }, [props.selectedCipher.id, props.selectedCipher.revisionDate, props.selectedCipher.login?.decPassword]);
   const checkBreach = async () => {
     const password = String(props.selectedCipher.login?.decPassword || '');
     if (!password) return;
@@ -340,15 +345,18 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
                 <div className="kv-main">
                   <strong
                     className="value-ellipsis"
-                    title={showSshPrivateKey ? props.selectedCipher.sshKey.decPrivateKey || '' : maskSecret(props.selectedCipher.sshKey.decPrivateKey || '')}
+                    title={sshPrivateKeyVisible ? props.selectedCipher.sshKey.decPrivateKey || '' : maskSecret(props.selectedCipher.sshKey.decPrivateKey || '')}
                   >
-                    {showSshPrivateKey ? props.selectedCipher.sshKey.decPrivateKey || '' : maskSecret(props.selectedCipher.sshKey.decPrivateKey || '')}
+                    {sshPrivateKeyVisible ? props.selectedCipher.sshKey.decPrivateKey || '' : maskSecret(props.selectedCipher.sshKey.decPrivateKey || '')}
                   </strong>
                 </div>
                 <div className="kv-actions">
-                  <button type="button" className="btn btn-secondary small" onClick={() => setShowSshPrivateKey((value) => !value)}>
-                    {showSshPrivateKey ? <EyeOff size={14} className="btn-icon" /> : <Eye size={14} className="btn-icon" />}
-                    {showSshPrivateKey ? t('txt_hide') : t('txt_reveal')}
+                  <button type="button" className="btn btn-secondary small" onClick={() => {
+                    setSshRevealRevisionKey(sshRevisionKey);
+                    setShowSshPrivateKey((value) => (sshPrivateKeyVisible ? !value : true));
+                  }}>
+                    {sshPrivateKeyVisible ? <EyeOff size={14} className="btn-icon" /> : <Eye size={14} className="btn-icon" />}
+                    {sshPrivateKeyVisible ? t('txt_hide') : t('txt_reveal')}
                   </button>
                   <button type="button" className="btn btn-secondary small" onClick={() => copyToClipboard(props.selectedCipher.sshKey?.decPrivateKey || '')}>
                     <Clipboard size={14} className="btn-icon" /> {t('txt_copy')}

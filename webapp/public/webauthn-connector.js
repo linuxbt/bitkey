@@ -87,10 +87,28 @@ export function parseConnectorRequest(search) {
   };
 }
 
-export function normalizePublicKeyOptions(webauthnJson) {
+export function normalizePublicKeyOptions(webauthnJson, connectorHostname) {
   const source = typeof webauthnJson === 'string' ? JSON.parse(webauthnJson) : webauthnJson;
   if (!source || typeof source !== 'object' || !source.challenge) throw new Error('Cannot parse WebAuthn data.');
-  const publicKey = { ...source, challenge: bytesFromBase64Url(source.challenge) };
+  // deep2760: extensions ride through untouched (PRF may need them);
+  // user verification is forced, and a supplied rpId must be a
+  // registrable suffix of the connector hostname — the options arrive
+  // from the parent page, so they are not trusted as-is. The server
+  // already issues userVerification 'required', so the official
+  // desktop/extension flows are unchanged.
+  const publicKey = { ...source, challenge: bytesFromBase64Url(source.challenge), userVerification: 'required' };
+  if (publicKey.rpId === null || publicKey.rpId === undefined || publicKey.rpId === '') {
+    delete publicKey.rpId;
+  } else {
+    if (typeof publicKey.rpId !== 'string') throw new Error('Invalid rpId.');
+    const hostname = String(connectorHostname ?? globalThis.location?.hostname ?? '')
+      .trim().toLowerCase().replace(/\.$/, '');
+    const rpId = publicKey.rpId.trim().toLowerCase().replace(/\.$/, '');
+    if (hostname && rpId !== hostname && (!rpId.includes('.') || !hostname.endsWith(`.${rpId}`))) {
+      throw new Error('Invalid rpId.');
+    }
+    publicKey.rpId = rpId;
+  }
   if (Array.isArray(source.allowCredentials)) {
     publicKey.allowCredentials = source.allowCredentials.map((credential) => ({
       ...credential,
@@ -229,7 +247,7 @@ async function initializePage() {
 
   try {
     request = parseConnectorRequest(window.location.search);
-    publicKey = normalizePublicKeyOptions(request.webauthnJson);
+    publicKey = normalizePublicKeyOptions(request.webauthnJson, window.location.hostname);
     channel = resolveParentChannel(request, window.location.origin, await loadAllowedParentOrigins());
     setButton(false);
   } catch (error) {
@@ -250,13 +268,23 @@ async function initializePage() {
       setButton(false);
     } else if (event.data === 'start' && stopWebAuthn) {
       stopWebAuthn = false;
-      void executeWebAuthn();
+      // deep2760: a file: parent must not trigger the authenticator
+      // without a click on the connector button (see below).
+      if (request.parentProtocol === 'file:') {
+        setButton(false);
+      } else {
+        void executeWebAuthn();
+      }
     }
   });
 
   post('info|ready');
   const isSafari = navigator.userAgent.includes(' Safari/') && !navigator.userAgent.includes('Chrome');
-  if (!isSafari) void executeWebAuthn();
+  // deep2760: any local file can embed this connector with a file:
+  // parent, so that parent never auto-executes — the user clicks the
+  // connector button. The bw-desktop-file: and extension parents keep
+  // the official auto-execute flow.
+  if (!isSafari && request.parentProtocol !== 'file:') void executeWebAuthn();
 }
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {

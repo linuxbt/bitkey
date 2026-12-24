@@ -826,8 +826,10 @@ export default function VaultEditor(props: VaultEditorProps) {
                   ) : (
                     <textarea
                       className={`input textarea custom-field-textarea ${field.type === 1 ? 'secret-textarea' : ''}`}
-                      autoComplete={field.type === 1 ? 'off' : undefined}
+                      autoComplete="off"
                       spellcheck={false}
+                      autoCapitalize="none"
+                      autoCorrect="off"
                       value={field.value}
                       onInput={(e) => props.onPatchDraftCustomField(originalIndex, { value: (e.currentTarget as HTMLTextAreaElement).value })}
                     />

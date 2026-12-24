@@ -211,7 +211,9 @@ export class BackupTransferRunner {
     }
     const nowMs = Date.now();
     if (!force && this.heartbeatToken === token && nowMs - this.lastHeartbeatAt < BACKUP_JOB_HEARTBEAT_MS) return;
-    this.lastHeartbeatAt = nowMs;
+    // deep2760: lastHeartbeatAt updates only after a renewed outcome
+    // below; stamping it before the transaction let a failed renewal
+    // throttle (skip) the next checkpoint's revalidation.
 
     // deep2520: validate-and-renew atomically; a takeover landing
     // between the get and the put was overwritten by the stale
@@ -236,6 +238,7 @@ export class BackupTransferRunner {
       if (this.heartbeatToken === token) this.leaseLostError = error;
       throw error;
     }
+    this.lastHeartbeatAt = nowMs;
   }
 
   /**

@@ -520,7 +520,9 @@ export function createAuthedFetch(
       let lastError: unknown;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         try {
-          const response = await fetch(input, { ...init, headers });
+          // deep2760: authenticated responses must not sit in the HTTP
+          // cache; an explicit caller cache mode still wins.
+          const response = await fetch(input, { ...init, cache: init.cache ?? 'no-store', headers });
           recordNodeWardenReachable();
           captureRotatedRecoveryCode(response);
           if (response.status !== 429 && (response.status < 500 || response.status >= 600)) {

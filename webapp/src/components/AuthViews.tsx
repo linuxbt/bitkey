@@ -246,7 +246,12 @@ export default function AuthViews(props: AuthViewsProps) {
             />
             <label className="field">
               <span>{t('txt_password_hint_optional')}</span>
+              {/* deep2760: the hint often echoes the master password. */}
               <input
+                autoComplete="off"
+                spellcheck={false}
+                autoCapitalize="none"
+                autoCorrect="off"
                 className="input"
                 maxLength={120}
                 value={props.registerValues.passwordHint}

@@ -89,12 +89,16 @@ async function fetchPushEndpoint(url: string, init: RequestInit, errorMessage: s
   try {
     // deep1680: never follow redirects — installation credentials in
     // the request must not be re-sent to a redirect target.
+    // deep2760: on success the timer is deliberately NOT cleared
+    // here: fetch resolves at headers, and clearing then left the
+    // caller's body read unbounded. The abort still fires at the
+    // deadline during the body read; after a completed/cancelled
+    // body it is a no-op.
     return await fetch(url, { ...init, redirect: 'manual', signal: controller.signal });
   } catch (error) {
+    clearTimeout(timeout);
     console.error(errorMessage, error);
     return null;
-  } finally {
-    clearTimeout(timeout);
   }
 }
 

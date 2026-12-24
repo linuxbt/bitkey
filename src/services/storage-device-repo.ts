@@ -515,13 +515,16 @@ export async function saveTrustedTwoFactorDeviceToken(
     db.prepare(
       'INSERT INTO trusted_two_factor_device_tokens(token, user_id, device_identifier, expires_at) ' +
         'SELECT ?, ?, ?, ? ' +
-        'WHERE EXISTS (SELECT 1 FROM trusted_two_factor_device_tokens WHERE token = ?) ' +
+        'WHERE (EXISTS (SELECT 1 FROM trusted_two_factor_device_tokens WHERE token = ?) ' +
         'OR EXISTS (SELECT 1 FROM trusted_two_factor_device_tokens WHERE user_id = ? AND device_identifier = ?) ' +
-        'OR (SELECT COUNT(DISTINCT device_identifier) FROM trusted_two_factor_device_tokens WHERE user_id = ?) < ? ' +
+        'OR (SELECT COUNT(DISTINCT device_identifier) FROM trusted_two_factor_device_tokens WHERE user_id = ?) < ?) ' +
+        // deep2760: never mint trust for a banned/deleted account;
+        // the caller additionally guards stamp + device session.
+        "AND EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active') " +
         'ON CONFLICT(token) DO UPDATE SET user_id=excluded.user_id, device_identifier=excluded.device_identifier, expires_at=excluded.expires_at'
     ).bind(
       tokenKey, userId, deviceIdentifier, expiresAtMs,
-      tokenKey, userId, deviceIdentifier, userId, LIMITS.device.maxDevicesPerUser
+      tokenKey, userId, deviceIdentifier, userId, LIMITS.device.maxDevicesPerUser, userId
     ),
     db.prepare(
       'UPDATE trusted_two_factor_device_tokens SET expires_at = MAX(expires_at, COALESCE((' +

@@ -102,7 +102,9 @@ export async function handleGetFolder(request: Request, env: Env, userId: string
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const folder = await storage.getFolderForUser(id, userId);
 
-  if (!folder || folder.userId !== userId) {
+  // deep2760: invalid-name legacy folders are invisible here too,
+  // matching the list/sync drop.
+  if (!folder || folder.userId !== userId || !isValidEncString(folder.name)) {
     return errorResponse('Folder not found', 404);
   }
 

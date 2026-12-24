@@ -33,6 +33,11 @@ async function wsTokenKey(token: string): Promise<string> {
 // aligned with the 2h access-token TTL.
 const WEBSOCKET_RECHECK_INTERVAL_MS = 5 * 60 * 1000;
 const WEBSOCKET_MAX_LIFETIME_MS = 2 * 60 * 60 * 1000;
+// deep2760: per-user caps, same magnitude for live sockets and for
+// negotiated-but-unconsumed tickets (a negotiate loop must not grow
+// DO storage without bound inside the ticket TTL).
+const WEBSOCKET_MAX_SOCKETS = 32;
+const WEBSOCKET_MAX_PENDING_TICKETS_PER_USER = 32;
 
 type HubProtocol = 'json' | 'messagepack';
 interface WsAttachment {
@@ -247,13 +252,28 @@ export class NotificationsHub extends DurableObject<Env> {
       if (!token || !userId || !securityStampHash || expiresAt <= Date.now() || expiresAt > Date.now() + WEBSOCKET_CONNECTION_TOKEN_TTL_MS) {
         return new Response('Invalid websocket connection token', { status: 400 });
       }
-      await this.ctx.storage.put(await wsTokenKey(token), {
-        userId,
-        deviceIdentifier: String(body?.deviceIdentifier || '').trim() || null,
-        securityStampHash,
-        deviceSessionStampHash: String(body?.deviceSessionStampHash || '').trim() || null,
-        expiresAt,
-      } satisfies WebSocketConnectionToken);
+      const ticketKey = await wsTokenKey(token);
+      // deep2760: cap unconsumed tickets per user; evict the oldest
+      // (earliest expiry = earliest issued, fixed TTL) to make room.
+      // Normal reconnects hold 1-2 tickets and never hit this.
+      await this.ctx.storage.transaction(async (txn) => {
+        const existing = await txn.list<WebSocketConnectionToken>({
+          prefix: WEBSOCKET_CONNECTION_TOKEN_PREFIX,
+        });
+        const nowMs = Date.now();
+        const mine = [...existing.entries()]
+          .filter(([key, ticket]) => key !== ticketKey && ticket.userId === userId && ticket.expiresAt > nowMs)
+          .sort((a, b) => a[1].expiresAt - b[1].expiresAt);
+        const excess = mine.length - (WEBSOCKET_MAX_PENDING_TICKETS_PER_USER - 1);
+        if (excess > 0) await txn.delete(mine.slice(0, excess).map(([key]) => key));
+        await txn.put(ticketKey, {
+          userId,
+          deviceIdentifier: String(body?.deviceIdentifier || '').trim() || null,
+          securityStampHash,
+          deviceSessionStampHash: String(body?.deviceSessionStampHash || '').trim() || null,
+          expiresAt,
+        } satisfies WebSocketConnectionToken);
+      });
       await this.scheduleAlarm();
       return new Response(null, { status: 204 });
     }
@@ -329,7 +349,7 @@ export class NotificationsHub extends DurableObject<Env> {
     if (!requestUserId) {
       return new Response('Unauthorized', { status: 401 });
     }
-    if (this.ctx.getWebSockets().length >= 32) {
+    if (this.ctx.getWebSockets().length >= WEBSOCKET_MAX_SOCKETS) {
       return new Response('Too many notification connections', { status: 429 });
     }
     if (!requestSecurityStampHash) {
@@ -344,7 +364,7 @@ export class NotificationsHub extends DurableObject<Env> {
     // upgrades all passed the first check before any accepted.
     // No await between here and acceptWebSocket, so this is atomic
     // within the DO.
-    if (this.ctx.getWebSockets().length >= 32) {
+    if (this.ctx.getWebSockets().length >= WEBSOCKET_MAX_SOCKETS) {
       return new Response('Too many notification connections', { status: 429 });
     }
 
@@ -496,7 +516,11 @@ export class NotificationsHub extends DurableObject<Env> {
       for (const frame of frames) {
         try {
           const handshake = JSON.parse(frame) as { protocol?: string };
-          attachment.protocol = handshake.protocol === 'json' ? 'json' : 'messagepack';
+          // deep2760: only a recognized SignalR protocol completes
+          // the handshake; any other frame keeps waiting instead of
+          // silently defaulting to messagepack.
+          if (handshake.protocol !== 'json' && handshake.protocol !== 'messagepack') continue;
+          attachment.protocol = handshake.protocol;
           attachment.handshakeComplete = true;
           ws.serializeAttachment(attachment);
           ws.send(SIGNALR_HANDSHAKE_ACK);

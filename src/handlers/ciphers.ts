@@ -676,22 +676,24 @@ function normalizeCipherLoginUrisForCompatibility(
 
 export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): string | null {
   if (cipher.name != null && !optionalEncStringWithin(cipher.name, LIMITS.request.cipherNameMaxEncLength)) return `Cipher name must be an encrypted string up to ${LIMITS.request.cipherNameMaxEncLength} characters.`;
-  if (cipher.notes != null && !optionalEncStringWithin(cipher.notes, LIMITS.request.cipherNotesMaxEncLength)) return `Cipher notes must be an encrypted string up to ${LIMITS.request.cipherNotesMaxEncLength} characters.`;
+  // deep2760: '' is the official cleared-field marker for optional
+  // encrypted fields; only the required name still rejects it.
+  if (cipher.notes != null && cipher.notes !== '' && !optionalEncStringWithin(cipher.notes, LIMITS.request.cipherNotesMaxEncLength)) return `Cipher notes must be an encrypted string up to ${LIMITS.request.cipherNotesMaxEncLength} characters.`;
   if (cipher.key != null && cipher.key !== '' && !optionalEncStringWithin(cipher.key, LIMITS.request.cipherKeyMaxLength)) return `Cipher key must be an encrypted string up to ${LIMITS.request.cipherKeyMaxLength} characters.`;
 
   const login = cipher.login as any;
   if (login && typeof login === 'object') {
-    if (login.username != null && !optionalEncStringWithin(login.username, LIMITS.request.loginUsernameMaxEncLength)) return `Login username must be an encrypted string up to ${LIMITS.request.loginUsernameMaxEncLength} characters.`;
-    if (login.password != null && !optionalEncStringWithin(login.password, LIMITS.request.loginPasswordMaxEncLength)) return `Login password must be an encrypted string up to ${LIMITS.request.loginPasswordMaxEncLength} characters.`;
-    if (login.totp != null && !optionalEncStringWithin(login.totp, LIMITS.request.loginTotpMaxEncLength)) return `Login TOTP must be an encrypted string up to ${LIMITS.request.loginTotpMaxEncLength} characters.`;
-    if (login.uri != null && !optionalEncStringWithin(login.uri, 10000)) return 'Login URI must be an encrypted string up to 10000 characters.';
+    if (login.username != null && login.username !== '' && !optionalEncStringWithin(login.username, LIMITS.request.loginUsernameMaxEncLength)) return `Login username must be an encrypted string up to ${LIMITS.request.loginUsernameMaxEncLength} characters.`;
+    if (login.password != null && login.password !== '' && !optionalEncStringWithin(login.password, LIMITS.request.loginPasswordMaxEncLength)) return `Login password must be an encrypted string up to ${LIMITS.request.loginPasswordMaxEncLength} characters.`;
+    if (login.totp != null && login.totp !== '' && !optionalEncStringWithin(login.totp, LIMITS.request.loginTotpMaxEncLength)) return `Login TOTP must be an encrypted string up to ${LIMITS.request.loginTotpMaxEncLength} characters.`;
+    if (login.uri != null && login.uri !== '' && !optionalEncStringWithin(login.uri, 10000)) return 'Login URI must be an encrypted string up to 10000 characters.';
 
     if (Array.isArray(login.uris)) {
       if (login.uris.length > LIMITS.request.cipherMaxUris) return `Login URIs exceed the maximum of ${LIMITS.request.cipherMaxUris} entries.`;
       for (const uri of login.uris) {
         if (!uri || typeof uri !== 'object') continue;
-        if (uri.uri != null && !optionalEncStringWithin(uri.uri, 10000)) return 'Login URI must be an encrypted string up to 10000 characters.';
-        if (uri.uriChecksum != null && !optionalEncStringWithin(uri.uriChecksum, 10000)) return 'Login URI checksum must be an encrypted string up to 10000 characters.';
+        if (uri.uri != null && uri.uri !== '' && !optionalEncStringWithin(uri.uri, 10000)) return 'Login URI must be an encrypted string up to 10000 characters.';
+        if (uri.uriChecksum != null && uri.uriChecksum !== '' && !optionalEncStringWithin(uri.uriChecksum, 10000)) return 'Login URI checksum must be an encrypted string up to 10000 characters.';
       }
     }
 
@@ -701,7 +703,7 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
       for (const cred of login.fido2Credentials) {
         if (!cred || typeof cred !== 'object') continue;
         for (const key of FIDO2_ENCRYPTED_KEYS) {
-          if (cred[key] != null && !optionalEncStringWithin(cred[key], 10000)) return `FIDO2 credential ${key} must be an encrypted string.`;
+          if (cred[key] != null && cred[key] !== '' && !optionalEncStringWithin(cred[key], 10000)) return `FIDO2 credential ${key} must be an encrypted string.`;
         }
       }
     }
@@ -710,10 +712,10 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
   // Validate SSH key fields — all three must be encrypted strings.
   const sshKey = cipher.sshKey as any;
   if (sshKey && typeof sshKey === 'object') {
-    if (sshKey.privateKey != null && !optionalEncStringWithin(sshKey.privateKey, 10000)) return 'SSH key private key must be an encrypted string.';
-    if (sshKey.publicKey != null && !optionalEncStringWithin(sshKey.publicKey, 10000)) return 'SSH key public key must be an encrypted string.';
+    if (sshKey.privateKey != null && sshKey.privateKey !== '' && !optionalEncStringWithin(sshKey.privateKey, 10000)) return 'SSH key private key must be an encrypted string.';
+    if (sshKey.publicKey != null && sshKey.publicKey !== '' && !optionalEncStringWithin(sshKey.publicKey, 10000)) return 'SSH key public key must be an encrypted string.';
     const fingerprint = sshKey.keyFingerprint ?? sshKey.fingerprint;
-    if (fingerprint != null && !optionalEncStringWithin(fingerprint, 10000)) return 'SSH key fingerprint must be an encrypted string.';
+    if (fingerprint != null && fingerprint !== '' && !optionalEncStringWithin(fingerprint, 10000)) return 'SSH key fingerprint must be an encrypted string.';
   }
 
   // Card/identity fields were previously only masked on the way out, so a
@@ -745,7 +747,7 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
     if (cipher.passwordHistory.length > LIMITS.request.cipherMaxPasswordHistory) return `Password history exceeds the maximum of ${LIMITS.request.cipherMaxPasswordHistory} entries.`;
     for (const entry of cipher.passwordHistory) {
       if (!entry || typeof entry !== 'object') continue;
-      if (entry.password != null && !optionalEncStringWithin(entry.password, 10000)) return 'Password history entry must be an encrypted string.';
+      if (entry.password != null && entry.password !== '' && !optionalEncStringWithin(entry.password, 10000)) return 'Password history entry must be an encrypted string.';
     }
   }
 
@@ -755,8 +757,8 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
     if ((cipher as any).fields.length > LIMITS.request.cipherMaxFields) return `Cipher fields exceed the maximum of ${LIMITS.request.cipherMaxFields} entries.`;
     for (const field of (cipher as any).fields) {
       if (!field || typeof field !== 'object') continue;
-      if (field.name != null && !optionalEncStringWithin(field.name, LIMITS.request.cipherFieldNameMaxEncLength)) return `Cipher field name must be an encrypted string up to ${LIMITS.request.cipherFieldNameMaxEncLength} characters.`;
-      if (field.value != null && !optionalEncStringWithin(field.value, LIMITS.request.cipherFieldValueMaxEncLength)) return `Cipher field value must be an encrypted string up to ${LIMITS.request.cipherFieldValueMaxEncLength} characters.`;
+      if (field.name != null && field.name !== '' && !optionalEncStringWithin(field.name, LIMITS.request.cipherFieldNameMaxEncLength)) return `Cipher field name must be an encrypted string up to ${LIMITS.request.cipherFieldNameMaxEncLength} characters.`;
+      if (field.value != null && field.value !== '' && !optionalEncStringWithin(field.value, LIMITS.request.cipherFieldValueMaxEncLength)) return `Cipher field value must be an encrypted string up to ${LIMITS.request.cipherFieldValueMaxEncLength} characters.`;
     }
   }
 
@@ -1489,7 +1491,9 @@ export async function handleGetCiphers(request: Request, env: Env, userId: strin
   const attachmentsByCipher = await storage.getAttachmentsByCipherIds(
     filteredCiphers.map((cipher) => cipher.id)
   );
-  const validFolderIds = new Set((await storage.getAllFolders(userId)).map((folder) => folder.id));
+  // deep2760: invalid-name folders are dropped like sync, so their
+  // ciphers read as unfiled here too.
+  const validFolderIds = new Set((await storage.getAllFolders(userId)).filter((folder) => isValidEncString(folder.name)).map((folder) => folder.id));
 
   // Build responses only for the current page to keep pagination cheap.
   const responseOptions = { ...cipherResponseOptionsForRequest(request), validFolderIds };
@@ -1519,7 +1523,7 @@ export async function handleGetCipher(request: Request, env: Env, userId: string
   const attachments = await storage.getAttachmentsByCipher(cipher.id);
   // deep1080: same folderId validation as list/sync (dangling folder
   // ids must not echo back on the single-item read either).
-  const validFolderIds = new Set((await storage.getAllFolders(userId)).map((f) => f.id));
+  const validFolderIds = new Set((await storage.getAllFolders(userId)).filter((f) => isValidEncString(f.name)).map((f) => f.id));
   const responseOptions = { ...cipherResponseOptionsForRequest(request), validFolderIds };
   return jsonResponse(
     cipherToResponse(cipher, attachments, responseOptions)
@@ -2468,7 +2472,23 @@ export async function handleBulkMoveCiphers(request: Request, env: Env, userId: 
     return errorResponse('ids must contain at most 20000 nonempty string IDs of up to 128 characters', 400);
   }
 
-  const folderId = normalizeOptionalId(body.folderId);
+  // deep2760: FolderId is the same bulk-move target, not a silent
+  // null (which unfiled the whole batch); illegal types and
+  // disagreeing spellings are 400, as in partial update.
+  const rawBody = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+  for (const key of ['folderId', 'FolderId']) {
+    if (rawBody[key] !== undefined && rawBody[key] !== null && typeof rawBody[key] !== 'string') {
+      return errorResponse(`${key} must be a string or null`, 400);
+    }
+  }
+  if (rawBody.folderId !== undefined && rawBody.FolderId !== undefined
+    && normalizeOptionalId(rawBody.folderId as string | null)
+      !== normalizeOptionalId(rawBody.FolderId as string | null)) {
+    return errorResponse('folderId and FolderId disagree', 400);
+  }
+  const folderId = normalizeOptionalId(
+    rawBody.folderId !== undefined ? rawBody.folderId as string | null : rawBody.FolderId as string | null | undefined
+  );
   if (folderId) {
     const folderOk = await verifyFolderOwnership(storage, folderId, userId);
     if (!folderOk) return errorResponse('Folder not found', 404);
@@ -2514,7 +2534,9 @@ async function buildCipherListResponse(
   const attachmentsByCipher = await storage.getAttachmentsByCipherIds(ciphers.map((cipher) => cipher.id));
   // deep2160: same folder filtering as list/sync, and rows come
   // back in the caller's input order (deduplicated), not DB order.
-  const validFolderIds = new Set((await storage.getAllFolders(userId)).map((folder) => folder.id));
+  // deep2760: invalid-name folders are dropped like sync, so their
+  // ciphers read as unfiled here too.
+  const validFolderIds = new Set((await storage.getAllFolders(userId)).filter((folder) => isValidEncString(folder.name)).map((folder) => folder.id));
   const byId = new Map(ciphers.map((cipher) => [cipher.id, cipher]));
   const ordered = [...new Set(ids)].flatMap((id) => {
     const cipher = byId.get(id);

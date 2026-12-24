@@ -331,7 +331,13 @@ export default function VaultListPanel(props: VaultListPanelProps) {
                 </div>
               ) : (
                 <div className="search-input-wrap">
+                  {/* deep2760: search terms probe vault contents; keep them
+                      out of browser autocomplete/spellcheck services. */}
                   <input
+                    autoComplete="off"
+                    spellcheck={false}
+                    autoCapitalize="none"
+                    autoCorrect="off"
                     className="search-input"
                     placeholder={t('txt_search_items_count', { count: props.totalCipherCount })}
                     value={props.searchInput}
