@@ -31,6 +31,8 @@ import {
   parseSendAuthType,
   parseSendType,
   parseStoredSendData,
+  isSendDeletionDue,
+  isSendOwnerActive,
   purgeExpiredSend,
   purgeExpiredSendsForUser,
   sanitizeSendData,
@@ -454,7 +456,7 @@ export async function handleCreateSend(request: Request, env: Env, userId: strin
   const createLengthError = validateSendFieldLengths({
     name: nameRaw.value,
     notes: getAliasedProp(body, ['notes', 'Notes']).value,
-    key: keyRaw.value,
+    key: typeof keyRaw.value === 'string' ? keyRaw.value.trim() : keyRaw.value,
     password: getAliasedProp(body, ['password', 'Password']).value,
     data: sendData,
   });
@@ -517,9 +519,9 @@ export async function handleCreateSend(request: Request, env: Env, userId: strin
     userId,
     type: sendType,
     name: nameRaw.value.trim(),
-    notes: typeof notesRaw.value === 'string' ? notesRaw.value : null,
+    notes: typeof notesRaw.value === 'string' ? notesRaw.value.trim() : null,
     data: JSON.stringify(sendData),
-    key: keyRaw.value,
+    key: typeof keyRaw.value === 'string' ? keyRaw.value.trim() : keyRaw.value,
     passwordHash: null,
     passwordSalt: null,
     passwordIterations: null,
@@ -610,7 +612,7 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
   const fileLengthError = validateSendFieldLengths({
     name: nameRaw.value,
     notes: getAliasedProp(body, ['notes', 'Notes']).value,
-    key: keyRaw.value,
+    key: typeof keyRaw.value === 'string' ? keyRaw.value.trim() : keyRaw.value,
     password: getAliasedProp(body, ['password', 'Password']).value,
     data: fileData,
   });
@@ -678,9 +680,9 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
     userId,
     type: sendType,
     name: nameRaw.value.trim(),
-    notes: typeof notesRaw.value === 'string' ? notesRaw.value : null,
+    notes: typeof notesRaw.value === 'string' ? notesRaw.value.trim() : null,
     data: JSON.stringify(fileData),
-    key: keyRaw.value,
+    key: typeof keyRaw.value === 'string' ? keyRaw.value.trim() : keyRaw.value,
     passwordHash: null,
     passwordSalt: null,
     passwordIterations: null,
@@ -830,6 +832,10 @@ export async function handlePublicUploadSendFile(
   if (send.type !== SendType.File) {
     return errorResponse('Send is not a file type send.', 400);
   }
+  // deep2280: banned owners / past-deletion Sends must not accept uploads.
+  if (!await isSendOwnerActive(env, send) || isSendDeletionDue(send)) {
+    return errorResponse('Send not found. Unable to save the file.', 404);
+  }
 
   return processSendFileUpload(request, env, send, fileId);
 }
@@ -954,7 +960,7 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
       return errorResponse('Key is required', 400);
     }
     if (keyRaw.value !== originalKey) keyRewritten = true;
-    send.key = keyRaw.value;
+    send.key = keyRaw.value.trim();
   }
 
   const notesRaw = getAliasedProp(body, ['notes', 'Notes']);
@@ -963,7 +969,7 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   );
   if (passwordNotesError) return passwordNotesError;
   if (notesRaw.present) {
-    send.notes = typeof notesRaw.value === 'string' ? notesRaw.value : null;
+    send.notes = typeof notesRaw.value === 'string' ? notesRaw.value.trim() : null;
   }
   // deep1680: stored values captured pre-mutation are the echo
   // exemption; original name/notes are read from the row as loaded

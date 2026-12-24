@@ -1762,7 +1762,7 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
     favorite: !!(cipherData.favorite ?? cipherData.Favorite ?? existingCipher.favorite),
     reprompt: Number(incomingReprompt.value ?? existingCipher.reprompt) === 1 ? 1 : 0,
     createdAt: existingCipher.createdAt,
-    updatedAt: preserveRevisionDate ? existingCipher.updatedAt : new Date(Math.max(Date.now(), Date.parse(existingCipher.updatedAt) + 1)).toISOString(),
+    updatedAt: preserveRevisionDate ? existingCipher.updatedAt : nextUpdatedAtAfter(existingCipher.updatedAt),
     archivedAt: readCipherArchivedAt(cipherData, existingCipher.archivedAt ?? null),
     deletedAt: existingCipher.deletedAt,
   };

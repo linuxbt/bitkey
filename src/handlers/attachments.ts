@@ -374,6 +374,9 @@ export async function handlePublicUploadAttachment(
   if (cipher.deletedAt) {
     return errorResponse('Cannot upload attachments to a deleted cipher. Restore it first.', 400);
   }
+  // deep2280: banned owners' pre-issued file tokens stop working.
+  const ownerRow = await env.DB.prepare('SELECT status FROM users WHERE id = ? LIMIT 1').bind(claims.userId).first<{ status: string | null }>().catch(() => null);
+  if (ownerRow?.status !== 'active') return errorResponse('Cipher not found', 404);
   const attachment = await storage.getAttachmentForUser(attachmentId, claims.userId);
   if (!attachment || attachment.cipherId !== cipherId) {
     return errorResponse('Attachment not found', 404);
@@ -575,6 +578,9 @@ export async function handlePublicDownloadAttachment(
   if (!attachment || attachment.cipherId !== cipherId) {
     return errorResponse('Attachment not found', 404);
   }
+  const cipherRow = await storage.getCipher(cipherId).catch(() => null);
+  const dlOwner = cipherRow ? await env.DB.prepare('SELECT status FROM users WHERE id = ? LIMIT 1').bind(cipherRow.userId).first<{ status: string | null }>().catch(() => null) : null;
+  if (dlOwner?.status !== 'active') return errorResponse('Attachment not found', 404);
 
   const path = getAttachmentObjectKey(cipherId, attachmentId);
   // Fetch the blob before consuming the single-use token: a missing

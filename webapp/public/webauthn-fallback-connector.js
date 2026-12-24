@@ -226,6 +226,11 @@
     }
 
     try {
+      // deep2280: untrusted parents must not trigger a credential prompt.
+      if (!trustedParentOrigin(await allowedParentOrigins())) {
+        showMessage("error", text.unsupported);
+        return;
+      }
       msgEl.className = "msg";
       buttonEl.disabled = true;
       buttonEl.textContent = decodeRepeated(params.get("btnAwaitingInteractionText")) || text.awaiting;

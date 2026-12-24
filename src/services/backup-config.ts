@@ -385,9 +385,9 @@ function normalizeRuntime(value: unknown): BackupRuntimeState {
     // would suppress due backups until that date; clamp to now
     // (small skew tolerated as-is).
     const nowMs = Date.now();
-    return date.getTime() > nowMs + 5 * 60 * 1000
-      ? new Date(nowMs).toISOString()
-      : date.toISOString();
+    // deep2280: clamping a far-future stamp to now re-consumes every
+    // new slot forever; treat it as no record instead.
+    return date.getTime() > nowMs + 5 * 60 * 1000 ? null : date.toISOString();
   };
   const asMaybeNumber = (input: unknown): number | null => {
     if (input === null || input === undefined || input === '') return null;

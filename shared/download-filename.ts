@@ -19,7 +19,7 @@ export function sanitizeDownloadFileName(
   if (WINDOWS_RESERVED.test(value)) value = `_${value}`;
   if (value.length > 255) {
     const extension = value.match(/\.[^.\s]{1,16}$/)?.[0] || '';
-    value = value.slice(0, 255 - extension.length).replace(/[. ]+$/g, '') + extension;
+    value = [...value].slice(0, 255 - extension.length).join('').replace(/[. ]+$/g, '') + extension;
   }
   return value || fallback;
 }

@@ -67,7 +67,9 @@ export async function handleAdminRoute(
   const adminBackupResponse = await handleAdminBackupRoute(request, env, actorUser, path, method);
   if (adminBackupResponse) return adminBackupResponse;
 
-  if (!isInviteEnabled() && (path === '/api/admin/invites' || /^\/api\/admin\/invites\//i.test(path))) {
+  // deep2280: disabling invites stops creation only; existing invites
+  // must stay listable/revocable instead of reviving on re-enable.
+  if (!isInviteEnabled() && method === 'POST' && path === '/api/admin/invites') {
     return errorResponse('Not found', 404);
   }
 

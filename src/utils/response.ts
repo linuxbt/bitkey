@@ -129,7 +129,7 @@ export function applyCors(
     // same-origin and get (self).
     // deep1320: deny the remaining powerful features the vault
     // never uses (camera/publickey carve-outs above unchanged).
-    const deniedFeatures = 'microphone=(), geolocation=(), payment=(), usb=(), serial=(), hid=(), bluetooth=(), midi=(), display-capture=(), autoplay=(), accelerometer=(), gyroscope=(), magnetometer=(), idle-detection=(), screen-wake-lock=(), xr-spatial-tracking=()';
+    const deniedFeatures = 'microphone=(), geolocation=(), payment=(), usb=(), serial=(), hid=(), bluetooth=(), midi=(), display-capture=(), autoplay=(), accelerometer=(), gyroscope=(), magnetometer=(), idle-detection=(), screen-wake-lock=(), xr-spatial-tracking=(), picture-in-picture=(), web-share=()';
     // deep1440: clipboard-read=(self) on the vault itself — the
     // timed clipboard clear must read back before wiping a copied
     // secret; connectors never read the clipboard.

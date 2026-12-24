@@ -720,12 +720,14 @@ export async function handleUpdateProfile(request: Request, env: Env, userId: st
   }
 
   const hintChanged = user.masterPasswordHint !== masterPasswordHint;
+  // deep2280: no-op profile writes must not flood the audit log.
+  if (hintChanged) {
   user.masterPasswordHint = masterPasswordHint;
   user.updatedAt = new Date().toISOString();
   await storage.saveUser(user);
   // deep1080: profile is part of sync; bump revision so the cached
   // sync body cannot keep serving the old hint.
-  if (hintChanged) await storage.updateRevisionDate(userId);
+  await storage.updateRevisionDate(userId);
   await writeAuditEvent(storage, {
     actorUserId: user.id,
     action: 'account.profile.update',
@@ -738,6 +740,7 @@ export async function handleUpdateProfile(request: Request, env: Env, userId: st
       ...auditRequestMetadata(request),
     },
   });
+  }
 
   const hasTwoFactorPasskey = await storage.countAccountPasskeyCredentialsByUserId(userId, 'twoFactor') > 0;
   return jsonResponse(buildProfileResponse(user, hasTwoFactorPasskey));
@@ -1605,6 +1608,13 @@ export async function handlePutTwoFactorYubiKeyConfig(request: Request, env: Env
     return errorResponse('Invalid JSON', 400);
   }
 
+  // deep2280: validate shape before burning a one-time step-up proof;
+  // an over-long secret would seal into an unreadable config row.
+  const clientId = readBodyString(body, ['yubicoClientId', 'YubicoClientId', 'clientId', 'ClientId']).trim();
+  const secretKey = readBodyString(body, ['yubicoSecretKey', 'YubicoSecretKey', 'secretKey', 'SecretKey']).trim();
+  if (!/^\d{1,20}$/.test(clientId) || !/^[A-Za-z0-9+/=]{1,128}$/.test(secretKey)) {
+    return errorResponse('Yubico Client ID and Secret Key are required.', 400);
+  }
   const secret = readBodyString(body, ['masterPasswordHash', 'MasterPasswordHash', 'otp', 'OTP', 'secret', 'Secret']);
   const verified = await verifyUserSecret(auth, user, secret);
   if (!verified) return errorResponse('User verification failed.', 400);
@@ -1612,10 +1622,6 @@ export async function handlePutTwoFactorYubiKeyConfig(request: Request, env: Env
   if (!await verifyExistingTwoFactorStepUp(env, storage, user, body, stepUpResult)) {
     return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
-
-  const clientId = readBodyString(body, ['yubicoClientId', 'YubicoClientId', 'clientId', 'ClientId']).trim();
-  const secretKey = readBodyString(body, ['yubicoSecretKey', 'YubicoSecretKey', 'secretKey', 'SecretKey']).trim();
-  if (!clientId || !secretKey) return attachRotatedIfCurrent(errorResponse('Yubico Client ID and Secret Key are required.', 400), stepUpResult, user);
 
   await replaceYubicoCredentials(env.DB, { clientId, secretKey }, env.ACCOUNT_ENCRYPTION_KEY);
   await writeAuditEvent(storage, {

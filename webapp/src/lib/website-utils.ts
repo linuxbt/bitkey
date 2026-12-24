@@ -3,7 +3,7 @@ import type { Cipher } from './types';
 export function firstCipherUri(cipher: Cipher): string {
   const uris = cipher.login?.uris || [];
   for (const uri of uris) {
-    const raw = uri.decUri || uri.uri || '';
+    const raw = uri.decUri || ''; // deep2280: never use ciphertext as a URI/host
     if (raw.trim()) return raw.trim();
   }
   return '';

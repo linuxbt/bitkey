@@ -323,7 +323,7 @@ You can create the recovery key in either of two ways:
 1. In a private terminal with Node.js matching `engines` in `package.json`, run this from a checkout of this repository. `npm ci` installs the pinned dependencies first; `npx --no-install` then uses that local `tsx` instead of fetching an unpinned copy from the registry:
 
    ```powershell
-   npm ci
+   npm ci --legacy-peer-deps
    npx --no-install tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
    npx --no-install tsx scripts/bitkey-recovery.ts verify --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey
    ```
@@ -351,7 +351,7 @@ A remote backup (WebDAV / S3) is a ML-KEM-1024 encrypted V4 archive. The server 
 3. Run this from the project folder:
 
    ~~~powershell
-   npm ci
+   npm ci --legacy-peer-deps
    npx --no-install tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_xxx.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --signer-key $HOME\BitkeyRecovery\backup-signer-public.json --out-dir .\restored
    ~~~
 

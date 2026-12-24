@@ -329,7 +329,7 @@ preview_urls = false
 1. 在私有终端中，从本仓库检出目录运行（Node.js 版本须符合 `package.json` 的 `engines`）。先 `npm ci` 安装锁定版依赖，再用 `npx --no-install` 使用本地 `tsx`，避免从注册表拉取未锁定版本：
 
    ~~~powershell
-   npm ci
+   npm ci --legacy-peer-deps
    npx --no-install tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
    npx --no-install tsx scripts/bitkey-recovery.ts verify --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey
    ~~~
@@ -357,7 +357,7 @@ preview_urls = false
 3. 在项目文件夹运行：
 
    ~~~powershell
-   npm ci
+   npm ci --legacy-peer-deps
    npx --no-install tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_xxx.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --signer-key $HOME\BitkeyRecovery\backup-signer-public.json --out-dir .\restored
    ~~~
 

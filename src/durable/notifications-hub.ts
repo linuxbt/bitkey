@@ -20,6 +20,11 @@ const SIGNALR_UPDATE_TYPE_SYNC_SEND_DELETE = 14;
 const SIGNALR_UPDATE_TYPE_BACKUP_RESTORE_PROGRESS = 102;
 const WEBSOCKET_CONNECTION_TOKEN_PREFIX = 'ws-token:';
 const WEBSOCKET_CONNECTION_TOKEN_TTL_MS = 60 * 1000;
+// deep2280: storage keys hold only the ticket hash, never the bearer.
+async function wsTokenKey(token: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
+  return WEBSOCKET_CONNECTION_TOKEN_PREFIX + [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
 // A socket is bound to the security stamp (and device session stamp) that
 // authenticated it. Logout notifications close sockets immediately, but a
 // missed notification must not leave a revoked session receiving sync
@@ -242,7 +247,7 @@ export class NotificationsHub extends DurableObject<Env> {
       if (!token || !userId || !securityStampHash || expiresAt <= Date.now() || expiresAt > Date.now() + WEBSOCKET_CONNECTION_TOKEN_TTL_MS) {
         return new Response('Invalid websocket connection token', { status: 400 });
       }
-      await this.ctx.storage.put(`${WEBSOCKET_CONNECTION_TOKEN_PREFIX}${token}`, {
+      await this.ctx.storage.put(await wsTokenKey(token), {
         userId,
         deviceIdentifier: String(body?.deviceIdentifier || '').trim() || null,
         securityStampHash,
@@ -260,7 +265,7 @@ export class NotificationsHub extends DurableObject<Env> {
 
       // Delete inside a transaction so a connection ticket cannot win two concurrent upgrades.
       const connection = await this.ctx.storage.transaction(async (txn) => {
-        const key = `${WEBSOCKET_CONNECTION_TOKEN_PREFIX}${token}`;
+        const key = await wsTokenKey(token);
         const stored = await txn.get<WebSocketConnectionToken>(key);
         if (stored) await txn.delete(key);
         return stored || null;

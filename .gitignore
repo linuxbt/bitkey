@@ -125,6 +125,15 @@ vault-export*.txt
 *_export_*.json
 *_export_*.csv
 *_export_*.zip
+export.csv
+vault*.csv
+passwords*.json
+passwords*.csv
+backup.zip
+bitkey-backup*.json
+vault-backup*.json
+recovery.json
+*.tmp-*
 
 # Plaintext backup-destination credentials / settings dumps (WebDAV/S3
 # passwords re-entered after a restore must never be committed). Scoped to

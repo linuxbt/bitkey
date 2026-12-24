@@ -1,5 +1,6 @@
 {
   "name": "nodewarden",
+  "private": true,
   "version": "2.2.0",
   "description": "Minimal Bitwarden-compatible server running on Cloudflare Workers",
   "author": "shuaiplus",

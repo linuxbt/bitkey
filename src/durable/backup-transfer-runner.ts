@@ -140,7 +140,7 @@ export class BackupTransferRunner {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private heartbeatToken: string | null = null;
   private leaseLostError: Error | null = null;
-  private touchInFlight: Promise<void> | null = null;
+  private touchInFlight: { token: string; promise: Promise<void> } | null = null;
 
   constructor(
     private readonly state: DurableObjectState,
@@ -181,11 +181,15 @@ export class BackupTransferRunner {
   // the row before release could put it back after the delete,
   // resurrecting a lease that blocks the next run until expiry.
   private touchJob(token: string, force = false): Promise<void> {
-    if (this.touchInFlight) return this.touchInFlight;
+    // deep2280: never let a stale holder borrow another run's renewal.
+    if (this.touchInFlight) {
+      if (this.touchInFlight.token === token) return this.touchInFlight.promise;
+      return this.touchInFlight.promise.catch(() => undefined).then(() => this.touchJob(token, force));
+    }
     const pending = this.touchJobInner(token, force);
-    this.touchInFlight = pending;
+    this.touchInFlight = { token, promise: pending };
     void pending.catch(() => undefined).finally(() => {
-      if (this.touchInFlight === pending) this.touchInFlight = null;
+      if (this.touchInFlight?.promise === pending) this.touchInFlight = null;
     });
     return pending;
   }
@@ -195,7 +199,7 @@ export class BackupTransferRunner {
       throw this.leaseLostError;
     }
     const nowMs = Date.now();
-    if (!force && nowMs - this.lastHeartbeatAt < BACKUP_JOB_HEARTBEAT_MS) return;
+    if (!force && this.heartbeatToken === token && nowMs - this.lastHeartbeatAt < BACKUP_JOB_HEARTBEAT_MS) return;
     this.lastHeartbeatAt = nowMs;
 
     const current = await this.state.storage.get<BackupJobState>(BACKUP_JOB_STATE_KEY);
@@ -255,7 +259,7 @@ export class BackupTransferRunner {
   private async releaseJob(token: string): Promise<void> {
     if (this.heartbeatToken === token) this.stopJobHeartbeat();
     // Let an in-flight renewal settle before deleting (see touchJob).
-    if (this.touchInFlight) await this.touchInFlight.catch(() => undefined);
+    if (this.touchInFlight) await this.touchInFlight.promise.catch(() => undefined);
     const current = await this.state.storage.get<BackupJobState>(BACKUP_JOB_STATE_KEY);
     if (current?.token === token) {
       await this.state.storage.delete(BACKUP_JOB_STATE_KEY);

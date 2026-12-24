@@ -433,7 +433,7 @@ export default function VaultEditor(props: VaultEditorProps) {
             </label>
             <label className="field">
               <span>{t('txt_password')}</span>
-              <SecretInput autoComplete="new-password" value={props.draft.loginPassword} onInput={(e) => {
+              <SecretInput autoComplete="off" value={props.draft.loginPassword} onInput={(e) => {
                 const { value: loginPassword } = e.currentTarget;
                 props.onUpdateDraft({ loginPassword });
               }} />
