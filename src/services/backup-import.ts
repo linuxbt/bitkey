@@ -201,6 +201,8 @@ export interface RestoreQuiesce {
   token: string;
   stagingPrefix: string;
   lastRenewedAt: number;
+  /** deep4560: lease acquisition time, for the false-cache window. */
+  acquiredAt: number;
   /** Set by the heartbeat when renewal fails; checkpoints rethrow it. */
   heartbeatError?: Error | null;
 }
@@ -416,7 +418,7 @@ async function acquireRestoreQuiesce(db: D1Database): Promise<RestoreQuiesce> {
   if (!row || !String(row.value).startsWith(`${token}:`)) {
     throw new Error('Another instance restore is already in progress');
   }
-  return { token, stagingPrefix: `restore-staging/${token}/`, lastRenewedAt: now };
+  return { token, stagingPrefix: `restore-staging/${token}/`, lastRenewedAt: now, acquiredAt: now };
 }
 
 export async function renewRestoreQuiesce(db: D1Database, quiesce: RestoreQuiesce, force = false): Promise<void> {
@@ -505,6 +507,14 @@ async function releaseRestoreQuiesce(db: D1Database, quiesce: RestoreQuiesce): P
  * concurrent writes can land on the restored instance mid-promotion.
  */
 async function refreshRestoreQuiesceForSwap(db: D1Database, quiesce: RestoreQuiesce): Promise<void> {
+  // deep4560: a write admitted on a cached "not quiesced" answer
+  // (1s TTL) just before acquisition must land before the swap, not
+  // be silently overwritten by it. Staging normally far exceeds 1s;
+  // only a tiny archive can reach here inside the window.
+  const falseCacheRemainingMs = quiesce.acquiredAt + QUIESCE_CACHE_TTL_MS - Date.now();
+  if (falseCacheRemainingMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, falseCacheRemainingMs));
+  }
   await renewRestoreQuiesce(db, quiesce, true);
   const value = restoreQuiesceValue(quiesce.token, Date.now() + RESTORE_QUIESCE_LEASE_MS);
   const updated = await db
@@ -1804,11 +1814,22 @@ export async function importBackupArchiveBytes(
     // promotion so the gate cannot lapse mid-promotion.
     await renewRestoreQuiesce(env.DB, quiesce, true);
     await promoteStagedBlobs(env, stagedBlobs, quiesce);
+    // deep4560: promotion is done — from here a failure must never be
+    // reported as "re-run the restore", because anchor clearing
+    // tombstones the signer first and a re-run could no longer verify.
+    promoted = true;
     // Trust anchors are cleared only now that promotion succeeded; had
     // promotion failed, the signer/pins would still be present so the
     // restore could be re-run to completion.
-    await clearBackupTrustAnchorsVerified(env);
-    promoted = true;
+    try {
+      await clearBackupTrustAnchorsVerified(env);
+    } catch (error) {
+      throw new Error(
+        'Restore completed, but clearing the old backup trust anchors did not finish; ' +
+        'do not re-run the restore — reset the backup signer and re-register the recovery key instead: ' +
+        (error instanceof Error ? error.message : String(error))
+      );
+    }
     await env.DB.prepare('DELETE FROM config WHERE key = ?')
       .bind(RESTORE_SWAP_MARKER_CONFIG_KEY).run().catch(() => undefined);
     await deleteStagedBlobs(env, stagedBlobs);
@@ -2025,11 +2046,22 @@ export async function importRemoteBackupArchiveBytes(
     }
     await renewRestoreQuiesce(env.DB, quiesce, true);
     await promoteStagedBlobs(env, stagedBlobs, quiesce);
+    // deep4560: promotion is done — from here a failure must never be
+    // reported as "re-run the restore", because anchor clearing
+    // tombstones the signer first and a re-run could no longer verify.
+    promoted = true;
     // Trust anchors are cleared only now that promotion succeeded; had
     // promotion failed, the signer/pins would still be present so the
     // restore could be re-run to completion.
-    await clearBackupTrustAnchorsVerified(env);
-    promoted = true;
+    try {
+      await clearBackupTrustAnchorsVerified(env);
+    } catch (error) {
+      throw new Error(
+        'Restore completed, but clearing the old backup trust anchors did not finish; ' +
+        'do not re-run the restore — reset the backup signer and re-register the recovery key instead: ' +
+        (error instanceof Error ? error.message : String(error))
+      );
+    }
     await env.DB.prepare('DELETE FROM config WHERE key = ?')
       .bind(RESTORE_SWAP_MARKER_CONFIG_KEY).run().catch(() => undefined);
     await deleteStagedBlobs(env, stagedBlobs);

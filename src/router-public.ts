@@ -515,6 +515,11 @@ export async function handlePublicRoute(
   }
 
   if (path === '/identity/connect/token' && method === 'POST') {
+    // deep4560: cross-site simple requests must not burn the owner's
+    // IP/account login budgets (same Origin-if-present guard as Send
+    // access; native clients send no Origin and pass).
+    const originBlocked = sendAccessOriginBlock(request, env);
+    if (originBlocked) return originBlocked;
     const gated = await gatePublicBody('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
     if (gated instanceof Response) return gated;
     return handleToken(gated, env);
@@ -527,12 +532,16 @@ export async function handlePublicRoute(
   // gate (and silently never clear anything).
 
   if ((path === '/identity/connect/revocation' || path === '/identity/connect/revoke') && method === 'POST') {
+    const originBlocked = sendAccessOriginBlock(request, env);
+    if (originBlocked) return originBlocked;
     const gated = await gatePublicBody('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
     if (gated instanceof Response) return gated;
     return handleRevocation(gated, env);
   }
 
   if ((path === '/identity/accounts/prelogin' || path === '/identity/accounts/prelogin/password') && method === 'POST') {
+    const originBlocked = sendAccessOriginBlock(request, env);
+    if (originBlocked) return originBlocked;
     const gated = await gatePublicBody('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
     if (gated instanceof Response) return gated;
     return handlePrelogin(gated);
@@ -547,6 +556,8 @@ export async function handlePublicRoute(
   }
 
   if ((path === '/identity/accounts/recover-2fa' || path === '/api/accounts/recover-2fa') && method === 'POST') {
+    const originBlocked = sendAccessOriginBlock(request, env);
+    if (originBlocked) return originBlocked;
     const gated = await gatePublicBody('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
     if (gated instanceof Response) return gated;
     return handleRecoverTwoFactor(gated, env);

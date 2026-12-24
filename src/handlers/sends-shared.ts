@@ -347,7 +347,7 @@ async function deleteSendFileBlob(env: Env, send: Send): Promise<void> {
 // in the D1 change count.
 async function deleteSendIfStillDue(env: Env, send: Send): Promise<boolean> {
   const row = await env.DB
-    .prepare('DELETE FROM sends WHERE id = ? AND user_id = ? AND deletion_date = ? AND deletion_date <= ? RETURNING id')
+    .prepare('DELETE FROM sends WHERE id = ? AND user_id = ? AND deletion_date = ? AND deletion_date GLOB \'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*\' AND deletion_date <= ? RETURNING id')
     .bind(send.id, send.userId, send.deletionDate, new Date().toISOString())
     .first<{ id: string }>();
   return row?.id === send.id;
@@ -390,7 +390,7 @@ export async function purgeExpiredSendsForUser(
   request?: Request
 ): Promise<number> {
   const rows = await env.DB
-    .prepare('SELECT id FROM sends WHERE user_id = ? AND deletion_date <= ? ORDER BY deletion_date ASC LIMIT ?')
+    .prepare('SELECT id FROM sends WHERE user_id = ? AND deletion_date GLOB \'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*\' AND deletion_date <= ? ORDER BY deletion_date ASC LIMIT ?')
     .bind(userId, new Date().toISOString(), SEND_PURGE_BATCH_LIMIT)
     .all<{ id: string }>();
   const purgedIds: string[] = [];
@@ -509,7 +509,7 @@ export async function purgeAllExpiredSends(env: Env, limit: number = 100): Promi
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const now = new Date().toISOString();
   const rows = await env.DB
-    .prepare('SELECT id FROM sends WHERE deletion_date <= ? ORDER BY deletion_date ASC LIMIT ?')
+    .prepare('SELECT id FROM sends WHERE deletion_date GLOB \'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*\' AND deletion_date <= ? ORDER BY deletion_date ASC LIMIT ?')
     .bind(now, Math.max(1, Math.min(limit, 500)))
     .all<{ id: string }>();
   let purged = 0;

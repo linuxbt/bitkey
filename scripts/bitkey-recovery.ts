@@ -29,7 +29,7 @@
  * (backup-public.json) cannot register and must not be pasted anywhere.
  */
 import { createHash } from 'node:crypto';
-import { chmodSync, closeSync, fsyncSync, constants as fsConstants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, fsyncSync, constants as fsConstants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { unzipSync, zipSync } from 'fflate';
 import {
@@ -289,14 +289,11 @@ const MAX_LOCAL_RECOVERY_FILE_BYTES = 64 * 1024;
 // path-based stat followed by a path-based read is a TOCTOU race where the
 // file can be swapped in between.
 function readBoundedFile(filePath: string, maxBytes: number): Buffer {
-  // deep2760: opening a FIFO blocks until a writer appears, so reject
-  // non-regular files before open (lstat, following a symlink via
-  // stat, which never blocks). O_NONBLOCK where available (absent on
-  // Windows) closes the swap-to-FIFO race between check and open;
-  // it has no effect on regular files.
-  const preStat = lstatSync(filePath);
-  const targetStat = preStat.isSymbolicLink() ? statSync(filePath) : preStat;
-  if (!targetStat.isFile()) throw new Error(`Not a regular file: ${filePath}`);
+  // deep4560 (CodeQL #143): open first, then fstat the descriptor.
+  // O_NONBLOCK where available (absent on Windows) keeps opening a
+  // FIFO from blocking until a writer appears; the fstat below then
+  // rejects non-regular files. No path-based check precedes the open,
+  // so there is no check/use race on the pathname.
   const fd = openSync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
   try {
     const stat = fstatSync(fd);

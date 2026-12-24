@@ -518,7 +518,7 @@ export function createAuthedFetch(
     // deep3240: Bearer only ever goes to our own origin. A
     // cross-origin input (bug or injected URL) is fetched bare,
     // with any caller Authorization stripped.
-    let sameOrigin = true;
+    let sameOrigin: boolean;
     try {
       const base = typeof location !== 'undefined' ? location.href : 'http://localhost/';
       sameOrigin = new URL(input, base).origin === new URL(base).origin;

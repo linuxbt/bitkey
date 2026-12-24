@@ -3257,7 +3257,7 @@ export async function purgeExpiredTrash(env: Env, now: Date = new Date()): Promi
   // deletedAt/deletedDate rows included), nonempty timestamps only.
   // deep2640: NULLIF so an empty-string column falls through to the
   // legacy JSON stamp (parse layer already reads it as trashed).
-  const trashedAt = "COALESCE(NULLIF(deleted_at, ''), CASE WHEN json_valid(data) THEN json_extract(data, '$.deletedAt') END, CASE WHEN json_valid(data) THEN json_extract(data, '$.deletedDate') END)";
+  const trashedAt = "COALESCE(CASE WHEN TRIM(deleted_at, char(9,10,13,32)) <> '' THEN deleted_at END, CASE WHEN json_valid(data) AND typeof(json_extract(data, '$.deletedAt')) = 'text' AND TRIM(json_extract(data, '$.deletedAt'), char(9,10,13,32)) <> '' THEN json_extract(data, '$.deletedAt') END, CASE WHEN json_valid(data) AND typeof(json_extract(data, '$.deletedDate')) = 'text' AND TRIM(json_extract(data, '$.deletedDate'), char(9,10,13,32)) <> '' THEN json_extract(data, '$.deletedDate') END)";
   // deep2160: only a text ISO-prefixed stamp can be purge-due; a
   // numeric/garbage deleted_at sorts before any cutoff string and
   // must never make a live row purge-eligible.

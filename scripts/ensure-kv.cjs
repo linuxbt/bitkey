@@ -270,6 +270,15 @@ function main() {
   }
 
   const id = resolveId(expectedTitle(toml));
+  // deep4560: resolveId can take seconds over the network; if the
+  // config changed meanwhile, pinning into the stale text and
+  // renaming over it would silently roll back the user's edit.
+  if (fs.readFileSync(CONFIG, 'utf8') !== toml) {
+    throw new Error(
+      `[ensure-kv] ${CONFIG_NAME} changed while resolving the namespace id; ` +
+        'refusing to overwrite the newer edit — re-run the deploy.'
+    );
+  }
   const updated = pinId(toml, id);
   if (CONFIG_NAME === 'wrangler.toml' || CONFIG_NAME === 'wrangler.kv.toml') {
     warn(

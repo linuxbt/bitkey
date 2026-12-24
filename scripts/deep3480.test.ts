@@ -26,7 +26,7 @@ test('deep3480: custom=[] is trusted, not resurrected from equivalent', () => {
 test('deep3480: disclosure audit, stamp-bound trust clears, deactivate precheck', () => {
   const accounts = read('src/handlers/accounts.ts');
   for (const action of ['two_factor.authenticator.disclose', 'two_factor.yubikey.disclose', 'two_factor.recovery_code.disclose']) {
-    assert.match(accounts, new RegExp(action.replace(/\./g, '\\.')), action);
+    assert.ok(accounts.includes(action), action);
   }
   const devices = read('src/handlers/devices.ts');
   assert.match(devices, /deleteTrustedTwoFactorTokensByUserId\(userId, verification\)/);

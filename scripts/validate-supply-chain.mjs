@@ -1277,6 +1277,14 @@ const MUST_IGNORE = [
   'kubeconfig.yaml',
   'nested/kubeconfig.yml',
   'prod.kubeconfig',
+  // deep4560: export/backup txt + csv renames.
+  'my-export.csv',
+  'nested/my-export.csv',
+  'backup.txt',
+  'export.txt',
+  'vault-backup.txt',
+  'backup-20261224.txt',
+  'export-20261224.txt',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.

@@ -106,7 +106,7 @@ export async function createAttachmentForUpload(db: D1Database, attachment: Atta
     // deep4320: a legacy empty-string deleted_at is not trash
     // (parseCipherRow reads it as null), so it must not block
     // attachment writes either — same in the guards below.
-    'SELECT ?, c.id, ?, ?, ?, ?, 1, ? FROM ciphers c WHERE c.id = ? AND c.user_id = ? AND (c.deleted_at IS NULL OR c.deleted_at = \'\') ' +
+    'SELECT ?, c.id, ?, ?, ?, ?, 1, ? FROM ciphers c WHERE c.id = ? AND c.user_id = ? AND (TRIM(c.deleted_at, char(9,10,13,32)) IS NULL OR TRIM(c.deleted_at, char(9,10,13,32)) = \'\') ' +
     'AND (SELECT COUNT(*) FROM attachments a WHERE a.cipher_id = c.id) < ? RETURNING id'
   ).bind(attachment.id, attachment.fileName, attachment.size, attachment.sizeName, attachment.key, Date.now(), attachment.cipherId, userId, maxPerCipher).first<{ id: string }>();
   return result?.id === attachment.id;
@@ -121,7 +121,7 @@ export async function claimAttachmentUpload(db: D1Database, attachment: Attachme
   // (completeClaimedAttachmentUpload).
   const result = await db.prepare(
     'UPDATE attachments SET upload_pending = 2, upload_pending_since = ? WHERE id = ? AND cipher_id = ? AND size = ? AND upload_pending = 1 ' +
-    'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ? AND (deleted_at IS NULL OR deleted_at = \'\'))'
+    'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ? AND (TRIM(deleted_at, char(9,10,13,32)) IS NULL OR TRIM(deleted_at, char(9,10,13,32)) = \'\'))'
   ).bind(Date.now(), attachment.id, attachment.cipherId, attachment.size, userId).run();
   return result.meta.changes >= 1;
 }
@@ -132,7 +132,7 @@ export async function retryAttachmentUpload(db: D1Database, attachment: Attachme
   // code path during a rolling deploy.
   await db.prepare(
     'UPDATE attachments SET upload_pending = 1, upload_pending_since = ? WHERE id = ? AND cipher_id = ? AND size = ? AND upload_pending IN (0, 2) ' +
-    'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ? AND (deleted_at IS NULL OR deleted_at = \'\'))'
+    'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ? AND (TRIM(deleted_at, char(9,10,13,32)) IS NULL OR TRIM(deleted_at, char(9,10,13,32)) = \'\'))'
   ).bind(Date.now(), attachment.id, attachment.cipherId, attachment.size, userId).run();
 }
 
@@ -180,7 +180,7 @@ export async function saveAttachment(
       db.prepare(
         'UPDATE attachments SET file_name=?, size_name=?, key=? WHERE id=? AND cipher_id=? ' +
         'AND file_name=? AND size_name=? AND key IS ? ' +
-        'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ? AND (deleted_at IS NULL OR deleted_at = \'\'))'
+        'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ? AND (TRIM(deleted_at, char(9,10,13,32)) IS NULL OR TRIM(deleted_at, char(9,10,13,32)) = \'\'))'
       ),
       attachment.fileName, attachment.sizeName, attachment.key,
       attachment.id, attachment.cipherId,
@@ -196,7 +196,7 @@ export async function saveAttachment(
     'SELECT 1 FROM ciphers current_cipher INNER JOIN ciphers next_cipher ON next_cipher.id = excluded.cipher_id ' +
     'WHERE current_cipher.id = attachments.cipher_id AND current_cipher.user_id = next_cipher.user_id ' +
     // deep1680: never (re)attach onto a trashed cipher.
-    'AND (current_cipher.deleted_at IS NULL OR current_cipher.deleted_at = \'\') AND (next_cipher.deleted_at IS NULL OR next_cipher.deleted_at = \'\')' +
+    'AND (TRIM(current_cipher.deleted_at, char(9,10,13,32)) IS NULL OR TRIM(current_cipher.deleted_at, char(9,10,13,32)) = \'\') AND (TRIM(next_cipher.deleted_at, char(9,10,13,32)) IS NULL OR TRIM(next_cipher.deleted_at, char(9,10,13,32)) = \'\')' +
     ')'
   );
   const result = await safeBind(stmt, attachment.id, attachment.cipherId, attachment.fileName, attachment.size, attachment.sizeName, attachment.key).run();

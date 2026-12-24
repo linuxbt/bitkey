@@ -182,6 +182,16 @@ export async function saveCipher(
 // roll back a just-rotated password or resurrect a soft-deleted
 // cipher. Exact-match CAS makes any intervening write (or permanent
 // delete) fail instead.
+// deep4560: effective folder reference (column, else legacy JSON
+// spellings), shared by the CAS guard and bulk move. Comparing only
+// the column locked JSON-only dangling-folder items out of every
+// single-item CAS operation (trash/restore/archive/favorite).
+function effectiveFolderExpression(): string {
+  return `NULLIF(TRIM(CAST(COALESCE(NULLIF(TRIM(folder_id), ''), ` +
+    `${cipherJsonExtract('$.folderId')}, ${cipherJsonExtract('$.folder_id')}, ` +
+    `${cipherJsonExtract('$.FolderId')}) AS TEXT)), '')`;
+}
+
 export function cipherCasSaveStatement(
   db: D1Database,
   safeBind: SafeBind,
@@ -196,7 +206,7 @@ export function cipherCasSaveStatement(
       'UPDATE ciphers SET type=?, folder_id=?, name=?, notes=?, favorite=?, data=?, reprompt=?, key=?, updated_at=?, archived_at=?, deleted_at=? ' +
       // deep1440: folder must still exist (owned) at write time, not
       // only at the handler's earlier ownership check.
-      'WHERE id=? AND user_id=? AND updated_at=? AND (? IS NULL OR folder_id IS ? OR EXISTS (SELECT 1 FROM folders WHERE id = ? AND user_id = ?))'
+      `WHERE id=? AND user_id=? AND updated_at=? AND (? IS NULL OR ${effectiveFolderExpression()} IS ? OR EXISTS (SELECT 1 FROM folders WHERE id = ? AND user_id = ?))`
     ),
     Number(cipher.type) || 1, folderId, cipher.name, cipher.notes, cipher.favorite ? 1 : 0,
     data, cipher.reprompt ?? 0, cipher.key, cipher.updatedAt,
@@ -335,7 +345,7 @@ export async function updateCipherIfUnchanged(
   const result = await safeBind(
     db.prepare(
       'UPDATE ciphers SET type=?, folder_id=?, name=?, notes=?, favorite=?, data=?, reprompt=?, key=?, updated_at=?, archived_at=?, deleted_at=? ' +
-      'WHERE id=? AND user_id=? AND updated_at=? AND (? IS NULL OR folder_id IS ? OR EXISTS (SELECT 1 FROM folders WHERE id = ? AND user_id = ?))'
+      `WHERE id=? AND user_id=? AND updated_at=? AND (? IS NULL OR ${effectiveFolderExpression()} IS ? OR EXISTS (SELECT 1 FROM folders WHERE id = ? AND user_id = ?))`
     ),
     Number(cipher.type) || 1, folderId, cipher.name, cipher.notes, cipher.favorite ? 1 : 0,
     buildCipherData(cipher, folderId), cipher.reprompt ?? 0, cipher.key, cipher.updatedAt,
@@ -367,26 +377,31 @@ function cipherJsonRemove(paths: string): string {
 // as true in SQLite and made a live cipher look trashed to every
 // bulk predicate.
 function jsonTextStamp(path: string): string {
+  // deep4560: whitespace-only stamps read as null in parseCipherRow;
+  // SQL must agree or bulk predicates fake-succeed / hide the row.
   return `(CASE WHEN typeof(${cipherJsonExtract(path)}) = 'text' ` +
-    `AND ${cipherJsonExtract(path)} <> '' THEN ${cipherJsonExtract(path)} END)`;
+    `AND TRIM(${cipherJsonExtract(path)}, char(9,10,13,32)) <> '' THEN ${cipherJsonExtract(path)} END)`;
+}
+function columnStamp(column: string): string {
+  return `(CASE WHEN TRIM(${column}, char(9,10,13,32)) <> '' THEN ${column} END)`;
 }
 const TRASHED_CIPHER_PREDICATE =
-  `((deleted_at IS NOT NULL AND deleted_at <> '') ` +
+  `(${columnStamp('deleted_at')} IS NOT NULL ` +
   `OR ${jsonTextStamp('$.deletedAt')} IS NOT NULL ` +
   `OR ${jsonTextStamp('$.deletedDate')} IS NOT NULL)`;
 const TRASHED_AT_EXPRESSION =
-  `COALESCE(NULLIF(deleted_at, ''), ${jsonTextStamp('$.deletedAt')}, ${jsonTextStamp('$.deletedDate')})`;
+  `COALESCE(${columnStamp('deleted_at')}, ${jsonTextStamp('$.deletedAt')}, ${jsonTextStamp('$.deletedDate')})`;
 // deep2160: empty-string stamps count as null in every predicate.
 const ARCHIVED_CIPHER_PREDICATE =
-  `((archived_at IS NOT NULL AND archived_at <> '') ` +
+  `(${columnStamp('archived_at')} IS NOT NULL ` +
   `OR ${jsonTextStamp('$.archivedAt')} IS NOT NULL ` +
   `OR ${jsonTextStamp('$.archivedDate')} IS NOT NULL)`;
 const NOT_TRASHED_CIPHER_PREDICATE =
-  `((deleted_at IS NULL OR deleted_at = '') ` +
+  `(${columnStamp('deleted_at')} IS NULL ` +
   `AND ${jsonTextStamp('$.deletedAt')} IS NULL ` +
   `AND ${jsonTextStamp('$.deletedDate')} IS NULL)`;
 const NOT_ARCHIVED_CIPHER_PREDICATE =
-  `((archived_at IS NULL OR archived_at = '') ` +
+  `(${columnStamp('archived_at')} IS NULL ` +
   `AND ${jsonTextStamp('$.archivedAt')} IS NULL ` +
   `AND ${jsonTextStamp('$.archivedDate')} IS NULL)`;
 
@@ -760,10 +775,7 @@ export async function bulkMoveCiphers(
   // only the column made moving a legacy-JSON-filed item to null a
   // silent no-op: column already NULL, JSON reference kept, item
   // stayed filed. The UPDATE strips every JSON spelling.
-  const effectiveFolder =
-    `NULLIF(TRIM(CAST(COALESCE(NULLIF(folder_id, ''), ` +
-    `${cipherJsonExtract('$.folderId')}, ${cipherJsonExtract('$.folder_id')}, ` +
-    `${cipherJsonExtract('$.FolderId')}) AS TEXT)), '')`;
+  const effectiveFolder = effectiveFolderExpression();
   let changed = 0;
   for (let i = 0; i < uniqueIds.length; i += chunkSize) {
     const chunk = uniqueIds.slice(i, i + chunkSize);

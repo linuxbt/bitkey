@@ -486,7 +486,9 @@ async function main() {
   // cannot leave a truncated rules/meta pair behind.
   const writeAtomic = async (file, content) => {
     const tmp = `${file}.tmp-${process.pid}`;
-    await writeFile(tmp, content, 'utf8');
+    // deep4560: 'wx' so a pre-planted symlink at the predictable tmp
+    // path cannot redirect the write (same guard as ensure-kv).
+    await writeFile(tmp, content, { encoding: 'utf8', flag: 'wx' });
     await rename(tmp, file);
   };
   // codeql[js/http-to-file-access]

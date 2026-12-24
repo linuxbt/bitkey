@@ -367,3 +367,11 @@ export-*.zip
 *credential*.csv
 *.orig
 *.rej
+
+# deep4560: export/backup txt + csv renames (data shapes only)
+*-export.csv
+backup.txt
+export.txt
+vault-backup.txt
+backup-*.txt
+export-*.txt
