@@ -230,7 +230,7 @@ async function networkFirstNavigation(request) {
           status: 503,
           // deep2880: synthetic offline responses carry the same
           // framing denial as server responses.
-          headers: { 'Content-Type': 'text/plain; charset=UTF-8', 'X-Frame-Options': 'DENY' },
+          headers: { 'Content-Type': 'text/plain; charset=UTF-8', 'X-Frame-Options': 'DENY', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store' },
         }),
         warming: Promise.resolve(),
       };
@@ -305,7 +305,7 @@ async function cachedAppShell(request, withOfflineFallback = true) {
   if (!withOfflineFallback) return null;
   return new Response(OFFLINE_FALLBACK_HTML, {
     status: 200,
-    headers: { 'Content-Type': 'text/html; charset=UTF-8', 'X-Frame-Options': 'DENY' },
+    headers: { 'Content-Type': 'text/html; charset=UTF-8', 'X-Frame-Options': 'DENY', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store' },
   });
 }
 
@@ -330,7 +330,7 @@ async function connectorNavigation(request) {
     }
     return new Response('WebAuthn connector is unavailable while offline.', {
       status: 503,
-      headers: { 'Content-Type': 'text/plain; charset=UTF-8', 'X-Frame-Options': 'DENY' },
+      headers: { 'Content-Type': 'text/plain; charset=UTF-8', 'X-Frame-Options': 'DENY', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store' },
     });
   }
 }
@@ -605,6 +605,11 @@ export default defineConfig(({ mode }) => {
           '**/wrangler.my.toml',
           '**/*credential*.json',
           '**/backup-private*',
+          '**/secrets.json',
+          '**/*.sqlite3',
+          '**/wrangler*.toml.bak',
+          '**/vault-export.json',
+          '**/db.json',
         ],
       },
       proxy: {

@@ -313,6 +313,16 @@ async function verifyExistingTwoFactorStepUpInner(
       await storage.saveUser(user);
     } catch {
       user.totpRecoveryCode = previousCode;
+      // The proof was correct; only rotation persistence failed.
+      // Refund this attempt's reservation (best-effort) so a correct
+      // proof is not counted against the failure budget.
+      if (reserved) {
+        try {
+          await rateLimit.refundAccountLoginAttempt(budgetKey, { authenticated: true, windowAnchor: reservedWindowAnchor });
+        } catch {
+          // Limiter unavailable: the refusal below still stands.
+        }
+      }
       return false;
     }
     result.newRecoveryCode = nextCode;

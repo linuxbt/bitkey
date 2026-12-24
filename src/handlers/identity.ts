@@ -206,10 +206,14 @@ function parseCookieValue(request: Request, name: string): string | null {
 
 function readBodyValue(body: Record<string, string>, names: string[]): string | undefined {
   for (const name of names) {
-    const value = body[name];
+    const value: unknown = body[name];
     // JSON bodies can carry non-strings despite the Record type;
-    // downstream .trim()/comparisons must never see them.
-    if (typeof value === 'string') return value;
+    // downstream .trim()/comparisons must never see them. An empty
+    // or blank alias must not shadow a later valid field, and a
+    // numeric provider/token (e.g. twoFactorProvider: 0) is read
+    // as its decimal string instead of being dropped.
+    if (typeof value === 'string' && value.trim()) return value;
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
   }
   return undefined;
 }
@@ -878,24 +882,24 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       user, predictedDeviceSession, resolveRefreshClientType(request, body)
     );
     finalStatements.push(preparedRefresh.statement);
-    const [finalResults] = await Promise.all([
-      storage.batchStatements(finalStatements),
-      safeWriteAuditEvent(env, {
-        actorUserId: user.id,
-        action: 'auth.login.success',
-        category: 'auth',
-        level: 'info',
-        targetType: 'user',
-        targetId: user.id,
-        metadata: {
-          grantType,
-          webSession: shouldUseWebSession(request),
-          deviceIdentifier: deviceInfo.deviceIdentifier,
-          deviceType: deviceInfo.deviceType,
-          ...auditRequestMetadata(request),
-        },
-      }),
-    ]);
+    // Audit only after the final batch commits: a batch failure
+    // must not leave a login-success audit row behind.
+    const finalResults = await storage.batchStatements(finalStatements);
+    await safeWriteAuditEvent(env, {
+      actorUserId: user.id,
+      action: 'auth.login.success',
+      category: 'auth',
+      level: 'info',
+      targetType: 'user',
+      targetId: user.id,
+      metadata: {
+        grantType,
+        webSession: shouldUseWebSession(request),
+        deviceIdentifier: deviceInfo.deviceIdentifier,
+        deviceType: deviceInfo.deviceType,
+        ...auditRequestMetadata(request),
+      },
+    });
     let deviceSession: { identifier: string; sessionStamp: string } | null = null;
     if (deviceInfo.deviceIdentifier) {
       const upsertChanges = Number(finalResults[0]?.meta?.changes ?? 0);
@@ -998,7 +1002,10 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       }
     }
     if (deviceSession) {
-      await persistIdentityDevicePushToken(env, storage, user.id, deviceSession, deviceInfo.deviceType, body);
+      // Best-effort: login already committed; a push-token write
+      // failure must not turn it into a 500.
+      await persistIdentityDevicePushToken(env, storage, user.id, deviceSession, deviceInfo.deviceType, body)
+        .catch(() => undefined);
     }
     const accessToken = await auth.generateAccessToken(user, deviceSession);
     const refreshToken = preparedRefresh.token;
@@ -1033,7 +1040,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     if (!webSession) return baseResponse;
     const webResponse = withWebRefreshCookie(request, baseResponse, refreshToken);
     if (!passedByRememberToken && (trustCookie || trustedTwoFactorTokenToReturn)) {
-      if (trustCookie) await storage.revokeWebDeviceTrust(trustCookie);
+      if (trustCookie) await storage.revokeWebDeviceTrust(trustCookie).catch(() => undefined);
       setWebTrustCookie(webResponse, trustedTwoFactorTokenToReturn ?? null);
     }
     return webResponse;
@@ -1113,7 +1120,10 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
     }
     if (deviceSession) {
-      await persistIdentityDevicePushToken(env, storage, user.id, deviceSession, deviceInfo.deviceType, body);
+      // Best-effort: login already committed; a push-token write
+      // failure must not turn it into a 500.
+      await persistIdentityDevicePushToken(env, storage, user.id, deviceSession, deviceInfo.deviceType, body)
+        .catch(() => undefined);
     }
 
     await rateLimit.clearLoginAttempts(loginIdentifier, loginCheck.reservationKey);
@@ -1284,7 +1294,10 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
     }
     if (deviceSession) {
-      await persistIdentityDevicePushToken(env, storage, user.id, deviceSession, deviceInfo.deviceType, body);
+      // Best-effort: login already committed; a push-token write
+      // failure must not turn it into a 500.
+      await persistIdentityDevicePushToken(env, storage, user.id, deviceSession, deviceInfo.deviceType, body)
+        .catch(() => undefined);
     }
 
     // Successful login - clear failed attempts and refund this
@@ -1611,7 +1624,9 @@ export async function handleRevocation(request: Request, env: Env): Promise<Resp
     // deep840 A2: revoking a refresh token also rotates the device
     // session stamp (access tokens die immediately) and pushes logout.
     const record = await storage.getRefreshTokenRecord(token).catch(() => null);
-    await storage.deleteRefreshToken(token);
+    // Best-effort: RFC 7009 revocation still clears cookies and
+    // returns 200 even if the delete itself fails.
+    await storage.deleteRefreshToken(token).catch(() => undefined);
     if (record?.userId) {
       if (record.deviceIdentifier) {
         await storage.rotateDeviceSessionStamp(record.userId, record.deviceIdentifier, generateUUID())
@@ -1627,7 +1642,8 @@ export async function handleRevocation(request: Request, env: Env): Promise<Resp
   });
   if (!shouldUseWebSession(request)) return baseResponse;
   const trustCookie = parseCookieValue(request, WEB_TRUST_COOKIE);
-  if (trustCookie) await storage.revokeWebDeviceTrust(trustCookie);
+  // Best-effort per item: still clear cookies and return 200 below.
+  if (trustCookie) await storage.revokeWebDeviceTrust(trustCookie).catch(() => undefined);
   const webResponse = withWebRefreshCookie(request, baseResponse, null);
   setWebTrustCookie(webResponse, null);
   return webResponse;

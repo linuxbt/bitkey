@@ -1072,6 +1072,7 @@ const es: Record<string, string> = {
   "txt_title": "Título",
   "txt_totp": "TOTP",
   "txt_totp_code": "Código TOTP",
+  "txt_totp_code_optional": "Código TOTP (opcional, si está activado)",
   "txt_totp_disabled": "TOTP desactivado",
   "txt_totp_enabled": "TOTP activado",
   "txt_totp_is_enabled_for_this_account": "TOTP está activado para esta cuenta.",

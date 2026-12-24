@@ -440,6 +440,15 @@ function extractXmlBlocks(xml: string, tagName: string): string[] {
     blocks.push(xml.slice(tagEnd + 1, close.index));
     searchFrom = close.index + close[0].length;
   }
+  if (blocks.length >= XML_MAX_BLOCKS) {
+    // Fail closed instead of silently truncating: a partial listing
+    // presented as complete would drive retention/orphan pruning on
+    // false data (the S3 path already throws past its item cap).
+    openPattern.lastIndex = searchFrom;
+    if (openPattern.exec(xml)) {
+      throw new Error('Remote listing item limit exceeded');
+    }
+  }
   return blocks;
 }
 
@@ -877,6 +886,34 @@ async function putToS3(
 
   if (!response.ok) {
     throw new Error(`S3 upload failed: ${response.status}`);
+  }
+  // Some S3-compatible stores answer a failed PUT with 200 and an XML
+  // <Error> body. Trusting the status alone recorded the attachment
+  // index generation for a write that never landed. A successful PUT
+  // body is empty or a small XML receipt, so scan a bounded prefix.
+  if (response.body) {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (total < 64 * 1024) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    } finally {
+      await reader.cancel().catch(() => undefined);
+      reader.releaseLock();
+    }
+    const prefixBytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { prefixBytes.set(chunk, offset); offset += chunk.byteLength; }
+    const prefix = new TextDecoder().decode(prefixBytes);
+    if (/<(?:[^:>\s]+:)?Error[\s>]/.test(prefix)) {
+      const code = prefix.match(/<(?:[^:>\s]+:)?Code[^>]*>([^<]{1,128})</)?.[1]?.trim();
+      throw new Error(`S3 upload failed: 200 response carried an XML error${code ? ` (${code})` : ''}`);
+    }
   }
 }
 

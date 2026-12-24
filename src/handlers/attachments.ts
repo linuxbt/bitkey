@@ -1069,11 +1069,16 @@ export async function sweepOrphanedAttachmentBlobs(
     // recovery source for a failed promotion and are never swept.
     // A record row that exists but cannot be parsed protects every
     // staging key (fail closed); no row means no promotion pending.
+    // A failed read is not "no record": treating it as absent would
+    // sweep the staged recovery blobs a pending promotion still needs.
+    let recordReadFailed = false;
     const record = await env.DB
       .prepare("SELECT value FROM config WHERE key = 'restore.pending-promotion.v1'")
       .first<{ value: string }>()
-      .catch(() => null);
-    if (record?.value) {
+      .catch(() => { recordReadFailed = true; return null; });
+    if (recordReadFailed) {
+      for (const { key } of stagingCandidates) livePairs.add(key);
+    } else if (record?.value) {
       const pending = await readPendingPromotion(env.DB).catch(() => null);
       if (pending) {
         for (const staged of pending.stagedBlobs) livePairs.add(staged.stagedKey);

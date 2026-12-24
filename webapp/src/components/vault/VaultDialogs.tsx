@@ -338,7 +338,7 @@ export default function VaultDialogs(props: VaultDialogsProps) {
       >
         <label className="field">
           <span>{t('txt_master_password')}</span>
-          <input autoComplete="current-password" className="input" type="password" value={props.repromptPassword} onInput={(e) => props.onRepromptPasswordChange((e.currentTarget as HTMLInputElement).value)} />
+          <input autoComplete="off" className="input" type="password" value={props.repromptPassword} onInput={(e) => props.onRepromptPasswordChange((e.currentTarget as HTMLInputElement).value)} />
         </label>
       </ConfirmDialog>
 

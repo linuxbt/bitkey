@@ -774,7 +774,10 @@ const BACKUP_SETTINGS_LOCK_WAIT_MS = 10_000;
  * to each other. The lease only matters if a holder dies mid-operation;
  * normal holders finish in well under a second.
  */
-export async function withBackupSettingsLock<T>(env: Env, fn: () => Promise<T>): Promise<T> {
+export async function withBackupSettingsLock<T>(
+  env: Env,
+  fn: (assertLockHeld: () => Promise<void>) => Promise<T>
+): Promise<T> {
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL)').run();
   const token = crypto.randomUUID();
   const deadline = Date.now() + BACKUP_SETTINGS_LOCK_WAIT_MS;
@@ -800,8 +803,24 @@ export async function withBackupSettingsLock<T>(env: Env, fn: () => Promise<T>):
     }
     await new Promise((resolve) => setTimeout(resolve, 25 + Math.floor(Math.random() * 50)));
   }
+  // The lease has no heartbeat: a holder running past it can be
+  // stolen from, and the settings-row CAS alone does not close every
+  // race (retirement that disables nothing leaves the envelope
+  // unchanged). Callers re-check ownership right before saving.
+  const assertLockHeld = async (): Promise<void> => {
+    const row = await env.DB.prepare('SELECT value FROM config WHERE key = ?')
+      .bind(BACKUP_SETTINGS_LOCK_KEY).first<{ value: string }>();
+    let held = false;
+    try {
+      const parsed = row ? JSON.parse(row.value) : null;
+      held = parsed?.token === token && Number(parsed?.expiresAt) > Date.now();
+    } catch { held = false; }
+    if (!held) {
+      throw new BackupSettingsConflictError('Backup settings lock was lost during the update, retry');
+    }
+  };
   try {
-    return await fn();
+    return await fn(assertLockHeld);
   } finally {
     // Release only our own lease; if it expired and was stolen, the row now
     // carries another token and this delete matches nothing.

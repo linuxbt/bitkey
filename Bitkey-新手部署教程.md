@@ -442,7 +442,7 @@ https://vault.example.com
 
 可在支持的浏览器中按“安装应用/添加到主屏幕”将网页作为应用使用。持久化离线解锁为手动开启（opt-in）：离线副本虽经加密，仍可被离线猜测主密码，只应在可信设备上启用。网站配置更新后，如果安装的旧应用仍显示旧界面，先确认部署版本，再尝试关闭后重新打开。
 
-网站图标查询默认关闭（无需设置变量）；只有显式设为 `DISABLE_ICON_DOWNLOAD=0` 才会把保险库网站域名发给第三方图标服务。另一个选项 `HIDE_WEB_VAULT=1` 隐藏服务器前端页面/静态资源、保留客户端 API；已安装的 PWA service worker 会被自毁 worker 退役，清缓存并把客户端刷新到 404。
+网站图标查询默认关闭（无需设置变量）；只有显式设为 `DISABLE_ICON_DOWNLOAD=0` 才会把保险库网站域名发给第三方图标服务。另一个选项 `HIDE_WEB_VAULT=1`（设为 Secret，不要用文本变量）隐藏服务器前端页面/静态资源、保留客户端 API；已安装的 PWA service worker 会被自毁 worker 退役，清缓存并把客户端刷新到 404。
 
 ### 6.2 方式二：Bitwarden 客户端连接自建服务
 
@@ -728,7 +728,7 @@ id = "替换为你现有KV命名空间的真实ID"
 - 修改主密码或两步验证后，按提示重新登录各客户端。若启用了个人 API key，轮换密钥会撤销会话。
 - 不要向陌生人提供主密码、JWT_SECRET、Cloudflare API Token 或浏览器完整登录令牌。
 - 使用公共仓库时，发布教程和配置示例即可，真实敏感值只放运行时 Secret 或自己的安全记录中。
-- 移动推送默认关闭：服务器不再自动向 Bitwarden 注册 installation，也不再中继同步通知；登录、同步、自动填充不受影响，手机打开 App 时拉取。需要推送时加文本变量 `ENABLE_PUSH_RELAY=1`（且已设 `ACCOUNT_ENCRYPTION_KEY` Secret）后重新部署；已有 installation 凭据会自动加密迁移。
+- 移动推送默认关闭：服务器不再自动向 Bitwarden 注册 installation，也不再中继同步通知；登录、同步、自动填充不受影响，手机打开 App 时拉取。需要推送时加 Secret（不要用文本变量）`ENABLE_PUSH_RELAY=1`（且已设 `ACCOUNT_ENCRYPTION_KEY` Secret）后重新部署；已有 installation 凭据会自动加密迁移。
 - 恢复备份必须确认归档导出时间（exportedAt），超过 7 天的旧档有回滚警告。注册备份恢复公钥必须用恢复私钥应答挑战（面板里重输恢复口令）。轮换 `ACCOUNT_ENCRYPTION_KEY`/`JWT_SECRET` 后备份 signer 解不开时，用 step-up 保护的 signer reset 端点恢复。pin 的 signer keyId 必须等于公钥 SHA-256 指纹。
 - 恢复码用于 step-up 后立即轮换，务必保存新码；停用全部二步验证后旧码作废；无因子时不能预生成恢复码；启用首个因子时发放新码。
 - 明文导入现在真正导入密码历史（每条最多 100 条）；源附件无法携带时弹窗警告计数，需手动迁移。明文导出遇任一字段解密失败整单中止，不再混入密文；损坏条目改用账号加密导出。导入失败直接重试安全、不翻倍；官方客户端重复导入同一文件为 no-op。
@@ -785,6 +785,8 @@ id = "替换为你现有KV命名空间的真实ID"
 
 - Deep2040（行为变化）：邀请链接改用 hash 形式（`/#/register?invite=…`），邀请码不再出现在发往服务器的请求行里——旧的 query 形式链接仍可用，打开时会被清理。路径形式的 Send 链接（`/send/<id>/<key>`）打开时自动改写为 hash 形式。签发新的 2FA remember token 会退役同一设备的旧 token（永久信任的到期时间会继承）。ZIP/JSON 导出遇到附件文件缺失（404）时跳过并提示数量，不再整单中止。等价域名更新若 domains 字段不是数组，会在消耗一步验证代码之前以 `400` 拒绝。应用外壳与 service worker 每次加载都会重新验证，长时间打开的标签页每小时检查新的 service worker。
 - Deep3240（行为变化）：原样重交 YubiKey/TOTP 设置不再回显 Yubico secret 且计入 step-up 预算；有 TOTP/YubiKey 时可删唯一 WebAuthn 二步凭证；登录 Passkey 注册期间因子状态变化须重走。导入保留源 creationDate（钳制），type/reprompt 非整数或 favorite 非布尔的条目跳过并报告。Send 密码上限对齐公开访问的 1024 字符，文件 Send 更新改名生效或明确报错，Send 列表不再显示已到删除日期的行。CSV 导出在秘密单元格可能被当作表格公式时警告（永不转义原值）。轮换恢复码提示不再自动消失，打印 Web Vault 不输出内容，恢复 CLI 私钥文件最后写。`npm ci` 前先跑 `node scripts/validate-supply-chain.mjs --lockfile`（上方命令片段已包含）。
+- Deep3360（行为变化）：无目标的设备信任撤销、管理员同状态封禁/解封不再消耗一次性 step-up 码；域名规则保存超存储配额在验码前以 413 拒绝，多个备份操作目标无效时同样先拒。条目创建/更新要求 reprompt 为整数 0/1、autofillOnPageLoad 为布尔（官方客户端本就如此发送）。WebDAV 备份目录超过 10000 项时 listing 直接报错，不再静默截断。所有 Cloudflare 变量（含功能开关）都应设为 Secret（不要用明文 Text）。Web Vault 的 reprompt 输入框不再接受浏览器自动填充。
+
 
 ## 13. 官方参考资料
 

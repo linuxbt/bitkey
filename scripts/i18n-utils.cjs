@@ -37,7 +37,7 @@ function readLocale(fileName, variableName) {
   code += `\nresult = ${variableName};`;
   const sandbox = { result: null };
   vm.createContext(sandbox);
-  vm.runInContext(code, sandbox, { filename: fileName });
+  vm.runInContext(code, sandbox, { filename: fileName, timeout: 5000 });
   return sandbox.result;
 }
 

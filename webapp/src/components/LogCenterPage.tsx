@@ -389,6 +389,7 @@ export default function LogCenterPage(props: LogCenterPageProps) {
             <div className="input-action-wrap">
               <Search size={15} className="input-leading-icon" />
               <input
+                autoComplete="off" spellcheck={false} autoCapitalize="none" autoCorrect="off"
                 className="input log-search-input"
                 value={search}
                 placeholder={t('txt_log_search_placeholder')}

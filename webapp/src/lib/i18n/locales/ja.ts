@@ -1125,6 +1125,7 @@ const ja: Record<string, string> = {
   "txt_title": "敬称",
   "txt_totp": "TOTP",
   "txt_totp_code": "TOTP コード",
+  "txt_totp_code_optional": "TOTP コード（任意、有効な場合）",
   "txt_totp_disabled": "TOTP を無効化しました",
   "txt_totp_enabled": "TOTP を有効化しました",
   "txt_totp_is_enabled_for_this_account": "このアカウントでは TOTP が有効です。",

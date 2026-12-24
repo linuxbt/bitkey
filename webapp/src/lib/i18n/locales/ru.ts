@@ -1072,6 +1072,7 @@ const ru: Record<string, string> = {
   "txt_title": "Название",
   "txt_totp": "ТОТП",
   "txt_totp_code": "TOTP-код",
+  "txt_totp_code_optional": "TOTP-код (необязательно, если включен)",
   "txt_totp_disabled": "TOTP отключен",
   "txt_totp_enabled": "TOTP включен",
   "txt_totp_is_enabled_for_this_account": "TOTP включен для этой учетной записи.",

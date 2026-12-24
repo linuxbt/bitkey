@@ -221,7 +221,7 @@ export async function bulkDeleteFolders(
         .bind(now, userId, idsJson),
       db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.FolderId') END) IN (SELECT value FROM json_each(?))`)
         .bind(now, userId, idsJson),
-      db.prepare('DELETE FROM folders WHERE user_id = ? AND id IN (SELECT value FROM json_each(?))')
+      db.prepare('DELETE FROM folders WHERE user_id = ? AND id IN (SELECT value FROM json_each(?)) RETURNING id')
         .bind(userId, idsJson)
     );
   }
@@ -229,12 +229,17 @@ export async function bulkDeleteFolders(
   const results = await db.batch(statements);
   // deep2160: actual deleted count (the DELETE is every 5th
   // statement) decides bump/audit — folders removed concurrently
-  // after the handler's read must not be counted again. Trigger
-  // writes can inflate meta.changes, so cap at the chunk size.
+  // after the handler's read must not be counted again. Count the
+  // RETURNING rows: meta.changes also counts quota-trigger writes,
+  // so deleting one folder in a large chunk reported several.
   let deletedCount = 0;
   chunks.forEach((chunk, index) => {
-    const changes = Number(results[index * 5 + 4]?.meta?.changes ?? 0);
-    deletedCount += Math.min(Math.max(changes, 0), chunk.length);
+    const result = results[index * 5 + 4];
+    deletedCount += Array.isArray(result?.results)
+      ? result.results.length
+      // A driver that drops RETURNING rows from batch results:
+      // fall back to the capped change count.
+      : Math.min(Math.max(Number(result?.meta?.changes ?? 0), 0), chunk.length);
   });
   // deep2520: cleared cipher references bump even when every folder
   // row was already gone (concurrent delete), as in the single path.

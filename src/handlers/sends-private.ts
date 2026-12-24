@@ -1094,8 +1094,14 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
       ]);
       if (fileEncError) return fileEncError;
       if (nextFileName !== storedFileData.fileName) {
+        // A rename must not bypass the data cap (a huge new fileName,
+        // or preserved legacy fields already over it). Echoing the
+        // stored name verbatim stays exempt above.
+        const nextFileData = { ...storedFileData, fileName: nextFileName };
+        const fileDataLengthError = validateSendFieldLengths({ data: nextFileData });
+        if (fileDataLengthError) return fileDataLengthError;
         textOverwritten = true;
-        send.data = JSON.stringify({ ...storedFileData, fileName: nextFileName });
+        send.data = JSON.stringify(nextFileData);
       }
     }
   }

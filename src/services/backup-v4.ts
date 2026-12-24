@@ -1075,31 +1075,44 @@ export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> 
     private_key: sealed, created_at: createdAt, epoch,
   });
   if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup signer key');
-  const update = await env.DB.prepare(
-    `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET key_id = ?, alg = ?, public_key = ?, private_key = ?, created_at = ?, mac = ?, epoch = ? WHERE singleton = 1 AND key_id = ''`
-  ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, createdAt, mac, epoch).run();
-  if (Number(update.meta?.changes ?? 0) === 0) {
-    // A concurrent request initialized the key first; use the winner
-    // (authenticated the same way as any stored row). The winner
-    // records the anti-rollback state right after claiming the row,
-    // so retry briefly instead of failing on that window.
-    let lastError: unknown = null;
-    for (let attempt = 0; attempt < 10; attempt += 1) {
-      const winner = await env.DB.prepare(
-        `SELECT key_id, alg, public_key, private_key, created_at, mac, epoch FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
-      ).first<BackupSignerRow>();
-      if (!winner?.key_id) throw new Error('Backup signer key initialization did not converge');
+  // State first, like every other trust anchor: claiming the row
+  // before recording the state left a crash window where the row
+  // existed but no state matched it, bricking the signer for every
+  // later load. State-first is recoverable — a crash before the row
+  // claim just makes the next ensure recompute a higher epoch. The
+  // state CAS also elects the winner: concurrent first backups
+  // compute the same epoch, only one state write lands.
+  let stateError: unknown = null;
+  try {
+    await writeTrustAnchorState(env, TRUST_ANCHOR_STATE_SIGNER, epoch, signer.keyId);
+  } catch (error) {
+    stateError = error;
+  }
+  if (!stateError) {
+    const update = await env.DB.prepare(
+      `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET key_id = ?, alg = ?, public_key = ?, private_key = ?, created_at = ?, mac = ?, epoch = ? WHERE singleton = 1 AND key_id = ''`
+    ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, createdAt, mac, epoch).run();
+    if (Number(update.meta?.changes ?? 0) !== 0) return signer;
+  }
+  // A concurrent request won the state (or claimed the row); use the
+  // winner, authenticated the same way as any stored row. The winner
+  // may not have claimed the row yet, so wait for it to appear
+  // instead of failing on that window.
+  let lastError: unknown = stateError;
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const winner = await env.DB.prepare(
+      `SELECT key_id, alg, public_key, private_key, created_at, mac, epoch FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
+    ).first<BackupSignerRow>();
+    if (winner?.key_id) {
       try {
         return await loadAuthenticatedSigner(env, winner);
       } catch (error) {
         lastError = error;
-        await new Promise((resolve) => setTimeout(resolve, 25));
       }
     }
-    throw lastError instanceof Error ? lastError : new Error('Backup signer key initialization did not converge');
+    if (attempt < 39) await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  await writeTrustAnchorState(env, TRUST_ANCHOR_STATE_SIGNER, epoch, signer.keyId);
-  return signer;
+  throw lastError instanceof Error ? lastError : new Error('Backup signer key initialization did not converge');
 }
 
 /**
@@ -1358,11 +1371,15 @@ export async function listTrustedBackupSignerKeys(
   return authenticated;
 }
 
-export async function addTrustedBackupSignerKey(
-  env: Env,
+/**
+ * Pure pin-payload validation (no DB): the handler runs this before
+ * consuming the single-use step-up proof, addTrustedBackupSignerKey
+ * re-runs it before writing.
+ */
+export async function validateTrustedBackupSignerPin(
   keyId: string,
   publicKey: string
-): Promise<void> {
+): Promise<{ fingerprint: string; normalizedPublicKey: string }> {
   const normalizedKeyId = String(keyId || '').trim();
   const normalizedPublicKey = String(publicKey || '').trim();
   if (!normalizedKeyId || !normalizedPublicKey) {
@@ -1390,6 +1407,16 @@ export async function addTrustedBackupSignerKey(
   if (fingerprint !== normalizedKeyId.toLowerCase()) {
     throw new Error('Signer key id does not match the SHA-256 fingerprint of the public key');
   }
+  return { fingerprint, normalizedPublicKey };
+}
+
+export async function addTrustedBackupSignerKey(
+  env: Env,
+  keyId: string,
+  publicKey: string
+): Promise<void> {
+  const { fingerprint, normalizedPublicKey } =
+    await validateTrustedBackupSignerPin(keyId, publicKey);
   await ensureTrustedSignerKeysTable(env);
   const existingPin = await env.DB.prepare(
     `SELECT epoch FROM ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE} WHERE key_id = ?`

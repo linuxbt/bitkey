@@ -118,8 +118,9 @@ All notable changes to Bitkey are recorded here. Version history before
 - CI packages the Worker itself with a credential-free
   `wrangler deploy --dry-run` for both shipped configs, including the
   `ENABLE_*` build-define injection. CI still never deploys and holds no
-  Cloudflare credentials; deployment remains a manual step after green
-  CI.
+  Cloudflare credentials; deployment happens through Workers Builds
+  (build `npm run build:ci`, deploy `npm run deploy`) or a manual
+  `npm run deploy` / `deploy:local`.
 - Dependabot version updates for GitHub Actions are re-enabled
   (`open-pull-requests-limit` restored above 0, grouped).
 - Supply-chain validation (`scripts/validate-supply-chain.mjs`) runs in
@@ -135,10 +136,11 @@ All notable changes to Bitkey are recorded here. Version history before
   `wrangler.my.toml` (`npm run deploy:local` / `dev:local`), not forced
   into the tracked Wrangler templates. A `.dev.vars.example` template
   documents local development secrets.
-- Every deploy (`deploy`/`deploy:kv`/`deploy:local`) and the Workers
-  Builds build command (`npm run build:ci`, replacing `npm run build`)
-  run `npm ci`, supply-chain validation, both TypeScript checks and the
-  full test suite as gates; any failure aborts before deploying.
+- Deploy and build commands (`deploy`/`deploy:kv`/`deploy:local`,
+  `npm run build:ci`) run only the local lockfile/domain supply-chain
+  checks before building/deploying; `npm ci`, both TypeScript checks,
+  registry validation and the full test suite run in GitHub Actions CI,
+  not on every deployment.
 - The global-domain sync uploads its generated files as an artifact
   before the gate checks run, and meta `resolvedSha` is mandatory and
   pins the exact upstream commit.

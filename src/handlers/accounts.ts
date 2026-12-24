@@ -4,6 +4,7 @@ import { AuthService } from '../services/auth';
 import { RateLimitService, enforceInstanceDailyLimit, refundInstanceDailyLimit, getClientIdentifier } from '../services/ratelimit';
 import {
   attachRotatedRecoveryCode,
+  recordMintedRecoveryCode,
   reserveStepUpProofBudget,
   verifyExistingTwoFactorStepUp,
   type TwoFactorStepUpResult,
@@ -261,7 +262,10 @@ async function verifyUserSecret(
 function readBodyString(body: Record<string, unknown>, names: string[]): string {
   for (const name of names) {
     const value = body[name];
-    if (typeof value === 'string') return value;
+    // An empty or blank alias must not shadow a later valid field;
+    // a numeric token is read as its decimal string, not dropped.
+    if (typeof value === 'string' && value.trim()) return value;
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
   }
   return '';
 }
@@ -1160,8 +1164,17 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
     nextKey = legacyKey;
   }
 
-  const nextPrivateKey = body.newEncryptedPrivateKey || body.encryptedPrivateKey;
-  const nextPublicKey = body.newPublicKey || body.publicKey;
+  const rawNextPrivateKey: unknown = body.newEncryptedPrivateKey || body.encryptedPrivateKey;
+  const rawNextPublicKey: unknown = body.newPublicKey || body.publicKey;
+  // A numeric key would coerce through the base64 regex below while
+  // its undefined length slips past the length bounds; only strings
+  // may rotate the pair.
+  if ((rawNextPrivateKey && typeof rawNextPrivateKey !== 'string')
+    || (rawNextPublicKey && typeof rawNextPublicKey !== 'string')) {
+    return attachRotatedIfCurrent(errorResponse('encryptedPrivateKey and publicKey must be strings', 400), stepUpResult, user);
+  }
+  const nextPrivateKey = typeof rawNextPrivateKey === 'string' ? rawNextPrivateKey : undefined;
+  const nextPublicKey = typeof rawNextPublicKey === 'string' ? rawNextPublicKey : undefined;
   // Same rule as POST /api/accounts/keys: a signed account may rotate
   // its pair only together with fresh signatures over the new pair;
   // swapping the pair (or re-wrapping under a new user key) while
@@ -1546,6 +1559,9 @@ export async function handlePutTwoFactorAuthenticator(request: Request, env: Env
   const mintedRecoveryCode = mintRecoveryCodeForEnable(user, hadFactorBefore);
   user.updatedAt = new Date().toISOString();
   await storage.saveUser(user);
+  // Record the minted code once persisted (like account-passkeys):
+  // a later delete/audit failure must not lose it to a generic 500.
+  if (mintedRecoveryCode && user.totpRecoveryCode) recordMintedRecoveryCode(user.totpRecoveryCode);
   await storage.deleteRefreshTokensByUserId(user.id);
   await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
   notifyUserLogout(env, user.id);
@@ -1683,6 +1699,9 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
   const mintedRecoveryCode = mintRecoveryCodeForEnable(user, hadFactorBefore);
   user.updatedAt = new Date().toISOString();
   await storage.saveUser(user);
+  // Record the minted code once persisted (like account-passkeys):
+  // a later delete/audit failure must not lose it to a generic 500.
+  if (mintedRecoveryCode && user.totpRecoveryCode) recordMintedRecoveryCode(user.totpRecoveryCode);
   await storage.deleteRefreshTokensByUserId(user.id);
   await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
   notifyUserLogout(env, user.id);
@@ -2021,6 +2040,7 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
     const mintedRecoveryCode = mintRecoveryCodeForEnable(user, hadFactorBefore);
     user.updatedAt = new Date().toISOString();
     await storage.saveUser(user);
+    if (mintedRecoveryCode && user.totpRecoveryCode) recordMintedRecoveryCode(user.totpRecoveryCode);
     await storage.deleteRefreshTokensByUserId(user.id);
     await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
     notifyUserLogout(env, user.id);

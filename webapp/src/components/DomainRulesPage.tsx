@@ -342,6 +342,7 @@ export default function DomainRulesPage(props: DomainRulesPageProps) {
         {domains.map((domain, index) => (
           <div key={index} className="domain-rule-input-piece">
             <input
+              autoComplete="off" spellcheck={false} autoCapitalize="none" autoCorrect="off"
               className={`input domain-rule-inline-input${invalidIndexes.has(index) ? ' domain-rule-input-invalid' : ''}`}
               value={domain}
               placeholder="example.com"
@@ -542,6 +543,7 @@ export default function DomainRulesPage(props: DomainRulesPageProps) {
             <h3>{t('txt_global_equivalent_domains')}</h3>
             <div className="domain-rules-heading-actions">
               <input
+                autoComplete="off" spellcheck={false} autoCapitalize="none" autoCorrect="off"
                 className="input domain-rules-filter"
                 value={filter}
                 placeholder={t('txt_search_domains')}

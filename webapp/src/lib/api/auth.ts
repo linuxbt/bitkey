@@ -102,6 +102,14 @@ export function loadSession(): SessionState | null {
     // Discard the previous JS-readable token even when there is no saved session.
     localStorage.removeItem(LEGACY_TOTP_REMEMBER_TOKEN_KEY);
     localStorage.removeItem(LEGACY_PROFILE_SNAPSHOT_KEY);
+    // Old builds parked plaintext TOTP setup secrets in localStorage;
+    // sweep them on every load, not only when Settings is opened.
+    const legacyTotpSecretKeys: string[] = [];
+    for (let index = 0; index < localStorage.length; index += 1) {
+      const key = localStorage.key(index);
+      if (key?.startsWith('nodewarden.totp.secret.')) legacyTotpSecretKeys.push(key);
+    }
+    for (const key of legacyTotpSecretKeys) localStorage.removeItem(key);
     const raw = localStorage.getItem(SESSION_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<SessionState> & Partial<PersistedSessionState>;

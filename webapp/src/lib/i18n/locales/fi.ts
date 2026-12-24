@@ -1072,6 +1072,7 @@ const fi: Record<string, string> = {
   "txt_title": "Otsikko",
   "txt_totp": "TOTP",
   "txt_totp_code": "TOTP-koodi",
+  "txt_totp_code_optional": "TOTP-koodi (valinnainen, jos käytössä)",
   "txt_totp_disabled": "TOTP poistettu käytöstä",
   "txt_totp_enabled": "TOTP otettu käyttöön",
   "txt_totp_is_enabled_for_this_account": "TOTP on käytössä tällä tilillä.",

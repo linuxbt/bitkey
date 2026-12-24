@@ -30,6 +30,7 @@ import {
 import { clearAuditLogs, getAuditLogSettings, listAdminInvites, listAdminUsers, listAuditLogs, saveAuditLogSettings, type AuditLogFilters } from '@/lib/api/admin';
 import { getDomainRules, saveDomainRules } from '@/lib/api/domains';
 import { getSendById, getSends } from '@/lib/api/send';
+import { clearRotatedRecoveryCode } from '@/lib/api/shared';
 import { getCipherById, getFolderById, repairCipherKeyMismatches, repairCipherUriChecksums } from '@/lib/api/vault';
 import { getCachedVaultCoreSnapshot, invalidateVaultCoreSyncSnapshot, loadVaultCoreSyncSnapshot, saveIncrementalVaultCoreSnapshot } from '@/lib/api/vault-sync';
 import { isOwnNotificationContext } from '@/lib/notification-context';
@@ -1171,6 +1172,7 @@ export default function App() {
     setLockedSessionRefreshError('');
     clearAuthFormState();
     clearToasts(); // deep1080: no vault-content toast survives lock
+    clearRotatedRecoveryCode();
     setPhase('locked');
     navigate('/lock');
   }
@@ -1189,6 +1191,7 @@ export default function App() {
     if (options.broadcast !== false && !IS_DEMO_MODE) broadcastLockSync('logout');
     setConfirm(null);
     clearToasts(); // deep2640: same as lock — no vault toast on login page
+    clearRotatedRecoveryCode();
     setDisableTotpOpen(false);
     setDisableTotpPassword('');
     setDisableTotpStepUpCode('');

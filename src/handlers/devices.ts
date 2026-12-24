@@ -29,6 +29,40 @@ function actingDeviceIdentifier(request: Request): string {
   return normalizeIdentifier(request.headers.get(ACTING_DEVICE_HEADER));
 }
 
+// Step-up pre-checks (same pattern as permanent/delete/clear-token):
+// a revoke/untrust/lost-trust request with nothing to act on is a
+// no-op and must answer before a one-time step-up code is burned.
+// A full summary page cannot prove absence, so it proceeds to proof.
+async function hasTrustedTokenTargets(
+  storage: StorageService,
+  userId: string,
+  deviceIdentifiers?: string[]
+): Promise<boolean> {
+  if (deviceIdentifiers && !deviceIdentifiers.length) return false;
+  const summaries = await storage.getTrustedDeviceTokenSummariesByUserId(
+    userId, LIMITS.pagination.maxPageSize
+  );
+  if (!deviceIdentifiers) return summaries.length > 0;
+  if (summaries.some((row) => deviceIdentifiers.includes(row.deviceIdentifier))) return true;
+  return summaries.length >= LIMITS.pagination.maxPageSize;
+}
+
+async function hasTrustMaterialTargets(
+  storage: StorageService,
+  userId: string,
+  deviceIdentifiers: string[]
+): Promise<boolean> {
+  if (!deviceIdentifiers.length) return false;
+  const devices = await Promise.all(
+    deviceIdentifiers.map((identifier) => storage.getDevice(userId, identifier))
+  );
+  if (devices.some((device) => device
+    && (device.encryptedUserKey || device.encryptedPublicKey || device.encryptedPrivateKey))) {
+    return true;
+  }
+  return hasTrustedTokenTargets(storage, userId, deviceIdentifiers);
+}
+
 async function verifyDeviceSecurityChange(
   request: Request,
   env: Env,
@@ -417,6 +451,12 @@ export async function handleReportLostTrust(request: Request, env: Env, userId: 
   // every other device security change.
   const stepUpResult: TwoFactorStepUpResult = {};
   if (actingDeviceIdentifier(request) !== deviceInfo.deviceIdentifier) {
+    // No trust material or remember token to clear: already the
+    // reported state, answer 200 before step-up burns a code.
+    const precheckStorage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+    if (!await hasTrustMaterialTargets(precheckStorage, userId, [deviceInfo.deviceIdentifier])) {
+      return new Response(null, { status: 200 });
+    }
     const verified = await verifyDeviceSecurityChangeBody(body, env, userId, true, stepUpResult);
     if (verified instanceof Response) return attachRotatedRecoveryCode(verified, stepUpResult);
   }
@@ -573,6 +613,11 @@ export async function handleGetAuthorizedDevices(request: Request, env: Env, use
 // strip every device's 2FA remember token (lockout / forced re-2FA DoS),
 // so it takes fresh master-password proof plus existing-factor step-up.
 export async function handleRevokeAllTrustedDevices(request: Request, env: Env, userId: string): Promise<Response> {
+  // No remember tokens at all: no-op, answer before step-up.
+  const precheckStorage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  if (!await hasTrustedTokenTargets(precheckStorage, userId)) {
+    return jsonResponse({ success: true, removed: 0 });
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
   const verification = await verifyDeviceSecurityChange(request, env, userId, true, stepUpResult);
   if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
@@ -600,6 +645,11 @@ export async function handleRevokeTrustedDevice(
 ): Promise<Response> {
   const normalized = String(deviceIdentifier || '').trim();
   if (!normalized) return errorResponse('Invalid device identifier', 400);
+  // No remember token for this device: no-op, answer before step-up.
+  const precheckStorage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  if (!await hasTrustedTokenTargets(precheckStorage, userId, [normalized])) {
+    return jsonResponse({ success: true, removed: 0 });
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
   const verification = await verifyDeviceSecurityChange(request, env, userId, true, stepUpResult);
   if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
@@ -993,6 +1043,12 @@ export async function handleUntrustDevices(
   if (!devices || devices.length > LIMITS.device.maxDevicesPerUser
     || devices.some((id) => !isValidDeviceIdentifier(id))) {
     return errorResponse('Invalid devices', 400);
+  }
+  // Nothing to clear on any listed device: no-op, answer before
+  // step-up burns a one-time code.
+  const precheckStorage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  if (!await hasTrustMaterialTargets(precheckStorage, userId, devices)) {
+    return jsonResponse({ success: true, removed: 0 });
   }
   const stepUpResult: TwoFactorStepUpResult = {};
   const verification = await verifyDeviceSecurityChangeBody(body, env, userId, true, stepUpResult);

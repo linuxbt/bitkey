@@ -85,6 +85,14 @@ jobs:
         with:
           node-version-file: ".node-version"
 
+      # deep3360: gate the lockfile shape before auditing it, so a
+      # forged/off-registry entry fails here instead of being audited
+      # as if it were the reviewed dependency graph. Dependency-free
+      # (plain Node), so it runs before any install.
+      - name: Validate lockfile supply chain
+        shell: bash
+        run: node scripts/validate-supply-chain.mjs --lockfile
+
       - name: Run npm audit
         shell: bash
         run: npm audit --audit-level=high --registry=https://registry.npmjs.org/
@@ -325,7 +333,7 @@ jobs:
       - name: Run actionlint
         shell: bash
         run: |
-          docker run --rm \
+          docker run --rm --network=none \
             -v "${PWD}:/repo:ro" \
             -w /repo \
             rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667

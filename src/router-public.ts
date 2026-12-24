@@ -160,9 +160,11 @@ type IconSource = {
   headers?: HeadersInit;
 };
 
-async function fetchIconSource(source: { url: string; headers?: HeadersInit }): Promise<Response> {
+async function fetchIconSource(source: { url: string; headers?: HeadersInit }, deadline: number): Promise<Response> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), ICON_UPSTREAM_TIMEOUT_MS);
+  // One deadline per source covers headers and body together, so a
+  // slow-drip upstream cannot stack two full timeouts per source.
+  const timeout = setTimeout(() => controller.abort(), Math.max(0, deadline - Date.now()));
   try {
     return await fetch(source.url, {
       headers: source.headers,
@@ -190,7 +192,7 @@ function getPositiveContentLength(headers: Headers): number | null {
   return Number.isFinite(value) && value > 0 ? value : null;
 }
 
-async function readIconBytes(response: Response, maxBytes: number): Promise<ArrayBuffer | null> {
+async function readIconBytes(response: Response, maxBytes: number, deadline: number): Promise<ArrayBuffer | null> {
   if (!response.body) return null;
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -199,7 +201,7 @@ async function readIconBytes(response: Response, maxBytes: number): Promise<Arra
   const timeout = setTimeout(() => {
     timedOut = true;
     void reader.cancel().catch(() => undefined);
-  }, ICON_UPSTREAM_TIMEOUT_MS);
+  }, Math.max(0, deadline - Date.now()));
 
   try {
     while (true) {
@@ -275,7 +277,8 @@ async function handleWebsiteIcon(env: Env, host: string, fallbackMode: 'default'
 
   for (const source of upstreamSources) {
     try {
-      const resp = await fetchIconSource(source);
+      const deadline = Date.now() + ICON_UPSTREAM_TIMEOUT_MS;
+      const resp = await fetchIconSource(source, deadline);
 
       // deep3120: cancel skipped bodies — an unread upstream body
       // keeps downloading against the subrequest budget.
@@ -295,7 +298,7 @@ async function handleWebsiteIcon(env: Env, host: string, fallbackMode: 'default'
         continue;
       }
 
-      const bytes = await readIconBytes(resp, ICON_MAX_BUFFER_BYTES);
+      const bytes = await readIconBytes(resp, ICON_MAX_BUFFER_BYTES, deadline);
       if (!bytes) continue;
       if (
         source.rejectImage &&

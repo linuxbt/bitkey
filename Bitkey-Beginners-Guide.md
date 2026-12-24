@@ -116,7 +116,7 @@ If the page says the project is disconnected from your Git account, use its **Ma
 
 ### 4.4 Optional build features
 
-This applies to both deployment methods. Leave both variables unset to keep personal API keys and Send disabled. Ordinary sign-in, vault sync and attachments still work.
+This applies to both deployment methods. Leave all three variables unset to keep personal API keys, Send and invite registration disabled. Ordinary sign-in, vault sync and attachments still work.
 
 | Build variable | Value | Enables |
 |---|---|---|
@@ -430,7 +430,7 @@ https://vault.example.com
 
 Supported browsers can install the site as a PWA or add it to the home screen. Persistent offline unlock is opt-in. An encrypted offline copy can still be subjected to offline password guessing, so enable it only on a device you trust.
 
-Website icon lookups are off by default (no variable needed); only an explicit `DISABLE_ICON_DOWNLOAD=0` sends vault website domains to third-party icon services. The separate option `HIDE_WEB_VAULT=1` hides server-hosted frontend pages/assets while preserving client APIs; an already-installed PWA service worker is retired by a self-destroying worker that clears its caches and reloads clients onto the 404.
+Website icon lookups are off by default (no variable needed); only an explicit `DISABLE_ICON_DOWNLOAD=0` sends vault website domains to third-party icon services. The separate option `HIDE_WEB_VAULT=1` (set as a Secret, not plain Text) hides server-hosted frontend pages/assets while preserving client APIs; an already-installed PWA service worker is retired by a self-destroying worker that clears its caches and reloads clients onto the 404.
 
 ### 6.2 Connect an official Bitwarden client
 
@@ -683,7 +683,7 @@ Do not keep using the old account “because the password was changed” — tha
 - After master-password or 2FA changes, sign in again on affected clients. If personal API keys are enabled, rotating a key revokes sessions. Cross-device login approval (auth requests) has been deleted (the stub endpoints return 403/empty lists); sign in on each device with the master password or an account passkey.
 - Use encrypted JSON rather than CSV for sensitive exports when appropriate. CSV formula neutralization never touches the password/TOTP columns (kept byte-for-byte), so those values may still execute as formulas in spreadsheet software; use the password-manager import flow instead and never open the export as a spreadsheet.
 - Do not share master passwords, server secrets, Cloudflare API tokens or full browser access tokens. Monitor quotas and keep deployed clients compatible with the server.
-- Mobile push is off by default: the server no longer auto-registers an installation with Bitwarden or relays sync notifications. Sign-in, sync and autofill are unaffected; phones pull on open. To enable push, set the text variable `ENABLE_PUSH_RELAY=1` (with `ACCOUNT_ENCRYPTION_KEY` set as a Secret) and redeploy; existing installation credentials are encrypted in place automatically.
+- Mobile push is off by default: the server no longer auto-registers an installation with Bitwarden or relays sync notifications. Sign-in, sync and autofill are unaffected; phones pull on open. To enable push, set `ENABLE_PUSH_RELAY=1` as a Secret (not plain Text; with `ACCOUNT_ENCRYPTION_KEY` also set as a Secret) and redeploy; existing installation credentials are encrypted in place automatically.
 - Restoring a backup requires confirming the archive's export time (`exportedAt`); archives older than 7 days warn about rollback. Registering a backup recovery public key requires answering a challenge with the recovery private key (re-enter the recovery passphrase in the panel). If you rotate `ACCOUNT_ENCRYPTION_KEY`/`JWT_SECRET` and the backup signer can no longer be unsealed, use the step-up-protected signer reset endpoint. A pinned signer `keyId` must equal the public key's SHA-256 fingerprint.
 - Recovery codes are one-time for step-up: after use a new code is issued — save it. Disabling all 2FA voids the old code; a recovery code cannot be pre-generated before any factor exists; enabling the first factor issues a fresh code.
 - Plaintext import now imports password history (max 100 per item) and warns with a count when source attachments cannot be carried over (migrate those manually). Plaintext export aborts entirely if any field fails to decrypt instead of mixing ciphertext into the file; use the account-encrypted export for damaged items. Retrying a failed import is safe (no duplicates); re-importing the same file from an official client is a no-op.
@@ -740,6 +740,8 @@ Do not keep using the old account “because the password was changed” — tha
 
 - Deep2040 (behavior changes): invite links now use the hash form (`/#/register?invite=…`) so the code never reaches the server in a request line — old query-form links still work and are scrubbed on open. Path-form Send links (`/send/<id>/<key>`) are rewritten to the hash form on open. Issuing a new 2FA remember token retires older tokens for the same device (permanent-trust expiry carries over). ZIP/JSON export skips attachments whose file is missing (404) and warns with the count instead of aborting. Equivalent-domain updates with a non-array domains field are refused with `400` before any step-up code is consumed. The app shell and service worker revalidate on every load, and long-lived tabs check for a new service worker hourly.
 - Deep3240 (behavior changes): re-submitting identical YubiKey/TOTP settings no longer re-discloses the Yubico secret and draws on the step-up budget; deleting the sole WebAuthn 2FA credential is allowed when TOTP/YubiKey remains, and a login-passkey registration whose factor state changed mid-ceremony must restart. Imports keep the source creation date (clamped) and skip non-integer type/reprompt or non-boolean favorite. Send passwords are capped at 1024 characters (the public-access limit), file-Send renames via update apply or fail loudly, and the Send list hides deletion-due rows. CSV export warns when a secret cell could run as a spreadsheet formula (values are never escaped). The rotated recovery-code notice stays until dismissed, printing the Web Vault prints nothing, and the recovery CLI writes the private file last. Before `npm ci`, run `node scripts/validate-supply-chain.mjs --lockfile` (the snippets above now include it).
+- Deep3360 (behavior changes): no-op device-trust revocations and same-state admin ban/unban no longer consume a one-time step-up code; domain-rule saves that would exceed storage quotas are refused with 413 before the code is checked, as are several backup actions with invalid targets. Cipher create/update now require reprompt to be the integer 0/1 and autofillOnPageLoad to be a boolean (official clients already send these types). WebDAV backup directories with more than 10000 entries now fail the listing instead of silently truncating. All Cloudflare variables, including the feature switches, should be set as Secrets (not plain Text). The Web Vault reprompt box no longer accepts browser autofill.
+
 
 ## 13. Official references
 

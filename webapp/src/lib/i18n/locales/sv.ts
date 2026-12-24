@@ -1072,6 +1072,7 @@ const sv: Record<string, string> = {
   "txt_title": "Titel",
   "txt_totp": "TOTP",
   "txt_totp_code": "TOTP-kod",
+  "txt_totp_code_optional": "TOTP-kod (valfritt, om aktiverat)",
   "txt_totp_disabled": "TOTP inaktiverat",
   "txt_totp_enabled": "TOTP aktiverat",
   "txt_totp_is_enabled_for_this_account": "TOTP är aktiverat för detta konto.",

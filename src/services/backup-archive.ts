@@ -1210,6 +1210,15 @@ export async function buildBackupArchive(
     );
   }
   const sizeWarnings: string[] = [];
+  if (includeAttachments && skippedPendingAttachments > 0) {
+    // Surface in the manifest/run result, not only console: a backup
+    // that skipped pending attachments is incomplete and must not
+    // report as a clean success.
+    sizeWarnings.push(
+      `${skippedPendingAttachments} pending attachment(s) had no uploaded blob and were skipped; ` +
+      'this backup does not contain them'
+    );
+  }
   if (externalAttachments) {
     sizeWarnings.push(
       `Attachments total ${Math.ceil(declaredAttachmentBytes / (1024 * 1024))} MiB, beyond the ` +

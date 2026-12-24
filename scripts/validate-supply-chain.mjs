@@ -1282,6 +1282,9 @@ const MUST_NOT_IGNORE = [
   'scripts/deep1680.test.ts',
   'scripts/deep3120.test.ts',
   'scripts/deep3240.test.ts',
+  // deep3360: /docs/ was dropped from .gitignore; documentation
+  // must stay committable.
+  'docs/guide.md',
 ];
 
 function isIgnored(relPath) {
@@ -1360,9 +1363,27 @@ function parseTomlSurface(text) {
       if (opens > closes) current.__multiline__ = kv[1];
       continue;
     }
+    // A quoted key (`"evil key" = 1`) is not an array continuation.
+    if (/^["'][^"']*["']\s*=/.test(line)) {
+      problems.push(
+        `unrecognized wrangler line in [${currentSection || 'top-level'}] ` +
+        '(not a section header or plain key = value; spaced dotted/quoted keys are not allowed)');
+      continue;
+    }
     // A bare continuation line (array element / closing bracket on
     // its own line) likewise means a multi-line value.
-    if (/^["'\],]/.test(line)) current.__multiline__ = current.__multiline__ || '(continuation)';
+    if (/^["'\],]/.test(line)) {
+      current.__multiline__ = current.__multiline__ || '(continuation)';
+      continue;
+    }
+    // deep3360: anything else (spaced dotted key `vars . X = ...`,
+    // quoted key, trailing junk after a header, ...) used to be
+    // silently dropped, so it bypassed the section/key allowlists
+    // below while wrangler still deployed it. Fail closed. The line
+    // itself is not echoed: it may carry a pasted secret value.
+    problems.push(
+      `unrecognized wrangler line in [${currentSection || 'top-level'}] ` +
+      '(not a section header or plain key = value; spaced dotted/quoted keys are not allowed)');
   }
   return sections;
 }

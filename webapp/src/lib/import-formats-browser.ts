@@ -331,8 +331,10 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
       continue;
     }
     const attachState = (cipher: Record<string, unknown>): Record<string, unknown> => {
+      // Independent: an item archived then trashed carries both
+      // dates; the else-if dropped archivedDate on restore.
       if (deletedDate) cipher.deletedDate = deletedDate;
-      else if (archivedDate) cipher.archivedDate = archivedDate;
+      if (archivedDate) cipher.archivedDate = archivedDate;
       return cipher;
     };
     const type = txt(row.type).toLowerCase() || 'login';

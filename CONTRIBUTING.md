@@ -148,7 +148,9 @@ dependencies on other platforms.
 For most backend or shared changes:
 
 ```sh
+node scripts/validate-supply-chain.mjs
 npx --no-install tsc -p tsconfig.json --noEmit
+npm run test:all
 npm run build
 ```
 

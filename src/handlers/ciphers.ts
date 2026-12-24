@@ -175,6 +175,30 @@ function invalidTypedCipherField(cipherData: any): string | null {
   return null;
 }
 
+// Official clients send reprompt as the integer enum 0/1 and
+// autofillOnPageLoad as boolean/null (same shapes import enforces).
+// "1"/true used to coerce to reprompt 1 and "false" to autofill
+// true, silently storing the opposite of what was sent. Null stays
+// allowed as unset, matching type/favorite handling.
+function cipherScalarTypeError(
+  reprompt: { present: boolean; value: unknown },
+  login: { present: boolean; value: unknown }
+): string | null {
+  if (reprompt.present && reprompt.value != null
+    && !(typeof reprompt.value === 'number' && Number.isInteger(reprompt.value)
+      && (reprompt.value === 0 || reprompt.value === 1))) {
+    return 'reprompt must be the integer 0 or 1';
+  }
+  const loginObject = login.value;
+  if (loginObject && typeof loginObject === 'object' && !Array.isArray(loginObject)) {
+    const autofill = getAliasedProp(loginObject, ['autofillOnPageLoad', 'AutofillOnPageLoad']);
+    if (autofill.present && autofill.value != null && typeof autofill.value !== 'boolean') {
+      return 'autofillOnPageLoad must be a boolean or null';
+    }
+  }
+  return null;
+}
+
 function getAliasedProp(source: any, aliases: string[]): { present: boolean; value: any } {
   if (!source || typeof source !== 'object') return { present: false, value: undefined };
   for (const key of aliases) {
@@ -345,6 +369,17 @@ function sanitizeEncryptedObject<T extends Record<string, any>>(
     ? encryptedKeys.map((key) => [key, 10000] as const)
     : Object.entries(encryptedKeys);
   for (const [key, maxLength] of entries) {
+    // A legacy row may carry the PascalCase alias beside (or instead
+    // of) the camelCase key; the alias must not echo plaintext past
+    // the EncString check, like the top-level aliases in
+    // cipherToResponse. Fold it only when camelCase is absent, so a
+    // valid legacy EncString is not lost.
+    const alias = key.charAt(0).toUpperCase() + key.slice(1);
+    if (!Object.prototype.hasOwnProperty.call(next, key)
+      && Object.prototype.hasOwnProperty.call(next, alias)) {
+      next[key] = next[alias];
+    }
+    delete next[alias];
     if (!Object.prototype.hasOwnProperty.call(next, key)) continue;
     next[key] = optionalEncStringWithin(next[key], maxLength);
   }
@@ -552,7 +587,12 @@ export function normalizeCipherForStorage(cipher: Cipher): Cipher {
   if (cipher.login && typeof cipher.login === 'object') {
     const login = cipher.login as any;
     if (login.autofillOnPageLoad !== undefined) {
-      login.autofillOnPageLoad = login.autofillOnPageLoad == null ? null : !!login.autofillOnPageLoad;
+      // Legacy rows only (write paths reject non-booleans): 1/0 map
+      // to true/false, anything else ("false") is unset, never true.
+      login.autofillOnPageLoad = typeof login.autofillOnPageLoad === 'boolean'
+        ? login.autofillOnPageLoad
+        : login.autofillOnPageLoad === 1 ? true
+          : login.autofillOnPageLoad === 0 ? false : null;
     }
     if (login.passwordRevisionDate !== undefined) {
       login.passwordRevisionDate = normalizeCipherTimestamp(login.passwordRevisionDate);
@@ -637,6 +677,14 @@ export function normalizeCipherLoginForCompatibility(
     uri: 10000,
   });
   if (!next) return null;
+  // Canonical boolean/null on the wire: a legacy "false"/1 must not
+  // echo back for the client to re-send (write paths reject it).
+  if ('autofillOnPageLoad' in next) {
+    next.autofillOnPageLoad = typeof next.autofillOnPageLoad === 'boolean'
+      ? next.autofillOnPageLoad
+      : next.autofillOnPageLoad === 1 ? true
+        : next.autofillOnPageLoad === 0 ? false : null;
+  }
   next.uris = normalizeCipherLoginUrisForCompatibility(next.uris, {
     requiresUriChecksum,
     preserveRepairableUris,
@@ -656,6 +704,8 @@ function normalizeCipherLoginUrisForCompatibility(
     if (!uri || typeof uri !== 'object') continue;
     const next = sanitizeEncryptedObject(uri, ['uri', 'uriChecksum']);
     if (!next) continue;
+    if (next.match === undefined && 'Match' in next) next.match = next.Match;
+    delete next.Match;
 
     const hasUri = isValidEncString(next.uri);
     const hasChecksum = isValidEncString(next.uriChecksum);
@@ -796,6 +846,13 @@ function normalizeFido2CredentialsForCompatibility(credentials: any): any[] | nu
   for (const credential of credentials) {
     if (!credential || typeof credential !== 'object') continue;
     const next: Record<string, any> = { ...credential };
+    // PascalCase aliases of the encrypted keys never echo beside
+    // the camelCase values (fold only when camelCase is absent).
+    for (const key of [...FIDO2_ENCRYPTED_KEYS, 'creationDate']) {
+      const alias = key.charAt(0).toUpperCase() + key.slice(1);
+      if (next[key] === undefined && alias in next) next[key] = next[alias];
+      delete next[alias];
+    }
     let valid = true;
     for (const key of FIDO2_REQUIRED_ENCRYPTED_KEYS) {
         if (!optionalEncStringWithin(next[key], 10000)) {
@@ -820,10 +877,23 @@ function normalizeFido2CredentialsForCompatibility(credentials: any): any[] | nu
 export function normalizeCipherSshKeyForCompatibility(sshKey: any): any {
   if (!sshKey || typeof sshKey !== 'object') return sshKey ?? null;
 
+  // PascalCase aliases fold in only when camelCase is absent and
+  // never echo beside it (legacy-row plaintext must not ride out).
+  const {
+    PrivateKey: _privateKeyAlias, PublicKey: _publicKeyAlias,
+    KeyFingerprint: _keyFingerprintAlias, Fingerprint: _fingerprintAlias,
+    ...rest
+  } = sshKey;
+  const privateKey = sshKey.privateKey === undefined ? _privateKeyAlias : sshKey.privateKey;
+  const publicKey = sshKey.publicKey === undefined ? _publicKeyAlias : sshKey.publicKey;
+  const keyFingerprint = sshKey.keyFingerprint === undefined
+    ? _keyFingerprintAlias : sshKey.keyFingerprint;
+  const fingerprint = sshKey.fingerprint === undefined ? _fingerprintAlias : sshKey.fingerprint;
+
   const candidate =
-    sshKey.keyFingerprint !== undefined && sshKey.keyFingerprint !== null
-      ? sshKey.keyFingerprint
-      : sshKey.fingerprint;
+    keyFingerprint !== undefined && keyFingerprint !== null
+      ? keyFingerprint
+      : fingerprint;
 
   const normalizedFingerprint =
     candidate === undefined || candidate === null
@@ -831,17 +901,17 @@ export function normalizeCipherSshKeyForCompatibility(sshKey: any): any {
       : String(candidate);
 
   if (
-    !optionalEncStringWithin(sshKey.privateKey, 10000) ||
-    !optionalEncStringWithin(sshKey.publicKey, 10000) ||
+    !optionalEncStringWithin(privateKey, 10000) ||
+    !optionalEncStringWithin(publicKey, 10000) ||
     !optionalEncStringWithin(normalizedFingerprint, 10000)
   ) {
     return null;
   }
 
   return {
-    ...sshKey,
-    privateKey: String(sshKey.privateKey).trim(),
-    publicKey: String(sshKey.publicKey).trim(),
+    ...rest,
+    privateKey: String(privateKey).trim(),
+    publicKey: String(publicKey).trim(),
     keyFingerprint: normalizedFingerprint,
     fingerprint: normalizedFingerprint,
   };
@@ -850,8 +920,9 @@ export function normalizeCipherSshKeyForCompatibility(sshKey: any): any {
 function normalizeCipherSecureNoteForCompatibility(secureNote: any): CipherSecureNote | null {
   if (!secureNote || typeof secureNote !== 'object') return null;
   const type = Number(secureNote?.type ?? secureNote?.Type ?? 0);
+  const { Type: _typeAlias, ...rest } = secureNote;
   return {
-    ...secureNote,
+    ...rest,
     type: Number.isFinite(type) ? Math.max(0, Math.min(2147483647, Math.trunc(type))) : 0,
   };
 }
@@ -1382,8 +1453,15 @@ function normalizeCipherFieldsForCompatibility(fields: any): any[] | null {
   const out = limited
       .map((field: any) => {
       if (!field || typeof field !== 'object') return null;
+      // Legacy PascalCase aliases (Name/Value/Type/LinkedId) must
+      // not ride beside the sanitized camelCase values; fold one in
+      // only when its camelCase key is absent.
+      const {
+        Name: _nameAlias, Value: _valueAlias,
+        Type: _typeAlias, LinkedId: _linkedIdAlias, ...rest
+      } = field;
       return {
-        ...field,
+        ...rest,
           // Same caps validateCipherEncryptedFieldsForCompatibility
           // enforces on create/import/update (deep600): the sync
           // read-back used a stale 10000 value cap, so a long custom
@@ -1391,10 +1469,10 @@ function normalizeCipherFieldsForCompatibility(fields: any): any[] | null {
           // and the next edit silently overwrote the stored value.
           // Over-cap values are rejected explicitly at write/import
           // time with the cap named, never nulled here.
-          name: optionalEncStringWithin(field.name, LIMITS.request.cipherFieldNameMaxEncLength),
-          value: optionalEncStringWithin(field.value, LIMITS.request.cipherFieldValueMaxEncLength),
-        type: normalizeScalarInt(field.type) ?? 0,
-        linkedId: normalizeScalarInt(field.linkedId),
+          name: optionalEncStringWithin(field.name === undefined ? _nameAlias : field.name, LIMITS.request.cipherFieldNameMaxEncLength),
+          value: optionalEncStringWithin(field.value === undefined ? _valueAlias : field.value, LIMITS.request.cipherFieldValueMaxEncLength),
+        type: normalizeScalarInt(field.type === undefined ? _typeAlias : field.type) ?? 0,
+        linkedId: normalizeScalarInt(field.linkedId === undefined ? _linkedIdAlias : field.linkedId),
       };
     })
     .filter(Boolean);
@@ -1407,12 +1485,20 @@ function normalizePasswordHistoryForCompatibility(passwordHistory: any): Passwor
       ? passwordHistory.slice(0, LIMITS.request.cipherMaxPasswordHistory)
       : passwordHistory;
   const out = limited
-      .filter((entry: any) => entry && typeof entry === 'object' && optionalEncStringWithin(entry.password, 10000))
-    .map((entry: any) => ({
-      ...entry,
-        password: String(entry.password).trim().slice(0, 10000),
-      lastUsedDate: normalizeCipherTimestamp(entry.lastUsedDate),
-    }));
+      .filter((entry: any) => entry && typeof entry === 'object'
+        && optionalEncStringWithin(entry.password === undefined ? entry.Password : entry.password, 10000))
+    .map((entry: any) => {
+      // Same PascalCase-alias rule as fields: Password/LastUsedDate
+      // never echo beside the sanitized camelCase values.
+      const { Password: _passwordAlias, LastUsedDate: _lastUsedAlias, ...rest } = entry;
+      const password = entry.password === undefined ? _passwordAlias : entry.password;
+      return {
+        ...rest,
+        password: String(password).trim().slice(0, 10000),
+        lastUsedDate: normalizeCipherTimestamp(
+          entry.lastUsedDate === undefined ? _lastUsedAlias : entry.lastUsedDate),
+      };
+    });
   return out.length ? out : null;
 }
 
@@ -1678,6 +1764,8 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
   if (rawCreateFavorite != null && typeof rawCreateFavorite !== 'boolean') {
     return errorResponse('favorite must be a boolean', 400);
   }
+  const createScalarError = cipherScalarTypeError(createReprompt, createLogin);
+  if (createScalarError) return errorResponse(createScalarError, 400);
   const now = new Date().toISOString();
   // Opaque passthrough: spread ALL client fields to preserve unknown/future ones,
   // then override only server-controlled fields.
@@ -1835,18 +1923,28 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   if (rawNextFavorite != null && typeof rawNextFavorite !== 'boolean') {
     return errorResponse('favorite must be a boolean', 400);
   }
+  const updateScalarError = cipherScalarTypeError(incomingReprompt, incomingLogin);
+  if (updateScalarError) return errorResponse(updateScalarError, 400);
   // typefix: a client that does not carry newer cipher types (SSH
   // key and beyond) reports a downgraded type and/or omits (or nulls)
   // the typed payload. Refusing the whole edit made such items
   // uneditable right after sync; the merge below already preserves
   // the stored typed payload, so keep the stored type and payload
   // and let the rest of the edit land.
-  const nextType = existingCipher.type >= 5
-    ? existingCipher.type
-    : (rawNextType == null ? existingCipher.type : Number(rawNextType));
+  // A legacy stored type outside 1-8 (99, fractional) is not a real
+  // type to preserve: the incoming type (default 1) decides, and the
+  // merge below keeps that type's stored payload instead of nulling
+  // every typed payload.
+  const existingTypeValid = Number.isInteger(existingCipher.type)
+    && existingCipher.type >= 1 && existingCipher.type <= 8;
+  const nextType = !existingTypeValid
+    ? (rawNextType == null ? 1 : Number(rawNextType))
+    : existingCipher.type >= 5
+      ? existingCipher.type
+      : (rawNextType == null ? existingCipher.type : Number(rawNextType));
   // deep1440: types 1-4 do not convert into each other either; a type
   // change silently nulls the old typed payload below.
-  if (nextType !== existingCipher.type) {
+  if (existingTypeValid && nextType !== existingCipher.type) {
     return errorResponse('Cipher type cannot be changed. Create a new item instead.', 400);
   }
   if (existingCipher.key && incomingKey.present && !incomingKey.value) {

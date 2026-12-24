@@ -497,6 +497,17 @@ export async function handleAdminSetUserStatus(
   if (nextStatus === 'banned' && target.role === 'admin' && target.id !== actorUser.id) {
     return errorResponse('Administrators cannot ban another administrator', 409);
   }
+  // Already in the requested state: a no-op must not burn a
+  // one-time step-up code or rotate the stamp again.
+  if (target.status === nextStatus) {
+    return jsonResponse({
+      id: target.id,
+      email: target.email,
+      role: target.role,
+      status: target.status,
+      object: 'user',
+    });
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
   const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
   if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
@@ -515,6 +526,17 @@ export async function handleAdminSetUserStatus(
       errorResponse('Administrators cannot ban another administrator', 409), stepUpResult);
   }
   target = freshTarget;
+  // Status flipped to the requested state while proof ran: return
+  // the current row instead of rotating the stamp a second time.
+  if (target.status === nextStatus) {
+    return attachRotatedRecoveryCode(jsonResponse({
+      id: target.id,
+      email: target.email,
+      role: target.role,
+      status: target.status,
+      object: 'user',
+    }), stepUpResult);
+  }
   target.status = nextStatus;
   target.updatedAt = new Date().toISOString();
   if (nextStatus === 'banned') {

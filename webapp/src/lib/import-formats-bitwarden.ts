@@ -168,7 +168,8 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
       type: Number(item?.type || 1) || 1,
       name: item?.name ?? 'Untitled',
       notes: item?.notes ?? null,
-      favorite: !!item?.favorite,
+      // Only true/1 count: "false" must not import as favorite.
+      favorite: item?.favorite === true || (item?.favorite as unknown) === 1,
       reprompt: Number(item?.reprompt ?? 0) || 0,
       key: item?.key ?? null,
       login: item?.login

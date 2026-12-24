@@ -12,6 +12,10 @@ export type AuthedFetch = (input: string, init?: RequestInit) => Promise<Respons
 // a replayed request cannot rotate the same code twice.
 let lastNotifiedRotatedRecoveryCode: string | null = null;
 
+export function clearRotatedRecoveryCode(): void {
+  lastNotifiedRotatedRecoveryCode = null;
+}
+
 export function captureRotatedRecoveryCode(resp: Response): void {
   const code = resp.headers.get('X-NodeWarden-New-Recovery-Code');
   if (!code || code === lastNotifiedRotatedRecoveryCode) return;

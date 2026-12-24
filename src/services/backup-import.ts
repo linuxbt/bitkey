@@ -673,26 +673,21 @@ export async function writePendingPromotion(
   let lastError: string | null = null;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      // Shards first, main row last: a crash mid-write leaves the old
-      // main row pointing at a consistent (previous) shard set or at
-      // shards that already contain the merged data, never a main row
-      // claiming shards that do not exist yet... except a first write
-      // with no previous main row, where no record is still the
-      // pre-existing state.
-      for (let i = 0; i < shards.length; i += 1) {
-        await db
-          .prepare('INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-          .bind(`${RESTORE_PENDING_PROMOTION_CONFIG_KEY}.${i}`, JSON.stringify(shards[i]))
-          .run();
-      }
-      await db
+      // Shards + main row in one batch (D1 batch is transactional):
+      // sequential writes let a crash leave the old main row pointing
+      // at a mixed old/new shard set. Bounded: at most
+      // PENDING_PROMOTION_MAX_SHARDS (100) shard statements + main row.
+      const statements = shards.map((shard, i) => db
+        .prepare('INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+        .bind(`${RESTORE_PENDING_PROMOTION_CONFIG_KEY}.${i}`, JSON.stringify(shard)));
+      statements.push(db
         .prepare('INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
         .bind(RESTORE_PENDING_PROMOTION_CONFIG_KEY, JSON.stringify({
           stagingPrefix: quiesce.stagingPrefix,
           shards: shards.length,
           total: all.length,
-        }))
-        .run();
+        })));
+      await db.batch(statements);
       return null;
     } catch (error) {
       lastError = error instanceof Error ? error.message : String(error);
@@ -719,18 +714,40 @@ async function loadPendingStagedBytes(
 ): Promise<Uint8Array | null> {
   const stagedKey = fallback.get(liveKey);
   if (!stagedKey) return null;
+  if (!Number.isSafeInteger(expectedSize) || expectedSize < 0) return null;
   const object = await getBlobObject(env, stagedKey).catch(() => null);
   if (!object?.body) return null;
-  // deep3240: compare the recorded size before buffering the body —
-  // a swapped oversized staged blob must not be read into memory.
-  if (expectedSize > 0 && object.size > 0 && object.size !== expectedSize) {
+  // Compare the recorded size before buffering the body — a swapped
+  // oversized staged blob must not be read into memory. expectedSize
+  // 0 means the attachment row is exactly empty, not "any size".
+  if (object.size > 0 && object.size !== expectedSize) {
     await object.body.cancel?.().catch(() => undefined);
     return null;
   }
-  const bytes = new Uint8Array(await new Response(object.body).arrayBuffer());
-  // The staged copy is only a recovery source for the exact attachment
-  // row being restored; a size mismatch means it is not that blob.
-  if (expectedSize > 0 && bytes.byteLength !== expectedSize) return null;
+  // Read at most expectedSize + 1 bytes: the recorded size can lie
+  // (or be 0 for unknown), and one extra byte already proves this is
+  // not the exact blob the row being restored expects.
+  const reader = object.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total <= expectedSize) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > expectedSize) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (total !== expectedSize) return null;
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
   return bytes;
 }
 

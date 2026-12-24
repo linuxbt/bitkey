@@ -427,8 +427,8 @@ Android、iOS 和桌面端尚待实测。浏览器扩展的双向编辑同步、
 7. 打开 HTTPS 地址，用 `ADMIN_SETUP_KEY` 注册首位管理员，登录后创建、保存并重新打开一个测试条目。启用 2FA 并保存恢复码。
 8. 放入真实数据或启用备份计划前：**管理设置 → 备份中心 → 备份恢复密钥**生成恢复密钥、下载私钥文件离线保存、注册公钥。跑一次备份后，在**备份签名密钥**导出签名公钥、离线保存并点**固定刚导出的公钥**。依赖备份前先在**隔离实例**（独立 Worker/D1/存储/Secret，绝不共用生产绑定）演练一次解密还原——把演练归档恢复回生产会清掉刚建的信任锚（恢复公钥、pinned 签名公钥、目的地凭据），若已发生须重新注册/重新 pin/重填并核对一次新备份（见[备份恢复密钥](#备份恢复密钥)）。
 
-- 页面提示缺少 `JWT_SECRET` 时，多半是加成了构建变量；运行时 Secret 在 **Workers → Settings → Variables and Secrets**。Secret 跨部署保留，普通明文变量可能不会。
-- 如需隐藏 Web Vault，在 Workers 的“设置 → 变量和机密”中添加文本变量 `HIDE_WEB_VAULT`，值设为 `1`。启用后服务器前端页面和静态资源返回 `404`，Bitwarden 客户端所需的登录、同步、附件、图标、通知等接口及官方客户端 Passkey connector 仍可用；已安装的 PWA service worker 会被自毁 worker 退役，清缓存并把客户端刷新到 404。删除该变量（或改为 `0`/`false`）即可恢复；其他非空值会 fail-closed 并保持隐藏。
+- 页面提示缺少 `JWT_SECRET` 时，多半是加成了构建变量；运行时 Secret 在 **Workers → Settings → Variables and Secrets**。Secret 跨部署保留；两份 Wrangler 模板都设了 `keep_vars = true`，控制台普通明文变量同样会保留；但仍请一律设为 Secret（类型选 **Secret**，不要选 Text），避免在控制台明文可见。
+- 如需隐藏 Web Vault，在 Workers 的“设置 → 变量和机密”中添加 Secret（不要用文本变量）`HIDE_WEB_VAULT`，值设为 `1`。启用后服务器前端页面和静态资源返回 `404`，Bitwarden 客户端所需的登录、同步、附件、图标、通知等接口及官方客户端 Passkey connector 仍可用；已安装的 PWA service worker 会被自毁 worker 退役，清缓存并把客户端刷新到 404。删除该变量（或改为 `0`/`false`）即可恢复；其他非空值会 fail-closed 并保持隐藏。
 - 分享新实例地址前先完成首管理员初始化：谁先用 `ADMIN_SETUP_KEY` 注册谁就是管理员，之后只要还有账户存在注册就保持关闭。
 
 > [!TIP]

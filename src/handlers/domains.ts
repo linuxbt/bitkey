@@ -14,6 +14,12 @@ import {
   normalizeEquivalentDomains,
   normalizeExcludedGlobalTypes,
 } from '../services/domain-rules';
+import {
+  exceedsVaultDataQuota,
+  getUserVaultDataBytes,
+  VAULT_DATA_QUOTA_ERROR,
+  vaultDataRowBytes,
+} from '../services/storage-quota';
 import { errorResponse, jsonResponse } from '../utils/response';
 import { notifyUserVaultSync } from '../durable/notifications-hub';
 import { readActingDeviceIdentifier } from '../utils/device';
@@ -143,6 +149,37 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
       current.customEquivalentDomains,
       current.excludedGlobalEquivalentDomains
     ));
+  }
+  // Quota precheck before step-up, same measure as import: the
+  // serialized row (equivalent + custom + excluded, as stored) is
+  // measured against the single-row cap and the per-user total
+  // with the current row's stored bytes swapped out, mirroring the
+  // quota trigger. Without it an over-quota rule set burned the
+  // one-time code and only then aborted at save.
+  const newRowBytes = vaultDataRowBytes([
+    JSON.stringify(equivalentDomains),
+    JSON.stringify(customEquivalentDomains),
+    JSON.stringify(excludedGlobalEquivalentDomains),
+  ]);
+  let existingBytes = 0;
+  try {
+    const [totalBytes, oldRow] = await Promise.all([
+      getUserVaultDataBytes(env.DB, userId),
+      env.DB.prepare(
+        'SELECT length(CAST(COALESCE(equivalent_domains, \'\') AS BLOB))' +
+        ' + length(CAST(COALESCE(custom_equivalent_domains, \'\') AS BLOB))' +
+        ' + length(CAST(COALESCE(excluded_global_equivalent_domains, \'\') AS BLOB)) AS bytes' +
+        ' FROM domain_settings WHERE user_id = ?'
+      ).bind(userId).first<{ bytes: number }>(),
+    ]);
+    existingBytes = Math.max(0, totalBytes - Number(oldRow?.bytes ?? 0));
+  } catch {
+    // Usage unreadable: the single-row cap below still applies and
+    // the save trigger remains the authority on the total.
+    existingBytes = 0;
+  }
+  if (exceedsVaultDataQuota(existingBytes, [newRowBytes])) {
+    return errorResponse(VAULT_DATA_QUOTA_ERROR, 413);
   }
   // Exact wording: errorResponse appends the Web Vault guidance for it.
   const stepUpResult: TwoFactorStepUpResult = {};

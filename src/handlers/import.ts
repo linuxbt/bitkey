@@ -357,20 +357,30 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     folderRows.push(folder);
   }
 
-  // Build cipher index -> folder id mapping from relationships
+  // Build cipher index -> folder id mapping from relationships.
+  // Every relationship that does not apply (malformed, out of
+  // range, duplicate, or naming a skipped folder) is counted and
+  // reported via X-Import-Skipped-Relationships, like skipped
+  // items/folders — silently importing unfiled hid the loss.
   const cipherFolderMap = new Map<number, string>();
+  let skippedRelationships = 0;
   for (const rel of folderRelationships) {
-    if (!rel || typeof rel !== 'object') continue;
+    if (!rel || typeof rel !== 'object') { skippedRelationships++; continue; }
     // deep1320: integer in-range indices only (Key/Value aliases
     // accepted); a duplicate cipher key keeps the first relation.
     const key = (rel as any).key ?? (rel as any).Key;
     const value = (rel as any).value ?? (rel as any).Value;
-    if (!Number.isInteger(key) || !Number.isInteger(value)) continue;
-    if (key < 0 || key >= ciphers.length || value < 0 || value >= folders.length) continue;
-    if (cipherFolderMap.has(key)) continue;
+    if (!Number.isInteger(key) || !Number.isInteger(value)) { skippedRelationships++; continue; }
+    if (key < 0 || key >= ciphers.length || value < 0 || value >= folders.length) {
+      skippedRelationships++;
+      continue;
+    }
+    if (cipherFolderMap.has(key)) { skippedRelationships++; continue; }
     const folderId = folderIdMap.get(value);
     if (folderId) {
       cipherFolderMap.set(key, folderId);
+    } else {
+      skippedRelationships++;
     }
   }
   // deep2520: an imported folderId naming a legacy folder whose
@@ -804,6 +814,7 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     'X-Import-Inserted-Items': String(missingItems),
     'X-Import-Skipped-Items': String(skippedCiphers.length),
     'X-Import-Skipped-Folders': String(skippedFolders.length),
+    'X-Import-Skipped-Relationships': String(skippedRelationships),
   };
   if (returnCipherMap) {
     const response = jsonResponse({

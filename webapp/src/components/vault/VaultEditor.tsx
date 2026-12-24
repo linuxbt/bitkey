@@ -107,7 +107,7 @@ function WebsiteRow(props: WebsiteRowProps) {
           <ArrowDown size={14} className="btn-icon" />
         </button>
       </div>
-      <input autoComplete="off"
+      <input autoComplete="off" spellcheck={false} autoCapitalize="none" autoCorrect="off"
         className="input"
         value={props.uriEntry.uri}
         onInput={(e) => props.onUpdateUri(props.index, (e.currentTarget as HTMLInputElement).value)}

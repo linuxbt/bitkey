@@ -21,6 +21,17 @@ const intentionallyEnglishKeys = new Set([
   'txt_backup_destination_name_default_s3',
   'txt_dash',
   'txt_text_3',
+  // deep3360: proper nouns / protocol field names, identical in
+  // every locale by design (de sat at 41 same-as-English, gate 40).
+  'txt_android',
+  'txt_ios',
+  'txt_iban',
+  'txt_totp',
+  'txt_yubikey_x',
+  'txt_backup_recommend_koofr_dav_self',
+  'txt_client_id',
+  'txt_client_secret',
+  'txt_grant_type',
 ]);
 const intentionallyEnglishPrefixes = [
   'txt_log_action_',

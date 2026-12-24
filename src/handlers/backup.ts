@@ -634,6 +634,49 @@ export async function saveRemoteAttachmentIndex(
   for (const fileName of Array.from(index.archiveRegisteredAt.keys())) {
     if (!index.archives.has(fileName)) index.archiveRegisteredAt.delete(fileName);
   }
+  // Over-cap registries must still be saveable or pruning can never
+  // recover: retention is capped at 1000, so archives past the cap
+  // are renamed copies / stale registrations — drop duplicates
+  // first, then oldest, keeping the newest registrations. Blobs
+  // past the cap drop only entries no registered archive references
+  // (the current archive is registered before every save, so its
+  // blobs are referenced); a dropped orphan blob leaks remotely
+  // instead of blocking every future index save.
+  if (index.archives.size > REMOTE_ATTACHMENT_INDEX_MAX_ARCHIVES) {
+    const { duplicates } = dedupeRegisteredArchiveNames(index);
+    const byAge = Array.from(index.archives.keys()).sort((a, b) =>
+      String(index.archiveRegisteredAt.get(a) || '').localeCompare(
+        String(index.archiveRegisteredAt.get(b) || ''), 'en'));
+    const dropOrder = [
+      ...byAge.filter((name) => duplicates.has(name)),
+      ...byAge.filter((name) => !duplicates.has(name)),
+    ];
+    let dropped = 0;
+    for (const fileName of dropOrder) {
+      if (index.archives.size <= REMOTE_ATTACHMENT_INDEX_MAX_ARCHIVES) break;
+      index.archives.delete(fileName);
+      index.archiveRegisteredAt.delete(fileName);
+      dropped += 1;
+    }
+    console.warn('Remote attachment index archive registry pruned to cap', { dropped });
+  }
+  if (index.blobs.size > REMOTE_ATTACHMENT_INDEX_MAX_BLOBS) {
+    const referenced = new Set<string>();
+    for (const refs of index.archives.values()) {
+      for (const blobName of refs) referenced.add(blobName);
+    }
+    let dropped = 0;
+    for (const blobName of Array.from(index.blobs.keys())) {
+      if (index.blobs.size <= REMOTE_ATTACHMENT_INDEX_MAX_BLOBS) break;
+      if (!referenced.has(blobName)) {
+        index.blobs.delete(blobName);
+        dropped += 1;
+      }
+    }
+    if (dropped) {
+      console.warn('Remote attachment index unreferenced blobs pruned to cap', { dropped });
+    }
+  }
   // deep1440: never write an index the loader would refuse (caps
   // mirror parseRemoteAttachmentIndex): fail the save instead of
   // persisting an unreadable registry. deep2880: the mirror now
@@ -2152,7 +2195,11 @@ async function restoreRemoteBackupInDurableObject(
     } catch {
       // Preserve the status-based message when the DO returns a non-JSON error.
     }
-    throw new Error(message);
+    // Carry the status: 400/403 from the runner are decided before
+    // the import executes (payload/actor/checksum), 500 may be
+    // mid-import. The handler refunds the daily slot only for the
+    // former.
+    throw Object.assign(new Error(message), { doStatus: response.status });
   }
   return response.json<BackupImportExecutionResult['result']>();
 }
@@ -2373,17 +2420,48 @@ export async function handleUpdateAdminBackupSettings(request: Request, env: Env
   }
 
   const stepUpResult: TwoFactorStepUpResult = {};
-  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>, { stepUpResult });
-  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
+  const verificationError = await requireBackupUserVerification(
+    actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>,
+    { stepUp: false });
+  if (verificationError) return verificationError;
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // Pre-validate against the current settings BEFORE consuming the
+  // single-use step-up proof: a payload the locked save below would
+  // reject (invalid destinations, enable gate) must not burn the
+  // code. Read-only; the locked path re-validates authoritatively.
+  // Other load failures defer to the locked path's error handling.
+  let precheckPrevious: BackupSettings | null = null;
+  try {
+    precheckPrevious = (await loadBackupSettingsSnapshot(storage, env, 'UTC')).settings;
+  } catch (error) {
+    // Unreadable stored settings are overwritten with freshly
+    // re-entered credentials (locked path); pre-validate that shape.
+    // Any other load failure defers to the locked path.
+    if (error instanceof BackupSettingsUnreadableError) {
+      precheckPrevious = { destinations: [] };
+    }
+  }
+  if (precheckPrevious) {
+    let normalized: BackupSettings;
+    try {
+      normalized = normalizeBackupSettingsInput(body, precheckPrevious, env.BACKUP_ALLOWED_HOSTS);
+    } catch (error) {
+      return errorResponse(error instanceof Error ? error.message : 'Backup settings are invalid', 400);
+    }
+    const gateError = await remoteBackupEnableGateError(env, normalized.destinations)
+      .catch(() => null);
+    if (gateError) return errorResponse(gateError, 409);
+  }
+  const stepUpError = await requireStepUpProof(actorUser, env, body as Record<string, unknown>, stepUpResult);
+  if (stepUpError) return attachRotatedRecoveryCode(stepUpError, stepUpResult);
   // Serialize load + enable-gate + save against recovery-key retirement, and
   // CAS the write on the loaded envelope: a concurrent save or retirement
   // can neither be overwritten (lost update) nor slip between the gate check
   // and the write to leave an enabled schedule with no active key.
   let next: BackupSettings;
   try {
-    next = await withBackupSettingsLock(env, async () => {
+    next = await withBackupSettingsLock(env, async (assertLockHeld) => {
       let previous: BackupSettings;
       let expectedRaw: string | null;
       try {
@@ -2410,6 +2488,7 @@ export async function handleUpdateAdminBackupSettings(request: Request, env: Env
       }
       const gateError = await remoteBackupEnableGateError(env, normalized.destinations);
       if (gateError) throw new BackupSettingsConflictError(gateError);
+      await assertLockHeld();
       await saveBackupSettingsCas(storage, env, normalized, expectedRaw);
       return normalized;
     });
@@ -2441,8 +2520,26 @@ export async function handleRunAdminConfiguredBackup(request: Request, env: Env,
       return errorResponse('Backup run payload is invalid', 400);
     }
 
-    const verificationError = await requireBackupUserVerification(actorUser, String(body?.masterPasswordHash || ''), env, (body || {}) as Record<string, unknown>, { stepUpResult });
-    if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
+    const verificationError = await requireBackupUserVerification(
+      actorUser, String(body?.masterPasswordHash || ''), env, (body || {}) as Record<string, unknown>,
+      { stepUp: false });
+    if (verificationError) return verificationError;
+    // Destination existence before the single-use step-up proof: a
+    // stale destinationId must not burn the code. (Lease-busy still
+    // surfaces after step-up; only the DO knows it authoritatively.)
+    // A settings load failure defers to the runner's own error.
+    try {
+      const settings = await loadBackupSettings(
+        new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), env, 'UTC');
+      requireBackupDestination(settings, body?.destinationId || null);
+    } catch (error) {
+      if (error instanceof Error && error.message === 'Backup destination not found') {
+        return errorResponse(error.message, 409);
+      }
+    }
+    const stepUpError = await requireStepUpProof(
+      actorUser, env, (body || {}) as Record<string, unknown>, stepUpResult);
+    if (stepUpError) return attachRotatedRecoveryCode(stepUpError, stepUpResult);
 
     const outcome = await runConfiguredBackupInDurableObject(env, {
       actorUserId: actorUser.id,
@@ -2519,14 +2616,26 @@ export async function handleDownloadAdminRemoteBackup(request: Request, env: Env
   }
 
   const stepUpResult: TwoFactorStepUpResult = {};
-  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>, { stepUpResult });
-  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
+  const verificationError = await requireBackupUserVerification(
+    actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>,
+    { stepUp: false });
+  if (verificationError) return verificationError;
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // Path + destination validation before the single-use step-up
+  // proof, so a stale path/destination does not burn the code.
+  let path: string;
+  let destination: BackupDestinationRecord;
   try {
     const settings = await loadBackupSettings(storage, env, 'UTC');
-    const path = ensureRemoteRestoreCandidate(String(body.path || ''));
-    const destination = requireBackupDestination(settings, body.destinationId || null);
+    path = ensureRemoteRestoreCandidate(String(body.path || ''));
+    destination = requireBackupDestination(settings, body.destinationId || null);
+  } catch (error) {
+    return errorResponse(error instanceof Error ? error.message : 'Remote backup download failed', 409);
+  }
+  const stepUpError = await requireStepUpProof(actorUser, env, body as Record<string, unknown>, stepUpResult);
+  if (stepUpError) return attachRotatedRecoveryCode(stepUpError, stepUpResult);
+  try {
     const remoteFile = await downloadRemoteBackupFile(destination, path, env.BACKUP_ALLOWED_HOSTS);
     // deep1200: downloading a whole backup archive is as sensitive as
     // exporting one (which is audited); record it before the bytes
@@ -2646,14 +2755,26 @@ export async function handleDeleteAdminRemoteBackup(request: Request, env: Env, 
   }
 
   const stepUpResult: TwoFactorStepUpResult = {};
-  const verificationError = await requireBackupUserVerification(actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>, { stepUpResult });
-  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
+  const verificationError = await requireBackupUserVerification(
+    actorUser, String(body.masterPasswordHash || ''), env, body as Record<string, unknown>,
+    { stepUp: false });
+  if (verificationError) return verificationError;
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // Path + destination validation before the single-use step-up
+  // proof, so a stale path/destination does not burn the code.
+  let path: string;
+  let destination: BackupDestinationRecord;
   try {
     const settings = await loadBackupSettings(storage, env, 'UTC');
-    const path = ensureRemoteRestoreCandidate(String(body.path || ''));
-    const destination = requireBackupDestination(settings, body.destinationId || null);
+    path = ensureRemoteRestoreCandidate(String(body.path || ''));
+    destination = requireBackupDestination(settings, body.destinationId || null);
+  } catch (error) {
+    return errorResponse(error instanceof Error ? error.message : 'Remote backup delete failed', 409);
+  }
+  const stepUpError = await requireStepUpProof(actorUser, env, body as Record<string, unknown>, stepUpResult);
+  if (stepUpError) return attachRotatedRecoveryCode(stepUpError, stepUpResult);
+  try {
     await deleteRemoteBackupFile(destination, path, env.BACKUP_ALLOWED_HOSTS);
     await writeAuditLog(storage, actorUser.id, 'admin.backup.remote.delete', 'backup', null, {
       ...getBackupDestinationSummary(destination),
@@ -2733,13 +2854,21 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
     // Bind the confirmation to the exact bytes verified here. The durable
     // runner re-downloads by path; importAndAuditRemoteBackupFile consumes
     // this stash and refuses a swapped archive (exportedAt TOCTOU).
-    const confirmationValue = await stashRemoteRestoreConfirmation(storage, {
-      actorUserId: actorUser.id,
-      destinationId: destination.id,
-      path,
-      confirmedExportedAt,
-      archiveSha256Hex: await sha256HexOfBytes(remoteFile.bytes),
-    });
+    let confirmationValue: string;
+    try {
+      confirmationValue = await stashRemoteRestoreConfirmation(storage, {
+        actorUserId: actorUser.id,
+        destinationId: destination.id,
+        path,
+        confirmedExportedAt,
+        archiveSha256Hex: await sha256HexOfBytes(remoteFile.bytes),
+      });
+    } catch (error) {
+      // The runner never started: refund the daily slot.
+      await refundInstanceDailyLimit(env.DB, 'restores', 1, restoreReservation.bucketKey)
+        .catch(() => undefined);
+      throw error;
+    }
     try {
       const imported = await restoreRemoteBackupInDurableObject(env, {
         actorUserId: actorUser.id,
@@ -2756,6 +2885,16 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
           errorResponse('Another backup or restore run is already in progress', 409), stepUpResult);
       }
       return attachRotatedRecoveryCode(jsonResponse(imported), stepUpResult);
+    } catch (error) {
+      // Runner 400/403 are pre-execution rejections (payload, actor,
+      // re-downloaded checksum); refund the daily slot. A 500 may be
+      // mid-import and keeps it.
+      const doStatus = (error as { doStatus?: unknown })?.doStatus;
+      if (doStatus === 400 || doStatus === 403) {
+        await refundInstanceDailyLimit(env.DB, 'restores', 1, restoreReservation.bucketKey)
+          .catch(() => undefined);
+      }
+      throw error;
     } finally {
       // No-op once the runner consumed it (or the restore swap cleared
       // config); removes the stash when the runner never started.
@@ -2917,6 +3056,16 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
     return errorResponse('Content-Type must be multipart/form-data', 400);
   }
 
+  // Cheap declared-size precheck before the single-use step-up
+  // proof: an oversized upload must not burn the code. The streamed
+  // limit below still bounds bodies without a truthful header.
+  const declaredLength = Number(request.headers.get('Content-Length'));
+  if (Number.isFinite(declaredLength)
+    && declaredLength > getMultipartRequestMaxBytes(MAX_BACKUP_ARCHIVE_BYTES)) {
+    return errorResponse(
+      `Backup file too large. Maximum size is ${Math.floor(MAX_BACKUP_ARCHIVE_BYTES / (1024 * 1024))}MB`, 413);
+  }
+
   // Verify master password + step-up BEFORE reading any of the body.
   // Verification fields used to ride inside the multipart form, which forced
   // buffering/parsing the whole archive (up to the 64MiB cap) before an
@@ -3013,7 +3162,13 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
       },
       body: archiveBytes,
     });
-    if (response.status === 409) await refundInstanceDailyLimit(env.DB, 'restores', 1, restoreReservation.bucketKey);
+    // 409 busy, 403 actor re-check and 413 oversize are all decided
+    // before the import executes, so the daily slot is refunded.
+    // A 400 import failure may be mid-import validation and keeps
+    // the slot (the DO does not distinguish those phases).
+    if (response.status === 409 || response.status === 403 || response.status === 413) {
+      await refundInstanceDailyLimit(env.DB, 'restores', 1, restoreReservation.bucketKey);
+    }
     return attachRotatedRecoveryCode(response, stepUpResult);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Backup import failed';
@@ -3208,23 +3363,34 @@ export async function handleRetireBackupPublicKey(request: Request, env: Env, ac
     return errorResponse('Backup public key retire payload is invalid', 400);
   }
 
-  const stepUpResult: TwoFactorStepUpResult = {};
-  const verificationError = await requireBackupRepairVerification(actorUser, body || {}, env, stepUpResult);
-  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
-
+  // Cheap parameter validation before any proof is consumed.
   const keyId = String(body?.keyId || '').trim();
-  if (!keyId) {
-    return attachRotatedRecoveryCode(errorResponse('keyId is required', 400), stepUpResult);
-  }
-  if (keyId.length > 128) {
-    return attachRotatedRecoveryCode(errorResponse('keyId is too long', 400), stepUpResult);
-  }
+  if (!keyId) return errorResponse('keyId is required', 400);
+  if (keyId.length > 128) return errorResponse('keyId is too long', 400);
+
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const identityError = await requireBackupRepairVerification(
+    actorUser, body || {}, env, stepUpResult, { stepUp: false });
+  if (identityError) return attachRotatedRecoveryCode(identityError, stepUpResult);
+  // Active-key existence before the single-use step-up proof (the
+  // locked path below re-checks authoritatively). An unauthenticated
+  // active row defers to the locked path, as before.
+  try {
+    const { getActiveBackupPublicKey } = await import('../services/backup-v4');
+    const activeKeyId = (await getActiveBackupPublicKey(env))?.keyId || null;
+    if (activeKeyId !== keyId) {
+      return errorResponse('No active backup public key found to retire', 409);
+    }
+  } catch { /* defer to the locked path */ }
+  const verificationError = await requireStepUpProof(
+    actorUser, env, (body || {}) as Record<string, unknown>, stepUpResult);
+  if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
 
   // Serialize against settings saves (see withBackupSettingsLock) and
   // validate the keyId is the current active key BEFORE disabling any
   // schedule, so a wrong/stale keyId never touches the plans.
   try {
-    const disabledCount = await withBackupSettingsLock(env, async () => {
+    const disabledCount = await withBackupSettingsLock(env, async (assertLockHeld) => {
       const { getActiveBackupPublicKey, retireBackupPublicKey } = await import('../services/backup-v4');
       let activeKeyId: string | null = null;
       try {
@@ -3239,6 +3405,7 @@ export async function handleRetireBackupPublicKey(request: Request, env: Env, ac
       if (activeKeyId !== keyId) {
         throw new Error('No active backup public key found to retire');
       }
+      await assertLockHeld();
       const disabled = await disableAllRemoteBackupSchedules(env);
       try {
         await retireBackupPublicKey(env, keyId, actorUser.id);
@@ -3324,12 +3491,23 @@ export async function handleAddTrustedBackupSignerKey(request: Request, env: Env
   } catch {
     return errorResponse('Invalid JSON body', 400);
   }
+  // Pure payload validation (format + fingerprint binding) before
+  // any proof is consumed; the write path re-validates.
+  const keyId = String(body?.keyId || '').trim();
+  if (String(body?.publicKey || '').length > 8192) {
+    return errorResponse('Signer public key is too large', 400);
+  }
+  try {
+    const { validateTrustedBackupSignerPin } = await import('../services/backup-v4');
+    await validateTrustedBackupSignerPin(keyId, String(body?.publicKey || ''));
+  } catch (error) {
+    return errorResponse(error instanceof Error ? error.message : 'Signer pin is invalid', 400);
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
   const verificationError = await requireBackupRepairVerification(actorUser, body, env, stepUpResult);
   if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
   try {
     const { addTrustedBackupSignerKey } = await import('../services/backup-v4');
-    const keyId = String(body?.keyId || '').trim();
     await addTrustedBackupSignerKey(env, keyId, String(body?.publicKey || ''));
     await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
       actorUserId: actorUser.id,

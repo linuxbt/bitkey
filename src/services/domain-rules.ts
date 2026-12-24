@@ -18,7 +18,7 @@ type RawGlobalDomain = Partial<GlobalEquivalentDomain> & {
 };
 
 // Generous sanity caps (orders of magnitude above any real rule set:
-// the bundled global list is 23 groups, largest 53 domains) so a
+// the bundled global list is 22 groups, largest 53 domains) so a
 // hostile or corrupt payload cannot bloat storage or the merge pass.
 // Excess groups/domains are dropped, never an error for normal input.
 const MAX_DOMAIN_GROUPS = 1_000;
@@ -214,11 +214,16 @@ export function normalizeExcludedGlobalTypes(input: unknown): number[] {
   const seen = new Set<number>();
   const out: number[] = [];
   for (const item of input) {
-    const type = Number(typeof item === 'object' && item !== null ? (item as Record<string, unknown>).type : item);
-    const excluded = typeof item === 'object' && item !== null
-      ? (item as Record<string, unknown>).excluded === true
-      : true;
-    if (!excluded || !Number.isInteger(type) || !validTypes.has(type) || seen.has(type)) continue;
+    // Only an integer type number, or {type: integer, excluded:
+    // true}, counts: Number() turned false/null into type 0 and
+    // true/"1" into type 1, excluding a global rule nobody named.
+    const record = typeof item === 'object' && item !== null && !Array.isArray(item)
+      ? item as Record<string, unknown>
+      : null;
+    const type = record ? record.type : item;
+    const excluded = record ? record.excluded === true : true;
+    if (!excluded || typeof type !== 'number' || !Number.isInteger(type)
+      || !validTypes.has(type) || seen.has(type)) continue;
     seen.add(type);
     out.push(type);
   }

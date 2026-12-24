@@ -85,7 +85,12 @@ export class AuthService {
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
     if (valid && limiter && budgetKey) {
-      await limiter.refundAccountLoginAttempt(budgetKey, { authenticated: true, windowAnchor: budgetWindowAnchor });
+      try {
+        await limiter.refundAccountLoginAttempt(budgetKey, { authenticated: true, windowAnchor: budgetWindowAnchor });
+      } catch {
+        // Best-effort refund: a limiter failure must not turn a
+        // correct password into a 500.
+      }
     }
     return valid;
   }

@@ -79,13 +79,13 @@
         "description": "Set as a Cloudflare Secret (not plain Text). Comma-separated exact HTTPS hostnames for remote backups, including virtual-hosted S3 buckets"
       },
       "HIDE_WEB_VAULT": {
-        "description": "Optional. Set to 1 to hide the server-hosted Web Vault pages/assets while keeping client APIs; unset shows it"
+        "description": "Optional. Set as a Cloudflare Secret (not plain Text) to 1 to hide the server-hosted Web Vault pages/assets while keeping client APIs; unset shows it"
       },
       "DISABLE_ICON_DOWNLOAD": {
-        "description": "Optional. Website icon lookups are off by default; only the exact value 0 enables sending vault website domains to third-party icon services"
+        "description": "Optional. Set as a Cloudflare Secret (not plain Text) if set at all. Website icon lookups are off by default; only the exact value 0 enables sending vault website domains to third-party icon services"
       },
       "ENABLE_PUSH_RELAY": {
-        "description": "Optional. Set to 1 to enable the mobile push relay through Bitwarden's push service; unset means no mobile push delivery"
+        "description": "Optional. Set as a Cloudflare Secret (not plain Text) to 1 to enable the mobile push relay through Bitwarden's push service; unset means no mobile push delivery"
       },
       "WEBAUTHN_RP_NAME": {
         "description": "Optional display name for WebAuthn ceremonies. Set as a Cloudflare Secret if you set it at all"
@@ -107,8 +107,8 @@
   "overrides": {
     "nanoid": "3.3.18",
     "undici": "8.12.2",
-    "@babel/core": ">=7.29.6",
-    "esbuild": ">=0.28.1",
+    "@babel/core": "8.1.9",
+    "esbuild": "0.28.2",
     "ws": "8.23.0",
     "sharp": "0.35.5",
     "browserslist": "4.28.7",
