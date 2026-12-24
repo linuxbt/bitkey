@@ -1652,3 +1652,10 @@ input[type='file'].input::file-selector-button {
     font-weight: 800;
   }
 }
+
+/* deep3240: never print vault contents (Ctrl+P / print-to-PDF). */
+@media print {
+  #root {
+    display: none !important;
+  }
+}

@@ -544,6 +544,8 @@ export interface ToastMessage {
   id: string;
   type: 'success' | 'error' | 'warning';
   text: string;
+  /** deep3240: stays until dismissed (e.g. a rotated recovery code). */
+  persistent?: boolean;
 }
 
 export interface AdminUser {

@@ -705,7 +705,13 @@ export async function handleDeleteTwoFactorWebAuthn(request: Request, env: Env, 
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const credentials = await storage.getAccountPasskeyCredentialsByUserId(userId, 'twoFactor');
-  if (credentials.length < 2) {
+  // deep3240: deleting the sole WebAuthn credential is allowed when
+  // another factor (TOTP/YubiKey) remains — step-up below still
+  // proves that factor. Sole-factor deletion stays refused here;
+  // the provider-disable endpoint owns that path (recovery-code
+  // clearing included).
+  if (credentials.length < 2
+    && !isTotpEnabled(user.totpSecret) && !isYubiKeyEnabled(user)) {
     return errorResponse('Unable to delete WebAuthn credential.', 400);
   }
   const credential = credentials[requestedId - 1];
@@ -912,6 +918,20 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
   const existing = await storage.getAccountPasskeyCredentialByCredentialId(verification.registrationInfo.credential.id);
   if (existing) {
     return errorResponse('Passkey is already registered', 409);
+  }
+  // deep3240: a login passkey bypasses 2FA, so any factor-state
+  // change since issuance fails the registration outright and the
+  // user restarts (fresh issuance step-up) instead of completing
+  // on a proof presented in this body. Unknown (pre-upgrade)
+  // state keeps the recheck path below.
+  if (consumed.factorState) {
+    let currentFingerprint: string | null = null;
+    try {
+      currentFingerprint = await twoFactorStateFingerprint(storage, freshUser, env.JWT_SECRET);
+    } catch { /* fail closed below */ }
+    if (currentFingerprint !== consumed.factorState) {
+      return errorResponse('Account security settings changed during passkey setup. Start passkey registration again.', 400);
+    }
   }
   const stepUpResult: TwoFactorStepUpResult = {};
   if (!await verifyPasskeyRegistrationStepUpRecheck(env, storage, freshUser, body, consumed.factorState, stepUpResult)) {

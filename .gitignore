@@ -348,3 +348,12 @@ my-passwords.csv
 my-passwords.txt
 vault-data.json
 backup-data.json
+
+# deep3240: renamed backup/export dumps, credential CSVs, editor rejects
+backup-*.json
+backup-*.csv
+export-*.json
+export-*.csv
+*credential*.csv
+*.orig
+*.rej

@@ -293,6 +293,7 @@ The CLI below is the equivalent power-user path and produces the same compatible
 **Generate (repo checkout, PowerShell or any shell with Node.js matching `engines`):** install the pinned dependencies first, then use the local `tsx` (`--no-install` prevents fetching an unpinned copy from the registry):
 
 ```powershell
+node scripts/validate-supply-chain.mjs --lockfile
 npm ci --legacy-peer-deps
 npx --no-install tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
 ```
@@ -319,6 +320,7 @@ First export the backup signer public key. Every V4 archive is signed with ML-DS
 2. Use the copy you saved when the backup was first configured, not one downloaded on the day of the restore from the possibly compromised server.
 
 ```powershell
+node scripts/validate-supply-chain.mjs --lockfile
 npm ci --legacy-peer-deps
 npx --no-install tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_YYYYMMDD_HHMMSS_abcde.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --signer-key $HOME\BitkeyRecovery\backup-signer-public.json --out-dir .\restored
 ```
@@ -455,6 +457,7 @@ Prerequisites: Node.js matching `engines` in `package.json`, a Cloudflare accoun
 ```powershell
 git clone https://github.com/linuxbt/bitkey.git
 cd bitkey
+node scripts/validate-supply-chain.mjs --lockfile
 npm ci --legacy-peer-deps
 npx --no-install wrangler login
 
@@ -493,6 +496,7 @@ npm run deploy:kv
 Local development runs the Worker with simulated D1/KV via Wrangler; no Cloudflare account is needed. Secrets come from a gitignored `.dev.vars` file (production uses Cloudflare Secrets instead — never copy production values into it):
 
 ```powershell
+node scripts/validate-supply-chain.mjs --lockfile
 npm ci --legacy-peer-deps
 Copy-Item .dev.vars.example .dev.vars   # POSIX: cp .dev.vars.example .dev.vars
 # Edit .dev.vars: replace every dummy value with a local throwaway one.

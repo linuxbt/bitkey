@@ -24,7 +24,7 @@ import {
   hasEmailAuth,
   isSendAvailable,
   isSendOwnerActive,
-  notifySendUpdateForRequest,
+  notifySendUpdatePublic,
   notifyVaultSyncForRequest,
   parseStoredSendData,
   purgeExpiredSend,
@@ -204,7 +204,7 @@ export async function handleAccessSend(request: Request, env: Env, accessId: str
     }
     const revisionDate = await storage.updateRevisionDate(send.userId);
     notifyVaultSyncForRequest(request, env, send.userId, revisionDate);
-    notifySendUpdateForRequest(request, env, send.id, send.userId, revisionDate);
+    notifySendUpdatePublic(env, send.id, send.userId, revisionDate);
     // deep1080: deliver the fresh row, not the pre-count snapshot.
     const creatorIdentifier = await getCreatorIdentifier(storage, current);
     return jsonResponse(sendToAccessResponse(current, creatorIdentifier));
@@ -319,7 +319,7 @@ export async function handleAccessSendFile(
   }
   const revisionDate = await storage.updateRevisionDate(send.userId);
   notifyVaultSyncForRequest(request, env, send.userId, revisionDate);
-  notifySendUpdateForRequest(request, env, send.id, send.userId, revisionDate);
+  notifySendUpdatePublic(env, send.id, send.userId, revisionDate);
 
   const token = await createSendFileDownloadToken(send.id, fileId, secret, await sendPasswordVersion(current));
   const url = new URL(request.url);
@@ -368,7 +368,7 @@ export async function handleAccessSendV2(request: Request, env: Env): Promise<Re
     }
     const revisionDate = await storage.updateRevisionDate(send.userId);
     notifyVaultSyncForRequest(request, env, send.userId, revisionDate);
-    notifySendUpdateForRequest(request, env, send.id, send.userId, revisionDate);
+    notifySendUpdatePublic(env, send.id, send.userId, revisionDate);
     const creatorIdentifier = await getCreatorIdentifier(storage, current);
     return jsonResponse(sendToAccessResponse(current, creatorIdentifier));
   }
@@ -432,7 +432,7 @@ export async function handleAccessSendFileV2(request: Request, env: Env, fileId:
   }
   const revisionDate = await storage.updateRevisionDate(send.userId);
   notifyVaultSyncForRequest(request, env, send.userId, revisionDate);
-  notifySendUpdateForRequest(request, env, send.id, send.userId, revisionDate);
+  notifySendUpdatePublic(env, send.id, send.userId, revisionDate);
 
   const downloadToken = await createSendFileDownloadToken(send.id, fileId, jwt.secret, await sendPasswordVersion(current));
   const url = new URL(request.url);

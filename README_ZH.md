@@ -321,6 +321,7 @@ Bitkey 自有密码面只用最高 NIST 类别：ML-KEM-1024（与 P-384 混合�
 先 `npm ci` 安装锁定版依赖，再用 `npx --no-install` 使用本地 `tsx`，避免从注册表拉取未锁定版本（Node.js 版本须符合 `engines`）：
 
 ```powershell
+node scripts/validate-supply-chain.mjs --lockfile
 npm ci --legacy-peer-deps
 npx --no-install tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
 ```
@@ -347,6 +348,7 @@ npx --no-install tsx scripts/bitkey-recovery.ts verify --recovery-file $HOME\Bit
 2. 使用首次配置备份时保存的那份，不要用还原当天从可能已失陷的服务器现下载的。
 
 ```powershell
+node scripts/validate-supply-chain.mjs --lockfile
 npm ci --legacy-peer-deps
 npx --no-install tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_YYYYMMDD_HHMMSS_abcde.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --signer-key $HOME\BitkeyRecovery\backup-signer-public.json --out-dir .\restored
 ```
@@ -468,6 +470,7 @@ Android、iOS 和桌面端尚待实测。浏览器扩展的双向编辑同步、
 ```powershell
 git clone https://github.com/linuxbt/bitkey.git
 cd bitkey
+node scripts/validate-supply-chain.mjs --lockfile
 npm ci --legacy-peer-deps
 npx --no-install wrangler login
 
@@ -505,6 +508,7 @@ npm run deploy:kv
 本地开发通过 Wrangler 以模拟 D1/KV 运行 Worker，不需要 Cloudflare 账号。密钥来自被 gitignore 的 `.dev.vars` 文件（生产环境用 Cloudflare Secret，绝不要把生产值抄进来）：
 
 ```powershell
+node scripts/validate-supply-chain.mjs --lockfile
 npm ci --legacy-peer-deps
 Copy-Item .dev.vars.example .dev.vars   # POSIX: cp .dev.vars.example .dev.vars
 # 编辑 .dev.vars：把每个 dummy 值换成本地一次性值。

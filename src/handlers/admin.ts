@@ -657,14 +657,17 @@ export async function handleAdminDeleteUser(
       isSelfDelete ? 409 : 404
     ), stepUpResult);
   }
-  for (const key of blobKeys) {
-    try {
-      await deleteBlobObject(env, key);
-    } catch {
-      // Row is gone; an orphaned blob is recoverable by storage
-      // cleanup, failing now would only misreport the delete.
-      console.warn('Admin user delete left an orphaned blob');
-    }
+  // deep3240: bounded concurrency instead of one round trip per blob.
+  for (let offset = 0; offset < blobKeys.length; offset += 8) {
+    await Promise.all(blobKeys.slice(offset, offset + 8).map(async (key) => {
+      try {
+        await deleteBlobObject(env, key);
+      } catch {
+        // Row is gone; an orphaned blob is recoverable by storage
+        // cleanup, failing now would only misreport the delete.
+        console.warn('Admin user delete left an orphaned blob');
+      }
+    }));
   }
   await Promise.all(pushUuids.map((uuid) => unregisterMobilePushDevice(env, uuid)));
   notifyUserLogout(env, target.id);

@@ -102,7 +102,10 @@ export function attachRotatedRecoveryCode(
 function readBodyString(body: Record<string, unknown>, names: string[]): string {
   for (const name of names) {
     const value = body[name];
-    if (typeof value === 'string') return value;
+    // deep3240: an empty/whitespace earlier alias must not shadow a
+    // valid later field (clients that always send currentTotpToken:''
+    // plus recoveryCode could never step up).
+    if (typeof value === 'string' && value.trim() !== '') return value;
   }
   return '';
 }
@@ -280,7 +283,8 @@ async function verifyExistingTwoFactorStepUpInner(
       'twoFactorToken', 'TwoFactorToken',
       'totpToken', 'TotpToken',
     ]).trim();
-    if (code) {
+    // deep3240: cap candidate length before any TOTP work.
+    if (code && code.length <= 64) {
       const matchedCounter = await findMatchingTotpCounter(user.totpSecret || '', code);
       verified = matchedCounter != null
         && await storage.consumeTotpLoginCounter(user.id, matchedCounter);
@@ -290,6 +294,7 @@ async function verifyExistingTwoFactorStepUpInner(
   if (!verified) {
     const recoveryCode = readBodyString(body, ['recoveryCode', 'RecoveryCode']);
     verifiedViaRecoveryCode = !!recoveryCode.trim()
+      && recoveryCode.length <= 256
       && recoveryCodeEquals(recoveryCode, user.totpRecoveryCode);
     verified = verifiedViaRecoveryCode;
   }

@@ -343,7 +343,7 @@ export default function App() {
     const handleAppNotify = (event: Event) => {
       const detail = (event as CustomEvent<AppNotifyDetail>).detail;
       if (!detail?.text) return;
-      pushToast(detail.type, detail.text);
+      pushToast(detail.type, detail.text, { persistent: detail.persistent === true });
     };
 
     window.addEventListener(APP_NOTIFY_EVENT, handleAppNotify as EventListener);

@@ -118,7 +118,12 @@ jobs:
                   for result in run.get("results", []):
                       if result.get("suppressions"):
                           continue
-                      rule = by_id.get(result.get("ruleId"), {})
+                      # deep3240: ruleId may be absent; fall back to rule.id/ruleIndex.
+                      rule_id = result.get("ruleId") or (result.get("rule") or {}).get("id")
+                      if not rule_id and isinstance(result.get("ruleIndex"), int) \
+                              and 0 <= result["ruleIndex"] < len(rules):
+                          rule_id = rules[result["ruleIndex"]].get("id")
+                      rule = by_id.get(rule_id, {})
                       props = rule.get("properties", {})
                       try:
                           severity = float(props.get("security-severity"))
@@ -137,7 +142,7 @@ jobs:
                           except (KeyError, IndexError, TypeError):
                               pass
                           failures.append("%s (%s) %s" % (
-                              result.get("ruleId"), severity, loc))
+                              rule_id, severity, loc))
           if failures:
               print("::error::Unsuppressed high/critical CodeQL findings:")
               for failure in failures:

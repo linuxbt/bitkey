@@ -31,6 +31,8 @@ export const CLIPBOARD_CLEAR_AFTER_MS = 60_000;
 // lock/logout/page-hide can clear it immediately instead of waiting for
 // the timer.
 let pendingSecret: string | null = null;
+// deep3240: copy sequence — only the latest copy registers pending.
+let copySequence = 0;
 let clearTimer: ReturnType<typeof setTimeout> | null = null;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let retryListenersArmed = false;
@@ -217,6 +219,7 @@ export async function copyTextToClipboard(value: string, options: CopyTextOption
   // when that action started; a stale one drops the copy before writing.
   const generation = options.lockGeneration ?? getLockGeneration();
   if (!isLockGenerationCurrent(generation)) return false;
+  const sequence = ++copySequence;
   try {
     await navigator.clipboard.writeText(text);
   } catch {
@@ -232,6 +235,11 @@ export async function copyTextToClipboard(value: string, options: CopyTextOption
     pendingSecret = text;
     await clearCopiedClipboardNow();
     return false;
+  }
+  if (sequence !== copySequence) {
+    // A newer copy superseded this one while the write was in
+    // flight; it owns the pending-clear registration.
+    return true;
   }
   if (options.secret !== false) {
     scheduleClipboardClear(text, options.clearAfterMs ?? CLIPBOARD_CLEAR_AFTER_MS);

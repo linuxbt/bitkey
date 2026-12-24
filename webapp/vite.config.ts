@@ -595,6 +595,17 @@ export default defineConfig(({ mode }) => {
       port: 5173,
       fs: {
         allow: [path.resolve(rootDir, '..')],
+        // deep3240: dev server must never serve secret-shaped files
+        // from the repo root it is allowed to read.
+        deny: [
+          '**/.env*',
+          '**/.dev.vars*',
+          '**/*.pem',
+          '**/*.key',
+          '**/wrangler.my.toml',
+          '**/*credential*.json',
+          '**/backup-private*',
+        ],
       },
       proxy: {
         '/api': 'http://127.0.0.1:8787',

@@ -18,7 +18,7 @@ export default function ToastHost({ toasts, onClose }: ToastHostProps) {
               <path d="M3 3l8 8M11 3l-8 8" />
             </svg>
           </button>
-          <div className="toast-progress" />
+          {!toast.persistent && <div className="toast-progress" />}
         </li>
       ))}
     </ul>

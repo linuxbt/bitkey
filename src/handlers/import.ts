@@ -447,6 +447,15 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       readAliasedImportProp(c, ['archivedDate', 'ArchivedDate', 'archivedAt', 'ArchivedAt', 'archived']),
       now
     );
+    // deep3240: keep the source creation date (clamped to
+    // [2000-01-01, now] like deleted/archived) instead of stamping
+    // every imported item with the import time.
+    const rawCreationDate = readAliasedImportProp<unknown>(
+      c, ['creationDate', 'CreationDate', 'createdAt', 'CreatedAt']);
+    const importedCreatedAt = (typeof rawCreationDate === 'string'
+      || typeof rawCreationDate === 'number')
+      ? normalizeImportedStateDate(rawCreationDate, now)
+      : null;
     const importedName = readAliasedImportProp<string | null>(c, ['name', 'Name']);
     const importedNotes = readAliasedImportProp<string | null>(c, ['notes', 'Notes']);
     const importedType = readAliasedImportProp<unknown>(c, ['type', 'Type']);
@@ -458,8 +467,23 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       skippedCiphers.push({ index: i, sourceId, reason: 'Missing encrypted name or invalid sealed data.' });
       continue;
     }
-    if (!Number.isInteger(Number(importedType)) || Number(importedType) < 1 || Number(importedType) > 8) {
+    // deep3240: strict integer type — "1"/true/[1] must not coerce
+    // into a login item; reprompt/favorite likewise (below).
+    if (typeof importedType !== 'number' || !Number.isInteger(importedType)
+      || importedType < 1 || importedType > 8) {
       skippedCiphers.push({ index: i, sourceId, reason: `Unsupported cipher type ${String(importedType)}.` });
+      continue;
+    }
+    if (importedReprompt != null
+      && !(typeof importedReprompt === 'number' && Number.isInteger(importedReprompt)
+        && (importedReprompt === 0 || importedReprompt === 1))) {
+      skippedCiphers.push({ index: i, sourceId, reason: 'Cipher reprompt must be the integer 0 or 1.' });
+      continue;
+    }
+    if (importedFavorite != null
+      && typeof importedFavorite !== 'boolean'
+      && importedFavorite !== 0 && importedFavorite !== 1) {
+      skippedCiphers.push({ index: i, sourceId, reason: 'Cipher favorite must be a boolean.' });
       continue;
     }
     // Nested array bounds are checked before any .map over them, and
@@ -576,7 +600,7 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       // Sealed blob only in its validated shape; arbitrary `data`
       // strings are not stored beside a normal encrypted name.
       data: sealedData,
-      createdAt: now,
+      createdAt: importedCreatedAt ?? now,
       updatedAt: now,
       archivedAt,
       deletedAt,

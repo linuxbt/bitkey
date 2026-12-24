@@ -243,7 +243,7 @@ jobs:
           # separate writable output mount and is copied back, so a
           # compromised scanner image cannot modify the checkout.
           mkdir -p "$RUNNER_TEMP/semgrep-out"
-          docker run --rm \
+          docker run --rm --network=none \
             -v "${PWD}:/src:ro" \
             -v "$RUNNER_TEMP/semgrep-out:/out" \
             -w /src \
@@ -282,7 +282,12 @@ jobs:
               for result in run.get("results", []):
                   if result.get("suppressions"):
                       continue
-                  rule = by_id.get(result.get("ruleId"), {})
+                  # deep3240: ruleId may be absent; fall back to rule.id/ruleIndex.
+                  rule_id = result.get("ruleId") or (result.get("rule") or {}).get("id")
+                  if not rule_id and isinstance(result.get("ruleIndex"), int) \
+                          and 0 <= result["ruleIndex"] < len(rules):
+                      rule_id = rules[result["ruleIndex"]].get("id")
+                  rule = by_id.get(rule_id, {})
                   level = result.get("level") or rule.get(
                       "defaultConfiguration", {}).get("level", "warning")
                   if level == "error":
@@ -294,7 +299,7 @@ jobs:
                               phys.get("region", {}).get("startLine", "?"))
                       except (KeyError, IndexError, TypeError):
                           pass
-                      failures.append("%s %s" % (result.get("ruleId"), loc))
+                      failures.append("%s %s" % (rule_id, loc))
           if failures:
               print("::error::Unsuppressed ERROR-level Semgrep findings:")
               for failure in failures:
@@ -404,12 +409,18 @@ jobs:
               sarif = json.load(fh)
           failures = []
           for run in sarif.get("runs", []):
+              rules = run.get("tool", {}).get("driver", {}).get("rules", [])
               for result in run.get("results", []):
                   if result.get("suppressions"):
                       continue
-                  if result.get("ruleId") in GATED:
+                  # deep3240: rule.id/ruleIndex fallback (see CodeQL gate).
+                  rule_id = result.get("ruleId") or (result.get("rule") or {}).get("id")
+                  if not rule_id and isinstance(result.get("ruleIndex"), int) \
+                          and 0 <= result["ruleIndex"] < len(rules):
+                      rule_id = rules[result["ruleIndex"]].get("id")
+                  if rule_id in GATED:
                       message = result.get("message", {}).get("text", "")
-                      failures.append("%s: %s" % (result.get("ruleId"), message))
+                      failures.append("%s: %s" % (rule_id, message))
           if failures:
               print("::error::Gated OpenSSF Scorecard checks regressed:")
               for failure in failures:

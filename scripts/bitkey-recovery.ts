@@ -29,7 +29,7 @@
  * (backup-public.json) cannot register and must not be pasted anywhere.
  */
 import { createHash } from 'node:crypto';
-import { chmodSync, closeSync, constants as fsConstants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, fsyncSync, constants as fsConstants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { unzipSync, zipSync } from 'fflate';
 import {
@@ -176,15 +176,27 @@ export async function keygen(options: KeygenOptions): Promise<KeygenOutput> {
       try {
         writeFileSync(temp, contents, { mode: mode ?? 0o644, flag: 'wx' });
         if (mode) chmodSync(temp, mode);
+        // deep3240: fsync before rename (best effort — some
+        // filesystems/platforms refuse), so a crash cannot leave a
+        // renamed-but-empty recovery file.
+        try {
+          const fd = openSync(temp, 'r');
+          try { fsyncSync(fd); } finally { closeSync(fd); }
+        } catch { /* best effort */ }
         renameSync(temp, target);
       } catch (error) {
         try { unlinkSync(temp); } catch { /* already gone */ }
         throw error;
       }
     };
-    writeAtomic('backup-private.bitkey', serializeRecoveryFile(recoveryFile), 0o600);
+    // deep3240: private recovery file LAST — a crash mid-keygen
+    // leaves only public artifacts, never a private key whose
+    // public half/fingerprint were never written (or vice versa a
+    // registered public key with no recovery file is impossible to
+    // mistake for complete).
     writeAtomic('backup-public.json', exported.json);
     writeAtomic('fingerprint.txt', keyId + '\n');
+    writeAtomic('backup-private.bitkey', serializeRecoveryFile(recoveryFile), 0o600);
     return { publicKeyJson: exported.json, fingerprint: keyId, recoveryFile: serializeRecoveryFile(recoveryFile) };
   } finally {
     pair.mlkemSecretKey.fill(0);
@@ -262,6 +274,8 @@ const CLI_MAX_BACKUP_ENTRY_COUNT = 10_000;
 const CLI_MAX_BACKUP_EXTRACTED_BYTES = 64 * 1024 * 1024;
 // A manifest listing 10k attachment blobs is ~2 MiB; 16 MiB is ample.
 const CLI_MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
+// deep3240: signature.json is a small envelope (server caps it at 1 MiB too).
+const CLI_MAX_SIGNATURE_BYTES = 1024 * 1024;
 // db.enc cap: MAX_BACKUP_DB_ENC_BYTES imported from backup-v4.ts (shared
 // formula with the server), not a CLI-private number.
 /** Local read limit for a compressed backup archive (server export limit is 64 MiB). */
@@ -319,6 +333,9 @@ function assertBackupArchiveBounds(files: Record<string, Uint8Array>): void {
     total += bytes.byteLength;
     if (name === 'db.enc' && bytes.byteLength > MAX_BACKUP_DB_ENC_BYTES) {
       throw new Error('Backup archive database payload is too large');
+    }
+    if (name === 'signature.json' && bytes.byteLength > CLI_MAX_SIGNATURE_BYTES) {
+      throw new Error('Backup archive signature is too large');
     }
     if (total > CLI_MAX_BACKUP_EXTRACTED_BYTES) {
       throw new Error('Backup archive expands beyond the current restore limit');
@@ -483,6 +500,9 @@ async function assertBackupArchiveSignature(
   const signatureBytes = files['signature.json'];
   if (!signatureBytes) {
     throw new Error('Backup archive is not signed; signed archives are required');
+  }
+  if (signatureBytes.byteLength > CLI_MAX_SIGNATURE_BYTES) {
+    throw new Error('Backup archive signature is too large');
   }
   if (!options.signerKeyJson) {
     throw new Error('Backup archive is signed but no signer key was provided; pass --signer-key <file>');
@@ -798,6 +818,9 @@ export function assertZipCentralDirectoryBounds(zip: Uint8Array): void {
     }
     if (name === 'manifest.json' && uncompressedSize > CLI_MAX_MANIFEST_BYTES) {
       throw new Error('Backup archive manifest is too large');
+    }
+    if (name === 'signature.json' && uncompressedSize > CLI_MAX_SIGNATURE_BYTES) {
+      throw new Error('Backup archive signature is too large');
     }
     offset += 46 + nameLength + extraLength + commentLength;
   }

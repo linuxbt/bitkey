@@ -507,6 +507,21 @@ export function createAuthedFetch(
     }
     const idempotent = !carriesOneTimeCode
       && (method === 'GET' || method === 'HEAD' || method === 'PUT' || method === 'DELETE');
+    // deep3240: Bearer only ever goes to our own origin. A
+    // cross-origin input (bug or injected URL) is fetched bare,
+    // with any caller Authorization stripped.
+    let sameOrigin = true;
+    try {
+      const base = typeof location !== 'undefined' ? location.href : 'http://localhost/';
+      sameOrigin = new URL(input, base).origin === new URL(base).origin;
+    } catch {
+      sameOrigin = false;
+    }
+    if (!sameOrigin) {
+      const bareHeaders = new Headers(init.headers || {});
+      bareHeaders.delete('Authorization');
+      return fetch(input, { ...init, cache: init.cache ?? 'no-store', headers: bareHeaders });
+    }
     const session = getSession();
     if (!session?.accessToken) throw new Error(t('txt_offline_vault_readonly'));
     const generationAtStart = options.getSessionGeneration?.();

@@ -402,6 +402,11 @@ export function validateLockfilePackages(packages, overrides = {}) {
       continue;
     }
     problems.push(...installScriptProblems(name, entry, key));
+    // deep3240: a shrinkwrap flag means bundled deps ride the tarball
+    // outside the lockfile graph binding.
+    if (entry.hasShrinkwrap) {
+      problems.push(`package-lock.json: ${key} hasShrinkwrap (bundled shrinkwrap is not allowed)`);
+    }
     if (entry.link) {
       // A workspace/link entry installs local code under a package
       // name with no tarball identity at all. This repo has no
@@ -716,7 +721,7 @@ export async function validateLockfileRegistry(packages, fetchVersion) {
     byIdentity.get(identity).copies.push({ key, entry });
   }
   const queue = [...byIdentity.values()];
-  const fields = ['dependencies', 'optionalDependencies', 'peerDependencies', 'peerDependenciesMeta', 'bundleDependencies', 'bundledDependencies'];
+  const fields = ['dependencies', 'optionalDependencies', 'peerDependencies', 'peerDependenciesMeta', 'bundleDependencies', 'bundledDependencies', 'os', 'cpu', 'engines'];
   async function worker() {
     while (queue.length) {
       const { name, version, copies } = queue.shift();
@@ -1031,6 +1036,22 @@ export function validateDomainSync(rules, meta, baselineRules = null) {
   if (meta.source !== 'https://github.com/bitwarden/server') {
     problems.push(`global_domains meta: unexpected source ${meta.source}`);
   }
+  // deep3240: ref/generatedAt are part of the provenance record —
+  // a malformed ref or unparseable/future timestamp is tampering
+  // or a broken sync, not metadata to wave through.
+  if (meta.ref !== undefined
+    && (typeof meta.ref !== 'string'
+      || !/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(meta.ref) || meta.ref.includes('..'))) {
+    problems.push(`global_domains meta: invalid ref ${JSON.stringify(meta.ref)}`);
+  }
+  if (meta.generatedAt !== undefined) {
+    const generatedMs = typeof meta.generatedAt === 'string'
+      ? Date.parse(meta.generatedAt) : NaN;
+    if (!Number.isFinite(generatedMs)
+      || generatedMs > Date.now() + 24 * 60 * 60 * 1000) {
+      problems.push(`global_domains meta: invalid generatedAt ${JSON.stringify(meta.generatedAt)}`);
+    }
+  }
   if (baselineRules) {
     if (!/^[0-9a-f]{40}$/.test(meta.resolvedSha || '')) {
       problems.push(
@@ -1069,9 +1090,27 @@ export function validateDomainSync(rules, meta, baselineRules = null) {
   return problems;
 }
 
+export function validateCustomDomainRules(customRules, bitwardenRules) {
+  // deep3240: the custom file ships empty; when populated it must
+  // pass the same rule validation and its types must not collide
+  // with upstream types (a collision merges credential groups).
+  if (Array.isArray(customRules) && customRules.length === 0) return [];
+  const problems = validateDomainRules(customRules, 'global_domains.custom.json');
+  const upstreamTypes = new Set((bitwardenRules || []).map((r) => r?.type));
+  for (const rule of Array.isArray(customRules) ? customRules : []) {
+    if (upstreamTypes.has(rule?.type)) {
+      problems.push(
+        `global_domains.custom.json: type ${rule.type} collides with a bitwarden rule type`);
+    }
+  }
+  return problems;
+}
+
 function checkDomains(baselinePath) {
   const rules = readJson('src/static/global_domains.bitwarden.json');
   const meta = readJson('src/static/global_domains.bitwarden.meta.json');
+  const customRules = readJson('src/static/global_domains.custom.json');
+  for (const p of validateCustomDomainRules(customRules, rules)) fail(p);
   let baselineRules = null;
   if (baselinePath) {
     baselineRules = JSON.parse(readFileSync(path.resolve(baselinePath), 'utf8'));
@@ -1196,6 +1235,17 @@ const MUST_IGNORE = [
   'my-passwords.txt',
   'vault-data.json',
   'backup-data.json',
+  // deep3240: renamed backup/export dumps + editor rejects.
+  'backup-20261224.json',
+  'nested/backup-20261224.json',
+  'export-20261224.json',
+  'nested/export-20261224.json',
+  'my-credentials.csv',
+  'nested/credential-dump.csv',
+  'config.toml.orig',
+  'nested/wrangler.toml.orig',
+  'backup-20261224.csv',
+  'export-20261224.csv',
   // deep1800: root-level restore-drill dumps.
   'db.json',
   'data.json',
@@ -1231,6 +1281,7 @@ const MUST_NOT_IGNORE = [
   'webapp/src/lib/vault-backup.ts',
   'scripts/deep1680.test.ts',
   'scripts/deep3120.test.ts',
+  'scripts/deep3240.test.ts',
 ];
 
 function isIgnored(relPath) {
@@ -1264,6 +1315,13 @@ function checkGitignore() {
 // itself remains the authority on config validity.
 function parseTomlSurface(text) {
   const sections = new Map(); // header -> array of block maps
+  // deep3240: duplicate [section] headers / duplicate keys are
+  // invalid TOML that wrangler may read last-wins while this drift
+  // check read first-wins — record them as problems.
+  const problems = [];
+  sections.problems = problems;
+  const seenPlainSections = new Set();
+  let currentSection = '';
   let current = {};
   sections.set('', [current]);
   for (const rawLine of String(text).split('\n')) {
@@ -1271,7 +1329,15 @@ function parseTomlSurface(text) {
     if (!line) continue;
     const header = /^(\[\[?[^\]]+\]?\]?)$/.exec(line);
     if (header && line.startsWith('[')) {
+      const isArray = line.startsWith('[[');
       const name = line.replace(/^\[\[?/, '').replace(/\]\]?$/, '').trim();
+      currentSection = name;
+      if (!isArray) {
+        if (seenPlainSections.has(name)) {
+          problems.push(`duplicate wrangler section [${name}]`);
+        }
+        seenPlainSections.add(name);
+      }
       current = {};
       if (!sections.has(name)) sections.set(name, []);
       sections.get(name).push(current);
@@ -1280,6 +1346,10 @@ function parseTomlSurface(text) {
     const kv = /^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/.exec(line);
     if (kv) {
       const value = kv[2].trim().replace(/\s+/g, ' ');
+      if (Object.prototype.hasOwnProperty.call(current, kv[1])) {
+        problems.push(
+          `duplicate wrangler key ${kv[1]} in [${currentSection || 'top-level'}]`);
+      }
       current[kv[1]] = value;
       // deep2520: a multi-line array value is invisible to this
       // line-based surface (continuation lines are dropped, both
@@ -1363,6 +1433,17 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
   // observability, service bindings, env overrides, ...) would
   // otherwise deploy unreviewed.
   for (const [cfg, label] of [[template, 'template'], [local, localLabel]]) {
+    for (const problem of cfg.problems || []) {
+      problems.push(`${label}: ${problem}`);
+    }
+    // deep3240: a migrations block carrying both class keys is
+    // ambiguous (which class set deploys?).
+    for (const block of cfg.get('migrations') || []) {
+      if (block.new_classes && block.new_sqlite_classes) {
+        problems.push(
+          `${label}: [[migrations]] block sets both new_classes and new_sqlite_classes`);
+      }
+    }
     for (const section of cfg.keys()) {
       if (!KNOWN_WRANGLER_SECTIONS.has(section)) {
         problems.push(
@@ -1430,6 +1511,18 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
   compareKeys('build', ['command']);
   compareKeys('assets', ['binding', 'directory', 'html_handling', 'not_found_handling', 'run_worker_first']);
   compareKeys('triggers', ['crons']);
+  // deep3240: [vars] is plaintext config — secret-shaped keys there
+  // mean a credential was pasted into vars instead of Secrets.
+  for (const [cfg, label] of [[template, 'template'], [local, localLabel]]) {
+    for (const block of cfg.get('vars') || []) {
+      for (const key of Object.keys(block)) {
+        if (/(secret|password|passwd|token|api[_-]?key|private[_-]?key|credential)/i.test(key)) {
+          problems.push(
+            `${label}: [vars] key ${key} looks like a secret — use a Cloudflare Secret, not a plaintext var`);
+        }
+      }
+    }
+  }
   // Vars: same keys (a new template var must reach the local copy),
   // values are the deployer's choice.
   const templateVarKeys = Object.keys(template.get('vars')?.[0] || {}).sort();

@@ -16,7 +16,8 @@ export function captureRotatedRecoveryCode(resp: Response): void {
   const code = resp.headers.get('X-NodeWarden-New-Recovery-Code');
   if (!code || code === lastNotifiedRotatedRecoveryCode) return;
   lastNotifiedRotatedRecoveryCode = code;
-  dispatchAppNotify('warning', t('txt_backup_recovery_code_rotated', { code }));
+  // deep3240: the replacement code is shown once — never auto-dismiss.
+  dispatchAppNotify('warning', t('txt_backup_recovery_code_rotated', { code }), { persistent: true });
 }
 export type SessionSetter = (next: SessionState | null) => void;
 

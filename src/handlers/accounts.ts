@@ -1338,7 +1338,7 @@ function deviceVerificationSettingsResponse(_user: User): Record<string, unknown
   };
 }
 
-async function yubiKeySettingsResponse(storage: StorageService, env: Env, user: User): Promise<Record<string, unknown>> {
+async function yubiKeySettingsResponse(storage: StorageService, env: Env, user: User, options: { includeSecretKey?: boolean } = {}): Promise<Record<string, unknown>> {
   void storage;
   const credentials = await getYubicoCredentials(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const canManageCredentials = user.role === 'admin' && user.status === 'active';
@@ -1349,7 +1349,12 @@ async function yubiKeySettingsResponse(storage: StorageService, env: Env, user: 
     ...(canManageCredentials
       ? {
           YubicoClientId: credentials?.clientId ?? '',
-          YubicoSecretKey: credentials?.secretKey ?? '',
+          // deep3240: the identical-resubmit short-circuit below runs
+          // without step-up proof, so it must not re-disclose the
+          // Yubico secret key; only step-up-proven paths include it.
+          ...(options.includeSecretKey === false
+            ? {}
+            : { YubicoSecretKey: credentials?.secretKey ?? '' }),
         }
       : {}),
   };
@@ -1518,9 +1523,15 @@ export async function handlePutTwoFactorAuthenticator(request: Request, env: Env
   if (isTotpEnabled(user.totpSecret)
     && normalizeTotpSecret(user.totpSecret || '') === key
     && user.totpRecoveryCode) {
+    // deep3240: the no-op path still verifies a guessable code, so it
+    // draws on the step-up budget like the same-secret exemption in
+    // handleSetTotpStatus (refunded on success).
+    const budget = await reserveStepUpProofBudget(env, user.id);
+    if (budget && !budget.allowed) return errorResponse('Invalid token.', 400);
     if (await findMatchingTotpCounter(key, token) == null) {
       return errorResponse('Invalid token.', 400);
     }
+    if (budget) await budget.refund();
     return jsonResponse(twoFactorAuthenticatorResponse(true, key));
   }
   const matchedCounter = await findMatchingTotpCounter(key, token);
@@ -1611,7 +1622,7 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
   if (user.totpRecoveryCode
     && submittedNfc === !!user.yubikeyNfc
     && submittedPublicIds.every((publicId, index) => publicId === (storedPublicIds[index] ?? null))) {
-    return jsonResponse(await yubiKeySettingsResponse(storage, env, user));
+    return jsonResponse(await yubiKeySettingsResponse(storage, env, user, { includeSecretKey: false }));
   }
   // Replacing the whole YubiKey set (or first-enabling it while another
   // factor exists) needs proof of the existing factor, not just the
@@ -1964,9 +1975,13 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
     if (isTotpEnabled(user.totpSecret)
       && normalizeTotpSecret(user.totpSecret || '') === normalizedSecret
       && user.totpRecoveryCode) {
+      // deep3240: see authenticator endpoint — budget the guess.
+      const budget = await reserveStepUpProofBudget(env, user.id);
+      if (budget && !budget.allowed) return errorResponse('Invalid TOTP token', 400);
       if (await findMatchingTotpCounter(normalizedSecret, body.token) == null) {
         return errorResponse('Invalid TOTP token', 400);
       }
+      if (budget) await budget.refund();
       return jsonResponse({ enabled: true, object: 'twoFactor' });
     }
     // A userVerificationToken is only issued after step-up at

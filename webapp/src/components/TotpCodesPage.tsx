@@ -106,10 +106,11 @@ export default function TotpCodesPage(props: TotpCodesPageProps) {
   });
 
   async function doCopyCode(cipher: Cipher): Promise<void> {
-    // Right after approval the refresh effect may not have run yet, so
-    // fall back to computing the current code directly.
-    const code = totpCodes[cipher.id]?.code
-      || (await calcTotpNow(cipher.login?.decTotp || '').catch(() => null))?.code
+    // deep3240: always compute at copy time — the cached code may
+    // have rolled over since the last refresh tick. Cache is only
+    // a fallback when computation fails.
+    const code = (await calcTotpNow(cipher.login?.decTotp || '').catch(() => null))?.code
+      || totpCodes[cipher.id]?.code
       || '';
     if (code) await copyTextWithFeedback(code, { successMessage: t('txt_code_copied') });
   }

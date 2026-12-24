@@ -132,6 +132,10 @@ const ALLOWED_METADATA_KEYS = new Set([
   'sessionsRevoked',
   'kem',
   'publicKeyBytes',
+  // deep3240: backup key descriptors actually emitted.
+  'keyId',
+  'previousKeyId',
+  'pinnedPreviousSigner',
 ]);
 
 // deep2520: boolean metadata keys keep only real booleans. A
@@ -154,6 +158,7 @@ const BOOLEAN_METADATA_KEYS = new Set([
   'updatedPrivateKey',
   'updatedPublicKey',
   'sessionsRevoked',
+  'pinnedPreviousSigner',
 ]);
 
 const AUDIT_RETENTION_DAY_OPTIONS = [7, 30, 90, 180, 365] as const;
@@ -271,7 +276,8 @@ function sanitizeMetadata(metadata: Record<string, unknown>): Record<string, unk
     // and a KEM algorithm id, never key material.
     if (SENSITIVE_KEY_RE.test(key)
       && !BOOLEAN_METADATA_KEYS.has(key)
-      && key !== 'kem' && key !== 'publicKeyBytes') continue;
+      && key !== 'kem' && key !== 'publicKeyBytes'
+      && key !== 'keyId' && key !== 'previousKeyId') continue;
     if (Array.isArray(value)) {
       clean[key] = value.length;
       continue;
@@ -298,8 +304,19 @@ function sanitizeMetadata(metadata: Record<string, unknown>): Record<string, unk
       clean[key] = value.toLowerCase();
       continue;
     }
+    // deep3240: key ids are SHA-256 fingerprints, kept only in exact
+    // 64-hex shape like inviteId; anything else is dropped.
+    if ((key === 'keyId' || key === 'previousKeyId')
+      && typeof value === 'string') {
+      if (/^[0-9a-f]{64}$/i.test(value)) clean[key] = value.toLowerCase();
+      continue;
+    }
+    // deep3240: truncate before redacting (bounded regex work on
+    // attacker-sized strings; the kept prefix is half the cap, so a
+    // secret split at the truncation boundary is never stored).
     clean[key] = typeof value === 'string'
-      ? redactAuditMetadataValue(value).slice(0, MAX_METADATA_VALUE_LENGTH)
+      ? redactAuditMetadataValue(value.slice(0, MAX_METADATA_VALUE_LENGTH * 2))
+        .slice(0, MAX_METADATA_VALUE_LENGTH)
       : value;
   }
   return clean;
@@ -366,7 +383,16 @@ export function buildAuditLog(event: AuditEventInput): AuditLog {
   const metadata = sanitizeMetadata(event.metadata || {});
   let metadataJson = JSON.stringify(metadata);
   if (new TextEncoder().encode(metadataJson).byteLength > MAX_METADATA_BYTES) {
-    metadataJson = JSON.stringify({ truncated: true });
+    // deep3240: drop keys (largest first) until it fits instead of
+    // discarding the whole metadata object.
+    const kept: Record<string, unknown> = { ...metadata, truncated: true };
+    const keysBySize = Object.keys(metadata).sort((a, b) =>
+      JSON.stringify(metadata[b]).length - JSON.stringify(metadata[a]).length);
+    for (const key of keysBySize) {
+      if (new TextEncoder().encode(JSON.stringify(kept)).byteLength <= MAX_METADATA_BYTES) break;
+      delete kept[key];
+    }
+    metadataJson = JSON.stringify(kept);
   }
   return {
     id: generateUUID(),

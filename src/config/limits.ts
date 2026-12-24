@@ -256,7 +256,9 @@
     sendNameMaxLength: 1000,
     sendNotesMaxLength: 10000,
     sendKeyMaxLength: 10000,
-    sendPasswordMaxLength: 10000,
+    // deep3240: aligned with the public-access candidate cap (1024);
+    // a longer plaintext password could be created but never verified.
+    sendPasswordMaxLength: 1024,
     // Serialized Send text/file data cap (encrypted text payload included).
     // Send text/file 数据序列化上限（含加密文本载荷）。
     sendDataMaxBytes: 512 * 1024,

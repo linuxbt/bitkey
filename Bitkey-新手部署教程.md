@@ -329,6 +329,7 @@ preview_urls = false
 1. 在私有终端中，从本仓库检出目录运行（Node.js 版本须符合 `package.json` 的 `engines`）。先 `npm ci` 安装锁定版依赖，再用 `npx --no-install` 使用本地 `tsx`，避免从注册表拉取未锁定版本：
 
    ~~~powershell
+   node scripts/validate-supply-chain.mjs --lockfile
    npm ci --legacy-peer-deps
    npx --no-install tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
    npx --no-install tsx scripts/bitkey-recovery.ts verify --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey
@@ -357,6 +358,7 @@ preview_urls = false
 3. 在项目文件夹运行：
 
    ~~~powershell
+   node scripts/validate-supply-chain.mjs --lockfile
    npm ci --legacy-peer-deps
    npx --no-install tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_xxx.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --signer-key $HOME\BitkeyRecovery\backup-signer-public.json --out-dir .\restored
    ~~~
@@ -775,13 +777,14 @@ id = "替换为你现有KV命名空间的真实ID"
 
 - Deep1200（导入/导出/备份）：导入条目只按已知字段重建——未知嵌套字段直接丢弃不再入库；畸形条目或明文/空文件夹名只跳过该条目/文件夹（计入导入汇总，其条目无文件夹导入），不再整批失败；`ciphers`/`folders` 非数组返回 `400`。ZIP 导出附件名做解压安全清洗（`..`、Windows 非法字符、`CON` 等保留名会被改写，正常名字不变）。下载远程备份归档或备份附件 blob 现在与备份导出一样写审计日志。空备份路径被拒绝（列目的地根目录仍可）。本地恢复按签名 manifest 复检附件大小/SHA-256；恢复 CLI 在解压前先从中央目录校验 ZIP 边界（条目数、大小、重复/穿越文件名）；V4 解密逐 chunk 按已认证 manifest 验哈希。
 
-- Deep1440（行为变化）：永久信任设备只延长该设备最新的一枚 remember token 并删除旧的（该设备其他会话如被要求请重新登录）。Passkey 注册只提供 Ed25519/ES256。回收站条目只读：编辑或加附件前先恢复；条目类型不能再通过更新改变。导入忽略内嵌的附件元数据（附件仍如以前在导入后单独上传），不完整的 SSH 密钥/FIDO2 条目记为 skipped。附件文件名/key 超过 2048 字符会被拒绝，除非与已存储值相同。布尔变量（`HIDE_WEB_VAULT`、`ENABLE_PUSH_RELAY`、`DISABLE_ICON_DOWNLOAD`）接受 `1/true/yes/on` 与 `0/false/no/off`；其他非空值一律 fail-closed（隐藏保险库、关闭推送中继、关闭图标）——恢复隐藏的保险库请设 `HIDE_WEB_VAULT=0` 或删除该变量。邀请删除只接受不透明的 invite id。Yubico secret key 改为密封存储，旧明文自动迁移。Send 对未知授权类型 fail-closed。ZIP 导出在浏览器内拒绝附件总量超过 128 MiB，备份导出/本地恢复文件上限 64 MiB。
+- Deep1440（行为变化）：永久信任设备只延长该设备最新的一枚 remember token 并删除旧的（该设备其他会话如被要求请重新登录）。Passkey 注册只提供 Ed25519/ES256。回收站条目只读：编辑或加附件前先恢复；条目类型不能再通过更新改变。导入忽略内嵌的附件元数据（附件仍如以前在导入后单独上传），不完整的 SSH 密钥/FIDO2 条目记为 skipped。附件文件名/key 超过 2048 字符会被拒绝，除非与已存储值相同。布尔变量（`HIDE_WEB_VAULT`、`ENABLE_PUSH_RELAY`）接受 `1/true/yes/on` 与 `0/false/no/off`；其他非空值一律 fail-closed（隐藏保险库、关闭推送中继）。（`DISABLE_ICON_DOWNLOAD` 在 Deep1440 时属此布尔族；Deep1800 起只有确切的 `0` 才开启图标，见下。）——恢复隐藏的保险库请设 `HIDE_WEB_VAULT=0` 或删除该变量。邀请删除只接受不透明的 invite id。Yubico secret key 改为密封存储，旧明文自动迁移。Send 对未知授权类型 fail-closed。ZIP 导出在浏览器内拒绝附件总量超过 128 MiB，备份导出/本地恢复文件上限 64 MiB。
 
 - Deep1560（行为变化）：Passkey 认证挑战有效期由 17 分钟缩短为 5 分钟（创建与 key-set 更新不变），请及时完成仪式或重新发起。Send 创建/更新时 password/notes 传非字符串值会被拒绝（`400`），不再静默丢弃，避免 Send 意外变成无保护。旧版每周/每月备份计划（168/720 小时）可再次保存，间隔上限改为 720 小时。原样回传附件已存元数据不再刷新保险库 revision，文件夹名存入前会 trim，畸形同步响应不再能把缓存保险库覆盖成空快照。恢复 CLI 拒绝重复 option，不再静默取最后一个。
 - Deep1680（行为变化）：Send 的 name/notes/key/text/file-name 与条目的 `data` 字段现在必须是加密/密封值——新写入的明文会被拒绝（`400`），原样回显旧存量值仍允许，旧行保持可编辑。被封禁（banned）的设备在登录、刷新令牌和已有访问令牌上都会被拒绝。同步不再列出已过删除日期的 Send（已过期但未到删除日期的仍显示，可继续编辑），回收站条目在恢复前也拒绝改 favorite。Passkey 登录只为 Web Vault 会话签发备份设置用的 user-verification token。恢复 CLI 现在要求 pinned signer 文件带 `keyId` 并按公钥重算指纹——旧文件没有 keyId 的请重新导出 signer 公钥。
 - Deep1800（行为变化）：被封禁用户的公开 Send 不再可访问（与过期 Send 相同的不可用响应），账号恢复 active 后才恢复。网站图标只由确切的 `DISABLE_ICON_DOWNLOAD=0` 开启——`false`/`no`/`off` 不再开启，与本教程一致。`HIDE_WEB_VAULT=1` 时官方客户端的 Passkey connector 页面可再次正常加载。用声明了非默认 `digits`/`period`（非 6/30）的 `otpauth://` URI 注册验证器会被拒绝。旧版 Web Vault 按邮箱存下的签名钥匙 pin 会在下次登录时自动迁移；若服务器随后出示不同的钥匙，会像任何钥匙变更一样要求你确认。
 
 - Deep2040（行为变化）：邀请链接改用 hash 形式（`/#/register?invite=…`），邀请码不再出现在发往服务器的请求行里——旧的 query 形式链接仍可用，打开时会被清理。路径形式的 Send 链接（`/send/<id>/<key>`）打开时自动改写为 hash 形式。签发新的 2FA remember token 会退役同一设备的旧 token（永久信任的到期时间会继承）。ZIP/JSON 导出遇到附件文件缺失（404）时跳过并提示数量，不再整单中止。等价域名更新若 domains 字段不是数组，会在消耗一步验证代码之前以 `400` 拒绝。应用外壳与 service worker 每次加载都会重新验证，长时间打开的标签页每小时检查新的 service worker。
+- Deep3240（行为变化）：原样重交 YubiKey/TOTP 设置不再回显 Yubico secret 且计入 step-up 预算；有 TOTP/YubiKey 时可删唯一 WebAuthn 二步凭证；登录 Passkey 注册期间因子状态变化须重走。导入保留源 creationDate（钳制），type/reprompt 非整数或 favorite 非布尔的条目跳过并报告。Send 密码上限对齐公开访问的 1024 字符，文件 Send 更新改名生效或明确报错，Send 列表不再显示已到删除日期的行。CSV 导出在秘密单元格可能被当作表格公式时警告（永不转义原值）。轮换恢复码提示不再自动消失，打印 Web Vault 不输出内容，恢复 CLI 私钥文件最后写。`npm ci` 前先跑 `node scripts/validate-supply-chain.mjs --lockfile`（上方命令片段已包含）。
 
 ## 13. 官方参考资料
 

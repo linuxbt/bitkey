@@ -1009,6 +1009,14 @@ function validateIncomingAttachmentMetadata(cipherData: any, storedAttachments: 
     // deep1440: caps are 2048 now, but echoing the stored value back
     // unchanged stays allowed so legacy over-cap rows remain editable.
     const stored = storedAttachments.find((a) => a.id === item.id);
+    // deep3240: an explicit empty fileName is not a rename to
+    // nothing; refuse it instead of silently ignoring the field
+    // (echoing a legacy stored empty value stays allowed).
+    if (item.hasFileName && typeof item.fileName === 'string'
+      && item.fileName.trim() === ''
+      && String(stored?.fileName || '').trim() !== '') {
+      return 'Attachment fileName must not be empty.';
+    }
     if (item.hasFileName && item.fileName != null && item.fileName !== ''
       && String(item.fileName).trim() !== String(stored?.fileName || '').trim()
       && !optionalEncStringWithin(item.fileName, LIMITS.request.attachmentFileNameMaxLength)) {
@@ -1041,9 +1049,10 @@ function cipherUpdateProofWording(
   keyRewritten: boolean,
   attachmentMetadataChanged: boolean,
   bulkOverwrite = false,
-  bulkArchive = false
+  bulkArchive = false,
+  bulkMove = false
 ): { action: string; webVaultHint: string } {
-  if (!repromptRemoved && !keyRewritten && !bulkOverwrite && !bulkArchive && attachmentMetadataChanged) {
+  if (!repromptRemoved && !keyRewritten && !bulkOverwrite && !bulkArchive && !bulkMove && attachmentMetadataChanged) {
     return ATTACHMENT_METADATA_WORDING;
   }
   const actions: string[] = [];
@@ -1055,6 +1064,10 @@ function cipherUpdateProofWording(
   if (bulkArchive) {
     actions.push('archiving vault items');
     hints.push('archive vault items');
+  }
+  if (bulkMove) {
+    actions.push('moving vault items between folders');
+    hints.push('move vault items between folders');
   }
   if (repromptRemoved) {
     actions.push('removing master password reprompt from an item');
@@ -1510,13 +1523,15 @@ export function cipherToResponse(
     attachments: formatAttachments(responseAttachments),
     name: isValidEncString(cipher.name) ? cipher.name.trim() : null,
     notes: optionalEncString(cipher.notes),
-    login: normalizedLogin,
-    card: normalizedCard,
-    identity: normalizedIdentity,
+    // deep3240: typed payloads only ride their own type (a stored
+    // login blob on a card item must not leak into sync).
+    login: responseType === 1 ? normalizedLogin : null,
+    card: responseType === 3 ? normalizedCard : null,
+    identity: responseType === 4 ? normalizedIdentity : null,
     secureNote: normalizedSecureNote,
     fields: normalizeCipherFieldsForCompatibility((passthrough as any).fields),
     passwordHistory: normalizePasswordHistoryForCompatibility((passthrough as any).passwordHistory),
-    sshKey: normalizedSshKey,
+    sshKey: responseType === 5 ? normalizedSshKey : null,
     bankAccount: responseType === 6 ? normalizedBankAccount : null,
     driversLicense: responseType === 7 ? normalizedDriversLicense : null,
     passport: responseType === 8 ? normalizedPassport : null,
@@ -2051,14 +2066,31 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
       bulkArchive = false;
     }
   }
+  // deep3240: a folderId change through this full update draws on
+  // the same bulk-move budget as the dedicated bulk-move endpoint
+  // (like archiveTransition above); echoing the stored folder is free.
+  const folderMoveTransition = normalizeOptionalId(existingCipher.folderId) !== cipher.folderId;
+  let bulkMove = false;
+  let bulkMoveBucketKey: string | undefined;
+  if (folderMoveTransition) {
+    try {
+      const allowance = await new RateLimitService(env.DB).consumeStrictBudgetWithWindow(
+        bulkBudgetKey, CIPHER_BULK_FREE_PER_HOUR, CIPHER_BULK_WINDOW_SECONDS, 1
+      );
+      bulkMove = !allowance.allowed;
+      bulkMoveBucketKey = allowance.bucketKey;
+    } catch {
+      bulkMove = false;
+    }
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
-  if (repromptRemoved || keyRewriteNeedsProof || attachmentMetadataChanged || bulkOverwrite || bulkArchive) {
+  if (repromptRemoved || keyRewriteNeedsProof || attachmentMetadataChanged || bulkOverwrite || bulkArchive || bulkMove) {
     // alerts6 (#131): body/cipherData were already validated as plain
     // objects above, so the conditional spreads were useless.
     const proofBody = { ...body, ...cipherData };
     const denied = await verifySensitiveOperationProof(
       env, storage, userId, proofBody,
-      cipherUpdateProofWording(repromptRemoved, keyRewriteNeedsProof, attachmentMetadataChanged, bulkOverwrite, bulkArchive),
+      cipherUpdateProofWording(repromptRemoved, keyRewriteNeedsProof, attachmentMetadataChanged, bulkOverwrite, bulkArchive, bulkMove),
       stepUpResult
     );
     if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
@@ -2081,6 +2113,15 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
         );
       } catch {
         // Allowance stays exhausted; the next archive proves again.
+      }
+    }
+    if (bulkMove) {
+      try {
+        await new RateLimitService(env.DB).clearBudgetWithWindow(
+          bulkBudgetKey, CIPHER_BULK_WINDOW_SECONDS, bulkMoveBucketKey
+        );
+      } catch {
+        // Allowance stays exhausted; the next move proves again.
       }
     }
   }

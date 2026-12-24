@@ -637,6 +637,13 @@ export class BackupTransferRunner {
          const blobName = blobNames[i];
          const ownCap = Number(blobSizes[blobName]);
          const cap = Number.isFinite(ownCap) && ownCap > 0 ? ownCap : perBlobCap;
+         // deep3240: a blob whose signed size already exceeds the
+         // remaining batch budget is not downloaded at all.
+         if (Number.isFinite(ownCap) && ownCap > 0
+           && bufferedBytes + ownCap > batchBudget) {
+           truncated = true;
+           break;
+         }
          // deep1440: enforce the per-blob cap during the download,
          // not after the whole blob is already buffered.
          const file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`, this.env.BACKUP_ALLOWED_HOSTS, cap).catch(() => null);

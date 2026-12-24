@@ -75,6 +75,18 @@ export function notifySendUpdateForRequest(
   });
 }
 
+// deep3240: public (unauthenticated) Send access must not read the
+// acting-device header — a link holder could forge the owner's
+// device id and suppress that device's sync notification.
+export function notifySendUpdatePublic(
+  env: Env,
+  sendId: string,
+  userId: string,
+  revisionDate: string
+): void {
+  notifyUserSendUpdate(env, { userId, sendId, revisionDate, contextId: null });
+}
+
 export function notifySendDeleteForRequest(
   request: Request,
   env: Env,

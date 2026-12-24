@@ -76,7 +76,22 @@
         "description": "Alternative to WEBAUTHN_ALLOWED_ORIGINS: full hostname only, no scheme (e.g. vault.example.com, not a parent domain). Set as a Cloudflare Secret"
       },
       "BACKUP_ALLOWED_HOSTS": {
-        "description": "Comma-separated exact HTTPS hostnames for remote backups, including virtual-hosted S3 buckets"
+        "description": "Set as a Cloudflare Secret (not plain Text). Comma-separated exact HTTPS hostnames for remote backups, including virtual-hosted S3 buckets"
+      },
+      "HIDE_WEB_VAULT": {
+        "description": "Optional. Set to 1 to hide the server-hosted Web Vault pages/assets while keeping client APIs; unset shows it"
+      },
+      "DISABLE_ICON_DOWNLOAD": {
+        "description": "Optional. Website icon lookups are off by default; only the exact value 0 enables sending vault website domains to third-party icon services"
+      },
+      "ENABLE_PUSH_RELAY": {
+        "description": "Optional. Set to 1 to enable the mobile push relay through Bitwarden's push service; unset means no mobile push delivery"
+      },
+      "WEBAUTHN_RP_NAME": {
+        "description": "Optional display name for WebAuthn ceremonies. Set as a Cloudflare Secret if you set it at all"
+      },
+      "YUBICO_VALIDATION_URLS": {
+        "description": "Optional comma-separated HTTPS Yubico validation endpoints. Set as a Cloudflare Secret if you set it at all"
       },
       "DB": {
         "description": "D1 database for storing vault data"

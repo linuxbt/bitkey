@@ -695,6 +695,11 @@ async function listWebDavEntries(config: WebDavBackupDestination, relativePath: 
   }
 
   const xml = new TextDecoder().decode(await readBackupResponse(response, BACKUP_LIST_MAX_BYTES));
+  // deep3240: a 200 error/login page is not an empty listing —
+  // treating it as one would prune/orphan-scan on false emptiness.
+  if (!/<(?:[^:>]+:)?multistatus[\s>]/i.test(xml)) {
+    throw new Error('WebDAV listing failed: response is not a multistatus document');
+  }
   const rootFullPath = trimSlashes(config.remotePath);
   const items: RemoteBackupItem[] = [];
   for (const block of extractXmlBlocks(xml, 'response')) {
@@ -914,6 +919,10 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
       throw new Error('S3 listing total size limit exceeded');
     }
     const xml = new TextDecoder().decode(pageBytes);
+    // deep3240: see WebDAV — a 200 error page is not an empty bucket.
+    if (!/<(?:[^:>]+:)?ListBucketResult[\s>]/i.test(xml)) {
+      throw new Error('S3 listing failed: response is not a ListBucketResult document');
+    }
 
     for (const prefix of extractXmlBlocks(xml, 'CommonPrefixes')) {
       const fullPrefix = trimSlashes(extractXmlFirst(prefix, 'Prefix') || '');
@@ -1359,7 +1368,16 @@ async function pruneOrphanedRemoteAttachmentBlobs(
         && isSafeRemoteAttachmentBlobName(`${item.name}/${entry.name}`)
         && !referencedBlobNames.has(`${item.name}/${entry.name}`));
       if (orphanEntries.length) await options.assertStillValid?.();
+      let deletesSinceFencing = 0;
       for (const entry of orphanEntries) {
+        // deep3240: re-fence every batch of deletes inside one large
+        // directory, not only at its start.
+        if (deletesSinceFencing >= 25) {
+          await options.keepAlive?.();
+          await options.assertStillValid?.();
+          deletesSinceFencing = 0;
+        }
+        deletesSinceFencing += 1;
         const blobName = `${item.name}/${entry.name}`;
         try {
           await adapter.deleteFile(adapter.config, `attachments/${blobName}`);
@@ -1455,8 +1473,12 @@ export async function pruneRemoteBackupArchives(
   // such an archive remains — deleting "unreferenced" blobs then would
   // break that archive's restore. Archive pruning above is unaffected:
   // unregistered archives are never deleted either.
+  // deep3240: ANY unregistered root .zip (renamed copy, other tool's
+  // archive) may reference external blobs; not only the canonical
+  // bitkey_backup_* pattern.
   const unregisteredArchivesPresent = listing.items.some((item) =>
-    !item.isDirectory && isBackupArchiveName(item.name)
+    !item.isDirectory && /\.zip$/i.test(item.name)
+    && item.path === item.name && !item.name.includes('/')
     && item.name !== preferredFileName
     && !(options.registeredArchiveNames?.has(item.name) ?? false)
     && !(refs?.has(item.name) ?? false)

@@ -852,6 +852,7 @@ export async function rebuildRemoteArchiveRegistry(
       break;
     }
     attempts += 1;
+    let downloadFailed = false;
     // deep1440: a keepAlive failure (lease lost) aborts the rebuild;
     // it is not this archive's fault and must not negative-cache it.
     // deep3000: rethrow instead of break — returning a partial result
@@ -859,8 +860,16 @@ export async function rebuildRemoteArchiveRegistry(
     await options.keepAlive?.();
     try {
       const remainingBudget = REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_BYTES_PER_RUN - downloadedBytes;
-      const file = await session.download(
-        fileName, Math.min(MAX_BACKUP_ARCHIVE_BYTES, remainingBudget));
+      let file: Awaited<ReturnType<RemoteBackupTransferSession['download']>>;
+      try {
+        file = await session.download(
+          fileName, Math.min(MAX_BACKUP_ARCHIVE_BYTES, remainingBudget));
+      } catch (error) {
+        // deep3240: a transport failure says nothing about the
+        // archive; do not negative-cache it for hours.
+        downloadFailed = true;
+        throw error;
+      }
       downloadedBytes += file.bytes.byteLength;
       if (file.bytes.byteLength > MAX_BACKUP_ARCHIVE_BYTES
           || !await verifyBackupArchiveFileNameChecksum(file.bytes, fileName)) {
@@ -906,7 +915,13 @@ export async function rebuildRemoteArchiveRegistry(
       }
       index.archives.set(fileName, refs);
       if (!index.archiveRegisteredAt.has(fileName)) {
-        index.archiveRegisteredAt.set(fileName, verified.exportedAt);
+        // deep3240: a future exportedAt must not pin this archive as
+        // newest forever in retention ordering.
+        const exportedMs = Date.parse(verified.exportedAt);
+        index.archiveRegisteredAt.set(fileName,
+          Number.isFinite(exportedMs) && exportedMs > Date.now()
+            ? new Date().toISOString()
+            : verified.exportedAt);
       }
       index.rebuildFailures.delete(fileName);
       // Copy of an already-known generation: registered as known
@@ -924,7 +939,7 @@ export async function rebuildRemoteArchiveRegistry(
           && downloadedBytes >= REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_BYTES_PER_RUN - MAX_BACKUP_ARCHIVE_BYTES) {
         break;
       }
-      recordFailure(fileName, listedSize);
+      if (!downloadFailed) recordFailure(fileName, listedSize);
       skipped.push(fileName);
     }
   }
@@ -1316,8 +1331,10 @@ export async function executeConfiguredBackup(
         stageTitle: 'txt_backup_remote_run_progress_upload_title',
         stageDetail: 'txt_backup_remote_run_progress_upload_detail',
       });
-      upload = await remoteSession.uploadArchive(archive.bytes, archive.fileName);
       try {
+        // deep3240: the PUT itself is inside the retry loop — a
+        // transient upload failure retries like a verify failure.
+        upload = await remoteSession.uploadArchive(archive.bytes, archive.fileName);
         await touchLease();
         await progress?.({
           operation: 'backup-remote-run',
@@ -1336,7 +1353,7 @@ export async function executeConfiguredBackup(
         }
         if (attempt === maxArchiveUploadAttempts) {
           const message = error instanceof Error ? error.message : 'Remote backup ZIP verification failed';
-          throw new Error(`Backup archive upload verification failed after ${maxArchiveUploadAttempts} attempts: ${message}`);
+          throw new Error(`Backup archive upload failed after ${maxArchiveUploadAttempts} attempts: ${message}`);
         }
       }
     }

@@ -721,6 +721,12 @@ async function loadPendingStagedBytes(
   if (!stagedKey) return null;
   const object = await getBlobObject(env, stagedKey).catch(() => null);
   if (!object?.body) return null;
+  // deep3240: compare the recorded size before buffering the body —
+  // a swapped oversized staged blob must not be read into memory.
+  if (expectedSize > 0 && object.size > 0 && object.size !== expectedSize) {
+    await object.body.cancel?.().catch(() => undefined);
+    return null;
+  }
   const bytes = new Uint8Array(await new Response(object.body).arrayBuffer());
   // The staged copy is only a recovery source for the exact attachment
   // row being restored; a size mismatch means it is not that blob.

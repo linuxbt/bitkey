@@ -29,6 +29,8 @@ export function decodeBase64Utf8(value) {
 }
 
 export function bytesFromBase64Url(value) {
+  // deep3240: input size caps (challenge / credential ids).
+  if (String(value || '').length > 4096) throw new Error('Cannot parse WebAuthn data.');
   let normalized = String(value || '').replace(/-/g, '+').replace(/_/g, '/');
   normalized += '='.repeat((4 - (normalized.length % 4 || 4)) % 4);
   try {
@@ -53,6 +55,7 @@ export function parseConnectorRequest(search) {
   const encodedData = params.get('data');
   if (!parentUrl) throw new Error('No parent.');
   if (!encodedData) throw new Error('No data.');
+  if (encodedData.length > 65536) throw new Error('Cannot parse data.');
 
   let parsedParent;
   try {
@@ -110,6 +113,7 @@ export function normalizePublicKeyOptions(webauthnJson, connectorHostname) {
     publicKey.rpId = rpId;
   }
   if (Array.isArray(source.allowCredentials)) {
+    if (source.allowCredentials.length > 64) throw new Error('Cannot parse WebAuthn data.');
     publicKey.allowCredentials = source.allowCredentials.map((credential) => ({
       ...credential,
       id: bytesFromBase64Url(credential?.id),

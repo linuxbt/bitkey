@@ -136,6 +136,8 @@ export function normalizeIconHost(rawHost: string): string | null {
     const tld = labels[labels.length - 1];
     const labelOk = (label: string) => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label);
     if (labels.length < 2 || !labels.every(labelOk)) return null;
+    // deep3240: reserved/internal suffixes never go to icon services.
+    if (['home', 'corp', 'intranet', 'onion', 'example'].includes(tld)) return null;
     return /^[a-z]{2,}$/.test(tld) || /^xn--[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(tld)
       ? canonical
       : null;

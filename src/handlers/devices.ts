@@ -509,7 +509,7 @@ export async function handleGetAuthorizedDevices(request: Request, env: Env, use
   const trustedByIdentifier = new Map(trusted.map(row => [row.deviceIdentifier, row]));
 
   const knownIdentifiers = new Set<string>();
-  const data = devices.map(device => {
+  const data: Array<Record<string, unknown>> = devices.map(device => {
     knownIdentifiers.add(device.deviceIdentifier);
     const trustedInfo = trustedByIdentifier.get(device.deviceIdentifier);
     return {
@@ -544,6 +544,8 @@ export async function handleGetAuthorizedDevices(request: Request, env: Env, use
     };
     data.push({
       ...buildDeviceResponse(placeholderDevice),
+      // deep3240: PascalCase twin, like buildDeviceResponse emits.
+      IsTrusted: true,
       isTrusted: true,
       hasStoredDevice: false,
       online: onlineSet.has(row.deviceIdentifier),

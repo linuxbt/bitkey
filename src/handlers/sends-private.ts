@@ -384,7 +384,9 @@ export async function handleGetSends(request: Request, env: Env, userId: string)
     sends = await storage.getAllSends(userId);
   }
 
-  const sendResponses = sends.map(sendToResponse);
+  // deep3240: purge is batch-bounded; any still-due rows beyond the
+  // batch must not list as live Sends.
+  const sendResponses = sends.filter((send) => !isSendDeletionDue(send)).map(sendToResponse);
   return jsonResponse({
     data: sendResponses,
     object: 'list',
@@ -1068,6 +1070,33 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
       textOverwritten = stableSendDataStringify(textData)
         !== stableSendDataStringify(parseStoredSendData({ ...send, data: originalData }));
       send.data = JSON.stringify(textData);
+    }
+  }
+
+  // deep3240: a file Send update carrying file/fileName applies the
+  // rename (stored id/size/sizeName preserved) or fails loudly —
+  // previously it was silently dropped and reported as success.
+  if (send.type === SendType.File) {
+    const fileRaw = getAliasedProp(body, ['file', 'File']);
+    const fileNameRaw = getAliasedProp(body, ['fileName', 'FileName']);
+    if (fileRaw.present || fileNameRaw.present) {
+      const storedFileData = parseStoredSendData({ ...send, data: originalData });
+      const incoming = fileRaw.present
+        ? sanitizeSendData(fileRaw.value, 'file', storedFileData)
+        : { fileName: fileNameRaw.value };
+      const nextFileName = typeof incoming?.fileName === 'string'
+        ? incoming.fileName.trim() : '';
+      if (!nextFileName) {
+        return errorResponse('Send fileName is required', 400);
+      }
+      const fileEncError = invalidSendEncStringFields([
+        ['fileName', nextFileName, storedFileData.fileName],
+      ]);
+      if (fileEncError) return fileEncError;
+      if (nextFileName !== storedFileData.fileName) {
+        textOverwritten = true;
+        send.data = JSON.stringify({ ...storedFileData, fileName: nextFileName });
+      }
     }
   }
 

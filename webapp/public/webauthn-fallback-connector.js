@@ -156,6 +156,8 @@
   }
 
   function bytesFromBase64Url(value) {
+    // deep3240: input size caps (challenge / credential ids).
+    if (String(value || "").length > 4096) throw new Error("Cannot parse WebAuthn data.");
     var normalized = String(value || "").replace(/-/g, "+").replace(/_/g, "/");
     normalized += "=".repeat((4 - (normalized.length % 4 || 4)) % 4);
     var binary = atob(normalized);
@@ -177,6 +179,7 @@
   function readPublicKeyOptions() {
     var data = params.get("data");
     if (!data) throw new Error("No data.");
+    if (data.length > 65536) throw new Error("Cannot parse data.");
     var decoded = decodeBase64Unicode(data);
     if (params.get("v") === "1") {
       return JSON.parse(decoded);
@@ -206,6 +209,7 @@
       copy.rpId = rpId;
     }
     if (Array.isArray(copy.allowCredentials)) {
+      if (copy.allowCredentials.length > 64) throw new Error("Cannot parse WebAuthn data.");
       copy.allowCredentials = copy.allowCredentials.map(function (credential) {
         var next = safeShallowCopy(credential);
         next.id = bytesFromBase64Url(credential && credential.id);

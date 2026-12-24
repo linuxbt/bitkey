@@ -14,6 +14,7 @@ import {
   buildPasswordProtectedBitwardenJsonString,
   buildPlainBitwardenJsonString,
   encryptZipBytesWithPassword,
+  hasBitwardenCsvFormulaRisk,
 } from '@/lib/export-formats';
 import { base64ToBytes, decryptBwFileData, decryptStr, unwrapXaesKey } from '@/lib/crypto';
 import { decryptSingleCipher } from '@/lib/decrypt-cipher';
@@ -1574,6 +1575,11 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           };
         } else if (format === 'bitwarden_csv') {
           const doc = await getPlainJsonDoc();
+          // deep3240: warn (never escape — re-import must stay exact)
+          // when a secret cell could execute as a spreadsheet formula.
+          if (hasBitwardenCsvFormulaRisk(doc)) {
+            onNotify('warning', t('txt_csv_formula_warning'));
+          }
           result = {
             fileName: buildExportFileName(format),
             mimeType: 'text/csv;charset=utf-8',
