@@ -1613,7 +1613,7 @@ Object.assign(zhCN, {
   "txt_backup_recovery_key_open": "显示恢复密钥",
   "txt_backup_recovery_key_close": "隐藏恢复密钥",
   "txt_backup_recovery_key_demo_unavailable": "演示模式下不可用恢复密钥管理",
-  "txt_delete_own_admin_account_warning": "删除自己的管理员账号将永久销毁该账号及全部数据，之后实例保持关闭、不能重新开放首管理员注册。请输入您的邮箱确认。",
+  "txt_delete_own_admin_account_warning": "删除自己的管理员账号将永久销毁该账号及全部数据。若这是最后一个账号，凭 ADMIN_SETUP_KEY 密钥即可重新开放首管理员注册；不想重开实例，请在 Cloudflare 删除该 secret。请输入您的邮箱确认。",
   "txt_type_your_email_to_confirm": "输入您的邮箱以确认",
   "txt_offline_no_vault_snapshot": "离线解锁成功，但此设备上没有可显示的本地保险库快照。联网后即可同步保险库。",
   "txt_reconnected_vault_online": "已恢复联网，保险库会话已恢复并继续同步。",

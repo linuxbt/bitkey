@@ -63,6 +63,105 @@ async function hasTrustMaterialTargets(
   return hasTrustedTokenTargets(storage, userId, deviceIdentifiers);
 }
 
+// deep3840: row-identity binding for destructive device actions.
+// Proof (password + step-up) takes time; meanwhile the target row
+// can be deleted and the identifier reused by a fresh login. The
+// row's created_at is captured BEFORE proof and every destructive
+// statement is predicated on it, so a reused identifier's new row,
+// sessions and trust tokens are never the ones removed. A null
+// capture means no device row existed at capture time (trusted-
+// token/session-only target): the statements then require that no
+// row has appeared since. The security-stamp guard mirrors the
+// storage repo predicates these replace.
+type CapturedDeviceRow = { createdAt: string; pushUuid: string | null } | null;
+
+async function captureDeviceRow(
+  storage: StorageService,
+  userId: string,
+  deviceIdentifier: string
+): Promise<CapturedDeviceRow> {
+  const device = await storage.getDevice(userId, deviceIdentifier);
+  return device ? { createdAt: device.createdAt, pushUuid: device.pushUuid } : null;
+}
+
+function stampGuard(userId: string, expectedSecurityStamp?: string): { sql: string; binds: unknown[] } {
+  return {
+    sql: " AND (? IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active' AND security_stamp = ?))",
+    binds: [expectedSecurityStamp ?? null, userId, expectedSecurityStamp ?? null],
+  };
+}
+
+function identityGuard(
+  userId: string,
+  deviceIdentifier: string,
+  captured: CapturedDeviceRow
+): { sql: string; binds: unknown[] } {
+  return captured
+    ? {
+        sql: ' AND EXISTS (SELECT 1 FROM devices WHERE user_id = ? AND device_identifier = ? AND created_at = ?)',
+        binds: [userId, deviceIdentifier, captured.createdAt],
+      }
+    : {
+        sql: ' AND NOT EXISTS (SELECT 1 FROM devices WHERE user_id = ? AND device_identifier = ?)',
+        binds: [userId, deviceIdentifier],
+      };
+}
+
+async function deleteBoundDeviceRows(
+  env: Env,
+  table: 'trusted_two_factor_device_tokens' | 'refresh_tokens',
+  userId: string,
+  deviceIdentifier: string,
+  captured: CapturedDeviceRow,
+  expectedSecurityStamp?: string
+): Promise<number> {
+  const identity = identityGuard(userId, deviceIdentifier, captured);
+  const stamp = stampGuard(userId, expectedSecurityStamp);
+  const result = await env.DB
+    .prepare(`DELETE FROM ${table} WHERE user_id = ? AND device_identifier = ?${identity.sql}${stamp.sql}`)
+    .bind(userId, deviceIdentifier, ...identity.binds, ...stamp.binds)
+    .run();
+  return Number(result.meta.changes ?? 0);
+}
+
+async function clearBoundDeviceKeys(
+  env: Env,
+  userId: string,
+  deviceIdentifier: string,
+  captured: CapturedDeviceRow,
+  expectedSecurityStamp?: string
+): Promise<number> {
+  if (!captured) return 0;
+  const stamp = stampGuard(userId, expectedSecurityStamp);
+  const result = await env.DB
+    .prepare(
+      'UPDATE devices SET encrypted_user_key = NULL, encrypted_public_key = NULL, ' +
+      'encrypted_private_key = NULL, updated_at = ? ' +
+      'WHERE user_id = ? AND device_identifier = ? AND created_at = ? ' +
+      'AND (encrypted_user_key IS NOT NULL OR encrypted_public_key IS NOT NULL ' +
+      `OR encrypted_private_key IS NOT NULL)${stamp.sql}`
+    )
+    .bind(new Date().toISOString(), userId, deviceIdentifier, captured.createdAt, ...stamp.binds)
+    .run();
+  return Number(result.meta.changes ?? 0);
+}
+
+async function deleteBoundDeviceRow(
+  env: Env,
+  userId: string,
+  deviceIdentifier: string,
+  captured: CapturedDeviceRow,
+  expectedSecurityStamp?: string
+): Promise<boolean> {
+  if (!captured) return false;
+  const stamp = stampGuard(userId, expectedSecurityStamp);
+  const result = await env.DB
+    .prepare(`DELETE FROM devices WHERE user_id = ? AND device_identifier = ? AND created_at = ?${stamp.sql}`)
+    .bind(userId, deviceIdentifier, captured.createdAt, ...stamp.binds)
+    .run();
+  return Number(result.meta.changes ?? 0) > 0;
+}
+
 async function verifyDeviceSecurityChange(
   request: Request,
   env: Env,
@@ -451,6 +550,9 @@ export async function handleReportLostTrust(request: Request, env: Env, userId: 
   // every other device security change.
   const stepUpResult: TwoFactorStepUpResult = {};
   let lostTrustStamp: string | undefined;
+  // deep3840: capture row identity before any proof.
+  const capturedLostTrust = await captureDeviceRow(
+    new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), userId, deviceInfo.deviceIdentifier);
   if (actingDeviceIdentifier(request) !== deviceInfo.deviceIdentifier) {
     // No trust material or remember token to clear: already the
     // reported state, answer 200 before step-up burns a code.
@@ -466,8 +568,8 @@ export async function handleReportLostTrust(request: Request, env: Env, userId: 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   // deep840 A7: reporting lost trust actually clears that device's
   // trust material and 2FA remember tokens, not just an audit row.
-  const clearedKeys = await storage.clearDeviceKeys(userId, [deviceInfo.deviceIdentifier], lostTrustStamp);
-  const clearedTokens = await storage.deleteTrustedTwoFactorTokensByDevice(userId, deviceInfo.deviceIdentifier, lostTrustStamp);
+  const clearedKeys = await clearBoundDeviceKeys(env, userId, deviceInfo.deviceIdentifier, capturedLostTrust, lostTrustStamp);
+  const clearedTokens = await deleteBoundDeviceRows(env, 'trusted_two_factor_device_tokens', userId, deviceInfo.deviceIdentifier, capturedLostTrust, lostTrustStamp);
   // deep2040: audit only when something was actually cleared.
   if (clearedKeys > 0 || clearedTokens > 0) await writeAuditEvent(storage, {
     actorUserId: userId,
@@ -589,6 +691,8 @@ export async function handleGetAuthorizedDevices(request: Request, env: Env, use
       // deep3240: PascalCase twin, like buildDeviceResponse emits.
       IsTrusted: true,
       isTrusted: true,
+      // deep3840: both casings, like buildDeviceResponse emits.
+      HasStoredDevice: false,
       hasStoredDevice: false,
       online: onlineSet.has(row.deviceIdentifier),
       trusted: true,
@@ -652,12 +756,14 @@ export async function handleRevokeTrustedDevice(
   if (!await hasTrustedTokenTargets(precheckStorage, userId, [normalized])) {
     return jsonResponse({ success: true, removed: 0 });
   }
+  // deep3840: capture row identity before proof.
+  const captured = await captureDeviceRow(precheckStorage, userId, normalized);
   const stepUpResult: TwoFactorStepUpResult = {};
   const verification = await verifyDeviceSecurityChange(request, env, userId, true, stepUpResult);
   if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const removed = await storage.deleteTrustedTwoFactorTokensByDevice(userId, normalized, verification);
+  const removed = await deleteBoundDeviceRows(env, 'trusted_two_factor_device_tokens', userId, normalized, captured, verification);
   await writeAuditEvent(storage, {
     actorUserId: userId,
     action: 'device.trust.revoke',
@@ -727,6 +833,8 @@ export async function handleDeleteDevice(
   if (!await precheckStorage.hasDeviceDeleteTargets(userId, normalized)) {
     return jsonResponse({ success: false });
   }
+  // deep3840: capture row identity before proof.
+  const captured = await captureDeviceRow(precheckStorage, userId, normalized);
   // Single-device delete strips that device's trust material, remember
   // tokens and sessions — the same security change as delete-all, so it
   // takes the same master-password + existing-factor step-up. Password
@@ -737,12 +845,11 @@ export async function handleDeleteDevice(
   if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const device = await storage.getDevice(userId, normalized);
-  await storage.deleteTrustedTwoFactorTokensByDevice(userId, normalized, verification);
-  await storage.deleteRefreshTokensByDevice(userId, normalized, verification);
-  const deleted = await storage.deleteDevice(userId, normalized, verification);
+  await deleteBoundDeviceRows(env, 'trusted_two_factor_device_tokens', userId, normalized, captured, verification);
+  await deleteBoundDeviceRows(env, 'refresh_tokens', userId, normalized, captured, verification);
+  const deleted = await deleteBoundDeviceRow(env, userId, normalized, captured, verification);
   if (deleted) {
-    await unregisterMobilePushDevice(env, device?.pushUuid);
+    await unregisterMobilePushDevice(env, captured?.pushUuid);
     notifyUserLogout(env, userId, normalized);
   }
   await writeAuditEvent(storage, {
@@ -1058,14 +1165,21 @@ export async function handleUntrustDevices(
   if (!await hasTrustMaterialTargets(precheckStorage, userId, devices)) {
     return jsonResponse({ success: true, removed: 0 });
   }
+  // deep3840: capture each row's identity before proof.
+  const capturedRows = new Map<string, CapturedDeviceRow>();
+  for (const deviceIdentifier of devices) {
+    capturedRows.set(deviceIdentifier, await captureDeviceRow(precheckStorage, userId, deviceIdentifier));
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
   const verification = await verifyDeviceSecurityChangeBody(body, env, userId, true, stepUpResult);
   if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const removed = await storage.clearDeviceKeys(userId, devices, verification);
+  let removed = 0;
   for (const deviceIdentifier of devices) {
-    await storage.deleteTrustedTwoFactorTokensByDevice(userId, deviceIdentifier, verification);
+    const captured = capturedRows.get(deviceIdentifier) ?? null;
+    removed += await clearBoundDeviceKeys(env, userId, deviceIdentifier, captured, verification);
+    await deleteBoundDeviceRows(env, 'trusted_two_factor_device_tokens', userId, deviceIdentifier, captured, verification);
   }
   await writeAuditEvent(storage, {
     actorUserId: userId,
@@ -1119,17 +1233,18 @@ export async function handleDeactivateDevice(
   if (!await precheckStorage.hasDeviceDeleteTargets(userId, normalized)) {
     return jsonResponse({ success: false });
   }
+  // deep3840: capture row identity before proof.
+  const captured = await captureDeviceRow(precheckStorage, userId, normalized);
   const stepUpResult: TwoFactorStepUpResult = {};
   const verification = await verifyDeviceSecurityChange(request, env, userId, true, stepUpResult);
   if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const device = await storage.getDevice(userId, normalized);
-  await storage.deleteTrustedTwoFactorTokensByDevice(userId, normalized, verification);
-  await storage.deleteRefreshTokensByDevice(userId, normalized, verification);
-  const deleted = await storage.deleteDevice(userId, normalized, verification);
+  await deleteBoundDeviceRows(env, 'trusted_two_factor_device_tokens', userId, normalized, captured, verification);
+  await deleteBoundDeviceRows(env, 'refresh_tokens', userId, normalized, captured, verification);
+  const deleted = await deleteBoundDeviceRow(env, userId, normalized, captured, verification);
   if (deleted) {
-    await unregisterMobilePushDevice(env, device?.pushUuid);
+    await unregisterMobilePushDevice(env, captured?.pushUuid);
     notifyUserLogout(env, userId, normalized);
   }
   await writeAuditEvent(storage, {

@@ -341,7 +341,11 @@ export async function handleAdminCreateInvite(
     updatedAt: now.toISOString(),
   };
 
-  await storage.deleteInvalidInvites().catch(() => 0);
+  // deep3840: creating an invite only sweeps expired active codes;
+  // used invites are history and must not vanish as a side effect
+  // (the explicit delete-invalid endpoint keeps its wider sweep).
+  await env.DB.prepare("DELETE FROM invites WHERE status = 'active' AND expires_at <= ?")
+    .bind(now.toISOString()).run().catch(() => undefined);
   if (!await storage.createInvite(invite)) {
     return attachRotatedRecoveryCode(
       errorResponse('Too many active invites; delete some before creating more', 409), stepUpResult);
@@ -702,11 +706,16 @@ export async function handleAdminDeleteUser(
   notifyUserLogout(env, target.id);
   // After a self-delete the actor row no longer exists, so the audit
   // entry must not reference it (FK); the email in metadata is the
-  // record of who wiped the account.
-  await writeAuditLog(storage, isSelfDelete ? null : actorUser.id, 'admin.user.delete', 'user', target.id, {
-    targetEmail: target.email,
-    selfDelete: isSelfDelete,
-  }, request);
+  // record of who wiped the account. deep3840: when the delete
+  // emptied the instance, deleteUserById already cleared the audit
+  // trail for the next first admin — writing this entry would
+  // re-seed it with the wiped account's email, so skip it.
+  if (await storage.getUserCount() > 0) {
+    await writeAuditLog(storage, isSelfDelete ? null : actorUser.id, 'admin.user.delete', 'user', target.id, {
+      targetEmail: target.email,
+      selfDelete: isSelfDelete,
+    }, request);
+  }
 
   return attachRotatedRecoveryCode(new Response(null, { status: 204 }), stepUpResult);
 }

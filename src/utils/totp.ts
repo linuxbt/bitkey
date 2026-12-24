@@ -68,7 +68,10 @@ function otpauthParam(query: string, name: string): string | null {
   return null;
 }
 
-function parseTotpInput(input: string): { secret: string; hash: TotpHash } {
+// Exported for deep3840: disclosure / same-secret comparison of a
+// stored otpauth:// URI-form secret must extract the pure secret
+// first instead of normalizing the whole URI into garbage.
+export function parseTotpInput(input: string): { secret: string; hash: TotpHash } {
   // Full otpauth:// URIs carry the secret and algorithm parameters; plain
   // base32 secrets and steam:// secrets use the RFC 4226 SHA-1 default.
   // Anchor the match: an unanchored prefix search rescans the rest of the

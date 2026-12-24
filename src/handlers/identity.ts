@@ -29,6 +29,7 @@ import { constantTimeEquals, verifyApiKey } from '../utils/api-key';
 import { isYubiKeyEnabled, userYubiKeyPublicIds, verifyYubicoOtp, yubiKeyPublicIdFromOtp } from '../utils/yubico-otp';
 import { getYubicoCredentials, initializeYubicoCredentialsOnce } from '../services/yubico-config';
 import { notifyUserLogout } from '../durable/notifications-hub';
+import { isConfiguredWebAuthnAllowedOrigin, normalizeOrigin } from '../utils/origins';
 
 const TWO_FACTOR_REMEMBER_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const TWO_FACTOR_PROVIDER_AUTHENTICATOR = 0;
@@ -142,6 +143,50 @@ async function persistAndResolveDeviceSession(
   if (!persisted) return null;
   if (!persisted.sessionStamp) throw new Error('Failed to persist device session');
   return { identifier: persisted.deviceIdentifier, sessionStamp: persisted.sessionStamp };
+}
+
+// deep3840: WebAuthn / client_credentials issuance re-check, mirroring
+// the password grant's same-batch guard delete (deep3600). The refresh
+// insert and a guard delete ride ONE D1 batch: the guard removes
+// exactly the just-inserted token (keyed by its stored digest, the
+// same sha256: form StorageService.refreshTokenKey writes) unless the
+// user is still active with the verified security stamp, the verified
+// credential still stands (caller-supplied predicate), and a bound
+// device is still present, unbanned and on the session stamp this
+// login resolved. A nonzero guard change count means a revocation
+// landed mid-login: the caller refuses before any Key/PrivateKey is
+// returned and no refresh token is left behind. Other sessions of the
+// same user/device are never touched.
+async function issueGuardedRefreshToken(
+  env: Env,
+  storage: StorageService,
+  auth: AuthService,
+  user: User,
+  deviceSession: { identifier: string; sessionStamp: string } | null,
+  clientType: string,
+  credentialGuard: { userPredicate?: string; userBinds?: unknown[]; existsSql?: string; existsBinds?: unknown[] }
+): Promise<string | null> {
+  const prepared = await auth.prepareRefreshToken(user, deviceSession, clientType);
+  const tokenKey = `sha256:${await sha256Hex(prepared.token)}`;
+  const binds: unknown[] = [
+    tokenKey, user.id, user.securityStamp, ...(credentialGuard.userBinds ?? []),
+    ...(credentialGuard.existsBinds ?? []),
+  ];
+  let deviceSql = '';
+  if (deviceSession) {
+    deviceSql = " AND EXISTS (SELECT 1 FROM devices WHERE user_id = ? AND device_identifier = ? " +
+      'AND banned = 0 AND session_stamp = ?)';
+    binds.push(user.id, deviceSession.identifier, deviceSession.sessionStamp);
+  }
+  const guard = env.DB
+    .prepare(
+      'DELETE FROM refresh_tokens WHERE token = ? AND NOT (' +
+      "EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active' AND security_stamp = ?" +
+      `${credentialGuard.userPredicate ?? ''})${credentialGuard.existsSql ?? ''}${deviceSql})`
+    )
+    .bind(...binds);
+  const results = await storage.batchStatements([prepared.statement, guard]);
+  return Number(results[1]?.meta?.changes ?? 0) > 0 ? null : prepared.token;
 }
 
 function readDevicePushToken(body: Record<string, string>): string {
@@ -1152,6 +1197,30 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       }, `auth.login.failed.device_banned:${user.id}`);
       return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
     }
+    // deep3840: guarded issuance — a ban, stamp rotation, credential
+    // deletion or device ban/delete/stamp rotation that landed after
+    // the assertion verified refuses here, before Key/PrivateKey.
+    const refreshToken = await issueGuardedRefreshToken(
+      env, storage, auth, user, deviceSession, resolveRefreshClientType(request, body),
+      {
+        existsSql: " AND EXISTS (SELECT 1 FROM webauthn_credentials WHERE id = ? AND user_id = ? " +
+          "AND purpose = 'login' AND credential_id = ? AND public_key = ?)",
+        existsBinds: [credential.id, user.id, credential.credentialId, credential.publicKey],
+      }
+    );
+    if (!refreshToken) {
+      await rateLimit.recordFailedLogin(loginIdentifier);
+      await safeWriteAuditEventSampled(env, {
+        actorUserId: user.id,
+        action: 'auth.login.failed.revoked_mid_login',
+        category: 'auth',
+        level: 'warn',
+        targetType: 'user',
+        targetId: user.id,
+        metadata: { grantType, deviceIdentifier: deviceInfo.deviceIdentifier, ...auditRequestMetadata(request) },
+      }, `auth.login.failed.revoked_mid_login:${user.id}`);
+      return identityErrorResponse('Passkey is invalid. Try again', 'invalid_grant', 400);
+    }
     if (deviceSession) {
       // Best-effort: login already committed; a push-token write
       // failure must not turn it into a 500.
@@ -1162,7 +1231,6 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     await rateLimit.clearLoginAttempts(loginIdentifier, loginCheck.reservationKey);
 
     const accessToken = await auth.generateAccessToken(user, deviceSession);
-    const refreshToken = await auth.generateRefreshToken(user, deviceSession, resolveRefreshClientType(request, body));
     // deep1680: the passkey UVT is a Web Vault step-up shortcut
     // (backup.settings.repair); only mint it for web sessions, never
     // hand it to official-client logins that have no use for it.
@@ -1326,6 +1394,32 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       await new Promise((resolve) => setTimeout(resolve, 250));
       return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
     }
+    // deep3840: guarded issuance — a ban, stamp rotation, API-key
+    // rotation/removal or device ban/delete/stamp rotation that
+    // landed after the key verified refuses here, before
+    // Key/PrivateKey, with the same uniform failure as a bad key.
+    const refreshToken = await issueGuardedRefreshToken(
+      env, storage, auth, user, deviceSession, resolveRefreshClientType(request, body),
+      { userPredicate: ' AND api_key = ?', userBinds: [user.apiKey] }
+    );
+    if (!refreshToken) {
+      const failed = await rateLimit.recordFailedLogin(loginIdentifier);
+      await safeWriteAuditEventSampled(env, {
+        actorUserId: user.id,
+        action: 'auth.login.failed.revoked_mid_login',
+        category: 'auth',
+        level: 'warn',
+        targetType: 'user',
+        targetId: user.id,
+        metadata: {
+          grantType,
+          deviceIdentifier: deviceInfo.deviceIdentifier,
+          ...auditRequestMetadata(request),
+        },
+      }, `auth.login.failed.revoked_mid_login:${user.id}`, { force: failed.locked });
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
+    }
     if (deviceSession) {
       // Best-effort: login already committed; a push-token write
       // failure must not turn it into a 500.
@@ -1339,7 +1433,6 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     await rateLimit.refundAccountLoginAttempt(accountIdentifier, { windowAnchor: accountCheck.windowAnchor });
 
     const accessToken = await auth.generateAccessToken(user, deviceSession);
-    const refreshToken = await auth.generateRefreshToken(user, deviceSession, resolveRefreshClientType(request, body));
     const accountKeys = buildAccountKeys(user);
     const userDecryptionOptions = buildUserDecryptionOptions(user);
     await safeWriteAuditEvent(env, {
@@ -1387,6 +1480,20 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       : baseResponse;
 
   } else if (grantType === 'send_access' && isSendEnabled()) {
+    // deep3840: Origin-if-present — a browser context that declares a
+    // cross-origin Origin gets no Send token (and burns no budget);
+    // absent Origin (official non-browser clients) and same-origin /
+    // configured official origins (extension, desktop, configured
+    // WEBAUTHN_ALLOWED_ORIGINS, via the shared origins helper) pass.
+    const sendOriginHeader = request.headers.get('Origin');
+    if (sendOriginHeader) {
+      const sendOrigin = normalizeOrigin(sendOriginHeader);
+      if (!sendOrigin
+        || (sendOrigin !== new URL(request.url).origin
+          && !isConfiguredWebAuthnAllowedOrigin(env, sendOrigin))) {
+        return identityErrorResponse('Invalid origin', 'invalid_request', 403);
+      }
+    }
     // Dedicated budget: Send password guessing stays at 15/min per IP instead
     // of sharing the wider general public bucket.
     const sendAccessLimit = await rateLimit.consumeBudget(

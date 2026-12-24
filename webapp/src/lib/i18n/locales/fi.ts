@@ -1583,7 +1583,7 @@ Object.assign(fi, { "txt_password_security_show_all": "Näytä kaikki", "txt_pas
   "txt_backup_recovery_key_demo_unavailable": "Palautusavainten hallinta ei ole käytettävissä demotilassa",
   "txt_backup_recovery_key_required_title": "Määritä ensin varmuuskopion palautusavain",
   "txt_backup_recovery_key_required_body": "Etävarmuuskopiointi pysyy pois käytöstä, kunnes aktiivinen hybridipalautusavain on rekisteröity alla. Ilman sitä varmuuskopioita ei voi palauttaa.",
-  "txt_delete_own_admin_account_warning": "Oman järjestelmänvalvojatilin poistaminen tuhoaa tilin ja kaikki sen tiedot pysyvästi. Instanssi pysyy suljettuna. Kirjoita sähköpostisi vahvistaaksesi.",
+  "txt_delete_own_admin_account_warning": "Oman järjestelmänvalvojatilin poistaminen tuhoaa tilin ja kaikki sen tiedot pysyvästi. Jos tämä on viimeinen tili, ensimmäisen järjestelmänvalvojan rekisteröinti avautuu uudelleen ADMIN_SETUP_KEY-salaisuuden haltijalle — poista salaisuus Cloudflaresta, jos et halua instanssin avautuvan uudelleen. Kirjoita sähköpostisi vahvistaaksesi.",
   "txt_type_your_email_to_confirm": "Kirjoita sähköpostisi vahvistaaksesi",
   "txt_offline_no_vault_snapshot": "Offline-avaus onnistui, mutta tällä laitteella ei ole paikallista holvin tilannekuvaa näytettäväksi. Yhdistä internetiin synkronoidaksesi holvisi.",
   "txt_reconnected_vault_online": "Yhteys palautettu. Holvi-istuntosi on palautettu ja synkronointi jatkuu.",

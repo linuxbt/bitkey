@@ -208,7 +208,7 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // Bump this whenever src/services/storage-schema.ts or migrations/0001_init.sql
 // changes. Existing D1 installs only rerun ensureStorageSchema() when this value
 // differs from config.schema.version.
-const STORAGE_SCHEMA_VERSION = '2026-12-24-deep3600'; // deep3600: attachment quota trigger non-growth update gate reaches existing DBs
+const STORAGE_SCHEMA_VERSION = '2026-12-24-deep3840'; // deep3840: send quota non-growth gate + ciphers(user_id,created_at) index reach existing DBs
 const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'used_refresh_tokens', 'instance_file_usage', 'user_vault_usage', 'login_attempts_ip', 'rate_limit_buckets', 'rate_limit_counters'] as const;
 const REQUIRED_WEBAUTHN_CREDENTIAL_COLUMNS = [
   'purpose', 'credential_id', 'counter', 'encrypted_direct_user_key',

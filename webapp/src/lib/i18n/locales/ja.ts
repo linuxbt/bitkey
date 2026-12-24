@@ -1660,7 +1660,7 @@ const ja: Record<string, string> = {
   "txt_backup_recovery_key_demo_unavailable": "デモモードでは復元キー管理を利用できません",
   "txt_backup_recovery_key_required_title": "まずバックアップ復旧キーを設定してください",
   "txt_backup_recovery_key_required_body": "下で有効なハイブリッド復旧キーを登録するまで、リモートバックアップは無効のままです。キーがないとバックアップを復元できません。",
-  "txt_delete_own_admin_account_warning": "自分の管理者アカウントを削除すると、アカウントと全データが完全に破棄され、インスタンスは閉じたままになります。確認のためメールアドレスを入力してください。",
+  "txt_delete_own_admin_account_warning": "自分の管理者アカウントを削除すると、アカウントと全データが完全に破棄されます。最後のアカウントの場合、ADMIN_SETUP_KEY シークレットを持つ人は最初の管理者として再登録できます。インスタンスを再開したくない場合は、Cloudflare でそのシークレットを削除してください。確認のためメールアドレスを入力してください。",
   "txt_type_your_email_to_confirm": "確認のためメールアドレスを入力",
   "txt_offline_no_vault_snapshot": "オフライン解除に成功しましたが、このデバイスには表示できるローカルの保管庫スナップショットがありません。インターネットに接続して保管庫を同期してください。",
   "txt_reconnected_vault_online": "オンラインに復帰しました。保管庫セッションが復元され、同期が再開されました。",

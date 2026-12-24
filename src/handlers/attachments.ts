@@ -13,7 +13,7 @@ import {
   verifyAttachmentUploadToken,
   verifyFileDownloadToken,
 } from '../utils/jwt';
-import { applyCipherEmbeddedAttachmentMetadata, cipherToResponse, formatAttachmentSizeName, isValidEncString, normalizeAttachmentSize } from './ciphers';
+import { cipherToResponse, formatAttachmentSizeName, isValidEncString, normalizeAttachmentSize } from './ciphers';
 import { LIMITS } from '../config/limits';
 import { readActingDeviceIdentifier } from '../utils/device';
 import {
@@ -407,7 +407,10 @@ export async function handleGetAttachment(
   if (!attachment || attachment.cipherId !== cipherId) {
     return errorResponse('Attachment not found', 404);
   }
-  const responseAttachment = applyCipherEmbeddedAttachmentMetadata(cipher, [attachment])[0] || attachment;
+  // deep3840: the attachments table is authoritative; legacy
+  // embedded metadata in the cipher JSON must not override the
+  // DB row's fileName/key here either (see cipherToResponse).
+  const responseAttachment = attachment;
 
   // Generate short-lived download token (never with a raw/unsafe secret)
   const jwtSecret = getSafeJwtSecret(env);
@@ -579,6 +582,10 @@ export async function handlePublicDownloadAttachment(
     return errorResponse('Attachment not found', 404);
   }
   const cipherRow = await storage.getCipher(cipherId).catch(() => null);
+  // deep3840: a trashed cipher's attachments do not download.
+  // Check before fetching the blob or consuming the single-use
+  // token, so restoring the item leaves the ticket still usable.
+  if (cipherRow?.deletedAt) return errorResponse('Attachment not found', 404);
   const dlOwner = cipherRow ? await env.DB.prepare('SELECT status FROM users WHERE id = ? LIMIT 1').bind(cipherRow.userId).first<{ status: string | null }>().catch(() => null) : null;
   if (dlOwner?.status !== 'active') return errorResponse('Attachment not found', 404);
 

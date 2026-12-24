@@ -130,7 +130,12 @@ export default function AuthViews(props: AuthViewsProps) {
   const registerBusy = props.pendingAction === 'register';
   const unlockBusy = props.pendingAction === 'unlock';
   const passkeyPasswordPending = !!props.pendingPasskeyPasswordEmail;
-  const initialSetup = props.registrationInviteRequired !== true;
+  // deep3840: only an explicit false means first-admin setup.
+  // Undefined is bootstrap-unknown (fetch failed): show both the
+  // setup-key and invite entries instead of hiding the invite path
+  // behind a required setup key the instance may not even accept.
+  const initialSetup = props.registrationInviteRequired === false;
+  const bootstrapUnknown = props.registrationInviteRequired === undefined;
 
   if (props.mode === 'locked') {
     return (
@@ -211,8 +216,9 @@ export default function AuthViews(props: AuthViewsProps) {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              const key = initialSetup ? new FormData(e.currentTarget).get('adminSetupKey') : null;
-              props.onSubmitRegister(typeof key === 'string' ? key.trim() : undefined);
+              const key = initialSetup || bootstrapUnknown ? new FormData(e.currentTarget).get('adminSetupKey') : null;
+              const trimmedKey = typeof key === 'string' ? key.trim() : '';
+              props.onSubmitRegister(trimmedKey || undefined);
             }}
           >
             <label className="field">
@@ -267,16 +273,14 @@ export default function AuthViews(props: AuthViewsProps) {
                 }
               />
             </label>
-            {initialSetup ? (
+            {initialSetup || bootstrapUnknown ? (
               <label className="field" key="setup">
                 <span>ADMIN_SETUP_KEY</span>
-                <input className="input" name="adminSetupKey" type="password" autoComplete="off" required maxLength={256} />
+                {/* deep3840: setup keys may be long passphrases. */}
+                <input className="input" name="adminSetupKey" type="password" autoComplete="off" required={initialSetup} maxLength={1024} />
               </label>
-            ) : !__BITKEY_ENABLE_INVITES__ ? (
-              <label className="field">
-                <span>{t('txt_registration_disabled')}</span>
-              </label>
-            ) : (
+            ) : null}
+            {!initialSetup && __BITKEY_ENABLE_INVITES__ ? (
               <label className="field">
                 <span>{t('txt_invite_code_required')}</span>
                 <input
@@ -288,7 +292,11 @@ export default function AuthViews(props: AuthViewsProps) {
                   }
                 />
               </label>
-            )}
+            ) : !initialSetup && !bootstrapUnknown ? (
+              <label className="field">
+                <span>{t('txt_registration_disabled')}</span>
+              </label>
+            ) : null}
             <button type="submit" className="btn btn-primary full" disabled={registerBusy}>
               <UserPlus size={16} className="btn-icon" />
               {registerBusy ? t('txt_registering') : t('txt_create_account')}

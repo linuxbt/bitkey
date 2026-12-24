@@ -1583,7 +1583,7 @@ Object.assign(de, { "txt_password_security_show_all": "Alle anzeigen", "txt_pass
   "txt_backup_recovery_key_demo_unavailable": "Die Verwaltung von Wiederherstellungsschlüsseln ist im Demo-Modus nicht verfügbar",
   "txt_backup_recovery_key_required_title": "Zuerst einen Backup-Wiederherstellungsschlüssel einrichten",
   "txt_backup_recovery_key_required_body": "Remote-Backup bleibt deaktiviert, bis unten ein aktiver hybrider Wiederherstellungsschlüssel registriert ist. Ohne ihn lassen sich Backups nicht wiederherstellen.",
-  "txt_delete_own_admin_account_warning": "Das Löschen Ihres eigenen Admin-Kontos zerstört dieses Konto und alle Daten dauerhaft. Die Instanz bleibt danach geschlossen. Geben Sie Ihre E-Mail zur Bestätigung ein.",
+  "txt_delete_own_admin_account_warning": "Das Löschen Ihres eigenen Admin-Kontos zerstört dieses Konto und alle Daten dauerhaft. Ist dies das letzte Konto, kann sich mit dem ADMIN_SETUP_KEY-Secret erneut ein erster Administrator registrieren — löschen Sie dieses Secret in Cloudflare, wenn die Instanz nicht wieder geöffnet werden soll. Geben Sie Ihre E-Mail zur Bestätigung ein.",
   "txt_type_your_email_to_confirm": "E-Mail zur Bestätigung eingeben",
   "txt_offline_no_vault_snapshot": "Offline-Entsperrung erfolgreich, aber auf diesem Gerät gibt es keinen lokalen Tresor-Snapshot zur Anzeige. Verbinden Sie sich mit dem Internet, um Ihren Tresor zu synchronisieren.",
   "txt_reconnected_vault_online": "Wieder online. Ihre Tresorsitzung wurde wiederhergestellt und die Synchronisierung fortgesetzt.",

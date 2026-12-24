@@ -373,26 +373,129 @@ export async function applyTwoFactorRecovery(
   secretSnapshots.set(user, { totpSecret: null, totpRecoveryCode: user.totpRecoveryCode ?? null });
 }
 
+// deep3840: child rows are deleted explicitly in the same batch
+// instead of relying on FK ON DELETE CASCADE — a reused/legacy D1
+// whose tables were created without the FK clauses (or with
+// foreign_keys off) would otherwise keep the deleted user's vault,
+// sessions and trust material behind for a future account to inherit
+// by id collision. Every child statement carries the same admin
+// continuity guard as the users DELETE, so a refused self-delete
+// leaves the account fully intact. Tables are existence-checked
+// first: the backup signer/trusted tables are created lazily and a
+// DELETE against a missing table would roll back the whole batch.
+const USER_CHILD_DELETES: ReadonlyArray<{ table: string; sql: string; binds: number }> = [
+  // Attachments hang off ciphers, used refresh tokens off the
+  // refresh-token family: both subqueries must run before their
+  // parent rows go.
+  { table: 'attachments', binds: 1, sql: 'DELETE FROM attachments WHERE cipher_id IN (SELECT id FROM ciphers WHERE user_id = ?)' },
+  { table: 'used_refresh_tokens', binds: 1, sql: 'DELETE FROM used_refresh_tokens WHERE family_id IN (SELECT family_id FROM refresh_tokens WHERE user_id = ? AND family_id IS NOT NULL)' },
+  { table: 'ciphers', binds: 1, sql: 'DELETE FROM ciphers WHERE user_id = ?' },
+  { table: 'folders', binds: 1, sql: 'DELETE FROM folders WHERE user_id = ?' },
+  { table: 'sends', binds: 1, sql: 'DELETE FROM sends WHERE user_id = ?' },
+  { table: 'domain_settings', binds: 1, sql: 'DELETE FROM domain_settings WHERE user_id = ?' },
+  { table: 'devices', binds: 1, sql: 'DELETE FROM devices WHERE user_id = ?' },
+  { table: 'refresh_tokens', binds: 1, sql: 'DELETE FROM refresh_tokens WHERE user_id = ?' },
+  { table: 'trusted_two_factor_device_tokens', binds: 1, sql: 'DELETE FROM trusted_two_factor_device_tokens WHERE user_id = ?' },
+  { table: 'webauthn_credentials', binds: 1, sql: 'DELETE FROM webauthn_credentials WHERE user_id = ?' },
+  { table: 'webauthn_challenges', binds: 1, sql: 'DELETE FROM webauthn_challenges WHERE user_id = ?' },
+  { table: 'auth_requests', binds: 1, sql: 'DELETE FROM auth_requests WHERE user_id = ?' },
+  { table: 'totp_login_replays', binds: 1, sql: 'DELETE FROM totp_login_replays WHERE user_id = ?' },
+  { table: 'used_user_verification_tokens', binds: 1, sql: 'DELETE FROM used_user_verification_tokens WHERE user_id = ?' },
+  { table: 'backup_key_pop_challenges', binds: 1, sql: 'DELETE FROM backup_key_pop_challenges WHERE user_id = ?' },
+  { table: 'invites', binds: 1, sql: 'DELETE FROM invites WHERE created_by = ?' },
+  // used_by mirrors the FK's ON DELETE SET NULL: another admin's
+  // invite history survives, unlinked from the deleted account.
+  { table: 'invites', binds: 1, sql: 'UPDATE invites SET used_by = NULL WHERE used_by = ?' },
+  // Same for audit actors while other users remain; the empty-
+  // instance cleanup below removes the logs entirely.
+  { table: 'audit_logs', binds: 1, sql: 'UPDATE audit_logs SET actor_user_id = NULL WHERE actor_user_id = ?' },
+  { table: 'user_revisions', binds: 1, sql: 'DELETE FROM user_revisions WHERE user_id = ?' },
+  // After the vault tables: their quota AFTER DELETE triggers
+  // upsert a usage row for the owner, which must not survive.
+  { table: 'user_vault_usage', binds: 1, sql: 'DELETE FROM user_vault_usage WHERE user_id = ?' },
+];
+
+// Instance-level residue cleared only when the delete empties the
+// instance, so a new first admin (registration reopens to whoever
+// holds ADMIN_SETUP_KEY) inherits neither the old backup
+// destination/schedule/signer/trusted pins nor the audit trail.
+// Config keeps only schema.version and registered; every other key
+// (backup.settings.v1, backup runtime/job/lock, audit settings,
+// yubico credentials, push installation, restore markers, ...)
+// goes. Rate-limit and replay tables deliberately stay: wiping
+// them would reset throttling for the reopened registration.
+const INSTANCE_CLEANUP_TABLES = [
+  'backup_public_keys',
+  'backup_signer_key',
+  'backup_trusted_signer_keys',
+  'backup_trust_anchor_state',
+] as const;
+
 export async function deleteUserById(
   db: D1Database,
   id: string,
   options: { requireAdminContinuity?: boolean } = {}
 ): Promise<boolean> {
-  // Admin self-delete guard, evaluated inside the DELETE: the row only
-  // goes if the instance is left either empty (single-user wipe) or
-  // with another active admin. A concurrent registration or admin
-  // removal between the handler's check and this statement therefore
-  // cannot orphan the instance without an administrator.
+  // Admin self-delete guard, evaluated inside every statement: rows
+  // only go if the instance is left either empty (single-user wipe)
+  // or with another active admin. A concurrent registration or admin
+  // removal between the handler's check and this batch therefore
+  // cannot orphan the instance without an administrator, and a
+  // refused delete cannot strip the account's child rows either.
   const guard = options.requireAdminContinuity
     ? ' AND (NOT EXISTS (SELECT 1 FROM users WHERE id <> ?) ' +
       "OR EXISTS (SELECT 1 FROM users WHERE id <> ? AND role = 'admin' AND status = 'active'))"
     : '';
-  // NOTE: the config 'registered' flag survives deleting the last
-  // user, but registration keys off user count: an emptied instance
-  // reopens first-admin setup to whoever holds ADMIN_SETUP_KEY.
-  // Deleting that secret after setup is the documented discipline.
-  const result = options.requireAdminContinuity
-    ? await db.prepare(`DELETE FROM users WHERE id = ?${guard}`).bind(id, id, id).run()
-    : await db.prepare('DELETE FROM users WHERE id = ?').bind(id).run();
-  return (result.meta.changes ?? 0) > 0;
+  const guardBinds = options.requireAdminContinuity ? [id, id] : [];
+
+  const candidateTables = [
+    ...new Set([
+      ...USER_CHILD_DELETES.map((entry) => entry.table),
+      'config',
+      'audit_logs',
+      ...INSTANCE_CLEANUP_TABLES,
+    ]),
+  ];
+  const existing = await db
+    .prepare(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${candidateTables.map(() => '?').join(',')})`
+    )
+    .bind(...candidateTables)
+    .all<{ name: string }>();
+  const present = new Set((existing.results || []).map((row) => row.name));
+
+  const statements: D1PreparedStatement[] = [];
+  for (const entry of USER_CHILD_DELETES) {
+    if (!present.has(entry.table)) continue;
+    // The attachments/used-refresh subqueries read parent tables
+    // that a partial legacy schema might not have.
+    if (entry.table === 'attachments' && !present.has('ciphers')) continue;
+    if (entry.table === 'used_refresh_tokens' && !present.has('refresh_tokens')) continue;
+    statements.push(
+      db.prepare(entry.sql + guard).bind(...Array(entry.binds).fill(id), ...guardBinds)
+    );
+  }
+  const userDeleteIndex = statements.length;
+  statements.push(db.prepare(`DELETE FROM users WHERE id = ?${guard}`).bind(id, ...guardBinds));
+
+  // Empty-instance cleanup, gated on the users table actually being
+  // empty after the delete above: a refused continuity guard or a
+  // surviving user makes every statement here a no-op.
+  const emptyGate = ' AND NOT EXISTS (SELECT 1 FROM users)';
+  if (present.has('config')) {
+    statements.push(db.prepare(
+      "DELETE FROM config WHERE key NOT IN ('schema.version', 'registered')" + emptyGate
+    ));
+  }
+  if (present.has('audit_logs')) {
+    statements.push(db.prepare('DELETE FROM audit_logs WHERE 1 = 1' + emptyGate));
+  }
+  for (const table of INSTANCE_CLEANUP_TABLES) {
+    if (present.has(table)) {
+      statements.push(db.prepare(`DELETE FROM ${table} WHERE 1 = 1${emptyGate}`));
+    }
+  }
+
+  const results = await db.batch(statements);
+  return (results[userDeleteIndex]?.meta.changes ?? 0) > 0;
 }

@@ -35,7 +35,7 @@ import { canonicalWebsiteIconContentType } from './utils/content-type';
 import { jsonResponse, unsupportedResponse } from './utils/response';
 import { StorageService } from './services/storage';
 import type { Env } from './types';
-import { getConfiguredWebAuthnAllowedOrigins } from './utils/origins';
+import { getConfiguredWebAuthnAllowedOrigins, isConfiguredWebAuthnAllowedOrigin } from './utils/origins';
 import { buildConfigResponse } from './config-response';
 import { isInviteEnabled } from '../shared/features';
 
@@ -80,6 +80,26 @@ function isSameOriginWriteRequest(request: Request): boolean {
   }
 
   return false;
+}
+
+// deep3840: public Send access / file-mint POSTs carry the Send
+// password and burn maxAccessCount + password-attempt budget, so a
+// cross-origin page must not be able to drive them from a victim
+// browser that merely holds the link. Origin-if-present: native
+// clients send no Origin and pass; the web vault is same-origin;
+// the official extension/desktop origins (and any origin the
+// operator configured in WEBAUTHN_ALLOWED_ORIGINS) pass; anything
+// else — including the opaque 'null' origin — is refused before
+// the rate-limit/body gate and before any budget is consumed.
+function sendAccessOriginBlock(request: Request, env: Env): Response | null {
+  const origin = request.headers.get('Origin');
+  if (!origin) return null;
+  if (origin === new URL(request.url).origin) return null;
+  if (isConfiguredWebAuthnAllowedOrigin(env, origin)) return null;
+  return new Response(JSON.stringify({ error: 'Forbidden origin' }), {
+    status: 403,
+    headers: { 'Content-Type': 'application/json' },
+  });
 }
 
 function getDefaultWebsiteIconSvg(): string {
@@ -429,12 +449,16 @@ export async function handlePublicRoute(
 
   const sendAccessMatch = path.match(/^\/api\/sends\/access\/([^/]+)$/i);
   if (sendAccessMatch && method === 'POST') {
+    const originBlock = sendAccessOriginBlock(request, env);
+    if (originBlock) return originBlock;
     const gated = await gatePublicBody('send-access', LIMITS.rateLimit.sendAccessRequestsPerMinute);
     if (gated instanceof Response) return gated;
     return handleAccessSend(gated, env, sendAccessMatch[1]);
   }
 
   if (path === '/api/sends/access' && method === 'POST') {
+    const originBlock = sendAccessOriginBlock(request, env);
+    if (originBlock) return originBlock;
     const gated = await gatePublicBody('send-access', LIMITS.rateLimit.sendAccessRequestsPerMinute);
     if (gated instanceof Response) return gated;
     return handleAccessSendV2(gated, env);
@@ -442,6 +466,8 @@ export async function handlePublicRoute(
 
   const sendAccessFileV2Match = path.match(/^\/api\/sends\/access\/file\/([^/]+)\/?$/i);
   if (sendAccessFileV2Match && method === 'POST') {
+    const originBlock = sendAccessOriginBlock(request, env);
+    if (originBlock) return originBlock;
     const gated = await gatePublicBody('send-access', LIMITS.rateLimit.sendAccessRequestsPerMinute);
     if (gated instanceof Response) return gated;
     return handleAccessSendFileV2(gated, env, sendAccessFileV2Match[1]);
@@ -449,6 +475,8 @@ export async function handlePublicRoute(
 
   const sendAccessFileMatch = path.match(/^\/api\/sends\/([^/]+)\/access\/file\/([^/]+)\/?$/i);
   if (sendAccessFileMatch && method === 'POST') {
+    const originBlock = sendAccessOriginBlock(request, env);
+    if (originBlock) return originBlock;
     // deep1320: legacy file-access path shares the send-access gate
     // (10/min), aligned with the V2 path above.
     const gated = await gatePublicBody('send-access', LIMITS.rateLimit.sendAccessRequestsPerMinute);

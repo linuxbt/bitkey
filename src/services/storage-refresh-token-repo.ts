@@ -118,11 +118,22 @@ export async function rotateRefreshToken(
   const [tokenKey, nextKey] = await Promise.all([refreshTokenKey(token), refreshTokenKey(next)]);
   // The original digest identifies the login across rotations. The trigger archives
   // the spent digest in the same statement, including for pre-upgrade sessions.
+  // deep3840: rotation itself re-checks revocation state atomically —
+  // a ban, stamp rotation or device ban/delete/stamp rotation that
+  // landed after the caller's reads must not mint the next token.
+  // Legacy rows without a security stamp (or a device binding
+  // without its session stamp) already fail closed in
+  // AuthService.refreshAccessTokenDetailed before reaching here.
   const result = await db
     .prepare(
       'UPDATE refresh_tokens SET family_id = COALESCE(family_id, token), token = ?, ' +
         'expires_at = MIN(absolute_expires_at, ?), last_used_at = ? ' +
-        'WHERE token = ? AND expires_at > ? AND absolute_expires_at > ?'
+        'WHERE token = ? AND expires_at > ? AND absolute_expires_at > ? ' +
+        'AND EXISTS (SELECT 1 FROM users WHERE id = refresh_tokens.user_id ' +
+        "AND status = 'active' AND security_stamp = refresh_tokens.security_stamp) " +
+        'AND (device_identifier IS NULL OR EXISTS (SELECT 1 FROM devices ' +
+        'WHERE user_id = refresh_tokens.user_id AND device_identifier = refresh_tokens.device_identifier ' +
+        'AND banned = 0 AND session_stamp = refresh_tokens.device_session_stamp))'
     )
     .bind(nextKey, requestedExpiresAtMs, nowMs, tokenKey, nowMs, nowMs)
     .run();

@@ -1191,10 +1191,18 @@ const CIPHER_OVERWRITE_WINDOW_SECONDS = 3600;
 // under a field the server does not know cannot bypass the allowance.
 const CIPHER_CONTENT_EXCLUDED_FIELDS = new Set([
   'id', 'userId', 'createdAt', 'updatedAt', 'creationDate', 'revisionDate',
-  // deep2880: a pure re-wrap/rekey of the per-item key (content
-  // ciphertext unchanged) is not a content overwrite and must not
-  // burn the overwrite allowance. Official clients re-wrap the key
-  // with a fresh IV on ordinary saves too.
+  // deep3840 (revises deep2880): 'key' stays out of the content
+  // snapshot so a content edit that also re-wraps the key counts
+  // once, but a pure key change (rekey or first-setting a key,
+  // content ciphertext unchanged) is charged to the same overwrite
+  // allowance explicitly in handleUpdateCipher. The server cannot
+  // tell a fresh-IV re-wrap from a destructive re-key that strands
+  // the stored fields under a key they were not encrypted with, so
+  // unlimited session-only pure rekeys would let a stolen session
+  // silently brick the whole vault item by item. Tradeoff: a pure
+  // re-wrap echo with no content change now burns allowance too;
+  // ordinary edits already counted once for their content, and a
+  // checksum-only repair (key unchanged) still burns nothing.
   'key',
   'lastKnownRevisionDate', 'LastKnownRevisionDate',
   'archivedAt', 'archivedDate', 'deletedAt', 'deletedDate',
@@ -1460,31 +1468,6 @@ async function syncIncomingAttachmentMetadata(
   return allStored;
 }
 
-export function applyCipherEmbeddedAttachmentMetadata(cipherData: any, attachments: Attachment[]): Attachment[] {
-  const incoming = readIncomingAttachmentMetadata(cipherData);
-  if (!incoming.length || !attachments.length) return attachments;
-
-  const incomingById = new Map(incoming.map((item) => [item.id, item]));
-  return attachments.map((attachment) => {
-    const item = incomingById.get(attachment.id);
-    if (!item) return attachment;
-
-    const next: Attachment = { ...attachment };
-    if (item.hasFileName) {
-      const fileName = String(item.fileName || '').trim();
-      if (isValidEncString(fileName)) {
-        next.fileName = fileName;
-      }
-    }
-    if (item.hasKey) {
-      next.key = optionalEncString(item.key);
-    }
-    // Keep the server-recorded size (see syncIncomingAttachmentMetadata);
-    // embedded client metadata must not override quota-relevant fields.
-    return next;
-  });
-}
-
 function normalizeCipherFieldsForCompatibility(fields: any): any[] | null {
   if (!Array.isArray(fields) || fields.length === 0) return null;
     const limited = fields.length > LIMITS.request.cipherMaxFields ? fields.slice(0, LIMITS.request.cipherMaxFields) : fields;
@@ -1620,7 +1603,12 @@ export function cipherToResponse(
   const normalizedSecureNote = responseType === 2
     ? normalizeCipherSecureNoteForCompatibility((passthrough as any).secureNote ?? null) ?? { type: 0 }
     : null;
-  const responseAttachments = applyCipherEmbeddedAttachmentMetadata(cipher, attachments);
+  // deep3840: the attachments table is authoritative. Legacy
+  // embedded attachments/attachments2 metadata inside the stored
+  // cipher JSON must not override the DB row's fileName/key (a
+  // rename/re-key through the metadata endpoint would otherwise
+  // read back stale and the blob would not decrypt).
+  const responseAttachments = attachments;
 
   return {
     // Pass through ALL stored cipher fields (known + unknown)
@@ -2050,7 +2038,15 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   }
   cipher.fields = readNullableFullUpdateField<Cipher['fields']>(cipherData, ['fields', 'Fields']);
   // The SDK prefers data over individual fields. A full field-based save replaces the old blob.
-  if (cipherData.name != null && cipherData.data == null && parseSealedCipherBlob(existingCipher.data, existingCipher.key)) {
+  // deep3840: read name/data alias-aware (either spelling). A
+  // PascalCase Name-only save used to keep the old sealed blob, so
+  // the edit was swallowed by it; a camelCase name beside a new
+  // PascalCase Data blob used to clear that new blob instead.
+  const incomingName = getAliasedProp(cipherData, ['name', 'Name']);
+  const incomingData = getAliasedProp(cipherData, ['data', 'Data']);
+  if (incomingName.present && incomingName.value != null
+    && (!incomingData.present || incomingData.value == null)
+    && parseSealedCipherBlob(existingCipher.data, existingCipher.key)) {
     cipher.data = null;
   }
   stripSensitiveProofFields(cipher);
@@ -2154,7 +2150,11 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
       existingCipher, attachments, cipherResponseOptionsForRequest(request)));
   }
   // Abnormal-volume overwrite gate (see CIPHER_OVERWRITE_FREE_PER_HOUR):
-  // counted only when stored content actually moves, after every other
+  // counted when stored content actually moves, or on a pure key
+  // change (deep3840, see the 'key' exclusion note above) — one
+  // consume either way, so a content edit that also rekeys is not
+  // charged twice and a checksum-only repair is not charged at all.
+  // Counted after every other
   // validation so a refused update never burns allowance or a one-time
   // code. A limiter-store failure falls open to the ordinary gates: the
   // counter lives in the same D1 as the cipher write, so a store outage
@@ -2166,7 +2166,8 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   // deep2640: the web auto-repair of missing uriChecksums must not
   // eat the overwrite allowance (20+ legacy items would interrupt
   // repair and then block normal edits for the hour).
-  if (!checksumOnlyRepair && cipherContentChanged(existingCipher, cipher)) {
+  const keyChanged = normalizeCipherKeyForStorage(cipher.key) !== storedKey;
+  if (!checksumOnlyRepair && (keyChanged || cipherContentChanged(existingCipher, cipher))) {
     try {
       const allowance = await new RateLimitService(env.DB).consumeBudgetWithWindow(
         overwriteBudgetKey, CIPHER_OVERWRITE_FREE_PER_HOUR, CIPHER_OVERWRITE_WINDOW_SECONDS
@@ -2834,7 +2835,11 @@ export async function handleArchiveCipher(request: Request, env: Env, userId: st
   const expectedUpdatedAt = cipher.updatedAt;
   cipher.archivedAt = nextUpdatedAtAfter(expectedUpdatedAt);
   cipher.updatedAt = cipher.archivedAt;
-  normalizeCipherForStorage(cipher);
+  // deep3840: archive touches only archivedAt/updatedAt (+ aliases).
+  // Full normalizeCipherForStorage here could wipe a stored SSH or
+  // other typed payload it does not recognize as valid, turning a
+  // filing action into data loss.
+  syncCipherComputedAliases(cipher);
   if (!(await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt }))) {
     return cipherCasFailureResponse(storage, id, userId);
   }
@@ -2867,7 +2872,9 @@ export async function handleUnarchiveCipher(request: Request, env: Env, userId: 
   const expectedUpdatedAt = cipher.updatedAt;
   cipher.archivedAt = null;
   cipher.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);
-  normalizeCipherForStorage(cipher);
+  // deep3840: unarchive touches only archivedAt/updatedAt
+  // (+ aliases), as in handleArchiveCipher above.
+  syncCipherComputedAliases(cipher);
   if (!(await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt }))) {
     return cipherCasFailureResponse(storage, id, userId);
   }

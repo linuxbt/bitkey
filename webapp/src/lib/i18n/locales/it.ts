@@ -1583,7 +1583,7 @@ Object.assign(it, { "txt_password_security_show_all": "Mostra tutto", "txt_passw
   "txt_backup_recovery_key_demo_unavailable": "La gestione delle chiavi di recupero non è disponibile in modalità demo",
   "txt_backup_recovery_key_required_title": "Configura prima una chiave di recupero del backup",
   "txt_backup_recovery_key_required_body": "Il backup remoto resta disattivato finché sotto non viene registrata una chiave di recupero ibrida attiva. Senza di essa i backup non potrebbero essere ripristinati.",
-  "txt_delete_own_admin_account_warning": "Eliminare il proprio account amministratore distrugge definitivamente questo account e tutti i suoi dati. L'istanza resterà chiusa. Inserisci la tua email per confermare.",
+  "txt_delete_own_admin_account_warning": "Eliminare il proprio account amministratore distrugge definitivamente questo account e tutti i suoi dati. Se è l'ultimo account, la registrazione del primo amministratore si riapre per chi possiede il segreto ADMIN_SETUP_KEY: elimina quel segreto in Cloudflare se non vuoi riaprire l'istanza. Inserisci la tua email per confermare.",
   "txt_type_your_email_to_confirm": "Inserisci la tua email per confermare",
   "txt_offline_no_vault_snapshot": "Sblocco offline riuscito, ma su questo dispositivo non è presente un’istantanea locale della cassaforte da mostrare. Connettiti a internet per sincronizzare la cassaforte.",
   "txt_reconnected_vault_online": "Di nuovo online. La sessione della cassaforte è stata ripristinata e la sincronizzazione è ripresa.",

@@ -106,10 +106,17 @@ export async function deleteFolder(db: D1Database, id: string, userId: string): 
 // the user owns (json_extract per row) on each folder delete. Split,
 // folder_id uses idx_ciphers_user_folder and the legacy JSON
 // predicates use the expression indexes from storage-quota.ts
-// (deep360 #28). The statements are idempotent and order-independent:
-// the first match clears folder_id and both JSON keys.
+// (deep360 #28). The statements are idempotent and order-independent.
+// deep3840: only the folder_id-column predicate clears the column.
+// A JSON-predicate match clears just the legacy JSON keys: a cipher
+// filed in another live folder (column) whose stale JSON still
+// references the deleted folder must keep its filing, not be
+// unfiled by the legacy-key cleanup.
 const CLEAR_FOLDER_SET =
   "SET folder_id = NULL, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')), " +
+  "data = CASE WHEN json_valid(data) THEN json_remove(data, '$.folderId', '$.folder_id', '$.FolderId', '$.updatedAt', '$.revisionDate') ELSE data END";
+const CLEAR_FOLDER_JSON_SET =
+  "SET updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')), " +
   "data = CASE WHEN json_valid(data) THEN json_remove(data, '$.folderId', '$.folder_id', '$.FolderId', '$.updatedAt', '$.revisionDate') ELSE data END";
 
 export async function clearFolderFromCiphers(
@@ -121,13 +128,13 @@ export async function clearFolderFromCiphers(
   await db.batch([
     db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND folder_id = ?`)
       .bind(now, userId, folderId),
-    db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folderId') END) = ?`)
+    db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_JSON_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folderId') END) = ?`)
       .bind(now, userId, folderId),
-    db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folder_id') END) = ?`)
+    db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_JSON_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folder_id') END) = ?`)
       .bind(now, userId, folderId),
     // deep3120: legacy PascalCase $.FolderId references clear too
     // (the SET already removed the key; the predicate never matched).
-    db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.FolderId') END) = ?`)
+    db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_JSON_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.FolderId') END) = ?`)
       .bind(now, userId, folderId),
   ]);
 }
@@ -147,11 +154,11 @@ export async function deleteFolderAtomic(
   const results = await db.batch([
     db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND folder_id = ?`)
       .bind(now, userId, id),
-    db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folderId') END) = ?`)
+    db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_JSON_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folderId') END) = ?`)
       .bind(now, userId, id),
-    db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folder_id') END) = ?`)
+    db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_JSON_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folder_id') END) = ?`)
       .bind(now, userId, id),
-    db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.FolderId') END) = ?`)
+    db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_JSON_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.FolderId') END) = ?`)
       .bind(now, userId, id),
     db.prepare('DELETE FROM folders WHERE id = ? AND user_id = ?').bind(id, userId),
     // deep2160: bump only when the DELETE actually removed the
@@ -215,11 +222,11 @@ export async function bulkDeleteFolders(
     statements.push(
       db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND folder_id IN (SELECT value FROM json_each(?))`)
         .bind(now, userId, idsJson),
-      db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folderId') END) IN (SELECT value FROM json_each(?))`)
+      db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_JSON_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folderId') END) IN (SELECT value FROM json_each(?))`)
         .bind(now, userId, idsJson),
-      db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folder_id') END) IN (SELECT value FROM json_each(?))`)
+      db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_JSON_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folder_id') END) IN (SELECT value FROM json_each(?))`)
         .bind(now, userId, idsJson),
-      db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.FolderId') END) IN (SELECT value FROM json_each(?))`)
+      db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_JSON_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.FolderId') END) IN (SELECT value FROM json_each(?))`)
         .bind(now, userId, idsJson),
       db.prepare('DELETE FROM folders WHERE user_id = ? AND id IN (SELECT value FROM json_each(?)) RETURNING id')
         .bind(userId, idsJson)

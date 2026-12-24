@@ -1583,7 +1583,7 @@ Object.assign(es, { "txt_password_security_show_all": "Mostrar todo", "txt_passw
   "txt_backup_recovery_key_demo_unavailable": "La gestión de claves de recuperación no está disponible en modo demo",
   "txt_backup_recovery_key_required_title": "Configura primero una clave de recuperación de copia",
   "txt_backup_recovery_key_required_body": "La copia remota permanece desactivada hasta registrar abajo una clave de recuperación híbrida activa. Sin ella, las copias no se podrían restaurar.",
-  "txt_delete_own_admin_account_warning": "Eliminar tu propia cuenta de administrador destruye permanentemente esta cuenta y todos sus datos. La instancia permanecerá cerrada. Escribe tu correo para confirmar.",
+  "txt_delete_own_admin_account_warning": "Eliminar tu propia cuenta de administrador destruye permanentemente esta cuenta y todos sus datos. Si es la última cuenta, el registro del primer administrador se reabre para quien tenga el secreto ADMIN_SETUP_KEY; elimina ese secreto en Cloudflare si no quieres reabrir la instancia. Escribe tu correo para confirmar.",
   "txt_type_your_email_to_confirm": "Escribe tu correo para confirmar",
   "txt_offline_no_vault_snapshot": "Desbloqueo sin conexión correcto, pero no hay una copia local de la bóveda en este dispositivo para mostrar. Conéctese a internet para sincronizar su bóveda.",
   "txt_reconnected_vault_online": "Conexión restablecida. Su sesión de la bóveda se ha restaurado y la sincronización ha continuado.",

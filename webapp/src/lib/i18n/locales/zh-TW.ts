@@ -1660,7 +1660,7 @@ const zhTW: Record<string, string> = {
   "txt_backup_recovery_key_open": "顯示復原金鑰",
   "txt_backup_recovery_key_close": "隱藏復原金鑰",
   "txt_backup_recovery_key_demo_unavailable": "示範模式下無法使用復原金鑰管理",
-  "txt_delete_own_admin_account_warning": "刪除自己的管理員帳號將永久銷毀該帳號及全部資料，之後實例保持關閉、不能重新開放首管理員註冊。請輸入您的電子郵件確認。",
+  "txt_delete_own_admin_account_warning": "刪除自己的管理員帳號將永久銷毀該帳號及全部資料。若這是最後一個帳號，憑 ADMIN_SETUP_KEY 密鑰即可重新開放首管理員註冊；不想重開實例，請在 Cloudflare 刪除該 secret。請輸入您的電子郵件確認。",
   "txt_type_your_email_to_confirm": "輸入您的電子郵件以確認",
   "txt_offline_no_vault_snapshot": "離線解鎖成功，但此裝置上沒有可顯示的本機保險庫快照。連網後即可同步保險庫。",
   "txt_reconnected_vault_online": "已恢復連網，保險庫工作階段已恢復並繼續同步。",

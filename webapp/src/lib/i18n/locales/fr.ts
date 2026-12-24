@@ -1583,7 +1583,7 @@ Object.assign(fr, { "txt_password_security_show_all": "Tout afficher", "txt_pass
   "txt_backup_recovery_key_demo_unavailable": "La gestion des clés de récupération n'est pas disponible en mode démo",
   "txt_backup_recovery_key_required_title": "Configurez d'abord une clé de récupération de sauvegarde",
   "txt_backup_recovery_key_required_body": "La sauvegarde distante reste désactivée jusqu'à l'enregistrement ci-dessous d'une clé de récupération hybride active. Sans elle, les sauvegardes ne pourraient pas être restaurées.",
-  "txt_delete_own_admin_account_warning": "Supprimer votre propre compte administrateur détruit définitivement ce compte et toutes ses données. L'instance restera fermée. Saisissez votre e-mail pour confirmer.",
+  "txt_delete_own_admin_account_warning": "Supprimer votre propre compte administrateur détruit définitivement ce compte et toutes ses données. S'il s'agit du dernier compte, l'inscription du premier administrateur se rouvre à quiconque détient le secret ADMIN_SETUP_KEY — supprimez ce secret dans Cloudflare si vous ne voulez pas rouvrir l'instance. Saisissez votre e-mail pour confirmer.",
   "txt_type_your_email_to_confirm": "Saisissez votre e-mail pour confirmer",
   "txt_offline_no_vault_snapshot": "Déverrouillage hors ligne réussi, mais aucun instantané local du coffre n'est disponible sur cet appareil. Connectez-vous à internet pour synchroniser votre coffre.",
   "txt_reconnected_vault_online": "Connexion rétablie. Votre session de coffre a été restaurée et la synchronisation a repris.",

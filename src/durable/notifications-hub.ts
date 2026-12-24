@@ -496,11 +496,14 @@ export class NotificationsHub extends DurableObject<Env> {
       consider(attachment.connectedAt + WEBSOCKET_MAX_LIFETIME_MS);
       consider((attachment.lastCheckedAt || attachment.connectedAt) + WEBSOCKET_RECHECK_INTERVAL_MS);
     }
-    if (next === null) {
-      await this.ctx.storage.deleteAlarm();
-    } else {
-      await this.ctx.storage.setAlarm(Math.max(next, now + 1000));
-    }
+    // deep3840: never deleteAlarm. Concurrent scheduleAlarm calls
+    // interleave at the storage awaits above, so a caller that saw
+    // nothing pending could delete an alarm another caller had
+    // just set for a live socket/ticket, silently losing rechecks
+    // and ticket cleanup. With nothing pending, arm a 5-minute
+    // fallback instead: the wake-up finds nothing, re-arms, and a
+    // racing setAlarm for real work simply overwrites it.
+    await this.ctx.storage.setAlarm(next === null ? now + 5 * 60_000 : Math.max(next, now + 1000));
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer | ArrayBufferView): Promise<void> {

@@ -19,7 +19,7 @@ import { readAccountSignatures } from '../../shared/account-signatures';
 import { isInviteEnabled } from '../../shared/features';
 import { LIMITS } from '../config/limits';
 import { constantTimeEquals, hashApiKey } from '../utils/api-key';
-import { findMatchingTotpCounter, isTotpEnabled, isTotpSecretStrongEnough } from '../utils/totp';
+import { findMatchingTotpCounter, isTotpEnabled, isTotpSecretStrongEnough, parseTotpInput } from '../utils/totp';
 import { createRecoveryCode, recoveryCodeEquals } from '../utils/recovery-code';
 import { buildAccountKeys } from '../utils/user-decryption';
 import { buildProfileResponse } from '../utils/profile-response';
@@ -63,6 +63,14 @@ function normalizeTotpSecret(input: string): string {
     out = out.slice(0, -1);
   }
   return out;
+}
+
+// deep3840: a legacy stored secret may be a full otpauth:// URI;
+// extract the pure secret before normalizing so disclosure returns
+// the real key (and the verification token binds to it) and the
+// same-secret exemption compares like with like.
+function normalizeStoredTotpSecret(stored: string | null | undefined): string {
+  return normalizeTotpSecret(parseTotpInput(stored || '').secret);
 }
 
 function randomBase32Secret(length: number = 32): string {
@@ -1422,7 +1430,7 @@ export async function handleGetTwoFactorAuthenticator(request: Request, env: Env
     level: 'security', targetType: 'user', targetId: userId,
     metadata: { ...auditRequestMetadata(request) },
   });
-  const key = normalizeTotpSecret(user.totpSecret || '') || randomBase32Secret();
+  const key = normalizeStoredTotpSecret(user.totpSecret) || randomBase32Secret();
   const userVerificationToken = await createTotpUserVerificationToken(env, user, key);
   return attachRotatedIfCurrent(jsonResponse({
     ...twoFactorAuthenticatorResponse(isTotpEnabled(user.totpSecret), key, userVerificationToken),
@@ -1546,7 +1554,7 @@ export async function handlePutTwoFactorAuthenticator(request: Request, env: Env
   // token counter, rotate the stamp or log every device out.
   // (No recovery code yet: fall through so one is minted.)
   if (isTotpEnabled(user.totpSecret)
-    && normalizeTotpSecret(user.totpSecret || '') === key
+    && normalizeStoredTotpSecret(user.totpSecret) === key
     && user.totpRecoveryCode) {
     // deep3240: the no-op path still verifies a guessable code, so it
     // draws on the step-up budget like the same-secret exemption in
@@ -2027,7 +2035,7 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
     // present is a no-op (see authenticator endpoint): no counter
     // consumption, stamp rotation or forced logout.
     if (isTotpEnabled(user.totpSecret)
-      && normalizeTotpSecret(user.totpSecret || '') === normalizedSecret
+      && normalizeStoredTotpSecret(user.totpSecret) === normalizedSecret
       && user.totpRecoveryCode) {
       // deep3240: see authenticator endpoint — budget the guess.
       const budget = await reserveStepUpProofBudget(env, user.id);
@@ -2043,7 +2051,7 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
     // on any factor change, so it already carries the step-up proof.
     const sameSecretExempt = !verifiedViaToken
       && isTotpEnabled(user.totpSecret)
-      && normalizeTotpSecret(user.totpSecret || '') === normalizedSecret;
+      && normalizeStoredTotpSecret(user.totpSecret) === normalizedSecret;
     if (!verifiedViaToken && !sameSecretExempt) {
       // Replacing an existing authenticator, or first-enabling TOTP while
       // another factor exists, needs proof of the existing factor, not

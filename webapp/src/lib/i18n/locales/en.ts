@@ -1663,7 +1663,7 @@ Object.assign(en, {
   "txt_backup_recovery_key_open": "Show Recovery Key",
   "txt_backup_recovery_key_close": "Hide Recovery Key",
   "txt_backup_recovery_key_demo_unavailable": "Recovery key management is not available in demo mode",
-  "txt_delete_own_admin_account_warning": "Deleting your own admin account permanently destroys this account and all its data. The instance stays closed afterwards and cannot reopen first-admin registration. Type your email to confirm.",
+  "txt_delete_own_admin_account_warning": "Deleting your own admin account permanently destroys this account and all its data. If this is the last account, first-admin registration reopens to anyone holding the ADMIN_SETUP_KEY secret — delete that secret in Cloudflare if you do not want the instance reopened. Type your email to confirm.",
   "txt_type_your_email_to_confirm": "Type your email to confirm",
   "txt_offline_no_vault_snapshot": "Offline unlock succeeded, but there is no local vault snapshot on this device to display. Connect to the internet to sync your vault.",
   "txt_reconnected_vault_online": "Back online. Your vault session has been restored and syncing resumed.",

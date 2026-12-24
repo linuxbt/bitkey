@@ -1583,7 +1583,7 @@ Object.assign(sv, { "txt_password_security_show_all": "Visa alla", "txt_password
   "txt_backup_recovery_key_demo_unavailable": "Hantering av återställningsnycklar är inte tillgänglig i demoläge",
   "txt_backup_recovery_key_required_title": "Ställ först in en återställningsnyckel för säkerhetskopior",
   "txt_backup_recovery_key_required_body": "Fjärrsäkerhetskopiering förblir inaktiverad tills en aktiv hybridåterställningsnyckel registreras nedan. Utan den går säkerhetskopior inte att återställa.",
-  "txt_delete_own_admin_account_warning": "Att radera ditt eget adminkonto förstör kontot och all data permanent. Instansen förblir stängd. Skriv din e-post för att bekräfta.",
+  "txt_delete_own_admin_account_warning": "Att radera ditt eget adminkonto förstör kontot och all data permanent. Om detta är det sista kontot öppnas registreringen av den första administratören igen för den som har ADMIN_SETUP_KEY-hemligheten — ta bort hemligheten i Cloudflare om du inte vill öppna instansen igen. Skriv din e-post för att bekräfta.",
   "txt_type_your_email_to_confirm": "Skriv din e-post för att bekräfta",
   "txt_offline_no_vault_snapshot": "Offline-upplåsningen lyckades, men det finns ingen lokal valvögonblicksbild på den här enheten att visa. Anslut till internet för att synkronisera ditt valv.",
   "txt_reconnected_vault_online": "Online igen. Din valvsession har återställts och synkroniseringen har återupptagits.",

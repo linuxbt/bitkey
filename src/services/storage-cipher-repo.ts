@@ -627,7 +627,11 @@ export async function getCiphersPageCursor(
   let scanned = 0;
   let exhausted = false;
   while (ciphers.length <= limit && scanned < CIPHER_PAGE_MAX_RAW_SCAN) {
-    const batchSize = Math.min(limit + 1, CIPHER_PAGE_MAX_RAW_SCAN - scanned);
+    // deep3840: fetch at least 256 raw rows per round trip. A page
+    // full of corrupt rows used to cost one D1 query per limit+1
+    // rows (scan amplification); the sentinel/nextOffset semantics
+    // below are unchanged, only the fetch width grows.
+    const batchSize = Math.min(Math.max(limit + 1, 256), CIPHER_PAGE_MAX_RAW_SCAN - scanned);
     const res = await db
       .prepare(
         `SELECT ${selectCipherColumns()} FROM ciphers

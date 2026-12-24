@@ -75,13 +75,20 @@
  *    wrangler.my.toml may legitimately carry its own custom domain.
  *    Runtime variables that must be Cloudflare Secrets are denied in
  *    plaintext [vars] by explicit name (deep3600), not only by
- *    secret-shaped name pattern. Section headers are allowlisted (deep1200):
+ *    secret-shaped name pattern; the ENABLE_API_KEY/ENABLE_SEND/
+ *    ENABLE_INVITES build variables are denied there too (deep3840:
+ *    they are build-time flags, and a [vars] copy would silently do
+ *    nothing while looking enabled). `--templates-only` (deep3840)
+ *    runs only the tracked-template comparison — no wrangler.my.toml
+ *    required or read — so the default build/deploy:kv path (Workers
+ *    Builds has no local copy) still gates plaintext [vars] secrets,
+ *    unknown sections and template drift. Section headers are allowlisted (deep1200):
  *    an unknown section in either file (e.g. an injected
  *    `[observability]`, `[[routes]]` or `[[services]]` binding) fails
  *    instead of being silently ignored by the drift comparison.
  *
  * Usage: node scripts/validate-supply-chain.mjs
- *          [--lockfile|--lockfile-registry|--domains [--baseline <path>]|--gitignore|--config-drift]
+ *          [--lockfile|--lockfile-registry|--domains [--baseline <path>]|--gitignore|--config-drift|--templates-only]
  * Arguments are a strict whitelist: exactly one of the forms above,
  * nothing else. Unknown, duplicate or extra arguments fail before any
  * check runs, so a typo'd flag can never silently narrow the gate.
@@ -1468,10 +1475,11 @@ const WRANGLER_ARRAY_VALUE_KEYS = new Set(['compatibility_flags', 'crons', 'new_
 
 // deep3600: runtime variables that must never sit in plaintext
 // [vars] — the guides configure every runtime variable as a
-// Cloudflare Secret (the ENABLE_API_KEY/ENABLE_SEND/ENABLE_INVITES
-// build variables are the only plain ones, and they are build-time,
-// never [vars]). Exported for regression tests.
-export const PLAINTEXT_VARS_DENYLIST = new Set([
+// Cloudflare Secret. deep3840: the legacy Yubico alias
+// globalSettings__yubico__validationUrls is read at runtime exactly
+// like YUBICO_VALIDATION_URLS, so it is denied by name too.
+// Exported for regression tests.
+export const SECRET_VARS_DENYLIST = new Set([
   'WEBAUTHN_ALLOWED_ORIGINS',
   'WEBAUTHN_RP_ID',
   'WEBAUTHN_RP_NAME',
@@ -1480,6 +1488,20 @@ export const PLAINTEXT_VARS_DENYLIST = new Set([
   'DISABLE_ICON_DOWNLOAD',
   'ENABLE_PUSH_RELAY',
   'YUBICO_VALIDATION_URLS',
+  'globalSettings__yubico__validationUrls',
+]);
+// deep3840: the only plain variables are these build-time flags
+// (Settings > Builds / shell env). In [vars] they would be inert
+// runtime vars that look enabled but change nothing, so they are
+// denied there with build-variable wording, not Secret wording.
+export const BUILD_ONLY_VARS_DENYLIST = new Set([
+  'ENABLE_API_KEY',
+  'ENABLE_SEND',
+  'ENABLE_INVITES',
+]);
+export const PLAINTEXT_VARS_DENYLIST = new Set([
+  ...SECRET_VARS_DENYLIST,
+  ...BUILD_ONLY_VARS_DENYLIST,
 ]);
 
 export function compareWranglerConfigs(templateText, localText, localLabel = 'wrangler.my.toml', options = {}) {
@@ -1580,10 +1602,15 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
   for (const [cfg, label] of [[template, 'template'], [local, localLabel]]) {
     for (const block of cfg.get('vars') || []) {
       for (const key of Object.keys(block)) {
-        if (PLAINTEXT_VARS_DENYLIST.has(key)) {
+        if (BUILD_ONLY_VARS_DENYLIST.has(key)) {
+          problems.push(
+            `${label}: [vars] key ${key} is a build variable, not a runtime var — ` +
+            'set it as a plain build variable (Settings > Builds / shell env), never in plaintext [vars] ' +
+            '(a [vars] copy does not enable the feature)');
+        } else if (SECRET_VARS_DENYLIST.has(key)) {
           problems.push(
             `${label}: [vars] key ${key} must be a Cloudflare Secret, not a plaintext var ` +
-            '(runtime variables are Secrets; only the ENABLE_API_KEY/ENABLE_SEND/ENABLE_INVITES build variables are plain)');
+            '(runtime variables are Secrets)');
         } else if (/(secret|password|passwd|token|api[_-]?key|private[_-]?key|credential|encryption[_-]?key|setup[_-]?key|_key$)/i.test(key)) {
           problems.push(
             `${label}: [vars] key ${key} looks like a secret — use a Cloudflare Secret, not a plaintext var`);
@@ -1729,7 +1756,11 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
   return problems;
 }
 
-function checkConfigDrift(requireLocal) {
+// deep3840: templatesOnly compares just the two tracked templates
+// and neither requires nor reads wrangler.my.toml, so build and
+// deploy:kv (Workers Builds, where no local copy exists) run the
+// same [vars]/section/drift gate deploy:local always had.
+function checkConfigDrift(requireLocal, templatesOnly = false) {
   const template = readFileSync(path.join(ROOT, 'wrangler.kv.toml'), 'utf8');
   let checked = 0;
   const warnings = [];
@@ -1740,14 +1771,14 @@ function checkConfigDrift(requireLocal) {
   for (const p of compareWranglerConfigs(template, otherTemplate, 'wrangler.toml', { warnings, compareRoutes: true })) fail(p);
   checked += 1;
   const localPath = path.join(ROOT, 'wrangler.my.toml');
-  if (existsSync(localPath)) {
+  if (!templatesOnly && existsSync(localPath)) {
     for (const p of compareWranglerConfigs(template, readFileSync(localPath, 'utf8'), 'wrangler.my.toml', {
       requirePinnedIds: true,
       compareRoutes: false,
       warnings,
     })) fail(p);
     checked += 1;
-  } else if (requireLocal) {
+  } else if (!templatesOnly && requireLocal) {
     fail(
       'wrangler.my.toml is missing: copy wrangler.kv.toml to wrangler.my.toml, pin database_id and the KV id (or bind R2 ATTACHMENTS), then deploy with npm run deploy:local'
     );
@@ -1776,7 +1807,7 @@ const isMain = (() => {
 // --baseline in another mode or without a path, a flag-like baseline
 // path, a bare positional — fails closed instead of being ignored
 // while a narrower check than intended passes.
-const SINGLE_MODES = ['--lockfile', '--lockfile-registry', '--domains', '--gitignore', '--config-drift'];
+const SINGLE_MODES = ['--lockfile', '--lockfile-registry', '--domains', '--gitignore', '--config-drift', '--templates-only'];
 let mode = 'import';
 let baselinePath = null;
 if (isMain) {
@@ -1804,8 +1835,11 @@ if (mode === 'all' || mode === '--domains') {
   summary.push(`${checkDomains(baselinePath)} equivalent domains`);
 }
 if (mode === 'all' || mode === '--gitignore') summary.push(`${checkGitignore()} gitignore anchors`);
-if (mode === 'all' || mode === '--config-drift') {
-  summary.push(`${checkConfigDrift(mode === '--config-drift')} wrangler configs`);
+if (mode === 'all' || mode === '--config-drift' || mode === '--templates-only') {
+  const templatesOnly = mode === '--templates-only';
+  summary.push(
+    `${checkConfigDrift(mode === '--config-drift', templatesOnly)} wrangler ${templatesOnly ? 'templates' : 'configs'}`
+  );
 }
 
 if (mode !== 'import' && failures.length) {

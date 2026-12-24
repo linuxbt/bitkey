@@ -30,8 +30,8 @@ test('deep3480: disclosure audit, stamp-bound trust clears, deactivate precheck'
   }
   const devices = read('src/handlers/devices.ts');
   assert.match(devices, /deleteTrustedTwoFactorTokensByUserId\(userId, verification\)/);
-  assert.match(devices, /clearDeviceKeys\(userId, devices, verification\)/);
-  assert.match(devices, /clearDeviceKeys\(userId, \[deviceInfo\.deviceIdentifier\], lostTrustStamp\)/);
+  assert.match(devices, /clearBoundDeviceKeys\(env, userId, deviceIdentifier, captured, verification\)/); // deep3840: row-bound
+  assert.match(devices, /clearBoundDeviceKeys\(env, userId, deviceInfo\.deviceIdentifier, capturedLostTrust, lostTrustStamp\)/); // deep3840: row-bound
   const deactivate = devices.slice(devices.indexOf('handleDeactivateDevice'));
   assert.ok(deactivate.indexOf('hasDeviceDeleteTargets') < deactivate.indexOf('verifyDeviceSecurityChange'));
   const repo = read('src/services/storage-device-repo.ts');

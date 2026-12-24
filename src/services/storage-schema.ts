@@ -60,6 +60,10 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   'ALTER TABLE ciphers ADD COLUMN key TEXT',
   'ALTER TABLE ciphers ADD COLUMN deleted_at TEXT',
   'CREATE INDEX IF NOT EXISTS idx_ciphers_user_updated ON ciphers(user_id, updated_at)',
+  // deep3840: create-dedupe scans user_id + created_at >= ? (and
+  // orders by created_at); without this index it walks every cipher
+  // the user owns on each create.
+  'CREATE INDEX IF NOT EXISTS idx_ciphers_user_created ON ciphers(user_id, created_at)',
   'CREATE INDEX IF NOT EXISTS idx_ciphers_user_archived ON ciphers(user_id, archived_at)',
   'CREATE INDEX IF NOT EXISTS idx_ciphers_user_deleted ON ciphers(user_id, deleted_at)',
   'CREATE INDEX IF NOT EXISTS idx_ciphers_user_deleted_updated ON ciphers(user_id, deleted_at, updated_at)',

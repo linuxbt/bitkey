@@ -220,8 +220,11 @@ export function normalizeExcludedGlobalTypes(input: unknown): number[] {
     const record = typeof item === 'object' && item !== null && !Array.isArray(item)
       ? item as Record<string, unknown>
       : null;
-    const type = record ? record.type : item;
-    const excluded = record ? record.excluded === true : true;
+    // deep3840: PascalCase Type/Excluded (the casing official
+    // clients send for globalEquivalentDomains) counts too; the
+    // strict boolean/integer checks below still apply.
+    const type = record ? record.type ?? record.Type : item;
+    const excluded = record ? (record.excluded ?? record.Excluded) === true : true;
     if (!excluded || typeof type !== 'number' || !Number.isInteger(type)
       || !validTypes.has(type) || seen.has(type)) continue;
     seen.add(type);

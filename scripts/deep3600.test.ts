@@ -52,7 +52,7 @@ test('deep3600: attachment quota non-growth gate + migration sync', () => {
   const quota = read('src/services/storage-quota.ts');
   assert.match(quota, /attachmentUpdateGate/);
   assert.match(quota, /attachmentInsertGate/);
-  assert.match(read('src/services/storage.ts'), /2026-12-24-deep3600/);
+  assert.match(read('src/services/storage.ts'), /2026-12-24-deep3840/);
   const migration = read('migrations/0001_init.sql');
   for (const sql of STORAGE_QUOTA_TRIGGERS) assert.ok(migration.includes(sql + ';'), sql.slice(0, 60));
 });
