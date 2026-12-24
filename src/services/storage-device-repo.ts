@@ -441,6 +441,33 @@ export async function getTrustedDeviceTokenSummariesByUserId(
   }));
 }
 
+// deep3120: step-up pre-checks — a permanent-trust / delete request
+// for a device with nothing to act on must fail before a one-time
+// step-up code is burned, not after.
+export async function hasExtendableTrustedTwoFactorTokenByDevice(
+  db: D1Database, userId: string, deviceIdentifier: string
+): Promise<boolean> {
+  const row = await db
+    .prepare("SELECT 1 AS found FROM trusted_two_factor_device_tokens WHERE user_id = ? AND device_identifier = ? AND token GLOB 'client:sha256:*' AND expires_at > ? LIMIT 1")
+    .bind(userId, deviceIdentifier, Date.now())
+    .first<{ found: number }>();
+  return !!row;
+}
+
+export async function hasDeviceDeleteTargets(
+  db: D1Database, userId: string, deviceIdentifier: string
+): Promise<boolean> {
+  const row = await db
+    .prepare(
+      'SELECT (EXISTS (SELECT 1 FROM devices WHERE user_id = ? AND device_identifier = ?) ' +
+      'OR EXISTS (SELECT 1 FROM trusted_two_factor_device_tokens WHERE user_id = ? AND device_identifier = ?) ' +
+      'OR EXISTS (SELECT 1 FROM refresh_tokens WHERE user_id = ? AND device_identifier = ?)) AS found'
+    )
+    .bind(userId, deviceIdentifier, userId, deviceIdentifier, userId, deviceIdentifier)
+    .first<{ found: number }>();
+  return !!row?.found;
+}
+
 export async function deleteTrustedTwoFactorTokensByDevice(db: D1Database, userId: string, deviceIdentifier: string, expectedSecurityStamp?: string): Promise<number> {
   const result = await db
     .prepare("DELETE FROM trusted_two_factor_device_tokens WHERE user_id = ? AND device_identifier = ? AND (? IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active' AND security_stamp = ?))")

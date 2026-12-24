@@ -61,6 +61,11 @@ export default function useAdminActions(options: UseAdminActionsOptions) {
       },
 
       async createInvite(hours: number) {
+        // deep3120: validate before the password/step-up prompt.
+        if (!Number.isInteger(hours) || hours < 1 || hours > 720) {
+          onNotify('error', `${t('txt_invite_validity_hours')}: 1-720`);
+          return;
+        }
         onSetConfirm({
           title: t('txt_create_timed_invite'),
           message: t('txt_enter_master_password_to_continue'),

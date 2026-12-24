@@ -1,5 +1,5 @@
 import type { UserDomainSettings } from '../types';
-import { normalizeCustomEquivalentDomains, normalizeEquivalentDomains, normalizeExcludedGlobalTypes } from './domain-rules';
+import { customRulesToActiveEquivalentDomains, normalizeCustomEquivalentDomains, normalizeEquivalentDomains, normalizeExcludedGlobalTypes } from './domain-rules';
 
 // Storage adapter for the domain_settings table.
 //
@@ -39,7 +39,13 @@ export function mapUserDomainSettingsRow(userId: string, row: {
 
   return {
     userId,
-    equivalentDomains,
+    // deep3120: derive the active groups from the custom rules on
+    // every read instead of trusting the stored equivalent_domains
+    // column — a stale/wider stored copy (legacy row, backup
+    // import, older suffix rules) must not widen autofill past
+    // what the custom rules say. Legacy equivalent-only rows are
+    // covered: custom was synthesized from them above.
+    equivalentDomains: customRulesToActiveEquivalentDomains(customEquivalentDomains),
     customEquivalentDomains,
     // deep2760: legacy rows may hold non-number/object entries;
     // normalize on read like the write path does.

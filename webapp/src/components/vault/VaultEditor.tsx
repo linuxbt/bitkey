@@ -411,7 +411,7 @@ export default function VaultEditor(props: VaultEditorProps) {
               <option value="">{t('txt_no_folder')}</option>
               {props.folders.map((folder) => (
                 <option key={folder.id} value={folder.id}>
-                  {folder.decName || folder.name || folder.id}
+                  {folder.decName || folder.id}
                 </option>
               ))}
             </select>

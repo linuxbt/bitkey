@@ -82,7 +82,7 @@ export default function VaultSidebar(props: VaultSidebarProps) {
         if (aValid !== bValid) return aValid ? -1 : 1;
       }
       const nameDiff = nameCollator.compare(
-        String(a.decName || a.name || ''), String(b.decName || b.name || '')
+        String(a.decName || ''), String(b.decName || '')
       );
       if (nameDiff !== 0) return nameDiff;
       return String(a.id || '').localeCompare(String(b.id || ''));
@@ -237,7 +237,7 @@ export default function VaultSidebar(props: VaultSidebarProps) {
                 type="button"
                 className="folder-toggle-btn"
                 title={t(collapsedIds.has(folder.id) ? 'txt_expand' : 'txt_collapse')}
-                aria-label={`${t(collapsedIds.has(folder.id) ? 'txt_expand' : 'txt_collapse')} ${folder.decName || folder.name || folder.id}`}
+                aria-label={`${t(collapsedIds.has(folder.id) ? 'txt_expand' : 'txt_collapse')} ${folder.decName || folder.id}`}
                 aria-expanded={!collapsedIds.has(folder.id)}
                 onClick={() => toggleFolder(folder.id)}
               >
@@ -250,7 +250,7 @@ export default function VaultSidebar(props: VaultSidebarProps) {
               onClick={() => props.onChangeFilter({ kind: 'folder', folderId: folder.id })}
             >
               <FolderIcon size={14} className="tree-icon" />
-              <span className="tree-label" title={folder.decName || folder.name || folder.id}>
+              <span className="tree-label" title={folder.decName || folder.id}>
                 {label}
               </span>
             </button>
@@ -258,7 +258,7 @@ export default function VaultSidebar(props: VaultSidebarProps) {
               type="button"
               className="folder-delete-btn folder-edit-btn"
               title={t('txt_create_subfolder')}
-              aria-label={`${t('txt_create_subfolder')} ${folder.decName || folder.name || folder.id}`}
+              aria-label={`${t('txt_create_subfolder')} ${folder.decName || folder.id}`}
               disabled={props.busy}
               onClick={() => {
                 setCollapsedIds((current) => {

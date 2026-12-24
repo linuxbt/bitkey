@@ -249,6 +249,9 @@
     try {
       // deep2280: untrusted parents must not trigger a credential prompt.
       if (!trustedParentOrigin(await allowedParentOrigins())) {
+        // deep3120: reset running — this early return bypassed the
+        // catch, leaving the button dead for every later click.
+        running = false;
         showMessage("error", text.unsupported);
         return;
       }

@@ -160,7 +160,12 @@ async function persistIdentityDevicePushToken(
   if (!device) return;
 
   const pushUuid = device.pushUuid || generateUUID();
-  await storage.updateDevicePushToken(userId, deviceSession.identifier, pushUuid, pushToken);
+  // deep3120: if the device row vanished concurrently the update
+  // lands nowhere — do not register a relay installation for a
+  // pushUuid nothing references.
+  if (!await storage.updateDevicePushToken(userId, deviceSession.identifier, pushUuid, pushToken)) {
+    return;
+  }
   const registered = await registerMobilePushDevice(env, {
     userId,
     deviceIdentifier: deviceSession.identifier,
@@ -1589,13 +1594,19 @@ export async function handleRevocation(request: Request, env: Env): Promise<Resp
     return new Response(null, { status: 200, headers: { 'Cache-Control': 'no-store', Pragma: 'no-cache' } });
   }
 
-  const token = (body && typeof body === 'object' && !Array.isArray(body)
+  const rawToken = body && typeof body === 'object' && !Array.isArray(body)
     ? readBodyStringField(body, 'token')
-    : '') || (
-    shouldUseWebSession(request)
-      ? (parseCookieValue(request, WEB_REFRESH_COOKIE) || '')
-      : ''
-  );
+    : '';
+  // deep3120: an over-long token is invalid, never looked up (real
+  // refresh tokens are far below this); the RFC 7009 answer stays
+  // 200 either way. Only an absent token falls back to the cookie.
+  const token = rawToken.length > 4096
+    ? ''
+    : rawToken || (
+      shouldUseWebSession(request)
+        ? (parseCookieValue(request, WEB_REFRESH_COOKIE) || '')
+        : ''
+    );
   if (token) {
     // deep840 A2: revoking a refresh token also rotates the device
     // session stamp (access tokens die immediately) and pushes logout.

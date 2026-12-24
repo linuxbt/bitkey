@@ -1891,6 +1891,12 @@ export async function importRemoteBackupArchiveBytes(
   let promoted = false;
   try {
   const parsed = await parseBackupArchive(archiveBytes, env, { allowExternalAttachmentBlobs: true });
+  // deep3120: validate the ORIGINAL payload before prepare filters
+  // anything out — rows prepare would drop (oversized/duplicate
+  // attachments) must not smuggle an otherwise-invalid payload
+  // (counts, shapes) past validation. The prepared payload is
+  // re-validated after filtering as before.
+  validateBackupPayloadContents(parsed.payload, parsed.files, { allowExternalAttachmentBlobs: true });
   const preparedRemote = await prepareRemoteAttachmentPayload(env, parsed.payload, parsed.files, source);
   validateBackupPayloadContents(preparedRemote.payload, parsed.files, { allowExternalAttachmentBlobs: true });
   await assertPlaintextRestoreSignature(env, parsed.files);

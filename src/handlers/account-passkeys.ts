@@ -644,6 +644,10 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
       supportsPrf: false,
       createdAt: now,
       updatedAt: now,
+      // deep3120: same stamp guard as login-passkey registration —
+      // a concurrent factor change / recovery between the CAS save
+      // above and this insert must not leave a planted 2FA factor.
+      expectedSecurityStamp: freshUser.securityStamp,
     });
   } catch (error) {
     if (isPasskeyCredentialUniqueViolation(error)) {
@@ -652,10 +656,21 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
     throw error;
   }
   if (!savedTwoFactorPasskey) {
-    // Atomic cap lost a concurrent registration race; the stamp
-    // already rotated (fail-closed sign-out), nothing was planted.
+    // deep3120: false is cap, duplicate, or the stamp guard above —
+    // distinguish instead of always blaming the cap. Nothing was
+    // planted in any case; the stamp already rotated (fail-closed).
+    const duplicate = await storage.getAccountPasskeyCredentialByCredentialId(
+      verification.registrationInfo.credential.id).catch(() => null);
+    if (duplicate) {
+      return attachRotatedRecoveryCode(errorResponse('Passkey is already registered', 409), stepUpResult);
+    }
+    const count = await storage.countAccountPasskeyCredentialsByUserId(userId, 'twoFactor').catch(() => 0);
+    if (count >= MAX_TWO_FACTOR_PASSKEYS) {
+      return attachRotatedRecoveryCode(
+        errorResponse('Maximum WebAuthn credential count reached.', 400), stepUpResult);
+    }
     return attachRotatedRecoveryCode(
-      errorResponse('Maximum WebAuthn credential count reached.', 400), stepUpResult);
+      errorResponse('Account changed concurrently; retry', 409), stepUpResult);
   }
 
   await storage.deleteRefreshTokensByUserId(userId);
@@ -1042,20 +1057,20 @@ export async function handleDeleteAccountPasskeyCredential(request: Request, env
   if (!(await verifyUserSecret(env, user, body))) {
     return errorResponse('Master password verification failed', 400);
   }
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // deep3120: idempotent delete is checked before step-up — an
+  // already-removed credential is success and must not burn a
+  // one-time code. Nothing to revoke in that case; the delete that
+  // removed it already rotated the stamp.
+  const existing = await storage.getAccountPasskeyCredentialById(userId, credentialId);
+  if (!existing || existing.purpose !== 'login') {
+    return jsonResponse({ success: true });
+  }
   // Deleting a login passkey while a second factor exists needs proof of
   // that factor, not just the master password.
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const stepUpResult: TwoFactorStepUpResult = {};
   if (!await verifyExistingTwoFactorStepUp(env, storage, user, body, stepUpResult)) {
     return attachRotatedRecoveryCode(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult);
-  }
-
-  // Idempotent delete: an already-removed credential is success, not an
-  // error, so retries and concurrent deletes converge. Nothing to revoke
-  // in that case — the delete that removed it already rotated the stamp.
-  const existing = await storage.getAccountPasskeyCredentialById(userId, credentialId);
-  if (!existing || existing.purpose !== 'login') {
-    return attachRotatedRecoveryCode(jsonResponse({ success: true }), stepUpResult);
   }
 
   // Removing a login credential revokes existing sessions, aligned with

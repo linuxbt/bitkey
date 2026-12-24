@@ -6,12 +6,16 @@ export interface Env {
   ASSETS?: {
     fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
   };
-  // Set to "1" to return 404 for the Web Vault while keeping client APIs available.
+  // A recognized true value ("1"/"true"/"yes"/"on") returns 404 for
+  // the Web Vault while keeping client APIs available; an
+  // unrecognized non-empty value also hides it (fail closed), and
+  // a recognized false value / unset shows it.
   HIDE_WEB_VAULT?: string;
   // Website icons are off by default; only the exact value "0"
   // enables sending vault website domains to icon providers.
   DISABLE_ICON_DOWNLOAD?: string;
-  // Mobile push relay is opt-in: only "1" enables it. When enabled, the
+  // Mobile push relay is opt-in: only a recognized true value
+  // ("1"/"true"/"yes"/"on") enables it. When enabled, the
   // server registers an installation with Bitwarden's push service and
   // sends device push tokens / sync notifications through it. Unset (the
   // default) means no Bitwarden contact and no mobile push delivery;

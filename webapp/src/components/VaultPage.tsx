@@ -712,7 +712,7 @@ export default function VaultPage(props: VaultPageProps) {
 const folderName = useCallback((id: string | null | undefined): string => {
   if (!id) return t('txt_no_folder');
   const folder = folderById.get(id);
-  return folder?.decName || folder?.name || id;
+  return folder?.decName || id;
 }, [folderById]);
 
   const listSubtitle = useCallback((cipher: Cipher): string => {
@@ -1312,12 +1312,12 @@ const folderName = useCallback((id: string | null | undefined): string => {
   const handleCloseMobileSidebar = useCallback(() => setMobileSidebarOpen(false), []);
   const handleOpenDeleteAllFolders = useCallback(() => setDeleteAllFoldersOpen(true), []);
   const handleOpenCreateFolder = useCallback((parent?: Folder) => {
-    setNewFolderName(parent ? `${parent.decName || parent.name || parent.id}/` : '');
+    setNewFolderName(parent ? `${parent.decName || parent.id}/` : '');
     setCreateFolderOpen(true);
   }, []);
   const handleOpenRenameFolder = useCallback((folder: Folder) => {
     setPendingRenameFolder(folder);
-    setRenameFolderName(folder.decName || folder.name || '');
+    setRenameFolderName(folder.decName || '');
   }, []);
   const handleToggleFolderSortMenu = useCallback(() => setFolderSortMenuOpen((open) => !open), []);
   const handleSelectFolderSortMode = useCallback((value: VaultSortMode) => {

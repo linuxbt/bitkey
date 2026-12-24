@@ -256,8 +256,10 @@ function parseDeviceType(value: unknown): number | null {
     const floored = Math.floor(value);
     return floored >= 0 && floored <= 64 ? floored : null;
   }
-  const parsed = Number.parseInt(String(value ?? ''), 10);
-  return Number.isFinite(parsed) && parsed >= 0 && parsed <= 64 ? parsed : null;
+  // deep3120: all-digits only — parseInt accepted "1abc" / "1.5".
+  if (typeof value !== 'string' || !/^\d+$/.test(value.trim())) return null;
+  const parsed = Number.parseInt(value.trim(), 10);
+  return parsed >= 0 && parsed <= 64 ? parsed : null;
 }
 
 // POST /api/devices
@@ -265,7 +267,13 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
   const body = await readJsonBody(request);
   if (!body) return errorResponse('Invalid request payload', 400);
 
-  const identifier = normalizeIdentifier(body.identifier ?? body.Identifier ?? body.deviceIdentifier ?? body.DeviceIdentifier);
+  // deep3120: a non-string identifier (123, true) is invalid, never
+  // String()-coerced into a device row other clients cannot address.
+  const rawIdentifier = body.identifier ?? body.Identifier ?? body.deviceIdentifier ?? body.DeviceIdentifier;
+  if (rawIdentifier !== undefined && rawIdentifier !== null && typeof rawIdentifier !== 'string') {
+    return errorResponse('Invalid device identifier', 400);
+  }
+  const identifier = normalizeIdentifier(rawIdentifier);
   const suppliedName = parseDeviceName(body.name ?? body.Name ?? body.deviceName ?? body.DeviceName);
   const type = parseDeviceType(body.type ?? body.Type ?? body.deviceType ?? body.DeviceType);
   if (!identifier || type == null) return errorResponse('Device identifier and type are required', 400);
@@ -385,9 +393,14 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
 // POST /api/devices/lost-trust
 export async function handleReportLostTrust(request: Request, env: Env, userId: string): Promise<Response> {
   const body = await readJsonBody(request) || {};
+  const rawLostTrustIdentifier = body.identifier ?? body.Identifier ?? body.deviceIdentifier ?? body.DeviceIdentifier;
+  if (rawLostTrustIdentifier !== undefined && rawLostTrustIdentifier !== null
+    && typeof rawLostTrustIdentifier !== 'string') {
+    return errorResponse('Invalid device identifier', 400);
+  }
   const deviceInfo = readAuthRequestDeviceInfo(
     {
-      deviceIdentifier: String(body.identifier ?? body.Identifier ?? body.deviceIdentifier ?? body.DeviceIdentifier ?? ''),
+      deviceIdentifier: typeof rawLostTrustIdentifier === 'string' ? rawLostTrustIdentifier : '',
       deviceName: parseDeviceName(body.name ?? body.Name ?? body.deviceName ?? body.DeviceName),
       deviceType: typeof (body.type ?? body.Type ?? body.deviceType ?? body.DeviceType) === 'number'
         || typeof (body.type ?? body.Type ?? body.deviceType ?? body.DeviceType) === 'string'
@@ -613,6 +626,13 @@ export async function handleTrustDevicePermanently(
 ): Promise<Response> {
   const normalized = String(deviceIdentifier || '').trim();
   if (!normalized) return errorResponse('Invalid device identifier', 400);
+  // deep3120: no extendable remember token -> 409 before step-up,
+  // so a doomed request never burns a one-time code. The guarded
+  // update below still decides the race.
+  const precheckStorage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  if (!await precheckStorage.hasExtendableTrustedTwoFactorTokenByDevice(userId, normalized)) {
+    return errorResponse('No active client trust eligible for extension', 409);
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
   const verification = await verifyDeviceSecurityChange(request, env, userId, true, stepUpResult);
   if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
@@ -646,6 +666,13 @@ export async function handleDeleteDevice(
 ): Promise<Response> {
   const normalized = String(deviceIdentifier || '').trim();
   if (!normalized) return errorResponse('Invalid device identifier', 400);
+  // deep3120: nothing to delete (no device row, trust token or
+  // session) is the same {success:false} answer, before step-up
+  // burns a one-time code on a no-op.
+  const precheckStorage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  if (!await precheckStorage.hasDeviceDeleteTargets(userId, normalized)) {
+    return jsonResponse({ success: false });
+  }
   // Single-device delete strips that device's trust material, remember
   // tokens and sessions — the same security change as delete-all, so it
   // takes the same master-password + existing-factor step-up. Password
@@ -1108,6 +1135,13 @@ export async function handleClearDeviceToken(
 ): Promise<Response> {
   const normalized = normalizeIdentifier(deviceIdentifier);
   if (!normalized) return errorResponse('Invalid device identifier', 400);
+  // deep3120: no device / no push token is already the cleared
+  // state — answer 200 before step-up burns a one-time code.
+  const precheckStorage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  const precheckDevice = await precheckStorage.getDevice(userId, normalized);
+  if (!precheckDevice?.pushToken) {
+    return new Response(null, { status: 200 });
+  }
   // Clearing a device's push token silences its sync notifications; a
   // stolen session must not be able to do that to any device, so this
   // takes the same master-password + step-up proof as trust revocation.

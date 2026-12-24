@@ -44,8 +44,10 @@ function parseDeviceType(value: string | number | undefined | null): number {
     const floored = Math.floor(value);
     return floored >= 0 && floored <= 64 ? floored : DEFAULT_DEVICE_TYPE;
   }
-  const parsed = Number.parseInt(String(value || ''), 10);
-  if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 64) return parsed;
+  // deep3120: all-digits only — parseInt accepted "1abc" / "1.5".
+  if (typeof value !== 'string' || !/^\d+$/.test(value.trim())) return DEFAULT_DEVICE_TYPE;
+  const parsed = Number.parseInt(value.trim(), 10);
+  if (parsed >= 0 && parsed <= 64) return parsed;
   return DEFAULT_DEVICE_TYPE;
 }
 

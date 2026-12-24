@@ -373,7 +373,7 @@ export default {
         // only when an admin creates or deletes invites.
         ['invalid-invite cleanup', () => new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY).deleteInvalidInvites()],
         ['trash purge', () => purgeExpiredTrash(env)],
-        ['maintenance sweep', () => runMaintenanceSweep(env)],
+        ['maintenance sweep', () => runMaintenanceSweep(env, Date.now(), { scheduledTimeMs })],
         ['orphaned attachment sweep', () => sweepOrphanedAttachmentBlobs(env)],
       ],
       acquirePurgeLease: () => acquireScheduledMaintenanceLease(env),

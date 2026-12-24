@@ -1454,7 +1454,7 @@ export default function SettingsPage(props: SettingsPageProps) {
                 <button
                   type="button"
                   className="btn btn-secondary small"
-                  onClick={() => void copyTextToClipboard(value, { successMessage: t('txt_copied') })}
+                  onClick={() => void copyTextToClipboard(value, { successMessage: t('txt_copied'), secret: !!sensitive })}
                 >
                   <Clipboard size={14} className="btn-icon" />
                   {t('txt_copy')}

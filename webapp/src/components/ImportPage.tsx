@@ -1155,10 +1155,10 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
                 <option value="">{t('txt_select_folder_placeholder')}</option>
                 {folders
                   .slice()
-                  .sort((a, b) => String(a.decName || a.name || '').localeCompare(String(b.decName || b.name || '')))
+                  .sort((a, b) => String(a.decName || '').localeCompare(String(b.decName || '')))
                   .map((folder) => (
                     <option key={folder.id} value={folder.id}>
-                      {folder.decName || folder.name || folder.id}
+                      {folder.decName || folder.id}
                     </option>
                   ))}
               </select>

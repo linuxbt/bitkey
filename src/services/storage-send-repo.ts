@@ -312,19 +312,30 @@ export async function bulkDeleteSends(
   updateRevisionDate: UpdateRevisionDate,
   ids: string[],
   userId: string
-): Promise<string | null> {
-  if (ids.length === 0) return null;
+): Promise<{ revisionDate: string | null; deletedIds: string[] }> {
+  if (ids.length === 0) return { revisionDate: null, deletedIds: [] };
   const uniqueIds = Array.from(new Set(ids.map((id) => String(id || '').trim()).filter(Boolean)));
-  if (!uniqueIds.length) return null;
+  if (!uniqueIds.length) return { revisionDate: null, deletedIds: [] };
   const chunkSize = sqlChunkSize(1);
 
+  // deep3120: RETURNING the actually-deleted ids — rows a
+  // concurrent request already removed must not have their blobs
+  // deleted, audit counted, or a revision bumped by this call.
+  const deletedIds: string[] = [];
   for (let i = 0; i < uniqueIds.length; i += chunkSize) {
     const chunk = uniqueIds.slice(i, i + chunkSize);
     const placeholders = chunk.map(() => '?').join(',');
-    await db.prepare(`DELETE FROM sends WHERE user_id = ? AND id IN (${placeholders})`).bind(userId, ...chunk).run();
+    const res = await db
+      .prepare(`DELETE FROM sends WHERE user_id = ? AND id IN (${placeholders}) RETURNING id`)
+      .bind(userId, ...chunk)
+      .all<{ id: string }>();
+    for (const row of res.results || []) deletedIds.push(row.id);
   }
 
-  return updateRevisionDate(userId);
+  return {
+    revisionDate: deletedIds.length ? await updateRevisionDate(userId) : null,
+    deletedIds,
+  };
 }
 
 export function allSendsStatement(db: D1Database, userId: string): D1PreparedStatement {

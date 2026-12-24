@@ -124,6 +124,14 @@ const ALLOWED_METADATA_KEYS = new Set([
   'cleared',
   // deep2520: invite lifecycle flag actually emitted.
   'used',
+  // deep3120: boolean flags + backup-key descriptors actually
+  // emitted (accounts key update, backup-v4 key registration).
+  'updatedKey',
+  'updatedPrivateKey',
+  'updatedPublicKey',
+  'sessionsRevoked',
+  'kem',
+  'publicKeyBytes',
 ]);
 
 // deep2520: boolean metadata keys keep only real booleans. A
@@ -142,6 +150,10 @@ const BOOLEAN_METADATA_KEYS = new Set([
   'legacyExternalAttachmentsWithoutHash',
   'reactivated',
   'used',
+  'updatedKey',
+  'updatedPrivateKey',
+  'updatedPublicKey',
+  'sessionsRevoked',
 ]);
 
 const AUDIT_RETENTION_DAY_OPTIONS = [7, 30, 90, 180, 365] as const;
@@ -254,7 +266,12 @@ function sanitizeMetadata(metadata: Record<string, unknown>): Record<string, unk
   for (const [key, value] of Object.entries(metadata)) {
     if (!ALLOWED_METADATA_KEYS.has(key)) continue;
     if (value === undefined || value === null || value === '') continue;
-    if (SENSITIVE_KEY_RE.test(key)) continue;
+    // deep3120: exact safe keys whose names merely contain a
+    // sensitive substring — boolean-enforced flags, a byte count
+    // and a KEM algorithm id, never key material.
+    if (SENSITIVE_KEY_RE.test(key)
+      && !BOOLEAN_METADATA_KEYS.has(key)
+      && key !== 'kem' && key !== 'publicKeyBytes') continue;
     if (Array.isArray(value)) {
       clean[key] = value.length;
       continue;

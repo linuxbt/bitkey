@@ -1145,6 +1145,45 @@ export function cipherContentChanged(existing: Cipher, next: Cipher): boolean {
   return cipherContentSnapshot(existing) !== cipherContentSnapshot(next);
 }
 
+// deep3120: URI checksum-only repair detection on the same
+// normalized, stable-serialized snapshot as cipherContentChanged.
+// The previous ad-hoc JSON.stringify comparison was key-order and
+// alias/null-shape sensitive, so a genuine checksum-only repair
+// (legacy row shape vs the web client's echo) was misread as a
+// content edit: updatedAt advanced and the overwrite budget burned.
+// Key/archived/deleted ride along explicitly (the content snapshot
+// excludes them): a re-key or archive transition is never a repair.
+function uriChecksumSnapshot(cipher: Cipher): string {
+  const clone = structuredClone(cipher) as Cipher;
+  stripSensitiveProofFields(clone);
+  normalizeCipherForStorage(clone);
+  const snapshot: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(clone as Record<string, unknown>)) {
+    if (CIPHER_CONTENT_EXCLUDED_FIELDS.has(key)) continue;
+    snapshot[key] = value;
+  }
+  snapshot.type = Number(snapshot.type) || 0;
+  snapshot.favorite = !!snapshot.favorite;
+  snapshot.reprompt = Number(snapshot.reprompt) === 1 ? 1 : 0;
+  snapshot.key = normalizeCipherKeyForStorage(clone.key);
+  snapshot.archivedAt = clone.archivedAt ?? null;
+  snapshot.deletedAt = clone.deletedAt ?? null;
+  const login = snapshot.login as Record<string, unknown> | null;
+  if (login && typeof login === 'object' && Array.isArray(login.uris)) {
+    for (const uri of login.uris as Array<Record<string, unknown>>) {
+      if (uri && typeof uri === 'object') {
+        delete uri.uriChecksum;
+        delete uri.UriChecksum;
+      }
+    }
+  }
+  return stableContentStringify(snapshot);
+}
+
+export function isUriChecksumOnlyChange(existing: Cipher, next: Cipher): boolean {
+  return uriChecksumSnapshot(existing) === uriChecksumSnapshot(next);
+}
+
 // Sensitive-operation proof fields must never ride the opaque cipher
 // passthrough into storage or back out in a response.
 const SENSITIVE_PROOF_FIELDS = [
@@ -1868,28 +1907,16 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   // deep2640: only a checksum-only change counts as URI repair.
   // Stripping whole uris would let a session bulk-rewrite autofill
   // URIs under the repair flag; uri/match must stay identical.
-  let checksumOnlyRepair = false;
-  if (preserveRevisionDate) {
-    const stripChecksums = (value: unknown) => {
-      const clone = JSON.parse(JSON.stringify(value ?? null)) as Record<string, unknown> | null;
-      if (clone && typeof clone === 'object') {
-        delete clone.updatedAt;
-        const login = clone.login as Record<string, unknown> | null;
-        if (login && typeof login === 'object' && Array.isArray(login.uris)) {
-          for (const uri of login.uris as Array<Record<string, unknown>>) {
-            if (uri && typeof uri === 'object') {
-              delete uri.uriChecksum;
-              delete uri.UriChecksum;
-            }
-          }
-        }
-      }
-      return JSON.stringify(clone);
-    };
-    checksumOnlyRepair = stripChecksums(existingCipher) === stripChecksums(cipher);
-    if (!checksumOnlyRepair) {
-      cipher.updatedAt = nextUpdatedAtAfter(existingCipher.updatedAt);
-    }
+  // deep3120: detection no longer depends on the self-asserted
+  // flag — a checksum-only change from any client neither advances
+  // updatedAt nor burns the overwrite budget below, and a flagged
+  // non-repair still advances like an ordinary edit.
+  const checksumOnlyRepair = isUriChecksumOnlyChange(existingCipher, cipher)
+    && cipherContentChanged(existingCipher, cipher);
+  if (checksumOnlyRepair) {
+    cipher.updatedAt = existingCipher.updatedAt;
+  } else if (preserveRevisionDate) {
+    cipher.updatedAt = nextUpdatedAtAfter(existingCipher.updatedAt);
   }
   const updateDataError = invalidCipherDataField(cipher, existingCipher.data);
   if (updateDataError) return errorResponse(updateDataError, 400);

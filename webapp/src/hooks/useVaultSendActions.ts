@@ -60,7 +60,7 @@ import { browserReportsOffline } from '@/lib/network-status';
 import { validateExportPasswordStrength } from '@/lib/password-security';
 import { consumeExistingAttachmentByContent, resolveImportAttachmentTarget } from '@/lib/import-attachments';
 import type { AuthedFetch, SensitiveOperationProof, SensitiveProofInput } from '@/lib/api/shared';
-import { downloadBytesAsFile } from '@/lib/download';
+import { downloadBytesAsFile, readResponseBytesWithProgress } from '@/lib/download';
 import { getLockGeneration, isLockGenerationCurrent } from '@/lib/lock-generation';
 import { assessFreshVaultSnapshotForExport, assessVaultExportReadiness } from '@/lib/vault-export-readiness';
 import type { Cipher, Folder as VaultFolder, Profile, Send, SendDraft, SessionState, VaultDraft } from '@/lib/types';
@@ -1508,11 +1508,17 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
                 && totalAttachmentBytes + contentLength > MAX_EXPORT_ATTACHMENT_BYTES) {
                 throw new Error('Attachment export exceeds the 128 MiB in-browser limit');
               }
-              const encryptedBytes = new Uint8Array(await fileResp.arrayBuffer());
-              totalAttachmentBytes += encryptedBytes.length;
-              if (totalAttachmentBytes > MAX_EXPORT_ATTACHMENT_BYTES) {
+              // deep3120: capped streaming read — arrayBuffer() held
+              // the whole body before the aggregate check ran, so a
+              // missing/lying content-length could OOM the tab.
+              let encryptedBytes: Uint8Array;
+              try {
+                encryptedBytes = await readResponseBytesWithProgress(
+                  fileResp, undefined, MAX_EXPORT_ATTACHMENT_BYTES - totalAttachmentBytes);
+              } catch {
                 throw new Error('Attachment export exceeds the 128 MiB in-browser limit');
               }
+              totalAttachmentBytes += encryptedBytes.length;
 
               let fileEnc = itemEnc;
               let fileMac = itemMac;

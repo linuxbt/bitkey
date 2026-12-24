@@ -22,6 +22,9 @@ interface AdminPageProps {
 
 export default function AdminPage(props: AdminPageProps) {
   const [inviteHours, setInviteHours] = useState(168);
+  // deep3120: same 1-720 integer rule the server enforces — an
+  // invalid value must not reach the master-password/step-up prompt.
+  const inviteHoursValid = Number.isInteger(inviteHours) && inviteHours >= 1 && inviteHours <= 720;
   const [page, setPage] = useState(1);
   const pageSize = 20;
   const formatExpiresAt = (x?: string) => (x ? new Date(x).toLocaleString() : t('txt_dash'));
@@ -156,10 +159,12 @@ export default function AdminPage(props: AdminPageProps) {
                 value={inviteHours}
                 min={1}
                 max={720}
-                onInput={(e) => setInviteHours(Number((e.currentTarget as HTMLInputElement).value || 168))}
+                step={1}
+                aria-invalid={!inviteHoursValid}
+                onInput={(e) => setInviteHours(Number((e.currentTarget as HTMLInputElement).value))}
               />
             </label>
-            <button type="button" className="btn btn-primary" onClick={() => void props.onCreateInvite(inviteHours)}>
+            <button type="button" className="btn btn-primary" disabled={!inviteHoursValid} onClick={() => void props.onCreateInvite(inviteHours)}>
               <Plus size={14} className="btn-icon" />
               {t('txt_create_timed_invite')}
             </button>

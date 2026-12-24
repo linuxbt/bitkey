@@ -1511,6 +1511,18 @@ export async function handlePutTwoFactorAuthenticator(request: Request, env: Env
     return errorResponse('User verification failed.', 400);
   }
   if (!isTotpSecretStrongEnough(key)) return errorResponse('Invalid TOTP secret: at least 16 base32 characters (80 bits) are required', 400);
+  // deep3120: re-submitting the already-enrolled secret while a
+  // recovery code exists changes nothing — do not consume the
+  // token counter, rotate the stamp or log every device out.
+  // (No recovery code yet: fall through so one is minted.)
+  if (isTotpEnabled(user.totpSecret)
+    && normalizeTotpSecret(user.totpSecret || '') === key
+    && user.totpRecoveryCode) {
+    if (await findMatchingTotpCounter(key, token) == null) {
+      return errorResponse('Invalid token.', 400);
+    }
+    return jsonResponse(twoFactorAuthenticatorResponse(true, key));
+  }
   const matchedCounter = await findMatchingTotpCounter(key, token);
   if (matchedCounter == null || !await storage.consumeTotpLoginCounter(user.id, matchedCounter)) {
     return errorResponse('Invalid token.', 400);
@@ -1582,6 +1594,25 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
   const secret = readBodyString(body, ['masterPasswordHash', 'MasterPasswordHash', 'otp', 'OTP', 'secret', 'Secret']);
   const verified = await verifyUserSecret(auth, user, secret);
   if (!verified) return errorResponse('User verification failed.', 400);
+  // deep3120: re-submitting the identical key slots + NFC flag
+  // while a recovery code exists changes nothing — skip step-up
+  // (no one-time code burned), OTP re-validation, stamp rotation
+  // and the forced logout. Slot order still matters (a reorder is
+  // a real change and takes the full path).
+  const submittedPublicIds = keys.map((key) => {
+    const trimmed = key.trim();
+    return trimmed ? yubiKeyPublicIdFromOtp(trimmed) : null;
+  });
+  const submittedNfc = [body.nfc, body.Nfc].some(
+    (value) => value === true || value === 1
+      || (typeof value === 'string' && ['true', '1'].includes(value.trim().toLowerCase()))
+  );
+  const storedPublicIds = [user.yubikeyKey1, user.yubikeyKey2, user.yubikeyKey3, user.yubikeyKey4, user.yubikeyKey5];
+  if (user.totpRecoveryCode
+    && submittedNfc === !!user.yubikeyNfc
+    && submittedPublicIds.every((publicId, index) => publicId === (storedPublicIds[index] ?? null))) {
+    return jsonResponse(await yubiKeySettingsResponse(storage, env, user));
+  }
   // Replacing the whole YubiKey set (or first-enabling it while another
   // factor exists) needs proof of the existing factor, not just the
   // master password. First enable with no factor is not blocked.
@@ -1926,6 +1957,17 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
     }
     if (!verifiedUser) {
       return errorResponse('User verification failed.', 400);
+    }
+    // deep3120: same-secret re-submit with a recovery code already
+    // present is a no-op (see authenticator endpoint): no counter
+    // consumption, stamp rotation or forced logout.
+    if (isTotpEnabled(user.totpSecret)
+      && normalizeTotpSecret(user.totpSecret || '') === normalizedSecret
+      && user.totpRecoveryCode) {
+      if (await findMatchingTotpCounter(normalizedSecret, body.token) == null) {
+        return errorResponse('Invalid TOTP token', 400);
+      }
+      return jsonResponse({ enabled: true, object: 'twoFactor' });
     }
     // A userVerificationToken is only issued after step-up at
     // get-authenticator and is bound to the security stamp, which rotates

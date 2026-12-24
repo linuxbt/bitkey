@@ -908,7 +908,25 @@ export async function buildPasswordProtectedBitwardenJsonString(args: PasswordPr
 // be extracted on Windows at all). Legitimate names pass unchanged.
 const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
 
-function sanitizeFileName(name: string, fallback = 'attachment.bin'): string {
+// deep3120: truncate by UTF-8 bytes, not code points — 240 CJK
+// characters are 720 bytes, past the 255-byte filename limit of
+// common filesystems, so extraction failed or renamed the file.
+const MAX_ZIP_FILE_NAME_BYTES = 240;
+const zipNameEncoder = new TextEncoder();
+function truncateToUtf8Bytes(value: string, maxBytes: number): string {
+  if (zipNameEncoder.encode(value).byteLength <= maxBytes) return value;
+  let out = '';
+  let bytes = 0;
+  for (const char of value) {
+    const charBytes = zipNameEncoder.encode(char).byteLength;
+    if (bytes + charBytes > maxBytes) break;
+    out += char;
+    bytes += charBytes;
+  }
+  return out.replace(/[. ]+$/g, '');
+}
+
+export function sanitizeZipFileName(name: string, fallback = 'attachment.bin'): string {
   let normalized = String(name || '')
     .replace(/[\\/:*?"<>|]/g, '_')
     .replace(/[\x00-\x1F\x7F]/g, '')
@@ -916,16 +934,23 @@ function sanitizeFileName(name: string, fallback = 'attachment.bin'): string {
     .replace(/[. ]+$/g, '');
   if (!normalized || /^\.+$/.test(normalized)) return fallback;
   if (WINDOWS_RESERVED_NAME.test(normalized)) normalized = `_${normalized}`;
-  const chars = Array.from(normalized);
-  if (chars.length > 240) {
+  if (zipNameEncoder.encode(normalized).byteLength > MAX_ZIP_FILE_NAME_BYTES) {
     const dot = normalized.lastIndexOf('.');
-    if (dot > 0 && dot > normalized.length - 16) {
+    if (dot > 0 && normalized.length - dot <= 16) {
       const ext = normalized.slice(dot);
-      return `${Array.from(normalized.slice(0, dot)).slice(0, 240 - Array.from(ext).length).join('')}${ext}`;
+      const base = truncateToUtf8Bytes(
+        normalized.slice(0, dot),
+        MAX_ZIP_FILE_NAME_BYTES - zipNameEncoder.encode(ext).byteLength
+      );
+      return base ? `${base}${ext}` : truncateToUtf8Bytes(normalized, MAX_ZIP_FILE_NAME_BYTES);
     }
-    return chars.slice(0, 240).join('');
+    return truncateToUtf8Bytes(normalized, MAX_ZIP_FILE_NAME_BYTES) || fallback;
   }
   return normalized;
+}
+
+function sanitizeFileName(name: string, fallback = 'attachment.bin'): string {
+  return sanitizeZipFileName(name, fallback);
 }
 
 function uniqueAttachmentFileName(cipherId: string, originalName: string, used: Set<string>): string {
@@ -944,7 +969,7 @@ function uniqueAttachmentFileName(cipherId: string, originalName: string, used: 
   const ext = dot > 0 ? safe.slice(dot) : '';
   let idx = 1;
   while (idx < 10000) {
-    const candidate = `${base} (${idx})${ext}`;
+    const candidate = sanitizeZipFileName(`${base} (${idx})${ext}`);
     const key = `${cipherId}/${candidate}`.toLowerCase();
     if (!used.has(key)) {
       used.add(key);

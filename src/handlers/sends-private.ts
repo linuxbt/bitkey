@@ -1303,25 +1303,30 @@ export async function handleBulkDeleteSends(request: Request, env: Env, userId: 
   );
   if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
 
-  const blobKeys = sends.flatMap((send) => {
+  const { revisionDate, deletedIds } = await storage.bulkDeleteSends(ids, userId);
+  const deletedIdSet = new Set(deletedIds);
+  const deletedSends = sends.filter((send) => deletedIdSet.has(send.id));
+  const blobKeys = deletedSends.flatMap((send) => {
     if (send.type !== SendType.File) return [];
     const data = parseStoredSendData(send);
     return typeof data.id === 'string' ? [getSendFileObjectKey(send.id, data.id)] : [];
   });
-
-  const revisionDate = await storage.bulkDeleteSends(ids, userId);
-  for (const blobKey of blobKeys) {
-    await deleteBlobObject(env, blobKey).catch((error) => {
-      console.warn('Send blob delete failed; object orphaned for reconciliation', error);
-    });
+  // deep3120: bounded-concurrency blob deletes (was serial: a
+  // large batch paid one remote round trip per file Send).
+  const BLOB_DELETE_CONCURRENCY = 8;
+  for (let i = 0; i < blobKeys.length; i += BLOB_DELETE_CONCURRENCY) {
+    await Promise.all(blobKeys.slice(i, i + BLOB_DELETE_CONCURRENCY).map((blobKey) =>
+      deleteBlobObject(env, blobKey).catch((error) => {
+        console.warn('Send blob delete failed; object orphaned for reconciliation', error);
+      })));
   }
   if (revisionDate) {
     notifyVaultSyncForRequest(request, env, userId, revisionDate);
-    for (const send of sends) {
+    for (const send of deletedSends) {
       notifySendDeleteForRequest(request, env, send.id, userId, revisionDate);
     }
     await writeSendAudit(storage, request, userId, 'send.delete.bulk', {
-      count: sends.length,
+      count: deletedSends.length,
       requestedCount: ids.length,
     });
   }

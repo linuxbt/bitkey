@@ -339,3 +339,12 @@ export.zip
 bitwarden.json
 my-vault.json
 *-export.zip
+
+# deep3120: more plainly-named export shapes (exact names only)
+logins.json
+bitwarden.csv
+bitkey.json
+my-passwords.csv
+my-passwords.txt
+vault-data.json
+backup-data.json

@@ -26,13 +26,13 @@ function app() {
   const context: any = { ...state, IS_DEMO_MODE:false, pendingAuthAction:null, defaultKdfIterations:600000,
     sessionRef:{current:state.session},pendingRemoteLockRef:{current:null},getLockGeneration:()=>state.lockGeneration||0,isLockGenerationCurrent:(g:number)=>g===(state.lockGeneration||0),bumpLockGeneration:()=>{state.lockGeneration=(state.lockGeneration||0)+1},loginEmailRef:{current:state.loginValues.email},loginHintRequestSeqRef:{current:1},
 location:'/login',
-    revokeCurrentSession:async()=>{},clearProfileSnapshot:()=>{},clearOfflineUnlockRecord:()=>{},clearRememberTwoFactorToken:()=>{state.rememberTokenCleared=true},clearPasswordSecurityCache:()=>{},clearCopiedClipboardNow:()=>{state.clipboardCleared=true},
+    revokeCurrentSession:async()=>{},clearProfileSnapshot:()=>{},clearOfflineUnlockRecord:()=>{},clearRememberTwoFactorToken:()=>{state.rememberTokenCleared=true},clearPasswordSecurityCache:()=>{},clearCachedInviteCode:()=>{state.inviteCacheCleared=true},clearCopiedClipboardNow:()=>{state.clipboardCleared=true},
     stripProfileSecrets:(value:any)=>value,navigate:(value:string)=>{state.path=value},pushToast:()=>{},t:(value:string)=>value,
     broadcastLockSync:(action:string)=>{(state.lockBroadcasts??=[]).push(action)},queryClient:{clear:()=>{state.queryCacheCleared=true}},
     performPasswordLogin:async()=>({kind:'totp',pendingTotp:{passwordHash:'derived-only'}}) };
   for (const name of ['LoginValues','RegisterValues','RecoverValues','UnlockPassword','PasskeyPassword','DisableTotpPassword','TotpCode',
     'PendingPasskeyPassword','PendingTotp','PendingTotpMode','LoginHintState','DisableTotpOpen','DisableTotpStepUpCode','Confirm','Session','Profile','UnlockPreparing',
-    'LockedSessionRefreshError','Phase','DecryptedFolders','DecryptedCiphers','DecryptedSends','CachedVaultCore','RememberDevice','PendingAuthAction']) {
+    'LockedSessionRefreshError','Phase','InviteCodeFromUrl','DecryptedFolders','DecryptedCiphers','DecryptedSends','CachedVaultCore','RememberDevice','PendingAuthAction']) {
     const key=name[0].toLowerCase()+name.slice(1);
     context['set'+name]=(value:any)=>{state[key]=typeof value==='function'?value(state[key]):value;if(key==='session')context.sessionRef.current=state[key];};
   }

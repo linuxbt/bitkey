@@ -79,6 +79,12 @@ export interface MaintenanceSweepOptions {
   // Run the hourly+daily cap tiers regardless of the clock slot
   // (tests, manual/operator-triggered sweeps).
   forceHeavyCaps?: boolean;
+  // deep3120: cron scheduled time for the hourly/daily slot
+  // decision. The sweep runs after the scheduled backup in the
+  // same tick; a backup dragging past the slot boundary must not
+  // skip the cap tiers for a whole interval. Expiry deletes still
+  // use the real now.
+  scheduledTimeMs?: number;
 }
 
 // Indexes matching the sweep's predicates/window orderings, ensured
@@ -195,10 +201,11 @@ export async function runMaintenanceSweep(
   // hour/day is the slot where the expensive tiers run. A skipped
   // slot (quiesce, deploy) simply defers caps to the next slot;
   // expired-row deletes still run every tick.
+  const slotMs = Number.isFinite(options.scheduledTimeMs) ? options.scheduledTimeMs! : nowMs;
   const heavyCapsRun = !!options.forceHeavyCaps ||
-    nowMs % MAINTENANCE_CAPS.heavyIntervalMs < MAINTENANCE_CAPS.tickMs;
+    slotMs % MAINTENANCE_CAPS.heavyIntervalMs < MAINTENANCE_CAPS.tickMs;
   const dailyCapsRun = !!options.forceHeavyCaps ||
-    nowMs % MAINTENANCE_CAPS.dailyIntervalMs < MAINTENANCE_CAPS.tickMs;
+    slotMs % MAINTENANCE_CAPS.dailyIntervalMs < MAINTENANCE_CAPS.tickMs;
   const quiesced = async (): Promise<boolean> => isRestoreQuiesceActive(db);
   if (await quiesced()) return { skipped: true, deleted, heavyCapsRun, dailyCapsRun };
 

@@ -166,6 +166,9 @@ export const VAULT_DATA_QUOTA_TRIGGERS = [
   // make every cipher insert fail inside the index expression.
   "CREATE INDEX IF NOT EXISTS idx_ciphers_user_folder_json ON ciphers(user_id, (CASE WHEN json_valid(data) THEN json_extract(data, '$.folderId') END))",
   "CREATE INDEX IF NOT EXISTS idx_ciphers_user_folder_json_snake ON ciphers(user_id, (CASE WHEN json_valid(data) THEN json_extract(data, '$.folder_id') END))",
+  // deep3120: $.FolderId clear predicate (folder delete) gets its
+  // own expression index like the other two spellings.
+  "CREATE INDEX IF NOT EXISTS idx_ciphers_user_folder_json_pascal ON ciphers(user_id, (CASE WHEN json_valid(data) THEN json_extract(data, '$.FolderId') END))",
   // Replace (not CREATE IF NOT EXISTS) the pre-counter triggers: an
   // existing install must not keep the O(N^2) full-sum definitions.
   ...vaultTables.flatMap(table => [

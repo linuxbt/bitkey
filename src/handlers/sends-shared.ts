@@ -237,6 +237,11 @@ export function sanitizeSendData(
   // deep2040: hidden is a boolean on the wire; a string/object value
   // stored verbatim would read truthy in clients ("false" included).
   if (kind === 'text' && 'hidden' in data) data.hidden = data.hidden === true;
+  // deep3120: text/fileName are EncStrings validated trimmed but
+  // were stored untrimmed — surrounding whitespace then breaks
+  // client decryption / the upload file-name match. Store trimmed.
+  if (kind === 'text' && typeof data.text === 'string') data.text = data.text.trim();
+  if (kind === 'file' && typeof data.fileName === 'string') data.fileName = data.fileName.trim();
   if (stored) {
     for (const [key, value] of Object.entries(source)) {
       if (!(key in data) && key !== 'response'

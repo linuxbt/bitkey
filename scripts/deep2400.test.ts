@@ -34,7 +34,7 @@ test('deep2400: ZIP64 locator rejected by recovery CLI bounds check', () => {
 });
 
 test('deep2400: preserveRevisionDate only for URI repair', () => {
-  assert.match(read('src/handlers/ciphers.ts'), /stripChecksums\(existingCipher\) === stripChecksums\(cipher\)/);
+  assert.match(read('src/handlers/ciphers.ts'), /isUriChecksumOnlyChange\(existingCipher, cipher\)/); // deep3120 normalized comparator
 });
 
 test('deep2400: reprompt fields do not invite browser autofill', () => {

@@ -589,7 +589,15 @@ function readLocalArchiveExportedAt(bytes: Uint8Array): {
         // Stored entries must declare size === originalSize, and the
         // compressed size is capped too (forged-header guard).
         if (file.compression === 0 && Number(file.size) !== Number(file.originalSize)) return false;
-        return (file.name === 'manifest.json' || file.name === 'signature.json')
+        // deep3120: a large vault's manifest (attachmentBlobs list)
+        // legitimately exceeds 1 MiB; capping it there silently
+        // dropped exportedAt/external counts and marked every such
+        // backup stale. Manifest gets 16 MiB, signature stays 1 MiB.
+        if (file.name === 'manifest.json') {
+          return Number(file.originalSize) <= 16 * 1024 * 1024
+            && Number(file.size) <= 16 * 1024 * 1024;
+        }
+        return file.name === 'signature.json'
           && Number(file.originalSize) <= 1024 * 1024
           && Number(file.size) <= 1024 * 1024;
       },

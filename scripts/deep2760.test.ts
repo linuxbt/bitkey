@@ -32,7 +32,7 @@ test('deep2760: retention comparator is transitive with mixed registered/filenam
 
 test('deep2760: source guards', () => {
   assert.match(read('src/handlers/ciphers.ts'), /FolderId/);
-  assert.match(read('src/services/storage.ts'), /2026-12-24-deep2760/);
+  assert.match(read('src/services/storage.ts'), /2026-12-24-deep3120/);
   assert.match(read('src/services/backup-uploader.ts'), /item\.path !== item\.name/);
   assert.match(read('src/router-public.ts'), /X-Content-Type-Options/);
   assert.match(read('webapp/src/lib/export-formats.ts'), /legacyUri/);

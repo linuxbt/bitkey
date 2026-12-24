@@ -215,6 +215,13 @@ const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
   'wasabisys.com',
   'githubpreview.dev',
   'koyeb.app',
+  // deep3120: tenant suffixes under an already-listed platform root
+  // (the tenant label sits one level deeper than the root).
+  'app.github.dev',
+  'preview.app.github.dev',
+  'eu.pythonanywhere.com',
+  'readthedocs.org',
+  'herokudns.com',
 ]);
 
 // Second-level labels that registries under a ccTLD reserve as
@@ -271,6 +278,50 @@ function publicSuffixLength(labels: string[]): number {
     if (third?.startsWith('s3-') && !third.startsWith('s3-website')) length = Math.max(length, 3);
     if (labels.length >= 5 && labels[labels.length - 5] === 's3'
       && labels[labels.length - 4] === 'dualstack') length = Math.max(length, 5);
+    // deep3120: <bucket>.s3-fips.<region>.amazonaws.com and
+    // <bucket>.s3-object-lambda.<region>.amazonaws.com.
+    if (labels.length >= 4
+      && (labels[labels.length - 4] === 's3-fips'
+        || labels[labels.length - 4] === 's3-object-lambda')) {
+      length = Math.max(length, 4);
+    }
+    // <bucket>.s3-accelerate.dualstack.amazonaws.com.
+    if (labels.length >= 4 && labels[labels.length - 4] === 's3-accelerate'
+      && third === 'dualstack') length = Math.max(length, 4);
+  }
+  // deep3120: regional tenant suffixes — the region label varies, so
+  // <tenant>.<region>.<base> must keep the tenant label; with only
+  // the base listed every tenant in a region collapsed to
+  // <region>.<base> as one equivalent-domain root.
+  const regionalTenantBases: Array<[string, string]> = [
+    ['digitaloceanspaces', 'com'],
+    ['linodeobjects', 'com'],
+    ['azurecontainer', 'io'],
+    ['elasticbeanstalk', 'com'],
+  ];
+  for (const [base, baseTld] of regionalTenantBases) {
+    if (tld === baseTld && second === base && labels.length >= 3) {
+      length = Math.max(length, 3);
+    }
+  }
+  // <bucket>.s3.<region>.backblazeb2.com / wasabisys.com, and the
+  // s3-<region> spelling; the bare s3.<region> endpoint is itself a
+  // suffix and never a root.
+  if ((second === 'backblazeb2' || second === 'wasabisys') && tld === 'com') {
+    if (labels.length >= 4 && labels[labels.length - 4] === 's3') length = Math.max(length, 4);
+    if (third?.startsWith('s3-')) length = Math.max(length, 3);
+    if (third === 's3') length = Math.max(length, 3);
+  }
+  // Gitpod workspaces: <id>.ws-<region>.gitpod.io.
+  if (tld === 'io' && second === 'gitpod' && third?.startsWith('ws-')) {
+    length = Math.max(length, 3);
+  }
+  // Blogspot country domains: <blog>.blogspot.<ccTLD> and
+  // <blog>.blogspot.co.<ccTLD> shapes.
+  if (tld.length === 2 && second === 'blogspot') length = Math.max(length, 2);
+  if (tld.length === 2 && third === 'blogspot'
+    && second && CC_SECOND_LEVEL_SUFFIX_LABELS.has(second)) {
+    length = Math.max(length, 3);
   }
   // US locality suffixes: k12.ca.us, cc.ca.us, lib.ca.us, state.ca.us.
   if (tld === 'us' && second?.length === 2 && third

@@ -10,6 +10,7 @@ so please keep changes focused and check the related parts of the project.
 ## Local Development
 
 ```powershell
+node scripts/validate-supply-chain.mjs
 npm ci --legacy-peer-deps
 Copy-Item .dev.vars.example .dev.vars   # POSIX: cp .dev.vars.example .dev.vars
 # Replace every dummy value in .dev.vars with a local throwaway one.
@@ -18,9 +19,10 @@ npm run dev:kv
 
 Open `https://localhost:8787` (dev scripts use `--local-protocol https`; accept the self-signed-certificate warning for localhost) and register the first administrator with the
 `ADMIN_SETUP_KEY` from `.dev.vars`. `.dev.vars` is gitignored; never put
-production values in it. Before opening a PR, also run
-`npm run validate:supply-chain` (lockfile sources, global-domain rules,
-`.gitignore` anchors) — CI runs it before `npm ci`.
+production values in it. Run the supply-chain validator (lockfile
+sources, global-domain rules, `.gitignore` anchors) BEFORE `npm ci`, as
+above and as CI does: it is dependency-free (plain Node), so it can gate
+the install instead of running after dependency code already executed.
 
 ## Before Opening an Issue
 

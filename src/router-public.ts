@@ -109,7 +109,7 @@ function handleMissingWebsiteIcon(): Response {
   });
 }
 
-function normalizeIconHost(rawHost: string): string | null {
+export function normalizeIconHost(rawHost: string): string | null {
   let decoded: string;
   try {
     decoded = decodeURIComponent(String(rawHost || '').trim()).toLowerCase().replace(/\.+$/, '');
@@ -130,7 +130,15 @@ function normalizeIconHost(rawHost: string): string | null {
     const canonical = parsed.hostname.toLowerCase().replace(/\.+$/, '');
     if (canonical.split('.').length !== decoded.split('.').length) return null;
     if (canonical.length > 253 || canonical.split('.').some((label) => label.length > 63)) return null;
-    return /^[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$/.test(canonical) ? canonical : null;
+    // deep3120: labels must start/end alphanumeric (no -foo / foo-)
+    // and a punycode IDN TLD (xn--...) is a valid TLD.
+    const labels = canonical.split('.');
+    const tld = labels[labels.length - 1];
+    const labelOk = (label: string) => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label);
+    if (labels.length < 2 || !labels.every(labelOk)) return null;
+    return /^[a-z]{2,}$/.test(tld) || /^xn--[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(tld)
+      ? canonical
+      : null;
   } catch {
     return null;
   }
@@ -267,12 +275,23 @@ async function handleWebsiteIcon(env: Env, host: string, fallbackMode: 'default'
     try {
       const resp = await fetchIconSource(source);
 
-      if (!resp.ok) continue;
+      // deep3120: cancel skipped bodies — an unread upstream body
+      // keeps downloading against the subrequest budget.
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => undefined);
+        continue;
+      }
       const contentType = canonicalWebsiteIconContentType(resp.headers.get('Content-Type'));
-      if (!contentType) continue;
+      if (!contentType) {
+        await resp.body?.cancel().catch(() => undefined);
+        continue;
+      }
 
       const contentLength = getPositiveContentLength(resp.headers);
-      if (contentLength !== null && contentLength > ICON_MAX_BUFFER_BYTES) continue;
+      if (contentLength !== null && contentLength > ICON_MAX_BUFFER_BYTES) {
+        await resp.body?.cancel().catch(() => undefined);
+        continue;
+      }
 
       const bytes = await readIconBytes(resp, ICON_MAX_BUFFER_BYTES);
       if (!bytes) continue;

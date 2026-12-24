@@ -677,6 +677,10 @@ export default function App() {
     setTotpCode('');
     setDisableTotpOpen(false);
     setDisableTotpPassword('');
+    // deep3120: the URL invite must not re-inject itself into the
+    // register form via the inviteCodeFromUrl effect after a clear.
+    setInviteCodeFromUrl('');
+    clearCachedInviteCode();
     loginEmailRef.current = '';
     loginHintRequestSeqRef.current += 1;
     setLoginHintState({ email: '', loading: false, hint: null });

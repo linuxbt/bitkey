@@ -60,7 +60,10 @@ jobs:
               exit 1
               ;;
           esac
-          npm run domains:sync -- --ref "$BITWARDEN_REF"
+          # deep3120: run the sync script directly — npm run would
+          # execute whatever package.json scripts say before any
+          # lockfile validation in this job.
+          node scripts/sync-global-domains.mjs --ref "$BITWARDEN_REF"
 
       # Validate what the sync produced BEFORE any dependency code
       # runs: structural rules, meta resolvedSha pinned to the exact

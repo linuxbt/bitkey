@@ -125,11 +125,15 @@ export async function clearFolderFromCiphers(
       .bind(now, userId, folderId),
     db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folder_id') END) = ?`)
       .bind(now, userId, folderId),
+    // deep3120: legacy PascalCase $.FolderId references clear too
+    // (the SET already removed the key; the predicate never matched).
+    db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.FolderId') END) = ?`)
+      .bind(now, userId, folderId),
   ]);
 }
 
 // Single-folder delete as ONE atomic batch: clear cipher references
-// (three indexed predicates), delete the folder row, and bump the
+// (four indexed predicates), delete the folder row, and bump the
 // revision. The previous three sequential calls could strand cleared
 // ciphers with a live folder (or a deleted folder with stale
 // references) if the invocation died between steps.
@@ -147,6 +151,8 @@ export async function deleteFolderAtomic(
       .bind(now, userId, id),
     db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folder_id') END) = ?`)
       .bind(now, userId, id),
+    db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.FolderId') END) = ?`)
+      .bind(now, userId, id),
     db.prepare('DELETE FROM folders WHERE id = ? AND user_id = ?').bind(id, userId),
     // deep2160: bump only when the DELETE actually removed the
     // folder (changes() is the DELETE's count here); a concurrent
@@ -162,10 +168,10 @@ export async function deleteFolderAtomic(
   ]);
   // D1 meta.changes counts trigger writes too; the folder row
   // itself is at most one, so any positive count means it went.
-  const deletedCount = Number(results[3]?.meta?.changes ?? 0) >= 1 ? 1 : 0;
+  const deletedCount = Number(results[4]?.meta?.changes ?? 0) >= 1 ? 1 : 0;
   if (deletedCount) {
     return {
-      revisionDate: (results[4]?.results?.[0] as { revision_date?: string } | undefined)?.revision_date
+      revisionDate: (results[5]?.results?.[0] as { revision_date?: string } | undefined)?.revision_date
         ?? fallbackRevisionDate,
       deletedCount,
     };
@@ -175,7 +181,7 @@ export async function deleteFolderAtomic(
   // changes need a revision bump or sync clients keep the stale
   // folder filing. changes() in the batch only saw the DELETE, so
   // bump here when any clear statement actually wrote.
-  const cleared = [0, 1, 2].some((i) => Number(results[i]?.meta?.changes ?? 0) > 0);
+  const cleared = [0, 1, 2, 3].some((i) => Number(results[i]?.meta?.changes ?? 0) > 0);
   if (!cleared) return { revisionDate: null, deletedCount };
   const bumped = await db.prepare(
     'INSERT INTO user_revisions(user_id, revision_date) VALUES (?, ?) ' +
@@ -213,25 +219,27 @@ export async function bulkDeleteFolders(
         .bind(now, userId, idsJson),
       db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folder_id') END) IN (SELECT value FROM json_each(?))`)
         .bind(now, userId, idsJson),
+      db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.FolderId') END) IN (SELECT value FROM json_each(?))`)
+        .bind(now, userId, idsJson),
       db.prepare('DELETE FROM folders WHERE user_id = ? AND id IN (SELECT value FROM json_each(?))')
         .bind(userId, idsJson)
     );
   }
 
   const results = await db.batch(statements);
-  // deep2160: actual deleted count (the DELETE is every 4th
+  // deep2160: actual deleted count (the DELETE is every 5th
   // statement) decides bump/audit — folders removed concurrently
   // after the handler's read must not be counted again. Trigger
   // writes can inflate meta.changes, so cap at the chunk size.
   let deletedCount = 0;
   chunks.forEach((chunk, index) => {
-    const changes = Number(results[index * 4 + 3]?.meta?.changes ?? 0);
+    const changes = Number(results[index * 5 + 4]?.meta?.changes ?? 0);
     deletedCount += Math.min(Math.max(changes, 0), chunk.length);
   });
   // deep2520: cleared cipher references bump even when every folder
   // row was already gone (concurrent delete), as in the single path.
   const clearedAny = chunks.some((_, index) =>
-    [0, 1, 2].some((offset) => Number(results[index * 4 + offset]?.meta?.changes ?? 0) > 0));
+    [0, 1, 2, 3].some((offset) => Number(results[index * 5 + offset]?.meta?.changes ?? 0) > 0));
   return {
     revisionDate: deletedCount || clearedAny ? await updateRevisionDate(userId) : null,
     deletedCount,

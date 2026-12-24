@@ -1187,6 +1187,15 @@ const MUST_IGNORE = [
   'bitwarden.json',
   'my-vault.json',
   'nested/my-export.zip',
+  // deep3120: more plainly-named export shapes.
+  'logins.json',
+  'nested/logins.json',
+  'bitwarden.csv',
+  'bitkey.json',
+  'my-passwords.csv',
+  'my-passwords.txt',
+  'vault-data.json',
+  'backup-data.json',
   // deep1800: root-level restore-drill dumps.
   'db.json',
   'data.json',
@@ -1221,6 +1230,7 @@ const MUST_NOT_IGNORE = [
   'src/services/export.ts',
   'webapp/src/lib/vault-backup.ts',
   'scripts/deep1680.test.ts',
+  'scripts/deep3120.test.ts',
 ];
 
 function isIgnored(relPath) {

@@ -142,6 +142,8 @@ import {
   clearDevicePushToken as clearStoredDevicePushToken,
   clearDeviceKeys as clearStoredDeviceKeys,
   deleteTrustedTwoFactorTokensByDevice as deleteStoredTrustedTokensByDevice,
+  hasDeviceDeleteTargets as hasStoredDeviceDeleteTargets,
+  hasExtendableTrustedTwoFactorTokenByDevice as hasStoredExtendableTrustedTokenByDevice,
   deleteTrustedTwoFactorTokensByUserId as deleteStoredTrustedTokensByUserId,
   getDevice as findStoredDevice,
   getDevicePushUuid as findStoredDevicePushUuid,
@@ -206,7 +208,7 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // Bump this whenever src/services/storage-schema.ts or migrations/0001_init.sql
 // changes. Existing D1 installs only rerun ensureStorageSchema() when this value
 // differs from config.schema.version.
-const STORAGE_SCHEMA_VERSION = '2026-12-24-deep2760'; // deep2760
+const STORAGE_SCHEMA_VERSION = '2026-12-24-deep3120'; // deep3120: $.FolderId expression index reaches existing DBs
 const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'used_refresh_tokens', 'instance_file_usage', 'user_vault_usage', 'login_attempts_ip', 'rate_limit_buckets', 'rate_limit_counters'] as const;
 const REQUIRED_WEBAUTHN_CREDENTIAL_COLUMNS = [
   'purpose', 'credential_id', 'counter', 'encrypted_direct_user_key',
@@ -786,7 +788,7 @@ export class StorageService {
 
   // --- Account passkeys / WebAuthn login credentials ---
 
-  async saveAccountPasskeyCredential(credential: AccountPasskeyCredential): Promise<boolean> {
+  async saveAccountPasskeyCredential(credential: AccountPasskeyCredential & { expectedSecurityStamp?: string }): Promise<boolean> {
     return saveStoredAccountPasskeyCredential(this.db, this.safeBind.bind(this), credential);
   }
 
@@ -1292,7 +1294,7 @@ export class StorageService {
     return listStoredSendsByIds(this.db, this.sqlChunkSize.bind(this), ids, userId);
   }
 
-  async bulkDeleteSends(ids: string[], userId: string): Promise<string | null> {
+  async bulkDeleteSends(ids: string[], userId: string): Promise<{ revisionDate: string | null; deletedIds: string[] }> {
     return deleteStoredSends(this.db, this.sqlChunkSize.bind(this), this.updateRevisionDate.bind(this), ids, userId);
   }
 
@@ -1454,6 +1456,14 @@ export class StorageService {
 
   async getTrustedDeviceTokenSummariesByUserId(userId: string, limit?: number): Promise<TrustedDeviceTokenSummary[]> {
     return listStoredTrustedTokenSummaries(this.db, userId, limit);
+  }
+
+  async hasExtendableTrustedTwoFactorTokenByDevice(userId: string, deviceIdentifier: string): Promise<boolean> {
+    return hasStoredExtendableTrustedTokenByDevice(this.db, userId, deviceIdentifier);
+  }
+
+  async hasDeviceDeleteTargets(userId: string, deviceIdentifier: string): Promise<boolean> {
+    return hasStoredDeviceDeleteTargets(this.db, userId, deviceIdentifier);
   }
 
   async deleteTrustedTwoFactorTokensByDevice(userId: string, deviceIdentifier: string, expectedSecurityStamp?: string): Promise<number> {

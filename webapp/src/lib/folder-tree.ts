@@ -16,7 +16,8 @@ export interface FolderTreeRow extends FolderTreeNode {
 export function buildFolderTree(sortedFolders: readonly Folder[]): FolderTreeNode[] {
   const nodes = sortedFolders.map((folder): FolderTreeNode => ({
     folder,
-    label: folder.decName || folder.name || folder.id,
+    // deep3120: never fall back to the ciphertext folder name.
+    label: folder.decName || folder.id,
     children: [],
   }));
   const byName = new Map<string, FolderTreeNode>();
