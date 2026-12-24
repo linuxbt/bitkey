@@ -95,8 +95,8 @@ test('CodeQL suppression registry reconciles with source directives', () => {
   // And every directive in the tree is registered.
   const scan = (dir: string): string[] => readdirSync(new URL(`../${dir}`, import.meta.url), { withFileTypes: true })
     .flatMap((e) => e.isDirectory() ? scan(`${dir}/${e.name}`) : [`${dir}/${e.name}`]);
-  for (const file of [...scan('src'), ...scan('webapp/src'), ...scan('scripts'), ...scan('shared')]) {
-    if (!/\.(ts|tsx|mjs|cjs)$/.test(file) || file.endsWith('deep840.test.ts')) continue;
+  for (const file of [...scan('src'), ...scan('webapp'), ...scan('scripts'), ...scan('shared')]) {
+    if (!/\.(ts|tsx|js|mjs|cjs)$/.test(file) || file.endsWith('deep840.test.ts')) continue;
     for (const m of read(file).matchAll(/\/\/ codeql\[([^\]]+)\]/g)) {
       assert.ok(
         entries.some((e) => e.id === m[1] && e.file === file),

@@ -96,7 +96,7 @@
  * wrangler.my.toml when it exists). Exit code is non-zero on failure.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -804,7 +804,16 @@ export async function validateLockfileRegistry(packages, fetchVersion) {
   return problems.sort();
 }
 
+function rejectShrinkwrap() {
+  // deep5760: npm ci prefers npm-shrinkwrap.json over the validated
+  // package-lock.json; its mere presence bypasses this gate.
+  try { lstatSync(path.join(ROOT, 'npm-shrinkwrap.json')); } catch { return false; }
+  fail('npm-shrinkwrap.json: present (npm ci would prefer it over the validated package-lock.json; remove it)');
+  return true;
+}
+
 async function checkLockfileRegistry() {
+  if (rejectShrinkwrap()) return 0;
   const lock = readJson('package-lock.json');
   const fetchVersion = async (name, version) => {
     // This gate runs before `npm ci` on the deploy/CI path (deep600
@@ -853,6 +862,7 @@ async function checkLockfileRegistry() {
 }
 
 function checkLockfile() {
+  if (rejectShrinkwrap()) return 0;
   const lock = readJson('package-lock.json');
   const pkg = readJson('package.json');
   // deep1080: a non-string override (nested object form) must fail
@@ -1285,6 +1295,24 @@ const MUST_IGNORE = [
   'vault-backup.txt',
   'backup-20261224.txt',
   'export-20261224.txt',
+  // deep5760: underscore variants + deep5040 plain names.
+  'backup_20261224.json',
+  'export_20261224.zip',
+  'nested/my_export.csv',
+  'vault_backup.zip',
+  'master_password.txt',
+  'api_key.txt',
+  'my_passwords.csv',
+  'seed_phrase.json',
+  'nested/private_key.json',
+  'vault.zip',
+  'passwords.zip',
+  'logins.zip',
+  'recovery.txt',
+  'master-password.txt',
+  'api-key.txt',
+  'session.json',
+  'vault_export.json',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.
@@ -1294,6 +1322,7 @@ const MUST_NOT_IGNORE = [
   'webapp/src/lib/vault-export-readiness.ts',
   'webapp/src/components/backup-export.tsx',
   'scripts/backup-settings.ts',
+  'scripts/backup_export.ts',
   'scripts/vault-export-check.ts',
   'src/services/backup-config.ts',
   'webapp/src/lib/backup-credentials.ts',

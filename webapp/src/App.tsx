@@ -1284,6 +1284,10 @@ export default function App() {
   // never resets the idle clock — tightening past the already-idle
   // time locks immediately instead of granting a fresh full timeout.
   const lastActivityAtRef = useRef(0);
+  // deep5760: monotonic twin of the activity stamp — a wall-clock
+  // rollback must not stretch the idle deadline (clamping alone
+  // re-grants a full timeout at every recheck).
+  const lastActivityMonoRef = useRef<number | null>(null);
   const lastSharedActivityWriteAtRef = useRef(0);
   const readSharedActivityAt = (): number => {
     try {
@@ -1305,6 +1309,7 @@ export default function App() {
     if (phase !== 'app' || typeof window === 'undefined') return;
     // Entering the unlocked app in this tab is itself activity.
     lastActivityAtRef.current = Date.now();
+    lastActivityMonoRef.current = performance.now();
     lastSharedActivityWriteAtRef.current = lastActivityAtRef.current;
     try {
       window.localStorage.setItem(LAST_ACTIVITY_STORAGE_KEY, String(lastActivityAtRef.current));
@@ -1313,9 +1318,10 @@ export default function App() {
     }
     const markActivity = () => {
       const now = Date.now();
-      if (now - lastActivityAtRef.current < 1000) return;
+      if (now >= lastActivityAtRef.current && now - lastActivityAtRef.current < 1000) return;
       lastActivityAtRef.current = now;
-      if (now - lastSharedActivityWriteAtRef.current >= 5000) {
+      lastActivityMonoRef.current = performance.now();
+      if (now < lastSharedActivityWriteAtRef.current || now - lastSharedActivityWriteAtRef.current >= 5000) {
         lastSharedActivityWriteAtRef.current = now;
         try {
           window.localStorage.setItem(LAST_ACTIVITY_STORAGE_KEY, String(now));
@@ -1327,7 +1333,10 @@ export default function App() {
     const handleStorage = (event: StorageEvent) => {
       if (event.key !== LAST_ACTIVITY_STORAGE_KEY) return;
       const sharedAt = readSharedActivityAt();
-      if (sharedAt > lastActivityAtRef.current) lastActivityAtRef.current = sharedAt;
+      if (sharedAt > lastActivityAtRef.current || lastActivityAtRef.current > Date.now()) {
+        lastActivityAtRef.current = sharedAt;
+        lastActivityMonoRef.current = performance.now() - (Date.now() - sharedAt);
+      }
     };
     window.addEventListener('pointerdown', markActivity, { passive: true });
     window.addEventListener('keydown', markActivity);
@@ -1373,7 +1382,17 @@ export default function App() {
     // rechecks and reschedules only the remaining idle time.
     const scheduleTimeout = () => {
       clearTimer();
-      const elapsedMs = Date.now() - newestActivityAt();
+      const now = Date.now();
+      const sharedAt = readSharedActivityAt();
+      if (sharedAt > lastActivityAtRef.current) {
+        lastActivityAtRef.current = sharedAt;
+        lastActivityMonoRef.current = performance.now() - (now - sharedAt);
+      }
+      const wallElapsedMs = now - newestActivityAt();
+      const monoElapsedMs = lastActivityMonoRef.current === null
+        ? wallElapsedMs
+        : performance.now() - lastActivityMonoRef.current;
+      const elapsedMs = Math.max(wallElapsedMs, monoElapsedMs);
       if (elapsedMs >= timeoutMs) {
         runTimeoutAction();
         return;

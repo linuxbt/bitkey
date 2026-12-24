@@ -1005,9 +1005,13 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
             await storage.deleteRefreshToken(preparedRefresh.token).catch(() => undefined);
             return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
           }
-          await storage.rebindRefreshTokenDeviceStamp(
+          const rebound = await storage.rebindRefreshTokenDeviceStamp(
             preparedRefresh.token, candidateStamp, storedStamp
-          ).catch(() => undefined);
+          ).catch(() => false);
+          if (!rebound) {
+            await storage.deleteRefreshToken(preparedRefresh.token).catch(() => undefined);
+            return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
+          }
         }
         deviceSession = { identifier: deviceInfo.deviceIdentifier, sessionStamp: storedStamp };
       } else if (lookup.device) {

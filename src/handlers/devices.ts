@@ -1003,7 +1003,10 @@ export async function handleDeleteDevice(
   // deep5040: token-rows-only target (no device row) still revoked
   // real sessions/trust — success and the logout push follow what
   // was actually removed, not only the device-row delete.
-  const success = deleted || removedTrusted > 0 || removedSessions > 0;
+  // deep5760: partial landing is not success — residue check via the
+  // same precheck query; token-only targets deleted clean still pass.
+  const removedAny = deleted || removedTrusted > 0 || removedSessions > 0;
+  const success = removedAny && !await storage.hasDeviceDeleteTargets(userId, normalized);
   if (deleted) {
     await unregisterMobilePushDevice(env, captured?.pushUuid);
   }
@@ -1422,7 +1425,10 @@ export async function handleDeactivateDevice(
   // deep5040: token-rows-only target (no device row) still revoked
   // real sessions/trust — success and the logout push follow what
   // was actually removed, not only the device-row delete.
-  const success = deleted || removedTrusted > 0 || removedSessions > 0;
+  // deep5760: partial landing is not success — residue check via the
+  // same precheck query; token-only targets deleted clean still pass.
+  const removedAny = deleted || removedTrusted > 0 || removedSessions > 0;
+  const success = removedAny && !await storage.hasDeviceDeleteTargets(userId, normalized);
   if (deleted) {
     await unregisterMobilePushDevice(env, captured?.pushUuid);
   }

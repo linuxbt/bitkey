@@ -759,9 +759,18 @@ export async function saveRemoteAttachmentIndex(
   if (bytes.byteLength > REMOTE_ATTACHMENT_INDEX_MAX_BYTES) {
     throw new Error('Remote attachment index exceeds size limits; refusing to save');
   }
+  const payloadHash = await sha256HexOfBytes(bytes);
   await session.putFile(REMOTE_ATTACHMENT_INDEX_PATH, bytes, {
     contentType: 'application/json; charset=utf-8',
   });
+  // deep5760: read back before recording anti-rollback state — a
+  // fake-success put (old/truncated/missing) otherwise poisons the
+  // recorded generation and prune already acted on the registry.
+  const readBack = await session.download(REMOTE_ATTACHMENT_INDEX_PATH, REMOTE_ATTACHMENT_INDEX_MAX_BYTES);
+  if (readBack.bytes.byteLength !== bytes.byteLength
+    || await sha256HexOfBytes(readBack.bytes) !== payloadHash) {
+    throw new Error('Remote attachment index read-back verification failed');
+  }
   // Record the generation only after the put succeeds. If this write
   // fails the save reports failure (blob pruning then skips); a later
   // load of the newer index still authenticates (generation ahead of
@@ -770,7 +779,7 @@ export async function saveRemoteAttachmentIndex(
     'INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
   ).bind(
     REMOTE_ATTACHMENT_INDEX_STATE_PREFIX + index.destinationBinding.slice(0, 32),
-    JSON.stringify({ generation: index.generation, payloadHash: await sha256HexOfBytes(bytes) })
+    JSON.stringify({ generation: index.generation, payloadHash })
   ).run();
 }
 
@@ -1572,22 +1581,41 @@ export async function executeConfiguredBackup(
       // started) must abort, not degrade to a prune warning on a
       // reported success.
       if (error instanceof BackupRunInvalidatedError) throw error;
-      pruneErrorMessage = error instanceof Error ? error.message : 'Old backup cleanup failed';
+      // deep5760: merge, don't overwrite partial-prune errors recorded
+      // by onPruned when the index re-save then fails.
+      pruneErrorMessage = [pruneErrorMessage,
+        error instanceof Error ? error.message : 'Old backup cleanup failed']
+        .filter(Boolean).join(' | ');
     }
 
-    await touchLease();
-    destination.runtime = await updateBackupDestinationRuntime(storage, destination.id, (runtime) => ({
-      ...runtime,
-      lastSuccessAt: new Date().toISOString(),
-      lastErrorAt: null,
-      lastErrorMessage: null,
-      lastUploadedFileName: archive.fileName,
-      lastUploadedSizeBytes: archive.bytes.byteLength,
-      lastUploadedDestination: upload.remotePath,
-    }), currentSettings.destinations.map((d) => d.id));
-
-    await touchLease();
-    await writeAuditLog(storage, actorUserId, `admin.backup.remote.${trigger}`, 'backup', null, {
+    // deep5760: archive is uploaded+verified and prune is done — the
+    // run has committed. Finish steps are best-effort with warnings
+    // merged into pruneError, never a fake whole-run failure.
+    const finishWarnings: string[] = [];
+    const finishStep = async (label: string, run: () => Promise<unknown>) => {
+      try { await run(); } catch (error) {
+        finishWarnings.push(`${label}: ${error instanceof Error ? error.message : 'failed'}`);
+      }
+    };
+    await finishStep('runtime update', async () => {
+      await touchLease();
+      destination.runtime = await updateBackupDestinationRuntime(storage, destination.id, (runtime) => ({
+        ...runtime,
+        lastSuccessAt: new Date().toISOString(),
+        lastErrorAt: null,
+        lastErrorMessage: null,
+        lastUploadedFileName: archive.fileName,
+        lastUploadedSizeBytes: archive.bytes.byteLength,
+        lastUploadedDestination: upload.remotePath,
+      }), currentSettings.destinations.map((d) => d.id));
+    });
+    if (finishWarnings.length) {
+      pruneErrorMessage = [pruneErrorMessage, ...finishWarnings].filter(Boolean).join(' | ');
+      finishWarnings.length = 0;
+    }
+    await finishStep('audit log', async () => {
+      await touchLease();
+      await writeAuditLog(storage, actorUserId, `admin.backup.remote.${trigger}`, 'backup', null, {
       ...getBackupDestinationSummary(destination),
       provider: upload.provider,
       remotePath: upload.remotePath,
@@ -1601,10 +1629,10 @@ export async function executeConfiguredBackup(
       pruneFailedAttachmentBlobCount,
       pruneError: pruneErrorMessage,
       sizeWarnings: archive.manifest.sizeWarnings || [],
-      ...(auditMetadata || {}),
+        ...(auditMetadata || {}),
+      });
     });
-
-    await progress?.({
+    await finishStep('progress', async () => progress?.({
       operation: 'backup-remote-run',
       step: 'remote_run_complete',
       fileName: archive.fileName,
@@ -1612,7 +1640,10 @@ export async function executeConfiguredBackup(
       stageDetail: 'txt_backup_remote_run_progress_complete_detail',
       done: true,
       ok: true,
-    });
+    }));
+    if (finishWarnings.length) {
+      pruneErrorMessage = [pruneErrorMessage, ...finishWarnings].filter(Boolean).join(' | ');
+    }
 
     return {
       fileName: archive.fileName,
@@ -1628,7 +1659,7 @@ export async function executeConfiguredBackup(
     };
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : 'Backup upload failed';
-    await touchLease();
+    await touchLease().catch(() => undefined);
     destination.runtime = await updateBackupDestinationRuntime(storage, destination.id, (runtime) => ({
       ...runtime,
       lastErrorAt: new Date().toISOString(),
@@ -2119,10 +2150,12 @@ export function createRemoteAttachmentLoader(options: {
       // Batch failed or was truncated by the size budget: fetch only the
       // requested blob. Caching the whole batch here was the OOM path.
       const declaredSingle = Number(options.blobSizes.get(normalized) || 0);
+      // deep5760: downloadSingle returns null only on a real 404;
+      // transient failures propagate so restore aborts pre-swap.
       cacheSet(normalized, await options.downloadSingle(
         normalized,
         Number.isFinite(declaredSingle) && declaredSingle > 0 ? declaredSingle : undefined
-      ).catch(() => null));
+      ));
     }
     return cacheTake(normalized) ?? null;
   };

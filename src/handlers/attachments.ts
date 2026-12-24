@@ -144,12 +144,15 @@ async function processAttachmentUpload(
   }
 
   const uploadReservation: { bucketKey?: string } = {};
+  // deep5760: release must not depend on another call succeeding —
+  // a stuck claim blocks retry until the reclaim sweep.
+  const releaseClaim = () => storage.retryAttachmentUpload(attachment, cipher.userId).catch(() => undefined);
   const denied = await enforceInstanceDailyLimit(env.DB, 'fileUploads', 1, uploadReservation).catch(async error => {
-    await storage.retryAttachmentUpload(attachment, cipher.userId);
+    await releaseClaim();
     throw error;
   });
   if (denied) {
-    await storage.retryAttachmentUpload(attachment, cipher.userId);
+    await releaseClaim();
     return denied;
   }
   try {
@@ -168,8 +171,10 @@ async function processAttachmentUpload(
     // deep1200: retryable write failure — refund the daily upload
     // unit (a BlobCleanupError above may have left a partial blob,
     // so that unit stays spent).
-    await refundInstanceDailyLimit(env.DB, 'fileUploads', 1, uploadReservation.bucketKey);
-    await storage.retryAttachmentUpload(attachment, cipher.userId);
+    await Promise.allSettled([
+      refundInstanceDailyLimit(env.DB, 'fileUploads', 1, uploadReservation.bucketKey),
+      releaseClaim(),
+    ]);
     const message = error instanceof Error ? error.message : String(error);
     if (message.includes('KV object too large')) {
       return errorResponse(`File too large. Maximum size is ${Math.floor(maxFileSize / (1024 * 1024))}MB`, 413);
@@ -895,14 +900,17 @@ export async function reclaimExpiredPendingAttachments(
   limit: number = ORPHAN_SWEEP_MAX_DELETES_PER_RUN
 ): Promise<number> {
   const cutoff = nowMs - LIMITS.storage.pendingUploadTtlMs;
+  // deep5760: claimed rows only await a put that already had its
+  // body parsed; reconcile them after an hour, not 24h.
+  const claimedCutoff = nowMs - 60 * 60 * 1000;
   const rows = await env.DB
     .prepare(
       'SELECT attachments.id, attachments.cipher_id, attachments.size, attachments.upload_pending, ciphers.user_id AS user_id ' +
       'FROM attachments LEFT JOIN ciphers ON ciphers.id = attachments.cipher_id ' +
-      'WHERE attachments.upload_pending IN (1, 2) AND attachments.upload_pending_since IS NOT NULL AND attachments.upload_pending_since <= ? ' +
+      'WHERE attachments.upload_pending_since IS NOT NULL AND ((attachments.upload_pending = 1 AND attachments.upload_pending_since <= ?) OR (attachments.upload_pending = 2 AND attachments.upload_pending_since <= ?)) ' +
       'ORDER BY attachments.upload_pending_since ASC LIMIT ?'
     )
-    .bind(cutoff, Math.max(1, Math.min(limit, 500)))
+    .bind(cutoff, claimedCutoff, Math.max(1, Math.min(limit, 500)))
     .all<{ id: string; cipher_id: string; size: number; upload_pending: number; user_id: string | null }>();
   let reclaimed = 0;
   const affectedUsers = new Set<string>();

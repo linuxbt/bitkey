@@ -204,7 +204,7 @@ test('22: relaxing auto-lock needs master-password proof; settings do not reset 
   // timer effect schedules from recorded activity instead of
   // stamping "now" when the setting changes.
   assert.match(app, /lastActivityAtRef/);
-  assert.match(app, /const scheduleTimeout = \(\) => \{\s*clearTimer\(\);\s*const elapsedMs = Date\.now\(\) - newestActivityAt\(\);/);
+  assert.match(app, /const scheduleTimeout = \(\) => \{\s*clearTimer\(\);[\s\S]*?const elapsedMs = Math\.max\(wallElapsedMs, monoElapsedMs\);/);
   assert.doesNotMatch(app, /let lastActivityAt = Date\.now\(\);\s*let lastSharedWriteAt/);
   // Storage-event relaxations (no proof attached) are not applied to
   // an unlocked tab.

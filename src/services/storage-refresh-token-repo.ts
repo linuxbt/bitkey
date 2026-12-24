@@ -204,12 +204,15 @@ export async function rebindRefreshTokenDeviceStamp(
   token: string,
   expectedDeviceSessionStamp: string,
   deviceSessionStamp: string
-): Promise<void> {
+): Promise<boolean> {
   const tokenKey = await refreshTokenKey(token);
-  await db
+  const result = await db
     .prepare('UPDATE refresh_tokens SET device_session_stamp = ? WHERE token = ? AND device_session_stamp = ?')
     .bind(deviceSessionStamp, tokenKey, expectedDeviceSessionStamp)
     .run();
+  // deep5760: 0 rows = token gone / stamp moved; caller must refuse
+  // instead of issuing a session bound to the wrong stamp.
+  return Number(result.meta.changes ?? 0) > 0;
 }
 
 // deep4320: owner of the live family a spent (already rotated)

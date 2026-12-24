@@ -1,4 +1,7 @@
 const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
+  'localtest.me',
+  'lvh.me',
+  'vcap.me',
   'ah.cn',
   'bj.cn',
   'cq.cn',
@@ -402,6 +405,12 @@ function isValidHost(host: string): boolean {
 export function normalizeEquivalentDomain(value: unknown): string {
   const host = extractHost(String(value || ''));
   if (!isValidHost(host)) return '';
+  // deep5760: wildcard-DNS services encode the tenant IP in the host
+  // itself; truncating to a registrable root would make every
+  // tenant equivalent. Keep the full host (narrower), bare service
+  // domains are never roots.
+  if (host === 'nip.io' || host === 'sslip.io' || host === 'xip.io') return '';
+  if (host.endsWith('.nip.io') || host.endsWith('.sslip.io') || host.endsWith('.xip.io')) return host;
 
   const labels = host.split('.');
   const suffixLength = publicSuffixLength(labels);

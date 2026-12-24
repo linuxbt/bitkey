@@ -596,6 +596,7 @@ export default function SettingsPage(props: SettingsPageProps) {
       applyTwoFactorPasskeySettings({ enabled: false, keys: [] });
       setTwoFactorPasskeyDialogOpen(false);
       setTwoFactorPasskeyMasterPassword('');
+      setStepUpCode('');
       setTwoFactorPasskeyName(t('txt_passkey'));
     } catch (error) {
       props.onNotify?.('error', error instanceof Error ? error.message : t('txt_disable_passkey_two_step_failed'));

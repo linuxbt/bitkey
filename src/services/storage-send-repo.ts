@@ -322,14 +322,23 @@ export async function bulkDeleteSends(
   // concurrent request already removed must not have their blobs
   // deleted, audit counted, or a revision bumped by this call.
   const deletedIds: string[] = [];
-  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
-    const chunk = uniqueIds.slice(i, i + chunkSize);
-    const placeholders = chunk.map(() => '?').join(',');
-    const res = await db
-      .prepare(`DELETE FROM sends WHERE user_id = ? AND id IN (${placeholders}) RETURNING id`)
-      .bind(userId, ...chunk)
-      .all<{ id: string }>();
-    for (const row of res.results || []) deletedIds.push(row.id);
+  try {
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(',');
+      const res = await db
+        .prepare(`DELETE FROM sends WHERE user_id = ? AND id IN (${placeholders}) RETURNING id`)
+        .bind(userId, ...chunk)
+        .all<{ id: string }>();
+      for (const row of res.results || []) deletedIds.push(row.id);
+    }
+  } catch (error) {
+    // deep5760: chunks that already landed must still bump the
+    // revision or other clients keep deleted Sends in sync.
+    if (deletedIds.length) {
+      try { await updateRevisionDate(userId); } catch { /* original error wins */ }
+    }
+    throw error;
   }
 
   return {

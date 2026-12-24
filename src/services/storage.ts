@@ -1036,9 +1036,21 @@ export class StorageService {
     // old same-batch tail bumped revision (and audited) even when
     // every id was already trashed/gone by the time chunks ran.
     const localChanged = changedOut ?? { changed: 0 };
-    const result = await softDeleteStoredCiphers(
-      this.db, this.sqlChunkSize.bind(this), async () => '', ids, userId, [], localChanged
-    );
+    let result;
+    try {
+      result = await softDeleteStoredCiphers(
+        this.db, this.sqlChunkSize.bind(this), async () => '', ids, userId, [], localChanged
+      );
+    } catch (error) {
+      // deep5760: chunked partial success — the dummy bump above
+      // swallowed the repo's partial-failure bump and the tail below
+      // never runs, so landed chunks never reached other clients.
+      // Bump here on the error path only; success path unchanged.
+      if (localChanged.changed > 0) {
+        try { await this.updateRevisionDate(userId); } catch { /* original error wins */ }
+      }
+      throw error;
+    }
     if (!result || localChanged.changed === 0) return null;
     const date = new Date().toISOString();
     const tail: D1PreparedStatement[] = [revisionBumpStatement(this.db, userId, date)];
@@ -1397,8 +1409,8 @@ export class StorageService {
     token: string,
     expectedDeviceSessionStamp: string,
     deviceSessionStamp: string
-  ): Promise<void> {
-    await rebindStoredRefreshTokenDeviceStamp(
+  ): Promise<boolean> {
+    return rebindStoredRefreshTokenDeviceStamp(
       this.db, this.refreshTokenKey.bind(this), token,
       expectedDeviceSessionStamp, deviceSessionStamp);
   }

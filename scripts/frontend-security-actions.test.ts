@@ -238,7 +238,7 @@ test('step-up rejections tell official-client users to use the Web Vault', async
 
 test('auto-lock return path checks elapsed time instead of resetting the timer', () => {
   const app = readFileSync(new URL('../webapp/src/App.tsx', import.meta.url), 'utf8');
-  assert.match(app, /const elapsedMs = Date\.now\(\) - newestActivityAt\(\);/);
+  assert.match(app, /const elapsedMs = Math\.max\(wallElapsedMs, monoElapsedMs\);/);
   assert.match(app, /if \(elapsedMs >= timeoutMs\) \{[\s\S]*?runTimeoutAction\(\);/);
   assert.doesNotMatch(app, /visibilityState === 'visible'\) markActivity\(\)/);
   assert.match(app, /bumpLockGeneration\(\);/);

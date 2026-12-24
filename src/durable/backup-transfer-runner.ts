@@ -335,6 +335,9 @@ export class BackupTransferRunner {
         }
         : null;
 
+      // deep5760: snapshot settings pre-run; a post-success reload
+      // failure must not turn a committed backup into a 500.
+      const settingsSnapshot = await loadBackupSettings(storage, this.env, 'UTC').catch(() => null);
       const result = await executeConfiguredBackup(
         this.env,
         storage,
@@ -345,7 +348,7 @@ export class BackupTransferRunner {
         progress,
         body.auditMetadata || null
       );
-      const settings = await loadBackupSettings(storage, this.env, 'UTC');
+      const settings = await loadBackupSettings(storage, this.env, 'UTC').catch(() => settingsSnapshot);
 
       return new Response(JSON.stringify({
         object: 'backup-runner-result',
@@ -591,9 +594,17 @@ export class BackupTransferRunner {
       }
       const maxBytes = Number(body?.maxBytes);
       const cap = Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : BACKUP_DOWNLOAD_MAX_BYTES;
-      const file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`, this.env.BACKUP_ALLOWED_HOSTS, cap).catch(() => null);
-      if (!file) {
-        return badRequest('Remote attachment not found', 404);
+      // deep5760: only a real 404 is a missing blob; transient
+      // failures must not be cached as absent (restore then deleted
+      // the row and swapped anyway). Same rule as the batch path.
+      let file: Awaited<ReturnType<typeof downloadRemoteBackupFile>>;
+      try {
+        file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`, this.env.BACKUP_ALLOWED_HOSTS, cap);
+      } catch (error) {
+        if (error instanceof Error && /download failed: 404$/.test(error.message)) {
+          return badRequest('Remote attachment not found', 404);
+        }
+        return badRequest('Remote attachment download failed', 502);
       }
       return new Response(file.bytes, {
         status: 200,

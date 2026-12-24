@@ -1455,6 +1455,11 @@ async function pruneOrphanedRemoteAttachmentBlobs(
         const blobName = `${item.name}/${entry.name}`;
         try {
           await adapter.deleteFile(adapter.config, `attachments/${blobName}`);
+          // deep5760: stat recheck like archive prune — a fake-success
+          // delete must keep the blob tracked in the index.
+          if (await adapter.stat(adapter.config, `attachments/${blobName}`)) {
+            throw new Error('Remote attachment blob still exists after delete');
+          }
           deleted.push(blobName);
         } catch (error) {
           recordFailure(`attachments/${blobName}`, error);
