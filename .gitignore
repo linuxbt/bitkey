@@ -375,3 +375,13 @@ export.txt
 vault-backup.txt
 backup-*.txt
 export-*.txt
+
+# deep5040: plainly-named vault exports / secret text files (exact names)
+vault.zip
+passwords.zip
+logins.zip
+recovery.txt
+master-password.txt
+api-key.txt
+session.json
+vault_export.json

@@ -694,6 +694,15 @@ export default defineConfig(({ mode }) => {
           '**/my-passwords.csv',
           '**/*token*.txt',
           '**/kubeconfig*',
+          // deep5040: plainly-named exports / secret text files.
+          '**/vault.zip',
+          '**/passwords.zip',
+          '**/logins.zip',
+          '**/recovery.txt',
+          '**/master-password.txt',
+          '**/api-key.txt',
+          '**/session.json',
+          '**/vault_export.json',
         ],
       },
       proxy: {

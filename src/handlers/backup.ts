@@ -70,6 +70,7 @@ import {
   verifyExistingTwoFactorStepUp,
   type TwoFactorStepUpResult,
 } from '../services/two-factor-step-up';
+import { freshActorAfterProof } from '../services/sensitive-operation';
 import { unzipSync } from 'fflate';
 import { UnzipFileInfo } from 'fflate';
 
@@ -92,6 +93,10 @@ async function requireStepUpProof(
   if (!await verifyExistingTwoFactorStepUp(env, storage, actorUser, body, stepUpResult)) {
     return errorResponse('Two-factor step-up verification is required', 400);
   }
+  // deep5040: actor freshness re-check after proof (see helper).
+  if (!await freshActorAfterProof(storage, actorUser)) {
+    return errorResponse('Account changed during verification; retry', 409);
+  }
   return null;
 }
 
@@ -111,7 +116,15 @@ async function requireBackupUserVerification(
   if (!valid) {
     return errorResponse('Invalid password', 400);
   }
-  return options.stepUp === false ? null : requireStepUpProof(actorUser, env, body, options.stepUpResult);
+  if (options.stepUp === false) {
+    // deep5040: password-only proof still re-checks actor freshness.
+    const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+    if (!await freshActorAfterProof(storage, actorUser)) {
+      return errorResponse('Account changed during verification; retry', 409);
+    }
+    return null;
+  }
+  return requireStepUpProof(actorUser, env, body, options.stepUpResult);
 }
 
 async function consumeVerificationJti(db: D1Database, jti: string, userId: string): Promise<boolean> {

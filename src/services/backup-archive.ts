@@ -390,7 +390,11 @@ export function unzipBackupArchiveEntries(
         throw new Error('Backup archive expands beyond the current restore limit');
       }
       onEntry?.(file.name);
-      const cap = wanted[file.name];
+      // deep5040: own-property only — '__proto__'/'constructor' entry
+      // names must not resolve through the prototype chain and get
+      // inflated as if wanted.
+      const cap = Object.prototype.hasOwnProperty.call(wanted, file.name)
+        ? wanted[file.name] : undefined;
       if (cap === undefined || originalSize > cap) return false;
       totalInflatedBytes += originalSize;
       if (totalInflatedBytes > inflatedCap) {

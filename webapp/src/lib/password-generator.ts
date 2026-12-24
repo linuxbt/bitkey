@@ -131,7 +131,9 @@ export function normalizeGeneratorSettings(value: unknown): GeneratorSettings {
       ...defaultGeneratorSettings.username,
       ...username,
       words: clampInteger(username.words, 1, 10, defaultGeneratorSettings.username.words),
-      delimiter: String(username.delimiter ?? defaultGeneratorSettings.username.delimiter).slice(0, 8),
+      // deep5040: code-point slice — UTF-16 slice can split a
+      // surrogate pair and store a lone surrogate delimiter.
+      delimiter: [...String(username.delimiter ?? defaultGeneratorSettings.username.delimiter)].slice(0, 8).join(''),
       customWord: String(username.customWord ?? '').trim().slice(0, 128),
       wordList: username.wordList === 'custom' ? 'custom' : 'eff',
       customWords: String(username.customWords ?? '').slice(0, 50_000),
@@ -186,6 +188,12 @@ export function generatePassword(options: PasswordOptions): string {
   const result = sets.flatMap((set) => Array.from({ length: set.minimum }, () => pick(set.chars)));
   while (result.length < length) result.push(pick(allCharacters));
   return shuffle(result).join('');
+}
+
+// deep5040: distinct custom-word count, shared by generation and
+// the UI hint/disable so a <2 list never silently falls back to EFF.
+export function customWordCount(customWords: string): number {
+  return [...new Set(String(customWords || '').split(/[\s,;]+/).map((word) => word.trim()).filter(Boolean))].length;
 }
 
 export function generatePassphrase(options: PassphraseOptions): string {

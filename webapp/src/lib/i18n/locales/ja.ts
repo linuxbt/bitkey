@@ -59,6 +59,7 @@ const ja: Record<string, string> = {
   "txt_generator_custom_word_list": "カスタム単語リスト",
   "txt_generator_custom_words": "カスタム単語",
   "txt_generator_custom_words_placeholder": "スペース、カンマ、または改行で区切って 2 語以上入力してください",
+  "txt_generator_custom_words_too_few": "異なるカスタム単語を2つ以上入力してください。それまではEFFリストを黙って使う代わりに生成を停止します。",
   "txt_generator_long_word_username": "長単語ユーザー名",
   "txt_generator_custom_word": "カスタム補助語",
   "txt_generator_subdomain_email": "サブドメインメールアドレス",

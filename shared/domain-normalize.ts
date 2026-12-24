@@ -239,6 +239,11 @@ const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
   'my.salesforce.com', 'webnode.page', 'jimdosite.com',
   'godaddysites.com', 'bigcartel.com', 'convex.site', 'nhost.run',
   'clerk.accounts.dev',
+  // deep5040: more simple multi-tenant suffixes (regional shapes
+  // like <region>.r.appspot.com are covered by the r.appspot.com
+  // entry itself; no region-pattern widening beyond it).
+  'r.appspot.com', 'pages.gitlab.io', 'convex.cloud',
+  'okta-emea.com', 'vf.force.com', 'content.force.com',
 ]);
 
 // Second-level labels that registries under a ccTLD reserve as

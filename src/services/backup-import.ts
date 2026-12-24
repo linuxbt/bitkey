@@ -1199,6 +1199,28 @@ async function importPreparedBackupRows(db: D1Database, payload: BackupPayload['
   return preparedDb;
 }
 
+// deep5040: a prepared payload that drops attachment rows (KV
+// oversize / no blob storage / remote unavailable) must carry a
+// matching manifest tableCounts.attachments, or the post-prepare
+// validateBackupPayloadContents table-count check kills the whole
+// restore for rows that were deliberately skipped.
+function withPreparedAttachments(payload: BackupPayload, attachments: SqlRow[]): BackupPayload {
+  return {
+    ...payload,
+    manifest: {
+      ...payload.manifest,
+      tableCounts: {
+        ...(payload.manifest.tableCounts || {}),
+        attachments: attachments.length,
+      },
+    },
+    db: {
+      ...payload.db,
+      attachments,
+    },
+  };
+}
+
 function prepareImportPayloadForTarget(env: Env, payload: BackupPayload, files: Record<string, Uint8Array>): PreparedBackupImportPayload {
   const storageKind = getBlobStorageKind(env);
   if (storageKind === 'r2') {
@@ -1224,13 +1246,7 @@ function prepareImportPayloadForTarget(env: Env, payload: BackupPayload, files: 
     });
 
     const result = {
-      payload: {
-        ...payload,
-        db: {
-          ...payload.db,
-          attachments: [],
-        },
-      },
+      payload: withPreparedAttachments(payload, []),
       skipped: {
         reason: skippedItems.length ? BLOB_STORAGE_UNAVAILABLE_SKIP_REASON : null,
         attachments: skippedItems.length,
@@ -1260,13 +1276,7 @@ function prepareImportPayloadForTarget(env: Env, payload: BackupPayload, files: 
     return !oversizedAttachmentPaths.has(`attachments/${cipherId}/${attachmentId}.bin`);
   });
 
-  const nextPayload: BackupPayload = {
-    ...payload,
-    db: {
-      ...payload.db,
-      attachments: nextAttachments,
-    },
-  };
+  const nextPayload: BackupPayload = withPreparedAttachments(payload, nextAttachments);
 
   const needsKvBlobStorage = nextAttachments.length > 0;
 
@@ -1479,13 +1489,7 @@ async function prepareRemoteAttachmentPayload(
   }
 
   const result = {
-    payload: {
-      ...payload,
-      db: {
-        ...payload.db,
-        attachments: nextAttachments,
-      },
-    },
+    payload: withPreparedAttachments(payload, nextAttachments),
     skipped: {
       reason: skippedItems.length ? 'Some remote attachments were unavailable and were skipped' : null,
       attachments: skippedItems.length,

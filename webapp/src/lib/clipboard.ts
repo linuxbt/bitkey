@@ -202,7 +202,20 @@ export function scheduleClipboardClear(text: string, clearAfterMs: number = CLIP
   }, clearAfterMs);
 }
 
-export async function copyTextToClipboard(value: string, options: CopyTextOptions = {}): Promise<boolean> {
+// deep5040: serialize the write+registration section. Two
+// concurrent copies used to interleave writeText resolutions: the
+// earlier secret could land on the clipboard AFTER the later copy
+// registered its pending-clear, leaving a secret with no clear
+// scheduled (or clearing the wrong value).
+let copyWriteQueue: Promise<unknown> = Promise.resolve();
+
+export function copyTextToClipboard(value: string, options: CopyTextOptions = {}): Promise<boolean> {
+  const run = copyWriteQueue.then(() => copyTextToClipboardSerialized(value, options));
+  copyWriteQueue = run.catch(() => undefined);
+  return run;
+}
+
+async function copyTextToClipboardSerialized(value: string, options: CopyTextOptions = {}): Promise<boolean> {
   const text = String(value || '');
   // deep2760: whitespace-only values are real secrets; only '' is empty.
   if (!text) {

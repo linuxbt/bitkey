@@ -59,6 +59,7 @@ const zhTW: Record<string, string> = {
   "txt_generator_custom_word_list": "自訂詞表",
   "txt_generator_custom_words": "自訂單字",
   "txt_generator_custom_words_placeholder": "輸入至少兩個單字，以空格、逗號或換行分隔",
+  "txt_generator_custom_words_too_few": "請至少輸入兩個不同的自訂詞；在此之前生成已暫停，不會靜默改用 EFF 詞表。",
   "txt_generator_long_word_username": "長單字使用者名稱",
   "txt_generator_custom_word": "自訂助記詞",
   "txt_generator_subdomain_email": "子網域電子郵件",

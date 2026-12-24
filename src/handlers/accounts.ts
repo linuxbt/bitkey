@@ -26,6 +26,7 @@ import { buildProfileResponse } from '../utils/profile-response';
 import { notifyUserLogout, notifyUserVaultSync } from '../durable/notifications-hub';
 import { readActingDeviceIdentifier } from '../utils/device';
 import { isYubiKeyEnabled, isYubiKeyPublicId, requestYubicoApiCredentials, verifyYubicoOtp, yubiKeyPublicIdFromOtp, userYubiKeyPublicIds } from '../utils/yubico-otp';
+import { freshActorAfterProof } from '../services/sensitive-operation';
 import {
   getYubicoCredentials,
   initializeYubicoCredentialsOnce,
@@ -462,6 +463,14 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
   if (!looksLikeXaesEncString(privateKey)) {
     return errorResponse('encryptedPrivateKey is not a valid encrypted string', 400);
   }
+  // deep5040: registration publicKey must be a real RSA SPKI
+  // (2048: 294 bytes/392 base64 chars; 4096: 550 bytes/736 chars
+  // with padding) — the shapes the web vault and official clients
+  // produce here. Write-side only; stored keys are never
+  // re-judged on read.
+  if (!/^(?:[A-Za-z0-9+/]{392}|[A-Za-z0-9+/]{734}==)$/.test(publicKey)) {
+    return errorResponse('publicKey is not a valid base64 public key', 400);
+  }
   const accountSignatures = readAccountSignatures(body.keys?.signatures);
   if (body.keys?.signatures !== undefined && !accountSignatures) {
     return errorResponse('Invalid account signatures', 400);
@@ -804,7 +813,9 @@ export async function handleUpdateProfile(request: Request, env: Env, userId: st
   // deep1080: profile is part of sync; bump revision so the cached
   // sync body cannot keep serving the old hint.
   await storage.updateRevisionDate(userId);
-  await writeAuditEvent(storage, {
+  // deep5040: session-only toggle (name/hint flip-flop) must not
+  // flood the audit log unsampled.
+  await safeWriteAuditEventSampled(env, {
     actorUserId: user.id,
     action: 'account.profile.update',
     category: 'security',
@@ -816,7 +827,7 @@ export async function handleUpdateProfile(request: Request, env: Env, userId: st
       updatedName: nameChanged,
       ...auditRequestMetadata(request),
     },
-  });
+  }, `account.profile.update:${user.id}`);
   }
 
   const hasTwoFactorPasskey = await storage.countAccountPasskeyCredentialsByUserId(userId, 'twoFactor') > 0;
@@ -1764,6 +1775,12 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
     publicIds.push(publicId);
   }
   if (!publicIds.some(Boolean)) return attachRotatedIfCurrent(errorResponse('At least one YubiKey OTP is required.', 400), stepUpResult, user);
+  // deep5040: actor freshness re-check after proof + online OTP
+  // verification, before the write; adopt the fresh row so a
+  // recovery code rotated during step-up is not resurrected stale.
+  const freshYubiActor = await freshActorAfterProof(storage, user);
+  if (!freshYubiActor) return attachRotatedIfCurrent(errorResponse('Account changed during verification; retry', 409), stepUpResult, user);
+  Object.assign(user, freshYubiActor);
 
   user.yubikeyKey1 = publicIds[0] ?? null;
   user.yubikeyKey2 = publicIds[1] ?? null;
@@ -1833,6 +1850,10 @@ export async function handlePutTwoFactorYubiKeyConfig(request: Request, env: Env
     return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
 
+  // deep5040: actor freshness re-check after proof, before the write.
+  if (!await freshActorAfterProof(storage, user)) {
+    return attachRotatedIfCurrent(errorResponse('Account changed during verification; retry', 409), stepUpResult, user);
+  }
   await replaceYubicoCredentials(env.DB, { clientId, secretKey }, env.ACCOUNT_ENCRYPTION_KEY);
   await writeAuditEvent(storage, {
     actorUserId: user.id,
@@ -1879,6 +1900,10 @@ export async function handleBootstrapTwoFactorYubiKeyConfig(request: Request, en
   const credentials = await requestYubicoApiCredentials(user.email, otp);
   if (!credentials?.clientId || !credentials.secretKey) {
     return attachRotatedIfCurrent(errorResponse('Unable to initialize Yubico validation credentials.', 400), stepUpResult, user);
+  }
+  // deep5040: actor freshness re-check after proof + online request.
+  if (!await freshActorAfterProof(storage, user)) {
+    return attachRotatedIfCurrent(errorResponse('Account changed during verification; retry', 409), stepUpResult, user);
   }
   await replaceYubicoCredentials(env.DB, credentials, env.ACCOUNT_ENCRYPTION_KEY);
 

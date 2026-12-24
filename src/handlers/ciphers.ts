@@ -224,6 +224,24 @@ function normalizeCipherTimestamp(value: unknown): string | null {
   return new Date(Math.min(parsed.getTime(), maxMs)).toISOString();
 }
 
+// deep5040: response-layer date sanitation. A legacy garbage
+// created_at/updated_at/deleted_at/archived_at echoed verbatim
+// breaks strict clients' whole sync/list parse. Valid values pass
+// through byte-identical (CAS echoes keep matching the stored
+// stamp); only an unparseable value is replaced, and a nonempty
+// trash/archive stamp stays nonempty so the item keeps its
+// trash/archive semantics. Stored values are never rewritten here.
+export const RESPONSE_DATE_PLACEHOLDER = '1970-01-01T00:00:00.000Z';
+export function sanitizeResponseDate(value: unknown, fallback: string = RESPONSE_DATE_PLACEHOLDER): string {
+  if (typeof value === 'string' && value.trim()
+    && !Number.isNaN(Date.parse(value))) return value;
+  return fallback;
+}
+function sanitizeOptionalResponseDate(value: unknown, fallback: string): string | null {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  return sanitizeResponseDate(value, fallback);
+}
+
 function readCipherArchivedAt(source: any, fallback: string | null = null): string | null {
   const archived = getAliasedProp(source, ['archivedAt', 'ArchivedAt', 'archivedDate', 'ArchivedDate']);
   if (!archived.present) return fallback;
@@ -1632,11 +1650,11 @@ export function cipherToResponse(
     // client-claimed org/collection/permission state back.
     organizationId: null,
     organizationUseTotp: false,
-    creationDate: createdAt,
-    revisionDate: updatedAt,
+    creationDate: sanitizeResponseDate(createdAt),
+    revisionDate: sanitizeResponseDate(updatedAt, sanitizeResponseDate(createdAt)),
     // deep2160: empty-string stamps read as null, never as trash/archive.
-    deletedDate: typeof deletedAt === 'string' && deletedAt.trim() ? deletedAt : null,
-    archivedDate: typeof archivedAt === 'string' && archivedAt.trim() ? archivedAt : null,
+    deletedDate: sanitizeOptionalResponseDate(deletedAt, sanitizeResponseDate(updatedAt)),
+    archivedDate: sanitizeOptionalResponseDate(archivedAt, sanitizeResponseDate(updatedAt)),
     edit: true,
     viewPassword: true,
     permissions: { delete: true, restore: true },
@@ -2875,7 +2893,7 @@ export async function handleBulkMoveCiphers(request: Request, env: Env, userId: 
     if (!folderOk) return errorResponse('Folder not found', 404);
   }
 
-  const owned = await storage.getCiphersByIds(ids, userId);
+  const owned = await storage.getCiphersByIdsIncludingCorrupt(ids, userId);
   // deep1080: trashed items are not movable and must not burn the
   // bulk budget (or demand proof) for a no-visible-effect move.
   const affectedIds = owned
@@ -3063,7 +3081,7 @@ export async function handleBulkArchiveCiphers(request: Request, env: Env, userI
     return errorResponse('ids must contain at most 20000 nonempty string IDs of up to 128 characters', 400);
   }
 
-  const owned = await storage.getCiphersByIds(ids, userId);
+  const owned = await storage.getCiphersByIdsIncludingCorrupt(ids, userId);
   const affectedIds = owned
     .filter((cipher) => !cipher.deletedAt && !cipher.archivedAt)
     .map((cipher) => cipher.id);
@@ -3138,7 +3156,7 @@ export async function handleBulkDeleteCiphers(request: Request, env: Env, userId
     return errorResponse('ids must contain at most 20000 nonempty string IDs of up to 128 characters', 400);
   }
 
-  const owned = await storage.getCiphersByIds(ids, userId);
+  const owned = await storage.getCiphersByIdsIncludingCorrupt(ids, userId);
   const affectedIds = owned
     .filter((cipher) => !cipher.deletedAt)
     .map((cipher) => cipher.id);
@@ -3227,7 +3245,7 @@ export async function handleBulkPermanentDeleteCiphers(request: Request, env: En
     return new Response(null, { status: 204 });
   }
 
-  const ownedCiphers = await storage.getCiphersByIds(ids, userId);
+  const ownedCiphers = await storage.getCiphersByIdsIncludingCorrupt(ids, userId);
   const ownedIds = ownedCiphers.filter((cipher) => cipher.deletedAt).map((cipher) => cipher.id);
   if (!ownedIds.length) {
     // Nothing trashed to destroy: a no-op never demands (or burns) proof.

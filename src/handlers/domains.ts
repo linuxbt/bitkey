@@ -7,6 +7,7 @@ import {
   verifyExistingTwoFactorStepUp,
   type TwoFactorStepUpResult,
 } from '../services/two-factor-step-up';
+import { freshActorAfterProof } from '../services/sensitive-operation';
 import {
   buildDomainsResponse,
   customRulesToActiveEquivalentDomains,
@@ -185,6 +186,10 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
   const stepUpResult: TwoFactorStepUpResult = {};
   if (!await verifyExistingTwoFactorStepUp(env, storage, user, payload, stepUpResult)) {
     return attachRotatedRecoveryCode(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult);
+  }
+  // deep5040: actor freshness re-check after proof, before the write.
+  if (!await freshActorAfterProof(storage, user)) {
+    return attachRotatedRecoveryCode(errorResponse('Account changed during verification; retry', 409), stepUpResult);
   }
 
   await storage.saveUserDomainSettings(userId, equivalentDomains, customEquivalentDomains, excludedGlobalEquivalentDomains);

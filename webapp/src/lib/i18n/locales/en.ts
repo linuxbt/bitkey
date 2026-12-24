@@ -59,6 +59,7 @@ const en: Record<string, string> = {
   "txt_generator_custom_word_list": "Custom word list",
   "txt_generator_custom_words": "Custom words",
   "txt_generator_custom_words_placeholder": "Enter at least two words separated by spaces, commas, or new lines",
+  "txt_generator_custom_words_too_few": "Enter at least two distinct custom words; generation is paused until then instead of silently using the EFF list.",
   "txt_generator_long_word_username": "Long-word username",
   "txt_generator_custom_word": "Custom helper word",
   "txt_generator_subdomain_email": "Subdomain email",

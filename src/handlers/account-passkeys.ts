@@ -171,10 +171,24 @@ function mlkemBlobVersion(value: unknown): 3 | null {
       return -1;
     }
   };
-  if (!blob || typeof blob !== 'object' ||
+  // deep5040: write-side only (this validator's sole caller is
+  // readPrfKeySet; stored blobs are never re-judged on read).
+  // Exact key set — extra keys could smuggle plaintext into
+  // storage/sync/backup; userKeyLabel is the exact label the real
+  // producer writes; 7. fields must be long enough to be real
+  // sealed material (a bare '7.AAAA' is not).
+  const blobKeys = blob && typeof blob === 'object' ? Object.keys(blob).sort() : [];
+  const expectedKeys = [
+    'ecdhCt', 'ecdhEncryptedPrivateKey', 'ecdhPk', 'kem', 'mlkemCt',
+    'mlkemPk', 'userKey', 'userKeyLabel', 'v',
+  ];
+  if (!blob || typeof blob !== 'object' || Array.isArray(blob) ||
+      blobKeys.length !== expectedKeys.length ||
+      blobKeys.some((key, index) => key !== expectedKeys[index]) ||
       typeof blob.kem !== 'string' || !blob.kem.startsWith('ML-KEM-') ||
-      typeof blob.userKey !== 'string' || !blob.userKey.startsWith('7.') || !isSerializedEncString(blob.userKey) ||
-      typeof blob.userKeyLabel !== 'string' || !blob.userKeyLabel) {
+      typeof blob.userKey !== 'string' || !blob.userKey.startsWith('7.') ||
+      blob.userKey.length < 98 || !isSerializedEncString(blob.userKey) ||
+      blob.userKeyLabel !== 'bitkey-passkey-userkey') {
     return null;
   }
   if (blob.v === 3) {
@@ -184,7 +198,9 @@ function mlkemBlobVersion(value: unknown): 3 | null {
       base64Bytes(blob.mlkemPk) === 1568 &&
       base64Bytes(blob.ecdhPk) === 120 &&
       typeof blob.ecdhEncryptedPrivateKey === 'string' &&
-      blob.ecdhEncryptedPrivateKey.startsWith('7.') && isSerializedEncString(blob.ecdhEncryptedPrivateKey);
+      blob.ecdhEncryptedPrivateKey.startsWith('7.') &&
+      blob.ecdhEncryptedPrivateKey.length >= 98 &&
+      isSerializedEncString(blob.ecdhEncryptedPrivateKey);
     return valid ? 3 : null;
   }
   return null;
@@ -199,6 +215,7 @@ function readPrfKeySet(body: Record<string, any>) {
   const encryptedDirectUserKey = body.encryptedDirectUserKey ?? null;
   if (encryptedDirectUserKey !== null && (typeof encryptedDirectUserKey !== 'string' ||
       encryptedDirectUserKey.length > MAX_PRF_KEY_FIELD_LENGTH ||
+      encryptedDirectUserKey.length < 98 ||
       !encryptedDirectUserKey.startsWith('7.') || !isSerializedEncString(encryptedDirectUserKey))) {
     throw new Error('Invalid direct encrypted user key');
   }
@@ -211,12 +228,16 @@ function readPrfKeySet(body: Record<string, any>) {
   const encryptedPrivateKey = String(body.encryptedPrivateKey || '').trim() || null;
   const mlkemPublicKey = String(body.mlkemPublicKey || '').trim() || null;
   const mlkemEncryptedPrivateKey = String(body.mlkemEncryptedPrivateKey || '').trim() || null;
-  if (mlkemPublicKey !== null && (mlkemPublicKey.length > MAX_PRF_KEY_FIELD_LENGTH ||
-      !/^[A-Za-z0-9+/]+={0,2}$/.test(mlkemPublicKey))) {
+  // deep5040: ML-KEM-1024 public key is exactly 1568 bytes
+  // (2092 base64 chars with one pad); anything else is not a real
+  // producer value.
+  if (mlkemPublicKey !== null && (mlkemPublicKey.length !== 2092 ||
+      !/^[A-Za-z0-9+/]{2091}=$/.test(mlkemPublicKey))) {
     throw new Error('Invalid ML-KEM public key');
   }
   if (mlkemEncryptedPrivateKey !== null &&
       (mlkemEncryptedPrivateKey.length > MAX_PRF_KEY_FIELD_LENGTH ||
+      mlkemEncryptedPrivateKey.length < 98 ||
       !mlkemEncryptedPrivateKey.startsWith('7.') || !isSerializedEncString(mlkemEncryptedPrivateKey))) {
     throw new Error('Invalid ML-KEM encrypted private key');
   }

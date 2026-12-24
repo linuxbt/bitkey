@@ -99,6 +99,46 @@ export default function SendsPage(props: SendsPageProps) {
   // lock below covers the inputs themselves.
   const saveInFlightRef = useRef(false);
   const [draft, setDraft] = useState<SendDraft | null>(null);
+  // deep5040: unsaved-draft guard, mirroring VaultPage. Baseline is
+  // the draft as the editor opened it; leaving via another item,
+  // new item, cancel or mobile back asks first instead of silently
+  // discarding, and beforeunload covers refresh/close.
+  const draftBaselineRef = useRef<string | null>(null);
+  const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
+  const pendingDiscardActionRef = useRef<(() => void) | null>(null);
+  const discardApprovedRef = useRef(false);
+  const draftSnapshot = (value: SendDraft | null): string | null => {
+    if (!value) return null;
+    const { file, ...rest } = value;
+    return JSON.stringify({ ...rest, file: file ? `${file.name}:${file.size}` : null });
+  };
+  const draftStateRef = useRef({ draft, isEditing });
+  draftStateRef.current = { draft, isEditing };
+  const isDraftDirty = useCallback((): boolean => {
+    if (discardApprovedRef.current) return false;
+    const current = draftStateRef.current;
+    if (!current.isEditing || !current.draft) return false;
+    return draftBaselineRef.current !== null
+      && draftSnapshot(current.draft) !== draftBaselineRef.current;
+  }, []);
+  const requestDiscardDraft = useCallback((action: () => void): void => {
+    if (saveInFlightRef.current) return;
+    if (!isDraftDirty()) {
+      action();
+      return;
+    }
+    pendingDiscardActionRef.current = action;
+    setDiscardConfirmOpen(true);
+  }, [isDraftDirty]);
+  const draftDirty = isDraftDirty();
+  useEffect(() => {
+    if (!draftDirty || typeof window === 'undefined') return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [draftDirty]);
   const [showPassword, setShowPassword] = useState(false);
   // deep1320: reveal does not carry across sends / create-edit switch.
   useEffect(() => { setShowPassword(false); }, [selectedId, isCreating, isEditing]);
@@ -232,7 +272,7 @@ export default function SendsPage(props: SendsPageProps) {
       props.onNotify('error', t('txt_name_is_required'));
       return;
     }
-    if (draft.type === 'text' && !draft.text.trim()) {
+    if (draft.type === 'text' && !draft.text.length) {
       props.onNotify('error', t('txt_text_is_required'));
       return;
     }
@@ -249,6 +289,7 @@ export default function SendsPage(props: SendsPageProps) {
       } else if (selectedSend) {
         await props.onUpdate(selectedSend, draft, autoCopyLink, sensitiveProof, collectBulkOverwriteProof);
       }
+      draftBaselineRef.current = null;
       setIsEditing(false);
       setIsCreating(false);
       setDraft(null);
@@ -384,15 +425,16 @@ export default function SendsPage(props: SendsPageProps) {
             disabled={busy}
             aria-label={t('txt_add')}
             title={t('txt_add')}
-            onClick={() => {
-              if (saveInFlightRef.current) return;
+            onClick={() => requestDiscardDraft(() => {
+              const empty = buildDefaultDraft();
+              draftBaselineRef.current = draftSnapshot(empty);
               setIsCreating(true);
               setIsEditing(true);
-              setDraft(buildDefaultDraft());
+              setDraft(empty);
               setShowPassword(false);
               if (isMobileLayout) setMobilePanel('edit');
               setMobileSidebarOpen(false);
-            }}
+            })}
           >
             <Plus size={14} className="btn-icon" />
           </button>
@@ -407,12 +449,16 @@ export default function SendsPage(props: SendsPageProps) {
                 if (saveInFlightRef.current) return;
                 const target = event.target as HTMLElement;
                 if (target.closest('.row-check')) return;
-                setSelectedId(send.id);
-                setIsEditing(false);
-                setIsCreating(false);
-                setDraft(null);
-                if (isMobileLayout) setMobilePanel('detail');
-                setMobileSidebarOpen(false);
+                if (send.id === selectedId && isEditing) return;
+                requestDiscardDraft(() => {
+                  draftBaselineRef.current = null;
+                  setSelectedId(send.id);
+                  setIsEditing(false);
+                  setIsCreating(false);
+                  setDraft(null);
+                  if (isMobileLayout) setMobilePanel('detail');
+                  setMobileSidebarOpen(false);
+                });
               }}
             >
               <input autoComplete="off"
@@ -432,12 +478,16 @@ export default function SendsPage(props: SendsPageProps) {
                 className="row-main"
                 onClick={() => {
                   if (saveInFlightRef.current) return;
-                  setSelectedId(send.id);
-                  setIsEditing(false);
-                  setIsCreating(false);
-                  setDraft(null);
-                  if (isMobileLayout) setMobilePanel('detail');
-                  setMobileSidebarOpen(false);
+                  if (send.id === selectedId && isEditing) return;
+                  requestDiscardDraft(() => {
+                    draftBaselineRef.current = null;
+                    setSelectedId(send.id);
+                    setIsEditing(false);
+                    setIsCreating(false);
+                    setDraft(null);
+                    if (isMobileLayout) setMobilePanel('detail');
+                    setMobileSidebarOpen(false);
+                  });
                 }}
               >
                 <div className="list-icon-wrap">
@@ -468,11 +518,14 @@ export default function SendsPage(props: SendsPageProps) {
               onClick={() => {
                 if (saveInFlightRef.current) return;
                 if (isEditing) {
-                  setIsEditing(false);
-                  setIsCreating(false);
-                  setDraft(null);
-                  setShowPassword(false);
-                  setMobilePanel(selectedSend ? 'detail' : 'list');
+                  requestDiscardDraft(() => {
+                    draftBaselineRef.current = null;
+                    setIsEditing(false);
+                    setIsCreating(false);
+                    setDraft(null);
+                    setShowPassword(false);
+                    setMobilePanel(selectedSend ? 'detail' : 'list');
+                  });
                 } else {
                   setMobilePanel('list');
                 }
@@ -591,13 +644,14 @@ export default function SendsPage(props: SendsPageProps) {
                 type="button"
                 className="btn btn-secondary small"
                 disabled={busy}
-                onClick={() => {
+                onClick={() => requestDiscardDraft(() => {
+                  draftBaselineRef.current = null;
                   setIsEditing(false);
                   setIsCreating(false);
                   setDraft(null);
                   setShowPassword(false);
                   if (isMobileLayout) setMobilePanel(selectedSend ? 'detail' : 'list');
-                }}
+                })}
               >
                 <X size={14} className="btn-icon" /> {t('txt_cancel')}
               </button>
@@ -648,7 +702,7 @@ export default function SendsPage(props: SendsPageProps) {
                 <button type="button" className="btn btn-secondary small" onClick={() => copyAccessUrl(selectedSend)}>
                   <Copy size={14} className="btn-icon" /> {t('txt_copy_link')}
                 </button>
-                <button type="button" className="btn btn-secondary small" onClick={() => { setDraft(draftFromSend(selectedSend)); setIsCreating(false); setIsEditing(true); setShowPassword(false); setSensitiveProof(EMPTY_SENSITIVE_PROOF); }}>
+                <button type="button" className="btn btn-secondary small" onClick={() => { const initial = draftFromSend(selectedSend); draftBaselineRef.current = draftSnapshot(initial); setDraft(initial); setIsCreating(false); setIsEditing(true); setShowPassword(false); setSensitiveProof(EMPTY_SENSITIVE_PROOF); }}>
                   <Pencil size={14} className="btn-icon" /> {t('txt_edit')}
                 </button>
               </div>
@@ -660,6 +714,30 @@ export default function SendsPage(props: SendsPageProps) {
         )}
         {!isEditing && !selectedSend && props.loading && <LoadingState card lines={4} />}
       </section>
+      <ConfirmDialog
+        open={discardConfirmOpen}
+        title={t('txt_discard_unsaved_changes')}
+        message={t('txt_discard_unsaved_changes_message')}
+        danger
+        confirmText={t('txt_discard')}
+        cancelText={t('txt_cancel')}
+        onConfirm={() => {
+          setDiscardConfirmOpen(false);
+          const action = pendingDiscardActionRef.current;
+          pendingDiscardActionRef.current = null;
+          draftBaselineRef.current = null;
+          discardApprovedRef.current = true;
+          try {
+            action?.();
+          } finally {
+            discardApprovedRef.current = false;
+          }
+        }}
+        onCancel={() => {
+          setDiscardConfirmOpen(false);
+          pendingDiscardActionRef.current = null;
+        }}
+      />
       <ConfirmDialog
         open={pendingDelete !== null}
         title={t('txt_delete')}

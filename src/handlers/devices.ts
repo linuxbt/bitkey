@@ -430,10 +430,11 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
   // upsertDevice COALESCEs null key fields (keeps stored material), so only
   // a non-null differing field moves trust material here.
   const stepUpResult: TwoFactorStepUpResult = {};
-  if (trustKeysChanged(existing, keys, true)) {
-    const denied = await gateTrustMaterialChange(request, env, userId, body, [identifier], [], stepUpResult);
-    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
-  } else if (pushToken && pushToken !== String(existing?.pushToken || '') && actingDeviceIdentifier(request) !== identifier) {
+  // deep5040: deterministic refusals (push-token/rename binding,
+  // device cap) run BEFORE the trust-material step-up gate and the
+  // new-device daily budget, so a request that can never succeed
+  // burns neither a one-time proof nor a budget unit.
+  if (pushToken && pushToken !== String(existing?.pushToken || '') && actingDeviceIdentifier(request) !== identifier) {
     // A push token may only be (re)pointed by the device it belongs to;
     // a session must not redirect another device's push delivery.
     return attachRotatedRecoveryCode(errorResponse('Push token updates must come from the acting device', 403), stepUpResult);
@@ -446,6 +447,23 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
   if (existing && (existing.name !== name || existing.type !== type)
     && actingDeviceIdentifier(request) !== identifier) {
     return attachRotatedRecoveryCode(errorResponse('Device name and type changes must come from the acting device', 403), stepUpResult);
+  }
+  if (!existing) {
+    const deviceCount = (await storage.getDevicesByUserId(
+      userId, LIMITS.device.maxDevicesPerUser)).length;
+    if (deviceCount >= LIMITS.device.maxDevicesPerUser) {
+      return attachRotatedRecoveryCode(
+        errorResponse(
+          `Device limit reached (${LIMITS.device.maxDevicesPerUser} per user); remove a device first`,
+          409
+        ),
+        stepUpResult
+      );
+    }
+  }
+  if (trustKeysChanged(existing, keys, true)) {
+    const denied = await gateTrustMaterialChange(request, env, userId, body, [identifier], [], stepUpResult);
+    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
   }
   // CAS the upsert against the row the gates above just read: a
   // concurrent untrust/delete/rename between that read and this write
@@ -468,6 +486,7 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
   // A stolen session could otherwise fill the 100-row cap with fake
   // devices in seconds and lock the owner's real devices out of
   // registering. Re-registering an existing device is untouched.
+  let newDeviceBudgetBucketKey: string | undefined;
   if (!existing) {
     const allowance = await new RateLimitService(env.DB).consumeStrictBudgetWithWindow(
       `${userId}:device-register-new`, 10, 24 * 60 * 60
@@ -476,7 +495,19 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
       return attachRotatedRecoveryCode(
         errorResponse('Too many new devices registered; try again later', 429), stepUpResult);
     }
+    newDeviceBudgetBucketKey = allowance.bucketKey;
   }
+  // deep5040: the daily budget counts NET new rows only — a failed
+  // or concurrent-identical registration created nothing here, so
+  // its unit goes back.
+  const refundNewDeviceBudget = async (): Promise<void> => {
+    if (!newDeviceBudgetBucketKey) return;
+    const bucketKey = newDeviceBudgetBucketKey;
+    newDeviceBudgetBucketKey = undefined;
+    await new RateLimitService(env.DB).refundBudgetWithWindow(
+      `${userId}:device-register-new`, 24 * 60 * 60, 1, bucketKey
+    ).catch(() => undefined);
+  };
   const saved = await storage.upsertDevice(userId, identifier, name, type, undefined, keysWithExpectation);
   if (saved === false) {
     const current = await storage.getDevice(userId, identifier);
@@ -485,7 +516,9 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
     const concurrentIdentical = !existing && !!current
       && current.name === name && current.type === type
       && TRUST_KEY_FIELDS.every((field) => keys[field] == null || keys[field] === current[field]);
+    if (concurrentIdentical) await refundNewDeviceBudget();
     if (!concurrentIdentical) {
+      await refundNewDeviceBudget();
       const stateMoved = !!existing !== !!current
         || (!!existing && !!current && (
           existing.name !== current.name || existing.type !== current.type
@@ -507,8 +540,13 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
   if (pushToken) {
     const device = await storage.getDevice(userId, identifier);
     const pushUuid = device?.pushUuid || generateUUID();
+    const tokenChanged = pushToken !== String(device?.pushToken || '')
+      || pushUuid !== String(device?.pushUuid || '');
     const updated = await storage.updateDevicePushToken(userId, identifier, pushUuid, pushToken);
-    if (updated) {
+    // deep5040: relay registration only when the token (or its
+    // uuid) actually changed — byte-identical re-registration is
+    // routine and must not hammer the push relay.
+    if (updated && tokenChanged) {
       await registerMobilePushDevice(env, {
         userId,
         deviceIdentifier: identifier,
@@ -520,7 +558,10 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
   }
 
   const device = await storage.getDevice(userId, identifier);
-  if (!device) return attachRotatedRecoveryCode(errorResponse('Device registration failed', 500), stepUpResult);
+  if (!device) {
+    await refundNewDeviceBudget();
+    return attachRotatedRecoveryCode(errorResponse('Device registration failed', 500), stepUpResult);
+  }
   // deep2040: audit only an actual change — byte-identical
   // re-registration (official clients do this routinely) is not an
   // event, and flooding the log with it buries real registrations.
@@ -528,15 +569,26 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
     || existing.name !== name || existing.type !== type
     || trustKeysChanged(existing, keys, true)
     || (!!pushToken && pushToken !== String(existing.pushToken || '')));
-  if (registerChanged) await writeAuditEvent(storage, {
-    actorUserId: userId,
-    action: 'device.register',
-    category: 'device',
-    level: 'info',
-    targetType: 'device',
-    targetId: identifier,
-    metadata: auditRequestMetadata(request),
-  });
+  if (registerChanged) {
+    const registerAudit = {
+      actorUserId: userId,
+      action: 'device.register',
+      category: 'device' as const,
+      level: 'info' as const,
+      targetType: 'device',
+      targetId: identifier,
+      metadata: auditRequestMetadata(request),
+    };
+    // deep5040: re-registering an EXISTING device with a toggled
+    // name/type/push token is session-only for the acting device;
+    // sample it so flip-flopping cannot flood the audit log. A
+    // genuinely new device row stays unsampled.
+    if (existing) {
+      await safeWriteAuditEventSampled(env, registerAudit, `device.register:${userId}:${identifier}`);
+    } else {
+      await writeAuditEvent(storage, registerAudit);
+    }
+  }
   return attachRotatedRecoveryCode(jsonResponse(buildDeviceResponse(device)), stepUpResult);
 }
 
@@ -862,11 +914,17 @@ export async function handleDeleteDevice(
   if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  await deleteBoundDeviceRows(env, 'trusted_two_factor_device_tokens', userId, normalized, captured, verification);
-  await deleteBoundDeviceRows(env, 'refresh_tokens', userId, normalized, captured, verification);
+  const removedTrusted = await deleteBoundDeviceRows(env, 'trusted_two_factor_device_tokens', userId, normalized, captured, verification);
+  const removedSessions = await deleteBoundDeviceRows(env, 'refresh_tokens', userId, normalized, captured, verification);
   const deleted = await deleteBoundDeviceRow(env, userId, normalized, captured, verification);
+  // deep5040: token-rows-only target (no device row) still revoked
+  // real sessions/trust — success and the logout push follow what
+  // was actually removed, not only the device-row delete.
+  const success = deleted || removedTrusted > 0 || removedSessions > 0;
   if (deleted) {
     await unregisterMobilePushDevice(env, captured?.pushUuid);
+  }
+  if (success) {
     notifyUserLogout(env, userId, normalized);
   }
   await writeAuditEvent(storage, {
@@ -876,9 +934,9 @@ export async function handleDeleteDevice(
     level: 'security',
     targetType: 'device',
     targetId: normalized,
-    metadata: { deleted, ...auditRequestMetadata(request) },
+    metadata: { deleted, removedTrusted, removedSessions, ...auditRequestMetadata(request) },
   });
-  return attachRotatedRecoveryCode(jsonResponse({ success: deleted }), stepUpResult);
+  return attachRotatedRecoveryCode(jsonResponse({ success }), stepUpResult);
 }
 
 // PUT /api/devices/:deviceIdentifier/name
@@ -1257,11 +1315,17 @@ export async function handleDeactivateDevice(
   if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  await deleteBoundDeviceRows(env, 'trusted_two_factor_device_tokens', userId, normalized, captured, verification);
-  await deleteBoundDeviceRows(env, 'refresh_tokens', userId, normalized, captured, verification);
+  const removedTrusted = await deleteBoundDeviceRows(env, 'trusted_two_factor_device_tokens', userId, normalized, captured, verification);
+  const removedSessions = await deleteBoundDeviceRows(env, 'refresh_tokens', userId, normalized, captured, verification);
   const deleted = await deleteBoundDeviceRow(env, userId, normalized, captured, verification);
+  // deep5040: token-rows-only target (no device row) still revoked
+  // real sessions/trust — success and the logout push follow what
+  // was actually removed, not only the device-row delete.
+  const success = deleted || removedTrusted > 0 || removedSessions > 0;
   if (deleted) {
     await unregisterMobilePushDevice(env, captured?.pushUuid);
+  }
+  if (success) {
     notifyUserLogout(env, userId, normalized);
   }
   await writeAuditEvent(storage, {
@@ -1271,9 +1335,9 @@ export async function handleDeactivateDevice(
     level: 'security',
     targetType: 'device',
     targetId: normalized,
-    metadata: { deleted, ...auditRequestMetadata(request) },
+    metadata: { deleted, removedTrusted, removedSessions, ...auditRequestMetadata(request) },
   });
-  return attachRotatedRecoveryCode(jsonResponse({ success: deleted }), stepUpResult);
+  return attachRotatedRecoveryCode(jsonResponse({ success }), stepUpResult);
 }
 
 // PUT /api/devices/identifier/{deviceIdentifier}/token
@@ -1304,8 +1368,10 @@ export async function handleUpdateDeviceToken(
   if (device.banned) return errorResponse('Device is banned', 403);
 
   const pushUuid = device.pushUuid || generateUUID();
+  const tokenChanged = pushToken !== String(device.pushToken || '')
+    || pushUuid !== String(device.pushUuid || '');
   const updated = await storage.updateDevicePushToken(userId, normalized, pushUuid, pushToken);
-  if (updated) {
+  if (updated && tokenChanged) {
     await registerMobilePushDevice(env, {
       userId,
       deviceIdentifier: normalized,

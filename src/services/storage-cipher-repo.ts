@@ -159,6 +159,10 @@ export async function getCipherForDelete(db: D1Database, id: string, userId: str
   if (!row) return null;
   const parsed = parseCipherRow(row);
   if (parsed) return parsed;
+  return corruptCipherStub(row);
+}
+
+function corruptCipherStub(row: CipherRow): Cipher {
   return {
     id: row.id,
     userId: row.user_id,
@@ -625,38 +629,65 @@ export async function bulkDeleteCiphers(
   // permanent delete), pin each row's exact trashed stamp like the
   // single delete does — an item restored and re-trashed after the
   // read carries a fresh stamp and must survive with its blobs.
-  const groups = new Map<string | null, string[]>();
-  for (const id of uniqueIds) {
-    const stamp = options.expectedDeletedAtById?.get(id) ?? null;
-    const list = groups.get(stamp) ?? [];
-    list.push(id);
-    groups.set(stamp, list);
-  }
-
+  // deep5040: one chunked DELETE per id chunk, with the id->stamp
+  // pins carried as one json_each bind. Grouping by stamp issued
+  // one DELETE per distinct deletedAt, so a trash full of items
+  // deleted at distinct times (the normal case) cost one D1 round
+  // trip per item and could blow the request budget mid-batch.
   const deletedIds: string[] = [];
-  for (const [expectedDeletedAt, groupIds] of groups) {
-  const chunkSize = sqlChunkSize(options.trashedBefore || expectedDeletedAt ? 2 : 1);
-  for (let i = 0; i < groupIds.length; i += chunkSize) {
-    const chunk = groupIds.slice(i, i + chunkSize);
-    const placeholders = chunk.map(() => '?').join(',');
-    let sql =
-      `DELETE FROM ciphers WHERE user_id = ? AND id IN (${placeholders}) AND ${TRASHED_CIPHER_PREDICATE}`;
-    const binds: unknown[] = [userId, ...chunk];
-    if (expectedDeletedAt) {
-      sql += ` AND ${TRASHED_AT_EXPRESSION} = ?`;
-      binds.push(expectedDeletedAt);
+  try {
+    if (options.expectedDeletedAtById) {
+      const pinned = uniqueIds.flatMap((id) => {
+        const stamp = options.expectedDeletedAtById?.get(id);
+        return stamp ? [{ id, stamp }] : [];
+      });
+      for (let i = 0; i < pinned.length; i += 500) {
+        const chunk = pinned.slice(i, i + 500);
+        let sql =
+          `DELETE FROM ciphers WHERE user_id = ? AND ${TRASHED_CIPHER_PREDICATE}` +
+          ` AND EXISTS (SELECT 1 FROM json_each(?) AS pin` +
+          ` WHERE json_extract(pin.value, '$.id') = ciphers.id` +
+          ` AND json_extract(pin.value, '$.stamp') = ${TRASHED_AT_EXPRESSION})`;
+        const binds: unknown[] = [userId, JSON.stringify(chunk)];
+        if (options.trashedBefore) {
+          sql += ` AND typeof(${TRASHED_AT_EXPRESSION}) = 'text'`
+            + ` AND ${TRASHED_AT_EXPRESSION} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*'`
+            + ` AND ${TRASHED_AT_EXPRESSION} < ?`;
+          binds.push(options.trashedBefore);
+        }
+        sql += ' RETURNING id';
+        const res = await db.prepare(sql).bind(...binds).all<{ id: string }>();
+        for (const row of res.results ?? []) deletedIds.push(row.id);
+      }
+    } else {
+      const chunkSize = sqlChunkSize(options.trashedBefore ? 2 : 1);
+      for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+        const chunk = uniqueIds.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => '?').join(',');
+        let sql =
+          `DELETE FROM ciphers WHERE user_id = ? AND id IN (${placeholders}) AND ${TRASHED_CIPHER_PREDICATE}`;
+        const binds: unknown[] = [userId, ...chunk];
+        if (options.trashedBefore) {
+          // deep2160: purge-due requires a text ISO-prefixed stamp.
+          sql += ` AND typeof(${TRASHED_AT_EXPRESSION}) = 'text'`
+            + ` AND ${TRASHED_AT_EXPRESSION} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*'`
+            + ` AND ${TRASHED_AT_EXPRESSION} < ?`;
+          binds.push(options.trashedBefore);
+        }
+        sql += ' RETURNING id';
+        const res = await db.prepare(sql).bind(...binds).all<{ id: string }>();
+        for (const row of res.results ?? []) deletedIds.push(row.id);
+      }
     }
-    if (options.trashedBefore) {
-      // deep2160: purge-due requires a text ISO-prefixed stamp.
-      sql += ` AND typeof(${TRASHED_AT_EXPRESSION}) = 'text'`
-        + ` AND ${TRASHED_AT_EXPRESSION} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*'`
-        + ` AND ${TRASHED_AT_EXPRESSION} < ?`;
-      binds.push(options.trashedBefore);
+  } catch (error) {
+    // deep5040: chunks that already landed are gone; bump the
+    // revision so other clients resync instead of keeping the
+    // deleted items until an unrelated write, then surface the
+    // failure (the caller still answers an error, not success).
+    if (deletedIds.length) {
+      try { await updateRevisionDate(userId); } catch { /* original error wins */ }
     }
-    sql += ' RETURNING id';
-    const res = await db.prepare(sql).bind(...binds).all<{ id: string }>();
-    for (const row of res.results ?? []) deletedIds.push(row.id);
-  }
+    throw error;
   }
 
   return {
@@ -793,6 +824,35 @@ export async function getCiphersByIds(
         return cipher ? [cipher] : [];
       })
     );
+  }
+  return out;
+}
+
+// deep5040: bulk move/archive/soft-delete/permanent-delete decide
+// affected rows from this read. The plain getCiphersByIds drops a
+// corrupt-data row, so the bulk call answered success (204/list)
+// while the row never moved. Column-only stubs (same shape as
+// getCipherForDelete) let the SQL predicates — which already guard
+// json_valid — act on the row by its columns.
+export async function getCiphersByIdsIncludingCorrupt(
+  db: D1Database,
+  sqlChunkSize: SqlChunkSize,
+  ids: string[],
+  userId: string
+): Promise<Cipher[]> {
+  if (ids.length === 0) return [];
+  const uniqueIds = sanitizeIds(ids);
+  if (!uniqueIds.length) return [];
+  const chunkSize = sqlChunkSize(1);
+  const out: Cipher[] = [];
+  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+    const chunk = uniqueIds.slice(i, i + chunkSize);
+    const placeholders = chunk.map(() => '?').join(',');
+    const stmt = db.prepare(`SELECT ${selectCipherColumns()} FROM ciphers WHERE user_id = ? AND id IN (${placeholders})`);
+    const res = await stmt.bind(userId, ...chunk).all<CipherRow>();
+    for (const row of res.results || []) {
+      out.push(parseCipherRow(row) ?? corruptCipherStub(row));
+    }
   }
   return out;
 }

@@ -3,7 +3,7 @@ import { isSendEnabled } from '../../shared/features';
 import { APP_VERSION } from '../../shared/app-version';
 import { StorageService, primaryConsistentDb } from '../services/storage';
 import { errorResponse } from '../utils/response';
-import { cipherToResponse, isCipherResponseSyncCompatible, isValidEncString, shouldPreserveRepairableCipherUris } from './ciphers';
+import { cipherToResponse, isCipherResponseSyncCompatible, isValidEncString, sanitizeResponseDate, shouldPreserveRepairableCipherUris } from './ciphers';
 import { isSendDeletionDue, sendToResponse } from './sends';
 import { LIMITS } from '../config/limits';
 import {
@@ -25,6 +25,7 @@ function buildSyncCacheRequest(
   revisionDate: string,
   securityStampHash: string,
   accountPasskeyCacheTag: string,
+  profileCacheTag: string,
   hasTwoFactorPasskey: boolean,
   excludeDomains: boolean,
   excludeSends: boolean,
@@ -37,7 +38,7 @@ function buildSyncCacheRequest(
     // deep3600: APP_VERSION in the key, so the first sync after an
     // upgrade deploy misses instead of serving a body shaped (and
     // global-domain-expanded) by the previous release for the TTL.
-    `/__nodewarden/cache/sync/v3/${encodeURIComponent(APP_VERSION)}/${encodeURIComponent(userId)}/${encodeURIComponent(revisionDate)}/${encodeURIComponent(securityStampHash)}/${encodeURIComponent(accountPasskeyCacheTag)}/${hasTwoFactorPasskey ? '1' : '0'}/${excludeDomains ? '1' : '0'}/${excludeSends ? '1' : '0'}/${preserveRepairableUris ? '1' : '0'}`,
+    `/__nodewarden/cache/sync/v3/${encodeURIComponent(APP_VERSION)}/${encodeURIComponent(userId)}/${encodeURIComponent(revisionDate)}/${encodeURIComponent(securityStampHash)}/${encodeURIComponent(accountPasskeyCacheTag)}/${encodeURIComponent(profileCacheTag)}/${hasTwoFactorPasskey ? '1' : '0'}/${excludeDomains ? '1' : '0'}/${excludeSends ? '1' : '0'}/${preserveRepairableUris ? '1' : '0'}`,
     url.origin
   );
   return new Request(cacheUrl.toString(), { method: 'GET' });
@@ -130,7 +131,28 @@ export async function handleSync(request: Request, env: Env, userId: string, cur
   );
   const securityStampHash = [...new Uint8Array(stampDigest)]
     .map((byte) => byte.toString(16).padStart(2, '0')).join('').slice(0, 32);
-  const cacheRequest = buildSyncCacheRequest(request, userId, revisionDate, securityStampHash, accountPasskeyCacheTag, hasTwoFactorPasskey, excludeDomains, excludeSends, preserveRepairableUris);
+  // deep5040: the cached body embeds the profile (name/hint/key/
+  // privateKey/role/status/createdAt), the KDF settings and
+  // UserKeyId, none of which necessarily move the revision date or
+  // the security stamp (e.g. a KDF/userKeyId write from another
+  // path). Hash them into the key — hash only, never the raw
+  // profile material in a cache key.
+  const profileDigest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(JSON.stringify([
+      user.name, user.email, user.masterPasswordHint, user.key,
+      user.privateKey, user.publicKey, user.role, user.status,
+      user.createdAt, user.totpSecret ? 1 : 0,
+      user.yubikeyKey1, user.yubikeyKey2, user.yubikeyKey3,
+      user.yubikeyKey4, user.yubikeyKey5, user.yubikeyNfc ? 1 : 0,
+      user.kdfType, user.kdfIterations, user.kdfMemory ?? null,
+      user.kdfParallelism ?? null, user.userKeyId ?? null,
+      user.accountSignatures ?? null,
+    ]))
+  );
+  const profileCacheTag = [...new Uint8Array(profileDigest)]
+    .map((byte) => byte.toString(16).padStart(2, '0')).join('').slice(0, 32);
+  const cacheRequest = buildSyncCacheRequest(request, userId, revisionDate, securityStampHash, accountPasskeyCacheTag, profileCacheTag, hasTwoFactorPasskey, excludeDomains, excludeSends, preserveRepairableUris);
   const cachedResponse = await readSyncCache(cacheRequest);
   if (cachedResponse) {
     return cachedResponse;
@@ -163,8 +185,8 @@ export async function handleSync(request: Request, env: Env, userId: string, cur
     folderResponses.push({
       id: folder.id,
       name: folder.name,
-      revisionDate: folder.updatedAt,
-      creationDate: folder.createdAt,
+      revisionDate: sanitizeResponseDate(folder.updatedAt, sanitizeResponseDate(folder.createdAt)),
+      creationDate: sanitizeResponseDate(folder.createdAt),
       object: 'folder',
     });
   }

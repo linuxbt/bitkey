@@ -75,6 +75,7 @@ import {
   getCipherForUser as findStoredCipherForUser,
   getCipherForDelete as findStoredCipherForDelete,
   getCiphersByIds as listStoredCiphersByIds,
+  getCiphersByIdsIncludingCorrupt as listStoredCiphersByIdsIncludingCorrupt,
   getCiphersPage as listStoredCiphersPage,
   getCiphersPageCursor as listStoredCiphersPageCursor,
   allCiphersStatement,
@@ -1076,6 +1077,12 @@ export class StorageService {
 
   async getCiphersByIds(ids: string[], userId: string): Promise<Cipher[]> {
     return listStoredCiphersByIds(this.db, this.sqlChunkSize.bind(this), ids, userId);
+  }
+
+  // deep5040: bulk-action affected-row reads include corrupt-data
+  // rows as column-only stubs (see repo).
+  async getCiphersByIdsIncludingCorrupt(ids: string[], userId: string): Promise<Cipher[]> {
+    return listStoredCiphersByIdsIncludingCorrupt(this.db, this.sqlChunkSize.bind(this), ids, userId);
   }
 
   async bulkMoveCiphers(ids: string[], folderId: string | null, userId: string, changedOut?: { changed: number }): Promise<string | null> {

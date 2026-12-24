@@ -38,6 +38,14 @@ import type { Env } from './types';
 import { getConfiguredWebAuthnAllowedOrigins, isConfiguredWebAuthnAllowedOrigin } from './utils/origins';
 import { buildConfigResponse } from './config-response';
 import { isInviteEnabled } from '../shared/features';
+import { getSafeJwtSecret } from './utils/direct-upload';
+import {
+  verifyAttachmentUploadToken,
+  verifyFileDownloadToken,
+  verifyJWT,
+  verifySendFileDownloadToken,
+} from './utils/jwt';
+import { verifyWebSocketConnectionToken } from './utils/websocket-connection-token';
 
 type PublicRateLimiter = (category?: string, maxRequests?: number) => Promise<Response | null>;
 // Applies the unauthenticated body cap (streaming count, abort past the
@@ -102,6 +110,22 @@ function sendAccessOriginBlock(request: Request, env: Env): Response | null {
   });
 }
 
+// deep5040: cheap signature precheck for token-bearing public
+// routes, run BEFORE the shared IP bucket deduction. A cross-site
+// page (or anyone) spraying forged/expired tokens from the victim's
+// IP used to burn the public-file/public-upload/public-read bucket
+// and lock the owner out of real downloads/uploads/hub connects.
+// Signature+expiry+id-match only (no D1); the handlers keep their
+// full validation (single-use, owner status, blob state).
+async function publicTokenPrecheck(
+  env: Env,
+  verify: (secret: string) => Promise<boolean>
+): Promise<Response | null> {
+  const secret = getSafeJwtSecret(env);
+  if (!secret) return errorResponse('Server configuration error', 500);
+  return await verify(secret) ? null : errorResponse('Invalid or expired token', 401);
+}
+
 function getDefaultWebsiteIconSvg(): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96" role="img" aria-label="Globe icon"><circle cx="48" cy="48" r="34" fill="none" stroke="#8ea9c7" stroke-width="6"/><path d="M14 48h68M48 14c10 10 16 21.5 16 34s-6 24-16 34c-10-10-16-21.5-16-34s6-24 16-34zm-24 10c8 5 17 8 24 8s16-3 24-8m-48 48c8-5 17-8 24-8s16 3 24 8" fill="none" stroke="#8ea9c7" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 }
@@ -157,7 +181,11 @@ export function normalizeIconHost(rawHost: string): string | null {
     const labelOk = (label: string) => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label);
     if (labels.length < 2 || !labels.every(labelOk)) return null;
     // deep3240: reserved/internal suffixes never go to icon services.
-    if (['home', 'corp', 'intranet', 'onion', 'example', 'test', 'invalid', 'alt', 'arpa', 'local', 'internal', 'lan', 'localhost', 'localdomain'].includes(tld)) return null;
+    // deep5040: .private/.ip/.mail/.domain are reserved/internal-use
+    // suffixes too (RFC 6762/8375-style private namespaces).
+    if (['home', 'corp', 'intranet', 'onion', 'example', 'test', 'invalid', 'alt', 'arpa', 'local', 'internal', 'lan', 'localhost', 'localdomain', 'private', 'ip', 'mail', 'domain'].includes(tld)) return null;
+    // deep5040: FRITZ!Box home-router names (*.fritz.box) are LAN-only.
+    if (canonical === 'fritz.box' || canonical.endsWith('.fritz.box')) return null;
     // deep4320: Tailscale MagicDNS names are private tailnet hosts;
     // never disclose them to third-party icon services.
     if (canonical === 'ts.net' || canonical.endsWith('.ts.net')) return null;
@@ -433,6 +461,14 @@ export async function handlePublicRoute(
 
   const publicAttachmentMatch = path.match(/^\/api\/attachments\/([a-f0-9-]+)\/([a-f0-9-]+)$/i);
   if (publicAttachmentMatch && method === 'GET') {
+    const token = new URL(request.url).searchParams.get('token');
+    if (!token) return errorResponse('Token required', 401);
+    const precheck = await publicTokenPrecheck(env, async (secret) => {
+      const claims = await verifyFileDownloadToken(token, secret);
+      return !!claims && claims.cipherId === publicAttachmentMatch[1]
+        && claims.attachmentId === publicAttachmentMatch[2];
+    });
+    if (precheck) return precheck;
     const blocked = await enforcePublicRateLimit('public-file', LIMITS.rateLimit.publicReadRequestsPerMinute);
     if (blocked) return blocked;
     return handlePublicDownloadAttachment(request, env, publicAttachmentMatch[1], publicAttachmentMatch[2]);
@@ -440,6 +476,17 @@ export async function handlePublicRoute(
 
   const publicAttachmentUploadMatch = path.match(/^\/api\/ciphers\/([a-f0-9-]+)\/attachment\/([a-f0-9-]+)$/i);
   if (publicAttachmentUploadMatch && (method === 'POST' || method === 'PUT') && new URL(request.url).searchParams.has('token')) {
+    // deep5040: Origin + token precheck before the bucket, like the
+    // Send upload path (deep4320).
+    const originBlock = sendAccessOriginBlock(request, env);
+    if (originBlock) return originBlock;
+    const token = new URL(request.url).searchParams.get('token') || '';
+    const precheck = await publicTokenPrecheck(env, async (secret) => {
+      const claims = await verifyAttachmentUploadToken(token, secret);
+      return !!claims && claims.cipherId === publicAttachmentUploadMatch[1]
+        && claims.attachmentId === publicAttachmentUploadMatch[2];
+    });
+    if (precheck) return precheck;
     const gated = await gatePublicBody('public-upload');
     if (gated instanceof Response) return gated;
     return handlePublicUploadAttachment(gated, env, publicAttachmentUploadMatch[1], publicAttachmentUploadMatch[2]);
@@ -496,6 +543,15 @@ export async function handlePublicRoute(
 
   const sendDownloadMatch = path.match(/^\/api\/sends\/([^/]+)\/([^/]+)\/?$/i);
   if (sendDownloadMatch && method === 'GET') {
+    const url = new URL(request.url);
+    const token = url.searchParams.get('t') || url.searchParams.get('token');
+    if (!token) return errorResponse('Token required', 401);
+    const precheck = await publicTokenPrecheck(env, async (secret) => {
+      const claims = await verifySendFileDownloadToken(token, secret);
+      return !!claims && claims.sendId === sendDownloadMatch[1]
+        && claims.fileId === sendDownloadMatch[2];
+    });
+    if (precheck) return precheck;
     const blocked = await enforcePublicRateLimit('public-file', LIMITS.rateLimit.publicReadRequestsPerMinute);
     if (blocked) return blocked;
     return handleDownloadSendFile(request, env, sendDownloadMatch[1], sendDownloadMatch[2]);
@@ -634,6 +690,12 @@ export async function handlePublicRoute(
     if (!String(request.headers.get('Authorization') || '').trim()) {
       return errorResponse('Unauthorized', 401);
     }
+    // deep5040: a forged access token is a certain 401 — verify the
+    // signature before deducting the shared public-read bucket.
+    const bearer = String(request.headers.get('Authorization') || '').match(/^Bearer\s+(.+)$/i)?.[1]?.trim() || '';
+    const negotiatePrecheck = await publicTokenPrecheck(env, async (secret) =>
+      !!bearer && !!(await verifyJWT(bearer, secret)));
+    if (negotiatePrecheck) return errorResponse('Unauthorized', 401);
     const gated = await gatePublicBody('public-read', LIMITS.rateLimit.publicReadRequestsPerMinute);
     if (gated instanceof Response) return gated;
     return handleNotificationsNegotiate(gated, env);
@@ -645,6 +707,20 @@ export async function handlePublicRoute(
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
       return errorResponse('Expected websocket', 426);
     }
+    // deep5040: forged hub credentials (access JWT or connection
+    // ticket) are a certain 401 — signature-check before deducting
+    // the shared public-read bucket. The handler still consumes
+    // the ticket and re-verifies stamps against D1.
+    const hubPrecheck = await publicTokenPrecheck(env, async (secret) => {
+      if (request.headers.has('Authorization')) {
+        const bearer = String(request.headers.get('Authorization') || '')
+          .match(/^Bearer\s+(.+)$/i)?.[1]?.trim() || '';
+        return !!bearer && !!(await verifyJWT(bearer, secret));
+      }
+      const ticket = String(new URL(request.url).searchParams.get('id') || '').trim();
+      return !!ticket && !!(await verifyWebSocketConnectionToken(ticket, secret));
+    });
+    if (hubPrecheck) return errorResponse('Unauthorized', 401);
     const blocked = await enforcePublicRateLimit('public-read', LIMITS.rateLimit.publicReadRequestsPerMinute);
     if (blocked) return blocked;
     return handleNotificationsHub(request, env);

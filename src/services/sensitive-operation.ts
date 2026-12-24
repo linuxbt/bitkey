@@ -1,4 +1,4 @@
-import type { Env } from '../types';
+import type { Env, User } from '../types';
 import { AuthService } from './auth';
 import type { StorageService } from './storage';
 import {
@@ -59,6 +59,28 @@ export async function readOptionalJsonBody(request: Request): Promise<Record<str
 }
 
 /**
+ * deep5040: proof (password verify + step-up, incl. online Yubico
+ * checks) takes time; the actor row read before it can be stale by
+ * the time the write lands — disabled, demoted, password-rotated
+ * (stamp/hash moved) in between. Re-read after proof, before the
+ * write, and refuse if the actor no longer matches the snapshot
+ * the proof was verified against. Recovery-code rotation during
+ * step-up does not move stamp/hash/role/status, so it never trips
+ * this. Returns the fresh row, or null when stale/inactive.
+ */
+export async function freshActorAfterProof(
+  storage: StorageService,
+  snapshot: Pick<User, 'id' | 'status' | 'role' | 'securityStamp' | 'masterPasswordHash'>
+): Promise<User | null> {
+  const fresh = await storage.getUserById(snapshot.id);
+  if (!fresh || fresh.status !== 'active' || snapshot.status !== 'active') return null;
+  if (fresh.role !== snapshot.role
+    || fresh.securityStamp !== snapshot.securityStamp
+    || fresh.masterPasswordHash !== snapshot.masterPasswordHash) return null;
+  return fresh;
+}
+
+/**
  * Verify master-password + step-up proof from the request body
  * ({ masterPasswordHash, currentTotpToken? | recoveryCode? }).
  * Returns null when the proof passes, or the refusal Response.
@@ -91,6 +113,9 @@ export async function verifySensitiveOperationProof(
       guidance(wording, 'requires two-factor step-up verification (current TOTP code or recovery code)'),
       400
     );
+  }
+  if (!await freshActorAfterProof(storage, user)) {
+    return errorResponse(guidance(wording, 'requires re-verification because the account changed during verification'), 409);
   }
   return null;
 }

@@ -229,8 +229,10 @@ export async function createSend(
   const passwordHash = password ? await hashSendPasswordB64(password, sendKeyMaterial) : null;
 
   if (draft.type === 'text') {
-    const text = String(draft.text || '').trim();
-    if (!text) throw new Error('Send text is required');
+    // deep5040: encrypt verbatim like update does; only emptiness
+    // is judged (leading/trailing whitespace is content).
+    const text = String(draft.text || '');
+    if (!text.length) throw new Error('Send text is required');
     const textCipher = await encryptTextValue(text, sendKey.enc, sendKey.mac);
 
     const payload = {

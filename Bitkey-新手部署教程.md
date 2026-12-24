@@ -805,6 +805,8 @@ id = "替换为你现有KV命名空间的真实ID"
 - Deep3360（行为变化）：无目标的设备信任撤销、管理员同状态封禁/解封不再消耗一次性 step-up 码；域名规则保存超存储配额在验码前以 413 拒绝，多个备份操作目标无效时同样先拒。条目创建/更新要求 reprompt 为整数 0/1、autofillOnPageLoad 为布尔（官方客户端本就如此发送）。WebDAV 备份目录超过 10000 项时 listing 直接报错，不再静默截断。所有 Cloudflare 运行时变量都应设为 Secret（不要用明文 Text；功能开关是构建变量，见 4.4/5.1 节）。Web Vault 的 reprompt 输入框不再接受浏览器自动填充。
 - Deep3600（行为变化）：登录竞态加了守卫，陈旧的登录响应不能把已锁定/已登出的会话复活；编辑文本 Send 时未改动的文本字段不再被清空；编辑进行中条目 selection 冻结，后台同步不能把保存目标换掉；附件配额检查放行不增长的替换，不再在上限处一律拒绝；sync 缓存键包含应用版本，升级部署后不会再喂陈旧的缓存同步；配置校验器现在拦截明文 `[vars]` 中的已知运行时变量（`WEBAUTHN_*`、`BACKUP_ALLOWED_HOSTS`、`HIDE_WEB_VAULT`、`DISABLE_ICON_DOWNLOAD`、`ENABLE_PUSH_RELAY`、`YUBICO_VALIDATION_URLS`）——请按 5.1 节配置为 Secret。正常登录、同步与自动填充其余不变。
 
+- Deep5040（行为变化）：编辑 Send 时，未保存的修改在切换条目、新建、取消、移动端返回或刷新前会先询问是否丢弃，与保险库编辑器一致；文本 Send 创建时保留首尾空白，与更新一致。密码生成器的自定义词表少于两个不同词时会暂停并提示，不再静默改用 EFF 词表。`.private`/`.ip`/`.mail`/`.domain` 与 `*.fritz.box` 主机不再抓取网站图标；等效域名新增几个多租户后缀（`r.appspot.com`、`pages.gitlab.io`、`convex.cloud`、`okta-emea.com`、`vf.force.com`、`content.force.com`）作为公共后缀。注册要求真实的 RSA SPKI 公钥，Passkey 的 ML-KEM 密钥材料在写入时做形状校验（已存材料不受影响）。`wrangler.my.toml` 里占位的 KV `preview_id` 或 R2 `preview_bucket_name` 现在会让配置校验失败——填真实预览资源或删掉该行。
+
 ## 13. 官方参考资料
 
 以下链接用于核对平台界面、额度和客户端入口；Bitkey 项目行为以当前仓库代码为准。

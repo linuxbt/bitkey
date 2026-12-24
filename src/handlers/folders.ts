@@ -12,7 +12,7 @@ import { generateUUID } from '../utils/uuid';
 import { parsePagination, encodeContinuationToken } from '../utils/pagination';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 import { parseBulkIds } from '../utils/bulk-ids';
-import { isValidEncString } from './ciphers';
+import { isValidEncString, sanitizeResponseDate } from './ciphers';
 import { LIMITS } from '../config/limits';
 import { readOptionalJsonBody, verifySensitiveOperationProof } from '../services/sensitive-operation';
 import { attachRotatedRecoveryCode, type TwoFactorStepUpResult } from '../services/two-factor-step-up';
@@ -62,8 +62,8 @@ function folderToResponse(folder: Folder): FolderResponse {
   return {
     id: folder.id,
     name: folder.name,
-    revisionDate: folder.updatedAt,
-    creationDate: folder.createdAt,
+    revisionDate: sanitizeResponseDate(folder.updatedAt, sanitizeResponseDate(folder.createdAt)),
+    creationDate: sanitizeResponseDate(folder.createdAt),
     object: 'folder',
   };
 }

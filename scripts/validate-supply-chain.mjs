@@ -1750,6 +1750,15 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
       }
     }
     for (const block of local.get('kv_namespaces') || []) {
+      // deep5040: a placeholder preview_id silently points preview
+      // deploys at a nonexistent/wrong namespace, like
+      // preview_database_id above.
+      if (block.preview_id !== undefined && isPlaceholderId(block.preview_id)) {
+        problems.push(
+          `${localLabel}: [[kv_namespaces]] ${unquote(block.binding) || 'ATTACHMENTS_KV'} preview_id is a placeholder ` +
+            '— pin the real preview namespace ID or remove the line'
+        );
+      }
       if (isPlaceholderId(block.id)) {
         problems.push(
           `${localLabel}: [[kv_namespaces]] ${unquote(block.binding) || 'ATTACHMENTS_KV'} has no pinned id ` +
@@ -1758,6 +1767,13 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
       }
     }
     for (const block of local.get('r2_buckets') || []) {
+      // deep5040: placeholder preview_bucket_name, same rule.
+      if (block.preview_bucket_name !== undefined && isPlaceholderId(block.preview_bucket_name)) {
+        problems.push(
+          `${localLabel}: [[r2_buckets]] ${unquote(block.binding) || 'ATTACHMENTS'} preview_bucket_name is a placeholder ` +
+            '— pin the real preview bucket name or remove the line'
+        );
+      }
       if (!unquote(block.bucket_name).trim()) {
         problems.push(`${localLabel}: [[r2_buckets]] ${unquote(block.binding) || 'ATTACHMENTS'} has no bucket_name`);
       }

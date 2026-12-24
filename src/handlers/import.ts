@@ -110,12 +110,11 @@ function looksLikeSealedCipherBlob(data: unknown): boolean {
   }
   if (typeof data !== 'string') return false;
   const trimmed = data.trim();
-  if (!trimmed.startsWith('{')
-    || !trimmed.includes('"format_version"')
-    || !trimmed.includes('"wrapped_cek"')
-    || !trimmed.includes('"envelope"')) {
-    return false;
-  }
+  if (!trimmed.startsWith('{')) return false;
+  // deep5040: no substring precheck — an escaped key spelling
+  // ("format\u005fversion") is the same sealed content after
+  // JSON.parse, and the substring gate let it import by name alone,
+  // silently dropping the sealed payload.
   try {
     const parsed = JSON.parse(trimmed);
     return isPlainRecord(parsed)
