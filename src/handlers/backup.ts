@@ -1661,6 +1661,14 @@ interface DurableBackupRunResponse {
     fileSize: number;
     remotePath: string;
     provider: string;
+    // deep5520: prune/size outcome of the run; the manual-run
+    // response must carry it or the UI can only report success.
+    prunedFileCount?: number;
+    prunedAttachmentBlobCount?: number;
+    pruneFailedFileCount?: number;
+    pruneFailedAttachmentBlobCount?: number;
+    pruneError?: string | null;
+    sizeWarnings?: string[];
   };
   settings: BackupSettings;
 }
@@ -2603,6 +2611,14 @@ export async function handleRunAdminConfiguredBackup(request: Request, env: Env,
         fileSize: outcome.result.fileSize,
         provider: outcome.result.provider,
         remotePath: outcome.result.remotePath,
+        // deep5520: do not strip the prune/size warnings the runner
+        // reported; the Web Vault surfaces them next to success.
+        prunedFileCount: outcome.result.prunedFileCount ?? 0,
+        prunedAttachmentBlobCount: outcome.result.prunedAttachmentBlobCount ?? 0,
+        pruneFailedFileCount: outcome.result.pruneFailedFileCount ?? 0,
+        pruneFailedAttachmentBlobCount: outcome.result.pruneFailedAttachmentBlobCount ?? 0,
+        pruneError: outcome.result.pruneError ?? null,
+        sizeWarnings: outcome.result.sizeWarnings || [],
       },
       settings: redactBackupSettingsSecrets(outcome.settings),
     }), stepUpResult);

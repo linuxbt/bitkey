@@ -196,6 +196,10 @@ export interface AdminBackupImportResponse {
   object: 'instance-backup-import';
   imported: AdminBackupImportCounts;
   skipped: AdminBackupImportSkipped;
+  // deep5520: explicit downgrade/recovery warnings from the restore
+  // (legacy size-only blobs, pending-staged retrieval); shown to the
+  // operator, never folded into the success toast.
+  warnings?: string[];
 }
 
 export interface AdminBackupExportPayload {

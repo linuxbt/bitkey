@@ -138,6 +138,15 @@ const ALLOWED_METADATA_KEYS = new Set([
   'pinnedPreviousSigner',
   // deep3600: signer reset pin-failure marker actually emitted.
   'pinFailed',
+  // deep5520: profile/device/restore metadata actually emitted but
+  // previously swallowed by the whitelist (booleans + warning count;
+  // the device label is truncated/redacted like every string).
+  'updatedName',
+  'updatedMasterPasswordHint',
+  'name',
+  'restoreWarnings',
+  'userKeyPreserved',
+  'runtimeAuthStateCleared',
 ]);
 
 // deep2520: boolean metadata keys keep only real booleans. A
@@ -162,6 +171,10 @@ const BOOLEAN_METADATA_KEYS = new Set([
   'sessionsRevoked',
   'pinnedPreviousSigner',
   'pinFailed',
+  'updatedName',
+  'updatedMasterPasswordHint',
+  'userKeyPreserved',
+  'runtimeAuthStateCleared',
 ]);
 
 const AUDIT_RETENTION_DAY_OPTIONS = [7, 30, 90, 180, 365] as const;

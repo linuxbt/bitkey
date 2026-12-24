@@ -99,6 +99,27 @@ async function hasRemainingTrustMaterial(
   return !!tokens;
 }
 
+// deep5520: precise remember-token residue check for the revoke
+// paths (the summary-page precheck cannot prove absence for one
+// device when the page is full, so it must not decide success).
+async function hasRemainingTrustedTokens(
+  env: Env,
+  userId: string,
+  deviceIdentifiers?: string[]
+): Promise<boolean> {
+  if (deviceIdentifiers && !deviceIdentifiers.length) return false;
+  const placeholders = deviceIdentifiers?.map(() => '?').join(', ');
+  const row = await env.DB
+    .prepare(
+      'SELECT 1 AS found FROM trusted_two_factor_device_tokens WHERE user_id = ?' +
+      (placeholders ? ` AND device_identifier IN (${placeholders})` : '') +
+      ' LIMIT 1'
+    )
+    .bind(userId, ...(deviceIdentifiers || []))
+    .first<{ found: number }>();
+  return !!row;
+}
+
 // deep3840: row-identity binding for destructive device actions.
 // Proof (password + step-up) takes time; meanwhile the target row
 // can be deleted and the identifier reused by a fresh login. The
@@ -848,6 +869,12 @@ export async function handleRevokeAllTrustedDevices(request: Request, env: Env, 
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const removed = await storage.deleteTrustedTwoFactorTokensByUserId(userId, verification);
+  // deep5520: a guard-refused delete (stamp moved after proof) must
+  // not report every device untrusted while remember tokens remain.
+  if (await hasRemainingTrustedTokens(env, userId)) {
+    return attachRotatedRecoveryCode(
+      errorResponse('Device trust changed concurrently; retry', 409), stepUpResult);
+  }
   await writeAuditEvent(storage, {
     actorUserId: userId,
     action: 'device.trust.revoke_all',
@@ -882,6 +909,13 @@ export async function handleRevokeTrustedDevice(
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const removed = await deleteBoundDeviceRows(env, 'trusted_two_factor_device_tokens', userId, normalized, captured, verification);
+  // deep5520: same residue rule as untrust/lost-trust — a bound
+  // delete refused by a concurrent row/stamp change leaves the
+  // remember token live; report 409, not a false revocation.
+  if (await hasRemainingTrustedTokens(env, userId, [normalized])) {
+    return attachRotatedRecoveryCode(
+      errorResponse('Device trust changed concurrently; retry', 409), stepUpResult);
+  }
   await writeAuditEvent(storage, {
     actorUserId: userId,
     action: 'device.trust.revoke',
@@ -1236,11 +1270,14 @@ export async function handleUpdateDeviceTrust(
 
   let updatedCount = 0;
   const actuallyChanged: string[] = [];
+  let changedWriteFailed = false;
   for (const update of updates) {
     const ok = await storage.updateDeviceKeys(userId, update.deviceIdentifier, update.keys, update.expected);
     if (ok) {
       updatedCount++;
       if (update.changed) actuallyChanged.push(update.deviceIdentifier);
+    } else if (update.changed) {
+      changedWriteFailed = true;
     }
   }
   // deep2160: audit only an actual changed write, not a planned one
@@ -1262,6 +1299,14 @@ export async function handleUpdateDeviceTrust(
     });
   }
 
+  // deep5520: a changed trust write that lost its CAS must not
+  // report success — the client would believe the re-wrap landed
+  // while the old material is still stored. Retry is idempotent:
+  // writes that did land now read as unchanged.
+  if (changedWriteFailed) {
+    return attachRotatedRecoveryCode(
+      errorResponse('Device trust changed concurrently; retry', 409), stepUpResult);
+  }
   return attachRotatedRecoveryCode(jsonResponse({ success: true, updated: updatedCount }), stepUpResult);
 }
 

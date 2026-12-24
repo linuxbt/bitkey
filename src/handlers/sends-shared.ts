@@ -243,7 +243,12 @@ export function parseDate(raw: unknown): Date | null {
   // deep1080: component validation — Date() silently rolls 2026-02-30
   // into March and 25:00 into the next day.
   const parts = value.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:\s*(?:Z|[+-]\d{2}:?\d{2}))?)?$/i);
-  if (parts) {
+  // deep5520: ISO shape only. Free-form strings ("Jan 1 2030",
+  // "2030/01/01") parsed in the server's local timezone, so the
+  // stored deletion/expiration instant silently differed from what
+  // the client meant; official clients always send ISO.
+  if (!parts) return null;
+  {
     const [, y, mo, d, h, mi, sec] = parts;
     const month = Number(mo); const day = Number(d);
     if (month < 1 || month > 12 || day < 1 || day > 31) return null;

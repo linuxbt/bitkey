@@ -139,12 +139,20 @@ const REMOTE_RUN_PROGRESS_PHASES: BackupProgressPhase[] = [
 ];
 
 function buildSkippedImportMessage(result: AdminBackupImportResponse): string | null {
+  const parts: string[] = [];
   const skipped = result.skipped;
-  if (!skipped || !skipped.attachments) return null;
-  return t('txt_backup_restore_skipped_summary', {
-    reason: skipped.reason || t('txt_backup_restore_skipped_reason_default'),
-    attachments: String(skipped.attachments),
-  });
+  if (skipped && skipped.attachments) {
+    parts.push(t('txt_backup_restore_skipped_summary', {
+      reason: skipped.reason || t('txt_backup_restore_skipped_reason_default'),
+      attachments: String(skipped.attachments),
+    }));
+  }
+  // deep5520: restore warnings reach the operator here; the server
+  // strings are already operator-facing detail.
+  for (const warning of result.warnings || []) {
+    if (warning) parts.push(warning);
+  }
+  return parts.length ? parts.join(' | ') : null;
 }
 
 function buildIntegrityStatusMessage(result: BackupFileIntegrityCheckResult, options?: { remote?: boolean }): string {

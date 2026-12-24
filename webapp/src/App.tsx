@@ -1295,7 +1295,11 @@ export default function App() {
       return 0;
     }
   };
-  const newestActivityAt = (): number => Math.max(lastActivityAtRef.current, readSharedActivityAt());
+  // deep5520: clamp the in-tab stamp to now like the shared one — a
+  // wall-clock rollback otherwise leaves lastActivity in the future
+  // and stretches the idle deadline by the rollback amount.
+  const newestActivityAt = (): number => Math.max(
+    Math.min(lastActivityAtRef.current, Date.now()), readSharedActivityAt());
 
   useEffect(() => {
     if (phase !== 'app' || typeof window === 'undefined') return;

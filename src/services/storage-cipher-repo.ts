@@ -480,6 +480,21 @@ function countChangedRows(result: any, chunkLength: number): number {
     : Math.min(Math.max(Number(result?.meta?.changes ?? 0), 0), chunkLength);
 }
 
+// deep5520: chunked bulk writes commit chunk by chunk. If a later
+// chunk fails after earlier ones landed, bump the revision before
+// surfacing the error (like bulkDeleteCiphers already does) or
+// other clients keep the pre-write snapshot until an unrelated
+// write. The original error always wins.
+async function bumpRevisionAfterPartialBulk(
+  updateRevisionDate: UpdateRevisionDate,
+  userId: string,
+  changed: number
+): Promise<void> {
+  if (changed > 0) {
+    try { await updateRevisionDate(userId); } catch { /* original error wins */ }
+  }
+}
+
 // Bulk/targeted cipher writes below stamp updated_at with
 // MAX(now, updated_at + 1ms): every intervening write must strictly
 // advance the CAS version, or a stale snapshot read at that version
@@ -545,9 +560,14 @@ export async function bulkSoftDeleteCiphers(
         localChanged.changed += countChangedRows(result, chunkLengths[offset + index] ?? 0);
       });
     };
-    if (chunkStatements.length <= 50) note(await runBatch(chunkStatements));
-    else for (const [index, statement] of chunkStatements.entries()) {
-      note([await statement.run()], index);
+    try {
+      if (chunkStatements.length <= 50) note(await runBatch(chunkStatements));
+      else for (const [index, statement] of chunkStatements.entries()) {
+        note([await statement.run()], index);
+      }
+    } catch (error) {
+      await bumpRevisionAfterPartialBulk(updateRevisionDate, userId, localChanged.changed);
+      throw error;
     }
     // deep4800: no rows changed -> no revision bump.
     return {
@@ -562,7 +582,14 @@ export async function bulkSoftDeleteCiphers(
     noteChanged(results.slice(0, chunkStatements.length));
     return { revisionDate: null, tailResults: results.slice(chunkStatements.length) };
   }
-  for (const [index, statement] of chunkStatements.entries()) noteChanged([await statement.run()], index);
+  try {
+    for (const [index, statement] of chunkStatements.entries()) noteChanged([await statement.run()], index);
+  } catch (error) {
+    // Tail (revision bump + audit) never ran; bump here so the
+    // chunks that landed still reach other clients.
+    await bumpRevisionAfterPartialBulk(updateRevisionDate, userId, changedOut?.changed ?? 0);
+    throw error;
+  }
   return { revisionDate: null, tailResults: await runBatch(tailStatements) };
 }
 
@@ -581,21 +608,26 @@ export async function bulkRestoreCiphers(
   const chunkSize = sqlChunkSize(2);
   let changed = 0;
 
-  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
-    const chunk = uniqueIds.slice(i, i + chunkSize);
-    const placeholders = chunk.map(() => '?').join(',');
-    // Only rows actually in the trash move; restoring live items is a
-    // no-op that must not stamp updated_at or bump the revision.
-    const result = await db
-      .prepare(
-        `UPDATE ciphers
-         SET deleted_at = NULL, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
-             data = ${cipherJsonRemove("'$.deletedAt', '$.deletedDate', '$.updatedAt', '$.revisionDate'")}
-         WHERE user_id = ? AND id IN (${placeholders}) AND ${TRASHED_CIPHER_PREDICATE}`
-      )
-      .bind(now, userId, ...chunk)
-      .run();
-    changed += Number(result.meta.changes ?? 0);
+  try {
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(',');
+      // Only rows actually in the trash move; restoring live items is a
+      // no-op that must not stamp updated_at or bump the revision.
+      const result = await db
+        .prepare(
+          `UPDATE ciphers
+           SET deleted_at = NULL, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
+               data = ${cipherJsonRemove("'$.deletedAt', '$.deletedDate', '$.updatedAt', '$.revisionDate'")}
+           WHERE user_id = ? AND id IN (${placeholders}) AND ${TRASHED_CIPHER_PREDICATE}`
+        )
+        .bind(now, userId, ...chunk)
+        .run();
+      changed += Number(result.meta.changes ?? 0);
+    }
+  } catch (error) {
+    await bumpRevisionAfterPartialBulk(updateRevisionDate, userId, changed);
+    throw error;
   }
 
   return changed ? updateRevisionDate(userId) : null;
@@ -881,28 +913,34 @@ export async function bulkMoveCiphers(
   // stayed filed. The UPDATE strips every JSON spelling.
   const effectiveFolder = effectiveFolderExpression();
   let changed = 0;
-  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
-    const chunk = uniqueIds.slice(i, i + chunkSize);
-    const placeholders = chunk.map(() => '?').join(',');
-    const result = await db
-      .prepare(
-        `UPDATE ciphers
-         SET folder_id = ?, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
-             data = ${cipherJsonRemove("'$.folderId', '$.folder_id', '$.FolderId', '$.updatedAt', '$.revisionDate'")}
-         WHERE user_id = ? AND id IN (${placeholders}) AND ${NOT_TRASHED_CIPHER_PREDICATE}
-           AND ${effectiveFolder} IS NOT ?
-           AND (? IS NULL OR EXISTS (SELECT 1 FROM folders WHERE folders.id = ? AND folders.user_id = ?))
-         RETURNING id`
-      )
-      .bind(normalizedFolderId, now, userId, ...chunk, normalizedFolderId, normalizedFolderId, normalizedFolderId, userId)
-      .run();
-    changed += countChangedRows(result, chunk.length);
-    if (changedOut) changedOut.changed = changed;
+  try {
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(',');
+      const result = await db
+        .prepare(
+          `UPDATE ciphers
+           SET folder_id = ?, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
+               data = ${cipherJsonRemove("'$.folderId', '$.folder_id', '$.FolderId', '$.updatedAt', '$.revisionDate'")}
+           WHERE user_id = ? AND id IN (${placeholders}) AND ${NOT_TRASHED_CIPHER_PREDICATE}
+             AND ${effectiveFolder} IS NOT ?
+             AND (? IS NULL OR EXISTS (SELECT 1 FROM folders WHERE folders.id = ? AND folders.user_id = ?))
+           RETURNING id`
+        )
+        .bind(normalizedFolderId, now, userId, ...chunk, normalizedFolderId, normalizedFolderId, normalizedFolderId, userId)
+        .run();
+      changed += countChangedRows(result, chunk.length);
+      if (changedOut) changedOut.changed = changed;
+    }
+
+    // deep1320: no-op move does not bump the revision date; the folder
+    // EXISTS guard above prevents a dangling folder_id when the folder
+    // was deleted after the handler's ownership check.
+  } catch (error) {
+    await bumpRevisionAfterPartialBulk(updateRevisionDate, userId, changed);
+    throw error;
   }
 
-  // deep1320: no-op move does not bump the revision date; the folder
-  // EXISTS guard above prevents a dangling folder_id when the folder
-  // was deleted after the handler's ownership check.
   return changed ? updateRevisionDate(userId) : null;
 }
 
@@ -922,23 +960,28 @@ export async function bulkArchiveCiphers(
   const chunkSize = sqlChunkSize(3);
   let changed = 0;
 
-  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
-    const chunk = uniqueIds.slice(i, i + chunkSize);
-    const placeholders = chunk.map(() => '?').join(',');
-    const result = await db
-      .prepare(
-        `UPDATE ciphers
-         SET archived_at = ?, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
-             data = ${cipherJsonRemove("'$.archivedAt', '$.archivedDate', '$.updatedAt', '$.revisionDate'")}
-         WHERE user_id = ? AND id IN (${placeholders})
-           AND ${NOT_TRASHED_CIPHER_PREDICATE}
-           AND ${NOT_ARCHIVED_CIPHER_PREDICATE}
-         RETURNING id`
-      )
-      .bind(now, now, userId, ...chunk)
-      .run();
-    changed += countChangedRows(result, chunk.length);
-    if (changedOut) changedOut.changed = changed;
+  try {
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(',');
+      const result = await db
+        .prepare(
+          `UPDATE ciphers
+           SET archived_at = ?, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
+               data = ${cipherJsonRemove("'$.archivedAt', '$.archivedDate', '$.updatedAt', '$.revisionDate'")}
+           WHERE user_id = ? AND id IN (${placeholders})
+             AND ${NOT_TRASHED_CIPHER_PREDICATE}
+             AND ${NOT_ARCHIVED_CIPHER_PREDICATE}
+           RETURNING id`
+        )
+        .bind(now, now, userId, ...chunk)
+        .run();
+      changed += countChangedRows(result, chunk.length);
+      if (changedOut) changedOut.changed = changed;
+    }
+  } catch (error) {
+    await bumpRevisionAfterPartialBulk(updateRevisionDate, userId, changed);
+    throw error;
   }
 
   return changed ? updateRevisionDate(userId) : null;
@@ -959,21 +1002,26 @@ export async function bulkUnarchiveCiphers(
   const chunkSize = sqlChunkSize(2);
   let changed = 0;
 
-  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
-    const chunk = uniqueIds.slice(i, i + chunkSize);
-    const placeholders = chunk.map(() => '?').join(',');
-    // Only rows actually archived move; unarchiving live items is a
-    // no-op that must not stamp updated_at or bump the revision.
-    const result = await db
-      .prepare(
-        `UPDATE ciphers
-         SET archived_at = NULL, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
-             data = ${cipherJsonRemove("'$.archivedAt', '$.archivedDate', '$.updatedAt', '$.revisionDate'")}
-         WHERE user_id = ? AND id IN (${placeholders}) AND ${ARCHIVED_CIPHER_PREDICATE} AND ${NOT_TRASHED_CIPHER_PREDICATE}`
-      )
-      .bind(now, userId, ...chunk)
-      .run();
-    changed += Number(result.meta.changes ?? 0);
+  try {
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(',');
+      // Only rows actually archived move; unarchiving live items is a
+      // no-op that must not stamp updated_at or bump the revision.
+      const result = await db
+        .prepare(
+          `UPDATE ciphers
+           SET archived_at = NULL, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
+               data = ${cipherJsonRemove("'$.archivedAt', '$.archivedDate', '$.updatedAt', '$.revisionDate'")}
+           WHERE user_id = ? AND id IN (${placeholders}) AND ${ARCHIVED_CIPHER_PREDICATE} AND ${NOT_TRASHED_CIPHER_PREDICATE}`
+        )
+        .bind(now, userId, ...chunk)
+        .run();
+      changed += Number(result.meta.changes ?? 0);
+    }
+  } catch (error) {
+    await bumpRevisionAfterPartialBulk(updateRevisionDate, userId, changed);
+    throw error;
   }
 
   return changed ? updateRevisionDate(userId) : null;

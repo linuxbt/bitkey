@@ -210,7 +210,15 @@ export function scheduleClipboardClear(text: string, clearAfterMs: number = CLIP
 let copyWriteQueue: Promise<unknown> = Promise.resolve();
 
 export function copyTextToClipboard(value: string, options: CopyTextOptions = {}): Promise<boolean> {
-  const run = copyWriteQueue.then(() => copyTextToClipboardSerialized(value, options));
+  // deep5520: capture the lock generation at call time, not when the
+  // queued write finally runs — a copy queued behind another write
+  // must not adopt the post-lock generation and land its secret on
+  // the clipboard behind the lock screen.
+  const queuedOptions: CopyTextOptions = {
+    ...options,
+    lockGeneration: options.lockGeneration ?? getLockGeneration(),
+  };
+  const run = copyWriteQueue.then(() => copyTextToClipboardSerialized(value, queuedOptions));
   copyWriteQueue = run.catch(() => undefined);
   return run;
 }
