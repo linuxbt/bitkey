@@ -1483,7 +1483,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
                   setRevealRevisionKey(selectedRevisionKey);
                   setHiddenFieldVisibleMap((prev) => {
                     const base = revealCurrent ? prev : {};
-                    const key = `${selectedCipherId}:${index}`;
+                    const key = `${selectedCipherId}:${selectedCipher?.revisionDate || ''}:${index}`;
                     return { ...base, [key]: !base[key] };
                   });
                 }}

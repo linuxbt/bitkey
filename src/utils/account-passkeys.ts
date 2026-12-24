@@ -357,7 +357,7 @@ export function normalizeAuthenticationResponse(raw: unknown): AuthenticationRes
 }
 
 export function normalizeAccountPasskeyName(value: unknown): string {
-  const normalized = String(value || '').trim();
+  const normalized = typeof value === 'string' ? value.trim() : '';
   // Code-point slice: a UTF-16 slice can split a surrogate pair and
   // store a lone surrogate that strict JSON parsers reject.
   return Array.from(normalized || 'Account passkey').slice(0, 128).join('');

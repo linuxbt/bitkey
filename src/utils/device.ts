@@ -34,7 +34,9 @@ function normalizeDeviceIdentifier(value: string | undefined | null): string | n
 function normalizeDeviceName(value: string | undefined | null): string {
   const normalized = String(value || '').trim();
   if (!normalized) return DEFAULT_DEVICE_NAME;
-  return normalized.slice(0, 128);
+  // deep3000: code-point slice — a UTF-16 slice can split a
+  // surrogate pair and store a lone surrogate.
+  return Array.from(normalized).slice(0, 128).join('');
 }
 
 function parseDeviceType(value: string | number | undefined | null): number {

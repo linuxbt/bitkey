@@ -237,7 +237,15 @@ async function readJsonBody(request: Request): Promise<any> {
 }
 
 function parseDeviceName(value: unknown): string {
-  return Array.from(String(value || '').trim()).slice(0, 128).join('');
+  // deep3000: a non-string name is absent, never String()-coerced
+  // ("[object Object]" / "123" must not become a device label).
+  if (typeof value !== 'string') return '';
+  return Array.from(value.trim()).slice(0, 128).join('');
+}
+
+function parsePushToken(value: unknown): string {
+  // deep3000: same rule for push tokens.
+  return typeof value === 'string' ? value.trim() : '';
 }
 
 function parseDeviceType(value: unknown): number | null {
@@ -270,7 +278,7 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
   const name = suppliedName || existing?.name || 'Unknown device';
   if (hasOversizedTrustKey(body)) return errorResponse('Device trust key is too large', 400);
   const keys = parseKeysBody(body);
-  const pushToken = String(body.pushToken ?? body.PushToken ?? '').trim();
+  const pushToken = parsePushToken(body.pushToken ?? body.PushToken);
   if (pushToken.length > LIMITS.device.maxPushTokenLength) {
     return errorResponse('Invalid push token', 400);
   }
@@ -380,8 +388,10 @@ export async function handleReportLostTrust(request: Request, env: Env, userId: 
   const deviceInfo = readAuthRequestDeviceInfo(
     {
       deviceIdentifier: String(body.identifier ?? body.Identifier ?? body.deviceIdentifier ?? body.DeviceIdentifier ?? ''),
-      deviceName: String(body.name ?? body.Name ?? body.deviceName ?? body.DeviceName ?? ''),
-      deviceType: String(body.type ?? body.Type ?? body.deviceType ?? body.DeviceType ?? ''),
+      deviceName: parseDeviceName(body.name ?? body.Name ?? body.deviceName ?? body.DeviceName),
+      deviceType: typeof (body.type ?? body.Type ?? body.deviceType ?? body.DeviceType) === 'number'
+        || typeof (body.type ?? body.Type ?? body.deviceType ?? body.DeviceType) === 'string'
+        ? String(body.type ?? body.Type ?? body.deviceType ?? body.DeviceType) : '',
     },
     request
   );
@@ -907,17 +917,17 @@ export async function handleUpdateDeviceTrust(
   }
 
   let updatedCount = 0;
-  let changedUpdatedCount = 0;
+  const actuallyChanged: string[] = [];
   for (const update of updates) {
     const ok = await storage.updateDeviceKeys(userId, update.deviceIdentifier, update.keys, update.expected);
     if (ok) {
       updatedCount++;
-      if (update.changed) changedUpdatedCount++;
+      if (update.changed) actuallyChanged.push(update.deviceIdentifier);
     }
   }
   // deep2160: audit only an actual changed write, not a planned one
   // that lost its CAS.
-  if (changedUpdatedCount > 0) {
+  if (actuallyChanged.length > 0) {
     await writeAuditEvent(storage, {
       actorUserId: userId,
       action: 'device.trust.update',
@@ -926,7 +936,9 @@ export async function handleUpdateDeviceTrust(
       targetType: 'user',
       targetId: userId,
       metadata: {
-        changedDevices: changedUpdates.map((update) => update.deviceIdentifier),
+        // deep3000: list only writes that actually landed, not
+        // planned changes that lost their CAS.
+        changedDevices: actuallyChanged,
         ...auditRequestMetadata(request),
       },
     });
@@ -1045,7 +1057,7 @@ export async function handleUpdateDeviceToken(
   if (!normalized) return errorResponse('Invalid device identifier', 400);
 
   const body = await readJsonBody(request);
-  const pushToken = String(body?.pushToken ?? body?.PushToken ?? '').trim();
+  const pushToken = parsePushToken(body?.pushToken ?? body?.PushToken);
   if (!pushToken || pushToken.length > LIMITS.device.maxPushTokenLength) {
     return errorResponse('Invalid push token', 400);
   }

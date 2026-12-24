@@ -110,10 +110,10 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
     () =>
       (props.selectedCipher.passwordHistory || [])
         .map((entry) => ({
-          password: String(entry?.decPassword || entry?.password || ''),
+          password: typeof entry?.decPassword === 'string' ? entry.decPassword : '', // deep3000: never ciphertext
           lastUsedDate: entry?.lastUsedDate ?? null,
         }))
-        .filter((entry) => entry.password.trim()),
+        .filter((entry) => entry.password.length > 0), // deep3000: whitespace-only is a real password
     [props.selectedCipher.passwordHistory]
   );
   useEffect(() => {
@@ -452,12 +452,16 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
             <div className="card">
               <h4>{t('txt_custom_fields')}</h4>
               {(props.selectedCipher.fields || [])
-                .filter((x) => parseFieldType(x.type) !== 3)
-                .map((field, index) => {
+                // deep3000: keep the ORIGINAL index (linked fields are
+                // filtered out) and bind reveal to the revision.
+                .map((field, index) => ({ field, index }))
+                .filter(({ field }) => parseFieldType(field.type) !== 3)
+                .map(({ field, index }) => {
                   const fieldType = parseFieldType(field.type);
                   const fieldName = field.decName || t('txt_field');
                   const rawValue = field.decValue || '';
-                  const isHiddenVisible = !!props.hiddenFieldVisibleMap[`${props.selectedCipher.id}:${index}`];
+                  const isHiddenVisible = !!props.hiddenFieldVisibleMap[
+                    `${props.selectedCipher.id}:${props.selectedCipher.revisionDate || ''}:${index}`];
                   if (fieldType === 2) {
                     const checked = toBooleanFieldValue(rawValue);
                     return (

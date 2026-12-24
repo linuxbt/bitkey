@@ -122,8 +122,15 @@ function normalizeIconHost(rawHost: string): string | null {
   try {
     const parsed = new URL(`https://${decoded}`);
     normalizeBackupEndpointUrl(parsed.toString(), 'Icon source');
-    if (parsed.hostname !== decoded) return null;
-    return /^[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$/.test(decoded) ? decoded : null;
+    // deep3000: canonicalize IDN hosts to punycode (parsed.hostname)
+    // instead of rejecting them; the ASCII shape check then applies
+    // to the canonical form. A hostname that loses labels in parsing
+    // (userinfo/port tricks) still fails the shape check below via
+    // the label-count comparison.
+    const canonical = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+    if (canonical.split('.').length !== decoded.split('.').length) return null;
+    if (canonical.length > 253 || canonical.split('.').some((label) => label.length > 63)) return null;
+    return /^[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$/.test(canonical) ? canonical : null;
   } catch {
     return null;
   }

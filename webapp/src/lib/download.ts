@@ -47,6 +47,9 @@ export async function readResponseBytesWithProgress(
 ): Promise<Uint8Array> {
   const total = parseContentLength(response);
   if (total !== null && total > maxBytes) {
+    // deep3000: cancel the unread body instead of leaving the
+    // connection downloading an oversized response.
+    await response.body?.cancel().catch(() => undefined);
     throw new Error('Download exceeds the maximum allowed size');
   }
   const report = (loaded: number) => {

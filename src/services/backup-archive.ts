@@ -4,6 +4,8 @@ import type { Env } from '../types';
 import { validateBackupFileQuota } from './storage-quota';
 import { APP_VERSION } from '../../shared/app-version';
 import { validateKdfConfig } from '../../shared/kdf';
+import { assertManifestAttachmentBlobsShape } from '../../shared/backup-schema';
+export { assertManifestAttachmentBlobsShape } from '../../shared/backup-schema';
 import { readAccountSignatures } from '../../shared/account-signatures';
 import { BACKUP_SETTINGS_CONFIG_KEY, isBackupConfigKey } from './backup-config';
 import {
@@ -438,7 +440,9 @@ export function assertManifestShape(manifestBytes: Uint8Array, manifest: unknown
     && (typeof exportedAt !== 'string' || exportedAt.length > 64)) {
     throw new Error('Backup archive manifest exportedAt is invalid');
   }
+  assertManifestAttachmentBlobsShape(manifest);
 }
+
 
 function readArchiveExportedAt(bytes: Uint8Array): {
   signedExportedAt: string | null;
@@ -1176,10 +1180,25 @@ export async function buildBackupArchive(
   // Raising the inline cap is not viable: the archive is assembled in
   // Worker memory. Local exports stay self-contained and fail with
   // reachable guidance.
+  // deep3000: manifest + db.enc + signature are 3 entries; more than
+  // 9997 inline attachments exceed the 10000-entry restore cap, so
+  // such exports must go external (remote) or fail locally with the
+  // real reason instead of shipping an unrestorable archive.
+  const tooManyInlineEntries = includeAttachments
+    && attachmentBlobs.length > MAX_BACKUP_ARCHIVE_ENTRY_COUNT - 3;
   const externalAttachments = includeAttachments
-    && declaredAttachmentBytes > 0
-    && estimatedExtractedBytes > MAX_BACKUP_EXTRACTED_BYTES
-    && options.externalAttachmentsWhenOversized === true;
+    && options.externalAttachmentsWhenOversized === true
+    && (tooManyInlineEntries
+      || (declaredAttachmentBytes > 0
+        && estimatedExtractedBytes > MAX_BACKUP_EXTRACTED_BYTES));
+  if (tooManyInlineEntries && !externalAttachments) {
+    throw new Error(
+      `${attachmentBlobs.length} attachments exceed the ${MAX_BACKUP_ARCHIVE_ENTRY_COUNT}-entry ` +
+      'inline backup archive limit, so this archive cannot contain them. Run a remote backup ' +
+      'destination with attachments enabled (attachment blobs are stored externally on the ' +
+      'destination), export without attachments, or reduce the attachment count'
+    );
+  }
   if (estimatedExtractedBytes > MAX_BACKUP_EXTRACTED_BYTES && !externalAttachments) {
     const attachmentMiB = Math.ceil(declaredAttachmentBytes / (1024 * 1024));
     const limitMiB = Math.floor(MAX_BACKUP_EXTRACTED_BYTES / (1024 * 1024));

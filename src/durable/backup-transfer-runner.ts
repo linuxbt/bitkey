@@ -365,7 +365,7 @@ export class BackupTransferRunner {
     }
   }
 
-  private async runScheduledBackups(): Promise<Response> {
+  private async runScheduledBackups(scheduledTimeMs?: number | null): Promise<Response> {
     const token = await this.acquireJob('scheduled');
     if (!token) {
       return badRequest('Another backup run is already in progress', 409);
@@ -386,7 +386,11 @@ export class BackupTransferRunner {
       // during the pass (including a failed destination's next slot)
       // waits for the next cron tick, which also yields the lease to
       // manual work in between.
-      const now = new Date();
+      // deep3000: judge the slot by the cron scheduledTime when the
+      // caller supplied one (a delayed chain must not consume a
+      // later slot than the tick that fired).
+      const now = scheduledTimeMs && Number.isFinite(scheduledTimeMs)
+        ? new Date(scheduledTimeMs) : new Date();
       const dueDestinations = settings.destinations.filter(
         (destination) => isBackupDueNow(destination, now));
       for (const destination of dueDestinations) {
@@ -526,7 +530,9 @@ export class BackupTransferRunner {
     }
 
     if (url.pathname === '/internal/run-scheduled-backups') {
-      return this.runScheduledBackups();
+      const body = await request.json().catch(() => null) as { scheduledTimeMs?: unknown } | null;
+      return this.runScheduledBackups(
+        typeof body?.scheduledTimeMs === 'number' ? body.scheduledTimeMs : null);
     }
 
     if (url.pathname === '/internal/restore-remote-backup') {

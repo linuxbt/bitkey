@@ -181,7 +181,7 @@ export default function VaultListPanel(props: VaultListPanelProps) {
     { value: '__none__', label: t('txt_no_folder'), icon: <FolderX size={14} />, active: props.sidebarFilter.kind === 'folder' && props.sidebarFilter.folderId === null, onSelect: () => props.onChangeFilter({ kind: 'folder', folderId: null }) },
     ...props.folders.map((folder) => ({
       value: folder.id,
-      label: folder.decName || folder.name || folder.id,
+      label: folder.decName || folder.id,
       icon: <FolderIcon size={14} />,
       active: props.sidebarFilter.kind === 'folder' && props.sidebarFilter.folderId === folder.id,
       onSelect: () => props.onChangeFilter({ kind: 'folder', folderId: folder.id }),

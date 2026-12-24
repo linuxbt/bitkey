@@ -199,6 +199,7 @@ export async function decryptRecoveryPrivateKeys(
     throw new Error('Recovery passphrase is too long');
   }
   const { header, ciphertext } = recovery;
+  assertRecoveryHeaderShape(header);
   if (header.format !== 'bitkey-recovery-private') throw new Error('Unsupported recovery file format');
   if (header.formatVersion !== BACKUP_HYBRID_FORMAT_VERSION) {
     throw new Error('Unsupported recovery file version');
@@ -279,10 +280,34 @@ export function parseRecoveryFile(source: string): RecoveryFile {
   // name reused in sibling objects (e.g. kdf.name and aead.name).
   assertNoDuplicateKeys(source);
   const parsed = JSON.parse(source) as RecoveryFile;
-  if (!parsed || typeof parsed !== 'object' || !parsed.header || typeof parsed.ciphertext !== 'string') {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+    || typeof parsed.ciphertext !== 'string') {
     throw new Error('Invalid recovery file structure');
   }
+  assertRecoveryHeaderShape(parsed.header);
   return parsed;
+}
+
+// deep3000: kdf/aead (and the other header fields) must be plain
+// objects / bounded strings — a missing or array kdf previously
+// crashed with a bare TypeError instead of a clean refusal.
+function assertRecoveryHeaderShape(header: unknown): asserts header is RecoveryFileHeader {
+  const fail = (): never => { throw new Error('Invalid recovery file structure'); };
+  if (!header || typeof header !== 'object' || Array.isArray(header)) fail();
+  const h = header as Record<string, unknown>;
+  for (const key of ['format', 'kem', 'classical', 'ecdhPublicKey',
+    'privateKeyEncoding', 'keyId'] as const) {
+    if (typeof h[key] !== 'string' || (h[key] as string).length > 4096) fail();
+  }
+  if (typeof h.formatVersion !== 'number') fail();
+  const kdf = h.kdf as Record<string, unknown> | null;
+  if (!kdf || typeof kdf !== 'object' || Array.isArray(kdf)
+    || typeof kdf.name !== 'string' || typeof kdf.profile !== 'string'
+    || typeof kdf.salt !== 'string' || kdf.salt.length > 1024) fail();
+  const aead = h.aead as Record<string, unknown> | null;
+  if (!aead || typeof aead !== 'object' || Array.isArray(aead)
+    || typeof aead.name !== 'string'
+    || typeof aead.nonce !== 'string' || aead.nonce.length > 1024) fail();
 }
 
 function assertNoDuplicateKeys(source: string): void {

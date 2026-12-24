@@ -395,13 +395,16 @@ export async function handleAdminDeleteInvite(
   // bearer code no longer works as a delete handle (it would land
   // in URLs/logs). deep2520: resolve the target BEFORE proof, so a
   // stale/wrong id does not burn a one-time step-up code.
-  const invites = await storage.listInvites(true);
+  // deep3000: page through invites (500/page) hashing each page in
+  // parallel instead of loading every invite and hashing serially.
   let target: Invite | undefined;
-  for (const invite of invites) {
-    if (await inviteId(invite.code) === code) {
-      target = invite;
-      break;
-    }
+  for (let offset = 0; !target; offset += 500) {
+    const page = await storage.listInvites(true, 500, offset);
+    if (!page.length) break;
+    const ids = await Promise.all(page.map((invite) => inviteId(invite.code)));
+    const index = ids.indexOf(code);
+    if (index >= 0) target = page[index];
+    if (page.length < 500) break;
   }
   if (!target) {
     return errorResponse('Invite not found', 404);

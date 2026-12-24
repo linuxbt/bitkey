@@ -356,25 +356,33 @@ function cipherJsonExtract(path: string): string {
 function cipherJsonRemove(paths: string): string {
   return `CASE WHEN json_valid(data) THEN json_remove(data, ${paths}) ELSE data END`;
 }
+// deep3000: a JSON stamp counts only when it is TEXT — a numeric /
+// boolean / object deletedAt (legacy or planted) compared <> ''
+// as true in SQLite and made a live cipher look trashed to every
+// bulk predicate.
+function jsonTextStamp(path: string): string {
+  return `(CASE WHEN typeof(${cipherJsonExtract(path)}) = 'text' ` +
+    `AND ${cipherJsonExtract(path)} <> '' THEN ${cipherJsonExtract(path)} END)`;
+}
 const TRASHED_CIPHER_PREDICATE =
   `((deleted_at IS NOT NULL AND deleted_at <> '') ` +
-  `OR (${cipherJsonExtract('$.deletedAt')} IS NOT NULL AND ${cipherJsonExtract('$.deletedAt')} <> '') ` +
-  `OR (${cipherJsonExtract('$.deletedDate')} IS NOT NULL AND ${cipherJsonExtract('$.deletedDate')} <> ''))`;
+  `OR ${jsonTextStamp('$.deletedAt')} IS NOT NULL ` +
+  `OR ${jsonTextStamp('$.deletedDate')} IS NOT NULL)`;
 const TRASHED_AT_EXPRESSION =
-  `COALESCE(NULLIF(deleted_at, ''), ${cipherJsonExtract('$.deletedAt')}, ${cipherJsonExtract('$.deletedDate')})`;
+  `COALESCE(NULLIF(deleted_at, ''), ${jsonTextStamp('$.deletedAt')}, ${jsonTextStamp('$.deletedDate')})`;
 // deep2160: empty-string stamps count as null in every predicate.
 const ARCHIVED_CIPHER_PREDICATE =
   `((archived_at IS NOT NULL AND archived_at <> '') ` +
-  `OR (${cipherJsonExtract('$.archivedAt')} IS NOT NULL AND ${cipherJsonExtract('$.archivedAt')} <> '') ` +
-  `OR (${cipherJsonExtract('$.archivedDate')} IS NOT NULL AND ${cipherJsonExtract('$.archivedDate')} <> ''))`;
+  `OR ${jsonTextStamp('$.archivedAt')} IS NOT NULL ` +
+  `OR ${jsonTextStamp('$.archivedDate')} IS NOT NULL)`;
 const NOT_TRASHED_CIPHER_PREDICATE =
   `((deleted_at IS NULL OR deleted_at = '') ` +
-  `AND (${cipherJsonExtract('$.deletedAt')} IS NULL OR ${cipherJsonExtract('$.deletedAt')} = '') ` +
-  `AND (${cipherJsonExtract('$.deletedDate')} IS NULL OR ${cipherJsonExtract('$.deletedDate')} = ''))`;
+  `AND ${jsonTextStamp('$.deletedAt')} IS NULL ` +
+  `AND ${jsonTextStamp('$.deletedDate')} IS NULL)`;
 const NOT_ARCHIVED_CIPHER_PREDICATE =
   `((archived_at IS NULL OR archived_at = '') ` +
-  `AND (${cipherJsonExtract('$.archivedAt')} IS NULL OR ${cipherJsonExtract('$.archivedAt')} = '') ` +
-  `AND (${cipherJsonExtract('$.archivedDate')} IS NULL OR ${cipherJsonExtract('$.archivedDate')} = ''))`;
+  `AND ${jsonTextStamp('$.archivedAt')} IS NULL ` +
+  `AND ${jsonTextStamp('$.archivedDate')} IS NULL)`;
 
 export interface DeleteCipherOptions {
   /** Only delete while the cipher is still in the trash. */
@@ -688,7 +696,9 @@ export async function bulkMoveCiphers(
   const now = new Date().toISOString();
   const normalizedFolderId = normalizeOptionalId(folderId);
   const uniqueIds = sanitizeIds(ids);
-  const chunkSize = sqlChunkSize(4);
+  // deep3000: 7 fixed binds (folder, now, user, folder x3, user),
+  // not 4 — an oversized chunk could exceed the D1 bind cap.
+  const chunkSize = sqlChunkSize(7);
 
   // deep2520: compare against the EFFECTIVE folder (column, else the
   // legacy JSON reference parseCipherRow falls back to). Comparing

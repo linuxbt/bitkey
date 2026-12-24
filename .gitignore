@@ -330,3 +330,12 @@ wrangler*.toml.bak
 wrangler*.json
 wrangler*.jsonc
 *.bak
+
+# deep3000: plainly-named vault exports / login dumps
+logins.csv
+vault.json
+backup.json
+export.zip
+bitwarden.json
+my-vault.json
+*-export.zip

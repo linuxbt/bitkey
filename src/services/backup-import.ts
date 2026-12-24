@@ -1054,6 +1054,16 @@ async function prepareImportedConfigRows(
   // Carry remote-attachment-index anti-rollback state across the swap:
   // clearing it would let an older signed index replay after restore.
   try {
+    // deep3000: the receiving instance's audit-log settings row is
+    // carried across the swap (the archive's row is filtered above);
+    // dropping it silently reset retention to the default.
+    const auditRows = await queryRows(
+      env.DB,
+      "SELECT key, value FROM config WHERE key = 'audit.logs.settings.v1'"
+    );
+    for (const row of auditRows) {
+      nextConfigRows = upsertConfigRow(nextConfigRows, String(row.key), String(row.value));
+    }
     const stateRows = await queryRows(
       env.DB,
       "SELECT key, value FROM config WHERE key LIKE 'backup.remote-attachment-index-state.v1.%'"

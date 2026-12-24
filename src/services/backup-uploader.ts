@@ -150,6 +150,12 @@ async function fetchBackup(
     await response.body?.cancel();
     throw new Error('Backup endpoint redirected; configure its final HTTPS URL');
   }
+  // deep3000: error bodies are never read by callers (status only);
+  // cancel so the connection is not held by an unread body. The
+  // returned response keeps its status/headers for the caller.
+  if (response.status >= 400) {
+    await response.body?.cancel().catch(() => undefined);
+  }
   return response;
 }
 

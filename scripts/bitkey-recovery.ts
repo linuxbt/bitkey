@@ -50,6 +50,7 @@ import { base64UrlToBytes } from '../src/crypto/backup-v4/base64.js';
 // backup-v4.ts. A private CLI copy (formerly db.json limit + 28 B)
 // rejected near-limit backups the server itself had exported.
 import { MAX_BACKUP_DB_ENC_BYTES } from '../src/services/backup-v4.js';
+import { assertManifestAttachmentBlobsShape } from '../shared/backup-schema.js';
 
 function sha256Hex(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
@@ -382,6 +383,7 @@ function parseArchiveManifest(manifestBytes: Uint8Array): ArchiveManifestShape {
   if (exportedAt !== undefined && (typeof exportedAt !== 'string' || exportedAt.length > 64)) {
     throw new Error('Backup archive manifest exportedAt is invalid');
   }
+  assertManifestAttachmentBlobsShape(manifest);
   return manifest;
 }
 

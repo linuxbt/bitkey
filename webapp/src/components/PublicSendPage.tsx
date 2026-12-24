@@ -105,6 +105,7 @@ export default function PublicSendPage(props: PublicSendPageProps) {
   const [downloadPercent, setDownloadPercent] = useState<number | null>(null);
   const loadRequestRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
+  const downloadGenerationRef = useRef(0);
 
   async function loadSend(pass?: string): Promise<void> {
     loadAbortRef.current?.abort();
@@ -172,6 +173,11 @@ export default function PublicSendPage(props: PublicSendPageProps) {
 
   async function downloadFile(): Promise<void> {
     if (!sendData?.id || !sendData?.file?.id) return;
+    // deep3000: generation guard — a link switch (or a newer
+    // download) invalidates this run's state writes and file save.
+    const generation = downloadGenerationRef.current + 1;
+    downloadGenerationRef.current = generation;
+    const stale = () => generation !== downloadGenerationRef.current;
     setBusy(true);
     setDownloadPercent(null);
     setError('');
@@ -182,9 +188,14 @@ export default function PublicSendPage(props: PublicSendPageProps) {
         return;
       }
       const url = await accessPublicSendFile(sendData.id, sendData.file.id, props.keyPart, password || undefined);
+      if (stale()) return;
       const resp = await fetch(url, { cache: 'no-store' });
+      if (stale()) { await resp.body?.cancel().catch(() => undefined); return; }
       if (!resp.ok) throw new Error(t('txt_download_failed'));
-      const encryptedBytes = await readResponseBytesWithProgress(resp, (progress) => setDownloadPercent(progress.percent));
+      const encryptedBytes = await readResponseBytesWithProgress(resp, (progress) => {
+        if (!stale()) setDownloadPercent(progress.percent);
+      });
+      if (stale()) return;
       let blob: Blob;
       if (props.keyPart) {
         try {
@@ -203,15 +214,27 @@ export default function PublicSendPage(props: PublicSendPageProps) {
         'application/octet-stream'
       );
     } catch (e) {
+      if (stale()) return;
       const err = e as Error;
       setError(err.message || t('txt_download_failed'));
     } finally {
-      setBusy(false);
-      setDownloadPercent(null);
+      if (!stale()) {
+        setBusy(false);
+        setDownloadPercent(null);
+      }
     }
   }
 
   useEffect(() => {
+    // deep3000: switching links clears the previous send's password,
+    // data and error immediately (never show/send them under the new
+    // link) and invalidates any in-flight download.
+    downloadGenerationRef.current += 1;
+    setPassword('');
+    setSendData(null);
+    setError('');
+    setNeedPassword(false);
+    setDownloadPercent(null);
     if (IS_DEMO_MODE) {
       const demoSend = getDemoPublicSend(props.accessId);
       setSendData(demoSend);

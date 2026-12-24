@@ -854,11 +854,9 @@ export async function rebuildRemoteArchiveRegistry(
     attempts += 1;
     // deep1440: a keepAlive failure (lease lost) aborts the rebuild;
     // it is not this archive's fault and must not negative-cache it.
-    try {
-      await options.keepAlive?.();
-    } catch {
-      break;
-    }
+    // deep3000: rethrow instead of break — returning a partial result
+    // let the caller persist the index without holding the lease.
+    await options.keepAlive?.();
     try {
       const remainingBudget = REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_BYTES_PER_RUN - downloadedBytes;
       const file = await session.download(
@@ -1623,11 +1621,15 @@ async function runConfiguredBackupInDurableObject(
   return body;
 }
 
-async function runScheduledBackupsInDurableObject(env: Env): Promise<void> {
+async function runScheduledBackupsInDurableObject(env: Env, scheduledTimeMs?: number): Promise<void> {
   const id = env.BACKUP_TRANSFER_RUNNER.idFromName('configured-backup-runner');
   const stub = env.BACKUP_TRANSFER_RUNNER.get(id);
   const response = await stub.fetch('https://backup-transfer/internal/run-scheduled-backups', {
     method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    // deep3000: slot判定 uses the cron's scheduledTime, not the
+    // (possibly much later) wall clock when the chain reaches here.
+    body: JSON.stringify({ scheduledTimeMs: scheduledTimeMs ?? null }),
   });
   if (response.status === 409) {
     return;
@@ -2258,10 +2260,10 @@ export async function importAndAuditLocalExternalBackupFile(
   return imported;
 }
 
-export async function runScheduledBackupIfDue(env: Env): Promise<void> {
+export async function runScheduledBackupIfDue(env: Env, scheduledTimeMs?: number): Promise<void> {
   // Never snapshot a half-swapped instance; the next cron tick retries.
   if (await isRestoreQuiesceActive(env.DB)) return;
-  await runScheduledBackupsInDurableObject(env);
+  await runScheduledBackupsInDurableObject(env, scheduledTimeMs);
 }
 
 export async function handleGetAdminBackupSettings(request: Request, env: Env, actorUser: User): Promise<Response> {

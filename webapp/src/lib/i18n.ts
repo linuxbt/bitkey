@@ -255,7 +255,11 @@ export function getLocale(): Locale {
   return locale;
 }
 
+let setLocaleSequence = 0;
+
 export async function setLocale(next: Locale): Promise<void> {
+  // deep3000: a slow earlier load must not overwrite a newer choice.
+  const sequence = ++setLocaleSequence;
   let nextMessages: MessageTable;
   let loaded = true;
   try {
@@ -266,6 +270,7 @@ export async function setLocale(next: Locale): Promise<void> {
     loaded = false;
     nextMessages = await loadFallbackMessages();
   }
+  if (sequence !== setLocaleSequence) return;
   locale = next;
   activeMessages = nextMessages;
   syncDocumentLanguage();

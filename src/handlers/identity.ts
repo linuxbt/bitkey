@@ -138,7 +138,8 @@ async function persistAndResolveDeviceSession(
 }
 
 function readDevicePushToken(body: Record<string, string>): string {
-  return String(readBodyValue(body, ['devicePushToken', 'DevicePushToken', 'device_push_token']) || '').trim();
+  const value = readBodyValue(body, ['devicePushToken', 'DevicePushToken', 'device_push_token']);
+  return typeof value === 'string' ? value.trim() : '';
 }
 
 async function persistIdentityDevicePushToken(

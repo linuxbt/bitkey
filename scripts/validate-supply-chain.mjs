@@ -1177,6 +1177,16 @@ const MUST_IGNORE = [
   'wrangler.my.jsonc',
   'nested/wrangler.prod.json',
   'nested/config.bak',
+  // deep3000: plainly-named vault exports / login dumps.
+  'logins.csv',
+  'nested/logins.csv',
+  'vault.json',
+  'nested/vault.json',
+  'backup.json',
+  'export.zip',
+  'bitwarden.json',
+  'my-vault.json',
+  'nested/my-export.zip',
   // deep1800: root-level restore-drill dumps.
   'db.json',
   'data.json',

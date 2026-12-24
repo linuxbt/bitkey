@@ -40,6 +40,7 @@ import {
 } from '../crypto/backup-v4/index.js';
 import { base64UrlToBytes, bytesToBase64Url } from '../crypto/backup-v4/base64.js';
 import { writeAuditEvent } from './audit-events';
+import { assertManifestAttachmentBlobsShape } from '../../shared/backup-schema.js';
 
 const BACKUP_PUBLIC_KEY_TABLE = 'backup_public_keys';
 
@@ -1589,6 +1590,7 @@ export async function assertPlaintextRestoreSignature(
       attachmentStorage?: unknown;
       attachmentBlobs?: Array<{ blobName?: unknown; sizeBytes?: unknown; sha256Hex?: unknown }>;
     };
+    assertManifestAttachmentBlobsShape(manifest);
     manifestAttachmentStorage = typeof manifest.attachmentStorage === 'string'
       ? manifest.attachmentStorage : null;
     for (const blob of manifest.attachmentBlobs || []) {
@@ -1715,6 +1717,11 @@ export async function verifyBackupArchiveManifestSignature(
   try {
     signature = JSON.parse(new TextDecoder().decode(signatureBytes)) as BackupSignature;
     manifest = JSON.parse(new TextDecoder().decode(manifestBytes)) as typeof manifest;
+  } catch {
+    return null;
+  }
+  try {
+    assertManifestAttachmentBlobsShape(manifest);
   } catch {
     return null;
   }

@@ -907,7 +907,7 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
   }
 
   const now = new Date().toISOString();
-  const supportsPrf = !!(body.supportsPrf || prfKeySet.encryptedDirectUserKey || prfKeySet.mlkemEncryptedUserKey);
+  const supportsPrf = body.supportsPrf === true || !!(prfKeySet.encryptedDirectUserKey || prfKeySet.mlkemEncryptedUserKey);
   const transports = normalizeTransports(registrationResponse.response.transports);
   // deep2760: bind the INSERT to the account state step-up was
   // verified against — still active, security stamp unchanged.

@@ -202,6 +202,11 @@ const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
   'elb.amazonaws.com',
   'a.run.app',
   'r2.cloudflarestorage.com',
+  // deep3000: more multi-tenant suffixes.
+  'vault.azure.net',
+  'servicebus.windows.net',
+  'firebasestorage.googleapis.com',
+  'scm.azurewebsites.net',
   'azure-api.net',
   'azurecontainer.io',
   'digitaloceanspaces.com',
@@ -259,6 +264,13 @@ function publicSuffixLength(labels: string[]): number {
     if (labels.length >= 4 && labels[labels.length - 4] === 's3') length = Math.max(length, 4);
     if (third?.startsWith('s3-website-')) length = Math.max(length, 3);
     if (labels.length >= 4 && labels[labels.length - 4] === 's3-website') length = Math.max(length, 4);
+    // deep3000: <name>.<region>.elb.amazonaws.com,
+    // <bucket>.s3-<region>.amazonaws.com,
+    // <bucket>.s3.dualstack.<region>.amazonaws.com.
+    if (third === 'elb') length = Math.max(length, 4);
+    if (third?.startsWith('s3-') && !third.startsWith('s3-website')) length = Math.max(length, 3);
+    if (labels.length >= 5 && labels[labels.length - 5] === 's3'
+      && labels[labels.length - 4] === 'dualstack') length = Math.max(length, 5);
   }
   // US locality suffixes: k12.ca.us, cc.ca.us, lib.ca.us, state.ca.us.
   if (tld === 'us' && second?.length === 2 && third

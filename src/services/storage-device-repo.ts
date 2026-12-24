@@ -352,20 +352,23 @@ export async function clearDevicePushToken(
   deviceIdentifier: string
 ): Promise<{ pushUuid: string | null } | null> {
   const existing = await db
-    .prepare('SELECT push_uuid FROM devices WHERE user_id = ? AND device_identifier = ? LIMIT 1')
+    .prepare('SELECT push_uuid, push_token FROM devices WHERE user_id = ? AND device_identifier = ? LIMIT 1')
     .bind(userId, deviceIdentifier)
-    .first<{ push_uuid: string | null }>();
+    .first<{ push_uuid: string | null; push_token: string | null }>();
   if (!existing) return null;
 
-  // CAS on the push_uuid just read: a device that re-registered a
+  // CAS on the push_uuid AND push_token just read (deep3000: the uuid
+  // alone survives a token re-point under the same uuid): a device
+  // that re-registered a
   // fresh token concurrently must not have the new token cleared by
   // this stale clear (nor its uuid unregistered by the caller).
   const result = await db
     .prepare(
       'UPDATE devices SET push_token = NULL, updated_at = ? ' +
-      'WHERE user_id = ? AND device_identifier = ? AND push_uuid IS ?'
+      'WHERE user_id = ? AND device_identifier = ? AND push_uuid IS ? AND push_token IS ?'
     )
-    .bind(new Date().toISOString(), userId, deviceIdentifier, existing.push_uuid ?? null)
+    .bind(new Date().toISOString(), userId, deviceIdentifier,
+      existing.push_uuid ?? null, existing.push_token ?? null)
     .run();
   if (Number(result.meta.changes ?? 0) === 0) {
     const current = await db

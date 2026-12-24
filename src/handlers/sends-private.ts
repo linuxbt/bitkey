@@ -1335,8 +1335,12 @@ export async function handleRemoveSendPassword(request: Request, env: Env, userI
   if (!send || send.userId !== userId || await purgeExpiredSend(env, storage, send, request)) {
     return errorResponse('Send not found', 404);
   }
-  // No password to remove: a no-op never demands (or burns) proof.
+  // No password to remove: a no-op never demands (or burns) proof,
+  // and deep3000: writes nothing (no CAS bump / revision / audit).
   const stepUpResult: TwoFactorStepUpResult = {};
+  if (!send.passwordHash && Number(send.authType) !== SendAuthType.Password) {
+    return jsonResponse(sendToResponse(send));
+  }
   if (send.passwordHash || Number(send.authType) === SendAuthType.Password) {
     const denied = await verifySensitiveOperationProof(
       env, storage, userId, await readOptionalJsonBody(request), SEND_PROTECTION_WORDING, stepUpResult
@@ -1368,6 +1372,10 @@ export async function handleRemoveSendAuth(request: Request, env: Env, userId: s
     return errorResponse('Send not found', 404);
   }
   const stepUpResult: TwoFactorStepUpResult = {};
+  // deep3000: already unprotected — true no-op, no write.
+  if (Number(send.authType) === SendAuthType.None && !send.emails && !send.passwordHash) {
+    return jsonResponse(sendToResponse(send));
+  }
   if (Number(send.authType) !== SendAuthType.None || send.emails || send.passwordHash) {
     const denied = await verifySensitiveOperationProof(
       env, storage, userId, await readOptionalJsonBody(request), SEND_PROTECTION_WORDING, stepUpResult

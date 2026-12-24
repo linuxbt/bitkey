@@ -310,7 +310,7 @@ export default {
   },
 
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    void controller;
+    const scheduledTimeMs = controller.scheduledTime;
     // The cron trigger goes live with the very first deploy, before the
     // operator has necessarily set the runtime Secrets, verified the
     // D1/KV/R2 bindings, or registered the first administrator. Deletion
@@ -361,7 +361,7 @@ export default {
     // cannot purge during another tick's backup either; a tick that
     // cannot get the lease skips purges and the next tick drains.
     ctx.waitUntil(runScheduledWorkChain({
-      backup: () => runScheduledBackupIfDue(env),
+      backup: () => runScheduledBackupIfDue(env, scheduledTimeMs),
       // Expired Sends (deletion date passed) are purged lazily on
       // access; the scheduled sweep drains ones nobody touches again.
       // Deterministic lifecycle caps and orphaned attachment-blob

@@ -1,6 +1,7 @@
 (function () {
   var params = new URLSearchParams(window.location.search);
   var sentSuccess = false;
+  var running = false;
   var allowedParentOriginsPromise = null;
 
   var text = pickText(params.get("locale") || navigator.language || "en");
@@ -235,8 +236,12 @@
   }
 
   async function start() {
-    if (sentSuccess) return;
+    // deep3000: double-clicks before the button disables must not
+    // start two credential prompts.
+    if (sentSuccess || running) return;
+    running = true;
     if (!("credentials" in navigator) || !window.PublicKeyCredential) {
+      running = false;
       showMessage("error", text.unsupported);
       return;
     }
@@ -263,6 +268,7 @@
       sentSuccess = true;
       showMessage("success", text.success);
     } catch (error) {
+      running = false;
       buttonEl.disabled = false;
       buttonEl.textContent = decodeRepeated(params.get("btnText")) || text.button;
       showMessage("error", error && error.message ? error.message : String(error || "WebAuthn failed."));

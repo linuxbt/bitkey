@@ -493,18 +493,21 @@ export function normalizeCipherForStorage(cipher: Cipher): Cipher {
     foldPascalAliases(cipher.sshKey as any,
       ['privateKey', 'publicKey', 'keyFingerprint', 'fingerprint']);
   }
+  // deep3000: non-object entries in fields/passwordHistory/uris are
+  // dropped at normalization, never stored (they round-trip as junk
+  // strict clients reject, and validation skips them silently).
   if (Array.isArray(cipher.fields)) {
+    cipher.fields = cipher.fields.filter(
+      (field) => !!field && typeof field === 'object' && !Array.isArray(field));
     for (const field of cipher.fields) {
-      if (field && typeof field === 'object') {
-        foldPascalAliases(field as any, ['name', 'value', 'type', 'linkedId']);
-      }
+      foldPascalAliases(field as any, ['name', 'value', 'type', 'linkedId']);
     }
   }
   if (Array.isArray(cipher.passwordHistory)) {
+    cipher.passwordHistory = cipher.passwordHistory.filter(
+      (entry) => !!entry && typeof entry === 'object' && !Array.isArray(entry));
     for (const entry of cipher.passwordHistory) {
-      if (entry && typeof entry === 'object') {
-        foldPascalAliases(entry as any, ['password', 'lastUsedDate']);
-      }
+      foldPascalAliases(entry as any, ['password', 'lastUsedDate']);
     }
   }
   cipher.sshKey = normalizeCipherSshKeyForCompatibility(cipher.sshKey);
@@ -597,8 +600,9 @@ export function normalizeCipherLoginForStorage(login: any): any {
     'username', 'password', 'totp', 'uri', 'uris', 'fido2Credentials', 'autofillOnPageLoad', 'passwordRevisionDate',
   ]);
   if (Array.isArray(normalized.uris)) {
-    normalized.uris = normalized.uris.map((uri) =>
-      uri && typeof uri === 'object' ? normalizeLoginAliases(uri, ['uri', 'uriChecksum', 'match']) : uri);
+    normalized.uris = normalized.uris
+      .filter((uri) => !!uri && typeof uri === 'object' && !Array.isArray(uri))
+      .map((uri) => normalizeLoginAliases(uri, ['uri', 'uriChecksum', 'match']));
   }
   normalized.fido2Credentials = Array.isArray(normalized.fido2Credentials)
     ? normalized.fido2Credentials.map((credential) => {
@@ -2223,10 +2227,9 @@ export async function handleDeleteCipherCompat(request: Request, env: Env, userI
   if (!cipher || cipher.userId !== userId) {
     return errorResponse('Cipher not found', 404);
   }
-  if (cipher.deletedAt) {
-    // Already trashed: idempotent success, no state change.
-    return jsonResponse(cipherToResponse(cipher, [], cipherResponseOptionsForRequest(request)));
-  }
+  // deep3000: delegate unconditionally — handleDeleteCipher's
+  // already-trashed no-op returns the real attachment list, this
+  // shortcut returned an empty one.
   return handleDeleteCipher(request, env, userId, id, cipher);
 }
 

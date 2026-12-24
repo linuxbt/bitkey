@@ -163,3 +163,33 @@ export function createDefaultBackupSettings(
     ],
   };
 }
+
+// deep3000: attachmentBlobs shape is validated wherever a manifest is
+// parsed — a non-array (or non-object entries / non-integer sizes)
+// previously crashed .filter/.map or silently coerced.
+export function assertManifestAttachmentBlobsShape(manifest: unknown): void {
+  const blobs = (manifest as { attachmentBlobs?: unknown } | null)?.attachmentBlobs;
+  if (blobs === undefined) return;
+  if (!Array.isArray(blobs)) {
+    throw new Error('Backup archive manifest attachmentBlobs is invalid');
+  }
+  for (const blob of blobs) {
+    if (!blob || typeof blob !== 'object' || Array.isArray(blob)) {
+      throw new Error('Backup archive manifest attachmentBlobs is invalid');
+    }
+    const entry = blob as Record<string, unknown>;
+    for (const key of ['cipherId', 'attachmentId', 'blobName'] as const) {
+      if (entry[key] !== undefined && typeof entry[key] !== 'string') {
+        throw new Error('Backup archive manifest attachmentBlobs is invalid');
+      }
+    }
+    if (entry.sizeBytes !== undefined
+      && (!Number.isSafeInteger(entry.sizeBytes) || (entry.sizeBytes as number) < 0)) {
+      throw new Error('Backup archive manifest attachmentBlobs is invalid');
+    }
+    if (entry.sha256Hex !== undefined
+      && (typeof entry.sha256Hex !== 'string' || !/^[0-9a-f]{64}$/i.test(entry.sha256Hex))) {
+      throw new Error('Backup archive manifest attachmentBlobs is invalid');
+    }
+  }
+}

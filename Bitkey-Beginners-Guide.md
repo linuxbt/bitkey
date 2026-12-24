@@ -10,7 +10,7 @@
 
 Bitkey is a self-hosted password manager. The web vault uses Argon2id and XAES-256-GCM. See [client compatibility](./README.md#client-compatibility) for previous extension and CLI test results.
 
-For a new instance or a move from a version before 2.0, start with a fresh D1 database and empty KV or R2 storage. Earlier accounts and ciphertext do not migrate automatically. **When updating an existing 2.0 instance to 2.1, keep your database, file storage and all three permanent secrets.** The new passkey column is added automatically; no manual SQL or account reset is needed.
+For a new instance or a move from a version before 2.0, start with a fresh D1 database and empty KV or R2 storage. Earlier accounts and ciphertext do not migrate automatically. **When updating an existing 2.0 instance to 2.1, keep your database, file storage and all three permanent Secrets (`JWT_SECRET` and `ACCOUNT_ENCRYPTION_KEY` always required, `BACKUP_SETTINGS_ENCRYPTION_KEY` required before remote backup settings are saved).** The new passkey column is added automatically; no manual SQL or account reset is needed.
 
 Both setups store accounts and vault entries in D1. The choice below concerns attachments and file Sends.
 
@@ -37,7 +37,7 @@ You need:
 1. A GitHub account.
 2. A Cloudflare account.
 3. A browser.
-4. A secure place to keep resource IDs, the server URL, the two permanent runtime secrets `JWT_SECRET` and `ACCOUNT_ENCRYPTION_KEY`, your offline backup recovery file, and the one-time `ADMIN_SETUP_KEY` you choose for the first administrator.
+4. A secure place to keep resource IDs, the server URL, the three permanent Secrets (`JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY`, and `BACKUP_SETTINGS_ENCRYPTION_KEY` for remote backups), your offline backup recovery file, and the one-time `ADMIN_SETUP_KEY` you choose for the first administrator.
 
 The default dashboard deployment does not require you to install Git or Node.js locally. Cloudflare installs dependencies during its build; do not upload `node_modules`.
 

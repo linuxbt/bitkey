@@ -973,7 +973,13 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
   // Replacing the wrapped user key / account key pair is as sensitive
   // as factor management: with a second factor enrolled, the master
   // password alone must not be enough (garbage keys lock the vault).
-  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>, stepUpResult)) {
+  // deep3000: a byte-identical re-submission changes nothing and must
+  // not burn a one-time step-up proof.
+  const setKeysNoChange = !pairChanged && !wrappedKeyChanged
+    && (body.signatures === undefined
+      || JSON.stringify(nextAccountSignatures ?? null) === JSON.stringify(user.accountSignatures ?? null));
+  if (!setKeysNoChange
+    && !await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>, stepUpResult)) {
     return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
 
@@ -1179,6 +1185,14 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
   if (passwordSignatures && !pairChanged) {
     return attachRotatedIfCurrent(errorResponse(
       'Account signatures must accompany a key pair rotation on this endpoint', 400
+    ), stepUpResult, user);
+  }
+  // deep3000: a rotation must carry FRESH signatures, not a replay of
+  // the stored set (same rule as POST /api/accounts/keys).
+  if (passwordSignatures
+    && JSON.stringify(passwordSignatures) === JSON.stringify(user.accountSignatures ?? null)) {
+    return attachRotatedIfCurrent(errorResponse(
+      'Account signatures must differ from the existing signatures on key pair rotation', 400
     ), stepUpResult, user);
   }
   if (!looksLikeWrappedUserKey(nextKey)) {
@@ -1542,6 +1556,29 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
     return errorResponse('Invalid JSON', 400);
   }
 
+  // deep3000: OTP shape validation runs before password/step-up, so a
+  // malformed key never burns a one-time proof. Duplicate public ids
+  // collapse to their first slot (the same key listed twice is one
+  // factor, not two).
+  const keys = [
+    readBodyString(body, ['key1', 'Key1']),
+    readBodyString(body, ['key2', 'Key2']),
+    readBodyString(body, ['key3', 'Key3']),
+    readBodyString(body, ['key4', 'Key4']),
+    readBodyString(body, ['key5', 'Key5']),
+  ];
+  const seenPublicIds = new Set<string>();
+  for (let i = 0; i < keys.length; i += 1) {
+    const trimmed = keys[i].trim();
+    if (!trimmed) continue;
+    const publicId = yubiKeyPublicIdFromOtp(trimmed);
+    if (!publicId) return errorResponse('Invalid YubiKey OTP.', 400);
+    if (seenPublicIds.has(publicId)) keys[i] = '';
+    else seenPublicIds.add(publicId);
+  }
+  if (!seenPublicIds.size) {
+    return errorResponse('At least one YubiKey OTP is required.', 400);
+  }
   const secret = readBodyString(body, ['masterPasswordHash', 'MasterPasswordHash', 'otp', 'OTP', 'secret', 'Secret']);
   const verified = await verifyUserSecret(auth, user, secret);
   if (!verified) return errorResponse('User verification failed.', 400);
@@ -1557,13 +1594,6 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
   // return below must surface the replacement (attachRotatedIfCurrent) or
   // a validation failure would silently destroy the user's recovery path.
 
-  const keys = [
-    readBodyString(body, ['key1', 'Key1']),
-    readBodyString(body, ['key2', 'Key2']),
-    readBodyString(body, ['key3', 'Key3']),
-    readBodyString(body, ['key4', 'Key4']),
-    readBodyString(body, ['key5', 'Key5']),
-  ];
   const publicIds: Array<string | null> = [];
   let credentials = await getYubicoCredentials(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   let apiKeyBootstrapOtpIndex: number | null = null;
@@ -1693,6 +1723,9 @@ export async function handleBootstrapTwoFactorYubiKeyConfig(request: Request, en
     return errorResponse('Invalid JSON', 400);
   }
 
+  // deep3000: OTP shape before password/step-up (see put handler).
+  const otp = readBodyString(body, ['otp', 'OTP', 'token', 'Token']).trim();
+  if (!yubiKeyPublicIdFromOtp(otp)) return errorResponse('Invalid YubiKey OTP.', 400);
   const secret = readBodyString(body, ['masterPasswordHash', 'MasterPasswordHash', 'secret', 'Secret']);
   const verified = await verifyUserSecret(auth, user, secret);
   if (!verified) return errorResponse('User verification failed.', 400);
@@ -1701,8 +1734,6 @@ export async function handleBootstrapTwoFactorYubiKeyConfig(request: Request, en
     return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
 
-  const otp = readBodyString(body, ['otp', 'OTP', 'token', 'Token']).trim();
-  if (!yubiKeyPublicIdFromOtp(otp)) return attachRotatedIfCurrent(errorResponse('Invalid YubiKey OTP.', 400), stepUpResult, user);
   const credentials = await requestYubicoApiCredentials(user.email, otp);
   if (!credentials?.clientId || !credentials.secretKey) {
     return attachRotatedIfCurrent(errorResponse('Unable to initialize Yubico validation credentials.', 400), stepUpResult, user);
@@ -2128,9 +2159,11 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
       429
     );
   }
-  if (accountCheck.delayMs > 0) {
-    await new Promise((resolve) => setTimeout(resolve, accountCheck.delayMs));
-  }
+  // deep3000: progressive delay overlaps verification and is paid
+  // only on failure; a correct recovery must not wait it out.
+  const accountDelay = accountCheck.delayMs > 0
+    ? new Promise((resolve) => setTimeout(resolve, accountCheck.delayMs))
+    : null;
 
   const user = await storage.getUser(email);
   // Missing/inactive accounts verify against a null verifier, which pays the
@@ -2149,6 +2182,7 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
   // requests and budget-exhausted 429s return earlier and are not
   // logged per attempt, so this cannot become a write amplifier.
   const failRecover = async (reason: string): Promise<Response> => {
+    if (accountDelay) await accountDelay;
     await rateLimit.recordFailedLogin(recoverLimitKey);
     await safeWriteAuditEventSampled(env, {
       actorUserId: user?.id ?? null,
@@ -2388,10 +2422,13 @@ async function apiKey(request: Request, env: Env, userId: string, rotate: boolea
   if (!currentHash) return errorResponse('masterPasswordHash is required', 400);
   const valid = await auth.verifyPassword(currentHash, user.masterPasswordHash, user.email, user.id);
   if (!valid) return errorResponse('Invalid password', 400);
-  // Viewing/rotating the API key mints a credential that logs in
-  // without 2FA: same step-up bar as factor management.
+  // Minting/rotating the API key creates a credential that logs in
+  // without 2FA: same step-up bar as factor management. deep3000:
+  // viewing an existing key reveals nothing (hasApiKey only), so it
+  // must not burn a one-time step-up proof.
   const stepUpResult: TwoFactorStepUpResult = {};
-  if (!await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>, stepUpResult)) {
+  if ((rotate || !user.apiKey)
+    && !await verifyExistingTwoFactorStepUp(env, storage, user, body as Record<string, unknown>, stepUpResult)) {
     return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
 

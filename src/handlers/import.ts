@@ -556,7 +556,10 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
         }))
         : null,
       passwordHistory: Array.isArray(passwordHistory)
-        ? passwordHistory.filter(isPlainRecord).map((entry: any) => ({
+        ? passwordHistory.filter((entry: any) => isPlainRecord(entry)
+            && typeof readAliasedImportProp(entry, ['password', 'Password']) === 'string'
+            && (readAliasedImportProp(entry, ['password', 'Password']) as string) !== '')
+          .map((entry: any) => ({
           password: readAliasedImportProp(entry, ['password', 'Password']) ?? null,
           lastUsedDate: typeof readAliasedImportProp(entry, ['lastUsedDate', 'LastUsedDate']) === 'string'
             && !Number.isNaN(Date.parse(readAliasedImportProp(entry, ['lastUsedDate', 'LastUsedDate']) as string))

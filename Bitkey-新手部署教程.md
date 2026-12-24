@@ -10,7 +10,7 @@
 
 Bitkey 是可以自行部署的密码管理服务。网页密码库使用 Argon2id 和 XAES-256-GCM。浏览器扩展和 CLI 的历史测试结果见[客户端兼容性](./README_ZH.md#客户端兼容性)。
 
-新建实例或从 2.0 之前的版本切换时，请使用全新的 D1 和空的 KV 或 R2。旧账户和旧密文不会自动迁移。**已有 2.0 实例更新到 2.1 时，保留原数据库、文件存储和两个永久运行时密钥。**新的 Passkey 数据库字段会自动添加，不需要手动 SQL 或重建账户。
+新建实例或从 2.0 之前的版本切换时，请使用全新的 D1 和空的 KV 或 R2。旧账户和旧密文不会自动迁移。**已有 2.0 实例更新到 2.1 时，保留原数据库、文件存储和三个长期 Secret（`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY` 始终必需，`BACKUP_SETTINGS_ENCRYPTION_KEY` 在保存远程备份设置前必需）。**新的 Passkey 数据库字段会自动添加，不需要手动 SQL 或重建账户。
 
 本文说明两种附件存储方式：
 
@@ -38,7 +38,7 @@ KV 和 R2 都不是无限免费。KV 免费计划目前有每天 100,000 次读�
 1. 一个 GitHub 账号。
 2. 一个 Cloudflare 账号。
 3. 一个浏览器。
-4. 一份用于保存部署信息的安全记录，记录 Worker 名称、资源 ID、网址，两个永久运行时密钥 `JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、您的离线备份恢复文件，以及您为首次注册自行设定的一次性 `ADMIN_SETUP_KEY`。
+4. 一份用于保存部署信息的安全记录，记录 Worker 名称、资源 ID、网址，三个长期 Secret（`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`，以及远程备份用的 `BACKUP_SETTINGS_ENCRYPTION_KEY`）、您的离线备份恢复文件，以及您为首次注册自行设定的一次性 `ADMIN_SETUP_KEY`。
 
 默认 KV 路线主要在网页操作，不需要先安装 Git、Node.js，也不用上传 node_modules。
 

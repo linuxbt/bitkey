@@ -39,7 +39,7 @@ interface TotpRowProps {
 }
 
 function TotpRow(props: TotpRowProps) {
-  const name = props.cipher.decName || props.cipher.name || t('txt_no_name');
+  const name = props.cipher.decName || t('txt_no_name');
   // deep1320: username stays masked until reprompt is satisfied.
   const username = props.repromptSatisfied ? props.cipher.login?.decUsername || '' : '';
   const period = Math.max(1, props.live?.period || 30);
@@ -131,8 +131,8 @@ export default function TotpCodesPage(props: TotpCodesPageProps) {
       props.ciphers
         .filter((cipher) => isCipherVisibleInNormalVault(cipher) && !!cipher.login?.decTotp)
         .sort((a, b) => {
-          const nameA = (a.decName || a.name || '').trim();
-          const nameB = (b.decName || b.name || '').trim();
+          const nameA = (a.decName || '').trim();
+          const nameB = (b.decName || '').trim();
           return nameCollator.compare(nameA, nameB);
         }),
     [props.ciphers, nameCollator]

@@ -173,7 +173,7 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
     return errorResponse('Invalid JSON', 400);
   }
 
-  if (!body || typeof body !== 'object') {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return errorResponse('Invalid JSON', 400);
   }
   const expectedUpdatedAt = folder.updatedAt;

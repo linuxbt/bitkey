@@ -223,21 +223,33 @@ function assertValidTimeZone(timezone: string): string {
   }
 }
 
+// deep3000: only a real number or a plain decimal string counts —
+// Number(true)=1, Number([5])=5, Number('0x10')=16 and
+// Number('1e1')=10 must not silently become schedule values.
+function parseStrictScheduleInteger(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isInteger(value) ? value : null;
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+    return Number(value.trim());
+  }
+  return null;
+}
+
 function normalizeRetentionCount(value: unknown, fallback: number | null = 30): number | null {
   if (value === undefined) return fallback;
-  if (value === null || String(value).trim() === '') return null;
-  const count = Number(value);
-  if (!Number.isInteger(count) || count < 1 || count > 1000) {
+  if (value === null || (typeof value === 'string' && value.trim() === '')) return null;
+  const count = parseStrictScheduleInteger(value);
+  if (count === null || count < 1 || count > 1000) {
     throw new Error('Backup retention count must be between 1 and 1000');
   }
   return count;
 }
 
 function normalizeIntervalHours(value: unknown, fallback: number = BACKUP_DEFAULT_INTERVAL_HOURS): number {
-  const raw = value === undefined || value === null || value === '' ? fallback : Number(value);
+  const raw = value === undefined || value === null || value === ''
+    ? fallback : parseStrictScheduleInteger(value);
   // deep1560: legacy weekly/monthly schedules are 168/720 hours and
   // must stay saveable; the cap matches the monthly legacy value.
-  if (!Number.isInteger(raw) || raw < 1 || raw > 720) {
+  if (raw === null || raw < 1 || raw > 720) {
     throw new Error('Backup interval hours must be between 1 and 720');
   }
   return raw;
@@ -396,7 +408,16 @@ function normalizeRuntime(value: unknown): BackupRuntimeState {
   };
   return {
     lastAttemptAt: asIso(source.lastAttemptAt),
-    lastAttemptLocalDate: asTrimmedString(source.lastAttemptLocalDate) || null,
+    // deep3000: only a real YYYY-MM-DD calendar date is kept.
+    lastAttemptLocalDate: (() => {
+      const raw = asTrimmedString(source.lastAttemptLocalDate);
+      const match = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (!match) return null;
+      const parsed = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])));
+      return parsed.getUTCFullYear() === Number(match[1])
+        && parsed.getUTCMonth() === Number(match[2]) - 1
+        && parsed.getUTCDate() === Number(match[3]) ? raw : null;
+    })(),
     lastSuccessAt: asIso(source.lastSuccessAt),
     lastErrorAt: asIso(source.lastErrorAt),
     // Runtime strings are truncated, never rejected (legacy rows).
