@@ -3,12 +3,19 @@
  * water level and every other surface that can reveal or copy a secret
  * (TOTP codes page, password-health page): a cipher with `reprompt === 1`
  * must not reveal/copy until the master password is re-verified for that
- * cipher. Approval is per cipher; approving one never approves another.
+ * cipher. Approval is per cipher revision (`id:revisionDate`); approving
+ * one cipher never approves another, and a sync that rotates the secret
+ * (bumping revisionDate) does not inherit the old approval.
  */
 
 export interface RepromptCipherRef {
   id: string;
   reprompt?: number | null;
+  revisionDate?: string | null;
+}
+
+export function repromptApprovalKey(cipher: RepromptCipherRef): string {
+  return `${cipher.id}:${cipher.revisionDate || ''}`;
 }
 
 export function cipherRequiresReprompt(
@@ -19,8 +26,8 @@ export function cipherRequiresReprompt(
 
 export function isCipherRepromptSatisfied(
   cipher: RepromptCipherRef | null | undefined,
-  approvedCipherIds: ReadonlySet<string>
+  approvedCipherKeys: ReadonlySet<string>
 ): boolean {
   if (!cipher) return false;
-  return !cipherRequiresReprompt(cipher) || approvedCipherIds.has(cipher.id);
+  return !cipherRequiresReprompt(cipher) || approvedCipherKeys.has(repromptApprovalKey(cipher));
 }

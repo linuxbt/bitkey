@@ -34,6 +34,27 @@ advisories and scanner rules are evaluated against unchanged code, not
 only when someone pushes. A red scheduled run means "triage before the
 next deployment", even if the last push was green.
 
+## Scanner image bumps (manual)
+
+Dependabot covers the `npm` and `github-actions` ecosystems only
+(`.github/dependabot.yml`). The Semgrep CE and actionlint jobs run
+digest-pinned Docker images (`semgrep/semgrep@sha256:…` and
+`rhysd/actionlint@sha256:…` in `security-extra.yml`), and nothing
+opens a PR when those images age — a stale scanner silently stops
+seeing new rules and CVEs. Bump them by hand:
+
+- **Cadence:** review both digests at least monthly, and immediately
+  when a scanner advisory or a workflow change touches those jobs.
+- **How:** resolve the current upstream release digest, replace only
+  the `@sha256:…` pin in `security-extra.yml` (never switch to a
+  floating tag), then run the workflow manually
+  (`workflow_dispatch`) and confirm the Semgrep ERROR gate and the
+  actionlint job pass on the new image before merging. A digest bump
+  that turns a gate red is triaged like a new finding, not reverted
+  silently.
+- Keep the read-only checkout mount and `--network=none` flags as
+  they are; a bump changes the pin, not the sandbox shape.
+
 ## Dismissing a finding without weakening the gate
 
 - CodeQL: suppress in source with a standalone `// codeql[<rule-id>]`
@@ -53,14 +74,32 @@ next deployment", even if the last push was green.
 
 1. Merge and push only with green CI: Workers Builds deploys on push
    to the production branch without waiting for CI (deep2760), so the
-   green check must happen before the push, not after. Recommended
-   required status checks for
-   branch protection are the pull-request jobs: CodeQL Analyze (both
-   languages), Semgrep CE Scan, Gitleaks, OSV, npm audit, actionlint,
-   zizmor, the type-check/regression job, both feature-flag legs and
-   both Worker dry-run legs. Do not require OpenSSF Scorecard on pull
-   requests: it only runs on `main` and the schedule, where its gate
-   blocks those runs instead.
+   green check must happen before the push, not after. The exact
+   required status checks for branch protection are the
+   pull-request jobs below — copy the names verbatim (matrix legs are
+   separate checks; renaming a job in a workflow renames its check,
+   so update branch protection and this table together):
+
+   | Required check (exact name) | Workflow |
+   | --- | --- |
+   | `CodeQL Analyze (actions)` | `codeql.yml` |
+   | `CodeQL Analyze (javascript-typescript)` | `codeql.yml` |
+   | `Gitleaks Secret Scan` | `security-extra.yml` |
+   | `OSV Dependency Scan` (reusable workflow — select the exact `OSV Dependency Scan / …` entry GitHub lists on the PR) | `security-extra.yml` |
+   | `npm audit` | `security-extra.yml` |
+   | `Type checks, security regression and build` | `security-extra.yml` |
+   | `Feature-flag matrix (defaults-off)` | `security-extra.yml` |
+   | `Feature-flag matrix (send-apikey-invites-on)` | `security-extra.yml` |
+   | `Worker bundle dry-run (wrangler.kv.toml)` | `security-extra.yml` |
+   | `Worker bundle dry-run (wrangler.toml)` | `security-extra.yml` |
+   | `Semgrep CE Scan` | `security-extra.yml` |
+   | `GitHub Actions Syntax Scan` (actionlint) | `security-extra.yml` |
+   | `GitHub Actions Security Scan` (zizmor) | `security-extra.yml` |
+
+   Do not require OpenSSF Scorecard on pull requests: it only runs
+   on `main` and the schedule, where its gate blocks those runs
+   instead. The global-domain sync workflow is likewise not a
+   pull-request check.
 2. Deployment itself follows the deployment guide: Workers Builds
    auto-deploys the pushed production branch, or deploy manually with
    the guide's local commands. CI green proves the Worker bundles and

@@ -53,8 +53,9 @@ All notable changes to Bitkey are recorded here. Version history before
 - Fresh deployments land on the administrator registration form on first
   visit (and via Create account) even before the runtime Secrets are set;
   submitting stays refused server-side until they are configured.
-- Build/deploy are fast again: `build:ci` only builds the web assets and
-  the deploy scripts only run the local lockfile/domain checks.
+- Build/deploy are fast again: `build:ci` runs the local lockfile/domain
+  checks, then builds the web assets; the deploy scripts likewise only
+  run the local checks.
   Type-checks, the full test suite and registry validation run in
   GitHub Actions CI instead of on every deployment.
 

@@ -1211,7 +1211,7 @@ export async function executeConfiguredBackup(
     lastAttemptLocalDate: getBackupLocalDateKey(now, destination.schedule.timezone),
     lastErrorAt: null,
     lastErrorMessage: null,
-  }));
+  }), currentSettings.destinations.map((d) => d.id));
 
   try {
     await touchLease();
@@ -1561,7 +1561,7 @@ export async function executeConfiguredBackup(
       lastUploadedFileName: archive.fileName,
       lastUploadedSizeBytes: archive.bytes.byteLength,
       lastUploadedDestination: upload.remotePath,
-    }));
+    }), currentSettings.destinations.map((d) => d.id));
 
     await touchLease();
     await writeAuditLog(storage, actorUserId, `admin.backup.remote.${trigger}`, 'backup', null, {
@@ -1610,7 +1610,7 @@ export async function executeConfiguredBackup(
       ...runtime,
       lastErrorAt: new Date().toISOString(),
       lastErrorMessage: errorMessage,
-    }));
+    }), currentSettings.destinations.map((d) => d.id));
 
     await touchLease();
     await writeAuditLog(storage, actorUserId, `admin.backup.remote.${trigger}.failed`, 'backup', null, {

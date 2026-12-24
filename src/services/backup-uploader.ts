@@ -878,6 +878,35 @@ async function signedS3Request(
   });
 }
 
+// deep3600: bounded 64 KiB prefix read shared by the S3 PUT/DELETE
+// 200+XML <Error> checks. A hostile/buggy endpoint must not make us
+// buffer an unbounded body just to look for an error document; the
+// rest of the stream is cancelled, never drained.
+async function readS3ResponsePrefix(response: Response): Promise<string> {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < 64 * 1024) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const bounded = value.byteLength > 64 * 1024 - total
+        ? value.subarray(0, 64 * 1024 - total)
+        : value;
+      chunks.push(bounded);
+      total += bounded.byteLength;
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+  const prefixBytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { prefixBytes.set(chunk, offset); offset += chunk.byteLength; }
+  return new TextDecoder().decode(prefixBytes);
+}
+
 async function putToS3(
   config: S3BackupDestination,
   relativePath: string,
@@ -896,24 +925,7 @@ async function putToS3(
   // index generation for a write that never landed. A successful PUT
   // body is empty or a small XML receipt, so scan a bounded prefix.
   if (response.body) {
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    try {
-      while (total < 64 * 1024) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-        total += value.byteLength;
-      }
-    } finally {
-      await reader.cancel().catch(() => undefined);
-      reader.releaseLock();
-    }
-    const prefixBytes = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) { prefixBytes.set(chunk, offset); offset += chunk.byteLength; }
-    const prefix = new TextDecoder().decode(prefixBytes);
+    const prefix = await readS3ResponsePrefix(response);
     if (/<(?:[^:>\s]+:)?Error[\s>]/.test(prefix)) {
       const code = prefix.match(/<(?:[^:>\s]+:)?Code[^>]*>([^<]{1,128})</)?.[1]?.trim();
       throw new Error(`S3 upload failed: 200 response carried an XML error${code ? ` (${code})` : ''}`);
@@ -1073,10 +1085,12 @@ async function deleteFromS3(config: S3BackupDestination, relativePath: string): 
   if (!response.ok && response.status !== 404) {
     throw new Error(`S3 delete failed: ${response.status}`);
   }
-  // deep3480: same 200+XML <Error> trap as PUT.
+  // deep3480: same 200+XML <Error> trap as PUT. deep3600: scan the
+  // same bounded 64 KiB prefix instead of buffering the whole body;
+  // a body read failure still counts as no error document, as before.
   if (response.ok && response.body) {
-    const text = await response.text().catch(() => '');
-    if (/<(?:[^:>\s]+:)?Error[\s>]/.test(text.slice(0, 64 * 1024))) {
+    const prefix = await readS3ResponsePrefix(response).catch(() => '');
+    if (/<(?:[^:>\s]+:)?Error[\s>]/.test(prefix)) {
       throw new Error('S3 delete failed: 200 response carried an XML error');
     }
   }

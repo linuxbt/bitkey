@@ -8,6 +8,7 @@ import SecretInput from '@/components/SecretInput';
 import SensitiveProofFields from '@/components/SensitiveProofFields';
 import type { SensitiveProofInput } from '@/lib/api/shared';
 import { normalizeTotpInput } from '@/lib/crypto';
+import { looksLikeCipherString } from '@/lib/app-support';
 import type { Cipher, Folder, VaultDraft, VaultDraftField } from '@/lib/types';
 import { t } from '@/lib/i18n';
 import { cardBrand } from '@/lib/import-format-shared';
@@ -377,6 +378,12 @@ export default function VaultEditor(props: VaultEditorProps) {
 
   return (
     <>
+      {/* deep3600: while a save (or other busy action) is in flight the
+          whole edit area is locked, so edits made after the save snapshot
+          cannot be silently discarded when the save succeeds. Save/cancel
+          stay outside the fieldset. Inline styles neutralize the UA
+          fieldset border/margin/min-width so layout is unchanged. */}
+      <fieldset className="detail-switch-stage" disabled={props.busy} style={{ border: 0, margin: 0, padding: 0, minInlineSize: 0 }}>
       <div className="card">
         <div className="section-head">
           <h3 className="detail-title">{props.isCreating ? t('txt_new_type_header', { type: cipherTypeLabel(props.draft.type) }) : t('txt_edit_type_header', { type: cipherTypeLabel(props.draft.type) })}</h3>
@@ -707,7 +714,18 @@ export default function VaultEditor(props: VaultEditorProps) {
               const attachmentId = String(attachment?.id || '').trim();
               if (!attachmentId) return null;
               const removed = !!props.removedAttachmentIds[attachmentId];
-              const fileName = String(attachment.decFileName || attachment.fileName || attachmentId).trim() || attachmentId;
+              // deep3600: never show an EncString as a file name when the
+              // name decryption failed; plain legacy names show as-is.
+              const decName = String(attachment.decFileName || '').trim();
+              const storedName = String(attachment.fileName || '').trim();
+              const fileName =
+                decName && !looksLikeCipherString(decName)
+                  ? decName
+                  : storedName && !looksLikeCipherString(storedName)
+                    ? storedName
+                    : decName || storedName
+                      ? t('txt_decrypt_failed_2')
+                      : attachmentId;
               return (
                 <div key={`edit-attachment-${attachmentId}`} className={`attachment-row ${removed ? 'is-removed' : ''}`}>
                   <div className="attachment-main">
@@ -844,6 +862,7 @@ export default function VaultEditor(props: VaultEditorProps) {
           ))}
       </div>
 
+      </fieldset>
       <div className="detail-actions">
         <div className="actions">
           <button type="button" className="btn btn-primary" disabled={props.busy} onClick={props.onSave}>

@@ -186,7 +186,7 @@ export function translateServerError(message: string | null | undefined, fallbac
     'Backup export payload is invalid': 'txt_backup_error_export_payload_invalid',
     'Backup file checksum does not match its filename': 'txt_backup_error_file_checksum_mismatch',
     'Backup file is required': 'txt_backup_error_file_required',
-    'Backup interval hours must be between 1 and 99': 'txt_backup_error_interval_hours_range',
+    'Backup interval hours must be between 1 and 720': 'txt_backup_error_interval_hours_range',
     'Backup retention count must be between 1 and 1000': 'txt_backup_error_retention_count_range',
     'Backup run failed': 'txt_backup_error_run_failed',
     'Backup run payload is invalid': 'txt_backup_error_run_payload_invalid',

@@ -74,6 +74,13 @@ Bitkey does not currently operate a paid bug bounty program.
 
 Recent audit remediation applied on the default branch. Each entry names the affected area and the behavior after the change.
 
+> This log is frozen at the 2026-12-22 deep360 entries below; it is
+> not a complete record of later hardening. Subsequent changes on
+> the unreleased 2.2.0 branch (2.2 has not been released or tagged
+> yet) are recorded in [CHANGELOG.md](./CHANGELOG.md) under
+> `[2.2.0] - Unreleased` and in the deployment guides' behavior
+> notes — check there for the current state, not only here.
+
 ### 2.1 audit round (2026-12-15)
 
 | ID | Area | Fix |
@@ -207,7 +214,7 @@ Recent audit remediation applied on the default branch. Each entry names the aff
 | --- | --- |
 | Storage migration / config drift | Dual KV+R2 binding is documented as a migration state (writes to R2, read fallback to KV, deletes remove both, warning logged): the guides now give the correct order — back up, add R2 while keeping the KV binding, copy objects under identical keys, verify, only then drop `ATTACHMENTS_KV` from every config including `wrangler.my.toml` — since removing the KV binding first orphans old attachments (recoverable by rebinding the same namespace; orphan cleanup scans only R2 while dual-bound). Structural changes (R2 binding, `workers_dev`) must be mirrored in `wrangler.my.toml`; `deploy:local`/`dev:local` run a config-drift check and abort on drift or a missing file. Workers Builds build command is `npm run build:ci`. |
 | Placeholder secrets | The dummy-secret guard covers `JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY`, `BACKUP_SETTINGS_ENCRYPTION_KEY` and `ADMIN_SETUP_KEY`: any known dummy/placeholder value makes the whole site return `500` and skips all cron work, including scheduled backups, purges and maintenance sweeps. Docs now state placeholders must be replaced with real random values (or the variable deleted/not set), so a placeholder instance never silently runs without backups. |
-| Deploy/CI | GitHub Actions CI executes `npm ci`, supply-chain/registry validation, both TypeScript checks and the full test suite; Workers Builds `build:ci` only builds the web assets and `deploy`/`deploy:kv`/`deploy:local` only run the local lockfile/domain checks before deploying, so a deployment takes seconds instead of minutes. Do not deploy a commit whose CI is red. The global-domain sync uploads its generated files as an artifact before the gate checks, and meta `resolvedSha` is mandatory and pins the upstream commit. |
+| Deploy/CI | GitHub Actions CI executes `npm ci`, supply-chain/registry validation, both TypeScript checks and the full test suite; Workers Builds `build:ci` runs the local lockfile/domain validation and then builds the web assets, and `deploy`/`deploy:kv`/`deploy:local` only run the local lockfile/domain checks before deploying, so a deployment takes seconds instead of minutes. Do not deploy a commit whose CI is red. The global-domain sync uploads its generated files as an artifact before the gate checks, and meta `resolvedSha` is mandatory and pins the upstream commit. |
 | Backup/restore | Long-running writes whose write point lands inside a restore window return `503` for retry after the restore. Remote backups extracting past 64 MiB store attachment bytes as external blobs on the destination; the archive alone is not self-contained, restores must come from that destination (superseded by deep360: destination-selected import and CLI `--external-blobs-dir` merge both restore them). Local exports over the limit fail with an error. Session/audit/trusted tables have hard caps trimmed by cron, and orphaned attachment blobs are deleted automatically by cron. |
 | Import | Large imports chunk by bytes, not only item count; NodeWarden JSON import is capped at 256 MiB (use ZIP beyond that); attachments of skipped exact-duplicate items attach to the kept copy; overlong folder names warn at preflight; ~8 KB notes no longer false-positive the size limit. |
 | Authentication / UI | Deleting a YubiKey disables only that YubiKey, not other second factors. Bulk move/archive/soft-delete affecting more than 20 items/hour and text-Send overwrite/deletion-deferral beyond 20/hour require step-up (official clients refused past the limit; use the Web Vault). Missing i18n keys fall back to English instead of rendering blank or the raw key. |

@@ -247,7 +247,7 @@ wallet.dat
 *.age
 *.p8
 .envrc
-credentials/
+/credentials/
 *recovery-key*.txt
 
 # deep1680: remaining credential/export shapes (data extensions and
@@ -301,7 +301,13 @@ wrangler.*.toml
 .vault-token
 *seed-phrase*.txt
 *mnemonic*.txt
-*kubeconfig*
+kubeconfig
+*.kubeconfig
+*kubeconfig*.yaml
+*kubeconfig*.yml
+*kubeconfig*.json
+*kubeconfig*.txt
+.kube/
 *.agilekeychain/
 *.opvault/
 

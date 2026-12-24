@@ -6,6 +6,7 @@ import type { ExportRequest, ZipAttachmentEntry } from '@/lib/export-formats';
 import {
   attachNodeWardenEncryptedAttachmentPayload,
   buildAccountEncryptedBitwardenJsonString,
+  buildExportableCipherIndexById,
   buildBitwardenCsvString,
   buildBitwardenZipBytes,
   buildExportFileName,
@@ -1553,14 +1554,15 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
 
         const getNodeWardenAttachmentRecords = async () => {
           if (nodeWardenAttachmentsCache) return nodeWardenAttachmentsCache;
-          const [doc, attachments] = await Promise.all([getPlainJsonDoc(), zipAttachments()]);
-          const cipherIndexById = new Map<string, number>();
-          const items = Array.isArray(doc.items) ? (doc.items as Array<Record<string, unknown>>) : [];
-          for (let i = 0; i < items.length; i++) {
-            const id = String(items[i]?.id || '').trim();
-            if (id) cipherIndexById.set(id, i);
-          }
-          nodeWardenAttachmentsCache = await buildNodeWardenAttachmentRecords(attachments, cipherIndexById);
+          // deep3600: index from the fresh raw snapshot, not the
+          // plaintext document — the account-encrypted NodeWarden
+          // export stays available for items whose fields no longer
+          // decrypt, exactly like the plain account-encrypted export.
+          // Plain/password NodeWarden exports still build (and abort
+          // on) the plaintext document in their own branch.
+          const attachments = await zipAttachments();
+          nodeWardenAttachmentsCache = await buildNodeWardenAttachmentRecords(
+            attachments, buildExportableCipherIndexById(rawCiphers));
           return nodeWardenAttachmentsCache;
         };
 

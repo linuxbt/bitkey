@@ -23,11 +23,11 @@ test('reprompt approval is per cipher and never bulk-approves', () => {
   const otherGated = { id: 'b', reprompt: 1 };
   const plain = { id: 'c', reprompt: 0 };
   assert.equal(isCipherRepromptSatisfied(gated, new Set()), false);
-  assert.equal(isCipherRepromptSatisfied(gated, new Set(['a'])), true);
+  assert.equal(isCipherRepromptSatisfied(gated, new Set(['a:'])), true);
   // Approving one reprompt cipher must not approve another.
-  assert.equal(isCipherRepromptSatisfied(otherGated, new Set(['a'])), false);
+  assert.equal(isCipherRepromptSatisfied(otherGated, new Set(['a:'])), false);
   assert.equal(isCipherRepromptSatisfied(plain, new Set()), true);
-  assert.equal(isCipherRepromptSatisfied(null, new Set(['a'])), false);
+  assert.equal(isCipherRepromptSatisfied(null, new Set(['a:'])), false);
 });
 
 // --- (13) lock/logout must not leave a confirm executable ---
@@ -77,11 +77,11 @@ test('reprompt gate verifies master password before running the queued action', 
   const gate = read('webapp/src/components/RepromptGate.tsx');
   assert.match(gate, /await options\.onVerifyMasterPassword\(options\.emailForReprompt, repromptPassword\);/);
   // Approval is recorded per cipher, then the queued reveal/copy runs.
-  assert.match(gate, /next\.add\(cipherId\);/);
+  assert.match(gate, /next\.add\(approvalKey\);/);
   assert.match(gate, /action\?\.\(\);/);
   // Unsatisfied ciphers open the dialog instead of running the action.
-  assert.match(gate, /if \(isCipherRepromptSatisfied\(cipher, approvedCipherIds\)\) return true;/);
-  assert.match(gate, /setPendingCipherId\(cipher\.id\);\s+return false;/);
+  assert.match(gate, /if \(isCipherRepromptSatisfied\(cipher, approvedCipherKeys\)\) return true;/);
+  assert.match(gate, /setPendingApprovalKey\(repromptApprovalKey\(cipher\)\);\s+return false;/);
 });
 
 test('TOTP page masks, does not compute, and gates copy for reprompt ciphers', () => {
@@ -90,7 +90,7 @@ test('TOTP page masks, does not compute, and gates copy for reprompt ciphers', (
   assert.match(page, /!props\.repromptSatisfied \? '••• •••'/);
   assert.match(page, /repromptSatisfied=\{reprompt\.isSatisfied\(cipher\)\}/);
   // Codes for unapproved reprompt ciphers are not even computed.
-  assert.match(page, /const visibleItems = totpItems\.filter\(\s+\(cipher\) => !cipherRequiresReprompt\(cipher\) \|\| approvedCipherIds\.has\(cipher\.id\)/);
+  assert.match(page, /const visibleItems = totpItems\.filter\(\s+\(cipher\) => !cipherRequiresReprompt\(cipher\) \|\| approvedCipherKeys\.has\(repromptApprovalKey\(cipher\)\)/);
   // Copy goes through the gate; the raw copy helper is only reached via it.
   assert.match(page, /if \(!reprompt\.ensureReprompt\(cipher, \(\) => void doCopyCode\(cipher\)\)\) return;/);
   assert.equal(page.match(/doCopyCode\(cipher\)/g)?.length, 2);

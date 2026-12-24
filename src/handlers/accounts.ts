@@ -1652,6 +1652,29 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
     && submittedPublicIds.every((publicId, index) => publicId === (storedPublicIds[index] ?? null))) {
     return jsonResponse(await yubiKeySettingsResponse(storage, env, user, { includeSecretKey: false }));
   }
+  // deep3600: pure local checks before step-up, so a doomed
+  // registration never burns a one-time proof — a public-id-only
+  // value for a key that is not already registered, and the
+  // admin-only Yubico-credentials bootstrap. Online OTP
+  // verification stays after step-up; the post-proof checks in
+  // the loop below remain authoritative for races.
+  const registeredPublicIds = userYubiKeyPublicIds(user);
+  let needsYubicoCredentials = false;
+  for (const key of keys) {
+    const trimmed = key.trim();
+    if (!trimmed) continue;
+    if (isYubiKeyPublicId(trimmed)) {
+      if (!registeredPublicIds.includes(yubiKeyPublicIdFromOtp(trimmed)!)) {
+        return errorResponse('A full YubiKey OTP is required to register a new key.', 400);
+      }
+    } else {
+      needsYubicoCredentials = true;
+    }
+  }
+  if (needsYubicoCredentials && user.role !== 'admin'
+    && !await getYubicoCredentials(env.DB, env.ACCOUNT_ENCRYPTION_KEY)) {
+    return errorResponse('An administrator must configure Yubico validation credentials.', 403);
+  }
   // Replacing the whole YubiKey set (or first-enabling it while another
   // factor exists) needs proof of the existing factor, not just the
   // master password. First enable with no factor is not blocked.

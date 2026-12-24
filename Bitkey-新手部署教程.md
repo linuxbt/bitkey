@@ -1,6 +1,6 @@
 # Bitkey 新手部署与使用教程
 
-> 适用于 linuxbt/bitkey 2.1。按 2026 年 12 月 15 日的项目配置编写。
+> 适用于 linuxbt/bitkey 2.1（最新已发布版本），按 2026 年 12 月 15 日的项目配置编写；标注处含未发布的 2.2.0 默认分支行为说明。2.2 尚未发布、未打 tag；未发布变更见 [CHANGELOG.md](./CHANGELOG.md)。
 > 默认使用 **Cloudflare Workers + D1 + KV**，不需要为附件存储开通 R2。
 > Cloudflare 页面名称可能变化；请按本文中的英文选项名称寻找对应入口。
 
@@ -135,7 +135,7 @@ Cloudflare 项目名应与 Wrangler 配置里的 name 一致。若改 Worker 名
 | `ENABLE_SEND` | `1` | 文本和文件 Send、公开分享链接、Send 同步。 |
 | `ENABLE_INVITES` | `1` | 邀请码注册。默认关闭；首位管理员仍通过预配置的 `ADMIN_SETUP_KEY` 创建。 |
 
-1. 打开 **Workers & Pages → 你的 Worker → Settings → Builds**，按需添加**构建变量**，名称和值分开填写。仅在 Worker 运行时的 Variables and Secrets 中添加同名变量不会生效。
+1. 打开 **Workers & Pages → 你的 Worker → Settings → Builds**，按需添加**构建变量**，名称和值分开填写。仅在 Worker 运行时的 Variables and Secrets 中添加同名变量不会生效。这三个构建变量是全套配置里唯一的明文变量：5.1 节的所有运行时变量一律用 Secret。
 2. 构建命令保持 `npm run build:ci`，部署命令保持 `npm run deploy`。保存后，触发一次新的生产构建和部署。直接运行 `wrangler deploy` 会跳过项目的 Worker 开关处理。
 3. 刷新网页密码库，按启用的功能检查账户设置中的密钥选项卡或导航栏中的 Send 入口。
 
@@ -163,7 +163,7 @@ npm run deploy
 5. 值填写自己生成的、至少 32 字符的强随机字符串，建议使用 64 字符的随机十六进制值。
 6. 保存，并按页面提示部署/应用配置，使其生效。
 
-这是 **Worker 运行时** 的 Secret，不是 Settings → Builds 中的构建变量。
+这是 **Worker 运行时** 的 Secret，不是 Settings → Builds 中的构建变量。口径统一：**所有** Worker 运行时变量一律用 Secret（类型选 **Secret**，不要用控制台 Text，也不要写进 Wrangler 配置的明文 `[vars]`——配置校验器会拦截已知运行时变量名）；唯一的明文变量是 4.4 节的三个 `ENABLE_API_KEY`/`ENABLE_SEND`/`ENABLE_INVITES` **构建**变量（`ENABLE_PUSH_RELAY` 虽带同样前缀，但它是运行时变量，同样用 Secret）。
 
 如果你有 Windows PowerShell，可在自己的电脑运行以下命令生成随机值，然后复制结果到 Secret 中：
 
@@ -203,11 +203,11 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
 
 **使用远程备份时**，请用上面的命令再单独生成一个 32 字节的标准 Base64 密钥，保存为 Secret `BACKUP_SETTINGS_ENCRYPTION_KEY`。在[备份配置迁移核验](./README_ZH.md#本次安全升级与备份兼容性)通过前，保留原 `JWT_SECRET`。
 
-在 Worker 的 **Settings → Variables and Secrets** 中添加运行时变量 `BACKUP_ALLOWED_HOSTS`，类型可选 `Text` 或 `Secret`。两种类型都直接填写可信的最终主机名，用英文逗号分隔，例如 `dav.example.com,vault.s3.example.com`。S3 虚拟主机模式要包含桶名。
+在 Worker 的 **Settings → Variables and Secrets** 中添加运行时变量 `BACKUP_ALLOWED_HOSTS`，类型选 `Secret`（不要选 `Text`）。直接填写可信的最终主机名，用英文逗号分隔，例如 `dav.example.com,vault.s3.example.com`。S3 虚拟主机模式要包含桶名。
 
-可选变量（同样建议用 **Secret** 类型）：`WEBAUTHN_RP_NAME` 是 Passkey 提示中显示的名称（默认 `NodeWarden`）；`YUBICO_VALIDATION_URLS` 是逗号分隔的 HTTPS Yubico 验证端点（自建镜像），不设置则用 Yubico 默认端点，非 HTTPS/私有/回环地址会被忽略。
+可选变量（同样一律用 **Secret** 类型）：`WEBAUTHN_RP_NAME` 是 Passkey 提示中显示的名称（默认 `NodeWarden`）；`YUBICO_VALIDATION_URLS` 是逗号分隔的 HTTPS Yubico 验证端点（自建镜像），不设置则用 Yubico 默认端点，非 HTTPS/私有/回环地址会被忽略。
 
-**如果优先考虑隐私，建议选择 `Secret`**。保存后，Cloudflare 控制台会隐藏白名单原文。Bitkey 中有权查看备份设置的管理员仍能看到已配置的备份地址。
+选 `Secret` 后，Cloudflare 控制台会隐藏白名单原文。Bitkey 中有权查看备份设置的管理员仍能看到已配置的备份地址。
 
 **没有 RSA 兼容开关**
 
@@ -238,9 +238,9 @@ try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') 
 
 #### Web Vault Passkey 来源（`WEBAUTHN_ALLOWED_ORIGINS` 或 `WEBAUTHN_RP_ID`）
 
-2.2 起服务端不再信任请求自身的 origin：Web Vault 中的 Passkey 仪式只按配置的来源列表加官方客户端常量校验。两个变量都不设时，Web Vault 浏览器 Passkey 验不过（官方 Bitwarden 客户端、扩展、桌面端不受影响）。
+未发布的 2.2 分支起，服务端不再信任请求自身的 origin：Web Vault 中的 Passkey 仪式只按配置的来源列表加官方客户端常量校验。两个变量都不设时，Web Vault 浏览器 Passkey 验不过（官方 Bitwarden 客户端、扩展、桌面端不受影响）。
 
-在 **Settings → Variables and Secrets** 中二选一（或都设），类型选 **Secret**（推荐，控制台不显示您的域名；选 **Text** 也能用，运行时读取无区别）。真实域名不要写进公开仓库的 `wrangler.toml`。已按 Text 设好的照样能用；要转换须先删 Text 条目，再同名加 Secret（同名不能两种类型共存）。
+在 **Settings → Variables and Secrets** 中二选一（或都设），类型选 **Secret**（控制台不显示您的域名；不要选 **Text**）。真实域名不要写进公开仓库的 `wrangler.toml`。已按 Text 设好的照样能用；要转换须先删 Text 条目，再同名加 Secret（同名不能两种类型共存）。
 
 **方式一（推荐）：`WEBAUTHN_ALLOWED_ORIGINS`**——值填打开 Web Vault 的确切来源，格式 `https://<您的域名>`（带协议、不带尾部 `/`），多个域名逗号分隔。非 HTTPS 与私有/回环地址会被忽略。
 
@@ -401,7 +401,7 @@ preview_urls = false
 - 下载回读验证：远程备份上传后会下载回读并校验哈希，通过后才清理旧备份，同大小的损坏上传不能替换最后一份好备份（每次远程备份多一次全量下载）。
 - 退役激活恢复密钥会先提示并关闭全部远程备份计划；已有备份仍可还原，新备份等替代密钥注册。
 - V4 远程恢复是本地解密再导入：服务端无法解密 V4 归档。下载后用恢复 CLI 以恢复文件+固定签名公钥在本地解密，再导入明文包并立即删除。
-- 备份间隔语义：计划在所选时区的所选时间启动，按所选小时数重复，每天从该启动时间重置；错过的时槽在下一个 tick 补跑、每槽只尝试一次。
+- 备份间隔语义：间隔范围 1–720 小时。间隔 ≤24 小时时，计划在所选时区的所选时间启动、按所选小时数重复、每天从该启动时间重置；间隔 >24 小时时按固定锚点日期起算的锚点网格重复（如 48 小时即隔天同一时间），不按天重置。错过的时槽在下一个 tick 补跑、每槽只尝试一次。
 - CSV 保真：CSV 密码/TOTP 逐字节保留，公式中和只对非秘密列；不要用电子表格打开 CSV 导出。
 - bfcache 锁定回读：通过前进/后退缓存回到标签页（或解冻/重新可见）时会回读已存的锁定状态，在其他标签页锁定的保险库不会以未锁定状态从缓存页复活。
 - CI 门禁：GitHub Actions（含 `npm run i18n:validate`）是门禁、不是部署流水线——不持有 Cloudflare 凭据，合并到 main 不部署。Cloudflare Workers Builds 则在推送生产分支时自动部署、不等 CI：推送或同步 fork 前先确认该提交 CI 全绿，定时任务变红须在下次部署前处理（见 `.github/CI.md`）。
@@ -615,6 +615,18 @@ git push origin main
 
 2.0 无法直接恢复旧密码库，即使 1.0 的备份也使用格式 3。需要回退时请保留旧版恢复环境，避免在唯一的生产数据库上来回切换。具体兼容性见 [README](./README_ZH.md#本次安全升级与备份兼容性)。
 
+### 8.4 回滚矩阵（现行行为）
+
+| 回滚动作 | 会回退什么 | **不会**回退什么 | 配套步骤 |
+|---|---|---|---|
+| Cloudflare 版本回滚 / Git 撤销后重新部署（只回滚代码） | Worker 代码与前端资源 | D1 数据与 schema 版本、KV/R2 对象、控制台 Secret、绑定、路由/自定义域名、cron 触发器 | 回滚前确认旧代码能容忍新代码写入的数据/schema；回滚后验证登录、同步与附件。 |
+| 撤销 Wrangler 配置（模板或 `wrangler.my.toml`） | 下次部署时的部署形态 | 已部署的任何东西；控制台侧绑定/Secret/路由 | 结构项改动同步两份模板（及 `wrangler.my.toml`）；必须重新部署——只改文件不影响线上。 |
+| 关闭 `ENABLE_*` 构建功能 | 重新构建并部署后的功能可用性 | 已存 API key/Send/邀请、现有会话、已下载副本 | 重新构建并部署；仍有效的密钥/链接在重新启用后可继续用。 |
+| 还原实例备份归档 | 归档内的保险库/账户数据 | 归档之后的变更；Sends、设备、邀请、会话与 API key 会被**清掉**，备份信任锚被清掉，出站计划在重新激活前保持停用 | V4 先在本地解密；还原后重新注册恢复公钥、重新 pin 签名公钥、重填目的地凭据、重新激活计划，各设备重新登录。演练在隔离实例做，不要在生产做。 |
+| 还原 D1 + KV/R2 快照 | 数据库与文件存储回到快照时点 | 快照之后写入的一切；Secret/绑定（除非另行还原） | 还原同一时点、同一实例的匹配集合；切换期间暂停写入。 |
+| 回滚 Secret 变更 | 该 Secret 的令牌签名/解密行为 | 用另一值加密的数据 | 没有匹配数据时不要回滚 `ACCOUNT_ENCRYPTION_KEY`/`BACKUP_SETTINGS_ENCRYPTION_KEY`；更换 `JWT_SECRET` 会使已签令牌失效（客户端重新登录）。 |
+| 回到 2.0 之前/旧格式版本 | 不会自动回退任何东西 | 现行格式数据旧版读不了，旧归档也不能还原进 2.0+ | 保留可信的旧版恢复环境及其独立 D1/存储；不要在生产数据库上来回切换。 |
+
 ## 9. 固定资源 ID（必做）、改名与第二实例
 
 仓库自带的配置是**按名称解析资源**的：D1 按 `database_name` 找，KV 由 `scripts/ensure-kv.cjs` 按 Worker 的 `name` 找。按名称解析只适用于首次部署。**首次部署成功后，把固定 ID 写进配置是必做步骤，不是可选的加固建议**——但要写进**本地、被 gitignore 的配置**，不是受跟踪的模板：生产资源 ID 指向你的真实数据库与命名空间，没人应该被迫把它提交进（可能公开的）fork 才能安全部署。
@@ -744,7 +756,7 @@ id = "替换为你现有KV命名空间的真实ID"
 
 - 存储迁移与本地配置：KV 与 R2 双绑时新文件写 R2、读取先查 R2 未命中回退 KV、删除两边都删，并在日志警告——这是迁移期状态，不是终态。正确顺序：先做可恢复备份 → 加 R2 绑定但**保留** KV 绑定部署 → 把 KV 对象按相同键名复制到 R2（正确处理原 KV 元数据）→ 核对数量、大小并抽查旧附件与文件 Send 下载 → 确认无误后才从所有 Wrangler 配置（含 `wrangler.my.toml`）删掉 `ATTACHMENTS_KV` 绑定再部署。复制完成前就删 KV 绑定，旧附件会成孤儿：字节还在原 KV 命名空间里、Worker 够不着，把同一命名空间重新绑回即可恢复；双绑期间孤儿清理只扫 R2，不会替你清 KV 残留。改 R2 绑定、`workers_dev` 等结构项时，两份 Wrangler 模板与本地 `wrangler.my.toml` 必须同步改同一项；`npm run deploy:local` / `dev:local` 先跑配置漂移检测，`wrangler.my.toml` 缺失或与模板结构不一致会直接报错中止——按报错补齐，不要绕过检测。Workers Builds 的 Build command 填 `npm run build:ci`，不要再填 `npm run build`。
 - 占位密钥：`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY` 任一为已知 dummy/占位值（含 `.dev.vars.example` 原值），全站请求返回 `500`，且 cron 全部跳过——定时备份、回收站/过期 Send 清理、维护清扫都不跑，实例不会自己备份。占位值必须换成真随机值；暂时不用远程备份就不要设置 `BACKUP_SETTINGS_ENCRYPTION_KEY`，注册完成后 `ADMIN_SETUP_KEY` 直接删除，不要留占位。看到全站 `500` 先查这四把钥匙，不要先怀疑数据库。
-- 部署/CI 门禁：GitHub Actions CI 跑 `npm ci` + 供应链/registry 校验 + 双 tsc（服务端 + webapp）+ 全测试；Workers Builds 的 `npm run build:ci` 只构建前端资源，`npm run deploy` 只跑本地 lockfile/域名校验，构建部署只要几十秒。CI 红的提交不要部署，也不要用裸 `wrangler deploy` 绕过。从零部署第一次访问会直接进管理员注册页（Secret 还没设也一样）——先设好 Secret 再注册，没设好提交会被服务端拒绝。是否已注册只看 D1（是否还有账户），与 KV 绑定无关，重新添加 KV 变量不会改变注册判定；若停在登录页，打开 `/api/web-bootstrap` 看返回：未注册应为 `registrationInviteRequired:false`，返回 500 时登录页会直接显示数据库初始化失败的具体原因（如复用旧 D1 缺后来加的列，部署后 schema 自愈补齐），先看该提示与四把钥匙，不要反复改 KV。
+- 部署/CI 门禁：GitHub Actions CI 跑 `npm ci` + 供应链/registry 校验 + 双 tsc（服务端 + webapp）+ 全测试；Workers Builds 的 `npm run build:ci` 先跑本地 lockfile/域名校验、再构建前端资源，`npm run deploy` 只跑本地 lockfile/域名校验，构建部署只要几十秒。CI 红的提交不要部署，也不要用裸 `wrangler deploy` 绕过。从零部署第一次访问会直接进管理员注册页（Secret 还没设也一样）——先设好 Secret 再注册，没设好提交会被服务端拒绝。是否已注册只看 D1（是否还有账户），与 KV 绑定无关，重新添加 KV 变量不会改变注册判定；若停在登录页，打开 `/api/web-bootstrap` 看返回：未注册应为 `registrationInviteRequired:false`，返回 500 时登录页会直接显示数据库初始化失败的具体原因（如复用旧 D1 缺后来加的列，部署后 schema 自愈补齐），先看该提示与四把钥匙，不要反复改 KV。
 - 备份/恢复补充：恢复进行期间，长写操作的写点若落在恢复窗口内会返回 `503`，等恢复完成后重试，不要当数据丢失。远程备份归档预计解压超过 64 MiB（以附件为主）时，附件字节改存备份目的地的外部 blob，归档本身不自包含：只拷走归档文件恢复不了附件，必须从同一目的地恢复，或用恢复 CLI 合并 blob（`--external-blobs-dir`，见下 Deep360 说明）；只保留归档文件会丢附件。本地导出超过上限直接报错——改用远程备份（走外部 blob）或导出不含附件的版本。会话、审计、trusted 等表有硬上限，cron 维护清扫自动裁剪；没有元数据行的孤儿附件 blob 由 cron 自动删除（双绑时只扫 R2，见上）。审计日志保留选「永久保留」或「不限制条数」仍受该硬上限约束：每位操作者最多保留最新 50,000 条。
 - 导入补充：大导入分片按字节切，不只按条数，单片不会过大。NodeWarden JSON 导入上限 256 MiB，超大改用 ZIP 导入。文件内重复条目被跳过时，其附件挂到保留的那份副本上，不再随重复条目一起丢。超长文件夹名在导入前预检警告，先改名再导入可避免中途失败。约 8 KB 的笔记不再误报超限。
 - 认证与界面补充：删除 YubiKey 只停用 YubiKey 本身，TOTP、Passkey 等其他二步因子不受影响，不会被连带关掉。批量移动/归档/软删除一小时内受影响条目超过 20 个须 step-up；文本 Send 覆写内容、延后删除日期一小时超过 20 次须 step-up。官方客户端超限会被拒，改用 Web Vault 完成（界面会索取证明）；登录、同步、自动填充不受影响。界面语言缺某个翻译键时回退英文显示，不会空白或显示键名。Web Vault 登录表单有可选 TOTP 验证码框：已启用 TOTP 时可与主密码一次提交，省一轮两步验证请求；填错或过期仍会进入原两步验证流程，不填则与旧流程相同。
@@ -787,7 +799,7 @@ id = "替换为你现有KV命名空间的真实ID"
 - Deep3240（行为变化）：原样重交 YubiKey/TOTP 设置不再回显 Yubico secret 且计入 step-up 预算；有 TOTP/YubiKey 时可删唯一 WebAuthn 二步凭证；登录 Passkey 注册期间因子状态变化须重走。导入保留源 creationDate（钳制），type/reprompt 非整数或 favorite 非布尔的条目跳过并报告。Send 密码上限对齐公开访问的 1024 字符，文件 Send 更新改名生效或明确报错，Send 列表不再显示已到删除日期的行。CSV 导出在秘密单元格可能被当作表格公式时警告（永不转义原值）。轮换恢复码提示不再自动消失，打印 Web Vault 不输出内容，恢复 CLI 私钥文件最后写。`npm ci` 前先跑 `node scripts/validate-supply-chain.mjs --lockfile`（上方命令片段已包含）。
 - Deep3480（行为变化）：停用不存在的设备不再消耗一次性 step-up 码；备份保留数留空（保留全部）时仍会清理孤儿附件 blob；本地恢复 CLI 外部 blob 合并上限改为 64 MiB（更大归档请用选目的地导入）；配置校验拒绝明文 [vars] 中以 _KEY 结尾的键（请用 Secret）。生成器强度按实际词表熵计算。
 - Deep3360（行为变化）：无目标的设备信任撤销、管理员同状态封禁/解封不再消耗一次性 step-up 码；域名规则保存超存储配额在验码前以 413 拒绝，多个备份操作目标无效时同样先拒。条目创建/更新要求 reprompt 为整数 0/1、autofillOnPageLoad 为布尔（官方客户端本就如此发送）。WebDAV 备份目录超过 10000 项时 listing 直接报错，不再静默截断。所有 Cloudflare 变量（含功能开关）都应设为 Secret（不要用明文 Text）。Web Vault 的 reprompt 输入框不再接受浏览器自动填充。
-
+- Deep3600（行为变化）：登录竞态加了守卫，陈旧的登录响应不能把已锁定/已登出的会话复活；编辑文本 Send 时未改动的文本字段不再被清空；编辑进行中条目 selection 冻结，后台同步不能把保存目标换掉；附件配额检查放行不增长的替换，不再在上限处一律拒绝；sync 缓存键包含应用版本，升级部署后不会再喂陈旧的缓存同步；配置校验器现在拦截明文 `[vars]` 中的已知运行时变量（`WEBAUTHN_*`、`BACKUP_ALLOWED_HOSTS`、`HIDE_WEB_VAULT`、`DISABLE_ICON_DOWNLOAD`、`ENABLE_PUSH_RELAY`、`YUBICO_VALIDATION_URLS`）——请按 5.1 节配置为 Secret。正常登录、同步与自动填充其余不变。
 
 ## 13. 官方参考资料
 

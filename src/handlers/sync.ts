@@ -1,5 +1,6 @@
 import { Env, SyncResponse, CipherResponse, FolderResponse, ProfileResponse, User } from '../types';
 import { isSendEnabled } from '../../shared/features';
+import { APP_VERSION } from '../../shared/app-version';
 import { StorageService, primaryConsistentDb } from '../services/storage';
 import { errorResponse } from '../utils/response';
 import { cipherToResponse, isCipherResponseSyncCompatible, isValidEncString, shouldPreserveRepairableCipherUris } from './ciphers';
@@ -33,7 +34,10 @@ function buildSyncCacheRequest(
   const cacheUrl = new URL(
     // stalefix: v3 abandons any v2 entry cached from a lagging
     // replica read under the then-current revision key.
-    `/__nodewarden/cache/sync/v3/${encodeURIComponent(userId)}/${encodeURIComponent(revisionDate)}/${encodeURIComponent(securityStampHash)}/${encodeURIComponent(accountPasskeyCacheTag)}/${hasTwoFactorPasskey ? '1' : '0'}/${excludeDomains ? '1' : '0'}/${excludeSends ? '1' : '0'}/${preserveRepairableUris ? '1' : '0'}`,
+    // deep3600: APP_VERSION in the key, so the first sync after an
+    // upgrade deploy misses instead of serving a body shaped (and
+    // global-domain-expanded) by the previous release for the TTL.
+    `/__nodewarden/cache/sync/v3/${encodeURIComponent(APP_VERSION)}/${encodeURIComponent(userId)}/${encodeURIComponent(revisionDate)}/${encodeURIComponent(securityStampHash)}/${encodeURIComponent(accountPasskeyCacheTag)}/${hasTwoFactorPasskey ? '1' : '0'}/${excludeDomains ? '1' : '0'}/${excludeSends ? '1' : '0'}/${preserveRepairableUris ? '1' : '0'}`,
     url.origin
   );
   return new Request(cacheUrl.toString(), { method: 'GET' });

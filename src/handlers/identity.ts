@@ -128,6 +128,13 @@ async function persistAndResolveDeviceSession(
   if (existing && (!persisted || persisted.createdAt !== existing.createdAt)) return 'revoked';
   // deep2760: banned mid-login is refused the same way.
   if (persisted?.banned) return 'banned';
+  // deep3600: the guarded upsert did not land and the stamp the
+  // lookup saw has been rotated (or cleared) — adopting the new
+  // stamp would hand this login a session the rotation meant to
+  // kill. A lookup with an empty stamp may still adopt a stamp a
+  // concurrent first fill landed.
+  if (existing && String(existing.sessionStamp || '').trim() && persisted
+    && String(persisted.sessionStamp || '').trim() !== sessionStamp) return 'revoked';
   // At the per-user device cap a brand-new device gets no device row (and
   // therefore no trust material or acting-device binding), but login
   // itself still succeeds: filling the cap must not lock the owner out
@@ -882,9 +889,27 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       user, predictedDeviceSession, resolveRefreshClientType(request, body)
     );
     finalStatements.push(preparedRefresh.statement);
+    // deep3600: user banned or security stamp rotated after the
+    // login lookup must not leave this batch having minted a
+    // session. The refresh insert itself is unguarded, so a
+    // same-batch guard delete rides right behind it: it removes
+    // the just-inserted token (and any equally stale same-stamp
+    // tokens) only while the user is no longer active with the
+    // stamp this login verified. No extra round trip; a nonzero
+    // change count below refuses the login before Key issuance.
+    const refreshGuardIndex = finalStatements.length;
+    finalStatements.push(env.DB
+      .prepare(
+        'DELETE FROM refresh_tokens WHERE user_id = ? AND security_stamp = ? ' +
+        "AND NOT EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active' AND security_stamp = ?)"
+      )
+      .bind(user.id, user.securityStamp, user.id, user.securityStamp));
     // Audit only after the final batch commits: a batch failure
     // must not leave a login-success audit row behind.
     const finalResults = await storage.batchStatements(finalStatements);
+    if (Number(finalResults[refreshGuardIndex]?.meta?.changes ?? 0) > 0) {
+      return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
+    }
     await safeWriteAuditEvent(env, {
       actorUserId: user.id,
       action: 'auth.login.success',
@@ -952,6 +977,14 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         // deep2760: banned or stamp-less after the batch refuses
         // the same way instead of issuing an unbound session.
         if (persisted.banned || !String(persisted.sessionStamp || '').trim()) {
+          await storage.deleteRefreshToken(preparedRefresh.token).catch(() => undefined);
+          return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
+        }
+        // deep3600: stamp rotated mid-login (guarded upsert did
+        // not land) refuses instead of adopting the new stamp.
+        // An empty lookup stamp may still adopt a concurrent fill.
+        if (String(lookup.device.sessionStamp || '').trim()
+          && String(persisted.sessionStamp || '').trim() !== candidateStamp) {
           await storage.deleteRefreshToken(preparedRefresh.token).catch(() => undefined);
           return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
         }

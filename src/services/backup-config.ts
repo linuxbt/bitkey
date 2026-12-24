@@ -633,6 +633,41 @@ async function loadBackupRuntimeStates(storage: StorageService): Promise<Map<str
   }
 }
 
+// deep3600: runtime rows only ever grew — deleting a destination
+// left its runtime entry behind forever, and every later runtime
+// update carried the dead ids along. Prune entries whose id is not
+// a current destination. Surviving entries are kept byte-for-byte
+// (not re-normalized), and the CAS retry re-reads before writing so
+// a concurrent run's runtime update for a surviving destination is
+// never clobbered. No stale ids means no write at all.
+async function pruneStaleBackupRuntimeStates(
+  storage: StorageService,
+  currentDestinationIds: ReadonlySet<string>
+): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const raw = await storage.getConfigValue(BACKUP_RUNTIME_CONFIG_KEY);
+    if (!raw) return;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (!isPlainObject(parsed) || !isPlainObject(parsed.destinations)) return;
+    const staleIds = Object.keys(parsed.destinations)
+      .filter((id) => !currentDestinationIds.has(id));
+    if (!staleIds.length) return;
+    const destinations = { ...parsed.destinations };
+    for (const id of staleIds) delete destinations[id];
+    const written = await storage.compareAndSwapConfigValue(
+      BACKUP_RUNTIME_CONFIG_KEY,
+      raw,
+      JSON.stringify({ ...parsed, destinations })
+    );
+    if (written) return;
+  }
+}
+
 function mergeRuntimeStates(settings: BackupSettings, runtimes: Map<string, BackupRuntimeState>): BackupSettings {
   return {
     destinations: settings.destinations.map((destination) => ({
@@ -910,7 +945,9 @@ export async function saveBackupSettings(storage: StorageService, env: Env, sett
  * Throws BackupSettingsConflictError when another writer won. Returns the
  * new stored envelope. Runtime states live in their own row and are
  * deliberately not rewritten here, so a settings save cannot clobber a
- * backup run's concurrent runtime update.
+ * backup run's concurrent runtime update — deep3600 only prunes
+ * runtime entries for destinations this save removed (CAS-guarded,
+ * surviving entries untouched).
  */
 export async function saveBackupSettingsCas(
   storage: StorageService,
@@ -918,7 +955,6 @@ export async function saveBackupSettingsCas(
   settings: BackupSettings,
   expectedRaw: string | null
 ): Promise<string> {
-  void storage;
   const encrypted = await encryptBackupSettingsEnvelope(serializeBackupSettings(settings), env);
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL)').run();
   const result = expectedRaw === null
@@ -928,6 +964,17 @@ export async function saveBackupSettingsCas(
     : await env.DB.prepare('UPDATE config SET value = ? WHERE key = ? AND value = ?')
         .bind(encrypted, BACKUP_SETTINGS_CONFIG_KEY, expectedRaw).run();
   if (!result.meta.changes) throw new BackupSettingsConflictError();
+  // The settings write already committed; a prune failure must not
+  // report the save as failed. The next save/update retries it. If a
+  // newer save already replaced this envelope, skip: that save prunes
+  // against its own destination set.
+  await (async () => {
+    if (await storage.getConfigValue(BACKUP_SETTINGS_CONFIG_KEY) !== encrypted) return;
+    await pruneStaleBackupRuntimeStates(
+      storage,
+      new Set(settings.destinations.map((destination) => destination.id))
+    );
+  })().catch(() => undefined);
   return encrypted;
 }
 
@@ -938,7 +985,13 @@ export async function saveBackupRuntimeStates(storage: StorageService, settings:
 export async function updateBackupDestinationRuntime(
   storage: StorageService,
   destinationId: string,
-  mutator: (runtime: BackupRuntimeState) => BackupRuntimeState
+  mutator: (runtime: BackupRuntimeState) => BackupRuntimeState,
+  // deep3600: when the caller knows the current destination ids,
+  // runtime entries for removed destinations are dropped in the same
+  // CAS write instead of being carried along forever. Optional so
+  // existing callers keep their exact behavior; the settings CAS
+  // save prunes regardless.
+  currentDestinationIds?: Iterable<string>
 ): Promise<BackupRuntimeState> {
   // deep840: CAS retry so concurrent runs updating different
   // destinations cannot lose each other's runtime state.
@@ -947,6 +1000,13 @@ export async function updateBackupDestinationRuntime(
     const runtimes = await loadBackupRuntimeStates(storage);
     const current = runtimes.get(destinationId) || normalizeRuntime(null);
     const next = normalizeRuntime(mutator(current));
+    if (currentDestinationIds) {
+      const keep = new Set(currentDestinationIds);
+      keep.add(destinationId);
+      for (const id of Array.from(runtimes.keys())) {
+        if (!keep.has(id)) runtimes.delete(id);
+      }
+    }
     runtimes.set(destinationId, next);
     const written = await storage.compareAndSwapConfigValue(
       BACKUP_RUNTIME_CONFIG_KEY,

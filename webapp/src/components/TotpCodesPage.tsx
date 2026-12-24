@@ -6,7 +6,7 @@ import { t } from '@/lib/i18n';
 import type { Cipher } from '@/lib/types';
 import LoadingState from '@/components/LoadingState';
 import { RepromptDialog, useRepromptGate } from '@/components/RepromptGate';
-import { cipherRequiresReprompt } from '@/lib/reprompt';
+import { cipherRequiresReprompt, repromptApprovalKey } from '@/lib/reprompt';
 import WebsiteIcon from '@/components/vault/WebsiteIcon';
 import { formatTotp, isCipherVisibleInNormalVault } from '@/components/vault/vault-page-helpers';
 
@@ -142,12 +142,12 @@ export default function TotpCodesPage(props: TotpCodesPageProps) {
     [props.ciphers, nameCollator]
   );
 
-  const approvedCipherIds = reprompt.approvedCipherIds;
+  const approvedCipherKeys = reprompt.approvedCipherKeys;
   useEffect(() => {
     // Codes for reprompt ciphers are not even computed before approval,
     // so no live code sits in state/DOM behind the mask.
     const visibleItems = totpItems.filter(
-      (cipher) => !cipherRequiresReprompt(cipher) || approvedCipherIds.has(cipher.id)
+      (cipher) => !cipherRequiresReprompt(cipher) || approvedCipherKeys.has(repromptApprovalKey(cipher))
     );
     if (!visibleItems.length) {
       setTotpCodes({});
@@ -211,7 +211,7 @@ export default function TotpCodesPage(props: TotpCodesPageProps) {
       stopped = true;
       window.clearInterval(timer);
     };
-  }, [totpItems, approvedCipherIds]);
+  }, [totpItems, approvedCipherKeys]);
 
   useEffect(() => {
     const element = listRef.current;

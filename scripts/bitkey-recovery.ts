@@ -491,6 +491,22 @@ function assertPinnedSigner(pinned: PinnedSignerKey, signatureKeyId: string): st
   return pinned.publicKey;
 }
 
+// deep3600: mirror the server's deep3480 signedFields shape check.
+// keyId/exportedAt feed the space-joined signing input, so pin their
+// shapes (hex64 / ISO-Z) before verification; empty values keep the
+// server's leniency so archives the server accepts are not refused
+// here, and signature verification still decides their validity.
+function assertSignedFieldsShape(signature: BackupSignature): void {
+  const signedKeyId = String(signature.signedFields?.keyId ?? '');
+  if (signedKeyId && !/^[0-9a-f]{64}$/i.test(signedKeyId)) {
+    throw new Error('Backup signature has an invalid signed key id');
+  }
+  const signedExportedAt = String(signature.signedFields?.exportedAt ?? '');
+  if (signedExportedAt && !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(signedExportedAt)) {
+    throw new Error('Backup signature has an invalid signed exportedAt');
+  }
+}
+
 async function assertBackupArchiveSignature(
   files: Record<string, Uint8Array>,
   dbBytes: Uint8Array,
@@ -519,6 +535,7 @@ async function assertBackupArchiveSignature(
   if (String(signature.signedFields?.signerKeyId ?? '') !== signatureKeyId) {
     throw new Error('Backup signature signer key id does not match the signed fields');
   }
+  assertSignedFieldsShape(signature);
   const pinnedPublicKey = assertPinnedSigner(pinned, signatureKeyId);
   const verified = verifyArchiveSignatureWithCandidates(
     pinnedPublicKey, signature,
@@ -562,6 +579,7 @@ export async function assertPlaintextRestoreSignature(
   if (String(signature.signedFields?.signerKeyId ?? '') !== signatureKeyId) {
     throw new Error('Backup signature signer key id does not match the signed fields');
   }
+  assertSignedFieldsShape(signature);
   const pinnedPublicKey = assertPinnedSigner(pinned, signatureKeyId);
   const verified = verifyArchiveSignatureWithCandidates(
     pinnedPublicKey, signature,

@@ -22,6 +22,7 @@
  *     --allow-large-change after human review of the upstream diff;
  *     the scheduled workflow never passes that flag.
  */
+import { realpathSync } from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -502,7 +503,17 @@ async function main() {
   console.log(`Wrote ${rules.length} global domain rules (${domainsCount} domains) from bitwarden/server@${ref} (${resolvedSha}).`);
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+// deep3600: realpath both sides — through a symlink the old spelling
+// comparison silently no-oped and the sync never ran.
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  const self = fileURLToPath(import.meta.url);
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(self);
+  } catch {
+    return path.resolve(process.argv[1]) === self;
+  }
+})();
 if (isMain) {
   await main();
 }

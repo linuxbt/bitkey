@@ -101,8 +101,13 @@ export function buildUpsertDeviceStatement(
       // not resurrect it — device delete/deactivate is a
       // revocation. Same created_at only; rename/re-type
       // concurrent edits still land.
-      selectWhere = 'WHERE EXISTS (SELECT 1 FROM devices WHERE user_id = ? AND device_identifier = ? AND created_at = ?) ';
-      selectBinds = [userId, deviceIdentifier, existingDevice.createdAt ?? ''];
+      // deep3600: banned or session-stamp-rotated mid-login is a
+      // revocation too — the upsert must not land (and thereby
+      // bless the candidate stamp) on a row that no longer
+      // matches the lookup. An empty stored stamp still fills.
+      selectWhere = 'WHERE EXISTS (SELECT 1 FROM devices WHERE user_id = ? AND device_identifier = ? AND created_at = ? ' +
+        'AND banned = 0 AND (session_stamp IS NULL OR session_stamp = ? OR session_stamp = ?)) ';
+      selectBinds = [userId, deviceIdentifier, existingDevice.createdAt ?? '', '', effectiveSessionStamp];
     } else {
       selectWhere = 'WHERE EXISTS (SELECT 1 FROM devices WHERE user_id = ? AND device_identifier = ?) ' +
         'OR (SELECT COUNT(*) FROM devices WHERE user_id = ?) < ? ';

@@ -319,6 +319,13 @@ export async function handleAdminCreateInvite(
     || expiresInHours < 1 || expiresInHours > 24 * 30) {
     return errorResponse('expiresInHours must be an integer between 1 and 720', 400);
   }
+  // deep3600: at the active-invite cap (100, enforced atomically
+  // in createInvite) creation is a no-op 409 — answer it before
+  // proof so it cannot burn a one-time step-up code. The capped
+  // insert below stays authoritative for races.
+  if ((await storage.listInvites(false, 100, 0)).length >= 100) {
+    return errorResponse('Too many active invites; delete some before creating more', 409);
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
   const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
   if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);

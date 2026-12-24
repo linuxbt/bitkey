@@ -136,6 +136,8 @@ const ALLOWED_METADATA_KEYS = new Set([
   'keyId',
   'previousKeyId',
   'pinnedPreviousSigner',
+  // deep3600: signer reset pin-failure marker actually emitted.
+  'pinFailed',
 ]);
 
 // deep2520: boolean metadata keys keep only real booleans. A
@@ -159,6 +161,7 @@ const BOOLEAN_METADATA_KEYS = new Set([
   'updatedPublicKey',
   'sessionsRevoked',
   'pinnedPreviousSigner',
+  'pinFailed',
 ]);
 
 const AUDIT_RETENTION_DAY_OPTIONS = [7, 30, 90, 180, 365] as const;

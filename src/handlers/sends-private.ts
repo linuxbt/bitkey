@@ -988,7 +988,10 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
     if (typeof keyRaw.value !== 'string' || !keyRaw.value.trim()) {
       return errorResponse('Key is required', 400);
     }
-    if (keyRaw.value !== originalKey) keyRewritten = true;
+    // deep3600: compare trimmed — echoing the stored key with
+    // surrounding whitespace is not a re-key and takes no proof;
+    // a genuinely different key still does.
+    if (keyRaw.value.trim() !== String(originalKey || '').trim()) keyRewritten = true;
     send.key = keyRaw.value.trim();
   }
 
@@ -1061,6 +1064,16 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
       const storedTextData = parseStoredSendData({ ...send, data: originalData });
       const textData = sanitizeSendData(textRaw.value, 'text', storedTextData);
       if (!textData) {
+        return errorResponse('Send data not provided', 400);
+      }
+      // deep3600: a text edit must not silently clear stored
+      // content — while the stored text is non-empty the new
+      // text must be a non-empty string (sanitize already
+      // trimmed it). A legacy row whose stored text is already
+      // empty stays editable, and omitting text entirely (the
+      // metadata-only edit) never reaches here.
+      if (typeof storedTextData.text === 'string' && storedTextData.text.trim()
+        && (typeof textData.text !== 'string' || !textData.text)) {
         return errorResponse('Send data not provided', 400);
       }
       const textEncError = invalidSendEncStringFields([

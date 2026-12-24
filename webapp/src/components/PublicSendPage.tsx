@@ -8,6 +8,7 @@ import NotFoundPage from '@/components/NotFoundPage';
 import StandalonePageFrame from '@/components/StandalonePageFrame';
 import { getDemoPublicSend, IS_DEMO_MODE } from '@/lib/demo';
 import { t } from '@/lib/i18n';
+import { looksLikeCipherString } from '@/lib/app-support';
 
 interface PublicSendPageProps {
   accessId: string;
@@ -62,6 +63,14 @@ function formatSendDate(value: string | null | undefined): string {
 
 function optionalString(value: unknown): string | null {
   return typeof value === 'string' ? value : null;
+}
+
+// deep3600: a name that failed decryption may still hold the raw
+// EncString; treat it as absent so display/download fall back to a
+// generic name. Plain legacy names pass through unchanged.
+function plainSendFileName(value: string | null | undefined): string | null {
+  const name = String(value || '').trim();
+  return name && !looksLikeCipherString(name) ? name : null;
 }
 
 function parsePublicSendData(value: unknown): PublicSendData | null {
@@ -184,7 +193,7 @@ export default function PublicSendPage(props: PublicSendPageProps) {
     try {
       if (IS_DEMO_MODE) {
         const bytes = new TextEncoder().encode('NodeWarden demo file Send.\nThis download is generated locally in demo mode.\n');
-        downloadBytesAsFile(bytes, sendData.decFileName || sendData.file?.fileName || 'nodewarden-demo-send.txt', 'application/octet-stream');
+        downloadBytesAsFile(bytes, plainSendFileName(sendData.decFileName) || plainSendFileName(sendData.file?.fileName) || 'nodewarden-demo-send.txt', 'application/octet-stream');
         return;
       }
       const url = await accessPublicSendFile(sendData.id, sendData.file.id, props.keyPart, password || undefined);
@@ -210,7 +219,7 @@ export default function PublicSendPage(props: PublicSendPageProps) {
       }
       downloadBytesAsFile(
         new Uint8Array(await blob.arrayBuffer()),
-        sendData.decFileName || sendData.file?.fileName || t('txt_send_file'),
+        plainSendFileName(sendData.decFileName) || plainSendFileName(sendData.file?.fileName) || t('txt_send_file'),
         'application/octet-stream'
       );
     } catch (e) {
@@ -309,7 +318,7 @@ export default function PublicSendPage(props: PublicSendPageProps) {
               <div className="card public-send-card">
                 <div className="kv-line">
                   <span>{t('txt_file')}</span>
-                  <strong>{sendData.decFileName || sendData.file?.fileName || sendData.file?.sizeName || t('txt_encrypted_file')}</strong>
+                  <strong>{plainSendFileName(sendData.decFileName) || plainSendFileName(sendData.file?.fileName) || sendData.file?.sizeName || t('txt_encrypted_file')}</strong>
                 </div>
                 <button type="button" className="btn btn-primary full" disabled={busy} onClick={() => void downloadFile()}>
                   <Download size={14} className="btn-icon" /> {downloadPercent == null ? (busy ? t('txt_downloading') : t('txt_download')) : t('txt_downloading_percent', { percent: downloadPercent })}

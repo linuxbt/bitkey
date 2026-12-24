@@ -468,8 +468,11 @@ async function decryptAttachmentFileName(
   itemKeys: { enc: Uint8Array; mac: Uint8Array },
   userKeys: { enc: Uint8Array; mac: Uint8Array }
 ): Promise<{ fileName: string; source: 'plain' | 'item' | 'user' }> {
-  const fallback = rawFileName || 'attachment.bin';
-  if (!rawFileName || !looksLikeCipherString(rawFileName)) return { fileName: fallback, source: 'plain' };
+  // deep3600: an undecryptable EncString must never become the
+  // download file name; fall back to a generic name instead. A plain
+  // legacy name is returned as-is.
+  if (!rawFileName) return { fileName: 'attachment.bin', source: 'plain' };
+  if (!looksLikeCipherString(rawFileName)) return { fileName: rawFileName, source: 'plain' };
 
   try {
     const fileName = await decryptStr(rawFileName, itemKeys.enc, itemKeys.mac);
@@ -483,11 +486,11 @@ async function decryptAttachmentFileName(
       const fileName = await decryptStr(rawFileName, userKeys.enc, userKeys.mac);
       if (fileName) return { fileName, source: 'user' };
     } catch {
-      // 保留原始文件名。
+      // 解密失败：用通用下载名，不回退到 EncString 原文。
     }
   }
 
-  return { fileName: fallback, source: 'plain' };
+  return { fileName: 'attachment.bin', source: 'plain' };
 }
 
 type AttachmentDecryptMode = 'attachment-item' | 'attachment-user' | 'legacy-item' | 'legacy-user';

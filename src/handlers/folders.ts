@@ -111,27 +111,50 @@ export async function handleGetFolder(request: Request, env: Env, userId: string
   return jsonResponse(folderToResponse(folder));
 }
 
+// deep3600: PascalCase Name is the same field as name (official
+// clients send either spelling); both spellings at once must agree,
+// never let one silently shadow the other.
+function readFolderName(body: Record<string, unknown>): { name: unknown; conflict: boolean } {
+  const hasName = Object.prototype.hasOwnProperty.call(body, 'name');
+  const hasAlias = Object.prototype.hasOwnProperty.call(body, 'Name');
+  if (hasName && hasAlias) {
+    const agree = body.name === body.Name
+      || (typeof body.name === 'string' && typeof body.Name === 'string'
+        && body.name.trim() === body.Name.trim());
+    return { name: body.name, conflict: !agree };
+  }
+  return { name: hasName ? body.name : body.Name, conflict: false };
+}
+
+const FOLDER_NAME_CONFLICT = 'Folder name must not be sent as both name and Name with different values';
+
 // POST /api/folders
 export async function handleCreateFolder(request: Request, env: Env, userId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
-  let body: { name?: string };
+  let body: { name?: unknown; Name?: unknown };
   try {
     body = await request.json();
   } catch {
     return errorResponse('Invalid JSON', 400);
   }
 
-  if (!body || typeof body !== 'object' || Array.isArray(body)
-    || typeof body.name !== 'string' || !body.name.trim()) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return errorResponse('Name is required', 400);
+  }
+  const { name: folderName, conflict: folderNameConflict } = readFolderName(body as Record<string, unknown>);
+  if (folderNameConflict) {
+    return errorResponse(FOLDER_NAME_CONFLICT, 400);
+  }
+  if (typeof folderName !== 'string' || !folderName.trim()) {
     return errorResponse('Name is required', 400);
   }
   // deep1080: folder names are EncStrings; plaintext must not land in
   // storage/sync/backups (same rule as cipher names).
-  if (!isValidEncString(body.name.trim())) {
+  if (!isValidEncString(folderName.trim())) {
     return errorResponse('Folder name must be an encrypted string', 400);
   }
-  if (body.name.trim().length > LIMITS.request.folderNameMaxLength) {
+  if (folderName.trim().length > LIMITS.request.folderNameMaxLength) {
     return errorResponse(`Name must be ${LIMITS.request.folderNameMaxLength} characters or fewer`, 400);
   }
 
@@ -139,7 +162,7 @@ export async function handleCreateFolder(request: Request, env: Env, userId: str
   const folder: Folder = {
     id: generateUUID(),
     userId: userId,
-    name: body.name.trim(),
+    name: folderName.trim(),
     createdAt: now,
     updatedAt: now,
   };
@@ -166,7 +189,7 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
     return errorResponse('Folder not found', 404);
   }
 
-  let body: { name?: string };
+  let body: { name?: unknown; Name?: unknown };
   try {
     body = await request.json();
   } catch {
@@ -177,21 +200,25 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
     return errorResponse('Invalid JSON', 400);
   }
   const expectedUpdatedAt = folder.updatedAt;
-  if (body.name !== undefined && (typeof body.name !== 'string' || !body.name.trim())) {
+  const { name: folderName, conflict: folderNameConflict } = readFolderName(body as Record<string, unknown>);
+  if (folderNameConflict) {
+    return errorResponse(FOLDER_NAME_CONFLICT, 400);
+  }
+  if (folderName !== undefined && (typeof folderName !== 'string' || !folderName.trim())) {
     return errorResponse('Name must be a nonempty string', 400);
   }
-  if (typeof body.name === 'string' && body.name.trim() && !isValidEncString(body.name.trim())) {
+  if (typeof folderName === 'string' && folderName.trim() && !isValidEncString(folderName.trim())) {
     return errorResponse('Folder name must be an encrypted string', 400);
   }
-  if (typeof body.name === 'string' && body.name.trim().length > LIMITS.request.folderNameMaxLength) {
+  if (typeof folderName === 'string' && folderName.trim().length > LIMITS.request.folderNameMaxLength) {
     return errorResponse(`Name must be ${LIMITS.request.folderNameMaxLength} characters or fewer`, 400);
   }
   // deep1320: no-op rename (absent or identical name) writes nothing
   // and does not bump the revision date.
-  if (!body.name || body.name.trim() === folder.name) {
+  if (typeof folderName !== 'string' || folderName.trim() === folder.name) {
     return jsonResponse(folderToResponse(folder));
   }
-  folder.name = body.name.trim();
+  folder.name = folderName.trim();
   // Strictly newer than the version read: exact-match CAS below then
   // cannot pass on a same-ms race or resurrect a deleted folder.
   const parsedExpected = Date.parse(expectedUpdatedAt);

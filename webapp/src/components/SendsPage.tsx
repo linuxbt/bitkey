@@ -8,6 +8,7 @@ import { t } from '@/lib/i18n';
 import SensitiveProofFields, { EMPTY_SENSITIVE_PROOF } from '@/components/SensitiveProofFields';
 import type { SensitiveProofInput } from '@/lib/api/shared';
 import { sendAccessWidened, sendDeletionMovedEarlier } from '@/lib/api/send';
+import { looksLikeCipherString } from '@/lib/app-support';
 
 interface SendsPageProps {
   sends: Send[];
@@ -93,6 +94,10 @@ export default function SendsPage(props: SendsPageProps) {
   const [isEditing, setIsEditing] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
   const [busy, setBusy] = useState(false);
+  // deep3600: gates re-entry and editor navigation while a save is in
+  // flight (busy state alone lands after render); the editor fieldset
+  // lock below covers the inputs themselves.
+  const saveInFlightRef = useRef(false);
   const [draft, setDraft] = useState<SendDraft | null>(null);
   const [showPassword, setShowPassword] = useState(false);
   // deep1320: reveal does not carry across sends / create-edit switch.
@@ -199,6 +204,9 @@ export default function SendsPage(props: SendsPageProps) {
   }, [props.sends, search, typeFilter]);
 
   useEffect(() => {
+    // deep3600: editing/creating freezes auto-selection, mirroring
+    // VaultPage; a sync/filter change must not discard the draft.
+    if (isEditing || isCreating) return;
     if (!filteredSends.length) {
       setSelectedId(null);
       return;
@@ -209,7 +217,7 @@ export default function SendsPage(props: SendsPageProps) {
       setIsCreating(false);
       setDraft(null);
     }
-  }, [filteredSends, selectedId]);
+  }, [filteredSends, selectedId, isEditing, isCreating]);
 
   const selectedSend = useMemo(
     () => props.sends.find((x) => x.id === selectedId) || null,
@@ -219,7 +227,7 @@ export default function SendsPage(props: SendsPageProps) {
   const selectedCount = selectedIds.length;
 
   async function saveDraft(): Promise<void> {
-    if (!draft) return;
+    if (!draft || saveInFlightRef.current) return;
     if (!draft.name.trim()) {
       props.onNotify('error', t('txt_name_is_required'));
       return;
@@ -232,6 +240,7 @@ export default function SendsPage(props: SendsPageProps) {
       props.onNotify('error', t('txt_please_select_a_file'));
       return;
     }
+    saveInFlightRef.current = true;
     setBusy(true);
     try {
       if (isCreating) {
@@ -247,6 +256,7 @@ export default function SendsPage(props: SendsPageProps) {
       setSensitiveProof(EMPTY_SENSITIVE_PROOF);
       if (isMobileLayout) setMobilePanel('detail');
     } finally {
+      saveInFlightRef.current = false;
       setBusy(false);
     }
   }
@@ -375,6 +385,7 @@ export default function SendsPage(props: SendsPageProps) {
             aria-label={t('txt_add')}
             title={t('txt_add')}
             onClick={() => {
+              if (saveInFlightRef.current) return;
               setIsCreating(true);
               setIsEditing(true);
               setDraft(buildDefaultDraft());
@@ -393,6 +404,7 @@ export default function SendsPage(props: SendsPageProps) {
               key={send.id}
               className={`list-item stagger-item stagger-delay-${Math.min(index, 10)} ${selectedId === send.id ? 'active' : ''}`}
               onClick={(event) => {
+                if (saveInFlightRef.current) return;
                 const target = event.target as HTMLElement;
                 if (target.closest('.row-check')) return;
                 setSelectedId(send.id);
@@ -419,6 +431,7 @@ export default function SendsPage(props: SendsPageProps) {
                 type="button"
                 className="row-main"
                 onClick={() => {
+                  if (saveInFlightRef.current) return;
                   setSelectedId(send.id);
                   setIsEditing(false);
                   setIsCreating(false);
@@ -453,6 +466,7 @@ export default function SendsPage(props: SendsPageProps) {
               type="button"
               className="btn btn-secondary small mobile-panel-back"
               onClick={() => {
+                if (saveInFlightRef.current) return;
                 if (isEditing) {
                   setIsEditing(false);
                   setIsCreating(false);
@@ -474,6 +488,10 @@ export default function SendsPage(props: SendsPageProps) {
             <div className="card stagger-item stagger-delay-0">
               <h3 className="detail-title">{isCreating ? t('txt_new_send') : t('txt_edit_send')}</h3>
               {!!props.uploadingSendFileName && <div className="detail-sub">{sendUploadLabel}</div>}
+              {/* deep3600: lock the edit area while saving so edits made
+                  after the save snapshot are not discarded on success.
+                  Inline styles neutralize UA fieldset layout. */}
+              <fieldset disabled={busy} style={{ border: 0, margin: 0, padding: 0, minInlineSize: 0 }}>
               <div className="field-grid">
               <label className="field field-span-2">
                 <span>{t('txt_name')}</span>
@@ -564,6 +582,7 @@ export default function SendsPage(props: SendsPageProps) {
                 </div>
               </label>
               </div>
+              </fieldset>
               <div className="detail-actions">
               <button type="button" className="btn btn-primary small" disabled={busy} onClick={() => void saveDraft()}>
                 <Save size={14} className="btn-icon" /> {t('txt_save')}
@@ -605,7 +624,8 @@ export default function SendsPage(props: SendsPageProps) {
               {Number(selectedSend.type) === 1 ? (
                 <>
                   <h4>{t('txt_file')}</h4>
-                  <div className="kv-line"><span>{t('txt_file_name')}</span><strong>{selectedSend.file?.fileName || t('txt_encrypted_file_2')}</strong></div>
+                  <div className="kv-line"><span>{t('txt_file_name')}</span>{/* deep3600: a failed name decryption leaves the EncString in fileName; never show ciphertext as a name. */}
+                  <strong>{selectedSend.file?.fileName && !looksLikeCipherString(selectedSend.file.fileName) ? selectedSend.file.fileName : t('txt_encrypted_file_2')}</strong></div>
                   <div className="kv-line"><span>{t('txt_file_size')}</span><strong>{selectedSend.file?.sizeName || t('txt_dash')}</strong></div>
                 </>
               ) : (

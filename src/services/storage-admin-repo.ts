@@ -135,13 +135,16 @@ export async function listInvites(
 }
 
 export async function markInviteUsed(db: D1Database, code: string, userId: string): Promise<boolean> {
-  void userId;
+  // deep3600: bind the attempt at mark time (used_by = userId),
+  // not only after registration lands — assign/revert below then
+  // act only on this attempt's row, never on another
+  // registration's consumed invite.
   const now = new Date().toISOString();
   const result = await db
     .prepare(
-      "UPDATE invites SET status = 'used', used_by = NULL, updated_at = ? WHERE code = ? AND status = 'active' AND expires_at > ?"
+      "UPDATE invites SET status = 'used', used_by = ?, updated_at = ? WHERE code = ? AND status = 'active' AND expires_at > ?"
     )
-    .bind(now, code, now)
+    .bind(userId, now, code, now)
     .run();
   return (result.meta.changes ?? 0) > 0;
 }
@@ -150,21 +153,26 @@ export async function assignInviteUsedBy(db: D1Database, code: string, userId: s
   const now = new Date().toISOString();
   const result = await db
     .prepare(
-      "UPDATE invites SET used_by = ?, updated_at = ? WHERE code = ? AND status = 'used' AND used_by IS NULL"
+      // Idempotent for this attempt (used_by already userId from
+      // markInviteUsed); the NULL arm keeps an in-flight legacy
+      // mark assignable. Another attempt's row never matches.
+      "UPDATE invites SET used_by = ?, updated_at = ? WHERE code = ? AND status = 'used' AND (used_by IS NULL OR used_by = ?)"
     )
-    .bind(userId, now, code)
+    .bind(userId, now, code, userId)
     .run();
   return (result.meta.changes ?? 0) > 0;
 }
 
 export async function revertInviteUsed(db: D1Database, code: string, userId: string): Promise<boolean> {
-  void userId;
   const now = new Date().toISOString();
   const result = await db
     .prepare(
-      "UPDATE invites SET status = 'active', used_by = NULL, updated_at = ? WHERE code = ? AND status = 'used' AND used_by IS NULL"
+      // Only this attempt's mark reverts; a consumed invite bound
+      // to another registration (or an unbound legacy mark) is
+      // never reactivated by someone else's failure path.
+      "UPDATE invites SET status = 'active', used_by = NULL, updated_at = ? WHERE code = ? AND status = 'used' AND used_by = ?"
     )
-    .bind(now, code)
+    .bind(now, code, userId)
     .run();
   return (result.meta.changes ?? 0) > 0;
 }

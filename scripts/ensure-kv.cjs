@@ -36,9 +36,16 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
+// deep3600: strict argv — at most one config-path argument. Extra
+// arguments used to be silently ignored, so a typo'd deploy command
+// pinned the KV id into a different config than the operator named.
+const cliArgs = process.argv ? process.argv.slice(2) : [];
+if (cliArgs.length > 1 || (cliArgs.length === 1 && !String(cliArgs[0]).trim())) {
+  throw new Error('[ensure-kv] usage: node scripts/ensure-kv.cjs [config-path] (at most one argument)');
+}
 const CONFIG = path.resolve(
   REPO_ROOT,
-  (process.argv && process.argv[2]) ||
+  cliArgs[0] ||
     (process.env && process.env.BITKEY_WRANGLER_CONFIG) ||
     'wrangler.kv.toml'
 );

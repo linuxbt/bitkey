@@ -41,3 +41,34 @@ WEBAUTHN_ALLOWED_ORIGINS=https://localhost:8787
 # Only for testing remote (WebDAV/S3) backups locally: comma-separated
 # exact trusted hostnames. Leave commented out otherwise.
 # BACKUP_ALLOWED_HOSTS=backup.example.com
+
+# Optional runtime variables (all commented out = defaults). In
+# production every runtime variable is a Cloudflare Secret, never a
+# plaintext [vars] entry or dashboard Text variable; the only plain
+# variables are the ENABLE_API_KEY / ENABLE_SEND / ENABLE_INVITES
+# *build* variables (Settings > Builds), which do not belong here.
+#
+# Passkey relying-party ID (full host name, no protocol). Unset derives
+# it from WEBAUTHN_ALLOWED_ORIGINS.
+# WEBAUTHN_RP_ID=localhost
+#
+# Passkey display name shown by prompts. The code default is
+# "NodeWarden" (DEFAULT_RP_NAME in src/utils/account-passkeys.ts);
+# set this only to show a different name.
+# WEBAUTHN_RP_NAME=Bitkey
+#
+# Hide the Web Vault UI (client APIs stay up). Unset/false shows it;
+# "1" hides it. Locally this also hides the dev web vault.
+# HIDE_WEB_VAULT=1
+#
+# Website icon lookups are OFF by default; only the exact value "0"
+# enables sending vault website domains to third-party icon services.
+# DISABLE_ICON_DOWNLOAD=0
+#
+# Mobile push relay is opt-in ("1" enables registration with
+# Bitwarden's push service). Unset = no Bitwarden contact.
+# ENABLE_PUSH_RELAY=1
+#
+# Comma-separated HTTPS Yubico validation endpoints (self-hosted
+# mirrors). Unset uses Yubico's default endpoint.
+# YUBICO_VALIDATION_URLS=https://api.yubico.com/wsapi/2.0/verify

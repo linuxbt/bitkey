@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { AlertTriangle, Archive, Clipboard, Download, Eye, EyeOff, ExternalLink, Folder, Paperclip, Pencil, RefreshCw, RotateCcw, ShieldCheck, ShieldAlert, Trash2, X } from 'lucide-preact';
 import { useDialogLifecycle } from '@/components/ConfirmDialog';
 import { looksLikeCipherString } from '@/lib/app-support';
+import { repromptApprovalKey } from '@/lib/reprompt';
 import type { TotpCodeResult } from '@/lib/crypto';
 import { checkPasswordLeaked, type PasswordBreachResult } from '@/lib/password-security';
 import type { Cipher } from '@/lib/types';
@@ -29,7 +30,7 @@ function isAbortError(error: unknown): boolean {
 
 interface VaultDetailViewProps {
   selectedCipher: Cipher;
-  repromptApprovedCipherId: string | null;
+  repromptApprovedKey: string | null;
   showPassword: boolean;
   totpLive: TotpCodeResult | null;
   passkeyCreatedAt: string | null;
@@ -100,7 +101,10 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
   const [sshRevealRevisionKey, setSshRevealRevisionKey] = useState('');
   const sshRevisionKey = `${props.selectedCipher.id}:${props.selectedCipher.revisionDate || ''}`;
   const sshPrivateKeyVisible = showSshPrivateKey && sshRevealRevisionKey === sshRevisionKey;
-  const [passwordHistoryOpen, setPasswordHistoryOpen] = useState(false);
+  // deep3600: history-open is bound to the cipher revision it was
+  // opened on; a synced rotation (or reprompt flip) invalidates it
+  // during render, not one effect later behind the portal.
+  const [passwordHistoryOpenKey, setPasswordHistoryOpenKey] = useState('');
   const [breachResult, setBreachResult] = useState<PasswordBreachResult | null>(null);
   const [checkingBreach, setCheckingBreach] = useState(false);
   const breachControllerRef = useRef<AbortController | null>(null);
@@ -120,7 +124,7 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
     breachControllerRef.current?.abort();
     breachControllerRef.current = null;
     setShowSshPrivateKey(false);
-    setPasswordHistoryOpen(false);
+    setPasswordHistoryOpenKey('');
     setBreachResult(null);
     setCheckingBreach(false);
     return () => {
@@ -158,9 +162,14 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
       : t('txt_downloading_percent', { percent: props.attachmentDownloadPercent });
   };
 
+  // deep3600: approval is bound to id:revisionDate (see lib/reprompt).
+  const repromptSatisfied =
+    Number(props.selectedCipher.reprompt || 0) !== 1 ||
+    props.repromptApprovedKey === repromptApprovalKey(props.selectedCipher);
+
   return (
     <>
-      {Number(props.selectedCipher.reprompt || 0) === 1 && props.repromptApprovedCipherId !== props.selectedCipher.id && (
+      {!repromptSatisfied && (
         <div className="card">
           <h4>{t('txt_master_password_reprompt_2')}</h4>
           <div className="detail-sub">{t('txt_this_item_requires_master_password_every_time_before_viewing_details')}</div>
@@ -171,7 +180,7 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
           </div>
         </div>
       )}
-      {(Number(props.selectedCipher.reprompt || 0) !== 1 || props.repromptApprovedCipherId === props.selectedCipher.id) && (
+      {repromptSatisfied && (
         <>
           <div className="card">
             <div className="detail-title-row">
@@ -522,7 +531,19 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
                 {selectedAttachments.map((attachment) => {
                   const attachmentId = String(attachment?.id || '').trim();
                   if (!attachmentId) return null;
-                  const fileName = String(attachment.decFileName || attachment.fileName || attachmentId).trim() || attachmentId;
+                  // deep3600: a failed name decryption leaves decFileName empty
+                  // and fileName holding the EncString — never show ciphertext
+                  // as a file name; a plain legacy name still shows as-is.
+                  const decName = String(attachment.decFileName || '').trim();
+                  const storedName = String(attachment.fileName || '').trim();
+                  const fileName =
+                    decName && !looksLikeCipherString(decName)
+                      ? decName
+                      : storedName && !looksLikeCipherString(storedName)
+                        ? storedName
+                        : decName || storedName
+                          ? t('txt_decrypt_failed_2')
+                          : attachmentId;
                   return (
                     <div key={`view-attachment-${attachmentId}`} className="attachment-row">
                       <div className="attachment-main">
@@ -558,7 +579,7 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
                 <div className="detail-sub">{t('txt_password_updated_value', { value: formatHistoryTime(props.selectedCipher.login.passwordRevisionDate) })}</div>
               )}
               {passwordHistoryEntries.length > 0 && (
-                <button type="button" className="password-history-link" onClick={() => setPasswordHistoryOpen(true)}>
+                <button type="button" className="password-history-link" onClick={() => setPasswordHistoryOpenKey(sshRevisionKey)}>
                   {t('txt_password_history')}
                 </button>
               )}
@@ -595,9 +616,9 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
         </>
       )}
       <PasswordHistoryDialog
-        open={passwordHistoryOpen}
+        open={repromptSatisfied && passwordHistoryOpenKey === sshRevisionKey}
         entries={passwordHistoryEntries}
-        onClose={() => setPasswordHistoryOpen(false)}
+        onClose={() => setPasswordHistoryOpenKey('')}
       />
     </>
   );

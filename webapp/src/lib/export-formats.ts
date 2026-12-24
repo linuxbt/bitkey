@@ -536,6 +536,21 @@ function filterExportableCiphers(ciphers: Cipher[]): Cipher[] {
   return ciphers.filter((cipher) => !cipher.deletedDate);
 }
 
+// deep3600: NodeWarden attachment records point at items by index in
+// the exported items array. Derive that index from the same
+// filterExportableCiphers order both document builders use, straight
+// from the raw snapshot — the account-encrypted export must not need
+// the plaintext document (and its decrypt-failure abort) just to
+// number the attachments.
+export function buildExportableCipherIndexById(ciphers: Cipher[]): Map<string, number> {
+  const indexById = new Map<string, number>();
+  filterExportableCiphers(ciphers).forEach((cipher, index) => {
+    const id = String(cipher.id || '').trim();
+    if (id) indexById.set(id, index);
+  });
+  return indexById;
+}
+
 export async function buildPlainBitwardenJsonDocument(args: BuildPlainJsonArgs): Promise<Record<string, unknown>> {
   const userEnc = base64ToBytes(args.userEncB64);
   const userMac = base64ToBytes(args.userMacB64);

@@ -93,6 +93,39 @@ function isPlainRecord(value: unknown): value is Record<string, any> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
+// deep3600: a `data` value shaped like a sealed cipher blob (a JSON
+// object carrying format_version/wrapped_cek/envelope) that fails
+// sealed validation is damaged sealed content, not arbitrary junk:
+// importing the item by name alone would silently drop the sealed
+// payload and report success. Arbitrary non-sealed `data` beside a
+// valid name keeps the old discard behavior.
+function looksLikeSealedCipherBlob(data: unknown): boolean {
+  // The sealed shape sent as a bare object instead of its JSON string
+  // is the same damaged sealed content, not junk to discard.
+  if (isPlainRecord(data)) {
+    return Object.prototype.hasOwnProperty.call(data, 'format_version')
+      && Object.prototype.hasOwnProperty.call(data, 'wrapped_cek')
+      && Object.prototype.hasOwnProperty.call(data, 'envelope');
+  }
+  if (typeof data !== 'string') return false;
+  const trimmed = data.trim();
+  if (!trimmed.startsWith('{')
+    || !trimmed.includes('"format_version"')
+    || !trimmed.includes('"wrapped_cek"')
+    || !trimmed.includes('"envelope"')) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(trimmed);
+    return isPlainRecord(parsed)
+      && Object.prototype.hasOwnProperty.call(parsed, 'format_version')
+      && Object.prototype.hasOwnProperty.call(parsed, 'wrapped_cek')
+      && Object.prototype.hasOwnProperty.call(parsed, 'envelope');
+  } catch {
+    return false;
+  }
+}
+
 // deep1200: imported ciphers are rebuilt from whitelists instead of
 // spreading the request object. The old passthrough let unknown nested
 // fields (login.custom, card.note, a top-level plaintext string, ...)
@@ -473,6 +506,14 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     const importedFavorite = readAliasedImportProp<unknown>(c, ['favorite', 'Favorite']);
     const importedReprompt = readAliasedImportProp<unknown>(c, ['reprompt', 'Reprompt']);
     const sealedData = parseSealedCipherBlob(importedData, key) ? importedData as string : null;
+    if (!sealedData && looksLikeSealedCipherBlob(importedData)) {
+      skippedCiphers.push({
+        index: i,
+        sourceId,
+        reason: 'Sealed cipher data is invalid; item skipped instead of importing without its sealed content.',
+      });
+      continue;
+    }
     if (importedName == null && !sealedData) {
       skippedCiphers.push({ index: i, sourceId, reason: 'Missing encrypted name or invalid sealed data.' });
       continue;

@@ -957,17 +957,27 @@ function buildResetImportTargetStatements(db: D1Database): D1PreparedStatement[]
 
 async function collectCurrentBlobKeys(db: D1Database): Promise<Set<string>> {
   const keys = new Set<string>();
+  // deep3600: LEFT JOIN, not INNER — an attachment row whose cipher
+  // is already gone still owns a blob, and overwrite-restore orphan
+  // cleanup must collect its key or the object leaks forever.
   const attachmentRows = await queryRows(
     db,
     `SELECT a.id, a.cipher_id
      FROM attachments a
-     INNER JOIN ciphers c ON c.id = a.cipher_id`
+     LEFT JOIN ciphers c ON c.id = a.cipher_id`
   );
   for (const row of attachmentRows) {
     const cipherId = String(row.cipher_id || '').trim();
     const attachmentId = String(row.id || '').trim();
     if (!cipherId || !attachmentId) continue;
-    keys.add(getAttachmentObjectKey(cipherId, attachmentId));
+    try {
+      keys.add(getAttachmentObjectKey(cipherId, attachmentId));
+    } catch {
+      // Same as the send branch below: a row whose ids cannot form a
+      // valid blob key has no reachable object to clean up, and must
+      // not abort collection (or the whole overwrite restore).
+      continue;
+    }
   }
   // File-send blobs are cleared with their send rows in the swap; collect
   // their keys here so the post-swap orphan cleanup removes the objects

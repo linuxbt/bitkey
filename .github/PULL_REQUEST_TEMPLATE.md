@@ -14,6 +14,9 @@
 
 - [ ] I read `CONTRIBUTING.md`.
 - [ ] Schema changes, if any, updated both runtime schema and `migrations/0001_init.sql`.
+- [ ] Schema/bootstrap changes, if any, bumped `STORAGE_SCHEMA_VERSION` in `src/services/storage.ts` so existing databases re-run the schema (or documented why no bump is needed).
+- [ ] Wrangler template changes, if any, are mirrored in both `wrangler.toml` and `wrangler.kv.toml` (including `[[routes]]` pattern/custom_domain sets); local `wrangler.my.toml` identity (name, pinned IDs, custom domain) is not committed.
+- [ ] No runtime variable was added to plaintext `[vars]`; runtime variables are Cloudflare Secrets (only the `ENABLE_API_KEY`/`ENABLE_SEND`/`ENABLE_INVITES` build variables are plain).
 - [ ] Persistent data changes, if any, updated backup export/import or documented why backup is not needed.
 - [ ] User-facing text changes, if any, updated all locale files.
 - [ ] Bitwarden client compatibility was considered for sync/API shape changes.

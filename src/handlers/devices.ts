@@ -775,13 +775,19 @@ export async function handleUpdateDeviceName(
   // device (the Web Vault device-management case) takes the same
   // master-password + step-up proof as trust revocation, so a stolen
   // session cannot relabel devices to mislead the owner.
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const stepUpResult: TwoFactorStepUpResult = {};
   if (actingDeviceIdentifier(request) !== normalized) {
+    // deep3600: renaming a device that does not exist is a no-op
+    // 404 — answer it before proof so it cannot burn a one-time
+    // step-up code.
+    if (!await storage.getDevice(userId, normalized)) {
+      return errorResponse('Device not found', 404);
+    }
     const verification = await verifyDeviceSecurityChangeBody(body, env, userId, true, stepUpResult);
     if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
   }
 
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const before = await storage.getDevice(userId, normalized);
   const updated = await storage.updateDeviceName(userId, normalized, name);
   if (!updated) return attachRotatedRecoveryCode(errorResponse('Device not found', 404), stepUpResult);

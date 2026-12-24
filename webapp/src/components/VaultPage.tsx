@@ -33,6 +33,7 @@ import {
   type VaultSortMode,
 } from '@/components/vault/vault-page-helpers';
 import { calcTotpNow, type TotpCodeResult } from '@/lib/crypto';
+import { repromptApprovalKey } from '@/lib/reprompt';
 import { getLockGeneration, isLockGenerationCurrent } from '@/lib/lock-generation';
 import { computeSshFingerprint, generateDefaultSshKeyMaterial } from '@/lib/ssh';
 import { ChevronLeft } from 'lucide-preact';
@@ -127,10 +128,14 @@ export default function VaultPage(props: VaultPageProps) {
   // conflictfix: busy state lands after render, so a fast double-click
   // could submit twice; the second save then conflicts with the first
   // (own) save and sticks the editor on "changed in another client".
+  // deep3600: it also gates every draft mutator and editor navigation
+  // while a save is in flight (the fieldset lock covers the DOM, this
+  // covers async completions like SSH seeding / QR scans), so nothing
+  // edits the draft after the save snapshot.
   const saveInFlightRef = useRef(false);
   const [repromptOpen, setRepromptOpen] = useState(false);
   const [repromptPassword, setRepromptPassword] = useState('');
-  const [repromptApprovedCipherId, setRepromptApprovedCipherId] = useState<string | null>(null);
+  const [repromptApprovedKey, setRepromptApprovedKey] = useState<string | null>(null);
   const [pendingDeletePasskeyIndex, setPendingDeletePasskeyIndex] = useState<number | null>(null);
   const [sensitiveProof, setSensitiveProof] = useState<SensitiveProofInput>(EMPTY_SENSITIVE_PROOF);
   const [attachmentRepairProof, setAttachmentRepairProof] = useState<SensitiveProofInput>(EMPTY_SENSITIVE_PROOF);
@@ -339,7 +344,7 @@ export default function VaultPage(props: VaultPageProps) {
   }, [folderSortMenuOpen]);
 
   useEffect(() => {
-    setRepromptApprovedCipherId(null);
+    setRepromptApprovedKey(null);
     setRepromptPassword('');
     setRepromptOpen(false);
     setShowPassword(false);
@@ -600,13 +605,17 @@ export default function VaultPage(props: VaultPageProps) {
   }, [cipherById, props.ciphers.length, props.loading]);
 
   useEffect(() => {
-    if (isCreating) return;
+    // deep3600: while an existing item is being edited, automatic
+    // selection must not move (sync/filter changes would otherwise
+    // point the editor's attachments/delete at another item). The
+    // effect re-runs when editing ends and selection catches up.
+    if (isCreating || isEditing) return;
 
     const focusId = pendingFocusCipherIdRef.current;
     if (focusId) {
       if (!filteredCipherIds.has(focusId)) return;
       setSelectedCipherId(focusId);
-      setRepromptApprovedCipherId(null);
+      setRepromptApprovedKey(null);
       setShowPassword(false);
       setHiddenFieldVisibleMap({});
       if (isMobileLayout) setMobilePanel('detail');
@@ -630,7 +639,7 @@ export default function VaultPage(props: VaultPageProps) {
     if (!selectedCipherId || !filteredCipherIds.has(selectedCipherId)) {
       setSelectedCipherId(filteredCiphers[0].id);
     }
-  }, [filteredCiphers, filteredCipherIds, selectedCipherId, isCreating, isMobileLayout]);
+  }, [filteredCiphers, filteredCipherIds, selectedCipherId, isCreating, isEditing, isMobileLayout]);
 
   const selectedCipher = useMemo(() => cipherById.get(selectedCipherId) || null, [cipherById, selectedCipherId]);
   // deep2760: gate reveal on the current revision during render (an
@@ -661,9 +670,17 @@ export default function VaultPage(props: VaultPageProps) {
     () => filteredCiphers.slice(virtualRange.start, virtualRange.end),
     [filteredCiphers, virtualRange.start, virtualRange.end]
   );
+  // deep3600: the editor (attachments, delete, proof prompts) binds
+  // to the draft's own cipher, never to whatever the selection moved
+  // to while editing.
+  const editingCipher =
+    isEditing && !isCreating && draft ? cipherById.get(draft.id || selectedCipherId) || null : null;
   const selectedAttachments = useMemo(
-    () => (Array.isArray(selectedCipher?.attachments) ? selectedCipher.attachments : []),
-    [selectedCipher]
+    () => {
+      const source = editingCipher ?? selectedCipher;
+      return Array.isArray(source?.attachments) ? source.attachments : [];
+    },
+    [editingCipher, selectedCipher]
   );
   const editExistingAttachments = useMemo(
     () =>
@@ -741,6 +758,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
   }, []);
 
   const startCreate = useCallback((type: number): void => {
+    if (saveInFlightRef.current) return;
     setDraft(createEmptyDraft(type));
     setIsCreating(true);
     setIsEditing(true);
@@ -757,6 +775,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
   }, [isMobileLayout]);
 
   const startEdit = useCallback((): void => {
+    if (saveInFlightRef.current) return;
     if (!selectedCipher) return;
     setDraft(draftFromCipher(selectedCipher));
     setIsCreating(false);
@@ -771,6 +790,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
   }, [selectedCipher, isMobileLayout]);
 
   const cancelEdit = useCallback((): void => {
+    if (saveInFlightRef.current) return;
     const returnToDetail = isMobileLayout && !isCreating && !!selectedCipher;
     setDraft(null);
     setIsEditing(false);
@@ -785,10 +805,12 @@ const folderName = useCallback((id: string | null | undefined): string => {
   }, [isMobileLayout, isCreating, selectedCipher]);
 
   const updateDraft = useCallback((patch: Partial<VaultDraft>): void => {
+    if (saveInFlightRef.current) return;
     setDraft((prev) => (prev ? { ...prev, ...patch } : prev));
   }, []);
 
   function confirmDeleteLoginPasskey(): void {
+    if (saveInFlightRef.current) return;
     if (pendingDeletePasskeyIndex == null) return;
     setDraft((prev) => {
       if (!prev) return prev;
@@ -809,6 +831,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
       // Locked while generating: drop the fresh private key instead of
       // writing it into draft state behind the lock screen.
       if (!isLockGenerationCurrent(generation)) return;
+      if (saveInFlightRef.current) return;
       setDraft((prev) => {
         if (!prev || prev.type !== 5) return prev;
         if (!force && (prev.sshPrivateKey.trim() || prev.sshPublicKey.trim())) return prev;
@@ -830,6 +853,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
     const fingerprint = await computeSshFingerprint(publicKey);
     if (ticket !== sshFingerprintTicketRef.current) return;
     if (!isLockGenerationCurrent(generation)) return;
+    if (saveInFlightRef.current) return;
     setDraft((prev) => {
       if (!prev || prev.type !== 5) return prev;
       if (prev.sshPublicKey !== publicKey) return prev;
@@ -839,6 +863,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
   }
 
   function updateSshPublicKey(nextValue: string): void {
+    if (saveInFlightRef.current) return;
     setDraft((prev) => {
       if (!prev || prev.type !== 5) return prev;
       return { ...prev, sshPublicKey: nextValue };
@@ -847,10 +872,12 @@ const folderName = useCallback((id: string | null | undefined): string => {
   }
 
   function updateDraftCustomFields(nextFields: VaultDraftField[]): void {
+    if (saveInFlightRef.current) return;
     setDraft((prev) => (prev ? { ...prev, customFields: nextFields } : prev));
   }
 
   function patchDraftCustomField(index: number, patch: Partial<VaultDraftField>): void {
+    if (saveInFlightRef.current) return;
     setDraft((prev) => {
       if (!prev) return prev;
       const next = [...prev.customFields];
@@ -860,6 +887,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
   }
 
   function updateDraftLoginUri(index: number, value: string): void {
+    if (saveInFlightRef.current) return;
     setDraft((prev) => {
       if (!prev) return prev;
       const next = [...prev.loginUris];
@@ -869,6 +897,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
   }
 
   function updateDraftLoginUriMatch(index: number, value: number | null): void {
+    if (saveInFlightRef.current) return;
     setDraft((prev) => {
       if (!prev) return prev;
       const next = [...prev.loginUris];
@@ -878,6 +907,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
   }
 
   function reorderDraftLoginUri(fromIndex: number, toIndex: number): void {
+    if (saveInFlightRef.current) return;
     setDraft((prev) => {
       if (!prev) return prev;
       if (fromIndex < 0 || toIndex < 0 || fromIndex >= prev.loginUris.length || toIndex >= prev.loginUris.length || fromIndex === toIndex) {
@@ -892,6 +922,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
   }
 
   function queueAttachmentFiles(list: FileList | null): void {
+    if (saveInFlightRef.current) return;
     if (!list || !list.length) return;
     const next = Array.from(list).filter((file) => file && file.size >= 0);
     if (!next.length) return;
@@ -899,10 +930,12 @@ const folderName = useCallback((id: string | null | undefined): string => {
   }
 
   function removeQueuedAttachment(index: number): void {
+    if (saveInFlightRef.current) return;
     setAttachmentQueue((prev) => prev.filter((_, i) => i !== index));
   }
 
   function toggleExistingAttachmentRemoval(attachmentId: string): void {
+    if (saveInFlightRef.current) return;
     const id = String(attachmentId || '').trim();
     if (!id) return;
     setRemovedAttachmentIds((prev) => {
@@ -925,51 +958,63 @@ const folderName = useCallback((id: string | null | undefined): string => {
 
   async function saveDraftOnce(): Promise<void> {
     if (!draft) return;
-    let nextDraft = draft;
-    if (nextDraft.type === 5) {
-      const computedFingerprint = await computeSshFingerprint(nextDraft.sshPublicKey);
-      if (computedFingerprint !== nextDraft.sshFingerprint) {
-        nextDraft = { ...nextDraft, sshFingerprint: computedFingerprint };
-        setDraft(nextDraft);
-      }
-    }
-    if (!nextDraft.name.trim()) {
-      setLocalError(t('txt_item_name_is_required'));
-      return;
-    }
-    // Sync may change the current selection while a draft is open. Save only
-    // the item that this draft belongs to, and retain it if the item disappeared.
-    const editedCipher = isCreating ? null : cipherById.get(nextDraft.id || selectedCipherId);
-    if (!isCreating && !editedCipher) {
-      setLocalError(t('txt_item_changed_elsewhere'));
-      return;
-    }
+    // deep3600: busy (and with it the editor fieldset lock) starts
+    // before the SSH fingerprint await, so no edit can land after the
+    // save snapshot and then be discarded on success.
     setBusy(true);
     try {
-      if (isCreating) {
-        await props.onCreate(nextDraft, attachmentQueue);
-      } else if (editedCipher) {
-        const removeAttachmentIds = Object.keys(removedAttachmentIds).filter((id) => !!removedAttachmentIds[id]);
-        const repromptRemoved = Number(editedCipher.reprompt || 0) === 1 && !nextDraft.reprompt;
-        await props.onUpdate(editedCipher, nextDraft, {
-          addFiles: attachmentQueue,
-          removeAttachmentIds,
-          proof: removeAttachmentIds.length || repromptRemoved || editedCipher.expandedKeyReplaced
-            ? sensitiveProof
-            : undefined,
-          collectBulkOverwriteProofInput: collectBulkOverwriteProof,
-        });
+      let nextDraft = draft;
+      if (nextDraft.type === 5) {
+        const computedFingerprint = await computeSshFingerprint(nextDraft.sshPublicKey);
+        if (computedFingerprint !== nextDraft.sshFingerprint) {
+          nextDraft = { ...nextDraft, sshFingerprint: computedFingerprint };
+          // Merge only the fingerprint into the live draft; writing the
+          // whole snapshot back would overwrite any edit that landed
+          // during the await.
+          setDraft((prev) =>
+            prev && prev.sshPublicKey === nextDraft.sshPublicKey
+              ? { ...prev, sshFingerprint: computedFingerprint }
+              : prev
+          );
+        }
       }
-      setIsCreating(false);
-      setIsEditing(false);
-      setDraft(null);
-      setLocalError('');
-      setAttachmentQueue([]);
-      setRemovedAttachmentIds({});
-      setSensitiveProof(EMPTY_SENSITIVE_PROOF);
-      if (isMobileLayout) setMobilePanel('detail');
-    } catch {
-      // The action layer already shows the user-facing error toast.
+      if (!nextDraft.name.trim()) {
+        setLocalError(t('txt_item_name_is_required'));
+        return;
+      }
+      // Sync may change the current selection while a draft is open. Save only
+      // the item that this draft belongs to, and retain it if the item disappeared.
+      const editedCipher = isCreating ? null : cipherById.get(nextDraft.id || selectedCipherId);
+      if (!isCreating && !editedCipher) {
+        setLocalError(t('txt_item_changed_elsewhere'));
+        return;
+      }
+      try {
+        if (isCreating) {
+          await props.onCreate(nextDraft, attachmentQueue);
+        } else if (editedCipher) {
+          const removeAttachmentIds = Object.keys(removedAttachmentIds).filter((id) => !!removedAttachmentIds[id]);
+          const repromptRemoved = Number(editedCipher.reprompt || 0) === 1 && !nextDraft.reprompt;
+          await props.onUpdate(editedCipher, nextDraft, {
+            addFiles: attachmentQueue,
+            removeAttachmentIds,
+            proof: removeAttachmentIds.length || repromptRemoved || editedCipher.expandedKeyReplaced
+              ? sensitiveProof
+              : undefined,
+            collectBulkOverwriteProofInput: collectBulkOverwriteProof,
+          });
+        }
+        setIsCreating(false);
+        setIsEditing(false);
+        setDraft(null);
+        setLocalError('');
+        setAttachmentQueue([]);
+        setRemovedAttachmentIds({});
+        setSensitiveProof(EMPTY_SENSITIVE_PROOF);
+        if (isMobileLayout) setMobilePanel('detail');
+      } catch {
+        // The action layer already shows the user-facing error toast.
+      }
     } finally {
       setBusy(false);
     }
@@ -1058,6 +1103,10 @@ const folderName = useCallback((id: string | null | undefined): string => {
 
   async function verifyReprompt(): Promise<void> {
     if (!selectedCipher) return;
+    // deep3600: approval binds to the revision being verified; if a
+    // sync rotates the secret mid-verification, the new revision is
+    // not approved by this check.
+    const approvalKey = repromptApprovalKey(selectedCipher);
     if (!repromptPassword) {
       props.onNotify('error', t('txt_master_password_is_required_2'));
       return;
@@ -1073,7 +1122,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
         setRepromptPassword('');
         return;
       }
-      setRepromptApprovedCipherId(selectedCipher.id);
+      setRepromptApprovedKey(approvalKey);
       setRepromptOpen(false);
       setRepromptPassword('');
     } catch (error) {
@@ -1299,11 +1348,12 @@ const folderName = useCallback((id: string | null | undefined): string => {
     })
   , []);
   const handleSelectCipher = useCallback((cipherId: string) => {
+    if (saveInFlightRef.current) return;
     if (isEditing || isCreating) {
       cancelEdit();
     }
     setSelectedCipherId(cipherId);
-    setRepromptApprovedCipherId(null);
+    setRepromptApprovedKey(null);
     setShowPassword(false);
     setHiddenFieldVisibleMap({});
     if (isMobileLayout) setMobilePanel('detail');
@@ -1430,7 +1480,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
                 isCreating={isCreating}
                 busy={busy}
                 folders={props.folders}
-                selectedCipher={selectedCipher}
+                selectedCipher={isCreating ? selectedCipher : editingCipher}
                 editExistingAttachments={editExistingAttachments}
                 removedAttachmentIds={removedAttachmentIds}
                 removedAttachmentCount={removedAttachmentCount}
@@ -1459,7 +1509,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
                 onOpenFieldModal={() => setFieldModalOpen(true)}
                 onSave={() => void saveDraft()}
                 onCancel={cancelEdit}
-                onDeleteSelected={() => selectedCipher && setPendingDelete(selectedCipher)}
+                onDeleteSelected={() => { const target = draft ? cipherById.get(draft.id || '') : null; if (target) setPendingDelete(target); }}
               />
             </div>
           )}
@@ -1468,7 +1518,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
             <div key={`detail-${selectedCipher.id}`} className="detail-switch-stage">
               <VaultDetailView
                 selectedCipher={selectedCipher}
-                repromptApprovedCipherId={repromptApprovedCipherId}
+                repromptApprovedKey={repromptApprovedKey}
                 showPassword={showPassword && revealCurrent}
                 totpLive={totpLive}
                 passkeyCreatedAt={firstPasskeyCreationTime(selectedCipher)}

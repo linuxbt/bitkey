@@ -1351,39 +1351,58 @@ function normalizeScalarInt(value: unknown): number | null {
 // attachment this cipher does not have (sync skips it), or omitting
 // attachment metadata stays session-only, so ordinary official-client
 // edits that round-trip sync data are unaffected.
+// deep3600: the proof decision and the metadata write are separated
+// by the rest of the update (budgets, proof verification, the cipher
+// CAS write), so the stored metadata captured when proof was decided
+// travels with the request. syncIncomingAttachmentMetadata compares
+// the then-current row against this snapshot: a row that moved in
+// between (a concurrent proven rename/re-key) is skipped instead of
+// being rolled back by a stale echo that never took proof.
+type AttachmentMetadataSnapshot = Map<string, { fileName: string; sizeName: string; key: string | null }>;
+
 async function attachmentMetadataChangePending(
   storage: StorageService,
   cipherId: string,
   cipherData: any
-): Promise<boolean> {
+): Promise<{ changed: boolean; snapshot: AttachmentMetadataSnapshot }> {
   const incoming = readIncomingAttachmentMetadata(cipherData);
-  if (!incoming.length) return false;
+  const snapshot: AttachmentMetadataSnapshot = new Map();
+  if (!incoming.length) return { changed: false, snapshot };
 
   const currentById = new Map((await storage.getAttachmentsByCipher(cipherId)).map((attachment) => [attachment.id, attachment]));
+  for (const attachment of currentById.values()) {
+    snapshot.set(attachment.id, {
+      fileName: attachment.fileName,
+      sizeName: attachment.sizeName,
+      key: attachment.key,
+    });
+  }
+  let changed = false;
   for (const item of incoming) {
     const attachment = currentById.get(item.id);
     if (!attachment) continue;
     if (item.hasFileName) {
       const fileName = String(item.fileName || '').trim();
       if (isValidEncString(fileName) && fileName !== String(attachment.fileName || '').trim()) {
-        return true;
+        changed = true;
       }
     }
     if (item.hasKey) {
       const key = optionalEncString(item.key);
       if (key !== (String(attachment.key || '').trim() || null)) {
-        return true;
+        changed = true;
       }
     }
   }
-  return false;
+  return { changed, snapshot };
 }
 
 async function syncIncomingAttachmentMetadata(
   storage: StorageService,
   cipherId: string,
   cipherData: any,
-  userId: string
+  userId: string,
+  snapshot: AttachmentMetadataSnapshot
 ): Promise<boolean> {
   const incoming = readIncomingAttachmentMetadata(cipherData);
   if (!incoming.length) return true;
@@ -1419,6 +1438,18 @@ async function syncIncomingAttachmentMetadata(
     void item.hasFileSize;
 
     if (changed) {
+      // deep3600: the row must still match the proof-time snapshot
+      // (an attachment absent then, or renamed/re-keyed since, was
+      // never covered by this request's proof decision); skip it
+      // through the same CAS-skip handling as a lost save race.
+      const captured = snapshot.get(item.id);
+      if (!captured
+        || captured.fileName !== expected.fileName
+        || captured.sizeName !== expected.sizeName
+        || captured.key !== expected.key) {
+        allStored = false;
+        continue;
+      }
       // CAS: if the metadata changed concurrently, that newer write wins
       // and this stale sync is skipped instead of rolling it back.
       if (!await storage.saveAttachment(attachment, { mustExist: true, userId, expected })) {
@@ -2085,7 +2116,8 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
     && incomingReprompt.value !== null
     && incomingReprompt.value !== undefined
     && Number(incomingReprompt.value) !== 1;
-  const attachmentMetadataChanged = await attachmentMetadataChangePending(storage, cipher.id, cipherData);
+  const { changed: attachmentMetadataChanged, snapshot: attachmentMetadataSnapshot } =
+    await attachmentMetadataChangePending(storage, cipher.id, cipherData);
   // keyfix/itemfix2: official clients re-wrap the per-item key with
   // a fresh IV on every save, so its ciphertext differs on every
   // ordinary edit; the server cannot tell a re-wrap from a genuine
@@ -2242,7 +2274,8 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
     );
   }
   // Rejected updates must not modify attachment metadata either.
-  const attachmentMetadataStored = await syncIncomingAttachmentMetadata(storage, cipher.id, cipherData, userId);
+  const attachmentMetadataStored = await syncIncomingAttachmentMetadata(
+    storage, cipher.id, cipherData, userId, attachmentMetadataSnapshot);
   if (!attachmentMetadataStored) {
     // A CAS-skipped metadata write must not echo back as if stored:
     // drop the embedded copy so the response carries the DB values.

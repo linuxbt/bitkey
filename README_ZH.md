@@ -37,6 +37,12 @@
 
 ## 版本更新记录
 
+> 以下为已发布版本的更新记录（最新 2.1）。默认分支是未发布的
+> 2.2.0 开发状态（`package.json` 与页脚已显示 2.2）；2.2 **尚未**
+> 发布、未打 tag。未发布变更记在 [CHANGELOG.md](./CHANGELOG.md)
+> 的 `[2.2.0] - Unreleased` 下；教程中「2.2 起」类行为说明描述的
+> 是该未发布分支状态，不是已发布版本。
+
 ### 2.1 后量子实例备份（Backup V4）- 2026-12-19
 
 实例备份现使用 **ML-KEM-1024 + P-384 混合 KEM + XAES-256-GCM** 端到端加密（Backup V4）。Worker 只持有备份**公钥**，恢复**私钥**留在您的设备上。备份对象被盗、或 D1/KV/R2 被只读复制，没有恢复文件及其通行短语都无法解密。
@@ -241,7 +247,7 @@ FROM sends WHERE password_hash = '$invalid$';
 
 ## 可选功能开关
 
-以下功能均**默认关闭**，可以分别启用。在 Cloudflare Worker 的 **Settings → Builds** 中按需添加构建变量。构建命令使用 `npm run build:ci`（只构建前端资源，部署命令只跑本地 lockfile/域名校验；双 tsc、全测试与 registry 联网校验在 GitHub Actions CI 里跑），部署命令使用 `npm run deploy`。每次修改后都要重新构建并部署。仅在 Worker 运行时的 Variables and Secrets 中添加同名变量无法启用功能。
+以下功能均**默认关闭**，可以分别启用。在 Cloudflare Worker 的 **Settings → Builds** 中按需添加构建变量。构建命令使用 `npm run build:ci`（先跑本地 lockfile/域名校验，再构建前端资源；部署命令只跑本地 lockfile/域名校验；双 tsc、全测试与 registry 联网校验在 GitHub Actions CI 里跑），部署命令使用 `npm run deploy`。每次修改后都要重新构建并部署。仅在 Worker 运行时的 Variables and Secrets 中添加同名变量无法启用功能。这三个 `ENABLE_*` 构建变量是唯一的明文变量：所有 Worker **运行时**变量（包括带同样前缀的 `ENABLE_PUSH_RELAY`）一律配置为 Cloudflare **Secret**，不要用控制台 Text，也不要写进 Wrangler 配置的明文 `[vars]`。
 
 | 启用所需的构建变量 | 关闭时的行为 |
 |---|---|
@@ -273,7 +279,7 @@ FROM sends WHERE password_hash = '$invalid$';
 
 1. 先备份 D1、文件存储和原有密钥。保留原 `JWT_SECRET`，添加 `BACKUP_SETTINGS_ENCRYPTION_KEY`。配置 Worker 运行时变量 `BACKUP_ALLOWED_HOSTS`，例如 `dav.example.com,vault.s3.example.com`。只填写可信的最终主机名，S3 虚拟主机模式要包含桶名。仅支持 HTTPS 443，不接受通配符、IP 或跳转，未配置时拒绝远程传输。更换主机需重新输入凭据。
 
-   `BACKUP_ALLOWED_HOSTS` 支持 `Text` 和 `Secret`，填写格式相同。**如果优先考虑隐私，建议选择 `Secret`**。保存后，Cloudflare 控制台会隐藏白名单原文。Bitkey 中有权查看备份设置的管理员仍能看到已配置的备份地址。
+   `BACKUP_ALLOWED_HOSTS` 一律配置为 `Secret`（与所有运行时变量相同；不要用控制台 `Text`，也不要写进明文 `[vars]`——配置校验器会拦截）。保存后，Cloudflare 控制台会隐藏白名单原文。Bitkey 中有权查看备份设置的管理员仍能看到已配置的备份地址。
 
 2. 部署后由管理员打开备份设置，触发旧配置迁移。用下方只读查询确认已有配置返回 `3` 和 `1`，再测试备份与恢复。没有保存过配置时不返回记录。若配置无法解密，请先检查原密钥；备份设置没有恢复层，provider 凭据需手动重填（实例备份也不包含备份设置）。
 3. 先完成一次备份导出或读取签名公钥（触发签名私钥的 v1→v2 重封装），确认迁移和恢复验证成功后再单独轮换 `JWT_SECRET`。妥善保管独立的配置密钥。旧 JWT 缺少新声明，客户端需刷新或重新登录，临时上传和下载链接需要重新生成。
@@ -353,7 +359,7 @@ npm ci --legacy-peer-deps
 npx --no-install tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_YYYYMMDD_HHMMSS_abcde.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --signer-key $HOME\BitkeyRecovery\backup-signer-public.json --out-dir .\restored
 ```
 
-把生成的 `bitkey-restore-*.zip` 在管理设置 → 备份 → 还原备份处导入。服务端永远看不到恢复私钥。解密出的归档是明文保险库数据：CLI 以仅所有者可读写（POSIX `0600`）落盘，还原一完成必须立即删除。远程备份上传后会下载回读并校验哈希，通过后才清理旧备份；备份计划在所选时区所选时间启动、按所选小时重复、每天从启动时间重置。
+把生成的 `bitkey-restore-*.zip` 在管理设置 → 备份 → 还原备份处导入。服务端永远看不到恢复私钥。解密出的归档是明文保险库数据：CLI 以仅所有者可读写（POSIX `0600`）落盘，还原一完成必须立即删除。远程备份上传后会下载回读并校验哈希，通过后才清理旧备份；备份计划间隔为 1–720 小时：间隔 ≤24 小时时，在所选时区所选时间启动、按所选小时重复、每天从启动时间重置；间隔 >24 小时时按固定锚点日期起算的锚点网格重复（如 48 小时即隔天同一时间），不按天重置。
 
 ## 访问地址设置
 
@@ -461,6 +467,7 @@ Android、iOS 和桌面端尚待实测。浏览器扩展的双向编辑同步、
 - 先确认要部署的提交在 GitHub Actions CI 全绿（CodeQL/Semgrep/Scorecard 门禁、`npm run i18n:validate`、测试、Worker 打包 dry-run；阈值见 `.github/CI.md`）。CI 永不部署，合并到 main 本身也不部署——但 Cloudflare Workers Builds 推送生产分支即自动部署、不等 CI，先推后查等于绕过门禁。定时 CI 变红须在下次部署前处理。
 - 手动：打开你 Fork 的 GitHub 仓库，看到顶部同步提示后先审查差异，再点击 `Sync fork` ➜ `Update branch`。保留本地 `wrangler.my.toml` 及其固定的资源 ID（它被 gitignore，同步 fork 不会动它）与 R2 配置。
 - 部署后核对绑定、登录、同步与附件上传；CI 全绿不证明您账号的绑定或密钥正确。
+- 回滚：只回滚代码（Cloudflare 版本回滚或 Git 撤销）不会撤销数据/schema 变更——回滚涉及数据、绑定或 Secret 的更新前，先看[教程 8.4 回滚矩阵](./Bitkey-新手部署教程.md#84-回滚矩阵现行行为)。
 - 行为须知：KV 与 R2 双绑时写 R2、读回退 KV、删两边——对象复制到 R2 并核对无误前保留 KV 绑定，否则旧附件成孤儿；配置漂移检测允许这种双绑（只打印迁移警告、不中止 `deploy:local`）。R2 绑定、`workers_dev`、`preview_urls` 等结构项改动须同步本地 `wrangler.my.toml`，`deploy:local`/`dev:local` 对漂移、文件缺失、或 `database_id`/KV `id` 未固定/仍是占位符直接报错中止。cron 首次部署即生效，但 Secret 设置与管理员初始化完成前定时工作是 no-op。主密码正确后二步验证失败会写审计（采样、不记 token 材料），恢复码剥掉全部因子写 security 级审计，已签名账户密钥对只能与新 account signatures 成套轮换并清掉受信设备/Passkey PRF 的旧包裹。远程备份解压超过 64 MiB 时附件字节存目的地外部 blob（归档不自包含，须从同一目的地恢复），本地导出超限报错；批量移动/归档/软删除、文本 Send 覆写/延后超过 20 次/小时须在 Web Vault 做 step-up。Deep360：外部附件归档可在导入时选 blob 目的地恢复（服务器拉取并校验哈希）或用 CLI 合并（`--external-blobs-dir`）；旧签名 pin 须重新 pin；每用户行数上限（20000/2000/2000）与派生用量计数生效；离线解锁到期绑定在加密 profile 内（绑定前记录须联网登录一次），离线快照带完整性链，reprompt 条目排除在密码健康/重复检测之外，放宽自动锁须主密码证明且不重置空闲计时。Deep480：signer/恢复公钥行带 MAC 认证（升级后须重新注册恢复钥匙一次，此前备份 fail-closed），归档注册表可从目的地重建，外部 blob 验哈希，分块导入保留文件夹，离线快照 MAC 恒带钥匙，临时表硬上限保护尝试预算，lockfile 边绑定 registry 元数据，Web Vault pin 账号签名锚点，pending 文件 Send 不消耗访问计数，push relay 凭据原子写入并自愈。详见[新手部署教程第 12 节](./Bitkey-新手部署教程.md#12-日常使用建议)。
 
 ## CLI 部署

@@ -1,5 +1,5 @@
 import { base64ToBytes, bytesToBase64, decryptBw, decryptBwFileData, decryptStr, encryptBw, encryptBwFileData, encryptStr, pbkdf2 } from '../crypto';
-import { deriveSendKeyParts as toSendKeyParts } from '../app-support';
+import { deriveSendKeyParts as toSendKeyParts, looksLikeCipherString } from '../app-support';
 import type { Send, SendDraft, SessionState } from '../types';
 import { createApiError, parseErrorMessage, parseJson, uploadDirectEncryptedPayload, type AuthedFetch, type SensitiveOperationProof } from './shared';
 
@@ -518,10 +518,14 @@ export async function decryptPublicSend(accessData: unknown, urlSafeKey: string)
     out.decText = await decryptStr(String(text.text), sendKey.enc, sendKey.mac);
   }
   if (file?.fileName) {
+    const rawFileName = String(file.fileName);
     try {
-      out.decFileName = await decryptStr(String(file.fileName), sendKey.enc, sendKey.mac);
+      out.decFileName = await decryptStr(rawFileName, sendKey.enc, sendKey.mac);
     } catch {
-      out.decFileName = String(file.fileName);
+      // deep3600: never fall back to the EncString as a file name; a
+      // plain legacy name still passes through, ciphertext becomes
+      // empty so callers use their generic download/display name.
+      out.decFileName = looksLikeCipherString(rawFileName) ? '' : rawFileName;
     }
   }
   return out;

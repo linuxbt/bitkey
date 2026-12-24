@@ -70,7 +70,12 @@
  *    binding neither still fails. The two tracked templates are also
  *    compared against each other in the default run (templates carry
  *    no pinned IDs by design, so the pin requirement applies only to
- *    the local copy). Section headers are allowlisted (deep1200):
+ *    the local copy). The two tracked templates must also agree on
+ *    [[routes]] pattern/custom_domain sets (deep3600); a local
+ *    wrangler.my.toml may legitimately carry its own custom domain.
+ *    Runtime variables that must be Cloudflare Secrets are denied in
+ *    plaintext [vars] by explicit name (deep3600), not only by
+ *    secret-shaped name pattern. Section headers are allowlisted (deep1200):
  *    an unknown section in either file (e.g. an injected
  *    `[observability]`, `[[routes]]` or `[[services]]` binding) fails
  *    instead of being silently ignored by the drift comparison.
@@ -84,7 +89,7 @@
  * wrangler.my.toml when it exists). Exit code is non-zero on failure.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -1256,6 +1261,13 @@ const MUST_IGNORE = [
   'db.json',
   'data.json',
   'attachments/blob.bin',
+  // deep3600: root credentials/ and kubeconfig data shapes stay
+  // ignored after the patterns were narrowed (see MUST_NOT_IGNORE).
+  'credentials/prod.json',
+  'kubeconfig',
+  'kubeconfig.yaml',
+  'nested/kubeconfig.yml',
+  'prod.kubeconfig',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.
@@ -1291,6 +1303,10 @@ const MUST_NOT_IGNORE = [
   // deep3360: /docs/ was dropped from .gitignore; documentation
   // must stay committable.
   'docs/guide.md',
+  // deep3600: /credentials/ is root-anchored and *kubeconfig* is
+  // narrowed to data shapes, so these source files stay committable.
+  'src/credentials/session.ts',
+  'scripts/kubeconfig-check.ts',
 ];
 
 function isIgnored(relPath) {
@@ -1438,7 +1454,7 @@ const KNOWN_WRANGLER_KEYS = {
   '': new Set(['name', 'main', 'compatibility_date', 'compatibility_flags', 'keep_vars', 'workers_dev', 'preview_urls']),
   assets: new Set(['binding', 'directory', 'html_handling', 'not_found_handling', 'run_worker_first']),
   build: new Set(['command']),
-  d1_databases: new Set(['binding', 'database_name', 'database_id', 'migrations_dir', 'migrations_table']),
+  d1_databases: new Set(['binding', 'database_name', 'database_id', 'preview_database_id', 'migrations_dir', 'migrations_table']),
   'durable_objects.bindings': new Set(['name', 'class_name', 'script_name', 'environment']),
   kv_namespaces: new Set(['binding', 'id', 'preview_id']),
   migrations: new Set(['tag', 'new_classes', 'new_sqlite_classes', 'deleted_classes', 'renamed_classes']),
@@ -1449,6 +1465,22 @@ const KNOWN_WRANGLER_KEYS = {
   vars: null,
 };
 const WRANGLER_ARRAY_VALUE_KEYS = new Set(['compatibility_flags', 'crons', 'new_classes', 'new_sqlite_classes', 'deleted_classes', 'renamed_classes']);
+
+// deep3600: runtime variables that must never sit in plaintext
+// [vars] — the guides configure every runtime variable as a
+// Cloudflare Secret (the ENABLE_API_KEY/ENABLE_SEND/ENABLE_INVITES
+// build variables are the only plain ones, and they are build-time,
+// never [vars]). Exported for regression tests.
+export const PLAINTEXT_VARS_DENYLIST = new Set([
+  'WEBAUTHN_ALLOWED_ORIGINS',
+  'WEBAUTHN_RP_ID',
+  'WEBAUTHN_RP_NAME',
+  'BACKUP_ALLOWED_HOSTS',
+  'HIDE_WEB_VAULT',
+  'DISABLE_ICON_DOWNLOAD',
+  'ENABLE_PUSH_RELAY',
+  'YUBICO_VALIDATION_URLS',
+]);
 
 export function compareWranglerConfigs(templateText, localText, localLabel = 'wrangler.my.toml', options = {}) {
   const problems = [];
@@ -1540,14 +1572,36 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
   compareKeys('triggers', ['crons']);
   // deep3240: [vars] is plaintext config — secret-shaped keys there
   // mean a credential was pasted into vars instead of Secrets.
+  // deep3600: the runtime variables the guides require as Secrets are
+  // denied by explicit name too — none of them matches the pattern
+  // above, so WEBAUTHN_*/BACKUP_ALLOWED_HOSTS/etc. could sit in
+  // plaintext [vars] (committed in a template, or echoed by wrangler)
+  // while every doc said Secret. Values are never echoed here.
   for (const [cfg, label] of [[template, 'template'], [local, localLabel]]) {
     for (const block of cfg.get('vars') || []) {
       for (const key of Object.keys(block)) {
-        if (/(secret|password|passwd|token|api[_-]?key|private[_-]?key|credential|encryption[_-]?key|setup[_-]?key|_key$)/i.test(key)) {
+        if (PLAINTEXT_VARS_DENYLIST.has(key)) {
+          problems.push(
+            `${label}: [vars] key ${key} must be a Cloudflare Secret, not a plaintext var ` +
+            '(runtime variables are Secrets; only the ENABLE_API_KEY/ENABLE_SEND/ENABLE_INVITES build variables are plain)');
+        } else if (/(secret|password|passwd|token|api[_-]?key|private[_-]?key|credential|encryption[_-]?key|setup[_-]?key|_key$)/i.test(key)) {
           problems.push(
             `${label}: [vars] key ${key} looks like a secret — use a Cloudflare Secret, not a plaintext var`);
         }
       }
+    }
+  }
+  // deep3600: [[routes]] drift between the two tracked templates.
+  // A route added to one template only would deploy from one path
+  // and not the other. The local wrangler.my.toml is exempt: its
+  // custom domain is instance identity, like the Worker name.
+  const compareRoutes = options.compareRoutes ?? (localLabel !== 'wrangler.my.toml');
+  if (compareRoutes) {
+    const routeSet = (cfg) => (cfg.get('routes') || [])
+      .map((b) => `${unquote(b.pattern).trim().toLowerCase()}|${String(b.custom_domain || '').trim()}`)
+      .sort();
+    if (JSON.stringify(routeSet(template)) !== JSON.stringify(routeSet(local))) {
+      drift('[[routes]] pattern/custom_domain sets', routeSet(template).join(','), routeSet(local).join(','));
     }
   }
   // Vars: same keys (a new template var must reach the local copy),
@@ -1559,6 +1613,10 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
   }
   // D1: binding name is structural; database_name is identity, but the
   // pinned database_id must exist in the local copy (see header).
+  // preview_database_id (deep3600) is allowlisted and deliberately
+  // NOT compared, like database_id/KV preview_id: it is instance
+  // identity for preview deployments, not deploy shape. A placeholder
+  // value in the local copy still fails below.
   // deep1440: migrations_dir/table are structural too.
   const d1Bindings = (cfg) => (cfg.get('d1_databases') || [])
     .map((b) => `${unquote(b.binding)}:${unquote(b.migrations_dir)}:${unquote(b.migrations_table)}`).sort();
@@ -1641,6 +1699,12 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
       return !id || /\s/.test(id) || /replace|placeholder|your[_-]|xxx/i.test(id) || id.includes('替换');
     };
     for (const block of local.get('d1_databases') || []) {
+      if (block.preview_database_id !== undefined && isPlaceholderId(block.preview_database_id)) {
+        problems.push(
+          `${localLabel}: [[d1_databases]] ${unquote(block.binding) || 'DB'} preview_database_id is a placeholder ` +
+            '— pin the real preview database ID or remove the line'
+        );
+      }
       if (isPlaceholderId(block.database_id)) {
         problems.push(
           `${localLabel}: [[d1_databases]] ${unquote(block.binding) || 'DB'} has no pinned database_id ` +
@@ -1673,12 +1737,13 @@ function checkConfigDrift(requireLocal) {
   // Templates carry no pinned production IDs by design, so the pin
   // requirement applies only to the local copy below.
   const otherTemplate = readFileSync(path.join(ROOT, 'wrangler.toml'), 'utf8');
-  for (const p of compareWranglerConfigs(template, otherTemplate, 'wrangler.toml', { warnings })) fail(p);
+  for (const p of compareWranglerConfigs(template, otherTemplate, 'wrangler.toml', { warnings, compareRoutes: true })) fail(p);
   checked += 1;
   const localPath = path.join(ROOT, 'wrangler.my.toml');
   if (existsSync(localPath)) {
     for (const p of compareWranglerConfigs(template, readFileSync(localPath, 'utf8'), 'wrangler.my.toml', {
       requirePinnedIds: true,
+      compareRoutes: false,
       warnings,
     })) fail(p);
     checked += 1;
@@ -1693,7 +1758,18 @@ function checkConfigDrift(requireLocal) {
 
 /* ---------------- main ---------------- */
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+// deep3600: compare realpaths on both sides — invoked through a
+// symlink (or from a symlinked checkout), argv[1] and import.meta.url
+// spell the same file differently and the gate silently no-oped.
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  const self = fileURLToPath(import.meta.url);
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(self);
+  } catch {
+    return path.resolve(process.argv[1]) === self;
+  }
+})();
 // Strict argv whitelist, checked before any gate runs: no arguments
 // (all checks), one known mode flag, or --domains with exactly one
 // --baseline <path>. Anything else — unknown/duplicate/extra flags,

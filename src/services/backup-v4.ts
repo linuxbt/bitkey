@@ -1234,8 +1234,25 @@ export async function resetBackupSignerKey(
       pinnedPreviousSigner = true;
     } catch (error) {
       // Already pinned is fine; anything else must not hide that the reset
-      // itself succeeded, so surface it in the audit trail below.
+      // itself succeeded. deep3600: the throw below used to skip the
+      // audit write entirely, so a completed reset left no trail —
+      // record it here, marked pinFailed, then throw as before.
       if (!(error instanceof Error && /UNIQUE constraint failed/i.test(error.message))) {
+        await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
+          actorUserId: userId,
+          action: 'backup_signer_key_reset',
+          category: 'security',
+          level: 'security',
+          targetType: 'backup_signer_key',
+          targetId: signer.keyId,
+          // pinFailed is the explicit marker; reason duplicates it
+          // under a key the audit metadata allowlist already keeps.
+          metadata: {
+            keyId: signer.keyId, previousKeyId,
+            pinnedPreviousSigner: false, pinFailed: true,
+            reason: 'previous_signer_pin_failed',
+          },
+        });
         throw new Error(
           `Signer key was reset to ${signer.keyId}, but pinning the previous signer failed: ${
             error instanceof Error ? error.message : String(error)}. `

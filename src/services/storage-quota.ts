@@ -19,9 +19,35 @@ function usage(user: string, excludedAttachment = "''", excludedSend = "''"): { 
   };
 }
 
-function check(size: string, existing: ReturnType<typeof usage>): string {
-  return "SELECT CASE WHEN typeof(" + size + ") <> 'integer' OR " + size + ' < 0 OR ' + existing.bytes + ' + ' + size + ' > ' + LIMITS.storage.maxUserFileBytes + ' OR ' + existing.objects + ' + 1 > ' + LIMITS.storage.maxUserFileObjects + " THEN RAISE(ABORT, '" + STORAGE_QUOTA_ERROR + "') END;";
+function check(size: string, existing: ReturnType<typeof usage>, gate?: string): string {
+  // Size type/sign is always checked. The quota totals are checked
+  // unconditionally unless `gate` limits them to growth / owner
+  // moves (deep3600 attachment triggers below). The gate lives in
+  // the trigger body, not WHEN: SQLite WHEN cannot contain subqueries
+  // and the owner comparison needs one.
+  const totals = existing.bytes + ' + ' + size + ' > ' + LIMITS.storage.maxUserFileBytes + ' OR ' + existing.objects + ' + 1 > ' + LIMITS.storage.maxUserFileObjects;
+  return "SELECT CASE WHEN typeof(" + size + ") <> 'integer' OR " + size + ' < 0 OR ' + (gate ? '(' + gate + ') AND (' + totals + ')' : totals) + " THEN RAISE(ABORT, '" + STORAGE_QUOTA_ERROR + "') END;";
 }
+
+// deep3600: an already over-quota account (limit lowered, legacy
+// rows, file Sends pushing the shared total over) must still rename
+// an attachment, replace its key, or move it pending -> claimed ->
+// completed: none of those grow usage. Only a size increase (over
+// the row's effective stored size; non-numeric/negative legacy sizes
+// count as 0, matching usage()) or a move to a cipher owned by
+// someone else re-checks the totals.
+const attachmentUpdateGate =
+  "(NEW.size > CASE WHEN typeof(OLD.size) IN ('integer', 'real') AND OLD.size > 0 THEN OLD.size ELSE 0 END"
+  + ' OR (SELECT user_id FROM ciphers WHERE id = NEW.cipher_id) IS NOT (SELECT user_id FROM ciphers WHERE id = OLD.cipher_id))';
+// The upsert save path (INSERT ... ON CONFLICT DO UPDATE) fires the
+// insert trigger for an existing row too; a non-growth same-owner
+// rewrite through it is the same rename/re-key as above, not a new
+// object. A plain duplicate-id insert still dies on the PK.
+const attachmentInsertGate =
+  'NOT EXISTS (SELECT 1 FROM attachments existing JOIN ciphers existing_cipher ON existing_cipher.id = existing.cipher_id'
+  + ' WHERE existing.id = NEW.id'
+  + ' AND existing_cipher.user_id IS (SELECT user_id FROM ciphers WHERE id = NEW.cipher_id)'
+  + " AND NEW.size <= CASE WHEN typeof(existing.size) IN ('integer', 'real') AND existing.size > 0 THEN existing.size ELSE 0 END)";
 
 const newSendBytes = "CASE WHEN NEW.type = 1 AND json_valid(NEW.data) THEN json_extract(NEW.data, '$.size') ELSE 0 END";
 const oldSendBytes = "CASE WHEN OLD.type = 1 THEN COALESCE(CASE WHEN json_valid(OLD.data) THEN json_extract(OLD.data, '$.size') END, 0) ELSE 0 END";
@@ -43,7 +69,8 @@ export const STORAGE_QUOTA_TRIGGERS = [
   'DROP TRIGGER IF EXISTS instance_sends_insert',
   'DROP TRIGGER IF EXISTS instance_sends_delete',
   'DROP TRIGGER IF EXISTS instance_sends_update',
-  ...['INSERT', 'UPDATE'].map(event => 'CREATE TRIGGER quota_attachments_' + event.toLowerCase() + ' BEFORE ' + event + ' ON attachments BEGIN ' + check('NEW.size', usage('(SELECT user_id FROM ciphers WHERE id = NEW.cipher_id)', 'NEW.id')) + ' END'),
+  'CREATE TRIGGER quota_attachments_insert BEFORE INSERT ON attachments BEGIN ' + check('NEW.size', usage('(SELECT user_id FROM ciphers WHERE id = NEW.cipher_id)', 'NEW.id'), attachmentInsertGate) + ' END',
+  'CREATE TRIGGER quota_attachments_update BEFORE UPDATE ON attachments BEGIN ' + check('NEW.size', usage('(SELECT user_id FROM ciphers WHERE id = NEW.cipher_id)', 'NEW.id'), attachmentUpdateGate) + ' END',
   ...['INSERT', 'UPDATE'].map(event => 'CREATE TRIGGER quota_sends_' + event.toLowerCase() + ' BEFORE ' + event + ' ON sends WHEN NEW.type = 1 BEGIN ' + check("(CASE WHEN json_valid(NEW.data) THEN json_extract(NEW.data, '$.size') END)", usage('NEW.user_id', "''", 'NEW.id')) + ' END'),
   'CREATE TRIGGER quota_cipher_owner BEFORE UPDATE OF user_id ON ciphers WHEN NEW.user_id <> OLD.user_id BEGIN SELECT CASE WHEN ' + usage('NEW.user_id').bytes + " + (SELECT COALESCE(SUM(MAX(0, CASE WHEN typeof(size) IN ('integer', 'real') THEN size ELSE 0 END)), 0) FROM attachments WHERE cipher_id = OLD.id) > " + LIMITS.storage.maxUserFileBytes + ' OR ' + usage('NEW.user_id').objects + ' + (SELECT COUNT(*) FROM attachments WHERE cipher_id = OLD.id) > ' + LIMITS.storage.maxUserFileObjects + " THEN RAISE(ABORT, '" + STORAGE_QUOTA_ERROR + "') END; END",
   `CREATE TRIGGER instance_users_insert BEFORE INSERT ON users WHEN (SELECT COUNT(*) FROM users) >= ${LIMITS.storage.maxInstanceUsers} BEGIN SELECT RAISE(ABORT, '${INSTANCE_ACCOUNT_QUOTA_ERROR}'); END`,
