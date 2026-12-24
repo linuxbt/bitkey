@@ -35,7 +35,7 @@ import { getCachedVaultCoreSnapshot, invalidateVaultCoreSyncSnapshot, loadVaultC
 import { isOwnNotificationContext } from '@/lib/notification-context';
 import {
   parseSignalRTextFrames,
-  readInviteCodeFromUrl,
+  readInviteCodeFromUrl, clearCachedInviteCode,
 } from '@/lib/app-support';
 import { preloadAuthenticatedWorkspace, preloadDemoExperience } from '@/lib/app-preload';
 import {
@@ -388,6 +388,7 @@ export default function App() {
       window.history.replaceState(null, '', '/register');
     }
     setInviteCodeFromUrl('');
+    clearCachedInviteCode();
   }, [inviteCodeFromUrl, phase, location, navigate]);
 
   useEffect(() => {
@@ -1183,6 +1184,7 @@ export default function App() {
     }
     if (options.broadcast !== false && !IS_DEMO_MODE) broadcastLockSync('logout');
     setConfirm(null);
+    clearToasts(); // deep2640: same as lock — no vault toast on login page
     setDisableTotpOpen(false);
     setDisableTotpPassword('');
     setDisableTotpStepUpCode('');

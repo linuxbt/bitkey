@@ -898,6 +898,7 @@ export function validateBackupPayloadContents(
 
   const userIds = new Set<string>();
   const userEmails = new Set<string>();
+  let hasActiveAdmin = false;
   for (const row of userRows) {
     const id = String(row.id || '').trim();
     const email = String(row.email || '').trim();
@@ -915,9 +916,18 @@ export function validateBackupPayloadContents(
     }
     if (userIds.has(id)) throw new Error(`Backup archive contains duplicate user id: ${id}`);
     userIds.add(id);
+    if (String(row.role || '') === 'admin' && String(row.status || '') === 'active') {
+      hasActiveAdmin = true;
+    }
     const emailKey = email.trim().toLowerCase();
     if (userEmails.has(emailKey)) throw new Error(`Backup archive contains duplicate user email: ${emailKey}`);
     userEmails.add(emailKey);
+  }
+
+  // deep2640: refuse an archive with no active admin — restoring it
+  // bricks every admin/backup endpoint with no UI way back.
+  if (!hasActiveAdmin) {
+    throw new Error('Backup archive contains no active administrator');
   }
 
   const configKeys = new Set<string>();
@@ -1151,7 +1161,12 @@ export async function buildBackupArchive(
   // db.enc is db.json plus a small container overhead; manifest/signature
   // add a few KiB. Estimate conservatively so the hard check below and the
   // final extracted-total check agree.
-  const estimatedExtractedBytes = dbJsonByteLength + 64 * 1024 + declaredAttachmentBytes;
+  // deep2640: manifest grows ~384B per attachment blob; without it
+  // many-attachment archives near the cap estimated inline, then
+  // failed the hard check every run instead of going external.
+  const estimatedExtractedBytes = dbJsonByteLength + 64 * 1024
+    + (includeAttachments ? attachmentBlobs.length * 384 : 0)
+    + declaredAttachmentBytes;
   // Envelope alignment: one attachment may be 100 MiB and the file quota
   // 256 MiB, but an inline archive caps at 64 MiB extracted — inlining
   // made every backup fail forever once attachments passed the cap.

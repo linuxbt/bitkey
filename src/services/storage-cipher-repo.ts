@@ -361,7 +361,7 @@ const TRASHED_CIPHER_PREDICATE =
   `OR (${cipherJsonExtract('$.deletedAt')} IS NOT NULL AND ${cipherJsonExtract('$.deletedAt')} <> '') ` +
   `OR (${cipherJsonExtract('$.deletedDate')} IS NOT NULL AND ${cipherJsonExtract('$.deletedDate')} <> ''))`;
 const TRASHED_AT_EXPRESSION =
-  `COALESCE(deleted_at, ${cipherJsonExtract('$.deletedAt')}, ${cipherJsonExtract('$.deletedDate')})`;
+  `COALESCE(NULLIF(deleted_at, ''), ${cipherJsonExtract('$.deletedAt')}, ${cipherJsonExtract('$.deletedDate')})`;
 // deep2160: empty-string stamps count as null in every predicate.
 const ARCHIVED_CIPHER_PREDICATE =
   `((archived_at IS NOT NULL AND archived_at <> '') ` +

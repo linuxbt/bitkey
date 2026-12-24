@@ -387,10 +387,10 @@ export async function deleteUserById(
     ? ' AND (NOT EXISTS (SELECT 1 FROM users WHERE id <> ?) ' +
       "OR EXISTS (SELECT 1 FROM users WHERE id <> ? AND role = 'admin' AND status = 'active'))"
     : '';
-  // NOTE: the config 'registered' flag deliberately survives deleting
-  // the last user. It is a permanent lock: an emptied instance must
-  // not reopen first-admin registration to whoever holds (or leaks)
-  // the setup key. Reusing the deployment means a fresh database.
+  // NOTE: the config 'registered' flag survives deleting the last
+  // user, but registration keys off user count: an emptied instance
+  // reopens first-admin setup to whoever holds ADMIN_SETUP_KEY.
+  // Deleting that secret after setup is the documented discipline.
   const result = options.requireAdminContinuity
     ? await db.prepare(`DELETE FROM users WHERE id = ?${guard}`).bind(id, id, id).run()
     : await db.prepare('DELETE FROM users WHERE id = ?').bind(id).run();

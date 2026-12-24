@@ -2,7 +2,7 @@ import type { Device, DevicePendingAuthRequest, DeviceResponse, ProtectedDeviceR
 import { Env } from '../types';
 import { getOnlineUserDevices, notifyUserLogout } from '../durable/notifications-hub';
 import { AuthService } from '../services/auth';
-import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
+import { auditRequestMetadata, safeWriteAuditEventSampled, writeAuditEvent } from '../services/audit-events';
 import { registerMobilePushDevice, unregisterMobilePushDevice } from '../services/push-relay';
 import { StorageService } from '../services/storage';
 import {
@@ -693,7 +693,10 @@ export async function handleUpdateDeviceName(
   if (!device) return attachRotatedRecoveryCode(errorResponse('Device not found', 404), stepUpResult);
   // deep2040: renaming to the same name is not an audit event
   // (D1 meta.changes counts the matched row either way).
-  if ((before?.deviceNote || '') !== name) await writeAuditEvent(storage, {
+  // deep2640: sampled — renaming the acting device is session-only,
+  // so unsampled writes let a stolen session flood the audit log
+  // by toggling names.
+  if ((before?.deviceNote || '') !== name) await safeWriteAuditEventSampled(env, {
     actorUserId: userId,
     action: 'device.name.update',
     category: 'device',
@@ -701,7 +704,7 @@ export async function handleUpdateDeviceName(
     targetType: 'device',
     targetId: normalized,
     metadata: { name, ...auditRequestMetadata(request) },
-  });
+  }, `device.name.update:${userId}:${normalized}`);
   return attachRotatedRecoveryCode(jsonResponse(buildDeviceResponse(device)), stepUpResult);
 }
 

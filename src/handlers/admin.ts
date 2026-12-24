@@ -538,9 +538,9 @@ export async function handleAdminSetUserStatus(
 // Lockout guard: a sole admin may not self-delete while other users
 // remain (that would orphan the instance with no administrator);
 // delete the other users first, or have another active admin in
-// place. When the last account goes the instance stays closed: the
-// registration flag is a permanent lock (see storage-user-repo), so
-// self-deletion can never reopen first-admin registration.
+// place. When the last account goes, first-admin setup reopens to
+// whoever holds ADMIN_SETUP_KEY (accounts.ts) — delete that secret
+// after initial registration.
 export async function handleAdminDeleteUser(
   request: Request,
   env: Env,

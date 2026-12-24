@@ -19,7 +19,9 @@ function extractAccessToken(request: Request): string | null {
 // The Durable Object trusts the nw_* routing parameters, so client-supplied
 // copies must never be forwarded. Only the values derived from verified
 // credentials are added back by the callers below.
-const INTERNAL_HUB_PARAMS = ['nw_uid', 'nw_did', 'nw_sstamp', 'nw_dstamp', 'nw_auth_request_id'];
+// deep2640: also strip credential params (ticket id, access_token)
+  // — the DO never reads them and URLs get retained in logs/history.
+const INTERNAL_HUB_PARAMS = ['nw_uid', 'nw_did', 'nw_sstamp', 'nw_dstamp', 'nw_auth_request_id', 'id', 'access_token'];
 
 function buildForwardedHubUrl(request: Request): URL {
   const forwardedUrl = new URL(request.url);

@@ -130,6 +130,12 @@ export function setPendingRecoveryKeyPop(material: {
   pendingRecoveryKeyPop = material;
 }
 
+/** deep2640: drop unconsumed PoP material (failure before the
+ *  registration call consumed it must not leave it resident). */
+export function clearPendingRecoveryKeyPop(): void {
+  pendingRecoveryKeyPop = null;
+}
+
 export interface RemoteBackupIntegrityResponse {
   object: 'backup-remote-integrity';
   destinationId: string;

@@ -95,9 +95,19 @@ export function buildUpsertDeviceStatement(
   let conflictClause: string;
   let conflictBinds: unknown[];
   if (!expected) {
-    selectWhere = 'WHERE EXISTS (SELECT 1 FROM devices WHERE user_id = ? AND device_identifier = ?) ' +
-      'OR (SELECT COUNT(*) FROM devices WHERE user_id = ?) < ? ';
-    selectBinds = [userId, deviceIdentifier, userId, LIMITS.device.maxDevicesPerUser];
+    if (existingDevice) {
+      // deep2640: caller saw this row (login lookup). If it was
+      // deleted (or deleted+recreated) mid-login, the upsert must
+      // not resurrect it — device delete/deactivate is a
+      // revocation. Same created_at only; rename/re-type
+      // concurrent edits still land.
+      selectWhere = 'WHERE EXISTS (SELECT 1 FROM devices WHERE user_id = ? AND device_identifier = ? AND created_at = ?) ';
+      selectBinds = [userId, deviceIdentifier, existingDevice.createdAt ?? ''];
+    } else {
+      selectWhere = 'WHERE EXISTS (SELECT 1 FROM devices WHERE user_id = ? AND device_identifier = ?) ' +
+        'OR (SELECT COUNT(*) FROM devices WHERE user_id = ?) < ? ';
+      selectBinds = [userId, deviceIdentifier, userId, LIMITS.device.maxDevicesPerUser];
+    }
     conflictClause = 'ON CONFLICT(user_id, device_identifier) DO UPDATE SET name=excluded.name, type=excluded.type, ' +
       'session_stamp=CASE WHEN devices.session_stamp IS NULL OR devices.session_stamp = ? THEN excluded.session_stamp ELSE devices.session_stamp END, ' +
       'encrypted_user_key=COALESCE(excluded.encrypted_user_key, encrypted_user_key), ' +
@@ -458,9 +468,9 @@ export async function updateTrustedTwoFactorTokensExpiryByDevice(
   // copied older token does not silently become permanent too. A web
   // cookie expires after 30 days and cannot be extended by this API.
   const latest = await db
-    .prepare("SELECT token FROM trusted_two_factor_device_tokens WHERE user_id = ? AND device_identifier = ? AND token GLOB 'client:sha256:*' AND expires_at > ? ORDER BY expires_at DESC, rowid DESC LIMIT 1")
+    .prepare("SELECT token, rowid AS rid FROM trusted_two_factor_device_tokens WHERE user_id = ? AND device_identifier = ? AND token GLOB 'client:sha256:*' AND expires_at > ? ORDER BY expires_at DESC, rowid DESC LIMIT 1")
     .bind(userId, deviceIdentifier, now)
-    .first<{ token: string }>();
+    .first<{ token: string; rid: number }>();
   if (!latest) return 0;
   const result = await db
     .prepare("UPDATE trusted_two_factor_device_tokens SET expires_at = ? WHERE token = ? AND user_id = ? AND device_identifier = ? AND expires_at > ? AND (? IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active' AND security_stamp = ?))")
@@ -469,8 +479,11 @@ export async function updateTrustedTwoFactorTokensExpiryByDevice(
   const updated = Number(result.meta.changes ?? 0);
   if (updated > 0) {
     await db
-      .prepare("DELETE FROM trusted_two_factor_device_tokens WHERE user_id = ? AND device_identifier = ? AND token GLOB 'client:sha256:*' AND token <> ?")
-      .bind(userId, deviceIdentifier, latest.token)
+      // deep2640: only retire tokens that existed at select time; a
+      // remember token issued concurrently (higher rowid) is the
+      // client's current one and must survive.
+      .prepare("DELETE FROM trusted_two_factor_device_tokens WHERE user_id = ? AND device_identifier = ? AND token GLOB 'client:sha256:*' AND token <> ? AND rowid < ?")
+      .bind(userId, deviceIdentifier, latest.token, latest.rid)
       .run();
   }
   return updated;

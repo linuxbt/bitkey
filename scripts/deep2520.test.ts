@@ -118,7 +118,7 @@ test('deep2520 M3: targeted logout skips mobile push', async () => {
     payload: null, targetDeviceIdentifier: 'device-1',
   });
   assert.match(read('src/durable/notifications-hub.ts'),
-    /if \(!targetDeviceIdentifier\) \{\s*await notifyMobilePush/);
+    /if \(!targetDeviceIdentifier && !entityUpdate\) \{\s*await notifyMobilePush/);
 });
 
 test('deep2520 M4: backup lease acquire is transactional', async () => {

@@ -980,8 +980,12 @@ async function main(): Promise<void> {
       let totalExternalBytes = 0;
       for (const blob of declared) {
         const blobName = String(blob?.blobName || '').trim();
-        if (!blobName || blobName.length > 512 || blobName.includes('\\')
-          || blobName.startsWith('/') || blobName.split('/').some((seg) => !seg || seg === '.' || seg === '..')) {
+        // deep2640: server shape is exactly <cipherId>/<attachmentId>
+        // with safe segments. Anything deeper/other is refused
+        // before any file read (symlink/FIFO pre-signature reads).
+        const blobSegs = blobName.split('/');
+        if (blobSegs.length !== 2
+          || blobSegs.some((seg) => !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(seg) || seg === '.' || seg === '..')) {
           throw new Error(`Invalid external attachment blob name: ${blobName || '(empty)'}`);
         }
         if (seenBlobNames.has(blobName)) {

@@ -8,7 +8,7 @@ import {
   type BackupRecoveryKeyMaterial,
 } from '@/lib/backup-recovery';
 import {
-  setPendingRecoveryKeyPop,
+  setPendingRecoveryKeyPop, clearPendingRecoveryKeyPop,
   type BackupPublicKeyResponse,
 } from '@/lib/api/backup';
 import { downloadTextAsFile } from '@/lib/download';
@@ -199,6 +199,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
     } catch (err) {
       setError(errorMessage(err, t('txt_backup_recovery_key_register_failed')));
     } finally {
+      clearPendingRecoveryKeyPop();
       setRegistering(false);
     }
   }
@@ -260,6 +261,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
     } catch (err) {
       setError(errorMessage(err, t('txt_backup_recovery_key_register_failed')));
     } finally {
+      clearPendingRecoveryKeyPop();
       setRegistering(false);
     }
   }

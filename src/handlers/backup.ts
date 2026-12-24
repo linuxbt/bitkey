@@ -1426,6 +1426,10 @@ export async function executeConfiguredBackup(
         }
       );
     } catch (error) {
+      // deep2640: run invalidation (destination changed / restore
+      // started) must abort, not degrade to a prune warning on a
+      // reported success.
+      if (error instanceof BackupRunInvalidatedError) throw error;
       pruneErrorMessage = error instanceof Error ? error.message : 'Old backup cleanup failed';
     }
 
@@ -2880,6 +2884,13 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
     archiveBytes = new Uint8Array(await (file as { arrayBuffer(): Promise<ArrayBuffer> }).arrayBuffer());
   } catch {
     return attachRotatedRecoveryCode(errorResponse('Unable to read backup file', 400), stepUpResult);
+  }
+
+  // deep2640: an undecrypted V4 archive can never import here;
+  // say so before burning the daily restore budget (step-up was
+  // already consumed by design, before body buffering).
+  if (isEncryptedV4BackupArchive(archiveBytes)) {
+    return attachRotatedRecoveryCode(errorResponse(ENCRYPTED_V4_RESTORE_GUIDANCE, 409), stepUpResult);
   }
 
   try {

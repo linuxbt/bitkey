@@ -18,7 +18,7 @@ import {
   formatTotp,
   isCipherDeleted,
   maskSecret,
-  openUri,
+  openUri, isOpenableUri,
   parseFieldType,
   toBooleanFieldValue,
 } from '@/components/vault/vault-page-helpers';
@@ -288,9 +288,11 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
                       <strong className="value-ellipsis" title={label}>{label}</strong>
                     </div>
                     {!unreadable && <div className="kv-actions">
+                      {isOpenableUri(value) && (
                       <button type="button" className="btn btn-secondary small" onClick={() => openUri(value)}>
                         <ExternalLink size={14} className="btn-icon" /> {t('txt_open')}
                       </button>
+                      )}
                       <button type="button" className="btn btn-secondary small" onClick={() => copyToClipboard(value)}>
                         <Clipboard size={14} className="btn-icon" /> {t('txt_copy')}
                       </button>

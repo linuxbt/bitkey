@@ -88,7 +88,7 @@ async function persistAndResolveDeviceSession(
   storage: StorageService,
   userId: string,
   deviceInfo: ReturnType<typeof readAuthRequestDeviceInfo>
-): Promise<{ identifier: string; sessionStamp: string } | null | 'banned'> {
+): Promise<{ identifier: string; sessionStamp: string } | null | 'banned' | 'revoked'> {
   if (!deviceInfo.deviceIdentifier) return null;
   const existing = await storage.getDevice(userId, deviceInfo.deviceIdentifier);
   // deep1680: banned devices are refused at login issuance too
@@ -120,6 +120,11 @@ async function persistAndResolveDeviceSession(
     return { identifier: deviceInfo.deviceIdentifier, sessionStamp };
   }
   const persisted = await storage.getDevice(userId, deviceInfo.deviceIdentifier);
+  // deep2640: the row existed at lookup but the guarded upsert did
+  // not land and it is gone (or recreated): it was deleted mid-login.
+  // Refuse instead of issuing an unbound session that outlives the
+  // revocation.
+  if (existing && (!persisted || persisted.createdAt !== existing.createdAt)) return 'revoked';
   // At the per-user device cap a brand-new device gets no device row (and
   // therefore no trust material or acting-device binding), but login
   // itself still succeeds: filling the cap must not lock the owner out
@@ -911,8 +916,16 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         }
       } else if (lookup.device) {
         // Row vanished mid-login (concurrent delete): re-read once.
+        // deep2640: if it is gone (or recreated), the delete was a
+        // revocation — drop the refresh token minted in the batch
+        // and refuse this login instead of issuing an unbound
+        // session that outlives it.
         const persisted = await storage.getDevice(user.id, deviceInfo.deviceIdentifier);
-        if (persisted?.sessionStamp) {
+        if (!persisted || persisted.createdAt !== lookup.device.createdAt) {
+          await storage.deleteRefreshToken(preparedRefresh.token).catch(() => undefined);
+          return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
+        }
+        if (persisted.sessionStamp) {
           deviceSession = { identifier: persisted.deviceIdentifier, sessionStamp: persisted.sessionStamp };
         }
       }
@@ -1022,7 +1035,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
 
     const deviceInfo = readAuthRequestDeviceInfo(body, request);
     const deviceSession = await persistAndResolveDeviceSession(storage, user.id, deviceInfo);
-    if (deviceSession === 'banned') {
+    if (deviceSession === 'banned' || deviceSession === 'revoked') {
       await rateLimit.recordFailedLogin(loginIdentifier);
       // deep1800: banned-device refusals are audit-visible.
       await safeWriteAuditEventSampled(env, {
@@ -1193,7 +1206,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
 
     // Persist device only after successful client credential verification.
     const deviceSession = await persistAndResolveDeviceSession(storage, user.id, deviceInfo);
-    if (deviceSession === 'banned') {
+    if (deviceSession === 'banned' || deviceSession === 'revoked') {
       await rateLimit.recordFailedLogin(loginIdentifier);
       await safeWriteAuditEventSampled(env, {
         actorUserId: user.id,

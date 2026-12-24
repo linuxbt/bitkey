@@ -1048,12 +1048,17 @@ export default function SettingsPage(props: SettingsPageProps) {
       >
         <div className="totp-manage-dialog-body">
           <div className="totp-grid">
+            {/* deep2640: when TOTP is already enabled the secret in
+                state is a fresh random one never registered; showing
+                its QR invites backing up a useless code. */}
+            {!totpLocked && (
             <div className="totp-qr">
               {showTotpQr && <img src={qrDataUrl} alt="TOTP QR" width={220} height={220} />}
               <button type="button" className="btn btn-secondary small" aria-expanded={showTotpQr} onClick={() => setShowTotpQr(!showTotpQr)}>
                 <QrCode size={16} /> {showTotpQr ? t('txt_hide') : t('txt_reveal')} QR
               </button>
             </div>
+            )}
             <div>
               <label className="field">
                 <span>{t('txt_authenticator_key')}</span>

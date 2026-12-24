@@ -110,7 +110,7 @@ export async function deleteFolder(db: D1Database, id: string, userId: string): 
 // the first match clears folder_id and both JSON keys.
 const CLEAR_FOLDER_SET =
   "SET folder_id = NULL, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')), " +
-  "data = CASE WHEN json_valid(data) THEN json_remove(data, '$.folderId', '$.folder_id', '$.updatedAt', '$.revisionDate') ELSE data END";
+  "data = CASE WHEN json_valid(data) THEN json_remove(data, '$.folderId', '$.folder_id', '$.FolderId', '$.updatedAt', '$.revisionDate') ELSE data END";
 
 export async function clearFolderFromCiphers(
   db: D1Database,

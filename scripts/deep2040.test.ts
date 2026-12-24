@@ -30,7 +30,7 @@ test('lost-trust step-up passes the rotated-code sink', () => {
   // Device audit only on actual change (register / lost-trust / rename).
   assert.ok(src.includes('if (registerChanged) await writeAuditEvent'));
   assert.ok(fn.includes('if (clearedKeys > 0 || clearedTokens > 0) await writeAuditEvent'));
-  assert.ok(src.includes("if ((before?.deviceNote || '') !== name) await writeAuditEvent"));
+  assert.ok(src.includes("if ((before?.deviceNote || '') !== name) await safeWriteAuditEventSampled"));
   // Delete-all devices and admin delete-user unregister push.
   assert.ok(src.includes('pushUuids.map((uuid) => unregisterMobilePushDevice(env, uuid))'));
   assert.ok(read('src/handlers/admin.ts').includes('unregisterMobilePushDevice(env, uuid)'));

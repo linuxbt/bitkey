@@ -804,6 +804,19 @@ export function copyToClipboard(value: string, options?: { secret?: boolean }): 
   void copyTextToClipboard(value, options);
 }
 
+export function isOpenableUri(raw: string): boolean {
+  const value = raw.trim();
+  if (!value) return false;
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value)
+    && !/^[a-zA-Z0-9.-]+:\d+(?:[/?#]|$)/.test(value);
+  try {
+    const parsed = new URL(hasScheme ? value : `https://${value}`);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export function openUri(raw: string): void {
   const value = raw.trim();
   if (!value) return;

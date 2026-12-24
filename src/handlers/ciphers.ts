@@ -1829,17 +1829,29 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   // deep2400: preserveRevisionDate is for the web URI/checksum
   // repair only. The web header is self-asserted, so any other
   // content change still advances updatedAt like an ordinary edit.
+  // deep2640: only a checksum-only change counts as URI repair.
+  // Stripping whole uris would let a session bulk-rewrite autofill
+  // URIs under the repair flag; uri/match must stay identical.
+  let checksumOnlyRepair = false;
   if (preserveRevisionDate) {
-    const stripUris = (value: unknown) => {
+    const stripChecksums = (value: unknown) => {
       const clone = JSON.parse(JSON.stringify(value ?? null)) as Record<string, unknown> | null;
       if (clone && typeof clone === 'object') {
         delete clone.updatedAt;
         const login = clone.login as Record<string, unknown> | null;
-        if (login && typeof login === 'object') delete login.uris;
+        if (login && typeof login === 'object' && Array.isArray(login.uris)) {
+          for (const uri of login.uris as Array<Record<string, unknown>>) {
+            if (uri && typeof uri === 'object') {
+              delete uri.uriChecksum;
+              delete uri.UriChecksum;
+            }
+          }
+        }
       }
       return JSON.stringify(clone);
     };
-    if (stripUris(existingCipher) !== stripUris(cipher)) {
+    checksumOnlyRepair = stripChecksums(existingCipher) === stripChecksums(cipher);
+    if (!checksumOnlyRepair) {
       cipher.updatedAt = nextUpdatedAtAfter(existingCipher.updatedAt);
     }
   }
@@ -1932,7 +1944,10 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   const overwriteBudgetKey = `${userId}:cipher-overwrite`;
   let bulkOverwrite = false;
   let overwriteBucketKey: string | undefined;
-  if (cipherContentChanged(existingCipher, cipher)) {
+  // deep2640: the web auto-repair of missing uriChecksums must not
+  // eat the overwrite allowance (20+ legacy items would interrupt
+  // repair and then block normal edits for the hour).
+  if (!checksumOnlyRepair && cipherContentChanged(existingCipher, cipher)) {
     try {
       const allowance = await new RateLimitService(env.DB).consumeBudgetWithWindow(
         overwriteBudgetKey, CIPHER_OVERWRITE_FREE_PER_HOUR, CIPHER_OVERWRITE_WINDOW_SECONDS
@@ -2477,6 +2492,12 @@ export async function handleBulkMoveCiphers(request: Request, env: Env, userId: 
     const revisionDate = await storage.bulkMoveCiphers(affectedIds, folderId, userId);
     if (revisionDate) {
       notifyVaultSyncForRequest(request, env, userId, revisionDate);
+    } else {
+      // deep2640: every target vanished/was trashed between the read
+      // and the write — fail loudly like single partial move instead
+      // of a silent 204 the client reads as moved. Partial success
+      // still returns 204 (official bulk contract).
+      return attachRotatedRecoveryCode(errorResponse('Ciphers could not be moved', 409), stepUpResult);
     }
   }
 
@@ -2800,7 +2821,9 @@ export async function purgeExpiredTrash(env: Env, now: Date = new Date()): Promi
   const cutoff = new Date(now.getTime() - TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000).toISOString();
   // deep1080: same trashed predicate as permanent delete (legacy JSON
   // deletedAt/deletedDate rows included), nonempty timestamps only.
-  const trashedAt = "COALESCE(deleted_at, CASE WHEN json_valid(data) THEN json_extract(data, '$.deletedAt') END, CASE WHEN json_valid(data) THEN json_extract(data, '$.deletedDate') END)";
+  // deep2640: NULLIF so an empty-string column falls through to the
+  // legacy JSON stamp (parse layer already reads it as trashed).
+  const trashedAt = "COALESCE(NULLIF(deleted_at, ''), CASE WHEN json_valid(data) THEN json_extract(data, '$.deletedAt') END, CASE WHEN json_valid(data) THEN json_extract(data, '$.deletedDate') END)";
   // deep2160: only a text ISO-prefixed stamp can be purge-due; a
   // numeric/garbage deleted_at sorts before any cutoff string and
   // must never make a live row purge-eligible.

@@ -340,6 +340,13 @@ export class NotificationsHub extends DurableObject<Env> {
     if (!await this.isStampBindingCurrent(requestUserId, requestSecurityStampHash, requestDeviceIdentifier, requestDeviceSessionStampHash)) {
       return new Response('Unauthorized', { status: 401 });
     }
+    // deep2640: re-check the cap after the D1 await — concurrent
+    // upgrades all passed the first check before any accepted.
+    // No await between here and acceptWebSocket, so this is atomic
+    // within the DO.
+    if (this.ctx.getWebSockets().length >= 32) {
+      return new Response('Too many notification connections', { status: 429 });
+    }
 
     const pair = new WebSocketPair();
     const client = pair[0];
@@ -884,7 +891,22 @@ async function notifyUserUpdate(
     // account, so every phone got logged out, not just the target.
     // The targeted device still gets the SignalR message above;
     // mobile push has no per-device addressing here, so skip it.
-    if (!targetDeviceIdentifier) {
+    // deep2640: entity-level updates always ride alongside a
+    // SyncVault/SyncCiphers notification, which already pushes.
+    // Pushing for both doubles relay traffic (public Send access
+    // and bulk purges amplified this to 100+ pushes per action).
+    const entityUpdate = [
+      SIGNALR_UPDATE_TYPE_SYNC_CIPHER_UPDATE,
+      SIGNALR_UPDATE_TYPE_SYNC_CIPHER_CREATE,
+      SIGNALR_UPDATE_TYPE_SYNC_FOLDER_DELETE,
+      SIGNALR_UPDATE_TYPE_SYNC_FOLDER_CREATE,
+      SIGNALR_UPDATE_TYPE_SYNC_FOLDER_UPDATE,
+      SIGNALR_UPDATE_TYPE_SYNC_CIPHER_DELETE,
+      SIGNALR_UPDATE_TYPE_SYNC_SEND_CREATE,
+      SIGNALR_UPDATE_TYPE_SYNC_SEND_UPDATE,
+      SIGNALR_UPDATE_TYPE_SYNC_SEND_DELETE,
+    ].includes(updateType);
+    if (!targetDeviceIdentifier && !entityUpdate) {
       await notifyMobilePush(env, {
         userId,
         updateType,

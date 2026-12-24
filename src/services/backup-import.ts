@@ -3,7 +3,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Env } from '../types';
 import { KV_MAX_OBJECT_BYTES, deleteBlobObject, getAttachmentObjectKey, getBlobObject, getBlobStorageKind, getSendFileObjectKey, putBlobObject } from './blob-store';
-import { BACKUP_SETTINGS_CONFIG_KEY, isBackupConfigKey, normalizeImportedBackupSettingsValue } from './backup-config';
+import { BACKUP_SETTINGS_CONFIG_KEY, isBackupConfigKey } from './backup-config';
 import {
   type BackupManifestAttachmentBlob,
   type BackupPayload,
@@ -1040,19 +1040,16 @@ async function prepareImportedConfigRows(
   let nextConfigRows = cloneRows(configRows || []).filter(
     (row) => isBackupConfigKey(String(row.key || ''))
   );
-  const rawBackupSettings = nextConfigRows.find((row) => String(row.key || '').trim() === BACKUP_SETTINGS_CONFIG_KEY);
-  const normalizedBackupSettings = await normalizeImportedBackupSettingsValue(
-    typeof rawBackupSettings?.value === 'string' ? rawBackupSettings.value : null,
-    env,
-    'UTC',
-    true
-  );
-  // Drop the imported row unless it normalized to a value this instance can
-  // read; unreadable settings are re-entered manually after restore.
-  nextConfigRows = nextConfigRows.filter((row) => String(row.key || '').trim() !== BACKUP_SETTINGS_CONFIG_KEY);
-  if (normalizedBackupSettings !== null) {
-    nextConfigRows = upsertConfigRow(nextConfigRows, BACKUP_SETTINGS_CONFIG_KEY, normalizedBackupSettings);
-  }
+  // deep2640: export never writes backup.settings (provider
+  // credentials are re-entered after restore), so an archive
+  // carrying the row is foreign/legacy — never seed destinations
+  // from it, plaintext or decryptable envelope alike. Audit-log
+  // settings likewise stay with the receiving instance (an archive
+  // must not shrink retention so logs vanish faster).
+  nextConfigRows = nextConfigRows.filter((row) => {
+    const key = String(row.key || '').trim();
+    return key !== BACKUP_SETTINGS_CONFIG_KEY && key !== 'audit.logs.settings.v1';
+  });
   nextConfigRows = upsertConfigRow(nextConfigRows, 'registered', 'true');
   // Carry remote-attachment-index anti-rollback state across the swap:
   // clearing it would let an older signed index replay after restore.

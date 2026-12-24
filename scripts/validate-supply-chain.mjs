@@ -1151,6 +1151,10 @@ const MUST_IGNORE = [
   // deep2520: template config backups carry pinned IDs too.
   'wrangler.toml.bak',
   'wrangler.kv.toml.bak',
+  '.dev.vars~',
+  'wrangler.my.toml~',
+  'vault.sqlite3-wal',
+  'vault.sqlite3-shm',
   'vault-backup.zip',
   'nested/vault-backup-20261223.zip',
   'export.json',

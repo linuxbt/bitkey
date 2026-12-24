@@ -319,3 +319,9 @@ wrangler.*.toml.bak
 # deep2520: any wrangler config backup (pinned IDs), incl. the
 # tracked templates' own .bak copies.
 wrangler*.toml.bak
+
+# deep2640: editor backups and sqlite3 sidecars (may hold secrets/DB pages)
+*~
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal

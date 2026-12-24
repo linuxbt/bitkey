@@ -3,6 +3,7 @@ import { strToU8, zipSync } from 'fflate';
 import { Uint8ArrayReader, Uint8ArrayWriter, ZipReader, ZipWriter, configure as configureZipJs } from '@zip.js/zip.js';
 import type { PreloginKdfConfig } from './api/auth';
 import { expandSealedCipher } from './cipher-blob';
+import { parseSealedCipherBlob } from '@shared/cipher-blob';
 import { base64ToBytes, bytesToBase64, decryptStr, encryptLegacyBw, encryptStr, hkdfExpand, unwrapXaesKey, pbkdf2, requireWebCrypto } from './crypto';
 import { looksLikeCipherString as isCipherString } from './app-support';
 import { validatePasswordProtectedExportKdfConfig, validatePasswordProtectedFileKdfConfig } from '../../../shared/kdf';
@@ -278,7 +279,9 @@ function mapCipherCommonMetadata(cipher: Cipher): Record<string, unknown> {
 
 function mapCipherEncrypted(cipher: Cipher): Record<string, unknown> {
   const out = mapCipherCommonMetadata(cipher);
-  if (cipher.name == null && cipher.data != null) return { ...out, name: null, key: cipher.key, data: cipher.data };
+  // deep2640: name+sealed-data rows must keep data too, else the
+  // export silently drops the sealed content.
+  if (cipher.data != null && parseSealedCipherBlob(cipher.data, cipher.key)) return { ...out, name: cipher.name ?? null, key: cipher.key, data: cipher.data };
   out.name = cipher.name ?? null;
   out.notes = cipher.notes ?? null;
   out.key = cipher.key ?? null;
@@ -382,7 +385,7 @@ async function mapCipherPlain(
 ): Promise<Record<string, unknown>> {
   const owner = `item ${cipher.id || '(no id)'}`;
   const localFailures: string[] = [];
-  if (cipher.name == null && cipher.data != null) {
+  if (cipher.data != null && parseSealedCipherBlob(cipher.data, cipher.key)) {
     try {
       cipher = await expandSealedCipher(cipher, userEnc, userMac);
     } catch {

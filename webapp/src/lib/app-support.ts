@@ -55,6 +55,12 @@ function isImportTotpFieldName(value: unknown): boolean {
 
 let cachedInviteCode = '';
 
+/** deep2640: once consumed, the code must not resurrect on
+ *  hashchange/popstate and drag the user back to register. */
+export function clearCachedInviteCode(): void {
+  cachedInviteCode = '';
+}
+
 export function readInviteCodeFromUrl(): string {
   if (typeof window === 'undefined') return '';
 

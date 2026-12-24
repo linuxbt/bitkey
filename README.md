@@ -120,7 +120,7 @@ Bitkey's first named release consolidates the security audit fixes and deploymen
 | Concurrent rate limits | Reserve verification budgets atomically before checking credentials, refund only the successful request's reservation, and apply budgets to token and signed public upload/download routes. Anonymous 2FA recovery cannot consume an authenticated user's sensitive-operation budget. |
 | Trusted client IP | Remove `X-Real-IP` / `X-Forwarded-For` fallbacks. Production rate limits use only `CF-Connecting-IP`; a forged `Host` header cannot enable the local development fallback. |
 | Account secrets and API keys | Encrypt stored TOTP secrets and recovery codes with an independent account key. Migrate old credentials; store API keys as hashes, show new keys once, and distinguish creation from rotation. Password/related 2FA changes and bans invalidate keys; rotation also revokes sessions. |
-| First administrator setup | Require a deployer-configured `ADMIN_SETUP_KEY` Worker variable and permanently record setup in D1. The key is never printed to deployment logs. |
+| First administrator setup | Require a deployer-configured `ADMIN_SETUP_KEY` Worker variable and record setup in D1 (delete the key after registering; if every account is later deleted, setup reopens with the key). The key is never printed to deployment logs. |
 | Session invalidation | Read user and device security state from D1 when authorizing each access token, removing the per-isolate stale-state window. |
 | Signed tokens and refresh sessions | Require HS256/JWT headers and a finite, unexpired numeric expiration. Reject legacy refresh records missing security/device stamps or an absolute deadline. Rotate every refresh token atomically; replay of a spent token after the concurrent-request grace period revokes that login's token family. |
 | Login requests | Deleted outright (no switch to re-enable): cross-device login approval is not offered; sign in with the master password or an account passkey on each device. |
@@ -205,7 +205,7 @@ This describes the upstream code integrated into this branch and the current imp
 ### Remaining constraints
 
 - Third-party clients that require a successful public device lookup may fail to sign in. Test the client version you plan to deploy.
-- The first account in an empty database requires the deployer-configured `ADMIN_SETUP_KEY` Worker variable. Setup is permanently marked in D1; later accounts can only register via invite codes when `ENABLE_INVITES=1` was set at build time (off by default — with it off, registration returns 403).
+- The first account in an empty database requires the deployer-configured `ADMIN_SETUP_KEY` Worker variable (delete it after registering — if every account is later deleted, first-admin setup reopens to whoever holds the key). Later accounts can only register via invite codes when `ENABLE_INVITES=1` was set at build time (off by default — with it off, registration returns 403).
 - Refresh tokens rotate on each refresh. Reusing a spent token during the 10-second concurrency grace period returns a retryable error; later replay revokes only that login's token family.
 - Unconverted legacy Send records retain the old storage risk until migration completes. Previously leaked or downloaded backups cannot be retroactively protected.
 - D1-backed limits add writes and latency; monitor quotas. KV and R2 have platform limits, and switching storage does not automatically migrate existing files.
@@ -247,7 +247,7 @@ These features are **off by default**. In Cloudflare Workers Builds, open **Sett
 |---|---|
 | `ENABLE_API_KEY=1` | The web vault hides personal API key settings. Creation and rotation are unavailable, and `client_credentials` sign-in is rejected even for existing keys. |
 | `ENABLE_SEND=1` | The Send page, public links and file transfers are unavailable. `/api/sends` and its subpaths return 404, `send_access` is rejected and `/api/sync` returns `sends: []`. Regular vault attachments still work. |
-| `ENABLE_INVITES=1` | Invite-code registration and the admin invite panel are unavailable. `/api/admin/invites` and its subpaths return 404 and registration returns 403. The first administrator is still created with the configured `ADMIN_SETUP_KEY`. |
+| `ENABLE_INVITES=1` | Invite-code registration and the admin invite panel are unavailable. Invite creation returns 404 and registration returns 403 (listing/revoking existing codes stays available so they can be cleaned up). The first administrator is still created with the configured `ADMIN_SETUP_KEY`. |
 
 With invites enabled, an administrator creates single-use invite codes in the admin panel (default expiry 7 days, configurable from 1 hour to 30 days, at most 100 active codes); each code registers exactly one account and is shown only at creation. Only the exact value `1` enables a feature. For local deployments, set the chosen variables in the shell running `npm run deploy`. Direct `wrangler deploy` skips the project's Worker flag handling. To turn a feature off, remove its variable or set it to `0` and rebuild and deploy. Disabling a feature does not delete stored keys or Sends, revoke active sessions or erase downloaded copies. Still-valid keys and links can work again after re-enabling. See the [beginner guide](./Bitkey-Beginners-Guide.md#44-optional-build-features).
 
