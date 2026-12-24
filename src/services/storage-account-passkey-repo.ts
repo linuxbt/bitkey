@@ -411,6 +411,23 @@ export async function saveAccountPasskeyChallenge(
   // other-user/scope) row (deep1080), and changes === 0 — cap
   // reached or collision — now reports false instead of claiming
   // a challenge was stored when none was.
+  // deep2400: when a scope/per-user cap is full, evict the oldest
+  // live challenges instead of refusing the new one — otherwise two
+  // IPs can fill the unauthenticated scope and lock out Passkey
+  // login for everyone until expiry.
+  await db.prepare(
+    'DELETE FROM webauthn_challenges WHERE challenge_hash IN (' +
+    'SELECT challenge_hash FROM webauthn_challenges WHERE expires_at >= ? AND used_at IS NULL AND scope = ? ' +
+    'ORDER BY created_at ASC LIMIT MAX(0, (SELECT COUNT(*) FROM webauthn_challenges WHERE expires_at >= ? AND used_at IS NULL AND scope = ?) - ? + 1))'
+  ).bind(now, challenge.scope, now, challenge.scope,
+    challenge.scope === 'Authentication' ? MAX_LIVE_PASSKEY_CHALLENGES_UNAUTHENTICATED : MAX_LIVE_PASSKEY_CHALLENGES_PER_SCOPE).run();
+  if (challenge.userId) {
+    await db.prepare(
+      'DELETE FROM webauthn_challenges WHERE challenge_hash IN (' +
+      'SELECT challenge_hash FROM webauthn_challenges WHERE expires_at >= ? AND used_at IS NULL AND user_id = ? ' +
+      'ORDER BY created_at ASC LIMIT MAX(0, (SELECT COUNT(*) FROM webauthn_challenges WHERE expires_at >= ? AND used_at IS NULL AND user_id = ?) - ? + 1))'
+    ).bind(now, challenge.userId, now, challenge.userId, MAX_LIVE_PASSKEY_CHALLENGES_PER_USER).run();
+  }
   const scopeCap = challenge.scope === 'Authentication'
     ? MAX_LIVE_PASSKEY_CHALLENGES_UNAUTHENTICATED
     : MAX_LIVE_PASSKEY_CHALLENGES_PER_SCOPE;

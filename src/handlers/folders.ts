@@ -124,7 +124,7 @@ export async function handleCreateFolder(request: Request, env: Env, userId: str
   if (!isValidEncString(body.name.trim())) {
     return errorResponse('Folder name must be an encrypted string', 400);
   }
-  if (body.name.length > LIMITS.request.folderNameMaxLength) {
+  if (body.name.trim().length > LIMITS.request.folderNameMaxLength) {
     return errorResponse(`Name must be ${LIMITS.request.folderNameMaxLength} characters or fewer`, 400);
   }
 
@@ -176,7 +176,7 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
   if (typeof body.name === 'string' && body.name.trim() && !isValidEncString(body.name.trim())) {
     return errorResponse('Folder name must be an encrypted string', 400);
   }
-  if (typeof body.name === 'string' && body.name.length > LIMITS.request.folderNameMaxLength) {
+  if (typeof body.name === 'string' && body.name.trim().length > LIMITS.request.folderNameMaxLength) {
     return errorResponse(`Name must be ${LIMITS.request.folderNameMaxLength} characters or fewer`, 400);
   }
   // deep1320: no-op rename (absent or identical name) writes nothing

@@ -1805,6 +1805,23 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   }
   stripSensitiveProofFields(cipher);
   normalizeCipherForStorage(cipher);
+  // deep2400: preserveRevisionDate is for the web URI/checksum
+  // repair only. The web header is self-asserted, so any other
+  // content change still advances updatedAt like an ordinary edit.
+  if (preserveRevisionDate) {
+    const stripUris = (value: unknown) => {
+      const clone = JSON.parse(JSON.stringify(value ?? null)) as Record<string, unknown> | null;
+      if (clone && typeof clone === 'object') {
+        delete clone.updatedAt;
+        const login = clone.login as Record<string, unknown> | null;
+        if (login && typeof login === 'object') delete login.uris;
+      }
+      return JSON.stringify(clone);
+    };
+    if (stripUris(existingCipher) !== stripUris(cipher)) {
+      cipher.updatedAt = nextUpdatedAtAfter(existingCipher.updatedAt);
+    }
+  }
   const updateDataError = invalidCipherDataField(cipher, existingCipher.data);
   if (updateDataError) return errorResponse(updateDataError, 400);
   // deep2160: an incoming SSH payload that does not normalize to
@@ -2255,6 +2272,13 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
     return errorResponse('folderId must be a string or null', 400);
   }
 
+  // deep2400: PascalCase aliases mean the same partial update, not
+  // a silent no-op success.
+  const rawBody = body as Record<string, unknown>;
+  if (body.favorite === undefined && typeof rawBody.Favorite === 'boolean') body.favorite = rawBody.Favorite;
+  if (body.folderId === undefined && (typeof rawBody.FolderId === 'string' || rawBody.FolderId === null)) {
+    body.folderId = rawBody.FolderId as string | null;
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
   const originalFolderId = normalizeOptionalId(cipher.folderId);
   const originalFavorite = !!cipher.favorite;

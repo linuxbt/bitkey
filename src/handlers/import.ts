@@ -267,6 +267,11 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       return errorResponse(`Import field ${key} must be an array`, 400);
     }
   }
+  // deep2400: PascalCase top-level collections are the same import,
+  // not an empty one reporting success.
+  importData.folders ??= (importData as unknown as Record<string, unknown>).Folders as typeof importData.folders;
+  importData.ciphers ??= (importData as unknown as Record<string, unknown>).Ciphers as typeof importData.ciphers;
+  importData.folderRelationships ??= (importData as unknown as Record<string, unknown>).FolderRelationships as typeof importData.folderRelationships;
   const folders = Array.isArray(importData.folders) ? importData.folders : [];
   const ciphers = Array.isArray(importData.ciphers) ? importData.ciphers : [];
   const folderRelationships = Array.isArray(importData.folderRelationships) ? importData.folderRelationships : [];

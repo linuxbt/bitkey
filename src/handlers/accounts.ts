@@ -757,7 +757,7 @@ export async function handleSetVerifyDevices(request: Request, env: Env, userId:
   if (!user) return errorResponse('User not found', 404);
 
   // Log the attempt for audit purposes, but do not change state.
-  await writeAuditEvent(storage, {
+  await safeWriteAuditEventSampled(env, {
     actorUserId: user.id,
     action: 'account.verify_devices.update.rejected',
     category: 'security',
@@ -768,7 +768,7 @@ export async function handleSetVerifyDevices(request: Request, env: Env, userId:
       reason: 'new-device verification is not supported (no email delivery channel)',
       ...auditRequestMetadata(request),
     },
-  });
+  }, `verify-devices:${user.id}`);
 
   return errorResponse('New device verification is not available on this server. Enable TOTP or WebAuthn two-factor authentication instead.', 400);
 }
@@ -1410,7 +1410,7 @@ export async function handlePutDeviceVerificationSettings(request: Request, env:
   const rawEnabled = body.enabled ?? body.Enabled ?? body.verifyDevices ?? body.VerifyDevices;
 
   // Log the attempt for audit purposes — never change state.
-  await writeAuditEvent(storage, {
+  await safeWriteAuditEventSampled(env, {
     actorUserId: user.id,
     action: 'account.verify_devices.update.rejected',
     category: 'security',
@@ -1423,7 +1423,7 @@ export async function handlePutDeviceVerificationSettings(request: Request, env:
       source: 'two-factor.device-verification-settings',
       ...auditRequestMetadata(request),
     },
-  });
+  }, `verify-devices:${user.id}`);
 
   if (rawEnabled === true) {
     return errorResponse('New device verification is not available on this server. Enable TOTP or WebAuthn two-factor authentication instead.', 400);

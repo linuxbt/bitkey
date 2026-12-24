@@ -69,6 +69,19 @@ async function writeSyncCache(cacheRequest: Request, body: string, headers: Head
 }
 
 // GET /api/sync
+// deep2400: a cached sync body must not outlive the nearest Send
+// deletionDate it contains, or a deletion-due Send keeps shipping
+// from the Cache API copy until the hour TTL expires.
+function syncCacheTtlSeconds(sends: Array<{ deletionDate?: string | null }>): number {
+  let ttl = 3600;
+  const now = Date.now();
+  for (const send of sends) {
+    const at = send.deletionDate ? Date.parse(send.deletionDate) : NaN;
+    if (Number.isFinite(at)) ttl = Math.min(ttl, Math.max(0, Math.floor((at - now) / 1000)));
+  }
+  return ttl;
+}
+
 export async function handleSync(request: Request, env: Env, userId: string, currentUser?: User, ctx?: ExecutionContext): Promise<Response> {
   // stalefix: bootstrap revision and vault payload must come from
   // the primary; a lagging replica body cached under the current
@@ -205,7 +218,7 @@ export async function handleSync(request: Request, env: Env, userId: string, cur
     'Content-Type': 'application/json',
     // deep1080: explicit TTL bounds orphaned revision-keyed entries;
     // without it the no-store header could keep the copy unstored.
-    'Cache-Control': 'private, max-age=3600',
+    'Cache-Control': `private, max-age=${syncCacheTtlSeconds(sendResponses)}`,
   });
   if (ctx) ctx.waitUntil(cacheWrite);
   else void cacheWrite;

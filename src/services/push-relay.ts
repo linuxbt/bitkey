@@ -523,7 +523,11 @@ export async function notifyMobilePush(
 ): Promise<void> {
   if (!isPushRelayEnabled(env)) return;
   const hasPushDevice = await env.DB
-    .prepare('SELECT 1 FROM devices WHERE user_id = ? AND push_token IS NOT NULL AND push_token <> ? LIMIT 1')
+    .prepare(
+      'SELECT 1 FROM devices JOIN users ON users.id = devices.user_id ' +
+      "WHERE devices.user_id = ? AND users.status = 'active' AND COALESCE(devices.banned, 0) = 0 " +
+      "AND devices.push_token IS NOT NULL AND devices.push_token <> ? LIMIT 1"
+    )
     .bind(input.userId, '')
     .first<{ '1': number }>();
   if (!hasPushDevice) return;

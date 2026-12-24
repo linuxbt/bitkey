@@ -130,7 +130,7 @@ export function RepromptDialog(props: RepromptDialogProps) {
         <input
           className="input"
           type="password"
-          autoComplete="current-password"
+          autoComplete="off"
           value={props.password}
           onInput={(e) => props.onPasswordChange((e.currentTarget as HTMLInputElement).value)}
         />

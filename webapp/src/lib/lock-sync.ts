@@ -107,6 +107,7 @@ export function parseStoredLockSyncForResume(raw: unknown, subscribedAt: number)
   const message = parseLockSyncMessage(raw);
   if (!message) return null;
   if (!Number.isFinite(subscribedAt) || message.at < subscribedAt) return null;
+  if (message.at > Date.now() + 5 * 60 * 1000) return null;
   return message;
 }
 

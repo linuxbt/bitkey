@@ -305,3 +305,13 @@ wrangler.*.toml
 *kubeconfig*
 *.agilekeychain/
 *.opvault/
+
+# deep2400: renamed plaintext exports / recovery files.
+bitkey-recovery*.json
+my-backup*.zip
+bitwarden-export*.zip
+bitwarden-export*.json
+passwords.txt
+seed-phrase*.json
+mnemonic*.json
+wrangler.*.toml.bak

@@ -698,6 +698,13 @@ export function assertZipCentralDirectoryBounds(zip: Uint8Array): void {
     if (view.getUint32(offset, true) === 0x06054b50) { eocd = offset; break; }
   }
   if (eocd < 0) throw new Error('Invalid backup archive: ZIP end record not found');
+  // deep2400: fflate prefers a ZIP64 end record over the plain one
+  // this check reads; a dual-directory archive could declare small
+  // bounds here and inflate far past them. Bitkey never writes
+  // ZIP64, so reject its locator outright.
+  if (eocd >= 20 && view.getUint32(eocd - 20, true) === 0x07064b50) {
+    throw new Error('Invalid backup archive: ZIP64 archives are not supported');
+  }
   // Multi-disk archives are never produced by Bitkey export; the disk
   // fields must be zero (a nonzero value also means the EOCD signature
   // found above was inside a comment, not a real end record).

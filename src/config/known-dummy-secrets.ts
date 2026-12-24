@@ -8,7 +8,7 @@ import type { Env } from '../types';
 // were shaped to pass), so match the placeholder shapes explicitly:
 // "replace-with-...", "change-me", "local-dev-only" (including base64
 // values that decode to it, as the example encryption keys did).
-const DUMMY_MARKERS = ['replace-with', 'change-me', 'changeme', 'local-dev-only', 'example-secret', 'dummy-secret'];
+const DUMMY_MARKERS = ['replace-with', 'replace_with', 'change-me', 'change_me', 'changeme', 'local-dev-only', 'example-secret', 'dummy-secret', 'your-secret', 'test-secret', 'placeholder'];
 
 function containsDummyMarker(value: string): boolean {
   const lower = value.toLowerCase();

@@ -21,7 +21,7 @@ export default function SensitiveProofFields(props: {
         <input
           className="input"
           type="password"
-          autoComplete="current-password"
+          autoComplete="off"
           disabled={props.disabled}
           value={props.value.masterPassword}
           onInput={(e) => props.onChange({

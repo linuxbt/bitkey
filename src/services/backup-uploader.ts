@@ -298,7 +298,7 @@ function requireNonEmptyBackupPath(path: string): string {
 // skipped individually; parentPath()/normalizeRelativePath() throw on
 // such segments, which used to fail the whole listing.
 function hasDotSegment(path: string): boolean {
-  return path.split('/').some((part) => part === '.' || part === '..');
+  return path.replace(/\\/g, '/').split('/').some((part) => part === '.' || part === '..');
 }
 
 function basename(path: string): string {
@@ -656,7 +656,11 @@ function parseWebDavResponsePath(baseUrl: string, href: string): string {
   const entryPath = trimSlashes(decodeURIComponent(target.pathname));
   if (!basePath) return entryPath;
   if (entryPath === basePath) return '';
-  return entryPath.startsWith(`${basePath}/`) ? entryPath.slice(basePath.length + 1) : entryPath;
+  // deep2400: an href outside the destination base path is not an
+  // entry of this destination; aliasing it to a relative path made
+  // list/retention act on a different object than the one listed.
+  if (!entryPath.startsWith(`${basePath}/`)) throw new Error('WebDAV href outside destination path');
+  return entryPath.slice(basePath.length + 1);
 }
 
 async function listWebDavEntries(config: WebDavBackupDestination, relativePath: string): Promise<RemoteBackupListResult> {

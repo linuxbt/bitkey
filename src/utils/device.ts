@@ -31,10 +31,11 @@ function normalizeDeviceName(value: string | undefined | null): string {
 
 function parseDeviceType(value: string | number | undefined | null): number {
   if (typeof value === 'number' && Number.isFinite(value)) {
-    return Math.max(0, Math.floor(value));
+    const floored = Math.floor(value);
+    return floored >= 0 && floored <= 64 ? floored : DEFAULT_DEVICE_TYPE;
   }
   const parsed = Number.parseInt(String(value || ''), 10);
-  if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 64) return parsed;
   return DEFAULT_DEVICE_TYPE;
 }
 

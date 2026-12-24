@@ -119,7 +119,8 @@ function normalizeIconHost(rawHost: string): string | null {
   try {
     const parsed = new URL(`https://${decoded}`);
     normalizeBackupEndpointUrl(parsed.toString(), 'Icon source');
-    return parsed.hostname === decoded ? decoded : null;
+    if (parsed.hostname !== decoded) return null;
+    return /^[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}$/.test(decoded) ? decoded : null;
   } catch {
     return null;
   }

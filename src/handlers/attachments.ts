@@ -1093,7 +1093,8 @@ export async function sweepOrphanedAttachmentBlobs(
       .prepare('SELECT (SELECT COUNT(*) FROM ciphers) AS ciphers, (SELECT COUNT(*) FROM attachments) AS attachments, (SELECT COUNT(*) FROM sends) AS sends')
       .first<{ ciphers: number; attachments: number; sends: number }>()
       .catch(() => null);
-    if (counts && Number(counts.ciphers) === 0 && Number(counts.attachments) === 0 && Number(counts.sends) === 0) {
+    if (!counts) return { scanned: page.keys.length, deleted: 0, skipped: true, reclaimed };
+    if (Number(counts.ciphers) === 0 && Number(counts.attachments) === 0 && Number(counts.sends) === 0) {
       console.warn('Orphan sweep skipped: candidate blobs against an empty vault (possible blob-backend mismatch)', {
         candidates: orphans.length,
       });
