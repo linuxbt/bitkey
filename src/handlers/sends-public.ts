@@ -502,7 +502,10 @@ export async function handleDownloadSendFile(
     await object.body?.cancel().catch(() => undefined);
     return errorResponse('Invalid or expired token', 401);
   }
-  const fileName = typeof data.fileName === 'string' ? data.fileName : fileId;
+  // deep3480: the stored fileName is an EncString the server cannot
+  // decrypt; serving it as the download name yields gibberish.
+  const rawFileName = typeof data.fileName === 'string' ? data.fileName : fileId;
+  const fileName = /^\d+\.[^|]+\|/.test(rawFileName) ? 'send-file' : rawFileName;
 
   return new Response(object.body, {
     headers: {

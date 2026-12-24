@@ -785,6 +785,7 @@ id = "替换为你现有KV命名空间的真实ID"
 
 - Deep2040（行为变化）：邀请链接改用 hash 形式（`/#/register?invite=…`），邀请码不再出现在发往服务器的请求行里——旧的 query 形式链接仍可用，打开时会被清理。路径形式的 Send 链接（`/send/<id>/<key>`）打开时自动改写为 hash 形式。签发新的 2FA remember token 会退役同一设备的旧 token（永久信任的到期时间会继承）。ZIP/JSON 导出遇到附件文件缺失（404）时跳过并提示数量，不再整单中止。等价域名更新若 domains 字段不是数组，会在消耗一步验证代码之前以 `400` 拒绝。应用外壳与 service worker 每次加载都会重新验证，长时间打开的标签页每小时检查新的 service worker。
 - Deep3240（行为变化）：原样重交 YubiKey/TOTP 设置不再回显 Yubico secret 且计入 step-up 预算；有 TOTP/YubiKey 时可删唯一 WebAuthn 二步凭证；登录 Passkey 注册期间因子状态变化须重走。导入保留源 creationDate（钳制），type/reprompt 非整数或 favorite 非布尔的条目跳过并报告。Send 密码上限对齐公开访问的 1024 字符，文件 Send 更新改名生效或明确报错，Send 列表不再显示已到删除日期的行。CSV 导出在秘密单元格可能被当作表格公式时警告（永不转义原值）。轮换恢复码提示不再自动消失，打印 Web Vault 不输出内容，恢复 CLI 私钥文件最后写。`npm ci` 前先跑 `node scripts/validate-supply-chain.mjs --lockfile`（上方命令片段已包含）。
+- Deep3480（行为变化）：停用不存在的设备不再消耗一次性 step-up 码；备份保留数留空（保留全部）时仍会清理孤儿附件 blob；本地恢复 CLI 外部 blob 合并上限改为 64 MiB（更大归档请用选目的地导入）；配置校验拒绝明文 [vars] 中以 _KEY 结尾的键（请用 Secret）。生成器强度按实际词表熵计算。
 - Deep3360（行为变化）：无目标的设备信任撤销、管理员同状态封禁/解封不再消耗一次性 step-up 码；域名规则保存超存储配额在验码前以 413 拒绝，多个备份操作目标无效时同样先拒。条目创建/更新要求 reprompt 为整数 0/1、autofillOnPageLoad 为布尔（官方客户端本就如此发送）。WebDAV 备份目录超过 10000 项时 listing 直接报错，不再静默截断。所有 Cloudflare 变量（含功能开关）都应设为 Secret（不要用明文 Text）。Web Vault 的 reprompt 输入框不再接受浏览器自动填充。
 
 

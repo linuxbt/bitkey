@@ -1002,7 +1002,7 @@ export default function SettingsPage(props: SettingsPageProps) {
         message={t('txt_enter_master_password_to_continue')}
         confirmText={t('txt_continue')}
         cancelText={t('txt_cancel')}
-        confirmDisabled={masterPasswordPromptSubmitting || !masterPasswordPromptValue.trim()}
+        confirmDisabled={masterPasswordPromptSubmitting || !masterPasswordPromptValue}
         cancelDisabled={masterPasswordPromptSubmitting}
         onConfirm={() => void submitMasterPasswordPrompt()}
         onCancel={closeMasterPasswordPrompt}

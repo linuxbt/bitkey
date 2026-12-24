@@ -76,7 +76,7 @@ function buildCorsHeaders(request: Request, env: Env): Record<string, string> {
   const headers: Record<string, string> = {
     'Access-Control-Allow-Methods': CORS_METHODS,
     'Access-Control-Allow-Headers': allowHeaders.join(', '),
-    'Access-Control-Expose-Headers': '*',
+    'Access-Control-Expose-Headers': 'Retry-After, X-RateLimit-Remaining, Content-Disposition, Content-Length',
     'Access-Control-Max-Age': String(LIMITS.cors.preflightMaxAgeSeconds),
   };
 
@@ -108,7 +108,16 @@ export function applyCors(
   const headers = new Headers(response.headers);
   const corsHeaders = buildCorsHeaders(request, env);
   for (const [k, v] of Object.entries(corsHeaders)) {
-    headers.set(k, v);
+    if (k === 'Vary') {
+      // deep3480: merge with any upstream Vary instead of replacing.
+      const existing = headers.get('Vary');
+      const merged = Array.from(new Set(
+        [...(existing ? existing.split(',') : []), ...v.split(',')]
+          .map((part) => part.trim()).filter(Boolean)));
+      headers.set(k, merged.join(', '));
+    } else {
+      headers.set(k, v);
+    }
   }
   // Security headers applied to every response.
   headers.set('X-Content-Type-Options', 'nosniff');

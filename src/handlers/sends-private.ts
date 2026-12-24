@@ -1263,6 +1263,11 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
     }
     return attachRotatedRecoveryCode(await sendCasFailureResponse(storage, sendId, userId), stepUpResult);
   }
+  // deep3480: sensitive edits (protection/access widening) leave the
+  // same audit trace as delete/remove-password.
+  if (sensitiveChange) {
+    await writeSendAudit(storage, request, userId, 'send.update.sensitive', { id: send.id });
+  }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifySendUpdateForRequest(request, env, send.id, userId, revisionDate);

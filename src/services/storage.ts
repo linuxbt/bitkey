@@ -1438,8 +1438,8 @@ export class StorageService {
     return getUserHasPushDevice(this.db, userId);
   }
 
-  async clearDeviceKeys(userId: string, deviceIdentifiers: string[]): Promise<number> {
-    return clearStoredDeviceKeys(this.db, userId, deviceIdentifiers);
+  async clearDeviceKeys(userId: string, deviceIdentifiers: string[], expectedSecurityStamp?: string): Promise<number> {
+    return clearStoredDeviceKeys(this.db, userId, deviceIdentifiers, expectedSecurityStamp);
   }
 
   async deleteDevice(userId: string, deviceIdentifier: string, expectedSecurityStamp?: string): Promise<boolean> {
@@ -1470,8 +1470,8 @@ export class StorageService {
     return deleteStoredTrustedTokensByDevice(this.db, userId, deviceIdentifier, expectedSecurityStamp);
   }
 
-  async deleteTrustedTwoFactorTokensByUserId(userId: string): Promise<number> {
-    return deleteStoredTrustedTokensByUserId(this.db, userId);
+  async deleteTrustedTwoFactorTokensByUserId(userId: string, expectedSecurityStamp?: string): Promise<number> {
+    return deleteStoredTrustedTokensByUserId(this.db, userId, expectedSecurityStamp);
   }
 
   async updateTrustedTwoFactorTokensExpiryByDevice(userId: string, deviceIdentifier: string, expiresAtMs: number, expectedSecurityStamp?: string): Promise<number> {

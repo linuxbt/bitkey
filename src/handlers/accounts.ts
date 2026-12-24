@@ -1415,6 +1415,13 @@ export async function handleGetTwoFactorAuthenticator(request: Request, env: Env
     return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
 
+  // deep3480: disclosing factor secrets leaves an audit trace
+  // (action only, never the secret value).
+  await writeAuditEvent(storage, {
+    actorUserId: userId, action: 'two_factor.authenticator.disclose', category: 'security',
+    level: 'security', targetType: 'user', targetId: userId,
+    metadata: { ...auditRequestMetadata(request) },
+  });
   const key = normalizeTotpSecret(user.totpSecret || '') || randomBase32Secret();
   const userVerificationToken = await createTotpUserVerificationToken(env, user, key);
   return attachRotatedIfCurrent(jsonResponse({
@@ -1447,6 +1454,11 @@ export async function handleGetTwoFactorYubiKey(request: Request, env: Env, user
     return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
 
+  await writeAuditEvent(storage, {
+    actorUserId: userId, action: 'two_factor.yubikey.disclose', category: 'security',
+    level: 'security', targetType: 'user', targetId: userId,
+    metadata: { ...auditRequestMetadata(request) },
+  });
   return attachRotatedIfCurrent(jsonResponse({
     ...await yubiKeySettingsResponse(storage, env, user),
     ...rotatedRecoveryCodeField(stepUpResult, user),
@@ -2156,6 +2168,11 @@ export async function handleGetTotpRecoveryCode(request: Request, env: Env, user
     await storage.saveUser(user);
   }
 
+  await writeAuditEvent(storage, {
+    actorUserId: userId, action: 'two_factor.recovery_code.disclose', category: 'security',
+    level: 'security', targetType: 'user', targetId: userId,
+    metadata: { ...auditRequestMetadata(request) },
+  });
   // When step-up consumed the recovery code, user.totpRecoveryCode is
   // already the rotated replacement: that is the code returned here.
   return attachRotatedIfCurrent(jsonResponse({

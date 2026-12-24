@@ -450,6 +450,7 @@ export async function handleReportLostTrust(request: Request, env: Env, userId: 
   // proof is rotated and the replacement reaches the caller, like
   // every other device security change.
   const stepUpResult: TwoFactorStepUpResult = {};
+  let lostTrustStamp: string | undefined;
   if (actingDeviceIdentifier(request) !== deviceInfo.deviceIdentifier) {
     // No trust material or remember token to clear: already the
     // reported state, answer 200 before step-up burns a code.
@@ -459,13 +460,14 @@ export async function handleReportLostTrust(request: Request, env: Env, userId: 
     }
     const verified = await verifyDeviceSecurityChangeBody(body, env, userId, true, stepUpResult);
     if (verified instanceof Response) return attachRotatedRecoveryCode(verified, stepUpResult);
+    lostTrustStamp = verified;
   }
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   // deep840 A7: reporting lost trust actually clears that device's
   // trust material and 2FA remember tokens, not just an audit row.
-  const clearedKeys = await storage.clearDeviceKeys(userId, [deviceInfo.deviceIdentifier]);
-  const clearedTokens = await storage.deleteTrustedTwoFactorTokensByDevice(userId, deviceInfo.deviceIdentifier);
+  const clearedKeys = await storage.clearDeviceKeys(userId, [deviceInfo.deviceIdentifier], lostTrustStamp);
+  const clearedTokens = await storage.deleteTrustedTwoFactorTokensByDevice(userId, deviceInfo.deviceIdentifier, lostTrustStamp);
   // deep2040: audit only when something was actually cleared.
   if (clearedKeys > 0 || clearedTokens > 0) await writeAuditEvent(storage, {
     actorUserId: userId,
@@ -623,7 +625,7 @@ export async function handleRevokeAllTrustedDevices(request: Request, env: Env, 
   if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const removed = await storage.deleteTrustedTwoFactorTokensByUserId(userId);
+  const removed = await storage.deleteTrustedTwoFactorTokensByUserId(userId, verification);
   await writeAuditEvent(storage, {
     actorUserId: userId,
     action: 'device.trust.revoke_all',
@@ -1055,7 +1057,7 @@ export async function handleUntrustDevices(
   if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const removed = await storage.clearDeviceKeys(userId, devices);
+  const removed = await storage.clearDeviceKeys(userId, devices, verification);
   for (const deviceIdentifier of devices) {
     await storage.deleteTrustedTwoFactorTokensByDevice(userId, deviceIdentifier, verification);
   }
@@ -1105,6 +1107,12 @@ export async function handleDeactivateDevice(
   // master-password + existing-factor step-up gate (and security-stamp
   // CAS) instead of being a password-only bypass around it. Clients that
   // omit the proof are rejected; local logout is unaffected.
+  // deep3480: mirror delete's no-op precheck so a missing device
+  // does not burn a one-time step-up code.
+  const precheckStorage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  if (!await precheckStorage.hasDeviceDeleteTargets(userId, normalized)) {
+    return jsonResponse({ success: false });
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
   const verification = await verifyDeviceSecurityChange(request, env, userId, true, stepUpResult);
   if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);

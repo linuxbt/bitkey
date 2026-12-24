@@ -351,8 +351,11 @@ backup-data.json
 # deep3240: renamed backup/export dumps, credential CSVs, editor rejects
 backup-*.json
 backup-*.csv
+backup-*.zip
 export-*.json
 export-*.csv
+export-*.zip
+*.sqlite-journal
 *credential*.csv
 *.orig
 *.rej

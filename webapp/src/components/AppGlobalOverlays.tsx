@@ -122,10 +122,10 @@ export default function AppGlobalOverlays(props: AppGlobalOverlaysProps) {
         confirmText={visibleConfirm?.confirmText}
         cancelText={visibleConfirm?.cancelText}
         hideCancel={visibleConfirm?.hideCancel}
-        confirmDisabled={(requireMasterPassword && !confirmPassword.trim()) || !confirmEmailOk}
+        confirmDisabled={(requireMasterPassword && !confirmPassword) || !confirmEmailOk}
         onConfirm={() => {
           if (!visibleConfirm) return;
-          if (requireMasterPassword && !confirmPassword.trim()) return;
+          if (requireMasterPassword && !confirmPassword) return;
           if (!confirmEmailOk) return;
           visibleConfirm?.onConfirm(
             requireMasterPassword ? confirmPassword : undefined,

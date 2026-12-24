@@ -59,7 +59,7 @@ const zhCN: Record<string, string> = {
   "txt_yubikey_x": "YubiKey {index}",
   "txt_nfc_support": "NFC 支持",
   "txt_yubikey_supports_nfc": "我的某个密钥支持 NFC",
-  "txt_yubikey_supports_nfc_desc": "",
+  "txt_yubikey_supports_nfc_desc": "如果您的某个 YubiKey 支持 NFC，移动设备检测到 NFC 可用时会提示您。",
   "txt_disable_all_keys": "停用全部密钥",
   "txt_yubikeys_updated": "YubiKey 已更新",
   "txt_yubikey_update_failed": "更新 YubiKey 失败",

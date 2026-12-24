@@ -30,10 +30,22 @@ export function mapUserDomainSettingsRow(userId: string, row: {
   updated_at: string | null;
 } | null | undefined): UserDomainSettings {
   const equivalentDomains = normalizeEquivalentDomains(parseJsonArray<string[]>(row?.equivalent_domains, []));
-  const storedCustomEquivalentDomains = row?.custom_equivalent_domains
-    ? normalizeCustomEquivalentDomains(parseJsonArray<unknown>(row.custom_equivalent_domains, []))
-    : [];
-  const customEquivalentDomains = storedCustomEquivalentDomains.length
+  // deep3480: a valid JSON empty array means the owner deleted every
+  // custom rule; trust it instead of resurrecting groups from the
+  // stale equivalent column. Only a missing/corrupt custom column
+  // falls back to synthesis (legacy equivalent-only rows).
+  let customColumnValid = false;
+  let storedCustomEquivalentDomains: ReturnType<typeof normalizeCustomEquivalentDomains> = [];
+  if (row?.custom_equivalent_domains) {
+    try {
+      const parsed = JSON.parse(row.custom_equivalent_domains) as unknown;
+      if (Array.isArray(parsed)) {
+        customColumnValid = true;
+        storedCustomEquivalentDomains = normalizeCustomEquivalentDomains(parsed);
+      }
+    } catch { /* corrupt: fall through to synthesis */ }
+  }
+  const customEquivalentDomains = customColumnValid
     ? storedCustomEquivalentDomains
     : normalizeCustomEquivalentDomains(equivalentDomains);
 

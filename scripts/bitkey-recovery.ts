@@ -1030,8 +1030,11 @@ async function main(): Promise<void> {
           throw new Error(`Invalid external attachment blob size for ${blobName}`);
         }
         totalExternalBytes += sizeBytes;
-        if (totalExternalBytes > 512 * 1024 * 1024) {
-          throw new Error('External attachment blobs exceed the 512 MiB local merge limit; import with the destination selected instead');
+        // deep3480: merged output over the 64 MiB local import cap
+        // is unusable anyway; do not read hundreds of MiB into RAM
+        // before signature verification.
+        if (totalExternalBytes > 64 * 1024 * 1024) {
+          throw new Error('External attachment blobs exceed the 64 MiB local merge limit; import with the destination selected instead');
         }
         // Accept both the destination layout (DIR/attachments/<blob>)
         // and a bare attachments folder (DIR/<blob>).

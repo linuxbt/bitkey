@@ -237,7 +237,12 @@ export async function isRestoreQuiesceActive(db: D1Database): Promise<boolean> {
   // fails on its own. A present-but-erroring D1 still fails closed below.
   if (!db) return false;
   const memo = quiesceRequestMemo.getStore();
-  if (memo && memo.at > 0 && Date.now() - memo.at < QUIESCE_REQUEST_MEMO_TTL_MS) return memo.active;
+  // deep3480: a memoised "not quiesced" answer must not outlive the
+  // 1s global cache — a write admitted on a 5s-old false could land
+  // after the restore swap and be silently overwritten. True stays
+  // memoised for the request (fail-closed direction).
+  const memoTtl = memo?.active ? QUIESCE_REQUEST_MEMO_TTL_MS : QUIESCE_CACHE_TTL_MS;
+  if (memo && memo.at > 0 && Date.now() - memo.at < memoTtl) return memo.active;
   const cached = quiesceCache.get(db);
   if (cached && Date.now() - cached.at < QUIESCE_CACHE_TTL_MS) {
     if (memo) { memo.at = cached.at; memo.active = cached.active; }

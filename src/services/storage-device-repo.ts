@@ -270,7 +270,8 @@ export async function updateDeviceKeys(
 export async function clearDeviceKeys(
   db: D1Database,
   userId: string,
-  deviceIdentifiers: string[]
+  deviceIdentifiers: string[],
+  expectedSecurityStamp?: string
 ): Promise<number> {
   const uniqueIds = Array.from(
     new Set(deviceIdentifiers.map((id) => String(id || '').trim()).filter(Boolean))
@@ -291,9 +292,14 @@ export async function clearDeviceKeys(
              updated_at = ?
          WHERE user_id = ? AND device_identifier IN (${placeholders})
            AND (encrypted_user_key IS NOT NULL OR encrypted_public_key IS NOT NULL
-             OR encrypted_private_key IS NOT NULL)`
+             OR encrypted_private_key IS NOT NULL)
+           AND (? IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ?
+             AND status = 'active' AND security_stamp = ?))`
       )
-      .bind(new Date().toISOString(), userId, ...chunk)
+      // deep3480: bind the clear to the stamp the proof verified, so a
+      // late write cannot strip trust minted after a stamp rotation.
+      .bind(new Date().toISOString(), userId, ...chunk,
+        expectedSecurityStamp ?? null, userId, expectedSecurityStamp ?? null)
       .run();
     removed += Number(result.meta.changes ?? 0);
   }
@@ -476,10 +482,10 @@ export async function deleteTrustedTwoFactorTokensByDevice(db: D1Database, userI
   return Number(result.meta.changes ?? 0);
 }
 
-export async function deleteTrustedTwoFactorTokensByUserId(db: D1Database, userId: string): Promise<number> {
+export async function deleteTrustedTwoFactorTokensByUserId(db: D1Database, userId: string, expectedSecurityStamp?: string): Promise<number> {
   const result = await db
-    .prepare('DELETE FROM trusted_two_factor_device_tokens WHERE user_id = ?')
-    .bind(userId)
+    .prepare("DELETE FROM trusted_two_factor_device_tokens WHERE user_id = ? AND (? IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active' AND security_stamp = ?))")
+    .bind(userId, expectedSecurityStamp ?? null, userId, expectedSecurityStamp ?? null)
     .run();
   return Number(result.meta.changes ?? 0);
 }

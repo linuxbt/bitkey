@@ -706,6 +706,13 @@ function normalizeCipherLoginUrisForCompatibility(
     if (!next) continue;
     if (next.match === undefined && 'Match' in next) next.match = next.Match;
     delete next.Match;
+    // deep3480: legacy rows may carry a non-integer match; strict
+    // clients reject the enum. Null it on read (future integer
+    // values pass through untouched).
+    if (next.match != null && !(Number.isInteger(next.match)
+      && next.match >= -2147483648 && next.match <= 2147483647)) {
+      next.match = null;
+    }
 
     const hasUri = isValidEncString(next.uri);
     const hasChecksum = isValidEncString(next.uriChecksum);
@@ -1835,9 +1842,12 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
     notifyCipherCreateForRequest(request, env, storedCipher, revisionDate);
   }
   const responseOptions = cipherResponseOptionsForRequest(request);
-
+  // deep3480: a dedup replay returns the original item; include its
+  // current attachments so the retrying client does not briefly
+  // believe they are gone. Fresh creates skip the extra query.
+  const replayAttachments = created ? [] : await storage.getAttachmentsByCipher(storedCipher.id);
   return jsonResponse(
-    cipherToResponse(storedCipher, [], responseOptions),
+    cipherToResponse(storedCipher, replayAttachments, responseOptions),
     200
   );
 }
@@ -2104,6 +2114,7 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   // deep1440: a full update that changes nothing writes nothing: no
   // updated_at churn, no revision bump, no overwrite-budget burn.
   if (!attachmentMetadataChanged && !repromptRemoved && !keyRewritten
+    && incomingKeyNormalized === storedKey
     && (cipher.archivedAt ?? null) === (existingCipher.archivedAt ?? null)
     && !cipherContentChanged(existingCipher, cipher)) {
     const attachments = await storage.getAttachmentsByCipher(existingCipher.id);

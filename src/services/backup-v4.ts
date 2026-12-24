@@ -1238,7 +1238,8 @@ export async function resetBackupSignerKey(
       if (!(error instanceof Error && /UNIQUE constraint failed/i.test(error.message))) {
         throw new Error(
           `Signer key was reset to ${signer.keyId}, but pinning the previous signer failed: ${
-            error instanceof Error ? error.message : String(error)}`
+            error instanceof Error ? error.message : String(error)}. `
+          + `Previous signer keyId=${previousKeyId} publicKey=${previousPublicKey} — pin it manually to keep old archives restorable`
         );
       }
       pinnedPreviousSigner = true;
@@ -1659,6 +1660,16 @@ export async function assertPlaintextRestoreSignature(
   }
   if (String(signature.signedFields?.signerKeyId ?? '') !== signatureKeyId) {
     throw new Error('Backup signature signer key id does not match the signed fields');
+  }
+  // deep3480: signedFields keyId/exportedAt feed a space-joined
+  // signing input; pin their shapes so field boundaries cannot blur.
+  const signedKeyId = String(signature.signedFields?.keyId ?? '');
+  if (signedKeyId && !/^[0-9a-f]{64}$/i.test(signedKeyId)) {
+    throw new Error('Backup signature has an invalid signed key id');
+  }
+  const signedExportedAt = String(signature.signedFields?.exportedAt ?? '');
+  if (signedExportedAt && !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(signedExportedAt)) {
+    throw new Error('Backup signature has an invalid signed exportedAt');
   }
   const attachmentsHashCandidates: string[] = [];
   if (isExternal && manifestBlobEntries.length) {

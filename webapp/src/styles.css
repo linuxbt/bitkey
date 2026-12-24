@@ -1655,7 +1655,8 @@ input[type='file'].input::file-selector-button {
 
 /* deep3240: never print vault contents (Ctrl+P / print-to-PDF). */
 @media print {
-  #root {
+  /* deep3480: dialogs portal to body, outside #root. */
+  body > * {
     display: none !important;
   }
 }

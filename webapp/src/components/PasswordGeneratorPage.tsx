@@ -8,6 +8,7 @@ import {
   estimateStrength,
   generateValue,
   normalizeGeneratorSettings,
+  passphraseEntropyBits,
   type EmailMode,
   type EmailOptions,
   type GeneratorMode,
@@ -46,8 +47,8 @@ export default function PasswordGeneratorPage() {
 
   const generated = useMemo(() => settings.mode === 'sshKey' ? sshKey?.fingerprint || '' : generateValue(settings), [settings, seed, sshKey]);
   const strength = useMemo(
-    () => estimateStrength(settings.mode, generated, settings.mode === 'passphrase' ? settings.passphrase.words : undefined),
-    [generated, settings.mode, settings.passphrase.words],
+    () => estimateStrength(settings.mode, generated, settings.mode === 'passphrase' ? settings.passphrase.words : undefined, settings.mode === 'passphrase' ? passphraseEntropyBits(settings.passphrase) : undefined),
+    [generated, settings],
   );
   const strengthLabel = strength
     ? t(['txt_password_strength_weak', 'txt_password_strength_fair', 'txt_password_strength_good', 'txt_password_strength_strong'][strength - 1])
@@ -131,7 +132,7 @@ export default function PasswordGeneratorPage() {
   return (
     <section className="generator-page" aria-label={t('txt_password_generator')}>
       <div className="generator-layout">
-        <section className="generator-output-card" aria-live="polite">
+        <section className="generator-output-card">
           <div className="settings-category-tabs generator-mode-tabs" role="tablist" aria-label={t('txt_generator_type')}>
             {([
               ['password', 'txt_password'],

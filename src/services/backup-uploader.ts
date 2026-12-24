@@ -797,6 +797,10 @@ async function deleteFromWebDav(config: WebDavBackupDestination, relativePath: s
       Authorization: authHeader,
     },
   });
+  // deep3480: 207 multistatus can carry per-resource failures.
+  if (response.status === 207) {
+    throw new Error('WebDAV delete failed: 207 multistatus');
+  }
   if (!response.ok && response.status !== 404) {
     throw new Error(`WebDAV delete failed: ${response.status}`);
   }
@@ -1068,6 +1072,13 @@ async function deleteFromS3(config: S3BackupDestination, relativePath: string): 
   const response = await signedS3Request(config, 'DELETE', url);
   if (!response.ok && response.status !== 404) {
     throw new Error(`S3 delete failed: ${response.status}`);
+  }
+  // deep3480: same 200+XML <Error> trap as PUT.
+  if (response.ok && response.body) {
+    const text = await response.text().catch(() => '');
+    if (/<(?:[^:>\s]+:)?Error[\s>]/.test(text.slice(0, 64 * 1024))) {
+      throw new Error('S3 delete failed: 200 response carried an XML error');
+    }
   }
 }
 
@@ -1436,7 +1447,8 @@ export async function pruneRemoteBackupArchives(
   preferredFileName?: string,
   options: PruneRemoteBackupArchivesOptions = {}
 ): Promise<number> {
-  if (retentionCount === null) return 0;
+  // deep3480: retention null = keep every archive, but orphan
+  // attachment blobs must still be reclaimed below.
   const adapter = resolveConfiguredDestinationAdapter(destination, allowedHosts);
   const listing = await adapter.list(adapter.config, '');
   // deep2520: only canonical top-level names are prune candidates.
@@ -1461,8 +1473,9 @@ export async function pruneRemoteBackupArchives(
         || item.name === preferredFileName;
     })
     .sort((a, b) => compareBackupItemsByRecency(a, b, preferredFileName, options.archiveRegisteredAtMs));
-  const retained = backupFiles.slice(0, retentionCount);
-  const excess = backupFiles.slice(retentionCount);
+  const keepCount = retentionCount ?? Number.POSITIVE_INFINITY;
+  const retained = backupFiles.slice(0, keepCount);
+  const excess = backupFiles.slice(keepCount);
 
   // Delete excess archives one by one, collecting failures: a single
   // failed delete must not abort the rest, and a failed archive is still

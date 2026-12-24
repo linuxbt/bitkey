@@ -122,7 +122,7 @@ export function normalizeGeneratorSettings(value: unknown): GeneratorSettings {
       ...defaultGeneratorSettings.passphrase,
       ...passphrase,
       words: clampInteger(passphrase.words, 3, 20, defaultGeneratorSettings.passphrase.words),
-      separator: String(passphrase.separator ?? defaultGeneratorSettings.passphrase.separator).slice(0, 1),
+      separator: [...String(passphrase.separator ?? defaultGeneratorSettings.passphrase.separator)][0] ?? '-',
       wordList: passphrase.wordList === 'custom' ? 'custom' : 'eff',
       customWords: String(passphrase.customWords ?? '').slice(0, 50_000),
     },
@@ -193,7 +193,7 @@ export function generatePassphrase(options: PassphraseOptions): string {
   const wordList = options.wordList === 'custom' && customWords.length >= 2 ? customWords : EFFLongWordList;
   const words = Array.from({ length: options.words }, () => wordList[randomIndex(wordList.length)]);
   if (options.capitalize) {
-    for (let index = 0; index < words.length; index += 1) words[index] = words[index][0].toUpperCase() + words[index].slice(1);
+    for (let index = 0; index < words.length; index += 1) words[index] = [...words[index]][0].toUpperCase() + [...words[index]].slice(1).join('');
   }
   if (options.includeNumber) words[randomIndex(words.length)] += String(randomIndex(10));
   return words.join(options.separator);
@@ -209,7 +209,7 @@ function randomWord(options: Pick<UsernameOptions, 'words' | 'delimiter' | 'capi
   const words = Array.from({ length: options.words }, () => wordList[randomIndex(wordList.length)]);
   if (options.customWord) words[randomIndex(words.length)] = options.customWord;
   if (options.capitalize) {
-    for (let index = 0; index < words.length; index += 1) words[index] = words[index][0].toUpperCase() + words[index].slice(1);
+    for (let index = 0; index < words.length; index += 1) words[index] = [...words[index]][0].toUpperCase() + [...words[index]].slice(1).join('');
   }
   if (options.includeNumber) {
     const digits = options.words === 1 ? 4 : options.words === 2 ? 3 : 2;
@@ -260,10 +260,23 @@ export function generateValue(settings: GeneratorSettings): string {
   return generatePassword(settings.password);
 }
 
-export function estimateStrength(mode: GeneratorMode, value: string, passphraseWordCount?: number): number {
+// deep3480: strength from actual entropy — a 2-word custom list
+// must not rate "strong" on word count alone.
+export function passphraseEntropyBits(options: PassphraseOptions): number {
+  const customWords = [...new Set(options.customWords.split(/[\s,;]+/).map((w) => w.trim()).filter(Boolean))];
+  const listSize = options.wordList === 'custom' && customWords.length >= 2
+    ? customWords.length : EFFLongWordList.length;
+  return options.words * Math.log2(Math.max(2, listSize))
+    + (options.includeNumber ? Math.log2(10 * Math.max(1, options.words)) : 0);
+}
+
+export function estimateStrength(mode: GeneratorMode, value: string, passphraseWordCount?: number, entropyBits?: number): number {
   if (mode === 'username' || mode === 'email' || mode === 'sshKey') return 0;
   if (mode === 'pin') return value.length >= 10 ? 4 : value.length >= 8 ? 3 : value.length >= 6 ? 2 : 1;
   if (mode === 'passphrase') {
+    if (entropyBits != null) {
+      return entropyBits >= 75 ? 4 : entropyBits >= 55 ? 3 : entropyBits >= 35 ? 2 : 1;
+    }
     const words = passphraseWordCount ?? value.split(/[-_. ]/).filter(Boolean).length;
     return Math.min(4, Math.max(1, Math.floor(words / 2)));
   }

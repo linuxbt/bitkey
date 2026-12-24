@@ -53,7 +53,13 @@ for (const [locale, table] of Object.entries(locales)) {
     errors.push({ locale, missing, extra });
   }
 
+  // deep3480: empty translations render as blank UI.
   for (const key of baseKeys) {
+    if (typeof table[key] === 'string' && table[key].trim() === ''
+      && typeof base[key] === 'string' && base[key].trim() !== ''
+      && !/_(prefix|suffix)$/.test(key)) {
+      errors.push({ locale, key, emptyTranslation: true });
+    }
     const basePlaceholders = Array.from(String(base[key]).matchAll(placeholderRe), (match) => match[0]).sort().join('|');
     const localePlaceholders = Array.from(String(table[key]).matchAll(placeholderRe), (match) => match[0]).sort().join('|');
     if (basePlaceholders !== localePlaceholders) {

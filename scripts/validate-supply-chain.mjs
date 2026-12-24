@@ -1246,6 +1246,12 @@ const MUST_IGNORE = [
   'nested/wrangler.toml.orig',
   'backup-20261224.csv',
   'export-20261224.csv',
+  // deep3480: zip renames + sqlite journal.
+  'backup-20261224.zip',
+  'nested/backup-20261224.zip',
+  'export-20261224.zip',
+  'nested/export-20261224.zip',
+  'vault.sqlite-journal',
   // deep1800: root-level restore-drill dumps.
   'db.json',
   'data.json',
@@ -1537,7 +1543,7 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
   for (const [cfg, label] of [[template, 'template'], [local, localLabel]]) {
     for (const block of cfg.get('vars') || []) {
       for (const key of Object.keys(block)) {
-        if (/(secret|password|passwd|token|api[_-]?key|private[_-]?key|credential)/i.test(key)) {
+        if (/(secret|password|passwd|token|api[_-]?key|private[_-]?key|credential|encryption[_-]?key|setup[_-]?key|_key$)/i.test(key)) {
           problems.push(
             `${label}: [vars] key ${key} looks like a secret — use a Cloudflare Secret, not a plaintext var`);
         }

@@ -109,8 +109,11 @@ export default function TotpCodesPage(props: TotpCodesPageProps) {
     // deep3240: always compute at copy time — the cached code may
     // have rolled over since the last refresh tick. Cache is only
     // a fallback when computation fails.
-    const code = (await calcTotpNow(cipher.login?.decTotp || '').catch(() => null))?.code
-      || totpCodes[cipher.id]?.code
+    const fresh = await calcTotpNow(cipher.login?.decTotp || '').catch(() => null);
+    // deep3480: never fall back to a cached code from a past period.
+    const cached = totpCodes[cipher.id];
+    const code = fresh?.code
+      || (cached && cached.remain > 0 ? cached.code : '')
       || '';
     if (code) await copyTextWithFeedback(code, { successMessage: t('txt_code_copied') });
   }
