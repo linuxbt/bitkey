@@ -881,6 +881,9 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
   const items: RemoteBackupItem[] = [];
   let continuationToken = '';
   const seenTokens = new Set<string>();
+  // deep2160: total listing byte budget across pages (each page is
+  // already capped; 100 pages of them was not).
+  let totalListBytes = 0;
 
   do {
     const url = s3BucketBaseUrl(config);
@@ -895,7 +898,12 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
       throw new Error(`S3 listing failed: ${response.status}`);
     }
 
-    const xml = new TextDecoder().decode(await readBackupResponse(response, BACKUP_LIST_MAX_BYTES));
+    const pageBytes = await readBackupResponse(response, BACKUP_LIST_MAX_BYTES);
+    totalListBytes += pageBytes.byteLength;
+    if (totalListBytes > 32 * 1024 * 1024) {
+      throw new Error('S3 listing total size limit exceeded');
+    }
+    const xml = new TextDecoder().decode(pageBytes);
 
     for (const prefix of extractXmlBlocks(xml, 'CommonPrefixes')) {
       const fullPrefix = trimSlashes(extractXmlFirst(prefix, 'Prefix') || '');
@@ -1433,6 +1441,17 @@ export async function pruneRemoteBackupArchives(
   if (refs && !unregisteredArchivesPresent && stillRetained.every((item) => refs.has(item.name))) {
     const referenced = new Set<string>();
     for (const item of stillRetained) {
+      for (const blobName of refs.get(item.name) || []) {
+        if (isSafeRemoteAttachmentBlobName(blobName)) referenced.add(blobName);
+      }
+    }
+    // deep2160: renamed copies of a generation stay on the
+    // destination (prune only counts representatives) and remain
+    // restorable, so their refs count too — otherwise pruning the
+    // representative orphan-deleted blobs the copy still needs.
+    for (const item of listing.items) {
+      if (item.isDirectory || !isBackupArchiveName(item.name)) continue;
+      if (prunedArchiveNames.includes(item.name)) continue;
       for (const blobName of refs.get(item.name) || []) {
         if (isSafeRemoteAttachmentBlobName(blobName)) referenced.add(blobName);
       }

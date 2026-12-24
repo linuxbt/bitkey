@@ -603,7 +603,7 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
   // once it is persisted; recording before saveUser could surface a
   // code that was never stored when the CAS save failed.
   if (stepUpResult.newRecoveryCode) recordMintedRecoveryCode(stepUpResult.newRecoveryCode);
-  await storage.saveAccountPasskeyCredential({
+  const savedTwoFactorPasskey = await storage.saveAccountPasskeyCredential({
     id: generateUUID(),
     userId,
     purpose: 'twoFactor',
@@ -622,6 +622,12 @@ export async function handlePutTwoFactorWebAuthn(request: Request, env: Env, use
     createdAt: now,
     updatedAt: now,
   });
+  if (!savedTwoFactorPasskey) {
+    // Atomic cap lost a concurrent registration race; the stamp
+    // already rotated (fail-closed sign-out), nothing was planted.
+    return attachRotatedRecoveryCode(
+      errorResponse('Maximum WebAuthn credential count reached.', 400), stepUpResult);
+  }
 
   await storage.deleteRefreshTokensByUserId(userId);
   await storage.deleteTrustedTwoFactorTokensByUserId(userId);
@@ -897,7 +903,10 @@ export async function handleCreateAccountPasskeyCredential(request: Request, env
     updatedAt: now,
   };
 
-  await storage.saveAccountPasskeyCredential(credential);
+  if (!await storage.saveAccountPasskeyCredential(credential)) {
+    return attachRotatedRecoveryCode(
+      errorResponse('Maximum passkey count reached', 400), stepUpResult);
+  }
   await safeWriteAuditEvent(env, {
     actorUserId: userId,
     action: 'account.passkey.create',

@@ -487,7 +487,12 @@ function normalizeDestinationRecord(
       const prev = previous.destination as S3BackupDestination & WebDavBackupDestination;
       const next = destination as S3BackupDestination & WebDavBackupDestination;
       const accountChanged = 'endpoint' in destination
+        // deep2160: region/addressingStyle are part of where the
+        // preserved secret gets sent/signed for; changing either
+        // re-enters credentials like an account change.
         ? prev.accessKeyId !== next.accessKeyId || prev.bucket !== next.bucket
+          || (prev.region || 'auto') !== (next.region || 'auto')
+          || (prev.addressingStyle || 'path-style') !== (next.addressingStyle || 'path-style')
         : prev.username !== next.username;
       const pathChanged = 'endpoint' in destination
         // deep1440: the preserved S3 secret binds to the full

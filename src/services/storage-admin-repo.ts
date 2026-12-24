@@ -53,7 +53,9 @@ function buildAuditWhere(options: AuditLogListOptions): { where: string; params:
     params.push(options.level);
   }
   if (options.q) {
-    const q = options.q.toLowerCase().slice(0, 48);
+    // deep2160: no silent 48-char truncation (the handler caps q
+    // at 400); a longer search must match literally, not by prefix.
+    const q = options.q.toLowerCase();
     // deep1080: escape LIKE wildcards so %/_ search literally.
     const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
     conditions.push(

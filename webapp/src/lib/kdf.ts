@@ -53,11 +53,16 @@ function deriveInWorker(password: string, salt: Uint8Array, kdf: KdfConfig): Pro
   const id = nextJobId++;
   return new Promise<Uint8Array>((resolve, reject) => {
     const timer = setTimeout(() => {
-      if (!pending.delete(id)) return;
+      if (!pending.has(id)) return;
       try { worker.terminate(); } catch { /* already gone */ }
       if (kdfWorker === worker) kdfWorker = null;
       kdfWorkerBroken = true;
-      reject(new Error('KDF worker timed out'));
+      // deep2160: terminating the worker strands every other
+      // pending job until its own timer; reject them all now
+      // (their reject wrappers clear their timers).
+      const stranded = [...pending.values()];
+      pending.clear();
+      for (const job of stranded) job.reject(new Error('KDF worker timed out'));
     }, KDF_WORKER_TIMEOUT_MS);
     pending.set(id, {
       resolve: (value) => { clearTimeout(timer); resolve(value); },

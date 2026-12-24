@@ -807,6 +807,18 @@ export function copyToClipboard(value: string, options?: { secret?: boolean }): 
 export function openUri(raw: string): void {
   const value = raw.trim();
   if (!value) return;
-  const url = /^https?:\/\//i.test(value) ? value : `https://${value}`;
-  window.open(url, '_blank', 'noopener,noreferrer');
+  // deep2160: parse first and only ever open http/https — a
+  // scheme-bearing value (javascript:, data:, file:) must not be
+  // prefixed into a navigable URL or opened as-is.
+  let parsed: URL;
+  try {
+    // host:port is not a scheme.
+    const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value)
+      && !/^[a-zA-Z0-9.-]+:\d+(?:[/?#]|$)/.test(value);
+    parsed = new URL(hasScheme ? value : `https://${value}`);
+  } catch {
+    return;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+  window.open(parsed.toString(), '_blank', 'noopener,noreferrer');
 }

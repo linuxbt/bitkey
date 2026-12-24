@@ -953,12 +953,14 @@ export function validateBackupPayloadContents(
   }
 
   const folderIds = new Set<string>();
+  const folderOwnerById = new Map<string, string>();
   for (const row of folderRows) {
     const id = String(row.id || '').trim();
     const userId = String(row.user_id || '').trim();
     if (!id || !userIds.has(userId)) throw new Error('Backup archive contains an invalid folder row');
     if (folderIds.has(id)) throw new Error(`Backup archive contains duplicate folder id: ${id}`);
     folderIds.add(id);
+    folderOwnerById.set(id, userId);
   }
 
   const cipherIds = new Set<string>();
@@ -969,6 +971,12 @@ export function validateBackupPayloadContents(
     if (!id || !userIds.has(userId)) throw new Error('Backup archive contains an invalid cipher row');
     if (folderId && !folderIds.has(folderId)) {
       throw new Error(`Backup archive contains a cipher for an unknown folder: ${folderId}`);
+    }
+    // deep2160: a cipher may only reference its OWN folder; a
+    // cross-user reference would file one user's item under
+    // another's folder after restore.
+    if (folderId && folderOwnerById.get(folderId) !== userId) {
+      throw new Error(`Backup archive contains a cipher for another user's folder: ${folderId}`);
     }
     if (cipherIds.has(id)) throw new Error(`Backup archive contains duplicate cipher id: ${id}`);
     cipherIds.add(id);

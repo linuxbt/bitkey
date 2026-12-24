@@ -202,19 +202,26 @@ function mapChallengeRow(row: {
   };
 }
 
+// deep2160: per-purpose credential cap, enforced atomically in
+// the INSERT below (the handlers' count check alone races: two
+// concurrent registrations at cap-1 both passed it).
+export const MAX_ACCOUNT_PASSKEY_CREDENTIALS_PER_PURPOSE = 5;
+
 export async function saveAccountPasskeyCredential(
   db: D1Database,
   safeBind: SafeBindFn,
   credential: AccountPasskeyCredential
-): Promise<void> {
+): Promise<boolean> {
   await ensureAccountPasskeySchema(db);
-  await safeBind(
+  const result = await safeBind(
     db.prepare(
       'INSERT INTO webauthn_credentials(' +
         'id, user_id, purpose, name, public_key, credential_id, counter, type, aa_guid, transports, ' +
         'encrypted_user_key, encrypted_public_key, encrypted_private_key, encrypted_direct_user_key, ' +
         'mlkem_public_key, mlkem_encrypted_private_key, mlkem_encrypted_user_key, supports_prf, created_at, updated_at' +
-        ') VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
+        ') SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? ' +
+        'WHERE EXISTS (SELECT 1 FROM webauthn_credentials WHERE id = ? AND user_id = ? AND purpose = ?) ' +
+        'OR (SELECT COUNT(*) FROM webauthn_credentials WHERE user_id = ? AND purpose = ?) < ? ' +
         'ON CONFLICT(id) DO UPDATE SET ' +
         'name=excluded.name, public_key=excluded.public_key, credential_id=excluded.credential_id, counter=MAX(webauthn_credentials.counter, excluded.counter), ' +
         'type=excluded.type, aa_guid=excluded.aa_guid, transports=excluded.transports, encrypted_user_key=excluded.encrypted_user_key, ' +
@@ -241,8 +248,16 @@ export async function saveAccountPasskeyCredential(
     credential.mlkemEncryptedUserKey ?? null,
     credential.supportsPrf ? 1 : 0,
     credential.createdAt,
-    credential.updatedAt
+    credential.updatedAt,
+    credential.id,
+    credential.userId,
+    credential.purpose,
+    credential.userId,
+    credential.purpose,
+    MAX_ACCOUNT_PASSKEY_CREDENTIALS_PER_PURPOSE
   ).run();
+  // D1 meta.changes counts trigger writes too; success is >= 1.
+  return Number(result.meta?.changes ?? 0) >= 1;
 }
 
 export async function listAccountPasskeyCredentialsByUserId(

@@ -107,8 +107,11 @@ function parseCipherRow(row: CipherRow | null | undefined): Cipher | null {
       key: row.key ?? parsed.key ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
-      archivedAt: row.archived_at ?? parsed.archivedAt ?? parsed.archivedDate ?? null,
-      deletedAt: row.deleted_at ?? parsed.deletedAt ?? parsed.deletedDate ?? null,
+      // deep2160: empty-string stamps are null, not trash/archive.
+      archivedAt: [row.archived_at, parsed.archivedAt, parsed.archivedDate]
+        .find((v) => typeof v === 'string' && v.trim() !== '') ?? null,
+      deletedAt: [row.deleted_at, parsed.deletedAt, parsed.deletedDate]
+        .find((v) => typeof v === 'string' && v.trim() !== '') ?? null,
     };
   } catch {
     console.error('Corrupted cipher data, id:', row.id);
@@ -187,12 +190,12 @@ export function cipherCasSaveStatement(
       'UPDATE ciphers SET type=?, folder_id=?, name=?, notes=?, favorite=?, data=?, reprompt=?, key=?, updated_at=?, archived_at=?, deleted_at=? ' +
       // deep1440: folder must still exist (owned) at write time, not
       // only at the handler's earlier ownership check.
-      'WHERE id=? AND user_id=? AND updated_at=? AND (? IS NULL OR EXISTS (SELECT 1 FROM folders WHERE id = ? AND user_id = ?))'
+      'WHERE id=? AND user_id=? AND updated_at=? AND (? IS NULL OR folder_id IS ? OR EXISTS (SELECT 1 FROM folders WHERE id = ? AND user_id = ?))'
     ),
     Number(cipher.type) || 1, folderId, cipher.name, cipher.notes, cipher.favorite ? 1 : 0,
     data, cipher.reprompt ?? 0, cipher.key, cipher.updatedAt,
     cipher.archivedAt ?? null, cipher.deletedAt, cipher.id, cipher.userId, expectedUpdatedAt,
-    folderId, folderId, cipher.userId
+    folderId, folderId, folderId, cipher.userId
   );
 }
 
@@ -326,12 +329,12 @@ export async function updateCipherIfUnchanged(
   const result = await safeBind(
     db.prepare(
       'UPDATE ciphers SET type=?, folder_id=?, name=?, notes=?, favorite=?, data=?, reprompt=?, key=?, updated_at=?, archived_at=?, deleted_at=? ' +
-      'WHERE id=? AND user_id=? AND updated_at=? AND (? IS NULL OR EXISTS (SELECT 1 FROM folders WHERE id = ? AND user_id = ?))'
+      'WHERE id=? AND user_id=? AND updated_at=? AND (? IS NULL OR folder_id IS ? OR EXISTS (SELECT 1 FROM folders WHERE id = ? AND user_id = ?))'
     ),
     Number(cipher.type) || 1, folderId, cipher.name, cipher.notes, cipher.favorite ? 1 : 0,
     buildCipherData(cipher, folderId), cipher.reprompt ?? 0, cipher.key, cipher.updatedAt,
     cipher.archivedAt ?? null, cipher.deletedAt, cipher.id, cipher.userId, expectedUpdatedAt,
-    folderId, folderId, cipher.userId
+    folderId, folderId, folderId, cipher.userId
   ).run();
   return result.meta.changes >= 1;
 }
@@ -359,15 +362,19 @@ const TRASHED_CIPHER_PREDICATE =
   `OR (${cipherJsonExtract('$.deletedDate')} IS NOT NULL AND ${cipherJsonExtract('$.deletedDate')} <> ''))`;
 const TRASHED_AT_EXPRESSION =
   `COALESCE(deleted_at, ${cipherJsonExtract('$.deletedAt')}, ${cipherJsonExtract('$.deletedDate')})`;
+// deep2160: empty-string stamps count as null in every predicate.
 const ARCHIVED_CIPHER_PREDICATE =
-  `(archived_at IS NOT NULL OR ${cipherJsonExtract('$.archivedAt')} IS NOT NULL ` +
-  `OR ${cipherJsonExtract('$.archivedDate')} IS NOT NULL)`;
+  `((archived_at IS NOT NULL AND archived_at <> '') ` +
+  `OR (${cipherJsonExtract('$.archivedAt')} IS NOT NULL AND ${cipherJsonExtract('$.archivedAt')} <> '') ` +
+  `OR (${cipherJsonExtract('$.archivedDate')} IS NOT NULL AND ${cipherJsonExtract('$.archivedDate')} <> ''))`;
 const NOT_TRASHED_CIPHER_PREDICATE =
-  `(deleted_at IS NULL AND ${cipherJsonExtract('$.deletedAt')} IS NULL ` +
-  `AND ${cipherJsonExtract('$.deletedDate')} IS NULL)`;
+  `((deleted_at IS NULL OR deleted_at = '') ` +
+  `AND (${cipherJsonExtract('$.deletedAt')} IS NULL OR ${cipherJsonExtract('$.deletedAt')} = '') ` +
+  `AND (${cipherJsonExtract('$.deletedDate')} IS NULL OR ${cipherJsonExtract('$.deletedDate')} = ''))`;
 const NOT_ARCHIVED_CIPHER_PREDICATE =
-  `(archived_at IS NULL AND ${cipherJsonExtract('$.archivedAt')} IS NULL ` +
-  `AND ${cipherJsonExtract('$.archivedDate')} IS NULL)`;
+  `((archived_at IS NULL OR archived_at = '') ` +
+  `AND (${cipherJsonExtract('$.archivedAt')} IS NULL OR ${cipherJsonExtract('$.archivedAt')} = '') ` +
+  `AND (${cipherJsonExtract('$.archivedDate')} IS NULL OR ${cipherJsonExtract('$.archivedDate')} = ''))`;
 
 export interface DeleteCipherOptions {
   /** Only delete while the cipher is still in the trash. */
@@ -524,7 +531,10 @@ export async function bulkDeleteCiphers(
       `DELETE FROM ciphers WHERE user_id = ? AND id IN (${placeholders}) AND ${TRASHED_CIPHER_PREDICATE}`;
     const binds: unknown[] = [userId, ...chunk];
     if (options.trashedBefore) {
-      sql += ` AND ${TRASHED_AT_EXPRESSION} < ?`;
+      // deep2160: purge-due requires a text ISO-prefixed stamp.
+      sql += ` AND typeof(${TRASHED_AT_EXPRESSION}) = 'text'`
+        + ` AND ${TRASHED_AT_EXPRESSION} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*'`
+        + ` AND ${TRASHED_AT_EXPRESSION} < ?`;
       binds.push(options.trashedBefore);
     }
     sql += ' RETURNING id';

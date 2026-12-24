@@ -12,6 +12,7 @@ import {
   type BackupPublicKeyResponse,
 } from '@/lib/api/backup';
 import { downloadTextAsFile } from '@/lib/download';
+import { copyTextToClipboard } from '@/lib/clipboard';
 
 interface BackupRecoveryKeyPanelProps {
   disableWhileBusy: boolean;
@@ -122,10 +123,16 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
 
   async function handleCopyPublicKey() {
     if (!material) return;
-    try {
-      await navigator.clipboard.writeText(material.publicKeyJson);
+    // deep2160: go through the shared clipboard helper (lock
+    // generation gate, pending-secret settle); a public key is not
+    // a secret, so no clipboard clear is scheduled.
+    const copied = await copyTextToClipboard(material.publicKeyJson, {
+      secret: false,
+      notify: false,
+    });
+    if (copied) {
       props.onNotify('success', t('txt_backup_recovery_key_public_copied'));
-    } catch {
+    } else {
       props.onNotify('error', t('txt_backup_recovery_key_clipboard_failed'));
     }
   }

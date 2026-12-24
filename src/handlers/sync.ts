@@ -2,7 +2,7 @@ import { Env, SyncResponse, CipherResponse, FolderResponse, ProfileResponse, Use
 import { isSendEnabled } from '../../shared/features';
 import { StorageService, primaryConsistentDb } from '../services/storage';
 import { errorResponse } from '../utils/response';
-import { cipherToResponse, isCipherResponseSyncCompatible, shouldPreserveRepairableCipherUris } from './ciphers';
+import { cipherToResponse, isCipherResponseSyncCompatible, isValidEncString, shouldPreserveRepairableCipherUris } from './ciphers';
 import { isSendDeletionDue, sendToResponse } from './sends';
 import { LIMITS } from '../config/limits';
 import {
@@ -88,14 +88,12 @@ export async function handleSync(request: Request, env: Env, userId: string, cur
     return errorResponse('User not found', 404);
   }
 
-  // speedfix: bootstrap (cache-key inputs) and the vault payload
-  // are independent reads; fetch both in one stage. A cache hit
-  // wastes the payload read but answers at the same latency, and
-  // a miss no longer pays bootstrap -> cache -> vault serially.
-  const [{ revisionDate, allPasskeys }, vaultData] = await Promise.all([
-    storage.getSyncBootstrap(userId),
-    storage.getSyncVaultData(userId, { excludeSends, excludeDomains }),
-  ]);
+  // deep2160: cache-key inputs (revision/passkeys) and the vault
+  // payload come from ONE D1 batch snapshot — a cache hit wastes
+  // the payload read but answers at the same latency, and the key
+  // can never describe a different write generation than the body.
+  const vaultData = await storage.getSyncSnapshot(userId, { excludeSends, excludeDomains });
+  const { revisionDate, allPasskeys } = vaultData;
   const accountPasskeys = allPasskeys.filter((credential) => credential.purpose === 'login');
   const hasTwoFactorPasskey = allPasskeys.some((credential) => credential.purpose === 'twoFactor');
   const accountPasskeyCacheTag = accountPasskeys
@@ -121,7 +119,12 @@ export async function handleSync(request: Request, env: Env, userId: string, cur
     return cachedResponse;
   }
 
-  const { ciphers, folders, sends, attachmentsByCipher, domainSettings } = vaultData;
+  const { ciphers, sends, attachmentsByCipher, domainSettings } = vaultData;
+  // deep2160: a legacy folder row whose name is not an EncString
+  // breaks strict clients' whole sync parse; drop it here and from
+  // validFolderIds (its ciphers then read as unfiled, like a
+  // dangling folder reference already does).
+  const folders = vaultData.folders.filter((folder) => isValidEncString(folder.name));
   const webAuthnPrfOptions = accountPasskeys
     .map((credential) => buildWebAuthnPrfOption(credential))
     .filter((option): option is NonNullable<typeof option> => !!option);

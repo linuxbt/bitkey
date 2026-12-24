@@ -874,6 +874,10 @@ export async function handleUpdateDeviceTrust(
       const deviceIdentifier = normalizeIdentifier(item?.deviceId ?? item?.DeviceId);
       if (!deviceIdentifier || seen.has(deviceIdentifier)) continue;
       seen.add(deviceIdentifier);
+      // deep2160: the acting device already collected via
+      // currentDevice must not be collected again from
+      // otherDevices (double write / double count).
+      if (body.currentDevice && acting && deviceIdentifier === acting) continue;
       await collect(deviceIdentifier, item, deviceIdentifier === acting);
     }
   }
@@ -894,11 +898,17 @@ export async function handleUpdateDeviceTrust(
   }
 
   let updatedCount = 0;
+  let changedUpdatedCount = 0;
   for (const update of updates) {
     const ok = await storage.updateDeviceKeys(userId, update.deviceIdentifier, update.keys, update.expected);
-    if (ok) updatedCount++;
+    if (ok) {
+      updatedCount++;
+      if (update.changed) changedUpdatedCount++;
+    }
   }
-  if (changedUpdates.length) {
+  // deep2160: audit only an actual changed write, not a planned one
+  // that lost its CAS.
+  if (changedUpdatedCount > 0) {
     await writeAuditEvent(storage, {
       actorUserId: userId,
       action: 'device.trust.update',

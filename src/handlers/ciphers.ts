@@ -269,6 +269,14 @@ export function isValidEncString(value: unknown): value is string {
   const type = Number(typeText);
   const parts = value.slice(dot + 1).split('|');
   if (parts.some((part) => part.length === 0)) return false;
+  // deep2160: every segment is base64/base64url text — charset
+  // [A-Za-z0-9+/=_-], padding only at the very end, and a length
+  // mod 4 of 1 can never decode. Arbitrary punctuation used to ride
+  // into storage/sync where strict clients fail the whole item.
+  for (const part of parts) {
+    if (part.length % 4 === 1) return false;
+    if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(part)) return false;
+  }
 
   // Bitwarden's legacy symmetric EncString variants require IV + data,
   // while the authenticated AES-CBC-HMAC variant requires IV + data + MAC.
@@ -551,6 +559,10 @@ export function normalizeCipherForStorage(cipher: Cipher): Cipher {
   cipher.archivedAt = hasArchivedAt
     ? normalizeCipherTimestamp(cipher.archivedAt) ?? null
     : normalizeCipherTimestamp(cipher.archivedDate) ?? null;
+  // deep2160: an empty-string deletedAt is not a trash timestamp.
+  if (typeof cipher.deletedAt === 'string' && cipher.deletedAt.trim() === '') {
+    cipher.deletedAt = null;
+  }
   return syncCipherComputedAliases(cipher);
 }
 
@@ -820,6 +832,19 @@ function normalizeCipherSecureNoteForCompatibility(secureNote: any): CipherSecur
 }
 
 // Format attachments for API response
+export function normalizeAttachmentSize(value: unknown): number {
+  const size = Number(value);
+  return Number.isSafeInteger(size) && size > 0 ? size : 0;
+}
+
+export function formatAttachmentSizeName(bytes: number): string {
+  const size = normalizeAttachmentSize(bytes);
+  if (size < 1024) return `${size} Bytes`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(2)} KB`;
+  if (size < 1024 * 1024 * 1024) return `${(size / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(size / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 export function formatAttachments(attachments: Attachment[]): any[] | null {
   if (attachments.length === 0) return null;
   const formatted = attachments
@@ -828,8 +853,11 @@ export function formatAttachments(attachments: Attachment[]): any[] | null {
       id: a.id,
       fileName: a.fileName.trim(),
       // Bitwarden clients decode attachment size as string in cipher payloads.
-      size: String(Number(a.size) || 0),
-      sizeName: a.sizeName,
+      // deep2160: size/sizeName are recomputed from the stored size —
+      // a legacy row's arbitrary sizeName (or negative/fractional
+      // size) must not ride into sync verbatim.
+      size: String(normalizeAttachmentSize(a.size)),
+      sizeName: formatAttachmentSizeName(a.size),
       key: optionalEncString(a.key),
       url: `/api/ciphers/${a.cipherId}/attachment/${a.id}`,  // Android requires non-null url!
       object: 'attachment',
@@ -1395,8 +1423,9 @@ export function cipherToResponse(
     organizationUseTotp: false,
     creationDate: createdAt,
     revisionDate: updatedAt,
-    deletedDate: deletedAt,
-    archivedDate: archivedAt ?? null,
+    // deep2160: empty-string stamps read as null, never as trash/archive.
+    deletedDate: typeof deletedAt === 'string' && deletedAt.trim() ? deletedAt : null,
+    archivedDate: typeof archivedAt === 'string' && archivedAt.trim() ? archivedAt : null,
     edit: true,
     viewPassword: true,
     permissions: { delete: true, restore: true },
@@ -1583,6 +1612,11 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
   }
   const compatibilityError = validateCipherEncryptedFieldsForCompatibility(cipher);
   if (compatibilityError) return errorResponse(compatibilityError, 400);
+  // deep2160: an SSH item created without valid key material is a
+  // broken shell (import already skips these); refuse it up front.
+  if (cipher.type === 5 && !cipher.sshKey) {
+    return errorResponse('SSH key item is missing valid key material.', 400);
+  }
   const attachmentMetadataError = validateIncomingAttachmentMetadata(cipherData);
   if (attachmentMetadataError) return errorResponse(attachmentMetadataError, 400);
   // deep960: same total-size precheck as import, before any budget
@@ -1773,6 +1807,12 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   normalizeCipherForStorage(cipher);
   const updateDataError = invalidCipherDataField(cipher, existingCipher.data);
   if (updateDataError) return errorResponse(updateDataError, 400);
+  // deep2160: an incoming SSH payload that does not normalize to
+  // valid key material is refused instead of silently keeping the
+  // stored key (omitted/null still preserves it, per typefix).
+  if (nextType === 5 && incomingSshKey.present && incomingSshKey.value != null && !cipher.sshKey) {
+    return errorResponse('SSH key item is missing valid key material.', 400);
+  }
   if (cipher.name == null && !parseSealedCipherBlob(cipher.data, cipher.key)) {
     return errorResponse('Cipher name is required', 400);
   }
@@ -1789,8 +1829,10 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
     return errorResponse(`Exceeds the maximum total size of ${LIMITS.request.cipherMaxTotalBytes} bytes.`, 400);
   }
 
-  // Prevent referencing a folder owned by another user.
-  if (cipher.folderId) {
+  // Prevent referencing a folder owned by another user. deep2160:
+  // echoing the stored (legacy dangling) folderId unchanged stays
+  // allowed — only moving INTO a folder needs it to exist/be owned.
+  if (cipher.folderId && cipher.folderId !== normalizeOptionalId(existingCipher.folderId)) {
     const folderOk = await verifyFolderOwnership(storage, cipher.folderId, userId);
     if (!folderOk) return errorResponse('Folder not found', 404);
   }
@@ -2230,7 +2272,7 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
   }
   if (body?.folderId !== undefined) {
     const folderId = normalizeOptionalId(body.folderId);
-    if (folderId) {
+    if (folderId && folderId !== originalFolderId) {
       const folderOk = await verifyFolderOwnership(storage, folderId, userId);
       if (!folderOk) return errorResponse('Folder not found', 404);
     }
@@ -2387,10 +2429,21 @@ async function buildCipherListResponse(
 ): Promise<Response> {
   const ciphers = await storage.getCiphersByIds(ids, userId);
   const attachmentsByCipher = await storage.getAttachmentsByCipherIds(ciphers.map((cipher) => cipher.id));
+  // deep2160: same folder filtering as list/sync, and rows come
+  // back in the caller's input order (deduplicated), not DB order.
+  const validFolderIds = new Set((await storage.getAllFolders(userId)).map((folder) => folder.id));
+  const byId = new Map(ciphers.map((cipher) => [cipher.id, cipher]));
+  const ordered = [...new Set(ids)].flatMap((id) => {
+    const cipher = byId.get(id);
+    return cipher ? [cipher] : [];
+  });
 
   return jsonResponse({
-    data: ciphers.map((cipher) =>
-      cipherToResponse(cipher, attachmentsByCipher.get(cipher.id) || [], cipherResponseOptionsForRequest(request))
+    data: ordered.map((cipher) =>
+      cipherToResponse(cipher, attachmentsByCipher.get(cipher.id) || [], {
+        ...cipherResponseOptionsForRequest(request),
+        validFolderIds,
+      })
     ),
     object: 'list',
     continuationToken: null,
@@ -2686,8 +2739,13 @@ export async function purgeExpiredTrash(env: Env, now: Date = new Date()): Promi
   // deep1080: same trashed predicate as permanent delete (legacy JSON
   // deletedAt/deletedDate rows included), nonempty timestamps only.
   const trashedAt = "COALESCE(deleted_at, CASE WHEN json_valid(data) THEN json_extract(data, '$.deletedAt') END, CASE WHEN json_valid(data) THEN json_extract(data, '$.deletedDate') END)";
+  // deep2160: only a text ISO-prefixed stamp can be purge-due; a
+  // numeric/garbage deleted_at sorts before any cutoff string and
+  // must never make a live row purge-eligible.
   const rows = await env.DB.prepare(
-    `SELECT id, user_id FROM ciphers WHERE ${trashedAt} IS NOT NULL AND ${trashedAt} <> '' AND ${trashedAt} < ? ORDER BY ${trashedAt} ASC LIMIT 200`
+    `SELECT id, user_id FROM ciphers WHERE typeof(${trashedAt}) = 'text' ` +
+    `AND ${trashedAt} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' ` +
+    `AND ${trashedAt} < ? ORDER BY ${trashedAt} ASC LIMIT 200`
   ).bind(cutoff).all<{ id: string; user_id: string }>();
   const expired = rows.results ?? [];
   if (!expired.length) return 0;

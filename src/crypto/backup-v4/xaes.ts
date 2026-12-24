@@ -32,7 +32,10 @@ const COSE_XAES_256_GCM = -70010;
 const MAX_XAES_CMAC_SUBKEY_CACHE = 32;
 const XAES_CMAC_SUBKEY_TTL_MS = 5 * 60 * 1000;
 interface CachedCmacSubkey {
-  promise: Promise<Uint8Array>;
+  // deep2160: only the settled subkey is cached, never the
+  // in-flight promise (a rejected/never-settling derivation must
+  // not occupy the cache or be shared by later acquires).
+  subkey: Uint8Array;
   refs: number;
   expiresAt: number;
 }
@@ -103,9 +106,7 @@ function evictXaesCmacSubkey(cacheKey: string, entry: CachedCmacSubkey): void {
   if (xaesCmacSubkeyCache.get(cacheKey) === entry) xaesCmacSubkeyCache.delete(cacheKey);
   // Zero an idle evicted subkey now; one still in use is zeroed by its
   // last release() so an active derivation never reads a wiped buffer.
-  if (entry.refs === 0) {
-    void entry.promise.then((subkey) => subkey.fill(0)).catch(() => undefined);
-  }
+  if (entry.refs === 0) entry.subkey.fill(0);
 }
 
 async function acquireXaesCmacSubkey(key: Uint8Array): Promise<{ subkey: Uint8Array; release: () => void }> {
@@ -124,28 +125,34 @@ async function acquireXaesCmacSubkey(key: Uint8Array): Promise<{ subkey: Uint8Ar
     entry = undefined;
   }
   if (!entry) {
-    if (xaesCmacSubkeyCache.size >= MAX_XAES_CMAC_SUBKEY_CACHE) {
-      const oldestKey = xaesCmacSubkeyCache.keys().next().value;
-      if (oldestKey !== undefined) {
-        const oldest = xaesCmacSubkeyCache.get(oldestKey);
-        if (oldest) evictXaesCmacSubkey(oldestKey, oldest);
+    // Derive first, cache only the settled value. A concurrent
+    // acquire may insert meanwhile; keep the first entry and zero
+    // our duplicate.
+    const derived = shiftAesBlock(await encryptAesBlock(key, new Uint8Array(16)));
+    entry = xaesCmacSubkeyCache.get(cacheKey);
+    if (entry && entry.expiresAt > Date.now()) {
+      derived.fill(0);
+    } else {
+      if (entry) evictXaesCmacSubkey(cacheKey, entry);
+      if (xaesCmacSubkeyCache.size >= MAX_XAES_CMAC_SUBKEY_CACHE) {
+        const oldestKey = xaesCmacSubkeyCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          const oldest = xaesCmacSubkeyCache.get(oldestKey);
+          if (oldest) evictXaesCmacSubkey(oldestKey, oldest);
+        }
       }
+      entry = {
+        subkey: derived,
+        refs: 0,
+        expiresAt: Date.now() + XAES_CMAC_SUBKEY_TTL_MS,
+      };
+      xaesCmacSubkeyCache.set(cacheKey, entry);
     }
-    const created: CachedCmacSubkey = {
-      promise: encryptAesBlock(key, new Uint8Array(16)).then(shiftAesBlock),
-      refs: 0,
-      expiresAt: now + XAES_CMAC_SUBKEY_TTL_MS,
-    };
-    void created.promise.catch(() => {
-      if (xaesCmacSubkeyCache.get(cacheKey) === created) xaesCmacSubkeyCache.delete(cacheKey);
-    });
-    xaesCmacSubkeyCache.set(cacheKey, created);
-    entry = created;
   }
-  entry.expiresAt = now + XAES_CMAC_SUBKEY_TTL_MS;
+  entry.expiresAt = Date.now() + XAES_CMAC_SUBKEY_TTL_MS;
   entry.refs += 1;
   const owner = entry;
-  const subkey = await owner.promise;
+  const subkey = owner.subkey;
   let released = false;
   return {
     subkey,

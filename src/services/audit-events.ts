@@ -119,6 +119,9 @@ const ALLOWED_METADATA_KEYS = new Set([
   'pinPreviousSigner',
   'externalAttachmentCount',
   'legacyExternalAttachmentsWithoutHash',
+  // deep2160: device trust update/revoke metadata actually emitted.
+  'changedDevices',
+  'cleared',
 ]);
 
 const AUDIT_RETENTION_DAY_OPTIONS = [7, 30, 90, 180, 365] as const;

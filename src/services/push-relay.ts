@@ -24,6 +24,51 @@ const PUSH_INSTALLATION_KEY_KEY = 'push.installation.key';
 // id/key pair that fails authentication forever with no self-heal.
 const PUSH_INSTALLATION_CREDENTIALS_KEY = 'push.installation.credentials';
 const PUSH_REQUEST_TIMEOUT_MS = 5000;
+// deep2160: relay responses are tiny JSON; cap every body read.
+const PUSH_RESPONSE_MAX_BYTES = 64 * 1024;
+
+async function readPushResponseText(response: Response): Promise<string | null> {
+  const declared = Number(response.headers.get('content-length') || 0);
+  if (declared > PUSH_RESPONSE_MAX_BYTES) {
+    await response.body?.cancel().catch(() => undefined);
+    return null;
+  }
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > PUSH_RESPONSE_MAX_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return null;
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+async function readPushResponseJson<T>(response: Response): Promise<T | null> {
+  const text = await readPushResponseText(response);
+  if (text === null) return null;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
+}
 
 interface CachedPushAccessToken {
   token: string;
@@ -300,11 +345,11 @@ export async function ensurePushInstallationCredentials(env: Env): Promise<PushI
   if (!response) return null;
 
   if (!response.ok) {
-    console.error('Failed to request Bitwarden push installation:', response.status, (await response.text().catch(() => '')).slice(0, 200));
+    console.error('Failed to request Bitwarden push installation:', response.status, ((await readPushResponseText(response)) || '').slice(0, 200));
     return null;
   }
 
-  const body = (await response.json().catch(() => null)) as { id?: string; Id?: string; key?: string; Key?: string; enabled?: boolean; Enabled?: boolean } | null;
+  const body = await readPushResponseJson<{ id?: string; Id?: string; key?: string; Key?: string; enabled?: boolean; Enabled?: boolean }>(response);
   const id = String(body?.id || body?.Id || '').trim();
   const key = String(body?.key || body?.Key || '').trim();
   if (!id || !key) {
@@ -347,7 +392,7 @@ async function getPushAccessToken(env: Env, allowReinstall = true): Promise<stri
   if (!response) return null;
 
   if (!response.ok) {
-    const detail = (await response.text().catch(() => '')).slice(0, 200);
+    const detail = ((await readPushResponseText(response)) || '').slice(0, 200);
     // Self-check: a definitive invalid_client means the stored pair does
     // not belong together (e.g. a mismatched legacy id/key left by the
     // old two-statement write) or was revoked upstream. Drop exactly
@@ -365,7 +410,7 @@ async function getPushAccessToken(env: Env, allowReinstall = true): Promise<stri
     return null;
   }
 
-  const body = (await response.json().catch(() => null)) as { access_token?: string; expires_in?: number } | null;
+  const body = await readPushResponseJson<{ access_token?: string; expires_in?: number }>(response);
   const token = String(body?.access_token || '').trim();
   if (!token) {
     console.error('Bitwarden push relay token response did not include an access_token');
@@ -401,10 +446,11 @@ async function postToPushRelay(env: Env, path: string, body?: unknown): Promise<
   if (!response) return false;
 
   if (!response.ok) {
-    console.error('Bitwarden push relay request failed:', path, response.status, (await response.text().catch(() => '')).slice(0, 200));
+    console.error('Bitwarden push relay request failed:', path, response.status, ((await readPushResponseText(response)) || '').slice(0, 200));
     return false;
   }
-
+  // Success body is unused; do not drain an unbounded stream.
+  await response.body?.cancel().catch(() => undefined);
   return true;
 }
 

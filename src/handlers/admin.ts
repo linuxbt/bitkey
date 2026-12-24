@@ -354,7 +354,7 @@ export async function handleAdminListInvites(
   const includeInactive = url.searchParams.get('includeInactive') === 'true';
   const limitRaw = url.searchParams.get('limit');
   const offsetRaw = url.searchParams.get('offset');
-  const limit = limitRaw === null ? 100 : Number(limitRaw);
+  const limit = limitRaw === null ? 500 : Number(limitRaw);
   const offset = offsetRaw === null ? 0 : Number(offsetRaw);
   if (!Number.isInteger(limit) || limit < 1 || limit > 500
     || !Number.isInteger(offset) || offset < 0 || offset > 1_000_000) {

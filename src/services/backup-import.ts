@@ -13,7 +13,7 @@ import {
 } from './backup-archive';
 import { sealAccountSecret } from './account-secret-crypto';
 import { createPasswordVerifier, isLegacyClientHash } from './password-verifier';
-import { assertPlaintextRestoreSignature } from './backup-v4';
+import { assertPlaintextRestoreSignature, tombstoneAllBackupTrustAnchors } from './backup-v4';
 
 // CONTRACT:
 // Restore is intentionally whitelist-based. Old backups may contain retired
@@ -763,7 +763,12 @@ const BACKUP_TRUST_ANCHOR_TABLES = [
  * Clearing them in the swap made a failed promotion unrecoverable —
  * every re-run was rejected for lack of a trusted signer.
  */
-async function clearBackupTrustAnchors(db: D1Database): Promise<void> {
+async function clearBackupTrustAnchors(env: Env): Promise<void> {
+  const db = env.DB;
+  // deep2160: tombstone every anchor (epoch+1, subject '') BEFORE
+  // deleting rows, so a replayed pre-restore anchor row no longer
+  // matches the recorded state and cannot resurrect trust.
+  await tombstoneAllBackupTrustAnchors(env);
   // The anchor tables are created lazily and may not exist on a fresh
   // instance; only delete from the ones present.
   const existing = await db
@@ -799,16 +804,20 @@ async function backupTrustAnchorsCleared(db: D1Database): Promise<boolean> {
  * re-run could never verify the archive and the restore would be
  * stuck. Probe after an error; success is anchors actually empty.
  */
-async function clearBackupTrustAnchorsVerified(db: D1Database): Promise<void> {
+async function clearBackupTrustAnchorsVerified(env: Env): Promise<void> {
   try {
-    await clearBackupTrustAnchors(db);
-    return;
-  } catch (error) {
-    if (await backupTrustAnchorsCleared(db).catch(() => false)) return;
+    await clearBackupTrustAnchors(env);
+  } catch {
     // One retry: a transient D1 failure should not strand the restore
-    // after promotion already succeeded.
-    await clearBackupTrustAnchors(db);
-    if (!await backupTrustAnchorsCleared(db)) throw error;
+    // after promotion already succeeded. Tombstone-first makes the
+    // retry safe even when the first attempt actually committed but
+    // reported an error (epoch bumps again, delete is a no-op) — and
+    // unlike the old empty-rows probe, a tombstone failure can never
+    // be mistaken for success just because the rows are gone.
+    await clearBackupTrustAnchors(env);
+  }
+  if (!await backupTrustAnchorsCleared(env.DB)) {
+    throw new Error('Backup trust anchors could not be cleared after restore');
   }
 }
 
@@ -1743,7 +1752,7 @@ export async function importBackupArchiveBytes(
     // Trust anchors are cleared only now that promotion succeeded; had
     // promotion failed, the signer/pins would still be present so the
     // restore could be re-run to completion.
-    await clearBackupTrustAnchorsVerified(env.DB);
+    await clearBackupTrustAnchorsVerified(env);
     promoted = true;
     await env.DB.prepare('DELETE FROM config WHERE key = ?')
       .bind(RESTORE_SWAP_MARKER_CONFIG_KEY).run().catch(() => undefined);
@@ -1958,7 +1967,7 @@ export async function importRemoteBackupArchiveBytes(
     // Trust anchors are cleared only now that promotion succeeded; had
     // promotion failed, the signer/pins would still be present so the
     // restore could be re-run to completion.
-    await clearBackupTrustAnchorsVerified(env.DB);
+    await clearBackupTrustAnchorsVerified(env);
     promoted = true;
     await env.DB.prepare('DELETE FROM config WHERE key = ?')
       .bind(RESTORE_SWAP_MARKER_CONFIG_KEY).run().catch(() => undefined);

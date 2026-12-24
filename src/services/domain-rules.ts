@@ -156,6 +156,7 @@ export function normalizeCustomEquivalentDomains(input: unknown): CustomEquivale
 
   const rules: CustomEquivalentDomain[] = [];
   const seenGroups = new Set<string>();
+  const seenIds = new Set<string>();
   let totalDomains = 0;
   for (const [index, item] of input.entries()) {
     // deep840 L5: cumulative cap across rules, not just per rule.
@@ -181,12 +182,17 @@ export function normalizeCustomEquivalentDomains(input: unknown): CustomEquivale
     totalDomains += domains.length;
 
     const rawId = String(record.id ?? record.Id ?? '').trim();
+    // deep2160: a duplicate id is regenerated — two rules sharing
+    // an id made exclude/delete-by-id hit the wrong rule.
+    let ruleId = rawId && rawId.length <= MAX_CUSTOM_DOMAIN_ID_LENGTH && !seenIds.has(rawId)
+      ? rawId
+      : createCustomDomainId(domains, index);
+    while (seenIds.has(ruleId)) ruleId = `${ruleId}:dup`;
+    seenIds.add(ruleId);
     rules.push({
       // An overlong id is replaced with a generated one rather than
       // dropping the rule or storing an unbounded string.
-      id: rawId && rawId.length <= MAX_CUSTOM_DOMAIN_ID_LENGTH
-        ? rawId
-        : createCustomDomainId(domains, index),
+      id: ruleId,
       domains,
       // Strict boolean: the string "false" must not exclude a rule.
       excluded: (record.excluded ?? record.Excluded) === true,

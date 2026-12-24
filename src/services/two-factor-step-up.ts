@@ -175,6 +175,42 @@ export async function verifyPasskeyRegistrationStepUpRecheck(
   }
 }
 
+/**
+ * deep2160: reserve one slot of the same cross-IP per-account
+ * step-up budget for a proof path that bypasses step-up itself
+ * (legacy TOTP re-enable with the same secret: the presented token
+ * is the only proof, so guessing it must draw on the same hourly
+ * cap). Returns null when the limiter is unavailable (proof still
+ * verified, matching step-up's best-effort reservation), otherwise
+ * whether the attempt may proceed plus a success refund.
+ */
+export async function reserveStepUpProofBudget(
+  env: Env,
+  userId: string
+): Promise<{ allowed: boolean; refund: () => Promise<void> } | null> {
+  const rateLimit = new RateLimitService(env.DB);
+  const budgetKey = await stepUpBudgetKey(userId);
+  let budget: Awaited<ReturnType<RateLimitService['reserveAccountLoginAttempt']>>;
+  try {
+    budget = await rateLimit.reserveAccountLoginAttempt(budgetKey, { authenticated: true });
+  } catch {
+    return null;
+  }
+  return {
+    allowed: budget.allowed,
+    refund: async () => {
+      try {
+        await rateLimit.refundAccountLoginAttempt(budgetKey, {
+          authenticated: true,
+          windowAnchor: budget.windowAnchor,
+        });
+      } catch {
+        // Limiter unavailable: the proof result still stands.
+      }
+    },
+  };
+}
+
 export async function verifyExistingTwoFactorStepUp(
   env: Env,
   storage: StorageService,

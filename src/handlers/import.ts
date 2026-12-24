@@ -8,6 +8,7 @@ import { readActingDeviceIdentifier } from '../utils/device';
 import { LIMITS } from '../config/limits';
 import { parseSealedCipherBlob } from '../../shared/cipher-blob';
 import { isValidEncString, normalizeCipherForStorage, normalizeCipherLoginForStorage, normalizeCipherSshKeyForCompatibility, stripSensitiveProofFields, validateCipherEncryptedFieldsForCompatibility } from './ciphers';
+import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 
 // Bitwarden client import request format
 interface CiphersImportRequest {
@@ -721,6 +722,22 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   if (missingItems > 0) {
     const revisionDate = await storage.updateRevisionDate(userId);
     notifyUserVaultSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
+    // deep2160: a successful import is audited (counts only); a
+    // fully replayed import changed nothing and writes no event.
+    await writeAuditEvent(storage, {
+      actorUserId: userId,
+      action: 'cipher.import',
+      category: 'data',
+      level: 'info',
+      targetType: 'user',
+      targetId: userId,
+      metadata: {
+        count: missingItems,
+        ciphers: missingCiphers.length,
+        requestedCount: ciphers.length,
+        ...auditRequestMetadata(request),
+      },
+    });
   }
 
   const replayHeaders = {

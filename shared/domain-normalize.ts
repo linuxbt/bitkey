@@ -138,6 +138,12 @@ const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
   'atlassian.net',
   'statuspage.io',
   'herokuapp.com',
+  // deep2160: more multi-tenant suffixes.
+  'github.dev',
+  'gitpod.io',
+  'csb.app',
+  'stackblitz.io',
+  'ngrok.app',
   'fly.dev',
   'fly.io',
   'railway.app',

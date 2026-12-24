@@ -4,6 +4,7 @@ import { AuthService } from '../services/auth';
 import { RateLimitService, enforceInstanceDailyLimit, refundInstanceDailyLimit, getClientIdentifier } from '../services/ratelimit';
 import {
   attachRotatedRecoveryCode,
+  reserveStepUpProofBudget,
   verifyExistingTwoFactorStepUp,
   type TwoFactorStepUpResult,
 } from '../services/two-factor-step-up';
@@ -1832,7 +1833,10 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
     // A userVerificationToken is only issued after step-up at
     // get-authenticator and is bound to the security stamp, which rotates
     // on any factor change, so it already carries the step-up proof.
-    if (!verifiedViaToken && !(isTotpEnabled(user.totpSecret) && normalizeTotpSecret(user.totpSecret || '') === normalizedSecret)) {
+    const sameSecretExempt = !verifiedViaToken
+      && isTotpEnabled(user.totpSecret)
+      && normalizeTotpSecret(user.totpSecret || '') === normalizedSecret;
+    if (!verifiedViaToken && !sameSecretExempt) {
       // Replacing an existing authenticator, or first-enabling TOTP while
       // another factor exists, needs proof of the existing factor, not
       // just the master password / verification token. Re-enabling the
@@ -1843,10 +1847,20 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
         return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
       }
     }
+    // deep2160: the same-secret exemption skips step-up, so the
+    // token guess itself reserves the account step-up budget
+    // (refunded on success, counted on failure).
+    const totpBudget = sameSecretExempt
+      ? await reserveStepUpProofBudget(env, user.id)
+      : null;
+    if (totpBudget && !totpBudget.allowed) {
+      return attachRotatedIfCurrent(errorResponse('Invalid TOTP token', 400), stepUpResult, user);
+    }
     const matchedCounter = await findMatchingTotpCounter(normalizedSecret, body.token);
     if (matchedCounter == null || !await storage.consumeTotpLoginCounter(user.id, matchedCounter)) {
       return attachRotatedIfCurrent(errorResponse('Invalid TOTP token', 400), stepUpResult, user);
     }
+    if (totpBudget) await totpBudget.refund();
     user.totpSecret = normalizedSecret;
     user.securityStamp = generateUUID();
     user.apiKey = null;

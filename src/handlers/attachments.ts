@@ -13,7 +13,7 @@ import {
   verifyAttachmentUploadToken,
   verifyFileDownloadToken,
 } from '../utils/jwt';
-import { applyCipherEmbeddedAttachmentMetadata, cipherToResponse, isValidEncString } from './ciphers';
+import { applyCipherEmbeddedAttachmentMetadata, cipherToResponse, formatAttachmentSizeName, isValidEncString, normalizeAttachmentSize } from './ciphers';
 import { LIMITS } from '../config/limits';
 import { readActingDeviceIdentifier } from '../utils/device';
 import {
@@ -423,8 +423,9 @@ export async function handleGetAttachment(
     url: downloadUrl,
     fileName: responseAttachment.fileName,
     key: responseAttachment.key,
-    size: String(Number(responseAttachment.size) || 0),
-    sizeName: responseAttachment.sizeName,
+    // deep2160: recomputed size/sizeName (see formatAttachments).
+    size: String(normalizeAttachmentSize(responseAttachment.size)),
+    sizeName: formatAttachmentSizeName(responseAttachment.size),
   });
 }
 
@@ -533,8 +534,8 @@ export async function handleUpdateAttachmentMetadata(
     id: attachment.id,
     fileName: attachment.fileName,
     key: attachment.key,
-    size: String(Number(attachment.size) || 0),
-    sizeName: attachment.sizeName,
+    size: String(normalizeAttachmentSize(attachment.size)),
+    sizeName: formatAttachmentSizeName(attachment.size),
   }), stepUpResult);
 }
 
@@ -731,15 +732,31 @@ export async function handleBulkDeleteAttachments(
   // take proof. Pending rows removed here stay removed even if the
   // proof for the rest is refused — nothing was stored for them.
   const remaining: string[] = [];
+  let deletedPending = 0;
   for (const id of ids) {
     if (!await storage.deletePendingAttachmentForUser(id, userId)) remaining.push(id);
-    else await deleteBlobObject(env, getAttachmentObjectKey(cipherId, id)).catch(() => {});
+    else {
+      deletedPending += 1;
+      await deleteBlobObject(env, getAttachmentObjectKey(cipherId, id)).catch(() => {});
+    }
   }
   if (remaining.length) {
     const denied = await verifySensitiveOperationProof(
       env, storage, userId, body, ATTACHMENT_DELETE_WORDING, stepUpResult
     );
-    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+    if (denied) {
+      // deep2160: pending rows already deleted above are a real
+      // change even when proof for the rest is refused — bump the
+      // revision so clients do not keep syncing the removed rows.
+      if (deletedPending > 0) {
+        const revisionInfo = await storage.updateCipherRevisionDate(cipherId).catch(() => null);
+        if (revisionInfo) {
+          notifyVaultSyncForRequest(request, env, revisionInfo.userId, revisionInfo.revisionDate);
+          notifyCipherUpdateForRequest(request, env, cipher, revisionInfo.revisionDate);
+        }
+      }
+      return attachRotatedRecoveryCode(denied, stepUpResult);
+    }
     await deleteAttachmentRowsThenBlobs(env, storage, cipherId, remaining);
   }
   return finishAttachmentDelete(

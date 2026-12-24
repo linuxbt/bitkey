@@ -137,9 +137,8 @@ export async function deleteFolderAtomic(
   db: D1Database,
   id: string,
   userId: string,
-  revisionStatement: D1PreparedStatement,
   fallbackRevisionDate: string
-): Promise<string> {
+): Promise<{ revisionDate: string | null; deletedCount: number }> {
   const now = new Date().toISOString();
   const results = await db.batch([
     db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND folder_id = ?`)
@@ -149,10 +148,28 @@ export async function deleteFolderAtomic(
     db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folder_id') END) = ?`)
       .bind(now, userId, id),
     db.prepare('DELETE FROM folders WHERE id = ? AND user_id = ?').bind(id, userId),
-    revisionStatement,
+    // deep2160: bump only when the DELETE actually removed the
+    // folder (changes() is the DELETE's count here); a concurrent
+    // delete already bumped for the real removal.
+    db.prepare(
+      'INSERT INTO user_revisions(user_id, revision_date) SELECT ?, ? WHERE changes() > 0 ' +
+      'ON CONFLICT(user_id) DO UPDATE SET revision_date = ' +
+      'CASE WHEN user_revisions.revision_date >= excluded.revision_date ' +
+      "THEN strftime('%Y-%m-%dT%H:%M:%fZ', user_revisions.revision_date, '+0.001 seconds') " +
+      'ELSE excluded.revision_date END ' +
+      'RETURNING revision_date'
+    ).bind(userId, fallbackRevisionDate),
   ]);
-  return (results[4]?.results?.[0] as { revision_date?: string } | undefined)?.revision_date
-    ?? fallbackRevisionDate;
+  // D1 meta.changes counts trigger writes too; the folder row
+  // itself is at most one, so any positive count means it went.
+  const deletedCount = Number(results[3]?.meta?.changes ?? 0) >= 1 ? 1 : 0;
+  return {
+    revisionDate: deletedCount
+      ? (results[4]?.results?.[0] as { revision_date?: string } | undefined)?.revision_date
+        ?? fallbackRevisionDate
+      : null,
+    deletedCount,
+  };
 }
 
 export async function bulkDeleteFolders(
@@ -160,9 +177,9 @@ export async function bulkDeleteFolders(
   userId: string,
   ids: string[],
   updateRevisionDate: (userId: string) => Promise<string>
-): Promise<string | null> {
+): Promise<{ revisionDate: string | null; deletedCount: number }> {
   const chunks = folderIdChunks(ids);
-  if (!chunks.length) return null;
+  if (!chunks.length) return { revisionDate: null, deletedCount: 0 };
 
   const now = new Date().toISOString();
   const statements: D1PreparedStatement[] = [];
@@ -185,9 +202,20 @@ export async function bulkDeleteFolders(
     );
   }
 
-  await db.batch(statements);
-
-  return updateRevisionDate(userId);
+  const results = await db.batch(statements);
+  // deep2160: actual deleted count (the DELETE is every 4th
+  // statement) decides bump/audit — folders removed concurrently
+  // after the handler's read must not be counted again. Trigger
+  // writes can inflate meta.changes, so cap at the chunk size.
+  let deletedCount = 0;
+  chunks.forEach((chunk, index) => {
+    const changes = Number(results[index * 4 + 3]?.meta?.changes ?? 0);
+    deletedCount += Math.min(Math.max(changes, 0), chunk.length);
+  });
+  return {
+    revisionDate: deletedCount ? await updateRevisionDate(userId) : null,
+    deletedCount,
+  };
 }
 
 export function allFoldersStatement(db: D1Database, userId: string): D1PreparedStatement {

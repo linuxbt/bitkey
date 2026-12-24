@@ -59,12 +59,12 @@ test('primary session handle does not invent readiness', async () => {
   assert.equal(RateLimitService.tablesReady(session), false);
 });
 
-// Sync stages: bootstrap and vault payload are independent reads;
-// run them in one stage instead of bootstrap -> cache -> vault.
+// Sync stages: bootstrap and vault payload are one D1 batch
+// snapshot (deep2160; still one stage, no serial round trips).
 // The cache write must not block the response (waitUntil).
-test('sync reads bootstrap and vault in parallel, cache put off-path', () => {
+test('sync reads bootstrap and vault in one batch, cache put off-path', () => {
   const sync = readFileSync('src/handlers/sync.ts', 'utf8');
-  assert.match(sync, /Promise\.all\(\[\s*storage\.getSyncBootstrap\(userId\),\s*storage\.getSyncVaultData\(/);
+  assert.match(sync, /storage\.getSyncSnapshot\(userId,/);
   assert.match(sync, /ctx\.waitUntil\(cacheWrite\)/);
   assert.doesNotMatch(sync, /await writeSyncCache\(/);
 });

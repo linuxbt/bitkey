@@ -788,16 +788,26 @@ async function checkLockfileRegistry() {
       try {
         const res = await fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}/${encodeURIComponent(version)}`, {
           headers: { accept: 'application/json' },
+          // deep2160: a registry redirect must fail the gate, not
+          // silently fetch metadata from another origin.
+          redirect: 'error',
           signal: AbortSignal.timeout(30000),
         });
         if (res.ok) {
           // deep1320: bounded read; registry metadata for one
-          // version is far below 8 MiB.
+          // version is far below 8 MiB. deep2160: stream with a
+          // byte cap — content-length can lie or be absent, and
+          // text.length counts characters, not bytes.
           const declared = Number(res.headers.get('content-length') || 0);
           if (declared > 8 * 1024 * 1024) throw new Error('registry metadata too large');
-          const text = await res.text();
-          if (text.length > 8 * 1024 * 1024) throw new Error('registry metadata too large');
-          return JSON.parse(text);
+          const chunks = [];
+          let total = 0;
+          for await (const chunk of res.body) {
+            total += chunk.byteLength;
+            if (total > 8 * 1024 * 1024) throw new Error('registry metadata too large');
+            chunks.push(chunk);
+          }
+          return JSON.parse(Buffer.concat(chunks).toString('utf8'));
         }
         lastError = new Error(`HTTP ${res.status}`);
         if (res.status < 500) break;

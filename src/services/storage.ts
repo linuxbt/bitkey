@@ -596,7 +596,33 @@ export class StorageService {
     attachmentsByCipher: Map<string, Attachment[]>;
     domainSettings: ReturnType<typeof mapUserDomainSettingsRow> | null;
   }> {
+    const snapshot = await this.getSyncSnapshot(userId, options);
+    const { revisionDate: _revisionDate, allPasskeys: _allPasskeys, ...vaultData } = snapshot;
+    return vaultData;
+  }
+
+  // deep2160: revision + passkeys ride the SAME D1 batch as the
+  // vault payload, so the cache key (revision/passkey tag) and the
+  // body it keys are one snapshot. Two parallel batches could pair
+  // a pre-write revision with a post-write body (or vice versa) and
+  // cache that mismatch under the wrong key for the TTL. No extra
+  // round trip: the bootstrap statements join the vault batch.
+  async getSyncSnapshot(
+    userId: string,
+    options: { excludeSends: boolean; excludeDomains: boolean }
+  ): Promise<{
+    revisionDate: string;
+    allPasskeys: AccountPasskeyCredential[];
+    ciphers: Cipher[];
+    folders: Folder[];
+    sends: Send[];
+    attachmentsByCipher: Map<string, Attachment[]>;
+    domainSettings: ReturnType<typeof mapUserDomainSettingsRow> | null;
+  }> {
+    await ensureAccountPasskeySchema(this.db);
     const statements: D1PreparedStatement[] = [
+      this.db.prepare('SELECT revision_date FROM user_revisions WHERE user_id = ?').bind(userId),
+      this.db.prepare('SELECT * FROM webauthn_credentials WHERE user_id = ? ORDER BY created_at ASC').bind(userId),
       allCiphersStatement(this.db, userId),
       allFoldersStatement(this.db, userId),
     ];
@@ -605,6 +631,10 @@ export class StorageService {
     if (!options.excludeDomains) statements.push(userDomainSettingsStatement(this.db, userId));
     const results = await this.batchStatements(statements);
     let index = 0;
+    const revisionResult = results[index++];
+    const passkeyResult = results[index++];
+    const revisionDate = revisionResult?.results?.[0]?.revision_date
+      ?? await this.getRevisionDate(userId);
     const ciphers = mapCipherRows(results[index++]?.results);
     const folders = mapFolderRows(results[index++]?.results);
     const sends = options.excludeSends
@@ -614,7 +644,11 @@ export class StorageService {
     const domainSettings = options.excludeDomains
       ? null
       : mapUserDomainSettingsRow(userId, results[index++]?.results?.[0] ?? null);
-    return { ciphers, folders, sends, attachmentsByCipher, domainSettings };
+    return {
+      revisionDate,
+      allPasskeys: (passkeyResult?.results || []).map(mapCredentialRow),
+      ciphers, folders, sends, attachmentsByCipher, domainSettings,
+    };
   }
 
   async getUserCount(): Promise<number> {
@@ -750,8 +784,8 @@ export class StorageService {
 
   // --- Account passkeys / WebAuthn login credentials ---
 
-  async saveAccountPasskeyCredential(credential: AccountPasskeyCredential): Promise<void> {
-    await saveStoredAccountPasskeyCredential(this.db, this.safeBind.bind(this), credential);
+  async saveAccountPasskeyCredential(credential: AccountPasskeyCredential): Promise<boolean> {
+    return saveStoredAccountPasskeyCredential(this.db, this.safeBind.bind(this), credential);
   }
 
   async getAccountPasskeyCredentialsByUserId(
@@ -1033,14 +1067,12 @@ export class StorageService {
 
   // Clear + delete + revision bump in one atomic batch; returns the
   // stored revision date.
-  async deleteFolderAtomic(id: string, userId: string): Promise<string> {
+  async deleteFolderAtomic(id: string, userId: string): Promise<{ revisionDate: string | null; deletedCount: number }> {
     const date = new Date().toISOString();
-    return deleteStoredFolderAtomic(
-      this.db, id, userId, revisionBumpStatement(this.db, userId, date), date
-    );
+    return deleteStoredFolderAtomic(this.db, id, userId, date);
   }
 
-  async bulkDeleteFolders(ids: string[], userId: string): Promise<string | null> {
+  async bulkDeleteFolders(ids: string[], userId: string): Promise<{ revisionDate: string | null; deletedCount: number }> {
     return deleteStoredFolders(
       this.db,
       userId,

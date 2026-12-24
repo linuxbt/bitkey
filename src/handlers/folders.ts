@@ -226,17 +226,20 @@ export async function handleDeleteFolder(request: Request, env: Env, userId: str
   );
   if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
 
-  const revisionDate = await storage.deleteFolderAtomic(id, userId);
-  notifyVaultSyncForRequest(request, env, userId, revisionDate);
-  notifyUserFolderDelete(env, {
-    userId,
-    folderId: id,
-    revisionDate,
-    contextId: readActingDeviceIdentifier(request),
-  });
-  await writeFolderAudit(storage, request, userId, 'folder.delete', {
-    id,
-  });
+  const { revisionDate, deletedCount } = await storage.deleteFolderAtomic(id, userId);
+  // deep2160: notify/audit only an actual deletion.
+  if (deletedCount > 0 && revisionDate) {
+    notifyVaultSyncForRequest(request, env, userId, revisionDate);
+    notifyUserFolderDelete(env, {
+      userId,
+      folderId: id,
+      revisionDate,
+      contextId: readActingDeviceIdentifier(request),
+    });
+    await writeFolderAudit(storage, request, userId, 'folder.delete', {
+      id,
+    });
+  }
 
   return attachRotatedRecoveryCode(new Response(null, { status: 204 }), stepUpResult);
 }
@@ -279,8 +282,8 @@ export async function handleBulkDeleteFolders(request: Request, env: Env, userId
   );
   if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
 
-  const revisionDate = await storage.bulkDeleteFolders(ids, userId);
-  if (revisionDate) {
+  const { revisionDate, deletedCount } = await storage.bulkDeleteFolders(ids, userId);
+  if (revisionDate && deletedCount > 0) {
     notifyVaultSyncForRequest(request, env, userId, revisionDate);
     // Per-folder delete events are capped: a 20000-folder batch must
     // not fan out into 20000 notification calls in one invocation.
@@ -296,7 +299,7 @@ export async function handleBulkDeleteFolders(request: Request, env: Env, userId
       });
     }
     await writeFolderAudit(storage, request, userId, 'folder.delete.bulk', {
-      count: folders.length,
+      count: deletedCount,
       requestedCount: ids.length,
     });
   }

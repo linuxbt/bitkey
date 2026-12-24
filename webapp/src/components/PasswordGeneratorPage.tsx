@@ -80,7 +80,10 @@ export default function PasswordGeneratorPage() {
 
   const copy = async () => {
     const value = settings.mode === 'sshKey' && sshKey ? publicKeyWithComment(sshKey.publicKey, settings.sshKey.comment) : generated;
-    await copyTextToClipboard(value, { onSuccess: () => setCopied(true), onError: () => setCopied(false) });
+    // deep2160: SSH public key / username / email are not secrets;
+    // do not schedule a clipboard clear for them.
+    const secret = settings.mode !== 'sshKey' && settings.mode !== 'username' && settings.mode !== 'email';
+    await copyTextToClipboard(value, { secret, onSuccess: () => setCopied(true), onError: () => setCopied(false) });
     window.setTimeout(() => setCopied(false), 1600);
   };
 
@@ -277,11 +280,11 @@ function SshKeyOutput(props: { value: GeneratedSshKey | null; loading: boolean; 
   if (props.error) return <div className="generator-key-status error">{props.error}</div>;
   if (!props.value) return null;
   const publicKey = publicKeyWithComment(props.value.publicKey, props.comment);
-  const copyField = (value: string) => void copyTextToClipboard(value);
+  const copyField = (value: string, secret = true) => void copyTextToClipboard(value, { secret });
   return (
     <div className="generator-key-output">
       <div className="generator-key-summary"><strong>{props.value.type}{props.value.type === 'RSA' ? ` ${props.value.bits}` : ''}</strong><code>{props.value.fingerprint}</code></div>
-      <div className="generator-key-field"><span>{t('txt_generator_public_key')}</span><code>{publicKey}</code><div className="generator-key-field-actions"><button type="button" className="btn btn-secondary small" onClick={() => copyField(publicKey)}><Copy size={14} />{t('txt_copy')}</button><button type="button" className="btn btn-secondary small" onClick={() => downloadText('id_nodewarden.pub', `${publicKey}\n`)}><Download size={14} />{t('txt_download')}</button></div></div>
+      <div className="generator-key-field"><span>{t('txt_generator_public_key')}</span><code>{publicKey}</code><div className="generator-key-field-actions"><button type="button" className="btn btn-secondary small" onClick={() => copyField(publicKey, false)}><Copy size={14} />{t('txt_copy')}</button><button type="button" className="btn btn-secondary small" onClick={() => downloadText('id_nodewarden.pub', `${publicKey}\n`)}><Download size={14} />{t('txt_download')}</button></div></div>
       <details className="generator-private-key"><summary>{t('txt_generator_private_key')}</summary><code>{props.value.privateKey}</code><div className="generator-key-field-actions"><button type="button" className="btn btn-secondary small" onClick={() => copyField(props.value!.privateKey)}><Copy size={14} />{t('txt_copy')}</button><button type="button" className="btn btn-secondary small" onClick={() => downloadText('id_nodewarden', props.value!.privateKey)}><Download size={14} />{t('txt_download')}</button></div></details>
     </div>
   );

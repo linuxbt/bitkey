@@ -1432,6 +1432,56 @@ export async function removeTrustedBackupSignerKey(env: Env, keyId: string): Pro
 }
 
 /**
+ * deep2160: tombstone EVERY live trust anchor before a restore
+ * deletes the anchor rows. Deleting rows alone left the recorded
+ * state (epoch + subject) matching a replayed pre-restore signer /
+ * recovery-key / pin row, resurrecting trust the restore meant to
+ * clear. Each anchor's state moves to epoch+1 with subject ''
+ * (the retire/unpin tombstone shape) BEFORE the caller deletes any
+ * row, so an interrupted clear fails closed and a retry bumps
+ * again. Legacy epoch-0 rows with no state row yet are tombstoned
+ * too — without state they would authenticate on replay.
+ */
+export async function tombstoneAllBackupTrustAnchors(env: Env): Promise<void> {
+  const tombstoned = new Set<string>();
+  const tombstone = async (stateKey: string, rowEpoch: number) => {
+    if (tombstoned.has(stateKey)) return;
+    tombstoned.add(stateKey);
+    const epoch = await nextTrustAnchorEpoch(env, stateKey, rowEpoch);
+    await writeTrustAnchorState(env, stateKey, epoch, '');
+  };
+  // Recorded state first: any anchor the state still vouches for
+  // (subject non-empty), including pins whose row is already gone.
+  await ensureTrustAnchorStateTable(env);
+  const states = await env.DB.prepare(
+    `SELECT state_key, epoch, subject FROM ${BACKUP_TRUST_ANCHOR_STATE_TABLE} WHERE subject <> ''`
+  ).all<{ state_key: string; epoch: number; subject: string }>();
+  for (const state of states.results || []) {
+    await tombstone(String(state.state_key), Number(state.epoch) || 0);
+  }
+  // Then live rows (legacy rows may have no state row at all).
+  await ensureSignerTableLayout(env);
+  const signer = await env.DB.prepare(
+    `SELECT key_id, epoch FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
+  ).first<{ key_id: string; epoch: number }>();
+  if (signer?.key_id) await tombstone(TRUST_ANCHOR_STATE_SIGNER, Number(signer.epoch) || 0);
+  await ensureBackupPublicKeysTable(env);
+  const recovery = await env.DB.prepare(
+    `SELECT MAX(epoch) AS epoch, COUNT(*) AS count FROM ${BACKUP_PUBLIC_KEY_TABLE}`
+  ).first<{ epoch: number | null; count: number }>();
+  if (Number(recovery?.count || 0) > 0) {
+    await tombstone(TRUST_ANCHOR_STATE_RECOVERY, Number(recovery?.epoch) || 0);
+  }
+  await ensureTrustedSignerKeysTable(env);
+  const pins = await env.DB.prepare(
+    `SELECT key_id, epoch FROM ${BACKUP_TRUSTED_SIGNER_KEYS_TABLE}`
+  ).all<{ key_id: string; epoch: number }>();
+  for (const pin of pins.results || []) {
+    if (pin.key_id) await tombstone(trustAnchorStatePinKey(String(pin.key_id)), Number(pin.epoch) || 0);
+  }
+}
+
+/**
  * Read the existing signer public key without creating a signer. Only
  * a MAC-authenticated row (or a legacy row that proves itself via the
  * sealed private key) is returned; after a deliberate

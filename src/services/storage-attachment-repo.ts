@@ -118,7 +118,7 @@ export async function claimAttachmentUpload(db: D1Database, attachment: Attachme
   // (completeClaimedAttachmentUpload).
   const result = await db.prepare(
     'UPDATE attachments SET upload_pending = 2, upload_pending_since = ? WHERE id = ? AND cipher_id = ? AND size = ? AND upload_pending = 1 ' +
-    'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ?)'
+    'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ? AND deleted_at IS NULL)'
   ).bind(Date.now(), attachment.id, attachment.cipherId, attachment.size, userId).run();
   return result.meta.changes >= 1;
 }
@@ -129,7 +129,7 @@ export async function retryAttachmentUpload(db: D1Database, attachment: Attachme
   // code path during a rolling deploy.
   await db.prepare(
     'UPDATE attachments SET upload_pending = 1, upload_pending_since = ? WHERE id = ? AND cipher_id = ? AND size = ? AND upload_pending IN (0, 2) ' +
-    'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ?)'
+    'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ? AND deleted_at IS NULL)'
   ).bind(Date.now(), attachment.id, attachment.cipherId, attachment.size, userId).run();
 }
 
@@ -177,7 +177,7 @@ export async function saveAttachment(
       db.prepare(
         'UPDATE attachments SET file_name=?, size_name=?, key=? WHERE id=? AND cipher_id=? ' +
         'AND file_name=? AND size_name=? AND key IS ? ' +
-        'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ?)'
+        'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ? AND deleted_at IS NULL)'
       ),
       attachment.fileName, attachment.sizeName, attachment.key,
       attachment.id, attachment.cipherId,
