@@ -1119,8 +1119,15 @@ async function prepareImportedConfigRows(
     for (const row of stateRows) {
       nextConfigRows = upsertConfigRow(nextConfigRows, String(row.key), String(row.value));
     }
-  } catch {
-    // No config table yet (fresh instance): nothing to carry.
+  } catch (error) {
+    // deep5280: only a missing config table (fresh instance) means
+    // nothing to carry. Any other read failure used to swallow the
+    // anti-rollback state (and audit settings) silently, so the
+    // restore swapped in a config that lets an older signed remote
+    // index replay. Fail the restore instead; nothing has swapped
+    // yet at this point.
+    const message = error instanceof Error ? error.message : String(error);
+    if (!/no such table: config/i.test(message)) throw error;
   }
   if (quiesce) {
     // Carry the quiesce lease across the table swap so the write gate stays

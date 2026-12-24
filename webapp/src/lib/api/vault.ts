@@ -197,6 +197,14 @@ export interface ImportCiphersResult {
   // Per-item server skip reasons (payload index + reason), shown in the
   // import summary so the user knows what to fix instead of only a count.
   skippedItems: Array<{ index: number; reason: string }>;
+  // deep5280: folders/relationships the server skipped (reported
+  // via X-Import-Skipped-Folders/-Relationships headers and the
+  // body's skippedFolders list). The summary must deduct skipped
+  // folders from the folder count and warn, instead of reporting
+  // every requested folder as imported.
+  skippedFolderCount: number;
+  skippedFolderIndexes: number[];
+  skippedRelationshipCount: number;
 }
 
 const IMPORT_ITEM_LIMIT = 5000;
@@ -231,15 +239,31 @@ export async function importCiphers(
     body: JSON.stringify(wirePayload),
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Import failed'));
-  const headerSkipped = Number(resp.headers.get('X-Import-Skipped-Items'));
-  const skippedCount = Number.isInteger(headerSkipped) && headerSkipped > 0 ? headerSkipped : 0;
-  if (!returnCipherMap) return { cipherMap: null, skippedCount, skippedIndexes: [], skippedItems: [] };
+  const headerCount = (name: string): number => {
+    const value = Number(resp.headers.get(name));
+    return Number.isInteger(value) && value > 0 ? value : 0;
+  };
+  const skippedCount = headerCount('X-Import-Skipped-Items');
+  const headerSkippedFolders = headerCount('X-Import-Skipped-Folders');
+  const skippedRelationshipCount = headerCount('X-Import-Skipped-Relationships');
+  if (!returnCipherMap) {
+    return {
+      cipherMap: null, skippedCount, skippedIndexes: [], skippedItems: [],
+      skippedFolderCount: headerSkippedFolders, skippedFolderIndexes: [],
+      skippedRelationshipCount,
+    };
+  }
 
   const body =
     (await parseJson<{
       cipherMap?: Array<{ index?: number; sourceId?: string | null; id?: string }>;
       skipped?: Array<{ index?: number; reason?: string }>;
+      skippedFolders?: Array<{ index?: number; reason?: string }>;
     }>(resp)) || {};
+  const skippedFolderIndexes = (Array.isArray(body.skippedFolders) ? body.skippedFolders : [])
+    .map((row) => Number(row?.index))
+    .filter((index) => Number.isInteger(index) && index >= 0);
+  const skippedFolderCount = Math.max(headerSkippedFolders, skippedFolderIndexes.length);
   const skippedItems = (Array.isArray(body.skipped) ? body.skipped : [])
     .map((row) => ({
       index: Number(row?.index),
@@ -248,7 +272,11 @@ export async function importCiphers(
     .filter((row) => Number.isInteger(row.index) && row.index >= 0);
   const skippedIndexes = skippedItems.map((row) => row.index);
   if (!Array.isArray(body.cipherMap)) {
-    return { cipherMap: [], skippedCount: Math.max(skippedCount, skippedIndexes.length), skippedIndexes, skippedItems };
+    return {
+      cipherMap: [], skippedCount: Math.max(skippedCount, skippedIndexes.length),
+      skippedIndexes, skippedItems,
+      skippedFolderCount, skippedFolderIndexes, skippedRelationshipCount,
+    };
   }
 
   const responses: ImportedCipherMapEntry[] = [];
@@ -268,6 +296,9 @@ export async function importCiphers(
     skippedCount: Math.max(skippedCount, skippedIndexes.length),
     skippedIndexes,
     skippedItems,
+    skippedFolderCount,
+    skippedFolderIndexes,
+    skippedRelationshipCount,
   };
 }
 

@@ -44,6 +44,7 @@ import {
   verifyFileDownloadToken,
   verifyJWT,
   verifySendFileDownloadToken,
+  verifySendFileUploadToken,
 } from './utils/jwt';
 import { verifyWebSocketConnectionToken } from './utils/websocket-connection-token';
 
@@ -499,6 +500,17 @@ export async function handlePublicRoute(
     // burn the victim IP's public-upload bucket (or drive the upload).
     const originBlock = sendAccessOriginBlock(request, env);
     if (originBlock) return originBlock;
+    // deep5280: token signature precheck before the bucket, like
+    // the attachment upload above — forged/expired Send upload
+    // tokens sprayed from the victim IP must not burn the shared
+    // public-upload bucket. Handler keeps its full validation.
+    const token = new URL(request.url).searchParams.get('token') || '';
+    const precheck = await publicTokenPrecheck(env, async (secret) => {
+      const claims = await verifySendFileUploadToken(token, secret);
+      return !!claims && claims.sendId === publicSendUploadMatch[1]
+        && claims.fileId === publicSendUploadMatch[2];
+    });
+    if (precheck) return precheck;
     const gated = await gatePublicBody('public-upload');
     if (gated instanceof Response) return gated;
     return handlePublicUploadSendFile(gated, env, publicSendUploadMatch[1], publicSendUploadMatch[2]);

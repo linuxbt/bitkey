@@ -530,17 +530,27 @@ interface RemoteAttachmentIndexState { generation: number; payloadHash: string }
 async function readRemoteAttachmentIndexState(
   env: Env, binding: string
 ): Promise<RemoteAttachmentIndexState | null> {
+  // deep5280: fail closed — only a genuinely absent row is null.
+  // A read error or a corrupt/malformed recorded state used to
+  // read as "no anti-rollback state", letting an older signed
+  // index replay (or a save restart generation numbering) exactly
+  // when the state could not be verified. Callers already treat a
+  // throw as "skip pruning / fail the save".
+  const row = await env.DB.prepare('SELECT value FROM config WHERE key = ?')
+    .bind(REMOTE_ATTACHMENT_INDEX_STATE_PREFIX + binding.slice(0, 32))
+    .first<{ value: string }>();
+  if (!row) return null;
+  let parsed: Partial<RemoteAttachmentIndexState>;
   try {
-    const row = await env.DB.prepare('SELECT value FROM config WHERE key = ?')
-      .bind(REMOTE_ATTACHMENT_INDEX_STATE_PREFIX + binding.slice(0, 32))
-      .first<{ value: string }>();
-    if (!row?.value) return null;
-    const parsed = JSON.parse(row.value) as Partial<RemoteAttachmentIndexState>;
-    if (!Number.isSafeInteger(parsed.generation) || typeof parsed.payloadHash !== 'string') return null;
-    return { generation: Number(parsed.generation), payloadHash: parsed.payloadHash };
+    parsed = JSON.parse(row.value) as Partial<RemoteAttachmentIndexState>;
   } catch {
-    return null;
+    throw new Error('Remote attachment index anti-rollback state is corrupt');
   }
+  if (!Number.isSafeInteger(parsed.generation) || Number(parsed.generation) < 0
+    || typeof parsed.payloadHash !== 'string' || !parsed.payloadHash) {
+    throw new Error('Remote attachment index anti-rollback state is corrupt');
+  }
+  return { generation: Number(parsed.generation), payloadHash: parsed.payloadHash };
 }
 
 async function expectedIndexBinding(env: Env, destinationIdentity?: string): Promise<string> {
@@ -3017,6 +3027,11 @@ export async function handleAdminExportBackup(request: Request, env: Env, actorU
     attachments: archive.manifest.tableCounts.attachments,
     compressedBytes: archive.bytes.byteLength,
     includesAttachments: archive.manifest.includes.attachments,
+    // deep5280: a local export that skipped pending attachments is
+    // incomplete; surface it in the audit row and (below) to the
+    // caller, like the remote run's sizeWarnings already do.
+    skippedPendingAttachments: archive.manifest.skippedPendingAttachments || 0,
+    sizeWarnings: archive.manifest.sizeWarnings || [],
   }, request);
 
   return attachRotatedRecoveryCode(new Response(archive.bytes, {
@@ -3026,6 +3041,7 @@ export async function handleAdminExportBackup(request: Request, env: Env, actorU
       'Content-Disposition': contentDispositionAttachment(archive.fileName, 'bitkey_backup.zip'),
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
+      'X-Backup-Skipped-Pending-Attachments': String(archive.manifest.skippedPendingAttachments || 0),
     },
   }), stepUpResult);
 }

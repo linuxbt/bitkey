@@ -26,6 +26,8 @@ import {
   getBlobObject,
   getBlobStorageKind,
 } from './blob-store';
+import { notifyUserVaultSync } from '../durable/notifications-hub';
+import { updateRevisionDate } from './storage-revision-repo';
 import {
   ATTACHMENT_UPLOAD_CLAIMED,
   ATTACHMENT_UPLOAD_COMPLETED,
@@ -1069,11 +1071,31 @@ export async function buildBackupArchive(
     includeAttachments,
   });
   const encoder = new TextEncoder();
+  // deep5280: deleting expired pending/claimed rows changes the
+  // owners' sync payload; collect affected owners so their revision
+  // is bumped (coalesced, once per owner) and clients notified
+  // below, instead of showing the dead attachment until an
+  // unrelated edit. Owners are read before the cleanup delete; a
+  // row completed in between only earns its owner a harmless bump.
+  const pendingCleanupOwners = new Set<string>();
+  const expiredOwnerRows = await env.DB
+    .prepare(
+      'SELECT DISTINCT c.user_id AS user_id FROM attachments a ' +
+      'INNER JOIN ciphers c ON c.id = a.cipher_id ' +
+      'WHERE a.upload_pending = 1 AND a.upload_pending_since IS NOT NULL ' +
+      'AND a.upload_pending_since <= ?'
+    )
+    .bind(date.getTime() - PENDING_ATTACHMENT_TTL_MS)
+    .all<{ user_id: string }>()
+    .catch(() => ({ results: [] as Array<{ user_id: string }> }));
   // Abandoned pending uploads must not poison every later backup: drop
   // the expired ones, skip (and report) the rest below.
   const expiredPending = await cleanupExpiredPendingAttachments(env.DB, date.getTime());
   if (expiredPending > 0) {
     console.warn('Backup export removed expired pending attachment rows', { count: expiredPending });
+    for (const row of expiredOwnerRows.results || []) {
+      if (row.user_id) pendingCleanupOwners.add(String(row.user_id));
+    }
   }
   const [configRows, userRows, domainSettingsRows, revisionRows, folderRows, cipherRows, attachmentRows, accountPasskeyRows] = await queryExportSnapshot(env.DB, [
     'SELECT key, value FROM config ORDER BY key ASC',
@@ -1103,6 +1125,7 @@ export async function buildBackupArchive(
   // once the claim is older than the pending TTL. A completed row whose
   // blob is missing still fails closed below.
   const completedAttachmentRows: SqlRow[] = [];
+  const cipherOwnerById = new Map(cipherRows.map((cipher) => [String(cipher.id), String(cipher.user_id || '')]));
   const skippedAttachmentIds: string[] = [];
   for (const row of attachmentRows) {
     const state = Number(row.upload_pending || 0);
@@ -1135,6 +1158,8 @@ export async function buildBackupArchive(
           .catch(() => false);
         if (deleted) {
           console.warn('Backup export removed claimed attachment row whose blob never arrived', { attachmentId });
+          const owner = cipherOwnerById.get(cipherId);
+          if (owner) pendingCleanupOwners.add(String(owner));
         }
       }
     }
@@ -1146,6 +1171,19 @@ export async function buildBackupArchive(
       count: skippedPendingAttachments,
       attachmentIds: skippedAttachmentIds,
     });
+  }
+  // deep5280: one revision bump + vault-sync notify per owner whose
+  // pending/claimed rows this export deleted. Housekeeping must not
+  // fail the backup itself, so a bump failure is warned, not thrown.
+  for (const ownerId of pendingCleanupOwners) {
+    try {
+      const revisionDate = await updateRevisionDate(env.DB, ownerId);
+      notifyUserVaultSync(env, ownerId, revisionDate, null);
+    } catch (error) {
+      console.warn('Backup export could not bump revision after pending cleanup', {
+        ownerId, error: String(error),
+      });
+    }
   }
   const exportedAttachmentRows = includeAttachments ? completedAttachmentRows : [];
   const attachmentBlobs: BackupManifestAttachmentBlob[] = exportedAttachmentRows.map((row) => {

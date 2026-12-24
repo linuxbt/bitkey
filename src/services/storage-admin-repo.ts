@@ -185,6 +185,20 @@ export async function deleteInvite(db: D1Database, code: string): Promise<boolea
   return (result.meta.changes ?? 0) > 0;
 }
 
+// deep5280: cron cleanup only — expired ACTIVE invites. Used
+// invites are history (the create path already preserves them);
+// the cron sweep used to call deleteInvalidInvites and erase that
+// history on a schedule. The explicit admin scope=invalid endpoint
+// keeps the broader deleteInvalidInvites below.
+export async function deleteExpiredActiveInvites(db: D1Database): Promise<number> {
+  const now = new Date().toISOString();
+  const result = await db
+    .prepare("DELETE FROM invites WHERE status = 'active' AND expires_at <= ?")
+    .bind(now)
+    .run();
+  return Number(result.meta.changes ?? 0);
+}
+
 export async function deleteInvalidInvites(db: D1Database): Promise<number> {
   const now = new Date().toISOString();
   const result = await db

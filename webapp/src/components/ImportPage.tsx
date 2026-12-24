@@ -79,6 +79,14 @@ export interface ImportResultSummary {
   droppedHistoryCount: number;
   // Items the server skipped, with its per-item reason.
   serverSkippedItems: Array<{ index: number; reason: string }>;
+  // deep5280: folders the server skipped (their items imported
+  // unfiled) and folder relationships it could not apply; warned
+  // in the summary and deducted from folderCount.
+  skippedFolderCount?: number;
+  skippedRelationshipCount?: number;
+  // Chunk-local skipped folder indexes, remapped to source-folder
+  // indexes by the chunk aggregator for distinct counting.
+  skippedFolderIndexes?: number[];
   // Source sections the importer does not support (count + section names).
   unsupportedSectionCount: number;
   unsupportedSections: string[];
@@ -686,6 +694,10 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     };
 
     let aggregate: ImportResultSummary | null = null;
+    // deep5280: a skipped folder rides in every chunk containing
+    // its ciphers, so per-chunk skipped counts repeat it; collect
+    // distinct source-folder indexes for the summary instead.
+    const skippedSourceFolders = new Set<number>();
     for (const [chunkIndex, chunk] of chunks.entries()) {
       const chunkAttachments = workingAttachments
         .filter((attachment) => {
@@ -709,6 +721,10 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         ...row,
         index: row.index + chunk.cipherStart,
       }));
+      for (const localIndex of summary.skippedFolderIndexes || []) {
+        const sourceIndex = chunk.folderIndexes[localIndex];
+        if (sourceIndex !== undefined) skippedSourceFolders.add(sourceIndex);
+      }
       if (!aggregate) {
         aggregate = { ...summary, serverSkippedItems: shiftedSkipped };
       } else {
@@ -729,6 +745,9 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           unsupportedSectionCount: aggregate.unsupportedSectionCount + summary.unsupportedSectionCount,
           unsupportedSections: [...new Set([...aggregate.unsupportedSections, ...summary.unsupportedSections])],
           additionalGroupingCount: (aggregate.additionalGroupingCount || 0) + (summary.additionalGroupingCount || 0),
+          skippedFolderCount: (aggregate.skippedFolderCount || 0) + (summary.skippedFolderCount || 0),
+          skippedRelationshipCount: (aggregate.skippedRelationshipCount || 0) + (summary.skippedRelationshipCount || 0),
+          skippedFolderIndexes: [],
         };
       }
     }
@@ -737,8 +756,14 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     // the summed per-chunk folderCount double-counts it; report the
     // distinct source folders instead.
     result.folderCount = folderMode === 'original'
-      ? new Set((working.folders || []).map((folder: any) => String(folder?.id || folder?.name || '').trim()).filter(Boolean)).size
+      ? Math.max(0, new Set((working.folders || []).map((folder: any) => String(folder?.id || folder?.name || '').trim()).filter(Boolean)).size
+        - skippedSourceFolders.size)
       : 0;
+    // Distinct source folders skipped, not the per-chunk sum.
+    result.skippedFolderCount = folderMode === 'original'
+      ? skippedSourceFolders.size
+      : (result.skippedFolderCount || 0);
+    result.skippedFolderIndexes = [];
     const heldBackAttachments = [...ambiguousAttachments, ...outOfRangeAttachments];
     if (heldBackAttachments.length) {
       result.attachmentCount += heldBackAttachments.length;
@@ -1400,7 +1425,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             setImportSummary(null);
           }}
         >
-          <section className="dialog-card import-summary-dialog" role="dialog" aria-modal="true" aria-label={importSummary.skippedCount > 0 || importSummary.droppedAttachmentCount > 0 || importSummary.droppedPasskeyCount > 0 || importSummary.droppedHistoryCount > 0 || importSummary.unsupportedSectionCount > 0 || (importSummary.serverSkippedItems.length > 0 || (importSummary.duplicateCount || 0) > 0 || (importSummary.oversizedWarnings?.length || 0) > 0) ? t('txt_import_completed_with_warnings') : t('txt_import_success')}>
+          <section className="dialog-card import-summary-dialog" role="dialog" aria-modal="true" aria-label={importSummary.skippedCount > 0 || (importSummary.skippedFolderCount || 0) > 0 || (importSummary.skippedRelationshipCount || 0) > 0 || importSummary.droppedAttachmentCount > 0 || importSummary.droppedPasskeyCount > 0 || importSummary.droppedHistoryCount > 0 || importSummary.unsupportedSectionCount > 0 || (importSummary.serverSkippedItems.length > 0 || (importSummary.duplicateCount || 0) > 0 || (importSummary.oversizedWarnings?.length || 0) > 0) ? t('txt_import_completed_with_warnings') : t('txt_import_success')}>
             <button
               type="button"
               className="import-summary-close"
@@ -1409,11 +1434,21 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             >
               X
             </button>
-            <h3 className="dialog-title">{importSummary.skippedCount > 0 || importSummary.droppedAttachmentCount > 0 || importSummary.droppedPasskeyCount > 0 || importSummary.droppedHistoryCount > 0 || importSummary.unsupportedSectionCount > 0 || (importSummary.serverSkippedItems.length > 0 || (importSummary.duplicateCount || 0) > 0 || (importSummary.oversizedWarnings?.length || 0) > 0) ? t('txt_import_completed_with_warnings') : t('txt_import_success')}</h3>
+            <h3 className="dialog-title">{importSummary.skippedCount > 0 || (importSummary.skippedFolderCount || 0) > 0 || (importSummary.skippedRelationshipCount || 0) > 0 || importSummary.droppedAttachmentCount > 0 || importSummary.droppedPasskeyCount > 0 || importSummary.droppedHistoryCount > 0 || importSummary.unsupportedSectionCount > 0 || (importSummary.serverSkippedItems.length > 0 || (importSummary.duplicateCount || 0) > 0 || (importSummary.oversizedWarnings?.length || 0) > 0) ? t('txt_import_completed_with_warnings') : t('txt_import_success')}</h3>
             <div className="dialog-message">{t('txt_import_success_number_of_items', { count: importSummary.totalItems })}</div>
             {importSummary.skippedCount > 0 && (
               <div className="dialog-message import-summary-warning" role="alert">
                 {t('txt_import_skipped_warning', { count: String(importSummary.skippedCount) })}
+              </div>
+            )}
+            {(importSummary.skippedFolderCount || 0) > 0 && (
+              <div className="dialog-message import-summary-warning" role="alert">
+                {t('txt_import_skipped_folders_warning', { count: String(importSummary.skippedFolderCount) })}
+              </div>
+            )}
+            {(importSummary.skippedRelationshipCount || 0) > 0 && (
+              <div className="dialog-message import-summary-warning" role="alert">
+                {t('txt_import_skipped_relationships_warning', { count: String(importSummary.skippedRelationshipCount) })}
               </div>
             )}
             {importSummary.droppedAttachmentCount > 0 && (

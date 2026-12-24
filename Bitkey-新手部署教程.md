@@ -806,6 +806,7 @@ id = "替换为你现有KV命名空间的真实ID"
 - Deep3600（行为变化）：登录竞态加了守卫，陈旧的登录响应不能把已锁定/已登出的会话复活；编辑文本 Send 时未改动的文本字段不再被清空；编辑进行中条目 selection 冻结，后台同步不能把保存目标换掉；附件配额检查放行不增长的替换，不再在上限处一律拒绝；sync 缓存键包含应用版本，升级部署后不会再喂陈旧的缓存同步；配置校验器现在拦截明文 `[vars]` 中的已知运行时变量（`WEBAUTHN_*`、`BACKUP_ALLOWED_HOSTS`、`HIDE_WEB_VAULT`、`DISABLE_ICON_DOWNLOAD`、`ENABLE_PUSH_RELAY`、`YUBICO_VALIDATION_URLS`）——请按 5.1 节配置为 Secret。正常登录、同步与自动填充其余不变。
 
 - Deep5040（行为变化）：编辑 Send 时，未保存的修改在切换条目、新建、取消、移动端返回或刷新前会先询问是否丢弃，与保险库编辑器一致；文本 Send 创建时保留首尾空白，与更新一致。密码生成器的自定义词表少于两个不同词时会暂停并提示，不再静默改用 EFF 词表。`.private`/`.ip`/`.mail`/`.domain` 与 `*.fritz.box` 主机不再抓取网站图标；等效域名新增几个多租户后缀（`r.appspot.com`、`pages.gitlab.io`、`convex.cloud`、`okta-emea.com`、`vf.force.com`、`content.force.com`）作为公共后缀。注册要求真实的 RSA SPKI 公钥，Passkey 的 ML-KEM 密钥材料在写入时做形状校验（已存材料不受影响）。`wrangler.my.toml` 里占位的 KV `preview_id` 或 R2 `preview_bucket_name` 现在会让配置校验失败——填真实预览资源或删掉该行。
+- Deep5280（行为变化）：用其他用途凭据（如 2FA Passkey）的 id 删除登录 Passkey 现在返回 404，不再假成功（已删除的 id 仍幂等成功）。Untrust/丢失信任因并发变化未能清掉信任材料时返回 409 提示重试。导入摘要现在会扣减并警告服务器跳过的文件夹与文件夹归属。Send 列表分页会越过已到删除日期的行凑满一页；批量永久删除若全部条目已被并发恢复则返回 409；Send 创建/更新时同一字段大小写两种拼写值冲突返回 400。备份导出删除过期 pending 附件时会 bump 并通知其所有者，本地导出与恢复 CLI 会警告 pending 附件被跳过；CLI 只在 64 MiB ZIP / 10000 条目上限内才称归档可单独导入。推送 relay 注册失败不再落存新 token，下次登录/注册会自动重试（登录本身不会因此失败）。定时清理邀请只删过期 active 邀请；used 邀请历史保留，直到管理员显式删除 invalid 邀请。
 
 ## 13. 官方参考资料
 

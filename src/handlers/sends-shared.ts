@@ -113,6 +113,52 @@ export function getAliasedProp(source: unknown, aliases: string[]): { present: b
   return { present: false, value: undefined };
 }
 
+// deep5280: known Send field alias pairs (camelCase/PascalCase).
+// When both spellings arrive with different values, getAliasedProp
+// silently shadows the second — e.g. a benign `deletionDate` in
+// front of a far-future `DeletionDate`, or the reverse, whichever
+// the client (or a proxy rewriting the body) actually meant is
+// unknowable. Identical duplicates stay accepted (some clients
+// echo both); conflicting duplicates are a 400 at the write paths.
+export const SEND_ALIAS_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ['type', 'Type'],
+  ['name', 'Name'],
+  ['key', 'Key'],
+  ['deletionDate', 'DeletionDate'],
+  ['expirationDate', 'ExpirationDate'],
+  ['text', 'Text'],
+  ['file', 'File'],
+  ['fileLength', 'FileLength'],
+  ['fileName', 'FileName'],
+  ['notes', 'Notes'],
+  ['password', 'Password'],
+  ['maxAccessCount', 'MaxAccessCount'],
+  ['disabled', 'Disabled'],
+  ['hideEmail', 'HideEmail'],
+  ['authType', 'AuthType'],
+  ['emails', 'Emails'],
+];
+
+export function findSendAliasConflict(
+  source: unknown,
+  pairs: ReadonlyArray<readonly string[]> = SEND_ALIAS_PAIRS
+): string | null {
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+  const record = source as Record<string, unknown>;
+  for (const aliases of pairs) {
+    const present = aliases.filter(
+      (key) => Object.prototype.hasOwnProperty.call(record, key));
+    if (present.length < 2) continue;
+    const first = JSON.stringify(record[present[0]]) ?? 'undefined';
+    for (const key of present.slice(1)) {
+      if ((JSON.stringify(record[key]) ?? 'undefined') !== first) {
+        return present[0];
+      }
+    }
+  }
+  return null;
+}
+
 export function base64UrlEncode(data: Uint8Array): string {
   let binary = '';
   for (let i = 0; i < data.length; i += 0x8000) {
@@ -845,6 +891,17 @@ export async function validatePublicSendAccess(send: Send, body: unknown): Promi
   }
 
   if (!send.passwordHash) return { ok: true };
+
+  // deep5280: conflicting duplicates within one credential form
+  // (password/Password, or the password-hash spellings) must not
+  // silently shadow; the two forms themselves may both arrive.
+  // Reason stays password_missing so no guess budget is burned.
+  if (findSendAliasConflict(body, [
+    ['password', 'Password'],
+    ['password_hash_b64', 'passwordHashB64', 'passwordHash', 'password_hash'],
+  ])) {
+    return { ok: false, response: errorResponse('Conflicting password values', 400), reason: 'password_missing' };
+  }
 
   const passwordRaw = getAliasedProp(body, ['password', 'Password']);
   const passwordHashB64Raw = getAliasedProp(body, [

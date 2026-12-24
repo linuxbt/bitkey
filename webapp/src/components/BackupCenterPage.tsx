@@ -42,7 +42,7 @@ import { BackupSignerKeyPanel } from './backup-center/BackupSignerKeyPanel';
 interface BackupCenterPageProps {
   currentUserId: string | null;
   stepUpRequired?: boolean;
-  onExport: (masterPassword: string, includeAttachments?: boolean, stepUpCode?: string) => Promise<void>;
+  onExport: (masterPassword: string, includeAttachments?: boolean, stepUpCode?: string) => Promise<number>;
   onImport: (masterPassword: string, file: File, replaceExisting?: boolean, stepUpCode?: string, externalDestinationId?: string | null) => Promise<AdminBackupImportResponse>;
   onImportAllowingChecksumMismatch: (masterPassword: string, file: File, replaceExisting?: boolean, stepUpCode?: string, externalDestinationId?: string | null) => Promise<AdminBackupImportResponse>;
   onLoadSettings: () => Promise<AdminBackupSettings>;
@@ -677,8 +677,14 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
     setExporting(true);
     try {
       startRestoreProgress('backup-export', t('txt_backup_export'), { source: 'local', includeAttachments: exportIncludeAttachments });
-      await props.onExport(masterPassword, exportIncludeAttachments, stepUpCode);
+      const skippedPending = await props.onExport(masterPassword, exportIncludeAttachments, stepUpCode);
       props.onNotify('success', t('txt_backup_export_success'));
+      // deep5280: skipped pending attachments are not in the archive.
+      if (skippedPending > 0) {
+        props.onNotify('warning', t('txt_backup_export_skipped_pending_warning', {
+          count: String(skippedPending),
+        }));
+      }
       return true;
     } catch (error) {
       showActionError(error, t('txt_backup_export_failed'));

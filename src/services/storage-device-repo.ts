@@ -358,6 +358,27 @@ export async function updateDevicePushToken(
   return Number(result.meta.changes ?? 0) > 0;
 }
 
+// deep5280: CAS-restore the previous push token after a failed relay
+// registration, only if the row still holds exactly the token that
+// failed to register — a concurrently re-pointed newer token wins.
+export async function restoreDevicePushTokenIfCurrent(
+  db: D1Database,
+  userId: string,
+  deviceIdentifier: string,
+  pushUuid: string,
+  failedPushToken: string,
+  previousPushToken: string | null
+): Promise<boolean> {
+  const result = await db
+    .prepare(
+      'UPDATE devices SET push_token = ?, updated_at = ? ' +
+      'WHERE user_id = ? AND device_identifier = ? AND push_uuid = ? AND push_token = ?'
+    )
+    .bind(previousPushToken, new Date().toISOString(), userId, deviceIdentifier, pushUuid, failedPushToken)
+    .run();
+  return Number(result.meta.changes ?? 0) > 0;
+}
+
 export async function clearDevicePushToken(
   db: D1Database,
   userId: string,

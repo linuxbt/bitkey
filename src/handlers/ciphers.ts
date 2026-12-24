@@ -3268,6 +3268,15 @@ export async function handleBulkPermanentDeleteCiphers(request: Request, env: En
   );
   const { deletedIds, revisionDate } = await storage.bulkDeleteCiphers(ownedIds, userId, { expectedDeletedAtById });
   await deleteCapturedAttachmentBlobs(env, storage, mergeCapturedAttachmentBlobs(capturedByCipher, deletedIds));
+  // deep5280: every target was restored (or re-trashed under a new
+  // stamp) between the read and the conditional delete, so nothing
+  // was permanently deleted — a 204 here told the client the trash
+  // was emptied while the items live on. Partial success keeps the
+  // official bulk 204 contract below.
+  if (!deletedIds.length) {
+    return attachRotatedRecoveryCode(
+      errorResponse('Items changed concurrently; retry', 409), stepUpResult);
+  }
   if (revisionDate) {
     notifyVaultSyncForRequest(request, env, userId, revisionDate);
     notifyUserCiphersSync(env, userId, revisionDate, readActingDeviceIdentifier(request));

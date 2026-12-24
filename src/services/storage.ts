@@ -37,6 +37,7 @@ import {
   assignInviteUsedBy as assignStoredInviteUsedBy,
   createInvite as createStoredInvite,
   deleteInvite as deleteStoredInvite,
+  deleteExpiredActiveInvites as deleteStoredExpiredActiveInvites,
   deleteInvalidInvites as deleteStoredInvalidInvites,
   deleteAllInvites as deleteStoredInvites,
   getInvite as findStoredInvite,
@@ -145,6 +146,7 @@ import {
   deleteDevice as deleteStoredDevice,
   deleteDevicesByUserId as deleteStoredDevicesByUserId,
   clearDevicePushToken as clearStoredDevicePushToken,
+  restoreDevicePushTokenIfCurrent as restoreStoredDevicePushTokenIfCurrent,
   clearDeviceKeys as clearStoredDeviceKeys,
   deleteTrustedTwoFactorTokensByDevice as deleteStoredTrustedTokensByDevice,
   hasDeviceDeleteTargets as hasStoredDeviceDeleteTargets,
@@ -743,6 +745,10 @@ export class StorageService {
 
   async deleteInvite(code: string): Promise<boolean> {
     return deleteStoredInvite(this.db, code);
+  }
+
+  async deleteExpiredActiveInvites(): Promise<number> {
+    return deleteStoredExpiredActiveInvites(this.db);
   }
 
   async deleteInvalidInvites(): Promise<number> {
@@ -1464,6 +1470,17 @@ export class StorageService {
     pushToken: string
   ): Promise<boolean> {
     return updateStoredDevicePushToken(this.db, userId, deviceIdentifier, pushUuid, pushToken);
+  }
+
+  async restoreDevicePushTokenIfCurrent(
+    userId: string,
+    deviceIdentifier: string,
+    pushUuid: string,
+    failedPushToken: string,
+    previousPushToken: string | null
+  ): Promise<boolean> {
+    return restoreStoredDevicePushTokenIfCurrent(
+      this.db, userId, deviceIdentifier, pushUuid, failedPushToken, previousPushToken);
   }
 
   async clearDevicePushToken(userId: string, deviceIdentifier: string): Promise<{ pushUuid: string | null } | null> {

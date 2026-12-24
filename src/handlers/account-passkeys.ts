@@ -1104,8 +1104,15 @@ export async function handleDeleteAccountPasskeyCredential(request: Request, env
   // one-time code. Nothing to revoke in that case; the delete that
   // removed it already rotated the stamp.
   const existing = await storage.getAccountPasskeyCredentialById(userId, credentialId);
-  if (!existing || existing.purpose !== 'login') {
+  if (!existing) {
     return jsonResponse({ success: true });
+  }
+  // deep5280: an existing credential of another purpose (e.g. a 2FA
+  // passkey id passed to the login-passkey delete) is not an
+  // already-removed login passkey — reporting success hid that the
+  // named credential still exists and was not deleted here.
+  if (existing.purpose !== 'login') {
+    return errorResponse('Passkey not found', 404);
   }
   // Deleting a login passkey while a second factor exists needs proof of
   // that factor, not just the master password.

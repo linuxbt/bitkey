@@ -106,7 +106,10 @@ export function summarizeImportResult(
   serverSkippedItems: Array<{ index: number; reason: string }> = [],
   unsupportedSectionCount = 0,
   unsupportedSections: string[] = [],
-  additionalGroupingCount = 0
+  additionalGroupingCount = 0,
+  skippedFolderCount = 0,
+  skippedRelationshipCount = 0,
+  skippedFolderIndexes: number[] = []
 ): ImportResultSummary {
   const typeLabel = (type: number): string => {
     if (type === 1) return t('txt_login');
@@ -147,6 +150,9 @@ export function summarizeImportResult(
     unsupportedSectionCount: Math.max(0, unsupportedSectionCount || 0),
     unsupportedSections: Array.isArray(unsupportedSections) ? unsupportedSections : [],
     additionalGroupingCount: Math.max(0, additionalGroupingCount || 0),
+    skippedFolderCount: Math.max(0, skippedFolderCount || 0),
+    skippedRelationshipCount: Math.max(0, skippedRelationshipCount || 0),
+    skippedFolderIndexes: Array.isArray(skippedFolderIndexes) ? skippedFolderIndexes : [],
   };
 }
 

@@ -406,6 +406,10 @@ export interface ImportPayloadChunk {
   // indexes can be remapped between chunk and original coordinates.
   cipherStart: number;
   cipherCount: number;
+  // Source-folder indexes riding in this chunk, in chunk-local
+  // order (deep5280: maps server skipped-folder indexes back to
+  // distinct source folders across chunks).
+  folderIndexes: number[];
 }
 
 export function chunkImportPayload(
@@ -509,6 +513,7 @@ export function chunkImportPayload(
       payload: chunkPayload,
       cipherStart: draft.cipherIndexes.length ? draft.cipherIndexes[0] : ciphers.length,
       cipherCount: draft.cipherIndexes.length,
+      folderIndexes: [...draft.folderIndexes],
     };
   });
 }

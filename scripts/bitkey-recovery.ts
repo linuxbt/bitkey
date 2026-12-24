@@ -353,6 +353,8 @@ interface PinnedSignerKey {
 interface ArchiveManifestShape {
   attachmentStorage?: unknown;
   attachmentBlobs?: Array<{ blobName?: unknown; sizeBytes?: unknown; sha256Hex?: unknown }>;
+  skippedPendingAttachments?: unknown;
+  sizeWarnings?: unknown;
 }
 
 function parseArchiveManifest(manifestBytes: Uint8Array): ArchiveManifestShape {
@@ -677,6 +679,23 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
     }))
     .filter((blob) => blob.blobName);
   const warnings: string[] = [];
+  // deep5280: surface the export-time pending-attachment skip the
+  // signed manifest already records — decrypting such an archive
+  // silently presented an incomplete backup as whole. Prefer the
+  // manifest's own warning text; fall back to its count.
+  const manifestWarnings = Array.isArray(archiveManifest.sizeWarnings)
+    ? archiveManifest.sizeWarnings.filter(
+      (warning): warning is string => typeof warning === 'string'
+        && warning.includes('pending attachment'))
+    : [];
+  if (manifestWarnings.length) {
+    for (const warning of manifestWarnings) warnings.push(warning.slice(0, 512));
+  } else if (Number.isSafeInteger(archiveManifest.skippedPendingAttachments)
+    && Number(archiveManifest.skippedPendingAttachments) > 0) {
+    warnings.push(
+      `${Number(archiveManifest.skippedPendingAttachments)} pending attachment(s) had no ` +
+      'uploaded blob and were skipped at export; this backup does not contain them');
+  }
   let mergedExternalBlobs = false;
   if (externalAttachments && options.externalBlobs) {
     let legacySizeOnly = 0;
@@ -717,16 +736,31 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
   }
   const extractedBytes = Object.values(restoredFiles)
     .reduce((sum, bytes) => sum + bytes.byteLength, 0);
-  const withinImportLimit = extractedBytes <= CLI_MAX_BACKUP_EXTRACTED_BYTES;
+  // deep5280: importableAlone must mirror every server import cap,
+  // not only the extracted total — the produced ZIP itself is
+  // capped at 64 MiB and 10000 entries on import, so an archive
+  // under the extracted cap but over either of those (many small
+  // attachments: ZIP headers alone push it over) was reported
+  // importable and then rejected by the server.
+  const restoreArchive = zipSync(restoredFiles);
+  const entryCount = Object.keys(restoredFiles).length;
+  const withinImportLimit = extractedBytes <= CLI_MAX_BACKUP_EXTRACTED_BYTES
+    && restoreArchive.byteLength <= CLI_MAX_BACKUP_EXTRACTED_BYTES
+    && entryCount <= CLI_MAX_BACKUP_ENTRY_COUNT;
   if (mergedExternalBlobs && !withinImportLimit) {
     warnings.push(
       `The merged archive expands to ${Math.ceil(extractedBytes / (1024 * 1024))} MiB, beyond the ` +
       '64 MiB local import limit, so it cannot be imported by itself. Import the unmerged ' +
       'decrypted archive (re-run without --external-blobs-dir) with the backup destination ' +
       'selected so the server fetches the external blobs instead.');
+  } else if (!externalAttachments && !withinImportLimit) {
+    warnings.push(
+      'This archive exceeds the 64 MiB / 10000-entry local import limit ' +
+      `(${Math.ceil(restoreArchive.byteLength / (1024 * 1024))} MiB ZIP, ${entryCount} entries), ` +
+      'so it cannot be imported by itself; the server will reject it.');
   }
   return {
-    restoreArchive: zipSync(restoredFiles),
+    restoreArchive,
     manifest,
     externalAttachments,
     externalBlobCount: declaredBlobs.length,

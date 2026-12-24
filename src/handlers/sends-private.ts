@@ -17,6 +17,7 @@ import {
 } from '../services/blob-store';
 import { createSendFileUploadToken, verifySendFileUploadToken } from '../utils/jwt';
 import {
+  findSendAliasConflict,
   formatSize,
   getAliasedProp,
   normalizeEmails,
@@ -417,10 +418,46 @@ export async function handleGetSends(request: Request, env: Env, userId: string)
   let sends: Send[];
   let continuationToken: string | null = null;
   if (pagination) {
-    const pageRows = await storage.getSendsPage(userId, pagination.limit + 1, pagination.offset);
-    const hasNext = pageRows.length > pagination.limit;
-    sends = hasNext ? pageRows.slice(0, pagination.limit) : pageRows;
-    continuationToken = hasNext ? encodeContinuationToken(pagination.offset + sends.length) : null;
+    // deep5280: deletion-due rows beyond the bounded purge batch are
+    // filtered below; paging first and filtering after returned a
+    // short/empty page with a continuation token even though live
+    // Sends sat on later raw pages. Walk raw pages until the page
+    // fills with live Sends or the raw rows run out. The +1 probe
+    // row is the next page's first raw row, so hasNext means any
+    // raw row — live or due — remains beyond what this page
+    // consumed; due rows in that remainder are filtered on the
+    // next page, which then walks further instead of returning
+    // empty. The continuation token advances by the live rows
+    // returned only (raw offset minus due rows consumed): the next
+    // request's purge batch deletes due rows and would otherwise
+    // shift a raw offset past unreturned live Sends. If some due
+    // rows survive that purge the next page may repeat a row, but
+    // it never skips one; with no due rows the token is the plain
+    // raw offset as before.
+    const live: Send[] = [];
+    let rawOffset = pagination.offset;
+    let dueConsumed = 0;
+    let hasNext = false;
+    for (;;) {
+      const want = pagination.limit - live.length;
+      const pageRows = await storage.getSendsPage(userId, want + 1, rawOffset);
+      const probe = pageRows.length > want;
+      const consumed = probe ? pageRows.slice(0, want) : pageRows;
+      rawOffset += consumed.length;
+      for (const send of consumed) {
+        if (isSendDeletionDue(send)) dueConsumed += 1;
+        else live.push(send);
+      }
+      if (live.length >= pagination.limit) {
+        hasNext = probe;
+        break;
+      }
+      if (!probe) break;
+      // Whole raw chunk was due rows: keep walking. rawOffset
+      // advanced by `want` (>= 1), so this always terminates.
+    }
+    sends = live;
+    continuationToken = hasNext ? encodeContinuationToken(rawOffset - dueConsumed) : null;
   } else {
     sends = await storage.getAllSends(userId);
   }
@@ -454,6 +491,12 @@ export async function handleCreateSend(request: Request, env: Env, userId: strin
     body = await request.json();
   } catch {
     return errorResponse('Invalid JSON', 400);
+  }
+  // deep5280: conflicting camelCase/PascalCase duplicates of a known
+  // field must not silently shadow one another.
+  const aliasConflict = findSendAliasConflict(body);
+  if (aliasConflict) {
+    return errorResponse(`Conflicting values for ${aliasConflict}`, 400);
   }
 
   const typeRaw = getAliasedProp(body, ['type', 'Type']);
@@ -610,6 +653,12 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
     body = await request.json();
   } catch {
     return errorResponse('Invalid JSON', 400);
+  }
+  // deep5280: conflicting camelCase/PascalCase duplicates of a known
+  // field must not silently shadow one another.
+  const aliasConflict = findSendAliasConflict(body);
+  if (aliasConflict) {
+    return errorResponse(`Conflicting values for ${aliasConflict}`, 400);
   }
 
   const typeRaw = getAliasedProp(body, ['type', 'Type']);
@@ -943,6 +992,12 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
     body = await request.json();
   } catch {
     return errorResponse('Invalid JSON', 400);
+  }
+  // deep5280: conflicting camelCase/PascalCase duplicates of a known
+  // field must not silently shadow one another.
+  const aliasConflict = findSendAliasConflict(body);
+  if (aliasConflict) {
+    return errorResponse(`Conflicting values for ${aliasConflict}`, 400);
   }
 
   const typeRaw = getAliasedProp(body, ['type', 'Type']);

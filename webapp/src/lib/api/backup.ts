@@ -202,6 +202,9 @@ export interface AdminBackupExportPayload {
   fileName: string;
   mimeType: string;
   bytes: Uint8Array;
+  // deep5280: pending attachments the export skipped (no uploaded
+  // blob); the archive does not contain them and the UI must warn.
+  skippedPendingAttachments: number;
 }
 
 export interface BackupExportClientProgressEvent {
@@ -244,7 +247,10 @@ export async function exportAdminBackup(
   if (bytes.length > MAX_BACKUP_EXPORT_BYTES) {
     throw new Error(t('txt_backup_export_failed'));
   }
-  return { fileName, mimeType, bytes };
+  const skippedHeader = Number(resp.headers.get('X-Backup-Skipped-Pending-Attachments'));
+  const skippedPendingAttachments = Number.isInteger(skippedHeader) && skippedHeader > 0
+    ? skippedHeader : 0;
+  return { fileName, mimeType, bytes, skippedPendingAttachments };
 }
 
 export async function buildCompleteAdminBackupExport(
@@ -532,7 +538,10 @@ export async function downloadRemoteBackup(
   const mimeType = String(resp.headers.get('Content-Type') || 'application/zip').trim() || 'application/zip';
   const fileName = parseContentDispositionFileName(resp, 'nodewarden_remote_backup.zip');
   const bytes = await readResponseBytesWithProgress(resp, (progress) => onProgress?.(progress.percent));
-  return { fileName, mimeType, bytes };
+  // Remote archives report skipped pending attachments through the
+  // run's sizeWarnings at backup time; a later download has no
+  // fresh count to surface here.
+  return { fileName, mimeType, bytes, skippedPendingAttachments: 0 };
 }
 
 export function extractBackupFileChecksumPrefix(fileName: string): string | null {

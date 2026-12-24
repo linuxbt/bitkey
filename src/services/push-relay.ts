@@ -521,6 +521,36 @@ export async function registerMobilePushDevice(
   });
 }
 
+// deep5280: persist a new push token only if the relay accepts it.
+// Previously the token was stored first and a failed registration
+// was swallowed; because re-registration is gated on the token
+// changing, the same token then never retried and push stayed dead
+// for that device. Now a failed registration rolls the stored
+// token back (CAS, via the caller's rollback) so the next
+// register/login/token-update with the same token retries. The
+// main flow never fails: callers ignore the boolean as before.
+// Relay disabled keeps the old persist-only behavior (tokens are
+// stored for when the relay is enabled later; re-registering those
+// stored tokens on enable is a separate, list-only concern).
+export async function persistPushTokenWithRelayRegistration(
+  env: Env,
+  input: {
+    userId: string;
+    deviceIdentifier: string;
+    type: number;
+    pushUuid: string;
+    pushToken: string;
+  },
+  persist: () => Promise<boolean>,
+  rollback: () => Promise<unknown>
+): Promise<boolean> {
+  if (!await persist()) return false;
+  if (!isPushRelayEnabled(env)) return true;
+  if (await registerMobilePushDevice(env, input)) return true;
+  await rollback().catch(() => undefined);
+  return false;
+}
+
 export async function unregisterMobilePushDevice(env: Env, pushUuid: string | null | undefined): Promise<boolean> {
   if (!isPushRelayEnabled(env)) return false;
   const normalized = String(pushUuid || '').trim();

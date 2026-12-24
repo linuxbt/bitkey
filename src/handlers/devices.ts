@@ -3,7 +3,7 @@ import { Env } from '../types';
 import { getOnlineUserDevices, notifyUserLogout } from '../durable/notifications-hub';
 import { AuthService } from '../services/auth';
 import { auditRequestMetadata, safeWriteAuditEventSampled, writeAuditEvent } from '../services/audit-events';
-import { registerMobilePushDevice, unregisterMobilePushDevice } from '../services/push-relay';
+import { persistPushTokenWithRelayRegistration, unregisterMobilePushDevice } from '../services/push-relay';
 import { StorageService } from '../services/storage';
 import { RateLimitService } from '../services/ratelimit';
 import {
@@ -62,6 +62,41 @@ async function hasTrustMaterialTargets(
     return true;
   }
   return hasTrustedTokenTargets(storage, userId, deviceIdentifiers);
+}
+
+// deep5280: precise post-clear residue check for untrust/lost-trust.
+// The bound clears are guarded on the row identity + security stamp
+// captured before proof; when a guard refuses (row recreated, stamp
+// rotated mid-proof) they clear 0 rows while trust keys/tokens
+// remain, and answering success left the device trusted. Success
+// now requires that no trust material actually remains for the
+// named devices; residue is a 409 retry. A target that vanished
+// concurrently has no residue and stays an idempotent success.
+async function hasRemainingTrustMaterial(
+  env: Env,
+  userId: string,
+  deviceIdentifiers: string[]
+): Promise<boolean> {
+  if (!deviceIdentifiers.length) return false;
+  const placeholders = deviceIdentifiers.map(() => '?').join(', ');
+  const keys = await env.DB
+    .prepare(
+      'SELECT 1 AS found FROM devices WHERE user_id = ? ' +
+      `AND device_identifier IN (${placeholders}) ` +
+      'AND (encrypted_user_key IS NOT NULL OR encrypted_public_key IS NOT NULL ' +
+      'OR encrypted_private_key IS NOT NULL) LIMIT 1'
+    )
+    .bind(userId, ...deviceIdentifiers)
+    .first<{ found: number }>();
+  if (keys) return true;
+  const tokens = await env.DB
+    .prepare(
+      'SELECT 1 AS found FROM trusted_two_factor_device_tokens WHERE user_id = ? ' +
+      `AND device_identifier IN (${placeholders}) LIMIT 1`
+    )
+    .bind(userId, ...deviceIdentifiers)
+    .first<{ found: number }>();
+  return !!tokens;
 }
 
 // deep3840: row-identity binding for destructive device actions.
@@ -542,18 +577,26 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
     const pushUuid = device?.pushUuid || generateUUID();
     const tokenChanged = pushToken !== String(device?.pushToken || '')
       || pushUuid !== String(device?.pushUuid || '');
-    const updated = await storage.updateDevicePushToken(userId, identifier, pushUuid, pushToken);
     // deep5040: relay registration only when the token (or its
     // uuid) actually changed — byte-identical re-registration is
     // routine and must not hammer the push relay.
-    if (updated && tokenChanged) {
-      await registerMobilePushDevice(env, {
+    // deep5280: a failed registration rolls the stored token back
+    // so the next re-registration retries instead of the changed
+    // token being stored-but-never-registered forever. Registration
+    // failure never fails device registration itself.
+    if (tokenChanged) {
+      await persistPushTokenWithRelayRegistration(env, {
         userId,
         deviceIdentifier: identifier,
         type,
         pushUuid,
         pushToken,
-      });
+      },
+      () => storage.updateDevicePushToken(userId, identifier, pushUuid, pushToken),
+      () => storage.restoreDevicePushTokenIfCurrent(
+        userId, identifier, pushUuid, pushToken, device?.pushToken ?? null));
+    } else {
+      await storage.updateDevicePushToken(userId, identifier, pushUuid, pushToken);
     }
   }
 
@@ -639,6 +682,12 @@ export async function handleReportLostTrust(request: Request, env: Env, userId: 
   // trust material and 2FA remember tokens, not just an audit row.
   const clearedKeys = await clearBoundDeviceKeys(env, userId, deviceInfo.deviceIdentifier, capturedLostTrust, lostTrustStamp);
   const clearedTokens = await deleteBoundDeviceRows(env, 'trusted_two_factor_device_tokens', userId, deviceInfo.deviceIdentifier, capturedLostTrust, lostTrustStamp);
+  // deep5280: a guard-refused clear that left trust material behind
+  // is not success — the caller must retry against the current row.
+  if (await hasRemainingTrustMaterial(env, userId, [deviceInfo.deviceIdentifier])) {
+    return attachRotatedRecoveryCode(
+      errorResponse('Device trust changed concurrently; retry', 409), stepUpResult);
+  }
   // deep2040: audit only when something was actually cleared.
   if (clearedKeys > 0 || clearedTokens > 0) await writeAuditEvent(storage, {
     actorUserId: userId,
@@ -1256,6 +1305,13 @@ export async function handleUntrustDevices(
     removed += await clearBoundDeviceKeys(env, userId, deviceIdentifier, captured, verification);
     await deleteBoundDeviceRows(env, 'trusted_two_factor_device_tokens', userId, deviceIdentifier, captured, verification);
   }
+  // deep5280: same residue rule as lost-trust — a guard-refused
+  // clear (0 rows, keys/tokens still present) must not report the
+  // batch untrusted; retry against the current rows/stamp.
+  if (await hasRemainingTrustMaterial(env, userId, devices)) {
+    return attachRotatedRecoveryCode(
+      errorResponse('Device trust changed concurrently; retry', 409), stepUpResult);
+  }
   await writeAuditEvent(storage, {
     actorUserId: userId,
     action: 'device.trust.revoke_batch',
@@ -1370,15 +1426,21 @@ export async function handleUpdateDeviceToken(
   const pushUuid = device.pushUuid || generateUUID();
   const tokenChanged = pushToken !== String(device.pushToken || '')
     || pushUuid !== String(device.pushUuid || '');
-  const updated = await storage.updateDevicePushToken(userId, normalized, pushUuid, pushToken);
-  if (updated && tokenChanged) {
-    await registerMobilePushDevice(env, {
+  // deep5280: same rollback-on-relay-failure as device registration;
+  // the token update itself still answers 200 either way.
+  if (tokenChanged) {
+    await persistPushTokenWithRelayRegistration(env, {
       userId,
       deviceIdentifier: normalized,
       type: device.type,
       pushUuid,
       pushToken,
-    });
+    },
+    () => storage.updateDevicePushToken(userId, normalized, pushUuid, pushToken),
+    () => storage.restoreDevicePushTokenIfCurrent(
+      userId, normalized, pushUuid, pushToken, device.pushToken ?? null));
+  } else {
+    await storage.updateDevicePushToken(userId, normalized, pushUuid, pushToken);
   }
 
   return new Response(null, { status: 200 });
