@@ -1230,7 +1230,13 @@ export async function downloadRemoteBackupFile(destination: BackupDestinationRec
 
 export async function deleteRemoteBackupFile(destination: BackupDestinationRecord, relativePath: string, allowedHosts: string | undefined): Promise<void> {
   const normalized = ensureRemoteRestoreCandidate(relativePath);
-  await createRemoteBackupTransferSession(destination, allowedHosts).deleteFile(normalized);
+  const session = createRemoteBackupTransferSession(destination, allowedHosts);
+  await session.deleteFile(normalized);
+  // deep4320: a 2xx delete is not proof (some providers answer success
+  // without deleting); confirm the archive is actually gone.
+  if (await session.stat(normalized)) {
+    throw new Error('Remote backup archive still exists after delete');
+  }
 }
 
 export async function remoteBackupFileExists(destination: BackupDestinationRecord, relativePath: string, allowedHosts: string | undefined): Promise<boolean> {
@@ -1505,6 +1511,11 @@ export async function pruneRemoteBackupArchives(
     await options.assertStillValid?.();
     try {
       await adapter.deleteFile(adapter.config, item.path);
+      // deep4320: confirm with stat — a fake-success delete must keep
+      // the archive retained (and its blobs referenced), not pruned.
+      if (await adapter.stat(adapter.config, item.path)) {
+        throw new Error('Remote backup archive still exists after delete');
+      }
       prunedArchiveNames.push(item.name);
     } catch (error) {
       failedArchiveNames.push(item.name);

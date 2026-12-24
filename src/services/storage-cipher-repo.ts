@@ -93,7 +93,13 @@ function parseCipherRow(row: CipherRow | null | undefined): Cipher | null {
   if (!row?.data) return null;
   try {
     const parsed = JSON.parse(row.data) as Cipher;
-    const folderId = normalizeOptionalId(row.folder_id ?? parsed.folderId ?? null);
+    // deep4320: normalize the column first — a legacy empty-string
+    // folder_id is not null, so `column ?? json` never fell through
+    // to the JSON reference and the item read as unfiled.
+    const folderId = normalizeOptionalId(row.folder_id)
+      ?? normalizeOptionalId(parsed.folderId)
+      ?? normalizeOptionalId((parsed as Record<string, unknown>).folder_id)
+      ?? normalizeOptionalId((parsed as Record<string, unknown>).FolderId);
     return {
       ...parsed,
       id: row.id,
@@ -411,6 +417,16 @@ export async function deleteCipher(
   return (result.meta.changes ?? 0) > 0;
 }
 
+// deep4320: rows a bulk UPDATE actually changed, from its RETURNING
+// rows — meta.changes also counts quota-trigger writes on D1, so it
+// overstates the count the bulk budget refund is computed from. A
+// driver that drops RETURNING rows falls back to the capped count.
+function countChangedRows(result: any, chunkLength: number): number {
+  return Array.isArray(result?.results)
+    ? Math.min(result.results.length, chunkLength)
+    : Math.min(Math.max(Number(result?.meta?.changes ?? 0), 0), chunkLength);
+}
+
 // Bulk/targeted cipher writes below stamp updated_at with
 // MAX(now, updated_at + 1ms): every intervening write must strictly
 // advance the CAS version, or a stale snapshot read at that version
@@ -424,7 +440,11 @@ export async function bulkSoftDeleteCiphers(
   // Revision bump + audit insert, built by the caller so they ride
   // the same batch as the chunk updates instead of two more
   // sequential remote round trips after them.
-  tailStatements: D1PreparedStatement[] = []
+  tailStatements: D1PreparedStatement[] = [],
+  // deep4320: filled with the rows actually trashed (as chunks land,
+  // so a mid-way failure still reports what changed) for the bulk
+  // budget refund.
+  changedOut?: { changed: number }
 ): Promise<{ revisionDate: string | null; tailResults: any[] } | null> {
   if (ids.length === 0) return null;
   const uniqueIds = sanitizeIds(ids);
@@ -433,18 +453,27 @@ export async function bulkSoftDeleteCiphers(
   const now = new Date().toISOString();
   const chunkSize = sqlChunkSize(3);
   const chunkStatements: D1PreparedStatement[] = [];
+  const chunkLengths: number[] = [];
   for (let i = 0; i < uniqueIds.length; i += chunkSize) {
     const chunk = uniqueIds.slice(i, i + chunkSize);
+    chunkLengths.push(chunk.length);
     const placeholders = chunk.map(() => '?').join(',');
     chunkStatements.push(db
       .prepare(
         `UPDATE ciphers
          SET deleted_at = ?, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
              data = ${cipherJsonRemove("'$.deletedAt', '$.deletedDate', '$.updatedAt', '$.revisionDate'")}
-         WHERE user_id = ? AND id IN (${placeholders}) AND ${NOT_TRASHED_CIPHER_PREDICATE}`
+         WHERE user_id = ? AND id IN (${placeholders}) AND ${NOT_TRASHED_CIPHER_PREDICATE}
+         RETURNING id`
       )
       .bind(now, now, userId, ...chunk));
   }
+  const noteChanged = (results: any[], offset = 0) => {
+    if (!changedOut) return;
+    results.forEach((result, index) => {
+      changedOut.changed += countChangedRows(result, chunkLengths[offset + index] ?? 0);
+    });
+  };
 
   const runBatch = async (statements: D1PreparedStatement[]): Promise<any[]> => {
     if (typeof db.batch === 'function') return db.batch(statements);
@@ -457,17 +486,20 @@ export async function bulkSoftDeleteCiphers(
   };
 
   if (!tailStatements.length) {
-    if (chunkStatements.length <= 50) await runBatch(chunkStatements);
-    else for (const statement of chunkStatements) await statement.run();
+    if (chunkStatements.length <= 50) noteChanged(await runBatch(chunkStatements));
+    else for (const [index, statement] of chunkStatements.entries()) {
+      noteChanged([await statement.run()], index);
+    }
     return { revisionDate: await updateRevisionDate(userId), tailResults: [] };
   }
   // One batch for the common small bulk delete; a huge id list keeps
   // chunked execution and batches only the tail.
   if (chunkStatements.length <= 50) {
     const results = await runBatch([...chunkStatements, ...tailStatements]);
+    noteChanged(results.slice(0, chunkStatements.length));
     return { revisionDate: null, tailResults: results.slice(chunkStatements.length) };
   }
-  for (const statement of chunkStatements) await statement.run();
+  for (const [index, statement] of chunkStatements.entries()) noteChanged([await statement.run()], index);
   return { revisionDate: null, tailResults: await runBatch(tailStatements) };
 }
 
@@ -712,7 +744,8 @@ export async function bulkMoveCiphers(
   updateRevisionDate: UpdateRevisionDate,
   ids: string[],
   folderId: string | null,
-  userId: string
+  userId: string,
+  changedOut?: { changed: number }
 ): Promise<string | null> {
   if (ids.length === 0) return null;
   const now = new Date().toISOString();
@@ -742,11 +775,13 @@ export async function bulkMoveCiphers(
              data = ${cipherJsonRemove("'$.folderId', '$.folder_id', '$.FolderId', '$.updatedAt', '$.revisionDate'")}
          WHERE user_id = ? AND id IN (${placeholders}) AND ${NOT_TRASHED_CIPHER_PREDICATE}
            AND ${effectiveFolder} IS NOT ?
-           AND (? IS NULL OR EXISTS (SELECT 1 FROM folders WHERE folders.id = ? AND folders.user_id = ?))`
+           AND (? IS NULL OR EXISTS (SELECT 1 FROM folders WHERE folders.id = ? AND folders.user_id = ?))
+         RETURNING id`
       )
       .bind(normalizedFolderId, now, userId, ...chunk, normalizedFolderId, normalizedFolderId, normalizedFolderId, userId)
       .run();
-    changed += Number(result.meta.changes ?? 0);
+    changed += countChangedRows(result, chunk.length);
+    if (changedOut) changedOut.changed = changed;
   }
 
   // deep1320: no-op move does not bump the revision date; the folder
@@ -760,7 +795,8 @@ export async function bulkArchiveCiphers(
   sqlChunkSize: SqlChunkSize,
   updateRevisionDate: UpdateRevisionDate,
   ids: string[],
-  userId: string
+  userId: string,
+  changedOut?: { changed: number }
 ): Promise<string | null> {
   if (ids.length === 0) return null;
   const uniqueIds = sanitizeIds(ids);
@@ -780,11 +816,13 @@ export async function bulkArchiveCiphers(
              data = ${cipherJsonRemove("'$.archivedAt', '$.archivedDate', '$.updatedAt', '$.revisionDate'")}
          WHERE user_id = ? AND id IN (${placeholders})
            AND ${NOT_TRASHED_CIPHER_PREDICATE}
-           AND ${NOT_ARCHIVED_CIPHER_PREDICATE}`
+           AND ${NOT_ARCHIVED_CIPHER_PREDICATE}
+         RETURNING id`
       )
       .bind(now, now, userId, ...chunk)
       .run();
-    changed += Number(result.meta.changes ?? 0);
+    changed += countChangedRows(result, chunk.length);
+    if (changedOut) changedOut.changed = changed;
   }
 
   return changed ? updateRevisionDate(userId) : null;

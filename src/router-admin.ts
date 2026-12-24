@@ -14,6 +14,7 @@ import {
 } from './handlers/admin';
 import { handleAdminBackupRoute } from './router-admin-backup';
 import { errorResponse } from './utils/response';
+import { auditRequestMetadata, safeWriteAuditEventSampled } from './services/audit-events';
 import { isInviteEnabled } from '../shared/features';
 
 function isKnownAdminPath(path: string): boolean {
@@ -43,6 +44,17 @@ export async function handleAdminRoute(
     return null;
   }
   if (!isActiveAdmin(actorUser)) {
+    // deep4320: a non-admin probing admin routes left no audit
+    // trace. Sampled per actor so repeats coalesce into a count.
+    await safeWriteAuditEventSampled(env, {
+      actorUserId: actorUser.id,
+      action: 'admin.access.forbidden',
+      category: 'security',
+      level: 'warn',
+      targetType: 'user',
+      targetId: actorUser.id,
+      metadata: { reason: 'not_admin', ...auditRequestMetadata(request) },
+    }, `admin.access.forbidden:${actorUser.id}`);
     return errorResponse('Forbidden', 403);
   }
 

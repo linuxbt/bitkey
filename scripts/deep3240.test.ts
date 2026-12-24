@@ -27,7 +27,7 @@ test('deep3240: yubikey short-circuit hides secret, totp short-circuit budgets',
   assert.match(passkeys, /credentials\.length < 2\s*\n\s*&& !isTotpEnabled\(user\.totpSecret\) && !isYubiKeyEnabled\(user\)/);
   const stepUp = read('src/services/two-factor-step-up.ts');
   assert.match(stepUp, /value\.trim\(\) !== ''/);
-  assert.match(stepUp, /code\.length <= 64/);
+  assert.match(stepUp, /totpCode\.length <= 64/);
   assert.match(stepUp, /recoveryCode\.length <= 256/);
 });
 

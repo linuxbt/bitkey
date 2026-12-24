@@ -326,9 +326,18 @@ function sanitizeMetadata(metadata: Record<string, unknown>): Record<string, unk
 }
 
 export async function getAuditLogSettings(storage: StorageService): Promise<AuditLogSettings> {
+  return (await readAuditLogSettings(storage)).settings;
+}
+
+// Settings plus the exact stored config value they were derived
+// from (null = no row stored), so a prune can bind its DELETEs to
+// that value (deep4320).
+async function readAuditLogSettings(
+  storage: StorageService
+): Promise<{ settings: AuditLogSettings; raw: string | null }> {
   const raw = await storage.getConfigValue(AUDIT_LOG_SETTINGS_KEY);
   // No setting stored yet: the 90-day default applies.
-  if (raw === null) return { ...DEFAULT_AUDIT_LOG_SETTINGS };
+  if (raw === null) return { settings: { ...DEFAULT_AUDIT_LOG_SETTINGS }, raw };
   try {
     const parsed: unknown = JSON.parse(raw);
     // deep2880: a present but corrupt/illegal setting must not fall
@@ -337,11 +346,11 @@ export async function getAuditLogSettings(storage: StorageService): Promise<Audi
     // re-saves valid settings; the maintenance sweep's per-actor
     // 50,000-entry hard ceiling still applies either way.
     if (validateAuditLogSettingsInput(parsed) !== null) {
-      return { retentionDays: null, maxEntries: null };
+      return { settings: { retentionDays: null, maxEntries: null }, raw };
     }
-    return normalizeAuditLogSettings(parsed);
+    return { settings: normalizeAuditLogSettings(parsed), raw };
   } catch {
-    return { retentionDays: null, maxEntries: null };
+    return { settings: { retentionDays: null, maxEntries: null }, raw };
   }
 }
 
@@ -349,25 +358,39 @@ export async function saveAuditLogSettings(storage: StorageService, settings: Au
   const normalized = normalizeAuditLogSettings(settings);
   const serialized = JSON.stringify(normalized);
   await storage.setConfigValue(AUDIT_LOG_SETTINGS_KEY, serialized);
-  // deep1800: a concurrent save may have replaced these settings
-  // between our write and the prune; pruning with our stale (maybe
-  // tighter) retention would delete rows the newer settings keep.
-  // Only prune when the stored value is still exactly ours — the
-  // newer save prunes with its own settings.
-  if (await storage.getConfigValue(AUDIT_LOG_SETTINGS_KEY) === serialized) {
-    await applyAuditLogRetention(storage, normalized);
-  }
+  // deep1800/deep4320: a concurrent save may have replaced these
+  // settings between our write and the prune; pruning with our
+  // stale (maybe tighter) retention would delete rows the newer
+  // settings keep. The prune DELETEs themselves re-check the
+  // stored value is still exactly ours — the newer save prunes
+  // with its own settings.
+  await applyAuditLogRetention(storage, normalized, serialized);
   return normalized;
 }
 
-export async function applyAuditLogRetention(storage: StorageService, settings?: AuditLogSettings): Promise<void> {
-  const current = settings || await getAuditLogSettings(storage);
-  if (current.retentionDays) {
-    const before = new Date(Date.now() - current.retentionDays * 24 * 60 * 60 * 1000).toISOString();
-    await storage.pruneAuditLogs(before);
+export async function applyAuditLogRetention(
+  storage: StorageService,
+  settings?: AuditLogSettings,
+  expectedConfigValue?: string | null
+): Promise<void> {
+  // Sweep / after-write path: read settings and the raw value they
+  // came from together, then guard every prune batch on it, so a
+  // save landing mid-prune stops the remaining batches.
+  const current = settings
+    ? {
+      settings,
+      raw: expectedConfigValue === undefined
+        ? await storage.getConfigValue(AUDIT_LOG_SETTINGS_KEY)
+        : expectedConfigValue,
+    }
+    : await readAuditLogSettings(storage);
+  const guard = { key: AUDIT_LOG_SETTINGS_KEY, value: current.raw };
+  if (current.settings.retentionDays) {
+    const before = new Date(Date.now() - current.settings.retentionDays * 24 * 60 * 60 * 1000).toISOString();
+    await storage.pruneAuditLogs(before, guard);
   }
-  if (current.maxEntries) {
-    await storage.pruneAuditLogsToMax(current.maxEntries);
+  if (current.settings.maxEntries) {
+    await storage.pruneAuditLogsToMax(current.settings.maxEntries, guard);
   }
 }
 

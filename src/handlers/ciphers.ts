@@ -2165,6 +2165,32 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
     return jsonResponse(cipherToResponse(
       existingCipher, attachments, cipherResponseOptionsForRequest(request)));
   }
+  // deep4320: refuse archiving a trashed item before any budget is
+  // consumed, so the refusal burns no allowance.
+  const archiveTransition = !existingCipher.archivedAt && Boolean(cipher.archivedAt);
+  if (archiveTransition && existingCipher.deletedAt) {
+    return errorResponse('Cannot archive a deleted cipher', 400);
+  }
+  // deep4320: budget units this update actually consumed (an
+  // over-budget consume increments nothing; a successful proof
+  // clears its bucket). Refunded when the update then fails —
+  // proof denied, CAS lost, or the write aborted (e.g. quota) —
+  // so a failed edit burns no allowance, as in the Send update.
+  const budgetReservations: Array<{
+    key: string; windowSeconds: number; bucketKey?: string;
+  }> = [];
+  const refundUpdateBudgets = async (): Promise<void> => {
+    for (const reservation of budgetReservations.splice(0)) {
+      await new RateLimitService(env.DB).refundBudgetWithWindow(
+        reservation.key, reservation.windowSeconds, 1, reservation.bucketKey
+      ).catch(() => undefined);
+    }
+  };
+  const settleClearedBudget = (bucketKey?: string): void => {
+    for (let i = budgetReservations.length - 1; i >= 0; i -= 1) {
+      if (budgetReservations[i].bucketKey === bucketKey) budgetReservations.splice(i, 1);
+    }
+  };
   // Abnormal-volume overwrite gate (see CIPHER_OVERWRITE_FREE_PER_HOUR):
   // counted when stored content actually moves, or on a pure key
   // change (deep3840, see the 'key' exclusion note above) — one
@@ -2190,6 +2216,13 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
       );
       bulkOverwrite = !allowance.allowed;
       overwriteBucketKey = allowance.bucketKey;
+      if (allowance.allowed) {
+        budgetReservations.push({
+          key: overwriteBudgetKey,
+          windowSeconds: CIPHER_OVERWRITE_WINDOW_SECONDS,
+          bucketKey: allowance.bucketKey,
+        });
+      }
     } catch {
       bulkOverwrite = false;
     }
@@ -2204,10 +2237,6 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   // is consumed here, after every other validation, and an over-budget
   // archive joins the single proof below so one one-time code covers
   // every sensitive part of the update.
-  const archiveTransition = !existingCipher.archivedAt && Boolean(cipher.archivedAt);
-  if (archiveTransition && existingCipher.deletedAt) {
-    return errorResponse('Cannot archive a deleted cipher', 400);
-  }
   const bulkBudgetKey = `${userId}:cipher-bulk`;
   let bulkArchive = false;
   let bulkBucketKey: string | undefined;
@@ -2218,6 +2247,13 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
       );
       bulkArchive = !allowance.allowed;
       bulkBucketKey = allowance.bucketKey;
+      if (allowance.allowed) {
+        budgetReservations.push({
+          key: bulkBudgetKey,
+          windowSeconds: CIPHER_BULK_WINDOW_SECONDS,
+          bucketKey: allowance.bucketKey,
+        });
+      }
     } catch {
       // Limiter-store failure falls open, as with the other budgets: the
       // counter lives in the same D1 as the cipher write itself.
@@ -2237,6 +2273,13 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
       );
       bulkMove = !allowance.allowed;
       bulkMoveBucketKey = allowance.bucketKey;
+      if (allowance.allowed) {
+        budgetReservations.push({
+          key: bulkBudgetKey,
+          windowSeconds: CIPHER_BULK_WINDOW_SECONDS,
+          bucketKey: allowance.bucketKey,
+        });
+      }
     } catch {
       bulkMove = false;
     }
@@ -2251,13 +2294,17 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
       cipherUpdateProofWording(repromptRemoved, keyRewriteNeedsProof, attachmentMetadataChanged, bulkOverwrite, bulkArchive, bulkMove),
       stepUpResult
     );
-    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+    if (denied) {
+      await refundUpdateBudgets();
+      return attachRotatedRecoveryCode(denied, stepUpResult);
+    }
     if (bulkOverwrite) {
       // One proof covers the next allowance block of bulk overwrites.
       try {
         await new RateLimitService(env.DB).clearBudgetWithWindow(
           overwriteBudgetKey, CIPHER_OVERWRITE_WINDOW_SECONDS, overwriteBucketKey
         );
+        settleClearedBudget(overwriteBucketKey);
       } catch {
         // Allowance stays exhausted; the next overwrite proves again.
       }
@@ -2269,6 +2316,7 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
         await new RateLimitService(env.DB).clearBudgetWithWindow(
           bulkBudgetKey, CIPHER_BULK_WINDOW_SECONDS, bulkBucketKey
         );
+        settleClearedBudget(bulkBucketKey);
       } catch {
         // Allowance stays exhausted; the next archive proves again.
       }
@@ -2278,13 +2326,24 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
         await new RateLimitService(env.DB).clearBudgetWithWindow(
           bulkBudgetKey, CIPHER_BULK_WINDOW_SECONDS, bulkMoveBucketKey
         );
+        settleClearedBudget(bulkMoveBucketKey);
       } catch {
         // Allowance stays exhausted; the next move proves again.
       }
     }
   }
 
-  if (!(await storage.updateCipherIfUnchanged(cipher, existingCipher.updatedAt))) {
+  let cipherStored: boolean;
+  try {
+    cipherStored = await storage.updateCipherIfUnchanged(cipher, existingCipher.updatedAt);
+  } catch (error) {
+    // The write aborted (e.g. vault-data quota): nothing landed,
+    // so the consumed allowance goes back before rethrowing.
+    await refundUpdateBudgets();
+    throw error;
+  }
+  if (!cipherStored) {
+    await refundUpdateBudgets();
     return attachRotatedRecoveryCode(
       errorResponse('The client copy of this cipher is out of date. Resync the client and try again.', 400),
       stepUpResult
@@ -2341,11 +2400,12 @@ export async function handleDeleteCipher(
     return jsonResponse(cipherToResponse(cipher, attachments, cipherResponseOptionsForRequest(request)));
   }
   const attachmentsPromise = storage.getAttachmentsByCipher(cipher.id).catch(() => []);
+  const budgetReservation: BulkBudgetReservation = { units: 0 };
   {
     const denied = await bulkCipherBudgetGate(
       env, storage, userId, await readOptionalJsonBody(request), 1,
       { action: 'Deleting vault items to the trash', webVaultHint: 'delete vault items to the trash' },
-      stepUpResult
+      stepUpResult, budgetReservation
     );
     if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
   }
@@ -2358,16 +2418,24 @@ export async function handleDeleteCipher(
   cipher.deletedAt = nextUpdatedAtAfter(expectedUpdatedAt);
   cipher.updatedAt = cipher.deletedAt;
   syncCipherComputedAliases(cipher);
-  const { saved, revisionDate } = await storage.softDeleteCipherWithRevisionAndAudit(
-    cipher,
-    expectedUpdatedAt,
-    cipherAuditLog(request, userId, 'cipher.delete.soft', {
-      id: cipher.id,
-      type: cipher.type,
-      folderId: cipher.folderId ?? null,
-    })
-  );
+  let saved: boolean;
+  let revisionDate: string | null;
+  try {
+    ({ saved, revisionDate } = await storage.softDeleteCipherWithRevisionAndAudit(
+      cipher,
+      expectedUpdatedAt,
+      cipherAuditLog(request, userId, 'cipher.delete.soft', {
+        id: cipher.id,
+        type: cipher.type,
+        folderId: cipher.folderId ?? null,
+      })
+    ));
+  } catch (error) {
+    await refundBulkBudget(env, userId, budgetReservation, 0);
+    throw error;
+  }
   if (!saved || !revisionDate) {
+    if (!saved) await refundBulkBudget(env, userId, budgetReservation, 0);
     return cipherCasFailureResponse(storage, id, userId);
   }
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
@@ -2595,6 +2663,7 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
     body.folderId = rawBody.FolderId as string | null;
   }
   const stepUpResult: TwoFactorStepUpResult = {};
+  const budgetReservation: BulkBudgetReservation = { units: 0 };
   const originalFolderId = normalizeOptionalId(cipher.folderId);
   const originalFavorite = !!cipher.favorite;
   // deep1320: trashed items cannot be moved (bulk move already
@@ -2621,7 +2690,7 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
       const denied = await bulkCipherBudgetGate(
         env, storage, userId, body as Record<string, unknown>, 1,
         { action: 'Moving vault items', webVaultHint: 'move vault items' },
-        stepUpResult
+        stepUpResult, budgetReservation
       );
       if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
     }
@@ -2643,7 +2712,15 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
   cipher.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);
   syncCipherComputedAliases(cipher);
 
-  if (!(await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt }))) {
+  let partialStored: boolean;
+  try {
+    partialStored = await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt });
+  } catch (error) {
+    await refundBulkBudget(env, userId, budgetReservation, 0);
+    throw error;
+  }
+  if (!partialStored) {
+    await refundBulkBudget(env, userId, budgetReservation, 0);
     return attachRotatedRecoveryCode(await cipherCasFailureResponse(storage, id, userId), stepUpResult);
   }
   const revisionDate = await storage.updateRevisionDate(userId);
@@ -2679,6 +2756,29 @@ const CIPHER_BULK_FREE_PER_HOUR = CIPHER_OVERWRITE_FREE_PER_HOUR;
 const CIPHER_BULK_WINDOW_SECONDS = CIPHER_OVERWRITE_WINDOW_SECONDS;
 const CIPHER_BULK_MAX_IDS = 20000;
 
+// deep4320: units a gate call actually consumed, for refunding the
+// part of the batch that did not change (or a CAS/quota failure).
+// An over-budget consume increments nothing and a successful proof
+// clears the bucket, so those paths leave units at 0.
+interface BulkBudgetReservation {
+  units: number;
+  bucketKey?: string;
+}
+
+async function refundBulkBudget(
+  env: Env,
+  userId: string,
+  reservation: BulkBudgetReservation,
+  changed: number
+): Promise<void> {
+  const units = reservation.units - Math.max(0, changed);
+  if (units <= 0) return;
+  reservation.units = Math.max(0, changed);
+  await new RateLimitService(env.DB).refundBudgetWithWindow(
+    `${userId}:cipher-bulk`, CIPHER_BULK_WINDOW_SECONDS, units, reservation.bucketKey
+  ).catch(() => undefined);
+}
+
 async function bulkCipherBudgetGate(
   env: Env,
   storage: StorageService,
@@ -2686,7 +2786,8 @@ async function bulkCipherBudgetGate(
   body: Record<string, unknown>,
   affectedCount: number,
   wording: { action: string; webVaultHint: string },
-  stepUpResult: TwoFactorStepUpResult
+  stepUpResult: TwoFactorStepUpResult,
+  reservation?: BulkBudgetReservation
 ): Promise<Response | null> {
   if (affectedCount <= 0) return null;
   const budgetKey = `${userId}:cipher-bulk`;
@@ -2698,6 +2799,10 @@ async function bulkCipherBudgetGate(
     );
     overBudget = !allowance.allowed;
     allowanceBucketKey = allowance.bucketKey;
+    if (allowance.allowed && reservation) {
+      reservation.units = affectedCount;
+      reservation.bucketKey = allowance.bucketKey;
+    }
   } catch {
     // Limiter-store failure falls open, as with the overwrite gate: the
     // counter lives in the same D1 as the cipher write itself.
@@ -2759,15 +2864,26 @@ export async function handleBulkMoveCiphers(request: Request, env: Env, userId: 
     .filter((cipher) => !cipher.deletedAt && normalizeOptionalId(cipher.folderId) !== folderId)
     .map((cipher) => cipher.id);
   const stepUpResult: TwoFactorStepUpResult = {};
+  const budgetReservation: BulkBudgetReservation = { units: 0 };
   const denied = await bulkCipherBudgetGate(
     env, storage, userId, body, affectedIds.length,
     { action: 'Bulk-moving vault items', webVaultHint: 'bulk-move vault items' },
-    stepUpResult
+    stepUpResult, budgetReservation
   );
   if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
 
   if (affectedIds.length) {
-    const revisionDate = await storage.bulkMoveCiphers(affectedIds, folderId, userId);
+    const changedOut = { changed: 0 };
+    let revisionDate: string | null;
+    try {
+      revisionDate = await storage.bulkMoveCiphers(affectedIds, folderId, userId, changedOut);
+    } catch (error) {
+      await refundBulkBudget(env, userId, budgetReservation, changedOut.changed);
+      throw error;
+    }
+    // deep4320: rows that vanished/were trashed/moved concurrently
+    // did not change; their budget units go back.
+    await refundBulkBudget(env, userId, budgetReservation, changedOut.changed);
     if (revisionDate) {
       notifyVaultSyncForRequest(request, env, userId, revisionDate);
     } else {
@@ -2833,11 +2949,12 @@ export async function handleArchiveCipher(request: Request, env: Env, userId: st
   // (deep360 #32); re-archiving an archived item is a no-op for the
   // budget. Proof may ride the optional JSON body.
   const stepUpResult: TwoFactorStepUpResult = {};
+  const budgetReservation: BulkBudgetReservation = { units: 0 };
   if (!cipher.archivedAt) {
     const denied = await bulkCipherBudgetGate(
       env, storage, userId, await readOptionalJsonBody(request), 1,
       { action: 'Archiving vault items', webVaultHint: 'archive vault items' },
-      stepUpResult
+      stepUpResult, budgetReservation
     );
     if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
   }
@@ -2856,7 +2973,15 @@ export async function handleArchiveCipher(request: Request, env: Env, userId: st
   // other typed payload it does not recognize as valid, turning a
   // filing action into data loss.
   syncCipherComputedAliases(cipher);
-  if (!(await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt }))) {
+  let archiveStored: boolean;
+  try {
+    archiveStored = await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt });
+  } catch (error) {
+    await refundBulkBudget(env, userId, budgetReservation, 0);
+    throw error;
+  }
+  if (!archiveStored) {
+    await refundBulkBudget(env, userId, budgetReservation, 0);
     return cipherCasFailureResponse(storage, id, userId);
   }
   const revisionDate = await storage.updateRevisionDate(userId);
@@ -2925,15 +3050,24 @@ export async function handleBulkArchiveCiphers(request: Request, env: Env, userI
     .filter((cipher) => !cipher.deletedAt && !cipher.archivedAt)
     .map((cipher) => cipher.id);
   const stepUpResult: TwoFactorStepUpResult = {};
+  const budgetReservation: BulkBudgetReservation = { units: 0 };
   const denied = await bulkCipherBudgetGate(
     env, storage, userId, body, affectedIds.length,
     { action: 'Bulk-archiving vault items', webVaultHint: 'bulk-archive vault items' },
-    stepUpResult
+    stepUpResult, budgetReservation
   );
   if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
 
   if (affectedIds.length) {
-    const revisionDate = await storage.bulkArchiveCiphers(affectedIds, userId);
+    const changedOut = { changed: 0 };
+    let revisionDate: string | null;
+    try {
+      revisionDate = await storage.bulkArchiveCiphers(affectedIds, userId, changedOut);
+    } catch (error) {
+      await refundBulkBudget(env, userId, budgetReservation, changedOut.changed);
+      throw error;
+    }
+    await refundBulkBudget(env, userId, budgetReservation, changedOut.changed);
     if (revisionDate) {
       notifyVaultSyncForRequest(request, env, userId, revisionDate);
       notifyUserCiphersSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
@@ -2991,23 +3125,33 @@ export async function handleBulkDeleteCiphers(request: Request, env: Env, userId
     .filter((cipher) => !cipher.deletedAt)
     .map((cipher) => cipher.id);
   const stepUpResult: TwoFactorStepUpResult = {};
+  const budgetReservation: BulkBudgetReservation = { units: 0 };
   const denied = await bulkCipherBudgetGate(
     env, storage, userId, body, affectedIds.length,
     { action: 'Bulk-deleting vault items to the trash', webVaultHint: 'bulk-delete vault items to the trash' },
-    stepUpResult
+    stepUpResult, budgetReservation
   );
   if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
 
   if (affectedIds.length) {
     // Chunk updates + revision bump + audit insert share one batch.
-    const revisionDate = await storage.bulkSoftDeleteCiphers(
-      affectedIds,
-      userId,
-      cipherAuditLog(request, userId, 'cipher.delete.soft.bulk', {
-        count: affectedIds.length,
-        requestedCount: ids.length,
-      })
-    );
+    const changedOut = { changed: 0 };
+    let revisionDate: string | null;
+    try {
+      revisionDate = await storage.bulkSoftDeleteCiphers(
+        affectedIds,
+        userId,
+        cipherAuditLog(request, userId, 'cipher.delete.soft.bulk', {
+          count: affectedIds.length,
+          requestedCount: ids.length,
+        }),
+        changedOut
+      );
+    } catch (error) {
+      await refundBulkBudget(env, userId, budgetReservation, changedOut.changed);
+      throw error;
+    }
+    await refundBulkBudget(env, userId, budgetReservation, changedOut.changed);
     if (revisionDate) {
       notifyVaultSyncForRequest(request, env, userId, revisionDate);
       notifyUserCiphersSync(env, userId, revisionDate, readActingDeviceIdentifier(request));

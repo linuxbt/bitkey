@@ -65,7 +65,7 @@ const STATIC_CONTENT_TYPES = {
   ttf: ['font/ttf', 'application/x-font-ttf'],
   otf: ['font/otf', 'application/x-font-otf'],
 };
-const OFFLINE_FALLBACK_HTML = '<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Bitkey</title><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><style>html,body{height:100%;margin:0;background:#eef4ff;color:#0f172a;font-family:ui-sans-serif,system-ui,sans-serif}.boot-screen{min-height:100%;display:grid;place-items:center;padding:24px;box-sizing:border-box}.boot-card{width:min(420px,100%);display:grid;gap:12px;justify-items:center;padding:28px;border:1px solid rgba(148,163,184,.35);border-radius:22px;background:rgba(255,255,255,.86);box-shadow:0 20px 45px rgba(15,23,42,.1)}.boot-logo{width:74px;height:58px;object-fit:contain}.boot-title{font-weight:700}.boot-sub{color:#475569;text-align:center;font-size:14px;line-height:1.5}</style></head><body><div class="boot-screen"><div class="boot-card"><img class="boot-logo" src="/nodewarden-logo.svg" alt=""><div class="boot-title">Bitkey</div><div class="boot-sub">Offline cache is not ready on this device. Open Bitkey once while online, then try offline again.</div></div></div></body></html>';
+const OFFLINE_FALLBACK_HTML = '<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Bitkey</title><meta http-equiv="Content-Security-Policy" content="default-src \\'none\\'; img-src \\'self\\'; style-src \\'unsafe-inline\\'; base-uri \\'none\\'; form-action \\'none\\'"><style>html,body{height:100%;margin:0;background:#eef4ff;color:#0f172a;font-family:ui-sans-serif,system-ui,sans-serif}.boot-screen{min-height:100%;display:grid;place-items:center;padding:24px;box-sizing:border-box}.boot-card{width:min(420px,100%);display:grid;gap:12px;justify-items:center;padding:28px;border:1px solid rgba(148,163,184,.35);border-radius:22px;background:rgba(255,255,255,.86);box-shadow:0 20px 45px rgba(15,23,42,.1)}.boot-logo{width:74px;height:58px;object-fit:contain}.boot-title{font-weight:700}.boot-sub{color:#475569;text-align:center;font-size:14px;line-height:1.5}</style></head><body><div class="boot-screen"><div class="boot-card"><img class="boot-logo" src="/nodewarden-logo.svg" alt=""><div class="boot-title">Bitkey</div><div class="boot-sub">Offline cache is not ready on this device. Open Bitkey once while online, then try offline again.</div></div></div></body></html>';
 
 function pathExtension(pathname) {
   const segment = pathname.slice(pathname.lastIndexOf('/') + 1);
@@ -74,7 +74,7 @@ function pathExtension(pathname) {
 }
 
 function isShellPath(pathname) {
-  const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, '') || '/' : pathname;
+  const normalized = pathname.length > 1 ? pathname.replace(/\\/+$/, '') || '/' : pathname;
   return SHELL_PATHS.has(normalized)
     || /^\\/send\\/[^/]+(?:\\/[^/]+)?\\/?$/.test(pathname);
 }
@@ -205,11 +205,30 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(
-        keys
-          .filter((key) => key.startsWith('nodewarden-pwa-') && key !== APP_SHELL_CACHE && key !== RUNTIME_CACHE)
-          .map((key) => caches.delete(key))
-      ))
+      .then((keys) => {
+        // deep4320: keep the previous version's caches beside the
+        // current pair. A page opened before this deploy may still
+        // lazy-load its old hashed chunks; deleting every old cache
+        // at activate broke that page mid-session. caches.keys()
+        // is in creation order, so the last other version seen is
+        // the previous one; anything older is purged.
+        let previousVersion = null;
+        for (const key of keys) {
+          if (!key.startsWith('nodewarden-pwa-')) continue;
+          const version = key.replace(/-(?:shell|runtime)$/, '');
+          if (version !== CACHE_VERSION) previousVersion = version;
+        }
+        const keep = new Set([APP_SHELL_CACHE, RUNTIME_CACHE]);
+        if (previousVersion) {
+          keep.add(previousVersion + '-shell');
+          keep.add(previousVersion + '-runtime');
+        }
+        return Promise.all(
+          keys
+            .filter((key) => key.startsWith('nodewarden-pwa-') && !keep.has(key))
+            .map((key) => caches.delete(key))
+        );
+      })
       .then(() => self.clients.claim())
   );
 });
@@ -359,6 +378,16 @@ async function cacheFirst(request) {
     if (isExpectedStaticResponse(pathname, cachedRuntime)) return cachedRuntime;
     try { await runtimeCache.delete(pathname); } catch { /* refetch below */ }
   }
+
+  // deep4320: cross-cache fallback — the previous version's caches
+  // (kept at activate) may hold the hashed chunk an already-open
+  // page from before the deploy is asking for. Same content-type
+  // validation as the current caches; a type-confused entry is
+  // ignored, not served.
+  try {
+    const cachedAny = await caches.match(pathname);
+    if (cachedAny && isExpectedStaticResponse(pathname, cachedAny)) return cachedAny;
+  } catch { /* fall through to the network */ }
 
   const response = await fetch(request);
   if (isExpectedStaticResponse(pathname, response)) {

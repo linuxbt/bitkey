@@ -222,6 +222,23 @@ const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
   'eu.pythonanywhere.com',
   'readthedocs.org',
   'herokudns.com',
+  // deep4320: more multi-tenant suffixes. Free-subdomain registries and
+  // CentralNic second-level domains (uk.com family): every registrant
+  // is unrelated, so the suffix itself must never be a root.
+  'ts.net', 'eu.org', 'us.org',
+  'uk.com', 'uk.net', 'gb.com', 'gb.net', 'hu.com', 'no.com', 'se.com',
+  'se.net', 'de.com', 'eu.com', 'us.com', 'uy.com', 'za.com', 'br.com',
+  'cn.com', 'jpn.com', 'kr.com', 'qc.com', 'ru.com', 'sa.com', 'tw.com',
+  'gr.com', 'ae.org', 'africa.com', 'ar.com', 'co.com', 'com.de', 'in.net',
+  // Identity/support/site-builder tenants: <tenant>.<platform>.
+  'auth0.com', 'okta.com', 'oktapreview.com', 'slack.com',
+  'bandcamp.com', 'medium.com', 'hashnode.dev', 'square.site',
+  'codeberg.page', 'loca.lt', 'serveo.net', 'shinyapps.io', 'itch.io',
+  'zendesk.com', 'freshdesk.com', 'sharepoint.com', 'onmicrosoft.com',
+  'b2clogin.com', 'force.com', 'lightning.force.com',
+  'my.salesforce.com', 'webnode.page', 'jimdosite.com',
+  'godaddysites.com', 'bigcartel.com', 'convex.site', 'nhost.run',
+  'clerk.accounts.dev',
 ]);
 
 // Second-level labels that registries under a ccTLD reserve as

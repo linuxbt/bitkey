@@ -279,9 +279,6 @@ function mapCipherCommonMetadata(cipher: Cipher): Record<string, unknown> {
 
 function mapCipherEncrypted(cipher: Cipher): Record<string, unknown> {
   const out = mapCipherCommonMetadata(cipher);
-  // deep2640: name+sealed-data rows must keep data too, else the
-  // export silently drops the sealed content.
-  if (cipher.data != null && parseSealedCipherBlob(cipher.data, cipher.key)) return { ...out, name: cipher.name ?? null, key: cipher.key, data: cipher.data };
   out.name = cipher.name ?? null;
   out.notes = cipher.notes ?? null;
   out.key = cipher.key ?? null;
@@ -374,7 +371,39 @@ function mapCipherEncrypted(cipher: Cipher): Record<string, unknown> {
   out.driversLicense = cloneWithoutDecodedFields(cipher.driversLicense) ?? null;
   out.passport = cloneWithoutDecodedFields(cipher.passport) ?? null;
 
+  // deep4320: a sealed blob rides along beside the outer fields,
+  // never instead of them — the outer copy may be newer than the
+  // sealed snapshot, and dropping it lost the current content on
+  // re-import (deep2640 kept data but discarded the outer fields).
+  if (cipher.data != null && parseSealedCipherBlob(cipher.data, cipher.key)) {
+    out.data = cipher.data;
+  }
+
   return out;
+}
+
+// deep4320: does the outer (field-model) copy carry any content of
+// its own, beyond the name? Metadata-only shells (a login object of
+// nulls, a secureNote type, dates, uri checksums) do not count.
+function hasOuterCipherContent(cipher: Cipher): boolean {
+  const metadataKeys = new Set([
+    'creationDate', 'passwordRevisionDate', 'lastUsedDate', 'uriChecksum',
+  ]);
+  const scan = (value: unknown): boolean => {
+    if (typeof value === 'string') return value !== '';
+    if (Array.isArray(value)) return value.some(scan);
+    if (value && typeof value === 'object') {
+      return Object.entries(value).some(
+        ([key, entry]) => !key.startsWith('dec') && !metadataKeys.has(key) && scan(entry)
+      );
+    }
+    return false;
+  };
+  return scan([
+    cipher.notes, cipher.fields, cipher.passwordHistory,
+    cipher.login, cipher.card, cipher.identity, cipher.sshKey,
+    cipher.bankAccount, cipher.driversLicense, cipher.passport,
+  ]);
 }
 
 async function mapCipherPlain(
@@ -385,7 +414,13 @@ async function mapCipherPlain(
 ): Promise<Record<string, unknown>> {
   const owner = `item ${cipher.id || '(no id)'}`;
   const localFailures: string[] = [];
-  if (cipher.data != null && parseSealedCipherBlob(cipher.data, cipher.key)) {
+  // deep4320: expand the sealed snapshot only when it is the item's
+  // content (nameless sealed row, or an outer shell with no content
+  // of its own), matching decrypt-cipher. When the outer fields
+  // carry content they are the current copy and the sealed blob may
+  // be stale — expanding it exported the old content over the new.
+  if (cipher.data != null && parseSealedCipherBlob(cipher.data, cipher.key)
+    && (cipher.name == null || !hasOuterCipherContent(cipher))) {
     try {
       cipher = await expandSealedCipher(cipher, userEnc, userMac);
     } catch {
@@ -852,9 +887,19 @@ export async function buildAccountEncryptedBitwardenJsonString(args: BuildEncryp
   return JSON.stringify(doc, null, 2);
 }
 
+export const INVALID_PASSWORD_PROTECTED_SALT_ERROR = 'Invalid password-protected file salt';
+
 export async function derivePasswordProtectedKey(kdf: PreloginKdfConfig, password: string, saltB64: string): Promise<{ enc: Uint8Array; mac: Uint8Array }> {
   const validationError = validatePasswordProtectedFileKdfConfig(kdf);
   if (validationError) throw new Error(validationError);
+  // deep4320: the imported salt is base64 text (24 chars for the
+  // 16-byte salts exporters write). Bound it before hashing/KDF so a
+  // hostile file cannot feed an unbounded or whitespace/control-
+  // laden string into key derivation.
+  if (typeof saltB64 !== 'string' || saltB64.length < 16 || saltB64.length > 128
+    || /[\s\u0000-\u001f\u007f-\u009f]/.test(saltB64)) {
+    throw new Error(INVALID_PASSWORD_PROTECTED_SALT_ERROR);
+  }
   const iterations = kdf.kdfIterations;
   const kdfType = kdf.kdfType;
   const saltTextBytes = new TextEncoder().encode(saltB64);

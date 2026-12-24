@@ -71,12 +71,15 @@ Cloudflare 项目名应与 Wrangler 配置里的 name 一致。若改 Worker 名
 
 | 选项 | 填写内容 |
 |---|---|
-| Build command（构建命令） | npm run build:ci |
+| Build command（构建命令） | node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry && npm ci --legacy-peer-deps && npm run build:ci |
+| Build variable（构建变量） | SKIP_DEPENDENCY_INSTALL=1 |
 | Deploy command（部署命令） | npm run deploy |
 | Root directory（根目录） | / |
 | Production branch（生产分支） | main |
 | Enable Preview builds（预览构建） | 新手先关闭 |
 | Protect with Cloudflare Access | 普通客户端接入场景先关闭，避免额外登录页面挡住 API |
+
+**构建变量 `SKIP_DEPENDENCY_INSTALL=1` 必须设置**，这样 Workers Builds 不会在构建命令运行前先自动安装依赖：上面的构建命令先做 lockfile 本地校验与 registry 校验，通过后才 `npm ci`，最后 `npm run build:ci`。若一键部署向导在首次安装时不提供构建变量入口，首次安装/部署完成后立刻到 **Settings → Builds** 补设 `SKIP_DEPENDENCY_INSTALL=1`（并核对构建命令为上表内容），**务必在同步或推送任何更新之前先设好**。
 
 **注意部署命令：** Cloudflare 页面可能默认显示 npx wrangler deploy。这与 npm run deploy 不同。为了执行项目自带的 KV 查找/创建脚本，请手动改为 **npm run deploy**。
 
@@ -118,7 +121,7 @@ Cloudflare 项目名应与 Wrangler 配置里的 name 一致。若改 Worker 名
 2. 在 Git repository 区域点击 Connect，选择自己的仓库。
 3. Production branch 选择 main。
 4. **Disable builds 保持关闭**，意思是不要禁用构建。
-5. Build command 填 npm run build:ci。
+5. Build command 填 node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry && npm ci --legacy-peer-deps && npm run build:ci，并添加构建变量 SKIP_DEPENDENCY_INSTALL=1，避免依赖在构建命令的 lockfile/registry 校验之前被自动安装。
 6. Deploy command 填 npm run deploy。
 7. Root directory 填 /。
 8. 保存配置。
@@ -135,8 +138,8 @@ Cloudflare 项目名应与 Wrangler 配置里的 name 一致。若改 Worker 名
 | `ENABLE_SEND` | `1` | 文本和文件 Send、公开分享链接、Send 同步。 |
 | `ENABLE_INVITES` | `1` | 邀请码注册。默认关闭；首位管理员仍通过预配置的 `ADMIN_SETUP_KEY` 创建。 |
 
-1. 打开 **Workers & Pages → 你的 Worker → Settings → Builds**，按需添加**构建变量**，名称和值分开填写。仅在 Worker 运行时的 Variables and Secrets 中添加同名变量不会生效。这三个构建变量是全套配置里唯一的明文变量：5.1 节的所有运行时变量一律用 Secret。
-2. 构建命令保持 `npm run build:ci`，部署命令保持 `npm run deploy`。保存后，触发一次新的生产构建和部署。直接运行 `wrangler deploy` 会跳过项目的 Worker 开关处理。
+1. 打开 **Workers & Pages → 你的 Worker → Settings → Builds**，按需添加**构建变量**，名称和值分开填写。仅在 Worker 运行时的 Variables and Secrets 中添加同名变量不会生效。这三个功能构建变量加上第 3 节的 `SKIP_DEPENDENCY_INSTALL=1`，是全套配置里唯一的明文变量：5.1 节的所有运行时变量一律用 Secret。
+2. 构建命令保持 `node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry && npm ci --legacy-peer-deps && npm run build:ci`（且 `SKIP_DEPENDENCY_INSTALL=1` 已设置），部署命令保持 `npm run deploy`。保存后，触发一次新的生产构建和部署。直接运行 `wrangler deploy` 会跳过项目的 Worker 开关处理。
 3. 刷新网页密码库，按启用的功能检查账户设置中的密钥选项卡或导航栏中的 Send 入口。
 
 本地 PowerShell 部署可参照下面的例子，仅开启 Send（邀请注册保持默认关闭）。如需同时开启个人 API key，将第一行的值改为 `1`；如需邀请注册，将 `ENABLE_INVITES` 改为 `1`。
@@ -163,7 +166,7 @@ npm run deploy
 5. 值填写自己生成的、至少 32 字符的强随机字符串，建议使用 64 字符的随机十六进制值。
 6. 保存，并按页面提示部署/应用配置，使其生效。
 
-这是 **Worker 运行时** 的 Secret，不是 Settings → Builds 中的构建变量。口径统一：**所有** Worker 运行时变量一律用 Secret（类型选 **Secret**，不要用控制台 Text，也不要写进 Wrangler 配置的明文 `[vars]`——配置校验器会拦截已知运行时变量名）；唯一的明文变量是 4.4 节的三个 `ENABLE_API_KEY`/`ENABLE_SEND`/`ENABLE_INVITES` **构建**变量（`ENABLE_PUSH_RELAY` 虽带同样前缀，但它是运行时变量，同样用 Secret）。
+这是 **Worker 运行时** 的 Secret，不是 Settings → Builds 中的构建变量。口径统一：**所有** Worker 运行时变量一律用 Secret（类型选 **Secret**，不要用控制台 Text，也不要写进 Wrangler 配置的明文 `[vars]`——配置校验器会拦截已知运行时变量名）；唯一的明文变量是 4.4 节的三个 `ENABLE_API_KEY`/`ENABLE_SEND`/`ENABLE_INVITES` **构建**变量加上第 3 节的 `SKIP_DEPENDENCY_INSTALL=1`（`ENABLE_PUSH_RELAY` 虽带同样前缀，但它是运行时变量，同样用 Secret）。
 
 如果你有 Windows PowerShell，可在自己的电脑运行以下命令生成随机值，然后复制结果到 Secret 中：
 
@@ -178,7 +181,7 @@ try {
 }
 ~~~
 
-不要把真实密钥写入公开仓库、截图、聊天记录或 README。请安全保存它，正常更新代码不需要更换。更换会使已有签名令牌失效，还会影响尚未迁移的旧版备份连接配置。
+不要把真实密钥写入公开仓库、截图、聊天记录或 README。请安全保存它，正常更新代码不需要更换。更换 `JWT_SECRET` 只会使已签发的令牌失效，本身不会强制客户端重新登录；要强制重新登录，须删除全部设备以撤销其会话。更换还会影响尚未迁移的旧版备份连接配置。
 
 当前版本需要一个独立的长期运行时 Secret：`ACCOUNT_ENCRYPTION_KEY`（两步验证数据加密），为 32 个随机字节的标准 Base64，不要复用 JWT_SECRET。下面的命令生成该值，保存到对应 Secret：
 
@@ -525,7 +528,8 @@ bucket_name = "bitkey-attachments"
 将修改提交到自己的 main 分支。Cloudflare 构建设置仍为：
 
 ~~~text
-Build command: npm run build:ci
+Build command: node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry && npm ci --legacy-peer-deps && npm run build:ci
+Build variable: SKIP_DEPENDENCY_INSTALL=1
 Deploy command: npm run deploy
 ~~~
 
@@ -568,7 +572,7 @@ Worker → Settings → Builds：
 - 仓库是自己的正确仓库。
 - Production branch 为 main。
 - Disable builds 为关闭。
-- Build command 为 npm run build:ci。
+- Build command 为 node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry && npm ci --legacy-peer-deps && npm run build:ci，且构建变量 SKIP_DEPENDENCY_INSTALL=1 已设置。
 - Deploy command 为 npm run deploy。
 - 没有 Git 账号连接断开的提示。
 
@@ -624,7 +628,7 @@ git push origin main
 | 关闭 `ENABLE_*` 构建功能 | 重新构建并部署后的功能可用性 | 已存 API key/Send/邀请、现有会话、已下载副本 | 重新构建并部署；仍有效的密钥/链接在重新启用后可继续用。 |
 | 还原实例备份归档 | 归档内的保险库/账户数据 | 归档之后的变更；Sends、设备、邀请、会话与 API key 会被**清掉**，备份信任锚被清掉，出站计划在重新激活前保持停用 | V4 先在本地解密；还原后重新注册恢复公钥、重新 pin 签名公钥、重填目的地凭据、重新激活计划，各设备重新登录。演练在隔离实例做，不要在生产做。 |
 | 还原 D1 + KV/R2 快照 | 数据库与文件存储回到快照时点 | 快照之后写入的一切；Secret/绑定（除非另行还原） | 还原同一时点、同一实例的匹配集合；切换期间暂停写入。 |
-| 回滚 Secret 变更 | 该 Secret 的令牌签名/解密行为 | 用另一值加密的数据 | 没有匹配数据时不要回滚 `ACCOUNT_ENCRYPTION_KEY`/`BACKUP_SETTINGS_ENCRYPTION_KEY`；更换 `JWT_SECRET` 会使已签令牌失效（客户端重新登录）。 |
+| 回滚 Secret 变更 | 该 Secret 的令牌签名/解密行为 | 用另一值加密的数据 | 没有匹配数据时不要回滚 `ACCOUNT_ENCRYPTION_KEY`/`BACKUP_SETTINGS_ENCRYPTION_KEY`；更换 `JWT_SECRET` 只使已签令牌失效，本身不强制重新登录；须强制重登时删除全部设备以撤销会话。 |
 | 回到 2.0 之前/旧格式版本 | 不会自动回退任何东西 | 现行格式数据旧版读不了，旧归档也不能还原进 2.0+ | 保留可信的旧版恢复环境及其独立 D1/存储；不要在生产数据库上来回切换。 |
 
 ## 9. 固定资源 ID（必做）、改名与第二实例
@@ -683,7 +687,7 @@ id = "替换为你现有KV命名空间的真实ID"
 
 ### 没有产生 KV 命名空间
 
-从零部署后应有三样东西：Worker、D1 数据库 `bitkey-db`、绑定为 `ATTACHMENTS_KV` 的 KV 命名空间 `bitkey`。如果只有 Worker 和 D1，说明 KV 创建步骤没跑或没权限。先查 Workers Builds 设置：Build command 填 `npm run build:ci`，Deploy command 填 `npm run deploy`（不要填 `npx wrangler deploy`，那会绕过负责创建/绑定 KV 的 `scripts/ensure-kv.cjs`）。构建日志应出现 `[ensure-kv] created namespace` 或 `reusing existing namespace`；若出现 `[ensure-kv] FAILED`，给 Workers Builds 的 API Token 加 Workers KV Storage Edit 权限。手动创建：Cloudflare 控制台 → Storage & databases → KV → 创建名为 `bitkey`（或你的 Worker 名）的命名空间 → 打开 Worker → Settings → Bindings → 添加 KV namespace 绑定，绑定名 `ATTACHMENTS_KV`，指向该命名空间 → 重新部署。之后按第 9 节固定命名空间 ID。
+从零部署后应有三样东西：Worker、D1 数据库 `bitkey-db`、绑定为 `ATTACHMENTS_KV` 的 KV 命名空间 `bitkey`。如果只有 Worker 和 D1，说明 KV 创建步骤没跑或没权限。先查 Workers Builds 设置：Build command 填 `node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry && npm ci --legacy-peer-deps && npm run build:ci` 且构建变量 `SKIP_DEPENDENCY_INSTALL=1` 已设置，Deploy command 填 `npm run deploy`（不要填 `npx wrangler deploy`，那会绕过负责创建/绑定 KV 的 `scripts/ensure-kv.cjs`）。构建日志应出现 `[ensure-kv] created namespace` 或 `reusing existing namespace`；若出现 `[ensure-kv] FAILED`，给 Workers Builds 的 API Token 加 Workers KV Storage Edit 权限。手动创建：Cloudflare 控制台 → Storage & databases → KV → 创建名为 `bitkey`（或你的 Worker 名）的命名空间 → 打开 Worker → Settings → Bindings → 添加 KV namespace 绑定，绑定名 `ATTACHMENTS_KV`，指向该命名空间 → 重新部署。之后按第 9 节固定命名空间 ID。
 
 ### 构建报 Node 版本不符合要求
 
@@ -726,7 +730,7 @@ id = "替换为你现有KV命名空间的真实ID"
 2. **按全部条目已泄露处理。** 到各服务源头轮换凭据本身——先邮箱和金融账号，再其余全部：密码、TOTP 种子、Passkey、API key、SSH 密钥。只改保险库里存的那份没有任何作用。
 3. **迁到新账号。** 新建账号（本实例或新实例均可），在可信设备上从旧账号导出、导入新账号，核对条目数与附件后再删旧的。
 4. **销毁旧密文。** 删除旧账号，以及旧 user key 下生成的所有备份与导出；旧归档用泄露的钥匙永远能解。若暴露范围可能包括备份恢复私钥或 signer 材料，一并生成新的恢复密钥、重新 pin 签名公钥、重新做备份。
-5. **若实例本身被攻破**，还要轮换 `JWT_SECRET`（先完成一次备份导出或读取签名公钥，触发 signer 重封装，见 README 升级步骤），并按同一假设审查 `ACCOUNT_ENCRYPTION_KEY` / `BACKUP_SETTINGS_ENCRYPTION_KEY`：它们保护过的东西要重新签发，而不是只换封装。
+5. **若实例本身被攻破**，还要轮换 `JWT_SECRET`——轮换本身只使已签令牌失效、不强制重新登录，须删除全部设备以撤销会话（先完成一次备份导出或读取签名公钥，触发 signer 重封装，见 README 升级步骤），并按同一假设审查 `ACCOUNT_ENCRYPTION_KEY` / `BACKUP_SETTINGS_ENCRYPTION_KEY`：它们保护过的东西要重新签发，而不是只换封装。
 
 不要因为“已经改过密码”就继续用旧账号——本节防的正是这种情况。
 
@@ -754,9 +758,9 @@ id = "替换为你现有KV命名空间的真实ID"
 - 导入导出：导入到单个文件夹不再自动归档条目。组织导出导入时 collections 变为文件夹（组织条目及其附件一并包含）。文件内完全重复条目默认跳过（取消勾选则全部导入）；库内已有重复不检测，重复导入同一文件会产生新副本。超过 5000 条的导入自动分片。长笔记上限放宽至约 75KB 明文。加密 ZIP 的 KDF 弱（ZIP 格式固定 PBKDF2-HMAC-SHA1、1000 次）且文件名明文可见：用长且唯一的 ZIP 密码，或优先密码保护 JSON。Dashlane/NordPass 的字段（备注、额外字段、分类）在格式携带时予以保留。
 - 配置：已知 dummy/占位密钥会被服务端拒绝（fail-closed），须生成真随机密钥，绝不要把 `.dev.vars.example` 的值部署上线。KV 与 R2 双绑时写 R2、读回退 KV、删两边并给出警告；迁移完成后删掉旧绑定。`HIDE_WEB_VAULT=1` 只隐藏 Web Vault 界面，不影响官方客户端的 Passkey connector。CSV 公式中和有一个例外：密码与 TOTP 列永不中和（逐字节保留以便再导入），所以绝不要用电子表格打开 CSV 导出。新绑 TOTP 注册密钥至少 16 个 base32 字符。锁屏后 Send/invite 链接不再写入剪贴板。
 
-- 存储迁移与本地配置：KV 与 R2 双绑时新文件写 R2、读取先查 R2 未命中回退 KV、删除两边都删，并在日志警告——这是迁移期状态，不是终态。正确顺序：先做可恢复备份 → 加 R2 绑定但**保留** KV 绑定部署 → 把 KV 对象按相同键名复制到 R2（正确处理原 KV 元数据）→ 核对数量、大小并抽查旧附件与文件 Send 下载 → 确认无误后才从所有 Wrangler 配置（含 `wrangler.my.toml`）删掉 `ATTACHMENTS_KV` 绑定再部署。复制完成前就删 KV 绑定，旧附件会成孤儿：字节还在原 KV 命名空间里、Worker 够不着，把同一命名空间重新绑回即可恢复；双绑期间孤儿清理只扫 R2，不会替你清 KV 残留。改 R2 绑定、`workers_dev` 等结构项时，两份 Wrangler 模板与本地 `wrangler.my.toml` 必须同步改同一项；`npm run deploy:local` / `dev:local` 先跑配置漂移检测，`wrangler.my.toml` 缺失或与模板结构不一致会直接报错中止——按报错补齐，不要绕过检测。Workers Builds 的 Build command 填 `npm run build:ci`，不要再填 `npm run build`。
+- 存储迁移与本地配置：KV 与 R2 双绑时新文件写 R2、读取先查 R2 未命中回退 KV、删除两边都删，并在日志警告——这是迁移期状态，不是终态。正确顺序：先做可恢复备份 → 加 R2 绑定但**保留** KV 绑定部署 → 把 KV 对象按相同键名复制到 R2（正确处理原 KV 元数据）→ 核对数量、大小并抽查旧附件与文件 Send 下载 → 确认无误后才从所有 Wrangler 配置（含 `wrangler.my.toml`）删掉 `ATTACHMENTS_KV` 绑定再部署。复制完成前就删 KV 绑定，旧附件会成孤儿：字节还在原 KV 命名空间里、Worker 够不着，把同一命名空间重新绑回即可恢复；双绑期间孤儿清理只扫 R2，不会替你清 KV 残留。改 R2 绑定、`workers_dev` 等结构项时，两份 Wrangler 模板与本地 `wrangler.my.toml` 必须同步改同一项；`npm run deploy:local` / `dev:local` 先跑配置漂移检测，`wrangler.my.toml` 缺失或与模板结构不一致会直接报错中止——按报错补齐，不要绕过检测。Workers Builds 的 Build command 填 `node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry && npm ci --legacy-peer-deps && npm run build:ci` 并设置构建变量 `SKIP_DEPENDENCY_INSTALL=1`，不要再填 `npm run build` 或裸 `npm run build:ci`。
 - 占位密钥：`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY` 任一为已知 dummy/占位值（含 `.dev.vars.example` 原值），全站请求返回 `500`，且 cron 全部跳过——定时备份、回收站/过期 Send 清理、维护清扫都不跑，实例不会自己备份。占位值必须换成真随机值；暂时不用远程备份就不要设置 `BACKUP_SETTINGS_ENCRYPTION_KEY`，注册完成后 `ADMIN_SETUP_KEY` 直接删除，不要留占位。看到全站 `500` 先查这四把钥匙，不要先怀疑数据库。
-- 部署/CI 门禁：GitHub Actions CI 跑 `npm ci` + 供应链/registry 校验 + 双 tsc（服务端 + webapp）+ 全测试；Workers Builds 的 `npm run build:ci` 先跑本地 lockfile/域名/双模板配置校验（不要求 `wrangler.my.toml`）、再构建前端资源，`npm run deploy` 同样先跑这三项本地校验，构建部署只要几十秒。CI 红的提交不要部署，也不要用裸 `wrangler deploy` 绕过。从零部署第一次访问会直接进管理员注册页（Secret 还没设也一样）——先设好 Secret 再注册，没设好提交会被服务端拒绝。是否已注册只看 D1（是否还有账户），与 KV 绑定无关，重新添加 KV 变量不会改变注册判定；若停在登录页，打开 `/api/web-bootstrap` 看返回：未注册应为 `registrationInviteRequired:false`，返回 500 时登录页会直接显示数据库初始化失败的具体原因（如复用旧 D1 缺后来加的列，部署后 schema 自愈补齐），先看该提示与四把钥匙，不要反复改 KV。
+- 部署/CI 门禁：GitHub Actions CI 跑 `npm ci` + 供应链/registry 校验 + 双 tsc（服务端 + webapp）+ 全测试；Workers Builds 设构建变量 `SKIP_DEPENDENCY_INSTALL=1`、构建命令为 `node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry && npm ci --legacy-peer-deps && npm run build:ci`，即 lockfile 先做本地与 registry 双校验、通过后才 `npm ci`，再由 `npm run build:ci` 跑本地 lockfile/域名/双模板配置校验（不要求 `wrangler.my.toml`）并构建前端资源；`npm run deploy` 同样先跑这三项本地校验。CI 红的提交不要部署，也不要用裸 `wrangler deploy` 绕过。从零部署第一次访问会直接进管理员注册页（Secret 还没设也一样）——先设好 Secret 再注册，没设好提交会被服务端拒绝。是否已注册只看 D1（是否还有账户），与 KV 绑定无关，重新添加 KV 变量不会改变注册判定；若停在登录页，打开 `/api/web-bootstrap` 看返回：未注册应为 `registrationInviteRequired:false`，返回 500 时登录页会直接显示数据库初始化失败的具体原因（如复用旧 D1 缺后来加的列，部署后 schema 自愈补齐），先看该提示与四把钥匙，不要反复改 KV。
 - 备份/恢复补充：恢复进行期间，长写操作的写点若落在恢复窗口内会返回 `503`，等恢复完成后重试，不要当数据丢失。远程备份归档预计解压超过 64 MiB（以附件为主）时，附件字节改存备份目的地的外部 blob，归档本身不自包含：只拷走归档文件恢复不了附件，必须从同一目的地恢复，或用恢复 CLI 合并 blob（`--external-blobs-dir`，见下 Deep360 说明）；只保留归档文件会丢附件。本地导出超过上限直接报错——改用远程备份（走外部 blob）或导出不含附件的版本。会话、审计、trusted 等表有硬上限，cron 维护清扫自动裁剪；没有元数据行的孤儿附件 blob 由 cron 自动删除（双绑时只扫 R2，见上）。审计日志保留选「永久保留」或「不限制条数」仍受该硬上限约束：每位操作者最多保留最新 50,000 条。
 - 导入补充：大导入分片按字节切，不只按条数，单片不会过大。NodeWarden JSON 导入上限 256 MiB，超大改用 ZIP 导入。文件内重复条目被跳过时，其附件挂到保留的那份副本上，不再随重复条目一起丢。超长文件夹名在导入前预检警告，先改名再导入可避免中途失败。约 8 KB 的笔记不再误报超限。
 - 认证与界面补充：删除 YubiKey 只停用 YubiKey 本身，TOTP、Passkey 等其他二步因子不受影响，不会被连带关掉。批量移动/归档/软删除一小时内受影响条目超过 20 个须 step-up；文本 Send 覆写内容、延后删除日期一小时超过 20 次须 step-up。官方客户端超限会被拒，改用 Web Vault 完成（界面会索取证明）；登录、同步、自动填充不受影响。界面语言缺某个翻译键时回退英文显示，不会空白或显示键名。Web Vault 登录表单有可选 TOTP 验证码框：已启用 TOTP 时可与主密码一次提交，省一轮两步验证请求；填错或过期仍会进入原两步验证流程，不填则与旧流程相同。

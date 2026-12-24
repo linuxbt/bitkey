@@ -1174,6 +1174,8 @@ const MUST_IGNORE = [
   // deep1200: common credential shapes.
   'id_rsa',
   'nested/id_ed25519',
+  'id_nodewarden',
+  'nested/id_nodewarden',
   '.netrc',
   '.git-credentials',
   '.aws/credentials',

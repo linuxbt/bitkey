@@ -9,6 +9,7 @@ import {
   type EncryptedJsonMode,
   derivePasswordProtectedKey,
   EXPORT_FORMATS,
+  INVALID_PASSWORD_PROTECTED_SALT_ERROR,
   NODEWARDEN_JSON_MAX_IMPORT_BYTES,
   type ExportFormatId,
   type ExportRequest,
@@ -192,12 +193,21 @@ export async function derivePasswordProtectedFileKey(
   if (typeof parsed.salt !== 'string' || !parsed.salt.trim()) {
     throw new Error(t('txt_import_invalid_password_protected_file'));
   }
-  return derivePasswordProtectedKey({
-    kdfType: parsed.kdfType ?? -1,
-    kdfIterations: parsed.kdfIterations ?? 0,
-    kdfMemory: parsed.kdfMemory ?? null,
-    kdfParallelism: parsed.kdfParallelism ?? null,
-  }, password, parsed.salt);
+  try {
+    return await derivePasswordProtectedKey({
+      kdfType: parsed.kdfType ?? -1,
+      kdfIterations: parsed.kdfIterations ?? 0,
+      kdfMemory: parsed.kdfMemory ?? null,
+      kdfParallelism: parsed.kdfParallelism ?? null,
+    }, password, parsed.salt);
+  } catch (error) {
+    // deep4320: an out-of-bounds salt is a malformed file, reported
+    // like the missing-salt case above; KDF errors pass through.
+    if (error instanceof Error && error.message === INVALID_PASSWORD_PROTECTED_SALT_ERROR) {
+      throw new Error(t('txt_import_invalid_password_protected_file'));
+    }
+    throw error;
+  }
 }
 
 export async function decryptPasswordProtectedExport(parsed: BitwardenPasswordProtectedInput, password: string): Promise<unknown> {

@@ -249,7 +249,7 @@ These changes reduce identified risks; they do not guarantee zero vulnerabilitie
 
 ## Optional build features
 
-These features are **off by default**. In Cloudflare Workers Builds, open **Settings > Builds** and add only the build variables you need. Keep `npm run build:ci` and `npm run deploy` as the build and deploy commands (`build:ci` runs the local lockfile/domain validation, then builds the web assets; the deploy command only runs the local lockfile/domain checks; type-check, tests and registry validation run in GitHub Actions CI). Rebuild and deploy after each change. Worker runtime variables and secrets cannot enable these features. These three `ENABLE_*` build variables are the only plain variables: every Worker **runtime** variable (including `ENABLE_PUSH_RELAY`, despite the prefix) is configured as a Cloudflare **Secret**, never dashboard Text and never plaintext `[vars]` in a Wrangler config.
+These features are **off by default**. In Cloudflare Workers Builds, open **Settings > Builds** and add only the build variables you need. Keep `node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry && npm ci --legacy-peer-deps && npm run build:ci` and `npm run deploy` as the build and deploy commands, with build variable `SKIP_DEPENDENCY_INSTALL=1` set so dependencies are not installed before the lockfile/registry validation (the deploy command only runs the local lockfile/domain checks; type-check and tests run in GitHub Actions CI). Rebuild and deploy after each change. Worker runtime variables and secrets cannot enable these features. These three `ENABLE_*` build variables plus `SKIP_DEPENDENCY_INSTALL=1` are the only plain variables: every Worker **runtime** variable (including `ENABLE_PUSH_RELAY`, despite the prefix) is configured as a Cloudflare **Secret**, never dashboard Text and never plaintext `[vars]` in a Wrangler config.
 
 | Build variable | Behavior while off |
 |---|---|
@@ -301,7 +301,7 @@ The CLI below is the equivalent power-user path and produces the same compatible
 **Generate (repo checkout, PowerShell or any shell with Node.js matching `engines`):** install the pinned dependencies first, then use the local `tsx` (`--no-install` prevents fetching an unpinned copy from the registry):
 
 ```powershell
-node scripts/validate-supply-chain.mjs --lockfile
+node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry
 npm ci --legacy-peer-deps
 npx --no-install tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
 ```
@@ -328,7 +328,7 @@ First export the backup signer public key. Every V4 archive is signed with ML-DS
 2. Use the copy you saved when the backup was first configured, not one downloaded on the day of the restore from the possibly compromised server.
 
 ```powershell
-node scripts/validate-supply-chain.mjs --lockfile
+node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry
 npm ci --legacy-peer-deps
 npx --no-install tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_YYYYMMDD_HHMMSS_abcde.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --signer-key $HOME\BitkeyRecovery\backup-signer-public.json --out-dir .\restored
 ```
@@ -407,7 +407,7 @@ This section is self-contained for a first deployment. The [beginner guide](./Bi
 
 1. Fork the [Bitkey repository](https://github.com/linuxbt/bitkey) to your GitHub account (rename it if Cloudflare cannot see it; see FAQ).
 2. Open [Cloudflare Workers & Pages](https://dash.cloudflare.com/?to=/:account/workers-and-pages/create), choose **Continue with GitHub**, and select your fork. Use project name `bitkey`; create/select D1 `bitkey-db` and KV namespace `bitkey` if prompted. R2 is not required.
-3. Set **build command** `npm run build:ci`, **deploy command** `npm run deploy` (KV default; `npm run deploy:kv` is equivalent), root directory `/`, production branch `main`. Deploy once so the Worker exists. Note the cron trigger goes live with this first deployment; scheduled backups/purges stay no-ops until Secrets are set (no dummy values, `JWT_SECRET` strong) and first-administrator registration completes, but verify bindings (step 6) before registering and finish steps 4–7 promptly.
+3. Set **build command** `node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry && npm ci --legacy-peer-deps && npm run build:ci`, **deploy command** `npm run deploy` (KV default; `npm run deploy:kv` is equivalent), root directory `/`, production branch `main`, and build variable `SKIP_DEPENDENCY_INSTALL=1` so Workers Builds does not install dependencies before the lockfile/registry validation. If the wizard does not expose build variables during the first installation, add `SKIP_DEPENDENCY_INSTALL=1` (and confirm the build command) under **Settings > Builds** immediately after that first installation/deployment, **before syncing or pushing any update**. Deploy once so the Worker exists. Note the cron trigger goes live with this first deployment; scheduled backups/purges stay no-ops until Secrets are set (no dummy values, `JWT_SECRET` strong) and first-administrator registration completes, but verify bindings (step 6) before registering and finish steps 4–7 promptly.
 4. Open the Worker → **Settings → Variables and Secrets** and add these **runtime Secrets** (type **Secret**, not build variables; generate each independently, never reuse your master password, keep offline copies):
    - `JWT_SECRET` — strong random string, at least 32 characters (64 hex chars recommended).
    - `ACCOUNT_ENCRYPTION_KEY` — 32 random bytes as standard Base64 (44 characters ending in `=`).
@@ -466,7 +466,7 @@ Prerequisites: Node.js matching `engines` in `package.json`, a Cloudflare accoun
 ```powershell
 git clone https://github.com/linuxbt/bitkey.git
 cd bitkey
-node scripts/validate-supply-chain.mjs --lockfile
+node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry
 npm ci --legacy-peer-deps
 npx --no-install wrangler login
 
@@ -505,7 +505,7 @@ npm run deploy:kv
 Local development runs the Worker with simulated D1/KV via Wrangler; no Cloudflare account is needed. Secrets come from a gitignored `.dev.vars` file (production uses Cloudflare Secrets instead — never copy production values into it):
 
 ```powershell
-node scripts/validate-supply-chain.mjs --lockfile
+node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry
 npm ci --legacy-peer-deps
 Copy-Item .dev.vars.example .dev.vars   # POSIX: cp .dev.vars.example .dev.vars
 # Edit .dev.vars: replace every dummy value with a local throwaway one.

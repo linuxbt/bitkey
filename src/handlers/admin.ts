@@ -5,7 +5,7 @@ import { AuthService } from '../services/auth';
 import { StorageService } from '../services/storage';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { deleteBlobObject, getAttachmentObjectKey, getSendFileObjectKey } from '../services/blob-store';
-import { auditRequestMetadata, getAuditLogSettings, normalizeAuditLogSettings, saveAuditLogSettings, validateAuditLogSettingsInput, writeAuditEvent } from '../services/audit-events';
+import { auditRequestMetadata, getAuditLogSettings, normalizeAuditLogSettings, safeWriteAuditEventSampled, saveAuditLogSettings, validateAuditLogSettingsInput, writeAuditEvent } from '../services/audit-events';
 import { notifyUserLogout } from '../durable/notifications-hub';
 import { unregisterMobilePushDevice } from '../services/push-relay';
 import { LIMITS } from '../config/limits';
@@ -24,7 +24,8 @@ async function requireMasterPasswordHash(
   actorUser: User,
   masterPasswordHash: unknown,
   body: Record<string, unknown> = {},
-  stepUpResult?: TwoFactorStepUpResult
+  stepUpResult?: TwoFactorStepUpResult,
+  request?: Request
 ): Promise<Response | null> {
   const normalized = String(masterPasswordHash || '').trim();
   if (!normalized) {
@@ -33,6 +34,21 @@ async function requireMasterPasswordHash(
   const auth = new AuthService(env);
   const valid = await auth.verifyPassword(normalized, actorUser.masterPasswordHash, actorUser.email, actorUser.id);
   if (!valid) {
+    // deep4320: a wrong master password on an admin action left no
+    // audit trace. Sampled per actor like failed logins, reason
+    // only — never the submitted hash.
+    await safeWriteAuditEventSampled(env, {
+      actorUserId: actorUser.id,
+      action: 'admin.password.failed',
+      category: 'security',
+      level: 'warn',
+      targetType: 'user',
+      targetId: actorUser.id,
+      metadata: {
+        reason: 'invalid_password',
+        ...(request ? auditRequestMetadata(request) : {}),
+      },
+    }, `admin.password.failed:${actorUser.id}`);
     return errorResponse('Invalid password', 400);
   }
   // Same step-up bar as factor management: admin user/invite/log actions
@@ -49,6 +65,20 @@ async function requireMasterPasswordHash(
   if (!freshActor || !isAdmin(freshActor)
     || freshActor.securityStamp !== actorUser.securityStamp
     || freshActor.masterPasswordHash !== actorUser.masterPasswordHash) {
+    // deep4320: demoted/banned/rotated mid-proof 403, sampled like
+    // the router's non-admin gate.
+    await safeWriteAuditEventSampled(env, {
+      actorUserId: actorUser.id,
+      action: 'admin.access.forbidden',
+      category: 'security',
+      level: 'warn',
+      targetType: 'user',
+      targetId: actorUser.id,
+      metadata: {
+        reason: 'actor_changed',
+        ...(request ? auditRequestMetadata(request) : {}),
+      },
+    }, `admin.access.forbidden:${actorUser.id}`);
     return errorResponse('Forbidden', 403);
   }
   return null;
@@ -267,7 +297,7 @@ export async function handleAdminUpdateAuditLogSettings(
   const settingsError = validateAuditLogSettingsInput(bodyRecord);
   if (settingsError) return errorResponse(settingsError, 400);
   const stepUpResult: TwoFactorStepUpResult = {};
-  const verificationError = await requireMasterPasswordHash(env, actorUser, bodyRecord.masterPasswordHash, bodyRecord, stepUpResult);
+  const verificationError = await requireMasterPasswordHash(env, actorUser, bodyRecord.masterPasswordHash, bodyRecord, stepUpResult, request);
   if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const settings = await saveAuditLogSettings(storage, normalizeAuditLogSettings(body));
@@ -289,7 +319,7 @@ export async function handleAdminClearAuditLogs(
   }
   const body = await readJsonBody(request);
   const stepUpResult: TwoFactorStepUpResult = {};
-  const verificationError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
+  const verificationError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult, request);
   if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const deleted = await storage.clearAuditLogs();
@@ -327,7 +357,7 @@ export async function handleAdminCreateInvite(
     return errorResponse('Too many active invites; delete some before creating more', 409);
   }
   const stepUpResult: TwoFactorStepUpResult = {};
-  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
+  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult, request);
   if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
   const now = new Date();
   const expiresAt = new Date(now.getTime() + expiresInHours * 60 * 60 * 1000);
@@ -421,7 +451,7 @@ export async function handleAdminDeleteInvite(
     return errorResponse('Invite not found', 404);
   }
   const stepUpResult: TwoFactorStepUpResult = {};
-  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
+  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult, request);
   if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
 
   const deleted = await storage.deleteInvite(target.code);
@@ -459,7 +489,7 @@ export async function handleAdminDeleteAllInvites(
 
   const body = await readJsonBody(request);
   const stepUpResult: TwoFactorStepUpResult = {};
-  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
+  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult, request);
   if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
@@ -520,7 +550,7 @@ export async function handleAdminSetUserStatus(
     });
   }
   const stepUpResult: TwoFactorStepUpResult = {};
-  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
+  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult, request);
   if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
 
   // deep2520: re-read after proof and re-check the guards on the
@@ -617,7 +647,7 @@ export async function handleAdminDeleteUser(
     return errorResponse('Administrators cannot delete another administrator', 409);
   }
   const stepUpResult: TwoFactorStepUpResult = {};
-  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
+  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult, request);
   if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
 
   // deep2520: re-read the target after proof; blob capture and the

@@ -191,6 +191,8 @@ scripts/**/*.env
 # negations above so credential data under source trees stays ignored.
 id_rsa
 id_rsa.pub
+id_nodewarden
+id_nodewarden.pub
 id_ed25519
 id_ed25519.pub
 id_ecdsa

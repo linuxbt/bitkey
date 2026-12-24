@@ -235,12 +235,36 @@ export async function createAuditLog(db: D1Database, log: AuditLog): Promise<voi
 // unbounded DELETE over a potentially huge table.
 const AUDIT_DELETE_BATCH_ROWS = 5000;
 
-export async function pruneAuditLogs(db: D1Database, beforeIso: string): Promise<number> {
+// deep4320: the retention settings a prune was computed from, as
+// the exact stored config value (null = no row stored, the
+// default applies). Every batch DELETE re-checks it in the same
+// statement, so a concurrent settings save landing between the
+// caller's read and a batch stops that batch instead of pruning
+// rows the newer settings keep. The newer save prunes with its
+// own settings.
+export interface AuditPruneConfigGuard {
+  key: string;
+  value: string | null;
+}
+
+function auditPruneGuardSql(guard?: AuditPruneConfigGuard): { sql: string; binds: string[] } {
+  if (!guard) return { sql: '', binds: [] };
+  return guard.value === null
+    ? { sql: ' AND NOT EXISTS (SELECT 1 FROM config WHERE key = ?)', binds: [guard.key] }
+    : { sql: ' AND EXISTS (SELECT 1 FROM config WHERE key = ? AND value = ?)', binds: [guard.key, guard.value] };
+}
+
+export async function pruneAuditLogs(
+  db: D1Database,
+  beforeIso: string,
+  guard?: AuditPruneConfigGuard
+): Promise<number> {
+  const { sql, binds } = auditPruneGuardSql(guard);
   let total = 0;
   for (;;) {
     const result = await db
-      .prepare('DELETE FROM audit_logs WHERE id IN (SELECT id FROM audit_logs WHERE created_at < ? LIMIT ?)')
-      .bind(beforeIso, AUDIT_DELETE_BATCH_ROWS)
+      .prepare('DELETE FROM audit_logs WHERE id IN (SELECT id FROM audit_logs WHERE created_at < ? LIMIT ?)' + sql)
+      .bind(beforeIso, AUDIT_DELETE_BATCH_ROWS, ...binds)
       .run();
     const changes = Number(result.meta.changes ?? 0);
     total += changes;
@@ -248,7 +272,12 @@ export async function pruneAuditLogs(db: D1Database, beforeIso: string): Promise
   }
 }
 
-export async function pruneAuditLogsToMax(db: D1Database, maxEntries: number): Promise<number> {
+export async function pruneAuditLogsToMax(
+  db: D1Database,
+  maxEntries: number,
+  guard?: AuditPruneConfigGuard
+): Promise<number> {
+  const { sql, binds } = auditPruneGuardSql(guard);
   const limit = Math.max(1, Math.floor(maxEntries));
   let total = 0;
   for (;;) {
@@ -259,9 +288,9 @@ export async function pruneAuditLogsToMax(db: D1Database, maxEntries: number): P
           // rows prune deterministically instead of arbitrarily.
           // deep2760: bounded batch past the retained window.
           'SELECT id FROM audit_logs ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?' +
-        ')'
+        ')' + sql
       )
-      .bind(AUDIT_DELETE_BATCH_ROWS, limit)
+      .bind(AUDIT_DELETE_BATCH_ROWS, limit, ...binds)
       .run();
     const changes = Number(result.meta.changes ?? 0);
     total += changes;

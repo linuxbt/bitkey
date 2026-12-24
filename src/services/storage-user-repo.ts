@@ -273,17 +273,10 @@ export async function clearUserKeyId(db: D1Database, userId: string): Promise<bo
   return (result.meta.changes ?? 0) > 0;
 }
 
-export async function createFirstUser(db: D1Database, safeBind: SafeBind, user: User, secret?: string): Promise<boolean> {
-  const email = user.email.toLowerCase();
-  const stmt = db.prepare(
-    `INSERT INTO users(${USER_WRITE_COLUMNS.join(', ')}) ` +
-    `SELECT ${USER_WRITE_COLUMNS.map(() => '?').join(', ')} ` +
-    'WHERE NOT EXISTS (SELECT 1 FROM users LIMIT 1)'
-  );
-  const insert = safeBind(
-    stmt,
+async function userInsertValues(user: User, secret?: string): Promise<unknown[]> {
+  return [
     user.id,
-    email,
+    user.email.toLowerCase(),
     user.name,
     user.masterPasswordHint,
     user.masterPasswordHash,
@@ -309,8 +302,17 @@ export async function createFirstUser(db: D1Database, safeBind: SafeBind, user: 
     user.yubikeyNfc ? 1 : 0,
     user.apiKey,
     user.createdAt,
-    user.updatedAt
+    user.updatedAt,
+  ];
+}
+
+export async function createFirstUser(db: D1Database, safeBind: SafeBind, user: User, secret?: string): Promise<boolean> {
+  const stmt = db.prepare(
+    `INSERT INTO users(${USER_WRITE_COLUMNS.join(', ')}) ` +
+    `SELECT ${USER_WRITE_COLUMNS.map(() => '?').join(', ')} ` +
+    'WHERE NOT EXISTS (SELECT 1 FROM users LIMIT 1)'
   );
+  const insert = safeBind(stmt, ...await userInsertValues(user, secret));
 
   // The insert is guarded by the empty-instance and unregistered checks; the
   // registration flag is written in the same D1 batch so a redeploy can never
@@ -322,6 +324,32 @@ export async function createFirstUser(db: D1Database, safeBind: SafeBind, user: 
   return (result.meta.changes ?? 0) > 0;
 }
 
+// deep4320: invite registration as a conditional insert, like
+// createFirstUser. The row lands only while this attempt's invite
+// mark is still in place and an active admin still exists — if
+// the last admin was deleted/banned between the invite mark and
+// the insert, an unconditional create would strand a lone
+// non-admin in an instance nobody can administer (and block
+// first-admin setup). False = guard refused, nothing inserted.
+export async function createInvitedUser(
+  db: D1Database,
+  safeBind: SafeBind,
+  user: User,
+  inviteCode: string,
+  secret?: string
+): Promise<boolean> {
+  const stmt = db.prepare(
+    `INSERT INTO users(${USER_WRITE_COLUMNS.join(', ')}) ` +
+    `SELECT ${USER_WRITE_COLUMNS.map(() => '?').join(', ')} ` +
+    "WHERE EXISTS (SELECT 1 FROM invites WHERE code = ? AND status = 'used' AND used_by = ?) " +
+    "AND EXISTS (SELECT 1 FROM users WHERE role = 'admin' AND status = 'active')"
+  );
+  const result = await safeBind(
+    stmt, ...await userInsertValues(user, secret), inviteCode, user.id
+  ).run();
+  return (result.meta.changes ?? 0) > 0;
+}
+
 // Two-factor recovery as one D1 batch (implicit transaction): rotate the
 // recovery code and security stamp and clear every user-row factor first,
 // then delete passkey credentials (both purposes), refresh tokens and
@@ -330,6 +358,11 @@ export async function createFirstUser(db: D1Database, safeBind: SafeBind, user: 
 // concurrent credential change makes the whole batch a no-op instead of a
 // half-recovered account. The caller mutates `user` to the recovered state
 // (new recovery code/stamp included) and passes the previous stamp.
+// deep4320: the UPDATE also binds the snapshot's stored recovery-code
+// value — a step-up rotation replaces the code without rotating the
+// stamp, so stamp-only CAS would let the just-killed code strip every
+// factor if recovery verified it before the rotation landed. Objects
+// without a read snapshot keep the stamp-only guard.
 export async function applyTwoFactorRecovery(
   db: D1Database,
   user: User,
@@ -340,14 +373,19 @@ export async function applyTwoFactorRecovery(
     user.totpRecoveryCode, secret, user.id, 'totp_recovery_code'
   );
   const guard = 'EXISTS (SELECT 1 FROM users WHERE id = ? AND security_stamp = ?)';
+  const readSnapshot = userSnapshots.get(user);
+  const recoveryCas = readSnapshot ? ' AND totp_recovery_code IS ?' : '';
+  const recoveryCasBinds = readSnapshot
+    ? [readSnapshot[USER_WRITE_COLUMNS.indexOf('totp_recovery_code')] ?? null]
+    : [];
   const [result] = await db.batch([
     db.prepare(
       'UPDATE users SET totp_secret = NULL, totp_recovery_code = ?, ' +
       'yubikey_key1 = NULL, yubikey_key2 = NULL, yubikey_key3 = NULL, ' +
       'yubikey_key4 = NULL, yubikey_key5 = NULL, yubikey_nfc = 0, ' +
       'api_key = NULL, security_stamp = ?, updated_at = ? ' +
-      "WHERE id = ? AND security_stamp = ? AND status = 'active'"
-    ).bind(sealedRecoveryCode, user.securityStamp, user.updatedAt, user.id, previousSecurityStamp),
+      "WHERE id = ? AND security_stamp = ? AND status = 'active'" + recoveryCas
+    ).bind(sealedRecoveryCode, user.securityStamp, user.updatedAt, user.id, previousSecurityStamp, ...recoveryCasBinds),
     db.prepare(`DELETE FROM webauthn_credentials WHERE user_id = ? AND ${guard}`)
       .bind(user.id, user.id, user.securityStamp),
     db.prepare(`DELETE FROM refresh_tokens WHERE user_id = ? AND ${guard}`)

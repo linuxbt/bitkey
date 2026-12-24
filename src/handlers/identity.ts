@@ -1763,7 +1763,11 @@ export async function handleRevocation(request: Request, env: Env): Promise<Resp
   if (token) {
     // deep840 A2: revoking a refresh token also rotates the device
     // session stamp (access tokens die immediately) and pushes logout.
-    const record = await storage.getRefreshTokenRecord(token).catch(() => null);
+    // deep4320: a spent (already rotated) token deletes the family
+    // too, so it must resolve the family owner the same way —
+    // otherwise the live access token / socket outlive revocation.
+    const record = await storage.getRefreshTokenRecord(token).catch(() => null)
+      ?? await storage.getSpentRefreshTokenRecord(token).catch(() => null);
     // Best-effort: RFC 7009 revocation still clears cookies and
     // returns 200 even if the delete itself fails.
     await storage.deleteRefreshToken(token).catch(() => undefined);

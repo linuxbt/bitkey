@@ -414,6 +414,9 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const existing = await storage.getDevice(userId, identifier);
+  // deep4320: a banned device cannot re-register (which would also
+  // re-point its push token below); unban is an admin action.
+  if (existing?.banned) return errorResponse('Device is banned', 403);
   // An omitted name keeps the stored one instead of counting as a rename
   // to the placeholder.
   const name = suppliedName || existing?.name || 'Unknown device';
@@ -1283,6 +1286,8 @@ export async function handleUpdateDeviceToken(
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const device = await storage.getDevice(userId, normalized);
   if (!device) return errorResponse('Device not found', 404);
+  // deep4320: check banned before registering with the push relay.
+  if (device.banned) return errorResponse('Device is banned', 403);
 
   const pushUuid = device.pushUuid || generateUUID();
   const updated = await storage.updateDevicePushToken(userId, normalized, pushUuid, pushToken);

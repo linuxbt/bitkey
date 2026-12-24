@@ -80,6 +80,10 @@ const MAX_BACKUP_EXTRACTED_BYTES = 64 * 1024 * 1024;
 // MAX_BACKUP_DB_JSON_BYTES / MAX_BACKUP_DB_ENC_BYTES are defined in
 // backup-v4.ts (shared with the recovery CLI) and imported above.
 const MAX_BACKUP_PATH_SEGMENT_LENGTH = 128;
+// deep4320: single-entry caps for the two JSON entries, enforced in the
+// full-archive unzip filter too (selective reads already capped them).
+export const MAX_BACKUP_MANIFEST_BYTES = 16 * 1024 * 1024;
+export const MAX_BACKUP_SIGNATURE_BYTES = 1024 * 1024;
 
 export interface BackupManifest {
   formatVersion: 4;
@@ -461,7 +465,7 @@ function readArchiveExportedAt(bytes: Uint8Array): {
     // the catch below: exportedAt stays null, stale=true.
     const files = unzipBackupArchiveEntries(
       bytes,
-      { 'manifest.json': 16 * 1024 * 1024, 'signature.json': 1024 * 1024 },
+      { 'manifest.json': MAX_BACKUP_MANIFEST_BYTES, 'signature.json': MAX_BACKUP_SIGNATURE_BYTES },
       (name) => { if (name === 'db.enc') encryptedV4 = true; }
     );
     const decoder = new TextDecoder();
@@ -502,7 +506,7 @@ export function isEncryptedV4BackupArchive(bytes: Uint8Array): boolean {
  */
 export function readBackupArchiveManifest(bytes: Uint8Array): BackupManifest | null {
   try {
-    const files = unzipBackupArchiveEntries(bytes, { 'manifest.json': 16 * 1024 * 1024 });
+    const files = unzipBackupArchiveEntries(bytes, { 'manifest.json': MAX_BACKUP_MANIFEST_BYTES });
     if (!files['manifest.json']) return null;
     return JSON.parse(new TextDecoder().decode(files['manifest.json'])) as BackupManifest;
   } catch {
@@ -664,6 +668,12 @@ function createBackupUnzipFilter(): (file: UnzipFileInfo) => boolean {
     if (file.name === 'db.enc' && originalSize > MAX_BACKUP_DB_ENC_BYTES) {
       throw new Error('Backup archive database payload is too large');
     }
+    if (file.name === 'manifest.json' && originalSize > MAX_BACKUP_MANIFEST_BYTES) {
+      throw new Error('Backup archive manifest is too large');
+    }
+    if (file.name === 'signature.json' && originalSize > MAX_BACKUP_SIGNATURE_BYTES) {
+      throw new Error('Backup archive signature is too large');
+    }
     totalOriginalBytes += originalSize;
     totalCompressedBytes += compressedSize;
     if (totalOriginalBytes > MAX_BACKUP_EXTRACTED_BYTES
@@ -750,6 +760,12 @@ export async function parseBackupArchive(
     }
     if (entry === 'db.json' && entryBytes.byteLength > MAX_BACKUP_DB_JSON_BYTES) {
       throw new Error('Backup archive database payload is too large');
+    }
+    if (entry === 'manifest.json' && entryBytes.byteLength > MAX_BACKUP_MANIFEST_BYTES) {
+      throw new Error('Backup archive manifest is too large');
+    }
+    if (entry === 'signature.json' && entryBytes.byteLength > MAX_BACKUP_SIGNATURE_BYTES) {
+      throw new Error('Backup archive signature is too large');
     }
     if (totalExtractedBytes > MAX_BACKUP_EXTRACTED_BYTES) {
       throw new Error('Backup archive expands beyond the current restore limit');

@@ -397,12 +397,12 @@ test('step-up failures are recorded in the cross-IP account budget and the hourl
   // Authenticated budget row (deep360 #33 separation).
   const key = `account:stepup:${createHash('sha256').update(user.id).digest('hex')}:auth`;
   assert.equal(await verifyExistingTwoFactorStepUp(env, stepUpStorage(0), user, { recoveryCode: 'wrong' }), false);
-  assert.equal(await verifyExistingTwoFactorStepUp(env, stepUpStorage(0), user, {}), false);
+  assert.equal(await verifyExistingTwoFactorStepUp(env, stepUpStorage(0), user, {}), false); // deep4320: empty proof burns no budget
   const row = sqlite.prepare('SELECT attempts FROM login_attempts_ip WHERE ip = ?').get(key) as { attempts: number };
-  assert.equal(row.attempts, 2);
+  assert.equal(row.attempts, 1);
   // Success refunds only its own reservation; prior failures stay counted.
   assert.equal(await verifyExistingTwoFactorStepUp(env, stepUpStorage(0), user, { recoveryCode: STEP_UP_RECOVERY }), true);
-  assert.equal((sqlite.prepare('SELECT attempts FROM login_attempts_ip WHERE ip = ?').get(key) as { attempts: number }).attempts, 2);
+  assert.equal((sqlite.prepare('SELECT attempts FROM login_attempts_ip WHERE ip = ?').get(key) as { attempts: number }).attempts, 1);
   // At the hourly cap even a correct proof is refused until the window decays.
   sqlite.prepare('UPDATE login_attempts_ip SET attempts = 30, updated_at = ? WHERE ip = ?')
     .run(Date.now(), key);

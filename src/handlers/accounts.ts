@@ -573,7 +573,17 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
       return denied;
     }
     registrationQuotaConsumed = true;
-    await storage.createUser(user);
+    // deep4320: conditional insert — lands only while this
+    // attempt's invite mark and an active admin both still exist.
+    // A refused guard inserted nothing: refund the daily unit,
+    // hand the invite back, and ask for a retry like the
+    // first-admin race above.
+    if (!await storage.createInvitedUser(user, inviteCode)) {
+      await refundInstanceDailyLimit(env.DB, 'registrations', 1, registrationReservation.bucketKey);
+      registrationQuotaConsumed = false;
+      await storage.revertInviteUsed(inviteCode, user.id);
+      return errorResponse('Registration is temporarily unavailable, retry once', 409);
+    }
   } catch (error) {
     // deep2760: createUser may have landed despite the error
     // (uncertain outcome). If this user row exists, the invite

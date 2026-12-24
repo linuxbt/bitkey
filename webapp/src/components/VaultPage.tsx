@@ -814,6 +814,9 @@ const folderName = useCallback((id: string | null | undefined): string => {
     }
     const empty = createEmptyDraft(type);
     draftBaselineRef.current = draftSnapshot(empty);
+    // deep4320: a proof typed for the previous edit/delete context
+    // must not carry into the next one.
+    setSensitiveProof(EMPTY_SENSITIVE_PROOF);
     setDraft(empty);
     setIsCreating(true);
     setIsEditing(true);
@@ -834,6 +837,9 @@ const folderName = useCallback((id: string | null | undefined): string => {
     if (!selectedCipher) return;
     const initial = draftFromCipher(selectedCipher);
     draftBaselineRef.current = draftSnapshot(initial);
+    // deep4320: a proof typed for the previous edit/delete context
+    // must not carry into the next one.
+    setSensitiveProof(EMPTY_SENSITIVE_PROOF);
     setDraft(initial);
     setIsCreating(false);
     setIsEditing(true);
@@ -850,6 +856,9 @@ const folderName = useCallback((id: string | null | undefined): string => {
     if (saveInFlightRef.current) return;
     const returnToDetail = isMobileLayout && !isCreating && !!selectedCipher;
     draftBaselineRef.current = null;
+    // deep4320: a proof typed for the previous edit/delete context
+    // must not carry into the next one.
+    setSensitiveProof(EMPTY_SENSITIVE_PROOF);
     setDraft(null);
     setIsEditing(false);
     setIsCreating(false);

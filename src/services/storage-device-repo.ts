@@ -350,7 +350,8 @@ export async function updateDevicePushToken(
   const result = await db
     .prepare(
       'UPDATE devices SET push_uuid = ?, push_token = ?, updated_at = ? ' +
-        'WHERE user_id = ? AND device_identifier = ?'
+        // deep4320: a banned device must not (re)point its push token.
+        'WHERE user_id = ? AND device_identifier = ? AND COALESCE(banned, 0) = 0'
     )
     .bind(pushUuid, pushToken, now, userId, deviceIdentifier)
     .run();

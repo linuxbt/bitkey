@@ -254,6 +254,20 @@ async function verifyExistingTwoFactorStepUpInner(
     return true;
   }
 
+  const totpCode = totpEnabled
+    ? readBodyString(body, [
+      'currentTotpToken', 'CurrentTotpToken',
+      'twoFactorToken', 'TwoFactorToken',
+      'totpToken', 'TotpToken',
+    ]).trim()
+    : '';
+  const recoveryCode = readBodyString(body, ['recoveryCode', 'RecoveryCode']);
+  // deep4320: no proof presented at all is not a guess — refuse
+  // without reserving budget or writing a failure audit, so an
+  // empty-body probe (or a client that simply omits the fields)
+  // cannot burn the owner's hourly step-up budget or flood the log.
+  if (!totpCode && !recoveryCode.trim()) return false;
+
   const rateLimit = new RateLimitService(env.DB);
   const budgetKey = await stepUpBudgetKey(user.id);
   let reserved = false;
@@ -278,21 +292,15 @@ async function verifyExistingTwoFactorStepUpInner(
 
   let verified = false;
   if (totpEnabled) {
-    const code = readBodyString(body, [
-      'currentTotpToken', 'CurrentTotpToken',
-      'twoFactorToken', 'TwoFactorToken',
-      'totpToken', 'TotpToken',
-    ]).trim();
     // deep3240: cap candidate length before any TOTP work.
-    if (code && code.length <= 64) {
-      const matchedCounter = await findMatchingTotpCounter(user.totpSecret || '', code);
+    if (totpCode && totpCode.length <= 64) {
+      const matchedCounter = await findMatchingTotpCounter(user.totpSecret || '', totpCode);
       verified = matchedCounter != null
         && await storage.consumeTotpLoginCounter(user.id, matchedCounter);
     }
   }
   let verifiedViaRecoveryCode = false;
   if (!verified) {
-    const recoveryCode = readBodyString(body, ['recoveryCode', 'RecoveryCode']);
     verifiedViaRecoveryCode = !!recoveryCode.trim()
       && recoveryCode.length <= 256
       && recoveryCodeEquals(recoveryCode, user.totpRecoveryCode);

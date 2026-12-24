@@ -247,7 +247,7 @@ FROM sends WHERE password_hash = '$invalid$';
 
 ## 可选功能开关
 
-以下功能均**默认关闭**，可以分别启用。在 Cloudflare Worker 的 **Settings → Builds** 中按需添加构建变量。构建命令使用 `npm run build:ci`（先跑本地 lockfile/域名校验，再构建前端资源；部署命令只跑本地 lockfile/域名校验；双 tsc、全测试与 registry 联网校验在 GitHub Actions CI 里跑），部署命令使用 `npm run deploy`。每次修改后都要重新构建并部署。仅在 Worker 运行时的 Variables and Secrets 中添加同名变量无法启用功能。这三个 `ENABLE_*` 构建变量是唯一的明文变量：所有 Worker **运行时**变量（包括带同样前缀的 `ENABLE_PUSH_RELAY`）一律配置为 Cloudflare **Secret**，不要用控制台 Text，也不要写进 Wrangler 配置的明文 `[vars]`。
+以下功能均**默认关闭**，可以分别启用。在 Cloudflare Worker 的 **Settings → Builds** 中按需添加构建变量。构建命令使用 `node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry && npm ci --legacy-peer-deps && npm run build:ci`，并设置构建变量 `SKIP_DEPENDENCY_INSTALL=1`，避免依赖在 lockfile/registry 校验之前被自动安装（部署命令只跑本地 lockfile/域名校验；双 tsc 与全测试在 GitHub Actions CI 里跑），部署命令使用 `npm run deploy`。每次修改后都要重新构建并部署。仅在 Worker 运行时的 Variables and Secrets 中添加同名变量无法启用功能。这三个 `ENABLE_*` 构建变量加上 `SKIP_DEPENDENCY_INSTALL=1` 是唯一的明文变量：所有 Worker **运行时**变量（包括带同样前缀的 `ENABLE_PUSH_RELAY`）一律配置为 Cloudflare **Secret**，不要用控制台 Text，也不要写进 Wrangler 配置的明文 `[vars]`。
 
 | 启用所需的构建变量 | 关闭时的行为 |
 |---|---|
@@ -327,7 +327,7 @@ Bitkey 自有密码面只用最高 NIST 类别：ML-KEM-1024（与 P-384 混合�
 先 `npm ci` 安装锁定版依赖，再用 `npx --no-install` 使用本地 `tsx`，避免从注册表拉取未锁定版本（Node.js 版本须符合 `engines`）：
 
 ```powershell
-node scripts/validate-supply-chain.mjs --lockfile
+node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry
 npm ci --legacy-peer-deps
 npx --no-install tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
 ```
@@ -354,7 +354,7 @@ npx --no-install tsx scripts/bitkey-recovery.ts verify --recovery-file $HOME\Bit
 2. 使用首次配置备份时保存的那份，不要用还原当天从可能已失陷的服务器现下载的。
 
 ```powershell
-node scripts/validate-supply-chain.mjs --lockfile
+node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry
 npm ci --legacy-peer-deps
 npx --no-install tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_YYYYMMDD_HHMMSS_abcde.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --signer-key $HOME\BitkeyRecovery\backup-signer-public.json --out-dir .\restored
 ```
@@ -419,7 +419,7 @@ Android、iOS 和桌面端尚待实测。浏览器扩展的双向编辑同步、
 
 1. Fork [Bitkey 仓库](https://github.com/linuxbt/bitkey)到自己的 GitHub 账号（Cloudflare 看不到仓库时改名，见常见问题）。
 2. 进入 [Cloudflare Workers & Pages](https://dash.cloudflare.com/?to=/:account/workers-and-pages/create)，选择 Continue with GitHub 并选择你的仓库。项目名用 `bitkey`；如出现资源选择，D1 创建/选择 `bitkey-db`，KV 创建/选择 `bitkey`。不需要 R2。
-3. 构建命令填 `npm run build:ci`，部署命令填 `npm run deploy`（默认 KV；`npm run deploy:kv` 等效），根目录 `/`，生产分支 `main`。先部署一次，让 Worker 存在。注意 cron 触发器首次部署即生效；Secret 设置完成（无 dummy 值、`JWT_SECRET` 足够强）且首管理员注册完成之前，定时备份/清理都是 no-op，但注册前仍须核对绑定（第 6 步），并尽快走完第 4–7 步。
+3. 构建命令填 `node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry && npm ci --legacy-peer-deps && npm run build:ci`，部署命令填 `npm run deploy`（默认 KV；`npm run deploy:kv` 等效），根目录 `/`，生产分支 `main`，并设置构建变量 `SKIP_DEPENDENCY_INSTALL=1`，避免 Workers Builds 在 lockfile/registry 校验之前自动安装依赖。若向导在首次安装时不提供构建变量入口，首次安装/部署完成后立刻到 **Settings → Builds** 补设 `SKIP_DEPENDENCY_INSTALL=1`（并核对构建命令），**务必在同步或推送任何更新之前先设好**。先部署一次，让 Worker 存在。注意 cron 触发器首次部署即生效；Secret 设置完成（无 dummy 值、`JWT_SECRET` 足够强）且首管理员注册完成之前，定时备份/清理都是 no-op，但注册前仍须核对绑定（第 6 步），并尽快走完第 4–7 步。
 4. 打开 Worker → **Settings → Variables and Secrets**，添加以下**运行时 Secret**（类型选 **Secret**，不是构建变量；各自独立生成、不要复用主密码、离线备份）：
    - `JWT_SECRET`——至少 32 字符的强随机字符串（建议 64 位十六进制）。
    - `ACCOUNT_ENCRYPTION_KEY`——32 个随机字节的标准 Base64（44 字符，末尾 `=`）。
@@ -477,7 +477,7 @@ Android、iOS 和桌面端尚待实测。浏览器扩展的双向编辑同步、
 ```powershell
 git clone https://github.com/linuxbt/bitkey.git
 cd bitkey
-node scripts/validate-supply-chain.mjs --lockfile
+node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry
 npm ci --legacy-peer-deps
 npx --no-install wrangler login
 
@@ -515,7 +515,7 @@ npm run deploy:kv
 本地开发通过 Wrangler 以模拟 D1/KV 运行 Worker，不需要 Cloudflare 账号。密钥来自被 gitignore 的 `.dev.vars` 文件（生产环境用 Cloudflare Secret，绝不要把生产值抄进来）：
 
 ```powershell
-node scripts/validate-supply-chain.mjs --lockfile
+node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry
 npm ci --legacy-peer-deps
 Copy-Item .dev.vars.example .dev.vars   # POSIX: cp .dev.vars.example .dev.vars
 # 编辑 .dev.vars：把每个 dummy 值换成本地一次性值。

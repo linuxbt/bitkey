@@ -212,6 +212,27 @@ export async function rebindRefreshTokenDeviceStamp(
     .run();
 }
 
+// deep4320: owner of the live family a spent (already rotated)
+// token belonged to, so revoking with the spent token can still
+// rotate the device stamp and push logout like revoking with the
+// current one. Same used_refresh_tokens family lookup the delete
+// below uses; null once the family itself is gone.
+export async function getSpentRefreshTokenRecord(
+  db: D1Database,
+  refreshTokenKey: RefreshTokenKeyFn,
+  token: string
+): Promise<{ userId: string; deviceIdentifier: string | null } | null> {
+  const tokenKey = await refreshTokenKey(token);
+  const row = await db
+    .prepare(
+      'SELECT refresh_tokens.user_id, refresh_tokens.device_identifier FROM refresh_tokens ' +
+      'WHERE family_id = (SELECT family_id FROM used_refresh_tokens WHERE token = ?) LIMIT 1'
+    )
+    .bind(tokenKey)
+    .first<{ user_id: string; device_identifier: string | null }>();
+  return row ? { userId: row.user_id, deviceIdentifier: row.device_identifier ?? null } : null;
+}
+
 export async function deleteRefreshToken(db: D1Database, refreshTokenKey: RefreshTokenKeyFn, token: string): Promise<void> {
   const tokenKey = await refreshTokenKey(token);
   await db.prepare('DELETE FROM refresh_tokens WHERE token = ? OR family_id = (SELECT family_id FROM used_refresh_tokens WHERE token = ?)')

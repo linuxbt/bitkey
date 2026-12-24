@@ -337,10 +337,10 @@ function canonicalRemoteAttachmentIndex(
 const REMOTE_ATTACHMENT_SYNC_EXTERNAL_SUBREQUEST_LIMIT = 50;
 const REMOTE_ATTACHMENT_SYNC_SUBREQUEST_RESERVE = 6;
 const REMOTE_ATTACHMENT_SYNC_MAX_WEB_DAV_BATCH_SIZE = 11;
-// Each blob costs up to four subrequests (deep480 #3): stat +
-// content-hash download before a sync-skip, or put + read-back hash
-// verification after an upload (stat+download+put+download when a
-// same-size corrupt blob must be replaced).
+// Each blob costs up to five subrequests (deep480 #3, deep4320):
+// stat + content-hash download before a sync-skip, or put + read-back
+// hash verification after an upload (stat+download+put+download when a
+// same-size corrupt blob must be replaced), plus directory ensures.
 const REMOTE_ATTACHMENT_SYNC_MAX_S3_BATCH_SIZE = 11;
 const REMOTE_ATTACHMENT_RESTORE_BATCH_SIZE = 40;
 
@@ -365,7 +365,7 @@ function getRemoteAttachmentSyncBatchSize(destination: BackupDestinationRecord):
 
   return Math.max(1, Math.min(
     REMOTE_ATTACHMENT_SYNC_MAX_WEB_DAV_BATCH_SIZE,
-    Math.floor(available / 4)
+    Math.floor(available / 5)
   ));
 }
 
@@ -1905,7 +1905,12 @@ async function sha256HexOfBytes(bytes: Uint8Array): Promise<string> {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-/** Stash the confirmation; returns the stored value for exact-match cleanup. */
+/** Stash the confirmation; returns the stored value for exact-match cleanup.
+ * deep4320: CAS — a live stash is never overwritten by a concurrent
+ * restore (the first restore's runner would consume/mismatch the
+ * second's confirmation). Only an absent or expired row may be
+ * replaced, via compareAndSwapConfigValue; losing the CAS race
+ * re-reads and refuses if the winner's stash is live. */
 export async function stashRemoteRestoreConfirmation(
   storage: StorageService,
   confirmation: Omit<RemoteRestoreConfirmation, 'expiresAt'>
@@ -1914,8 +1919,25 @@ export async function stashRemoteRestoreConfirmation(
     ...confirmation,
     expiresAt: Date.now() + REMOTE_RESTORE_CONFIRMATION_TTL_MS,
   } satisfies RemoteRestoreConfirmation);
-  await storage.setConfigValue(REMOTE_RESTORE_CONFIRMATION_CONFIG_KEY, value);
-  return value;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const existing = await storage.getConfigValue(REMOTE_RESTORE_CONFIRMATION_CONFIG_KEY);
+    if (existing) {
+      let expiresAt = NaN;
+      try {
+        expiresAt = Number((JSON.parse(existing) as RemoteRestoreConfirmation)?.expiresAt);
+      } catch { /* unparseable row counts as expired/replaceable */ }
+      if (Number.isFinite(expiresAt) && expiresAt > Date.now()) {
+        throw new Error(
+          'Restore confirmation is already pending for another remote restore; wait for it to finish or expire');
+      }
+    }
+    if (await storage.compareAndSwapConfigValue(
+      REMOTE_RESTORE_CONFIRMATION_CONFIG_KEY, existing, value)) {
+      return value;
+    }
+  }
+  throw new Error(
+    'Restore confirmation is already pending for another remote restore; wait for it to finish or expire');
 }
 
 /** Delete the stash only if it is still the exact value we wrote.
@@ -2847,27 +2869,30 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
     const stepUpError = await requireStepUpProof(
       actorUser, env, body as Record<string, unknown>, stepUpResult);
     if (stepUpError) return attachRotatedRecoveryCode(stepUpError, stepUpResult);
-    const restoreReservation: { bucketKey?: string } = {};
-    const denied = await enforceInstanceDailyLimit(env.DB, 'restores', 1, restoreReservation);
-    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
     const targetDeviceIdentifier = String(request.headers.get('X-NodeWarden-Acting-Device-Id') || '').trim() || null;
     // Bind the confirmation to the exact bytes verified here. The durable
     // runner re-downloads by path; importAndAuditRemoteBackupFile consumes
     // this stash and refuses a swapped archive (exportedAt TOCTOU).
-    let confirmationValue: string;
+    // deep4320: stash first (CAS) — a concurrent restore already holding
+    // the stash is refused 409 BEFORE the daily restore quota is deducted.
+    const confirmationValue = await stashRemoteRestoreConfirmation(storage, {
+      actorUserId: actorUser.id,
+      destinationId: destination.id,
+      path,
+      confirmedExportedAt,
+      archiveSha256Hex: await sha256HexOfBytes(remoteFile.bytes),
+    });
+    const restoreReservation: { bucketKey?: string } = {};
+    let denied: Response | null;
     try {
-      confirmationValue = await stashRemoteRestoreConfirmation(storage, {
-        actorUserId: actorUser.id,
-        destinationId: destination.id,
-        path,
-        confirmedExportedAt,
-        archiveSha256Hex: await sha256HexOfBytes(remoteFile.bytes),
-      });
+      denied = await enforceInstanceDailyLimit(env.DB, 'restores', 1, restoreReservation);
     } catch (error) {
-      // The runner never started: refund the daily slot.
-      await refundInstanceDailyLimit(env.DB, 'restores', 1, restoreReservation.bucketKey)
-        .catch(() => undefined);
+      await clearRemoteRestoreConfirmation(env, confirmationValue).catch(() => undefined);
       throw error;
+    }
+    if (denied) {
+      await clearRemoteRestoreConfirmation(env, confirmationValue).catch(() => undefined);
+      return attachRotatedRecoveryCode(denied, stepUpResult);
     }
     try {
       const imported = await restoreRemoteBackupInDurableObject(env, {

@@ -646,8 +646,18 @@ export class BackupTransferRunner {
          }
          // deep1440: enforce the per-blob cap during the download,
          // not after the whole blob is already buffered.
-         const file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`, this.env.BACKUP_ALLOWED_HOSTS, cap).catch(() => null);
-         if (!file) continue;
+         // deep4320: only a 404 is a genuinely missing blob. Any other
+         // failure (5xx, transport, oversize) is transient/unknown:
+         // mark the batch truncated so the loader falls back to the
+         // single-file download instead of caching the blob as absent.
+         let file: Awaited<ReturnType<typeof downloadRemoteBackupFile>> | null;
+         try {
+           file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`, this.env.BACKUP_ALLOWED_HOSTS, cap);
+         } catch (error) {
+           if (error instanceof Error && /download failed: 404$/.test(error.message)) continue;
+           truncated = true;
+           break;
+         }
          if (file.bytes.byteLength > cap) {
            truncated = true;
            continue;

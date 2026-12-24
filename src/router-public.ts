@@ -32,7 +32,7 @@ import {
 } from './handlers/notifications';
 import { handlePublicUploadSendFile } from './handlers/sends';
 import { canonicalWebsiteIconContentType } from './utils/content-type';
-import { jsonResponse, unsupportedResponse } from './utils/response';
+import { errorResponse, jsonResponse, unsupportedResponse } from './utils/response';
 import { StorageService } from './services/storage';
 import type { Env } from './types';
 import { getConfiguredWebAuthnAllowedOrigins, isConfiguredWebAuthnAllowedOrigin } from './utils/origins';
@@ -157,7 +157,10 @@ export function normalizeIconHost(rawHost: string): string | null {
     const labelOk = (label: string) => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label);
     if (labels.length < 2 || !labels.every(labelOk)) return null;
     // deep3240: reserved/internal suffixes never go to icon services.
-    if (['home', 'corp', 'intranet', 'onion', 'example', 'test', 'invalid', 'alt', 'arpa', 'local', 'internal', 'lan', 'localhost'].includes(tld)) return null;
+    if (['home', 'corp', 'intranet', 'onion', 'example', 'test', 'invalid', 'alt', 'arpa', 'local', 'internal', 'lan', 'localhost', 'localdomain'].includes(tld)) return null;
+    // deep4320: Tailscale MagicDNS names are private tailnet hosts;
+    // never disclose them to third-party icon services.
+    if (canonical === 'ts.net' || canonical.endsWith('.ts.net')) return null;
     return /^[a-z]{2,}$/.test(tld) || /^xn--[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(tld)
       ? canonical
       : null;
@@ -444,6 +447,11 @@ export async function handlePublicRoute(
 
   const publicSendUploadMatch = path.match(/^\/api\/sends\/([^/]+)\/file\/([^/]+)\/?$/i);
   if (publicSendUploadMatch && (method === 'POST' || method === 'PUT') && new URL(request.url).searchParams.has('token')) {
+    // deep4320: Origin check before the bucket deduction, like Send
+    // access — a cross-origin page holding an upload token must not
+    // burn the victim IP's public-upload bucket (or drive the upload).
+    const originBlock = sendAccessOriginBlock(request, env);
+    if (originBlock) return originBlock;
     const gated = await gatePublicBody('public-upload');
     if (gated instanceof Response) return gated;
     return handlePublicUploadSendFile(gated, env, publicSendUploadMatch[1], publicSendUploadMatch[2]);
@@ -610,12 +618,22 @@ export async function handlePublicRoute(
   }
 
   if (path === '/notifications/hub/negotiate' && method === 'POST') {
+    // deep4320: no Authorization at all is a certain 401 — answer it
+    // before deducting the shared public-read bucket.
+    if (!String(request.headers.get('Authorization') || '').trim()) {
+      return errorResponse('Unauthorized', 401);
+    }
     const gated = await gatePublicBody('public-read', LIMITS.rateLimit.publicReadRequestsPerMinute);
     if (gated instanceof Response) return gated;
     return handleNotificationsNegotiate(gated, env);
   }
 
   if (path === '/notifications/hub' && method === 'GET') {
+    // deep4320: non-websocket hub requests are a certain 426 — answer
+    // before deducting the shared public-read bucket.
+    if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+      return errorResponse('Expected websocket', 426);
+    }
     const blocked = await enforcePublicRateLimit('public-read', LIMITS.rateLimit.publicReadRequestsPerMinute);
     if (blocked) return blocked;
     return handleNotificationsHub(request, env);

@@ -11,6 +11,7 @@ import {
 } from './storage-config-repo';
 import {
   createFirstUser as createFirstStoredUser,
+  createInvitedUser as createInvitedStoredUser,
   createUser as createStoredUser,
   deleteUserById as deleteStoredUserById,
   getAllUsers as listStoredUsers,
@@ -29,6 +30,7 @@ import {
 } from './storage-user-repo';
 import {
   type AuditLogListOptions,
+  type AuditPruneConfigGuard,
   createAuditLog as createStoredAuditLog,
   createAuditLogStatement as buildStoredAuditLogStatement,
   clearAuditLogs as clearStoredAuditLogs,
@@ -133,6 +135,7 @@ import {
   rejectSpentRefreshTokenDetailed as rejectStoredSpentRefreshTokenDetailed,
   rotateRefreshToken as rotateStoredRefreshToken,
   getRefreshTokenRecord as findStoredRefreshTokenRecord,
+  getSpentRefreshTokenRecord as findStoredSpentRefreshTokenRecord,
   saveRefreshToken as saveStoredRefreshToken,
   buildSaveRefreshTokenStatement,
 } from './storage-refresh-token-repo';
@@ -697,6 +700,10 @@ export class StorageService {
     return createFirstStoredUser(this.db, this.safeBind.bind(this), user, this.accountEncryptionKey);
   }
 
+  async createInvitedUser(user: User, inviteCode: string): Promise<boolean> {
+    return createInvitedStoredUser(this.db, this.safeBind.bind(this), user, inviteCode, this.accountEncryptionKey);
+  }
+
   async deleteUserById(id: string, options: { requireAdminContinuity?: boolean } = {}): Promise<boolean> {
     return deleteStoredUserById(this.db, id, options);
   }
@@ -752,12 +759,12 @@ export class StorageService {
     return listStoredAuditLogs(this.db, options);
   }
 
-  async pruneAuditLogs(beforeIso: string): Promise<number> {
-    return pruneStoredAuditLogs(this.db, beforeIso);
+  async pruneAuditLogs(beforeIso: string, guard?: AuditPruneConfigGuard): Promise<number> {
+    return pruneStoredAuditLogs(this.db, beforeIso, guard);
   }
 
-  async pruneAuditLogsToMax(maxEntries: number): Promise<number> {
-    return pruneStoredAuditLogsToMax(this.db, maxEntries);
+  async pruneAuditLogsToMax(maxEntries: number, guard?: AuditPruneConfigGuard): Promise<number> {
+    return pruneStoredAuditLogsToMax(this.db, maxEntries, guard);
   }
 
   async clearAuditLogs(): Promise<number> {
@@ -1000,13 +1007,14 @@ export class StorageService {
   async bulkSoftDeleteCiphers(
     ids: string[],
     userId: string,
-    auditLog: AuditLog | null = null
+    auditLog: AuditLog | null = null,
+    changedOut?: { changed: number }
   ): Promise<string | null> {
     const date = new Date().toISOString();
     const tail: D1PreparedStatement[] = [revisionBumpStatement(this.db, userId, date)];
     if (auditLog) tail.push(buildStoredAuditLogStatement(this.db, auditLog));
     const result = await softDeleteStoredCiphers(
-      this.db, this.sqlChunkSize.bind(this), this.updateRevisionDate.bind(this), ids, userId, tail
+      this.db, this.sqlChunkSize.bind(this), this.updateRevisionDate.bind(this), ids, userId, tail, changedOut
     );
     if (!result) return null;
     return result.tailResults[0]?.results?.[0]?.revision_date ?? result.revisionDate ?? date;
@@ -1016,8 +1024,8 @@ export class StorageService {
     return restoreStoredCiphers(this.db, this.sqlChunkSize.bind(this), this.updateRevisionDate.bind(this), ids, userId);
   }
 
-  async bulkArchiveCiphers(ids: string[], userId: string): Promise<string | null> {
-    return archiveStoredCiphers(this.db, this.sqlChunkSize.bind(this), this.updateRevisionDate.bind(this), ids, userId);
+  async bulkArchiveCiphers(ids: string[], userId: string, changedOut?: { changed: number }): Promise<string | null> {
+    return archiveStoredCiphers(this.db, this.sqlChunkSize.bind(this), this.updateRevisionDate.bind(this), ids, userId, changedOut);
   }
 
   async bulkUnarchiveCiphers(ids: string[], userId: string): Promise<string | null> {
@@ -1050,8 +1058,8 @@ export class StorageService {
     return listStoredCiphersByIds(this.db, this.sqlChunkSize.bind(this), ids, userId);
   }
 
-  async bulkMoveCiphers(ids: string[], folderId: string | null, userId: string): Promise<string | null> {
-    return moveStoredCiphers(this.db, this.sqlChunkSize.bind(this), this.updateRevisionDate.bind(this), ids, folderId, userId);
+  async bulkMoveCiphers(ids: string[], folderId: string | null, userId: string, changedOut?: { changed: number }): Promise<string | null> {
+    return moveStoredCiphers(this.db, this.sqlChunkSize.bind(this), this.updateRevisionDate.bind(this), ids, folderId, userId, changedOut);
   }
 
   // --- Folders ---
@@ -1241,6 +1249,10 @@ export class StorageService {
       this.deleteRefreshToken.bind(this),
       token
     );
+  }
+
+  async getSpentRefreshTokenRecord(token: string): Promise<{ userId: string; deviceIdentifier: string | null } | null> {
+    return findStoredSpentRefreshTokenRecord(this.db, this.refreshTokenKey.bind(this), token);
   }
 
   async getRefreshTokenUserId(token: string): Promise<string | null> {
