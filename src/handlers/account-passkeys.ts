@@ -950,6 +950,16 @@ export async function handleUpdateAccountPasskeyEncryption(request: Request, env
     return errorResponse(error instanceof Error ? error.message : 'Passkey assertion failed', 400);
   }
 
+  // deep2520: re-read after the assertion (which bumps counter/
+  // updated_at) and CAS the key-set write on that version; a
+  // concurrent update/delete in between is a 409, not a silent
+  // overwrite of the newer key set with this stale one.
+  const currentCredential = await storage.getAccountPasskeyCredentialByCredentialId(
+    assertion.credential.credentialId);
+  if (!currentCredential || currentCredential.userId !== userId
+    || currentCredential.purpose !== 'login') {
+    return errorResponse('Passkey not found', 404);
+  }
   const updated = await storage.updateAccountPasskeyEncryption(
     userId,
     assertion.credential.credentialId,
@@ -959,9 +969,11 @@ export async function handleUpdateAccountPasskeyEncryption(request: Request, env
     prfKeySet.encryptedDirectUserKey,
     prfKeySet.mlkemPublicKey,
     prfKeySet.mlkemEncryptedPrivateKey,
-    prfKeySet.mlkemEncryptedUserKey
+    prfKeySet.mlkemEncryptedUserKey,
+    new Date().toISOString(),
+    currentCredential.updatedAt
   );
-  if (!updated) return errorResponse('Passkey not found', 404);
+  if (!updated) return errorResponse('Passkey was changed concurrently; retry', 409);
 
   await safeWriteAuditEvent(env, {
     actorUserId: userId,
@@ -1005,6 +1017,10 @@ export async function handleDeleteAccountPasskeyCredential(request: Request, env
   // intact instead of deleted-but-not-revoked, and the row deletion that
   // follows is idempotent.
   user.securityStamp = generateUUID();
+  // deep2520: clear the API key too, as the 2FA-factor delete does;
+  // a client_credentials key minted before the passkey removal must
+  // not outlive the credential revocation.
+  user.apiKey = null;
   user.updatedAt = new Date().toISOString();
   await storage.saveUser(user);
   await storage.deleteAccountPasskeyCredential(userId, credentialId);

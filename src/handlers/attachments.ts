@@ -1145,9 +1145,14 @@ export async function sweepOrphanedAttachmentBlobs(
         firstSeen[key] = nowMs;
       }
     }
+    // deep2520: keys on the page just scanned claim ledger slots
+    // first. Oldest-first slicing let a full ledger of off-page
+    // entries starve every new key for the whole retention window:
+    // never recorded, never age-proven, never swept.
+    const currentPageKeys = new Set(unknownAgeKeys);
     const entries = Object.entries(firstSeen)
-      .filter(([key, ts]) => unknownAgeKeys.includes(key) || nowMs - ts < ORPHAN_FIRST_SEEN_RETENTION_MS)
-      .sort((a, b) => a[1] - b[1])
+      .filter(([key, ts]) => currentPageKeys.has(key) || nowMs - ts < ORPHAN_FIRST_SEEN_RETENTION_MS)
+      .sort((a, b) => Number(currentPageKeys.has(b[0])) - Number(currentPageKeys.has(a[0])) || a[1] - b[1])
       .slice(0, ORPHAN_FIRST_SEEN_MAX_ENTRIES);
     await env.DB
       .prepare('INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')

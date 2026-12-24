@@ -380,7 +380,9 @@ test('3+5: chunk stat-verifies sync-skip and fencing blocks writes after destina
     return new Response(null, { status: 405 });
   });
 
-  const state: any = { storage: { get: async () => undefined, put: async () => {}, delete: async () => {} } };
+  const doStorage: any = { get: async () => undefined, put: async () => {}, delete: async () => {} };
+  doStorage.transaction = async (fn: any) => fn(doStorage);
+  const state: any = { storage: doStorage };
   const runner = new BackupTransferRunner(state, f.env);
   const fencing = {
     destinationId: destination.id,

@@ -122,6 +122,26 @@ const ALLOWED_METADATA_KEYS = new Set([
   // deep2160: device trust update/revoke metadata actually emitted.
   'changedDevices',
   'cleared',
+  // deep2520: invite lifecycle flag actually emitted.
+  'used',
+]);
+
+// deep2520: boolean metadata keys keep only real booleans. A
+// string/number under one of these keys ("false", 1) read back as
+// truthy in log viewers and misstates what happened.
+const BOOLEAN_METADATA_KEYS = new Set([
+  'webSession',
+  'verifyDevices',
+  'replaceExisting',
+  'includesAttachments',
+  'checksumMismatchAccepted',
+  'selfDelete',
+  'success',
+  'enabled',
+  'pinPreviousSigner',
+  'legacyExternalAttachmentsWithoutHash',
+  'reactivated',
+  'used',
 ]);
 
 const AUDIT_RETENTION_DAY_OPTIONS = [7, 30, 90, 180, 365] as const;
@@ -240,6 +260,27 @@ function sanitizeMetadata(metadata: Record<string, unknown>): Record<string, unk
       continue;
     }
     if (typeof value === 'object') continue;
+    if (BOOLEAN_METADATA_KEYS.has(key)) {
+      if (typeof value === 'boolean') clean[key] = value;
+      continue;
+    }
+    if (typeof value === 'number') {
+      if (Number.isFinite(value)) clean[key] = value;
+      continue;
+    }
+    if (typeof value === 'boolean') {
+      clean[key] = value;
+      continue;
+    }
+    // deep2520: inviteId is already a SHA-256 of the code; the
+    // generic 32+-hex redaction erased it entirely, breaking
+    // create/register/delete correlation. Keep it only in its
+    // exact 64-hex shape, redact anything else under the key.
+    if (key === 'inviteId' && typeof value === 'string'
+      && /^[0-9a-f]{64}$/i.test(value)) {
+      clean[key] = value.toLowerCase();
+      continue;
+    }
     clean[key] = typeof value === 'string'
       ? redactAuditMetadataValue(value).slice(0, MAX_METADATA_VALUE_LENGTH)
       : value;

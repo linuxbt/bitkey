@@ -827,7 +827,7 @@ function normalizeCipherSecureNoteForCompatibility(secureNote: any): CipherSecur
   const type = Number(secureNote?.type ?? secureNote?.Type ?? 0);
   return {
     ...secureNote,
-    type: Number.isFinite(type) ? type : 0,
+    type: Number.isFinite(type) ? Math.max(0, Math.min(2147483647, Math.trunc(type))) : 0,
   };
 }
 
@@ -1311,8 +1311,8 @@ function normalizeCipherFieldsForCompatibility(fields: any): any[] | null {
           // time with the cap named, never nulled here.
           name: optionalEncStringWithin(field.name, LIMITS.request.cipherFieldNameMaxEncLength),
           value: optionalEncStringWithin(field.value, LIMITS.request.cipherFieldValueMaxEncLength),
-        type: Number(field.type) || 0,
-        linkedId: field.linkedId ?? null,
+        type: normalizeScalarInt(field.type) ?? 0,
+        linkedId: normalizeScalarInt(field.linkedId),
       };
     })
     .filter(Boolean);
@@ -1405,7 +1405,12 @@ export function cipherToResponse(
     (passthrough as any).passport ?? null,
     PASSPORT_ENCRYPTED_KEYS
   );
-  const responseType = Number(cipher.type) || 1;
+  // deep2520: clamp legacy scalars to the wire shape — a stored
+  // type outside 1-8 (or fractional) breaks strict clients' sync
+  // parse for the whole vault, not just this item.
+  const rawResponseType = Number(cipher.type);
+  const responseType = Number.isInteger(rawResponseType)
+    && rawResponseType >= 1 && rawResponseType <= 8 ? rawResponseType : 1;
   const normalizedSecureNote = responseType === 2
     ? normalizeCipherSecureNoteForCompatibility((passthrough as any).secureNote ?? null) ?? { type: 0 }
     : null;
@@ -1417,6 +1422,8 @@ export function cipherToResponse(
     // Server-computed / enforced fields (always override)
     folderId: normalizeResponseFolderId(cipher.folderId, options.validFolderIds),
     type: responseType,
+    favorite: !!cipher.favorite,
+    reprompt: Number(cipher.reprompt) === 1 ? 1 : 0,
     // deep1080: single-user instance has no organizations; never echo
     // client-claimed org/collection/permission state back.
     organizationId: null,
@@ -1462,15 +1469,16 @@ export async function handleGetCiphers(request: Request, env: Env, userId: strin
   let filteredCiphers: Cipher[];
   let continuationToken: string | null = null;
   if (pagination) {
-    const pageRows = await storage.getCiphersPage(
+    const page = await storage.getCiphersPageCursor(
       userId,
       includeDeleted,
-      pagination.limit + 1,
+      pagination.limit,
       pagination.offset
     );
-    const hasNext = pageRows.length > pagination.limit;
-    filteredCiphers = hasNext ? pageRows.slice(0, pagination.limit) : pageRows;
-    continuationToken = hasNext ? encodeContinuationToken(pagination.offset + filteredCiphers.length) : null;
+    filteredCiphers = page.ciphers;
+    continuationToken = page.nextOffset !== null
+      ? encodeContinuationToken(page.nextOffset)
+      : null;
   } else {
     const ciphers = await storage.getAllCiphers(userId);
     filteredCiphers = includeDeleted
@@ -1569,8 +1577,16 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
   // deep840 M2: type must be an integer 1-8 when present (import
   // already enforces this); absent keeps the legacy default of 1.
   const rawCreateType = cipherData.type ?? cipherData.Type;
-  if (rawCreateType != null && (!Number.isInteger(Number(rawCreateType)) || Number(rawCreateType) < 1 || Number(rawCreateType) > 8)) {
+  // deep2520: strict scalars — "2"/true coerced through Number()
+  // and favorite:"false" through !!() silently stored the opposite
+  // of what the client sent.
+  if (rawCreateType != null && (typeof rawCreateType !== 'number'
+    || !Number.isInteger(rawCreateType) || rawCreateType < 1 || rawCreateType > 8)) {
     return errorResponse('Unsupported cipher type', 400);
+  }
+  const rawCreateFavorite = cipherData.favorite ?? cipherData.Favorite;
+  if (rawCreateFavorite != null && typeof rawCreateFavorite !== 'boolean') {
+    return errorResponse('favorite must be a boolean', 400);
   }
   const now = new Date().toISOString();
   // Opaque passthrough: spread ALL client fields to preserve unknown/future ones,
@@ -1721,8 +1737,13 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   // server-read row at write time still prevents lost updates.
 
   const rawNextType = cipherData.type ?? cipherData.Type;
-  if (rawNextType != null && (!Number.isInteger(Number(rawNextType)) || Number(rawNextType) < 1 || Number(rawNextType) > 8)) {
+  if (rawNextType != null && (typeof rawNextType !== 'number'
+    || !Number.isInteger(rawNextType) || rawNextType < 1 || rawNextType > 8)) {
     return errorResponse('Unsupported cipher type', 400);
+  }
+  const rawNextFavorite = cipherData.favorite ?? cipherData.Favorite;
+  if (rawNextFavorite != null && typeof rawNextFavorite !== 'boolean') {
+    return errorResponse('favorite must be a boolean', 400);
   }
   // typefix: a client that does not carry newer cipher types (SSH
   // key and beyond) reports a downgraded type and/or omits (or nulls)
@@ -2273,8 +2294,25 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
   }
 
   // deep2400: PascalCase aliases mean the same partial update, not
-  // a silent no-op success.
+  // a silent no-op success. deep2520: an alias with an illegal type,
+  // or both spellings disagreeing, is a 400 — not a silent ignore
+  // of the half the client meant.
   const rawBody = body as Record<string, unknown>;
+  if (rawBody.Favorite !== undefined && typeof rawBody.Favorite !== 'boolean') {
+    return errorResponse('Favorite must be a boolean', 400);
+  }
+  if (rawBody.FolderId !== undefined && rawBody.FolderId !== null
+    && typeof rawBody.FolderId !== 'string') {
+    return errorResponse('FolderId must be a string or null', 400);
+  }
+  if (body.favorite !== undefined && rawBody.Favorite !== undefined
+    && body.favorite !== rawBody.Favorite) {
+    return errorResponse('favorite and Favorite disagree', 400);
+  }
+  if (body.folderId !== undefined && rawBody.FolderId !== undefined
+    && normalizeOptionalId(body.folderId) !== normalizeOptionalId(rawBody.FolderId as string | null)) {
+    return errorResponse('folderId and FolderId disagree', 400);
+  }
   if (body.favorite === undefined && typeof rawBody.Favorite === 'boolean') body.favorite = rawBody.Favorite;
   if (body.folderId === undefined && (typeof rawBody.FolderId === 'string' || rawBody.FolderId === null)) {
     body.folderId = rawBody.FolderId as string | null;

@@ -417,7 +417,9 @@ async function getPushAccessToken(env: Env, allowReinstall = true): Promise<stri
     return null;
   }
 
-  const expiresInSeconds = Math.max(60, Number(body?.expires_in || 3600));
+  // deep2520: clamp the relay-supplied lifetime; an absurd
+  // expires_in must not pin a token in cache effectively forever.
+  const expiresInSeconds = Math.min(86_400, Math.max(60, Number(body?.expires_in || 3600) || 3600));
   cachedPushAccessToken = {
     token,
     expiresAt: now + Math.floor(expiresInSeconds * 500),
@@ -426,7 +428,7 @@ async function getPushAccessToken(env: Env, allowReinstall = true): Promise<stri
   return token;
 }
 
-async function postToPushRelay(env: Env, path: string, body?: unknown): Promise<boolean> {
+async function postToPushRelay(env: Env, path: string, body?: unknown, retried401 = false): Promise<boolean> {
   const token = await getPushAccessToken(env);
   if (!token) return false;
 
@@ -446,6 +448,15 @@ async function postToPushRelay(env: Env, path: string, body?: unknown): Promise<
   if (!response) return false;
 
   if (!response.ok) {
+    // deep2520: a 401 means the cached access token died early
+    // (revoked/rotated upstream); drop it and retry exactly once
+    // with a fresh token instead of failing every push until the
+    // cache entry ages out.
+    if (response.status === 401 && !retried401) {
+      await response.body?.cancel().catch(() => undefined);
+      cachedPushAccessToken = null;
+      return postToPushRelay(env, path, body, true);
+    }
     console.error('Bitwarden push relay request failed:', path, response.status, ((await readPushResponseText(response)) || '').slice(0, 200));
     return false;
   }
@@ -487,6 +498,8 @@ export async function registerMobilePushDevice(
   }
 ): Promise<boolean> {
   if (!isPushRelayEnabled(env)) return false;
+  // deep2520: never relay an oversized push token, whoever called.
+  if (!input.pushToken || input.pushToken.length > 2048) return false;
   // Self-check first: if the stored pair is mismatched, this reinstalls
   // it, so the device is registered under the installation id that will
   // actually authenticate — not the dead one.
@@ -519,8 +532,12 @@ export async function notifyMobilePush(
     revisionDate: string;
     contextId: string | null;
     payload: Record<string, unknown> | null | undefined;
+    targetDeviceIdentifier?: string | null;
   }
 ): Promise<void> {
+  // deep2520: belt-and-braces with the hub — a device-targeted
+  // update never goes out over the account-wide push relay.
+  if (input.targetDeviceIdentifier) return;
   if (!isPushRelayEnabled(env)) return;
   const hasPushDevice = await env.DB
     .prepare(

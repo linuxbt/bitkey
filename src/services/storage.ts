@@ -73,6 +73,7 @@ import {
   getCipherForUser as findStoredCipherForUser,
   getCiphersByIds as listStoredCiphersByIds,
   getCiphersPage as listStoredCiphersPage,
+  getCiphersPageCursor as listStoredCiphersPageCursor,
   allCiphersStatement,
   cipherCasSaveStatement,
   cipherCreateDedupedStatement,
@@ -123,6 +124,7 @@ import {
 } from './storage-send-repo';
 import {
   bindRefreshTokenDeviceStamp as bindStoredRefreshTokenDeviceStamp,
+  rebindRefreshTokenDeviceStamp as rebindStoredRefreshTokenDeviceStamp,
   bindRefreshTokenSecurityStamp as bindStoredRefreshTokenSecurityStamp,
   deleteRefreshToken as deleteStoredRefreshToken,
   deleteRefreshTokensByDevice as deleteStoredRefreshTokensByDevice,
@@ -833,7 +835,8 @@ export class StorageService {
     mlkemPublicKey: string | null,
     mlkemEncryptedPrivateKey: string | null,
     mlkemEncryptedUserKey: string | null,
-    updatedAt: string = new Date().toISOString()
+    updatedAt: string = new Date().toISOString(),
+    expectedUpdatedAt?: string | null
   ): Promise<boolean> {
     return updateStoredAccountPasskeyEncryption(
       this.db,
@@ -846,7 +849,8 @@ export class StorageService {
       mlkemPublicKey,
       mlkemEncryptedPrivateKey,
       mlkemEncryptedUserKey,
-      updatedAt
+      updatedAt,
+      expectedUpdatedAt
     );
   }
 
@@ -1033,6 +1037,10 @@ export class StorageService {
 
   async getCiphersPage(userId: string, includeDeleted: boolean, limit: number, offset: number): Promise<Cipher[]> {
     return listStoredCiphersPage(this.db, userId, includeDeleted, limit, offset);
+  }
+
+  async getCiphersPageCursor(userId: string, includeDeleted: boolean, limit: number, offset: number) {
+    return listStoredCiphersPageCursor(this.db, userId, includeDeleted, limit, offset);
   }
 
   async getCiphersByIds(ids: string[], userId: string): Promise<Cipher[]> {
@@ -1335,6 +1343,16 @@ export class StorageService {
 
   async bindRefreshTokenDeviceStamp(token: string, deviceSessionStamp: string): Promise<void> {
     await bindStoredRefreshTokenDeviceStamp(this.db, this.refreshTokenKey.bind(this), token, deviceSessionStamp);
+  }
+
+  async rebindRefreshTokenDeviceStamp(
+    token: string,
+    expectedDeviceSessionStamp: string,
+    deviceSessionStamp: string
+  ): Promise<void> {
+    await rebindStoredRefreshTokenDeviceStamp(
+      this.db, this.refreshTokenKey.bind(this), token,
+      expectedDeviceSessionStamp, deviceSessionStamp);
   }
 
   private async trustedTwoFactorTokenKey(token: string, webSession: boolean): Promise<string> {

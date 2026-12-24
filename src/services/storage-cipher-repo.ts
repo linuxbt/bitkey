@@ -594,6 +594,61 @@ export async function getCiphersPage(
   });
 }
 
+// deep2520: page over RAW rows, skipping corrupt ones, until
+// `limit` parseable ciphers are collected (plus one sentinel row
+// for hasNext). The old limit+1 raw fetch let a corrupt row eat a
+// page slot: hasNext read false and every item past the corrupt
+// row was unreachable by pagination. nextOffset is the raw offset
+// just past the last returned row, so the sentinel is re-read as
+// the next page's first row. Raw scan is bounded per request; if
+// the bound hits first, nextOffset still advances past every row
+// examined, so progress is guaranteed.
+const CIPHER_PAGE_MAX_RAW_SCAN = 10_000;
+export async function getCiphersPageCursor(
+  db: D1Database,
+  userId: string,
+  includeDeleted: boolean,
+  limit: number,
+  offset: number
+): Promise<{ ciphers: Cipher[]; nextOffset: number | null }> {
+  const whereDeleted = includeDeleted
+    ? ''
+    : `AND ${NOT_TRASHED_CIPHER_PREDICATE}`;
+  const ciphers: Cipher[] = [];
+  let rawOffset = offset;
+  let scanned = 0;
+  let exhausted = false;
+  while (ciphers.length <= limit && scanned < CIPHER_PAGE_MAX_RAW_SCAN) {
+    const batchSize = Math.min(limit + 1, CIPHER_PAGE_MAX_RAW_SCAN - scanned);
+    const res = await db
+      .prepare(
+        `SELECT ${selectCipherColumns()} FROM ciphers
+         WHERE user_id = ?
+         ${whereDeleted}
+         ORDER BY updated_at DESC, id DESC
+         LIMIT ? OFFSET ?`
+      )
+      .bind(userId, batchSize, rawOffset)
+      .all<CipherRow>();
+    const rows = res.results || [];
+    if (!rows.length) { exhausted = true; break; }
+    for (const row of rows) {
+      scanned += 1;
+      rawOffset += 1;
+      const cipher = parseCipherRow(row);
+      if (!cipher) continue;
+      if (ciphers.length === limit) {
+        // Sentinel: a further parseable row exists. The next page
+        // starts at this row, not past it.
+        return { ciphers, nextOffset: rawOffset - 1 };
+      }
+      ciphers.push(cipher);
+    }
+    if (rows.length < batchSize) { exhausted = true; break; }
+  }
+  return { ciphers, nextOffset: exhausted ? null : rawOffset };
+}
+
 export async function getCiphersByIds(
   db: D1Database,
   sqlChunkSize: SqlChunkSize,
@@ -635,6 +690,15 @@ export async function bulkMoveCiphers(
   const uniqueIds = sanitizeIds(ids);
   const chunkSize = sqlChunkSize(4);
 
+  // deep2520: compare against the EFFECTIVE folder (column, else the
+  // legacy JSON reference parseCipherRow falls back to). Comparing
+  // only the column made moving a legacy-JSON-filed item to null a
+  // silent no-op: column already NULL, JSON reference kept, item
+  // stayed filed. The UPDATE strips every JSON spelling.
+  const effectiveFolder =
+    `NULLIF(TRIM(CAST(COALESCE(NULLIF(folder_id, ''), ` +
+    `${cipherJsonExtract('$.folderId')}, ${cipherJsonExtract('$.folder_id')}, ` +
+    `${cipherJsonExtract('$.FolderId')}) AS TEXT)), '')`;
   let changed = 0;
   for (let i = 0; i < uniqueIds.length; i += chunkSize) {
     const chunk = uniqueIds.slice(i, i + chunkSize);
@@ -643,9 +707,9 @@ export async function bulkMoveCiphers(
       .prepare(
         `UPDATE ciphers
          SET folder_id = ?, updated_at = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), '')),
-             data = ${cipherJsonRemove("'$.folderId', '$.folder_id', '$.updatedAt', '$.revisionDate'")}
+             data = ${cipherJsonRemove("'$.folderId', '$.folder_id', '$.FolderId', '$.updatedAt', '$.revisionDate'")}
          WHERE user_id = ? AND id IN (${placeholders}) AND ${NOT_TRASHED_CIPHER_PREDICATE}
-           AND folder_id IS NOT ?
+           AND ${effectiveFolder} IS NOT ?
            AND (? IS NULL OR EXISTS (SELECT 1 FROM folders WHERE folders.id = ? AND folders.user_id = ?))`
       )
       .bind(normalizedFolderId, now, userId, ...chunk, normalizedFolderId, normalizedFolderId, normalizedFolderId, userId)

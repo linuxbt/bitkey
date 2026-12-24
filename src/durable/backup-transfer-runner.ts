@@ -149,22 +149,28 @@ export class BackupTransferRunner {
   }
 
   private async acquireJob(reason: string): Promise<string | null> {
-    const nowMs = Date.now();
-    const current = await this.state.storage.get<BackupJobState>(BACKUP_JOB_STATE_KEY);
-    if (current?.expiresAtMs && current.expiresAtMs > nowMs) {
-      return null;
-    }
-
-    const token = crypto.randomUUID();
-    const nowIso = new Date(nowMs).toISOString();
-    await this.state.storage.put<BackupJobState>(BACKUP_JOB_STATE_KEY, {
-      token,
-      reason,
-      acquiredAt: nowIso,
-      touchedAt: nowIso,
-      expiresAtMs: nowMs + BACKUP_JOB_LEASE_MS,
+    // deep2520: read-check-write inside one storage transaction.
+    // Separate get/put let two concurrent acquires both see an
+    // expired/absent lease and both write, each believing it held
+    // the job while the other's token sat in storage.
+    const token = await this.state.storage.transaction(async (txn) => {
+      const nowMs = Date.now();
+      const current = await txn.get<BackupJobState>(BACKUP_JOB_STATE_KEY);
+      if (current?.expiresAtMs && current.expiresAtMs > nowMs) {
+        return null;
+      }
+      const nextToken = crypto.randomUUID();
+      const nowIso = new Date(nowMs).toISOString();
+      await txn.put<BackupJobState>(BACKUP_JOB_STATE_KEY, {
+        token: nextToken,
+        reason,
+        acquiredAt: nowIso,
+        touchedAt: nowIso,
+        expiresAtMs: nowMs + BACKUP_JOB_LEASE_MS,
+      });
+      return nextToken;
     });
-    this.lastHeartbeatAt = 0;
+    if (token) this.lastHeartbeatAt = 0;
     return token;
   }
 
@@ -188,9 +194,14 @@ export class BackupTransferRunner {
     }
     const pending = this.touchJobInner(token, force);
     this.touchInFlight = { token, promise: pending };
-    void pending.catch(() => undefined).finally(() => {
+    // deep2520: clear via a direct reaction, not catch().finally()
+    // (two microtask hops): a caller awaiting the renewal resumed
+    // first and a follow-up touchJob in the same tick was handed
+    // the already-settled promise, silently skipping revalidation.
+    const clearInFlight = () => {
       if (this.touchInFlight?.promise === pending) this.touchInFlight = null;
-    });
+    };
+    void pending.then(clearInFlight, clearInFlight);
     return pending;
   }
 
@@ -202,27 +213,29 @@ export class BackupTransferRunner {
     if (!force && this.heartbeatToken === token && nowMs - this.lastHeartbeatAt < BACKUP_JOB_HEARTBEAT_MS) return;
     this.lastHeartbeatAt = nowMs;
 
-    const current = await this.state.storage.get<BackupJobState>(BACKUP_JOB_STATE_KEY);
-    if (current?.token !== token) {
-      const error = new Error(
-        'Backup job lease was lost to another run; aborting this run before further upload or pruning');
-      if (this.heartbeatToken === token) this.leaseLostError = error;
-      throw error;
-    }
-    if (current.expiresAtMs <= nowMs) {
-      // Expired but unclaimed: another run may already be starting, so
-      // extending now would race it. An expired lease is lost.
-      const error = new Error(
-        'Backup job lease expired; aborting this run before further upload or pruning');
-      if (this.heartbeatToken === token) this.leaseLostError = error;
-      throw error;
-    }
-
-    await this.state.storage.put<BackupJobState>(BACKUP_JOB_STATE_KEY, {
-      ...current,
-      touchedAt: new Date(nowMs).toISOString(),
-      expiresAtMs: nowMs + BACKUP_JOB_LEASE_MS,
+    // deep2520: validate-and-renew atomically; a takeover landing
+    // between the get and the put was overwritten by the stale
+    // holder's renewal, resurrecting its lease over the new run's.
+    const outcome = await this.state.storage.transaction(async (txn) => {
+      const current = await txn.get<BackupJobState>(BACKUP_JOB_STATE_KEY);
+      if (current?.token !== token) return 'lost' as const;
+      if (current.expiresAtMs <= nowMs) return 'expired' as const;
+      await txn.put<BackupJobState>(BACKUP_JOB_STATE_KEY, {
+        ...current,
+        touchedAt: new Date(nowMs).toISOString(),
+        expiresAtMs: nowMs + BACKUP_JOB_LEASE_MS,
+      });
+      return 'renewed' as const;
     });
+    if (outcome !== 'renewed') {
+      const error = new Error(outcome === 'lost'
+        ? 'Backup job lease was lost to another run; aborting this run before further upload or pruning'
+        // Expired but unclaimed: another run may already be starting,
+        // so extending now would race it. An expired lease is lost.
+        : 'Backup job lease expired; aborting this run before further upload or pruning');
+      if (this.heartbeatToken === token) this.leaseLostError = error;
+      throw error;
+    }
   }
 
   /**
@@ -260,10 +273,14 @@ export class BackupTransferRunner {
     if (this.heartbeatToken === token) this.stopJobHeartbeat();
     // Let an in-flight renewal settle before deleting (see touchJob).
     if (this.touchInFlight) await this.touchInFlight.promise.catch(() => undefined);
-    const current = await this.state.storage.get<BackupJobState>(BACKUP_JOB_STATE_KEY);
-    if (current?.token === token) {
-      await this.state.storage.delete(BACKUP_JOB_STATE_KEY);
-    }
+    // deep2520: check-and-delete atomically, so a takeover between
+    // the get and the delete cannot have its fresh lease deleted.
+    await this.state.storage.transaction(async (txn) => {
+      const current = await txn.get<BackupJobState>(BACKUP_JOB_STATE_KEY);
+      if (current?.token === token) {
+        await txn.delete(BACKUP_JOB_STATE_KEY);
+      }
+    });
   }
 
   private async runConfiguredBackup(request: Request): Promise<Response> {

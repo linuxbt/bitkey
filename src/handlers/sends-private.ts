@@ -739,10 +739,15 @@ export async function handleGetSendFileUpload(
   sendId: string,
   fileId: string
 ): Promise<Response> {
-  void request;
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, userId);
   if (!send || send.userId !== userId) {
+    return errorResponse('Send not found', 404);
+  }
+  // deep2520: a deletion-due Send gets no fresh upload token (the
+  // signed-token route already refused; the authenticated one did
+  // not, resurrecting a Send past its deletion date).
+  if (await purgeExpiredSend(env, storage, send, request)) {
     return errorResponse('Send not found', 404);
   }
   if (send.type !== SendType.File) {
@@ -791,6 +796,10 @@ export async function handleUploadSendFile(
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, userId);
   if (!send || send.userId !== userId) {
+    return errorResponse('Send not found. Unable to save the file.', 404);
+  }
+  // deep2520: same deletion-date gate as the signed-token route.
+  if (await purgeExpiredSend(env, storage, send, request)) {
     return errorResponse('Send not found. Unable to save the file.', 404);
   }
   if (send.type !== SendType.File) {
@@ -873,6 +882,8 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   // Stored text data, likewise: rewriting it (or extending the deletion
   // date) counts against the volume budget below.
   const originalData = send.data;
+  // deep2520: full pre-edit snapshot for the no-op check below.
+  const originalSendSnapshot = { ...send };
   let deletionMovedLater = false;
   let textOverwritten = false;
   let emailRevealed = false;
@@ -1120,6 +1131,28 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
     || (!!originalEmails && !send.emails);
   const sensitiveChange = protectionChange || deletionMovedEarlier
     || accessWidened || emailRevealed || keyRewritten;
+  // deep2520: a byte-equivalent round-trip writes nothing — no CAS
+  // save, no revision bump, no sync fan-out, and no budget/proof
+  // burn. Compared field-by-field against the pre-edit snapshot
+  // (data via the stable stringify, so key order alone is a no-op).
+  const sendUnchanged = !sensitiveChange && !textOverwritten && !deletionMovedLater
+    && send.type === originalSendSnapshot.type
+    && send.name === originalSendSnapshot.name
+    && send.notes === originalSendSnapshot.notes
+    && send.key === originalSendSnapshot.key
+    && send.authType === originalSendSnapshot.authType
+    && send.emails === originalSendSnapshot.emails
+    && send.maxAccessCount === originalSendSnapshot.maxAccessCount
+    && send.disabled === originalSendSnapshot.disabled
+    && send.hideEmail === originalSendSnapshot.hideEmail
+    && send.expirationDate === originalSendSnapshot.expirationDate
+    && send.deletionDate === originalSendSnapshot.deletionDate
+    && send.passwordHash === originalSendSnapshot.passwordHash
+    && stableSendDataStringify(parseStoredSendData(send))
+      === stableSendDataStringify(parseStoredSendData(originalSendSnapshot));
+  if (sendUnchanged) {
+    return jsonResponse(sendToResponse(originalSendSnapshot));
+  }
   // Volume budget (see SEND_OVERWRITE_FREE_PER_HOUR): counted after every
   // validation above so a refused edit never burns allowance. An edit
   // already taking proof for a sensitive part does not also burn

@@ -538,7 +538,7 @@ export default function SendsPage(props: SendsPageProps) {
                   </div>
                 ) : (
                   <div className="password-wrap">
-                    <input autoComplete="off" className="input" type={showPassword ? 'text' : 'password'} value={draft.password} onInput={(e) => setDraft({ ...draft, password: (e.currentTarget as HTMLInputElement).value })} />
+                    <input autoComplete="off" spellcheck={false} autoCapitalize="none" autoCorrect="off" className="input" type={showPassword ? 'text' : 'password'} value={draft.password} onInput={(e) => setDraft({ ...draft, password: (e.currentTarget as HTMLInputElement).value })} />
                     <button type="button" className="password-toggle" onClick={() => setShowPassword((v) => !v)}>
                       {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
                     </button>

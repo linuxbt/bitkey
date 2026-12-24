@@ -150,13 +150,13 @@ async function plainArchiveWithAttachment(
 
 test('MH1: lease loss throws instead of silently continuing', async () => {
   const store = new Map<string, any>();
-  const state: any = {
-    storage: {
-      get: async (key: string) => store.get(key),
-      put: async (key: string, value: any) => { store.set(key, value); },
-      delete: async (key: string) => { store.delete(key); },
-    },
+  const storage: any = {
+    get: async (key: string) => store.get(key),
+    put: async (key: string, value: any) => { store.set(key, value); },
+    delete: async (key: string) => { store.delete(key); },
   };
+  storage.transaction = async (fn: any) => fn(storage);
+  const state: any = { storage };
   const runner: any = new BackupTransferRunner(state, {} as Env);
   const token = await runner.acquireJob('manual:u1');
   assert.ok(token);

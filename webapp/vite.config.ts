@@ -248,8 +248,11 @@ async function networkFirstNavigation(request) {
     warming = warmStaticDependencies(response.clone());
   }
   if (response.ok) return { response, warming };
-  // Server error (e.g. mid-deploy): prefer the last known-good shell.
-  if (shellFallback) {
+  // deep2520: only a 5xx (server error, e.g. mid-deploy) falls
+  // back to the last known-good shell. A 4xx is a real answer
+  // (gone/forbidden route) and must surface as itself, not be
+  // masked by a stale shell that then fails confusingly.
+  if (shellFallback && response.status >= 500) {
     const cached = await cachedAppShell(request, false);
     if (cached) return { response: cached, warming };
   }

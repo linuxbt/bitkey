@@ -125,6 +125,11 @@ export async function twoFactorStateFingerprint(
 ): Promise<string> {
   const twoFactorPasskeys = await storage.getAccountPasskeyCredentialsByUserId(user.id, 'twoFactor');
   const state = JSON.stringify([
+    // deep2520: bind the security stamp too — a password change /
+    // stamp rotation between challenge issuance and credential
+    // insert must force fresh step-up proof, not plant a login
+    // passkey under the new stamp on the old session's authority.
+    user.securityStamp || '',
     user.totpSecret || '',
     user.totpRecoveryCode || '',
     user.yubikeyKey1 || '',

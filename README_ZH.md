@@ -249,7 +249,7 @@ FROM sends WHERE password_hash = '$invalid$';
 | `ENABLE_SEND=1` | Send 页面、公开链接和文件传输不可用。`/api/sends` 及其子路径返回 404，拒绝 `send_access`，`/api/sync` 返回 `sends: []`。普通密码库附件照常使用。 |
 | `ENABLE_INVITES=1` | 邀请码注册和管理后台的邀请面板不可用。`/api/admin/invites` 及其子路径返回 404，注册返回 403。首位管理员仍通过预配置的 `ADMIN_SETUP_KEY` 创建。 |
 
-仅当值为 `1` 时才会启用。若在本地部署，请在运行 `npm run deploy` 的终端中设置相应环境变量。直接执行 `wrangler deploy` 会跳过项目的 Worker 开关处理。要关闭功能，请删除对应变量或设为 `0`，再重新构建并部署。关闭操作不会删除已存储的密钥或 Send，不会撤销已登录的会话，也无法收回已下载的副本。重新启用后，仍有效的密钥和链接可能恢复可用。详见[新手部署教程第 4.4 节](./Bitkey-新手部署教程.md#44-可选功能开关)。
+开启邀请后，管理员在管理面板创建一次性邀请码（默认 7 天过期，可设 1 小时至 30 天，最多 100 个有效码）；每个邀请码只能注册一个账户，且只在创建时显示一次。仅当值为 `1` 时才会启用。若在本地部署，请在运行 `npm run deploy` 的终端中设置相应环境变量。直接执行 `wrangler deploy` 会跳过项目的 Worker 开关处理。要关闭功能，请删除对应变量或设为 `0`，再重新构建并部署。关闭操作不会删除已存储的密钥或 Send，不会撤销已登录的会话，也无法收回已下载的副本。重新启用后，仍有效的密钥和链接可能恢复可用。详见[新手部署教程第 4.4 节](./Bitkey-新手部署教程.md#44-可选功能开关)。
 
 ## 账户密钥派生（KDF）
 
@@ -321,7 +321,7 @@ Bitkey 自有密码面只用最高 NIST 类别：ML-KEM-1024（与 P-384 混合�
 先 `npm ci` 安装锁定版依赖，再用 `npx --no-install` 使用本地 `tsx`，避免从注册表拉取未锁定版本（Node.js 版本须符合 `engines`）：
 
 ```powershell
-npm ci
+npm ci --legacy-peer-deps
 npx --no-install tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
 ```
 
@@ -347,7 +347,7 @@ npx --no-install tsx scripts/bitkey-recovery.ts verify --recovery-file $HOME\Bit
 2. 使用首次配置备份时保存的那份，不要用还原当天从可能已失陷的服务器现下载的。
 
 ```powershell
-npm ci
+npm ci --legacy-peer-deps
 npx --no-install tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_YYYYMMDD_HHMMSS_abcde.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --signer-key $HOME\BitkeyRecovery\backup-signer-public.json --out-dir .\restored
 ```
 
@@ -468,7 +468,7 @@ Android、iOS 和桌面端尚待实测。浏览器扩展的双向编辑同步、
 ```powershell
 git clone https://github.com/linuxbt/bitkey.git
 cd bitkey
-npm ci
+npm ci --legacy-peer-deps
 npx --no-install wrangler login
 
 # 首次部署（默认 KV；创建/复用 D1 bitkey-db 与 KV bitkey）。
@@ -504,13 +504,13 @@ npm run deploy:kv
 本地开发通过 Wrangler 以模拟 D1/KV 运行 Worker，不需要 Cloudflare 账号。密钥来自被 gitignore 的 `.dev.vars` 文件（生产环境用 Cloudflare Secret，绝不要把生产值抄进来）：
 
 ```powershell
-npm ci
+npm ci --legacy-peer-deps
 Copy-Item .dev.vars.example .dev.vars   # POSIX: cp .dev.vars.example .dev.vars
 # 编辑 .dev.vars：把每个 dummy 值换成本地一次性值。
 npm run dev:kv
 ```
 
-然后打开 `https://localhost:8787`（dev 脚本带 `--local-protocol https`，因为 Worker 拒绝明文 HTTP；对 localhost 的自签名证书警告选择继续访问），用 `.dev.vars` 里的 `ADMIN_SETUP_KEY` 注册首位管理员并登录。`npm run dev` 是对 `wrangler.toml` 的等效命令；`npm run dev:local` 使用被 gitignore 的 `wrangler.my.toml`（见下方固定 ID 说明）。功能开关与部署相同，例如 `$env:ENABLE_SEND = '1'; npm run dev:kv`（邀请注册同样需要 `ENABLE_INVITES=1`，默认关闭）。
+然后打开 `https://localhost:8787`（dev 脚本带 `--local-protocol https`，因为 Worker 拒绝明文 HTTP；对 localhost 的自签名证书警告选择继续访问），用 `.dev.vars` 里的 `ADMIN_SETUP_KEY` 注册首位管理员并登录。`npm run dev` 是对 `wrangler.toml` 的等效命令；`npm run dev:local` 使用被 gitignore 的 `wrangler.my.toml`（见下方固定 ID 说明）。功能开关与部署相同，例如 `$env:ENABLE_SEND = '1'; npm run dev:kv`（邀请注册同样需要 `ENABLE_INVITES=1`，默认关闭）。本地开发用 Web Vault Passkey 时，`.dev.vars` 须带确切的开发来源：`WEBAUTHN_ALLOWED_ORIGINS=https://localhost:8787`（不带尾部斜杠；仓库的 `.dev.vars.example` 已包含）——生产域名的值与 localhost 不匹配，Passkey 仪式会失败。
 
 > **首次部署成功后必做（本地部署强制）：** 在**本地、被 gitignore 的**配置中固定真实的 `database_id` 和 KV 命名空间 `id`——任一 ID 缺失或仍是占位符时 `deploy:local`/`dev:local` 直接报错中止————把 `wrangler.kv.toml` 复制为 `wrangler.my.toml`，在其中填好占位 ID 行，用 `npm run deploy:local` 部署。生产 ID 不应被迫写进受跟踪模板或公开 fork。未固定前资源按名称解析：改 Worker 名会新建一个空 KV 命名空间（附件看起来全丢了），同一账号里用默认名部署的第二实例会悄悄连上生产数据库和生产 KV。第二实例必须有独立的 Worker 名、`database_name`/`database_id`、KV `id`、运行时密钥与恢复密钥，绝不能把固定好的生产 ID（或 `wrangler.my.toml`）抄过去。Git 集成（Workers Builds）部署只能看到仓库，需要把 ID 放在私有 fork 的模板里，或改用本地部署。详见[新手部署教程第 9 节](./Bitkey-新手部署教程.md#9-固定资源-id必做改名与第二实例)。
 

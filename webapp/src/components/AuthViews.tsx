@@ -71,6 +71,9 @@ function PasswordField(props: {
         <input
           className="input"
           type={show ? 'text' : 'password'}
+          spellcheck={false}
+          autoCapitalize="none"
+          autoCorrect="off"
           value={props.value}
           onInput={(e) => props.onInput((e.currentTarget as HTMLInputElement).value)}
           autoFocus={props.autoFocus}

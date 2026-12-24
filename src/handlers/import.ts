@@ -268,10 +268,24 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     }
   }
   // deep2400: PascalCase top-level collections are the same import,
-  // not an empty one reporting success.
-  importData.folders ??= (importData as unknown as Record<string, unknown>).Folders as typeof importData.folders;
-  importData.ciphers ??= (importData as unknown as Record<string, unknown>).Ciphers as typeof importData.ciphers;
-  importData.folderRelationships ??= (importData as unknown as Record<string, unknown>).FolderRelationships as typeof importData.folderRelationships;
+  // not an empty one reporting success. deep2520: a non-array
+  // PascalCase collection, or both spellings at once (the camelCase
+  // one — often an empty array — silently shadowing the PascalCase
+  // items), is malformed, not an empty import reporting success.
+  const rawImport = importData as unknown as Record<string, unknown>;
+  for (const [key, alias] of [
+    ['folders', 'Folders'],
+    ['ciphers', 'Ciphers'],
+    ['folderRelationships', 'FolderRelationships'],
+  ] as const) {
+    if (rawImport[alias] != null && !Array.isArray(rawImport[alias])) {
+      return errorResponse(`Import field ${alias} must be an array`, 400);
+    }
+    if (rawImport[key] != null && rawImport[alias] != null) {
+      return errorResponse(`Import field ${key} must not be sent as both ${key} and ${alias}`, 400);
+    }
+    rawImport[key] ??= rawImport[alias];
+  }
   const folders = Array.isArray(importData.folders) ? importData.folders : [];
   const ciphers = Array.isArray(importData.ciphers) ? importData.ciphers : [];
   const folderRelationships = Array.isArray(importData.folderRelationships) ? importData.folderRelationships : [];
@@ -359,7 +373,14 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       cipherFolderMap.set(key, folderId);
     }
   }
-  const existingFolderIds = new Set((await storage.getAllFolders(userId)).map((folder) => folder.id));
+  // deep2520: an imported folderId naming a legacy folder whose
+  // name is not an EncString must not hang the item on a folder
+  // sync/list never show; it imports unfiled instead.
+  const existingFolderIds = new Set(
+    (await storage.getAllFolders(userId))
+      .filter((folder) => isValidEncString(folder.name))
+      .map((folder) => folder.id)
+  );
 
   // Create ciphers. Every item is prechecked before anything is
   // inserted: an item that is oversized or otherwise unimportable is

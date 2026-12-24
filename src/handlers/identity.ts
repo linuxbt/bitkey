@@ -103,10 +103,20 @@ async function persistAndResolveDeviceSession(
     sessionStamp,
     { knownExisting: existing }
   );
+  if (saved && existing) {
+    // Upsert preserves an existing session stamp, so the final
+    // stamp is known without a read-back round trip.
+    return { identifier: deviceInfo.deviceIdentifier, sessionStamp };
+  }
   if (saved) {
-    // Upsert preserves an existing session stamp and stores the
-    // candidate for a new row, so the final stamp is known without
-    // a read-back round trip.
+    // deep2520: first login of this device — a concurrent first
+    // login may have won the upsert and preserved ITS stamp over
+    // this candidate; re-read the stored stamp (first login only).
+    const persisted = await storage.getDevice(userId, deviceInfo.deviceIdentifier);
+    const storedStamp = String(persisted?.sessionStamp || '').trim();
+    if (storedStamp) {
+      return { identifier: deviceInfo.deviceIdentifier, sessionStamp: storedStamp };
+    }
     return { identifier: deviceInfo.deviceIdentifier, sessionStamp };
   }
   const persisted = await storage.getDevice(userId, deviceInfo.deviceIdentifier);
@@ -878,11 +888,27 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     let deviceSession: { identifier: string; sessionStamp: string } | null = null;
     if (deviceInfo.deviceIdentifier) {
       const upsertChanges = Number(finalResults[0]?.meta?.changes ?? 0);
-      if (upsertChanges > 0) {
-        // Upsert preserves an existing session stamp and stores the
-        // candidate for a new row, so the final stamp is known
-        // without a read-back round trip.
+      if (upsertChanges > 0 && lookup.device) {
+        // Upsert preserves an existing session stamp, so the final
+        // stamp is known without a read-back round trip.
         deviceSession = { identifier: deviceInfo.deviceIdentifier, sessionStamp: candidateStamp };
+      } else if (upsertChanges > 0) {
+        // deep2520: first login of this device — a concurrent first
+        // login may have won the upsert, in which case ITS stamp was
+        // preserved and this login's candidate never landed. Issuing
+        // tokens bound to the candidate would hand back a session
+        // that is invalid on first use. Re-read the stored stamp
+        // (first login only) and rebind the refresh token to it.
+        const persisted = await storage.getDevice(user.id, deviceInfo.deviceIdentifier);
+        const storedStamp = String(persisted?.sessionStamp || '').trim();
+        if (storedStamp) {
+          deviceSession = { identifier: deviceInfo.deviceIdentifier, sessionStamp: storedStamp };
+          if (storedStamp !== candidateStamp) {
+            await storage.rebindRefreshTokenDeviceStamp(
+              preparedRefresh.token, candidateStamp, storedStamp
+            ).catch(() => undefined);
+          }
+        }
       } else if (lookup.device) {
         // Row vanished mid-login (concurrent delete): re-read once.
         const persisted = await storage.getDevice(user.id, deviceInfo.deviceIdentifier);

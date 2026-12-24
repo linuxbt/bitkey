@@ -183,6 +183,24 @@ export async function bindRefreshTokenDeviceStamp(
     .run();
 }
 
+// deep2520: rebind a just-issued refresh token from the predicted
+// device session stamp to the one actually stored, when a
+// concurrent first login of the same device won the upsert and its
+// stamp was preserved over this login's candidate.
+export async function rebindRefreshTokenDeviceStamp(
+  db: D1Database,
+  refreshTokenKey: RefreshTokenKeyFn,
+  token: string,
+  expectedDeviceSessionStamp: string,
+  deviceSessionStamp: string
+): Promise<void> {
+  const tokenKey = await refreshTokenKey(token);
+  await db
+    .prepare('UPDATE refresh_tokens SET device_session_stamp = ? WHERE token = ? AND device_session_stamp = ?')
+    .bind(deviceSessionStamp, tokenKey, expectedDeviceSessionStamp)
+    .run();
+}
+
 export async function deleteRefreshToken(db: D1Database, refreshTokenKey: RefreshTokenKeyFn, token: string): Promise<void> {
   const tokenKey = await refreshTokenKey(token);
   await db.prepare('DELETE FROM refresh_tokens WHERE token = ? OR family_id = (SELECT family_id FROM used_refresh_tokens WHERE token = ?)')

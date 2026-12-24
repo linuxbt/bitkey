@@ -163,13 +163,29 @@ export async function deleteFolderAtomic(
   // D1 meta.changes counts trigger writes too; the folder row
   // itself is at most one, so any positive count means it went.
   const deletedCount = Number(results[3]?.meta?.changes ?? 0) >= 1 ? 1 : 0;
-  return {
-    revisionDate: deletedCount
-      ? (results[4]?.results?.[0] as { revision_date?: string } | undefined)?.revision_date
-        ?? fallbackRevisionDate
-      : null,
-    deletedCount,
-  };
+  if (deletedCount) {
+    return {
+      revisionDate: (results[4]?.results?.[0] as { revision_date?: string } | undefined)?.revision_date
+        ?? fallbackRevisionDate,
+      deletedCount,
+    };
+  }
+  // deep2520: the folder was already gone (concurrent delete) but
+  // this batch still cleared cipher references to it — those cipher
+  // changes need a revision bump or sync clients keep the stale
+  // folder filing. changes() in the batch only saw the DELETE, so
+  // bump here when any clear statement actually wrote.
+  const cleared = [0, 1, 2].some((i) => Number(results[i]?.meta?.changes ?? 0) > 0);
+  if (!cleared) return { revisionDate: null, deletedCount };
+  const bumped = await db.prepare(
+    'INSERT INTO user_revisions(user_id, revision_date) VALUES (?, ?) ' +
+    'ON CONFLICT(user_id) DO UPDATE SET revision_date = ' +
+    'CASE WHEN user_revisions.revision_date >= excluded.revision_date ' +
+    "THEN strftime('%Y-%m-%dT%H:%M:%fZ', user_revisions.revision_date, '+0.001 seconds') " +
+    'ELSE excluded.revision_date END ' +
+    'RETURNING revision_date'
+  ).bind(userId, fallbackRevisionDate).first<{ revision_date?: string }>();
+  return { revisionDate: bumped?.revision_date ?? fallbackRevisionDate, deletedCount };
 }
 
 export async function bulkDeleteFolders(
@@ -212,8 +228,12 @@ export async function bulkDeleteFolders(
     const changes = Number(results[index * 4 + 3]?.meta?.changes ?? 0);
     deletedCount += Math.min(Math.max(changes, 0), chunk.length);
   });
+  // deep2520: cleared cipher references bump even when every folder
+  // row was already gone (concurrent delete), as in the single path.
+  const clearedAny = chunks.some((_, index) =>
+    [0, 1, 2].some((offset) => Number(results[index * 4 + offset]?.meta?.changes ?? 0) > 0));
   return {
-    revisionDate: deletedCount ? await updateRevisionDate(userId) : null,
+    revisionDate: deletedCount || clearedAny ? await updateRevisionDate(userId) : null,
     deletedCount,
   };
 }

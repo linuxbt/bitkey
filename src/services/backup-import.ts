@@ -581,7 +581,17 @@ function parsePendingStagedBlobs(raw: unknown): StagedBlob[] | null {
     // Merged records span several staging prefixes; each staged key
     // must still be a restore-staging key, never an arbitrary blob.
     if (!/^restore-staging\/[A-Za-z0-9-]+\//.test(stagedKey) || stagedKey.length > 512) return null;
-    if (!liveKey || liveKey.length > 512 || liveKey.includes('..')) return null;
+    // deep2520: liveKey must be exactly an attachment key
+    // (<cipherId>/<attachmentId>) or a Send file key
+    // (sends/<sendId>/<fileId>) with safe segments, and the staged
+    // key must be that live key under a staging prefix. Promotion
+    // writes staged bytes to liveKey, so a crafted record must not
+    // aim it at an arbitrary blob key.
+    const liveKeyShapeOk = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(liveKey)
+      || /^sends\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(liveKey);
+    if (!liveKeyShapeOk || liveKey.length > 512
+      || liveKey.split('/').some((segment) => segment === '.' || segment === '..')) return null;
+    if (!stagedKey.endsWith(`/${liveKey}`)) return null;
     if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0) return null;
     stagedBlobs.push({ stagedKey, liveKey, size });
   }

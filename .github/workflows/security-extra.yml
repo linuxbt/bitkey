@@ -87,7 +87,7 @@ jobs:
 
       - name: Run npm audit
         shell: bash
-        run: npm audit --audit-level=high
+        run: npm audit --audit-level=high --registry=https://registry.npmjs.org/
 
   regression:
     name: Type checks, security regression and build

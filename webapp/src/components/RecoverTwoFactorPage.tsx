@@ -41,6 +41,9 @@ export default function RecoverTwoFactorPage(props: RecoverTwoFactorPageProps) {
               <input
                 className="input"
                 type={showPassword ? 'text' : 'password'}
+                spellcheck={false}
+                autoCapitalize="none"
+                autoCorrect="off"
                 value={props.values.password}
                 autoComplete="current-password"
                 onInput={(e) => props.onChange({ ...props.values, password: (e.currentTarget as HTMLInputElement).value })}

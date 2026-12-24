@@ -879,16 +879,24 @@ async function notifyUserUpdate(
         },
       }),
     });
-    await notifyMobilePush(env, {
-      userId,
-      updateType,
-      revisionDate,
-      contextId,
-      payload: payloadOverride || {
-        UserId: userId,
-        Date: revisionDate,
-      },
-    });
+    // deep2520: a device-targeted update (targeted logout) must not
+    // fan out over mobile push — the relay addresses the whole
+    // account, so every phone got logged out, not just the target.
+    // The targeted device still gets the SignalR message above;
+    // mobile push has no per-device addressing here, so skip it.
+    if (!targetDeviceIdentifier) {
+      await notifyMobilePush(env, {
+        userId,
+        updateType,
+        revisionDate,
+        contextId,
+        targetDeviceIdentifier,
+        payload: payloadOverride || {
+          UserId: userId,
+          Date: revisionDate,
+        },
+      });
+    }
   } catch (error) {
     console.error('Failed to broadcast realtime notification:', error);
   }

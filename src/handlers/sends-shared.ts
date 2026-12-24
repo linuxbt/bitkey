@@ -627,8 +627,16 @@ export function validateDeletionDate(date: Date): Response | null {
   return null;
 }
 
+// deep2520: wire integers must be JSON numbers. parseInteger's
+// string coercion accepted "5"/"0x10"/" 5 " for type, authType,
+// maxAccessCount and fileLength, none of which official clients
+// send. (Stored-data reads keep the lenient parseInteger.)
+function parseStrictInteger(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) ? value : null;
+}
+
 export function parseMaxAccessCount(value: unknown): { ok: true; value: number | null } | { ok: false; response: Response } {
-  const parsed = parseInteger(value);
+  const parsed = parseStrictInteger(value);
   if (value === undefined || value === null || value === '') {
     return { ok: true, value: null };
   }
@@ -641,7 +649,7 @@ export function parseMaxAccessCount(value: unknown): { ok: true; value: number |
 }
 
 export function parseFileLength(value: unknown): { ok: true; value: number } | { ok: false; response: Response } {
-  const parsed = parseInteger(value);
+  const parsed = parseStrictInteger(value);
   if (parsed === null) {
     return { ok: false, response: errorResponse('Invalid send length', 400) };
   }
@@ -652,14 +660,14 @@ export function parseFileLength(value: unknown): { ok: true; value: number } | {
 }
 
 export function parseSendType(value: unknown): SendType | null {
-  const type = parseInteger(value);
+  const type = parseStrictInteger(value);
   if (type === SendType.Text || type === SendType.File) return type;
   return null;
 }
 
 export function parseSendAuthType(value: unknown): SendAuthType | null {
   if (value === undefined || value === null || value === '') return null;
-  const parsed = parseInteger(value);
+  const parsed = parseStrictInteger(value);
   if (parsed === SendAuthType.Email || parsed === SendAuthType.Password || parsed === SendAuthType.None) {
     return parsed;
   }

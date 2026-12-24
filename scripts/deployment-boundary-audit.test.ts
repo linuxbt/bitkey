@@ -35,11 +35,13 @@ test('notification hubs cap connections, bound frames and close established sess
 
 test('local restore, remote restore and exports reject the same active backup lease', async ctx => {
   const entries = new Map<string, unknown>([['backup.job.state.v1', { token: 'existing', expiresAtMs: Date.now() + 60000 }]]);
-  const state = { storage: {
+  const storage: any = {
     get: async (key: string) => entries.get(key),
     put: async (key: string, value: unknown) => { entries.set(key, value); },
     delete: async (key: string) => entries.delete(key),
-  } } as unknown as DurableObjectState;
+  };
+  storage.transaction = async (fn: any) => fn(storage);
+  const state = { storage } as unknown as DurableObjectState;
   ctx.mock.method(StorageService.prototype, 'getUserById', async () => ({ id: 'admin', role: 'admin', status: 'active' }) as User);
   const env = { NOTIFICATIONS_HUB: { idFromName: () => 'notification', get: () => ({ fetch: async () => new Response() }) } } as unknown as Env;
   const runner = new BackupTransferRunner(state, env);

@@ -663,14 +663,26 @@ export function validateLockfileRoot(lockRoot, pkg) {
  */
 export function validateNpmrc(content) {
   const problems = [];
-  const SAFE_KEYS = new Set(['engine-strict', 'legacy-peer-deps', 'fund', 'audit', 'loglevel']);
+  // deep2520: values are whitelisted too, not just keys — a safe
+  // key with an arbitrary value (audit=<url>, loglevel=<path>,
+  // engine-strict=...) is still install behavior from repo config.
+  const SAFE_VALUES = new Map([
+    ['engine-strict', new Set(['true', 'false'])],
+    ['legacy-peer-deps', new Set(['true', 'false'])],
+    ['fund', new Set(['true', 'false'])],
+    ['audit', new Set(['true', 'false'])],
+    ['loglevel', new Set(['silent', 'error', 'warn', 'notice', 'http', 'timing', 'info', 'verbose', 'silly'])],
+  ]);
   for (const rawLine of String(content || '').split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#') || line.startsWith(';')) continue;
     const eq = line.indexOf('=');
     const key = (eq >= 0 ? line.slice(0, eq) : line).trim().toLowerCase();
-    if (!SAFE_KEYS.has(key)) {
+    const value = eq >= 0 ? line.slice(eq + 1).trim().toLowerCase() : 'true';
+    if (!SAFE_VALUES.has(key)) {
       problems.push(`.npmrc: "${key}" is not allowed (install behavior must come from the lockfile/CLI, not a repo config)`);
+    } else if (!SAFE_VALUES.get(key).has(value)) {
+      problems.push(`.npmrc: "${key}=${value}" is not an allowed value`);
     }
   }
   return problems;
@@ -1136,6 +1148,9 @@ const MUST_IGNORE = [
   'putty.ppk',
   'cert.pkcs12',
   'wrangler.my.toml.bak',
+  // deep2520: template config backups carry pinned IDs too.
+  'wrangler.toml.bak',
+  'wrangler.kv.toml.bak',
   'vault-backup.zip',
   'nested/vault-backup-20261223.zip',
   'export.json',
@@ -1234,7 +1249,21 @@ function parseTomlSurface(text) {
       continue;
     }
     const kv = /^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/.exec(line);
-    if (kv) current[kv[1]] = kv[2].trim().replace(/\s+/g, ' ');
+    if (kv) {
+      const value = kv[2].trim().replace(/\s+/g, ' ');
+      current[kv[1]] = value;
+      // deep2520: a multi-line array value is invisible to this
+      // line-based surface (continuation lines are dropped, both
+      // sides compare as "[") — mark it so the comparison rejects
+      // it instead of silently passing drift inside the array.
+      const opens = (value.match(/\[/g) || []).length;
+      const closes = (value.match(/\]/g) || []).length;
+      if (opens > closes) current.__multiline__ = kv[1];
+      continue;
+    }
+    // A bare continuation line (array element / closing bracket on
+    // its own line) likewise means a multi-line value.
+    if (/^["'\],]/.test(line)) current.__multiline__ = current.__multiline__ || '(continuation)';
   }
   return sections;
 }
@@ -1315,6 +1344,12 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
       }
       const allowedKeys = KNOWN_WRANGLER_KEYS[section];
       for (const block of cfg.get(section) || []) {
+        if (block.__multiline__) {
+          problems.push(
+            `${label}: multi-line array value for ${block.__multiline__} in [${section || 'top-level'}] ` +
+            'is not allowed; keep array values on one line so drift comparison sees them');
+          delete block.__multiline__;
+        }
         for (const [key, value] of Object.entries(block)) {
           if (key.includes('.')) {
             problems.push(`${label}: dotted wrangler key ${key} in [${section || 'top-level'}] is not allowed; use a section`);

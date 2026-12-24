@@ -262,7 +262,9 @@ async function chunkFixture(ctx: test.TestContext) {
   ctx.after(() => setBackupDnsResolverForTests(null));
   const attachmentBytes = enc.encode('hello-attachment');
   await putBlobObject(f.env, 'c1/a1', attachmentBytes, { size: attachmentBytes.byteLength });
-  const state: any = { storage: { get: async () => undefined, put: async () => {}, delete: async () => {} } };
+  const doStorage: any = { get: async () => undefined, put: async () => {}, delete: async () => {} };
+  doStorage.transaction = async (fn: any) => fn(doStorage);
+  const state: any = { storage: doStorage };
   const runner = new BackupTransferRunner(state, f.env);
   const fencing = {
     destinationId: destination.id,
@@ -376,13 +378,13 @@ test('4: cron chain serializes backup before purges; lease blocks purges', async
 test('4b: maintenance lease and backup job lease exclude each other', async (ctx) => {
   const f = await fixture(ctx);
   let stored: any;
-  const state: any = {
-    storage: {
-      get: async () => stored,
-      put: async (_key: string, value: any) => { stored = value; },
-      delete: async () => { stored = undefined; },
-    },
+  const storage: any = {
+    get: async () => stored,
+    put: async (_key: string, value: any) => { stored = value; },
+    delete: async () => { stored = undefined; },
   };
+  storage.transaction = async (fn: any) => fn(storage);
+  const state: any = { storage };
   const runner = new BackupTransferRunner(state, f.env);
   const acquire = () => runner.fetch(new Request(
     'https://backup-transfer/internal/acquire-maintenance-lease', { method: 'POST' }));

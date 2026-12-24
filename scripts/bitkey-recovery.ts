@@ -609,6 +609,14 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
   }
   for (const [name, bytes] of Object.entries(files)) {
     if (name === 'db.enc' || name === 'db.json' || name === 'manifest.json' || name === 'signature.json') continue;
+    // deep2520: entry allowlist — only inline attachment blobs ride
+    // into the restore archive. Anything else (extra top-level
+    // files, nested paths, renamed payloads) is refused instead of
+    // being copied verbatim into an archive the server then trusts.
+    if (!/^attachments\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\.bin$/.test(name)
+      || name.split('/').some((segment) => segment === '.' || segment === '..')) {
+      throw new Error(`Backup archive contains an unexpected file: ${name}`);
+    }
     restoredFiles[name] = bytes;
   }
 

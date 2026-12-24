@@ -1381,11 +1381,24 @@ export async function pruneRemoteBackupArchives(
   if (retentionCount === null) return 0;
   const adapter = resolveConfiguredDestinationAdapter(destination, allowedHosts);
   const listing = await adapter.list(adapter.config, '');
+  // deep2520: only canonical top-level names are prune candidates.
+  // A listing entry whose name carries a path, padding or encoding
+  // variant ("./x.zip", "x.zip ", "dir/x.zip") must not be counted
+  // toward retention or deleted through a non-canonical path, and
+  // duplicate listing rows for one archive count once (prune count
+  // and retention math were inflated by repeats).
+  const seenArchiveNames = new Set<string>();
   const backupFiles = listing.items
-    .filter((item) => !item.isDirectory && isBackupArchiveName(item.name)
-      && (!options.registeredArchiveNames
+    .filter((item) => {
+      if (item.isDirectory || !isBackupArchiveName(item.name)) return false;
+      if (item.name !== item.name.trim() || item.name.includes('/')
+        || item.name.includes('\\') || item.name.includes('\0')) return false;
+      if (seenArchiveNames.has(item.name)) return false;
+      seenArchiveNames.add(item.name);
+      return !options.registeredArchiveNames
         || options.registeredArchiveNames.has(item.name)
-        || item.name === preferredFileName))
+        || item.name === preferredFileName;
+    })
     .sort((a, b) => compareBackupItemsByRecency(a, b, preferredFileName, options.archiveRegisteredAtMs));
   const retained = backupFiles.slice(0, retentionCount);
   const excess = backupFiles.slice(retentionCount);

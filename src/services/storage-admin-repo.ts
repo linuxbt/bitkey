@@ -59,9 +59,11 @@ function buildAuditWhere(options: AuditLogListOptions): { where: string; params:
     // deep1080: escape LIKE wildcards so %/_ search literally.
     const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
     conditions.push(
-      "(LOWER(l.action) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(l.actor_user_id, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(l.target_type, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(l.target_id, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(actor.email, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(target.email, '')) LIKE ? ESCAPE '\\')"
+      // deep2520: metadata is searchable too (admin-only surface;
+      // inviteId/destination/fileName live only there).
+      "(LOWER(l.action) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(l.actor_user_id, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(l.target_type, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(l.target_id, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(actor.email, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(target.email, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(l.metadata, '')) LIKE ? ESCAPE '\\')"
     );
-    params.push(like, like, like, like, like, like);
+    params.push(like, like, like, like, like, like, like);
   }
 
   return {

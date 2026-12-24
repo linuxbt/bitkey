@@ -917,7 +917,10 @@ function sanitizeFileName(name: string, fallback = 'attachment.bin'): string {
 
 function uniqueAttachmentFileName(cipherId: string, originalName: string, used: Set<string>): string {
   const safe = sanitizeFileName(originalName);
-  const keyBase = `${cipherId}/${safe}`;
+  // deep2520: collision keys are case-insensitive — "A.txt" and
+  // "a.txt" are distinct zip entries but one file on Windows/macOS
+  // extraction, where the second silently overwrites the first.
+  const keyBase = `${cipherId}/${safe}`.toLowerCase();
   if (!used.has(keyBase)) {
     used.add(keyBase);
     return safe;
@@ -929,7 +932,7 @@ function uniqueAttachmentFileName(cipherId: string, originalName: string, used: 
   let idx = 1;
   while (idx < 10000) {
     const candidate = `${base} (${idx})${ext}`;
-    const key = `${cipherId}/${candidate}`;
+    const key = `${cipherId}/${candidate}`.toLowerCase();
     if (!used.has(key)) {
       used.add(key);
       return candidate;
@@ -993,15 +996,17 @@ export async function encryptZipBytesWithPassword(
       if (!segments.length) continue;
       let filename = segments.join('/');
       if (entry.directory) filename = `${filename}/`;
-      if (usedNames.has(filename)) {
+      // deep2520: case-insensitive collision keys (see
+      // uniqueAttachmentFileName).
+      if (usedNames.has(filename.toLowerCase())) {
         const dot = filename.lastIndexOf('.');
         const base = dot > 0 ? filename.slice(0, dot) : filename;
         const ext = dot > 0 ? filename.slice(dot) : '';
         let idx = 1;
-        while (usedNames.has(`${base} (${idx})${ext}`)) idx += 1;
+        while (usedNames.has(`${base} (${idx})${ext}`.toLowerCase())) idx += 1;
         filename = `${base} (${idx})${ext}`;
       }
-      usedNames.add(filename);
+      usedNames.add(filename.toLowerCase());
 
       if (entry.directory) {
         await zipWriter.add(filename, undefined, {

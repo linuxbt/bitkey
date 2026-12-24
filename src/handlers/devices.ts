@@ -237,7 +237,7 @@ async function readJsonBody(request: Request): Promise<any> {
 }
 
 function parseDeviceName(value: unknown): string {
-  return String(value || '').trim().slice(0, 128);
+  return Array.from(String(value || '').trim()).slice(0, 128).join('');
 }
 
 function parseDeviceType(value: unknown): number | null {

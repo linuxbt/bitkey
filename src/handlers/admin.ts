@@ -380,14 +380,11 @@ export async function handleAdminDeleteInvite(
   }
 
   const body = await readJsonBody(request);
-  const stepUpResult: TwoFactorStepUpResult = {};
-  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
-  if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
-
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   // deep1440: only the opaque invite id is accepted here; the raw
   // bearer code no longer works as a delete handle (it would land
-  // in URLs/logs).
+  // in URLs/logs). deep2520: resolve the target BEFORE proof, so a
+  // stale/wrong id does not burn a one-time step-up code.
   const invites = await storage.listInvites(true);
   let target: Invite | undefined;
   for (const invite of invites) {
@@ -396,8 +393,15 @@ export async function handleAdminDeleteInvite(
       break;
     }
   }
-  const deleted = target ? await storage.deleteInvite(target.code) : false;
-  if (!deleted || !target) {
+  if (!target) {
+    return errorResponse('Invite not found', 404);
+  }
+  const stepUpResult: TwoFactorStepUpResult = {};
+  const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
+  if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
+
+  const deleted = await storage.deleteInvite(target.code);
+  if (!deleted) {
     return attachRotatedRecoveryCode(errorResponse('Invite not found', 404), stepUpResult);
   }
 
@@ -474,7 +478,7 @@ export async function handleAdminSetUserStatus(
   }
   // deep1080: target existence before proof (admin-only surface).
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const target = await storage.getUserById(targetUserId);
+  let target = await storage.getUserById(targetUserId);
   if (!target) return errorResponse('User not found', 404);
   // deep1320: an admin cannot ban another admin.
   if (nextStatus === 'banned' && target.role === 'admin' && target.id !== actorUser.id) {
@@ -484,6 +488,20 @@ export async function handleAdminSetUserStatus(
   const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
   if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
 
+  // deep2520: re-read after proof and re-check the guards on the
+  // fresh row (self-status included) — the pre-proof snapshot may
+  // be stale by the time proof verification finishes, and saving
+  // it would CAS-fail or resurrect superseded fields.
+  const freshTarget = await storage.getUserById(targetUserId);
+  if (!freshTarget) {
+    return attachRotatedRecoveryCode(errorResponse('User not found', 404), stepUpResult);
+  }
+  if (nextStatus === 'banned' && freshTarget.role === 'admin'
+    && freshTarget.id !== actorUser.id) {
+    return attachRotatedRecoveryCode(
+      errorResponse('Administrators cannot ban another administrator', 409), stepUpResult);
+  }
+  target = freshTarget;
   target.status = nextStatus;
   target.updatedAt = new Date().toISOString();
   if (nextStatus === 'banned') {
@@ -545,7 +563,7 @@ export async function handleAdminDeleteUser(
     }
   }
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const target = await storage.getUserById(targetUserId);
+  let target = await storage.getUserById(targetUserId);
   if (!target) return errorResponse('User not found', 404);
   // deep1320: an admin cannot delete another admin (self-delete
   // keeps its existing continuity rules).
@@ -555,6 +573,19 @@ export async function handleAdminDeleteUser(
   const stepUpResult: TwoFactorStepUpResult = {};
   const passwordError = await requireMasterPasswordHash(env, actorUser, body.masterPasswordHash, body, stepUpResult);
   if (passwordError) return attachRotatedRecoveryCode(passwordError, stepUpResult);
+
+  // deep2520: re-read the target after proof; blob capture and the
+  // audit email must describe the row as it stands now, and a
+  // concurrent delete/promotion must not be acted on stale.
+  const freshTarget = await storage.getUserById(targetUserId);
+  if (!freshTarget) {
+    return attachRotatedRecoveryCode(errorResponse('User not found', 404), stepUpResult);
+  }
+  if (!isSelfDelete && freshTarget.role === 'admin') {
+    return attachRotatedRecoveryCode(
+      errorResponse('Administrators cannot delete another administrator', 409), stepUpResult);
+  }
+  target = freshTarget;
 
   if (isSelfDelete) {
     // Fast-fail the lockout case before touching anything; the DELETE

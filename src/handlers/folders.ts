@@ -74,15 +74,20 @@ export async function handleGetFolders(request: Request, env: Env, userId: strin
   const url = new URL(request.url);
   const pagination = parsePagination(url);
 
+  // deep2520: legacy folders whose name is not an EncString break
+  // strict clients' list parse (sync already drops them); drop them
+  // here too, filtering before pagination so hasNext stays exact.
+  const allFolders = (await storage.getAllFolders(userId))
+    .filter((folder) => isValidEncString(folder.name));
   let folders: Folder[];
   let continuationToken: string | null = null;
   if (pagination) {
-    const pageRows = await storage.getFoldersPage(userId, pagination.limit + 1, pagination.offset);
+    const pageRows = allFolders.slice(pagination.offset, pagination.offset + pagination.limit + 1);
     const hasNext = pageRows.length > pagination.limit;
     folders = hasNext ? pageRows.slice(0, pagination.limit) : pageRows;
     continuationToken = hasNext ? encodeContinuationToken(pagination.offset + folders.length) : null;
   } else {
-    folders = await storage.getAllFolders(userId);
+    folders = allFolders;
   }
 
   return jsonResponse({

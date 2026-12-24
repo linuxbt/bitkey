@@ -355,16 +355,20 @@ export async function updateAccountPasskeyEncryption(
   mlkemPublicKey: string | null,
   mlkemEncryptedPrivateKey: string | null,
   mlkemEncryptedUserKey: string | null,
-  updatedAt: string
+  updatedAt: string,
+  expectedUpdatedAt?: string | null
 ): Promise<boolean> {
   await ensureAccountPasskeySchema(db);
+  // deep2520: optional CAS on the version the caller re-read after
+  // the assertion, so a concurrent key-set update (or delete +
+  // re-register) is not silently overwritten by a stale one.
   const result = await db
     .prepare(
       'UPDATE webauthn_credentials SET encrypted_user_key = ?, encrypted_public_key = ?, encrypted_private_key = ?, encrypted_direct_user_key = ?, ' +
         'mlkem_public_key = ?, mlkem_encrypted_private_key = ?, mlkem_encrypted_user_key = ?, supports_prf = 1, updated_at = ? ' +
-        "WHERE user_id = ? AND credential_id = ? AND purpose = 'login'"
+        "WHERE user_id = ? AND credential_id = ? AND purpose = 'login' AND (? IS NULL OR updated_at = ?)"
     )
-    .bind(encryptedUserKey, encryptedPublicKey, encryptedPrivateKey, encryptedDirectUserKey, mlkemPublicKey, mlkemEncryptedPrivateKey, mlkemEncryptedUserKey, updatedAt, userId, credentialId)
+    .bind(encryptedUserKey, encryptedPublicKey, encryptedPrivateKey, encryptedDirectUserKey, mlkemPublicKey, mlkemEncryptedPrivateKey, mlkemEncryptedUserKey, updatedAt, userId, credentialId, expectedUpdatedAt ?? null, expectedUpdatedAt ?? null)
     .run();
   return Number(result.meta.changes || 0) > 0;
 }
