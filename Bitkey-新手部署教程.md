@@ -329,7 +329,7 @@ preview_urls = false
 1. 在私有终端中，从本仓库检出目录运行（Node.js 版本须符合 `package.json` 的 `engines`）。先 `npm ci` 安装锁定版依赖，再用 `npx --no-install` 使用本地 `tsx`，避免从注册表拉取未锁定版本：
 
    ~~~powershell
-   node scripts/validate-supply-chain.mjs --lockfile
+   node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry
    npm ci --legacy-peer-deps
    npx --no-install tsx scripts/bitkey-recovery.ts keygen --out-dir $HOME\BitkeyRecovery
    npx --no-install tsx scripts/bitkey-recovery.ts verify --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey
@@ -358,7 +358,7 @@ preview_urls = false
 3. 在项目文件夹运行：
 
    ~~~powershell
-   node scripts/validate-supply-chain.mjs --lockfile
+   node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry
    npm ci --legacy-peer-deps
    npx --no-install tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_xxx.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --signer-key $HOME\BitkeyRecovery\backup-signer-public.json --out-dir .\restored
    ~~~
@@ -796,9 +796,9 @@ id = "替换为你现有KV命名空间的真实ID"
 - Deep1800（行为变化）：被封禁用户的公开 Send 不再可访问（与过期 Send 相同的不可用响应），账号恢复 active 后才恢复。网站图标只由确切的 `DISABLE_ICON_DOWNLOAD=0` 开启——`false`/`no`/`off` 不再开启，与本教程一致。`HIDE_WEB_VAULT=1` 时官方客户端的 Passkey connector 页面可再次正常加载。用声明了非默认 `digits`/`period`（非 6/30）的 `otpauth://` URI 注册验证器会被拒绝。旧版 Web Vault 按邮箱存下的签名钥匙 pin 会在下次登录时自动迁移；若服务器随后出示不同的钥匙，会像任何钥匙变更一样要求你确认。
 
 - Deep2040（行为变化）：邀请链接改用 hash 形式（`/#/register?invite=…`），邀请码不再出现在发往服务器的请求行里——旧的 query 形式链接仍可用，打开时会被清理。路径形式的 Send 链接（`/send/<id>/<key>`）打开时自动改写为 hash 形式。签发新的 2FA remember token 会退役同一设备的旧 token（永久信任的到期时间会继承）。ZIP/JSON 导出遇到附件文件缺失（404）时跳过并提示数量，不再整单中止。等价域名更新若 domains 字段不是数组，会在消耗一步验证代码之前以 `400` 拒绝。应用外壳与 service worker 每次加载都会重新验证，长时间打开的标签页每小时检查新的 service worker。
-- Deep3240（行为变化）：原样重交 YubiKey/TOTP 设置不再回显 Yubico secret 且计入 step-up 预算；有 TOTP/YubiKey 时可删唯一 WebAuthn 二步凭证；登录 Passkey 注册期间因子状态变化须重走。导入保留源 creationDate（钳制），type/reprompt 非整数或 favorite 非布尔的条目跳过并报告。Send 密码上限对齐公开访问的 1024 字符，文件 Send 更新改名生效或明确报错，Send 列表不再显示已到删除日期的行。CSV 导出在秘密单元格可能被当作表格公式时警告（永不转义原值）。轮换恢复码提示不再自动消失，打印 Web Vault 不输出内容，恢复 CLI 私钥文件最后写。`npm ci` 前先跑 `node scripts/validate-supply-chain.mjs --lockfile`（上方命令片段已包含）。
+- Deep3240（行为变化）：原样重交 YubiKey/TOTP 设置不再回显 Yubico secret 且计入 step-up 预算；有 TOTP/YubiKey 时可删唯一 WebAuthn 二步凭证；登录 Passkey 注册期间因子状态变化须重走。导入保留源 creationDate（钳制），type/reprompt 非整数或 favorite 非布尔的条目跳过并报告。Send 密码上限对齐公开访问的 1024 字符，文件 Send 更新改名生效或明确报错，Send 列表不再显示已到删除日期的行。CSV 导出在秘密单元格可能被当作表格公式时警告（永不转义原值）。轮换恢复码提示不再自动消失，打印 Web Vault 不输出内容，恢复 CLI 私钥文件最后写。`npm ci` 前先跑 `node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry`（上方命令片段已包含；deep4080 补 registry 绑定校验，堵伪造 lockfile 的 install script）。
 - Deep3480（行为变化）：停用不存在的设备不再消耗一次性 step-up 码；备份保留数留空（保留全部）时仍会清理孤儿附件 blob；本地恢复 CLI 外部 blob 合并上限改为 64 MiB（更大归档请用选目的地导入）；配置校验拒绝明文 [vars] 中以 _KEY 结尾的键（请用 Secret）。生成器强度按实际词表熵计算。
-- Deep3360（行为变化）：无目标的设备信任撤销、管理员同状态封禁/解封不再消耗一次性 step-up 码；域名规则保存超存储配额在验码前以 413 拒绝，多个备份操作目标无效时同样先拒。条目创建/更新要求 reprompt 为整数 0/1、autofillOnPageLoad 为布尔（官方客户端本就如此发送）。WebDAV 备份目录超过 10000 项时 listing 直接报错，不再静默截断。所有 Cloudflare 变量（含功能开关）都应设为 Secret（不要用明文 Text）。Web Vault 的 reprompt 输入框不再接受浏览器自动填充。
+- Deep3360（行为变化）：无目标的设备信任撤销、管理员同状态封禁/解封不再消耗一次性 step-up 码；域名规则保存超存储配额在验码前以 413 拒绝，多个备份操作目标无效时同样先拒。条目创建/更新要求 reprompt 为整数 0/1、autofillOnPageLoad 为布尔（官方客户端本就如此发送）。WebDAV 备份目录超过 10000 项时 listing 直接报错，不再静默截断。所有 Cloudflare 运行时变量都应设为 Secret（不要用明文 Text；功能开关是构建变量，见 4.4/5.1 节）。Web Vault 的 reprompt 输入框不再接受浏览器自动填充。
 - Deep3600（行为变化）：登录竞态加了守卫，陈旧的登录响应不能把已锁定/已登出的会话复活；编辑文本 Send 时未改动的文本字段不再被清空；编辑进行中条目 selection 冻结，后台同步不能把保存目标换掉；附件配额检查放行不增长的替换，不再在上限处一律拒绝；sync 缓存键包含应用版本，升级部署后不会再喂陈旧的缓存同步；配置校验器现在拦截明文 `[vars]` 中的已知运行时变量（`WEBAUTHN_*`、`BACKUP_ALLOWED_HOSTS`、`HIDE_WEB_VAULT`、`DISABLE_ICON_DOWNLOAD`、`ENABLE_PUSH_RELAY`、`YUBICO_VALIDATION_URLS`）——请按 5.1 节配置为 Secret。正常登录、同步与自动填充其余不变。
 
 ## 13. 官方参考资料

@@ -167,6 +167,7 @@ import { pruneExpiredAuthRequests as pruneStoredExpiredAuthRequests } from './st
 import {
   ensureUsedAttachmentDownloadTokenTable as ensureStoredAttachmentTokenTable,
   consumeAttachmentDownloadToken as consumeStoredAttachmentDownloadToken,
+  isAttachmentDownloadTokenUsed as isStoredAttachmentDownloadTokenUsed,
 } from './storage-attachment-token-repo';
 import {
   consumeTotpLoginCounter as consumeStoredTotpLoginCounter,
@@ -1026,7 +1027,7 @@ export class StorageService {
   async bulkDeleteCiphers(
     ids: string[],
     userId: string,
-    options: { trashedBefore?: string } = {}
+    options: { trashedBefore?: string; expectedDeletedAtById?: ReadonlyMap<string, string> } = {}
   ): Promise<BulkDeleteTrashedResult> {
     return deleteStoredCiphers(
       this.db, this.sqlChunkSize.bind(this), this.updateRevisionDate.bind(this), ids, userId, options
@@ -1541,6 +1542,11 @@ export class StorageService {
 
   // Marks an attachment download token JTI as consumed.
   // Returns true only on first use. Reuse returns false.
+  async isAttachmentDownloadTokenUsed(jti: string): Promise<boolean> {
+    await this.ensureUsedAttachmentDownloadTokenTable();
+    return isStoredAttachmentDownloadTokenUsed(this.db, jti);
+  }
+
   async consumeAttachmentDownloadToken(jti: string, expUnixSeconds: number): Promise<boolean> {
     await this.ensureUsedAttachmentDownloadTokenTable();
     const result = await consumeStoredAttachmentDownloadToken(

@@ -78,7 +78,7 @@ const CIPHER_SCALAR_DATA_KEYS = new Set([
   'DeletedDate',
 ]);
 
-function buildCipherData(cipher: Cipher, folderId: string | null): string {
+export function buildCipherData(cipher: Cipher, folderId: string | null): string {
   const payload: Record<string, unknown> = {
     ...cipher,
     folderId,
@@ -525,19 +525,36 @@ export async function bulkDeleteCiphers(
   updateRevisionDate: UpdateRevisionDate,
   ids: string[],
   userId: string,
-  options: { trashedBefore?: string } = {}
+  options: { trashedBefore?: string; expectedDeletedAtById?: ReadonlyMap<string, string> } = {}
 ): Promise<BulkDeleteTrashedResult> {
   const uniqueIds = sanitizeIds(ids);
   if (!uniqueIds.length) return { deletedIds: [], revisionDate: null };
 
+  // deep4080: when the caller read the trashed rows first (bulk
+  // permanent delete), pin each row's exact trashed stamp like the
+  // single delete does — an item restored and re-trashed after the
+  // read carries a fresh stamp and must survive with its blobs.
+  const groups = new Map<string | null, string[]>();
+  for (const id of uniqueIds) {
+    const stamp = options.expectedDeletedAtById?.get(id) ?? null;
+    const list = groups.get(stamp) ?? [];
+    list.push(id);
+    groups.set(stamp, list);
+  }
+
   const deletedIds: string[] = [];
-  const chunkSize = sqlChunkSize(options.trashedBefore ? 2 : 1);
-  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
-    const chunk = uniqueIds.slice(i, i + chunkSize);
+  for (const [expectedDeletedAt, groupIds] of groups) {
+  const chunkSize = sqlChunkSize(options.trashedBefore || expectedDeletedAt ? 2 : 1);
+  for (let i = 0; i < groupIds.length; i += chunkSize) {
+    const chunk = groupIds.slice(i, i + chunkSize);
     const placeholders = chunk.map(() => '?').join(',');
     let sql =
       `DELETE FROM ciphers WHERE user_id = ? AND id IN (${placeholders}) AND ${TRASHED_CIPHER_PREDICATE}`;
     const binds: unknown[] = [userId, ...chunk];
+    if (expectedDeletedAt) {
+      sql += ` AND ${TRASHED_AT_EXPRESSION} = ?`;
+      binds.push(expectedDeletedAt);
+    }
     if (options.trashedBefore) {
       // deep2160: purge-due requires a text ISO-prefixed stamp.
       sql += ` AND typeof(${TRASHED_AT_EXPRESSION}) = 'text'`
@@ -548,6 +565,7 @@ export async function bulkDeleteCiphers(
     sql += ' RETURNING id';
     const res = await db.prepare(sql).bind(...binds).all<{ id: string }>();
     for (const row of res.results ?? []) deletedIds.push(row.id);
+  }
   }
 
   return {

@@ -1,6 +1,7 @@
 ﻿import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import LoadingState from '@/components/LoadingState';
 import VaultDialogs from '@/components/vault/VaultDialogs';
+import ConfirmDialog from '@/components/ConfirmDialog';
 import VaultDetailView from '@/components/vault/VaultDetailView';
 import VaultEditor from '@/components/vault/VaultEditor';
 import VaultListPanel from '@/components/vault/VaultListPanel';
@@ -102,6 +103,14 @@ export default function VaultPage(props: VaultPageProps) {
   const [isEditing, setIsEditing] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
   const [draft, setDraft] = useState<VaultDraft | null>(null);
+  // deep4080: unsaved-draft guard. The baseline is the draft as the
+  // editor opened it; navigating away (another item, new item,
+  // cancel, mobile back) with unsaved changes asks first instead of
+  // silently discarding them, and beforeunload covers refresh/close.
+  const draftBaselineRef = useRef<string | null>(null);
+  const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
+  const pendingDiscardActionRef = useRef<(() => void) | null>(null);
+  const discardApprovedRef = useRef(false);
   const [fieldModalOpen, setFieldModalOpen] = useState(false);
   const [fieldType, setFieldType] = useState<CustomFieldType>(0);
   const [fieldLabel, setFieldLabel] = useState('');
@@ -601,6 +610,7 @@ export default function VaultPage(props: VaultPageProps) {
     setSearchQuery('');
     setIsEditing(false);
     setIsCreating(false);
+    draftBaselineRef.current = null;
     setDraft(null);
   }, [cipherById, props.ciphers.length, props.loading]);
 
@@ -757,9 +767,54 @@ const folderName = useCallback((id: string | null | undefined): string => {
     setListScrollTop(top);
   }, []);
 
+  const draftStateRef = useRef({ draft, attachmentQueue, removedAttachmentIds, isEditing });
+  draftStateRef.current = { draft, attachmentQueue, removedAttachmentIds, isEditing };
+  const draftSnapshot = (value: VaultDraft | null): string | null => {
+    if (!value) return null;
+    // sshFingerprint is derived from the public key, not user input.
+    const { sshFingerprint: _derived, ...rest } = value;
+    return JSON.stringify(rest);
+  };
+  const isDraftDirty = useCallback((): boolean => {
+    if (discardApprovedRef.current) return false;
+    const current = draftStateRef.current;
+    if (!current.isEditing || !current.draft) return false;
+    if (current.attachmentQueue.length > 0) return true;
+    if (Object.values(current.removedAttachmentIds).some(Boolean)) return true;
+    return draftBaselineRef.current !== null
+      && draftSnapshot(current.draft) !== draftBaselineRef.current;
+  }, []);
+  const requestDiscardDraft = useCallback((action: () => void): void => {
+    if (saveInFlightRef.current) return;
+    if (!isDraftDirty()) {
+      action();
+      return;
+    }
+    pendingDiscardActionRef.current = action;
+    setDiscardConfirmOpen(true);
+  }, [isDraftDirty]);
+  const draftDirty = isDraftDirty();
+  useEffect(() => {
+    if (!draftDirty || typeof window === 'undefined') return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [draftDirty]);
+
   const startCreate = useCallback((type: number): void => {
     if (saveInFlightRef.current) return;
-    setDraft(createEmptyDraft(type));
+    if (isDraftDirty()) {
+      requestDiscardDraft(() => {
+        draftBaselineRef.current = null;
+        startCreate(type);
+      });
+      return;
+    }
+    const empty = createEmptyDraft(type);
+    draftBaselineRef.current = draftSnapshot(empty);
+    setDraft(empty);
     setIsCreating(true);
     setIsEditing(true);
     setCreateMenuOpen(false);
@@ -777,7 +832,9 @@ const folderName = useCallback((id: string | null | undefined): string => {
   const startEdit = useCallback((): void => {
     if (saveInFlightRef.current) return;
     if (!selectedCipher) return;
-    setDraft(draftFromCipher(selectedCipher));
+    const initial = draftFromCipher(selectedCipher);
+    draftBaselineRef.current = draftSnapshot(initial);
+    setDraft(initial);
     setIsCreating(false);
     setIsEditing(true);
     setShowPassword(false);
@@ -792,6 +849,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
   const cancelEdit = useCallback((): void => {
     if (saveInFlightRef.current) return;
     const returnToDetail = isMobileLayout && !isCreating && !!selectedCipher;
+    draftBaselineRef.current = null;
     setDraft(null);
     setIsEditing(false);
     setIsCreating(false);
@@ -803,6 +861,10 @@ const folderName = useCallback((id: string | null | undefined): string => {
     setPendingDeletePasskeyIndex(null);
     if (isMobileLayout) setMobilePanel(returnToDetail ? 'detail' : 'list');
   }, [isMobileLayout, isCreating, selectedCipher]);
+
+  const requestCancelEdit = useCallback((): void => {
+    requestDiscardDraft(cancelEdit);
+  }, [requestDiscardDraft, cancelEdit]);
 
   const updateDraft = useCallback((patch: Partial<VaultDraft>): void => {
     if (saveInFlightRef.current) return;
@@ -832,6 +894,20 @@ const folderName = useCallback((id: string | null | undefined): string => {
       // writing it into draft state behind the lock screen.
       if (!isLockGenerationCurrent(generation)) return;
       if (saveInFlightRef.current) return;
+      // deep4080: seeded SSH defaults are not user edits; when the
+      // draft is still untouched, move the baseline with them so
+      // leaving a fresh SSH item does not prompt.
+      const currentDraft = draftStateRef.current.draft;
+      if (!force && currentDraft && currentDraft.type === 5
+        && !currentDraft.sshPrivateKey.trim() && !currentDraft.sshPublicKey.trim()
+        && draftSnapshot(currentDraft) === draftBaselineRef.current) {
+        draftBaselineRef.current = draftSnapshot({
+          ...currentDraft,
+          sshPrivateKey: generated.privateKey,
+          sshPublicKey: generated.publicKey,
+          sshFingerprint: generated.fingerprint,
+        });
+      }
       setDraft((prev) => {
         if (!prev || prev.type !== 5) return prev;
         if (!force && (prev.sshPrivateKey.trim() || prev.sshPublicKey.trim())) return prev;
@@ -1006,6 +1082,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
         }
         setIsCreating(false);
         setIsEditing(false);
+        draftBaselineRef.current = null;
         setDraft(null);
         setLocalError('');
         setAttachmentQueue([]);
@@ -1350,7 +1427,17 @@ const folderName = useCallback((id: string | null | undefined): string => {
   const handleSelectCipher = useCallback((cipherId: string) => {
     if (saveInFlightRef.current) return;
     if (isEditing || isCreating) {
-      cancelEdit();
+      // deep4080: switching items must not silently drop edits.
+      requestDiscardDraft(() => {
+        cancelEdit();
+        setSelectedCipherId(cipherId);
+        setRepromptApprovedKey(null);
+        setShowPassword(false);
+        setHiddenFieldVisibleMap({});
+        if (isMobileLayout) setMobilePanel('detail');
+        setMobileSidebarOpen(false);
+      });
+      return;
     }
     setSelectedCipherId(cipherId);
     setRepromptApprovedKey(null);
@@ -1358,7 +1445,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
     setHiddenFieldVisibleMap({});
     if (isMobileLayout) setMobilePanel('detail');
     setMobileSidebarOpen(false);
-  }, [isEditing, isCreating, cancelEdit, isMobileLayout]);
+  }, [isEditing, isCreating, cancelEdit, isMobileLayout, requestDiscardDraft]);
   const handleCloseMobileSidebar = useCallback(() => setMobileSidebarOpen(false), []);
   const handleOpenDeleteAllFolders = useCallback(() => setDeleteAllFoldersOpen(true), []);
   const handleOpenCreateFolder = useCallback((parent?: Folder) => {
@@ -1464,7 +1551,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
                 type="button"
                 className="btn btn-secondary small mobile-panel-back"
                 onClick={() => {
-                  if (isEditing) cancelEdit();
+                  if (isEditing) requestCancelEdit();
                   else setMobilePanel('list');
                 }}
               >
@@ -1508,7 +1595,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
                 onUpdateDraftCustomFields={updateDraftCustomFields}
                 onOpenFieldModal={() => setFieldModalOpen(true)}
                 onSave={() => void saveDraft()}
-                onCancel={cancelEdit}
+                onCancel={requestCancelEdit}
                 onDeleteSelected={() => { const target = draft ? cipherById.get(draft.id || '') : null; if (target) setPendingDelete(target); }}
               />
             </div>
@@ -1565,6 +1652,31 @@ const folderName = useCallback((id: string | null | undefined): string => {
           )}
         </section>
       </div>
+
+      <ConfirmDialog
+        open={discardConfirmOpen}
+        title={t('txt_discard_unsaved_changes')}
+        message={t('txt_discard_unsaved_changes_message')}
+        danger
+        confirmText={t('txt_discard')}
+        cancelText={t('txt_cancel')}
+        onConfirm={() => {
+          setDiscardConfirmOpen(false);
+          const action = pendingDiscardActionRef.current;
+          pendingDiscardActionRef.current = null;
+          draftBaselineRef.current = null;
+          discardApprovedRef.current = true;
+          try {
+            action?.();
+          } finally {
+            discardApprovedRef.current = false;
+          }
+        }}
+        onCancel={() => {
+          setDiscardConfirmOpen(false);
+          pendingDiscardActionRef.current = null;
+        }}
+      />
 
       <VaultDialogs
         busy={busy}

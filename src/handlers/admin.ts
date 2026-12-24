@@ -642,7 +642,7 @@ export async function handleAdminDeleteUser(
     const otherActiveAdmin = others.some((user) => user.role === 'admin' && user.status === 'active');
     if (others.length > 0 && !otherActiveAdmin) {
       return attachRotatedRecoveryCode(errorResponse(
-        'You are the only administrator: delete the other users first, or promote another active admin, before deleting yourself',
+        'You are the only administrator: delete the other users first before deleting yourself',
         409
       ), stepUpResult);
     }

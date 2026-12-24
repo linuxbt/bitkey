@@ -337,6 +337,16 @@ function invalidCipherDataField(cipher: Cipher, storedData: unknown): string | n
   if (!parseSealedCipherBlob(data, cipher.key)) {
     return 'Cipher data must be a sealed blob or null.';
   }
+  // deep4080: a newly written sealed blob must carry exactly its
+  // three fields — extra keys would persist arbitrary (possibly
+  // plaintext) content into storage/sync/backup. Stored rows echoed
+  // back unchanged stay exempt above, and reads stay lenient.
+  try {
+    const keys = Object.keys(JSON.parse(data));
+    if (keys.length !== 3) return 'Cipher data must be a sealed blob or null.';
+  } catch {
+    return 'Cipher data must be a sealed blob or null.';
+  }
   return null;
 }
 
@@ -2114,6 +2124,12 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
     && Number(incomingReprompt.value) !== 1;
   const { changed: attachmentMetadataChanged, snapshot: attachmentMetadataSnapshot } =
     await attachmentMetadataChangePending(storage, cipher.id, cipherData);
+  // deep4080: a checksum repair riding an attachment metadata
+  // rewrite is a real edit — advance updatedAt so clients caching
+  // by cipher revisionDate pick up the new attachment name/key.
+  if (checksumOnlyRepair && attachmentMetadataChanged) {
+    cipher.updatedAt = nextUpdatedAtAfter(existingCipher.updatedAt);
+  }
   // keyfix/itemfix2: official clients re-wrap the per-item key with
   // a fresh IV on every save, so its ciphertext differs on every
   // ordinary edit; the server cannot tell a re-wrap from a genuine
@@ -3066,7 +3082,11 @@ export async function handleBulkPermanentDeleteCiphers(request: Request, env: En
   // Conditional delete re-checks the trash state inside the DELETE;
   // ciphers restored after the read above are excluded from
   // deletedIds, so their rows and attachment blobs both survive.
-  const { deletedIds, revisionDate } = await storage.bulkDeleteCiphers(ownedIds, userId);
+  // deep4080: pin the exact trashed stamp read above (see repo).
+  const expectedDeletedAtById = new Map(
+    ownedCiphers.filter((cipher) => cipher.deletedAt).map((cipher) => [cipher.id, cipher.deletedAt as string])
+  );
+  const { deletedIds, revisionDate } = await storage.bulkDeleteCiphers(ownedIds, userId, { expectedDeletedAtById });
   await deleteCapturedAttachmentBlobs(env, storage, mergeCapturedAttachmentBlobs(capturedByCipher, deletedIds));
   if (revisionDate) {
     notifyVaultSyncForRequest(request, env, userId, revisionDate);

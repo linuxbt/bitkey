@@ -17,6 +17,20 @@ export async function ensureUsedAttachmentDownloadTokenTable(db: D1Database): Pr
     .run();
 }
 
+// deep4080: read-only peek so replaying a spent token is refused
+// before the blob is fetched/buffered; the atomic consume below
+// remains the authority under concurrency.
+export async function isAttachmentDownloadTokenUsed(
+  db: D1Database,
+  jti: string
+): Promise<boolean> {
+  const row = await db
+    .prepare('SELECT jti FROM used_attachment_download_tokens WHERE jti = ?')
+    .bind(jti)
+    .first<{ jti: string }>();
+  return !!row;
+}
+
 export async function consumeAttachmentDownloadToken(
   db: D1Database,
   shouldRunPeriodicCleanup: ShouldRunPeriodicCleanup,

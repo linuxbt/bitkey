@@ -745,29 +745,50 @@ export async function handleUpdateProfile(request: Request, env: Env, userId: st
   if (!user) return errorResponse('User not found', 404);
   if (user.status !== 'active') return errorResponse('Account is disabled', 403);
 
-  let body: {
-    masterPasswordHint?: string | null;
-  };
+  let body: Record<string, unknown>;
   try {
     body = await request.json();
   } catch {
     return errorResponse('Invalid JSON', 400);
   }
 
-  if (!body || typeof body !== 'object' || Array.isArray(body)
-    || (body.masterPasswordHint !== undefined && body.masterPasswordHint !== null
-      && typeof body.masterPasswordHint !== 'string')) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return errorResponse('Invalid JSON', 400);
   }
-  const masterPasswordHint = normalizeMasterPasswordHint(body.masterPasswordHint);
+  // deep4080: an omitted hint preserves the stored one (a name-only
+  // update used to silently clear it); either spelling counts, and
+  // only an explicit string/null updates it — same rule as the
+  // change-password path. A bounded string name is actually saved
+  // instead of returning 200 with the old name.
+  const hintPresent = body.masterPasswordHint !== undefined || body.MasterPasswordHint !== undefined;
+  const rawHint = body.masterPasswordHint !== undefined ? body.masterPasswordHint : body.MasterPasswordHint;
+  if (hintPresent && rawHint !== null && typeof rawHint !== 'string') {
+    return errorResponse('Invalid JSON', 400);
+  }
+  const masterPasswordHint = hintPresent
+    ? normalizeMasterPasswordHint(rawHint as string | null)
+    : user.masterPasswordHint;
   if (masterPasswordHint && masterPasswordHint.length > 120) {
     return errorResponse('masterPasswordHint must be 120 characters or fewer', 400);
   }
+  const namePresent = body.name !== undefined || body.Name !== undefined;
+  const rawName = body.name !== undefined ? body.name : body.Name;
+  if (namePresent && rawName !== null && typeof rawName !== 'string') {
+    return errorResponse('Invalid JSON', 400);
+  }
+  const name = namePresent
+    ? (typeof rawName === 'string' && rawName.trim() ? rawName.trim() : null)
+    : user.name;
+  if (name && name.length > 120) {
+    return errorResponse('name must be 120 characters or fewer', 400);
+  }
 
   const hintChanged = user.masterPasswordHint !== masterPasswordHint;
+  const nameChanged = user.name !== name;
   // deep2280: no-op profile writes must not flood the audit log.
-  if (hintChanged) {
+  if (hintChanged || nameChanged) {
   user.masterPasswordHint = masterPasswordHint;
+  user.name = name;
   user.updatedAt = new Date().toISOString();
   await storage.saveUser(user);
   // deep1080: profile is part of sync; bump revision so the cached
@@ -781,7 +802,8 @@ export async function handleUpdateProfile(request: Request, env: Env, userId: st
     targetType: 'user',
     targetId: user.id,
     metadata: {
-      updatedMasterPasswordHint: true,
+      updatedMasterPasswordHint: hintChanged,
+      updatedName: nameChanged,
       ...auditRequestMetadata(request),
     },
   });
@@ -1567,10 +1589,16 @@ export async function handlePutTwoFactorAuthenticator(request: Request, env: Env
     if (budget) await budget.refund();
     return jsonResponse(twoFactorAuthenticatorResponse(true, key));
   }
+  // deep4080: the enrollment code guess draws on the step-up budget
+  // like the no-op path above (refunded on success); the UVT alone
+  // must not allow unbudgeted guessing within its lifetime.
+  const enrollBudget = await reserveStepUpProofBudget(env, user.id);
+  if (enrollBudget && !enrollBudget.allowed) return errorResponse('Invalid token.', 400);
   const matchedCounter = await findMatchingTotpCounter(key, token);
   if (matchedCounter == null || !await storage.consumeTotpLoginCounter(user.id, matchedCounter)) {
     return errorResponse('Invalid token.', 400);
   }
+  if (enrollBudget) await enrollBudget.refund();
 
   const hadFactorBefore = await hasAnyTwoFactor(storage, user);
   user.totpSecret = key;
@@ -2065,8 +2093,10 @@ export async function handleSetTotpStatus(request: Request, env: Env, userId: st
     }
     // deep2160: the same-secret exemption skips step-up, so the
     // token guess itself reserves the account step-up budget
-    // (refunded on success, counted on failure).
-    const totpBudget = sameSecretExempt
+    // (refunded on success, counted on failure). deep4080: the
+    // userVerificationToken path skips step-up the same way, so it
+    // reserves the same budget instead of guessing unbudgeted.
+    const totpBudget = sameSecretExempt || verifiedViaToken
       ? await reserveStepUpProofBudget(env, user.id)
       : null;
     if (totpBudget && !totpBudget.allowed) {

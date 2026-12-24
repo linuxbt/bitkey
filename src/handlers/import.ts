@@ -9,6 +9,7 @@ import { LIMITS } from '../config/limits';
 import { parseSealedCipherBlob } from '../../shared/cipher-blob';
 import { isValidEncString, normalizeCipherForStorage, normalizeCipherLoginForStorage, normalizeCipherSshKeyForCompatibility, stripSensitiveProofFields, validateCipherEncryptedFieldsForCompatibility } from './ciphers';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
+import { buildCipherData } from '../services/storage-cipher-repo';
 
 // Bitwarden client import request format
 interface CiphersImportRequest {
@@ -479,10 +480,16 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       skippedCiphers.push({ index: i, sourceId, reason: 'Login uris/fido2Credentials must be arrays.' });
       continue;
     }
-    const deletedAt = normalizeImportedStateDate(
+    const rawDeletedAt = normalizeImportedStateDate(
       readAliasedImportProp(c, ['deletedDate', 'DeletedDate', 'deletedAt', 'DeletedAt', 'deleted', 'trashed']),
       now
     );
+    // deep4080: an imported trash stamp older than the 30-day
+    // retention would be purge-deleted by the next sweep right
+    // after a "successful" import; floor it so the item keeps a
+    // recovery window in trash.
+    const deletedFloor = new Date(Date.parse(now) - 29 * 24 * 60 * 60 * 1000).toISOString();
+    const deletedAt = rawDeletedAt && rawDeletedAt < deletedFloor ? deletedFloor : rawDeletedAt;
     // deep2760: deleted and archived are independent states; a
     // trashed-then-archived (or archived-then-trashed) import keeps
     // both stamps instead of clearing archivedAt.
@@ -505,7 +512,12 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     const importedData = readAliasedImportProp<unknown>(c, ['data', 'Data']);
     const importedFavorite = readAliasedImportProp<unknown>(c, ['favorite', 'Favorite']);
     const importedReprompt = readAliasedImportProp<unknown>(c, ['reprompt', 'Reprompt']);
-    const sealedData = parseSealedCipherBlob(importedData, key) ? importedData as string : null;
+    // deep4080: extra keys in a sealed blob could smuggle plaintext
+    // into storage/sync/backup; only the exact three-field shape
+    // imports (matching the live write path).
+    const sealedData = parseSealedCipherBlob(importedData, key)
+      && Object.keys(JSON.parse(importedData as string)).length === 3
+      ? importedData as string : null;
     if (!sealedData && looksLikeSealedCipherBlob(importedData)) {
       skippedCiphers.push({
         index: i,
@@ -744,7 +756,7 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     // resumes from the rows that committed.
     const newRowBytes = [
       ...missingFolders.map((folder) => vaultDataRowBytes([folder.name])),
-      ...missingCiphers.map((cipher) => vaultDataRowBytes([JSON.stringify(cipher), cipher.name, cipher.notes, cipher.key])),
+      ...missingCiphers.map((cipher) => vaultDataRowBytes([buildCipherData(cipher, cipher.folderId ?? null), cipher.name, cipher.notes, cipher.key])),
     ];
     if (exceedsVaultDataQuota(await getUserVaultDataBytes(env.DB, userId), newRowBytes)) {
       return errorResponse(VAULT_DATA_QUOTA_ERROR, 413);
@@ -789,7 +801,10 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
 
   if (missingCiphers.length > 0) {
     const cipherStatements = missingCiphers.map(cipher => {
-      const data = JSON.stringify(cipher);
+      // deep4080: store the same scalar-stripped payload as the live
+      // write paths; the full JSON double-counted name/notes/key
+      // against the vault quota and could 413 a whole batch.
+      const data = buildCipherData(cipher, cipher.folderId ?? null);
       return env.DB
         .prepare(
           'INSERT INTO ciphers(id, user_id, type, folder_id, name, notes, favorite, data, reprompt, key, created_at, updated_at, archived_at, deleted_at) ' +

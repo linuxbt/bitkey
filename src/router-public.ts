@@ -390,7 +390,9 @@ export async function handlePublicRoute(
   }
 
   if ((path === '/api/web-bootstrap' || path === '/web-bootstrap') && method === 'GET') {
-    const blocked = await enforcePublicRateLimit('public-read', LIMITS.rateLimit.publicReadRequestsPerMinute);
+    // deep4080: own bucket — a cross-site <img> flood here must not
+    // burn the shared public-read bucket notifications negotiate uses.
+    const blocked = await enforcePublicRateLimit('public-bootstrap', LIMITS.rateLimit.publicReadRequestsPerMinute);
     if (blocked) return blocked;
     return jsonResponse(await buildWebBootstrapResponse(env));
   }
@@ -492,15 +494,15 @@ export async function handlePublicRoute(
   }
 
   if ((path === '/api/auth-requests' || path === '/api/auth-requests/' || path === '/auth-requests' || path === '/auth-requests/') && method === 'POST') {
-    const gated = await gatePublicBody('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
-    if (gated instanceof Response) return gated;
-    return handleCreateAuthRequest(gated, env);
+    // deep4080: auth-requests are disabled; refuse without deducting
+    // the shared public-sensitive bucket a cross-site page could
+    // otherwise burn to block the owner's login from the same IP.
+    return handleCreateAuthRequest(request, env);
   }
 
   const authRequestResponseMatch = path.match(/^\/(?:api\/)?auth-requests\/([a-f0-9-]+)\/response$/i);
   if (authRequestResponseMatch && method === 'GET') {
-    const blocked = await enforcePublicRateLimit('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
-    if (blocked) return blocked;
+    // deep4080: disabled stub, no bucket deduction (see above).
     return handleGetAuthRequestResponse(request, env, authRequestResponseMatch[1]);
   }
 
@@ -529,7 +531,9 @@ export async function handlePublicRoute(
   }
 
   if (path === '/identity/accounts/webauthn/assertion-options' && method === 'GET') {
-    const blocked = await enforcePublicRateLimit('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
+    // deep4080: own bucket so cross-site floods cannot burn the
+    // login bucket (token/prelogin) from the victim's IP.
+    const blocked = await enforcePublicRateLimit('public-webauthn-options', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
     if (blocked) return blocked;
     return handleGetAccountPasskeyAssertionOptions(request, env);
   }
@@ -558,20 +562,22 @@ export async function handlePublicRoute(
     '/two-factor/send-email-login',
   ]);
   if (publicMailBackedPaths.has(path) && method === 'POST') {
-    const blocked = await enforcePublicRateLimit('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
-    if (blocked) return blocked;
+    // deep4080: unsupported stubs refuse without deducting the
+    // shared public-sensitive bucket (see auth-requests above).
     return unsupportedResponse('Email delivery is not supported by this server.');
   }
 
   if (path === '/api/accounts/password-hint' && method === 'POST') {
-    const blocked = await enforcePublicRateLimit('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
-    if (blocked) return blocked;
+    // deep4080: origin check before the bucket deduction, so a
+    // cross-site POST cannot burn the victim IP's login bucket.
     if (!isSameOriginWriteRequest(request)) {
       return new Response(JSON.stringify({ error: 'Forbidden origin' }), {
         status: 403,
         headers: { 'Content-Type': 'application/json' },
       });
     }
+    const blocked = await enforcePublicRateLimit('public-sensitive', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);
+    if (blocked) return blocked;
     const gated = preparePublicBody ? await preparePublicBody(request) : request;
     if (gated instanceof Response) return gated;
     return handleGetPasswordHint(gated, env);
@@ -589,14 +595,15 @@ export async function handlePublicRoute(
   }
 
   if (path === '/api/accounts/register' && method === 'POST') {
-    const blocked = await enforcePublicRateLimit('register', LIMITS.rateLimit.registerRequestsPerMinute);
-    if (blocked) return blocked;
+    // deep4080: origin check before the bucket deduction (above).
     if (!isSameOriginWriteRequest(request)) {
       return new Response(JSON.stringify({ error: 'Forbidden origin' }), {
         status: 403,
         headers: { 'Content-Type': 'application/json' },
       });
     }
+    const blocked = await enforcePublicRateLimit('register', LIMITS.rateLimit.registerRequestsPerMinute);
+    if (blocked) return blocked;
     const gated = preparePublicBody ? await preparePublicBody(request) : request;
     if (gated instanceof Response) return gated;
     return handleRegister(gated, env);

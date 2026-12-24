@@ -115,6 +115,18 @@ async function processAttachmentUpload(
   cipherId: string
 ): Promise<Response> {
   const maxFileSize = getBlobStorageMaxBytes(env, LIMITS.attachment.maxFileSizeBytes);
+  // deep4080: refuse an already-uploaded/claimed attachment before
+  // parseDirectUploadPayload buffers the whole multipart body; the
+  // atomic claim after parsing remains the concurrency authority.
+  const precheckPath = getAttachmentObjectKey(cipherId, attachment.id);
+  const pendingRow = await env.DB
+    .prepare('SELECT upload_pending FROM attachments WHERE id = ? AND cipher_id = ?')
+    .bind(attachment.id, cipherId)
+    .first<{ upload_pending: number | null }>()
+    .catch(() => null);
+  if (!pendingRow || Number(pendingRow.upload_pending) !== 1 || await blobObjectExists(env, precheckPath)) {
+    return errorResponse('Attachment file has already been uploaded', 409);
+  }
   const upload = await parseDirectUploadPayload(request, {
     expectedSize: Number(attachment.size) || 0,
     maxFileSize,
@@ -590,6 +602,10 @@ export async function handlePublicDownloadAttachment(
   if (dlOwner?.status !== 'active') return errorResponse('Attachment not found', 404);
 
   const path = getAttachmentObjectKey(cipherId, attachmentId);
+  // deep4080: a spent token is refused before fetching the blob.
+  if (await storage.isAttachmentDownloadTokenUsed(claims.jti)) {
+    return errorResponse('Invalid or expired token', 401);
+  }
   // Fetch the blob before consuming the single-use token: a missing
   // blob must not burn the recipient's only download.
   const object = await getBlobObject(env, path);

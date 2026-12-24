@@ -491,6 +491,10 @@ export async function handleDownloadSendFile(
   if (!await isFileSendReady(env, send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
+  // deep4080: a spent token is refused before fetching the blob.
+  if (await storage.isAttachmentDownloadTokenUsed(`send:${claims.jti}`)) {
+    return errorResponse('Invalid or expired token', 401);
+  }
   // Fetch the blob before consuming the single-use token: a missing
   // blob must not burn the recipient's only download.
   const object = await getBlobObject(env, getSendFileObjectKey(sendId, fileId));

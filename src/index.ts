@@ -126,7 +126,13 @@ async function ensureDatabaseInitialized(env: Env): Promise<void> {
     dbInitError = null;
   } catch (error) {
     console.error('Failed to initialize database:', error);
-    dbInitError = error instanceof Error ? error.message : 'Unknown database initialization error';
+    // deep4080: a duplicate init that fails late must not poison an
+    // isolate a concurrent init already brought up — dbInitialized
+    // short-circuits ensureDatabaseInitialized, so an error written
+    // after success would 500 every later request until recycling.
+    if (!dbInitialized) {
+      dbInitError = error instanceof Error ? error.message : 'Unknown database initialization error';
+    }
   }
 }
 
@@ -238,7 +244,7 @@ async function fetchInner(request: Request, env: Env, ctx: ExecutionContext): Pr
     }
 
     await ensureDatabaseInitialized(env);
-    if (dbInitError) {
+    if (dbInitError && !dbInitialized) {
       // Log full error server-side, return generic message to client.
       console.error('DB init error (not forwarded to client):', dbInitError);
       const resp = jsonResponse(
@@ -332,7 +338,7 @@ export default {
       return;
     }
     await ensureDatabaseInitialized(env);
-    if (dbInitError) {
+    if (dbInitError && !dbInitialized) {
       console.error('Skipping scheduled backup because DB init failed:', dbInitError);
       return;
     }

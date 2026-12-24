@@ -279,6 +279,18 @@ async function processSendFileUpload(
 
   const expectedFileName = typeof sendData.fileName === 'string' ? sendData.fileName : null;
   const expectedSize = parseInteger(sendData.size);
+  // deep4080: refuse an already-uploaded/claimed Send file before
+  // buffering the multipart body (see attachments); the atomic
+  // claim after parsing remains the authority.
+  const precheckPath = getSendFileObjectKey(send.id, fileId);
+  const pendingRow = await env.DB
+    .prepare('SELECT file_upload_pending FROM sends WHERE id = ? AND user_id = ?')
+    .bind(send.id, send.userId)
+    .first<{ file_upload_pending: number | null }>()
+    .catch(() => null);
+  if (!pendingRow || Number(pendingRow.file_upload_pending) !== 1 || await blobObjectExists(env, precheckPath)) {
+    return errorResponse('Send file has already been uploaded', 409);
+  }
   const upload = await parseDirectUploadPayload(request, {
     expectedSize,
     expectedFileName,
