@@ -429,6 +429,23 @@ export async function handleGetAttachment(
   // DB row's fileName/key here either (see cipherToResponse).
   const responseAttachment = attachment;
 
+  // deep6240: a still-pending/claimed upload has no completed blob
+  // to download, so never mint a download token for it (the token
+  // would only 404 at the public endpoint, and a claimed row's
+  // unconfirmed blob must not become downloadable early). Legacy
+  // rows whose fileName is not an EncString are likewise not
+  // echoed back: sync already filters them out (formatAttachments),
+  // and returning the stored plaintext here would leak it verbatim.
+  const pendingRow = await env.DB
+    .prepare('SELECT upload_pending FROM attachments WHERE id = ? AND cipher_id = ?')
+    .bind(attachmentId, cipherId)
+    .first<{ upload_pending: number | null }>()
+    .catch(() => null);
+  if (!pendingRow || Number(pendingRow.upload_pending) !== 0
+    || !isValidEncString(responseAttachment.fileName)) {
+    return errorResponse('Attachment not found', 404);
+  }
+
   // Generate short-lived download token (never with a raw/unsafe secret)
   const jwtSecret = getSafeJwtSecret(env);
   if (!jwtSecret) {
@@ -444,8 +461,10 @@ export async function handleGetAttachment(
     object: 'attachment',
     id: responseAttachment.id,
     url: downloadUrl,
-    fileName: responseAttachment.fileName,
-    key: responseAttachment.key,
+    fileName: responseAttachment.fileName.trim(),
+    // deep6240: a legacy plaintext key is never echoed (sync maps
+    // it to null the same way, see formatAttachments).
+    key: isValidEncString(responseAttachment.key) ? responseAttachment.key.trim() : null,
     // deep2160: recomputed size/sizeName (see formatAttachments).
     size: String(normalizeAttachmentSize(responseAttachment.size)),
     sizeName: formatAttachmentSizeName(responseAttachment.size),
@@ -555,8 +574,10 @@ export async function handleUpdateAttachmentMetadata(
   return attachRotatedRecoveryCode(jsonResponse({
     object: 'attachment',
     id: attachment.id,
-    fileName: attachment.fileName,
-    key: attachment.key,
+    // deep6240: when only one field was supplied, the other may
+    // still be legacy plaintext in storage — never echo it back.
+    fileName: isValidEncString(attachment.fileName) ? attachment.fileName.trim() : null,
+    key: isValidEncString(attachment.key) ? attachment.key.trim() : null,
     size: String(normalizeAttachmentSize(attachment.size)),
     sizeName: formatAttachmentSizeName(attachment.size),
   }), stepUpResult);

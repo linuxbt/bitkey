@@ -9,6 +9,7 @@ import { parseBulkIds } from '../utils/bulk-ids';
 import { LIMITS } from '../config/limits';
 import {
   BlobCleanupError,
+  getBlobStorageKind,
   getBlobStorageMaxBytes,
   getSendFileObjectKey,
   blobObjectExists,
@@ -810,6 +811,12 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
     send.emails = null;
   }
 
+  // deep6240: same fail-before-persisting gate as attachment
+  // creation — with no blob backend the upload could never land,
+  // so do not leave a stranded pending file Send behind.
+  if (!getBlobStorageKind(env)) {
+    return errorResponse('Attachment storage is not configured', 500);
+  }
   // Fail before persisting: a missing JWT secret must not leave a
   // saved file Send whose upload token can never be issued.
   const jwtSecret = getSafeJwtSecret(env);
@@ -859,12 +866,19 @@ export async function handleGetSendFileUpload(
   }
   // deep1080: only a pending upload may (re)issue a token; a claimed
   // or completed file must not get a fresh upload URL.
-  const stateRow = await env.DB
-    .prepare('SELECT file_upload_pending FROM sends WHERE id = ? LIMIT 1')
-    .bind(send.id)
-    .first<{ file_upload_pending: number | null }>()
-    .catch(() => null);
-  if (stateRow && stateRow.file_upload_pending !== 1) {
+  // deep6240: fail closed — a state read failure (or a vanished
+  // row) must not reissue an upload token for a file that may
+  // already be claimed/completed.
+  let stateRow: { file_upload_pending: number | null } | null;
+  try {
+    stateRow = await env.DB
+      .prepare('SELECT file_upload_pending FROM sends WHERE id = ? LIMIT 1')
+      .bind(send.id)
+      .first<{ file_upload_pending: number | null }>();
+  } catch {
+    return errorResponse('Send file upload state could not be confirmed. Try again.', 500);
+  }
+  if (!stateRow || Number(stateRow.file_upload_pending) !== 1) {
     return errorResponse('Send file has already been uploaded', 409);
   }
   if (await blobObjectExists(env, getSendFileObjectKey(send.id, fileId))) {

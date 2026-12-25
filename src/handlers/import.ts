@@ -7,7 +7,7 @@ import { errorResponse, jsonResponse } from '../utils/response';
 import { readActingDeviceIdentifier } from '../utils/device';
 import { LIMITS } from '../config/limits';
 import { parseSealedCipherBlob } from '../../shared/cipher-blob';
-import { isValidEncString, normalizeCipherForStorage, normalizeCipherLoginForStorage, normalizeCipherSshKeyForCompatibility, stripSensitiveProofFields, validateCipherEncryptedFieldsForCompatibility } from './ciphers';
+import { isValidEncString, nestedCipherAliasConflict, normalizeCipherForStorage, normalizeCipherLoginForStorage, normalizeCipherSshKeyForCompatibility, stripSensitiveProofFields, validateCipherEncryptedFieldsForCompatibility } from './ciphers';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 import { buildCipherData } from '../services/storage-cipher-repo';
 
@@ -433,6 +433,14 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   const cipherRows: Cipher[] = [];
   const cipherMapRows: Array<{ index: number; sourceId: string | null; id: string }> = [];
   const skippedCiphers: Array<{ index: number; sourceId: string | null; reason: string }> = [];
+  // deep6240: nested entries dropped (non-object fields/history/uri
+  // entries) and scalar values coerced (string/boolean type, match,
+  // linkedId, ...) used to vanish silently while the item imported
+  // as a clean success. They are counted and reported
+  // (skippedNested / X-Import-Skipped-Nested-Entries); the item
+  // itself still imports, matching the long-standing drop/coerce
+  // behavior for the qualified remainder.
+  const skippedNested: Array<{ index: number; sourceId: string | null; reason: string }> = [];
   for (let i = 0; i < ciphers.length; i++) {
     // One malformed item must never 500 the whole batch: shape errors
     // skip that item with a reported reason, the rest still import.
@@ -469,6 +477,72 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     if (malformedTyped) {
       skippedCiphers.push({ index: i, sourceId, reason: `Cipher ${malformedTyped[0]} must be an object.` });
       continue;
+    }
+    // deep6240: nested alias conflict (both spellings, different
+    // values) skips the item, like the live write path's 400 —
+    // folding silently would drop whichever half was meant.
+    const nestedConflict = nestedCipherAliasConflict(c);
+    if (nestedConflict) {
+      skippedCiphers.push({
+        index: i, sourceId,
+        reason: `Conflicting values for ${nestedConflict}.`,
+      });
+      continue;
+    }
+    // deep6240: report nested drops/coercions (see skippedNested).
+    // Held until the item actually imports, so an item skipped
+    // whole for another reason is not double-counted.
+    let pendingNestedReason: string | null = null;
+    {
+      const dropped: string[] = [];
+      const countNonObjects = (list: unknown, label: string) => {
+        if (!Array.isArray(list)) return;
+        const count = list.filter((entry) => !isPlainRecord(entry)).length;
+        if (count) dropped.push(`${count} non-object ${label} entr${count === 1 ? 'y' : 'ies'} dropped`);
+      };
+      countNonObjects(fields, 'fields');
+      countNonObjects(passwordHistory, 'passwordHistory');
+      if (isPlainRecord(rawLogin)) {
+        countNonObjects(readAliasedImportProp(rawLogin, ['uris', 'Uris']), 'login.uris');
+      }
+      if (Array.isArray(passwordHistory)) {
+        const count = passwordHistory.filter((entry) => isPlainRecord(entry)
+          && !(typeof readAliasedImportProp(entry, ['password', 'Password']) === 'string'
+            && (readAliasedImportProp(entry, ['password', 'Password']) as string) !== '')).length;
+        if (count) dropped.push(`${count} passwordHistory entr${count === 1 ? 'y' : 'ies'} without a password dropped`);
+      }
+      const coerced: string[] = [];
+      const checkScalar = (value: unknown, label: string) => {
+        if (value != null && typeof value !== 'number') coerced.push(label);
+      };
+      if (Array.isArray(fields)) {
+        for (const field of fields) {
+          if (!isPlainRecord(field)) continue;
+          checkScalar(readAliasedImportProp(field, ['type', 'Type']), 'fields.type');
+          checkScalar(readAliasedImportProp(field, ['linkedId', 'LinkedId']), 'fields.linkedId');
+        }
+      }
+      if (isPlainRecord(rawLogin)) {
+        const rawUris = readAliasedImportProp(rawLogin, ['uris', 'Uris']);
+        if (Array.isArray(rawUris)) {
+          for (const uri of rawUris) {
+            if (isPlainRecord(uri)) {
+              checkScalar(readAliasedImportProp(uri, ['match', 'Match']), 'login.uris.match');
+            }
+          }
+        }
+        const autofill = readAliasedImportProp(rawLogin, ['autofillOnPageLoad', 'AutofillOnPageLoad']);
+        if (autofill != null && typeof autofill !== 'boolean') coerced.push('login.autofillOnPageLoad');
+      }
+      if (isPlainRecord(secureNote)) {
+        checkScalar(readAliasedImportProp(secureNote, ['type', 'Type']), 'secureNote.type');
+      }
+      const rawFolderId = readAliasedImportProp(c, ['folderId', 'FolderId']);
+      if (rawFolderId != null && typeof rawFolderId !== 'string') coerced.push('folderId');
+      if (coerced.length) {
+        dropped.push(`scalar value(s) coerced: ${[...new Set(coerced)].join(', ')}`);
+      }
+      if (dropped.length) pendingNestedReason = dropped.join('; ') + '.';
     }
     const login = normalizeCipherLoginForStorage(rawLogin);
     const rawFido2 = isPlainRecord(rawLogin)
@@ -708,6 +782,9 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
 
     cipherRows.push(cipher);
     cipherMapRows.push({ index: i, sourceId, id: cipher.id });
+    if (pendingNestedReason) {
+      skippedNested.push({ index: i, sourceId, reason: pendingNestedReason });
+    }
     } catch {
       // Unexpected per-item shape: skip and report, never 500 the batch.
       skippedCiphers.push({ index: i, sourceId: null, reason: 'Cipher entry is malformed.' });
@@ -870,6 +947,7 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     'X-Import-Skipped-Items': String(skippedCiphers.length),
     'X-Import-Skipped-Folders': String(skippedFolders.length),
     'X-Import-Skipped-Relationships': String(skippedRelationships),
+    'X-Import-Skipped-Nested-Entries': String(skippedNested.length),
   };
   if (returnCipherMap) {
     const response = jsonResponse({
@@ -877,6 +955,7 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       cipherMap: cipherMapRows,
       skipped: skippedCiphers,
       skippedFolders,
+      skippedNested,
     });
     for (const [name, value] of Object.entries(replayHeaders)) response.headers.set(name, value);
     return response;

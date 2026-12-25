@@ -905,6 +905,15 @@ export async function rebuildRemoteArchiveRegistry(
     const listedSize = Number(item.size) || 0;
     const failure = index.rebuildFailures.get(fileName);
     if (failure && failure.sizeBytes === listedSize) {
+      // deep6240: an oversize archive can never register at this
+      // size, so the recorded failure is final until the file is
+      // replaced (size changes) — re-recording it after each
+      // backoff only churned attempts/failedAt and rewrote the
+      // signed index every round.
+      if (listedSize > MAX_BACKUP_ARCHIVE_BYTES) {
+        negativeCached.push(fileName);
+        continue;
+      }
       const backoffMs = Math.min(
         7 * 24 * 60 * 60 * 1000, 60 * 60 * 1000 * 2 ** Math.min(failure.attempts - 1, 10));
       if (Date.now() - Date.parse(failure.failedAt) < backoffMs) {
@@ -2707,11 +2716,17 @@ export async function handleRunAdminConfiguredBackup(request: Request, env: Env,
 export async function handleListAdminRemoteBackups(request: Request, env: Env, actorUser: User): Promise<Response> {
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
 
-  let body: { destinationId?: string; path?: string; masterPasswordHash?: string };
+  let body: { destinationId?: unknown; path?: unknown; masterPasswordHash?: string };
   try {
-    const parsed = await request.json<{ destinationId?: string; path?: string; masterPasswordHash?: string }>();
+    const parsed = await request.json<{ destinationId?: unknown; path?: unknown; masterPasswordHash?: string }>();
     body = parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
+    return errorResponse('Remote backup listing payload is invalid', 400);
+  }
+  // deep6240: a non-string destination/path must error, not silently
+  // degrade to the default destination / root listing.
+  if ((body.destinationId !== undefined && body.destinationId !== null && typeof body.destinationId !== 'string')
+    || (body.path !== undefined && body.path !== null && typeof body.path !== 'string')) {
     return errorResponse('Remote backup listing payload is invalid', 400);
   }
 
@@ -3702,6 +3717,12 @@ export async function handleDeleteTrustedBackupSignerKey(request: Request, env: 
   }
   const keyId = String(body?.keyId || '').trim();
   if (!keyId) return errorResponse('keyId is required', 400);
+  // deep6240: same 64-hex fingerprint shape the add path enforces,
+  // checked before any proof is consumed — a malformed keyId must
+  // not burn step-up or write a garbage tombstone.
+  if (!/^[0-9a-f]{64}$/i.test(keyId)) {
+    return errorResponse('Signer key id must be a 64-character hex fingerprint', 400);
+  }
   const stepUpResult: TwoFactorStepUpResult = {};
   const verificationError = await requireBackupRepairVerification(actorUser, body, env, stepUpResult);
   if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);

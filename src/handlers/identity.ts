@@ -1397,6 +1397,13 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     // Persist device only after successful client credential verification.
     const deviceSession = await persistAndResolveDeviceSession(storage, user.id, deviceInfo);
     if (deviceSession === 'banned' || deviceSession === 'revoked') {
+      // deep6240: the API key already verified, so this refusal is
+      // not a guess — refund the cross-IP account slot (the IP
+      // failure below still records), mirroring the password
+      // grant's deep6000 banned-device refund. Otherwise a banned
+      // device holding the key burns the owner's account budget.
+      await rateLimit.refundAccountLoginAttempt(accountIdentifier, { windowAnchor: accountCheck.windowAnchor })
+        .catch(() => undefined);
       await rateLimit.recordFailedLogin(loginIdentifier);
       await safeWriteAuditEventSampled(env, {
         actorUserId: user.id,
@@ -1419,6 +1426,10 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       { userPredicate: ' AND api_key = ?', userBinds: [user.apiKey] }
     );
     if (!refreshToken) {
+      // deep6240: key verified, refusal is a mid-login ban/revoke,
+      // not a guess — refund the account slot like above.
+      await rateLimit.refundAccountLoginAttempt(accountIdentifier, { windowAnchor: accountCheck.windowAnchor })
+        .catch(() => undefined);
       const failed = await rateLimit.recordFailedLogin(loginIdentifier);
       await safeWriteAuditEventSampled(env, {
         actorUserId: user.id,

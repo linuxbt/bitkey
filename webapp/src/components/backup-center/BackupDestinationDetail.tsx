@@ -289,7 +289,11 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
                     disabled={props.loadingSettings || props.disableWhileBusy}
                     onInput={(event) => {
                       const raw = (event.currentTarget as HTMLInputElement).value.replace(/[^\d]/g, '');
-                      const value = Math.min(720, Math.max(1, Number(raw || 1)));
+                      // deep6240: clearing the field keeps the
+                      // current interval instead of silently
+                      // snapping to 1 (hourly backups).
+                      if (!raw) return;
+                      const value = Math.min(720, Math.max(1, Number(raw)));
                       props.onUpdateDestination((destination) => ({
                         ...destination,
                         schedule: {
@@ -371,7 +375,10 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
                   pattern="[0-9]*"
                   value={props.selectedDestination.schedule.retentionCount === null ? '' : String(props.selectedDestination.schedule.retentionCount)}
                   disabled={props.loadingSettings || props.disableWhileBusy}
-                  placeholder="30"
+                  // deep6240: empty means keep-all (null), so the
+                  // placeholder must say so — "30" is only the
+                  // new-destination default (see the hint below).
+                  placeholder="∞"
                   onInput={(event) => {
                     const nextValue = (event.currentTarget as HTMLInputElement).value.replace(/[^\d]/g, '').trim();
                     props.onUpdateDestination((destination) => ({
@@ -385,6 +392,7 @@ export function BackupDestinationDetail(props: BackupDestinationDetailProps) {
                 />
                 <span className="backup-inline-suffix">{t('txt_backup_retention_count_suffix')}</span>
               </div>
+              <small className="field-help">{t('txt_backup_retention_count_hint')}</small>
             </label>
           </div>
 

@@ -591,15 +591,26 @@ export async function buildPlainBitwardenJsonDocument(args: BuildPlainJsonArgs):
   const userMac = base64ToBytes(args.userMacB64);
 
   const failures: string[] = [];
+  const exportableCiphers = filterExportableCiphers(args.ciphers);
+  // deep6240: a damaged folder that no exported item references must
+  // not abort the whole plaintext export; only folders actually in
+  // use contribute decrypt failures. Unused folders still export
+  // (blank name when undecryptable) so the folder list is preserved.
+  const usedFolderIds = new Set(
+    exportableCiphers.map((cipher) => String(cipher.folderId || '').trim()).filter(Boolean)
+  );
   const folders = await Promise.all(
     args.folders.map(async (folder) => ({
       id: folder.id,
-      name: await decryptFolderName(folder, userEnc, userMac, failures),
+      name: await decryptFolderName(
+        folder, userEnc, userMac,
+        usedFolderIds.has(String(folder.id || '').trim()) ? failures : []
+      ),
     }))
   );
 
   const items = await Promise.all(
-    filterExportableCiphers(args.ciphers).map((cipher) => mapCipherPlain(cipher, userEnc, userMac, failures))
+    exportableCiphers.map((cipher) => mapCipherPlain(cipher, userEnc, userMac, failures))
   );
 
   // Abort instead of emitting a plaintext file with ciphertext mixed in

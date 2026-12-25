@@ -42,6 +42,9 @@ export interface DeviceUpsertExpectation {
   encryptedUserKey?: string | null;
   encryptedPublicKey?: string | null;
   encryptedPrivateKey?: string | null;
+  // deep6240: security stamp the trust-material proof verified
+  // against; the write only lands while it is still current.
+  securityStamp?: string;
 }
 
 export type DeviceUpsertKeys = {
@@ -145,6 +148,11 @@ export function buildUpsertDeviceStatement(
       'AND devices.encrypted_private_key IS ?';
     conflictBinds = ['', ...casBinds];
   }
+  if (expected?.securityStamp) {
+    selectWhere += 'AND EXISTS (SELECT 1 FROM users WHERE id = ? ' +
+      "AND status = 'active' AND security_stamp = ?) ";
+    selectBinds = [...selectBinds, userId, expected.securityStamp];
+  }
   return db
     .prepare(
       'INSERT INTO devices(user_id, device_identifier, name, type, session_stamp, encrypted_user_key, encrypted_public_key, encrypted_private_key, push_uuid, banned, banned_at, device_note, last_seen_at, created_at, updated_at) ' +
@@ -243,14 +251,20 @@ export async function updateDeviceKeys(
     encryptedUserKey?: string | null;
     encryptedPublicKey?: string | null;
     encryptedPrivateKey?: string | null;
+    // deep6240: stamp the proof verified against (rides the
+    // expectation object through the StorageService wrapper).
+    securityStamp?: string;
   }
 ): Promise<boolean> {
   const now = new Date().toISOString();
   // CAS on the previously read trust material: a concurrent clear/rotate
   // must not be overwritten (resurrected) by a stale write-back.
-  const cas = expected
+  const cas = (expected
     ? ' AND encrypted_user_key IS ? AND encrypted_public_key IS ? AND encrypted_private_key IS ?'
-    : '';
+    : '')
+    + (expected?.securityStamp
+      ? " AND EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active' AND security_stamp = ?)"
+      : '');
   const binds: unknown[] = [
     keys.encryptedUserKey ?? null,
     keys.encryptedPublicKey ?? null,
@@ -261,6 +275,7 @@ export async function updateDeviceKeys(
   ];
   if (expected) {
     binds.push(expected.encryptedUserKey ?? null, expected.encryptedPublicKey ?? null, expected.encryptedPrivateKey ?? null);
+    if (expected.securityStamp) binds.push(userId, expected.securityStamp);
   }
   const result = await db
     .prepare(

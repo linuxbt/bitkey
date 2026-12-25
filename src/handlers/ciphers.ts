@@ -172,6 +172,8 @@ function invalidTypedCipherField(cipherData: any): string | null {
       return `Cipher ${key} must be a string`;
     }
   }
+  const nestedConflict = nestedCipherAliasConflict(cipherData);
+  if (nestedConflict) return `Conflicting values for ${nestedConflict}`;
   return null;
 }
 
@@ -486,6 +488,80 @@ const PASSPORT_ENCRYPTED_KEYS = [
   'issueDate',
   'expirationDate',
 ] as const;
+
+// deep6240: nested alias conflicts. Both spellings of a nested
+// field arriving with different values used to fold silently
+// (camelCase wins, PascalCase deleted), so whichever half the
+// client meant could be the half dropped — same ambiguity the
+// top-level write paths already refuse with 400 (partial update,
+// Send alias pairs, import collections). Identical duplicates stay
+// accepted (clients echo both). Returns the conflicting field
+// path, or null. Checked on the raw payload before normalization
+// deletes the aliases; import reuses it to skip the item.
+function aliasConflictIn(source: any, keys: readonly string[]): string | null {
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+  for (const key of keys) {
+    const alias = key.charAt(0).toUpperCase() + key.slice(1);
+    if (Object.prototype.hasOwnProperty.call(source, key)
+      && Object.prototype.hasOwnProperty.call(source, alias)
+      && (JSON.stringify(source[key]) ?? 'undefined')
+        !== (JSON.stringify(source[alias]) ?? 'undefined')) {
+      return key;
+    }
+  }
+  return null;
+}
+
+export function nestedCipherAliasConflict(cipherData: any): string | null {
+  if (!cipherData || typeof cipherData !== 'object' || Array.isArray(cipherData)) return null;
+  const containers: Array<[string, readonly string[]]> = [
+    ['login', ['username', 'password', 'totp', 'uri', 'uris', 'fido2Credentials', 'autofillOnPageLoad', 'passwordRevisionDate']],
+    ['card', CARD_ENCRYPTED_KEYS],
+    ['identity', IDENTITY_ENCRYPTED_KEYS],
+    ['bankAccount', BANK_ACCOUNT_ENCRYPTED_KEYS],
+    ['driversLicense', DRIVERS_LICENSE_ENCRYPTED_KEYS],
+    ['passport', PASSPORT_ENCRYPTED_KEYS],
+    ['secureNote', ['type']],
+    ['sshKey', ['privateKey', 'publicKey', 'keyFingerprint', 'fingerprint']],
+  ];
+  for (const [container, keys] of containers) {
+    for (const spelling of [container, container.charAt(0).toUpperCase() + container.slice(1)]) {
+      const inner = cipherData[spelling];
+      const conflict = aliasConflictIn(inner, keys);
+      if (conflict) return `${container}.${conflict}`;
+      if (container === 'login' && inner && typeof inner === 'object') {
+        for (const listKey of ['uris', 'fido2Credentials'] as const) {
+          const list = getAliasedProp(inner, [listKey, listKey.charAt(0).toUpperCase() + listKey.slice(1)]).value;
+          if (!Array.isArray(list)) continue;
+          const entryKeys = listKey === 'uris'
+            ? ['uri', 'uriChecksum', 'match']
+            : [...FIDO2_ENCRYPTED_KEYS, 'creationDate'];
+          for (const entry of list) {
+            const entryConflict = aliasConflictIn(entry, entryKeys);
+            if (entryConflict) return `login.${listKey}.${entryConflict}`;
+          }
+        }
+      }
+    }
+  }
+  const lists: Array<[string, readonly string[]]> = [
+    ['fields', ['name', 'value', 'type', 'linkedId']],
+    ['passwordHistory', ['password', 'lastUsedDate']],
+    ['attachments', ['fileName', 'key', 'fileSize', 'size']],
+    ['attachments2', ['fileName', 'key', 'fileSize', 'size']],
+  ];
+  for (const [listKey, entryKeys] of lists) {
+    for (const spelling of [listKey, listKey.charAt(0).toUpperCase() + listKey.slice(1)]) {
+      const list = cipherData[spelling];
+      if (!Array.isArray(list)) continue;
+      for (const entry of list) {
+        const conflict = aliasConflictIn(entry, entryKeys);
+        if (conflict) return `${listKey}.${conflict}`;
+      }
+    }
+  }
+  return null;
+}
 
 // PascalCase aliases of known cipher fields. The opaque passthrough
 // preserves unknown fields, but a known field under its PascalCase
@@ -1710,8 +1786,10 @@ export async function handleGetCiphers(request: Request, env: Env, userId: strin
       : ciphers.filter(c => !c.deletedAt);
   }
 
+  // deep6240: pending/claimed uploads stay out of sync-like reads.
   const attachmentsByCipher = await storage.getAttachmentsByCipherIds(
-    filteredCiphers.map((cipher) => cipher.id)
+    filteredCiphers.map((cipher) => cipher.id),
+    { completedOnly: true }
   );
   // deep2760: invalid-name folders are dropped like sync, so their
   // ciphers read as unfiled here too.
@@ -1742,7 +1820,7 @@ export async function handleGetCipher(request: Request, env: Env, userId: string
     return errorResponse('Cipher not found', 404);
   }
 
-  const attachments = await storage.getAttachmentsByCipher(cipher.id);
+  const attachments = await storage.getAttachmentsByCipher(cipher.id, { completedOnly: true });
   // deep1080: same folderId validation as list/sync (dangling folder
   // ids must not echo back on the single-item read either).
   const validFolderIds = new Set((await storage.getAllFolders(userId)).filter((f) => isValidEncString(f.name)).map((f) => f.id));
@@ -2617,10 +2695,25 @@ export async function handlePermanentDeleteCipher(request: Request, env: Env, us
   return attachRotatedRecoveryCode(new Response(null, { status: 204 }), stepUpResult);
 }
 
+// deep6240: single-item restore/archive/unarchive must reach a
+// corrupt-data row (getCipherForUser answers 404 for it forever,
+// like delete before deep4800). The stub from getCipherForDelete
+// carries only columns, so these filing actions write columns
+// directly with an updated_at CAS and never feed the stub into a
+// full saveCipher that would overwrite the stored data payload.
+async function corruptCipherColumnUpdate(
+  env: Env,
+  sql: string,
+  binds: unknown[]
+): Promise<boolean> {
+  const result = await env.DB.prepare(sql).bind(...binds).run();
+  return Number(result.meta?.changes ?? 0) >= 1;
+}
+
 // PUT /api/ciphers/:id/restore
 export async function handleRestoreCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const cipher = await storage.getCipherForUser(id, userId);
+  const cipher = await storage.getCipherForDelete(id, userId);
 
   if (!cipher || cipher.userId !== userId) {
     return errorResponse('Cipher not found', 404);
@@ -2635,7 +2728,14 @@ export async function handleRestoreCipher(request: Request, env: Env, userId: st
   cipher.deletedAt = null;
   cipher.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);
   syncCipherComputedAliases(cipher);
-  if (!(await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt }))) {
+  const restoreStored = (cipher as any).__corruptCipherData
+    ? await corruptCipherColumnUpdate(
+      env,
+      'UPDATE ciphers SET deleted_at = NULL, updated_at = ? WHERE id = ? AND user_id = ? AND updated_at = ?',
+      [cipher.updatedAt, id, userId, expectedUpdatedAt]
+    )
+    : await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt });
+  if (!restoreStored) {
     return cipherCasFailureResponse(storage, id, userId);
   }
   const revisionDate = await storage.updateRevisionDate(userId);
@@ -2941,7 +3041,10 @@ async function buildCipherListResponse(
   ids: string[]
 ): Promise<Response> {
   const ciphers = await storage.getCiphersByIds(ids, userId);
-  const attachmentsByCipher = await storage.getAttachmentsByCipherIds(ciphers.map((cipher) => cipher.id));
+  const attachmentsByCipher = await storage.getAttachmentsByCipherIds(
+    ciphers.map((cipher) => cipher.id),
+    { completedOnly: true }
+  );
   // deep2160: same folder filtering as list/sync, and rows come
   // back in the caller's input order (deduplicated), not DB order.
   // deep2760: invalid-name folders are dropped like sync, so their
@@ -2972,7 +3075,7 @@ function parseCipherIdList(body: { ids?: unknown }): string[] | null {
 // PUT/POST /api/ciphers/:id/archive
 export async function handleArchiveCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const cipher = await storage.getCipherForUser(id, userId);
+  const cipher = await storage.getCipherForDelete(id, userId);
 
   if (!cipher || cipher.userId !== userId) {
     return errorResponse('Cipher not found', 404);
@@ -3011,7 +3114,13 @@ export async function handleArchiveCipher(request: Request, env: Env, userId: st
   syncCipherComputedAliases(cipher);
   let archiveStored: boolean;
   try {
-    archiveStored = await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt });
+    archiveStored = (cipher as any).__corruptCipherData
+      ? await corruptCipherColumnUpdate(
+        env,
+        'UPDATE ciphers SET archived_at = ?, updated_at = ? WHERE id = ? AND user_id = ? AND updated_at = ?',
+        [cipher.archivedAt, cipher.updatedAt, id, userId, expectedUpdatedAt]
+      )
+      : await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt });
   } catch (error) {
     await refundBulkBudget(env, userId, budgetReservation, 0);
     throw error;
@@ -3033,7 +3142,7 @@ export async function handleArchiveCipher(request: Request, env: Env, userId: st
 // PUT/POST /api/ciphers/:id/unarchive
 export async function handleUnarchiveCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const cipher = await storage.getCipherForUser(id, userId);
+  const cipher = await storage.getCipherForDelete(id, userId);
 
   if (!cipher || cipher.userId !== userId) {
     return errorResponse('Cipher not found', 404);
@@ -3052,7 +3161,14 @@ export async function handleUnarchiveCipher(request: Request, env: Env, userId: 
   // deep3840: unarchive touches only archivedAt/updatedAt
   // (+ aliases), as in handleArchiveCipher above.
   syncCipherComputedAliases(cipher);
-  if (!(await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt }))) {
+  const unarchiveStored = (cipher as any).__corruptCipherData
+    ? await corruptCipherColumnUpdate(
+      env,
+      'UPDATE ciphers SET archived_at = NULL, updated_at = ? WHERE id = ? AND user_id = ? AND updated_at = ?',
+      [cipher.updatedAt, id, userId, expectedUpdatedAt]
+    )
+    : await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt });
+  if (!unarchiveStored) {
     return cipherCasFailureResponse(storage, id, userId);
   }
   const revisionDate = await storage.updateRevisionDate(userId);

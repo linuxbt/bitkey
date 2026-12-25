@@ -890,6 +890,49 @@ function checkLockfile() {
 
 const HOSTNAME_RE = /^(?=.{4,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 
+// deep6240: canonical form. At runtime every global domain is run
+// through normalizeEquivalentDomain (shared/domain-normalize.ts),
+// which truncates a host to its registrable root — so a synced
+// entry like www.example.com or login.example.co.uk would silently
+// widen the group to example.com / example.co.uk, and a duplicate
+// check on the raw spelling would miss the collision. Entries must
+// therefore already be registrable roots: two labels, or three
+// only in the <name>.<ccSLD>.<ccTLD> shape (amazon.co.uk). Anything
+// deeper, or a three-label host outside that shape, is rejected
+// for human review instead of being truncated at runtime. The
+// ccSLD label set mirrors CC_SECOND_LEVEL_SUFFIX_LABELS in
+// shared/domain-normalize.ts; keep the two in step.
+const CC_SECOND_LEVEL_SUFFIX_LABELS = new Set([
+  'com', 'co', 'org', 'net', 'ac', 'gov', 'edu', 'sch', 'go', 'or', 'ne',
+  'ad', 'ed', 'gr', 'lg', 'idv', 'per', 'firm', 'info', 'biz', 'name',
+  'pro', 'mil', 'int', 'asn', 'nic', 'res', 'gen', 'ind', 'pe', 're',
+  'sc', 'es', 'hs', 'ms', 'kg', 'gob', 'gouv', 'govt', 'gub', 'plc',
+  'ltd', 'asso', 'nom',
+]);
+// Known upstream entries that are public suffixes themselves: the
+// runtime normalizer drops them, so they never widen a group, and
+// rejecting them would break every unattended sync against
+// bitwarden/server. Any other suffix-shaped entry is rejected.
+const KNOWN_DROPPED_SUFFIX_DOMAINS = new Set([
+  'net.cn', 'statuspage.io', 'atlassian.net',
+]);
+
+function isCanonicalGlobalDomain(domain) {
+  if (KNOWN_DROPPED_SUFFIX_DOMAINS.has(domain)) return true;
+  const labels = domain.split('.');
+  if (labels.length === 2) {
+    // <ccSLD>.<ccTLD> alone (net.cn shape) is a public suffix, not
+    // a registrable root.
+    return !(labels[1].length === 2
+      && CC_SECOND_LEVEL_SUFFIX_LABELS.has(labels[0]));
+  }
+  if (labels.length === 3) {
+    return labels[2].length === 2
+      && CC_SECOND_LEVEL_SUFFIX_LABELS.has(labels[1]);
+  }
+  return false;
+}
+
 export function validateDomainRules(rules, label) {
   const problems = [];
   if (!Array.isArray(rules) || rules.length === 0) {
@@ -917,6 +960,9 @@ export function validateDomainRules(rules, label) {
       }
       if (domain === 'localhost' || domain.endsWith('.local') || domain.endsWith('.internal')) {
         problems.push(`${where}: local/internal domain must not be an equivalent domain: ${domain}`);
+      }
+      if (!isCanonicalGlobalDomain(domain)) {
+        problems.push(`${where}: not a canonical registrable domain (runtime would truncate or drop it): ${domain}`);
       }
       const prev = seenDomains.get(domain);
       if (prev !== undefined) {
@@ -1330,6 +1376,19 @@ const MUST_IGNORE = [
   'nested/private.json',
   'id_bitkey',
   'nested/id_custom',
+  // deep6240: remaining backup/export shapes + agent state dir.
+  'foo-backup.zip',
+  'nested/foo-backup.zip',
+  'vault.7z',
+  'nested/backup.rar',
+  'export.tgz',
+  'nested/passwords.1pif',
+  'password.txt',
+  'nested/password.txt',
+  'prod.dev.vars',
+  'nested/prod.dev.vars',
+  '.codex/config.toml',
+  'nested/.codex/session.json',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.
@@ -1373,6 +1432,9 @@ const MUST_NOT_IGNORE = [
   // deep6000: id_* source files stay committable.
   'src/id_foo.ts',
   'scripts/id_check.test.ts',
+  // deep6240: archive-shaped patterns must not swallow source.
+  'src/services/backup-archive.ts',
+  'webapp/src/lib/password-strength.ts',
 ];
 
 function isIgnored(relPath) {

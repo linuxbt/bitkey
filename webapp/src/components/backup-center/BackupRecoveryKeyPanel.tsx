@@ -192,9 +192,12 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
       setActiveKey(response);
       setActiveKeyUnavailable(false);
       setRetireNotice(null);
-      setMasterPassword('');
-      setRegisterPassphrase('');
-      setStepUpCode('');
+      // deep6240: registration succeeded — the generated material
+      // (private recovery file JSON) and the re-selected file text
+      // must not linger in page state; the on-disk copy is the
+      // only one that should remain.
+      clearSecrets();
+      setDownloaded(false);
       props.onNotify('success', t('txt_backup_recovery_key_registered'));
     } catch (err) {
       setError(errorMessage(err, t('txt_backup_recovery_key_register_failed')));

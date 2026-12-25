@@ -77,6 +77,11 @@ export function clearWebsiteIconCache(): void {
     if (record.loader) {
       record.loader.onload = null;
       record.loader.onerror = null;
+      // deep6240: detach alone does not stop the in-flight
+      // request — clearing src aborts it, so a locked vault does
+      // not keep fetching entry hostnames in the background.
+      record.loader.removeAttribute('src');
+      record.loader.src = '';
       record.loader = null;
     }
     record.imageUrl = null;

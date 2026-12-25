@@ -2113,6 +2113,11 @@ export async function verifyBackupKeyChallenge(
  */
 const BACKUP_KEY_POP_CHALLENGE_TABLE = 'backup_key_pop_challenges';
 const BACKUP_KEY_POP_CHALLENGE_TTL_MS = 10 * 60 * 1000;
+// deep6240: bound live challenges per user across distinct candidate
+// keys (same-key re-issue already supersedes). Registration needs
+// one; a handful of headroom covers key rotation retries, and the
+// oldest are evicted rather than blocking the newest attempt.
+const BACKUP_KEY_POP_CHALLENGE_MAX_PER_USER = 5;
 
 async function ensureBackupKeyPopChallengeTable(env: Env): Promise<void> {
   await env.DB.prepare(
@@ -2160,6 +2165,13 @@ export async function issueBackupKeyPopChallenge(
      VALUES (?, ?, ?, ?, ?, ?)`
   ).bind(challengeId, userId, keyId, await sha256Hex(challengeBytes),
     now + BACKUP_KEY_POP_CHALLENGE_TTL_MS, new Date(now).toISOString()).run();
+  await env.DB.prepare(
+    `DELETE FROM ${BACKUP_KEY_POP_CHALLENGE_TABLE}
+     WHERE user_id = ? AND challenge_id NOT IN (
+       SELECT challenge_id FROM ${BACKUP_KEY_POP_CHALLENGE_TABLE}
+       WHERE user_id = ? ORDER BY rowid DESC LIMIT ?
+     )`
+  ).bind(userId, userId, BACKUP_KEY_POP_CHALLENGE_MAX_PER_USER).run();
   return {
     challengeId,
     keyId,

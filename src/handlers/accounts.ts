@@ -124,12 +124,19 @@ async function totpKeyDigest(env: Env, key: string): Promise<string> {
   return base64UrlEncodeBytes(await hmacSha256(env.JWT_SECRET, `totp-user-verification-key:${key}`));
 }
 
+// deep6240: keyed digest of the security stamp, never the stamp
+// itself — the payload is only base64url, and the stamp is a
+// session-revocation secret (same shape as the passkey UVT).
+async function totpStampDigest(env: Env, securityStamp: string): Promise<string> {
+  return base64UrlEncodeBytes(await hmacSha256(env.JWT_SECRET, `totp-user-verification-stamp:${securityStamp}`));
+}
+
 async function createTotpUserVerificationToken(env: Env, user: User, key: string): Promise<string> {
   const now = Date.now();
   const payload = {
     sub: user.id,
     keyDigest: await totpKeyDigest(env, key),
-    stamp: user.securityStamp,
+    stampDigest: await totpStampDigest(env, user.securityStamp),
     iat: now,
     exp: now + TOTP_USER_VERIFICATION_TOKEN_TTL_MS,
   };
@@ -150,7 +157,7 @@ async function verifyTotpUserVerificationToken(env: Env, user: User, key: string
     const payload = JSON.parse(new TextDecoder().decode(base64UrlDecodeBytes(payloadB64))) as {
       sub?: string;
       keyDigest?: string;
-      stamp?: string;
+      stampDigest?: string;
       iat?: number;
       exp?: number;
     };
@@ -158,7 +165,11 @@ async function verifyTotpUserVerificationToken(env: Env, user: User, key: string
       payload.sub === user.id &&
       typeof payload.keyDigest === 'string' &&
       constantTimeEquals(payload.keyDigest, await totpKeyDigest(env, key)) &&
-      payload.stamp === user.securityStamp &&
+      // deep6240: pre-change tokens carry a plaintext stamp and
+      // no digest; refused, in-flight enrollment simply restarts
+      // (token life is at most TOTP_USER_VERIFICATION_TOKEN_TTL_MS).
+      typeof payload.stampDigest === 'string' &&
+      constantTimeEquals(payload.stampDigest, await totpStampDigest(env, user.securityStamp)) &&
       typeof payload.iat === 'number' &&
       payload.iat <= Date.now() + 30_000 &&
       typeof payload.exp === 'number' &&

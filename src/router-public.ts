@@ -616,6 +616,12 @@ export async function handlePublicRoute(
   }
 
   if (path === '/identity/accounts/webauthn/assertion-options' && method === 'GET') {
+    // deep6240: Origin-if-present before the bucket, like
+    // token/prelogin — a cross-origin page must not burn the
+    // victim IP's webauthn-options bucket (native clients send
+    // no Origin and pass; configured origins pass).
+    const originBlocked = sendAccessOriginBlock(request, env);
+    if (originBlocked) return originBlocked;
     // deep4080: own bucket so cross-site floods cannot burn the
     // login bucket (token/prelogin) from the victim's IP.
     const blocked = await enforcePublicRateLimit('public-webauthn-options', LIMITS.rateLimit.sensitivePublicRequestsPerMinute);

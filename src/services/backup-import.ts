@@ -1518,7 +1518,12 @@ async function removeAttachmentRows(db: D1Database, attachmentRows: SqlRow[], us
     })
     .filter((statement): statement is D1PreparedStatement => !!statement);
   if (!statements.length) return;
-  await db.batch(statements);
+  // deep6240: chunk like runInsertBatch — a restore with many failed
+  // attachments must not hand D1 one unbounded batch.
+  const CHUNK = 100;
+  for (let i = 0; i < statements.length; i += CHUNK) {
+    await db.batch(statements.slice(i, i + CHUNK));
+  }
 }
 
 async function restoreRemoteAttachmentFiles(

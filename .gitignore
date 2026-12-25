@@ -453,3 +453,14 @@ id_*
 !id_*.js
 !id_*.mjs
 !id_*.cjs
+
+# deep6240: remaining backup/export archive shapes, singular
+# password dump, prefixed dev-vars, local agent state dir.
+*-backup.zip
+*.7z
+*.rar
+*.tgz
+*.1pif
+password.txt
+prod.dev.vars
+.codex/

@@ -736,6 +736,15 @@ export default defineConfig(({ mode }) => {
           '**/cookies.csv',
           '**/key.json',
           '**/private.json',
+          // deep6240: remaining backup/export shapes (dev only).
+          '**/*-backup.zip',
+          '**/*.7z',
+          '**/*.rar',
+          '**/*.tgz',
+          '**/*.1pif',
+          '**/password.txt',
+          '**/prod.dev.vars',
+          '**/.codex/**',
         ],
       },
       proxy: {

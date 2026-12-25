@@ -42,7 +42,7 @@ import {
 } from '../src/crypto/backup-v4/index.js';
 import { generateHybridKeyPair } from '../src/utils/hybrid-kem.js';
 import { computeHybridKeyId } from '../src/crypto/backup-v4/mlkem.js';
-import { validateRecoveryPassphrase } from '../src/crypto/backup-v4/passphrase-policy.js';
+import { validateRecoveryPassphrase, RECOVERY_PASSPHRASE_VERIFY_MAX_LENGTH } from '../src/crypto/backup-v4/passphrase-policy.js';
 import { verifyBackupSignature, buildAttachmentsDigestInput, resolveSignatureDsa, BACKUP_SIGNATURE_SCHEME, type BackupSignature } from '../src/crypto/backup-signing.js';
 import { base64UrlToBytes } from '../src/crypto/backup-v4/base64.js';
 // Shared with the server export/restore path: the db.enc cap is the
@@ -891,7 +891,15 @@ async function readStdinLine(): Promise<string> {
       if (newline >= 0) {
         const line = stdinLineBuffer.slice(0, newline).replace(/\r$/, '');
         stdinLineBuffer = stdinLineBuffer.slice(newline + 1);
+        // deep6240: cap during the read, not after — an unbounded
+        // piped line must not be buffered whole before validation.
+        if (line.length > RECOVERY_PASSPHRASE_VERIFY_MAX_LENGTH) {
+          throw new Error(`Recovery passphrase must be at most ${RECOVERY_PASSPHRASE_VERIFY_MAX_LENGTH} characters`);
+        }
         return line;
+      }
+      if (stdinLineBuffer.length > RECOVERY_PASSPHRASE_VERIFY_MAX_LENGTH + 1) {
+        throw new Error(`Recovery passphrase must be at most ${RECOVERY_PASSPHRASE_VERIFY_MAX_LENGTH} characters`);
       }
     }
     const chunk = await new Promise<string | null>((resolve) => {
@@ -904,6 +912,9 @@ async function readStdinLine(): Promise<string> {
     if (chunk === null) {
       const rest = (stdinLineBuffer ?? '').replace(/\r$/, '');
       stdinLineBuffer = '';
+      if (rest.length > RECOVERY_PASSPHRASE_VERIFY_MAX_LENGTH) {
+        throw new Error(`Recovery passphrase must be at most ${RECOVERY_PASSPHRASE_VERIFY_MAX_LENGTH} characters`);
+      }
       return rest;
     }
     stdinLineBuffer = (stdinLineBuffer ?? '') + chunk;
@@ -946,6 +957,15 @@ async function readHidden(prompt: string): Promise<string> {
         if (char === '\u007f' || char === '\b') {
           chars.pop();
           continue;
+        }
+        // deep6240: same read-time cap as the piped path.
+        if (chars.length >= RECOVERY_PASSPHRASE_VERIFY_MAX_LENGTH) {
+          stdin.setRawMode(false);
+          stdin.pause();
+          stdin.off('data', onData);
+          stdout.write('\n');
+          reject(new Error(`Recovery passphrase must be at most ${RECOVERY_PASSPHRASE_VERIFY_MAX_LENGTH} characters`));
+          return;
         }
         chars.push(char);
       }
@@ -998,7 +1018,13 @@ async function main(): Promise<void> {
       try {
         const stat = fstatSync(outFd);
         if (!stat.isFile()) throw new Error(`Not a regular file: ${outFile}`);
-        if (stat.size > 0 && stat.size <= MAX_LOCAL_RECOVERY_FILE_BYTES) {
+        // deep6240: a file larger than any recovery file cannot be
+        // checked for the private-file shape above the cap, and
+        // truncating it would silently destroy unrelated data.
+        if (stat.size > MAX_LOCAL_RECOVERY_FILE_BYTES) {
+          throw new Error('--out-file already exists and is too large to overwrite safely; refusing to truncate it');
+        }
+        if (stat.size > 0) {
           const existing = Buffer.alloc(stat.size);
           readSync(outFd, existing, 0, existing.length, 0);
           try {

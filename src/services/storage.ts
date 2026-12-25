@@ -639,7 +639,7 @@ export class StorageService {
       allFoldersStatement(this.db, userId),
     ];
     if (!options.excludeSends) statements.push(allSendsStatement(this.db, userId));
-    statements.push(attachmentsByUserStatement(this.db, userId));
+    statements.push(attachmentsByUserStatement(this.db, userId, { completedOnly: true }));
     if (!options.excludeDomains) statements.push(userDomainSettingsStatement(this.db, userId));
     const results = await this.batchStatements(statements);
     let index = 0;
@@ -1208,12 +1208,18 @@ export class StorageService {
     await deleteStoredAttachmentsByIds(this.db, this.sqlChunkSize.bind(this), ids);
   }
 
-  async getAttachmentsByCipher(cipherId: string): Promise<Attachment[]> {
-    return listStoredAttachmentsByCipher(this.db, cipherId);
+  async getAttachmentsByCipher(
+    cipherId: string,
+    options: { completedOnly?: boolean } = {}
+  ): Promise<Attachment[]> {
+    return listStoredAttachmentsByCipher(this.db, cipherId, options);
   }
 
-  async getAttachmentsByCipherIds(cipherIds: string[]): Promise<Map<string, Attachment[]>> {
-    return listStoredAttachmentsByCipherIds(this.db, this.sqlChunkSize.bind(this), cipherIds);
+  async getAttachmentsByCipherIds(
+    cipherIds: string[],
+    options: { completedOnly?: boolean } = {}
+  ): Promise<Map<string, Attachment[]>> {
+    return listStoredAttachmentsByCipherIds(this.db, this.sqlChunkSize.bind(this), cipherIds, options);
   }
 
   async getAttachmentsByUserId(userId: string): Promise<Map<string, Attachment[]>> {

@@ -259,9 +259,21 @@ export async function bulkDeleteAttachmentsByIds(
   }
 }
 
-export async function getAttachmentsByCipher(db: D1Database, cipherId: string): Promise<Attachment[]> {
+// deep6240: completedOnly hides pending (1) / claimed (2) uploads
+// whose blob is not confirmed stored; sync and cipher reads use it
+// so clients never see an attachment they cannot download. The
+// default keeps every row for cleanup/capture paths that must
+// still find (and remove) pending blobs.
+export async function getAttachmentsByCipher(
+  db: D1Database,
+  cipherId: string,
+  options: { completedOnly?: boolean } = {}
+): Promise<Attachment[]> {
   const res = await db
-    .prepare('SELECT id, cipher_id, file_name, size, size_name, key FROM attachments WHERE cipher_id = ?')
+    .prepare(
+      'SELECT id, cipher_id, file_name, size, size_name, key FROM attachments WHERE cipher_id = ?' +
+      (options.completedOnly ? ' AND COALESCE(upload_pending, 0) = 0' : '')
+    )
     .bind(cipherId)
     .all<any>();
   return (res.results || []).map((r) => ({
@@ -277,7 +289,8 @@ export async function getAttachmentsByCipher(db: D1Database, cipherId: string): 
 export async function getAttachmentsByCipherIds(
   db: D1Database,
   sqlChunkSize: SqlChunkSize,
-  cipherIds: string[]
+  cipherIds: string[],
+  options: { completedOnly?: boolean } = {}
 ): Promise<Map<string, Attachment[]>> {
   const grouped = new Map<string, Attachment[]>();
   if (cipherIds.length === 0) return grouped;
@@ -289,7 +302,10 @@ export async function getAttachmentsByCipherIds(
     const chunk = uniqueCipherIds.slice(i, i + chunkSize);
     const placeholders = chunk.map(() => '?').join(',');
     const res = await db
-      .prepare(`SELECT id, cipher_id, file_name, size, size_name, key FROM attachments WHERE cipher_id IN (${placeholders})`)
+      .prepare(
+        `SELECT id, cipher_id, file_name, size, size_name, key FROM attachments WHERE cipher_id IN (${placeholders})` +
+        (options.completedOnly ? ' AND COALESCE(upload_pending, 0) = 0' : '')
+      )
       .bind(...chunk)
       .all<any>();
 
@@ -311,13 +327,18 @@ export async function getAttachmentsByCipherIds(
   return grouped;
 }
 
-export function attachmentsByUserStatement(db: D1Database, userId: string): D1PreparedStatement {
+export function attachmentsByUserStatement(
+  db: D1Database,
+  userId: string,
+  options: { completedOnly?: boolean } = {}
+): D1PreparedStatement {
   return db
     .prepare(
       `SELECT a.id, a.cipher_id, a.file_name, a.size, a.size_name, a.key
        FROM attachments a
        INNER JOIN ciphers c ON c.id = a.cipher_id
-       WHERE c.user_id = ?`
+       WHERE c.user_id = ?` +
+      (options.completedOnly ? ' AND COALESCE(a.upload_pending, 0) = 0' : '')
     )
     .bind(userId);
 }

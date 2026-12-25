@@ -156,6 +156,32 @@ export function findSendAliasConflict(
       }
     }
   }
+  // deep6240: nested text/file payloads get the same rule — both
+  // spellings of an inner field with different values must not
+  // silently shadow (sanitizeSendData keeps only camelCase, so a
+  // differing PascalCase half was dropped without a word).
+  if (pairs === SEND_ALIAS_PAIRS) {
+    const nested: Array<[string, string[]]> = [
+      ['text', ['text', 'hidden']],
+      ['file', ['fileName', 'id', 'size', 'sizeName']],
+    ];
+    for (const [container, keys] of nested) {
+      for (const spelling of [container, container.charAt(0).toUpperCase() + container.slice(1)]) {
+        const inner = record[spelling];
+        if (!inner || typeof inner !== 'object' || Array.isArray(inner)) continue;
+        const innerRecord = inner as Record<string, unknown>;
+        for (const key of keys) {
+          const alias = key.charAt(0).toUpperCase() + key.slice(1);
+          if (Object.prototype.hasOwnProperty.call(innerRecord, key)
+            && Object.prototype.hasOwnProperty.call(innerRecord, alias)
+            && (JSON.stringify(innerRecord[key]) ?? 'undefined')
+              !== (JSON.stringify(innerRecord[alias]) ?? 'undefined')) {
+            return `${container}.${key}`;
+          }
+        }
+      }
+    }
+  }
   return null;
 }
 

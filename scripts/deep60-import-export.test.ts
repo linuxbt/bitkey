@@ -195,7 +195,7 @@ test('plaintext export aborts with a failure count instead of mixing ciphertext 
     }),
     (error: unknown) => {
       assert.ok(error instanceof PlainExportDecryptError);
-      assert.equal(error.failureCount, 3, 'folder name + login password + history password');
+      assert.equal(error.failureCount, 2, 'login password + history password (damaged folder is unreferenced, deep6240)');
       assert.match(error.message, /aborted/);
       assert.match(error.message, /No export file was produced/);
       assert.ok(!error.message.includes(damaged), 'ciphertext is not echoed');

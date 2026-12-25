@@ -408,14 +408,17 @@ async function gateTrustMaterialChange(
   selfTargets: string[],
   otherTargets: string[] = [],
   stepUpResult?: TwoFactorStepUpResult
-): Promise<Response | null> {
+): Promise<Response | string> {
   const acting = actingDeviceIdentifier(request);
   if (!acting || selfTargets.some((target) => target !== acting)) {
     return errorResponse('Device trust changes must come from the acting device', 403);
   }
   void otherTargets;
-  const verification = await verifyDeviceSecurityChangeBody(body, env, userId, true, stepUpResult);
-  return verification instanceof Response ? verification : null;
+  // deep6240: return the security stamp the proof verified against;
+  // the trust-key write is predicated on it still being current, so
+  // a stamp rotation during proof (recovery, delete-all) refuses
+  // the write instead of planting trust under the new stamp.
+  return verifyDeviceSecurityChangeBody(body, env, userId, true, stepUpResult);
 }
 
 async function readJsonBody(request: Request): Promise<any> {
@@ -547,12 +550,14 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
       `${userId}:device-register-new`, 24 * 60 * 60, 1, bucketKey
     ).catch(() => undefined);
   };
+  let proofSecurityStamp: string | undefined;
   if (trustKeysChanged(existing, keys, true)) {
-    const denied = await gateTrustMaterialChange(request, env, userId, body, [identifier], [], stepUpResult);
-    if (denied) {
+    const gate = await gateTrustMaterialChange(request, env, userId, body, [identifier], [], stepUpResult);
+    if (gate instanceof Response) {
       await refundNewDeviceBudget();
-      return attachRotatedRecoveryCode(denied, stepUpResult);
+      return attachRotatedRecoveryCode(gate, stepUpResult);
     }
+    proofSecurityStamp = gate;
   }
   // CAS the upsert against the row the gates above just read: a
   // concurrent untrust/delete/rename between that read and this write
@@ -570,7 +575,8 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
         encryptedPrivateKey: existing.encryptedPrivateKey ?? null,
       }
     : { exists: false };
-  const keysWithExpectation: typeof keys & { expected: typeof expected } = { ...keys, expected };
+  const keysWithExpectation: typeof keys & { expected: typeof expected & { securityStamp?: string } } =
+    { ...keys, expected: { ...expected, securityStamp: proofSecurityStamp } };
   const saved = await storage.upsertDevice(userId, identifier, name, type, undefined, keysWithExpectation);
   if (saved === false) {
     const current = await storage.getDevice(userId, identifier);
@@ -582,7 +588,9 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
     if (concurrentIdentical) await refundNewDeviceBudget();
     if (!concurrentIdentical) {
       await refundNewDeviceBudget();
-      const stateMoved = !!existing !== !!current
+      const stampMoved = !!proofSecurityStamp
+        && (await storage.getUserById(userId))?.securityStamp !== proofSecurityStamp;
+      const stateMoved = stampMoved || !!existing !== !!current
         || (!!existing && !!current && (
           existing.name !== current.name || existing.type !== current.type
           || existing.createdAt !== current.createdAt
@@ -1102,6 +1110,13 @@ export async function handleDeleteAllDevices(request: Request, env: Env, userId:
   // consumed code from a stale copy.
   const user = await storage.getUserById(userId);
   if (!user) return attachRotatedRecoveryCode(errorResponse('User not found', 404), stepUpResult);
+  // deep6240: the proof verified against `verification`; if the
+  // stamp rotated during proof, this wipe would also delete the
+  // sessions/devices minted under the new stamp. Refuse and retry.
+  if (user.securityStamp !== verification) {
+    return attachRotatedRecoveryCode(
+      errorResponse('Account changed concurrently; retry', 409), stepUpResult);
+  }
 
   // deep1080: rotate the stamp (CAS) FIRST. Deleting sessions/devices
   // before the stamp moved left a window where a concurrent login
@@ -1160,12 +1175,15 @@ export async function handleUpdateDeviceKeys(
   const keys = parseKeysBody(body, device);
   const changed = trustKeysChanged(device, keys);
   const stepUpResult: TwoFactorStepUpResult = {};
+  let proofSecurityStamp: string | undefined;
   if (changed) {
-    const denied = await gateTrustMaterialChange(request, env, userId, body, [normalized], [], stepUpResult);
-    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+    const gate = await gateTrustMaterialChange(request, env, userId, body, [normalized], [], stepUpResult);
+    if (gate instanceof Response) return attachRotatedRecoveryCode(gate, stepUpResult);
+    proofSecurityStamp = gate;
   }
 
-  const updated = await storage.updateDeviceKeys(userId, normalized, keys, device);
+  const updated = await storage.updateDeviceKeys(
+    userId, normalized, keys, { ...device, securityStamp: proofSecurityStamp } as typeof device);
   if (!updated) {
     return attachRotatedRecoveryCode(errorResponse('Device trust material changed concurrently; retry', 409), stepUpResult);
   }
@@ -1265,8 +1283,9 @@ export async function handleUpdateDeviceTrust(
 
   const changedUpdates = updates.filter((update) => update.changed);
   const stepUpResult: TwoFactorStepUpResult = {};
+  let proofSecurityStamp: string | undefined;
   if (changedUpdates.length) {
-    const denied = await gateTrustMaterialChange(
+    const gate = await gateTrustMaterialChange(
       request,
       env,
       userId,
@@ -1275,14 +1294,19 @@ export async function handleUpdateDeviceTrust(
       changedUpdates.filter((update) => !update.self).map((update) => update.deviceIdentifier),
       stepUpResult
     );
-    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+    if (gate instanceof Response) return attachRotatedRecoveryCode(gate, stepUpResult);
+    proofSecurityStamp = gate;
   }
 
   let updatedCount = 0;
   const actuallyChanged: string[] = [];
   let changedWriteFailed = false;
   for (const update of updates) {
-    const ok = await storage.updateDeviceKeys(userId, update.deviceIdentifier, update.keys, update.expected);
+    const ok = await storage.updateDeviceKeys(
+      userId, update.deviceIdentifier, update.keys,
+      update.changed && update.expected
+        ? { ...update.expected, securityStamp: proofSecurityStamp } as typeof update.expected
+        : update.expected);
     if (ok) {
       updatedCount++;
       if (update.changed) actuallyChanged.push(update.deviceIdentifier);

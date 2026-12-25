@@ -247,6 +247,8 @@ const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
   // entry itself; no region-pattern widening beyond it).
   'r.appspot.com', 'pages.gitlab.io', 'convex.cloud',
   'okta-emea.com', 'vf.force.com', 'content.force.com',
+  // deep6240: Azure Container Apps / Modal tenant hosts.
+  'azurecontainerapps.io', 'modal.run',
 ]);
 
 // Second-level labels that registries under a ccTLD reserve as
@@ -323,11 +325,32 @@ function publicSuffixLength(labels: string[]): number {
     ['linodeobjects', 'com'],
     ['azurecontainer', 'io'],
     ['elasticbeanstalk', 'com'],
+    // deep6240: <app>.<env>.<region>.azurecontainerapps.io — with
+    // only the base listed every tenant in a region collapsed to
+    // <region>.azurecontainerapps.io. (modal.run tenants sit
+    // directly under the base, so the suffix entry alone is right;
+    // a regional rule would reject <tenant>.modal.run outright.)
+    ['azurecontainerapps', 'io'],
   ];
   for (const [base, baseTld] of regionalTenantBases) {
     if (tld === baseTld && second === base && labels.length >= 3) {
       length = Math.max(length, 3);
     }
+  }
+  // deep6240: <project>.<region>.r.appspot.com — with only
+  // r.appspot.com listed every project in a region collapsed to
+  // <region>.r.appspot.com as one equivalent-domain root.
+  // (Legacy <project>.appspot.com keeps its own listed suffix, and
+  // a four-label <tenant>.r.appspot.com host stays its own root.)
+  if (tld === 'com' && second === 'appspot' && third === 'r'
+    && labels.length >= 5) {
+    length = Math.max(length, 4);
+  }
+  // deep6240: <app>.<partition>.azurestaticapps.net — with only the
+  // base listed every app in a partition collapsed to
+  // <partition>.azurestaticapps.net.
+  if (tld === 'net' && second === 'azurestaticapps' && labels.length >= 4) {
+    length = Math.max(length, 3);
   }
   // <bucket>.s3.<region>.backblazeb2.com / wasabisys.com, and the
   // s3-<region> spelling; the bare s3.<region> endpoint is itself a
