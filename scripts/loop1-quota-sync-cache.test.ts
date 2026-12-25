@@ -15,9 +15,10 @@ import type { Env } from '../src/types';
 // M1: vault-data quota trigger errors map to 413 (not 500), and an
 //     over-quota import is rejected as a whole batch before any row is
 //     written or any daily import budget is spent.
-// M2: /api/sync cache match/put failures degrade to an uncached 200,
-//     oversized sync bodies are not stored, and the dead in-memory
-//     cache limits are gone (the body cap is the wired config).
+// M2: /api/sync never touches the CF edge Cache API (user decision
+//     2026-12-25: the full vault ciphertext must not sit in the
+//     edge cache), answers private/no-store, and the sync cache
+//     limits are gone from config.
 
 const OWNER = '00000000-0000-4000-8000-000000000001';
 const ENC = '2.aGVsbG8=|aGVsbG8=|aGVsbG8=';
@@ -164,16 +165,17 @@ function mockSyncStorage(ctx: test.TestContext, folderNameBytes: number) {
     totpSecret: null, userKeyId: null,
   } as any;
   ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
-  ctx.mock.method(StorageService.prototype, 'getRevisionDate', async () => '2026-01-01T00:00:00.000Z');
-  ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialsByUserId', async () => []);
-  ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 0);
-  ctx.mock.method(StorageService.prototype, 'getAllCiphers', async () => []);
-  ctx.mock.method(StorageService.prototype, 'getAllFolders', async () => folderNameBytes
-    ? [{ id: 'folder-1', userId: OWNER, name: 'x'.repeat(folderNameBytes), createdAt: 'now', updatedAt: 'now' }]
-    : []);
-  ctx.mock.method(StorageService.prototype, 'getAllSends', async () => []);
-  ctx.mock.method(StorageService.prototype, 'getAttachmentsByUserId', async () => new Map());
-  ctx.mock.method(StorageService.prototype, 'getUserDomainSettings', async () => null);
+  ctx.mock.method(StorageService.prototype, 'getSyncSnapshot', async () => ({
+    revisionDate: '2026-01-01T00:00:00.000Z',
+    allPasskeys: [],
+    ciphers: [],
+    folders: folderNameBytes
+      ? [{ id: 'folder-1', userId: OWNER, name: `2.${'a'.repeat(folderNameBytes)}|aGVsbG8=|aGVsbG8=`, createdAt: 'now', updatedAt: 'now' }]
+      : [],
+    sends: [],
+    attachmentsByCipher: new Map(),
+    domainSettings: null,
+  }));
   return (env: Env) => handleSync(
     new Request('https://vault.test/api/sync?excludeDomains=true&excludeSends=true'),
     env, OWNER,
@@ -190,46 +192,30 @@ function installCaches(ctx: test.TestContext, value: unknown) {
   });
 }
 
-test('M2: sync cache match/put failures and a missing Cache API degrade to an uncached 200', async (ctx) => {
-  const sync = mockSyncStorage(ctx, 0);
+test('M2: sync never reads or writes the edge Cache API and answers no-store', async (ctx) => {
   const env = { DB: {}, ACCOUNT_ENCRYPTION_KEY: '' } as unknown as Env;
-
+  const calls: string[] = [];
   installCaches(ctx, { default: {
-    match: async () => { throw new Error('cache match failed'); },
-    put: async () => { throw new Error('cache put failed'); },
-  } });
-  const degraded = await sync(env);
-  assert.equal(degraded.status, 200);
-  assert.equal((await degraded.json() as any).object, 'sync');
-
-  installCaches(ctx, undefined);
-  const noCacheApi = await sync(env);
-  assert.equal(noCacheApi.status, 200);
-  assert.equal((await noCacheApi.json() as any).object, 'sync');
-});
-
-test('M2: sync bodies over the cache cap are served but not stored; small bodies are stored', async (ctx) => {
-  const env = { DB: {}, ACCOUNT_ENCRYPTION_KEY: '' } as unknown as Env;
-  const puts: string[] = [];
-  installCaches(ctx, { default: {
-    match: async () => undefined,
-    put: async (_request: Request, response: Response) => { puts.push(await response.text()); },
+    match: async () => { calls.push('match'); throw new Error('cache must not be read'); },
+    put: async () => { calls.push('put'); throw new Error('cache must not be written'); },
   } });
 
   const small = await mockSyncStorage(ctx, 0)(env);
   assert.equal(small.status, 200);
-  await small.text();
-  assert.equal(puts.length, 1);
-  assert.ok(new TextEncoder().encode(puts[0]).byteLength <= LIMITS.cache.syncResponseMaxBodyBytes);
+  assert.equal(small.headers.get('Cache-Control'), 'private, no-store');
+  assert.equal((await small.json() as any).object, 'sync');
 
-  const big = await mockSyncStorage(ctx, LIMITS.cache.syncResponseMaxBodyBytes + 1024)(env);
+  const big = await mockSyncStorage(ctx, 600 * 1024)(env);
   assert.equal(big.status, 200);
-  assert.ok((await big.text()).length > LIMITS.cache.syncResponseMaxBodyBytes);
-  assert.equal(puts.length, 1, 'oversized sync body must not be put into the cache');
+  assert.equal(big.headers.get('Cache-Control'), 'private, no-store');
+  await big.text();
+
+  assert.deepEqual(calls, [], 'sync must not touch caches.default');
 });
 
-test('M2: dead in-memory sync cache limits are removed; the wired body cap remains', () => {
+test('M2: sync cache limits are removed from config', () => {
   assert.equal('syncResponseMaxTotalBytes' in LIMITS.cache, false);
   assert.equal('syncResponseMaxEntries' in LIMITS.cache, false);
-  assert.ok(LIMITS.cache.syncResponseMaxBodyBytes > 0);
+  assert.equal('syncResponseMaxBodyBytes' in LIMITS.cache, false);
+  assert.equal('syncResponseTtlMs' in LIMITS.cache, false);
 });

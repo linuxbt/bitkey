@@ -250,12 +250,11 @@ async function fetchInner(request: Request, env: Env, ctx: ExecutionContext): Pr
       const resp = jsonResponse(
         {
           error: 'Database not initialized',
-          // Single-operator instance: name the init failure verbatim
-          // (e.g. missing legacy column) instead of a generic 500 the
-          // login page can only render as "login failed".
-          error_description: `Database initialization failed: ${dbInitError}`,
+          // Generic to unauthenticated callers: the verbatim init
+          // failure (table/column/binding names) is logged above.
+          error_description: 'Database initialization failed',
           ErrorModel: {
-            Message: `Database initialization failed: ${dbInitError}`,
+            Message: 'Database initialization failed',
             Object: 'error',
           },
         },
@@ -272,11 +271,10 @@ async function fetchInner(request: Request, env: Env, ctx: ExecutionContext): Pr
         userCount = await storage.getUserCount();
       } catch (error) {
         console.error('User count check failed:', error);
-        const message = error instanceof Error ? error.message : 'unknown error';
         return applyCors(normalizedRequest, jsonResponse({
           error: 'Database error',
-          error_description: `Database error: ${message}`,
-          ErrorModel: { Message: `Database error: ${message}`, Object: 'error' },
+          error_description: 'Database error',
+          ErrorModel: { Message: 'Database error', Object: 'error' },
         }, 500), env);
       }
       if (userCount > 0) {
@@ -300,16 +298,17 @@ export default {
     // Top-level guard: an uncaught throw anywhere before/within routing
     // otherwise escapes as Cloudflare's HTML "Worker threw exception"
     // page, which the login UI can only render as a generic failure.
-    // Single-operator instance: return the reason as JSON instead.
+    // Return generic JSON; the verbatim reason stays in server logs
+    // (error name/message can carry table/binding internals to
+    // unauthenticated callers).
     try {
       return await fetchInner(request, env, ctx);
     } catch (error) {
       console.error('Unhandled fetch error:', error);
-      const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
       const resp = jsonResponse({
         error: 'Internal server error',
-        error_description: `Unhandled worker error: ${message}`,
-        ErrorModel: { Message: `Unhandled worker error: ${message}`, Object: 'error' },
+        error_description: 'Internal server error',
+        ErrorModel: { Message: 'Internal server error', Object: 'error' },
       }, 500);
       try { return applyCors(request, resp, env); } catch { return resp; }
     }

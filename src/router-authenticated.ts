@@ -292,7 +292,7 @@ export async function handleAuthenticatedRoute(
   }
 
   if (path === '/api/sync' && method === 'GET') {
-    return handleSync(request, env, userId, currentUser, ctx);
+    return handleSync(request, env, userId, currentUser);
   }
 
   if (path.startsWith('/notifications/')) {

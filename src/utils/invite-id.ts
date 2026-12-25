@@ -1,6 +1,10 @@
 // Opaque invite identifier: SHA-256 of the code. The code itself is a
 // bearer credential, so list responses and audit logs carry only this
 // hash (it correlates create/register/delete without revealing the code).
+export function isStoredInviteHash(value: string): boolean {
+  return /^[0-9a-f]{64}$/.test(value);
+}
+
 export async function inviteId(code: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(code));
   return Array.from(new Uint8Array(digest)).map(v => v.toString(16).padStart(2, '0')).join('');

@@ -1,6 +1,6 @@
 import { Env, User, Invite } from '../types';
 import { generateUUID } from '../utils/uuid';
-import { inviteId } from '../utils/invite-id';
+import { inviteId, isStoredInviteHash } from '../utils/invite-id';
 import { AuthService } from '../services/auth';
 import { StorageService } from '../services/storage';
 import { jsonResponse, errorResponse } from '../utils/response';
@@ -137,7 +137,9 @@ async function writeAuditLog(
 
 async function toInviteResponse(request: Request, invite: Invite, revealCode = false): Promise<Record<string, unknown>> {
   return {
-    id: await inviteId(invite.code),
+    // Stored rows carry SHA-256(code) as code, which is the id;
+    // reveal (plaintext in hand) and legacy plaintext rows hash here.
+    id: !revealCode && isStoredInviteHash(invite.code) ? invite.code : await inviteId(invite.code),
     code: revealCode ? invite.code : `\u2022\u2022\u2022\u2022${invite.code.slice(-4)}`,
     status: invite.status,
     createdBy: invite.createdBy,
@@ -442,7 +444,7 @@ export async function handleAdminDeleteInvite(
   for (let offset = 0; !target; offset += 500) {
     const page = await storage.listInvites(true, 500, offset);
     if (!page.length) break;
-    const ids = await Promise.all(page.map((invite) => inviteId(invite.code)));
+    const ids = await Promise.all(page.map((invite) => isStoredInviteHash(invite.code) ? invite.code : inviteId(invite.code)));
     const index = ids.indexOf(code);
     if (index >= 0) target = page[index];
     if (page.length < 500) break;

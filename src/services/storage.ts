@@ -614,11 +614,10 @@ export class StorageService {
   }
 
   // deep2160: revision + passkeys ride the SAME D1 batch as the
-  // vault payload, so the cache key (revision/passkey tag) and the
-  // body it keys are one snapshot. Two parallel batches could pair
-  // a pre-write revision with a post-write body (or vice versa) and
-  // cache that mismatch under the wrong key for the TTL. No extra
-  // round trip: the bootstrap statements join the vault batch.
+  // vault payload, so the revision stamp and the body are one
+  // snapshot. Two parallel batches could pair a pre-write revision
+  // with a post-write body (or vice versa). No extra round trip:
+  // the bootstrap statements join the vault batch.
   async getSyncSnapshot(
     userId: string,
     options: { excludeSends: boolean; excludeDomains: boolean }

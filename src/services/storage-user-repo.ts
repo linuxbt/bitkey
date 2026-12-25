@@ -1,6 +1,7 @@
 import type { User } from '../types';
 import { sealAccountSecret, openAccountSecret } from './account-secret-crypto';
 import { createPasswordVerifier, isLegacyClientHash } from './password-verifier';
+import { inviteId } from '../utils/invite-id';
 
 type SafeBind = (stmt: D1PreparedStatement, ...values: any[]) => D1PreparedStatement;
 export const USER_SELECT_COLUMNS =
@@ -341,11 +342,11 @@ export async function createInvitedUser(
   const stmt = db.prepare(
     `INSERT INTO users(${USER_WRITE_COLUMNS.join(', ')}) ` +
     `SELECT ${USER_WRITE_COLUMNS.map(() => '?').join(', ')} ` +
-    "WHERE EXISTS (SELECT 1 FROM invites WHERE code = ? AND status = 'used' AND used_by = ?) " +
+    "WHERE EXISTS (SELECT 1 FROM invites WHERE code IN (?, ?) AND status = 'used' AND used_by = ?) " +
     "AND EXISTS (SELECT 1 FROM users WHERE role = 'admin' AND status = 'active')"
   );
   const result = await safeBind(
-    stmt, ...await userInsertValues(user, secret), inviteCode, user.id
+    stmt, ...await userInsertValues(user, secret), await inviteId(inviteCode), inviteCode, user.id
   ).run();
   return (result.meta.changes ?? 0) > 0;
 }

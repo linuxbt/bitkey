@@ -21,11 +21,9 @@ import type { Env } from '../src/types';
 // Also: sync/update reads must not be served by a lagging D1 read
 // replica when read replication is enabled — a lagging sync body
 // (or a lagging cipher read in the update handler) manufactures
-// the same out-of-date error right after a resync, and a lagging
-// sync body cached under the current revision key sticks for the
-// cache TTL. Anchor those reads to the primary when sessions are
-// available, and bump the sync cache namespace so any already
-// poisoned entry is abandoned.
+// the same out-of-date error right after a resync. Anchor those
+// reads to the primary when sessions are available. (The sync
+// edge cache this once also guarded is gone entirely.)
 
 const OWNER = 'owner';
 const enc = (seed: number) =>
@@ -133,8 +131,9 @@ test('update reads anchor to the D1 primary when sessions exist', async (ctx) =>
   assert.deepEqual(f.sessionConstraints, ['first-primary']);
 });
 
-test('sync anchors to primary and abandons the v2 cache namespace', () => {
+test('sync anchors to primary and never uses the edge cache', () => {
   const sync = readFileSync(new URL('../src/handlers/sync.ts', import.meta.url), 'utf8');
   assert.match(sync, /primaryConsistentDb\(env\.DB\)/);
-  assert.match(sync, /\/__nodewarden\/cache\/sync\/v3\//);
+  assert.doesNotMatch(sync, /caches\.default/);
+  assert.doesNotMatch(sync, /__nodewarden\/cache\/sync/);
 });

@@ -1,4 +1,5 @@
 import type { AuditLog, Invite } from '../types';
+import { inviteId } from '../utils/invite-id';
 
 export interface AuditLogListOptions {
   limit: number;
@@ -83,15 +84,17 @@ export async function createInvite(db: D1Database, invite: Invite): Promise<bool
       'SELECT ?, ?, ?, ?, ?, ?, ? ' +
       "WHERE (SELECT COUNT(*) FROM invites WHERE status = 'active' AND expires_at > ?) < ?"
     )
-    .bind(invite.code, invite.createdBy, invite.usedBy, invite.expiresAt, invite.status, invite.createdAt, invite.updatedAt, now, MAX_ACTIVE_INVITES)
+    .bind(await inviteId(invite.code), invite.createdBy, invite.usedBy, invite.expiresAt, invite.status, invite.createdAt, invite.updatedAt, now, MAX_ACTIVE_INVITES)
     .run();
   return Number(result.meta.changes ?? 0) > 0;
 }
 
 export async function getInvite(db: D1Database, code: string): Promise<Invite | null> {
+  // invites.code stores SHA-256(code); the plaintext arm keeps
+  // pre-hash stock invites redeemable (markInviteUsed migrates).
   const row = await db
-    .prepare('SELECT code, created_by, used_by, expires_at, status, created_at, updated_at FROM invites WHERE code = ?')
-    .bind(code)
+    .prepare('SELECT code, created_by, used_by, expires_at, status, created_at, updated_at FROM invites WHERE code IN (?, ?)')
+    .bind(await inviteId(code), code)
     .first<any>();
   if (!row) return null;
   return {
@@ -140,11 +143,13 @@ export async function markInviteUsed(db: D1Database, code: string, userId: strin
   // act only on this attempt's row, never on another
   // registration's consumed invite.
   const now = new Date().toISOString();
+  const hash = await inviteId(code);
   const result = await db
     .prepare(
-      "UPDATE invites SET status = 'used', used_by = ?, updated_at = ? WHERE code = ? AND status = 'active' AND expires_at > ?"
+      // SET code = hash migrates a legacy plaintext row on first use.
+      "UPDATE invites SET status = 'used', used_by = ?, updated_at = ?, code = ? WHERE code IN (?, ?) AND status = 'active' AND expires_at > ?"
     )
-    .bind(userId, now, code, now)
+    .bind(userId, now, hash, hash, code, now)
     .run();
   return (result.meta.changes ?? 0) > 0;
 }
@@ -156,9 +161,9 @@ export async function assignInviteUsedBy(db: D1Database, code: string, userId: s
       // Idempotent for this attempt (used_by already userId from
       // markInviteUsed); the NULL arm keeps an in-flight legacy
       // mark assignable. Another attempt's row never matches.
-      "UPDATE invites SET used_by = ?, updated_at = ? WHERE code = ? AND status = 'used' AND (used_by IS NULL OR used_by = ?)"
+      "UPDATE invites SET used_by = ?, updated_at = ? WHERE code IN (?, ?) AND status = 'used' AND (used_by IS NULL OR used_by = ?)"
     )
-    .bind(userId, now, code, userId)
+    .bind(userId, now, await inviteId(code), code, userId)
     .run();
   return (result.meta.changes ?? 0) > 0;
 }
@@ -170,13 +175,16 @@ export async function revertInviteUsed(db: D1Database, code: string, userId: str
       // Only this attempt's mark reverts; a consumed invite bound
       // to another registration (or an unbound legacy mark) is
       // never reactivated by someone else's failure path.
-      "UPDATE invites SET status = 'active', used_by = NULL, updated_at = ? WHERE code = ? AND status = 'used' AND used_by = ?"
+      "UPDATE invites SET status = 'active', used_by = NULL, updated_at = ? WHERE code IN (?, ?) AND status = 'used' AND used_by = ?"
     )
-    .bind(now, code, userId)
+    .bind(now, await inviteId(code), code, userId)
     .run();
   return (result.meta.changes ?? 0) > 0;
 }
 
+// Deletes by the exact stored value (SHA-256 hash for new rows,
+// plaintext for not-yet-migrated legacy rows) as returned by
+// listInvites; callers never hold the plaintext after creation.
 export async function deleteInvite(db: D1Database, code: string): Promise<boolean> {
   const result = await db
     .prepare('DELETE FROM invites WHERE code = ?')

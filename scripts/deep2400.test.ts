@@ -9,10 +9,11 @@ test('deep2400: orphan sweep fails closed when counts query fails', () => {
   assert.match(read('src/handlers/attachments.ts'), /if \(!counts\) return \{ scanned:/);
 });
 
-test('deep2400: sync cache TTL capped by nearest Send deletionDate', () => {
+test('deep2400: sync response is never edge-cached (supersedes TTL cap)', () => {
   const src = read('src/handlers/sync.ts');
-  assert.match(src, /syncCacheTtlSeconds\(sendResponses\)/);
-  assert.match(src, /Math\.min\(ttl, Math\.max\(0,/);
+  assert.doesNotMatch(src, /caches\.default/);
+  assert.doesNotMatch(src, /syncCacheTtlSeconds/);
+  assert.match(src, /'Cache-Control': 'private, no-store'/);
 });
 
 test('deep2400: passkey challenge caps evict oldest instead of refusing', () => {

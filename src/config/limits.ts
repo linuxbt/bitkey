@@ -191,14 +191,6 @@
     // Icon proxy cache TTL in seconds.
     // 图标代理缓存时长（秒）。
     iconTtlSeconds: 604800,
-    // /api/sync Cache API response TTL (milliseconds); sent as max-age.
-    // /api/sync Cache API 缓存有效期（毫秒），以 max-age 下发。
-    syncResponseTtlMs: 30 * 1000,
-    // Max size of a single /api/sync body stored in the Cache API.
-    // Larger sync responses are served normally, just not cached.
-    // 单个 /api/sync 响应写入 Cache API 的最大字节数；
-    // 超限响应照常返回，只是不缓存。
-    syncResponseMaxBodyBytes: 512 * 1024,
   },
   performance: {
     // Max IDs per SQL batch when moving ciphers in bulk.

@@ -61,12 +61,13 @@ test('primary session handle does not invent readiness', async () => {
 
 // Sync stages: bootstrap and vault payload are one D1 batch
 // snapshot (deep2160; still one stage, no serial round trips).
-// The cache write must not block the response (waitUntil).
-test('sync reads bootstrap and vault in one batch, cache put off-path', () => {
+// No edge Cache API copy: the full vault ciphertext must not sit
+// in the CF edge cache (user decision 2026-12-25).
+test('sync reads bootstrap and vault in one batch, never edge-cached', () => {
   const sync = readFileSync('src/handlers/sync.ts', 'utf8');
   assert.match(sync, /storage\.getSyncSnapshot\(userId,/);
-  assert.match(sync, /ctx\.waitUntil\(cacheWrite\)/);
-  assert.doesNotMatch(sync, /await writeSyncCache\(/);
+  assert.doesNotMatch(sync, /caches\.default/);
+  assert.doesNotMatch(sync, /cacheWrite/);
 });
 
 // Login stages: budget reservation and user lookup are independent
