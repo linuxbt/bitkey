@@ -30,14 +30,18 @@ async function hotp(counter: number): Promise<string> {
   return (binary % 1_000_000).toString().padStart(6, '0');
 }
 
-test('totp-tighten: only the current-step code verifies', async () => {
+test('totp-tighten: current step ±1 verifies, ±2 refused', async () => {
   const counter = 1_000_000;
   const nowMs = counter * 30_000 + 15_000;
   assert.equal(await findMatchingTotpCounter(SECRET, await hotp(counter), nowMs), counter);
-  assert.equal(await findMatchingTotpCounter(SECRET, await hotp(counter - 1), nowMs), null,
-    'previous-step code refused');
-  assert.equal(await findMatchingTotpCounter(SECRET, await hotp(counter + 1), nowMs), null,
-    'next-step code refused');
+  assert.equal(await findMatchingTotpCounter(SECRET, await hotp(counter - 1), nowMs), counter - 1,
+    'previous-step code accepted for clock drift');
+  assert.equal(await findMatchingTotpCounter(SECRET, await hotp(counter + 1), nowMs), counter + 1,
+    'next-step code accepted for clock drift');
+  assert.equal(await findMatchingTotpCounter(SECRET, await hotp(counter - 2), nowMs), null,
+    'two steps back refused');
+  assert.equal(await findMatchingTotpCounter(SECRET, await hotp(counter + 2), nowMs), null,
+    'two steps ahead refused');
 });
 
 function database() {
