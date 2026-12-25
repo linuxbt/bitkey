@@ -906,10 +906,10 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
   // Validate SSH key fields — all three must be encrypted strings.
   const sshKey = cipher.sshKey as any;
   if (sshKey && typeof sshKey === 'object') {
-    if (sshKey.privateKey != null && sshKey.privateKey !== '' && !optionalEncStringWithin(sshKey.privateKey, 10000)) return 'SSH key private key must be an encrypted string.';
-    if (sshKey.publicKey != null && sshKey.publicKey !== '' && !optionalEncStringWithin(sshKey.publicKey, 10000)) return 'SSH key public key must be an encrypted string.';
+    if (sshKey.privateKey != null && sshKey.privateKey !== '' && !optionalEncStringWithin(sshKey.privateKey, 100000)) return 'SSH key private key must be an encrypted string.';
+    if (sshKey.publicKey != null && sshKey.publicKey !== '' && !optionalEncStringWithin(sshKey.publicKey, 100000)) return 'SSH key public key must be an encrypted string.';
     const fingerprint = sshKey.keyFingerprint ?? sshKey.fingerprint;
-    if (fingerprint != null && fingerprint !== '' && !optionalEncStringWithin(fingerprint, 10000)) return 'SSH key fingerprint must be an encrypted string.';
+    if (fingerprint != null && fingerprint !== '' && !optionalEncStringWithin(fingerprint, 100000)) return 'SSH key fingerprint must be an encrypted string.';
   }
 
   // Card/identity fields were previously only masked on the way out, so a
@@ -1042,22 +1042,24 @@ export function normalizeCipherSshKeyForCompatibility(sshKey: any): any {
       ? ''
       : String(candidate);
 
-  // Fingerprint may be empty/null (official client import); the
-  // field stays present for Android sync, private/public are core.
-  if (
-    !optionalEncStringWithin(privateKey, 10000) ||
-    !optionalEncStringWithin(publicKey, 10000) ||
-    (normalizedFingerprint !== '' && !optionalEncStringWithin(normalizedFingerprint, 10000))
-  ) {
-    return null;
-  }
+  // Only privateKey is core (SDK model: publicKey/keyFingerprint
+  // optional, client import may send them null). Missing/invalid
+  // optional fields drop to '' instead of losing the whole item;
+  // sync fills placeholder EncStrings for strict clients. The cap
+  // is generous: an RSA-4096+ private key EncString is several KB.
+  const validPrivate = optionalEncStringWithin(privateKey, 100000);
+  if (!validPrivate) return null;
+  const validPublic = optionalEncStringWithin(publicKey, 100000) ?? '';
+  const validFingerprint = normalizedFingerprint !== ''
+    && optionalEncStringWithin(normalizedFingerprint, 100000)
+    ? normalizedFingerprint : '';
 
   return {
     ...rest,
-    privateKey: String(privateKey).trim(),
-    publicKey: String(publicKey).trim(),
-    keyFingerprint: normalizedFingerprint,
-    fingerprint: normalizedFingerprint,
+    privateKey: validPrivate,
+    publicKey: validPublic,
+    keyFingerprint: validFingerprint,
+    fingerprint: validFingerprint,
   };
 }
 
@@ -1720,7 +1722,21 @@ export function cipherToResponse(
     'passportNumber',
     'licenseNumber',
   ]);
-  const normalizedSshKey = normalizeCipherSshKeyForCompatibility((passthrough as any).sshKey ?? null);
+  let normalizedSshKey = normalizeCipherSshKeyForCompatibility((passthrough as any).sshKey ?? null);
+  // Strict SDK clients require all three sshKey fields as EncString
+  // values; a shell/private-only SSH item would be hidden whole.
+  // Fill missing fields with the item's encrypted name as a
+  // placeholder (Vaultwarden's approach) so the item displays and
+  // can be repaired in the client; stored data is untouched.
+  if (Number(cipher.type) === 5 && isValidEncString(cipher.name)) {
+    const placeholder = cipher.name.trim();
+    normalizedSshKey = {
+      privateKey: normalizedSshKey?.privateKey || placeholder,
+      publicKey: normalizedSshKey?.publicKey || placeholder,
+      keyFingerprint: normalizedSshKey?.keyFingerprint || placeholder,
+      fingerprint: normalizedSshKey?.fingerprint || placeholder,
+    };
+  }
   const normalizedBankAccount = sanitizeEncryptedObject(
     (passthrough as any).bankAccount ?? null,
     BANK_ACCOUNT_ENCRYPTED_KEYS

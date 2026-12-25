@@ -643,13 +643,12 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     // credential missing identity/key fields, would import as a
     // broken shell that looks present but cannot be used. Skip and
     // report it instead of storing the shell.
-    if (Number(importedType) === 5) {
-      const ssh = pickAliasedFields(sshKey, ['privateKey', 'publicKey', 'keyFingerprint', 'fingerprint']);
-      if (!ssh || !(ssh as any).privateKey || !(ssh as any).publicKey) {
-        skippedCiphers.push({ index: i, sourceId, reason: 'SSH key item is missing privateKey/publicKey.' });
-        continue;
-      }
-    }
+    // SSH items are never skipped whole: official clients may send
+    // sshKey null / privateKey only (publicKey and keyFingerprint are
+    // optional in the SDK model), and skipping lost all 7 SSH items
+    // of a 29-item client import while the client reported success.
+    // A missing/invalid key payload imports as a shell (sync fills
+    // placeholder strings); valid key material is kept as-is.
     if (Array.isArray(login?.fido2Credentials)) {
       const incomplete = login.fido2Credentials.some((cred: any) => {
         // deep2880: a non-object entry used to be filtered out here
@@ -770,9 +769,8 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     // deep1920: SSH item whose key material normalized away
     // (missing/plaintext fingerprint or keys) must not import as
     // an empty shell reported as success.
-    if (Number(importedType) === 5 && !cipher.sshKey) {
-      skippedCiphers.push({ index: i, sourceId, reason: 'SSH key item is missing valid key material.' });
-      continue;
+    if (Number(importedType) === 5 && !cipher.sshKey && !sealedData && !pendingNestedReason) {
+      pendingNestedReason = 'SSH key item imported without valid key material.';
     }
     const compatibilityError = validateCipherEncryptedFieldsForCompatibility(cipher);
     if (compatibilityError) {
