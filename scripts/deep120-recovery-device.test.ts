@@ -25,7 +25,7 @@ import type { Env, User } from '../src/types';
 // 25: public recovery strips every factor AND the recovery code (no
 //     lingering code for the first later factor to inherit); first-factor
 //     passkey enrollment always mints fresh.
-// 26: public recover-2fa reserves the cross-IP account budget (30/hour)
+// 26: public recover-2fa reserves the cross-IP account budget (5/hour)
 //     before verification; success refunds it.
 // 27: abnormal-volume cipher content overwrites (>20/hour) require
 //     master-password + step-up; echoes and ordinary edits stay
@@ -155,9 +155,9 @@ test('26: recover-2fa account budget caps guesses across IPs', async (ctx) => {
   const digest = await crypto.subtle.digest(
     'SHA-256', new TextEncoder().encode('recover-2fa:owner@example.test'));
   const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
-  // 30 retained failures within the hour: even the correct code from a
+  // 5 retained failures within the hour: even the correct code from a
   // fresh IP is refused before verification.
-  f.sqlite.prepare('INSERT INTO login_attempts_ip(ip,attempts,locked_until,updated_at) VALUES(?,30,NULL,?)')
+  f.sqlite.prepare('INSERT INTO login_attempts_ip(ip,attempts,locked_until,updated_at) VALUES(?,5,NULL,?)')
     .run(`account:recover2fa:${hex}`, Date.now());
   let res = await handleRecoverTwoFactor(f.req({
     email: 'owner@example.test', masterPasswordHash: 'proof-hash', recoveryCode: RECOVERY,

@@ -412,6 +412,35 @@ async function mapCipherPlain(
   userMac: Uint8Array,
   failures: string[]
 ): Promise<Record<string, unknown>> {
+  const attemptFailures: string[] = [];
+  const out = await mapCipherPlainOnce(cipher, userEnc, userMac, attemptFailures);
+  if (!attemptFailures.length) return out;
+  // export-key: an SDK item can carry a legacy item key (not an XAES
+  // key) beside outer fields, so unwrap fails with `.key` even though
+  // the sealed blob is intact and the Web Vault displays the item via
+  // its sealed fallback. Mirror decrypt-cipher: on any outer failure,
+  // expand the sealed snapshot and retry once before aborting.
+  if (cipher.data != null && parseSealedCipherBlob(cipher.data, cipher.key)
+    && cipher.name != null && hasOuterCipherContent(cipher)) {
+    try {
+      const expanded = await expandSealedCipher(cipher, userEnc, userMac);
+      const retryFailures: string[] = [];
+      const retry = await mapCipherPlainOnce(expanded, userEnc, userMac, retryFailures);
+      if (!retryFailures.length) return retry;
+    } catch {
+      // Keep the original failures; the export aborts loudly below.
+    }
+  }
+  failures.push(...attemptFailures);
+  return out;
+}
+
+async function mapCipherPlainOnce(
+  cipher: Cipher,
+  userEnc: Uint8Array,
+  userMac: Uint8Array,
+  failures: string[]
+): Promise<Record<string, unknown>> {
   const owner = `item ${cipher.id || '(no id)'}`;
   const localFailures: string[] = [];
   // deep4320: expand the sealed snapshot only when it is the item's

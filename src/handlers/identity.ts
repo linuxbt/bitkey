@@ -682,7 +682,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       // device / inactive account / invalid KDF config is not a
       // guess: refund the cross-IP account slot (the IP failure
       // below still records), or a banned stolen device that
-      // knows the password can burn the owner's 30/hour account
+      // knows the password can burn the owner's 5/hour account
       // budget and lock password login on every other device.
       if (passwordValid && user) {
         await rateLimit.refundAccountLoginAttempt(accountIdentifier, { windowAnchor: accountCheck.windowAnchor })
@@ -802,6 +802,27 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         if (!effectiveTotpSecret) {
           return failTwoFactor('totp_not_enrolled');
         }
+        // TOTP guesses draw on their own 5/hour account budget
+        // (totpMaxAttemptsPerHour), reserved before verification and
+        // refunded on success; the 5/hour master-password budget
+        // above is unchanged. Exhaustion refunds the login/account
+        // slots (the code was never checked) and refuses with 429,
+        // so other second factors stay usable.
+        const totpBudgetKey = `account:totp:${await sha256Hex(user.id)}`;
+        const totpBudget = await rateLimit.reserveAccountLoginAttempt(totpBudgetKey, {
+          maxAttempts: LIMITS.rateLimit.totpMaxAttemptsPerHour,
+        });
+        if (!totpBudget.allowed) {
+          await storage.batchStatements(
+            rateLimit.loginRefundStatements(loginIdentifier, loginCheck.reservationKey, accountIdentifier, accountCheck.windowAnchor)
+          ).catch(() => undefined);
+          if (accountDelay) await accountDelay;
+          return identityErrorResponse(
+            `Too many failed two-factor attempts. Try again in ${Math.ceil((totpBudget.retryAfterSeconds ?? 3600) / 60)} minutes.`,
+            'TooManyRequests',
+            429
+          );
+        }
         const matchedCounter = await findMatchingTotpCounter(effectiveTotpSecret, normalizedTwoFactorToken);
         if (matchedCounter == null) {
           return failTwoFactor('totp_invalid');
@@ -810,6 +831,8 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         if (!consumed) {
           return failTwoFactor('totp_replayed');
         }
+        await rateLimit.refundAccountLoginAttempt(totpBudgetKey, { windowAnchor: totpBudget.windowAnchor })
+          .catch(() => undefined);
       } else if (normalizedTwoFactorProvider === String(TWO_FACTOR_PROVIDER_YUBIKEY)) {
         const publicId = yubiKeyPublicIdFromOtp(normalizedTwoFactorToken);
         if (!publicId || !effectiveYubiKeyPublicIds.includes(publicId)) {

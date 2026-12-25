@@ -2365,7 +2365,7 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
   }
 
   // Cross-IP account budget, reserved atomically BEFORE verification
-  // (progressive delay, then the 30/hour cap): the per-IP budget above
+  // (progressive delay, then the 5/hour cap): the per-IP budget above
   // alone lets an attacker who knows the master password guess the
   // recovery code from rotating IPs without bound. Success refunds the
   // reservation; failure keeps it counted. Keyed by the submitted email

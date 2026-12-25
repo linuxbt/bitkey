@@ -394,9 +394,9 @@ export class RateLimitService {
       );
   }
 
-  private accountReserveStatement(key: string, now: number): D1PreparedStatement {
+  private accountReserveStatement(key: string, now: number, maxAttempts?: number): D1PreparedStatement {
     const windowMs = ACCOUNT_BUDGET_WINDOW_MS;
-    const max = LIMITS.rateLimit.accountLoginMaxAttemptsPerHour;
+    const max = maxAttempts ?? LIMITS.rateLimit.accountLoginMaxAttemptsPerHour;
     const anchor = 'COALESCE(locked_until, updated_at)';
     return this.db
       .prepare(
@@ -783,7 +783,7 @@ export class RateLimitService {
   // (unauthenticated) row is unchanged for login/recovery/Send paths.
   async reserveAccountLoginAttempt(
     accountKey: string,
-    options: { authenticated?: boolean } = {}
+    options: { authenticated?: boolean; maxAttempts?: number } = {}
   ): Promise<{
     allowed: boolean;
     delayMs: number;
@@ -798,7 +798,7 @@ export class RateLimitService {
     const now = Date.now();
     const windowMs = ACCOUNT_BUDGET_WINDOW_MS;
     const [insertResult, counterResult] = await this.batch([
-      this.accountReserveStatement(key, now),
+      this.accountReserveStatement(key, now, options.maxAttempts),
       this.counterAdjustStatement('login', 'login_attempts_ip', 'ip', key, now),
     ]);
     const row = (insertResult.results?.[0] ?? null) as { attempts: number; version: number; locked_until: number | null } | null;

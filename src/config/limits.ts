@@ -38,7 +38,12 @@
     // lockout above can be diluted by rotating source IPs; this budget
     // follows the account. Exceeding it returns 429 until the hour window
     // since the last failure passes (no permanent lock).
-    accountLoginMaxAttemptsPerHour: 30,
+    accountLoginMaxAttemptsPerHour: 5,
+    // TOTP guess budget per account per hour (login + step-up proof),
+    // same cap as the master-password budget above: a 6-digit code
+    // has only 1e6 values and, with the current-step-only window,
+    // exactly one valid code at a time. Success refunds its slot.
+    totpMaxAttemptsPerHour: 5,
     // Progressive delay: from this many cross-IP failures, each further
     // login attempt is delayed exponentially up to the cap below.
     accountLoginDelayStartAttempts: 5,

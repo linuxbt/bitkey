@@ -8,6 +8,7 @@ import { writeAuditEvent } from './audit-events';
 import { findMatchingTotpCounter, isTotpEnabled } from '../utils/totp';
 import { createRecoveryCode, recoveryCodeEquals } from '../utils/recovery-code';
 import { isYubiKeyEnabled } from '../utils/yubico-otp';
+import { LIMITS } from '../config/limits';
 
 // Recovery-code step-up is one-time: a code presented as step-up proof is
 // rotated immediately after it verifies, so a copy captured from one request
@@ -87,7 +88,8 @@ export function attachRotatedRecoveryCode(
 // Proof attempts reserve a slot in the cross-IP per-account budget (the same
 // mechanism as failed logins, under a step-up-specific key) so the 6-digit
 // code cannot be guessed online by rotating source IPs: progressive delay
-// first, then an hourly cap. Fail-closed (deep1200): if a
+// first, then a 5/hour cap (totpMaxAttemptsPerHour, same as the
+// 5/hour master-password budget; recovery-code proof shares this row). Fail-closed (deep1200): if a
 // verification step throws (factor lookup, TOTP consumption,
 // fingerprint), the proof is refused rather than waved through on
 // the remaining checks or surfaced as a generic 500. The budget
@@ -200,7 +202,7 @@ export async function reserveStepUpProofBudget(
   const budgetKey = await stepUpBudgetKey(userId);
   let budget: Awaited<ReturnType<RateLimitService['reserveAccountLoginAttempt']>>;
   try {
-    budget = await rateLimit.reserveAccountLoginAttempt(budgetKey, { authenticated: true });
+    budget = await rateLimit.reserveAccountLoginAttempt(budgetKey, { authenticated: true, maxAttempts: LIMITS.rateLimit.totpMaxAttemptsPerHour });
   } catch {
     return null;
   }
@@ -279,7 +281,7 @@ async function verifyExistingTwoFactorStepUpInner(
     // Authenticated row (deep360 #33): step-up proof attempts are
     // made with a live session, so unauthenticated guessing must not
     // be able to exhaust this budget and lock the owner out.
-    const budget = await rateLimit.reserveAccountLoginAttempt(budgetKey, { authenticated: true });
+    const budget = await rateLimit.reserveAccountLoginAttempt(budgetKey, { authenticated: true, maxAttempts: LIMITS.rateLimit.totpMaxAttemptsPerHour });
     if (!budget.allowed) return false;
     reserved = true;
     reservedWindowAnchor = budget.windowAnchor;

@@ -1,6 +1,6 @@
 const TOTP_STEP_SECONDS = 30;
 const TOTP_DIGITS = 6;
-const TOTP_WINDOW = 1; // allow previous/current/next step for small clock drift
+const TOTP_WINDOW = 0; // only the current step counts (owner decision 2026-12-25): previous/next codes are refused, so a guess faces exactly one valid code; authenticator clocks must be accurate
 
 type TotpHash = 'SHA-1' | 'SHA-256' | 'SHA-512';
 

@@ -127,7 +127,7 @@ test('deleting a missing login passkey is idempotent and does not revoke session
   assert.equal(refresh.mock.callCount(), 0);
 });
 
-test('authenticated master-password checks use the separated 30/hour account budget row (deep360 #33)', async ctx => {
+test('authenticated master-password checks use the separated 5/hour account budget row (deep360 #33)', async ctx => {
   const { sqlite, db } = database(ctx);
   const env = { DB: db } as Env;
   const auth = new AuthService(env);
@@ -146,9 +146,9 @@ test('authenticated master-password checks use the separated 30/hour account bud
   // A failure is retained against the authenticated budget.
   assert.equal(await auth.verifyPassword('wrong-hash', storedHash, email, 'owner'), false);
   assert.equal(attempts(), 2);
-  // Budget exhausted (30 retained): even the correct password is refused,
+  // Budget exhausted (5 retained): even the correct password is refused,
   // and no separate master-password bucket is written.
-  sqlite.prepare('UPDATE login_attempts_ip SET attempts = 30, updated_at = ? WHERE ip = ?')
+  sqlite.prepare('UPDATE login_attempts_ip SET attempts = 5, updated_at = ? WHERE ip = ?')
     .run(Date.now(), key);
   assert.equal(await auth.verifyPassword('correct-client-hash', storedHash, email, 'owner'), false);
   const buckets = sqlite.prepare(
