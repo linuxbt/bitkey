@@ -119,7 +119,7 @@ test('only the deployer-configured key can initialize an empty instance and late
   assert.equal((await requestConfig()).status, 200);
   const admin = (await storage.getAllUsers())[0];
   assert.equal(admin.role, 'admin');
-  assert.deepEqual([admin.kdfType, admin.kdfIterations, admin.kdfMemory, admin.kdfParallelism], [1, 6, 32, 4]);
+  assert.deepEqual([admin.kdfType, admin.kdfIterations, admin.kdfMemory, admin.kdfParallelism], [1, 6, 256, 4]);
   assert.equal(await storage.isRegistered(), true);
   // Either concurrent registration may win; invite the loser's email.
   const second = admin.email === 'second@example.test' ? user.email : 'second@example.test';

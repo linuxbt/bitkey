@@ -64,7 +64,7 @@ Instance backups now use **ML-KEM-1024 + P-384 hybrid KEM + XAES-256-GCM** end-t
 
 - **V-01 and V-02** Master-password and Send checks no longer accept legacy verifier values directly. Background batches migrate recognized records and disable Sends with unrecognized unsalted verifiers. [Check migration progress in D1](#legacy-credential-checks) after deployment.
 - **V-03** Remote backup transfers require an exact allowlisted hostname and HTTPS on port 443. Redirects are rejected. An empty list blocks remote transfers. This reduces DNS rebinding risk but does not pin connection IPs.
-- **V-04 and account privacy** All accounts use fixed Argon2id parameters (6 iterations, 32 MiB, parallelism 4). Both prelogin routes return the same KDF for every email without looking up the account. Custom account KDFs are no longer supported.
+- **V-04 and account privacy** All accounts use fixed Argon2id parameters (6 iterations, 256 MiB, parallelism 4). Both prelogin routes return the same KDF for every email without looking up the account. Custom account KDFs are no longer supported.
 - **Device privacy** Removed the public email and device lookup. Anonymous requests to `GET /api/devices/knowndevice` now receive `401` regardless of the supplied headers. Signed-in users can still manage their own devices.
 - **V-05** JWT checks cover issuer, audience, purpose, issue time and lifetime. Clients may need to refresh sessions or sign in again. Regenerate temporary upload and download links.
 - **V-06** Opening backup settings as an administrator migrates v2 connection settings to v3 using an independent key. Since Backup V4, archives are encrypted to your ML-KEM-1024 + P-384 hybrid recovery key (see [backup recovery keys](#backup-recovery-keys)).
@@ -115,7 +115,7 @@ The Chrome and Firefox extension and CLI tests predate the removal of the public
 
 **Upgrades from versions before 2.0 require a new vault.** Register with a separate, empty D1 database and empty KV or R2 storage. Earlier accounts, ciphertext and instance backups cannot be migrated directly. Deployment does not delete resources. Retain any old environment and backups you need.
 
-- The web vault uses XAES-256-GCM for items, folders, attachments, Sends and account private keys. All account master keys use Argon2id with 6 iterations, 32 MiB and parallelism 4.
+- The web vault uses XAES-256-GCM for items, folders, attachments, Sends and account private keys. All account master keys use Argon2id with 6 iterations, 256 MiB and parallelism 4.
 - The master key still wraps the (XAES-256-GCM) user key with AES-256-CBC and HMAC-SHA256, as the Bitwarden client protocol requires for that field. PBKDF2 remains in login verification, Send passwords and external encrypted files. RSA remains only in the Bitwarden-protocol account key-pair fields; Bitkey's own surfaces are ML-KEM-1024+P-384 / ML-DSA-87 (see below).
 - Configure `ADMIN_SETUP_KEY` as a Worker Secret in Cloudflare before the first registration (type **Secret**, not Text). Generate a strong random string (64 hex characters recommended) and set it once. The first administrator must submit this exact value when registering. While any account exists, first-administrator registration stays closed: redeploying or changing the Secret never reopens it. Only if every account is deleted does setup open again, still requiring the `ADMIN_SETUP_KEY`. See the [beginner guide](./Bitkey-Beginners-Guide.md).
 
@@ -261,7 +261,7 @@ With invites enabled, an administrator creates single-use invite codes in the ad
 
 ## Account key derivation (KDF)
 
-**Account Settings > Master Password > Key derivation (KDF)** shows the fixed Argon2id profile (6 iterations, 32 MiB, parallelism 4). Both prelogin endpoints use this profile regardless of whether an email is registered. Registration, login, offline unlock and instance restore reject other account profiles. Editing database values alone cannot rewrap the vault key. For password-protected JSON, these three values are the Argon2id minimums. External PBKDF2 files retain their separate iteration limits.
+**Account Settings > Master Password > Key derivation (KDF)** shows the fixed Argon2id profile (6 iterations, 256 MiB, parallelism 4). Both prelogin endpoints use this profile regardless of whether an email is registered. Registration, login, offline unlock and instance restore reject other account profiles. Editing database values alone cannot rewrap the vault key. Password-protected JSON keeps separate Argon2id minimums (6 iterations, 32 MiB, parallelism 4) so existing exports remain importable. Changing the fixed account profile means existing accounts cannot sign in; delete the vault and register again, then re-import. On iOS, entering the master password in the autofill extension may crash from the extension memory limit; Face ID unlock does not run Argon2id and is unaffected. External PBKDF2 files retain their separate iteration limits.
 
 For offline unlock, opt in on a trusted device, sign in again online and finish syncing. Use your master password to unlock cached items while disconnected. After signing out or clearing site data, sign in online again.
 

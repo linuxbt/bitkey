@@ -3,7 +3,7 @@ import { argon2id as argon2idWasm } from 'hash-wasm';
 import { validateKdfConfig, type KdfConfig } from '../../../shared/kdf';
 import { requireWebCrypto, toBufferSource } from './crypto';
 
-// KDF worker: Argon2id (t=6, 32MiB, p=4) is single-threaded in both the
+// KDF worker: Argon2id (t=6, 256MiB, p=4) is single-threaded in both the
 // WASM and pure-JS builds. On the main thread it competed with the
 // service-worker precache and rendering after a hard refresh (21s to the
 // TOTP prompt on an older desktop). In a worker it runs on another core

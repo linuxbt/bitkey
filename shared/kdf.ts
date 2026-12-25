@@ -6,7 +6,7 @@ export interface KdfConfig {
 }
 
 // Prelogin must describe every account without looking up the submitted email.
-export const ACCOUNT_KDF = Object.freeze({ kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4 });
+export const ACCOUNT_KDF = Object.freeze({ kdfType: 1, kdfIterations: 6, kdfMemory: 256, kdfParallelism: 4 });
 
 export function validateKdfConfig(config: Partial<KdfConfig>): string | null {
   if (config.kdfType !== 1) return 'KDF type must be Argon2id';
@@ -18,6 +18,8 @@ export function validateKdfConfig(config: Partial<KdfConfig>): string | null {
 }
 
 // External JSON files carry their own KDF. These parameters never configure an account.
+// File minimums stay at the previous account profile so existing exports remain importable.
+const FILE_ARGON2_MIN = Object.freeze({ kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4 });
 export function validatePasswordProtectedFileKdfConfig(config: KdfConfig): string | null {
   if (config.kdfType === 0) {
     // Legacy import compatibility: accept 100,000–2,000,000 for existing Bitwarden files.
@@ -29,9 +31,9 @@ export function validatePasswordProtectedFileKdfConfig(config: KdfConfig): strin
   const integerInRange = (value: unknown, min: number, max: number) =>
     typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max;
   if (config.kdfType !== 1) return 'KDF type must be Argon2id';
-  if (!integerInRange(config.kdfIterations, ACCOUNT_KDF.kdfIterations, 10)) return `Argon2id iterations must be an integer between ${ACCOUNT_KDF.kdfIterations} and 10`;
-  if (!integerInRange(config.kdfMemory, ACCOUNT_KDF.kdfMemory, 256)) return `Argon2id memory must be an integer between ${ACCOUNT_KDF.kdfMemory} and 256 MiB`;
-  if (!integerInRange(config.kdfParallelism, ACCOUNT_KDF.kdfParallelism, 16)) return `Argon2id parallelism must be an integer between ${ACCOUNT_KDF.kdfParallelism} and 16`;
+  if (!integerInRange(config.kdfIterations, FILE_ARGON2_MIN.kdfIterations, 10)) return `Argon2id iterations must be an integer between ${FILE_ARGON2_MIN.kdfIterations} and 10`;
+  if (!integerInRange(config.kdfMemory, FILE_ARGON2_MIN.kdfMemory, 256)) return `Argon2id memory must be an integer between ${FILE_ARGON2_MIN.kdfMemory} and 256 MiB`;
+  if (!integerInRange(config.kdfParallelism, FILE_ARGON2_MIN.kdfParallelism, 16)) return `Argon2id parallelism must be an integer between ${FILE_ARGON2_MIN.kdfParallelism} and 16`;
   return null;
 }
 

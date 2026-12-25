@@ -49,9 +49,9 @@ test('both prelogin routes return the same public KDF without reading account da
   for (const path of ['/identity/accounts/prelogin', '/identity/accounts/prelogin/password']) {
     assert.deepEqual(await probe(path), missing);
   }
-  assert.deepEqual(missing, { kdf: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4,
-    kdfSettings: { kdfType: 1, iterations: 6, memory: 32, parallelism: 4 }, salt: null,
-    KdfSettings: { KdfType: 1, Iterations: 6, Memory: 32, Parallelism: 4 }, Salt: email });
+  assert.deepEqual(missing, { kdf: 1, kdfIterations: 6, kdfMemory: 256, kdfParallelism: 4,
+    kdfSettings: { kdfType: 1, iterations: 6, memory: 256, parallelism: 4 }, salt: null,
+    KdfSettings: { KdfType: 1, Iterations: 6, Memory: 256, Parallelism: 4 }, Salt: email });
   assert.ok(query.mock.calls.every(call => !/\busers\b/i.test(String(call.arguments[0]))));
 });
 
@@ -148,7 +148,7 @@ test('successful verifications refund reservations without clearing concurrent a
 test('approved login request redemption no longer issues tokens', async ctx => {
   const { sqlite, db } = database(); ctx.after(() => sqlite.close());
   const user = { id: 'owner', email: 'owner@example.test', status: 'active', securityStamp: 'stamp',
-    kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4 } as User;
+    kdfType: 1, kdfIterations: 6, kdfMemory: 256, kdfParallelism: 4 } as User;
   ctx.mock.method(StorageService.prototype, 'getUser', async () => user);
   ctx.mock.method(StorageService.prototype, 'getLoginLookup', async () => ({
     user, twoFactorCredentials: [], device: null, deviceCount: 0,
@@ -170,7 +170,7 @@ test('ordinary YubiKey login cannot bootstrap global validation credentials', as
   const { sqlite, db } = database(); ctx.after(() => sqlite.close());
   const publicId = 'cccccccccccc';
   const user = { id: 'yubikey-owner', email: 'yubikey@example.test', role: 'user', status: 'active', yubikeyKey1: publicId,
-    kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4 } as User;
+    kdfType: 1, kdfIterations: 6, kdfMemory: 256, kdfParallelism: 4 } as User;
   ctx.mock.method(StorageService.prototype, 'getUser', async () => user);
   ctx.mock.method(StorageService.prototype, 'getLoginLookup', async () => ({
     user, twoFactorCredentials: [], device: null, deviceCount: 0,

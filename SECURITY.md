@@ -87,7 +87,7 @@ Recent audit remediation applied on the default branch. Each entry names the aff
 | --- | --- | --- |
 | V-01, V-02 | Master-password and Send verifiers | Legacy verifier values are no longer accepted directly. Recognized records migrate in background batches; Sends with unrecognized unsalted verifiers are disabled. |
 | V-03 | Remote backup egress | Transfers require an exact allowlisted hostname over HTTPS on port 443 and reject redirects. An empty allowlist blocks remote transfers. |
-| V-04 | Account KDF | Every account uses fixed Argon2id parameters (6 iterations, 32 MiB, parallelism 4). Both prelogin routes return the same KDF for every email without looking up the account. |
+| V-04 | Account KDF | Every account uses fixed Argon2id parameters (6 iterations, 256 MiB, parallelism 4). Both prelogin routes return the same KDF for every email without looking up the account. |
 | V-05 | JWT validation | Tokens are checked for issuer, audience, purpose, issue time and lifetime. Temporary upload and download links must be regenerated. |
 | V-06 | Backup settings at rest | v2 connection settings migrate to v3 with an independent `BACKUP_SETTINGS_ENCRYPTION_KEY` when an administrator opens backup settings. Instance backup archives use Backup V4 (ML-KEM-1024 + P-384 hybrid KEM to the user's recovery key; pure ML-KEM backup formats are not accepted). |
 | V-07 | Platform | Both Wrangler configurations set `compatibility_date` to `2026-07-01`. |

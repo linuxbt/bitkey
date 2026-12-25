@@ -131,7 +131,7 @@ for (const change of ['password', 'disable 2FA', 'delete WebAuthn 2FA'] as const
   test(change + ' invalidates the API key, access stamp and remembered/refresh sessions', async ctx => {
     const user = { id: 'owner', email: 'owner@example.test', status: 'active', masterPasswordHash: 'stored',
       securityStamp: 'old-stamp', apiKey: 'sha256:old-key', key: '2.old|key|value', kdfType: 0, kdfIterations: 600000 } as User;
-    if (change === 'password') Object.assign(user, { kdfType: 1, kdfIterations: 6, kdfMemory: 32, kdfParallelism: 4 });
+    if (change === 'password') Object.assign(user, { kdfType: 1, kdfIterations: 6, kdfMemory: 256, kdfParallelism: 4 });
     ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
     ctx.mock.method(StorageService.prototype, 'saveUser', async () => {});
     ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
