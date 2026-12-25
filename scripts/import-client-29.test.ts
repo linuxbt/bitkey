@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { handleCiphersImport } from '../src/handlers/import';
+import { cipherToResponse } from '../src/handlers/ciphers';
 import { ensureStorageSchema } from '../src/services/storage-schema';
 import type { Env } from '../src/types';
 
@@ -100,4 +101,49 @@ test('client import: SSH fingerprint null and sealed-invalid with outer name imp
   const count = (sqlite.prepare('SELECT COUNT(*) AS n FROM ciphers').get() as any).n;
   assert.equal(res.status, 200);
   assert.equal(count, 2, `skipped=${JSON.stringify(body?.skipped)}`);
+});
+
+test('sync shape: stored passkey with null creationDate backfills cipher date', () => {
+  const response: any = cipherToResponse({
+    id: 'c1', userId: 'u1', type: 1, name: enc(1), notes: null,
+    favorite: false, reprompt: 0, folderId: null, organizationId: null,
+    collectionIds: [], key: null, data: null,
+    createdAt: '2026-12-20T00:00:00.000Z', updatedAt: '2026-12-20T00:00:00.000Z',
+    archivedAt: null, deletedAt: null,
+    login: {
+      username: enc(2), password: enc(3), uris: null, totp: null,
+      fido2Credentials: [{
+        credentialId: enc(10), keyType: enc(11), keyAlgorithm: enc(12),
+        keyCurve: enc(13), keyValue: enc(14), rpId: enc(15),
+        counter: null, discoverable: null, creationDate: null,
+      }],
+    },
+  } as any, []);
+  const cred = response.login.fido2Credentials[0];
+  assert.equal(cred.creationDate, '2026-12-20T00:00:00.000Z');
+  assert.equal(cred.counter, null);
+});
+
+test('sync shape: incomplete passkey omitted on sync, preserved for web', () => {
+  const cipher: any = {
+    id: 'c2', userId: 'u1', type: 1, name: enc(1), notes: null,
+    favorite: false, reprompt: 0, folderId: null, organizationId: null,
+    collectionIds: [], key: null, data: null,
+    createdAt: '2026-12-20T00:00:00.000Z', updatedAt: '2026-12-20T00:00:00.000Z',
+    archivedAt: null, deletedAt: null,
+    login: {
+      username: enc(2), password: enc(3), uris: null, totp: null,
+      fido2Credentials: [{
+        credentialId: enc(10), keyType: enc(11), keyAlgorithm: enc(12),
+        keyCurve: enc(13), keyValue: enc(14), rpId: enc(15),
+        counter: null, discoverable: null, creationDate: null,
+      }],
+    },
+  };
+  const syncResponse: any = cipherToResponse(cipher, [], { dropIncompleteFido2Credentials: true });
+  assert.equal(syncResponse.login.fido2Credentials, null);
+  assert.ok(syncResponse.name);
+  const webResponse: any = cipherToResponse(cipher, []);
+  assert.equal(webResponse.login.fido2Credentials.length, 1);
+  assert.equal(webResponse.login.fido2Credentials[0].creationDate, '2026-12-20T00:00:00.000Z');
 });

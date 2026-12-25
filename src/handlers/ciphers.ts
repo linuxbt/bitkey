@@ -44,6 +44,7 @@ import { RateLimitService } from '../services/ratelimit';
 export interface CipherResponseOptions {
   preserveRepairableUris?: boolean;
   validFolderIds?: ReadonlySet<string>;
+  dropIncompleteFido2Credentials?: boolean;
 }
 
 export function shouldPreserveRepairableCipherUris(request: Request): boolean {
@@ -745,7 +746,7 @@ function normalizeLoginAliases(source: Record<string, any>, keys: readonly strin
   return normalized;
 }
 
-export function normalizeCipherLoginForStorage(login: any): any {
+export function normalizeCipherLoginForStorage(login: any, fallbackCreationDate?: string | null): any {
   if (!login || typeof login !== 'object') return login ?? null;
   const normalized = normalizeLoginAliases(login, [
     'username', 'password', 'totp', 'uri', 'uris', 'fido2Credentials', 'autofillOnPageLoad', 'passwordRevisionDate',
@@ -762,9 +763,9 @@ export function normalizeCipherLoginForStorage(login: any): any {
       // deep2040: canonicalize the plaintext creationDate like every
       // other cipher timestamp (invalid/far-future values must not
       // ride into storage/sync verbatim).
-      if ('creationDate' in next) {
-        next.creationDate = normalizeCipherTimestamp(next.creationDate);
-      }
+      next.creationDate = normalizeCipherTimestamp(next.creationDate)
+        ?? normalizeCipherTimestamp(fallbackCreationDate)
+        ?? new Date().toISOString();
       for (const key of FIDO2_OPTIONAL_ENCRYPTED_KEYS) {
         if (typeof next[key] === 'string' && next[key].trim() === '') next[key] = null;
       }
@@ -777,9 +778,11 @@ export function normalizeCipherLoginForStorage(login: any): any {
 export function normalizeCipherLoginForCompatibility(
   login: any,
   requiresUriChecksum: boolean = false,
-  preserveRepairableUris: boolean = false
+  preserveRepairableUris: boolean = false,
+  fallbackCreationDate?: string | null,
+  dropIncompleteFido2Credentials: boolean = false
 ): any {
-  const normalized = normalizeCipherLoginForStorage(login);
+  const normalized = normalizeCipherLoginForStorage(login, fallbackCreationDate);
   if (!normalized || typeof normalized !== 'object') return normalized ?? null;
   const next = sanitizeEncryptedObject(normalized, {
     username: 1000,
@@ -800,7 +803,7 @@ export function normalizeCipherLoginForCompatibility(
     requiresUriChecksum,
     preserveRepairableUris,
   });
-  next.fido2Credentials = normalizeFido2CredentialsForCompatibility(next.fido2Credentials);
+  next.fido2Credentials = normalizeFido2CredentialsForCompatibility(next.fido2Credentials, fallbackCreationDate, dropIncompleteFido2Credentials);
   return next;
 }
 
@@ -956,7 +959,12 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
   return null;
 }
 
-function normalizeFido2CredentialsForCompatibility(credentials: any): any[] | null {
+const FIDO2_SDK_REQUIRED_ENCRYPTED_KEYS = [
+  'credentialId', 'keyType', 'keyAlgorithm', 'keyCurve', 'keyValue',
+  'rpId', 'counter', 'discoverable',
+] as const;
+
+function normalizeFido2CredentialsForCompatibility(credentials: any, fallbackCreationDate?: string | null, dropIncomplete: boolean = false): any[] | null {
   if (!Array.isArray(credentials) || credentials.length === 0) return null;
     if (credentials.length > LIMITS.request.cipherMaxFido2Credentials) credentials = credentials.slice(0, LIMITS.request.cipherMaxFido2Credentials);
   const out: any[] = [];
@@ -979,11 +987,27 @@ function normalizeFido2CredentialsForCompatibility(credentials: any): any[] | nu
       }
     }
     if (!valid) continue;
+    // Strict official SDK model: these encrypted fields are
+    // non-optional; a null (older export) hides the whole item
+    // in the client while Web shows it. The server cannot
+    // fabricate encrypted defaults, so sync omits only the
+    // incomplete credential — the item shows, the stored
+    // credential is preserved for Web (which fills defaults
+    // on re-import/edit), and update preserves it (below).
+    if (dropIncomplete && FIDO2_SDK_REQUIRED_ENCRYPTED_KEYS.some(
+      (key) => !optionalEncStringWithin(next[key], 10000))) continue;
     for (const key of FIDO2_OPTIONAL_ENCRYPTED_KEYS) {
       if (Object.prototype.hasOwnProperty.call(next, key)) {
           next[key] = optionalEncStringWithin(next[key], 10000);
       }
     }
+    // SDK-required plaintext date: stored null/missing (older
+    // exports) hides the whole item in strict official clients.
+    // Backfill from the cipher's creation date so already-stored
+    // items reappear on sync without re-import.
+    next.creationDate = normalizeCipherTimestamp(next.creationDate)
+      ?? normalizeCipherTimestamp(fallbackCreationDate)
+      ?? new Date(0).toISOString();
     out.push(next);
   }
 
@@ -1664,7 +1688,9 @@ export function cipherToResponse(
   const normalizedLogin = normalizeCipherLoginForCompatibility(
     readCipherProp(cipher, ['login', 'Login']).value,
     !!responseCipherKey,
-    !!options.preserveRepairableUris
+    !!options.preserveRepairableUris,
+    sanitizeResponseDate(createdAt),
+    !!options.dropIncompleteFido2Credentials
   );
   const normalizedCard = sanitizeEncryptedObject((passthrough as any).card ?? null, {
     cardholderName: 1000,
@@ -2126,6 +2152,22 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
     cipher.key = normalizeCipherKeyForStorage(existingCipher.key);
   }
   cipher.login = nextType === 1 ? (incomingLogin.present ? (incomingLogin.value ?? null) : (existingCipher.login ?? null)) : null;
+  // Sync omits SDK-incomplete fido2 credentials (null required
+  // encrypted fields) so strict clients show the item; a client
+  // edit-save then sends no credentials. Preserve the stored
+  // incomplete ones instead of letting that save delete the
+  // passkey. Web (which sees them) can still delete explicitly.
+  if (nextType === 1 && cipher.login && !shouldPreserveRepairableCipherUris(request)) {
+    const incomingCreds = (cipher.login as any).fido2Credentials;
+    const existingCreds = (existingCipher.login as any)?.fido2Credentials;
+    if ((!Array.isArray(incomingCreds) || incomingCreds.length === 0)
+      && Array.isArray(existingCreds)
+      && existingCreds.some((cred: any) => cred && typeof cred === 'object'
+        && FIDO2_SDK_REQUIRED_ENCRYPTED_KEYS.some(
+          (key) => !optionalEncStringWithin(cred[key], 10000)))) {
+      (cipher.login as any).fido2Credentials = existingCreds;
+    }
+  }
   cipher.secureNote = nextType === 2 ? (incomingSecureNote.present ? (incomingSecureNote.value ?? null) : (existingCipher.secureNote ?? null)) : null;
   cipher.card = nextType === 3 ? (incomingCard.present ? (incomingCard.value ?? null) : (existingCipher.card ?? null)) : null;
   cipher.identity = nextType === 4 ? (incomingIdentity.present ? (incomingIdentity.value ?? null) : (existingCipher.identity ?? null)) : null;

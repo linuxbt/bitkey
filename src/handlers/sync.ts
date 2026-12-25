@@ -174,7 +174,7 @@ export async function handleSync(request: Request, env: Env, userId: string, cur
 
   const cipherResponses: CipherResponse[] = [];
   for (const cipher of ciphers) {
-    const response = cipherToResponse(cipher, attachmentsByCipher.get(cipher.id) || [], { preserveRepairableUris, validFolderIds });
+    const response = cipherToResponse(cipher, attachmentsByCipher.get(cipher.id) || [], { preserveRepairableUris, validFolderIds, dropIncompleteFido2Credentials: true });
     if (isCipherResponseSyncCompatible(response)) {
       cipherResponses.push(response);
     }
