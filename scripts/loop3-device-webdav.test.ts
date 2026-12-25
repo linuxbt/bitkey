@@ -305,7 +305,7 @@ test('ML: bulk arrays go through parseBulkIds (sends, untrust, update-trust)', a
   f.sqlite.prepare(
     "INSERT INTO sends(id,user_id,type,name,data,key,created_at,updated_at,deletion_date) VALUES('s1',?,0,'n','{}','k','now','now','2099-01-01T00:00:00.000Z')"
   ).run(OWNER);
-  for (const bad of ['s1', [42], [''], ['x'.repeat(129)], Array.from({ length: 5001 }, (_, i) => `id-${i}`)]) {
+  for (const bad of ['s1', [42], [''], ['x'.repeat(129)], Array.from({ length: 20001 }, (_, i) => `id-${i}`)]) {
     const res = await handleBulkDeleteSends(f.req('/api/sends/delete', 'POST', { ids: bad }), f.env, OWNER);
     assert.equal(res.status, 400, JSON.stringify(bad).slice(0, 40));
   }

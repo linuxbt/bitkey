@@ -207,7 +207,7 @@ export interface ImportCiphersResult {
   skippedRelationshipCount: number;
 }
 
-const IMPORT_ITEM_LIMIT = 5000;
+const IMPORT_ITEM_LIMIT = 20000;
 
 export async function importCiphers(
   authedFetch: AuthedFetch,

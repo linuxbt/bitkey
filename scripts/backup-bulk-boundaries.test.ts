@@ -291,7 +291,7 @@ test('attachment export embeds blobs before signing so the signature matches the
   assert.equal(verified, true, 'signature must cover the embedded attachment bytes');
 });
 test('bulk IDs enforce raw count, type and length before storage work in every cipher/folder route', async () => {
-  const invalid = [null, { ids: [17] }, { ids: [''] }, { ids: ['x'.repeat(129)] }, { ids: Array(5001).fill('duplicate') }];
+  const invalid = [null, { ids: [17] }, { ids: [''] }, { ids: ['x'.repeat(129)] }, { ids: Array(20001).fill('duplicate') }];
   const routes = [handlers.handleBulkRestoreCiphers, handlers.handleBulkUnarchiveCiphers];
   let storageTouched = false;
   const env = { DB: { prepare() { storageTouched = true; throw new Error('Invalid input reached storage'); } } } as unknown as Env;
@@ -313,7 +313,7 @@ test('bulk IDs enforce raw count, type and length before storage work in every c
     }
   }
   assert.equal(storageTouched, false);
-  assert.equal(parseBulkIds(Array.from({ length: LIMITS.performance.importItemLimit }, (_, i) => `id-${i}`))?.length, 5000);
+  assert.equal(parseBulkIds(Array.from({ length: LIMITS.performance.importItemLimit }, (_, i) => `id-${i}`))?.length, 20000);
   assert.deepEqual(parseBulkIds([' a ', 'a']), ['a']);
 });
 

@@ -357,10 +357,10 @@ export function parseImportPayloadBySource(source: ImportSourceId, textRaw: stri
 // ---------------------------------------------------------------------------
 // Chunked import (#15), within-file duplicate detection (#14) and
 // oversized-field precheck (#16). The server accepts at most
-// LIMITS.performance.importItemLimit (5000) folders+ciphers per import
+// LIMITS.performance.importItemLimit (20000) folders+ciphers per import
 // request; previously a larger file simply failed. The client now
 // splits the payload into sequential chunks under that limit. Item
-// count alone is not enough: 5000 items with ~6 KB notes serialize
+// count alone is not enough: 5000 items (the chunk cap below) with ~6 KB notes serialize
 // past the server's 25 MiB JSON body cap (LIMITS.request.maxBodyBytes)
 // and the whole chunk is rejected with 413, importing nothing. Chunks
 // are therefore also bounded by estimated wire bytes: plaintext string

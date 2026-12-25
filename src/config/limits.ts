@@ -210,7 +210,7 @@
     // request, not one file.
     // 单次导入请求允许的最大条目数（文件夹 + 密码项合计）；更大的文件由
     // 客户端分片顺序导入，此上限只约束单个请求，不约束单个文件。
-    importItemLimit: 5000,
+    importItemLimit: 20000,
     // Small fixed concurrency for blob/attachment batch cleanup work.
     // 附件 / blob 批量清理时的保守并发数。
     attachmentDeleteConcurrency: 4,
