@@ -184,8 +184,7 @@ function mockSyncStorage(ctx: test.TestContext, folderNameBytes: number) {
 
 function installCaches(ctx: test.TestContext, value: unknown) {
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'caches');
-  if (value === undefined) Reflect.deleteProperty(globalThis, 'caches');
-  else Object.defineProperty(globalThis, 'caches', { configurable: true, value });
+  Object.defineProperty(globalThis, 'caches', { configurable: true, value });
   ctx.after(() => {
     if (previous) Object.defineProperty(globalThis, 'caches', previous);
     else Reflect.deleteProperty(globalThis, 'caches');
