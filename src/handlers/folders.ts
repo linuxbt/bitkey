@@ -261,9 +261,13 @@ export async function handleDeleteFolder(request: Request, env: Env, userId: str
   if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
 
   const { revisionDate, deletedCount } = await storage.deleteFolderAtomic(id, userId);
-  // deep2160: notify/audit only an actual deletion.
-  if (deletedCount > 0 && revisionDate) {
+  // deep6000: cleared-only (folder already gone, cipher references
+  // cleared, revision bumped) still needs the vault-sync wake-up;
+  // the folder-delete event/audit stay deletion-only (deep2160).
+  if (revisionDate) {
     notifyVaultSyncForRequest(request, env, userId, revisionDate);
+  }
+  if (deletedCount > 0 && revisionDate) {
     notifyUserFolderDelete(env, {
       userId,
       folderId: id,
@@ -317,8 +321,12 @@ export async function handleBulkDeleteFolders(request: Request, env: Env, userId
   if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
 
   const { revisionDate, deletedCount } = await storage.bulkDeleteFolders(ids, userId);
-  if (revisionDate && deletedCount > 0) {
+  // deep6000: as single delete — a cleared-only bump still wakes
+  // sync clients; per-folder events/audit need an actual deletion.
+  if (revisionDate) {
     notifyVaultSyncForRequest(request, env, userId, revisionDate);
+  }
+  if (revisionDate && deletedCount > 0) {
     // Per-folder delete events are capped: a 20000-folder batch must
     // not fan out into 20000 notification calls in one invocation.
     // Past the cap the vault-sync event above already tells clients

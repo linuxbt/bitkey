@@ -517,27 +517,10 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
       );
     }
   }
-  if (trustKeysChanged(existing, keys, true)) {
-    const denied = await gateTrustMaterialChange(request, env, userId, body, [identifier], [], stepUpResult);
-    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
-  }
-  // CAS the upsert against the row the gates above just read: a
-  // concurrent untrust/delete/rename between that read and this write
-  // must not let this (possibly proof-free echo) request resurrect
-  // cleared trust material or the deleted row. The expectation rides
-  // the keys object, which the storage wrapper forwards unchanged.
-  const expected = existing
-    ? {
-        exists: true,
-        name: existing.name,
-        type: existing.type,
-        createdAt: existing.createdAt,
-        encryptedUserKey: existing.encryptedUserKey ?? null,
-        encryptedPublicKey: existing.encryptedPublicKey ?? null,
-        encryptedPrivateKey: existing.encryptedPrivateKey ?? null,
-      }
-    : { exists: false };
-  const keysWithExpectation: typeof keys & { expected: typeof expected } = { ...keys, expected };
+  // deep6000: the new-device daily budget is consumed BEFORE the
+  // trust-material step-up gate (refunded if the gate refuses):
+  // budget-exhausted used to burn a one-time TOTP/recovery proof
+  // first and only then answer 429.
   // deep4800: minting a NEW device row is volume-budgeted (10/day).
   // A stolen session could otherwise fill the 100-row cap with fake
   // devices in seconds and lock the owner's real devices out of
@@ -564,6 +547,30 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
       `${userId}:device-register-new`, 24 * 60 * 60, 1, bucketKey
     ).catch(() => undefined);
   };
+  if (trustKeysChanged(existing, keys, true)) {
+    const denied = await gateTrustMaterialChange(request, env, userId, body, [identifier], [], stepUpResult);
+    if (denied) {
+      await refundNewDeviceBudget();
+      return attachRotatedRecoveryCode(denied, stepUpResult);
+    }
+  }
+  // CAS the upsert against the row the gates above just read: a
+  // concurrent untrust/delete/rename between that read and this write
+  // must not let this (possibly proof-free echo) request resurrect
+  // cleared trust material or the deleted row. The expectation rides
+  // the keys object, which the storage wrapper forwards unchanged.
+  const expected = existing
+    ? {
+        exists: true,
+        name: existing.name,
+        type: existing.type,
+        createdAt: existing.createdAt,
+        encryptedUserKey: existing.encryptedUserKey ?? null,
+        encryptedPublicKey: existing.encryptedPublicKey ?? null,
+        encryptedPrivateKey: existing.encryptedPrivateKey ?? null,
+      }
+    : { exists: false };
+  const keysWithExpectation: typeof keys & { expected: typeof expected } = { ...keys, expected };
   const saved = await storage.upsertDevice(userId, identifier, name, type, undefined, keysWithExpectation);
   if (saved === false) {
     const current = await storage.getDevice(userId, identifier);
@@ -1549,8 +1556,14 @@ export async function handleClearDeviceToken(
     level: 'security',
     targetType: 'device',
     targetId: normalized,
-    metadata: { cleared: !!cleared, ...auditRequestMetadata(request) },
+    // deep6000: audit the actual outcome; a CAS miss (token
+    // re-pointed concurrently) cleared nothing.
+    metadata: { cleared: cleared?.cleared ?? false, ...auditRequestMetadata(request) },
   });
+  if (cleared && !cleared.cleared) {
+    return attachRotatedRecoveryCode(
+      errorResponse('Device push token changed concurrently; retry', 409), stepUpResult);
+  }
 
   return attachRotatedRecoveryCode(new Response(null, { status: 200 }), stepUpResult);
 }

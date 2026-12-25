@@ -15,6 +15,11 @@ interface UserVerificationTokenPayload {
   exp: number;
   // One-time-use identifier; consumed atomically in D1 on first use.
   jti: string;
+  // deep6000: keyed digest of the security stamp at mint time, so
+  // a stamp rotation (password/factor change, passkey deletion)
+  // kills outstanding tokens like the TOTP UVT. Digest, never the
+  // stamp itself: the payload is only base64url.
+  stampDigest: string;
 }
 
 function textBytes(value: string): Uint8Array {
@@ -42,10 +47,15 @@ function decodeJson<T>(value: string): T | null {
   }
 }
 
+async function stampDigest(env: Env, securityStamp: string): Promise<string> {
+  return bytesToBase64Url(await hmacSha256(env.JWT_SECRET, `passkey-user-verification-stamp:${securityStamp}`));
+}
+
 export async function createPasskeyUserVerificationToken(
   env: Env,
   userId: string,
-  purpose: UserVerificationPurpose
+  purpose: UserVerificationPurpose,
+  securityStamp: string
 ): Promise<string> {
   const now = Date.now();
   const jti = crypto.randomUUID();
@@ -57,6 +67,7 @@ export async function createPasskeyUserVerificationToken(
     iat: now,
     exp: now + USER_VERIFICATION_TOKEN_TTL_MS,
     jti,
+    stampDigest: await stampDigest(env, securityStamp),
   };
   const header = { alg: 'HS256', typ: 'JWT' };
   const data = `${encodeJson(header)}.${encodeJson(payload)}`;
@@ -68,7 +79,8 @@ export async function verifyPasskeyUserVerificationToken(
   env: Env,
   token: string,
   userId: string,
-  purpose: UserVerificationPurpose
+  purpose: UserVerificationPurpose,
+  securityStamp: string
   // Atomic one-time consumption hook backed by D1. Returns true only on the
   // first successful write of the jti; replays return false.
 , consumeJti?: (jti: string) => Promise<boolean>
@@ -96,6 +108,11 @@ export async function verifyPasskeyUserVerificationToken(
     if (payload.exp < Date.now()) return false;
     // jti must be present; legacy tokens without jti are rejected.
     if (typeof payload.jti !== 'string' || !payload.jti) return false;
+    // deep6000: stamp-bound like the TOTP UVT; pre-change tokens
+    // (no digest, <=5min life) are refused and simply re-minted by
+    // logging in again.
+    if (typeof payload.stampDigest !== 'string'
+      || payload.stampDigest !== await stampDigest(env, securityStamp)) return false;
     // One-time consumption: caller supplies an atomic D1-backed hook.
     if (consumeJti) {
       const consumed = await consumeJti(payload.jti);

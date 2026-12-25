@@ -724,6 +724,18 @@ export default defineConfig(({ mode }) => {
           '**/*recovery_code*',
           '**/*recovery_key*',
           '**/bitkey_recovery*.json',
+          // deep6000: KeePass/tarball/plain secret shapes.
+          '**/vault*.xml',
+          '**/export*.xml',
+          '**/keepass*.xml',
+          '**/*.kdb',
+          '**/backup*.tar.gz',
+          '**/vault*.tar.gz',
+          '**/logins.txt',
+          '**/session.txt',
+          '**/cookies.csv',
+          '**/key.json',
+          '**/private.json',
         ],
       },
       proxy: {

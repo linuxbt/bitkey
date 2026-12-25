@@ -383,7 +383,7 @@ export async function clearDevicePushToken(
   db: D1Database,
   userId: string,
   deviceIdentifier: string
-): Promise<{ pushUuid: string | null } | null> {
+): Promise<{ pushUuid: string | null; cleared: boolean } | null> {
   const existing = await db
     .prepare('SELECT push_uuid, push_token FROM devices WHERE user_id = ? AND device_identifier = ? LIMIT 1')
     .bind(userId, deviceIdentifier)
@@ -410,11 +410,14 @@ export async function clearDevicePushToken(
       .first<{ push_uuid: string | null }>();
     if (!current) return null;
     // Nothing was cleared; report no uuid so the caller does not
-    // unregister the concurrently-registered token.
-    return { pushUuid: null };
+    // unregister the concurrently-registered token. deep6000:
+    // cleared=false distinguishes this from a real clear whose
+    // uuid happened to be null — the handler used to audit
+    // cleared:true and answer 200 either way.
+    return { pushUuid: null, cleared: false };
   }
 
-  return { pushUuid: existing.push_uuid ?? null };
+  return { pushUuid: existing.push_uuid ?? null, cleared: true };
 }
 
 export async function getDevicePushUuid(

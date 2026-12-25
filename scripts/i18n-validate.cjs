@@ -79,6 +79,47 @@ for (const [locale, table] of Object.entries(locales)) {
   }
 }
 
+// deep6000: referenced keys must exist. Parity alone let a typo'd
+// t('txt_...') ship green and render the raw key name in the UI.
+// Scan webapp sources (locales excluded) for static txt_* literals;
+// a literal ending in '_' is a prefix constant and must prefix at
+// least one en key, as must a template-literal prefix.
+{
+  const fs = require('fs');
+  const path = require('path');
+  const srcRoot = path.join(__dirname, '..', 'webapp', 'src');
+  const baseKeySet = new Set(baseKeys);
+  const referenced = new Map();
+  const prefixes = new Map();
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name !== 'locales') walk(full);
+      } else if (/\.(ts|tsx)$/.test(entry.name)) {
+        const text = fs.readFileSync(full, 'utf8');
+        const rel = path.relative(srcRoot, full);
+        for (const match of text.matchAll(/['"`](txt_[a-z0-9_]+)['"`]/g)) {
+          if (match[1].endsWith('_')) prefixes.set(match[1], rel);
+          else if (!referenced.has(match[1])) referenced.set(match[1], rel);
+        }
+        for (const match of text.matchAll(/`(txt_[a-z0-9_]*)\$\{/g)) {
+          prefixes.set(match[1], rel);
+        }
+      }
+    }
+  };
+  walk(srcRoot);
+  for (const [key, file] of referenced) {
+    if (!baseKeySet.has(key)) errors.push({ referencedKeyMissing: key, file });
+  }
+  for (const [prefix, file] of prefixes) {
+    if (!baseKeys.some((key) => key.startsWith(prefix))) {
+      errors.push({ referencedPrefixMissing: prefix, file });
+    }
+  }
+}
+
 console.log(JSON.stringify({
   counts: Object.fromEntries(Object.entries(locales).map(([locale, table]) => [locale, Object.keys(table).length])),
   errors,

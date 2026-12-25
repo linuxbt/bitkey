@@ -931,7 +931,10 @@ export async function reclaimExpiredPendingAttachments(
         await object.body?.cancel().catch(() => undefined);
         const promoted = await env.DB
           .prepare('UPDATE attachments SET upload_pending = 0, upload_pending_since = NULL WHERE id = ? AND upload_pending = 2 AND upload_pending_since <= ? RETURNING id')
-          .bind(row.id, cutoff)
+          // deep6000: claimed rows reconcile at the 1h cutoff the
+          // SELECT used; binding the 24h pending cutoff here made
+          // the deep5760 shortening a no-op for 1-24h rows.
+          .bind(row.id, claimedCutoff)
           .first<{ id: string }>();
         if (promoted) { reclaimed += 1; if (row.user_id) affectedUsers.add(row.user_id); }
         continue;
@@ -941,7 +944,9 @@ export async function reclaimExpiredPendingAttachments(
     if (await isRestoreQuiesceActive(env.DB)) break;
     const deleted = await env.DB
       .prepare('DELETE FROM attachments WHERE id = ? AND upload_pending IN (1, 2) AND upload_pending_since IS NOT NULL AND upload_pending_since <= ? RETURNING id')
-      .bind(row.id, cutoff)
+      // deep6000: per-state cutoff, matching the SELECT (claimed
+      // 1h, pending 24h).
+      .bind(row.id, row.upload_pending === 2 ? claimedCutoff : cutoff)
       .first<{ id: string }>();
     if (deleted) {
       reclaimed += 1;

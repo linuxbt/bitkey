@@ -370,13 +370,18 @@ export async function updateAccountPasskeyEncryption(
   // deep2520: optional CAS on the version the caller re-read after
   // the assertion, so a concurrent key-set update (or delete +
   // re-register) is not silently overwritten by a stale one.
+  // deep6000: clearing every wrapping (key rotation) must not
+  // keep reporting supports_prf = 1 with no material behind it.
+  const supportsPrf = [encryptedUserKey, encryptedPublicKey, encryptedPrivateKey,
+    encryptedDirectUserKey, mlkemPublicKey, mlkemEncryptedPrivateKey, mlkemEncryptedUserKey]
+    .some((value) => value != null) ? 1 : 0;
   const result = await db
     .prepare(
       'UPDATE webauthn_credentials SET encrypted_user_key = ?, encrypted_public_key = ?, encrypted_private_key = ?, encrypted_direct_user_key = ?, ' +
-        'mlkem_public_key = ?, mlkem_encrypted_private_key = ?, mlkem_encrypted_user_key = ?, supports_prf = 1, updated_at = ? ' +
+        'mlkem_public_key = ?, mlkem_encrypted_private_key = ?, mlkem_encrypted_user_key = ?, supports_prf = ?, updated_at = ? ' +
         "WHERE user_id = ? AND credential_id = ? AND purpose = 'login' AND (? IS NULL OR updated_at = ?)"
     )
-    .bind(encryptedUserKey, encryptedPublicKey, encryptedPrivateKey, encryptedDirectUserKey, mlkemPublicKey, mlkemEncryptedPrivateKey, mlkemEncryptedUserKey, updatedAt, userId, credentialId, expectedUpdatedAt ?? null, expectedUpdatedAt ?? null)
+    .bind(encryptedUserKey, encryptedPublicKey, encryptedPrivateKey, encryptedDirectUserKey, mlkemPublicKey, mlkemEncryptedPrivateKey, mlkemEncryptedUserKey, supportsPrf, updatedAt, userId, credentialId, expectedUpdatedAt ?? null, expectedUpdatedAt ?? null)
     .run();
   return Number(result.meta.changes || 0) > 0;
 }
@@ -437,8 +442,12 @@ export async function saveAccountPasskeyChallenge(
     await db.prepare(
       'DELETE FROM webauthn_challenges WHERE challenge_hash IN (' +
       'SELECT challenge_hash FROM webauthn_challenges WHERE expires_at >= ? AND used_at IS NULL AND user_id = ? ' +
-      'ORDER BY created_at ASC LIMIT MAX(0, (SELECT COUNT(*) FROM webauthn_challenges WHERE expires_at >= ? AND used_at IS NULL AND user_id = ?) - ? + 1))'
-    ).bind(now, challenge.userId, now, challenge.userId, MAX_LIVE_PASSKEY_CHALLENGES_PER_USER).run();
+      // deep6000: evict same-scope rows first — repeated login
+      // challenges (minted on correct password alone) must not
+      // squeeze out the owner's in-flight registration/update
+      // challenge of another scope.
+      'ORDER BY CASE WHEN scope = ? THEN 0 ELSE 1 END, created_at ASC LIMIT MAX(0, (SELECT COUNT(*) FROM webauthn_challenges WHERE expires_at >= ? AND used_at IS NULL AND user_id = ?) - ? + 1))'
+    ).bind(now, challenge.userId, challenge.scope, now, challenge.userId, MAX_LIVE_PASSKEY_CHALLENGES_PER_USER).run();
   }
   const scopeCap = challenge.scope === 'Authentication'
     ? MAX_LIVE_PASSKEY_CHALLENGES_UNAUTHENTICATED

@@ -678,6 +678,16 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     }
     if (!valid || !user || validateKdfConfig(user)) {
       if (accountDelay) await accountDelay;
+      // deep6000: a CORRECT password refused only for banned
+      // device / inactive account / invalid KDF config is not a
+      // guess: refund the cross-IP account slot (the IP failure
+      // below still records), or a banned stolen device that
+      // knows the password can burn the owner's 30/hour account
+      // budget and lock password login on every other device.
+      if (passwordValid && user) {
+        await rateLimit.refundAccountLoginAttempt(accountIdentifier, { windowAnchor: accountCheck.windowAnchor })
+          .catch(() => undefined);
+      }
       const failed = await rateLimit.recordFailedLogin(loginIdentifier);
       // deep1800: a correct password from a banned device is its own
       // audit signal, not a bad-password failure.
@@ -1241,7 +1251,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     // (backup.settings.repair); only mint it for web sessions, never
     // hand it to official-client logins that have no use for it.
     const userVerificationToken = shouldUseWebSession(request)
-      ? await createPasskeyUserVerificationToken(env, user.id, 'backup.settings.repair')
+      ? await createPasskeyUserVerificationToken(env, user.id, 'backup.settings.repair', user.securityStamp)
       : null;
     const accountKeys = buildAccountKeys(user);
     const webAuthnPrfOption = buildAccountPasskeyTokenUserDecryptionOption(credential, shouldUseWebSession(request));

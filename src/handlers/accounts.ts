@@ -895,25 +895,33 @@ export async function handleGetKeys(request: Request, env: Env, userId: string):
 async function clearStaleKeyWrappings(
   storage: StorageService,
   userId: string
-): Promise<{ devicesCleared: number; passkeysCleared: number }> {
+): Promise<{ devicesCleared: number; passkeysCleared: number; residue: number }> {
   const devices = await storage.getDevicesByUserId(userId, LIMITS.pagination.maxPageSize + 1);
   const trustedIds = devices
     .filter((d) => d.encryptedUserKey || d.encryptedPublicKey || d.encryptedPrivateKey)
     .map((d) => d.deviceIdentifier);
   const devicesCleared = trustedIds.length ? await storage.clearDeviceKeys(userId, trustedIds) : 0;
   let passkeysCleared = 0;
+  let passkeysExpected = 0;
   for (const credential of await storage.getAccountPasskeyCredentialsByUserId(userId, 'login')) {
     if (!credential.encryptedUserKey && !credential.encryptedPublicKey && !credential.encryptedPrivateKey &&
         !credential.encryptedDirectUserKey && !credential.mlkemEncryptedUserKey &&
         !credential.mlkemEncryptedPrivateKey && !credential.mlkemPublicKey) {
       continue;
     }
+    passkeysExpected += 1;
     const cleared = await storage.updateAccountPasskeyEncryption(
       userId, credential.credentialId, null, null, null, null, null, null, null
     );
     if (cleared) passkeysCleared += 1;
   }
-  return { devicesCleared, passkeysCleared };
+  // deep6000: partial clearing (no throw) used to be invisible —
+  // counts were never compared with what should have cleared.
+  // Residue = expected minus cleared on both surfaces; callers
+  // flag it in the audit event like a thrown failure.
+  const residue = Math.max(0, trustedIds.length - devicesCleared)
+    + Math.max(0, passkeysExpected - passkeysCleared);
+  return { devicesCleared, passkeysCleared, residue };
 }
 
 // POST /api/accounts/keys
@@ -1062,7 +1070,7 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
   user.updatedAt = new Date().toISOString();
 
   await storage.saveUser(user);
-  let staleWrappings = { devicesCleared: 0, passkeysCleared: 0 };
+  let staleWrappings = { devicesCleared: 0, passkeysCleared: 0, residue: 0 };
   let staleWrappingClearFailed = false;
   if (keyMaterialChanged) {
     await storage.deleteRefreshTokensByUserId(user.id);
@@ -1071,6 +1079,7 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
     // PRF) must not survive the rotation; see clearStaleKeyWrappings.
     try {
       staleWrappings = await clearStaleKeyWrappings(storage, user.id);
+      if (staleWrappings.residue > 0) staleWrappingClearFailed = true;
       // The recorded user-key id describes the old key material.
       await storage.clearUserKeyId(user.id);
     } catch (error) {
@@ -1316,13 +1325,19 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
   await storage.saveUser(user);
   await storage.deleteRefreshTokensByUserId(user.id);
   await storage.deleteTrustedTwoFactorTokensByUserId(user.id);
+  let staleWrappingClearFailed = false;
   if (pairChanged) {
     // Pair rotation through the password endpoint invalidates the
     // same stale wrappings as POST /api/accounts/keys.
     try {
-      await clearStaleKeyWrappings(storage, user.id);
+      const cleared = await clearStaleKeyWrappings(storage, user.id);
+      // deep6000: same audit visibility as the keys endpoint;
+      // this path used to swallow partial/total clear failure
+      // into console.error only (zero-log deployment: invisible).
+      if (cleared.residue > 0) staleWrappingClearFailed = true;
       await storage.clearUserKeyId(user.id);
     } catch (error) {
+      staleWrappingClearFailed = true;
       console.error('Failed to clear stale key wrappings after password-endpoint rotation:', error);
     }
   }
@@ -1334,7 +1349,11 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
     targetId: user.id,
     category: 'security',
     level: 'security',
-    metadata: { email: user.email, ...auditRequestMetadata(request) },
+    metadata: {
+      email: user.email,
+      ...(staleWrappingClearFailed ? { reason: 'stale_wrapping_clear_failed' } : {}),
+      ...auditRequestMetadata(request),
+    },
   });
 
   return attachRotatedIfCurrent(new Response(null, { status: 200 }), stepUpResult, user);

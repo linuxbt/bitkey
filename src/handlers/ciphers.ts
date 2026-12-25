@@ -3107,6 +3107,12 @@ export async function handleBulkArchiveCiphers(request: Request, env: Env, userI
     if (revisionDate) {
       notifyVaultSyncForRequest(request, env, userId, revisionDate);
       notifyUserCiphersSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
+    } else if (changedOut.changed === 0) {
+      // deep6000: every target changed concurrently between the
+      // read and the write; fail loudly like bulk move instead of
+      // a list response the client reads as archived. Partial
+      // success keeps the official bulk contract.
+      return attachRotatedRecoveryCode(errorResponse('Ciphers could not be archived', 409), stepUpResult);
     }
   }
 
@@ -3192,6 +3198,11 @@ export async function handleBulkDeleteCiphers(request: Request, env: Env, userId
       notifyVaultSyncForRequest(request, env, userId, revisionDate);
       notifyUserCiphersSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
       await maybePruneAuditLogsAfterWrite(storage);
+    } else if (changedOut.changed === 0) {
+      // deep6000: all targets landed nowhere (concurrent restore /
+      // permanent delete); a bare 204 read as trashed. Partial
+      // success still returns 204.
+      return attachRotatedRecoveryCode(errorResponse('Ciphers could not be deleted', 409), stepUpResult);
     }
   }
 

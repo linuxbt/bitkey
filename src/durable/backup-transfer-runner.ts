@@ -641,6 +641,10 @@ export class BackupTransferRunner {
        const batchBudget = MAX_BACKUP_ARCHIVE_BYTES;
        const encoder = new TextEncoder();
        const entries: Array<{ blobName: string; path: string; sizeBytes: number }> = [];
+       // deep6000: confirmed-404 blobs are named explicitly, so
+       // the loader can tell "genuinely missing" from "not
+       // accounted for" (manifest loss / version skew).
+       const missing: string[] = [];
        const files: Record<string, Uint8Array> = {};
        let bufferedBytes = 0;
        let truncated = false;
@@ -665,7 +669,10 @@ export class BackupTransferRunner {
          try {
            file = await downloadRemoteBackupFile(body.destination, `attachments/${blobName}`, this.env.BACKUP_ALLOWED_HOSTS, cap);
          } catch (error) {
-           if (error instanceof Error && /download failed: 404$/.test(error.message)) continue;
+           if (error instanceof Error && /download failed: 404$/.test(error.message)) {
+             missing.push(blobName);
+             continue;
+           }
            truncated = true;
            break;
          }
@@ -682,7 +689,7 @@ export class BackupTransferRunner {
          entries.push({ blobName, path, sizeBytes: file.bytes.byteLength });
          files[path] = file.bytes;
        }
-       files['manifest.json'] = encoder.encode(JSON.stringify({ version: 1, truncated, entries }));
+       files['manifest.json'] = encoder.encode(JSON.stringify({ version: 1, truncated, entries, missing }));
 
       return new Response(zipSync(files), {
         status: 200,

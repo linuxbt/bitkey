@@ -1495,7 +1495,7 @@ export class StorageService {
       this.db, userId, deviceIdentifier, pushUuid, failedPushToken, previousPushToken);
   }
 
-  async clearDevicePushToken(userId: string, deviceIdentifier: string): Promise<{ pushUuid: string | null } | null> {
+  async clearDevicePushToken(userId: string, deviceIdentifier: string): Promise<{ pushUuid: string | null; cleared: boolean } | null> {
     return clearStoredDevicePushToken(this.db, userId, deviceIdentifier);
   }
 

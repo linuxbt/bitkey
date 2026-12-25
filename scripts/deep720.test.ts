@@ -377,7 +377,7 @@ test('33: passkey counter is monotonic; push-token clear is CAS-guarded', async 
     }
   });
   const cleared = await clearDevicePushToken(racingDb, 'u', 'dev');
-  assert.deepEqual(cleared, { pushUuid: null }, 'stale clear reports nothing unregistered');
+  assert.deepEqual(cleared, { pushUuid: null, cleared: false }, 'stale clear reports nothing unregistered');
   const device = sqlite.prepare('SELECT push_token, push_uuid FROM devices').get() as any;
   assert.equal(device.push_token, 'token-new', 'fresh token survives the stale clear');
   assert.equal(device.push_uuid, 'uuid-new');

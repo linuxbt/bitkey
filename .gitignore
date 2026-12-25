@@ -426,3 +426,30 @@ seed_phrase*.txt
 *backup_destination*.txt
 *recovery_key*.json
 *recovery_key*.txt
+
+# deep6000: KeePass XML/kdb exports, tarball backups, plain secret
+# names, arbitrary SSH key names (source extensions re-allowed).
+vault*.xml
+export*.xml
+*-export.xml
+*_export.xml
+keepass*.xml
+bitwarden*.xml
+*.kdb
+backup*.tar.gz
+vault*.tar.gz
+export*.tar.gz
+bitkey*.tar.gz
+logins.txt
+session.txt
+cookies.csv
+key.json
+private.json
+/credentials
+/secrets
+id_*
+!id_*.ts
+!id_*.tsx
+!id_*.js
+!id_*.mjs
+!id_*.cjs

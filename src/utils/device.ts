@@ -25,14 +25,18 @@ export function isValidDeviceIdentifier(value: unknown): value is string {
     && !RESERVED_DEVICE_IDENTIFIERS.has(value.toLowerCase());
 }
 
-function normalizeDeviceIdentifier(value: string | undefined | null): string | null {
-  if (!value) return null;
-  const normalized = String(value).trim();
+function normalizeDeviceIdentifier(value: unknown): string | null {
+  // deep6000: non-string JSON values (123, true, ["abc"]) used to
+  // String()-coerce into device rows the registration endpoint
+  // rejects with 400; treat them as missing, like the register
+  // path (deep3120). Official clients always send a string.
+  if (typeof value !== 'string' || !value) return null;
+  const normalized = value.trim();
   return isValidDeviceIdentifier(normalized) ? normalized : null;
 }
 
-function normalizeDeviceName(value: string | undefined | null): string {
-  const normalized = String(value || '').trim();
+function normalizeDeviceName(value: unknown): string {
+  const normalized = (typeof value === 'string' ? value : '').trim();
   if (!normalized) return DEFAULT_DEVICE_NAME;
   // deep3000: code-point slice — a UTF-16 slice can split a
   // surrogate pair and store a lone surrogate.

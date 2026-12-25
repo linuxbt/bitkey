@@ -18,6 +18,7 @@ import {
 } from '../src/services/backup-v4';
 import {
   importAndAuditRemoteBackupFile,
+  backupDestinationBindingIdentity,
   stashRemoteRestoreConfirmation,
 } from '../src/handlers/backup';
 import { exportPublicKey, decryptBackup } from '../src/crypto/backup-v4/index.js';
@@ -160,7 +161,7 @@ test('2. remote restore re-verifies confirmed exportedAt and archive hash after 
   const confirmed = await plainArchive(f, new Date(Date.now() - 60_000));
   const swapped = await plainArchive(f, new Date());
   assert.notEqual(confirmed.exportedAt, swapped.exportedAt);
-  const destination = { id: 'dest-1', name: 'remote' } as any;
+  const destination = { id: 'dest-1', name: 'remote', type: 'webdav', destination: {} } as any;
   const remoteFile = (bytes: Uint8Array) => ({
     bytes, fileName: 'bitkey_backup.zip', contentType: 'application/zip',
   }) as any;
@@ -177,6 +178,7 @@ test('2. remote restore re-verifies confirmed exportedAt and archive hash after 
   await stashRemoteRestoreConfirmation(f.storage, {
     actorUserId: 'u1',
     destinationId: 'dest-1',
+    destinationBinding: backupDestinationBindingIdentity({ ...destination, type: 'webdav', destination: {} } as any),
     path: 'backups/bitkey_backup.zip',
     confirmedExportedAt: confirmed.exportedAt,
     archiveSha256Hex: sha256Hex(confirmed.bytes),
@@ -190,6 +192,7 @@ test('2. remote restore re-verifies confirmed exportedAt and archive hash after 
   await stashRemoteRestoreConfirmation(f.storage, {
     actorUserId: 'u1',
     destinationId: 'dest-1',
+    destinationBinding: backupDestinationBindingIdentity({ ...destination, type: 'webdav', destination: {} } as any),
     path: 'backups/bitkey_backup.zip',
     confirmedExportedAt: swapped.exportedAt,
     archiveSha256Hex: sha256Hex(confirmed.bytes),
@@ -200,6 +203,7 @@ test('2. remote restore re-verifies confirmed exportedAt and archive hash after 
   await stashRemoteRestoreConfirmation(f.storage, {
     actorUserId: 'u1',
     destinationId: 'dest-1',
+    destinationBinding: backupDestinationBindingIdentity({ ...destination, type: 'webdav', destination: {} } as any),
     path: 'backups/bitkey_backup.zip',
     confirmedExportedAt: swapped.exportedAt,
     archiveSha256Hex: sha256Hex(swapped.bytes),

@@ -1310,8 +1310,14 @@ export function compareBackupItemsByRecency(
   }
   // deep2760: one effective time per item (registered, else filename)
   // so the order is transitive; mixing sources pairwise was not.
-  const aTime = registeredAtMs?.get(a.name) ?? backupArchiveFileNameTimeMs(a.name);
-  const bTime = registeredAtMs?.get(b.name) ?? backupArchiveFileNameTimeMs(b.name);
+  // deep6000: clamp future times to now — a future registeredAt
+  // (clock skew / crafted manifest) pinned that archive as
+  // newest until the date arrived, and retention deleted the
+  // genuinely new archives as excess. The rebuild path already
+  // clamps; sorting must too. Index values are untouched.
+  const nowMs = Date.now();
+  const aTime = Math.min(registeredAtMs?.get(a.name) ?? backupArchiveFileNameTimeMs(a.name), nowMs);
+  const bTime = Math.min(registeredAtMs?.get(b.name) ?? backupArchiveFileNameTimeMs(b.name), nowMs);
   if (aTime !== bTime) return bTime - aTime;
   return b.name.localeCompare(a.name, 'en');
 }
@@ -1571,7 +1577,18 @@ export async function pruneRemoteBackupArchives(
       && !(refs?.has(item.name) ?? false)
       && !prunedArchiveNames.includes(item.name))
     .map((item) => item.name);
-  if (refs && unregisteredArchiveNames.length === 0 && stillRetained.every((item) => refs.has(item.name))) {
+  // deep6000: a registered archive missing from this listing
+  // (eventual consistency, a masked 404, an unparseable href)
+  // means the reference set is incomplete — its external blobs
+  // would read as orphans and be deleted while the archive still
+  // needs them. Skip the scan and say so; manually deleted
+  // archives clear from the registry via onPruned, so this
+  // delays blob cleanup by one round at most.
+  const listedNames = new Set(listing.items.filter((item) => !item.isDirectory).map((item) => item.name));
+  const missingRegisteredNames = refs
+    ? [...refs.keys()].filter((name) => !listedNames.has(name) && !prunedArchiveNames.includes(name))
+    : [];
+  if (refs && missingRegisteredNames.length === 0 && unregisteredArchiveNames.length === 0 && stillRetained.every((item) => refs.has(item.name))) {
     const referenced = new Set<string>();
     for (const item of stillRetained) {
       for (const blobName of refs.get(item.name) || []) {
@@ -1608,6 +1625,17 @@ export async function pruneRemoteBackupArchives(
       attachmentPruneError = pruneErrorMessage(error, 'Remote attachment blob cleanup failed');
       console.warn('Remote attachment blob prune failed', { error: attachmentPruneError });
     }
+  } else if (refs && missingRegisteredNames.length > 0) {
+    const sample = missingRegisteredNames.slice(0, 3)
+      .map((name) => name.slice(0, 128)).join(', ');
+    attachmentPruneFailedCount = Math.max(1, attachmentPruneFailedCount);
+    attachmentPruneError =
+      `Attachment blob cleanup skipped: ${missingRegisteredNames.length} registered archive(s) `
+      + `were missing from the destination listing, so blob references may be incomplete (${sample}`
+      + `${missingRegisteredNames.length > 3 ? ', …' : ''})`;
+    console.warn('Remote attachment blob prune skipped: registered archive(s) missing from listing', {
+      error: attachmentPruneError,
+    });
   } else if (refs && unregisteredArchiveNames.length > 0) {
     // deep4800: fail-closed above stays (the ZIP may reference
     // external blobs), but it must not be silent — a stray/renamed

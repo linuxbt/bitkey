@@ -410,7 +410,7 @@ test('passkey user verification token is single-use and rejects replays', async 
   await db.prepare('CREATE TABLE IF NOT EXISTS used_user_verification_tokens (jti TEXT PRIMARY KEY, user_id TEXT NOT NULL, consumed_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)').run();
   const env = { ['JWT_SECRET']: crypto.randomUUID() } as Env;
   const userId = crypto.randomUUID();
-  const token = await createPasskeyUserVerificationToken(env, userId, 'backup.settings.repair');
+  const token = await createPasskeyUserVerificationToken(env, userId, 'backup.settings.repair', 'stamp-1');
   const consumeJti = async (jti: string) => {
     const nowMs = Date.now();
     const result = await db.prepare(
@@ -418,10 +418,10 @@ test('passkey user verification token is single-use and rejects replays', async 
     ).bind(jti, userId, nowMs, nowMs + 10 * 60 * 1000).run();
     return (result.meta.changes ?? 0) > 0;
   };
-  assert.equal(await verifyPasskeyUserVerificationToken(env, token, userId, 'backup.settings.repair', consumeJti), true);
-  assert.equal(await verifyPasskeyUserVerificationToken(env, token, userId, 'backup.settings.repair', consumeJti), false);
-  assert.equal(await verifyPasskeyUserVerificationToken(env, token, userId, 'other.purpose', consumeJti), false);
-  assert.equal(await verifyPasskeyUserVerificationToken(env, token, crypto.randomUUID(), 'backup.settings.repair', consumeJti), false);
+  assert.equal(await verifyPasskeyUserVerificationToken(env, token, userId, 'backup.settings.repair', 'stamp-1', consumeJti), true);
+  assert.equal(await verifyPasskeyUserVerificationToken(env, token, userId, 'backup.settings.repair', 'stamp-1', consumeJti), false);
+  assert.equal(await verifyPasskeyUserVerificationToken(env, token, userId, 'other.purpose', 'stamp-1', consumeJti), false);
+  assert.equal(await verifyPasskeyUserVerificationToken(env, token, crypto.randomUUID(), 'backup.settings.repair', 'stamp-1', consumeJti), false);
 });
 
 test('changing Send passwords revokes existing access and file download tokens', async (ctx) => {

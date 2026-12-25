@@ -158,7 +158,7 @@ async function requireBackupRepairVerification(
   if (!userVerificationToken) {
     return errorResponse('masterPasswordHash or userVerificationToken is required', 400);
   }
-  const valid = await verifyPasskeyUserVerificationToken(env, userVerificationToken, actorUser.id, 'backup.settings.repair', (jti) => consumeVerificationJti(env.DB, jti, actorUser.id));
+  const valid = await verifyPasskeyUserVerificationToken(env, userVerificationToken, actorUser.id, 'backup.settings.repair', actorUser.securityStamp, (jti) => consumeVerificationJti(env.DB, jti, actorUser.id));
   if (!valid) {
     return errorResponse('Invalid user verification token', 400);
   }
@@ -1766,6 +1766,19 @@ async function runScheduledBackupsInDurableObject(env: Env, scheduledTimeMs?: nu
     }
     throw new Error(message);
   }
+  // deep6000: per-destination failures ride a 200 {failed,
+  // failures} body; ignoring it made cron report success while
+  // every destination failed (only lastError/audit knew). Throw
+  // so the cron chain records it; slot/retry semantics unchanged.
+  const body = await response.json<{ failed?: unknown; failures?: Array<{ destinationId?: string; error?: string }> }>()
+    .catch(() => null);
+  const failed = Number(body?.failed ?? 0);
+  if (Number.isFinite(failed) && failed > 0) {
+    const sample = (body?.failures || []).slice(0, 3)
+      .map((failure) => `${failure.destinationId || 'destination'}: ${failure.error || 'failed'}`)
+      .join('; ');
+    throw new Error(`Scheduled backup failed for ${failed} destination(s)${sample ? `: ${sample}` : ''}`);
+  }
 }
 
 async function downloadRemoteAttachmentViaDurableObject(
@@ -1804,9 +1817,13 @@ async function downloadRemoteAttachmentBatchViaDurableObject(
   destination: BackupDestinationRecord,
   blobNames: string[],
   blobSizes: Map<string, number> | null = null
-): Promise<Map<string, Uint8Array>> {
+): Promise<Map<string, Uint8Array | null>> {
   const names = Array.from(new Set(blobNames.map((blobName) => String(blobName || '').trim()).filter(Boolean)));
-  const result = new Map<string, Uint8Array>();
+  // deep6000: null = confirmed 404 (named in the manifest's
+  // missing list); anything unaccounted for throws so the loader
+  // falls back to single-file download instead of caching the
+  // blob as absent.
+  const result = new Map<string, Uint8Array | null>();
   if (!names.length) return result;
   const sizes = new Map<string, number>();
   let maxBlobBytes = 0;
@@ -1843,10 +1860,13 @@ async function downloadRemoteAttachmentBatchViaDurableObject(
     filter: createAttachmentBatchUnzipFilter(),
   });
   const manifestBytes = files['manifest.json'];
-  if (!manifestBytes) return result;
+  if (!manifestBytes) {
+    throw new Error('Remote attachment batch manifest is missing');
+  }
   const manifest = JSON.parse(new TextDecoder().decode(manifestBytes)) as {
     truncated?: boolean;
     entries?: Array<{ blobName?: string; path?: string }>;
+    missing?: unknown;
   };
   if (manifest.truncated) {
     // The durable runner stopped at its memory budget; fall back to the
@@ -1860,6 +1880,17 @@ async function downloadRemoteAttachmentBatchViaDurableObject(
     if (blobName && bytes) {
       result.set(blobName, bytes);
     }
+  }
+  if (Array.isArray(manifest.missing)) {
+    for (const name of manifest.missing) {
+      const blobName = String(name || '').trim();
+      if (blobName && names.includes(blobName) && !result.has(blobName)) {
+        result.set(blobName, null);
+      }
+    }
+  }
+  if (names.some((name) => !result.has(name))) {
+    throw new Error('Remote attachment batch did not account for every requested blob');
   }
   return result;
 }
@@ -1956,6 +1987,11 @@ const REMOTE_RESTORE_CONFIRMATION_TTL_MS = 15 * 60 * 1000;
 interface RemoteRestoreConfirmation {
   actorUserId: string;
   destinationId: string;
+  // deep6000: credential-free destination binding (endpoint/
+  // bucket/path) at confirmation time; repointing the destination
+  // before the runner executes must not silently fetch external
+  // blobs from the new location under the old confirmation.
+  destinationBinding: string;
   path: string;
   confirmedExportedAt: string;
   archiveSha256Hex: string;
@@ -2032,6 +2068,7 @@ async function consumeAndVerifyRemoteRestoreConfirmation(
   if (!raw || !confirmation
     || confirmation.actorUserId !== actorUserId
     || confirmation.destinationId !== destination.id
+    || confirmation.destinationBinding !== backupDestinationBindingIdentity(destination)
     || confirmation.path !== remotePath) {
     // Do not delete a row that belongs to a different pending restore;
     // that restore's own consumption (or expiry) disposes of it.
@@ -2082,7 +2119,7 @@ export const REMOTE_ATTACHMENT_CACHE_MAX_BYTES = 128 * 1024 * 1024;
 export function createRemoteAttachmentLoader(options: {
   blobNames: string[];
   blobSizes: Map<string, number>;
-  downloadBatch: (blobNames: string[]) => Promise<Map<string, Uint8Array>>;
+  downloadBatch: (blobNames: string[]) => Promise<Map<string, Uint8Array | null>>;
   downloadSingle: (blobName: string, maxBytes?: number) => Promise<Uint8Array | null>;
   maxCachedBytes?: number;
   batchSize?: number;
@@ -2132,8 +2169,15 @@ export function createRemoteAttachmentLoader(options: {
 
     try {
       const batch = await options.downloadBatch(batchNames);
+      // deep6000: a batch that does not account for a requested
+      // blob (older runner, manifest loss) must not cache it as
+      // absent; throw into the single-file fallback. Explicit
+      // null = confirmed 404.
+      if (batchNames.some((name) => !batch.has(name))) {
+        throw new Error('Remote attachment batch did not account for every requested blob');
+      }
       for (const name of batchNames) {
-        cacheSet(name, batch.get(name) || null);
+        cacheSet(name, batch.get(name) ?? null);
       }
       // A destination returning larger blobs than declared must not blow
       // the budget either: drop prefetched (not requested) entries.
@@ -2830,7 +2874,18 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
             'SHA-256 in the signed manifest and will be restored with size-only verification',
           ],
         }
-        : {}),
+        // deep6000: manifest parse failure on a non-V4 archive
+        // left the legacy downgrade state unknown with no warning
+        // at all (V4 parse failure is expected and already
+        // covered by the external guidance).
+        : legacyExternalAttachmentsWithoutHash === null && !integrity.encryptedV4
+          ? {
+            warnings: [
+              'Could not parse this archive manifest; whether its external attachment blobs ' +
+              'carry SHA-256 hashes is unknown',
+            ],
+          }
+          : {}),
     });
   } catch (error) {
     return errorResponse(error instanceof Error ? error.message : 'Remote backup integrity inspection failed', 409);
@@ -2950,6 +3005,7 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
     const confirmationValue = await stashRemoteRestoreConfirmation(storage, {
       actorUserId: actorUser.id,
       destinationId: destination.id,
+      destinationBinding: backupDestinationBindingIdentity(destination),
       path,
       confirmedExportedAt,
       archiveSha256Hex: await sha256HexOfBytes(remoteFile.bytes),

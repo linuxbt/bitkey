@@ -1313,6 +1313,23 @@ const MUST_IGNORE = [
   'api-key.txt',
   'session.json',
   'vault_export.json',
+  // deep6000: KeePass XML/kdb, tarball backups, plain secret
+  // names, arbitrary SSH key names.
+  'vault.xml',
+  'nested/export.xml',
+  'keepass.xml',
+  'vault.kdb',
+  'backup.tar.gz',
+  'nested/vault.tar.gz',
+  'logins.txt',
+  'session.txt',
+  'cookies.csv',
+  'credentials',
+  'secrets',
+  'key.json',
+  'nested/private.json',
+  'id_bitkey',
+  'nested/id_custom',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.
@@ -1353,6 +1370,9 @@ const MUST_NOT_IGNORE = [
   // narrowed to data shapes, so these source files stay committable.
   'src/credentials/session.ts',
   'scripts/kubeconfig-check.ts',
+  // deep6000: id_* source files stay committable.
+  'src/id_foo.ts',
+  'scripts/id_check.test.ts',
 ];
 
 function isIgnored(relPath) {
