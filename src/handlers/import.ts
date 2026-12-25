@@ -591,7 +591,10 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     const sealedData = parseSealedCipherBlob(importedData, key)
       && Object.keys(JSON.parse(importedData as string)).length === 3
       ? importedData as string : null;
-    if (!sealedData && looksLikeSealedCipherBlob(importedData)) {
+    // Client import: sealed shape the official client mangled, but
+    // complete outer fields present — import the outer item instead
+    // of dropping it (Web import keeps the sealed shape intact).
+    if (!sealedData && looksLikeSealedCipherBlob(importedData) && importedName == null) {
       skippedCiphers.push({
         index: i,
         sourceId,
@@ -657,9 +660,14 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
         const picked = pickAliasedFields(cred, IMPORT_FIDO2_KEYS) as any;
         // deep1920: sync drops credentials missing any required
         // field, so importing them would silently lose the passkey.
-        return !picked?.credentialId || !picked?.keyValue || !picked?.rpId
-          || !picked?.keyType || !picked?.keyAlgorithm || !picked?.keyCurve
-          || picked?.counter == null || picked?.discoverable == null;
+        // Only the core identity/key fields are required. Official
+        // clients send counter/discoverable (and sometimes
+        // keyType/keyAlgorithm/keyCurve) as null for passkeys from
+        // older exports; Web import fills encrypted defaults, the
+        // server cannot, and skipping the whole item lost it
+        // silently (29 imported, 22 landed). Null defaults ride
+        // through sync; clients default them on decrypt.
+        return !picked?.credentialId || !picked?.keyValue || !picked?.rpId;
       });
       if (incomplete) {
         skippedCiphers.push({ index: i, sourceId, reason: 'FIDO2 credential is missing required fields.' });

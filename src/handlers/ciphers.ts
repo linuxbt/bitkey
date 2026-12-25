@@ -721,10 +721,17 @@ export function normalizeCipherForStorage(cipher: Cipher): Cipher {
   return syncCipherComputedAliases(cipher);
 }
 
+// Core fields only: keyType/keyAlgorithm/keyCurve/counter/discoverable
+// may be null (official clients send them null for passkeys from older
+// exports; Web fills encrypted defaults). Requiring them dropped whole
+// items on client import while the client reported success.
 const FIDO2_REQUIRED_ENCRYPTED_KEYS = [
-  'credentialId', 'keyType', 'keyAlgorithm', 'keyCurve', 'keyValue', 'rpId', 'counter', 'discoverable',
+  'credentialId', 'keyValue', 'rpId',
 ] as const;
-const FIDO2_OPTIONAL_ENCRYPTED_KEYS = ['userHandle', 'userName', 'rpName', 'userDisplayName'] as const;
+const FIDO2_OPTIONAL_ENCRYPTED_KEYS = [
+  'keyType', 'keyAlgorithm', 'keyCurve', 'counter', 'discoverable',
+  'userHandle', 'userName', 'rpName', 'userDisplayName',
+] as const;
 const FIDO2_ENCRYPTED_KEYS = [...FIDO2_REQUIRED_ENCRYPTED_KEYS, ...FIDO2_OPTIONAL_ENCRYPTED_KEYS];
 
 function normalizeLoginAliases(source: Record<string, any>, keys: readonly string[]): Record<string, any> {
@@ -1011,10 +1018,12 @@ export function normalizeCipherSshKeyForCompatibility(sshKey: any): any {
       ? ''
       : String(candidate);
 
+  // Fingerprint may be empty/null (official client import); the
+  // field stays present for Android sync, private/public are core.
   if (
     !optionalEncStringWithin(privateKey, 10000) ||
     !optionalEncStringWithin(publicKey, 10000) ||
-    !optionalEncStringWithin(normalizedFingerprint, 10000)
+    (normalizedFingerprint !== '' && !optionalEncStringWithin(normalizedFingerprint, 10000))
   ) {
     return null;
   }
