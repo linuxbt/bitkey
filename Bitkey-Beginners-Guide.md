@@ -160,6 +160,7 @@ These are **Worker runtime Secrets**, not variables under **Settings > Builds**.
 | `ADMIN_SETUP_KEY` | One-time first-administrator key you choose yourself (see below). Not permanent: delete it after registration. |
 | `WEBAUTHN_ALLOWED_ORIGINS` or `WEBAUTHN_RP_ID` | Required for web-vault passkeys (see below). |
 | `BACKUP_ALLOWED_HOSTS` | Required before remote (WebDAV/S3) backups: exact trusted hostnames (see below). |
+| `BACKUP_ENCRYPTION_KEY` | Recommended: another independent 32-byte standard-Base64 value. Inner XAES-256-GCM backup layer so restore uploads only ciphertext; unset keeps single-layer backups (see below). |
 | `WEBAUTHN_RP_NAME` | Optional: display name shown by passkey prompts (default `NodeWarden`). Set as a Secret like the other WebAuthn variables. |
 | `YUBICO_VALIDATION_URLS` | Optional: comma-separated HTTPS Yubico validation endpoints (self-hosted mirrors); unset uses Yubico's default endpoint. Non-HTTPS/private/loopback URLs are ignored. |
 
@@ -210,6 +211,8 @@ The 32 random bytes provide 256 bits of randomness. Standard Base64 represents t
 Keep secure copies of the values and their names. Normal code updates do not require changing them. Changing the account key without a migration makes existing encrypted 2FA data unreadable. Losing the backup recovery file prevents restoring its archives. Changing `JWT_SECRET` only invalidates already-signed tokens; it does not by itself force clients to sign in again. To force re-login, delete all devices to revoke their sessions.
 
 **For remote backups**, generate a separate 32-byte Base64 Secret named `BACKUP_SETTINGS_ENCRYPTION_KEY` using the same command. Keep the original `JWT_SECRET` until the [settings migration checks](./README.md#security-upgrade-and-backup-compatibility) pass.
+
+**Backup inner encryption (recommended):** generate one more independent 32-byte Base64 Secret named `BACKUP_ENCRYPTION_KEY`. When set, backup creation first encrypts the database plaintext with it using XAES-256-GCM (inner layer), then encrypts that with your recovery key ML-KEM-1024+P-384 (outer layer). On restore the local CLI decrypts only the outer layer and uploads inner ciphertext (`db.inner`); the server decrypts the inner layer in memory, so plaintext never crosses the network. When unset, backups keep the previous single layer and restore uploads the plaintext archive, with a warning in the backup manifest. An inner-layer backup refuses to restore while `BACKUP_ENCRYPTION_KEY` is unset or wrong, and losing the key makes inner-layer backups unrestorable — keep an offline copy with the other permanent Secrets. Older backups without the inner layer restore as before.
 
 Under the Worker's **Settings → Variables and Secrets**, add the runtime variable `BACKUP_ALLOWED_HOSTS` as a `Secret` (not `Text`). Enter a comma-separated list of trusted final hostnames, such as `dav.example.com,vault.s3.example.com`. Include the bucket name for virtual-hosted S3.
 

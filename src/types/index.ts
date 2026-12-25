@@ -27,6 +27,12 @@ export interface Env {
   ATTACHMENTS_KV?: KVNamespace;
   JWT_SECRET: string;
   BACKUP_SETTINGS_ENCRYPTION_KEY?: string;
+  // Optional inner backup layer: independent random 32-byte standard
+  // Base64. When set, backup creation XAES-256-GCM-encrypts db.json
+  // under this key inside the outer V4 recovery-key layer, so restore
+  // uploads only inner ciphertext and plaintext never crosses the
+  // network. Unset keeps the previous single-layer shape.
+  BACKUP_ENCRYPTION_KEY?: string;
   BACKUP_ALLOWED_HOSTS?: string;
   ACCOUNT_ENCRYPTION_KEY?: string;
   // Deployer-chosen secret required once, for the very first admin account.

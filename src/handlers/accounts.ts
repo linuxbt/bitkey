@@ -263,6 +263,7 @@ function serverSecretsUnsafeReason(env: Env): 'setup_key_too_short' | 'secrets_n
     env.JWT_SECRET,
     env.ACCOUNT_ENCRYPTION_KEY,
     env.BACKUP_SETTINGS_ENCRYPTION_KEY,
+    env.BACKUP_ENCRYPTION_KEY,
     env.ADMIN_SETUP_KEY,
   ].map((value) => (typeof value === 'string' ? value.trim() : '')).filter(Boolean);
   if (new Set(configured).size !== configured.length) return 'secrets_not_distinct';
@@ -509,7 +510,7 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
       return errorResponse(`ADMIN_SETUP_KEY must be at least ${LIMITS.auth.jwtSecretMinLength} characters`, 403);
     }
     if (secretsUnsafe === 'secrets_not_distinct') {
-      return errorResponse('JWT_SECRET, ACCOUNT_ENCRYPTION_KEY, BACKUP_SETTINGS_ENCRYPTION_KEY and ADMIN_SETUP_KEY must all be distinct values', 403);
+      return errorResponse('JWT_SECRET, ACCOUNT_ENCRYPTION_KEY, BACKUP_SETTINGS_ENCRYPTION_KEY, BACKUP_ENCRYPTION_KEY and ADMIN_SETUP_KEY must all be distinct values', 403);
     }
     const submittedKey = typeof body.adminSetupKey === 'string' ? body.adminSetupKey.trim() : '';
     if (!submittedKey || !constantTimeEquals(await hashApiKey(submittedKey), await hashApiKey(configuredKey))) {

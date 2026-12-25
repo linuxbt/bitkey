@@ -51,6 +51,7 @@ import { base64UrlToBytes } from '../src/crypto/backup-v4/base64.js';
 // rejected near-limit backups the server itself had exported.
 import { MAX_BACKUP_DB_ENC_BYTES } from '../src/services/backup-v4.js';
 import { assertManifestAttachmentBlobsShape } from '../shared/backup-schema.js';
+import { isBackupInnerContainer } from '../src/services/backup-inner-crypto.js';
 
 function sha256Hex(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
@@ -644,18 +645,23 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
     recoveryKeys.ecdhPrivateKey.fill(0);
   }
 
+  // Inner layer: when BACKUP_ENCRYPTION_KEY was set at export, the
+  // outer decryption yields the inner XAES container, not plaintext.
+  // Emit it as db.inner untouched — the server decrypts that layer in
+  // memory on import, so plaintext never crosses the network.
+  const innerLayer = isBackupInnerContainer(dbBytes);
   const restoredFiles: Record<string, Uint8Array> = {
     'manifest.json': manifestBytes,
-    'db.json': dbBytes,
+    [innerLayer ? 'db.inner' : 'db.json']: dbBytes,
     'signature.json': files['signature.json'],
   };
   // deep1440: a plaintext db.json in the source archive must never
   // overwrite the decrypted database in the restore archive.
-  if (files['db.json']) {
+  if (files['db.json'] || files['db.inner']) {
     throw new Error('Backup archive contains an unexpected plaintext db.json; refusing to restore');
   }
   for (const [name, bytes] of Object.entries(files)) {
-    if (name === 'db.enc' || name === 'db.json' || name === 'manifest.json' || name === 'signature.json') continue;
+    if (name === 'db.enc' || name === 'db.json' || name === 'db.inner' || name === 'manifest.json' || name === 'signature.json') continue;
     // deep2520: entry allowlist — only inline attachment blobs ride
     // into the restore archive. Anything else (extra top-level
     // files, nested paths, renamed payloads) is refused instead of

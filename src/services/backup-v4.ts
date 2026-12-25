@@ -1595,7 +1595,10 @@ export async function assertPlaintextRestoreSignature(
     throw new Error('Backup archive is not signed; signed archives are required');
   }
   const manifestBytes = files['manifest.json'];
-  const dbBytes = files['db.json'];
+  // The signed dbJsonHash binds the payload that went into the outer
+  // V4 container: the inner-encrypted container (db.inner) when the
+  // inner layer is present, plaintext db.json otherwise.
+  const dbBytes = files['db.inner'] || files['db.json'];
   if (!manifestBytes || !dbBytes) {
     throw new Error('Plaintext restore archive is missing manifest.json or db.json');
   }

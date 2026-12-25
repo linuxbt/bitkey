@@ -28,6 +28,12 @@ ACCOUNT_ENCRYPTION_KEY=CHANGE-ME-generate-a-random-value
 # WebDAV/S3 backup destination settings locally.
 BACKUP_SETTINGS_ENCRYPTION_KEY=CHANGE-ME-generate-a-random-value
 
+# Optional inner backup layer: another independent 32-byte standard-Base64
+# value. When set, backups are XAES-256-GCM-encrypted under this key inside
+# the outer recovery-key layer, so restore uploads only ciphertext. Leave
+# commented out for single-layer backups.
+# BACKUP_ENCRYPTION_KEY=CHANGE-ME-generate-a-random-value
+
 # One-time first-administrator setup key you choose yourself (at least 32
 # characters). Paste it into the registration form on first local sign-up;
 # delete the line afterwards.

@@ -206,6 +206,8 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
 
 **使用远程备份时**，请用上面的命令再单独生成一个 32 字节的标准 Base64 密钥，保存为 Secret `BACKUP_SETTINGS_ENCRYPTION_KEY`。在[备份配置迁移核验](./README_ZH.md#本次安全升级与备份兼容性)通过前，保留原 `JWT_SECRET`。
 
+**备份内层加密（推荐）**：再单独生成一个 32 字节标准 Base64 密钥，保存为 Secret `BACKUP_ENCRYPTION_KEY`（与其它密钥互不相同）。设置后，备份创建时先用它以 XAES-256-GCM 加密数据库明文（内层），再用您的恢复钥匙 ML-KEM-1024+P-384 加密（外层）；恢复时本地 CLI 只解外层，上传的仍是内层密文（`db.inner`），服务端在内存里解内层，明文全程不过网络。不设置则保持旧单层备份，恢复时上传明文恢复包，备份清单里会有警告。带内层的备份在未设置或设置错 `BACKUP_ENCRYPTION_KEY` 时拒绝恢复；丢失该密钥则带内层的备份无法恢复，须与其它长期 Secret 一起离线备份。旧备份（无内层）不受影响，仍按原方式恢复。
+
 在 Worker 的 **Settings → Variables and Secrets** 中添加运行时变量 `BACKUP_ALLOWED_HOSTS`，类型选 `Secret`（不要选 `Text`）。直接填写可信的最终主机名，用英文逗号分隔，例如 `dav.example.com,vault.s3.example.com`。S3 虚拟主机模式要包含桶名。
 
 可选变量（同样一律用 **Secret** 类型）：`WEBAUTHN_RP_NAME` 是 Passkey 提示中显示的名称（默认 `NodeWarden`）；`YUBICO_VALIDATION_URLS` 是逗号分隔的 HTTPS Yubico 验证端点（自建镜像），不设置则用 Yubico 默认端点，非 HTTPS/私有/回环地址会被忽略。

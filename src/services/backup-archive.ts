@@ -20,6 +20,13 @@ import {
 // backup-v4.ts so the offline recovery CLI shares the exact same caps.
 export { MAX_BACKUP_DB_ENC_BYTES, MAX_BACKUP_DB_JSON_BYTES, backupV4ContainerOverheadBytes } from './backup-v4';
 import { signBackupDigest, buildAttachmentsDigestInput, BACKUP_SIGNATURE_SCHEME } from '../crypto/backup-signing';
+import {
+  BACKUP_INNER_ENCRYPTION_ID,
+  assertBackupInnerKeyValid,
+  backupInnerEncryptionConfigured,
+  decryptBackupInner,
+  encryptBackupInner,
+} from './backup-inner-crypto';
 import { openAccountSecret } from './account-secret-crypto';
 import {
   getAttachmentObjectKey,
@@ -112,6 +119,13 @@ export interface BackupManifest {
   attachmentStorage?: 'inline' | 'external';
   /** Attachment rows skipped because their upload never completed. */
   skippedPendingAttachments?: number;
+  /**
+   * Inner encryption layer inside the outer V4 container:
+   * 'xaes-256-gcm-v1' when db.json was encrypted under
+   * BACKUP_ENCRYPTION_KEY before the V4 layer, so a restore uploads
+   * only inner ciphertext (db.inner). Absent on single-layer archives.
+   */
+  innerEncryption?: string;
   /** Export-time warnings, e.g. archive size approaching the restore limit. */
   sizeWarnings?: string[];
 }
@@ -186,7 +200,9 @@ export interface BackupFileIntegrityCheckResult {
 export const ENCRYPTED_V4_RESTORE_GUIDANCE =
   'Encrypted Backup V4 archives cannot be restored by the server: it holds no recovery private key. ' +
   'Download the archive, decrypt it locally with the Bitkey recovery CLI and your recovery file, ' +
-  'then import the resulting plaintext restore archive. If the archive stores attachments as external ' +
+  'then import the resulting restore archive (with BACKUP_ENCRYPTION_KEY set it carries only inner ' +
+  'ciphertext, db.inner, and the server decrypts that layer in memory; without it the archive is ' +
+  'plaintext). If the archive stores attachments as external ' +
   'blobs on the backup destination (attachmentStorage: external), either merge the downloaded ' +
   'attachments/ blobs with the CLI (--external-blobs-dir) or import the decrypted archive with that ' +
   'destination selected so the server fetches and hash-verifies the external blobs; the archive alone ' +
@@ -643,6 +659,7 @@ function validateBackupEntryName(name: string): void {
     normalized !== 'manifest.json' &&
     normalized !== 'db.enc' &&
     normalized !== 'db.json' &&
+    normalized !== 'db.inner' &&
     normalized !== 'signature.json' &&
     !isSafeBackupAttachmentEntryName(normalized)
   ) {
@@ -672,6 +689,9 @@ function createBackupUnzipFilter(): (file: UnzipFileInfo) => boolean {
     validateBackupEntryName(file.name);
     const { originalSize, compressedSize } = validateZipEntrySizes(file, 'Backup archive');
     if (file.name === 'db.enc' && originalSize > MAX_BACKUP_DB_ENC_BYTES) {
+      throw new Error('Backup archive database payload is too large');
+    }
+    if (file.name === 'db.inner' && originalSize > MAX_BACKUP_DB_JSON_BYTES + 1024) {
       throw new Error('Backup archive database payload is too large');
     }
     if (file.name === 'manifest.json' && originalSize > MAX_BACKUP_MANIFEST_BYTES) {
@@ -737,7 +757,7 @@ function createZipEntries(files: Record<string, Uint8Array>): Record<string, Uin
 
 export async function parseBackupArchive(
   bytes: Uint8Array,
-  _env: Env,
+  env: Env,
   options: ParseBackupArchiveOptions = {}
 ): Promise<{ payload: BackupPayload; files: Record<string, Uint8Array> }> {
   validateArchiveSize(bytes);
@@ -767,6 +787,9 @@ export async function parseBackupArchive(
     if (entry === 'db.json' && entryBytes.byteLength > MAX_BACKUP_DB_JSON_BYTES) {
       throw new Error('Backup archive database payload is too large');
     }
+    if (entry === 'db.inner' && entryBytes.byteLength > MAX_BACKUP_DB_JSON_BYTES + 1024) {
+      throw new Error('Backup archive database payload is too large');
+    }
     if (entry === 'manifest.json' && entryBytes.byteLength > MAX_BACKUP_MANIFEST_BYTES) {
       throw new Error('Backup archive manifest is too large');
     }
@@ -789,11 +812,25 @@ export async function parseBackupArchive(
     // resulting plaintext restore archive.
     throw new Error(ENCRYPTED_V4_RESTORE_GUIDANCE);
   }
-  const dbJson = zipped['db.json'];
-  if (!dbJson) {
+  if (zipped['db.json'] && zipped['db.inner']) {
+    throw new Error('Backup archive contains both db.json and db.inner; refusing to restore');
+  }
+  let dbBytes = zipped['db.json'];
+  if (!dbBytes && zipped['db.inner']) {
+    // Inner layer: the CLI decrypted only the outer V4 layer locally;
+    // decrypt the inner XAES layer here, in memory, with the
+    // BACKUP_ENCRYPTION_KEY Secret. Plaintext never crossed the network.
+    // files keeps db.inner so the signature check hashes the exact
+    // payload bytes that were signed at export.
+    dbBytes = await decryptBackupInner(zipped['db.inner'], manifestBytes, env);
+    if (dbBytes.byteLength > MAX_BACKUP_DB_JSON_BYTES) {
+      throw new Error('Backup archive database payload is too large');
+    }
+    zipped['db.json'] = dbBytes;
+  }
+  if (!dbBytes) {
     throw new Error('Backup archive is missing db.json or db.enc');
   }
-  const dbBytes = dbJson;
 
   const decoder = new TextDecoder();
   let manifest: BackupManifest;
@@ -1268,6 +1305,17 @@ export async function buildBackupArchive(
     );
   }
   const sizeWarnings: string[] = [];
+  const innerEncryption = backupInnerEncryptionConfigured(env);
+  if (innerEncryption) {
+    // Fail before fetching attachment bytes on a malformed key.
+    assertBackupInnerKeyValid(env);
+  } else {
+    sizeWarnings.push(
+      'BACKUP_ENCRYPTION_KEY is not set: this backup has no inner encryption layer, ' +
+      'so restoring it uploads the plaintext restore archive. Set the Secret to keep ' +
+      'plaintext off the network on restore'
+    );
+  }
   if (includeAttachments && skippedPendingAttachments > 0) {
     // Surface in the manifest/run result, not only console: a backup
     // that skipped pending attachments is incomplete and must not
@@ -1366,6 +1414,7 @@ export async function buildBackupArchive(
       ? { attachmentStorage: externalAttachments ? 'external' as const : 'inline' as const }
       : {}),
     skippedPendingAttachments: includeAttachments ? skippedPendingAttachments : 0,
+    ...(innerEncryption ? { innerEncryption: BACKUP_INNER_ENCRYPTION_ID } : {}),
     ...(sizeWarnings.length ? { sizeWarnings } : {}),
   } satisfies BackupManifest;
 
@@ -1379,7 +1428,14 @@ export async function buildBackupArchive(
     throw new Error('No active backup public key: configure Backup encryption before exporting');
   }
   const dbJsonBytes = files['db.json'];
-  files['db.enc'] = await encryptBackupV4Database(dbJsonBytes, files['manifest.json'], activeKeyRecord);
+  // Inner layer first (XAES-256-GCM under BACKUP_ENCRYPTION_KEY), then
+  // the outer V4 recovery-key layer over the inner container. The
+  // signed dbJsonHash binds whichever payload bytes went into the V4
+  // container (inner container, or plaintext db.json when unset).
+  const dbPayloadBytes = innerEncryption
+    ? await encryptBackupInner(dbJsonBytes, files['manifest.json'], env)
+    : dbJsonBytes;
+  files['db.enc'] = await encryptBackupV4Database(dbPayloadBytes, files['manifest.json'], activeKeyRecord);
   delete files['db.json'];
   if (files['db.enc'].byteLength > MAX_BACKUP_DB_ENC_BYTES) {
     // Same cap the restore parser enforces: never ship an archive this
@@ -1430,7 +1486,7 @@ export async function buildBackupArchive(
     keyId: activeKeyRecord.keyId,
     signerKeyId: signer.keyId,
     exportedAt: manifestBase.exportedAt,
-    dbJsonHash: await sha256Hex(dbJsonBytes),
+    dbJsonHash: await sha256Hex(dbPayloadBytes),
     archiveManifestHash: await sha256Hex(files['manifest.json']),
     attachmentsHash: await sha256Hex(encoder.encode(buildAttachmentsDigestInput(attachmentDigestEntries))),
   };
