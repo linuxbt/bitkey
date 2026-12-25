@@ -255,7 +255,7 @@ try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') 
 
 **三个长期 Secret** 指 `JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`：前两个始终必需，第三个在保存 WebDAV/S3 远程备份设置前必需（将来可能用远程备份的，建议现在就一并设置）。三者都要在实例存续期间保留并离线备份。`ADMIN_SETUP_KEY` 是一次性首管理员密钥，注册后可删，不算长期 Secret。
 
-**占位值会被全站拒绝**：`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY` 任一留着已知 dummy/占位值（含 `.dev.vars.example` 原值），全站请求返回 `500`，且 cron 全部跳过——定时备份、清理、维护清扫都不跑，实例不会自己备份。四把钥匙都必须换成真随机值；暂时不用远程备份就不要设置 `BACKUP_SETTINGS_ENCRYPTION_KEY`，注册完成后 `ADMIN_SETUP_KEY` 直接删除，不要留占位。
+**占位值会被全站拒绝**：`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`BACKUP_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY` 任一留着已知 dummy/占位值（含 `.dev.vars.example` 原值），全站请求返回 `500`，且 cron 全部跳过——定时备份、清理、维护清扫都不跑，实例不会自己备份。已设置的钥匙都必须换成真随机值；暂时不用远程备份就不要设置 `BACKUP_SETTINGS_ENCRYPTION_KEY`/`BACKUP_ENCRYPTION_KEY`，注册完成后 `ADMIN_SETUP_KEY` 直接删除，不要留占位。
 
 **顺序检查点**：以上全部在注册前配置。接下来按顺序做 5.2（检查绑定）、5.3（设置访问地址）、5.4（注册管理员）。备份恢复密钥需要已登录的管理员，放在注册后的 5.5——不要跳过，注册完成前也不要启用远程备份计划。
 
@@ -447,7 +447,7 @@ https://vault.example.com
 
 可在支持的浏览器中按“安装应用/添加到主屏幕”将网页作为应用使用。持久化离线解锁为手动开启（opt-in）：离线副本虽经加密，仍可被离线猜测主密码，只应在可信设备上启用。网站配置更新后，如果安装的旧应用仍显示旧界面，先确认部署版本，再尝试关闭后重新打开。
 
-网站图标查询默认关闭（无需设置变量）；只有显式设为 `DISABLE_ICON_DOWNLOAD=0` 才会把保险库网站域名发给第三方图标服务。另一个选项 `HIDE_WEB_VAULT=1`（设为 Secret，不要用文本变量）隐藏服务器前端页面/静态资源、保留客户端 API；已安装的 PWA service worker 会被自毁 worker 退役，清缓存并把客户端刷新到 404。
+网站图标查询默认关闭（无需设置变量）；只有显式设为 `DISABLE_ICON_DOWNLOAD=0` 才会把保险库网站域名发给第三方图标服务（先 favicon.im，后 icons.bitwarden.net）。另一个选项 `HIDE_WEB_VAULT=1`（设为 Secret，不要用文本变量）隐藏服务器前端页面/静态资源、保留客户端 API；已安装的 PWA service worker 会被自毁 worker 退役，清缓存并把客户端刷新到 404。
 
 ### 6.2 方式二：Bitwarden 客户端连接自建服务
 
@@ -707,6 +707,10 @@ id = "替换为你现有KV命名空间的真实ID"
 
 只要还有账户存在，首管理员初始化就保持关闭。重新部署 Worker 不会清空 D1，也不会重新开启首次注册；只有账户被全部删除后初始化才会重新开放，且仍须凭 `ADMIN_SETUP_KEY`。若已开启邀请注册（`ENABLE_INVITES=1`，默认关闭），后续用户凭管理员发放的邀请码注册；未开启时注册一律 403，这是默认状态，不是故障。
 
+### 备份端点重定向或使用 HTTP
+
+直接配置最终的 HTTPS 地址。Bitkey 2.0 拒绝重定向以及私有或本地备份目的地。仅靠 URL 检查无法完全防止 DNS 重绑定。
+
 ### GitHub 提示 main 分支未保护
 
 它不是部署错误。个人维护可设置保护 main 的规则，启用限制删除和禁止强制推送；不强制 PR 的情况下仍可正常推送更新。
@@ -761,8 +765,8 @@ id = "替换为你现有KV命名空间的真实ID"
 - 配置：已知 dummy/占位密钥会被服务端拒绝（fail-closed），须生成真随机密钥，绝不要把 `.dev.vars.example` 的值部署上线。KV 与 R2 双绑时写 R2、读回退 KV、删两边并给出警告；迁移完成后删掉旧绑定。`HIDE_WEB_VAULT=1` 只隐藏 Web Vault 界面，不影响官方客户端的 Passkey connector。CSV 公式中和有一个例外：密码与 TOTP 列永不中和（逐字节保留以便再导入），所以绝不要用电子表格打开 CSV 导出。新绑 TOTP 注册密钥至少 16 个 base32 字符。锁屏后 Send/invite 链接不再写入剪贴板。
 
 - 存储迁移与本地配置：KV 与 R2 双绑时新文件写 R2、读取先查 R2 未命中回退 KV、删除两边都删，并在日志警告——这是迁移期状态，不是终态。正确顺序：先做可恢复备份 → 加 R2 绑定但**保留** KV 绑定部署 → 把 KV 对象按相同键名复制到 R2（正确处理原 KV 元数据）→ 核对数量、大小并抽查旧附件与文件 Send 下载 → 确认无误后才从所有 Wrangler 配置（含 `wrangler.my.toml`）删掉 `ATTACHMENTS_KV` 绑定再部署。复制完成前就删 KV 绑定，旧附件会成孤儿：字节还在原 KV 命名空间里、Worker 够不着，把同一命名空间重新绑回即可恢复；双绑期间孤儿清理只扫 R2，不会替你清 KV 残留。改 R2 绑定、`workers_dev` 等结构项时，两份 Wrangler 模板与本地 `wrangler.my.toml` 必须同步改同一项；`npm run deploy:local` / `dev:local` 先跑配置漂移检测，`wrangler.my.toml` 缺失或与模板结构不一致会直接报错中止——按报错补齐，不要绕过检测。Workers Builds 的 Build command 填 `node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry && npm ci --legacy-peer-deps && npm run build:ci` 并设置构建变量 `SKIP_DEPENDENCY_INSTALL=1`，不要再填 `npm run build` 或裸 `npm run build:ci`。
-- 占位密钥：`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY` 任一为已知 dummy/占位值（含 `.dev.vars.example` 原值），全站请求返回 `500`，且 cron 全部跳过——定时备份、回收站/过期 Send 清理、维护清扫都不跑，实例不会自己备份。占位值必须换成真随机值；暂时不用远程备份就不要设置 `BACKUP_SETTINGS_ENCRYPTION_KEY`，注册完成后 `ADMIN_SETUP_KEY` 直接删除，不要留占位。看到全站 `500` 先查这四把钥匙，不要先怀疑数据库。
-- 部署/CI 门禁：GitHub Actions CI 跑 `npm ci` + 供应链/registry 校验 + 双 tsc（服务端 + webapp）+ 全测试；Workers Builds 设构建变量 `SKIP_DEPENDENCY_INSTALL=1`、构建命令为 `node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry && npm ci --legacy-peer-deps && npm run build:ci`，即 lockfile 先做本地与 registry 双校验、通过后才 `npm ci`，再由 `npm run build:ci` 跑本地 lockfile/域名/双模板配置校验（不要求 `wrangler.my.toml`）并构建前端资源；`npm run deploy` 同样先跑这三项本地校验。CI 红的提交不要部署，也不要用裸 `wrangler deploy` 绕过。从零部署第一次访问会直接进管理员注册页（Secret 还没设也一样）——先设好 Secret 再注册，没设好提交会被服务端拒绝。是否已注册只看 D1（是否还有账户），与 KV 绑定无关，重新添加 KV 变量不会改变注册判定；若停在登录页，打开 `/api/web-bootstrap` 看返回：未注册应为 `registrationInviteRequired:false`，返回 500 时登录页会直接显示数据库初始化失败的具体原因（如复用旧 D1 缺后来加的列，部署后 schema 自愈补齐），先看该提示与四把钥匙，不要反复改 KV。
+- 占位密钥：`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`BACKUP_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY` 任一为已知 dummy/占位值（含 `.dev.vars.example` 原值），全站请求返回 `500`，且 cron 全部跳过——定时备份、回收站/过期 Send 清理、维护清扫都不跑，实例不会自己备份。占位值必须换成真随机值；暂时不用远程备份就不要设置 `BACKUP_SETTINGS_ENCRYPTION_KEY`，注册完成后 `ADMIN_SETUP_KEY` 直接删除，不要留占位。看到全站 `500` 先查这几把钥匙，不要先怀疑数据库。
+- 部署/CI 门禁：GitHub Actions CI 跑 `npm ci` + 供应链/registry 校验 + 双 tsc（服务端 + webapp）+ 全测试；Workers Builds 设构建变量 `SKIP_DEPENDENCY_INSTALL=1`、构建命令为 `node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry && npm ci --legacy-peer-deps && npm run build:ci`，即 lockfile 先做本地与 registry 双校验、通过后才 `npm ci`，再由 `npm run build:ci` 跑本地 lockfile/域名/双模板配置校验（不要求 `wrangler.my.toml`）并构建前端资源；`npm run deploy` 同样先跑这三项本地校验。CI 红的提交不要部署，也不要用裸 `wrangler deploy` 绕过。从零部署第一次访问会直接进管理员注册页（Secret 还没设也一样）——先设好 Secret 再注册，没设好提交会被服务端拒绝。是否已注册只看 D1（是否还有账户），与 KV 绑定无关，重新添加 KV 变量不会改变注册判定；若停在登录页，打开 `/api/web-bootstrap` 看返回：未注册应为 `registrationInviteRequired:false`，返回 500 是通用数据库初始化失败提示（具体原因只记服务端日志，不回给未登录调用者），先查四把钥匙与 D1 绑定，不要反复改 KV。
 - 备份/恢复补充：恢复进行期间，长写操作的写点若落在恢复窗口内会返回 `503`，等恢复完成后重试，不要当数据丢失。远程备份归档预计解压超过 64 MiB（以附件为主）时，附件字节改存备份目的地的外部 blob，归档本身不自包含：只拷走归档文件恢复不了附件，必须从同一目的地恢复，或用恢复 CLI 合并 blob（`--external-blobs-dir`，见下 Deep360 说明）；只保留归档文件会丢附件。本地导出超过上限直接报错——改用远程备份（走外部 blob）或导出不含附件的版本。会话、审计、trusted 等表有硬上限，cron 维护清扫自动裁剪；没有元数据行的孤儿附件 blob 由 cron 自动删除（双绑时只扫 R2，见上）。审计日志保留选「永久保留」或「不限制条数」仍受该硬上限约束：每位操作者最多保留最新 50,000 条。
 - 导入补充：大导入分片按字节切，不只按条数，单片不会过大。NodeWarden JSON 导入上限 256 MiB，超大改用 ZIP 导入。文件内重复条目被跳过时，其附件挂到保留的那份副本上，不再随重复条目一起丢。超长文件夹名在导入前预检警告，先改名再导入可避免中途失败。约 8 KB 的笔记不再误报超限。
 - 认证与界面补充：删除 YubiKey 只停用 YubiKey 本身，TOTP、Passkey 等其他二步因子不受影响，不会被连带关掉。批量移动/归档/软删除一小时内受影响条目超过 20 个须 step-up；文本 Send 覆写内容、延后删除日期一小时超过 20 次须 step-up。官方客户端超限会被拒，改用 Web Vault 完成（界面会索取证明）；登录、同步、自动填充不受影响。界面语言缺某个翻译键时回退英文显示，不会空白或显示键名。Web Vault 登录表单有可选 TOTP 验证码框：已启用 TOTP 时可与主密码一次提交，省一轮两步验证请求；填错或过期仍会进入原两步验证流程，不填则与旧流程相同。

@@ -74,6 +74,7 @@ import { handleCiphersImport } from './handlers/import';
 import {
   handleCreateAttachment,
   handleUploadAttachment,
+  handleRenewAttachmentUpload,
   handleGetAttachment,
   handleUpdateAttachmentMetadata,
   handleBulkDeleteAttachments,
@@ -367,6 +368,11 @@ export async function handleAuthenticatedRoute(
       if (method === 'POST' || method === 'PUT') return handleUploadAttachment(request, env, userId, cipherId, attachmentId);
       if (method === 'GET') return handleGetAttachment(request, env, userId, cipherId, attachmentId);
       if (method === 'DELETE') return handleDeleteAttachment(request, env, userId, cipherId, attachmentId);
+    }
+
+    const attachmentRenewMatch = subPath.match(/^\/attachment\/([a-f0-9-]+)\/renew$/i);
+    if (attachmentRenewMatch && method === 'GET') {
+      return handleRenewAttachmentUpload(request, env, userId, cipherId, attachmentRenewMatch[1]);
     }
 
     const attachmentMetadataMatch = subPath.match(/^\/attachment\/([a-f0-9-]+)\/metadata$/i);

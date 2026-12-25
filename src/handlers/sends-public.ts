@@ -43,8 +43,7 @@ import {
 // IP+Send lockout and a cross-IP per-Send hourly budget (same atomic
 // reservation mechanism as account logins, 5/hour), so rotating source
 // IPs cannot multiply the guess budget. Success refunds both; a wrong
-// password keeps both counted. No progressive delay here — the hard cap
-// is the control, and holding public requests open only costs workers.
+// password keeps both counted. The hard cap is the control.
 interface SendPasswordBudget {
   rateLimit: RateLimitService;
   ipKey: string | null;

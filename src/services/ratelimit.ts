@@ -760,7 +760,8 @@ export class RateLimitService {
 
   // Cross-IP account budget: same table, keyed by account instead of
   // IP+account, so rotating source IPs cannot multiply the guess budget.
-  // No hard lockout — progressive delay first, then an hourly cap.
+  // Hourly cap on retained failures (no progressive delay: with a
+  // 5/hour cap a delay threshold at 5 could never trigger).
   //
   // Reservation-based: the attempt is counted atomically BEFORE
   // verification, so a concurrent burst cannot all pass a read-only
@@ -786,7 +787,6 @@ export class RateLimitService {
     options: { authenticated?: boolean; maxAttempts?: number } = {}
   ): Promise<{
     allowed: boolean;
-    delayMs: number;
     retryAfterSeconds?: number;
     /** Window anchor of this reservation; pass back on refund so a
      *  refund landing after the window rolled cannot decrement the
@@ -815,14 +815,9 @@ export class RateLimitService {
         .first<{ locked_until: number | null; updated_at: number }>();
       const windowStart = existing ? (existing.locked_until ?? existing.updated_at) : now;
       const retryAfterSeconds = Math.max(1, Math.ceil((windowStart + windowMs - now) / 1000));
-      return { allowed: false, delayMs: 0, retryAfterSeconds };
+      return { allowed: false, retryAfterSeconds };
     }
-    // Delay is driven by failures already retained before this attempt.
-    const over = (row.attempts - 1) - LIMITS.rateLimit.accountLoginDelayStartAttempts;
-    const delayMs = over < 0
-      ? 0
-      : Math.min(LIMITS.rateLimit.accountLoginMaxDelayMs, 250 * 2 ** over);
-    return { allowed: true, delayMs, windowAnchor: row.locked_until ?? now };
+    return { allowed: true, windowAnchor: row.locked_until ?? now };
   }
 
   // Merged login reserve: the IP row and the cross-IP account row
@@ -832,7 +827,7 @@ export class RateLimitService {
   // same batch so a refusal costs no extra trip either.
   async reserveLoginBudgets(loginIdentifier: string, accountIdentifier: string): Promise<{
     login: { allowed: boolean; remainingAttempts: number; reservationKey?: string; retryAfterSeconds?: number };
-    account: { allowed: boolean; delayMs: number; retryAfterSeconds?: number; windowAnchor?: number };
+    account: { allowed: boolean; retryAfterSeconds?: number; windowAnchor?: number };
   }> {
     await this.ensureLoginIpTable();
     const loginKey = loginRowKey(loginIdentifier);
@@ -875,21 +870,18 @@ export class RateLimitService {
       }
       login = { allowed: false, remainingAttempts: 0, retryAfterSeconds };
     }
-    let account: { allowed: boolean; delayMs: number; retryAfterSeconds?: number; windowAnchor?: number };
+    let account: { allowed: boolean; retryAfterSeconds?: number; windowAnchor?: number };
     if (!accountRow) {
       const existing = (accountExistingResult.results?.[0] ?? null) as
         { locked_until: number | null; updated_at: number } | null;
       const windowStart = existing ? (existing.locked_until ?? existing.updated_at) : now;
       account = {
         allowed: false,
-        delayMs: 0,
         retryAfterSeconds: Math.max(1, Math.ceil((windowStart + ACCOUNT_BUDGET_WINDOW_MS - now) / 1000)),
       };
     } else {
-      const over = (accountRow.attempts - 1) - LIMITS.rateLimit.accountLoginDelayStartAttempts;
       account = {
         allowed: true,
-        delayMs: over < 0 ? 0 : Math.min(LIMITS.rateLimit.accountLoginMaxDelayMs, 250 * 2 ** over),
         windowAnchor: accountRow.locked_until ?? now,
       };
     }
@@ -1014,8 +1006,8 @@ export class RateLimitService {
 
   // Full successful authentication clears retained failures: the
   // owner proved password + second factor, so an earlier failure
-  // burst (or server-error era) must not keep taxing every login
-  // with progressive delay for the rest of the window. Guessing
+  // burst (or server-error era) must not keep counting against the
+  // hourly cap for the rest of the window. Guessing
   // never reaches this path.
   async clearAccountLoginBudget(
     accountKey: string,

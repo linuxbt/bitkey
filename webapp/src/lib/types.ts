@@ -313,6 +313,8 @@ export interface SendDraft {
   name: string;
   notes: string;
   text: string;
+  /** Stored text.hidden flag, echoed back on update. */
+  textHidden?: boolean;
   file: File | null;
   deletionDays: string;
   expirationDays: string;

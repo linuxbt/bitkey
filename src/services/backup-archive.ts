@@ -14,6 +14,7 @@ import {
   encryptBackupV4Database,
   getActiveBackupPublicKey,
   ensureBackupSignerKey,
+  assertPlaintextRestoreSignature,
 } from './backup-v4';
 
 // Re-exported for existing importers/tests; the definitions live in
@@ -821,7 +822,11 @@ export async function parseBackupArchive(
     // decrypt the inner XAES layer here, in memory, with the
     // BACKUP_ENCRYPTION_KEY Secret. Plaintext never crossed the network.
     // files keeps db.inner so the signature check hashes the exact
-    // payload bytes that were signed at export.
+    // payload bytes that were signed at export. Verify the signature
+    // BEFORE inner decryption: an unauthenticated archive must never
+    // reach the inner decryptor (no decryption oracle / wasted work
+    // on forged payloads).
+    await assertPlaintextRestoreSignature(env, zipped);
     dbBytes = await decryptBackupInner(zipped['db.inner'], manifestBytes, env);
     if (dbBytes.byteLength > MAX_BACKUP_DB_JSON_BYTES) {
       throw new Error('Backup archive database payload is too large');
@@ -1338,6 +1343,21 @@ export async function buildBackupArchive(
   if (!externalAttachments && estimatedExtractedBytes > MAX_BACKUP_EXTRACTED_BYTES * 0.8) {
     sizeWarnings.push(`Backup archive is at ${Math.round((estimatedExtractedBytes / MAX_BACKUP_EXTRACTED_BYTES) * 100)}% of the ${Math.floor(MAX_BACKUP_EXTRACTED_BYTES / (1024 * 1024))} MiB restore limit`);
   }
+  // Manifest itself caps at 16 MiB on restore (attachmentBlobs grows
+  // ~384B/entry): never ship a backup this instance would refuse to
+  // read back, and warn at 80% like the other size limits.
+  const estimatedManifestBytes = 4096 + (includeAttachments
+    ? encoder.encode(JSON.stringify(attachmentBlobs, null, BACKUP_JSON_INDENT)).byteLength
+    : 0);
+  if (estimatedManifestBytes > MAX_BACKUP_MANIFEST_BYTES) {
+    throw new Error(
+      `Backup manifest is too large to restore (${Math.ceil(estimatedManifestBytes / (1024 * 1024))} MiB). ` +
+      `The current restore limit is ${Math.floor(MAX_BACKUP_MANIFEST_BYTES / (1024 * 1024))} MiB; reduce attachment count before exporting`
+    );
+  }
+  if (estimatedManifestBytes > MAX_BACKUP_MANIFEST_BYTES * 0.8) {
+    sizeWarnings.push(`Backup manifest is at ${Math.round((estimatedManifestBytes / MAX_BACKUP_MANIFEST_BYTES) * 100)}% of the ${Math.floor(MAX_BACKUP_MANIFEST_BYTES / (1024 * 1024))} MiB restore limit`);
+  }
   for (const warning of sizeWarnings) console.warn('Backup export size warning', { warning });
 
   // Fetch attachment bytes BEFORE the manifest is serialized: the manifest
@@ -1418,8 +1438,12 @@ export async function buildBackupArchive(
     ...(sizeWarnings.length ? { sizeWarnings } : {}),
   } satisfies BackupManifest;
 
+  const manifestBytes = encoder.encode(JSON.stringify(manifestBase, null, BACKUP_JSON_INDENT));
+  if (manifestBytes.byteLength > MAX_BACKUP_MANIFEST_BYTES) {
+    throw new Error('Backup archive manifest is too large to restore; reduce attachment count before exporting');
+  }
   const files: Record<string, Uint8Array> = {
-    'manifest.json': encoder.encode(JSON.stringify(manifestBase, null, BACKUP_JSON_INDENT)),
+    'manifest.json': manifestBytes,
     'db.json': encoder.encode(dbJsonText),
     ...attachmentFiles,
   };

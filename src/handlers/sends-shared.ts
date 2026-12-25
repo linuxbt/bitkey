@@ -518,14 +518,17 @@ export async function reclaimExpiredPendingSendUploads(
   limit: number = SEND_PURGE_BATCH_LIMIT
 ): Promise<number> {
   const cutoff = nowMs - LIMITS.storage.pendingUploadTtlMs;
+  // Claimed rows only await a put that already had its body parsed;
+  // reconcile them after an hour, matching attachments, not 24h.
+  const claimedCutoff = nowMs - 60 * 60 * 1000;
   const rows = await env.DB
     .prepare(
       'SELECT id, user_id, data, file_upload_pending FROM sends ' +
       'WHERE type = 1 AND file_upload_pending IN (1, 2) ' +
-      'AND file_upload_pending_since IS NOT NULL AND file_upload_pending_since <= ? ' +
+      'AND file_upload_pending_since IS NOT NULL AND ((file_upload_pending = 1 AND file_upload_pending_since <= ?) OR (file_upload_pending = 2 AND file_upload_pending_since <= ?)) ' +
       'ORDER BY file_upload_pending_since ASC LIMIT ?'
     )
-    .bind(cutoff, Math.max(1, Math.min(limit, 500)))
+    .bind(cutoff, claimedCutoff, Math.max(1, Math.min(limit, 500)))
     .all<{ id: string; user_id: string; data: string; file_upload_pending: number }>();
   let reclaimed = 0;
   const affectedUsers = new Set<string>();
@@ -549,7 +552,7 @@ export async function reclaimExpiredPendingSendUploads(
         await object.body?.cancel().catch(() => undefined);
         const promoted = await env.DB
           .prepare('UPDATE sends SET file_upload_pending = 0, file_upload_pending_since = NULL WHERE id = ? AND file_upload_pending = 2 AND file_upload_pending_since <= ? RETURNING id')
-          .bind(row.id, cutoff)
+          .bind(row.id, claimedCutoff)
           .first<{ id: string }>();
         if (promoted) { reclaimed += 1; affectedUsers.add(row.user_id); }
         continue;
@@ -559,7 +562,7 @@ export async function reclaimExpiredPendingSendUploads(
     if (await isRestoreQuiesceActive(env.DB)) break;
     const deleted = await env.DB
       .prepare('DELETE FROM sends WHERE id = ? AND file_upload_pending IN (1, 2) AND file_upload_pending_since IS NOT NULL AND file_upload_pending_since <= ? RETURNING id')
-      .bind(row.id, cutoff)
+      .bind(row.id, row.file_upload_pending === 2 ? claimedCutoff : cutoff)
       .first<{ id: string }>();
     if (deleted) {
       reclaimed += 1;

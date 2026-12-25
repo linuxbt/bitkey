@@ -188,6 +188,23 @@ async function writeAuditLog(
   });
 }
 
+/**
+ * Audit write after a restore has already succeeded: a failed audit
+ * row must not turn the completed restore into a reported failure
+ * (that invites a needless re-run against cleared trust anchors).
+ */
+async function writeRestoreAuditLogBestEffort(
+  ...args: Parameters<typeof writeAuditLog>
+): Promise<void> {
+  try {
+    await writeAuditLog(...args);
+  } catch (error) {
+    console.warn('Restore completed but its audit log write failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 function getBackupDestinationSummary(destination: BackupDestinationRecord | null): Record<string, unknown> {
   if (!destination) {
     return {
@@ -1451,6 +1468,7 @@ export async function executeConfiguredBackup(
     // untrusted (unreadable/corrupt) index is never overwritten: the
     // registry it holds is exactly what pruning would need.
     let indexPersisted = false;
+    let indexSaveError: string | null = null;
     const persistRemoteAttachmentIndex = async (): Promise<void> => {
       remoteAttachmentIndex.archives.set(
         archive.fileName,
@@ -1484,9 +1502,9 @@ export async function executeConfiguredBackup(
         await saveRemoteAttachmentIndex(remoteSession, remoteAttachmentIndex, env, backupDestinationBindingIdentity(destination));
         indexPersisted = true;
       } catch (error) {
-        console.warn('Remote attachment index could not be saved; orphan blob cleanup skipped', {
-          error: error instanceof Error ? error.message : String(error),
-        });
+        indexSaveError = `Remote attachment index could not be saved; orphan blob cleanup skipped: ${
+          error instanceof Error ? error.message : String(error)}`;
+        console.warn(indexSaveError);
       }
     };
     if (remoteAttachmentIndexTrusted) {
@@ -1501,14 +1519,15 @@ export async function executeConfiguredBackup(
     let prunedAttachmentBlobCount = 0;
     let pruneFailedFileCount = 0;
     let pruneFailedAttachmentBlobCount = 0;
-    let pruneErrorMessage: string | null = null;
+    let pruneErrorMessage: string | null = indexSaveError;
     if (!remoteAttachmentIndexTrusted) {
       // Fail-closed: without a trustworthy index the registered-archive
       // set and blob references are unknown, so neither archive nor
       // attachment-blob pruning may run this round. Reported as a
       // prune error (audit + run result), never as a clean prune.
-      pruneErrorMessage =
-        `Remote attachment index unavailable; retention pruning skipped: ${remoteAttachmentIndexError || 'unknown error'}`;
+      pruneErrorMessage = [pruneErrorMessage,
+        `Remote attachment index unavailable; retention pruning skipped: ${remoteAttachmentIndexError || 'unknown error'}`]
+        .filter(Boolean).join(' | ');
     } else try {
       await touchLease();
       // Final in-flight check: if the key was retired or the destination
@@ -2123,7 +2142,10 @@ async function consumeAndVerifyRemoteRestoreConfirmation(
  * (bounded by the per-file download cap), so large attachments restore
  * instead of failing; only prefetching is budget-limited.
  */
-export const REMOTE_ATTACHMENT_CACHE_MAX_BYTES = 128 * 1024 * 1024;
+// Aligned with the durable runner's per-batch budget
+// (MAX_BACKUP_ARCHIVE_BYTES, 64 MiB): prefetching beyond what one
+// batch can return only churns memory.
+export const REMOTE_ATTACHMENT_CACHE_MAX_BYTES = MAX_BACKUP_ARCHIVE_BYTES;
 
 export function createRemoteAttachmentLoader(options: {
   blobNames: string[];
@@ -2277,7 +2299,7 @@ export async function importAndAuditRemoteBackupFile(
     progress,
     restoreFileName
   );
-  await writeAuditLog(storage, result.auditActorUserId, 'admin.backup.import', 'backup', null, {
+  await writeRestoreAuditLogBestEffort(storage, result.auditActorUserId, 'admin.backup.import', 'backup', null, {
     users: result.result.imported.users,
     ciphers: result.result.imported.ciphers,
     attachments: result.result.imported.attachmentFiles,
@@ -2376,7 +2398,7 @@ export async function runImportAndAudit(
     replaceExisting,
   });
   const imported = await importBackupArchiveBytes(archiveBytes, env, actorUser.id, replaceExisting, progress, fileName);
-  await writeAuditLog(storage, imported.auditActorUserId, 'admin.backup.import', 'backup', null, {
+  await writeRestoreAuditLogBestEffort(storage, imported.auditActorUserId, 'admin.backup.import', 'backup', null, {
     users: imported.result.imported.users,
     ciphers: imported.result.imported.ciphers,
     attachments: imported.result.imported.attachmentFiles,
@@ -2446,7 +2468,7 @@ export async function importAndAuditLocalExternalBackupFile(
     },
     progress, fileName
   );
-  await writeAuditLog(storage, imported.auditActorUserId, 'admin.backup.import', 'backup', null, {
+  await writeRestoreAuditLogBestEffort(storage, imported.auditActorUserId, 'admin.backup.import', 'backup', null, {
     users: imported.result.imported.users,
     ciphers: imported.result.imported.ciphers,
     attachments: imported.result.imported.attachmentFiles,
@@ -3079,6 +3101,12 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
 
 export async function handleAdminExportBackup(request: Request, env: Env, actorUser: User): Promise<Response> {
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
+  // Restore fence: never snapshot a half-swapped instance (same rule
+  // as scheduled backups). Checked before step-up so a blocked export
+  // does not burn the one-time proof.
+  if (await isRestoreQuiesceActive(env.DB)) {
+    return errorResponse('Another backup or restore run is already in progress', 409);
+  }
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const targetDeviceIdentifier = String(request.headers.get('X-NodeWarden-Acting-Device-Id') || '').trim() || null;

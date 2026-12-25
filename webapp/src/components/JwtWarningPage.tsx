@@ -9,8 +9,16 @@ interface JwtWarningPageProps {
   minLength: number;
 }
 
-const CLOUDFLARE_SETTINGS_URL =
-  'https://dash.cloudflare.com/?to=/:account/workers/services/view/bitkey/production/settings';
+// Derive the Worker name from the current hostname instead of
+// hardcoding one deployment's name: <name>.<account>.workers.dev
+// names the service; a custom domain cannot, so link the list.
+function cloudflareSettingsUrl(): string {
+  const host = window.location.hostname;
+  const workerName = host.endsWith('.workers.dev') ? host.split('.')[0] : '';
+  return workerName
+    ? `https://dash.cloudflare.com/?to=/:account/workers/services/view/${encodeURIComponent(workerName)}/production/settings`
+    : 'https://dash.cloudflare.com/?to=/:account/workers-and-pages';
+}
 
 export default function JwtWarningPage(props: JwtWarningPageProps) {
   const [seed, setSeed] = useState(0);
@@ -48,7 +56,7 @@ export default function JwtWarningPage(props: JwtWarningPageProps) {
             <li>
               {fixStep2Prefix}
               <a
-                href={CLOUDFLARE_SETTINGS_URL}
+                href={cloudflareSettingsUrl()}
                 className="jwt-inline-link"
                 target="_blank"
                 rel="noreferrer"

@@ -101,7 +101,7 @@
 Chrome、Firefox 官方扩展和 CLI 的测试结果来自移除公开设备查询之前的版本。详见[客户端兼容性](#客户端兼容性)。
 
 - 修复了部分 Bitwarden 客户端通过密码验证后，在初始化密码库时提示“意外错误”的问题。网页端使用 ML-DSA-44 签署账户公钥和安全状态，并用 XAES-256-GCM 加密签名私钥。
-- 新账户注册时自动生成 V2 账户签名。已有 2.0 账户更新后，**先在新版网页用主密码完整登录一次**，浏览器会校验原密钥对并补齐缺失的签名。保留原有 D1、KV 或 R2 及三个长期 Secret（`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`；前两个始终必需，第三个在保存远程备份设置前必需），无需重新注册。
+- 新账户注册时自动生成 V2 账户签名。已有 2.0 账户更新后，**先在新版网页用主密码完整登录一次**，浏览器会校验原密钥对并补齐缺失的签名。保留原有 D1、KV 或 R2 及全部长期 Secret（`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`，以及已设置的 `BACKUP_ENCRYPTION_KEY`；前两个始终必需，第三个在保存远程备份设置前必需，第四个在产生内层备份后必需），无需重新注册。
 - D1 自动添加签名字段，实例备份和恢复保留账户签名。若补签时网络中断，网页版仍可使用，下次用主密码登录时会重试。
 - 网页端默认不勾选“信任此设备 30 天”。主动勾选后，服务器通过 `Secure`、`HttpOnly`、`SameSite=Strict` Cookie 保存设备信任令牌。网页不再从登录响应正文或 `localStorage` 读取该令牌。网页信任最多 30 天，仅 Bitwarden 客户端可设为永久信任。联网退出时撤销当前浏览器的信任，离线解锁仍可单独启用。
 - 网页和 Bitwarden 客户端分开验证设备信任。旧记录无法区分来源，升级时会统一失效。**升级前请确认团队成员能使用各自的两步验证方式或恢复码**。下次需要两步验证时可重新选择信任设备。
@@ -274,6 +274,7 @@ FROM sends WHERE password_hash = '$invalid$';
 | `JWT_SECRET` | 至少 32 字符的强随机字符串，用于签发令牌和迁移旧版备份连接配置。 |
 | `ACCOUNT_ENCRYPTION_KEY` | 32 个随机字节的标准 Base64（44 字符，末尾为 `=`），加密数据库中的两步验证秘密和恢复码。 |
 | `BACKUP_SETTINGS_ENCRYPTION_KEY` | 保存或迁移备份连接配置时必需。单独生成 32 个随机字节并使用标准 Base64 编码，用于加密 WebDAV/S3 凭据。 |
+| `BACKUP_ENCRYPTION_KEY` | 推荐设置。单独生成 32 个随机字节并使用标准 Base64 编码，作备份内层 XAES-256-GCM 加密，恢复时只上传密文；不设置则保持单层备份、恢复上传明文恢复包。产生内层备份后丢失该密钥则无法恢复。 |
 
 **远程备份升级顺序**
 
@@ -424,6 +425,7 @@ Android、iOS 和桌面端尚待实测。浏览器扩展的双向编辑同步、
    - `JWT_SECRET`——至少 32 字符的强随机字符串（建议 64 位十六进制）。
    - `ACCOUNT_ENCRYPTION_KEY`——32 个随机字节的标准 Base64（44 字符，末尾 `=`）。
    - `BACKUP_SETTINGS_ENCRYPTION_KEY`——第三个长期 Secret，另一个独立的 32 字节标准 Base64 值；保存 WebDAV/S3 备份设置前必需，将来可能用远程备份的现在就设置。
+   - `BACKUP_ENCRYPTION_KEY`——推荐的第四个长期 Secret，另一个独立的 32 字节标准 Base64 值；备份内层 XAES-256-GCM 加密，恢复只上传密文（不设置保持单层、恢复上传明文恢复包）。产生内层备份后丢失则无法恢复。
    - `ADMIN_SETUP_KEY`——您自选的一次性首管理员密钥（强随机字符串；类型选 **Secret**，不要选 Text）；注册后删除。
    - `WEBAUTHN_ALLOWED_ORIGINS`——`https://<您的域名>`（不带尾部 `/`），Web Vault Passkey 必需；或用 `WEBAUTHN_RP_ID` 填裸主机名。
    - 仅远程备份需要：`BACKUP_ALLOWED_HOSTS`——逗号分隔的可信最终主机名（建议 Secret 类型）。
@@ -472,7 +474,7 @@ Android、iOS 和桌面端尚待实测。浏览器扩展的双向编辑同步、
 
 ## CLI 部署
 
-前置条件：Node.js 版本符合 `package.json` 的 `engines`、一个 Cloudflare 账号、已克隆本仓库。`npm run deploy` 部署前只跑本地 lockfile/域名校验（几秒）；`npm ci`、双 tsc（服务端 + webapp）、全测试与 registry 联网校验在 GitHub Actions CI 里跑，CI 红的提交不要部署。`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY` 任一为已知 dummy/占位值时全站返回 `500` 且 cron 全部跳过（含定时备份）；`JWT_SECRET` 缺失/太弱或首管理员初始化未完成时 cron 同样是 no-op，尽管触发器首次部署就已生效。务必生成真随机密钥，注册后删除 `ADMIN_SETUP_KEY`，不要留占位。以下顺序可独立完成首次部署；Secret 用 Wrangler 设置，敏感值不进仓库。
+前置条件：Node.js 版本符合 `package.json` 的 `engines`、一个 Cloudflare 账号、已克隆本仓库。`npm run deploy` 部署前只跑本地 lockfile/域名校验（几秒）；`npm ci`、双 tsc（服务端 + webapp）、全测试与 registry 联网校验在 GitHub Actions CI 里跑，CI 红的提交不要部署。`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`BACKUP_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY` 任一为已知 dummy/占位值时全站返回 `500` 且 cron 全部跳过（含定时备份）；`JWT_SECRET` 缺失/太弱或首管理员初始化未完成时 cron 同样是 no-op，尽管触发器首次部署就已生效。务必生成真随机密钥，注册后删除 `ADMIN_SETUP_KEY`，不要留占位。以下顺序可独立完成首次部署；Secret 用 Wrangler 设置，敏感值不进仓库。
 
 ```powershell
 git clone https://github.com/linuxbt/bitkey.git

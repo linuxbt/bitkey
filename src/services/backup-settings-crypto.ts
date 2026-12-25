@@ -81,9 +81,10 @@ async function deriveLegacyRuntimeKey(secret: string): Promise<CryptoKey> {
 export class BackupSettingsKeyError extends Error {}
 
 function settingsKey(env: Env): Promise<CryptoKey> {
-  const encoded = env.BACKUP_SETTINGS_ENCRYPTION_KEY || '';
+  const encoded = (env.BACKUP_SETTINGS_ENCRYPTION_KEY || '').trim();
   if (!/^[A-Za-z0-9+/]{43}=$/.test(encoded) || bytesToBase64(base64ToBytes(encoded)) !== encoded ||
-      [env.JWT_SECRET, env.ACCOUNT_ENCRYPTION_KEY, env.ADMIN_SETUP_KEY].includes(encoded)) {
+      [env.JWT_SECRET, env.ACCOUNT_ENCRYPTION_KEY, env.BACKUP_ENCRYPTION_KEY, env.ADMIN_SETUP_KEY]
+        .some((other) => typeof other === 'string' && other.trim() === encoded)) {
     throw new BackupSettingsKeyError('BACKUP_SETTINGS_ENCRYPTION_KEY must be an independent base64-encoded random 32-byte key');
   }
   return crypto.subtle.importKey('raw', base64ToBytes(encoded), AES_GCM_ALGORITHM, false, ['encrypt', 'decrypt']);

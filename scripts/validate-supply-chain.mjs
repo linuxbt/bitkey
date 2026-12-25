@@ -1389,6 +1389,17 @@ const MUST_IGNORE = [
   'nested/prod.dev.vars',
   '.codex/config.toml',
   'nested/.codex/session.json',
+  // final-low: remaining archive/secret shapes.
+  'backup.tar',
+  'nested/vault.tar.xz',
+  'export.tar.zst',
+  'foo-backup.7z',
+  'nested/foo_backup.rar',
+  'secrets.csv',
+  'tokens.csv',
+  'api-keys.json',
+  'nested/auth_token.txt',
+  'session-20261226.json',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.
@@ -1617,6 +1628,7 @@ export const SECRET_VARS_DENYLIST = new Set([
 // runtime vars that look enabled but change nothing, so they are
 // denied there with build-variable wording, not Secret wording.
 export const BUILD_ONLY_VARS_DENYLIST = new Set([
+  'SKIP_DEPENDENCY_INSTALL',
   'ENABLE_API_KEY',
   'ENABLE_SEND',
   'ENABLE_INVITES',

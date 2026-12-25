@@ -156,22 +156,23 @@ test('tamper: inner byte, outer byte, manifest, signature, transplant all reject
   const archive = await buildBackupArchive(f.env, new Date(), { includeAttachments: false });
   const restored = await cliDecryptOuter(archive.bytes, f.privateKey, f.ecdhPrivateKey);
 
-  // Inner ciphertext byte flip.
+  // Inner ciphertext byte flip: signature verification runs BEFORE
+  // inner decryption, so this is rejected as a signature mismatch.
   const innerTampered = { ...restored, 'db.inner': Uint8Array.from(restored['db.inner']) };
   innerTampered['db.inner'][innerTampered['db.inner'].length - 1] ^= 1;
-  await assert.rejects(parseBackupArchive(zipSync(innerTampered), f.env), /inner layer could not be decrypted/);
+  await assert.rejects(parseBackupArchive(zipSync(innerTampered), f.env), /signature does not match/);
 
-  // Manifest tamper (strip innerEncryption marker) breaks inner AAD.
+  // Manifest tamper (strip innerEncryption marker): signature first.
   const manifest = JSON.parse(new TextDecoder().decode(restored['manifest.json']));
   delete manifest.innerEncryption;
   const manifestTampered = { ...restored, 'manifest.json': new TextEncoder().encode(JSON.stringify(manifest)) };
-  await assert.rejects(parseBackupArchive(zipSync(manifestTampered), f.env), /inner layer could not be decrypted/);
+  await assert.rejects(parseBackupArchive(zipSync(manifestTampered), f.env), /signature does not match/);
 
   // Transplant db.inner into a second archive (same key, different manifest).
   const archive2 = await buildBackupArchive(f.env, new Date(Date.now() + 60_000), { includeAttachments: false });
   const restored2 = await cliDecryptOuter(archive2.bytes, f.privateKey, f.ecdhPrivateKey);
   const transplanted = { ...restored2, 'db.inner': restored['db.inner'] };
-  await assert.rejects(parseBackupArchive(zipSync(transplanted), f.env), /inner layer could not be decrypted/);
+  await assert.rejects(parseBackupArchive(zipSync(transplanted), f.env), /signature does not match/);
 
   // Outer db.enc byte flip: CLI decryption must fail.
   const outerFiles = unzipSync(archive.bytes);

@@ -66,6 +66,9 @@
       "BACKUP_SETTINGS_ENCRYPTION_KEY": {
         "description": "Set as a Cloudflare Secret (not plain Text). Independent random 32-byte key in standard Base64 for WebDAV/S3 credentials"
       },
+      "BACKUP_ENCRYPTION_KEY": {
+        "description": "Recommended. Set as a Cloudflare Secret (not plain Text). Another independent random 32-byte key in standard Base64; inner XAES-256-GCM backup layer so a restore uploads only ciphertext. Preserve it permanently once inner-layer backups exist"
+      },
       "ADMIN_SETUP_KEY": {
         "description": "One-time first-administrator setup key you choose yourself. Set as a Cloudflare Secret (not plain Text) before first registration; it can be deleted after the first admin account is created"
       },

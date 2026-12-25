@@ -651,15 +651,6 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         429
       );
     }
-    // Progressive delay overlaps user lookup + password verification
-    // and is paid only on failure responses: it throttles guessing
-    // throughput, while a correct password (challenge or full login)
-    // must not make the owner wait out retained failures from an
-    // earlier incident on every login for the rest of the hour.
-    const accountDelay = accountCheck.delayMs > 0
-      ? new Promise((resolve) => setTimeout(resolve, accountCheck.delayMs))
-      : null;
-
     const user = lookup.user;
     let valid = false;
     let passwordValid = false;
@@ -677,7 +668,6 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       valid = !!user && user.status === 'active' && passwordValid && !lookup.device?.banned;
     }
     if (!valid || !user || validateKdfConfig(user)) {
-      if (accountDelay) await accountDelay;
       // deep6000: a CORRECT password refused only for banned
       // device / inactive account / invalid KDF config is not a
       // guess: refund the cross-IP account slot (the IP failure
@@ -748,8 +738,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       }
 
       const failTwoFactor = async (reason: string) => {
-        if (accountDelay) await accountDelay;
-        return recordFailedTwoFactorAndBuildResponse(
+          return recordFailedTwoFactorAndBuildResponse(
           env, request, rateLimit, loginIdentifier, user,
           normalizedTwoFactorProvider, reason, deviceInfo.deviceIdentifier
         );
@@ -816,8 +805,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
           await storage.batchStatements(
             rateLimit.loginRefundStatements(loginIdentifier, loginCheck.reservationKey, accountIdentifier, accountCheck.windowAnchor)
           ).catch(() => undefined);
-          if (accountDelay) await accountDelay;
-          return identityErrorResponse(
+              return identityErrorResponse(
             `Too many failed two-factor attempts. Try again in ${Math.ceil((totpBudget.retryAfterSeconds ?? 3600) / 60)} minutes.`,
             'TooManyRequests',
             429

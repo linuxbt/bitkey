@@ -1228,6 +1228,7 @@ const zhCN: Record<string, string> = {
   "txt_import_zip_duplicate_data_json": "ZIP 内有多个 data.json，已中止导入。",
   "txt_export_attachment_name_decrypt_failed": "附件名解密失败，已中止 ZIP 导出。",
   "txt_export_attachments_skipped_missing": "导出已完成，但有 {count} 个附件文件缺失（404），已跳过。",
+  "txt_export_damaged_unused_folders": "导出完成，但有 {count} 个未使用文件夹无法解密，已以空名称导出。",
   "txt_backup_archive_bounds_exceeded": "备份归档超出恢复上限（条目过多、重复或体积过大），已拒绝。",
   "txt_import_zip_password_required": "该 ZIP 需要密码。",
   "txt_import_invalid_json_file": "JSON 文件无效",

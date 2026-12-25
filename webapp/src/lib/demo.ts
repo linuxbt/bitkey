@@ -1086,7 +1086,7 @@ function sendFromDraft(draft: SendDraft, current?: Send | null): Send {
     decName: draft.name || '',
     notes: draft.notes || '',
     decNotes: draft.notes || '',
-    text: isFile ? null : { text: draft.text || '', hidden: false },
+    text: isFile ? null : { text: draft.text || '', hidden: draft.textHidden ?? current?.text?.hidden ?? false },
     decText: isFile ? '' : draft.text || '',
     key: current?.key || createDemoId('send-key'),
     accessCount: current?.accessCount || 0,

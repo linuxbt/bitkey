@@ -54,7 +54,7 @@ export class AuthService {
     if (typeof inputHash !== 'string' || inputHash.length > 1024) return false;
     // Authenticated master-password checks are a guessing oracle for a
     // stolen session, so they draw on a cross-IP per-account budget
-    // (30 retained failures/hour, progressive delay) instead of a
+    // (5 retained failures/hour) instead of a
     // separate 10-per-2-minutes bucket (300/hour). The bucket key
     // matches identity's accountRateLimitKey('password', email), but
     // the authenticated flag puts these attempts on their own row
@@ -67,7 +67,6 @@ export class AuthService {
     const limiter = userId ? new RateLimitService(this.env.DB) : null;
     let budgetKey: string | null = null;
     let budgetWindowAnchor: number | undefined;
-    let delayMs = 0;
     if (limiter) {
       const subject = String(email || '').trim().toLowerCase() || 'unknown';
       const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`password:${subject}`));
@@ -76,14 +75,8 @@ export class AuthService {
       const budget = await limiter.reserveAccountLoginAttempt(budgetKey, { authenticated: true });
       if (!budget.allowed) return false;
       budgetWindowAnchor = budget.windowAnchor;
-      delayMs = budget.delayMs;
     }
     const valid = await verifyPasswordVerifier(inputHash, storedHash, email);
-    // Delay throttles guessing: paid on failure only, never by the
-    // owner presenting the correct password.
-    if (!valid && delayMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-    }
     if (valid && limiter && budgetKey) {
       try {
         await limiter.refundAccountLoginAttempt(budgetKey, { authenticated: true, windowAnchor: budgetWindowAnchor });

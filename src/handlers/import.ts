@@ -887,10 +887,16 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       // write paths; the full JSON double-counted name/notes/key
       // against the vault quota and could 413 a whole batch.
       const data = buildCipherData(cipher, cipher.folderId ?? null);
+      // Folder-delete race: the folder may be deleted after the
+      // existing-folder check above and before this insert; its
+      // delete batch already cleared references, so inserting the
+      // stale folder_id would resurrect a dangling reference. Guard
+      // atomically in the INSERT: folder gone -> import unfiled.
       return env.DB
         .prepare(
           'INSERT INTO ciphers(id, user_id, type, folder_id, name, notes, favorite, data, reprompt, key, created_at, updated_at, archived_at, deleted_at) ' +
-          'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
+          'VALUES(?, ?, ?, CASE WHEN ? IS NOT NULL AND EXISTS(SELECT 1 FROM folders WHERE id = ? AND user_id = ?) THEN ? ELSE NULL END, ?, ?, ?, ' +
+          "CASE WHEN ? IS NOT NULL AND EXISTS(SELECT 1 FROM folders WHERE id = ? AND user_id = ?) THEN ? ELSE json_set(?, '$.folderId', NULL) END, ?, ?, ?, ?, ?, ?) " +
           'ON CONFLICT(id) DO NOTHING'
         )
         .bind(
@@ -898,9 +904,16 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
           cipher.userId,
           Number(cipher.type) || 1,
           bindNull(cipher.folderId),
+          bindNull(cipher.folderId),
+          userId,
+          bindNull(cipher.folderId),
           bindNull(cipher.name),
           bindNull(cipher.notes),
           cipher.favorite ? 1 : 0,
+          bindNull(cipher.folderId),
+          bindNull(cipher.folderId),
+          userId,
+          data,
           data,
           bindNull(cipher.reprompt ?? 0),
           bindNull(cipher.key),

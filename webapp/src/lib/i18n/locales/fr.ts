@@ -1225,6 +1225,7 @@ const fr: Record<string, string> = {
   "txt_import_zip_duplicate_data_json": "ZIP archive contains more than one data.json; import aborted.",
   "txt_export_attachment_name_decrypt_failed": "An attachment name could not be decrypted; ZIP export aborted.",
   "txt_export_attachments_skipped_missing": "Export terminé, mais {count} fichier(s) joint(s) étaient introuvables (404) et ont été ignorés.",
+  "txt_export_damaged_unused_folders": "Export terminé, mais {count} dossier(s) inutilisé(s) n'ont pas pu être déchiffrés et ont été exportés avec un nom vide.",
   "txt_backup_archive_bounds_exceeded": "L'archive de sauvegarde dépasse les limites de restauration (trop d'entrées, doublons ou trop volumineuse) et a été refusée.",
   "txt_import_zip_password_required": "Le mot de passe ZIP est requis.",
   "txt_import_invalid_json_file": "Fichier JSON invalide",

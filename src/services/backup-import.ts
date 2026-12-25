@@ -1905,7 +1905,9 @@ export async function importBackupArchiveBytes(
       },
     };
   } catch (error) {
-    await progress?.({
+    // Progress reporting is best-effort here: a callback failure must
+    // not mask the original error or skip the cleanup below.
+    await Promise.resolve(progress?.({
       source: 'local',
       step: 'local_failed',
       fileName,
@@ -1915,7 +1917,7 @@ export async function importBackupArchiveBytes(
       done: true,
       ok: false,
       error: error instanceof Error ? error.message : String(error),
-    });
+    })).catch(() => undefined);
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
     if (!swapped) {
       // Live database and live blobs were never touched; drop the staging
@@ -2143,7 +2145,9 @@ export async function importRemoteBackupArchiveBytes(
       },
     };
   } catch (error) {
-    await progress?.({
+    // Progress reporting is best-effort here: a callback failure must
+    // not mask the original error or skip the cleanup below.
+    await Promise.resolve(progress?.({
       source: 'remote',
       step: 'remote_failed',
       fileName,
@@ -2153,7 +2157,7 @@ export async function importRemoteBackupArchiveBytes(
       done: true,
       ok: false,
       error: error instanceof Error ? error.message : String(error),
-    });
+    })).catch(() => undefined);
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
     if (!swapped) {
       await deleteStagedBlobs(env, stagedBlobs);

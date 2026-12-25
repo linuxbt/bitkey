@@ -2366,7 +2366,7 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
   }
 
   // Cross-IP account budget, reserved atomically BEFORE verification
-  // (progressive delay, then the 5/hour cap): the per-IP budget above
+  // (5/hour cap): the per-IP budget above
   // alone lets an attacker who knows the master password guess the
   // recovery code from rotating IPs without bound. Success refunds the
   // reservation; failure keeps it counted. Keyed by the submitted email
@@ -2380,12 +2380,6 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
       429
     );
   }
-  // deep3000: progressive delay overlaps verification and is paid
-  // only on failure; a correct recovery must not wait it out.
-  const accountDelay = accountCheck.delayMs > 0
-    ? new Promise((resolve) => setTimeout(resolve, accountCheck.delayMs))
-    : null;
-
   const user = await storage.getUser(email);
   // Missing/inactive accounts verify against a null verifier, which pays the
   // same dummy KDF cost as a real check (mirroring the login path), so the
@@ -2403,7 +2397,6 @@ export async function handleRecoverTwoFactor(request: Request, env: Env): Promis
   // requests and budget-exhausted 429s return earlier and are not
   // logged per attempt, so this cannot become a write amplifier.
   const failRecover = async (reason: string): Promise<Response> => {
-    if (accountDelay) await accountDelay;
     await rateLimit.recordFailedLogin(recoverLimitKey);
     await safeWriteAuditEventSampled(env, {
       actorUserId: user?.id ?? null,

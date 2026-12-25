@@ -281,9 +281,26 @@ function buildJoinedPath(...segments: string[]): string {
 function normalizeRelativePath(path: string): string {
   const normalized = trimSlashes(path).replace(/\\/g, '/');
   if (!normalized) return '';
-  const parts = normalized.split('/').filter(Boolean);
-  if (parts.some((part) => part === '.' || part === '..')) {
+  if (normalized.length > 1024) {
     throw new Error('Invalid remote backup path');
+  }
+  const parts = normalized.split('/').filter(Boolean);
+  for (const part of parts) {
+    // Percent-encoded dot/slash segments (%2e%2e, %2f) must not
+    // slip past the raw check and collapse outside the configured
+    // prefix after a downstream decode; control chars never belong
+    // in a remote path either.
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(part);
+    } catch {
+      throw new Error('Invalid remote backup path');
+    }
+    if (decoded === '.' || decoded === '..'
+      || decoded.includes('/') || decoded.includes('\\')
+      || /[\u0000-\u001F\u007F]/.test(decoded)) {
+      throw new Error('Invalid remote backup path');
+    }
   }
   return parts.join('/');
 }
@@ -332,10 +349,16 @@ function sortRemoteItems(items: RemoteBackupItem[]): RemoteBackupItem[] {
   });
 }
 
-function decodeXmlText(value: string): string {
-  // deep1440: CDATA sections carry literal text; strip the wrapper
-  // instead of returning it as part of the value.
-  value = value.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
+export function decodeXmlText(value: string): string {
+  // CDATA sections carry literal text: entity references inside them
+  // must NOT be decoded. Split first, decode only the non-CDATA parts.
+  return value.split(/(<!\[CDATA\[[\s\S]*?\]\]>)/g).map((part) => {
+    if (part.startsWith('<![CDATA[')) return part.slice(9, -3);
+    return decodeXmlEntities(part);
+  }).join('');
+}
+
+function decodeXmlEntities(value: string): string {
   // deep1080: full predefined set + numeric character references
   // (decimal/hex), bounded to valid scalar values.
   return value.replace(/&(amp|lt|gt|quot|apos|#\d{1,7}|#x[0-9a-fA-F]{1,6});/g, (_match, entity: string) => {

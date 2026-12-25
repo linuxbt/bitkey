@@ -354,12 +354,17 @@ export async function updateSend(
     key: send.key,
     text: {
       text: textCipher,
-      hidden: false,
+      // Echo the stored hidden flag: forcing false would unhide a
+      // hidden text Send on every ordinary Web edit.
+      hidden: draft.textHidden ?? send.text?.hidden ?? false,
     },
     maxAccessCount,
-    // '' clears the stored password inside this update (one proof
-    // covers the removal plus any earlier deletion date); null
-    // means unchanged.
+    // Removing the password inside this combined update must say so
+    // explicitly: an empty-string password means "unchanged" on the
+    // server, so authType None (2) is what clears it (one proof
+    // covers the removal plus any earlier deletion date). Setting a
+    // password likewise names authType Password (1).
+    ...(clearPassword ? { authType: 2 } : passwordHash ? { authType: 1 } : {}),
     password: clearPassword ? '' : passwordHash,
     // Echo the stored hideEmail verbatim: always sending false would
     // reveal a hidden creator email (true -> false) on every ordinary

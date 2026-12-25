@@ -2,14 +2,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { unzipSync, zipSync } from 'fflate';
 import { ensureStorageSchema } from '../src/services/storage-schema';
 import { StorageService } from '../src/services/storage';
 import {
   MAX_BACKUP_DB_ENC_BYTES as ARCHIVE_MAX_DB_ENC,
   buildBackupArchive,
+  parseBackupArchive,
 } from '../src/services/backup-archive';
-import { importBackupArchiveBytes } from '../src/services/backup-import';
+import { importBackupArchiveBytes, RESTORE_QUIESCE_CONFIG_KEY } from '../src/services/backup-import';
+import { isBackupInnerContainer } from '../src/services/backup-inner-crypto';
 import {
   MAX_BACKUP_DB_ENC_BYTES,
   MAX_BACKUP_DB_JSON_BYTES,
@@ -20,11 +23,12 @@ import {
   importAndAuditRemoteBackupFile,
   backupDestinationBindingIdentity,
   stashRemoteRestoreConfirmation,
+  handleAdminExportBackup,
 } from '../src/handlers/backup';
 import { exportPublicKey, decryptBackup } from '../src/crypto/backup-v4/index.js';
 import { generateHybridKeyPair } from '../src/utils/hybrid-kem.js';
 import { decryptBackupArchive } from './bitkey-recovery.js';
-import type { Env } from '../src/types';
+import type { Env, User } from '../src/types';
 
 // Regression tests for the backup-restore hardening group:
 // 1. whole-instance restore clears live devices/invites/auth_requests
@@ -244,4 +248,74 @@ test('3. recovery CLI db.enc cap is the shared server formula', async () => {
     decryptBackupArchive({ backupFile: overLimit, recoveryFile: '{}', passphrase: 'x' }),
     /database payload is too large/
   );
+});
+
+
+// --- deep6480 batch 2 ---
+async function innerArchiveFiles(f: Awaited<ReturnType<typeof fixture>>) {
+  f.sqlite.exec('UPDATE users SET kdf_memory = 256');
+  f.env.BACKUP_ENCRYPTION_KEY = randomBytes(32).toString('base64');
+  const archive = await buildBackupArchive(f.env, new Date(), { includeAttachments: false });
+  const files = unzipSync(archive.bytes);
+  const decrypted = await decryptBackup({
+    privateKey: f.pair.mlkemSecretKey,
+    ecdhPrivateKey: f.pair.ecdhPrivateKey,
+    container: files['db.enc'],
+  });
+  const total = decrypted.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const payload = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of decrypted.chunks) { payload.set(chunk, offset); offset += chunk.length; }
+  assert.ok(isBackupInnerContainer(payload));
+  return {
+    'manifest.json': files['manifest.json'],
+    'signature.json': files['signature.json'],
+    'db.inner': payload,
+  } as Record<string, Uint8Array>;
+}
+
+test('batch2: inner decryption happens only after signature verification', async (ctx) => {
+  const f = await fixture(ctx);
+  const restored = await innerArchiveFiles(f);
+  const tampered = { ...restored, 'db.inner': Uint8Array.from(restored['db.inner']) };
+  tampered['db.inner'][tampered['db.inner'].length - 1] ^= 1;
+  await assert.rejects(parseBackupArchive(zipSync(tampered), f.env), /signature does not match/);
+});
+
+test('batch2: restore progress callback failure does not mask original error or cleanup', async (ctx) => {
+  const f = await fixture(ctx);
+  const restored = await innerArchiveFiles(f);
+  const progress = async (event: { step: string }) => {
+    throw new Error(`progress-boom-${event.step}`);
+  };
+  await assert.rejects(
+    importBackupArchiveBytes(zipSync(restored), f.env, 'u1', true, progress as any),
+    /progress-boom-local_create_shadow/
+  );
+  const shadows = f.sqlite.prepare(
+    "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%shadow%'").all() as any[];
+  assert.equal(shadows.length, 0);
+});
+
+test('batch2: local backup export is fenced during a restore', async (ctx) => {
+  const f = await fixture(ctx);
+  f.sqlite.prepare('INSERT INTO config (key, value) VALUES (?, ?)')
+    .run(RESTORE_QUIESCE_CONFIG_KEY, `token:${Date.now() + 60_000}`);
+  const actor = { id: 'u1', role: 'admin', status: 'active' } as User;
+  const response = await handleAdminExportBackup(
+    new Request('https://example.test/api/admin/backup/export', { method: 'POST' }), f.env, actor);
+  assert.equal(response.status, 409);
+});
+
+test('batch2: restore-success audit best-effort; ru pCloud domain; docs mention inner key', () => {
+  const handlers = readFileSync(new URL('../src/handlers/backup.ts', import.meta.url), 'utf8');
+  assert.equal((handlers.match(/writeRestoreAuditLogBestEffort\(storage/g) || []).length, 3);
+  const ru = readFileSync(new URL('../webapp/src/lib/i18n/locales/ru.ts', import.meta.url), 'utf8');
+  assert.ok(ru.includes('https://webdav.pcloud.com/'));
+  assert.ok(!ru.includes('ploud.com'));
+  for (const doc of ['../README.md', '../README_ZH.md', '../SECURITY.md',
+    '../Bitkey-Beginners-Guide.md', '../Bitkey-新手部署教程.md']) {
+    const text = readFileSync(new URL(doc, import.meta.url), 'utf8');
+    assert.ok(text.includes('BACKUP_ENCRYPTION_KEY'), `${doc} must document BACKUP_ENCRYPTION_KEY`);
+  }
 });

@@ -592,7 +592,7 @@ function foldPascalAliases(target: Record<string, any>, keys: readonly string[])
 
 export function normalizeCipherForStorage(cipher: Cipher): Cipher {
   foldPascalAliases(cipher as any, CIPHER_PASCAL_ALIASES);
-  cipher.login = normalizeCipherLoginForStorage(cipher.login);
+  cipher.login = normalizeCipherLoginForStorage(getAliasedProp(cipher as any, ['login', 'Login']).value);
   delete cipher.Login;
   // Fold PascalCase typed-object aliases into camelCase and normalize
   // inner keys, so plaintext cannot hide under Card/Identity/etc. in the
@@ -690,7 +690,7 @@ export function normalizeCipherForStorage(cipher: Cipher): Cipher {
     }
   }
   if (cipher.login && typeof cipher.login === 'object') {
-    const login = cipher.login as any;
+    const login = (cipher.login ?? (cipher as any).Login) as any;
     if (login.autofillOnPageLoad !== undefined) {
       // Legacy rows only (write paths reject non-booleans): 1/0 map
       // to true/false, anything else ("false") is unset, never true.
@@ -864,16 +864,17 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
   if (cipher.notes != null && cipher.notes !== '' && !optionalEncStringWithin(cipher.notes, LIMITS.request.cipherNotesMaxEncLength)) return `Cipher notes must be an encrypted string up to ${LIMITS.request.cipherNotesMaxEncLength} characters.`;
   if (cipher.key != null && cipher.key !== '' && !optionalEncStringWithin(cipher.key, LIMITS.request.cipherKeyMaxLength)) return `Cipher key must be an encrypted string up to ${LIMITS.request.cipherKeyMaxLength} characters.`;
 
-  const login = cipher.login as any;
+  const login = (cipher.login ?? (cipher as any).Login) as any;
   if (login && typeof login === 'object') {
     if (login.username != null && login.username !== '' && !optionalEncStringWithin(login.username, LIMITS.request.loginUsernameMaxEncLength)) return `Login username must be an encrypted string up to ${LIMITS.request.loginUsernameMaxEncLength} characters.`;
     if (login.password != null && login.password !== '' && !optionalEncStringWithin(login.password, LIMITS.request.loginPasswordMaxEncLength)) return `Login password must be an encrypted string up to ${LIMITS.request.loginPasswordMaxEncLength} characters.`;
     if (login.totp != null && login.totp !== '' && !optionalEncStringWithin(login.totp, LIMITS.request.loginTotpMaxEncLength)) return `Login TOTP must be an encrypted string up to ${LIMITS.request.loginTotpMaxEncLength} characters.`;
     if (login.uri != null && login.uri !== '' && !optionalEncStringWithin(login.uri, 10000)) return 'Login URI must be an encrypted string up to 10000 characters.';
 
-    if (Array.isArray(login.uris)) {
-      if (login.uris.length > LIMITS.request.cipherMaxUris) return `Login URIs exceed the maximum of ${LIMITS.request.cipherMaxUris} entries.`;
-      for (const uri of login.uris) {
+    const uris = login.uris ?? login.Uris;
+    if (Array.isArray(uris)) {
+      if (uris.length > LIMITS.request.cipherMaxUris) return `Login URIs exceed the maximum of ${LIMITS.request.cipherMaxUris} entries.`;
+      for (const uri of uris) {
         if (!uri || typeof uri !== 'object') continue;
         if (uri.uri != null && uri.uri !== '' && !optionalEncStringWithin(uri.uri, 10000)) return 'Login URI must be an encrypted string up to 10000 characters.';
         if (uri.uriChecksum != null && uri.uriChecksum !== '' && !optionalEncStringWithin(uri.uriChecksum, 10000)) return 'Login URI checksum must be an encrypted string up to 10000 characters.';
@@ -881,9 +882,10 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
     }
 
     // Validate FIDO2 credentials — all encrypted-string fields, both required and optional, must be valid.
-    if (Array.isArray(login.fido2Credentials)) {
-      if (login.fido2Credentials.length > LIMITS.request.cipherMaxFido2Credentials) return `FIDO2 credentials exceed the maximum of ${LIMITS.request.cipherMaxFido2Credentials} entries.`;
-      for (const cred of login.fido2Credentials) {
+    const fido2Credentials = login.fido2Credentials ?? login.Fido2Credentials;
+    if (Array.isArray(fido2Credentials)) {
+      if (fido2Credentials.length > LIMITS.request.cipherMaxFido2Credentials) return `FIDO2 credentials exceed the maximum of ${LIMITS.request.cipherMaxFido2Credentials} entries.`;
+      for (const cred of fido2Credentials) {
         // deep2880: same bar as import — a non-object entry or a
         // credential missing a required field is a broken shell
         // that sync would silently drop. Refuse the live
@@ -937,9 +939,10 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
   }
 
   // Validate password history — each password must be an encrypted string.
-  if (Array.isArray(cipher.passwordHistory)) {
-    if (cipher.passwordHistory.length > LIMITS.request.cipherMaxPasswordHistory) return `Password history exceeds the maximum of ${LIMITS.request.cipherMaxPasswordHistory} entries.`;
-    for (const entry of cipher.passwordHistory) {
+  const passwordHistory = cipher.passwordHistory ?? (cipher as any).PasswordHistory;
+  if (Array.isArray(passwordHistory)) {
+    if (passwordHistory.length > LIMITS.request.cipherMaxPasswordHistory) return `Password history exceeds the maximum of ${LIMITS.request.cipherMaxPasswordHistory} entries.`;
+    for (const entry of passwordHistory) {
       if (!entry || typeof entry !== 'object') continue;
       if (entry.password != null && entry.password !== '' && !optionalEncStringWithin(entry.password, 10000)) return 'Password history entry must be an encrypted string.';
     }
@@ -947,9 +950,10 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
 
   // Custom fields are an array of small encrypted entries: bound both the count
   // and the per-entry encrypted value length.
-  if (Array.isArray((cipher as any).fields)) {
-    if ((cipher as any).fields.length > LIMITS.request.cipherMaxFields) return `Cipher fields exceed the maximum of ${LIMITS.request.cipherMaxFields} entries.`;
-    for (const field of (cipher as any).fields) {
+  const cipherFields = (cipher as any).fields ?? (cipher as any).Fields;
+  if (Array.isArray(cipherFields)) {
+    if (cipherFields.length > LIMITS.request.cipherMaxFields) return `Cipher fields exceed the maximum of ${LIMITS.request.cipherMaxFields} entries.`;
+    for (const field of cipherFields) {
       if (!field || typeof field !== 'object') continue;
       if (field.name != null && field.name !== '' && !optionalEncStringWithin(field.name, LIMITS.request.cipherFieldNameMaxEncLength)) return `Cipher field name must be an encrypted string up to ${LIMITS.request.cipherFieldNameMaxEncLength} characters.`;
       if (field.value != null && field.value !== '' && !optionalEncStringWithin(field.value, LIMITS.request.cipherFieldValueMaxEncLength)) return `Cipher field value must be an encrypted string up to ${LIMITS.request.cipherFieldValueMaxEncLength} characters.`;
@@ -1223,24 +1227,17 @@ function validateIncomingAttachmentMetadata(cipherData: any, storedAttachments: 
   }
   for (const item of items) {
     if (item.id.length > 128) return 'Attachment id is too long.';
-    // deep1440: caps are 2048 now, but echoing the stored value back
-    // unchanged stays allowed so legacy over-cap rows remain editable.
-    const stored = storedAttachments.find((a) => a.id === item.id);
-    // deep3240: an explicit empty fileName is not a rename to
-    // nothing; refuse it instead of silently ignoring the field
-    // (echoing a legacy stored empty value stays allowed).
+    // No legacy echo exemption: over-cap or plaintext metadata is
+    // refused even when it matches the stored row.
     if (item.hasFileName && typeof item.fileName === 'string'
-      && item.fileName.trim() === ''
-      && String(stored?.fileName || '').trim() !== '') {
+      && item.fileName.trim() === '') {
       return 'Attachment fileName must not be empty.';
     }
     if (item.hasFileName && item.fileName != null && item.fileName !== ''
-      && String(item.fileName).trim() !== String(stored?.fileName || '').trim()
       && !optionalEncStringWithin(item.fileName, LIMITS.request.attachmentFileNameMaxLength)) {
       return `Attachment fileName must be an encrypted string up to ${LIMITS.request.attachmentFileNameMaxLength} characters.`;
     }
     if (item.hasKey && item.key != null && item.key !== ''
-      && String(item.key).trim() !== String(stored?.key || '').trim()
       && !optionalEncStringWithin(item.key, LIMITS.request.attachmentKeyMaxLength)) {
       return `Attachment key must be an encrypted string up to ${LIMITS.request.attachmentKeyMaxLength} characters.`;
     }
@@ -2021,7 +2018,7 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
   // deep3480: a dedup replay returns the original item; include its
   // current attachments so the retrying client does not briefly
   // believe they are gone. Fresh creates skip the extra query.
-  const replayAttachments = created ? [] : await storage.getAttachmentsByCipher(storedCipher.id);
+  const replayAttachments = created ? [] : await storage.getAttachmentsByCipher(storedCipher.id, { completedOnly: true });
   return jsonResponse(
     cipherToResponse(storedCipher, replayAttachments, responseOptions),
     200
@@ -2060,7 +2057,7 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   // deep1080: an empty full-update must not clear folder/notes/fields/
   // typed payload via replacement semantics; return current as no-op.
   if (Object.keys(cipherData).length === 0) {
-    const attachments = await storage.getAttachmentsByCipher(existingCipher.id);
+    const attachments = await storage.getAttachmentsByCipher(existingCipher.id, { completedOnly: true });
     return jsonResponse(cipherToResponse(
       existingCipher, attachments, cipherResponseOptionsForRequest(request)));
   }
@@ -2324,7 +2321,7 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
     && incomingKeyNormalized === storedKey
     && (cipher.archivedAt ?? null) === (existingCipher.archivedAt ?? null)
     && !cipherContentChanged(existingCipher, cipher)) {
-    const attachments = await storage.getAttachmentsByCipher(existingCipher.id);
+    const attachments = await storage.getAttachmentsByCipher(existingCipher.id, { completedOnly: true });
     return jsonResponse(cipherToResponse(
       existingCipher, attachments, cipherResponseOptionsForRequest(request)));
   }
@@ -2526,7 +2523,7 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
-  const attachments = await storage.getAttachmentsByCipher(cipher.id);
+  const attachments = await storage.getAttachmentsByCipher(cipher.id, { completedOnly: true });
   const responseOptions = cipherResponseOptionsForRequest(request);
 
   return attachRotatedRecoveryCode(jsonResponse(
@@ -2559,10 +2556,10 @@ export async function handleDeleteCipher(
   // deep1320: re-trashing an already-trashed item is a true no-op:
   // no write, no revision bump, no duplicate audit event.
   if (cipher.deletedAt) {
-    const attachments = await storage.getAttachmentsByCipher(cipher.id);
+    const attachments = await storage.getAttachmentsByCipher(cipher.id, { completedOnly: true });
     return jsonResponse(cipherToResponse(cipher, attachments, cipherResponseOptionsForRequest(request)));
   }
-  const attachmentsPromise = storage.getAttachmentsByCipher(cipher.id).catch(() => []);
+  const attachmentsPromise = storage.getAttachmentsByCipher(cipher.id, { completedOnly: true }).catch(() => []);
   const budgetReservation: BulkBudgetReservation = { units: 0 };
   {
     const denied = await bulkCipherBudgetGate(
@@ -2788,7 +2785,7 @@ export async function handleRestoreCipher(request: Request, env: Env, userId: st
 
   // deep840 L1: restoring a live item is an idempotent no-op.
   if (!cipher.deletedAt) {
-    const attachments = await storage.getAttachmentsByCipher(cipher.id);
+    const attachments = await storage.getAttachmentsByCipher(cipher.id, { completedOnly: true });
     return jsonResponse(cipherToResponse(cipher, attachments, cipherResponseOptionsForRequest(request)));
   }
   const expectedUpdatedAt = cipher.updatedAt;
@@ -2809,7 +2806,7 @@ export async function handleRestoreCipher(request: Request, env: Env, userId: st
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
 
-  const attachments = await storage.getAttachmentsByCipher(cipher.id);
+  const attachments = await storage.getAttachmentsByCipher(cipher.id, { completedOnly: true });
   return jsonResponse(
     cipherToResponse(cipher, attachments, cipherResponseOptionsForRequest(request))
   );
@@ -2907,7 +2904,7 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
   const partialChanged = normalizeOptionalId(cipher.folderId) !== originalFolderId
     || !!cipher.favorite !== originalFavorite;
   if (!partialChanged) {
-    const attachments = await storage.getAttachmentsByCipher(cipher.id);
+    const attachments = await storage.getAttachmentsByCipher(cipher.id, { completedOnly: true });
     return attachRotatedRecoveryCode(jsonResponse(
       cipherToResponse(cipher, attachments, cipherResponseOptionsForRequest(request))
     ), stepUpResult);
@@ -2930,7 +2927,7 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
 
-  const attachments = await storage.getAttachmentsByCipher(cipher.id);
+  const attachments = await storage.getAttachmentsByCipher(cipher.id, { completedOnly: true });
   return attachRotatedRecoveryCode(jsonResponse(
     cipherToResponse(cipher, attachments, cipherResponseOptionsForRequest(request))
   ), stepUpResult);
@@ -3166,7 +3163,7 @@ export async function handleArchiveCipher(request: Request, env: Env, userId: st
   }
 
   if (cipher.archivedAt) {
-    const attachments = await storage.getAttachmentsByCipher(cipher.id);
+    const attachments = await storage.getAttachmentsByCipher(cipher.id, { completedOnly: true });
     return attachRotatedRecoveryCode(jsonResponse(
       cipherToResponse(cipher, attachments, cipherResponseOptionsForRequest(request))
     ), stepUpResult);
@@ -3200,7 +3197,7 @@ export async function handleArchiveCipher(request: Request, env: Env, userId: st
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
 
-  const attachments = await storage.getAttachmentsByCipher(cipher.id);
+  const attachments = await storage.getAttachmentsByCipher(cipher.id, { completedOnly: true });
   return attachRotatedRecoveryCode(jsonResponse(
     cipherToResponse(cipher, attachments, cipherResponseOptionsForRequest(request))
   ), stepUpResult);
@@ -3219,7 +3216,7 @@ export async function handleUnarchiveCipher(request: Request, env: Env, userId: 
   }
 
   if (!cipher.archivedAt) {
-    const attachments = await storage.getAttachmentsByCipher(cipher.id);
+    const attachments = await storage.getAttachmentsByCipher(cipher.id, { completedOnly: true });
     return jsonResponse(cipherToResponse(cipher, attachments, cipherResponseOptionsForRequest(request)));
   }
   const expectedUpdatedAt = cipher.updatedAt;
@@ -3242,7 +3239,7 @@ export async function handleUnarchiveCipher(request: Request, env: Env, userId: 
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
 
-  const attachments = await storage.getAttachmentsByCipher(cipher.id);
+  const attachments = await storage.getAttachmentsByCipher(cipher.id, { completedOnly: true });
   return jsonResponse(
     cipherToResponse(cipher, attachments, cipherResponseOptionsForRequest(request))
   );

@@ -1278,6 +1278,7 @@ const zhTW: Record<string, string> = {
   "txt_import_zip_duplicate_data_json": "ZIP 內有多個 data.json，已中止匯入。",
   "txt_export_attachment_name_decrypt_failed": "附件名解密失敗，已中止 ZIP 匯出。",
   "txt_export_attachments_skipped_missing": "匯出已完成，但有 {count} 個附件檔案缺失（404），已跳過。",
+  "txt_export_damaged_unused_folders": "匯出完成，但有 {count} 個未使用資料夾無法解密，已以空白名稱匯出。",
   "txt_backup_archive_bounds_exceeded": "備份封存超出還原上限（項目過多、重複或體積過大），已拒絕。",
   "txt_import_zip_password_required": "該 ZIP 需要密碼。",
   "txt_import_invalid_json_file": "JSON 檔案無效",

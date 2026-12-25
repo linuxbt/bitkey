@@ -88,7 +88,8 @@ export function assertSafeBackupRootPath(value: string, label: string): void {
     } catch {
       throw new Error(`${label} contains an invalid path segment`);
     }
-    if (decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) {
+    if (decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')
+      || /[\u0000-\u001F\u007F]/.test(decoded)) {
       throw new Error(`${label} must not contain '.' or '..' path segments`);
     }
   }
@@ -444,7 +445,8 @@ function normalizeDestinationRecord(
   previousById: Map<string, BackupDestinationRecord>,
   index: number,
   fallbackTimezone: string,
-  rejectColonUsername = false
+  rejectColonUsername = false,
+  storedSettings = false
 ): BackupDestinationRecord {
   if (!isPlainObject(input)) {
     throw new Error('Backup destination is invalid');
@@ -488,8 +490,10 @@ function normalizeDestinationRecord(
   );
   // New S3 destinations default to a dedicated prefix so retention pruning
   // never scans a shared bucket root. Existing destinations keep their
-  // stored rootPath (including empty) so old backups stay discoverable.
-  if (!previous && type === 's3' && 'rootPath' in destination && !destination.rootPath) {
+  // stored rootPath (including empty) so old backups stay discoverable;
+  // stored-settings parsing has no previous record to compare against,
+  // so it must not apply the new-destination default either.
+  if (!storedSettings && !previous && type === 's3' && 'rootPath' in destination && !destination.rootPath) {
     destination.rootPath = 'bitkey';
   }
   if (previous?.type === type) {
@@ -577,7 +581,8 @@ function parseDestinations(
   rawDestinations: unknown,
   previousById: Map<string, BackupDestinationRecord>,
   fallbackTimezone: string,
-  rejectColonUsername = false
+  rejectColonUsername = false,
+  storedSettings = false
 ): BackupDestinationRecord[] {
   if (!Array.isArray(rawDestinations)) {
     throw new Error('Backup destinations are invalid');
@@ -586,7 +591,7 @@ function parseDestinations(
     throw new Error(`You can save up to ${MAX_BACKUP_DESTINATIONS} backup destinations`);
   }
 
-  const destinations = rawDestinations.map((entry, index) => normalizeDestinationRecord(entry, previousById, index, fallbackTimezone, rejectColonUsername));
+  const destinations = rawDestinations.map((entry, index) => normalizeDestinationRecord(entry, previousById, index, fallbackTimezone, rejectColonUsername, storedSettings));
   const ids = new Set<string>();
   for (const destination of destinations) {
     if (ids.has(destination.id)) {
@@ -713,7 +718,7 @@ export function parseBackupSettings(raw: string | null, fallbackTimezone: string
         };
       });
       return {
-        destinations: parseDestinations(normalizedEntries, previousById, fallbackTimezone),
+        destinations: parseDestinations(normalizedEntries, previousById, fallbackTimezone, false, true),
       };
     }
     return parseLegacyBackupSettings(parsed, fallbackTimezone);

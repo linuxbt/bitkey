@@ -45,7 +45,8 @@ export async function migrateAccountCredentials(db: D1Database, secret?: string)
   }
 }
 
-async function keyFor(secret: string | undefined): Promise<CryptoKey> {
+async function keyFor(rawSecret: string | undefined): Promise<CryptoKey> {
+  const secret = typeof rawSecret === 'string' ? rawSecret.trim() : rawSecret;
   if (!secret || !/^[A-Za-z0-9+/]{43}=$/.test(secret)) throw new AccountSecretConfigError('ACCOUNT_ENCRYPTION_KEY must be a base64-encoded random 32-byte key');
   const bytes = Uint8Array.from(atob(secret), c => c.charCodeAt(0));
   if (bytes.length !== 32 || btoa(String.fromCharCode(...bytes)) !== secret) throw new AccountSecretConfigError('Invalid ACCOUNT_ENCRYPTION_KEY');

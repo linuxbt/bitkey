@@ -87,8 +87,8 @@ export function attachRotatedRecoveryCode(
 //
 // Proof attempts reserve a slot in the cross-IP per-account budget (the same
 // mechanism as failed logins, under a step-up-specific key) so the 6-digit
-// code cannot be guessed online by rotating source IPs: progressive delay
-// first, then a 5/hour cap (totpMaxAttemptsPerHour, same as the
+// code cannot be guessed online by rotating source IPs: a 5/hour
+// cap (totpMaxAttemptsPerHour, same as the
 // 5/hour master-password budget; recovery-code proof shares this row). Fail-closed (deep1200): if a
 // verification step throws (factor lookup, TOTP consumption,
 // fingerprint), the proof is refused rather than waved through on
@@ -274,7 +274,6 @@ async function verifyExistingTwoFactorStepUpInner(
   const budgetKey = await stepUpBudgetKey(user.id);
   let reserved = false;
   let reservedWindowAnchor: number | undefined;
-  let delayMs = 0;
   try {
     // Reserve before proof verification so concurrent guesses cannot
     // burst past the hourly cap before failures are recorded.
@@ -285,7 +284,6 @@ async function verifyExistingTwoFactorStepUpInner(
     if (!budget.allowed) return false;
     reserved = true;
     reservedWindowAnchor = budget.windowAnchor;
-    delayMs = budget.delayMs;
   } catch {
     // Limiter unavailable: fall through to proof verification
     // (see the fail-closed note above; the proof itself and its
@@ -368,11 +366,6 @@ async function verifyExistingTwoFactorStepUpInner(
     // Limiter unavailable: the proof result above still stands.
   }
   if (!verified) {
-    // Progressive delay is paid on failure only (guessing throttle);
-    // a correct proof never waits out retained failures.
-    if (delayMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-    }
     // Audit every failed proof (bounded by the hourly budget above, so
     // this cannot become an unbounded D1-write amplifier; budget-exhausted
     // rejections return earlier and are not logged per attempt).

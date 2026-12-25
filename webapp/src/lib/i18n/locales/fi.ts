@@ -1225,6 +1225,7 @@ const fi: Record<string, string> = {
   "txt_import_zip_duplicate_data_json": "ZIP archive contains more than one data.json; import aborted.",
   "txt_export_attachment_name_decrypt_failed": "An attachment name could not be decrypted; ZIP export aborted.",
   "txt_export_attachments_skipped_missing": "Vienti valmistui, mutta {count} liitetiedosto(a) puuttui (404) ja ohitettiin.",
+  "txt_export_damaged_unused_folders": "Vienti valmistui, mutta {count} käyttämätöntä kansiota ei voitu purkaa, ja ne vietiin tyhjällä nimellä.",
   "txt_backup_archive_bounds_exceeded": "Varmuuskopioarkisto ylittää palautusrajat (liikaa kohteita, kaksoiskappaleita tai liian suuri) ja hylättiin.",
   "txt_import_zip_password_required": "ZIP-salasana vaaditaan.",
   "txt_import_invalid_json_file": "Virheellinen JSON-tiedosto",

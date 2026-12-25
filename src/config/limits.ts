@@ -41,13 +41,9 @@
     accountLoginMaxAttemptsPerHour: 5,
     // TOTP guess budget per account per hour (login + step-up proof),
     // same cap as the master-password budget above: a 6-digit code
-    // has only 1e6 values and, with the current-step-only window,
-    // exactly one valid code at a time. Success refunds its slot.
+    // has only 1e6 values and, with the ±1-step window, three valid
+    // codes at a time. Success refunds its slot.
     totpMaxAttemptsPerHour: 5,
-    // Progressive delay: from this many cross-IP failures, each further
-    // login attempt is delayed exponentially up to the cap below.
-    accountLoginDelayStartAttempts: 5,
-    accountLoginMaxDelayMs: 5000,
     // Authenticated API request budget per user per minute (all reads & writes combined).
     // 认证 API 每用户每分钟请求配额（读写合计）。
     apiRequestsPerMinute: 200,

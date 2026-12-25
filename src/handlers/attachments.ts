@@ -358,6 +358,57 @@ export async function handleUploadAttachment(
   return processAttachmentUpload(request, env, cipher, attachment, cipherId);
 }
 
+
+// GET /api/ciphers/{cipherId}/attachment/{attachmentId}/renew
+// Reissue an upload token for a still-pending attachment (official
+// renew-file-upload-url): the original token may have expired before
+// the client finished uploading. Only a pending row with no blob yet
+// may renew — a claimed/completed upload must never get a fresh token
+// that could overwrite the stored file.
+export async function handleRenewAttachmentUpload(
+  request: Request,
+  env: Env,
+  userId: string,
+  cipherId: string,
+  attachmentId: string
+): Promise<Response> {
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  const cipher = await storage.getCipherForUser(cipherId, userId);
+  if (!cipher || cipher.userId !== userId) {
+    return errorResponse('Cipher not found', 404);
+  }
+  if (cipher.deletedAt) {
+    return errorResponse('Cannot upload attachments to a deleted cipher. Restore it first.', 400);
+  }
+  const attachment = await storage.getAttachmentForUser(attachmentId, userId);
+  if (!attachment || attachment.cipherId !== cipherId) {
+    return errorResponse('Attachment not found', 404);
+  }
+  if (!getBlobStorageKind(env)) {
+    return errorResponse('Attachment storage is not configured', 500);
+  }
+  const jwtSecret = getSafeJwtSecret(env);
+  if (!jwtSecret) {
+    return errorResponse('Server configuration error', 500);
+  }
+  const pendingRow = await env.DB
+    .prepare('SELECT upload_pending FROM attachments WHERE id = ? AND cipher_id = ?')
+    .bind(attachmentId, cipherId)
+    .first<{ upload_pending: number | null }>()
+    .catch(() => null);
+  if (!pendingRow || Number(pendingRow.upload_pending) !== 1
+    || await blobObjectExists(env, getAttachmentObjectKey(cipherId, attachmentId))) {
+    return errorResponse('Attachment file has already been uploaded', 409);
+  }
+  const uploadToken = await createAttachmentUploadToken(userId, cipherId, attachmentId, jwtSecret);
+  return jsonResponse({
+    object: 'attachment-fileUpload',
+    attachmentId,
+    url: buildDirectUploadUrl(request, `/api/ciphers/${cipherId}/attachment/${attachmentId}`, uploadToken),
+    fileUploadType: 1,
+  });
+}
+
 export async function handlePublicUploadAttachment(
   request: Request,
   env: Env,
@@ -428,6 +479,11 @@ export async function handleGetAttachment(
   // embedded metadata in the cipher JSON must not override the
   // DB row's fileName/key here either (see cipherToResponse).
   const responseAttachment = attachment;
+  // Trashed cipher: public download refuses it, so minting a token
+  // here would only hand out a dead ticket.
+  if (cipher.deletedAt) {
+    return errorResponse('Attachment not found', 404);
+  }
 
   // deep6240: a still-pending/claimed upload has no completed blob
   // to download, so never mint a download token for it (the token
@@ -525,10 +581,8 @@ export async function handleUpdateAttachmentMetadata(
   if (Object.prototype.hasOwnProperty.call(body, 'fileName')) {
     const fileName = String(body.fileName || '').trim();
     if (!fileName) return errorResponse('fileName is required', 400);
-    // deep1440: 2048 cap, echoing the stored value stays allowed.
     if (!isValidEncString(fileName)
-      || (fileName !== String(expected.fileName || '').trim()
-        && fileName.length > LIMITS.request.attachmentFileNameMaxLength)) {
+      || fileName.length > LIMITS.request.attachmentFileNameMaxLength) {
       return errorResponse(`fileName must be an encrypted string up to ${LIMITS.request.attachmentFileNameMaxLength} characters`, 400);
     }
     attachment.fileName = fileName;
@@ -536,8 +590,7 @@ export async function handleUpdateAttachmentMetadata(
   if (Object.prototype.hasOwnProperty.call(body, 'key')) {
     const key = body.key == null ? null : String(body.key || '').trim();
     if (key && (!isValidEncString(key)
-      || (key !== String(expected.key || '').trim()
-        && key.length > LIMITS.request.attachmentKeyMaxLength))) {
+      || key.length > LIMITS.request.attachmentKeyMaxLength)) {
       return errorResponse(`key must be an encrypted string up to ${LIMITS.request.attachmentKeyMaxLength} characters`, 400);
     }
     attachment.key = key || null;
@@ -648,7 +701,10 @@ export async function handlePublicDownloadAttachment(
     headers: {
       'Content-Type': sanitizeDownloadContentType(object.contentType),
       'Content-Length': String(object.size),
-      'Content-Disposition': contentDispositionAttachment(attachment.fileName),
+      // Stored fileName is an EncString; never serve the ciphertext
+      // as the download file name.
+      'Content-Disposition': contentDispositionAttachment(
+        isValidEncString(attachment.fileName) ? null : attachment.fileName, 'attachment'),
       'Cache-Control': 'private, no-store',
       'X-Content-Type-Options': 'nosniff',
     },

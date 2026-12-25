@@ -69,6 +69,7 @@ function draftFromSend(send: Send): SendDraft {
     name: send.decName || '',
     notes: send.decNotes || '',
     text: send.decText || '',
+    textHidden: !!send.text?.hidden,
     file: null,
     deletionDays,
     expirationDays,
@@ -574,10 +575,15 @@ export default function SendsPage(props: SendsPageProps) {
                 </div>
               </label>
               {draft.type === 'file' ? (
+                // Editing an existing file Send cannot replace its
+                // content; hide the file picker instead of accepting
+                // a file the save would reject.
+                isCreating ? (
                 <label className="field field-span-2">
                   <span>{t('txt_file')}</span>
                   <input autoComplete="off" className="input" type="file" onInput={(e) => setDraft({ ...draft, file: (e.currentTarget as HTMLInputElement).files?.[0] || null })} />
                 </label>
+                ) : null
               ) : (
                 <label className="field field-span-2">
                   <span>{t('txt_text')}</span>

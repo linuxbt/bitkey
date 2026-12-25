@@ -177,18 +177,16 @@ function invalidSendPasswordOrNotes(
   return null;
 }
 
-// deep1680: Send name/notes/key and the data payload (text/fileName)
-// are EncStrings, same rule as folder names — plaintext must not land
-// in storage/sync/backups. A value echoing the stored row verbatim is
-// exempt so legacy plaintext rows stay editable (and can be fixed by
-// writing a real EncString); any new plaintext is refused.
+// Send name/notes/key and the data payload (text/fileName) are
+// EncStrings, same rule as folder names — plaintext must not land
+// in storage/sync/backups. No legacy echo exemption: a stored
+// plaintext value echoed back is refused like any new plaintext.
 function invalidSendEncStringFields(
-  fields: Array<[string, unknown, unknown]>
+  fields: Array<[string, unknown, unknown?]>
 ): Response | null {
-  for (const [label, value, stored] of fields) {
+  for (const [label, value] of fields) {
     if (value === undefined || value === null || value === '') continue;
     if (typeof value !== 'string') return errorResponse(`Invalid ${label}`, 400);
-    if (value === stored) continue;
     if (!isValidEncString(value.trim())) {
       return errorResponse(`Send ${label} must be an encrypted string`, 400);
     }
@@ -1218,8 +1216,7 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
       if (fileEncError) return fileEncError;
       if (nextFileName !== storedFileData.fileName) {
         // A rename must not bypass the data cap (a huge new fileName,
-        // or preserved legacy fields already over it). Echoing the
-        // stored name verbatim stays exempt above.
+        // or preserved legacy fields already over it).
         const nextFileData = { ...storedFileData, fileName: nextFileName };
         const fileDataLengthError = validateSendFieldLengths({ data: nextFileData });
         if (fileDataLengthError) return fileDataLengthError;
@@ -1278,17 +1275,23 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   });
   if (updateLengthError) return updateLengthError;
   // Protection change detection against the stored state, before any
-  // mutation below: setting/changing the password, clearing it with an
-  // empty string, dropping authType to None, or clearing emails all
+  // mutation below: setting/changing the password, dropping
+  // authType to None, or clearing emails all
   // weaken (or re-key) the Send's protection and take proof. A
   // round-tripped verifier or password: null is "unchanged" and stays
   // session-only, as do ordinary edits.
+  // An empty-string password on update means "unchanged", like null:
+  // clients that always send the field must not silently strip the
+  // Send's password (and authType) on an ordinary edit. Removing the
+  // password goes through authType=None or the remove-password route,
+  // both proof-gated.
   const passwordChange = passwordRaw.present && typeof passwordRaw.value === 'string'
-    && passwordRaw.value !== originalPasswordHash
-    && (passwordRaw.value.length > 0 || !!originalPasswordHash);
+    && passwordRaw.value.length > 0
+    && passwordRaw.value !== originalPasswordHash;
   // Some clients round-trip the opaque password field from the owner response.
   // Preserve it rather than treating the server verifier as a new password.
-  if (passwordRaw.present && typeof passwordRaw.value === 'string' && passwordRaw.value !== send.passwordHash) {
+  if (passwordRaw.present && typeof passwordRaw.value === 'string' && passwordRaw.value.length > 0
+    && passwordRaw.value !== send.passwordHash) {
     await setSendPassword(send, passwordRaw.value);
   }
 

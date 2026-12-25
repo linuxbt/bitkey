@@ -1420,6 +1420,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         // and counted, not fatal to the whole export; the count is
         // surfaced as a warning after the download.
         let skippedMissingAttachments = 0;
+        let damagedUnusedFolders = 0;
 
         const getPlainJson = async () => {
           if (!plainJsonCache) {
@@ -1428,6 +1429,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
               ciphers: rawCiphers,
               userEncB64: session.symEncKey!,
               userMacB64: session.symMacKey!,
+              onDamagedUnusedFolders: (count) => { damagedUnusedFolders = count; },
             });
           }
           return plainJsonCache;
@@ -1686,6 +1688,9 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         downloadBytesAsFile(result.bytes, result.fileName, result.mimeType);
         if (skippedMissingAttachments > 0) {
           onNotify('warning', t('txt_export_attachments_skipped_missing', { count: skippedMissingAttachments }));
+        }
+        if (damagedUnusedFolders > 0) {
+          onNotify('warning', t('txt_export_damaged_unused_folders', { count: damagedUnusedFolders }));
         }
       },
       downloadingAttachmentKey,

@@ -67,6 +67,10 @@ interface BuildPlainJsonArgs {
   ciphers: Cipher[];
   userEncB64: string;
   userMacB64: string;
+  // Damaged folders no exported item references export with a blank
+  // name instead of aborting (deep6240); the count is reported here
+  // so the loss is warned about, never silent.
+  onDamagedUnusedFolders?: (count: number) => void;
 }
 
 interface BuildEncryptedJsonArgs {
@@ -628,15 +632,19 @@ export async function buildPlainBitwardenJsonDocument(args: BuildPlainJsonArgs):
   const usedFolderIds = new Set(
     exportableCiphers.map((cipher) => String(cipher.folderId || '').trim()).filter(Boolean)
   );
+  const unusedFolderFailures: string[] = [];
   const folders = await Promise.all(
     args.folders.map(async (folder) => ({
       id: folder.id,
       name: await decryptFolderName(
         folder, userEnc, userMac,
-        usedFolderIds.has(String(folder.id || '').trim()) ? failures : []
+        usedFolderIds.has(String(folder.id || '').trim()) ? failures : unusedFolderFailures
       ),
     }))
   );
+  if (unusedFolderFailures.length) {
+    args.onDamagedUnusedFolders?.(unusedFolderFailures.length);
+  }
 
   const items = await Promise.all(
     exportableCiphers.map((cipher) => mapCipherPlain(cipher, userEnc, userMac, failures))
