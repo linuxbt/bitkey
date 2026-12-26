@@ -297,14 +297,19 @@ export const VAULT_DATA_QUOTA_TRIGGERS = [
   ]),
   // Reconcile the derived counter from the real tables. Runs once per
   // schema bootstrap (version-gated in storage.ts), never per request.
-  'DELETE FROM user_vault_usage',
-  'INSERT INTO user_vault_usage(user_id, bytes, cipher_rows, folder_rows, send_rows, domain_rows) ' +
+  // deep31440: REPLACE first, delete stale after — clearing first
+  // left the counter empty (quota under-counted) if the rebuild
+  // then failed or the fallback path split the pair.
+  'INSERT OR REPLACE INTO user_vault_usage(user_id, bytes, cipher_rows, folder_rows, send_rows, domain_rows) ' +
     'SELECT user_id, SUM(bytes), SUM(cipher_rows), SUM(folder_rows), SUM(send_rows), SUM(domain_rows) FROM (' +
     `SELECT user_id, SUM(${B('data')}+${B('name')}+${B('notes')}+${B('key')}) AS bytes, COUNT(*) AS cipher_rows, 0 AS folder_rows, 0 AS send_rows, 0 AS domain_rows FROM ciphers GROUP BY user_id UNION ALL ` +
     `SELECT user_id, SUM(${B('name')}), 0, COUNT(*), 0, 0 FROM folders GROUP BY user_id UNION ALL ` +
     `SELECT user_id, SUM(${B('data')}+${B('name')}+${B('notes')}+${B('key')}), 0, 0, COUNT(*), 0 FROM sends GROUP BY user_id UNION ALL ` +
     `SELECT user_id, SUM(${B('equivalent_domains')}+${B('custom_equivalent_domains')}+${B('excluded_global_equivalent_domains')}), 0, 0, 0, COUNT(*) FROM domain_settings GROUP BY user_id` +
     ') GROUP BY user_id',
+  'DELETE FROM user_vault_usage WHERE user_id NOT IN (' +
+    'SELECT user_id FROM ciphers UNION SELECT user_id FROM folders ' +
+    'UNION SELECT user_id FROM sends UNION SELECT user_id FROM domain_settings)',
 ];
 
 // Byte count of one vault row exactly as the quota triggers measure it:

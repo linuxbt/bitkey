@@ -1574,6 +1574,17 @@ export async function pruneRemoteBackupArchives(
   // attachment blobs must still be reclaimed below.
   const adapter = resolveConfiguredDestinationAdapter(destination, allowedHosts);
   const listing = await adapter.list(adapter.config, '');
+  // deep31440: the just-uploaded, verified archive must appear in
+  // the listing. Its absence means the listing is incomplete
+  // (eventual consistency / masked error), so retention math on it
+  // could delete archives that are actually within retention.
+  // Abort before any delete; the caller merges this as pruneError.
+  if (preferredFileName
+    && !listing.items.some((item) => !item.isDirectory && item.name === preferredFileName)) {
+    throw new Error(
+      `Remote backup listing does not contain the just-uploaded archive ${preferredFileName}; ` +
+      'retention pruning aborted');
+  }
   // deep2520: only canonical top-level names are prune candidates.
   // A listing entry whose name carries a path, padding or encoding
   // variant ("./x.zip", "x.zip ", "dir/x.zip") must not be counted

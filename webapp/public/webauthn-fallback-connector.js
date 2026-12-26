@@ -191,6 +191,12 @@
   function normalizeOptions(options) {
     if (!options || typeof options !== "object") throw new Error("Cannot parse data.");
     var copy = safeShallowCopy(options);
+    // deep31440: strip extensions.prf in and out, as the main
+    // connector does; appid and other extensions pass through.
+    if (copy.extensions && typeof copy.extensions === "object") {
+      copy.extensions = safeShallowCopy(copy.extensions);
+      delete copy.extensions.prf;
+    }
     copy.challenge = bytesFromBase64Url(copy.challenge);
     // deep2880: align with the main connector — force user
     // verification, and a supplied rpId must be a registrable
@@ -222,12 +228,17 @@
   function credentialToDataString(credential) {
     var response = credential.response;
     var clientDataJSON = base64UrlFromBuffer(response.clientDataJSON);
+    var extensionResults = credential.getClientExtensionResults
+      ? credential.getClientExtensionResults() : {};
+    var extensions = extensionResults && typeof extensionResults === "object"
+      ? safeShallowCopy(extensionResults) : {};
+    delete extensions.prf;
     var data = {
       id: credential.id,
       rawId: base64UrlFromBuffer(credential.rawId),
       type: credential.type,
-      extensions: credential.getClientExtensionResults ? credential.getClientExtensionResults() : {},
-      clientExtensionResults: credential.getClientExtensionResults ? credential.getClientExtensionResults() : {},
+      extensions: extensions,
+      clientExtensionResults: extensions,
       response: {
         authenticatorData: base64UrlFromBuffer(response.authenticatorData),
         clientDataJson: clientDataJSON,

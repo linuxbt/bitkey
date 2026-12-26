@@ -1,8 +1,8 @@
-# Contributing to NodeWarden
+# Contributing to Bitkey
 
-Thanks for taking the time to improve NodeWarden.
+Thanks for taking the time to improve Bitkey.
 
-NodeWarden is a Bitwarden-compatible server with a custom web vault, Cloudflare
+Bitkey is a Bitwarden-compatible server with a custom web vault, Cloudflare
 Workers/D1 storage, attachment storage, imports/exports, and scheduled backups.
 Small changes can affect official clients, backups, migrations, or locale files,
 so please keep changes focused and check the related parts of the project.
@@ -10,7 +10,7 @@ so please keep changes focused and check the related parts of the project.
 ## Local Development
 
 ```powershell
-node scripts/validate-supply-chain.mjs --lockfile-registry && node scripts/validate-supply-chain.mjs
+node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry
 npm ci --legacy-peer-deps
 Copy-Item .dev.vars.example .dev.vars   # POSIX: cp .dev.vars.example .dev.vars
 # Replace every dummy value in .dev.vars with a local throwaway one.
@@ -35,7 +35,7 @@ For bug reports, include enough detail for someone else to reproduce the problem
 - Whether the problem happened after sync, import, export, restore, upgrade, or
   a fresh deployment.
 
-Please do not report NodeWarden-specific problems to the official Bitwarden
+Please do not report Bitkey-specific problems to the official Bitwarden
 team. This project is independent from Bitwarden.
 
 ## Pull Request Guidelines
@@ -135,6 +135,22 @@ For new locales, update:
 - `webapp/src/lib/i18n/locales/*`
 - `scripts/i18n-utils.cjs`
 
+## Documentation Sync
+
+Behavior changes are not done until the docs say so. In the same change:
+
+- Update both deployment guides (`Bitkey-Beginners-Guide.md` and
+  `Bitkey-新手部署教程.md`) and both READMEs (`README.md` and
+  `README_ZH.md`) for any user-visible behavior, default, budget, or
+  variable change; update `SECURITY.md` when a security claim changes.
+- Keep the variable count wording consistent everywhere (5 variables
+  without remote backups, 4 after deleting `ADMIN_SETUP_KEY`, +3 for
+  remote backups) and grep all four documents for the old wording
+  before submitting.
+- New or changed user-facing text needs its key in all 11 locales
+  (English fallback text is acceptable, a missing key is not); run
+  `npm run i18n:validate`.
+
 ## Recommended Checks
 
 Use the Node.js version in `.node-version` for local and Cloudflare builds.
@@ -149,9 +165,10 @@ dependencies on other platforms.
 For most backend or shared changes:
 
 ```sh
-node scripts/validate-supply-chain.mjs --lockfile-registry && node scripts/validate-supply-chain.mjs
+node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry
 npm ci --legacy-peer-deps
 npx --no-install tsc -p tsconfig.json --noEmit
+npx --no-install tsc -p webapp/tsconfig.json --noEmit
 npm run test:all
 npm run build
 ```
@@ -161,7 +178,7 @@ For webapp text or locale changes (the web vault has no separate
 so do not run `npm ci` inside `webapp/`):
 
 ```sh
-node scripts/validate-supply-chain.mjs --lockfile-registry && node scripts/validate-supply-chain.mjs
+node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry
 npm ci --legacy-peer-deps
 npm run i18n:validate
 npx --no-install tsc -p webapp/tsconfig.json --noEmit

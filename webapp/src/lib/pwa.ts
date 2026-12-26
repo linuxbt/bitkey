@@ -1,7 +1,22 @@
+import { dispatchAppNotify } from './app-notify';
+import { t } from './i18n';
+
 export function registerNodeWardenServiceWorker(): void {
   if (typeof window === 'undefined') return;
   if (!('serviceWorker' in navigator)) return;
   if (import.meta.env.DEV) return;
+
+  // deep31440: when a new worker takes over a tab that was already
+  // controlled, the running shell may reference retired chunks.
+  // Tell the owner once (persistent toast) to refresh; the first
+  // install (no prior controller) stays silent.
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  let updateNotified = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || updateNotified) return;
+    updateNotified = true;
+    dispatchAppNotify('warning', t('txt_app_update_available'), { persistent: true });
+  });
 
   const register = () => {
     void navigator.serviceWorker.register('/sw.js', { scope: '/' })

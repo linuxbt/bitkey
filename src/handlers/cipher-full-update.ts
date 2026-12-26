@@ -28,5 +28,11 @@ export function readNullableFullUpdateField<T>(
   aliases: readonly string[]
 ): T | null {
   const incoming = readOwnAliasedValue<T>(source, aliases);
-  return incoming.present ? incoming.value ?? null : null;
+  if (!incoming.present) return null;
+  // deep31440: empty-string / empty-array cleared markers are the
+  // same cleared state as null (notes:'' / fields:[] must not store
+  // a second spelling of "cleared").
+  if (incoming.value === '' as unknown) return null;
+  if (Array.isArray(incoming.value) && incoming.value.length === 0) return null;
+  return incoming.value ?? null;
 }

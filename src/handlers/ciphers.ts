@@ -85,7 +85,9 @@ async function cipherCasFailureResponse(
   id: string,
   userId: string
 ): Promise<Response> {
-  const current = await storage.getCipherForUser(id, userId);
+  // deep31440: corrupt-data rows exist too — a lost CAS on one is
+  // a 409 conflict, not a 404 (getCipherForUser drops corrupt rows).
+  const current = await storage.getCipherForDelete(id, userId);
   return current
     ? errorResponse('The cipher was changed by another request. Resync and try again.', 409)
     : errorResponse('Cipher not found', 404);
@@ -253,8 +255,12 @@ function invalidTypedCipherField(cipherData: any): string | null {
             for (const inner of ['match', 'Match']) {
               if (!Object.prototype.hasOwnProperty.call(entry, inner)) continue;
               const match = (entry as Record<string, unknown>)[inner];
-              if (match != null && !Number.isInteger(match)) {
-                return 'Cipher login.uris match must be an integer or null';
+              // deep31440: UriMatchType is the closed enum 0-5;
+              // an out-of-range integer stored verbatim breaks
+              // strict clients' enum parse on sync.
+              if (match != null && !(Number.isInteger(match)
+                && (match as number) >= 0 && (match as number) <= 5)) {
+                return 'Cipher login.uris match must be an integer between 0 and 5 or null';
               }
             }
           }
@@ -330,9 +336,34 @@ function readCipherProp<T = unknown>(source: any, aliases: string[]): { present:
   return getAliasedProp(source, aliases) as { present: boolean; value: T | undefined };
 }
 
+// deep31440: epoch stamps (seconds or milliseconds, number or
+// digit string) are a legacy date shape; Date.parse reads them as
+// garbage/a bare year, so convert explicitly. Other pure-digit
+// strings are not dates.
+export function epochDateMs(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    if (value >= 1e12 && value < 1e14) return Math.trunc(value);
+    if (value >= 1e9 && value < 1e11) return Math.trunc(value) * 1000;
+    return null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^\d{13}$/.test(trimmed)) return Number(trimmed);
+    if (/^\d{10}$/.test(trimmed)) return Number(trimmed) * 1000;
+  }
+  return null;
+}
+
 function normalizeCipherTimestamp(value: unknown): string | null {
   if (value == null || value === '') return null;
-  const parsed = new Date(String(value));
+  const epochMs = epochDateMs(value);
+  if (epochMs !== null) {
+    const maxMs = Date.now() + 5 * 60 * 1000;
+    return new Date(Math.min(epochMs, maxMs)).toISOString();
+  }
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) return null;
+  if (typeof value !== 'string') return null;
+  const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) return null;
   // deep840 L3: clamp far-future client timestamps to now (5 min of
   // clock skew allowed) so a bogus archived/lastUsed date cannot pin
@@ -350,12 +381,29 @@ function normalizeCipherTimestamp(value: unknown): string | null {
 // trash/archive semantics. Stored values are never rewritten here.
 export const RESPONSE_DATE_PLACEHOLDER = '1970-01-01T00:00:00.000Z';
 export function sanitizeResponseDate(value: unknown, fallback: string = RESPONSE_DATE_PLACEHOLDER): string {
+  // deep31440: epoch stamps convert to ISO and non-canonical (but
+  // parseable) stamps normalize to ISO; only an already-canonical
+  // ISO-Z stamp passes byte-identical (CAS echoes keep matching).
+  const epochMs = epochDateMs(value);
+  if (epochMs !== null) return new Date(epochMs).toISOString();
   if (typeof value === 'string' && value.trim()
-    && !Number.isNaN(Date.parse(value))) return value;
-  return fallback;
+    && !/^\d+$/.test(value.trim())) {
+    const parsed = Date.parse(value);
+    if (!Number.isNaN(parsed)) {
+      return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value.trim())
+        ? value
+        : new Date(parsed).toISOString();
+    }
+  }
+  const fallbackMs = epochDateMs(fallback);
+  if (fallbackMs !== null) return new Date(fallbackMs).toISOString();
+  return typeof fallback === 'string' && !Number.isNaN(Date.parse(fallback))
+    && !/^\d+$/.test(fallback.trim())
+    ? sanitizeResponseDate(fallback, RESPONSE_DATE_PLACEHOLDER)
+    : RESPONSE_DATE_PLACEHOLDER;
 }
 function sanitizeOptionalResponseDate(value: unknown, fallback: string): string | null {
-  if (typeof value !== 'string' || !value.trim()) return null;
+  if (value == null || (typeof value === 'string' && !value.trim())) return null;
   return sanitizeResponseDate(value, fallback);
 }
 
@@ -390,7 +438,9 @@ function cipherArchivedAtError(cipherData: any, storedArchivedAt: string | null)
     if (value == null) continue;
     if (typeof value === 'string' && value.trim() === '') continue;
     if (storedArchivedAt != null && value === storedArchivedAt) continue;
-    if (typeof value !== 'string' || Number.isNaN(Date.parse(value))) {
+    if (epochDateMs(value) === null
+      && (typeof value !== 'string' || /^\d+$/.test(value.trim())
+        || Number.isNaN(Date.parse(value)))) {
       return 'archivedAt must be a valid date or null';
     }
   }
@@ -799,6 +849,10 @@ const CIPHER_SNAKE_TYPED_ALIASES = [
 // persisted or echoed. buildCipherData strips the same set.
 const CIPHER_NON_PERSISTED_FIELDS = [
   'CreatedAt', 'UpdatedAt', 'preserveRevisionDate', 'PreserveRevisionDate',
+  // deep31440: the optimistic-concurrency request flag is never
+  // persisted or echoed (a stored legacy copy rode the response
+  // passthrough back to clients as if it were item state).
+  'lastKnownRevisionDate', 'LastKnownRevisionDate',
 ] as const;
 
 export function normalizeCipherForStorage(cipher: Cipher): Cipher {
@@ -934,6 +988,32 @@ export function normalizeCipherForStorage(cipher: Cipher): Cipher {
       }
     }
   }
+  // deep31440: empty-string / empty-array cleared states store as
+  // null (see normalizeCipherLoginForStorage). SSH publicKey /
+  // fingerprint keep '' — that is their stored cleared shape and
+  // the sync placeholder fill keys off it.
+  if ((cipher as any).notes === '') (cipher as any).notes = null;
+  if (Array.isArray(cipher.fields)) {
+    for (const field of cipher.fields) {
+      if (field && typeof field === 'object') {
+        if ((field as any).name === '') (field as any).name = null;
+        if ((field as any).value === '') (field as any).value = null;
+      }
+    }
+    if (!cipher.fields.length) cipher.fields = null;
+  }
+  if (Array.isArray(cipher.passwordHistory) && !cipher.passwordHistory.length) {
+    cipher.passwordHistory = null;
+  }
+  for (const key of ['card', 'identity', 'bankAccount',
+    'driversLicense', 'passport'] as const) {
+    const typed = (cipher as any)[key];
+    if (typed && typeof typed === 'object') {
+      for (const inner of Object.keys(typed)) {
+        if (typed[inner] === '') typed[inner] = null;
+      }
+    }
+  }
   cipher.folderId = normalizeOptionalId(cipher.folderId);
   const hasArchivedAt = Object.prototype.hasOwnProperty.call(cipher as object, 'archivedAt');
   const rawArchivedAt = hasArchivedAt ? cipher.archivedAt : cipher.archivedDate;
@@ -978,10 +1058,25 @@ export function normalizeCipherLoginForStorage(login: any, fallbackCreationDate?
   const normalized = normalizeLoginAliases(login, [
     'username', 'password', 'totp', 'uri', 'uris', 'fido2Credentials', 'autofillOnPageLoad', 'httpAuthenticationEnabled', 'passwordRevisionDate',
   ]);
+  // deep31440: empty-string cleared markers and empty arrays
+  // canonicalize to null in storage (the response layer already
+  // read them as null, so ''/[] vs null churned content snapshots
+  // and stored shape for the same cleared state).
+  for (const key of ['username', 'password', 'totp', 'uri']) {
+    if (normalized[key] === '') normalized[key] = null;
+  }
   if (Array.isArray(normalized.uris)) {
-    normalized.uris = normalized.uris
+    const uris = normalized.uris
       .filter((uri) => !!uri && typeof uri === 'object' && !Array.isArray(uri))
-      .map((uri) => normalizeLoginAliases(uri, ['uri', 'uriChecksum', 'match']));
+      .map((uri) => {
+        const next = normalizeLoginAliases(uri, ['uri', 'uriChecksum', 'match']);
+        if (next.uri === '') next.uri = null;
+        if (next.uriChecksum === '') next.uriChecksum = null;
+        if (next.match != null && !(Number.isInteger(next.match)
+          && next.match >= 0 && next.match <= 5)) next.match = null;
+        return next;
+      });
+    normalized.uris = uris.length ? uris : null;
   } else if ('uris' in normalized) {
     // deep12240: defense for legacy/internal rows — live writes
     // refuse a non-array uris, but normalization must never carry
@@ -989,6 +1084,7 @@ export function normalizeCipherLoginForStorage(login: any, fallbackCreationDate?
     normalized.uris = null;
   }
   normalized.fido2Credentials = Array.isArray(normalized.fido2Credentials)
+    && normalized.fido2Credentials.length
     ? normalized.fido2Credentials.map((credential) => {
       if (!credential || typeof credential !== 'object') return credential;
       const next = normalizeLoginAliases(credential, [...FIDO2_ENCRYPTED_KEYS, 'creationDate']);
@@ -1057,8 +1153,11 @@ function normalizeCipherLoginUrisForCompatibility(
     // deep3480: legacy rows may carry a non-integer match; strict
     // clients reject the enum. Null it on read (future integer
     // values pass through untouched).
+    // deep31440: UriMatchType is the closed enum 0-5 on the wire
+    // too; a legacy out-of-range integer nulls instead of breaking
+    // strict clients' enum parse.
     if (next.match != null && !(Number.isInteger(next.match)
-      && next.match >= -2147483648 && next.match <= 2147483647)) {
+      && next.match >= 0 && next.match <= 5)) {
       next.match = null;
     }
 
@@ -1467,26 +1566,130 @@ function readIncomingAttachmentMetadata(source: any): IncomingAttachmentMetadata
 // (fileName) or stored as a nulled key. Official clients round-trip the
 // EncStrings from sync, so this only fires on hand-crafted payloads.
 function validateIncomingAttachmentMetadata(cipherData: any, storedAttachments: Attachment[] = []): string | null {
+  void storedAttachments;
+  // deep31440: malformed embedded metadata is refused (400), never
+  // silently skipped/merged: a non-object entry, a missing or
+  // non-string id, a map value that is not an object, an inner id
+  // disagreeing with its map key, a duplicate id carrying
+  // conflicting fileName/key, or a present-but-null fileName (the
+  // EncString is required when the field is sent; omitting it is
+  // the no-change shape, key stays nullable as the clear shape).
+  // Official clients round-trip the sync shape, so this only fires
+  // on hand-crafted payloads.
+  const seen = new Map<string, { fileName?: unknown; key?: unknown }>();
+  const checkEntry = (
+    id: unknown,
+    row: Record<string, unknown> | null,
+    legacyFileName?: unknown,
+    hasLegacyFileName = false
+  ): string | null => {
+    if (typeof id !== 'string' || !id.trim() || id.trim().length > 128) {
+      return 'Attachment id must be a nonempty string.';
+    }
+    const cleanId = id.trim();
+    let fileName: { present: boolean; value: unknown } = { present: false, value: undefined };
+    let key: { present: boolean; value: unknown } = { present: false, value: undefined };
+    if (hasLegacyFileName) {
+      fileName = { present: true, value: legacyFileName };
+    }
+    if (row) {
+      const innerId = getAliasedProp(row, ['id', 'Id']);
+      if (innerId.present && (typeof innerId.value !== 'string'
+        || innerId.value.trim() !== cleanId)) {
+        return 'Attachment id must match its metadata key.';
+      }
+      for (const [label, aliases] of [
+        ['fileName', ['fileName', 'FileName']],
+        ['key', ['key', 'Key']],
+      ] as const) {
+        const camel = row[aliases[0]];
+        const pascal = row[aliases[1]];
+        if (Object.prototype.hasOwnProperty.call(row, aliases[0])
+          && Object.prototype.hasOwnProperty.call(row, aliases[1])
+          && camel !== pascal) {
+          return `Conflicting values for attachment ${label}`;
+        }
+      }
+      fileName = getAliasedProp(row, ['fileName', 'FileName']);
+      key = getAliasedProp(row, ['key', 'Key']);
+      const fileSize = getAliasedProp(row, ['fileSize', 'FileSize', 'size', 'Size']);
+      if (fileSize.present && fileSize.value != null) {
+        const size = typeof fileSize.value === 'string'
+          && /^\d+$/.test(fileSize.value.trim())
+          ? Number(fileSize.value.trim())
+          : fileSize.value;
+        if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0) {
+          return 'Attachment fileSize must be a nonnegative integer.';
+        }
+      }
+    }
+    if (fileName.present
+      && !optionalEncStringWithin(fileName.value, LIMITS.request.attachmentFileNameMaxLength)) {
+      return `Attachment fileName must be an encrypted string up to ${LIMITS.request.attachmentFileNameMaxLength} characters.`;
+    }
+    if (key.present && key.value != null && key.value !== ''
+      && !optionalEncStringWithin(key.value, LIMITS.request.attachmentKeyMaxLength)) {
+      return `Attachment key must be an encrypted string up to ${LIMITS.request.attachmentKeyMaxLength} characters.`;
+    }
+    const previous = seen.get(cleanId);
+    if (previous) {
+      if (fileName.present && previous.fileName !== undefined
+        && previous.fileName !== fileName.value) {
+        return 'Conflicting attachment metadata for the same attachment id.';
+      }
+      if (key.present && previous.key !== undefined
+        && (previous.key ?? null) !== (key.value ?? null)) {
+        return 'Conflicting attachment metadata for the same attachment id.';
+      }
+      seen.set(cleanId, {
+        fileName: fileName.present ? fileName.value : previous.fileName,
+        key: key.present ? key.value : previous.key,
+      });
+    } else {
+      seen.set(cleanId, {
+        fileName: fileName.present ? fileName.value : undefined,
+        key: key.present ? key.value : undefined,
+      });
+    }
+    return null;
+  };
+
+  for (const spelling of ['attachments', 'Attachments', 'attachments2', 'Attachments2'] as const) {
+    if (!Object.prototype.hasOwnProperty.call(cipherData ?? {}, spelling)) continue;
+    const value = cipherData[spelling];
+    if (value == null) continue;
+    const legacy = spelling === 'attachments' || spelling === 'Attachments';
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          return 'Attachment metadata entries must be objects.';
+        }
+        const row = item as Record<string, unknown>;
+        const id = getAliasedProp(row, ['id', 'Id']);
+        const error = checkEntry(id.present ? id.value : undefined, row);
+        if (error) return error;
+      }
+    } else if (typeof value === 'object') {
+      for (const [rawId, rawValue] of Object.entries(value as Record<string, unknown>)) {
+        if (legacy && (typeof rawValue === 'string' || rawValue == null)) {
+          const error = checkEntry(rawId, null, rawValue, true);
+          if (error) return error;
+          continue;
+        }
+        if (!rawValue || typeof rawValue !== 'object' || Array.isArray(rawValue)) {
+          return 'Attachment metadata entries must be objects.';
+        }
+        const error = checkEntry(rawId, rawValue as Record<string, unknown>);
+        if (error) return error;
+      }
+    } else {
+      return 'Attachment metadata must be an array or object.';
+    }
+  }
+
   const items = readIncomingAttachmentMetadata(cipherData);
   if (items.length > LIMITS.request.cipherMaxAttachments) {
     return `Attachment metadata exceeds the maximum of ${LIMITS.request.cipherMaxAttachments} entries.`;
-  }
-  for (const item of items) {
-    if (item.id.length > 128) return 'Attachment id is too long.';
-    // No legacy echo exemption: over-cap or plaintext metadata is
-    // refused even when it matches the stored row.
-    if (item.hasFileName && typeof item.fileName === 'string'
-      && item.fileName.trim() === '') {
-      return 'Attachment fileName must not be empty.';
-    }
-    if (item.hasFileName && item.fileName != null && item.fileName !== ''
-      && !optionalEncStringWithin(item.fileName, LIMITS.request.attachmentFileNameMaxLength)) {
-      return `Attachment fileName must be an encrypted string up to ${LIMITS.request.attachmentFileNameMaxLength} characters.`;
-    }
-    if (item.hasKey && item.key != null && item.key !== ''
-      && !optionalEncStringWithin(item.key, LIMITS.request.attachmentKeyMaxLength)) {
-      return `Attachment key must be an encrypted string up to ${LIMITS.request.attachmentKeyMaxLength} characters.`;
-    }
   }
   return null;
 }
@@ -1684,6 +1887,44 @@ export function stripSensitiveProofFields(cipher: Cipher): void {
 // sensitive proof fields must never ride the opaque passthrough into
 // storage or back out in a response, at any nesting level.
 const DEC_FIELD_RE = /^dec[A-Z]/;
+// deep31440: snake_case spellings of nested cipher fields
+// (login.user_name, uris[].uri_checksum, fido2 credential_id,
+// card.exp_month, identity.first_name, fields[].linked_id,
+// passwordHistory[].last_used_date, attachments[].file_name, ...)
+// and of the proof fields are deleted outright at any depth,
+// never folded: beside the real camelCase value they are an
+// unvalidated plaintext hiding place, and alone they are not a
+// spelling any official client sends. Applied by
+// normalizeCipherForStorage and cipherToResponse (both call this
+// deep strip); buildCipherData in storage-cipher-repo mirrors the
+// same set for the stored payload.
+export const CIPHER_NESTED_SNAKE_ALIASES = new Set([
+  // proof fields
+  'master_password_hash', 'current_totp_token', 'totp_token',
+  'recovery_code',
+  // login / uris / fido2
+  'user_name', 'fido2_credentials', 'autofill_on_page_load',
+  'http_authentication_enabled', 'password_revision_date',
+  'uri_checksum', 'credential_id', 'key_type', 'key_algorithm',
+  'key_curve', 'key_value', 'rp_id', 'rp_name', 'user_handle',
+  'user_display_name', 'creation_date',
+  // card / identity
+  'cardholder_name', 'exp_month', 'exp_year', 'first_name',
+  'middle_name', 'last_name', 'postal_code', 'passport_number',
+  'license_number',
+  // bank account
+  'bank_name', 'name_on_account', 'account_type', 'account_number',
+  'routing_number', 'branch_number', 'swift_code',
+  'bank_contact_phone',
+  // drivers license / passport
+  'date_of_birth', 'issuing_country', 'issuing_state',
+  'issue_date', 'expiration_date', 'issuing_authority',
+  'license_class', 'given_name', 'birth_place', 'passport_type',
+  'national_identification_number',
+  // ssh / fields / history / attachments
+  'private_key', 'public_key', 'key_fingerprint', 'linked_id',
+  'last_used_date', 'file_name', 'file_size', 'size_name',
+]);
 export function stripDecAndProofFieldsDeep(value: unknown, depth = 0): void {
   if (!value || typeof value !== 'object' || depth > 32) return;
   if (Array.isArray(value)) {
@@ -1692,7 +1933,9 @@ export function stripDecAndProofFieldsDeep(value: unknown, depth = 0): void {
   }
   const record = value as Record<string, unknown>;
   for (const key of Object.keys(record)) {
-    if (DEC_FIELD_RE.test(key) || (SENSITIVE_PROOF_FIELDS as readonly string[]).includes(key)) {
+    if (DEC_FIELD_RE.test(key)
+      || (SENSITIVE_PROOF_FIELDS as readonly string[]).includes(key)
+      || CIPHER_NESTED_SNAKE_ALIASES.has(key)) {
       delete record[key];
     } else {
       stripDecAndProofFieldsDeep(record[key], depth + 1);
@@ -2155,6 +2398,46 @@ async function verifyFolderOwnership(storage: StorageService, folderId: string |
   return !!folder && isValidEncString(folder.name);
 }
 
+// deep31440: unwrap the {cipher|Cipher: {...}} envelope some
+// clients send. A mixed shape — wrapper beside flat cipher fields,
+// a non-object wrapper, or a wrapper nested inside the cipher — is
+// ambiguous about which half is the item, so it is refused instead
+// of silently dropping one half. Proof fields and the
+// preserve-revision flag may legitimately ride beside the wrapper.
+const CIPHER_WRAPPER_SIBLINGS = new Set([
+  'masterPasswordHash', 'MasterPasswordHash',
+  'currentTotpToken', 'CurrentTotpToken',
+  'totpToken', 'TotpToken', 'recoveryCode', 'RecoveryCode',
+  'preserveRevisionDate', 'PreserveRevisionDate',
+]);
+function unwrapCipherBody(body: any): { cipherData: any; error: string | null } {
+  const hasCamel = Object.prototype.hasOwnProperty.call(body, 'cipher');
+  const hasPascal = Object.prototype.hasOwnProperty.call(body, 'Cipher');
+  if (!hasCamel && !hasPascal) return { cipherData: body, error: null };
+  if (hasCamel && hasPascal
+    && JSON.stringify(body.cipher) !== JSON.stringify(body.Cipher)) {
+    return { cipherData: null, error: 'Conflicting values for cipher' };
+  }
+  const cipherData = hasPascal ? body.Cipher : body.cipher;
+  if (!cipherData || typeof cipherData !== 'object' || Array.isArray(cipherData)) {
+    return { cipherData: null, error: 'Invalid JSON' };
+  }
+  for (const key of Object.keys(body)) {
+    if (key === 'cipher' || key === 'Cipher') continue;
+    if (!CIPHER_WRAPPER_SIBLINGS.has(key)) {
+      return {
+        cipherData: null,
+        error: 'Cipher must not be sent both wrapped and as flat fields',
+      };
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(cipherData, 'cipher')
+    || Object.prototype.hasOwnProperty.call(cipherData, 'Cipher')) {
+    return { cipherData: null, error: 'Invalid JSON' };
+  }
+  return { cipherData, error: null };
+}
+
 // POST /api/ciphers
 export async function handleCreateCipher(request: Request, env: Env, userId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
@@ -2172,14 +2455,8 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
 
   // Handle nested cipher object (from some clients)
   // Android client sends PascalCase "Cipher" for organization ciphers
-  if (body.cipher !== undefined && body.Cipher !== undefined
-    && JSON.stringify(body.cipher) !== JSON.stringify(body.Cipher)) {
-    return errorResponse('Conflicting values for cipher', 400);
-  }
-  const cipherData = body.Cipher || body.cipher || body;
-  if (!cipherData || typeof cipherData !== 'object' || Array.isArray(cipherData)) {
-    return errorResponse('Invalid JSON', 400);
-  }
+  const { cipherData, error: createWrapperError } = unwrapCipherBody(body);
+  if (createWrapperError) return errorResponse(createWrapperError, 400);
   const createShapeError = cipherPayloadShapeError(cipherData);
   if (createShapeError) return errorResponse(createShapeError, 400);
   const createTypedError = invalidTypedCipherField(cipherData);
@@ -2323,14 +2600,8 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
 
   // Handle nested cipher object
   // Android client sends PascalCase "Cipher" for organization ciphers
-  if (body.cipher !== undefined && body.Cipher !== undefined
-    && JSON.stringify(body.cipher) !== JSON.stringify(body.Cipher)) {
-    return errorResponse('Conflicting values for cipher', 400);
-  }
-  const cipherData = body.Cipher || body.cipher || body;
-  if (!cipherData || typeof cipherData !== 'object' || Array.isArray(cipherData)) {
-    return errorResponse('Invalid JSON', 400);
-  }
+  const { cipherData, error: updateWrapperError } = unwrapCipherBody(body);
+  if (updateWrapperError) return errorResponse(updateWrapperError, 400);
   // deep1080: an empty full-update must not clear folder/notes/fields/
   // typed payload via replacement semantics; return current as no-op.
   if (Object.keys(cipherData).length === 0) {
@@ -3239,9 +3510,16 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
     partialStored = (cipher as any).__corruptCipherData
       ? await corruptCipherColumnUpdate(
         env,
-        'UPDATE ciphers SET folder_id = ?, favorite = ?, updated_at = ? WHERE id = ? AND user_id = ? AND updated_at = ?',
+        // deep31440: same folder EXISTS guard as the CAS save — a
+        // folder deleted after the ownership check must not leave
+        // a dangling folder_id; echoing the stored folder (even a
+        // legacy dangling one) stays allowed.
+        'UPDATE ciphers SET folder_id = ?, favorite = ?, updated_at = ? WHERE id = ? AND user_id = ? AND updated_at = ? ' +
+        'AND (? IS NULL OR folder_id IS ? OR EXISTS (SELECT 1 FROM folders WHERE id = ? AND user_id = ?))',
         [normalizeOptionalId(cipher.folderId), cipher.favorite ? 1 : 0,
-          cipher.updatedAt, id, userId, expectedUpdatedAt]
+          cipher.updatedAt, id, userId, expectedUpdatedAt,
+          normalizeOptionalId(cipher.folderId), normalizeOptionalId(cipher.folderId),
+          normalizeOptionalId(cipher.folderId), userId]
       )
       : await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt });
   } catch (error) {
@@ -3433,7 +3711,10 @@ async function buildCipherListResponse(
   userId: string,
   ids: string[]
 ): Promise<Response> {
-  const ciphers = await storage.getCiphersByIds(ids, userId);
+  // deep31440: corrupt-data rows keep their id/stub in bulk
+  // responses (archive/unarchive/restore acted on them by column);
+  // dropping them made the client read the item as vanished.
+  const ciphers = await storage.getCiphersByIdsIncludingCorrupt(ids, userId);
   const attachmentsByCipher = await storage.getAttachmentsByCipherIds(
     ciphers.map((cipher) => cipher.id),
     { completedOnly: true }

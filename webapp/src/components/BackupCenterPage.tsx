@@ -21,6 +21,7 @@ import {
   compareRemoteItems,
   createDraftBackupSettings,
   createDraftDestinationRecord,
+  formatDateTime,
   getDestinationById,
   getFirstVisibleDestinationId,
   getRemoteBrowserCacheKey,
@@ -33,6 +34,7 @@ import {
 import { BACKUP_PROGRESS_EVENT, type BackupProgressDetail, type BackupProgressOperation } from '@/lib/backup-restore-progress';
 import { RECOMMENDED_PROVIDERS } from '@/lib/backup-recommendations';
 import { t } from '@/lib/i18n';
+import { localizeBackupWarning } from '@/lib/backup-warning-i18n';
 import { BackupDestinationDetail } from './backup-center/BackupDestinationDetail';
 import { BackupDestinationSidebar } from './backup-center/BackupDestinationSidebar';
 import { BackupOperationsSidebar } from './backup-center/BackupOperationsSidebar';
@@ -147,10 +149,11 @@ function buildSkippedImportMessage(result: AdminBackupImportResponse): string | 
       attachments: String(skipped.attachments),
     }));
   }
-  // deep5520: restore warnings reach the operator here; the server
-  // strings are already operator-facing detail.
+  // deep5520: restore warnings reach the operator here.
+  // deep31440: known server warning shapes are localized; unknown
+  // ones pass through verbatim.
   for (const warning of result.warnings || []) {
-    if (warning) parts.push(warning);
+    if (warning) parts.push(localizeBackupWarning(warning));
   }
   return parts.length ? parts.join(' | ') : null;
 }
@@ -182,11 +185,11 @@ function buildExportedAtMessage(result: BackupFileIntegrityCheckResult | null | 
   if (!result.exportedAt) return t('txt_backup_restore_exported_at_unknown');
   if (result.exportedAtStale) {
     return t('txt_backup_restore_exported_at_stale', {
-      exportedAt: result.exportedAt,
+      exportedAt: formatDateTime(result.exportedAt),
       days: String(result.exportedAtAgeDays ?? '?'),
     });
   }
-  return t('txt_backup_restore_exported_at', { exportedAt: result.exportedAt });
+  return t('txt_backup_restore_exported_at', { exportedAt: formatDateTime(result.exportedAt) });
 }
 
 function getBackupProgressPhases(
@@ -616,7 +619,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
     const guidance = [
       payload.externalAttachmentGuidance || '',
       ...(payload.warnings || []),
-    ].filter(Boolean).join(' ');
+    ].filter(Boolean).map((warning) => localizeBackupWarning(warning)).join(' ');
     return {
       source: 'remote',
       path,

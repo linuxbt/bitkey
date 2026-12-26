@@ -201,7 +201,7 @@ This describes the upstream code integrated into this branch and the current imp
 - **Less public information exposure:** the login page no longer provides master-password hints, and public Send responses omit creator emails. This protection does not rely solely on spoofable Origin/Referer headers.
 - **Hardened Send password storage:** client-submitted password hashes receive a random salt and a server-side KDF before storage. Reads and resumable background tasks migrate legacy records. Password changes invalidate existing Send access and download tokens.
 - **Shared, atomic rate limits:** request budgets use atomic D1 counters shared across Cloudflare locations. Imports have a separate finite budget; an import header cannot grant unlimited requests.
-- **Master-password checks after sign-in** share an account budget of 10 attempts per 2-minute fixed window, reset after successful verification. Password sign-in has a separate limit per IP and account combination.
+- **Master-password and TOTP guessing budgets** are 5 attempts per hour each per account (master-password checks after sign-in share the master-password budget; successful verification refunds). Password sign-in has a separate limit per IP and account combination.
 - **Token and device-trust revocation:** master-password and relevant 2FA/Passkey changes revoke remembered-device tokens. Banning rotates the security stamp and revokes refresh tokens and device trust, preventing old tokens from becoming valid again after unbanning.
 - **Destructive-operation proof:** permanent deletion (single or bulk), completed-attachment deletion, changing an existing attachment's encrypted file name/key (via the metadata endpoint or embedded in a cipher update; echoing the stored values unchanged stays session-only), Send deletion (single or bulk), moving a Send deletion date earlier, Send password/auth removal or change, re-enabling a disabled Send or widening its access limits (raising maxAccessCount or clearing it to unlimited, extending or clearing expirationDate), deleting a folder (single or bulk), removing an item's master-password reprompt, rewriting a cipher or Send key, and revealing a Send's hidden creator email (hideEmail true to false/null) require the master password plus step-up when 2FA is on, collected by the Web Vault (one proof per bulk batch; an empty batch is a no-op). Official clients cannot present this proof and are refused with Web Vault guidance; soft delete, restore, ordinary edits, pending-upload rollback, login, sync and autofill are unaffected. Attachment deletion removes the row before the blob. When a Web Vault download finds a legacy attachment format, it asks for that proof before repairing the metadata; cancelling downloads the file without repairing and shows a notice, so a later download can finish the repair. A Send deletion date must be in the future on create and update alike; extending it (or creating a Send with a near date) stays session-only, while moving an existing Send's date earlier takes the destructive-operation proof above. Tightening a Send's limits (disabling it, lowering maxAccessCount, shortening or first setting expirationDate), echoing the stored values unchanged, or omitting those fields also stays session-only; the Web Vault editor asks for proof only when an edit actually widens access, and an untouched expiration is echoed back verbatim so it is never mistaken for an extension. Turning reprompt or hideEmail on, echoing the stored reprompt/hideEmail/key values, or omitting those fields also stays session-only; the Web Vault echoes the stored hideEmail verbatim on Send edits, and asks for proof when you turn reprompt off or first save an expanded sealed legacy item (which rewrites its key) — that save and deleting attachments each need a one-time proof, so save them separately. Send file uploads consume a one-time D1 claim shared by the authenticated and signed-token routes (KV and R2 alike), so concurrent uploads cannot overwrite each other and a completed or pre-upgrade file Send can never be re-uploaded over its stored blob; finish any in-flight file Send upload before upgrading, as a cross-version pending upload must be recreated. Listing remote backups requires master-password proof over POST (never in the URL; step-up is still enforced on download/delete/restore), and invite audit entries record only the SHA-256 invite id, never the code.
 - **Internal identity isolation:** client-supplied internal device headers and notification routing parameters are stripped; trusted values are set from verified identity.
@@ -209,6 +209,7 @@ This describes the upstream code integrated into this branch and the current imp
 - **Download and browser protections:** unsafe or malformed download MIME types are sanitized and `nosniff` is applied. HTTPS responses include HSTS without forcing subdomains. Production pages disallow inline scripts while retaining required inline styles. Token endpoints require HTTPS, and unsafe custom WebAuthn origins are restricted.
 - **Credential form cleanup:** successful login, locking and logout clear relevant email, plaintext password and verification form state; entering 2FA clears plaintext passwords. A browser password manager may independently store or refill credentials; that is distinct from retained application form state.
 - **Regression coverage:** additional security-fix, security-hardening, KDF and auth-form cleanup tests accompany existing audit scripts. Tests verify reproducible behavior, not the absence of all vulnerabilities or production deployment issues.
+- **Deep31440 behavior changes:** clicking an in-app link with unsaved vault/Send edits now asks before discarding them, and a background sync can no longer clear an open editor draft; an edit-conflict retry is abandoned when the draft baseline revision disagrees or when a passkey/password-history change intervened. When a new service worker takes over, a persistent toast asks you to refresh, and a page chunk that fails to load shows a refresh button instead of a blank page. TOTP entries are clamped to 6–8 digits and a 10–300 second period (Steam codes stay 5 characters/30 s), a passkey PRF output shorter than 32 bytes is no longer used for direct unlock, and non-canonical base64 key/envelope encodings are rejected. Backup restore warnings and the remote-backup browser are localized, restore confirmations show the archive export time in local time, import options are fixed at submit time (form controls disable while importing), and backup destinations cannot be switched mid-operation. `HEAD /config`, `HEAD /api/config` and `HEAD /api/version` mirror the GET status/headers with an empty body. Login, sync and autofill are otherwise unchanged.
 
 ### Remaining constraints
 
@@ -233,7 +234,7 @@ These changes reduce identified risks; they do not guarantee zero vulnerabilitie
 | API keys | ✅ | Off by default | `ENABLE_API_KEY=1` enables personal CLI keys |
 | Login 2FA | ✅ | ✅ | TOTP, YubiKey, Passkey |
 | 2FA recovery codes | ✅ | ✅ | One-time 2FA disable codes |
-| Real-time push sync | ✅ | ✅ | Server-side push support. See [client compatibility](#client-compatibility) for test coverage. |
+| Real-time push sync | ✅ | Off by default | Mobile push relay is off by default; set the `ENABLE_PUSH_RELAY=1` Secret and redeploy to enable it. Login, sync and autofill are unaffected. See [client compatibility](#client-compatibility) for test coverage. |
 | Attachments / Send | ✅ | Attachments enabled, Send off by default | R2 or KV. Enable Send with `ENABLE_SEND=1` |
 | Import / export | ✅ | ✅ | Bitwarden JSON / CSV / **ZIP** |
 | **Cloud backup center** | ❌ | ✅ | **Scheduled WebDAV / S3 incrementals** |
@@ -241,7 +242,7 @@ These changes reduce identified risks; they do not guarantee zero vulnerabilitie
 | Login requests | ✅ | ❌ | Deleted; no cross-device login approval |
 | **Multi-user** | ✅ | ✅ | Invite-code registration (off by default, enable with `ENABLE_INVITES=1`) |
 | Domain rules | ✅ | ✅ | Equivalent domains, global exclusions |
-| Fill-assist | ✅ | ✅ | `POST /fill-assist`|
+| Fill-assist | ✅ | ✅ | `GET /fill-assist/manifest.json` and `GET /fill-assist/<domain>`; cannot bypass vault unlock |
 | Organizations / collections / roles | ✅ | ❌ | Not implemented |
 | SSO / SCIM / directory | ✅ | ❌ | Not implemented |
 
@@ -269,7 +270,7 @@ The offline record and opt-in preference use a randomly salted account hash to a
 
 ## Security upgrade and backup compatibility
 
-Before deploying, configure two independent runtime Secrets: `JWT_SECRET` (a strong random string of at least 32 characters) and `ACCOUNT_ENCRYPTION_KEY` (a 32-byte random value encoded as standard Base64, 44 characters ending in `=`). Keep these outside the repository and build variables. Preserve the account key to read existing 2FA data. Instance backups use the hybrid ML-KEM-1024 + P-384 recovery key described in [backup recovery keys](#backup-recovery-keys) instead of a server-held symmetric backup key.
+Variable count, in one place: without remote backups there are five variables — `ADMIN_SETUP_KEY`, `JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY` and `WEBAUTHN_RP_ID` (or `WEBAUTHN_ALLOWED_ORIGINS` instead) as runtime Secrets, plus the `SKIP_DEPENDENCY_INSTALL=1` build variable; delete `ADMIN_SETUP_KEY` after registering the first administrator, leaving four. Remote backups add three more Secrets: `BACKUP_SETTINGS_ENCRYPTION_KEY`, `BACKUP_ALLOWED_HOSTS` and `BACKUP_ENCRYPTION_KEY`. `JWT_SECRET` is a strong random string of at least 32 characters and `ACCOUNT_ENCRYPTION_KEY` a 32-byte random value encoded as standard Base64 (44 characters ending in `=`), each generated independently. Keep these outside the repository and build variables. Preserve the account key to read existing 2FA data. Instance backups use the hybrid ML-KEM-1024 + P-384 recovery key described in [backup recovery keys](#backup-recovery-keys) instead of a server-held symmetric backup key.
 
 **Remote backup upgrade**
 
@@ -491,8 +492,9 @@ npx --no-install wrangler secret put BACKUP_SETTINGS_ENCRYPTION_KEY -c wrangler.
 npx --no-install wrangler secret put BACKUP_ENCRYPTION_KEY -c wrangler.kv.toml
 # One-time first-administrator key you choose; delete after registration:
 npx --no-install wrangler secret put ADMIN_SETUP_KEY -c wrangler.kv.toml
-# Web-vault passkeys (exact origin, no trailing slash):
-npx --no-install wrangler secret put WEBAUTHN_ALLOWED_ORIGINS -c wrangler.kv.toml
+# Web-vault passkeys: WEBAUTHN_RP_ID is the bare hostname; or set
+# WEBAUTHN_ALLOWED_ORIGINS=https://<your-domain> instead (choose one):
+npx --no-install wrangler secret put WEBAUTHN_RP_ID -c wrangler.kv.toml
 # Only for remote backups, exact trusted hostnames, comma-separated:
 npx --no-install wrangler secret put BACKUP_ALLOWED_HOSTS -c wrangler.kv.toml
 ```

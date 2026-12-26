@@ -93,6 +93,74 @@ export async function saveFolder(
   return result.meta.changes >= 1;
 }
 
+// deep31440: conditional revision bump for the same batch as the
+// folder write: changes() is the preceding write's row count, so a
+// no-op/CAS-lost write bumps nothing, and a landed write and its
+// bump commit atomically (a crash between the old sequential
+// save+bump left clients on a stale revision).
+function conditionalRevisionBumpStatement(
+  db: D1Database,
+  userId: string,
+  revisionDate: string
+): D1PreparedStatement {
+  return db.prepare(
+    'INSERT INTO user_revisions(user_id, revision_date) SELECT ?, ? WHERE changes() > 0 ' +
+    'ON CONFLICT(user_id) DO UPDATE SET revision_date = ' +
+    'CASE WHEN user_revisions.revision_date >= excluded.revision_date ' +
+    "THEN MAX(excluded.revision_date, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', user_revisions.revision_date, '+0.001 seconds'), excluded.revision_date)) " +
+    'ELSE excluded.revision_date END ' +
+    'RETURNING revision_date'
+  ).bind(userId, revisionDate);
+}
+
+function bumpedRevisionDate(
+  result: any,
+  fallback: string
+): string | null {
+  const returned = result?.results?.[0]?.revision_date;
+  if (typeof returned === 'string' && returned) return returned;
+  // Drivers that drop RETURNING rows from batch results report the
+  // bump through meta.changes instead.
+  return Number(result?.meta?.changes ?? 0) > 0 ? fallback : null;
+}
+
+export async function createFolderWithRevision(
+  db: D1Database,
+  folder: Folder,
+  revisionDate: string
+): Promise<{ stored: boolean; revisionDate: string | null }> {
+  const results = await db.batch([
+    db.prepare(
+      'INSERT INTO folders(id, user_id, name, created_at, updated_at) VALUES(?, ?, ?, ?, ?) ' +
+      'ON CONFLICT(id) DO UPDATE SET name=excluded.name, updated_at=excluded.updated_at WHERE user_id=excluded.user_id'
+    ).bind(folder.id, folder.userId, folder.name, folder.createdAt, folder.updatedAt),
+    conditionalRevisionBumpStatement(db, folder.userId, revisionDate),
+  ]);
+  const stored = Number(results[0]?.meta?.changes ?? 0) >= 1;
+  return {
+    stored,
+    revisionDate: stored ? bumpedRevisionDate(results[1], revisionDate) ?? revisionDate : null,
+  };
+}
+
+export async function renameFolderWithRevision(
+  db: D1Database,
+  folder: Folder,
+  expectedUpdatedAt: string,
+  revisionDate: string
+): Promise<{ stored: boolean; revisionDate: string | null }> {
+  const results = await db.batch([
+    db.prepare('UPDATE folders SET name=?, updated_at=? WHERE id=? AND user_id=? AND updated_at=?')
+      .bind(folder.name, folder.updatedAt, folder.id, folder.userId, expectedUpdatedAt),
+    conditionalRevisionBumpStatement(db, folder.userId, revisionDate),
+  ]);
+  const stored = Number(results[0]?.meta?.changes ?? 0) >= 1;
+  return {
+    stored,
+    revisionDate: stored ? bumpedRevisionDate(results[1], revisionDate) ?? revisionDate : null,
+  };
+}
+
 export async function deleteFolder(db: D1Database, id: string, userId: string): Promise<void> {
   await db.prepare('DELETE FROM folders WHERE id = ? AND user_id = ?').bind(id, userId).run();
 }
@@ -205,8 +273,12 @@ export async function bulkDeleteFolders(
   db: D1Database,
   userId: string,
   ids: string[],
-  updateRevisionDate: (userId: string) => Promise<string>
+  // deep31440: the bump now rides the same batch (conditional on
+  // each write), so the old post-batch bump callback is no longer
+  // invoked; the parameter stays for caller compatibility.
+  updateRevisionDate?: (userId: string) => Promise<string>
 ): Promise<{ revisionDate: string | null; deletedCount: number }> {
+  void updateRevisionDate;
   const chunks = folderIdChunks(ids);
   if (!chunks.length) return { revisionDate: null, deletedCount: 0 };
 
@@ -215,11 +287,14 @@ export async function bulkDeleteFolders(
 
   // One json_each parameter per chunk; the three compatibility
   // predicates are separate statements so each can use its index
-  // (see clearFolderFromCiphers). A maximal 20000-id batch is 160
-  // statements in a single atomic batch.
+  // (see clearFolderFromCiphers). A conditional revision bump
+  // follows every write statement in the SAME batch: changes()
+  // then describes exactly that write, so cleared-only chunks and
+  // deleted chunks bump, a fully concurrent no-op bumps nothing,
+  // and no crash window separates the deletes from the bump.
   for (const chunk of chunks) {
     const idsJson = JSON.stringify(chunk);
-    statements.push(
+    const writes = [
       db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_SET} WHERE user_id = ? AND folder_id IN (SELECT value FROM json_each(?))`)
         .bind(now, userId, idsJson),
       db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_JSON_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.folderId') END) IN (SELECT value FROM json_each(?))`)
@@ -229,34 +304,29 @@ export async function bulkDeleteFolders(
       db.prepare(`UPDATE ciphers ${CLEAR_FOLDER_JSON_SET} WHERE user_id = ? AND (CASE WHEN json_valid(data) THEN json_extract(data, '$.FolderId') END) IN (SELECT value FROM json_each(?))`)
         .bind(now, userId, idsJson),
       db.prepare('DELETE FROM folders WHERE user_id = ? AND id IN (SELECT value FROM json_each(?)) RETURNING id')
-        .bind(userId, idsJson)
-    );
+        .bind(userId, idsJson),
+    ];
+    for (const write of writes) {
+      statements.push(write, conditionalRevisionBumpStatement(db, userId, now));
+    }
   }
 
   const results = await db.batch(statements);
-  // deep2160: actual deleted count (the DELETE is every 5th
-  // statement) decides bump/audit — folders removed concurrently
-  // after the handler's read must not be counted again. Count the
-  // RETURNING rows: meta.changes also counts quota-trigger writes,
-  // so deleting one folder in a large chunk reported several.
+  // Per chunk: 5 writes interleaved with 5 conditional bumps; the
+  // DELETE is write #5 (statement offset 8), its bump offset 9.
   let deletedCount = 0;
+  let revisionDate: string | null = null;
   chunks.forEach((chunk, index) => {
-    const result = results[index * 5 + 4];
-    deletedCount += Array.isArray(result?.results) && result.results.length > 0
-      ? Math.min(result.results.length, chunk.length)
-      // A driver that drops RETURNING rows from batch results
-      // (D1 drops them as an empty array, not a missing one):
-      // fall back to the capped change count.
-      : Math.min(Math.max(Number(result?.meta?.changes ?? 0), 0), chunk.length);
+    const base = index * 10;
+    const deleteResult = results[base + 8];
+    deletedCount += Array.isArray(deleteResult?.results) && deleteResult.results.length > 0
+      ? Math.min(deleteResult.results.length, chunk.length)
+      : Math.min(Math.max(Number(deleteResult?.meta?.changes ?? 0), 0), chunk.length);
+    for (let offset = 1; offset < 10; offset += 2) {
+      revisionDate = bumpedRevisionDate(results[base + offset], now) ?? revisionDate;
+    }
   });
-  // deep2520: cleared cipher references bump even when every folder
-  // row was already gone (concurrent delete), as in the single path.
-  const clearedAny = chunks.some((_, index) =>
-    [0, 1, 2, 3].some((offset) => Number(results[index * 5 + offset]?.meta?.changes ?? 0) > 0));
-  return {
-    revisionDate: deletedCount || clearedAny ? await updateRevisionDate(userId) : null,
-    deletedCount,
-  };
+  return { revisionDate, deletedCount };
 }
 
 export function allFoldersStatement(db: D1Database, userId: string): D1PreparedStatement {

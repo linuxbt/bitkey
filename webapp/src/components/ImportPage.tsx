@@ -416,10 +416,29 @@ async function readImportText(
   return { text: decodeImportTextBytes(bytes), droppedAttachmentCount: 0 };
 }
 
+// deep31440: import options are snapshotted when the import starts
+// and threaded through every later stage (password dialog, ZIP
+// password dialog, chunking, idempotency scope). Changing the form
+// while a dialog is open must not silently change what gets imported
+// or where it lands.
+interface ImportOptionsSnapshot {
+  source: ImportSourceId;
+  file: File | null;
+  folderMode: 'original' | 'none' | 'target';
+  targetFolderId: string;
+  skipDuplicates: boolean;
+}
+
 interface PendingPasswordImportContext {
   parsed: BitwardenPasswordProtectedInput;
   source: 'bitwarden_json' | 'nodewarden_json' | 'bitwarden_zip';
   attachments: ImportAttachmentFile[];
+  options: ImportOptionsSnapshot;
+}
+
+interface PendingZipImportContext {
+  file: File;
+  options: ImportOptionsSnapshot;
 }
 
 class ZipNeedsPasswordError extends Error {}
@@ -574,7 +593,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
   const [pendingPasswordImport, setPendingPasswordImport] = useState<PendingPasswordImportContext | null>(null);
   const [zipPasswordDialogOpen, setZipPasswordDialogOpen] = useState(false);
   const [zipImportPassword, setZipImportPassword] = useState('');
-  const [pendingZipFile, setPendingZipFile] = useState<File | null>(null);
+  const [pendingZip, setPendingZip] = useState<PendingZipImportContext | null>(null);
   const [isZipPasswordSubmitting, setIsZipPasswordSubmitting] = useState(false);
   const [folderMode, setFolderMode] = useState<'original' | 'none' | 'target'>('original');
   // Exact duplicates inside one file (same type/name/credentials/
@@ -604,14 +623,21 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
   // again (a new File object) mints a fresh key, so an intentional
   // re-import still creates a new copy.
   const importAttemptRef = useRef<{ file: File; scope: string; key: string } | null>(null);
-  function currentImportIdempotencyKey(): string {
-    const scope = `${source}|${folderMode}|${folderMode === 'target' ? targetFolderId : ''}|dup:${skipDuplicates ? 'skip' : 'keep'}`;
+  const importSubmitInFlightRef = useRef(false);
+  const passwordImportInFlightRef = useRef(false);
+  const zipImportInFlightRef = useRef(false);
+  function snapshotImportOptions(): ImportOptionsSnapshot {
+    return { source, file, folderMode, targetFolderId, skipDuplicates };
+  }
+  function currentImportIdempotencyKey(options: ImportOptionsSnapshot): string {
+    const scope = `${options.source}|${options.folderMode}|${options.folderMode === 'target' ? options.targetFolderId : ''}|dup:${options.skipDuplicates ? 'skip' : 'keep'}`;
+    const snapshotFile = options.file;
     const current = importAttemptRef.current;
-    if (file && current && current.file === file && current.scope === scope) return current.key;
+    if (snapshotFile && current && current.file === snapshotFile && current.scope === scope) return current.key;
     const key = typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID()
       : `import-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
-    if (file) importAttemptRef.current = { file, scope, key };
+    if (snapshotFile) importAttemptRef.current = { file: snapshotFile, scope, key };
     return key;
   }
 
@@ -631,13 +657,14 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
   async function runImportWithChunks(
     run: ImportPageProps['onImport'],
     payload: CiphersImportPayload,
-    attachments: ImportAttachmentFile[] = []
+    attachments: ImportAttachmentFile[],
+    options: ImportOptionsSnapshot
   ): Promise<ImportResultSummary> {
     const oversizedRows = findOversizedImportFields(payload)
       // Folder names only reach the server in 'original' folder mode;
       // warning about them when folders are dropped/replaced would be
       // a false alarm.
-      .filter((row) => folderMode === 'original' || row.field !== 'folder.name');
+      .filter((row) => options.folderMode === 'original' || row.field !== 'folder.name');
     const oversizedWarnings = oversizedRows
       .map(
         (row) => t('txt_import_oversized_field_row', {
@@ -654,8 +681,8 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     // not a duplicate — but only when folders are actually imported.
     // In 'none'/'target' mode every copy lands in the same place, so
     // folder distinction must not keep true duplicates apart.
-    const dedupeOptions = { folderDistinction: folderMode === 'original' };
-    if (skipDuplicates) {
+    const dedupeOptions = { folderDistinction: options.folderMode === 'original' };
+    if (options.skipDuplicates) {
       const deduped = dedupeImportPayload(payload, dedupeOptions);
       working = deduped.payload;
       duplicateCount = deduped.duplicateCount;
@@ -680,7 +707,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     // losing the summary). Its items import unfiled; relationships to
     // kept folders are remapped to their new indexes. The server
     // applies the same per-folder skip for other clients.
-    if (folderMode === 'original') {
+    if (options.folderMode === 'original') {
       const oversizedFolderIndexes = new Set(
         oversizedRows.filter((row) => row.field === 'folder.name').map((row) => row.index)
       );
@@ -719,7 +746,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     const outOfRangeAttachments = ranged.outOfRange;
 
     const chunks = chunkImportPayload(working);
-    const baseKey = currentImportIdempotencyKey();
+    const baseKey = currentImportIdempotencyKey(options);
     const indexBySourceId = new Map<string, number>();
     working.ciphers.forEach((cipher, index) => {
       const id = String((cipher as Record<string, unknown>)?.id || '').trim();
@@ -749,8 +776,8 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       const summary = await run(
         chunk.payload,
         {
-          folderMode,
-          targetFolderId: folderMode === 'target' ? targetFolderId || null : null,
+          folderMode: options.folderMode,
+          targetFolderId: options.folderMode === 'target' ? options.targetFolderId || null : null,
           idempotencyKey: chunks.length > 1 ? `${baseKey}:${chunkIndex}` : baseKey,
         },
         chunkAttachments
@@ -799,12 +826,12 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     // deep1320: a folder spanning chunks rides in every chunk, so
     // the summed per-chunk folderCount double-counts it; report the
     // distinct source folders instead.
-    result.folderCount = folderMode === 'original'
+    result.folderCount = options.folderMode === 'original'
       ? Math.max(0, new Set((working.folders || []).map((folder: any) => String(folder?.id || folder?.name || '').trim()).filter(Boolean)).size
         - skippedSourceFolders.size)
       : 0;
     // Distinct source folders skipped, not the per-chunk sum.
-    result.skippedFolderCount = folderMode === 'original'
+    result.skippedFolderCount = options.folderMode === 'original'
       ? skippedSourceFolders.size
       : (result.skippedFolderCount || 0);
     result.skippedFolderIndexes = [];
@@ -820,15 +847,16 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       ];
     }
     result.duplicateCount = duplicateCount;
-    result.duplicatesSkipped = skipDuplicates;
+    result.duplicatesSkipped = options.skipDuplicates;
     result.oversizedWarnings = oversizedWarnings;
     return result;
   }
 
   async function runBitwardenJsonImport(
     parsed: unknown,
-    attachments: ImportAttachmentFile[] = [],
-    extraSkippedCount = 0
+    attachments: ImportAttachmentFile[],
+    extraSkippedCount: number,
+    options: ImportOptionsSnapshot
   ): Promise<ImportResultSummary> {
     if (isRecord(parsed) && parsed.encrypted === true) {
       const accountEncrypted = parsed as BitwardenJsonInput;
@@ -843,6 +871,9 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         await decryptStr(validation, accountEncKey, accountMacKey);
       } catch {
         throw new Error(t('txt_export_belongs_to_another_account'));
+      } finally {
+        accountEncKey.fill(0);
+        accountMacKey.fill(0);
       }
       const encryptedPayload = normalizeBitwardenEncryptedAccountImport(accountEncrypted);
       encryptedPayload.skippedCount = (encryptedPayload.skippedCount || 0) + extraSkippedCount;
@@ -856,7 +887,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           countMountableBundledAttachments(attachments, encryptedPayload.ciphers.length)
       );
       assertImportPayloadNotEmpty(encryptedPayload);
-      return runImportWithChunks(onImportEncryptedRaw, encryptedPayload, attachments);
+      return runImportWithChunks(onImportEncryptedRaw, encryptedPayload, attachments, options);
     }
     const payload = normalizeBitwardenImport(parsed);
     payload.skippedCount = (payload.skippedCount || 0) + extraSkippedCount;
@@ -866,7 +897,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         countMountableBundledAttachments(attachments, payload.ciphers.length)
     );
     assertImportPayloadNotEmpty(payload);
-    return runImportWithChunks(onImport, payload, attachments);
+    return runImportWithChunks(onImport, payload, attachments, options);
   }
 
   async function extractNodeWardenAttachments(
@@ -883,35 +914,44 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     }
     const accountEnc = base64ToBytes(accountKeys.encB64);
     const accountMac = base64ToBytes(accountKeys.macB64);
-    const plain = await decryptStr(encryptedPayload, accountEnc, accountMac);
+    let plain: string;
+    try {
+      plain = await decryptStr(encryptedPayload, accountEnc, accountMac);
+    } finally {
+      accountEnc.fill(0);
+      accountMac.fill(0);
+    }
     const unpacked = JSON.parse(plain) as Record<string, unknown>;
     return parseNodeWardenAttachmentArray(unpacked.nodewardenAttachments);
   }
 
-  async function runNodeWardenJsonImport(parsed: unknown, extraAttachments: ImportAttachmentFile[] = []): Promise<ImportResultSummary> {
+  async function runNodeWardenJsonImport(parsed: unknown, extraAttachments: ImportAttachmentFile[], options: ImportOptionsSnapshot): Promise<ImportResultSummary> {
     const bundled = await extractNodeWardenAttachments(parsed);
-    return runBitwardenJsonImport(parsed, [...bundled.attachments, ...extraAttachments], bundled.skippedCount);
+    return runBitwardenJsonImport(parsed, [...bundled.attachments, ...extraAttachments], bundled.skippedCount, options);
   }
 
   async function processPasswordProtectedImport(ctx: PendingPasswordImportContext): Promise<ImportResultSummary> {
     const parsed = await decryptPasswordProtectedExport(ctx.parsed, importPassword);
     if (ctx.source === 'nodewarden_json') {
-      return runNodeWardenJsonImport(parsed, ctx.attachments);
+      return runNodeWardenJsonImport(parsed, ctx.attachments, ctx.options);
     }
-    return runBitwardenJsonImport(parsed, ctx.attachments);
+    return runBitwardenJsonImport(parsed, ctx.attachments, 0, ctx.options);
   }
 
   async function handleSubmit() {
-    if (!file) {
+    if (importSubmitInFlightRef.current) return;
+    const options = snapshotImportOptions();
+    if (!options.file) {
       onNotify('error', t('txt_please_select_a_file'));
       return;
     }
-
+    const snapshotFile = options.file;
+    importSubmitInFlightRef.current = true;
     setIsSubmitting(true);
     try {
-      if (source === 'bitwarden_zip') {
+      if (options.source === 'bitwarden_zip') {
         try {
-          const bundle = await readBitwardenZipPayload(file, '');
+          const bundle = await readBitwardenZipPayload(snapshotFile, '');
           let parsed: unknown;
           try {
             parsed = JSON.parse(bundle.jsonText);
@@ -923,18 +963,19 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
               parsed,
               source: 'bitwarden_zip',
               attachments: bundle.attachments,
+              options,
             });
             setImportPassword('');
             setPasswordDialogOpen(true);
             return;
           }
-          const summary = await runBitwardenJsonImport(parsed, bundle.attachments);
+          const summary = await runBitwardenJsonImport(parsed, bundle.attachments, 0, options);
           setImportSummary(summary);
           setFile(null);
           return;
         } catch (error) {
           if (error instanceof ZipNeedsPasswordError) {
-            setPendingZipFile(file);
+            setPendingZip({ file: snapshotFile, options });
             setZipImportPassword('');
             setZipPasswordDialogOpen(true);
             return;
@@ -943,8 +984,8 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         }
       }
 
-      const { text, droppedAttachmentCount: zipDroppedAttachmentCount } = await readImportText(file, source);
-      if (source === 'bitwarden_json' || source === 'nodewarden_json') {
+      const { text, droppedAttachmentCount: zipDroppedAttachmentCount } = await readImportText(snapshotFile, options.source);
+      if (options.source === 'bitwarden_json' || options.source === 'nodewarden_json') {
         let parsed: unknown;
         try {
           parsed = JSON.parse(text);
@@ -954,20 +995,21 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         if (isPasswordProtectedExport(parsed)) {
           setPendingPasswordImport({
             parsed,
-            source,
+            source: options.source,
             attachments: [],
+            options,
           });
           setImportPassword('');
           setPasswordDialogOpen(true);
           return;
         }
         const summary =
-          source === 'nodewarden_json'
-            ? await runNodeWardenJsonImport(parsed)
-            : await runBitwardenJsonImport(parsed);
+          options.source === 'nodewarden_json'
+            ? await runNodeWardenJsonImport(parsed, [], options)
+            : await runBitwardenJsonImport(parsed, [], 0, options);
         setImportSummary(summary);
       } else {
-        const payload = parseImportPayloadBySource(source, text);
+        const payload = parseImportPayloadBySource(options.source, text);
         // Attachment bytes inside a 1pux/ProtonPass zip bundle are
         // counted on top of the references found in the text payload;
         // take the larger count so one attachment is not double-counted
@@ -977,7 +1019,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           zipDroppedAttachmentCount
         );
         assertImportPayloadNotEmpty(payload);
-        const summary = await runImportWithChunks(onImport, payload, []);
+        const summary = await runImportWithChunks(onImport, payload, [], options);
         setImportSummary(summary);
       }
       setFile(null);
@@ -985,13 +1027,15 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       const message = error instanceof Error ? error.message : t('txt_import_failed');
       onNotify('error', message);
     } finally {
+      importSubmitInFlightRef.current = false;
       setIsSubmitting(false);
     }
   }
 
   async function handlePasswordImportConfirm() {
-    if (isPasswordSubmitting) return;
+    if (passwordImportInFlightRef.current) return;
     if (!pendingPasswordImport) return;
+    passwordImportInFlightRef.current = true;
     setIsPasswordSubmitting(true);
     try {
       const summary = await processPasswordProtectedImport(pendingPasswordImport);
@@ -1004,16 +1048,20 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       const message = error instanceof Error ? error.message : t('txt_import_failed');
       onNotify('error', message);
     } finally {
+      passwordImportInFlightRef.current = false;
       setIsPasswordSubmitting(false);
     }
   }
 
   async function handleZipPasswordImportConfirm() {
-    if (isZipPasswordSubmitting) return;
-    if (!pendingZipFile) return;
+    if (zipImportInFlightRef.current) return;
+    if (!pendingZip) return;
+    const pending = pendingZip;
+    const snapshotZipPassword = zipImportPassword;
+    zipImportInFlightRef.current = true;
     setIsZipPasswordSubmitting(true);
     try {
-      const bundle = await readBitwardenZipPayload(pendingZipFile, zipImportPassword);
+      const bundle = await readBitwardenZipPayload(pending.file, snapshotZipPassword);
       let parsed: unknown;
       try {
         parsed = JSON.parse(bundle.jsonText);
@@ -1025,16 +1073,17 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           parsed,
           source: 'bitwarden_zip',
           attachments: bundle.attachments,
+          options: pending.options,
         });
         setImportPassword('');
         setPasswordDialogOpen(true);
       } else {
-        const summary = await runBitwardenJsonImport(parsed, bundle.attachments);
+        const summary = await runBitwardenJsonImport(parsed, bundle.attachments, 0, pending.options);
         setImportSummary(summary);
         setFile(null);
       }
       setZipPasswordDialogOpen(false);
-      setPendingZipFile(null);
+      setPendingZip(null);
       setZipImportPassword('');
     } catch (error) {
       if (error instanceof ZipInvalidPasswordError) {
@@ -1044,6 +1093,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       const message = error instanceof Error ? error.message : t('txt_import_failed');
       onNotify('error', message);
     } finally {
+      zipImportInFlightRef.current = false;
       setIsZipPasswordSubmitting(false);
     }
   }
@@ -1153,6 +1203,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     setExportAuthDialogOpen(true);
   }
 
+  const importBusy = isSubmitting || isPasswordSubmitting || isZipPasswordSubmitting;
   const exportIsPlaintext =
     exportFormat === 'bitwarden_json' ||
     exportFormat === 'bitwarden_csv' ||
@@ -1168,7 +1219,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         <div className="field-grid">
           <label className="field field-span-2">
             <span>{t('txt_format')}</span>
-            <select autoComplete="off" className="input" value={source} onChange={(e) => setSource((e.currentTarget as HTMLSelectElement).value as ImportSourceId)}>
+            <select autoComplete="off" className="input" value={source} disabled={importBusy} onChange={(e) => setSource((e.currentTarget as HTMLSelectElement).value as ImportSourceId)}>
               {commonSources.map((item) => (
                 <option key={item.id} value={item.id}>
                   {item.label}
@@ -1192,6 +1243,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             <input autoComplete="off"
               className="input"
               type="file"
+              disabled={importBusy}
               accept={getFileAcceptBySource(source)}
               onChange={(e) => {
                 const next = (e.currentTarget as HTMLInputElement).files?.[0] || null;
@@ -1205,6 +1257,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             <select autoComplete="off"
               className="input"
               value={folderMode}
+              disabled={importBusy}
               onChange={(e) => setFolderMode((e.currentTarget as HTMLSelectElement).value as 'original' | 'none' | 'target')}
             >
               <option value="original">{t('txt_import_folder_mode_original')}</option>
@@ -1218,6 +1271,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
               <input autoComplete="off"
                 type="checkbox"
                 checked={skipDuplicates}
+                disabled={importBusy}
                 onChange={(e) => setSkipDuplicates((e.currentTarget as HTMLInputElement).checked)}
               />{' '}
               {t('txt_import_skip_duplicates')}
@@ -1230,7 +1284,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           {folderMode === 'target' && (
             <label className="field field-span-2">
               <span>{t('txt_target_folder')}</span>
-              <select autoComplete="off" className="input" value={targetFolderId} onChange={(e) => setTargetFolderId((e.currentTarget as HTMLSelectElement).value)}>
+              <select autoComplete="off" className="input" value={targetFolderId} disabled={importBusy} onChange={(e) => setTargetFolderId((e.currentTarget as HTMLSelectElement).value)}>
                 <option value="">{t('txt_select_folder_placeholder')}</option>
                 {folders
                   .slice()
@@ -1249,7 +1303,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           <button
             type="button"
             className="btn btn-primary"
-            disabled={isSubmitting || (folderMode === 'target' && !targetFolderId)}
+            disabled={importBusy || (folderMode === 'target' && !targetFolderId)}
             onClick={() => void handleSubmit()}
           >
             <FileUp size={15} /> {isSubmitting ? t('txt_loading') : t('txt_import')}
@@ -1446,7 +1500,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           if (isZipPasswordSubmitting) return;
           setZipPasswordDialogOpen(false);
           setZipImportPassword('');
-          setPendingZipFile(null);
+          setPendingZip(null);
         }}
       >
         <label className="field">

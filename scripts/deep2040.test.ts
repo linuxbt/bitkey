@@ -28,12 +28,12 @@ test('lost-trust step-up passes the rotated-code sink', () => {
   assert.ok(fn.includes('verifyDeviceSecurityChangeBody(body, env, userId, true, stepUpResult)'));
   assert.ok(fn.includes('attachRotatedRecoveryCode(new Response(null, { status: 200 }), stepUpResult)'));
   // Device audit only on actual change (register / lost-trust / rename).
-  assert.ok(src.includes('if (registerChanged) await writeAuditEvent'));
+  assert.ok(src.includes('if (registerChanged) {')); // deep5040 sampled form
   assert.ok(fn.includes('if (clearedKeys > 0 || clearedTokens > 0) await writeAuditEvent'));
   assert.ok(src.includes("if ((before?.deviceNote || '') !== name) await safeWriteAuditEventSampled"));
   // Delete-all devices and admin delete-user unregister push.
-  assert.ok(src.includes('pushUuids.map((uuid) => unregisterMobilePushDevice(env, uuid))'));
-  assert.ok(read('src/handlers/admin.ts').includes('unregisterMobilePushDevice(env, uuid)'));
+  assert.ok(src.includes('unregisterPushWithRetryAudit')); // deep31440: retry+audit wrapper
+  assert.ok(read('src/handlers/admin.ts').includes('unregisterPushWithRetryAudit')); // deep31440
 });
 
 test('remember token rotation deletes older same-category tokens, keeps permanent expiry', async (ctx) => {
@@ -124,7 +124,7 @@ test('cipher scalars clamp to int32, fido2 creationDate canonicalized, stray pay
     fields: [{ type: -9999999999, linkedId: 9999999999, name: '2.a|b|c', value: '2.a|b|c' }],
   };
   normalizeCipherForStorage(cipher);
-  assert.equal(cipher.login.uris[0].match, 2147483647);
+  assert.equal(cipher.login.uris[0].match, null); // deep31440: match only null/0-5
   assert.equal(cipher.fields[0].type, -2147483648);
   assert.equal(cipher.fields[0].linkedId, 2147483647);
   assert.ok(Date.parse(cipher.login.fido2Credentials[0].creationDate) <= Date.now() + 5 * 60 * 1000);

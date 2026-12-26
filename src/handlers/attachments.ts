@@ -227,9 +227,20 @@ async function processAttachmentUpload(
 
   // The metadata response already supplied the cipher revision used by the
   // client. Uploading the bytes completes that attachment without editing it.
-  const revisionDate = await storage.updateRevisionDate(cipher.userId);
-  notifyVaultSyncForRequest(request, env, cipher.userId, revisionDate);
-  notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
+  // deep31440: the blob is promoted; a revision-bump failure is
+  // housekeeping and must not report the completed upload failed.
+  const revisionDate = await storage.updateRevisionDate(cipher.userId)
+    .catch((error) => {
+      console.warn('Attachment upload completed but revision bump failed', {
+        attachmentId: attachment.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    });
+  if (revisionDate) {
+    notifyVaultSyncForRequest(request, env, cipher.userId, revisionDate);
+    notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
+  }
 
   return new Response(null, { status: 201 });
 }
@@ -315,12 +326,25 @@ export async function handleCreateAttachment(
     key: body.key.trim(),
   };
 
+  // deep31440: pre-sign the upload token BEFORE creating the row,
+  // so a signing failure cannot strand a metadata row the client
+  // was told failed to create.
+  const uploadToken = await createAttachmentUploadToken(userId, cipherId, attachmentId, jwtSecret);
   if (!await storage.createAttachmentForUpload(attachment, userId, LIMITS.request.cipherMaxAttachments)) {
     return errorResponse('Cipher not found or attachment limit reached', 404);
   }
 
-  // Update cipher revision date
-  const revisionInfo = await storage.updateCipherRevisionDate(cipherId);
+  // Update cipher revision date. deep31440: the row exists; bump
+  // and read-back failures are housekeeping, never a fake create
+  // failure (the client would retry and duplicate the row).
+  const revisionInfo = await storage.updateCipherRevisionDate(cipherId)
+    .catch((error) => {
+      console.warn('Attachment created but revision bump failed', {
+        attachmentId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    });
   if (revisionInfo) {
     notifyVaultSyncForRequest(request, env, revisionInfo.userId, revisionInfo.revisionDate);
     notifyCipherUpdateForRequest(request, env, cipher, revisionInfo.revisionDate);
@@ -329,10 +353,11 @@ export async function handleCreateAttachment(
   // Get updated cipher for response. deep19440: completed rows plus
   // the just-created pending one only — other pending/claimed
   // uploads stay hidden like everywhere else (deep6240).
-  const updatedCipher = await storage.getCipherForUser(cipherId, userId);
-  const attachments = await storage.getAttachmentsByCipher(cipherId, { completedOnly: true });
+  const updatedCipher = await storage.getCipherForUser(cipherId, userId)
+    .catch(() => null);
+  const attachments = await storage.getAttachmentsByCipher(cipherId, { completedOnly: true })
+    .catch(() => [] as Attachment[]);
   if (!attachments.some((row) => row.id === attachmentId)) attachments.push(attachment);
-  const uploadToken = await createAttachmentUploadToken(userId, cipherId, attachmentId, jwtSecret);
 
   return jsonResponse({
     object: 'attachment-fileUpload',
@@ -717,6 +742,13 @@ export async function handlePublicDownloadAttachment(
   if (!object) {
     return errorResponse('Attachment file not found', 404);
   }
+  // deep31440: validate body + size against the metadata BEFORE
+  // consuming the single-use token — a swapped/truncated blob or a
+  // body-less object must not burn the recipient's only download.
+  if (!object.body || object.size !== normalizeAttachmentSize(attachment.size)) {
+    await object.body?.cancel().catch(() => undefined);
+    return errorResponse('Attachment file not found', 404);
+  }
   const firstUse = await storage.consumeAttachmentDownloadToken(claims.jti, claims.exp);
   if (!firstUse) {
     await object.body?.cancel().catch(() => undefined);
@@ -794,22 +826,40 @@ async function finishAttachmentDelete(
   deleted: Attachment[],
   stepUpResult: TwoFactorStepUpResult
 ): Promise<Response> {
-  const revisionInfo = await storage.updateCipherRevisionDate(cipherId);
+  // deep31440: rows/blobs are already deleted; bump/audit/read-back
+  // failures are housekeeping and must not mask the completed
+  // delete as a failure. Audit is still attempted per attachment.
+  const revisionInfo = await storage.updateCipherRevisionDate(cipherId)
+    .catch((error) => {
+      console.warn('Attachment deleted but revision bump failed', {
+        cipherId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    });
   if (revisionInfo) {
     notifyVaultSyncForRequest(request, env, revisionInfo.userId, revisionInfo.revisionDate);
     notifyCipherUpdateForRequest(request, env, cipher, revisionInfo.revisionDate);
-    for (const attachment of deleted) {
-      await writeAttachmentAudit(storage, request, revisionInfo.userId, 'attachment.delete', {
+  }
+  for (const attachment of deleted) {
+    await writeAttachmentAudit(
+      storage, request, revisionInfo?.userId ?? cipher.userId, 'attachment.delete', {
         id: attachment.id,
         cipherId,
         size: attachment.size,
+      }).catch((error) => {
+        console.warn('Attachment deleted but audit write failed', {
+          attachmentId: attachment.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
       });
-    }
   }
-  const updatedCipher = await storage.getCipherForUser(cipherId, cipher.userId);
+  const updatedCipher = await storage.getCipherForUser(cipherId, cipher.userId)
+    .catch(() => null);
   // deep19440: completed only, like sync/cipher reads — a pending
   // or claimed upload must not surface in the delete response.
-  const attachments = await storage.getAttachmentsByCipher(cipherId, { completedOnly: true });
+  const attachments = await storage.getAttachmentsByCipher(cipherId, { completedOnly: true })
+    .catch(() => [] as Attachment[]);
   // The cipher may have been permanently deleted concurrently; the
   // attachment deletion still succeeded, so report it with a null
   // cipher instead of 500ing on the missing row.
@@ -1096,8 +1146,17 @@ export async function reclaimExpiredPendingAttachments(
   if (affectedUsers.size) {
     const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
     for (const userId of affectedUsers) {
-      const revisionDate = await storage.updateRevisionDate(userId);
-      notifyUserVaultSync(env, userId, revisionDate, null);
+      // deep31440: reclaim already committed; one user's bump
+      // failure must not fail the sweep or skip the other users.
+      const revisionDate = await storage.updateRevisionDate(userId)
+        .catch((error) => {
+          console.warn('Pending attachment reclaim completed but revision bump failed', {
+            userId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return null;
+        });
+      if (revisionDate) notifyUserVaultSync(env, userId, revisionDate, null);
     }
   }
   return reclaimed;

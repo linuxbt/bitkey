@@ -1450,6 +1450,12 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         // and counted, not fatal to the whole export; the count is
         // surfaced as a warning after the download.
         let skippedMissingAttachments = 0;
+        // deep31440: trashed-item and id-less attachments are not
+        // "missing (404)"; count them apart so the warning names
+        // the real reason. (Localized strings are batch D's; these
+        // two warnings are literal until then.)
+        let skippedTrashedAttachments = 0;
+        let skippedInvalidAttachments = 0;
         let damagedUnusedFolders = 0;
 
         const getPlainJson = async () => {
@@ -1489,6 +1495,8 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           const userMac = base64ToBytes(session.symMacKey!);
           const out: ZipAttachmentEntry[] = [];
           skippedMissingAttachments = 0;
+          skippedTrashedAttachments = 0;
+          skippedInvalidAttachments = 0;
           // deep1440: bound total attachment bytes held in memory
           // during ZIP export (per-file and aggregate).
           let totalAttachmentBytes = 0;
@@ -1498,7 +1506,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           // deep11040: trashed items' attachments are not collected, but
           // count them into the skipped-attachment warning instead of
           // dropping them silently (collection scope unchanged).
-          skippedMissingAttachments += rawCiphers.reduce(
+          skippedTrashedAttachments += rawCiphers.reduce(
             (count, cipher) => count + (cipher.deletedDate && Array.isArray(cipher.attachments)
               ? cipher.attachments.length
               : 0),
@@ -1514,7 +1522,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
             // NodeWarden share this collection) instead of dropping
             // it silently.
             if (!cipherId) {
-              skippedMissingAttachments += attachments.length;
+              skippedInvalidAttachments += attachments.length;
               continue;
             }
             if (!attachments.length) continue;
@@ -1536,7 +1544,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
               assertStillUnlocked();
               const attachmentId = String(attachment?.id || '').trim();
               if (!attachmentId) {
-                skippedMissingAttachments += 1;
+                skippedInvalidAttachments += 1;
                 continue;
               }
               let info;
@@ -1723,18 +1731,22 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           if (format === 'bitwarden_encrypted_json_zip' && !String(request.zipPassword || '')) {
             throw new Error(t('txt_encrypted_zip_password_required'));
           }
-          let dataJson = await getPlainJson();
-          if (format === 'bitwarden_encrypted_json_zip') {
-            if (request.encryptedJsonMode === 'password') {
-              const kdf = await getPreloginKdfConfig(profile?.email || session.email, defaultKdfIterations);
-              dataJson = await buildPasswordProtectedBitwardenJsonString({
-                plaintextJson: await getPlainJson(),
-                password: String(request.filePassword || ''),
-                kdf,
-              });
-            } else {
-              dataJson = await getEncryptedJson();
-            }
+          // deep31440: account-encrypted ZIP never materializes the
+          // plaintext document — only the plain ZIP and the
+          // password-protected mode need it.
+          let dataJson: string;
+          if (format === 'bitwarden_encrypted_json_zip'
+            && request.encryptedJsonMode !== 'password') {
+            dataJson = await getEncryptedJson();
+          } else if (format === 'bitwarden_encrypted_json_zip') {
+            const kdf = await getPreloginKdfConfig(profile?.email || session.email, defaultKdfIterations);
+            dataJson = await buildPasswordProtectedBitwardenJsonString({
+              plaintextJson: await getPlainJson(),
+              password: String(request.filePassword || ''),
+              kdf,
+            });
+          } else {
+            dataJson = await getPlainJson();
           }
           const attachments = await zipAttachments();
           const zipBytes = buildBitwardenZipBytes(dataJson, attachments);
@@ -1753,6 +1765,12 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         downloadBytesAsFile(result.bytes, result.fileName, result.mimeType);
         if (skippedMissingAttachments > 0) {
           onNotify('warning', t('txt_export_attachments_skipped_missing', { count: skippedMissingAttachments }));
+        }
+        if (skippedTrashedAttachments > 0) {
+          onNotify('warning', t('txt_export_attachments_skipped_trashed', { count: skippedTrashedAttachments }));
+        }
+        if (skippedInvalidAttachments > 0) {
+          onNotify('warning', t('txt_export_attachments_skipped_invalid', { count: skippedInvalidAttachments }));
         }
         if (damagedUnusedFolders > 0) {
           onNotify('warning', t('txt_export_damaged_unused_folders', { count: damagedUnusedFolders }));

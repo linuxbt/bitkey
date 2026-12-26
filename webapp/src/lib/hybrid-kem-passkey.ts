@@ -74,25 +74,43 @@ export async function buildMlkemUserKeyBlob(
   userKeyBytes: Uint8Array
 ): Promise<MlkemPasskeyMaterial> {
   const pair = await generateHybridKeyPair();
-  const hybrid = await hybridEncapsulate(pair.mlkemPublicKey, pair.ecdhPublicKey, 'passkey');
-  const enc = await hkdfExpand(hybrid.sharedSecret, USER_KEY_LABEL, 32);
-  const kid = await hkdfExpand(hybrid.sharedSecret, `${USER_KEY_LABEL}-kid`, 16);
-  const blob: MlkemPasskeyBlobV3 = {
-    v: 3,
-    kem: HYBRID_KEM_LABEL_V3,
-    mlkemCt: bytesToBase64(hybrid.mlkemCiphertext),
-    ecdhCt: bytesToBase64(hybrid.ecdhCiphertext),
-    mlkemPk: bytesToBase64(pair.mlkemPublicKey),
-    ecdhPk: bytesToBase64(pair.ecdhPublicKey),
-    ecdhEncryptedPrivateKey: await encryptBw(pair.ecdhPrivateKey, prfKey.slice(0, 32), prfKey.slice(32, 48), 'pkcs8'),
-    userKey: await encryptBw(userKeyBytes, enc, kid, 'bytes'),
-    userKeyLabel: USER_KEY_LABEL,
-  };
-  return {
-    mlkemPublicKey: bytesToBase64(pair.mlkemPublicKey),
-    mlkemEncryptedPrivateKey: await encryptBw(pair.mlkemSecretKey, prfKey.slice(0, 32), prfKey.slice(32, 48), 'bytes'),
-    mlkemEncryptedUserKey: JSON.stringify(blob),
-  };
+  const prfEnc = prfKey.slice(0, 32);
+  const prfKid = prfKey.slice(32, 48);
+  let sharedSecret: Uint8Array | null = null;
+  let enc: Uint8Array | null = null;
+  let kid: Uint8Array | null = null;
+  try {
+    const hybrid = await hybridEncapsulate(pair.mlkemPublicKey, pair.ecdhPublicKey, 'passkey');
+    sharedSecret = hybrid.sharedSecret;
+    enc = await hkdfExpand(sharedSecret, USER_KEY_LABEL, 32);
+    kid = await hkdfExpand(sharedSecret, `${USER_KEY_LABEL}-kid`, 16);
+    const blob: MlkemPasskeyBlobV3 = {
+      v: 3,
+      kem: HYBRID_KEM_LABEL_V3,
+      mlkemCt: bytesToBase64(hybrid.mlkemCiphertext),
+      ecdhCt: bytesToBase64(hybrid.ecdhCiphertext),
+      mlkemPk: bytesToBase64(pair.mlkemPublicKey),
+      ecdhPk: bytesToBase64(pair.ecdhPublicKey),
+      ecdhEncryptedPrivateKey: await encryptBw(pair.ecdhPrivateKey, prfEnc, prfKid, 'pkcs8'),
+      userKey: await encryptBw(userKeyBytes, enc, kid, 'bytes'),
+      userKeyLabel: USER_KEY_LABEL,
+    };
+    return {
+      mlkemPublicKey: bytesToBase64(pair.mlkemPublicKey),
+      mlkemEncryptedPrivateKey: await encryptBw(pair.mlkemSecretKey, prfEnc, prfKid, 'bytes'),
+      mlkemEncryptedUserKey: JSON.stringify(blob),
+    };
+  } finally {
+    // deep31440: wipe every secret intermediate on success and
+    // failure alike (prfKey/userKeyBytes stay caller-owned).
+    pair.mlkemSecretKey.fill(0);
+    pair.ecdhPrivateKey.fill(0);
+    sharedSecret?.fill(0);
+    enc?.fill(0);
+    kid?.fill(0);
+    prfEnc.fill(0);
+    prfKid.fill(0);
+  }
 }
 
 export async function unlockUserKeyWithMlkem(
@@ -110,21 +128,46 @@ export async function unlockUserKeyWithMlkem(
     throw new Error(t('txt_passkey_cannot_unlock_vault'));
   }
 
-  const mlkemSecretKey = await decryptBw(encryptedMlkemPrivateKey, prfKey.slice(0, 32), prfKey.slice(32, 48), 'bytes');
-  const ecdhPrivateKey = await decryptBw(blob.ecdhEncryptedPrivateKey, prfKey.slice(0, 32), prfKey.slice(32, 48), 'pkcs8');
-  const sharedSecret = await hybridDecapsulate(
-    {
-      mlkemCiphertext: base64ToBytes(blob.mlkemCt),
-      ecdhCiphertext: base64ToBytes(blob.ecdhCt),
-      mlkemPublicKey: base64ToBytes(blob.mlkemPk),
-      ecdhPublicKey: base64ToBytes(blob.ecdhPk),
-    },
-    mlkemSecretKey,
-    ecdhPrivateKey,
-    'passkey'
-  );
-  const enc = await hkdfExpand(sharedSecret, USER_KEY_LABEL, 32);
-  const kid = await hkdfExpand(sharedSecret, `${USER_KEY_LABEL}-kid`, 16);
-  const userKey = parseXaesKey(await decryptBw(blob.userKey, enc, kid, 'bytes'));
-  return { symEncKey: bytesToBase64(userKey.enc), symMacKey: bytesToBase64(userKey.kid) };
+  const prfEnc = prfKey.slice(0, 32);
+  const prfKid = prfKey.slice(32, 48);
+  let mlkemSecretKey: Uint8Array | null = null;
+  let ecdhPrivateKey: Uint8Array | null = null;
+  let sharedSecret: Uint8Array | null = null;
+  let enc: Uint8Array | null = null;
+  let kid: Uint8Array | null = null;
+  let userKeyBytes: Uint8Array | null = null;
+  try {
+    mlkemSecretKey = await decryptBw(encryptedMlkemPrivateKey, prfEnc, prfKid, 'bytes');
+    ecdhPrivateKey = await decryptBw(blob.ecdhEncryptedPrivateKey, prfEnc, prfKid, 'pkcs8');
+    sharedSecret = await hybridDecapsulate(
+      {
+        mlkemCiphertext: base64ToBytes(blob.mlkemCt),
+        ecdhCiphertext: base64ToBytes(blob.ecdhCt),
+        mlkemPublicKey: base64ToBytes(blob.mlkemPk),
+        ecdhPublicKey: base64ToBytes(blob.ecdhPk),
+      },
+      mlkemSecretKey,
+      ecdhPrivateKey,
+      'passkey'
+    );
+    enc = await hkdfExpand(sharedSecret, USER_KEY_LABEL, 32);
+    kid = await hkdfExpand(sharedSecret, `${USER_KEY_LABEL}-kid`, 16);
+    userKeyBytes = await decryptBw(blob.userKey, enc, kid, 'bytes');
+    const userKey = parseXaesKey(userKeyBytes);
+    try {
+      return { symEncKey: bytesToBase64(userKey.enc), symMacKey: bytesToBase64(userKey.kid) };
+    } finally {
+      userKey.enc.fill(0);
+      userKey.kid.fill(0);
+    }
+  } finally {
+    mlkemSecretKey?.fill(0);
+    ecdhPrivateKey?.fill(0);
+    sharedSecret?.fill(0);
+    enc?.fill(0);
+    kid?.fill(0);
+    userKeyBytes?.fill(0);
+    prfEnc.fill(0);
+    prfKid.fill(0);
+  }
 }

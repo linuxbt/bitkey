@@ -1719,7 +1719,7 @@ export async function updateCipher(
   cipher: Cipher,
   draft: VaultDraft,
   extraPayload?: Record<string, unknown>,
-  options?: { webRepair?: boolean; proof?: SensitiveOperationProof }
+  options?: { webRepair?: boolean; proof?: SensitiveOperationProof; conflictRetryAttempted?: boolean }
 ): Promise<Cipher> {
   if (draft.id && draft.id !== cipher.id) {
     throw createApiError(t('txt_item_changed_elsewhere'), 400);
@@ -1752,7 +1752,7 @@ export async function updateCipher(
     // real conflict: retry once against the fresh revision instead
     // of making the owner copy changes and reopen the item. If the
     // fresh content differs, surface the conflict as before.
-    if (!options?.webRepair && message === t('txt_item_changed_elsewhere')
+    if (!options?.webRepair && !options?.conflictRetryAttempted && message === t('txt_item_changed_elsewhere')
       && session.symEncKey && session.symMacKey) {
       const healed = await retryUpdateAfterStaleCopy(authedFetch, session, cipher, draft, extraPayload, options)
         .catch(() => null);
@@ -1763,12 +1763,62 @@ export async function updateCipher(
   return (await parseJson<Cipher>(resp))!;
 }
 
-function decryptedContentFingerprint(cipher: Cipher): string {
+// deep31440: the conflict-retry fingerprint must cover Passkey
+// credentials and password history too — another client adding a
+// passkey or rotating the password (history grows) is a real
+// conflict, not a stale-copy heal. Both ride as ciphertext whose
+// bytes change on every re-encrypt, so they are decrypted with the
+// item keys and compared as plaintext; any decrypt failure returns
+// null and the retry is abandoned.
+async function decryptedContentFingerprint(
+  cipher: Cipher,
+  userEnc: Uint8Array,
+  userMac: Uint8Array
+): Promise<string | null> {
   const draft = draftFromDecryptedCipher(cipher) as unknown as Record<string, unknown>;
   delete draft.revisionDate;
   delete draft.loginFido2Credentials;
   delete draft.passwordHistory;
-  return JSON.stringify(draft);
+  try {
+    const keys = await getCipherKeys(cipher, userEnc, userMac);
+    const decryptField = async (value: unknown): Promise<string | null> => {
+      if (value == null) return null;
+      const text = String(value);
+      return looksLikeCipherString(text) ? decryptStr(text, keys.enc, keys.mac) : text;
+    };
+    const fido2 = [];
+    for (const credential of cipher.login?.fido2Credentials || []) {
+      if (!credential || typeof credential !== 'object') return null;
+      const row = credential as Record<string, unknown>;
+      fido2.push({
+        credentialId: await decryptField(row.credentialId),
+        keyType: await decryptField(row.keyType),
+        keyAlgorithm: await decryptField(row.keyAlgorithm),
+        keyCurve: await decryptField(row.keyCurve),
+        keyValue: await decryptField(row.keyValue),
+        rpId: await decryptField(row.rpId),
+        rpName: await decryptField(row.rpName),
+        userHandle: await decryptField(row.userHandle),
+        userName: await decryptField(row.userName),
+        userDisplayName: await decryptField(row.userDisplayName),
+        counter: await decryptField(row.counter),
+        discoverable: await decryptField(row.discoverable),
+        creationDate: typeof row.creationDate === 'string' ? row.creationDate : null,
+      });
+    }
+    const history = [];
+    for (const entry of cipher.passwordHistory || []) {
+      history.push({
+        password: typeof entry?.decPassword === 'string'
+          ? entry.decPassword
+          : await decryptField(entry?.password),
+        lastUsedDate: typeof entry?.lastUsedDate === 'string' ? entry.lastUsedDate : null,
+      });
+    }
+    return JSON.stringify({ draft, fido2, history });
+  } catch {
+    return null;
+  }
 }
 
 async function retryUpdateAfterStaleCopy(
@@ -1777,28 +1827,45 @@ async function retryUpdateAfterStaleCopy(
   cipher: Cipher,
   draft: VaultDraft,
   extraPayload?: Record<string, unknown>,
-  options?: { webRepair?: boolean; proof?: SensitiveOperationProof }
+  options?: { webRepair?: boolean; proof?: SensitiveOperationProof; conflictRetryAttempted?: boolean }
 ): Promise<Cipher | null> {
+  // deep31440: the draft baseline and the cipher snapshot must agree
+  // on the revision the edit started from. If they disagree (or the
+  // baseline is missing), the fingerprint comparison below would be
+  // against the wrong base and could heal over a real intervening
+  // edit — abandon the retry and surface the conflict.
+  const baselineRevision = draft.revisionDate ?? cipher.revisionDate;
+  if (!baselineRevision
+    || (draft.revisionDate && cipher.revisionDate && draft.revisionDate !== cipher.revisionDate)) {
+    return null;
+  }
   const fresh = await getCipherById(authedFetch, cipher.id);
   if (!fresh || fresh.id !== cipher.id || !fresh.revisionDate
-    || fresh.revisionDate === (draft.revisionDate ?? cipher.revisionDate)) {
+    || fresh.revisionDate === baselineRevision) {
     return null;
   }
   const userEnc = base64ToBytes(session.symEncKey!);
   const userMac = base64ToBytes(session.symMacKey!);
-  const freshDecrypted = await decryptSingleCipher(fresh, userEnc, userMac);
-  if (freshDecrypted.unresolved || hasUnresolvedEncryptedFields(freshDecrypted)) return null;
-  if (decryptedContentFingerprint(freshDecrypted) !== decryptedContentFingerprint(cipher)) {
-    return null;
+  try {
+    const freshDecrypted = await decryptSingleCipher(fresh, userEnc, userMac);
+    if (freshDecrypted.unresolved || hasUnresolvedEncryptedFields(freshDecrypted)) return null;
+    const freshFingerprint = await decryptedContentFingerprint(freshDecrypted, userEnc, userMac);
+    const baseFingerprint = await decryptedContentFingerprint(cipher, userEnc, userMac);
+    if (!freshFingerprint || !baseFingerprint || freshFingerprint !== baseFingerprint) {
+      return null;
+    }
+    return await updateCipher(
+      authedFetch,
+      session,
+      freshDecrypted,
+      { ...draft, revisionDate: fresh.revisionDate },
+      extraPayload,
+      { ...options, conflictRetryAttempted: true }
+    );
+  } finally {
+    userEnc.fill(0);
+    userMac.fill(0);
   }
-  return updateCipher(
-    authedFetch,
-    session,
-    freshDecrypted,
-    { ...draft, revisionDate: fresh.revisionDate },
-    extraPayload,
-    options
-  );
 }
 
 export async function deleteCipher(authedFetch: AuthedFetch, cipherId: string): Promise<Cipher> {

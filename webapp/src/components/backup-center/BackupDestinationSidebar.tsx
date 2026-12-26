@@ -29,6 +29,7 @@ export function BackupDestinationSidebar(props: BackupDestinationSidebarProps) {
               key={destination.id}
               type="button"
               className={`backup-destination-item ${isSelected ? 'active' : ''}`}
+              disabled={props.disableWhileBusy}
               onClick={() => props.onSelectDestination(destination.id)}
             >
               <span className="backup-destination-top">
@@ -49,7 +50,7 @@ export function BackupDestinationSidebar(props: BackupDestinationSidebarProps) {
       </div>
 
       <div className="actions backup-destination-addbar">
-        <button type="button" className="btn btn-secondary small" disabled={props.disableWhileBusy} onClick={props.onToggleAddChooser}>
+        <button type="button" className="btn btn-secondary small" disabled={props.disableWhileBusy} aria-expanded={props.showAddChooser} onClick={props.onToggleAddChooser}>
           <Plus size={14} className="btn-icon" />
           {t('txt_backup_add_destination')}
         </button>
@@ -57,10 +58,10 @@ export function BackupDestinationSidebar(props: BackupDestinationSidebarProps) {
 
       {props.showAddChooser ? (
         <div className="backup-add-chooser">
-          <button type="button" className="btn btn-secondary small" onClick={() => props.onAddDestination('webdav')}>
+          <button type="button" className="btn btn-secondary small" disabled={props.disableWhileBusy} onClick={() => props.onAddDestination('webdav')}>
             {t('txt_backup_protocol_webdav')}
           </button>
-          <button type="button" className="btn btn-secondary small" onClick={() => props.onAddDestination('s3')}>
+          <button type="button" className="btn btn-secondary small" disabled={props.disableWhileBusy} onClick={() => props.onAddDestination('s3')}>
             {t('txt_backup_protocol_s3')}
           </button>
         </div>

@@ -35,6 +35,7 @@ import {
 } from '@/components/vault/vault-page-helpers';
 import { calcTotpNow, type TotpCodeResult } from '@/lib/crypto';
 import { repromptApprovalKey } from '@/lib/reprompt';
+import { installDirtyDraftLinkGuard } from '@/lib/dirty-draft-navigation';
 import { getLockGeneration, isLockGenerationCurrent } from '@/lib/lock-generation';
 import { computeSshFingerprint, generateDefaultSshKeyMaterial } from '@/lib/ssh';
 import { ChevronLeft } from 'lucide-preact';
@@ -600,6 +601,11 @@ export default function VaultPage(props: VaultPageProps) {
   useEffect(() => {
     const focusId = pendingFocusCipherIdRef.current;
     if (!focusId) return;
+    // deep31440: a pending ?cipher= focus must never clear an editor
+    // draft (this effect re-runs on every sync via cipherById, so a
+    // background sync mid-edit silently discarded unsaved changes).
+    // Keep the focus pending; it applies once editing ends.
+    if (isEditing || isCreating) return;
     const cipher = cipherById.get(focusId);
     if (!cipher) {
       if (!props.loading && props.ciphers.length > 0) pendingFocusCipherIdRef.current = null;
@@ -618,7 +624,7 @@ export default function VaultPage(props: VaultPageProps) {
     setIsCreating(false);
     draftBaselineRef.current = null;
     setDraft(null);
-  }, [cipherById, props.ciphers.length, props.loading]);
+  }, [cipherById, props.ciphers.length, props.loading, isEditing, isCreating]);
 
   useEffect(() => {
     // deep3600: while an existing item is being edited, automatic
@@ -808,6 +814,12 @@ const folderName = useCallback((id: string | null | undefined): string => {
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [draftDirty]);
+  // deep31440: same-origin shell links (sidebar/mobile tabs) must ask
+  // before discarding a dirty draft, like item switches do.
+  useEffect(
+    () => installDirtyDraftLinkGuard(isDraftDirty, requestDiscardDraft),
+    [isDraftDirty, requestDiscardDraft]
+  );
 
   const startCreate = useCallback((type: number): void => {
     if (saveInFlightRef.current) return;

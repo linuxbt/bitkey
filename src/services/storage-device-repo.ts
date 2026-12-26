@@ -367,16 +367,22 @@ export async function updateDevicePushToken(
   userId: string,
   deviceIdentifier: string,
   pushUuid: string,
-  pushToken: string
+  pushToken: string,
+  // deep31440: bind to the row incarnation the caller read; a
+  // device deleted and recreated under the same identifier must
+  // not inherit the old request's push token.
+  expectedCreatedAt?: string | null
 ): Promise<boolean> {
   const now = new Date().toISOString();
   const result = await db
     .prepare(
       'UPDATE devices SET push_uuid = ?, push_token = ?, updated_at = ? ' +
         // deep4320: a banned device must not (re)point its push token.
-        'WHERE user_id = ? AND device_identifier = ? AND COALESCE(banned, 0) = 0'
+        'WHERE user_id = ? AND device_identifier = ? AND COALESCE(banned, 0) = 0 ' +
+        'AND (? IS NULL OR created_at = ?)'
     )
-    .bind(pushUuid, pushToken, now, userId, deviceIdentifier)
+    .bind(pushUuid, pushToken, now, userId, deviceIdentifier,
+      expectedCreatedAt ?? null, expectedCreatedAt ?? null)
     .run();
   return Number(result.meta.changes ?? 0) > 0;
 }
@@ -390,14 +396,18 @@ export async function restoreDevicePushTokenIfCurrent(
   deviceIdentifier: string,
   pushUuid: string,
   failedPushToken: string,
-  previousPushToken: string | null
+  previousPushToken: string | null,
+  expectedCreatedAt?: string | null
 ): Promise<boolean> {
   const result = await db
     .prepare(
       'UPDATE devices SET push_token = ?, updated_at = ? ' +
-      'WHERE user_id = ? AND device_identifier = ? AND push_uuid = ? AND push_token = ?'
+      'WHERE user_id = ? AND device_identifier = ? AND push_uuid = ? AND push_token = ? ' +
+      // deep31440: same row-incarnation binding as the update.
+      'AND (? IS NULL OR created_at = ?)'
     )
-    .bind(previousPushToken, new Date().toISOString(), userId, deviceIdentifier, pushUuid, failedPushToken)
+    .bind(previousPushToken, new Date().toISOString(), userId, deviceIdentifier,
+      pushUuid, failedPushToken, expectedCreatedAt ?? null, expectedCreatedAt ?? null)
     .run();
   return Number(result.meta.changes ?? 0) > 0;
 }
@@ -409,9 +419,9 @@ export async function clearDevicePushToken(
   expectedSecurityStamp?: string
 ): Promise<{ pushUuid: string | null; cleared: boolean } | null> {
   const existing = await db
-    .prepare('SELECT push_uuid, push_token FROM devices WHERE user_id = ? AND device_identifier = ? LIMIT 1')
+    .prepare('SELECT push_uuid, push_token, created_at FROM devices WHERE user_id = ? AND device_identifier = ? LIMIT 1')
     .bind(userId, deviceIdentifier)
-    .first<{ push_uuid: string | null; push_token: string | null }>();
+    .first<{ push_uuid: string | null; push_token: string | null; created_at: string | null }>();
   if (!existing) return null;
 
   // CAS on the push_uuid AND push_token just read (deep3000: the uuid
@@ -422,13 +432,16 @@ export async function clearDevicePushToken(
   const result = await db
     .prepare(
       'UPDATE devices SET push_token = NULL, updated_at = ? ' +
+      // deep31440: created_at binds the clear to the row read above.
       'WHERE user_id = ? AND device_identifier = ? AND push_uuid IS ? AND push_token IS ? ' +
+      'AND created_at IS ? ' +
       // deep11040: bind to the stamp the proof verified against;
       // a rotation since proof clears nothing (cleared=false path).
       "AND (? IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active' AND security_stamp = ?))"
     )
     .bind(new Date().toISOString(), userId, deviceIdentifier,
       existing.push_uuid ?? null, existing.push_token ?? null,
+      existing.created_at ?? null,
       expectedSecurityStamp ?? null, userId, expectedSecurityStamp ?? null)
     .run();
   if (Number(result.meta.changes ?? 0) === 0) {

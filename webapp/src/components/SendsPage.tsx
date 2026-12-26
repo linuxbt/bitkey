@@ -9,6 +9,7 @@ import SensitiveProofFields, { EMPTY_SENSITIVE_PROOF } from '@/components/Sensit
 import type { SensitiveProofInput } from '@/lib/api/shared';
 import { sendAccessWidened, sendDeletionMovedEarlier } from '@/lib/api/send';
 import { looksLikeCipherString } from '@/lib/app-support';
+import { installDirtyDraftLinkGuard } from '@/lib/dirty-draft-navigation';
 
 interface SendsPageProps {
   sends: Send[];
@@ -140,6 +141,12 @@ export default function SendsPage(props: SendsPageProps) {
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [draftDirty]);
+  // deep31440: same-origin shell links (sidebar/mobile tabs) must ask
+  // before discarding a dirty draft, like item switches do.
+  useEffect(
+    () => installDirtyDraftLinkGuard(isDraftDirty, requestDiscardDraft),
+    [isDraftDirty, requestDiscardDraft]
+  );
   const [showPassword, setShowPassword] = useState(false);
   // deep1320: reveal does not carry across sends / create-edit switch.
   useEffect(() => { setShowPassword(false); }, [selectedId, isCreating, isEditing]);

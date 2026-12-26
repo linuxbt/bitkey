@@ -123,6 +123,13 @@ export interface BackupManifest {
   /** Attachment rows skipped because their upload never completed. */
   skippedPendingAttachments?: number;
   /**
+   * deep31440: completed/claimed rows skipped because their id or
+   * blob segment is invalid (not a pending upload). Absent on
+   * archives exported before the split; those folded this count
+   * into skippedPendingAttachments.
+   */
+  skippedInvalidAttachments?: number;
+  /**
    * Inner encryption layer inside the outer V4 container:
    * 'xaes-256-gcm-v1' when db.json was encrypted under
    * BACKUP_ENCRYPTION_KEY before the V4 layer, so a restore uploads
@@ -1303,6 +1310,9 @@ export async function buildBackupArchive(
   const completedAttachmentRows: SqlRow[] = [];
   const cipherOwnerById = new Map(cipherRows.map((cipher) => [String(cipher.id), String(cipher.user_id || '')]));
   const skippedAttachmentIds: string[] = [];
+  // deep31440: invalid-id/segment rows are not pending uploads;
+  // count them apart so the warning names the real reason.
+  const skippedInvalidAttachmentIds: string[] = [];
   for (const row of attachmentRows) {
     const state = Number(row.upload_pending || 0);
     const { upload_pending: _uploadPending, upload_pending_since: _uploadPendingSince, ...exported } = row;
@@ -1312,7 +1322,7 @@ export async function buildBackupArchive(
       // skip it into the same skipped-warning count as pending rows
       // instead of failing the whole export on the blob key.
       if (!String(row.id || '').trim() || !String(row.cipher_id || '').trim()) {
-        skippedAttachmentIds.push(String(row.id || ''));
+        skippedInvalidAttachmentIds.push(String(row.id || ''));
         continue;
       }
       // deep25440 E3: a non-empty but illegal blob segment (legacy /
@@ -1322,7 +1332,7 @@ export async function buildBackupArchive(
       try {
         getAttachmentObjectKey(String(row.cipher_id).trim(), String(row.id).trim());
       } catch {
-        skippedAttachmentIds.push(String(row.id || ''));
+        skippedInvalidAttachmentIds.push(String(row.id || ''));
         continue;
       }
       completedAttachmentRows.push(exported);
@@ -1334,10 +1344,16 @@ export async function buildBackupArchive(
       // deep25440 E3: illegal segment skips this row (counted below)
       // instead of failing the whole export on the blob key.
       let claimedKey: string | null = null;
+      let claimedInvalid = !cipherId || !attachmentId;
       try {
         claimedKey = cipherId && attachmentId ? getAttachmentObjectKey(cipherId, attachmentId) : null;
       } catch {
         claimedKey = null;
+        claimedInvalid = true;
+      }
+      if (claimedInvalid) {
+        skippedInvalidAttachmentIds.push(attachmentId);
+        continue;
       }
       const object = claimedKey ? await getBlobObject(env, claimedKey) : null;
       if (object && object.size === (Number(row.size) || 0)) {
@@ -1366,10 +1382,17 @@ export async function buildBackupArchive(
     skippedAttachmentIds.push(String(row.id || ''));
   }
   const skippedPendingAttachments = skippedAttachmentIds.length;
+  const skippedInvalidAttachments = skippedInvalidAttachmentIds.length;
   if (skippedPendingAttachments > 0) {
     console.warn('Backup export skipped pending attachment rows with no uploaded blob', {
       count: skippedPendingAttachments,
       attachmentIds: skippedAttachmentIds,
+    });
+  }
+  if (skippedInvalidAttachments > 0) {
+    console.warn('Backup export skipped attachment rows with invalid id/blob segment', {
+      count: skippedInvalidAttachments,
+      attachmentIds: skippedInvalidAttachmentIds,
     });
   }
   // deep5280: one revision bump + vault-sync notify per owner whose
@@ -1485,6 +1508,12 @@ export async function buildBackupArchive(
     // report as a clean success.
     sizeWarnings.push(
       `${skippedPendingAttachments} pending attachment(s) had no uploaded blob and were skipped; ` +
+      'this backup does not contain them'
+    );
+  }
+  if (includeAttachments && skippedInvalidAttachments > 0) {
+    sizeWarnings.push(
+      `${skippedInvalidAttachments} attachment(s) with an invalid id/blob segment were skipped; ` +
       'this backup does not contain them'
     );
   }
@@ -1604,6 +1633,7 @@ export async function buildBackupArchive(
       ? { attachmentStorage: externalAttachments ? 'external' as const : 'inline' as const }
       : {}),
     skippedPendingAttachments: includeAttachments ? skippedPendingAttachments : 0,
+    skippedInvalidAttachments: includeAttachments ? skippedInvalidAttachments : 0,
     ...(innerEncryption ? { innerEncryption: BACKUP_INNER_ENCRYPTION_ID } : {}),
     ...(sizeWarnings.length ? { sizeWarnings } : {}),
   } satisfies BackupManifest;

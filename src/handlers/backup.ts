@@ -50,7 +50,11 @@ import {
   importBackupArchiveBytes,
   importRemoteBackupArchiveBytes,
   isRestoreQuiesceActive,
+  isRestorePreSwapErrorMessage,
+  markRestorePreSwapError,
+  stripRestorePreSwapMarker,
 } from '../services/backup-import';
+import { LIMITS } from '../config/limits';
 import {
   BackupRunInvalidatedError,
   type RemoteBackupTransferSession,
@@ -1338,6 +1342,22 @@ export async function verifyUploadedBackupArchive(
   return 'download';
 }
 
+/**
+ * deep31440: a scheduled run whose archive uploaded but whose
+ * prune/finish steps reported an error must count as a failure in
+ * the DO runner (which only counts thrown errors), or retention
+ * silently rots while every run reports success. Thrown AFTER the
+ * success audit/runtime bookkeeping; the outer catch rethrows it
+ * untouched so no fake whole-run failure is recorded. Manual runs
+ * keep returning the result with pruneError for the UI.
+ */
+export class ScheduledBackupPruneError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ScheduledBackupPruneError';
+  }
+}
+
 export async function executeConfiguredBackup(
   env: Env,
   storage: StorageService,
@@ -1843,6 +1863,10 @@ export async function executeConfiguredBackup(
       pruneErrorMessage = [pruneErrorMessage, ...finishWarnings].filter(Boolean).join(' | ');
     }
 
+    if (trigger === 'scheduled' && pruneErrorMessage) {
+      throw new ScheduledBackupPruneError(
+        `Scheduled backup uploaded ${archive.fileName} but cleanup reported: ${pruneErrorMessage}`);
+    }
     return {
       fileName: archive.fileName,
       fileSize: archive.bytes.byteLength,
@@ -1856,6 +1880,9 @@ export async function executeConfiguredBackup(
       sizeWarnings: archive.manifest.sizeWarnings || [],
     };
   } catch (error) {
+    // deep31440: success bookkeeping already done above; do not
+    // record a fake whole-run failure for a prune-only error.
+    if (error instanceof ScheduledBackupPruneError) throw error;
     const errorMessage = error instanceof Error ? error.message : 'Backup upload failed';
     // deep21840: failure bookkeeping is best-effort, step by step.
     // A lease/runtime/audit/progress failure here used to replace
@@ -2275,6 +2302,10 @@ export async function verifyRemoteBackupArchiveSignature(
       // entry fails the precheck instead of passing it and only
       // failing in the runner after step-up/quota are spent.
       validateBackupEntryName(name);
+      // deep31440: record db.inner from the entry name itself, so
+      // an early failure (entry validation, db.enc, size cap) does
+      // not misreport hasInner=false for an inner-layer archive.
+      if (name === 'db.inner') hasInner = true;
       if (name === 'db.enc') hasDbEnc = true;
       else if (name.startsWith('attachments/')) attachmentNames.push(name);
     });
@@ -2284,7 +2315,7 @@ export async function verifyRemoteBackupArchiveSignature(
         '(the signed payload is inside the encrypted container); decrypt it locally ' +
         'with the recovery CLI, whose output archive is signature-checked before restore');
     }
-    hasInner = !!files['db.inner'];
+    hasInner = hasInner || !!files['db.inner'];
     if (files['db.json'] && files['db.inner']) {
       return fail('Backup archive contains both db.json and db.inner; refusing to restore');
     }
@@ -2566,9 +2597,13 @@ export async function importAndAuditRemoteBackupFile(
   // runner after the handler verified the admin's exportedAt confirmation
   // against its own download. Refuse to import anything that is not the
   // exact confirmed archive (see stashRemoteRestoreConfirmation).
+  // deep31440: pre-import steps fail before any swap; mark them
+  // so the handler refunds the daily restores quota.
   await consumeAndVerifyRemoteRestoreConfirmation(
-    env, storage, actorUserId, destination, remotePath, remoteFile);
-  const externalAttachmentBlobSizes = await collectExternalRemoteAttachmentBlobSizes(remoteFile.bytes, env);
+    env, storage, actorUserId, destination, remotePath, remoteFile)
+    .catch((error) => { throw markRestorePreSwapError(error); });
+  const externalAttachmentBlobSizes = await collectExternalRemoteAttachmentBlobSizes(remoteFile.bytes, env)
+    .catch((error) => { throw markRestorePreSwapError(error); });
   const externalAttachmentBlobNames = Array.from(externalAttachmentBlobSizes.keys());
   const externalAttachmentLoader = createRemoteAttachmentLoader({
     blobNames: externalAttachmentBlobNames,
@@ -2744,11 +2779,12 @@ export async function importAndAuditLocalExternalBackupFile(
   const destination = requireBackupDestination(settings, destinationId || null);
   const manifest = readBackupArchiveManifest(archiveBytes);
   if (manifest?.attachmentStorage !== 'external') {
-    throw new Error(
+    throw markRestorePreSwapError(new Error(
       'This archive does not store attachments externally; import it without a destination, ' +
-      'or select the destination that holds the external blobs for an external-attachment archive');
+      'or select the destination that holds the external blobs for an external-attachment archive'));
   }
-  const externalAttachmentBlobSizes = await collectExternalRemoteAttachmentBlobSizes(archiveBytes, env);
+  const externalAttachmentBlobSizes = await collectExternalRemoteAttachmentBlobSizes(archiveBytes, env)
+    .catch((error) => { throw markRestorePreSwapError(error); });
   const loader = createRemoteAttachmentLoader({
     blobNames: Array.from(externalAttachmentBlobSizes.keys()),
     blobSizes: externalAttachmentBlobSizes,
@@ -3232,12 +3268,19 @@ export function remoteInspectManifestWarnings(
       `${prefix}${skipped} pending attachment(s) had no uploaded blob and were skipped ` +
       'at export; this backup does not contain them');
   }
+  // deep31440: invalid-id/segment skips are a distinct reason.
+  const skippedInvalid = manifest.skippedInvalidAttachments;
+  if (typeof skippedInvalid === 'number' && Number.isSafeInteger(skippedInvalid) && skippedInvalid > 0) {
+    warnings.push(
+      `${prefix}${skippedInvalid} attachment(s) with an invalid id/blob segment were skipped ` +
+      'at export; this backup does not contain them');
+  }
   if (manifest.innerEncryption !== 'xaes-256-gcm-v1') {
     warnings.push(
       `${prefix}This backup has no inner encryption layer (BACKUP_ENCRYPTION_KEY was ` +
       'not set at export), so restoring it uploads the plaintext restore archive');
   }
-  return warnings.slice(0, 2).map((warning) => warning.slice(0, 512));
+  return warnings.slice(0, 3).map((warning) => warning.slice(0, 512));
 }
 
 export async function handleInspectAdminRemoteBackup(request: Request, env: Env, actorUser: User): Promise<Response> {
@@ -3305,6 +3348,13 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
     // whose signature the server cannot check).
     warnings.push(...remoteInspectManifestWarnings(
       archiveManifest, signaturePrecheck.signatureVerified));
+    // deep31440: an inner-layer archive that cannot restore here
+    // (BACKUP_ENCRYPTION_KEY unset/malformed) is named at inspect
+    // time, before the admin spends a step-up code on restore.
+    const inspectInnerKeyError = backupInnerKeyGateError(
+      env, signaturePrecheck.hasInner
+        || archiveManifest?.innerEncryption === 'xaes-256-gcm-v1');
+    if (inspectInnerKeyError) warnings.push(inspectInnerKeyError);
     if (legacyExternalAttachmentsWithoutHash === null && !integrity.encryptedV4) {
       // deep6000: manifest parse failure on a non-V4 archive
       // left the legacy downgrade state unknown with no warning
@@ -3314,13 +3364,16 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
         'Could not parse this archive manifest; whether its external attachment blobs ' +
         'carry SHA-256 hashes is unknown');
     }
-    await writeAuditLog(storage, actorUser.id, 'admin.backup.remote.inspect', 'backup', destination.id, {
+    // deep31440: inspect already succeeded; an audit failure must
+    // not turn it into a 409.
+    await writeAuditLogBestEffort('Remote backup inspect', storage, actorUser.id, 'admin.backup.remote.inspect', 'backup', destination.id, {
       ...getBackupDestinationSummary(destination),
       remotePath: path,
       fileName: remoteFile.fileName || path.split('/').pop() || path,
       externalAttachmentCount: externalAttachments ? (archiveManifest?.attachmentBlobs || []).length : 0,
       legacyExternalAttachmentsWithoutHash,
       signatureVerified: signaturePrecheck.signatureVerified,
+      innerKeyError: inspectInnerKeyError,
     }, request);
     return jsonResponse({
       object: 'backup-remote-integrity',
@@ -3349,8 +3402,14 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
         && Number.isSafeInteger(archiveManifest.skippedPendingAttachments)
         && archiveManifest.skippedPendingAttachments >= 0
         ? archiveManifest.skippedPendingAttachments : null,
+      skippedInvalidAttachments: archiveManifest
+        && typeof archiveManifest.skippedInvalidAttachments === 'number'
+        && Number.isSafeInteger(archiveManifest.skippedInvalidAttachments)
+        && archiveManifest.skippedInvalidAttachments >= 0
+        ? archiveManifest.skippedInvalidAttachments : null,
       innerEncryption: typeof archiveManifest?.innerEncryption === 'string'
         ? archiveManifest.innerEncryption.slice(0, 64) : null,
+      innerKeyError: inspectInnerKeyError,
       signatureVerified: signaturePrecheck.signatureVerified,
       ...(warnings.length ? { warnings } : {}),
     });
@@ -3499,6 +3558,35 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
     // with the named key error before step-up/quota.
     const innerKeyError = backupInnerKeyGateError(env, signaturePrecheck.hasInner);
     if (innerKeyError) return errorResponse(innerKeyError, 409);
+    // deep31440: read-only peek before the single-use step-up
+    // proof: a live confirmation stash (409) or an exhausted daily
+    // restores quota (429) are deterministic failures that must not
+    // burn the code. The authoritative stash CAS + quota consume
+    // still run after step-up; the peek only refuses early.
+    {
+      const existingStash = await storage.getConfigValue(REMOTE_RESTORE_CONFIRMATION_CONFIG_KEY);
+      if (existingStash) {
+        let stashExpiresAt = NaN;
+        try {
+          stashExpiresAt = Number(
+            (JSON.parse(existingStash) as RemoteRestoreConfirmation)?.expiresAt);
+        } catch { /* unparseable row counts as expired/replaceable */ }
+        if (Number.isFinite(stashExpiresAt) && stashExpiresAt > Date.now()) {
+          return errorResponse(
+            'Restore confirmation is already pending for another remote restore; wait for it to finish or expire',
+            409);
+        }
+      }
+      const windowStart = Math.floor(Date.now() / 1000) - (Math.floor(Date.now() / 1000) % 86400);
+      const quotaRow = await env.DB
+        .prepare('SELECT count FROM rate_limit_buckets WHERE bucket_key = ? LIMIT 1')
+        .bind(`instance:restores:${windowStart}`)
+        .first<{ count: number }>()
+        .catch(() => null);
+      if (quotaRow && Number(quotaRow.count || 0) >= LIMITS.instanceDaily.restores) {
+        return errorResponse('Daily instance quota exceeded (restores)', 429);
+      }
+    }
     const stepUpError = await requireStepUpProof(
       actorUser, env, body as Record<string, unknown>, stepUpResult);
     if (stepUpError) return attachRotatedRecoveryCode(stepUpError, stepUpResult);
@@ -3547,9 +3635,11 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
     } catch (error) {
       // Runner 400/403 are pre-execution rejections (payload, actor,
       // re-downloaded checksum); refund the daily slot. A 500 may be
-      // mid-import and keeps it.
+      // mid-import and keeps it — unless the import marked the
+      // failure pre-swap (deep31440), which refunds at any status.
       const doStatus = (error as { doStatus?: unknown })?.doStatus;
-      if (doStatus === 400 || doStatus === 403) {
+      const message = error instanceof Error ? error.message : '';
+      if (doStatus === 400 || doStatus === 403 || isRestorePreSwapErrorMessage(message)) {
         await refundInstanceDailyLimit(env.DB, 'restores', 1, restoreReservation.bucketKey)
           .catch(() => undefined);
       }
@@ -3562,7 +3652,8 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
       await clearRemoteRestoreConfirmation(env, confirmationValue).catch(() => undefined);
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Remote backup restore failed';
+    const rawMessage = error instanceof Error ? error.message : 'Remote backup restore failed';
+    const message = stripRestorePreSwapMarker(rawMessage);
     const status = message.includes('Restore confirmation') ? 409 : toImportStatusCode(message);
     return attachRotatedRecoveryCode(errorResponse(message, status), stepUpResult);
   }
@@ -3674,6 +3765,7 @@ export async function handleAdminExportBackup(request: Request, env: Env, actorU
       // incomplete; surface it in the audit row and (below) to the
       // caller, like the remote run's sizeWarnings already do.
       skippedPendingAttachments: archive.manifest.skippedPendingAttachments || 0,
+      skippedInvalidAttachments: archive.manifest.skippedInvalidAttachments || 0,
       sizeWarnings: archive.manifest.sizeWarnings || [],
     }, request);
 
@@ -3694,6 +3786,7 @@ export async function handleAdminExportBackup(request: Request, env: Env, actorU
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
         'X-Backup-Skipped-Pending-Attachments': String(archive.manifest.skippedPendingAttachments || 0),
+        'X-Backup-Skipped-Invalid-Attachments': String(archive.manifest.skippedInvalidAttachments || 0),
       },
     }), stepUpResult);
   } finally {
@@ -3909,14 +4002,39 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
     });
     // 409 busy, 403 actor re-check and 413 oversize are all decided
     // before the import executes, so the daily slot is refunded.
-    // A 400 import failure may be mid-import validation and keeps
-    // the slot (the DO does not distinguish those phases).
+    // deep31440: the import also marks pre-swap failures in the
+    // error message; those refund at any status and the marker is
+    // stripped before the response reaches the user. Post-swap
+    // failures keep the slot.
     if (response.status === 409 || response.status === 403 || response.status === 413) {
       await refundInstanceDailyLimit(env.DB, 'restores', 1, restoreReservation.bucketKey);
+      return attachRotatedRecoveryCode(response, stepUpResult);
+    }
+    if (!response.ok) {
+      const bodyText = await response.text().catch(() => '');
+      let parsedBody: { error?: unknown } | null = null;
+      try { parsedBody = JSON.parse(bodyText) as { error?: unknown }; } catch { /* keep raw */ }
+      const doMessage = typeof parsedBody?.error === 'string' ? parsedBody.error : '';
+      if (isRestorePreSwapErrorMessage(doMessage)) {
+        await refundInstanceDailyLimit(env.DB, 'restores', 1, restoreReservation.bucketKey);
+        const stripped = JSON.stringify({
+          ...(parsedBody as Record<string, unknown>),
+          error: stripRestorePreSwapMarker(doMessage),
+        });
+        return attachRotatedRecoveryCode(new Response(stripped, {
+          status: response.status,
+          headers: response.headers,
+        }), stepUpResult);
+      }
+      return attachRotatedRecoveryCode(new Response(bodyText, {
+        status: response.status,
+        headers: response.headers,
+      }), stepUpResult);
     }
     return attachRotatedRecoveryCode(response, stepUpResult);
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Backup import failed';
+    const rawMessage = error instanceof Error ? error.message : 'Backup import failed';
+    const message = stripRestorePreSwapMarker(rawMessage);
     const status = message.includes('Restore confirmation') ? 409 : toImportStatusCode(message);
     return attachRotatedRecoveryCode(errorResponse(message, status), stepUpResult);
   }

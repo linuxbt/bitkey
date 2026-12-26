@@ -86,7 +86,7 @@ async function fixture(ctx: test.TestContext, cipherCount = 5) {
   await registerBackupPublicKey(env, publicKeyJson, 'admin');
   const now = new Date().toISOString();
   sqlite.prepare(`INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,created_at,updated_at)
-    VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,32,4,'stamp','admin',?,?)`).run(now, now);
+    VALUES ('u1','owner@example.test','test','7.AA==','7.AA==',1,6,256,4,'stamp','admin',?,?)`).run(now, now);
   const insert = sqlite.prepare(`INSERT INTO ciphers (id,user_id,type,name,notes,favorite,data,reprompt,key,created_at,updated_at)
     VALUES (?, 'u1', ?, ?, ?, 0, ?, 0, '7.AA==', ?, ?)`);
   for (let i = 0; i < cipherCount; i += 1) {
@@ -303,7 +303,11 @@ test('scheduled path uploads a double-layer archive', async (ctx) => {
       return new Response(null, { status: 201 });
     }
     if (init.method === 'PROPFIND') {
-      return new Response('<?xml version="1.0"?><multistatus xmlns="DAV:"></multistatus>', { status: 207 });
+      // deep31440: listing must contain the just-uploaded archive or
+      // prune aborts and the scheduled run reports the cleanup failure.
+      const entries = [...uploads.entries()].map(([path, bytes]) =>
+        `<response><href>${path}</href><propstat><prop><resourcetype/><getcontentlength>${bytes.byteLength}</getcontentlength></prop></propstat></response>`).join('');
+      return new Response(`<?xml version="1.0"?><multistatus xmlns="DAV:">${entries}</multistatus>`, { status: 207 });
     }
     if (init.method === 'GET') {
       const stored = uploads.get(url.pathname);

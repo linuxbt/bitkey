@@ -4,6 +4,7 @@ import { Link, Route, Switch } from 'wouter';
 import { ArrowUpDown, Cloud, FileClock, Globe2, LogOut, Settings as SettingsIcon, Shield, ShieldCheck, ShieldUser } from 'lucide-preact';
 import type { ImportAttachmentFile, ImportResultSummary } from '@/components/ImportPage';
 import LoadingState from '@/components/LoadingState';
+import ChunkErrorBoundary from '@/components/ChunkErrorBoundary';
 import type { AdminBackupImportResponse, AdminBackupRunResponse, AdminBackupSettings, BackupPublicKeyResponse, BackupSignerPublicKeyResponse, BackupTrustedSignerKey, RemoteBackupBrowserResponse, RemoteBackupIntegrityResponse } from '@/lib/api/backup';
 import type { AuditLogFilters } from '@/lib/api/admin';
 import type { CiphersImportPayload } from '@/lib/api/vault';
@@ -183,7 +184,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
   const deviceManagementRoutePaths = ['/security/devices', '/settings/security/device-management'] as const;
   const isAdmin = String(props.profile?.role || '').toLowerCase() === 'admin';
   const importPageContent = (
-    <Suspense fallback={<RouteContentFallback />}>
+    <ChunkErrorBoundary><Suspense fallback={<RouteContentFallback />}>
       <ImportPage
         onImport={props.onImport}
         onImportEncryptedRaw={props.onImportEncryptedRaw}
@@ -192,7 +193,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
         folders={props.decryptedFolders}
         onExport={props.onExport}
       />
-    </Suspense>
+    </Suspense></ChunkErrorBoundary>
   );
 
   const renderImportPageRoute = () => (
@@ -221,7 +222,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
               </button>
             </div>
           )}
-          <Suspense fallback={<RouteContentFallback />}>
+          <ChunkErrorBoundary><Suspense fallback={<RouteContentFallback />}>
             <PasswordSecurityPage
               ciphers={props.decryptedCiphers}
               loading={props.ciphersLoading}
@@ -229,16 +230,16 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
               onVerifyMasterPassword={props.onVerifyMasterPassword}
               onNotify={props.onNotify}
             />
-          </Suspense>
+          </Suspense></ChunkErrorBoundary>
         </div>
       </Route>
       <Route path="/generator">
-        <Suspense fallback={<RouteContentFallback />}>
+        <ChunkErrorBoundary><Suspense fallback={<RouteContentFallback />}>
           <PasswordGeneratorPage />
-        </Suspense>
+        </Suspense></ChunkErrorBoundary>
       </Route>
       {SendsPage && <Route path="/sends">
-        <Suspense fallback={<RouteContentFallback />}>
+        <ChunkErrorBoundary><Suspense fallback={<RouteContentFallback />}>
           <SendsPage
             sends={props.decryptedSends}
             loading={props.sendsLoading}
@@ -252,10 +253,10 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
             mobileSidebarToggleKey={props.mobileSidebarToggleKey}
             onNotify={props.onNotify}
           />
-        </Suspense>
+        </Suspense></ChunkErrorBoundary>
       </Route>}
       <Route path="/vault/totp">
-        <Suspense fallback={<RouteContentFallback />}>
+        <ChunkErrorBoundary><Suspense fallback={<RouteContentFallback />}>
           <TotpCodesPage
             ciphers={props.decryptedCiphers}
             loading={props.ciphersLoading}
@@ -263,10 +264,10 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
             onVerifyMasterPassword={props.onVerifyMasterPassword}
             onNotify={props.onNotify}
           />
-        </Suspense>
+        </Suspense></ChunkErrorBoundary>
       </Route>
       <Route path="/vault">
-        <Suspense fallback={<RouteContentFallback />}>
+        <ChunkErrorBoundary><Suspense fallback={<RouteContentFallback />}>
           <VaultPage
             ciphers={props.decryptedCiphers}
             folders={props.decryptedFolders}
@@ -299,7 +300,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
             attachmentUploadPercent={props.attachmentUploadPercent}
             mobileSidebarToggleKey={props.mobileSidebarToggleKey}
           />
-        </Suspense>
+        </Suspense></ChunkErrorBoundary>
       </Route>
       <Route path={props.settingsAccountRoute}>
         {props.profile ? (
@@ -312,7 +313,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
                 </button>
               </div>
             )}
-            <Suspense fallback={<RouteContentFallback />}>
+            <ChunkErrorBoundary><Suspense fallback={<RouteContentFallback />}>
               <SettingsPage
                 profile={props.profile}
                 totpEnabled={props.totpEnabled}
@@ -348,7 +349,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
                 onSessionTimeoutActionChange={props.onSessionTimeoutActionChange}
                 onNotify={props.onNotify}
               />
-            </Suspense>
+            </Suspense></ChunkErrorBoundary>
           </div>
         ) : props.profileLoading ? (
           <LoadingState card lines={5} />
@@ -427,7 +428,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
                 </button>
               </div>
             )}
-            <Suspense fallback={<RouteContentFallback />}>
+            <ChunkErrorBoundary><Suspense fallback={<RouteContentFallback />}>
               <SecurityDevicesPage
                 devices={props.authorizedDevices}
                 currentDeviceIdentifier={props.currentDeviceIdentifier}
@@ -442,7 +443,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
                 onRevokeAll={props.onRevokeAllDeviceTrust}
                 onRemoveAll={props.onRemoveAllDevices}
               />
-            </Suspense>
+            </Suspense></ChunkErrorBoundary>
           </div>
         </Route>
       ))}
@@ -456,7 +457,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
               </button>
             </div>
           )}
-          <Suspense fallback={<RouteContentFallback />}>
+          <ChunkErrorBoundary><Suspense fallback={<RouteContentFallback />}>
             <DomainRulesPage
               rules={props.domainRules}
               loading={props.domainRulesLoading}
@@ -465,7 +466,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
               onSave={props.onSaveDomainRules}
               onNotify={props.onNotify}
             />
-          </Suspense>
+          </Suspense></ChunkErrorBoundary>
         </div>
       </Route>
       <Route path="/admin">
@@ -478,7 +479,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
               </button>
             </div>
           )}
-          <Suspense fallback={<RouteContentFallback />}>
+          <ChunkErrorBoundary><Suspense fallback={<RouteContentFallback />}>
             <AdminPage
               currentUserId={props.profile?.id || ''}
               users={props.users}
@@ -493,13 +494,13 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
               onDeleteUser={props.onDeleteUser}
               onDeleteInvite={props.onDeleteInvite}
             />
-          </Suspense>
+          </Suspense></ChunkErrorBoundary>
         </div>
       </Route>
       <Route path="/logs">
         {isAdmin ? (
           <div className="stack">
-            <Suspense fallback={<RouteContentFallback />}>
+            <ChunkErrorBoundary><Suspense fallback={<RouteContentFallback />}>
               <LogCenterPage
                 stepUpRequired={props.totpEnabled || props.yubikeyEnabled || props.passkey2faEnabled}
                 onLoadLogs={props.onLoadAuditLogs}
@@ -510,7 +511,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
                 mobileLayout={props.mobileLayout}
                 onMobileBack={() => props.onNavigate(props.settingsHomeRoute)}
               />
-            </Suspense>
+            </Suspense></ChunkErrorBoundary>
           </div>
         ) : null}
       </Route>
@@ -533,7 +534,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
                 </button>
               </div>
             )}
-            <Suspense fallback={<RouteContentFallback />}>
+            <ChunkErrorBoundary><Suspense fallback={<RouteContentFallback />}>
               <BackupCenterPage
                 currentUserId={props.profile?.id || null}
                 stepUpRequired={props.totpEnabled || props.yubikeyEnabled || props.passkey2faEnabled}
@@ -558,7 +559,7 @@ export default function AppMainRoutes(props: AppMainRoutesProps) {
                 onRetireBackupPublicKey={props.onRetireBackupPublicKey}
                 onNotify={props.onNotify}
               />
-            </Suspense>
+            </Suspense></ChunkErrorBoundary>
           </div>
         ) : null}
       </Route>

@@ -156,6 +156,16 @@ export async function handleNotificationsHub(request: Request, env: Env): Promis
       forwardedUrl.searchParams.set('nw_dstamp', payload.dstamp);
     }
   }
-  return stub.fetch(new Request(forwardedUrl.toString(), request));
+  // deep31440: credentials never enter the Durable Object — the
+  // hub trusts only the nw_* routing params derived above, so
+  // Authorization/Cookie are stripped from the forwarded upgrade.
+  const forwardedHeaders = new Headers(request.headers);
+  forwardedHeaders.delete('Authorization');
+  forwardedHeaders.delete('Cookie');
+  forwardedHeaders.delete('Proxy-Authorization');
+  return stub.fetch(new Request(forwardedUrl.toString(), {
+    method: request.method,
+    headers: forwardedHeaders,
+  }));
 }
 

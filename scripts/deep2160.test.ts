@@ -117,11 +117,12 @@ test('folder delete bump/audit count is the actual deleted count', async (ctx) =
   let bumps = 0;
   const bulk = await bulkDeleteFolders(db, 'owner', ['f2', 'missing'], async () => { bumps++; return 'rev'; });
   assert.equal(bulk.deletedCount, 1);
-  assert.equal(bumps, 1);
+  assert.ok(bulk.revisionDate); // deep31440: bump in same batch, callback unused
+  assert.equal(bumps, 0);
   const bulkNone = await bulkDeleteFolders(db, 'owner', ['missing'], async () => { bumps++; return 'rev'; });
   assert.equal(bulkNone.deletedCount, 0);
   assert.equal(bulkNone.revisionDate, null);
-  assert.equal(bumps, 1, 'no bump when nothing was deleted');
+  assert.equal(bumps, 0, 'no bump when nothing was deleted');
 });
 
 test('passkey cap is atomic in the insert', async (ctx) => {
@@ -187,7 +188,7 @@ test('retention copies, backup guards, and low fixes are wired', () => {
   assert.ok(read('src/handlers/accounts.ts').includes('reserveStepUpProofBudget(env, user.id)'));
   assert.ok(read('src/handlers/attachments.ts').includes('deletedPending > 0'));
   const attachRepo = read('src/services/storage-attachment-repo.ts');
-  assert.ok((attachRepo.match(/deleted_at IS NULL/g) || []).length >= 4);
+  assert.ok((attachRepo.match(/TRIM\((?:current_cipher\.|next_cipher\.)?deleted_at/g) || []).length >= 4); // deep4320 trim form
   assert.ok(read('webapp/src/components/vault/vault-page-helpers.tsx').includes("parsed.protocol !== 'http:'"));
   assert.ok(read('webapp/src/components/backup-center/BackupRecoveryKeyPanel.tsx').includes('secret: false'));
   assert.ok(read('scripts/validate-supply-chain.mjs').includes("redirect: 'error'"));

@@ -192,12 +192,42 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
     return attachRotatedRecoveryCode(errorResponse('Account changed during verification; retry', 409), stepUpResult);
   }
 
-  await storage.saveUserDomainSettings(userId, equivalentDomains, customEquivalentDomains, excludedGlobalEquivalentDomains);
   // Domain rules ride the sync payload, so a change (including revoking
   // an equivalent domain) must advance the revision and nudge connected
   // clients; otherwise iOS keeps autofilling under the old rules until
   // some unrelated vault change happens to bump the revision.
-  const revisionDate = await storage.updateRevisionDate(userId);
+  // deep31440: upsert + revision bump commit in ONE batch (the old
+  // save-then-bump sequence bumped twice — saveUserDomainSettings
+  // bumps internally — and a crash between them could strand new
+  // rules under a stale revision).
+  const now = new Date().toISOString();
+  const [, bumpResult] = await env.DB.batch([
+    env.DB.prepare(
+      'INSERT INTO domain_settings(user_id, equivalent_domains, custom_equivalent_domains, excluded_global_equivalent_domains, updated_at) ' +
+      'VALUES(?, ?, ?, ?, ?) ' +
+      'ON CONFLICT(user_id) DO UPDATE SET ' +
+      'equivalent_domains = excluded.equivalent_domains, ' +
+      'custom_equivalent_domains = excluded.custom_equivalent_domains, ' +
+      'excluded_global_equivalent_domains = excluded.excluded_global_equivalent_domains, ' +
+      'updated_at = excluded.updated_at'
+    ).bind(
+      userId,
+      JSON.stringify(equivalentDomains),
+      JSON.stringify(customEquivalentDomains),
+      JSON.stringify(excludedGlobalEquivalentDomains),
+      now
+    ),
+    env.DB.prepare(
+      'INSERT INTO user_revisions(user_id, revision_date) VALUES(?, ?) ' +
+      'ON CONFLICT(user_id) DO UPDATE SET revision_date = ' +
+      'CASE WHEN user_revisions.revision_date >= excluded.revision_date ' +
+      "THEN MAX(excluded.revision_date, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', user_revisions.revision_date, '+0.001 seconds'), excluded.revision_date)) " +
+      'ELSE excluded.revision_date END ' +
+      'RETURNING revision_date'
+    ).bind(userId, now),
+  ]);
+  const revisionDate = (bumpResult?.results?.[0] as { revision_date?: string } | undefined)
+    ?.revision_date ?? now;
   notifyUserVaultSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
   await writeAuditEvent(storage, {
     actorUserId: userId,

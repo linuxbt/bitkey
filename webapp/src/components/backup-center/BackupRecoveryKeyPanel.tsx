@@ -376,7 +376,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
           <h3>{t('txt_backup_recovery_key_title')}</h3>
           <p className="backup-recovery-intro">{t('txt_backup_recovery_key_intro')}</p>
         </div>
-        <button type="button" className="btn btn-secondary small" onClick={() => { if (open) clearSecrets(); setOpen((current) => !current); }}>
+        <button type="button" className="btn btn-secondary small" aria-expanded={open} onClick={() => { if (open) clearSecrets(); setOpen((current) => !current); }}>
           <KeyRound size={14} className="btn-icon" />
           {open ? t('txt_backup_recovery_key_close') : t('txt_backup_recovery_key_open')}
         </button>
@@ -408,9 +408,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
           {hasActiveKey ? (
             <div className="backup-recovery-warning" role="alert">
               <p>
-                {`A recovery key is already active (${activeKey?.keyId}). ` +
-                  'Generating a new key and importing/registering another key are disabled: ' +
-                  'retire the active key below first.'}
+                {t('txt_backup_recovery_key_active_blocked', { keyId: activeKey?.keyId ?? '' })}
               </p>
             </div>
           ) : null}

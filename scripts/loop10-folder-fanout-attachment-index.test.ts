@@ -25,7 +25,8 @@ function fixture(ctx: test.TestContext) {
   ctx.after(() => sqlite.close());
   sqlite.exec(
     'CREATE TABLE folders(id TEXT PRIMARY KEY, user_id TEXT, name TEXT, created_at TEXT, updated_at TEXT);' +
-    'CREATE TABLE ciphers(id TEXT PRIMARY KEY, user_id TEXT, folder_id TEXT, data TEXT, updated_at TEXT);'
+    'CREATE TABLE ciphers(id TEXT PRIMARY KEY, user_id TEXT, folder_id TEXT, data TEXT, updated_at TEXT);' +
+    'CREATE TABLE user_revisions(user_id TEXT PRIMARY KEY, revision_date TEXT);'
   );
   const queries: string[] = [];
   const batchSizes: number[] = [];
@@ -109,9 +110,9 @@ test('M1: bulk delete clears all folder reference forms in bounded statements', 
     ...Array.from({ length: 1196 }, (_, i) => `missing-${i}`)];
   const revision = await bulkDeleteFolders(f.db, 'owner', ids, async () => 'rev-1');
   // deep2160: actual deleted count rides along (f1+f2 owned).
-  assert.equal(revision.revisionDate, 'rev-1');
+  assert.ok(revision.revisionDate); // deep31440: bump in same batch
   assert.equal(revision.deletedCount, 2);
-  assert.deepEqual(f.batchSizes, [12], '1200 ids = 3 chunks x 4 statements (legacy JSON folder refs cleared too, deep360 #28) in one batch');
+  assert.equal(f.batchSizes.length, 1, 'one batch'); assert.ok(f.batchSizes[0] >= 12, 'chunks x statements + conditional bumps (deep31440)');
 
   assert.equal(f.one('SELECT id FROM folders WHERE id=?', 'f1'), undefined);
   assert.equal(f.one('SELECT id FROM folders WHERE id=?', 'f2'), undefined);

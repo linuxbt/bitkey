@@ -155,14 +155,32 @@ async function getPublicKeyCredentialWithPrf(
   return credential;
 }
 
+// deep31440: a PRF output shorter than 32 bytes does not carry the
+// entropy this wrap assumes; refuse it instead of HKDF-stretching a
+// short secret into a vault-unlock key.
+const MIN_PRF_OUTPUT_BYTES = 32;
+
 async function prfOutputToKey(prfOutput: ArrayBuffer): Promise<Uint8Array> {
+  if (!prfOutput || prfOutput.byteLength < MIN_PRF_OUTPUT_BYTES) {
+    throw new AccountPasskeyPrfUnavailableError();
+  }
   const prf = new Uint8Array(prfOutput);
-  // Derive purpose-specific subkeys via HKDF-SHA256 with domain-separated labels.
-  // First derive a master key from the PRF output, then expand for each purpose.
-  const master = await hkdfExpand(prf, PRF_KEY_CONTEXT, 64);
-  const enc = await hkdfExpand(master, PRF_KEY_LABELS.vaultUnlock, 32);
-  const kid = await hkdfExpand(master, PRF_KEY_LABELS.backupEnc, 16);
-  return concatBytes(enc, kid);
+  let master: Uint8Array | null = null;
+  let enc: Uint8Array | null = null;
+  let kid: Uint8Array | null = null;
+  try {
+    // Derive purpose-specific subkeys via HKDF-SHA256 with domain-separated labels.
+    // First derive a master key from the PRF output, then expand for each purpose.
+    master = await hkdfExpand(prf, PRF_KEY_CONTEXT, 64);
+    enc = await hkdfExpand(master, PRF_KEY_LABELS.vaultUnlock, 32);
+    kid = await hkdfExpand(master, PRF_KEY_LABELS.backupEnc, 16);
+    return concatBytes(enc, kid);
+  } finally {
+    prf.fill(0);
+    master?.fill(0);
+    enc?.fill(0);
+    kid?.fill(0);
+  }
 }
 
 function publicKeyCredentialBase(credential: PublicKeyCredential): Record<string, unknown> {
@@ -223,7 +241,7 @@ export async function assertAccountPasskey(
   return {
     token: response.token,
     deviceResponse: assertionRequest(credential),
-    prfKey: prfResult ? await prfOutputToKey(prfResult) : undefined,
+    prfKey: prfResult && prfResult.byteLength >= MIN_PRF_OUTPUT_BYTES ? await prfOutputToKey(prfResult) : undefined,
   };
 }
 
@@ -251,14 +269,15 @@ export async function createAccountPasskeyCredential(
     throw new Error(t('txt_no_passkey_created'));
   }
   const prfResult = readPrfFirstResult(credential);
-  const supportsPrf = !!prfResult || (credential.getClientExtensionResults() as any).prf?.enabled === true;
+  const supportsPrf = (prfResult !== undefined && prfResult.byteLength >= MIN_PRF_OUTPUT_BYTES)
+    || (credential.getClientExtensionResults() as any).prf?.enabled === true;
   return {
     token: response.token,
     createOptions: nativeOptions,
     deviceResponse: credential,
     request: attestationRequest(credential),
     supportsPrf,
-    prfKey: prfResult ? await prfOutputToKey(prfResult) : undefined,
+    prfKey: prfResult && prfResult.byteLength >= MIN_PRF_OUTPUT_BYTES ? await prfOutputToKey(prfResult) : undefined,
   };
 }
 
@@ -304,7 +323,7 @@ export async function buildAccountPasskeyPrfKeySet(
     await getLoginWithPrfSalt()
   );
   const prfResult = readPrfFirstResult(assertion);
-  if (!prfResult) {
+  if (!prfResult || prfResult.byteLength < MIN_PRF_OUTPUT_BYTES) {
     throw new AccountPasskeyPrfUnavailableError();
   }
   return buildAccountPasskeyPrfKeySetFromPrfKey(await prfOutputToKey(prfResult), userKey);
@@ -317,14 +336,25 @@ export async function buildAccountPasskeyPrfKeySetFromPrfKey(
   const userEnc = base64ToBytes(userKey.symEncKey);
   const userKid = base64ToBytes(userKey.symMacKey);
   const userKeyBytes = encodeXaesKey(userEnc, userKid);
-  // Two wraps, no RSA: the direct PRF/XAES wrap and the ML-KEM-1024 +
-  // P-384 hybrid blob. The legacy RSA-OAEP copy was deleted outright.
-  const encryptedDirectUserKey = await encryptBw(userKeyBytes, prfKey.slice(0, 32), prfKey.slice(32, 48), 'coseKey');
-  const mlkem = await buildMlkemUserKeyBlob(prfKey, userKeyBytes);
-  return {
-    encryptedDirectUserKey,
-    ...mlkem,
-  };
+  const prfEnc = prfKey.slice(0, 32);
+  const prfKid = prfKey.slice(32, 48);
+  try {
+    // Two wraps, no RSA: the direct PRF/XAES wrap and the ML-KEM-1024 +
+    // P-384 hybrid blob. The legacy RSA-OAEP copy was deleted outright.
+    const encryptedDirectUserKey = await encryptBw(userKeyBytes, prfEnc, prfKid, 'coseKey');
+    const mlkem = await buildMlkemUserKeyBlob(prfKey, userKeyBytes);
+    return {
+      encryptedDirectUserKey,
+      ...mlkem,
+    };
+  } finally {
+    // prfKey itself is caller-owned; only this function's copies go.
+    userEnc.fill(0);
+    userKid.fill(0);
+    userKeyBytes.fill(0);
+    prfEnc.fill(0);
+    prfKid.fill(0);
+  }
 }
 
 export async function unlockVaultKeyWithAccountPasskeyPrf(
@@ -344,10 +374,24 @@ export async function unlockVaultKeyWithAccountPasskeyPrf(
   if (!encryptedDirectUserKey) {
     throw new Error(t('txt_passkey_cannot_unlock_vault'));
   }
-  const userKeyBytes = await decryptBw(encryptedDirectUserKey, prfKey.slice(0, 32), prfKey.slice(32, 48), 'coseKey');
-  const userKey = parseXaesKey(userKeyBytes);
-  return {
-    symEncKey: bytesToBase64(userKey.enc),
-    symMacKey: bytesToBase64(userKey.kid),
-  };
+  const prfEnc = prfKey.slice(0, 32);
+  const prfKid = prfKey.slice(32, 48);
+  let userKeyBytes: Uint8Array | null = null;
+  try {
+    userKeyBytes = await decryptBw(encryptedDirectUserKey, prfEnc, prfKid, 'coseKey');
+    const userKey = parseXaesKey(userKeyBytes);
+    try {
+      return {
+        symEncKey: bytesToBase64(userKey.enc),
+        symMacKey: bytesToBase64(userKey.kid),
+      };
+    } finally {
+      userKey.enc.fill(0);
+      userKey.kid.fill(0);
+    }
+  } finally {
+    prfEnc.fill(0);
+    prfKid.fill(0);
+    userKeyBytes?.fill(0);
+  }
 }

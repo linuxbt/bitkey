@@ -52,9 +52,7 @@ export function RemoteBackupBrowser(props: RemoteBackupBrowserProps) {
         <h3>{t('txt_backup_remote_title')}</h3>
       </div>
       <p className="backup-recovery-note">
-        Encrypted Backup V4 archives cannot be restored by the server (it holds no recovery
-        private key): Restore checks the archive first and, for V4, directs you to download it
-        and decrypt it locally with the recovery CLI instead of consuming verification or quota.
+        {t('txt_backup_remote_v4_note')}
       </p>
 
       {!props.destinationIsSaved ? (
@@ -107,16 +105,25 @@ export function RemoteBackupBrowser(props: RemoteBackupBrowserProps) {
                 </div>
                 {props.visibleItems.map((item) => (
                   <div key={`${item.isDirectory ? 'd' : 'f'}:${item.path}`} className="backup-browser-row">
-                    <button
-                      type="button"
-                      className={`backup-browser-entry ${item.isDirectory ? 'dir' : 'file'}`}
-                      onClick={() => {
-                        if (item.isDirectory) props.onShowPath(item.path);
-                      }}
-                    >
-                      {item.isDirectory ? <FolderOpen size={16} className="btn-icon" /> : <FileArchive size={16} className="btn-icon" />}
-                      <span className="backup-browser-name">{item.name}</span>
-                    </button>
+                    {item.isDirectory ? (
+                      <button
+                        type="button"
+                        className="backup-browser-entry dir"
+                        disabled={props.loadingRemoteBrowser || props.disableWhileBusy}
+                        onClick={() => props.onShowPath(item.path)}
+                      >
+                        <FolderOpen size={16} className="btn-icon" />
+                        <span className="backup-browser-name">{item.name}</span>
+                      </button>
+                    ) : (
+                      // deep31440: file rows are not interactive; a
+                      // button that does nothing misleads keyboard
+                      // and screen-reader users.
+                      <span className="backup-browser-entry file">
+                        <FileArchive size={16} className="btn-icon" />
+                        <span className="backup-browser-name">{item.name}</span>
+                      </span>
+                    )}
                     <span className="backup-browser-meta backup-browser-modified">
                       {item.modifiedAt ? formatDateTime(item.modifiedAt) : t('txt_backup_remote_unknown_time')}
                     </span>
@@ -125,7 +132,7 @@ export function RemoteBackupBrowser(props: RemoteBackupBrowserProps) {
                     </span>
                     <div className="actions backup-browser-actions">
                       {item.isDirectory ? (
-                        <button type="button" className="btn btn-secondary small" onClick={() => props.onShowPath(item.path)}>
+                        <button type="button" className="btn btn-secondary small" disabled={props.loadingRemoteBrowser || props.disableWhileBusy} onClick={() => props.onShowPath(item.path)}>
                           <FolderOpen size={14} className="btn-icon" />
                           {t('txt_backup_remote_open')}
                         </button>
@@ -151,13 +158,13 @@ export function RemoteBackupBrowser(props: RemoteBackupBrowserProps) {
               </div>
               {props.totalPages > 1 ? (
                 <div className="backup-browser-pagination">
-                  <button type="button" className="btn btn-secondary small" disabled={props.currentPage <= 1} onClick={() => props.onChangePage(props.currentPage - 1)}>
+                  <button type="button" className="btn btn-secondary small" disabled={props.disableWhileBusy || props.loadingRemoteBrowser || props.currentPage <= 1} onClick={() => props.onChangePage(props.currentPage - 1)}>
                     {t('txt_prev')}
                   </button>
                   <span className="backup-browser-page-indicator">
                     {props.currentPage} / {props.totalPages}
                   </span>
-                  <button type="button" className="btn btn-secondary small" disabled={props.currentPage >= props.totalPages} onClick={() => props.onChangePage(props.currentPage + 1)}>
+                  <button type="button" className="btn btn-secondary small" disabled={props.disableWhileBusy || props.loadingRemoteBrowser || props.currentPage >= props.totalPages} onClick={() => props.onChangePage(props.currentPage + 1)}>
                     {t('txt_next')}
                   </button>
                 </div>

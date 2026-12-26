@@ -93,13 +93,22 @@ export function parseConnectorRequest(search) {
 export function normalizePublicKeyOptions(webauthnJson, connectorHostname) {
   const source = typeof webauthnJson === 'string' ? JSON.parse(webauthnJson) : webauthnJson;
   if (!source || typeof source !== 'object' || !source.challenge) throw new Error('Cannot parse WebAuthn data.');
-  // deep2760: extensions ride through untouched (PRF may need them);
-  // user verification is forced, and a supplied rpId must be a
+  // deep31440: extensions.prf is stripped in and out (see
+  // buildCredentialData) — this connector is the 2FA assertion
+  // surface, and a parent-supplied PRF evaluation would turn a
+  // security-key touch into key material for whoever framed the
+  // page. Other extensions (appid) ride through; user
+  // verification is forced, and a supplied rpId must be a
   // registrable suffix of the connector hostname — the options arrive
   // from the parent page, so they are not trusted as-is. The server
   // already issues userVerification 'required', so the official
   // desktop/extension flows are unchanged.
   const publicKey = { ...source, challenge: bytesFromBase64Url(source.challenge), userVerification: 'required' };
+  if (publicKey.extensions && typeof publicKey.extensions === 'object') {
+    const extensions = { ...publicKey.extensions };
+    delete extensions.prf;
+    publicKey.extensions = extensions;
+  }
   if (publicKey.rpId === null || publicKey.rpId === undefined || publicKey.rpId === '') {
     delete publicKey.rpId;
   } else {
@@ -127,13 +136,20 @@ export function buildCredentialData(assertedCredential) {
   if (!assertedCredential || !response?.authenticatorData || !response?.clientDataJSON || !response?.signature) {
     throw new Error('The authenticator returned an incomplete response.');
   }
+  const extensionResults = typeof assertedCredential.getClientExtensionResults === 'function'
+    ? assertedCredential.getClientExtensionResults()
+    : {};
+  // deep31440: never hand PRF output back to the parent (see
+  // normalizePublicKeyOptions); appid and other results pass.
+  const extensions = extensionResults && typeof extensionResults === 'object'
+    ? { ...extensionResults }
+    : {};
+  delete extensions.prf;
   return JSON.stringify({
     id: assertedCredential.id,
     rawId: base64UrlFromBuffer(assertedCredential.rawId),
     type: assertedCredential.type,
-    extensions: typeof assertedCredential.getClientExtensionResults === 'function'
-      ? assertedCredential.getClientExtensionResults()
-      : {},
+    extensions,
     response: {
       authenticatorData: base64UrlFromBuffer(response.authenticatorData),
       clientDataJson: base64UrlFromBuffer(response.clientDataJSON),
@@ -177,6 +193,25 @@ export function resolveParentChannel(request, connectorOrigin, allowedOrigins = 
   throw new Error('Untrusted parent.');
 }
 
+// deep31440: the claimed parent= is just a query parameter — any
+// site can frame this connector claiming to be the desktop app, an
+// extension, or this origin, and the auto-execute below would fire
+// an authenticator prompt on a page the user never chose. The real
+// ancestors cannot be forged: when any of them is a cross-origin
+// https page, the ceremony runs only on a click of the connector
+// button (and a parent 'start' message cannot trigger it either).
+// Desktop (bw-desktop-file:/file:), extension, same-origin and
+// top-level flows have no such ancestor and are unchanged; a file:
+// parent was already click-only.
+export function ancestorRequiresClick(ancestorOrigins, connectorOrigin) {
+  if (!ancestorOrigins) return false;
+  for (let index = 0; index < ancestorOrigins.length; index += 1) {
+    const origin = normalizeAllowedOrigin(ancestorOrigins[index]);
+    if (origin && origin !== connectorOrigin && origin.startsWith('https://')) return true;
+  }
+  return false;
+}
+
 async function loadAllowedParentOrigins() {
   try {
     const response = await fetch('/api/web-bootstrap', {
@@ -205,6 +240,7 @@ async function initializePage() {
   let stopWebAuthn = false;
   let sentSuccess = false;
   let running = false;
+  let clickOnly = false;
 
   const defaultText = 'Read security key';
   const awaitingDefaultText = 'Awaiting security key interaction...';
@@ -253,6 +289,8 @@ async function initializePage() {
     request = parseConnectorRequest(window.location.search);
     publicKey = normalizePublicKeyOptions(request.webauthnJson, window.location.hostname);
     channel = resolveParentChannel(request, window.location.origin, await loadAllowedParentOrigins());
+    clickOnly = request.parentProtocol === 'file:'
+      || ancestorRequiresClick(window.location.ancestorOrigins, window.location.origin);
     setButton(false);
   } catch (error) {
     button.textContent = browserErrorMessage(error);
@@ -272,9 +310,10 @@ async function initializePage() {
       setButton(false);
     } else if (event.data === 'start' && stopWebAuthn) {
       stopWebAuthn = false;
-      // deep2760: a file: parent must not trigger the authenticator
-      // without a click on the connector button (see below).
-      if (request.parentProtocol === 'file:') {
+      // deep2760/deep31440: a file: parent, or any real cross-origin
+      // https ancestor behind a claimed parent, must not trigger
+      // the authenticator without a click on the connector button.
+      if (clickOnly) {
         setButton(false);
       } else {
         void executeWebAuthn();
@@ -287,8 +326,9 @@ async function initializePage() {
   // deep2760: any local file can embed this connector with a file:
   // parent, so that parent never auto-executes — the user clicks the
   // connector button. The bw-desktop-file: and extension parents keep
-  // the official auto-execute flow.
-  if (!isSafari && request.parentProtocol !== 'file:') void executeWebAuthn();
+  // the official auto-execute flow. deep31440: same click-only rule
+  // when a real cross-origin https ancestor sits behind the claim.
+  if (!isSafari && !clickOnly) void executeWebAuthn();
 }
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {

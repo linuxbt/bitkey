@@ -1908,7 +1908,27 @@ export async function handleRevocation(request: Request, env: Env): Promise<Resp
       ?? await storage.getSpentRefreshTokenRecord(token).catch(() => null);
     // Best-effort: RFC 7009 revocation still clears cookies and
     // returns 200 even if the delete itself fails.
-    await storage.deleteRefreshToken(token).catch(() => undefined);
+    // deep31440: a failed delete is no longer silent — the token
+    // may still be live, so leave a sampled audit trace (per
+    // account when known, one shared bucket otherwise) while the
+    // RFC 7009 answer stays 200.
+    const refreshDeleted = await storage.deleteRefreshToken(token)
+      .then(() => true, () => false);
+    if (!refreshDeleted) {
+      await safeWriteAuditEventSampled(env, {
+        actorUserId: record?.userId ?? null,
+        action: 'auth.token.revocation_failed',
+        category: 'auth',
+        level: 'warn',
+        targetType: 'user',
+        targetId: record?.userId ?? null,
+        metadata: {
+          reason: 'refresh_token_delete_failed',
+          deviceIdentifier: record?.deviceIdentifier ?? undefined,
+          ...auditRequestMetadata(request),
+        },
+      }, `auth.token.revocation_failed:${record?.userId ?? 'unknown'}`);
+    }
     if (record?.userId) {
       if (record.deviceIdentifier) {
         await storage.rotateDeviceSessionStamp(record.userId, record.deviceIdentifier, generateUUID())
@@ -1941,7 +1961,26 @@ export async function handleRevocation(request: Request, env: Env): Promise<Resp
   if (!shouldUseWebSession(request)) return baseResponse;
   const trustCookie = parseCookieValue(request, WEB_TRUST_COOKIE);
   // Best-effort per item: still clear cookies and return 200 below.
-  if (trustCookie) await storage.revokeWebDeviceTrust(trustCookie).catch(() => undefined);
+  // deep31440: a failed trust revoke leaves the same sampled
+  // audit trace as a failed refresh-token delete above.
+  if (trustCookie) {
+    const trustRevoked = await storage.revokeWebDeviceTrust(trustCookie)
+      .then(() => true, () => false);
+    if (!trustRevoked) {
+      await safeWriteAuditEventSampled(env, {
+        actorUserId: null,
+        action: 'auth.token.revocation_failed',
+        category: 'auth',
+        level: 'warn',
+        targetType: 'user',
+        targetId: null,
+        metadata: {
+          reason: 'device_trust_revoke_failed',
+          ...auditRequestMetadata(request),
+        },
+      }, 'auth.token.revocation_failed:unknown');
+    }
+  }
   const webResponse = withWebRefreshCookie(request, baseResponse, null);
   setWebTrustCookie(webResponse, null);
   return webResponse;

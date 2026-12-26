@@ -1087,8 +1087,14 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
     // the wording block above); equal or later is an ordinary
     // edit. No tolerance window: repeated sub-tolerance moves would
     // walk the date to now one step at a time.
-    deletionMovedEarlier = Number.isFinite(originalDeletionMs)
-      && deletionDate.getTime() < originalDeletionMs;
+    // deep31440: a legacy unparseable (NaN) stored deletionDate
+    // cannot be shown to move later — replacing it with any real
+    // date counts as moved-earlier for proof purposes, or a stolen
+    // session could schedule (or indefinitely extend) destruction
+    // of a Send whose stored date no comparison could guard.
+    // Echoing the stored value verbatim above stays exempt.
+    deletionMovedEarlier = !Number.isFinite(originalDeletionMs)
+      || deletionDate.getTime() < originalDeletionMs;
     deletionMovedLater = Number.isFinite(originalDeletionMs)
       && deletionDate.getTime() > originalDeletionMs;
     send.deletionDate = deletionDate.toISOString();

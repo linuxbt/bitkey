@@ -157,6 +157,15 @@ export default function SettingsPage(props: SettingsPageProps) {
   const [masterPasswordPrompt, setMasterPasswordPrompt] = useState<MasterPasswordPromptAction | null>(null);
   const [masterPasswordPromptValue, setMasterPasswordPromptValue] = useState('');
   const [masterPasswordPromptSubmitting, setMasterPasswordPromptSubmitting] = useState(false);
+  // deep31440: state alone cannot stop a fast double-click (both
+  // clicks land before the re-render disables the button), so the
+  // TOTP-enable / master-password prompt / change-password submits
+  // also take a synchronous ref guard.
+  const masterPasswordPromptInFlightRef = useRef(false);
+  const totpEnableInFlightRef = useRef(false);
+  const [totpEnableSubmitting, setTotpEnableSubmitting] = useState(false);
+  const changePasswordInFlightRef = useRef(false);
+  const [changePasswordSubmitting, setChangePasswordSubmitting] = useState(false);
   const [stepUpCode, setStepUpCode] = useState('');
   const [pendingLockTimeout, setPendingLockTimeout] = useState<0 | 1 | 5 | 15 | 30 | null>(null);
   // Lock generation captured when the sensitive prompt opened. If the
@@ -248,8 +257,12 @@ export default function SettingsPage(props: SettingsPageProps) {
   }
 
   async function submitMasterPasswordPrompt(): Promise<void> {
-    if (!masterPasswordPrompt || masterPasswordPromptSubmitting) return;
+    if (!masterPasswordPrompt || masterPasswordPromptInFlightRef.current) return;
+    masterPasswordPromptInFlightRef.current = true;
     const masterPassword = masterPasswordPromptValue;
+    const snapshotSecret = secret;
+    const snapshotToken = token;
+    const snapshotStepUpCode = stepUpCode;
     // Generation captured at prompt open (falling back to now for a
     // prompt state that predates the ref): a lock at any point after
     // the prompt opened invalidates this submission, including a
@@ -257,6 +270,7 @@ export default function SettingsPage(props: SettingsPageProps) {
     const generation = masterPasswordPromptGenerationRef.current ?? getLockGeneration();
     const stillUnlocked = () => isLockGenerationCurrent(generation);
     if (!stillUnlocked()) {
+      masterPasswordPromptInFlightRef.current = false;
       masterPasswordPromptGenerationRef.current = null;
       setPendingLockTimeout(null);
       setMasterPasswordPrompt(null);
@@ -273,17 +287,17 @@ export default function SettingsPage(props: SettingsPageProps) {
       // its result (secrets, parked master password, relaxed
       // auto-lock) taking effect in a vault that has since locked.
       if (masterPasswordPrompt === 'enableTotp') {
-        await props.onEnableTotp(secret, token, masterPassword, stepUpCode);
+        await props.onEnableTotp(snapshotSecret, snapshotToken, masterPassword, snapshotStepUpCode);
         if (!stillUnlocked()) return;
         setTotpLocked(true);
       } else if (masterPasswordPrompt === 'recovery') {
-        const code = await props.onGetRecoveryCode(masterPassword, stepUpCode);
+        const code = await props.onGetRecoveryCode(masterPassword, snapshotStepUpCode);
         if (!stillUnlocked()) return;
         setRecoveryCode(code);
         setRecoveryCodeDialogOpen(true);
         props.onNotify?.('success', t('txt_recovery_code_loaded'));
       } else if (masterPasswordPrompt === 'apiKey') {
-        const key = await props.onGetApiKey(masterPassword, stepUpCode);
+        const key = await props.onGetApiKey(masterPassword, snapshotStepUpCode);
         if (!stillUnlocked()) return;
         if (key === null) {
           setApiKey('');
@@ -293,7 +307,7 @@ export default function SettingsPage(props: SettingsPageProps) {
           setApiKeyDialogOpen(true);
         }
       } else if (masterPasswordPrompt === 'rotateApiKey') {
-        const key = await props.onRotateApiKey(masterPassword, stepUpCode);
+        const key = await props.onRotateApiKey(masterPassword, snapshotStepUpCode);
         if (!stillUnlocked()) return;
         setApiKey(key);
         setApiKeyDialogOpen(true);
@@ -304,7 +318,7 @@ export default function SettingsPage(props: SettingsPageProps) {
         setTotpManagePassword(masterPassword);
         setTotpManageDialogOpen(true);
       } else if (masterPasswordPrompt === 'manageYubiKey') {
-        const settings = await props.onGetYubiKeySettings(masterPassword, stepUpCode);
+        const settings = await props.onGetYubiKeySettings(masterPassword, snapshotStepUpCode);
         if (!stillUnlocked()) return;
         setYubiKeyMasterPassword(masterPassword);
         applyYubiKeySettings(settings);
@@ -344,7 +358,7 @@ export default function SettingsPage(props: SettingsPageProps) {
         props.onSessionTimeoutActionChange('lock');
       } else if (masterPasswordPrompt === 'deletePasskey') {
         if (!accountPasskeyPromptId) throw new Error(t('txt_account_passkey_not_found'));
-        await props.onDeleteAccountPasskey(accountPasskeyPromptId, masterPassword, stepUpCode);
+        await props.onDeleteAccountPasskey(accountPasskeyPromptId, masterPassword, snapshotStepUpCode);
         if (!stillUnlocked()) return;
         await refreshAccountPasskeys(generation);
       }
@@ -359,6 +373,7 @@ export default function SettingsPage(props: SettingsPageProps) {
         props.onNotify?.('error', error instanceof Error ? error.message : t('txt_master_password_is_required_2'));
       }
     } finally {
+      masterPasswordPromptInFlightRef.current = false;
       setMasterPasswordPromptSubmitting(false);
       if (!stillUnlocked()) {
         // Locked mid-flight: drop the prompt and every secret it was
@@ -636,16 +651,41 @@ export default function SettingsPage(props: SettingsPageProps) {
   }
 
   async function enableTotpFromManageDialog(): Promise<void> {
-    if (totpLocked) return;
-    if (!secret.trim() || !token.trim()) {
+    if (totpLocked || totpEnableInFlightRef.current) return;
+    const snapshotSecret = secret;
+    const snapshotToken = token;
+    const snapshotPassword = totpManagePassword;
+    const snapshotStepUpCode = stepUpCode;
+    if (!snapshotSecret.trim() || !snapshotToken.trim()) {
       props.onNotify?.('error', t('txt_secret_and_code_are_required'));
       return;
     }
+    totpEnableInFlightRef.current = true;
+    setTotpEnableSubmitting(true);
     try {
-      await props.onEnableTotp(secret, token, totpManagePassword, stepUpCode);
+      await props.onEnableTotp(snapshotSecret, snapshotToken, snapshotPassword, snapshotStepUpCode);
       setTotpLocked(true);
     } catch (error) {
       props.onNotify?.('error', error instanceof Error ? error.message : t('txt_enable_totp_failed'));
+    } finally {
+      totpEnableInFlightRef.current = false;
+      setTotpEnableSubmitting(false);
+    }
+  }
+
+  async function submitChangePassword(): Promise<void> {
+    if (changePasswordInFlightRef.current) return;
+    const snapshotCurrent = currentPassword;
+    const snapshotNext = newPassword;
+    const snapshotNext2 = newPassword2;
+    const snapshotStepUpCode = stepUpCode;
+    changePasswordInFlightRef.current = true;
+    setChangePasswordSubmitting(true);
+    try {
+      await props.onChangePassword(snapshotCurrent, snapshotNext, snapshotNext2, snapshotStepUpCode);
+    } finally {
+      changePasswordInFlightRef.current = false;
+      setChangePasswordSubmitting(false);
     }
   }
 
@@ -658,15 +698,21 @@ export default function SettingsPage(props: SettingsPageProps) {
   }
 
   async function submitCreatePasskeyDialog(): Promise<void> {
-    if (!createPasskeyMasterPassword || masterPasswordPromptSubmitting) return;
+    if (!createPasskeyMasterPassword || masterPasswordPromptInFlightRef.current) return;
+    masterPasswordPromptInFlightRef.current = true;
+    const snapshotName = accountPasskeyName;
+    const snapshotPassword = createPasskeyMasterPassword;
+    const snapshotDirectUnlock = accountPasskeyDirectUnlock;
+    const snapshotStepUpCode = stepUpCode;
     setMasterPasswordPromptSubmitting(true);
     try {
-      const credential = await props.onCreateAccountPasskey(accountPasskeyName, createPasskeyMasterPassword, accountPasskeyDirectUnlock, stepUpCode);
+      const credential = await props.onCreateAccountPasskey(snapshotName, snapshotPassword, snapshotDirectUnlock, snapshotStepUpCode);
       if (credential) await refreshAccountPasskeys();
       closeCreatePasskeyDialog();
     } catch (error) {
       props.onNotify?.('error', error instanceof Error ? error.message : t('txt_account_passkeys_load_failed'));
     } finally {
+      masterPasswordPromptInFlightRef.current = false;
       setMasterPasswordPromptSubmitting(false);
     }
   }
@@ -831,7 +877,8 @@ export default function SettingsPage(props: SettingsPageProps) {
                 <button
                   type="button"
                   className="btn btn-danger"
-                  onClick={() => void props.onChangePassword(currentPassword, newPassword, newPassword2, stepUpCode)}
+                  disabled={changePasswordSubmitting}
+                  onClick={() => void submitChangePassword()}
                 >
                   <KeyRound size={14} className="btn-icon" />
                   {t('txt_change_password')}
@@ -1136,7 +1183,7 @@ export default function SettingsPage(props: SettingsPageProps) {
                     {t('txt_disable_totp')}
                   </button>
                 ) : (
-                  <button type="button" className="btn btn-primary" disabled={!totpManagePassword} onClick={() => void enableTotpFromManageDialog()}>
+                  <button type="button" className="btn btn-primary" disabled={!totpManagePassword || totpEnableSubmitting} onClick={() => void enableTotpFromManageDialog()}>
                     <ShieldCheck size={14} className="btn-icon" />
                     {t('txt_enable_totp')}
                   </button>
@@ -1207,7 +1254,7 @@ export default function SettingsPage(props: SettingsPageProps) {
               <section className="settings-submodule yubikey-config-panel">
                 <div className="settings-module-head">
                   <h3>{t('txt_yubikey_validation_credentials')}</h3>
-                  <button type="button" className="btn btn-secondary small" onClick={() => setYubiKeyConfigOpen((open) => !open)}>
+                  <button type="button" className="btn btn-secondary small" aria-expanded={yubiKeyConfigOpen} onClick={() => setYubiKeyConfigOpen((open) => !open)}>
                     {yubiKeyConfigOpen ? t('txt_hide') : t('txt_view')}
                   </button>
                 </div>

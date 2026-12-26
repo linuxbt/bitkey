@@ -940,6 +940,44 @@ async function ensureImportTargetIsFresh(db: D1Database): Promise<void> {
   }
 }
 
+/**
+ * deep31440: phase marker for restore failures BEFORE the swap
+ * committed. The DO runner passes error messages through, so the
+ * handler can tell a pre-swap failure (daily restores quota is
+ * refunded — nothing was restored) from a post-swap one (quota
+ * stands). The marker is stripped before the message reaches the
+ * user. Only this module (and the backup wrappers' pre-import
+ * steps) may mint it; archive-controlled text is never marked.
+ */
+export const RESTORE_PRE_SWAP_MARKER = '[restore-phase:pre-swap] ';
+
+export function markRestorePreSwapError(error: unknown): Error {
+  const message = error instanceof Error ? error.message : String(error);
+  return new Error(
+    message.startsWith(RESTORE_PRE_SWAP_MARKER) ? message : RESTORE_PRE_SWAP_MARKER + message);
+}
+
+export function isRestorePreSwapErrorMessage(message: string): boolean {
+  return message.startsWith(RESTORE_PRE_SWAP_MARKER);
+}
+
+export function stripRestorePreSwapMarker(message: string): string {
+  return message.startsWith(RESTORE_PRE_SWAP_MARKER)
+    ? message.slice(RESTORE_PRE_SWAP_MARKER.length)
+    : message;
+}
+
+/**
+ * deep31440: every successful restore clears the backup trust
+ * anchors and does not restore backup destination settings; say
+ * so on the result (and therefore the audit) instead of leaving
+ * the operator to discover it at the next backup.
+ */
+export const RESTORE_TRUST_ANCHOR_WIPE_WARNING =
+  'Backup trust anchors were cleared and backup destination settings were not restored: ' +
+  'before the next backup, re-register the recovery key, re-pin/regenerate the backup signer, ' +
+  'and re-enter backup destinations.';
+
 // Exported for the deep18240 regression test; swap-internal.
 export function buildResetImportTargetStatements(db: D1Database): D1PreparedStatement[] {
   return [
@@ -983,6 +1021,19 @@ export function buildResetImportTargetStatements(db: D1Database): D1PreparedStat
     'DELETE FROM webauthn_challenges',
     'DELETE FROM devices',
     'DELETE FROM invites',
+    // deep31440: user-bound auth runtime state of the pre-restore
+    // instance must not survive into the restored one: live refresh
+    // tokens would keep old sessions valid, and the replay guards
+    // (used refresh / TOTP / user-verification tokens) reference
+    // users being swapped out. Audit logs, rate limits, used
+    // attachment-download tokens and derived usage counters stay:
+    // audit/rate-limit history is instance history, download-token
+    // replay protection must outlive the swap, and counters are
+    // trigger-maintained from the swapped rows.
+    'DELETE FROM used_refresh_tokens',
+    'DELETE FROM refresh_tokens',
+    'DELETE FROM totp_login_replays',
+    'DELETE FROM used_user_verification_tokens',
     'DELETE FROM users',
     'DELETE FROM config',
   ].map((sql) => db.prepare(sql));
@@ -1757,6 +1808,9 @@ export async function importBackupArchiveBytes(
   let stagedBlobs: StagedBlob[] = [];
   let swapped = false;
   let promoted = false;
+  // deep31440: post-promotion housekeeping failures collect here
+  // and ride the success result as warnings.
+  const postPromotionWarnings: string[] = [];
   try {
   const parsed = await parseBackupArchive(archiveBytes, env);
   validateBackupPayloadContents(parsed.payload, parsed.files);
@@ -1863,17 +1917,29 @@ export async function importBackupArchiveBytes(
     try {
       await clearBackupTrustAnchorsVerified(env);
     } catch (error) {
-      throw new Error(
+      // deep31440: the restore HAS completed; report success with
+      // a warning (and let the wrapper write its audit) instead of
+      // a failure that invites a dangerous re-run.
+      postPromotionWarnings.push(
         'Restore completed, but clearing the old backup trust anchors did not finish; ' +
         'do not re-run the restore — reset the backup signer and re-register the recovery key instead: ' +
-        (error instanceof Error ? error.message : String(error))
-      );
+        (error instanceof Error ? error.message : String(error)));
     }
     await env.DB.prepare('DELETE FROM config WHERE key = ?')
       .bind(RESTORE_SWAP_MARKER_CONFIG_KEY).run().catch(() => undefined);
-    await deleteStagedBlobs(env, stagedBlobs);
+    await deleteStagedBlobs(env, stagedBlobs).catch((error) => {
+      postPromotionWarnings.push(
+        'Restore completed, but staged attachment blobs could not be deleted: ' +
+        (error instanceof Error ? error.message : String(error)));
+    });
     stagedBlobs = [];
-    if (pendingPromotion) await deleteStagedBlobs(env, pendingPromotion.stagedBlobs);
+    if (pendingPromotion) {
+      await deleteStagedBlobs(env, pendingPromotion.stagedBlobs).catch((error) => {
+        postPromotionWarnings.push(
+          'Restore completed, but earlier staged attachment blobs could not be deleted: ' +
+          (error instanceof Error ? error.message : String(error)));
+      });
+    }
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
     // Orphan cleanup deletes blobs, so it only runs while the quiesce
     // lease is still ours; a lost lease means writes have resumed and a
@@ -1924,7 +1990,10 @@ export async function importBackupArchiveBytes(
             [...prepared.skipped.items, ...restored.skipped.items]
               .map((item) => [item.path, item] as const)).values()],
         },
-        ...((restored.warnings.length || parsed.warnings.length) ? { warnings: [...parsed.warnings, ...restored.warnings] } : {}),
+        warnings: [
+          ...parsed.warnings, ...restored.warnings,
+          ...postPromotionWarnings, RESTORE_TRUST_ANCHOR_WIPE_WARNING,
+        ],
       },
     };
   } catch (error) {
@@ -1968,6 +2037,12 @@ export async function importBackupArchiveBytes(
       (pendingError ? `; WARNING: ${pendingError}` : '')
     );
   }
+  } catch (error) {
+    // deep31440: anything thrown before the swap committed is a
+    // pre-swap failure; mark it so the handler refunds the daily
+    // restores quota. Post-swap/promoted errors keep the quota.
+    if (!swapped) throw markRestorePreSwapError(error);
+    throw error;
   } finally {
     stopHeartbeat();
     await releaseRestoreQuiesce(env.DB, quiesce);
@@ -1989,6 +2064,9 @@ export async function importRemoteBackupArchiveBytes(
   let stagedBlobs: StagedBlob[] = [];
   let swapped = false;
   let promoted = false;
+  // deep31440: post-promotion housekeeping failures collect here
+  // and ride the success result as warnings.
+  const postPromotionWarnings: string[] = [];
   try {
   const parsed = await parseBackupArchive(archiveBytes, env, { allowExternalAttachmentBlobs: true });
   // deep3120: validate the ORIGINAL payload before prepare filters
@@ -2097,17 +2175,29 @@ export async function importRemoteBackupArchiveBytes(
     try {
       await clearBackupTrustAnchorsVerified(env);
     } catch (error) {
-      throw new Error(
+      // deep31440: the restore HAS completed; report success with
+      // a warning (and let the wrapper write its audit) instead of
+      // a failure that invites a dangerous re-run.
+      postPromotionWarnings.push(
         'Restore completed, but clearing the old backup trust anchors did not finish; ' +
         'do not re-run the restore — reset the backup signer and re-register the recovery key instead: ' +
-        (error instanceof Error ? error.message : String(error))
-      );
+        (error instanceof Error ? error.message : String(error)));
     }
     await env.DB.prepare('DELETE FROM config WHERE key = ?')
       .bind(RESTORE_SWAP_MARKER_CONFIG_KEY).run().catch(() => undefined);
-    await deleteStagedBlobs(env, stagedBlobs);
+    await deleteStagedBlobs(env, stagedBlobs).catch((error) => {
+      postPromotionWarnings.push(
+        'Restore completed, but staged attachment blobs could not be deleted: ' +
+        (error instanceof Error ? error.message : String(error)));
+    });
     stagedBlobs = [];
-    if (pendingPromotion) await deleteStagedBlobs(env, pendingPromotion.stagedBlobs);
+    if (pendingPromotion) {
+      await deleteStagedBlobs(env, pendingPromotion.stagedBlobs).catch((error) => {
+        postPromotionWarnings.push(
+          'Restore completed, but earlier staged attachment blobs could not be deleted: ' +
+          (error instanceof Error ? error.message : String(error)));
+      });
+    }
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
 
     // Orphan cleanup deletes blobs, so it only runs while the quiesce
@@ -2164,7 +2254,10 @@ export async function importRemoteBackupArchiveBytes(
           attachments: finalSkippedItems.length,
           items: finalSkippedItems,
         },
-        ...((restored.warnings.length || parsed.warnings.length) ? { warnings: [...parsed.warnings, ...restored.warnings] } : {}),
+        warnings: [
+          ...parsed.warnings, ...restored.warnings,
+          ...postPromotionWarnings, RESTORE_TRUST_ANCHOR_WIPE_WARNING,
+        ],
       },
     };
   } catch (error) {
@@ -2203,6 +2296,12 @@ export async function importRemoteBackupArchiveBytes(
       (pendingError ? `; WARNING: ${pendingError}` : '')
     );
   }
+  } catch (error) {
+    // deep31440: anything thrown before the swap committed is a
+    // pre-swap failure; mark it so the handler refunds the daily
+    // restores quota. Post-swap/promoted errors keep the quota.
+    if (!swapped) throw markRestorePreSwapError(error);
+    throw error;
   } finally {
     stopHeartbeat();
     await releaseRestoreQuiesce(env.DB, quiesce);

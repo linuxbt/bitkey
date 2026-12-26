@@ -468,6 +468,10 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   // reported via X-Import-Skipped-Relationships, like skipped
   // items/folders — silently importing unfiled hid the loss.
   const cipherFolderMap = new Map<number, string>();
+  // deep31440: folder index each cipher was assigned, so a duplicate
+  // relationship naming a DIFFERENT folder is a counted conflict
+  // while an exact duplicate relationship is a harmless repeat.
+  const cipherFolderIndex = new Map<number, number>();
   let skippedRelationships = 0;
   // deep13440: cipher indices whose folder assignment already
   // counted as skipped, so a dangling direct folderId on the same
@@ -497,10 +501,14 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       countSkippedRelationship(key);
       continue;
     }
-    if (cipherFolderMap.has(key)) { countSkippedRelationship(key); continue; }
+    if (cipherFolderMap.has(key)) {
+      if (cipherFolderIndex.get(key) !== value) countSkippedRelationship(key);
+      continue;
+    }
     const folderId = folderIdMap.get(value);
     if (folderId) {
       cipherFolderMap.set(key, folderId);
+      cipherFolderIndex.set(key, value);
     } else {
       countSkippedRelationship(key);
     }
@@ -530,6 +538,10 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   // itself still imports, matching the long-standing drop/coerce
   // behavior for the qualified remainder.
   const skippedNested: Array<{ index: number; sourceId: string | null; reason: string }> = [];
+  // deep31440: duplicate source ids make the cipherMap (and any
+  // attachment targeting by source id) ambiguous; later duplicates
+  // still import but are reported via skippedNested.
+  const seenSourceIds = new Set<string>();
   for (let i = 0; i < ciphers.length; i++) {
     // One malformed item must never 500 the whole batch: shape errors
     // skip that item with a reported reason, the rest still import.
@@ -552,8 +564,19 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       skippedRelationships++;
       skippedRelationshipCiphers.add(i);
     }
+    // deep31440: a direct folderId that disagrees with the folder
+    // relationship loses to the relationship; count the conflict
+    // instead of silently discarding the direct assignment.
+    if (cipherFolderMap.has(i) && importedFolderId
+      && importedFolderId !== cipherFolderMap.get(i)
+      && !skippedRelationshipCiphers.has(i)) {
+      skippedRelationships++;
+      skippedRelationshipCiphers.add(i);
+    }
     const rawSourceId = readAliasedImportProp<unknown>(c, ['id', 'Id']);
     const sourceId = typeof rawSourceId === 'string' && rawSourceId.trim() ? rawSourceId.trim() : null;
+    const duplicateSourceId = !!sourceId && seenSourceIds.has(sourceId);
+    if (sourceId) seenSourceIds.add(sourceId);
     const rawLogin = readAliasedImportProp<any | null>(c, ['login', 'Login']);
     const card = readAliasedImportProp<any | null>(c, ['card', 'Card']);
     const identity = readAliasedImportProp<any | null>(c, ['identity', 'Identity']);
@@ -612,6 +635,14 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     // Held until the item actually imports, so an item skipped
     // whole for another reason is not double-counted.
     let pendingNestedReason: string | null = null;
+    const addPendingReason = (reason: string) => {
+      pendingNestedReason = pendingNestedReason
+        ? `${pendingNestedReason} ${reason}`
+        : reason;
+    };
+    if (duplicateSourceId) {
+      addPendingReason('Duplicate source id in this import; attachment targeting by source id is ambiguous.');
+    }
     {
       const dropped: string[] = [];
       const countNonObjects = (list: unknown, label: string) => {
@@ -621,6 +652,25 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       };
       countNonObjects(fields, 'fields');
       countNonObjects(passwordHistory, 'passwordHistory');
+      // deep31440: empty uri/field entries carry no content and are
+      // dropped below; count them instead of importing shells that
+      // sync then hides.
+      const isEmptyValue = (value: unknown) =>
+        value == null || (typeof value === 'string' && value.trim() === '');
+      if (Array.isArray(fields)) {
+        const count = fields.filter((field) => isPlainRecord(field)
+          && isEmptyValue(readAliasedImportProp(field, ['name', 'Name']))
+          && isEmptyValue(readAliasedImportProp(field, ['value', 'Value']))).length;
+        if (count) dropped.push(`${count} empty fields entr${count === 1 ? 'y' : 'ies'} dropped`);
+      }
+      if (isPlainRecord(rawLogin)) {
+        const rawUriList = readAliasedImportProp(rawLogin, ['uris', 'Uris']);
+        if (Array.isArray(rawUriList)) {
+          const count = rawUriList.filter((uri) => isPlainRecord(uri)
+            && isEmptyValue(readAliasedImportProp(uri, ['uri', 'Uri']))).length;
+          if (count) dropped.push(`${count} empty login.uris entr${count === 1 ? 'y' : 'ies'} dropped`);
+        }
+      }
       if (isPlainRecord(rawLogin)) {
         countNonObjects(readAliasedImportProp(rawLogin, ['uris', 'Uris']), 'login.uris');
       }
@@ -765,6 +815,31 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
         ? `${pendingNestedReason} ${reason}.`
         : `${reason}.`;
     }
+    // deep31440: a parseable date outside [2000-01-01, now] (or a
+    // trash stamp floored to the retention window) is clamped by
+    // normalization; report the clamp instead of silently moving
+    // the item's dates.
+    {
+      const clampedDates: string[] = [];
+      const wasClamped = (value: unknown): boolean => {
+        let ms: number | null = null;
+        if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+          ms = value >= 1_000_000_000_000 ? value : value * 1000;
+        } else if (typeof value === 'string' && value.trim()
+          && !['true', 'false', '0'].includes(value.trim().toLowerCase())) {
+          const parsed = Date.parse(value.trim());
+          ms = Number.isNaN(parsed) ? null : parsed;
+        }
+        return ms !== null && (ms < Date.UTC(2000, 0, 1) || ms > Date.parse(now));
+      };
+      if (wasClamped(rawDeletedValue)
+        || (rawDeletedAt && rawDeletedAt < deletedFloor)) clampedDates.push('deletedDate');
+      if (wasClamped(rawArchivedValue)) clampedDates.push('archivedDate');
+      if (wasClamped(rawCreationDate)) clampedDates.push('creationDate');
+      if (clampedDates.length) {
+        addPendingReason(`Out-of-range ${clampedDates.join(', ')} value(s) clamped.`);
+      }
+    }
     const importedName = readAliasedImportProp<string | null>(c, ['name', 'Name']);
     const importedNotes = readAliasedImportProp<string | null>(c, ['notes', 'Notes']);
     const importedType = readAliasedImportProp<unknown>(c, ['type', 'Type']);
@@ -795,6 +870,41 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     if (importedName == null && !sealedData) {
       skippedCiphers.push({ index: i, sourceId, reason: 'Missing encrypted name or invalid sealed data.' });
       continue;
+    }
+    // deep31440: a named item with a damaged sealed payload imports
+    // its outer fields, but the sealed content is lost — report it
+    // instead of a clean success.
+    if (!sealedData && looksLikeSealedCipherBlob(importedData)) {
+      addPendingReason('Damaged sealed cipher data dropped; item imported from its outer fields only.');
+    }
+    // deep31440: attachment metadata in the payload is stripped
+    // (blobs are not in this request); count it so the loss is
+    // reported instead of phantom-free silence.
+    {
+      let attachmentMetadataCount = 0;
+      for (const key of ['attachments', 'Attachments', 'attachments2', 'Attachments2']) {
+        const value = (c as Record<string, unknown>)[key];
+        if (Array.isArray(value)) attachmentMetadataCount += value.length;
+        else if (value != null) attachmentMetadataCount += 1;
+      }
+      if (attachmentMetadataCount > 0) {
+        addPendingReason(
+          `${attachmentMetadataCount} attachment metadata entr${attachmentMetadataCount === 1 ? 'y' : 'ies'} dropped; attachment files are not part of this import.`);
+      }
+    }
+    // deep31440: organization/collection assignment cannot exist on
+    // this single-user instance; the item imports as personal and
+    // the dropped assignment is reported.
+    {
+      const orgId = readAliasedImportProp<unknown>(c, ['organizationId', 'OrganizationId']);
+      const collectionIds = readAliasedImportProp<unknown>(c, ['collectionIds', 'CollectionIds']);
+      const hasOrg = orgId != null && String(orgId).trim() !== '';
+      const hasCollections = Array.isArray(collectionIds)
+        ? collectionIds.length > 0
+        : collectionIds != null && String(collectionIds).trim() !== '';
+      if (hasOrg || hasCollections) {
+        addPendingReason('Organization/collection assignment dropped; item imported as a personal item.');
+      }
     }
     // deep3240: strict integer type — "1"/true/[1] must not coerce
     // into a login item; reprompt/favorite likewise (below).
@@ -864,6 +974,40 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       }
     }
 
+    // deep31440: SSH fingerprint may ride either alias; keep the
+    // VALID one (normalization prefers keyFingerprint and would
+    // drop a valid fingerprint behind a damaged keyFingerprint),
+    // and report public-key/fingerprint parts that do not survive.
+    let pickedSshKey: Record<string, unknown> | null =
+      isPlainRecord(sshKey) ? sshKey : null;
+    if (Number(importedType) === 5 && pickedSshKey) {
+      const sshPicked = pickAliasedFields(pickedSshKey,
+        ['privateKey', 'publicKey', 'keyFingerprint', 'fingerprint']) as Record<string, unknown>;
+      const isUsableEnc = (value: unknown) =>
+        typeof value === 'string' && value.trim() !== '' && value.length <= 100000
+        && isValidEncString(value.trim());
+      const keyFingerprint = sshPicked.keyFingerprint;
+      const fingerprint = sshPicked.fingerprint;
+      pickedSshKey = !isUsableEnc(keyFingerprint) && isUsableEnc(fingerprint)
+        ? { ...sshPicked, keyFingerprint: fingerprint }
+        : sshPicked;
+      if (isUsableEnc(sshPicked.privateKey)) {
+        const lostParts: string[] = [];
+        const publicKey = sshPicked.publicKey;
+        if (typeof publicKey === 'string' && publicKey.trim() !== '' && !isUsableEnc(publicKey)) {
+          lostParts.push('publicKey');
+        }
+        const anyFingerprint = [keyFingerprint, fingerprint]
+          .some((value) => typeof value === 'string' && value.trim() !== '');
+        if (anyFingerprint && !isUsableEnc(keyFingerprint) && !isUsableEnc(fingerprint)) {
+          lostParts.push('fingerprint');
+        }
+        if (lostParts.length) {
+          addPendingReason(`SSH key ${lostParts.join(' and ')} dropped (invalid); private key imported.`);
+        }
+      }
+    }
+
     // Rebuilt from whitelists (see pickAliasedFields): no request
     // passthrough, so unknown top-level/nested plaintext cannot be
     // stored. Malformed nested entries (null URI, string field, ...)
@@ -882,10 +1026,15 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
         username: login.username ?? null,
         password: login.password ?? null,
         uris: Array.isArray(login.uris)
-          ? login.uris.filter(isPlainRecord).map((u: any) => ({
+          // deep31440: drop the contentless uri shells counted above.
+          ? login.uris.filter((u: any) => isPlainRecord(u)
+              && u.uri != null && String(u.uri).trim() !== '')
+            .map((u: any) => ({
             uri: u.uri ?? null,
             uriChecksum: u.uriChecksum ?? null,
-            match: Number.isFinite(Number(u.match)) && u.match != null ? Number(u.match) : null,
+            // deep31440: UriMatchType is the closed enum 0-5; import
+            // keeps only null / 0-5 (no string/float/out-of-range coercion).
+            match: Number.isInteger(u.match) && u.match >= 0 && u.match <= 5 ? u.match : null,
           }))
           : null,
         totp: login.totp ?? null,
@@ -908,7 +1057,13 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
         ? { type: Number(readAliasedImportProp(secureNote, ['type', 'Type']) ?? 0) || 0 }
         : null,
       fields: Array.isArray(fields)
-        ? fields.filter(isPlainRecord).map((f: any) => ({
+        // deep31440: drop the contentless field shells counted above.
+        ? fields.filter((f: any) => isPlainRecord(f) && !(
+            (readAliasedImportProp(f, ['name', 'Name']) == null
+              || String(readAliasedImportProp(f, ['name', 'Name'])).trim() === '')
+            && (readAliasedImportProp(f, ['value', 'Value']) == null
+              || String(readAliasedImportProp(f, ['value', 'Value'])).trim() === '')))
+          .map((f: any) => ({
           name: readAliasedImportProp(f, ['name', 'Name']) ?? null,
           value: readAliasedImportProp(f, ['value', 'Value']) ?? null,
           type: Number.isFinite(Number(readAliasedImportProp(f, ['type', 'Type']))) ? Number(readAliasedImportProp(f, ['type', 'Type'])) : 0,
@@ -928,7 +1083,7 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
         : null,
       reprompt: Number(importedReprompt) === 1 ? 1 : 0,
       sshKey: normalizeCipherSshKeyForCompatibility(
-        pickAliasedFields(sshKey, ['privateKey', 'publicKey', 'keyFingerprint', 'fingerprint'])),
+        pickAliasedFields(pickedSshKey ?? sshKey, ['privateKey', 'publicKey', 'keyFingerprint', 'fingerprint'])),
       bankAccount: pickAliasedFields(bankAccount, IMPORT_BANK_ACCOUNT_KEYS),
       driversLicense: pickAliasedFields(driversLicense, IMPORT_DRIVERS_LICENSE_KEYS),
       passport: pickAliasedFields(passport, IMPORT_PASSPORT_KEYS),
@@ -1187,6 +1342,13 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
         if (unlanded > 0) {
           await refundInstanceDailyLimit(
             env.DB, 'importItems', unlanded, importItemsReservation.bucketKey);
+        }
+        // deep31440: a chunk that landed nothing also refunds the
+        // imports unit — no import happened. A partial landing
+        // keeps it, since an import did occur.
+        if (landed === 0) {
+          await refundInstanceDailyLimit(
+            env.DB, 'imports', 1, importReservation.bucketKey);
         }
       } catch { /* original error wins; unrefunded budget fails closed */ }
       const partialRevision = await storage.updateRevisionDate(userId).catch(() => null);

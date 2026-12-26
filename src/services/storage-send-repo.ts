@@ -369,10 +369,54 @@ function sendDateStillFuturePredicate(column: string): string {
     `ELSE CAST(${value} AS INTEGER) END) > ?))`;
 }
 
+// deep31440: legacy scalar normalization inside the increment,
+// mirroring the read-side rules in mapSendRow (storedNumericInteger
+// / storedBoolean) so the atomic guard and the handler's earlier
+// availability check read the same row the same way. Raw SQL
+// comparisons diverged: a text max_access_count compared greater
+// than every integer (cap bypass), a negative access_count walked
+// up through the cap, a float cap/access truncated differently,
+// and a text 'false'/'0' disabled never equalled 0 (Send readable
+// but uncountable). Numeric text is [+-]?digits(.digits)? after
+// trimming; anything else numeric-reads as NULL here and the
+// callers below fail closed exactly as the read side does
+// (access -> 0, max -> 0, unknown disabled -> disabled).
+function storedIntegerSql(column: string): string {
+  const trimmed = `TRIM(${column}, char(9,10,13,32))`;
+  const unsigned = `(CASE WHEN substr(${trimmed}, 1, 1) IN ('+', '-') ` +
+    `THEN substr(${trimmed}, 2) ELSE ${trimmed} END)`;
+  const numericText =
+    `(${unsigned} <> '' AND (${unsigned} NOT GLOB '*[^0-9]*' OR (` +
+    `${unsigned} NOT GLOB '*[^0-9.]*' ` +
+    `AND length(${unsigned}) - length(replace(${unsigned}, '.', '')) = 1 ` +
+    `AND substr(${unsigned}, 1, 1) GLOB '[0-9]' ` +
+    `AND substr(${unsigned}, -1) GLOB '[0-9]')))`;
+  return `(CASE WHEN typeof(${column}) IN ('integer', 'real') ` +
+    `AND ${column} > -9007199254740991 AND ${column} < 9007199254740991 ` +
+    `THEN CAST(${column} AS INTEGER) ` +
+    `WHEN typeof(${column}) = 'text' AND ${numericText} ` +
+    `THEN CAST(${trimmed} AS INTEGER) ELSE NULL END)`;
+}
+
 export async function incrementSendAccessCount(db: D1Database, sendId: string): Promise<boolean> {
   const nowDate = new Date();
   const now = nowDate.toISOString();
   const nowMs = nowDate.getTime();
+  const accessInteger = storedIntegerSql('access_count');
+  // Read side: a positive count keeps its value, anything else is 0.
+  const accessCount = `(CASE WHEN ${accessInteger} > 0 THEN ${accessInteger} ELSE 0 END)`;
+  const maxInteger = storedIntegerSql('max_access_count');
+  // Read side: NULL/'' is unlimited; garbage is 0 (inaccessible).
+  const maxAccessCount =
+    `(CASE WHEN max_access_count IS NULL OR max_access_count = '' THEN NULL ` +
+    `ELSE COALESCE(${maxInteger}, 0) END)`;
+  // Read side storedBoolean, negated: only NULL, numeric 0, and
+  // text 'false'/'0'/'' (trimmed, any case) read as not disabled.
+  const notDisabled =
+    `(disabled IS NULL ` +
+    `OR (typeof(disabled) IN ('integer', 'real') AND disabled = 0) ` +
+    `OR (typeof(disabled) = 'text' ` +
+    `AND lower(TRIM(disabled, char(9,10,13,32))) IN ('false', '0', '')))`;
   const result = await db
     .prepare(
       // Never move updated_at backwards: owner writes may stamp it 1ms
@@ -381,10 +425,10 @@ export async function incrementSendAccessCount(db: D1Database, sendId: string): 
       // deep25440: a legacy NULL access_count must still count
       // (NULL + 1 stayed NULL and the cap comparison never
       // matched, so the Send was both uncounted and inaccessible).
-      "UPDATE sends SET access_count = COALESCE(access_count, 0) + 1, updated_at = MAX(COALESCE(updated_at, ''), ?) " +
+      `UPDATE sends SET access_count = ${accessCount} + 1, updated_at = MAX(COALESCE(updated_at, ''), ?) ` +
       'WHERE id = ? ' +
-      'AND COALESCE(disabled, 0) = 0 ' +
-      'AND (max_access_count IS NULL OR COALESCE(access_count, 0) < max_access_count) ' +
+      `AND ${notDisabled} ` +
+      `AND (${maxAccessCount} IS NULL OR ${accessCount} < ${maxAccessCount}) ` +
       // Expiration is optional: NULL/empty means no expiry.
       `AND (expiration_date IS NULL OR TRIM(expiration_date, char(9,10,13,32)) = '' ` +
       `OR ${sendDateStillFuturePredicate('expiration_date')}) ` +

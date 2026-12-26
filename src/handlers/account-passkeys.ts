@@ -1073,8 +1073,12 @@ export async function handleUpdateAccountPasskeyEncryption(request: Request, env
       scope: 'UpdateKeySet',
       expectedUserId: userId,
     });
-  } catch (error) {
-    return errorResponse(error instanceof Error ? error.message : 'Passkey assertion failed', 400);
+  } catch {
+    // deep31440: one message for every assertion failure — the
+    // distinct internal reasons (token vs challenge vs unknown
+    // credential vs user mismatch) were an oracle for probing
+    // which stage a forged assertion reached.
+    return errorResponse('Passkey assertion failed', 400);
   }
 
   // deep2520: re-read after the assertion (which bumps counter/

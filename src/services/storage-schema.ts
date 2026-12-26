@@ -84,7 +84,9 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   'ALTER TABLE attachments ADD COLUMN key TEXT',
   // Pending rows that predate the timestamp start their TTL at upgrade
   // time instead of being treated as infinitely old (or never expiring).
-  "UPDATE attachments SET upload_pending_since = CAST(strftime('%s','now') AS INTEGER) * 1000 WHERE upload_pending = 1 AND upload_pending_since IS NULL",
+  // deep31440: claimed rows (2) with a NULL timestamp could never
+  // be reclaimed either; backfill both states.
+  "UPDATE attachments SET upload_pending_since = CAST(strftime('%s','now') AS INTEGER) * 1000 WHERE upload_pending IN (1, 2) AND upload_pending_since IS NULL",
   'CREATE INDEX IF NOT EXISTS idx_attachments_cipher ON attachments(cipher_id)',
 
   'CREATE TABLE IF NOT EXISTS sends (' +
@@ -426,13 +428,68 @@ export async function ensureStorageSchema(db: D1Database): Promise<EnsureStorage
     await db.batch(indexStatements.map((stmt) => db.prepare(stmt)));
   } catch {
     // One unbuildable index/trigger (legacy duplicates) must not
-    // brick init: retry individually, skipping failures. Sequential,
-    // not parallel: DROP+CREATE trigger pairs and the usage-counter
-    // reconciliation must apply in order, and parallel DDL against
-    // one D1 can interleave destructively.
-    for (const stmt of indexStatements) {
-      const ok = await executeSchemaStatement(db, stmt);
-      if (!ok && isCriticalSchemaStatement(stmt)) criticalFailures.push(stmt);
+    // brick init. deep31440: the fallback keeps atomic groups —
+    // CREATE TABLEs first (triggers reference them), each DROP
+    // TRIGGER batched with its CREATE TRIGGER (a lone DROP left an
+    // unguarded window when the CREATE then failed), reconcile DML
+    // in one batch, plain/unique indexes individually. A failed
+    // group rolls back whole; critical members are recorded.
+    const groups: string[][] = [];
+    const used = new Set<number>();
+    indexStatements.forEach((stmt, index) => {
+      if (/^CREATE TABLE/i.test(stmt.trim())) {
+        groups.push([stmt]);
+        used.add(index);
+      }
+    });
+    const reconcile: string[] = [];
+    indexStatements.forEach((stmt, index) => {
+      if (used.has(index)) return;
+      const trimmed = stmt.trim();
+      const dropMatch = /^DROP TRIGGER IF EXISTS (\w+)/i.exec(trimmed);
+      if (dropMatch) {
+        const createIndex = indexStatements.findIndex((candidate, candidateIndex) =>
+          !used.has(candidateIndex) && candidateIndex !== index
+          && new RegExp(`^CREATE TRIGGER (IF NOT EXISTS )?${dropMatch[1]}\\b`, 'i')
+            .test(candidate.trim()));
+        used.add(index);
+        if (createIndex >= 0) {
+          used.add(createIndex);
+          groups.push([stmt, indexStatements[createIndex]]);
+        } else {
+          groups.push([stmt]);
+        }
+        return;
+      }
+      if (/^(INSERT|DELETE|UPDATE)\b/i.test(trimmed)) {
+        used.add(index);
+        reconcile.push(stmt);
+        return;
+      }
+      used.add(index);
+      groups.push([stmt]);
+    });
+    if (reconcile.length) groups.push(reconcile);
+    for (const group of groups) {
+      try {
+        await db.batch(group.map((stmt) => db.prepare(stmt)));
+      } catch (error) {
+        const critical = group.filter(isCriticalSchemaStatement);
+        if (critical.length) {
+          console.error('Schema trigger group skipped:', group[0].slice(0, 80), error);
+          criticalFailures.push(...critical);
+          continue;
+        }
+        if (group.length === 1
+          && /^create (unique )?index/i.test(group[0].trim())) {
+          const ok = await executeSchemaStatement(db, group[0]);
+          if (!ok && isCriticalSchemaStatement(group[0])) {
+            criticalFailures.push(group[0]);
+          }
+          continue;
+        }
+        throw error;
+      }
     }
   }
   await ensureAdminUserExists(db);

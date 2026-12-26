@@ -200,13 +200,14 @@ FROM sends WHERE password_hash = '$invalid$';
 - **减少公开信息泄露**：登录页不再提供主密码提示；公开 Send 响应不返回创建者邮箱。这里不是仅依赖可伪造的 Origin/Referer 请求头限制访问。
 - **Send 密码存储加固**：客户端提交的密码哈希经随机盐和服务端 KDF 二次处理后保存；旧记录通过读取和可续跑后台任务迁移。Send 密码修改后，已有访问及下载令牌失效。
 - **共享、原子化的请求限流**：请求额度使用跨 Cloudflare 节点共享的 D1 原子计数；导入请求保留独立且有限的额度，不能靠导入请求头无限跳过限流。
-- **敏感操作防猜测**：登录后再次验证主密码的敏感操作共享账户额度，每 2 分钟固定窗口最多 10 次，校验成功后重置。密码登录单独按来源 IP 和账户组合限流。
+- **主密码与 TOTP 防猜测额度**：每账户各 5 次/小时（登录后再次验证主密码的敏感操作共享主密码额度；校验成功退还）。密码登录单独按来源 IP 和账户组合限流。
 - **令牌与设备信任撤销**：修改主密码、相关两步验证/Passkey 设置时撤销记住设备的令牌；封禁账户会轮换安全戳并撤销刷新令牌和设备信任，避免解封后旧令牌恢复有效。
 - **内部身份参数隔离**：剥离客户端提交的内部设备身份请求头和通知路由参数，仅由已验证的身份重新设置内部值。
 - **校验与异常处理**：TOTP 令牌签名等敏感校验采用常量时间比较；身份接口的畸形请求返回 400，避免作为未处理异常返回 500。
 - **下载与浏览器防护**：清理危险/畸形下载 MIME 类型，增加 `nosniff`；HTTPS 响应增加 HSTS，不强制覆盖子域名。生产页面禁止内联脚本，保留界面需要的内联样式；令牌接口要求 HTTPS，并限制不安全的自定义 WebAuthn 来源。
 - **凭据表单清理**：成功登录、锁定和退出时清理相关邮箱、明文密码及验证表单状态；进入两步验证阶段后清理明文密码。浏览器密码管理器自行保存/回填的内容属于浏览器行为，不等同于应用保留表单状态。
 - **回归验证**：增加安全修复、安全加固、KDF、表单清理等回归测试，并保留现有审计脚本。测试覆盖可重复验证的行为，不能替代生产环境检查或保证没有漏洞。
+- **Deep31440（行为变化）**：保险库/Send 有未保存编辑时点击站内链接会先询问是否丢弃，后台同步也不再清掉正在编辑的草稿；编辑冲突重试在草稿基线 revision 不一致、或期间 Passkey/密码历史被改动时放弃自动重试。新 service worker 接管时会出现常驻提示让你刷新；页面 chunk 加载失败显示刷新按钮而不是白屏。TOTP 条目钳制为 6–8 位、周期 10–300 秒（Steam 仍为 5 字符/30 秒）；短于 32 字节的 Passkey PRF 输出不再用于直接解锁；非规范 base64 的密钥/信封编码会被拒绝。备份恢复警告与远程备份浏览器已本地化，恢复确认按本地时间显示归档导出时间；导入选项以提交时为准（导入中表单控件禁用），备份操作进行中不能切换目的地。`HEAD /config`、`HEAD /api/config`、`HEAD /api/version` 返回与 GET 相同的状态/响应头、空 body。登录、同步与自动填充其余不变。
 
 ### 使用前需要了解的边界
 
@@ -231,7 +232,7 @@ FROM sends WHERE password_hash = '$invalid$';
 | API 密钥 | ✅ | 默认关闭 | `ENABLE_API_KEY=1` 启用个人 CLI 密钥 |
 | 登录 2FA | ✅ | ✅ | 支持 TOTP、YubiKey、Passkey |
 | 2FA 恢复码 | ✅ | ✅ | 一次性恢复码用于禁用 2FA |
-| 实时推送同步 | ✅ | ✅ | 服务端支持推送同步，各端实测范围见[客户端兼容性](#客户端兼容性) |
+| 实时推送同步 | ✅ | 默认关闭 | 移动推送默认关闭；加 Secret `ENABLE_PUSH_RELAY=1` 并重新部署才开启。登录、同步、自动填充不受影响。各端实测范围见[客户端兼容性](#客户端兼容性) |
 | 附件 / Send | ✅ | 附件可用，Send 默认关闭 | 使用 R2 或 KV，`ENABLE_SEND=1` 启用 Send |
 | 导入 / 导出 | ✅ | ✅ | 支持 Bitwarden JSON / CSV / **ZIP 导入（包括附件）** |
 | **云端备份中心** | ❌ | ✅ | **支持 WebDAV / S3 定时增量备份** |
@@ -239,7 +240,7 @@ FROM sends WHERE password_hash = '$invalid$';
 | 登录请求 | ✅ | ❌ | 已删除；无跨设备登录审批 |
 | **多用户使用** | ✅ | ✅ | 支持邀请码注册（默认关闭，需 `ENABLE_INVITES=1`） |
 | 域名规则 | ✅ | ✅ | 自定义等效域名、全局域名排除 |
-| Fill-assist | ✅ | ✅ | `POST /fill-assist` 辅助客户端自动填充；不能绕过保险库解锁 |
+| Fill-assist | ✅ | ✅ | `GET /fill-assist/manifest.json` 与 `GET /fill-assist/<domain>` 辅助客户端自动填充；不能绕过保险库解锁 |
 | 组织 / 集合 / 成员权限 | ✅ | ❌ | 未实现 |
 | SSO / SCIM / 企业目录 | ✅ | ❌ | 未实现 |
 
@@ -267,14 +268,17 @@ FROM sends WHERE password_hash = '$invalid$';
 
 ## 本次安全升级与备份兼容性
 
-部署前在 Worker 的运行时 Secrets 中配置以下独立随机密钥，不要放进仓库或构建变量：
+变量口径统一如下：不用远程备份共 5 个变量——运行时 Secret `ADMIN_SETUP_KEY`、`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`WEBAUTHN_RP_ID`（或改用 `WEBAUTHN_ALLOWED_ORIGINS`，二选一），加构建变量 `SKIP_DEPENDENCY_INSTALL=1`；首管理员注册后删除 `ADMIN_SETUP_KEY`，剩 4 个。用远程备份再加 3 个 Secret：`BACKUP_SETTINGS_ENCRYPTION_KEY`、`BACKUP_ALLOWED_HOSTS`、`BACKUP_ENCRYPTION_KEY`。部署前在 Worker 的运行时 Secrets 中配置以下独立随机密钥，不要放进仓库或构建变量：
 
 | Secret | 格式与用途 |
 |---|---|
-| `JWT_SECRET` | 至少 32 字符的强随机字符串，用于签发令牌和迁移旧版备份连接配置。 |
-| `ACCOUNT_ENCRYPTION_KEY` | 32 个随机字节的标准 Base64（44 字符，末尾为 `=`），加密数据库中的两步验证秘密和恢复码。 |
-| `BACKUP_SETTINGS_ENCRYPTION_KEY` | 保存或迁移备份连接配置时必需。单独生成 32 个随机字节并使用标准 Base64 编码，用于加密 WebDAV/S3 凭据。 |
-| `BACKUP_ENCRYPTION_KEY` | 推荐设置。单独生成 32 个随机字节并使用标准 Base64 编码，作备份内层 XAES-256-GCM 加密，恢复时只上传密文；不设置则保持单层备份、恢复上传明文恢复包。产生内层备份后丢失该密钥则无法恢复。 |
+| `JWT_SECRET`（必需） | 至少 32 字符的强随机字符串，用于签发令牌和迁移旧版备份连接配置。 |
+| `ACCOUNT_ENCRYPTION_KEY`（必需） | 32 个随机字节的标准 Base64（44 字符，末尾为 `=`），加密数据库中的两步验证秘密和恢复码。 |
+| `ADMIN_SETUP_KEY`（必需，临时） | 自选的一次性首管理员密钥（强随机字符串）；注册后删除。 |
+| `WEBAUTHN_RP_ID`（必需） | 域名的裸主机名，Web Vault Passkey 必需；或改用 `WEBAUTHN_ALLOWED_ORIGINS=https://<您的域名>`（二选一，不要都设）。 |
+| `BACKUP_SETTINGS_ENCRYPTION_KEY`（仅远程备份） | 保存或迁移备份连接配置时必需。单独生成 32 个随机字节并使用标准 Base64 编码，用于加密 WebDAV/S3 凭据。 |
+| `BACKUP_ALLOWED_HOSTS`（仅远程备份） | 逗号分隔的可信最终主机名白名单。 |
+| `BACKUP_ENCRYPTION_KEY`（仅远程备份，推荐） | 单独生成 32 个随机字节并使用标准 Base64 编码，作备份内层 XAES-256-GCM 加密，恢复时只上传密文；不设置则保持单层备份、恢复上传明文恢复包。产生内层备份后丢失该密钥则无法恢复。 |
 
 **远程备份升级顺序**
 
@@ -316,8 +320,6 @@ Bitkey 自有密码面只用最高 NIST 类别：ML-KEM-1024（与 P-384 混合�
 ## 备份恢复密钥
 
 Backup V4 加密给 ML-KEM-1024 + P-384 混合接收方密钥。生成一次密钥对，把公钥导入 Bitkey，恢复文件离线保存。纯 ML-KEM 备份密钥与归档不接受。
-
-Bitkey 自有密码面只用最高 NIST 类别：ML-KEM-1024（与 P-384 混合）+ ML-DSA-87。没有降级配置；备份签名声明其他算法一律拒绝。Bitwarden 官方客户端协议（RSA 账户密钥、COSE ML-DSA-44 账户签名）由客户端定义，是独立面。
 
 **新手路径（管理员网页 UI）**：以管理员登录，打开**管理设置 → 备份中心 → 备份恢复密钥**，设置恢复通行短语（至少 16 字符，含大写、小写、数字和特殊字符）并生成密钥。全程在浏览器本地完成：私钥从不上传、只显示一次，必须下载并离线保存。然后在面板中重新选择刚下载的 `backup-private-<keyId前8位>.json` 文件并重输恢复通行短语（注册以这次回读校验为门禁，持有证明挑战由重选的文件回答），再输入主密码确认。没有粘贴公钥注册的路径。注册的公钥存在服务端 D1（`backup_public_keys`），不是 Cloudflare Secret，因此可在 UI 轮换与退役。已有恢复文件也可以在同一面板**导入注册**：浏览器在本地导出公钥并回答挑战，私钥不离开设备；只有公钥无法注册。退役激活密钥会先提示并关闭全部远程备份计划，已有备份仍可还原。
 
@@ -501,8 +503,9 @@ npx --no-install wrangler secret put BACKUP_SETTINGS_ENCRYPTION_KEY -c wrangler.
 npx --no-install wrangler secret put BACKUP_ENCRYPTION_KEY -c wrangler.kv.toml
 # 自选的一次性首管理员密钥；注册后删除：
 npx --no-install wrangler secret put ADMIN_SETUP_KEY -c wrangler.kv.toml
-# Web Vault Passkey（确切来源，不带尾部斜杠）：
-npx --no-install wrangler secret put WEBAUTHN_ALLOWED_ORIGINS -c wrangler.kv.toml
+# Web Vault Passkey：WEBAUTHN_RP_ID 填裸主机名；或改设
+# WEBAUTHN_ALLOWED_ORIGINS=https://<您的域名>（二选一）：
+npx --no-install wrangler secret put WEBAUTHN_RP_ID -c wrangler.kv.toml
 # 仅远程备份需要：逗号分隔的可信最终主机名：
 npx --no-install wrangler secret put BACKUP_ALLOWED_HOSTS -c wrangler.kv.toml
 ```

@@ -249,6 +249,31 @@ const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
   'okta-emea.com', 'vf.force.com', 'content.force.com',
   // deep6240: Azure Container Apps / Modal tenant hosts.
   'azurecontainerapps.io', 'modal.run',
+  // deep31440: more direct tenant suffixes (<tenant>.<platform>):
+  // identity, support, site-builder, database and SaaS tenants.
+  // A miss collapses every tenant to the platform root as one
+  // equivalent-domain root; listing the suffix only narrows rules.
+  'service-now.com', 'zoom.us', 'zoomgov.com', 'webex.com',
+  'onelogin.com', 'kinde.com', 'authkit.app', 'frontegg.com',
+  'logto.app', 'supabase.in', 'firebaseio.com', 'hasura.app',
+  'appwrite.io', 'appwrite.global', 'b4a.app', 'wpengine.com',
+  'pantheonsite.io', 'readme.io', 'intercom.help',
+  'list-manage.com', 'sendgrid.net', 'codepen.io',
+  'snowflakecomputing.com', 'azuredatabricks.net', 'mongodb.net',
+  'neon.tech', 'turso.io', 'successfactors.com',
+  'successfactors.eu', 'sapsf.com', 'sapsf.eu', 'ariba.com',
+  'custhelp.com', 'qualtrics.com', 'typeform.com',
+  'powerappsportals.com', 'salesforce-sites.com',
+  'visualforce.com', 'googleusercontent.com',
+  // deep31440: tenant-under-a-fixed-label shapes. The tenant label
+  // sits left of a fixed service label, so that whole label chain
+  // is the suffix (functions.supabase.co, my.site.com, ...).
+  'functions.supabase.co', 'storage.supabase.co',
+  'my.site.com', 'sandbox.my.site.com',
+  'dynamics.com', 'oraclecloud.com', 'amazoncognito.com',
+  'on.aws', 'firebasedatabase.app', 'platform.sh',
+  'platformsh.site', 'myworkday.com', 'myworkdayjobs.com',
+  'workday.com',
 ]);
 
 // Second-level labels that registries under a ccTLD reserve as
@@ -266,6 +291,35 @@ const CC_SECOND_LEVEL_SUFFIX_LABELS = new Set([
   'pro', 'mil', 'int', 'asn', 'nic', 'res', 'gen', 'ind', 'pe', 're',
   'sc', 'es', 'hs', 'ms', 'kg', 'gob', 'gouv', 'govt', 'gub', 'plc',
   'ltd', 'asso', 'nom',
+  // deep31440: locality / profession second-level labels registries
+  // reserve under ccTLDs (k12.<cc>, lib.<cc>, school.<cc>, ...).
+  'k12', 'cc', 'lib', 'school', 'police', 'gc',
+]);
+
+// deep31440: US locality third labels (school/library/civic and
+// major-city names) that form public suffixes under <state>.us.
+const US_LOCALITY_LABELS = new Set([
+  'k12', 'cc', 'lib', 'state', 'dst', 'gov', 'edu', 'police',
+  'fire', 'sheriff', 'court', 'county', 'city', 'town', 'village',
+  'borough', 'parish', 'public', 'schools', 'library',
+  'new-york', 'los-angeles', 'chicago', 'houston', 'phoenix',
+  'philadelphia', 'san-antonio', 'san-diego', 'dallas', 'austin',
+  'seattle', 'denver', 'boston', 'portland', 'las-vegas', 'detroit',
+  'memphis', 'nashville', 'baltimore', 'milwaukee', 'albuquerque',
+  'tucson', 'fresno', 'sacramento', 'kansas-city', 'atlanta',
+  'miami', 'minneapolis', 'cleveland', 'wichita', 'tampa', 'tulsa',
+  'honolulu', 'st-louis', 'pittsburgh', 'cincinnati', 'anchorage',
+  'orlando', 'newark', 'lincoln', 'buffalo', 'reno', 'boise',
+  'richmond', 'spokane', 'des-moines', 'tacoma', 'modesto',
+  'oxnard', 'fayetteville', 'aurora', 'yonkers', 'amarillo',
+  'norfolk', 'chesapeake', 'garland', 'irving', 'hialeah',
+  'fremont', 'baton-rouge', 'san-bernardino', 'fontana',
+  'moreno-valley', 'huntington-beach', 'glendale', 'scottsdale',
+  'lubbock', 'madison', 'chandler', 'gilbert', 'plano', 'irvine',
+  'durham', 'toledo', 'jersey-city', 'st-petersburg', 'laredo',
+  'winston-salem', 'north-las-vegas', 'corpus-christi',
+  'greensboro', 'lexington', 'riverside', 'stockton', 'bakersfield',
+  'arlington', 'oakland', 'tulsa', 'arlington', 'wichita',
 ]);
 
 const AU_STATE_LABELS = new Set(['act', 'nsw', 'nt', 'qld', 'sa', 'tas', 'vic', 'wa']);
@@ -331,9 +385,31 @@ function publicSuffixLength(labels: string[]): number {
     // directly under the base, so the suffix entry alone is right;
     // a regional rule would reject <tenant>.modal.run outright.)
     ['azurecontainerapps', 'io'],
+    // deep31440: <tenant>.<region>.<base> identity/database/hosting
+    // tenants (tenant.us.auth0.com, db.region.turso.io, ...). Only
+    // applied at 4+ labels below, so a direct <tenant>.<base> host
+    // keeps its own root.
+    ['auth0', 'com'],
+    ['nhost', 'run'],
+    ['firebasedatabase', 'app'],
+    ['platform', 'sh'],
+    ['snowflakecomputing', 'com'],
+    ['mongodb', 'net'],
+    ['turso', 'io'],
+    ['azuredatabricks', 'net'],
   ];
+  // deep31440: the auth0/nhost/firebase/platform/database bases
+  // also serve direct <tenant>.<base> hosts (3 labels), which must
+  // stay their own root; their regional shape is 4+ labels. The
+  // older bases have no direct-tenant shape, so 3 labels there is
+  // the bare <region>.<base> endpoint and stays a suffix.
+  const directTenantRegionalBases = new Set([
+    'auth0', 'nhost', 'firebasedatabase', 'platform',
+    'snowflakecomputing', 'mongodb', 'turso', 'azuredatabricks',
+  ]);
   for (const [base, baseTld] of regionalTenantBases) {
-    if (tld === baseTld && second === base && labels.length >= 3) {
+    const minLabels = directTenantRegionalBases.has(base) ? 4 : 3;
+    if (tld === baseTld && second === base && labels.length >= minLabels) {
       length = Math.max(length, 3);
     }
   }
@@ -364,6 +440,63 @@ function publicSuffixLength(labels: string[]): number {
   if (tld === 'io' && second === 'gitpod' && third?.startsWith('ws-')) {
     length = Math.max(length, 3);
   }
+  // deep31440: fixed-label tenant chains whose middle label varies
+  // (region / datacenter / instance), so no static suffix entry can
+  // express them. Each keeps the tenant label in the root instead
+  // of collapsing every tenant in a region to one equivalent root.
+  const fourth = labels[labels.length - 4];
+  // <domain>.auth[.-fips].<region>.amazoncognito.com
+  if (tld === 'com' && second === 'amazoncognito'
+    && (fourth === 'auth' || fourth === 'auth-fips')) {
+    length = Math.max(length, 4);
+  }
+  // <id>.lambda-url.<region>.on.aws
+  if (tld === 'aws' && second === 'on' && fourth === 'lambda-url') {
+    length = Math.max(length, 4);
+  }
+  // <id>.appsync[-realtime]-api.<region>.amazonaws.com
+  if (tld === 'com' && second === 'amazonaws'
+    && (fourth === 'appsync-api' || fourth === 'appsync-realtime-api'
+      || fourth === 'appsync')) {
+    length = Math.max(length, 4);
+  }
+  // <org>.crm[<n>].dynamics.com (and .dynamics.cn-style ccTLDs)
+  if (second === 'dynamics' && third?.startsWith('crm')) {
+    length = Math.max(length, 3);
+  }
+  // <tenant>.fa.<region>.oraclecloud.com and sibling Fusion/IDCS
+  // service labels; <tenant>.oraclecloud.com stays direct.
+  if (tld === 'com' && second === 'oraclecloud' && labels.length >= 5
+    && ['fa', 'login', 'idcs', 'ocp', 'hcm', 'erp'].includes(fourth || '')) {
+    length = Math.max(length, 4);
+  }
+  // <name>.<region>.cloudapp.azure.com (legacy <name>.cloudapp.net
+  // is listed); <name>.cloudapp.azure.com stays direct.
+  if (tld === 'com' && second === 'azure' && third === 'cloudapp'
+    && labels.length >= 5) {
+    length = Math.max(length, 4);
+  }
+  // <tenant>.wd<n>.myworkday[jobs].com datacenter shapes.
+  if (tld === 'com' && (second === 'myworkday' || second === 'myworkdayjobs')
+    && /^wd\d+$/.test(third || '')) {
+    length = Math.max(length, 3);
+  }
+  // <endpoint>.<region>.aws.neon.tech (direct <endpoint>.neon.tech
+  // and <endpoint>.<region>.neon.tech are covered by the suffix).
+  if (tld === 'tech' && second === 'neon' && third === 'aws'
+    && labels.length >= 5) {
+    length = Math.max(length, 4);
+  }
+  // <account>.<region>.<cloud>.snowflakecomputing.com
+  if (tld === 'com' && second === 'snowflakecomputing'
+    && labels.length >= 5
+    && ['aws', 'azure', 'gcp'].includes(third || '')) {
+    length = Math.max(length, 4);
+  }
+  // <id>.ct.sendgrid.net click-tracking tenants.
+  if (tld === 'net' && second === 'sendgrid' && third === 'ct') {
+    length = Math.max(length, 3);
+  }
   // Blogspot country domains: <blog>.blogspot.<ccTLD> and
   // <blog>.blogspot.co.<ccTLD> shapes.
   if (tld.length === 2 && second === 'blogspot') length = Math.max(length, 2);
@@ -371,10 +504,16 @@ function publicSuffixLength(labels: string[]): number {
     && second && CC_SECOND_LEVEL_SUFFIX_LABELS.has(second)) {
     length = Math.max(length, 3);
   }
-  // US locality suffixes: k12.ca.us, cc.ca.us, lib.ca.us, state.ca.us.
-  if (tld === 'us' && second?.length === 2 && third
-    && ['k12', 'cc', 'lib', 'state', 'dst'].includes(third)) {
-    length = Math.max(length, 3);
+  // US/CA geography (PSL): <state>.us and <province>.ca are public
+  // suffixes themselves, as are locality chains under them
+  // (k12.ca.us, cc.ca.us, lib.ca.us, <city>.ca.us, ...). Without
+  // this, every registrant under ca.us / on.ca collapsed to that
+  // geographic root as one equivalent domain.
+  if ((tld === 'us' || tld === 'ca') && second?.length === 2) {
+    length = Math.max(length, 2);
+    if (third && US_LOCALITY_LABELS.has(third)) {
+      length = Math.max(length, 3);
+    }
   }
   // Australian state sector suffixes: edu.nsw.au, gov.vic.au, ...
   if (tld === 'au' && AU_STATE_LABELS.has(second || '') && third
@@ -392,18 +531,29 @@ function extractHost(input: string): string {
   let raw = input.trim().toLowerCase();
   if (!raw) return '';
   raw = raw.replaceAll('\\', '/');
+  // deep31440: whitespace/control inside the value is never a host;
+  // the old fallback split could launder "exa mple.com" fragments.
+  if (/[\s\u0000-\u001f\u007f]/.test(raw)) return '';
+
+  // deep31440: only http/https URLs name a web host. Other schemes
+  // (ftp:, chrome-extension:, androidapp:, javascript:) must not
+  // collapse to their authority as an equivalent-domain root.
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(raw);
+  if (scheme && scheme[1] !== 'http' && scheme[1] !== 'https') return '';
+  // A bare scheme without // (javascript:..., data:...) is not a host.
+  if (!scheme && /^[a-z][a-z0-9+.-]*:/i.test(raw)
+    && !/^[^/:]+:\d+(?:[/?#]|$)/.test(raw)) return '';
 
   try {
-    const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`;
+    const candidate = scheme ? raw : `https://${raw.replace(/^\/\//, '')}`;
     const parsed = new URL(candidate);
     raw = parsed.hostname;
   } catch {
-    raw = raw.split(/[/?#]/, 1)[0] || '';
-    const atIndex = raw.lastIndexOf('@');
-    if (atIndex >= 0) raw = raw.slice(atIndex + 1);
-    if (raw.startsWith('[')) return '';
-    const colonIndex = raw.lastIndexOf(':');
-    if (colonIndex > -1 && raw.indexOf(':') === colonIndex) raw = raw.slice(0, colonIndex);
+    // deep31440: a malformed authority (bad/out-of-range port,
+    // broken userinfo) is refused, never repaired by stripping the
+    // port in a fallback split — example.com:99999 is not a rule
+    // for example.com.
+    return '';
   }
 
   let leadingStars = 0;
@@ -418,7 +568,13 @@ function isValidHost(host: string): boolean {
   if (!host || host.length > 253 || !host.includes('.')) return false;
   if (host.includes('..') || /[:/\s]/.test(host)) return false;
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return false;
-  return host.split('.').every((label) => (
+  const labels = host.split('.');
+  // deep31440: the TLD is alphabetic (or a punycode xn-- label);
+  // example.123 / example.c0m are not registrable roots.
+  const tld = labels[labels.length - 1];
+  if (!/^[a-z]{2,}$/.test(tld)
+    && !/^xn--[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(tld)) return false;
+  return labels.every((label) => (
     label.length > 0
     && label.length <= 63
     && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)

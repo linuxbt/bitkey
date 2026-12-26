@@ -7,7 +7,7 @@ import { jsonResponse, errorResponse } from '../utils/response';
 import { deleteBlobObject, getAttachmentObjectKey, getSendFileObjectKey } from '../services/blob-store';
 import { auditRequestMetadata, getAuditLogSettings, normalizeAuditLogSettings, safeWriteAuditEventSampled, saveAuditLogSettings, validateAuditLogSettingsInput, writeAuditEvent } from '../services/audit-events';
 import { notifyUserLogout } from '../durable/notifications-hub';
-import { unregisterMobilePushDevice } from '../services/push-relay';
+import { unregisterPushWithRetryAudit } from './devices';
 import { LIMITS } from '../config/limits';
 import {
   attachRotatedRecoveryCode,
@@ -433,6 +433,11 @@ export async function handleAdminDeleteInvite(
   if (!isAdmin(actorUser)) {
     return errorResponse('Forbidden', 403);
   }
+  // deep31440: the opaque invite id is a SHA-256 hex digest;
+  // anything else is refused before body/proof handling.
+  if (!/^[0-9a-f]{64}$/.test(code)) {
+    return errorResponse('Invite not found', 404);
+  }
 
   const body = await readJsonBody(request);
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
@@ -440,15 +445,25 @@ export async function handleAdminDeleteInvite(
   // bearer code no longer works as a delete handle (it would land
   // in URLs/logs). deep2520: resolve the target BEFORE proof, so a
   // stale/wrong id does not burn a one-time step-up code.
-  // deep3000: page through invites (500/page) hashing each page in
-  // parallel instead of loading every invite and hashing serially.
+  // deep31440: stored-hash rows are keyed by that hash, so try the
+  // primary key directly first; only legacy plaintext rows need
+  // the paged hash scan (stored-hash rows are skipped there).
   let target: Invite | undefined;
+  const direct = await env.DB
+    .prepare('SELECT code FROM invites WHERE code = ? LIMIT 1')
+    .bind(code)
+    .first<{ code: string }>()
+    .catch(() => null);
+  if (direct) {
+    target = { code: direct.code } as Invite;
+  }
   for (let offset = 0; !target; offset += 500) {
     const page = await storage.listInvites(true, 500, offset);
     if (!page.length) break;
-    const ids = await Promise.all(page.map((invite) => isStoredInviteHash(invite.code) ? invite.code : inviteId(invite.code)));
+    const legacy = page.filter((invite) => !isStoredInviteHash(invite.code));
+    const ids = await Promise.all(legacy.map((invite) => inviteId(invite.code)));
     const index = ids.indexOf(code);
-    if (index >= 0) target = page[index];
+    if (index >= 0) target = legacy[index];
     if (page.length < 500) break;
   }
   if (!target) {
@@ -593,14 +608,28 @@ export async function handleAdminSetUserStatus(
     target.apiKey = null;
   }
   await storage.saveUser(target);
-  if (nextStatus === 'banned') {
-    await storage.deleteRefreshTokensByUserId(target.id);
-    await storage.deleteTrustedTwoFactorTokensByUserId(target.id);
-    notifyUserLogout(env, target.id);
-  }
+  // deep31440: audit right after the status commit, before token
+  // housekeeping — a housekeeping failure must not leave a ban
+  // with no audit trail (or report it failed after it took effect;
+  // the stamp rotation already invalidates live sessions).
   await writeAuditLog(storage, actorUser.id, 'admin.user.status', 'user', target.id, {
     status: nextStatus,
   }, request);
+  if (nextStatus === 'banned') {
+    await storage.deleteRefreshTokensByUserId(target.id).catch((error) => {
+      console.warn('User banned but refresh-token cleanup failed', {
+        targetUserId: target.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+    await storage.deleteTrustedTwoFactorTokensByUserId(target.id).catch((error) => {
+      console.warn('User banned but trusted-token cleanup failed', {
+        targetUserId: target.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+    notifyUserLogout(env, target.id);
+  }
 
   return attachRotatedRecoveryCode(jsonResponse({
     id: target.id,
@@ -718,6 +747,15 @@ export async function handleAdminDeleteUser(
   // devices (unregistered only after the delete succeeds).
   const pushUuids = (await storage.getDevicesByUserId(
     target.id, LIMITS.device.maxDevicesPerUser)).map((d) => d.pushUuid).filter(Boolean);
+  // deep31440: audit BEFORE the delete, while the actor row still
+  // exists: after a self-delete the actor is gone (FK), an emptied
+  // instance clears the trail, and a post-delete audit failure
+  // reported a completed delete as failed. Tradeoff: if the
+  // continuity guard below refuses, this intent entry remains.
+  await writeAuditLog(storage, actorUser.id, 'admin.user.delete', 'user', target.id, {
+    targetEmail: target.email,
+    selfDelete: isSelfDelete,
+  }, request);
   // Refresh tokens cascade with the user row; deleting them first
   // would log the account out even if the guard below refuses.
   const deleted = await storage.deleteUserById(target.id, {
@@ -743,20 +781,10 @@ export async function handleAdminDeleteUser(
       }
     }));
   }
-  await Promise.all(pushUuids.map((uuid) => unregisterMobilePushDevice(env, uuid)));
+  // deep31440: retry + audit a persistent relay unregister failure.
+  await Promise.all(pushUuids.map((uuid) =>
+    unregisterPushWithRetryAudit(env, storage, actorUser.id, null, uuid)));
   notifyUserLogout(env, target.id);
-  // After a self-delete the actor row no longer exists, so the audit
-  // entry must not reference it (FK); the email in metadata is the
-  // record of who wiped the account. deep3840: when the delete
-  // emptied the instance, deleteUserById already cleared the audit
-  // trail for the next first admin — writing this entry would
-  // re-seed it with the wiped account's email, so skip it.
-  if (await storage.getUserCount() > 0) {
-    await writeAuditLog(storage, isSelfDelete ? null : actorUser.id, 'admin.user.delete', 'user', target.id, {
-      targetEmail: target.email,
-      selfDelete: isSelfDelete,
-    }, request);
-  }
 
   return attachRotatedRecoveryCode(new Response(null, { status: 204 }), stepUpResult);
 }

@@ -132,6 +132,13 @@ export function normalizePublicKeyOptions(webauthnJson, connectorHostname) {
   // connector hostname; the options arrive in the URL, so they are
   // not trusted as-is.
   const publicKey = { ...source, challenge: bytesFromBase64Url(source.challenge), userVerification: 'required' };
+  // deep31440: strip extensions.prf in and out, as the main
+  // connector does; appid and other extensions pass through.
+  if (publicKey.extensions && typeof publicKey.extensions === 'object') {
+    const extensions = { ...publicKey.extensions };
+    delete extensions.prf;
+    publicKey.extensions = extensions;
+  }
   if (publicKey.rpId === null || publicKey.rpId === undefined || publicKey.rpId === '') {
     delete publicKey.rpId;
   } else {
@@ -159,9 +166,13 @@ export function buildCredentialData(assertedCredential) {
   if (!assertedCredential || !response?.authenticatorData || !response?.clientDataJSON || !response?.signature) {
     throw new Error('The authenticator returned an incomplete response.');
   }
-  const extensions = typeof assertedCredential.getClientExtensionResults === 'function'
+  const extensionResults = typeof assertedCredential.getClientExtensionResults === 'function'
     ? assertedCredential.getClientExtensionResults()
     : {};
+  const extensions = extensionResults && typeof extensionResults === 'object'
+    ? { ...extensionResults }
+    : {};
+  delete extensions.prf;
   const clientData = base64UrlFromBuffer(response.clientDataJSON);
   return JSON.stringify({
     id: assertedCredential.id,

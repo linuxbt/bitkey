@@ -3,7 +3,11 @@ import { Env } from '../types';
 import { getOnlineUserDevices, notifyUserLogout } from '../durable/notifications-hub';
 import { AuthService } from '../services/auth';
 import { auditRequestMetadata, safeWriteAuditEventSampled, writeAuditEvent } from '../services/audit-events';
-import { persistPushTokenWithRelayRegistration, unregisterMobilePushDevice } from '../services/push-relay';
+import {
+  isPushRelayEnabled,
+  persistPushTokenWithRelayRegistration,
+  unregisterMobilePushDevice,
+} from '../services/push-relay';
 import { StorageService } from '../services/storage';
 import { RateLimitService } from '../services/ratelimit';
 import {
@@ -28,6 +32,84 @@ const ACTING_DEVICE_HEADER = 'X-NodeWarden-Acting-Device-Id';
 
 function actingDeviceIdentifier(request: Request): string {
   return normalizeIdentifier(request.headers.get(ACTING_DEVICE_HEADER));
+}
+
+/**
+ * deep31440: unregister a push relay registration with one retry;
+ * a persistent failure is audited (sampled) instead of silently
+ * leaving the relay delivering to a deleted/cleared device.
+ * Relay-disabled / no-uuid is a clean no-op, never audited.
+ */
+export async function unregisterPushWithRetryAudit(
+  env: Env,
+  storage: StorageService,
+  userId: string,
+  deviceIdentifier: string | null,
+  pushUuid: string | null | undefined
+): Promise<boolean> {
+  const normalized = String(pushUuid || '').trim();
+  if (!normalized || !isPushRelayEnabled(env)) return true;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (await unregisterMobilePushDevice(env, normalized).catch(() => false)) {
+      return true;
+    }
+  }
+  console.warn('Push relay unregister failed after retry', { userId, deviceIdentifier });
+  await safeWriteAuditEventSampled(env, {
+    actorUserId: userId,
+    action: 'device.push_unregister.failed',
+    category: 'device',
+    level: 'warn',
+    targetType: 'device',
+    targetId: deviceIdentifier,
+    metadata: {},
+  }, `device.push_unregister.failed:${userId}:${deviceIdentifier || ''}`).catch(() => undefined);
+  void storage;
+  return false;
+}
+
+/**
+ * deep31440: persist + relay-register, then re-read the device:
+ * if it was deleted/banned/re-pointed while registration ran, the
+ * relay registration just made is unregistered again and the
+ * stored token rolled back, so push never resurrects for a dead
+ * device. Returns whether the token stands registered.
+ */
+async function persistPushTokenAndVerify(
+  env: Env,
+  storage: StorageService,
+  input: {
+    userId: string;
+    deviceIdentifier: string;
+    type: number;
+    pushUuid: string;
+    pushToken: string;
+    expectedCreatedAt: string | null;
+    previousPushToken: string | null;
+  }
+): Promise<boolean> {
+  const persisted = await persistPushTokenWithRelayRegistration(env, input,
+    () => storage.updateDevicePushToken(
+      input.userId, input.deviceIdentifier, input.pushUuid, input.pushToken,
+      input.expectedCreatedAt),
+    () => storage.restoreDevicePushTokenIfCurrent(
+      input.userId, input.deviceIdentifier, input.pushUuid, input.pushToken,
+      input.previousPushToken, input.expectedCreatedAt));
+  if (!persisted) return false;
+  const current = await storage.getDevice(input.userId, input.deviceIdentifier)
+    .catch(() => null);
+  if (current && !current.banned
+    && current.createdAt === input.expectedCreatedAt
+    && String(current.pushToken || '') === input.pushToken
+    && String(current.pushUuid || '') === input.pushUuid) {
+    return true;
+  }
+  await unregisterPushWithRetryAudit(
+    env, storage, input.userId, input.deviceIdentifier, input.pushUuid);
+  await storage.restoreDevicePushTokenIfCurrent(
+    input.userId, input.deviceIdentifier, input.pushUuid, input.pushToken,
+    input.previousPushToken, input.expectedCreatedAt).catch(() => undefined);
+  return false;
 }
 
 // Step-up pre-checks (same pattern as permanent/delete/clear-token):
@@ -621,18 +703,18 @@ export async function handleRegisterDevice(request: Request, env: Env, userId: s
     // token being stored-but-never-registered forever. Registration
     // failure never fails device registration itself.
     if (tokenChanged) {
-      await persistPushTokenWithRelayRegistration(env, {
+      await persistPushTokenAndVerify(env, storage, {
         userId,
         deviceIdentifier: identifier,
         type,
         pushUuid,
         pushToken,
-      },
-      () => storage.updateDevicePushToken(userId, identifier, pushUuid, pushToken),
-      () => storage.restoreDevicePushTokenIfCurrent(
-        userId, identifier, pushUuid, pushToken, device?.pushToken ?? null));
+        expectedCreatedAt: device?.createdAt ?? null,
+        previousPushToken: device?.pushToken ?? null,
+      });
     } else {
-      await storage.updateDevicePushToken(userId, identifier, pushUuid, pushToken);
+      await storage.updateDevicePushToken(
+        userId, identifier, pushUuid, pushToken, device?.createdAt ?? null);
     }
   }
 
@@ -1023,7 +1105,7 @@ export async function handleDeleteDevice(
   const removedAny = deleted || removedTrusted > 0 || removedSessions > 0;
   const success = removedAny && !await storage.hasDeviceDeleteTargets(userId, normalized);
   if (deleted) {
-    await unregisterMobilePushDevice(env, captured?.pushUuid);
+    await unregisterPushWithRetryAudit(env, storage, userId, normalized, captured?.pushUuid);
   }
   if (success) {
     notifyUserLogout(env, userId, normalized);
@@ -1144,7 +1226,8 @@ export async function handleDeleteAllDevices(request: Request, env: Env, userId:
     storage.deleteRefreshTokensByUserId(userId),
     storage.deleteDevicesByUserId(userId),
   ]);
-  await Promise.all(pushUuids.map((uuid) => unregisterMobilePushDevice(env, uuid)));
+  await Promise.all(pushUuids.map((uuid) =>
+    unregisterPushWithRetryAudit(env, storage, userId, null, uuid)));
   notifyUserLogout(env, userId, null);
   await writeAuditEvent(storage, {
     actorUserId: userId,
@@ -1469,7 +1552,7 @@ export async function handleDeactivateDevice(
   const removedAny = deleted || removedTrusted > 0 || removedSessions > 0;
   const success = removedAny && !await storage.hasDeviceDeleteTargets(userId, normalized);
   if (deleted) {
-    await unregisterMobilePushDevice(env, captured?.pushUuid);
+    await unregisterPushWithRetryAudit(env, storage, userId, normalized, captured?.pushUuid);
   }
   if (success) {
     notifyUserLogout(env, userId, normalized);
@@ -1519,16 +1602,15 @@ export async function handleUpdateDeviceToken(
   // deep5280: same rollback-on-relay-failure as device registration;
   // the token update itself still answers 200 either way.
   if (tokenChanged) {
-    const persisted = await persistPushTokenWithRelayRegistration(env, {
+    const persisted = await persistPushTokenAndVerify(env, storage, {
       userId,
       deviceIdentifier: normalized,
       type: device.type,
       pushUuid,
       pushToken,
-    },
-    () => storage.updateDevicePushToken(userId, normalized, pushUuid, pushToken),
-    () => storage.restoreDevicePushTokenIfCurrent(
-      userId, normalized, pushUuid, pushToken, device.pushToken ?? null));
+      expectedCreatedAt: device.createdAt ?? null,
+      previousPushToken: device.pushToken ?? null,
+    });
     // deep15840: a persisted push-token change leaves a sampled
     // audit trace (never the token value); a rolled-back change
     // stored nothing and is not audited. No new budget.
@@ -1544,7 +1626,8 @@ export async function handleUpdateDeviceToken(
       }, `device.push_token.update:${userId}:${normalized}`);
     }
   } else {
-    await storage.updateDevicePushToken(userId, normalized, pushUuid, pushToken);
+    await storage.updateDevicePushToken(
+      userId, normalized, pushUuid, pushToken, device.createdAt ?? null);
   }
 
   return new Response(null, { status: 200 });
@@ -1597,7 +1680,7 @@ export async function handleClearDeviceToken(
   // against; a rotation since proof clears nothing (409 path).
   const cleared = await storage.clearDevicePushToken(userId, normalized, verification);
   if (cleared?.pushUuid) {
-    await unregisterMobilePushDevice(env, cleared.pushUuid);
+    await unregisterPushWithRetryAudit(env, storage, userId, normalized, cleared.pushUuid);
   }
   await writeAuditEvent(storage, {
     actorUserId: userId,

@@ -110,6 +110,7 @@ function DomainRuleSummary(props: DomainRuleSummaryProps) {
           className="domain-rule-expand-btn"
           title={props.expanded ? t('txt_collapse') : t('txt_expand')}
           aria-label={props.expanded ? t('txt_collapse') : t('txt_expand')}
+          aria-expanded={props.expanded}
           onClick={props.onToggle}
         >
           {props.expanded ? <ChevronUp size={15} /> : <ChevronDown size={15} />}

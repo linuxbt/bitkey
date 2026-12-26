@@ -427,6 +427,17 @@ async function mapCipherPlain(
   const attemptFailures: string[] = [];
   const out = await mapCipherPlainOnce(cipher, userEnc, userMac, attemptFailures);
   if (!attemptFailures.length) return out;
+  // deep31440: fields actually encrypted under the USER key beside
+  // a stale/damaged item key (or an item key that no longer
+  // unwraps) get one retry with the item key stripped, so
+  // getCipherKeyParts falls back to the user key. Only a clean
+  // retry wins; otherwise the original failures stand.
+  if (cipher.key) {
+    const userKeyFailures: string[] = [];
+    const userKeyRetry = await mapCipherPlainOnce(
+      { ...cipher, key: null }, userEnc, userMac, userKeyFailures);
+    if (!userKeyFailures.length) return userKeyRetry;
+  }
   // export-key: an SDK item can carry a legacy item key (not an XAES
   // key) beside outer fields, so unwrap fails with `.key` even though
   // the sealed blob is intact and the Web Vault displays the item via

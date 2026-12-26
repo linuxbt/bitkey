@@ -85,6 +85,17 @@ export function notifySendUpdateForRequest(
   });
 }
 
+// deep31440: the vault-sync twin of notifySendUpdatePublic —
+// public access/purge notifications always carry contextId null,
+// never the link holder's (forgeable) acting-device header.
+export function notifyVaultSyncPublic(
+  env: Env,
+  userId: string,
+  revisionDate: string
+): void {
+  notifyUserVaultSync(env, userId, revisionDate, null);
+}
+
 // deep3240: public (unauthenticated) Send access must not read the
 // acting-device header — a link holder could forge the owner's
 // device id and suppress that device's sync notification.
@@ -440,8 +451,12 @@ function normalizeSendDataSizeField(data: Record<string, unknown>): Record<strin
   if ('size' in normalized) {
     normalized.size = String(clampedWireCount(normalized.size, Number.MAX_SAFE_INTEGER));
   }
-  if ('sizeName' in normalized && typeof normalized.sizeName !== 'string') {
-    normalized.sizeName = formatSize(Number(normalized.size) || 0);
+  // deep31440: sizeName is always recomputed from the clamped
+  // size — a stored string passed through verbatim could misstate
+  // the file size to recipients/owner clients (or ride arbitrary
+  // text in a field clients render as a size).
+  if ('sizeName' in normalized) {
+    normalized.sizeName = formatSize(clampedWireCount(normalized.size, Number.MAX_SAFE_INTEGER));
   }
   return normalized;
 }
@@ -1183,7 +1198,10 @@ export async function validatePublicSendAccess(send: Send, body: unknown): Promi
       return { ok: false, response: errorResponse('Password not provided', 401), reason: 'password_missing' };
     }
     if (passwordRaw.value.length > 1024) {
-      return { ok: false, response: errorResponse('Invalid password', 400), reason: 'invalid_password' };
+      // deep31440: an overlong candidate is not a guess — reason
+      // password_missing so the reserved budget is refunded, not
+      // burned as a failed attempt.
+      return { ok: false, response: errorResponse('Invalid password', 400), reason: 'password_missing' };
     }
     validPassword = await verifySendPassword(send, passwordRaw.value);
   } else {
@@ -1195,7 +1213,9 @@ export async function validatePublicSendAccess(send: Send, body: unknown): Promi
           : '';
     if (!candidate) return { ok: false, response: errorResponse('Password not provided', 401), reason: 'password_missing' };
     if (candidate.length > 256) {
-      return { ok: false, response: errorResponse('Invalid password', 400), reason: 'invalid_password' };
+      // deep31440: overlong candidate — password_missing (refund),
+      // as above.
+      return { ok: false, response: errorResponse('Invalid password', 400), reason: 'password_missing' };
     }
     validPassword = await verifySendPasswordHashB64(send, candidate);
   }

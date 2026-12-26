@@ -28,7 +28,7 @@ import {
   isSendOwnerActive,
   isSendSyncCompatible,
   notifySendUpdatePublic,
-  notifyVaultSyncForRequest,
+  notifyVaultSyncPublic,
   parseStoredSendData,
   purgeExpiredSend,
   resolveSendFromIdOrAccessId,
@@ -146,7 +146,7 @@ export async function handleAccessSend(request: Request, env: Env, accessId: str
   // deep23040: a sync-incompatible legacy row (non-EncString name/key/
   // content) is inaccessible on every public entry point, merged into
   // the same 404 before any password budget or access count is spent.
-  if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send, request) || !isSendAvailable(send) || !isSendSyncCompatible(send) || !await isFileSendReady(env, send)) {
+  if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send) || !isSendAvailable(send) || !isSendSyncCompatible(send) || !await isFileSendReady(env, send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
 
@@ -208,7 +208,7 @@ export async function handleAccessSend(request: Request, env: Env, accessId: str
       return errorResponse('Send authorization changed', 401);
     }
     const revisionDate = await storage.updateRevisionDate(send.userId);
-    notifyVaultSyncForRequest(request, env, send.userId, revisionDate);
+    notifyVaultSyncPublic(env, send.userId, revisionDate);
     notifySendUpdatePublic(env, send.id, send.userId, revisionDate);
     // deep1080: deliver the fresh row, not the pre-count snapshot.
     const creatorIdentifier = await getCreatorIdentifier(storage, current);
@@ -239,7 +239,7 @@ export async function handleAccessSendFile(
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await resolveSendFromIdOrAccessId(storage, idOrAccessId);
-  if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send, request)
+  if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send)
     || !isSendAvailable(send) || !isSendSyncCompatible(send) || send.type !== SendType.File
     || !await isFileSendReady(env, send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
@@ -327,7 +327,7 @@ export async function handleAccessSendFile(
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
   const revisionDate = await storage.updateRevisionDate(send.userId);
-  notifyVaultSyncForRequest(request, env, send.userId, revisionDate);
+  notifyVaultSyncPublic(env, send.userId, revisionDate);
   notifySendUpdatePublic(env, send.id, send.userId, revisionDate);
 
   const token = await createSendFileDownloadToken(send.id, fileId, secret, await sendPasswordVersion(current));
@@ -357,7 +357,7 @@ export async function handleAccessSendV2(request: Request, env: Env): Promise<Re
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSend(claims.sub);
-  if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send, request) || !isSendAvailable(send)
+  if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send) || !isSendAvailable(send)
     || !isSendSyncCompatible(send) || !await isFileSendReady(env, send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
@@ -376,7 +376,7 @@ export async function handleAccessSendV2(request: Request, env: Env): Promise<Re
       return errorResponse('Send authorization changed', 401);
     }
     const revisionDate = await storage.updateRevisionDate(send.userId);
-    notifyVaultSyncForRequest(request, env, send.userId, revisionDate);
+    notifyVaultSyncPublic(env, send.userId, revisionDate);
     notifySendUpdatePublic(env, send.id, send.userId, revisionDate);
     const creatorIdentifier = await getCreatorIdentifier(storage, current);
     return jsonResponse(sendToAccessResponse(current, creatorIdentifier));
@@ -407,7 +407,7 @@ export async function handleAccessSendFileV2(request: Request, env: Env, fileId:
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSend(claims.sub);
-  if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send, request)
+  if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send)
     || !isSendAvailable(send) || !isSendSyncCompatible(send) || send.type !== SendType.File
     || !await isFileSendReady(env, send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
@@ -443,7 +443,7 @@ export async function handleAccessSendFileV2(request: Request, env: Env, fileId:
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
   const revisionDate = await storage.updateRevisionDate(send.userId);
-  notifyVaultSyncForRequest(request, env, send.userId, revisionDate);
+  notifyVaultSyncPublic(env, send.userId, revisionDate);
   notifySendUpdatePublic(env, send.id, send.userId, revisionDate);
 
   const downloadToken = await createSendFileDownloadToken(send.id, fileId, jwt.secret, await sendPasswordVersion(current));
@@ -487,7 +487,7 @@ export async function handleDownloadSendFile(
   // one fewer download than configured (maxAccessCount=1 could never
   // download). Expiration/deletion/disabled are still enforced, and
   // the token itself is single-use.
-  if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send, request)
+  if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send)
     || !isSendAvailable(send, { ignoreMaxAccessCount: true }) || !isSendSyncCompatible(send) || send.type !== SendType.File) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
@@ -645,13 +645,16 @@ export async function issueSendAccessToken(
     const candidate = passwordHashB64 || password || '';
     const candidateCap = send.passwordSalt && send.passwordIterations ? 1024 : 256;
     if (candidate.length > candidateCap) {
+      // deep31440: an overlong candidate is not a guess —
+      // password_missing, matching validatePublicSendAccess, so
+      // no password budget is treated as burned for it.
       return {
         error: jsonResponse(
           {
             message: 'Invalid password.',
             error: 'invalid_grant',
             error_description: 'Invalid password.',
-            send_access_error_type: 'invalid_password',
+            send_access_error_type: 'password_missing',
             ErrorModel: {
               Message: 'Invalid password.',
               Object: 'error',

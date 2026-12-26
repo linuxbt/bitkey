@@ -69,8 +69,8 @@ test('YUBICO_VALIDATION_URLS capped', () => {
   const urls = validationUrls({ YUBICO_VALIDATION_URLS: many } as Env);
   assert.equal(urls.length, YUBICO_MAX_VALIDATION_URLS);
   const long = `https://example.test/${'a'.repeat(3000)}`;
-  // Over-long entry is dropped; with nothing usable left the default mirror applies.
-  assert.equal(validationUrls({ YUBICO_VALIDATION_URLS: long } as Env).length, 1);
+  // Over-long entry is dropped; configured-but-unusable fails closed (deep31440).
+  assert.equal(validationUrls({ YUBICO_VALIDATION_URLS: long } as Env).length, 0);
 });
 
 test('vite fs.deny synced with gitignore final-low shapes', () => {

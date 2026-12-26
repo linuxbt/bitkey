@@ -189,6 +189,20 @@ export function normalizeIconHost(rawHost: string): string | null {
     // deep4320: Tailscale MagicDNS names are private tailnet hosts;
     // never disclose them to third-party icon services.
     if (canonical === 'ts.net' || canonical.endsWith('.ts.net')) return null;
+    // deep31440: DDNS / router-vendor dynamic names point at a home
+    // router/NAS, not a public website; never disclose them to
+    // third-party icon services (same direction as fritz.box/ts.net
+    // above — the fallback globe is served instead).
+    const DDNS_SUFFIXES = [
+      'myfritz.net', 'synology.me', 'quickconnect.to',
+      'asuscomm.com', 'tplinkwifi.net', 'routerlogin.net',
+      'routerlogin.com', 'duckdns.org',
+      'no-ip.com', 'no-ip.org', 'no-ip.biz', 'no-ip.info',
+      'dyndns.org', 'dyndns.com', 'dyndns.biz', 'dyndns.info',
+      'dyndns.tv', 'dyndns.ws',
+    ];
+    if (DDNS_SUFFIXES.some((suffix) => canonical === suffix
+      || canonical.endsWith(`.${suffix}`))) return null;
     return /^[a-z]{2,}$/.test(tld) || /^xn--[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(tld)
       ? canonical
       : null;
@@ -674,15 +688,20 @@ export async function handlePublicRoute(
     return handleGetPasswordHint(gated, env);
   }
 
-  if ((path === '/config' || path === '/api/config') && method === 'GET') {
+  // deep31440: HEAD mirrors GET status/headers with an empty body
+  // (health checks and clients probe these two public endpoints);
+  // every other route keeps its exact method set.
+  if ((path === '/config' || path === '/api/config') && (method === 'GET' || method === 'HEAD')) {
     // Static per-origin body: no D1-backed rate bucket; short public cache
     // lets the edge absorb unauthenticated hammering instead of D1 writes.
     const origin = new URL(request.url).origin;
-    return jsonResponse(buildConfigResponse(origin), 200, { 'Cache-Control': 'public, max-age=300' });
+    const response = jsonResponse(buildConfigResponse(origin), 200, { 'Cache-Control': 'public, max-age=300' });
+    return method === 'HEAD' ? new Response(null, response) : response;
   }
 
-  if (path === '/api/version' && method === 'GET') {
-    return jsonResponse(LIMITS.compatibility.bitwardenServerVersion, 200, { 'Cache-Control': 'public, max-age=3600' });
+  if (path === '/api/version' && (method === 'GET' || method === 'HEAD')) {
+    const response = jsonResponse(LIMITS.compatibility.bitwardenServerVersion, 200, { 'Cache-Control': 'public, max-age=3600' });
+    return method === 'HEAD' ? new Response(null, response) : response;
   }
 
   if (path === '/api/accounts/register' && method === 'POST') {

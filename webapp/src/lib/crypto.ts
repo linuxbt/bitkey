@@ -38,10 +38,25 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return btoa(s);
 }
 
+// deep31440: canonical standard base64 only. atob alone tolerates
+// whitespace, missing padding and non-zero trailing bits, so two
+// different strings could decode to the same key bytes (and a
+// tampered encoding would be silently accepted). Require the exact
+// padded form bytesToBase64 produces: re-encoding the decoded bytes
+// must reproduce the input byte for byte. Callers holding base64url
+// convert to the standard alphabet (with padding) first.
 export function base64ToBytes(b64: string): Uint8Array {
+  if (typeof b64 !== 'string' || b64.length % 4 !== 0
+    || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(b64)) {
+    throw new Error('Invalid base64 encoding');
+  }
   const bin = atob(b64);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+  if (bytesToBase64(out) !== b64) {
+    out.fill(0);
+    throw new Error('Invalid base64 encoding');
+  }
   return out;
 }
 
@@ -118,14 +133,20 @@ export async function pbkdf2(
   }
   const pwdBytes = typeof passwordOrBytes === 'string' ? new TextEncoder().encode(passwordOrBytes) : passwordOrBytes;
   const saltBytes = typeof saltOrBytes === 'string' ? new TextEncoder().encode(saltOrBytes) : saltOrBytes;
-  const subtle = requireWebCrypto().subtle;
-  const key = await subtle.importKey('raw', toBufferSource(pwdBytes), 'PBKDF2', false, ['deriveBits']);
-  const bits = await subtle.deriveBits(
-    { name: 'PBKDF2', hash: 'SHA-256', salt: toBufferSource(saltBytes), iterations },
-    key,
-    keyLen * 8
-  );
-  return new Uint8Array(bits);
+  try {
+    const subtle = requireWebCrypto().subtle;
+    const key = await subtle.importKey('raw', toBufferSource(pwdBytes), 'PBKDF2', false, ['deriveBits']);
+    const bits = await subtle.deriveBits(
+      { name: 'PBKDF2', hash: 'SHA-256', salt: toBufferSource(saltBytes), iterations },
+      key,
+      keyLen * 8
+    );
+    return new Uint8Array(bits);
+  } finally {
+    // Only the copy this function made from a string; caller-owned
+    // byte arrays stay the caller's to wipe.
+    if (typeof passwordOrBytes === 'string') pwdBytes.fill(0);
+  }
 }
 
 export async function hkdfExpand(prk: Uint8Array, info: string, length: number): Promise<Uint8Array> {
@@ -141,19 +162,25 @@ export async function hkdfExpand(prk: Uint8Array, info: string, length: number):
   let offset = 0;
   let counter = 1;
 
-  while (offset < length) {
-    const input = new Uint8Array(previous.length + infoBytes.length + 1);
-    input.set(previous, 0);
-    input.set(infoBytes, previous.length);
-    input[input.length - 1] = counter & 0xff;
-    previous = new Uint8Array(await subtle.sign('HMAC', key, toBufferSource(input)));
-    const copyLen = Math.min(previous.length, length - offset);
-    result.set(previous.slice(0, copyLen), offset);
-    offset += copyLen;
-    counter += 1;
+  try {
+    while (offset < length) {
+      const input = new Uint8Array(previous.length + infoBytes.length + 1);
+      input.set(previous, 0);
+      input.set(infoBytes, previous.length);
+      input[input.length - 1] = counter & 0xff;
+      const block = new Uint8Array(await subtle.sign('HMAC', key, toBufferSource(input)));
+      input.fill(0);
+      previous.fill(0);
+      previous = block;
+      const copyLen = Math.min(previous.length, length - offset);
+      result.set(previous.slice(0, copyLen), offset);
+      offset += copyLen;
+      counter += 1;
+    }
+    return result;
+  } finally {
+    previous.fill(0);
   }
-
-  return result;
 }
 
 export async function hkdf(
@@ -474,13 +501,25 @@ export async function decryptVaultItemEnvelope(
   let encodedCek: Uint8Array;
   if (wrappedCek.startsWith('2.')) {
     const raw = await decryptCose(decodeCipherString(key), userEnc, userKid, LEGACY_ITEM_KEY);
-    if (raw.length !== 64) throw new Error('Invalid item key');
-    encodedCek = unpadBlobBytes(await decryptLegacyBw(wrappedCek, raw.subarray(0, 32), raw.subarray(32)));
+    try {
+      if (raw.length !== 64) throw new Error('Invalid item key');
+      const paddedCek = await decryptLegacyBw(wrappedCek, raw.subarray(0, 32), raw.subarray(32));
+      encodedCek = new Uint8Array(unpadBlobBytes(paddedCek));
+      paddedCek.fill(0);
+    } finally {
+      raw.fill(0);
+    }
   } else {
     const item = await unwrapXaesKey(key, userEnc, userKid);
-    encodedCek = await decryptBw(wrappedCek, item.enc, item.kid, 'coseKey');
+    try {
+      encodedCek = await decryptBw(wrappedCek, item.enc, item.kid, 'coseKey');
+    } finally {
+      item.enc.fill(0);
+      item.kid.fill(0);
+    }
   }
   const cek = decodeCborChecked(encodedCek);
+  encodedCek.fill(0);
   const box = decodeCborChecked(base64ToBytes(envelope));
   if (!(cek instanceof Map) || cek.get(1) !== 4 || cek.get(3) !== 3 || !Array.isArray(cek.get(4)) || !cek.get(4).includes(4) ||
       !(cek.get(-1) instanceof Uint8Array) || cek.get(-1).length !== 32 || !(cek.get(2) instanceof Uint8Array) || cek.get(2).length !== 16 ||
@@ -493,9 +532,15 @@ export async function decryptVaultItemEnvelope(
       headers.get(-80002) !== 2 || headers.get(-80001) !== 1 || !(headers.get(4) instanceof Uint8Array) ||
       !constantTimeEqual(headers.get(4), cek.get(2)) || !(iv instanceof Uint8Array) || iv.length !== 12) throw new Error('Invalid vault item headers');
   const subtle = requireWebCrypto().subtle;
-  const aes = await subtle.importKey('raw', toBufferSource(cek.get(-1)), 'AES-GCM', false, ['decrypt']);
-  const plain = await subtle.decrypt({ name: 'AES-GCM', iv: toBufferSource(iv), additionalData: toBufferSource(coseAad(box[0])) }, aes, toBufferSource(box[2]));
-  return unpadBlobBytes(new Uint8Array(plain));
+  try {
+    const aes = await subtle.importKey('raw', toBufferSource(cek.get(-1)), 'AES-GCM', false, ['decrypt']);
+    const plain = new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv: toBufferSource(iv), additionalData: toBufferSource(coseAad(box[0])) }, aes, toBufferSource(box[2])));
+    const unpadded = new Uint8Array(unpadBlobBytes(plain));
+    plain.fill(0);
+    return unpadded;
+  } finally {
+    (cek.get(-1) as Uint8Array).fill(0);
+  }
 }
 
 export async function decryptLegacyStr(cipherString: string, encKey: Uint8Array, macKey: Uint8Array): Promise<string> {
@@ -560,18 +605,23 @@ const DEFAULT_TOTP_CONFIG: Omit<TotpConfig, 'secret' | 'steam'> = {
   period: 30,
 };
 
+// deep31440: clamp otpauth parameters to the interoperable range
+// (digits 6-8, period 10-300s). Out-of-range values from a crafted
+// or corrupted entry previously produced 0-10 digit codes or a
+// 1-second/huge period that no authenticator agrees with. Steam
+// codes stay fixed at 5 chars / 30s and never pass through here.
 function parseTotpDigits(value: string | null): number {
   if (!value) return DEFAULT_TOTP_CONFIG.digits;
   const parsed = Number(value);
   if (!Number.isInteger(parsed)) return DEFAULT_TOTP_CONFIG.digits;
-  return Math.max(0, Math.min(10, parsed));
+  return Math.max(6, Math.min(8, parsed));
 }
 
 function parseTotpPeriod(value: string | null): number {
   if (!value) return DEFAULT_TOTP_CONFIG.period;
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed)) return DEFAULT_TOTP_CONFIG.period;
-  return Math.max(1, parsed);
+  return Math.max(10, Math.min(300, parsed));
 }
 
 function parseTotpHashAlgorithm(value: string | null): TotpHashAlgorithm {
@@ -843,10 +893,16 @@ export async function calcTotpNow(rawSecret: string, nowMs: number = Date.now())
     c = Math.floor(c / 256);
   }
   const subtle = requireWebCrypto().subtle;
-  const key = await subtle.importKey('raw', toBufferSource(keyBytes), { name: 'HMAC', hash: algorithm }, false, ['sign']);
-  const hs = new Uint8Array(await subtle.sign('HMAC', key, toBufferSource(message)));
+  let hs: Uint8Array;
+  try {
+    const key = await subtle.importKey('raw', toBufferSource(keyBytes), { name: 'HMAC', hash: algorithm }, false, ['sign']);
+    hs = new Uint8Array(await subtle.sign('HMAC', key, toBufferSource(message)));
+  } finally {
+    keyBytes.fill(0);
+  }
   const offset = hs[hs.length - 1] & 0x0f;
   const bin = ((hs[offset] & 0x7f) << 24) | ((hs[offset + 1] & 0xff) << 16) | ((hs[offset + 2] & 0xff) << 8) | (hs[offset + 3] & 0xff);
+  hs.fill(0);
   let code = (bin % (10 ** digits)).toString().padStart(digits, '0');
   if (steam) {
     const chars = '23456789BCDFGHJKMNPQRTVWXY';

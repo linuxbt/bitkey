@@ -4,9 +4,36 @@ interface SealedCipherBlob {
   envelope: string;
 }
 
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+// deep31440: canonical standard base64 only — correct padding
+// placement and zero trailing bits. A non-canonical spelling decodes
+// to the same bytes under lenient decoders, so two different stored
+// strings could carry the same key/envelope and slip past
+// byte-equality dedupe/change checks. Legitimately generated values
+// are always canonical.
+function isCanonicalBase64(value: string): boolean {
+  if (value.length % 4 !== 0) return false;
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) return false;
+  if (value.endsWith('==')) {
+    return BASE64_ALPHABET.indexOf(value[value.length - 3]) % 16 === 0;
+  }
+  if (value.endsWith('=')) {
+    return BASE64_ALPHABET.indexOf(value[value.length - 2]) % 4 === 0;
+  }
+  return true;
+}
+
 // Even without the COSE headers, a wrapped 32-byte key needs a 24-byte nonce and a 16-byte tag.
 function isWrappedKey(value: unknown): value is string {
-  return typeof value === 'string' && value.length >= 98 && value.length <= 4096 && (value.length - 2) % 4 === 0 && /^7\.[A-Za-z0-9+/]+={0,2}$/.test(value);
+  return typeof value === 'string' && value.length >= 98 && value.length <= 4096
+    && value.startsWith('7.') && isCanonicalBase64(value.slice(2));
+}
+
+function isLegacyWrappedKey(value: string): boolean {
+  const match = value.match(/^2\.([A-Za-z0-9+/]{22}==)\|([A-Za-z0-9+/]+={0,2})\|([A-Za-z0-9+/]{43}=)$/);
+  if (!match || match[2].length < 64) return false;
+  return isCanonicalBase64(match[1]) && isCanonicalBase64(match[2]) && isCanonicalBase64(match[3]);
 }
 
 // deep25440: JSON.parse collapses duplicate top-level keys (the
@@ -104,9 +131,8 @@ export function parseSealedCipherBlob(data: unknown, key: unknown): SealedCipher
   try {
     const blob = JSON.parse(data);
     if (blob?.format_version !== 1 || typeof blob.wrapped_cek !== 'string' || typeof blob.envelope !== 'string') return null;
-    if (!isWrappedKey(blob.wrapped_cek) &&
-        !/^2\.[A-Za-z0-9+/]{22}==\|[A-Za-z0-9+/]{64,}={0,2}\|[A-Za-z0-9+/]{43}=$/.test(blob.wrapped_cek)) return null;
-    if (blob.envelope.length < 64 || blob.envelope.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(blob.envelope)) return null;
+    if (!isWrappedKey(blob.wrapped_cek) && !isLegacyWrappedKey(blob.wrapped_cek)) return null;
+    if (blob.envelope.length < 64 || !isCanonicalBase64(blob.envelope)) return null;
     return blob;
   } catch {
     return null;

@@ -52,7 +52,13 @@
  *    resemble exports must NOT be ignored (a silently ignored source
  *    file once broke the deployed build). Checked with
  *    `git check-ignore --no-index`, i.e. against the patterns, not the
- *    current index.
+ *    current index. The full (no-argument) run additionally fails on
+ *    any already-tracked file that matches an ignore pattern
+ *    (`git ls-files -ci --exclude-standard`): a secret/export file
+ *    force-added once stays tracked and keeps shipping in clones even
+ *    though .gitignore looks right. That check stays out of the
+ *    build-path modes (--lockfile/--domains/--templates-only and
+ *    --gitignore), where a fresh export without .git must still build.
  * 4. Wrangler config drift: wrangler.my.toml is a hand-copied local
  *    config (gitignored, holds the pinned production IDs); nothing
  *    regenerates it when the tracked template gains a binding,
@@ -1535,6 +1541,36 @@ function checkGitignore() {
   return MUST_IGNORE.length + MUST_NOT_IGNORE.length;
 }
 
+// deep31440: tracked-but-ignored files. Exported as a pure problem
+// list so tests can anchor the shape without touching the index.
+export function trackedIgnoredProblems(paths) {
+  const list = (paths || []).filter(Boolean);
+  const shown = list.slice(0, 20);
+  const problems = shown.map((p) =>
+    `git: ${p} is tracked but matches .gitignore — a force-added secret/export ` +
+    'stays in the repo; remove it from the index (git rm --cached) and rotate it if it held a secret');
+  if (list.length > shown.length) {
+    problems.push(`git: ...and ${list.length - shown.length} more tracked-but-ignored file(s)`);
+  }
+  return problems;
+}
+
+function checkTrackedIgnoredFiles() {
+  let out = '';
+  try {
+    out = execFileSync('git', ['ls-files', '-ci', '--exclude-standard', '-z'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+    });
+  } catch (err) {
+    fail(`git: could not list tracked-but-ignored files (${err.message})`);
+    return 0;
+  }
+  const paths = out.split('\0').filter(Boolean);
+  for (const problem of trackedIgnoredProblems(paths)) fail(problem);
+  return paths.length;
+}
+
 /* ---------------- wrangler config drift ---------------- */
 
 // Minimal TOML surface extraction: section headers and key = value
@@ -1822,11 +1858,18 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
   // custom domain is instance identity, like the Worker name.
   const compareRoutes = options.compareRoutes ?? (localLabel !== 'wrangler.my.toml');
   if (compareRoutes) {
+    // deep31440: between the two tracked templates the zone identity
+    // must agree too — a zone_name/zone_id present in one template
+    // only deploys the route into a different zone from that path.
     const routeSet = (cfg) => (cfg.get('routes') || [])
-      .map((b) => `${unquote(b.pattern).trim().toLowerCase()}|${String(b.custom_domain || '').trim()}`)
+      .map((b) => options.templatePair
+        ? `${unquote(b.pattern).trim().toLowerCase()}|${String(b.custom_domain || '').trim()}|${unquote(b.zone_name).trim().toLowerCase()}|${unquote(b.zone_id).trim()}`
+        : `${unquote(b.pattern).trim().toLowerCase()}|${String(b.custom_domain || '').trim()}`)
       .sort();
     if (JSON.stringify(routeSet(template)) !== JSON.stringify(routeSet(local))) {
-      drift('[[routes]] pattern/custom_domain sets', routeSet(template).join(','), routeSet(local).join(','));
+      drift(
+        options.templatePair ? '[[routes]] pattern/custom_domain/zone_name/zone_id sets' : '[[routes]] pattern/custom_domain sets',
+        routeSet(template).join(','), routeSet(local).join(','));
     }
   }
   // Vars: same keys (a new template var must reach the local copy),
@@ -1835,6 +1878,17 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
   const localVarKeys = Object.keys(local.get('vars')?.[0] || {}).sort();
   if (JSON.stringify(templateVarKeys) !== JSON.stringify(localVarKeys)) {
     drift('[vars] keys', templateVarKeys.join(','), localVarKeys.join(','));
+  }
+  // deep31440: between the tracked templates, [vars] values are
+  // deploy shape too (e.g. the icon-download default) — a value
+  // changed in one template only silently splits behavior by deploy
+  // path. The local copy keeps value freedom.
+  if (options.templatePair) {
+    const varEntries = (cfg) => Object.entries(cfg.get('vars')?.[0] || {})
+      .map(([key, value]) => `${key}=${String(value).trim()}`).sort();
+    if (JSON.stringify(varEntries(template)) !== JSON.stringify(varEntries(local))) {
+      drift('[vars] key=value sets', varEntries(template).join(','), varEntries(local).join(','));
+    }
   }
   // D1: binding name is structural; database_name is identity, but the
   // pinned database_id must exist in the local copy (see header).
@@ -1925,6 +1979,16 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
     if (templateName !== otherName) {
       problems.push(
         `${localLabel} drift: name is ${otherName ?? '(missing)'} but wrangler.kv.toml has ${templateName ?? '(missing)'}`
+      );
+    }
+    // deep31440: R2 bucket_name is template identity the same way
+    // database_name is; drift splits attachment storage by path.
+    const bucketNames = (cfg) => (cfg.get('r2_buckets') || [])
+      .map((b) => `${unquote(b.binding)}=${unquote(b.bucket_name)}`).sort();
+    if (JSON.stringify(bucketNames(template)) !== JSON.stringify(bucketNames(local))) {
+      problems.push(
+        `${localLabel} drift: [[r2_buckets]] bucket_name is ${bucketNames(local).join(',') || '(missing)'} ` +
+          `but wrangler.kv.toml has ${bucketNames(template).join(',') || '(missing)'}`
       );
     }
     const dbNames = (cfg) => (cfg.get('d1_databases') || []).map((b) => unquote(b.database_name)).sort();
@@ -2092,6 +2156,9 @@ if (mode === 'all' || mode === '--domains') {
   summary.push(`${checkDomains(baselinePath)} equivalent domains`);
 }
 if (mode === 'all' || mode === '--gitignore') summary.push(`${checkGitignore()} gitignore anchors`);
+// deep31440: tracked-but-ignored check is full-run only; it must not
+// enter the build path (fresh exports may have no .git at all).
+if (mode === 'all') summary.push(`${checkTrackedIgnoredFiles()} tracked-but-ignored files`);
 if (mode === 'all' || mode === '--config-drift' || mode === '--templates-only') {
   const templatesOnly = mode === '--templates-only';
   summary.push(

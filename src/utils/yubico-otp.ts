@@ -48,13 +48,19 @@ function isYubiKeyOtp(input: string): boolean {
 }
 
 export function userYubiKeyPublicIds(user: User): string[] {
+  // deep31440: a legacy/corrupt slot that is not a real public id
+  // (garbage text, a full OTP, whitespace) must not count as an
+  // enrolled factor — it can never match a presented OTP, so
+  // counting it both blocks removing the real last factor and
+  // reports 2FA enabled where no usable key exists.
   return [
     user.yubikeyKey1,
     user.yubikeyKey2,
     user.yubikeyKey3,
     user.yubikeyKey4,
     user.yubikeyKey5,
-  ].map((value) => String(value || '').trim().toLowerCase()).filter(Boolean);
+  ].map((value) => String(value || '').trim().toLowerCase())
+    .filter((value) => isYubiKeyPublicId(value));
 }
 
 export function isYubiKeyEnabled(user: User): boolean {
@@ -162,20 +168,31 @@ export function validationUrls(env: Env): URL[] {
   const configured = String(env['globalSettings__yubico__validationUrls'] || env.YUBICO_VALIDATION_URLS || '')
     .split(',')
     .map((value) => value.trim())
-    .filter((value) => value.length > 0 && value.length <= YUBICO_MAX_VALIDATION_URL_LENGTH)
-    .slice(0, YUBICO_MAX_VALIDATION_URLS);
-  const urls = (configured.length > 0 ? configured : [YUBICO_DEFAULT_VALIDATION_URL])
-    .map(parseYubicoValidationUrl)
-    .filter((url): url is URL => url !== null);
+    .filter((value) => value.length > 0);
+  if (configured.length === 0) {
+    const fallback = parseYubicoValidationUrl(YUBICO_DEFAULT_VALIDATION_URL);
+    return fallback ? [fallback] : [];
+  }
+  // deep31440: filter (length + parse) and de-duplicate BEFORE the
+  // five-mirror cap — slicing first let invalid or duplicate
+  // entries eat the budget and drop a usable mirror listed after
+  // them. A configured list with nothing usable left fails closed
+  // (no mirrors, verification refuses) instead of silently falling
+  // back to the default endpoint the operator replaced.
   // De-duplicate: the same endpoint listed twice is one mirror, and
   // the post-success burn below would otherwise see its own mark as
   // a replay and refuse a legitimate login (deep1200).
   const seen = new Set<string>();
-  return urls.filter((url) => {
-    if (seen.has(url.href)) return false;
+  const urls: URL[] = [];
+  for (const value of configured) {
+    if (value.length > YUBICO_MAX_VALIDATION_URL_LENGTH) continue;
+    const url = parseYubicoValidationUrl(value);
+    if (!url || seen.has(url.href)) continue;
     seen.add(url.href);
-    return true;
-  });
+    urls.push(url);
+    if (urls.length >= YUBICO_MAX_VALIDATION_URLS) break;
+  }
+  return urls;
 }
 
 // Read a response body with a hard byte cap; null when the cap is

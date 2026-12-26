@@ -119,9 +119,52 @@ const CIPHER_SCALAR_DATA_KEYS = new Set([
   'password_history',
 ]);
 
+// deep31440: nested snake_case aliases (login.user_name,
+// uris[].uri_checksum, proof-field snake spellings, ...) mirror
+// CIPHER_NESTED_SNAKE_ALIASES in handlers/ciphers.ts — deleted at
+// any depth so the stored payload never carries them, whichever
+// write path built the cipher object.
+const CIPHER_NESTED_SNAKE_ALIASES = new Set([
+  'master_password_hash', 'current_totp_token', 'totp_token',
+  'recovery_code',
+  'user_name', 'fido2_credentials', 'autofill_on_page_load',
+  'http_authentication_enabled', 'password_revision_date',
+  'uri_checksum', 'credential_id', 'key_type', 'key_algorithm',
+  'key_curve', 'key_value', 'rp_id', 'rp_name', 'user_handle',
+  'user_display_name', 'creation_date',
+  'cardholder_name', 'exp_month', 'exp_year', 'first_name',
+  'middle_name', 'last_name', 'postal_code', 'passport_number',
+  'license_number',
+  'bank_name', 'name_on_account', 'account_type', 'account_number',
+  'routing_number', 'branch_number', 'swift_code',
+  'bank_contact_phone',
+  'date_of_birth', 'issuing_country', 'issuing_state',
+  'issue_date', 'expiration_date', 'issuing_authority',
+  'license_class', 'given_name', 'birth_place', 'passport_type',
+  'national_identification_number',
+  'private_key', 'public_key', 'key_fingerprint', 'linked_id',
+  'last_used_date', 'file_name', 'file_size', 'size_name',
+]);
+
+function stripNestedSnakeAliases(value: unknown, depth = 0): void {
+  if (!value || typeof value !== 'object' || depth > 32) return;
+  if (Array.isArray(value)) {
+    for (const item of value) stripNestedSnakeAliases(item, depth + 1);
+    return;
+  }
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (CIPHER_NESTED_SNAKE_ALIASES.has(key)) {
+      delete record[key];
+    } else {
+      stripNestedSnakeAliases(record[key], depth + 1);
+    }
+  }
+}
+
 export function buildCipherData(cipher: Cipher, folderId: string | null): string {
   const payload: Record<string, unknown> = {
-    ...cipher,
+    ...structuredClone(cipher),
     folderId,
   };
   for (const key of CIPHER_SCALAR_DATA_KEYS) {
@@ -129,6 +172,7 @@ export function buildCipherData(cipher: Cipher, folderId: string | null): string
   }
   // Internal corrupt-row marker is never persisted.
   delete payload.__corruptCipherData;
+  stripNestedSnakeAliases(payload);
   return JSON.stringify(payload);
 }
 

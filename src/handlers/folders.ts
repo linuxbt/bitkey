@@ -5,7 +5,8 @@ import {
   notifyUserFolderUpdate,
   notifyUserVaultSync,
 } from '../durable/notifications-hub';
-import { StorageService } from '../services/storage';
+import { StorageService, primaryConsistentDb } from '../services/storage';
+import { createFolderWithRevision, renameFolderWithRevision } from '../services/storage-folder-repo';
 import { RateLimitService } from '../services/ratelimit';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { readActingDeviceIdentifier } from '../utils/device';
@@ -88,7 +89,12 @@ function folderToResponse(folder: Folder): FolderResponse {
 
 // GET /api/folders
 export async function handleGetFolders(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // deep31440: folder reads/writes anchor to the primary, like
+  // sync/cipher update — a lagging replica handed back stale
+  // folder lists and made rename CAS fail against a version the
+  // client had just synced.
+  const db = primaryConsistentDb(env.DB);
+  const storage = new StorageService(db, env.ACCOUNT_ENCRYPTION_KEY);
   const url = new URL(request.url);
   const pagination = parsePagination(url);
 
@@ -117,7 +123,12 @@ export async function handleGetFolders(request: Request, env: Env, userId: strin
 
 // GET /api/folders/:id
 export async function handleGetFolder(request: Request, env: Env, userId: string, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // deep31440: folder reads/writes anchor to the primary, like
+  // sync/cipher update — a lagging replica handed back stale
+  // folder lists and made rename CAS fail against a version the
+  // client had just synced.
+  const db = primaryConsistentDb(env.DB);
+  const storage = new StorageService(db, env.ACCOUNT_ENCRYPTION_KEY);
   const folder = await storage.getFolderForUser(id, userId);
 
   // deep2760: invalid-name legacy folders are invisible here too,
@@ -148,7 +159,12 @@ const FOLDER_NAME_CONFLICT = 'Folder name must not be sent as both name and Name
 
 // POST /api/folders
 export async function handleCreateFolder(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // deep31440: folder reads/writes anchor to the primary, like
+  // sync/cipher update — a lagging replica handed back stale
+  // folder lists and made rename CAS fail against a version the
+  // client had just synced.
+  const db = primaryConsistentDb(env.DB);
+  const storage = new StorageService(db, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: { name?: unknown; Name?: unknown };
   try {
@@ -185,8 +201,11 @@ export async function handleCreateFolder(request: Request, env: Env, userId: str
     updatedAt: now,
   };
 
-  await storage.saveFolder(folder);
-  const revisionDate = await storage.updateRevisionDate(userId);
+  const created = await createFolderWithRevision(db, folder, now);
+  if (!created.stored || !created.revisionDate) {
+    return errorResponse('Folder could not be created', 409);
+  }
+  const revisionDate = created.revisionDate;
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyUserFolderCreate(env, {
     userId,
@@ -200,7 +219,12 @@ export async function handleCreateFolder(request: Request, env: Env, userId: str
 
 // PUT /api/folders/:id
 export async function handleUpdateFolder(request: Request, env: Env, userId: string, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // deep31440: folder reads/writes anchor to the primary, like
+  // sync/cipher update — a lagging replica handed back stale
+  // folder lists and made rename CAS fail against a version the
+  // client had just synced.
+  const db = primaryConsistentDb(env.DB);
+  const storage = new StorageService(db, env.ACCOUNT_ENCRYPTION_KEY);
   const folder = await storage.getFolderForUser(id, userId);
 
   if (!folder || folder.userId !== userId) {
@@ -253,7 +277,7 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
   let renameBucketKey: string | undefined;
   let renameAllowanceConsumed = false;
   try {
-    const allowance = await new RateLimitService(env.DB).consumeBudgetWithWindow(
+    const allowance = await new RateLimitService(db).consumeBudgetWithWindow(
       renameBudgetKey, FOLDER_RENAME_FREE_PER_HOUR, FOLDER_RENAME_WINDOW_SECONDS
     );
     bulkRename = !allowance.allowed;
@@ -271,7 +295,7 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
     if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
     // One proof covers the next allowance block of renames/overwrites.
     try {
-      await new RateLimitService(env.DB).clearBudgetWithWindow(
+      await new RateLimitService(db).clearBudgetWithWindow(
         renameBudgetKey, FOLDER_RENAME_WINDOW_SECONDS, renameBucketKey
       );
     } catch {
@@ -281,7 +305,7 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
   const refundRenameAllowance = async (): Promise<void> => {
     if (!renameAllowanceConsumed) return;
     renameAllowanceConsumed = false;
-    await new RateLimitService(env.DB).refundBudgetWithWindow(
+    await new RateLimitService(db).refundBudgetWithWindow(
       renameBudgetKey, FOLDER_RENAME_WINDOW_SECONDS, 1, renameBucketKey
     ).catch(() => undefined);
   };
@@ -292,8 +316,12 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
   folder.updatedAt = new Date(Math.max(Date.now(), Number.isFinite(parsedExpected) ? parsedExpected + 1 : 0)).toISOString();
 
   let renameStored: boolean;
+  let revisionDate: string;
   try {
-    renameStored = await storage.saveFolder(folder, { mustExist: true, expectedUpdatedAt });
+    const renamed = await renameFolderWithRevision(
+      db, folder, expectedUpdatedAt, folder.updatedAt);
+    renameStored = renamed.stored;
+    revisionDate = renamed.revisionDate ?? folder.updatedAt;
   } catch (error) {
     // A throwing save burns no allowance, as with a failed CAS.
     await refundRenameAllowance();
@@ -306,7 +334,6 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
       ? errorResponse('The folder was changed by another request. Resync and try again.', 409)
       : errorResponse('Folder not found', 404), stepUpResult);
   }
-  const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
   notifyUserFolderUpdate(env, {
     userId,
@@ -320,7 +347,12 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
 
 // DELETE /api/folders/:id
 export async function handleDeleteFolder(request: Request, env: Env, userId: string, id: string): Promise<Response> {
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // deep31440: folder reads/writes anchor to the primary, like
+  // sync/cipher update — a lagging replica handed back stale
+  // folder lists and made rename CAS fail against a version the
+  // client had just synced.
+  const db = primaryConsistentDb(env.DB);
+  const storage = new StorageService(db, env.ACCOUNT_ENCRYPTION_KEY);
   const folder = await storage.getFolderForUser(id, userId);
 
   if (!folder || folder.userId !== userId) {
@@ -360,7 +392,12 @@ export async function handleDeleteFolder(request: Request, env: Env, userId: str
 
 // POST /api/folders/delete
 export async function handleBulkDeleteFolders(request: Request, env: Env, userId: string): Promise<Response> {
-  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
+  // deep31440: folder reads/writes anchor to the primary, like
+  // sync/cipher update — a lagging replica handed back stale
+  // folder lists and made rename CAS fail against a version the
+  // client had just synced.
+  const db = primaryConsistentDb(env.DB);
+  const storage = new StorageService(db, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: { ids?: string[] };
   try {

@@ -207,18 +207,38 @@ export async function deleteExpiredActiveInvites(db: D1Database): Promise<number
   return Number(result.meta.changes ?? 0);
 }
 
+// deep31440: batched deletes (5000/batch) — one unbounded DELETE
+// over a huge invites table is a single long write transaction;
+// batches bound each statement and report the same total.
+const INVITE_DELETE_BATCH_SIZE = 5000;
+
 export async function deleteInvalidInvites(db: D1Database): Promise<number> {
   const now = new Date().toISOString();
-  const result = await db
-    .prepare("DELETE FROM invites WHERE status != 'active' OR expires_at <= ?")
-    .bind(now)
-    .run();
-  return Number(result.meta.changes ?? 0);
+  let deleted = 0;
+  for (;;) {
+    const result = await db
+      .prepare(
+        'DELETE FROM invites WHERE code IN (' +
+        "SELECT code FROM invites WHERE status != 'active' OR expires_at <= ? LIMIT ?)")
+      .bind(now, INVITE_DELETE_BATCH_SIZE)
+      .run();
+    const changes = Number(result.meta.changes ?? 0);
+    deleted += changes;
+    if (changes < INVITE_DELETE_BATCH_SIZE) return deleted;
+  }
 }
 
 export async function deleteAllInvites(db: D1Database): Promise<number> {
-  const result = await db.prepare('DELETE FROM invites').run();
-  return Number(result.meta.changes ?? 0);
+  let deleted = 0;
+  for (;;) {
+    const result = await db
+      .prepare('DELETE FROM invites WHERE code IN (SELECT code FROM invites LIMIT ?)')
+      .bind(INVITE_DELETE_BATCH_SIZE)
+      .run();
+    const changes = Number(result.meta.changes ?? 0);
+    deleted += changes;
+    if (changes < INVITE_DELETE_BATCH_SIZE) return deleted;
+  }
 }
 
 // Statement form so a delete can batch its audit insert with the

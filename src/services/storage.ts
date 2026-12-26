@@ -221,7 +221,7 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // Existing D1 installs only rerun ensureStorageSchema() when this value
 // differs from config.schema.version, so an unbumped change there
 // never reaches them.
-const STORAGE_SCHEMA_VERSION = '2026-12-26-deep25440'; // deep25440: vault INSERT quota triggers exempt non-growth upsert rewrites; existing DBs must reinstall them
+const STORAGE_SCHEMA_VERSION = '2026-12-26-deep31440'; // deep31440: claimed-attachment timestamp backfill IN (1,2), vault-usage reconcile REPLACE-then-stale-delete; existing DBs must rerun schema
 const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'used_refresh_tokens', 'instance_file_usage', 'user_vault_usage', 'login_attempts_ip', 'rate_limit_buckets', 'rate_limit_counters'] as const;
 const REQUIRED_WEBAUTHN_CREDENTIAL_COLUMNS = [
   'purpose', 'credential_id', 'counter', 'encrypted_direct_user_key',
@@ -294,6 +294,30 @@ export class StorageService {
 
   private async coldSchemaCheck(): Promise<[string | null, boolean]> {
     const placeholders = REQUIRED_SCHEMA_TABLES.map(() => '?').join(', ');
+    // deep31440: anchor the cold check (and, in initializeDatabase,
+    // the schema ensure + version stamp) to the primary: a lagging
+    // replica could report a current version/tables the primary
+    // does not have, or stamp over a half-applied schema.
+    const db = primaryConsistentDb(this.db);
+    // deep31440: required triggers + singleton rows. A dropped
+    // quota trigger or a lost singleton row left the version
+    // current and the schema never reran.
+    const requiredTriggers = [
+      'record_refresh_rotation',
+      'quota_attachments_insert', 'quota_attachments_update',
+      'quota_sends_insert', 'quota_sends_update', 'quota_cipher_owner',
+      'instance_users_insert', 'instance_files_limit',
+      'instance_attachments_insert', 'instance_attachments_delete',
+      'instance_attachments_update', 'instance_sends_insert',
+      'instance_sends_delete', 'instance_sends_update',
+      ...['ciphers', 'folders', 'sends', 'domain_settings'].flatMap((table) => [
+        `quota_vault_${table}_insert`, `quota_vault_${table}_update`,
+        `quota_vault_usage_${table}_insert`,
+        `quota_vault_usage_${table}_delete`,
+        `quota_vault_usage_${table}_update`,
+      ]),
+    ];
+    const triggerPlaceholders = requiredTriggers.map(() => '?').join(', ');
     // A reused D1 can carry a current schema.version marker while
     // columns added later are still missing; getUser then dies with
     // "no such column" and login returns a generic 500 before the
@@ -303,16 +327,21 @@ export class StorageService {
       // All shape probes ride the same batch (one round trip):
       // version, required tables, and the columns the login /
       // rate-limit paths select unconditionally.
-      const [versionResult, tableResult, columnResult, webauthnResult, loginAttemptsResult, bucketsResult] =
+      const [versionResult, tableResult, columnResult, webauthnResult, loginAttemptsResult, bucketsResult,
+        triggerResult, singletonResult, counterResult] =
         await this.batchStatements([
-          this.db.prepare('SELECT value FROM config WHERE key = ?').bind(STORAGE_SCHEMA_VERSION_KEY),
-          this.db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`)
+          db.prepare('SELECT value FROM config WHERE key = ?').bind(STORAGE_SCHEMA_VERSION_KEY),
+          db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`)
             .bind(...REQUIRED_SCHEMA_TABLES),
-          this.db.prepare('PRAGMA table_info(users)'),
-          this.db.prepare('PRAGMA table_info(webauthn_credentials)'),
-          this.db.prepare('PRAGMA table_info(login_attempts_ip)'),
-          this.db.prepare('PRAGMA table_info(rate_limit_buckets)'),
-        ]);
+          db.prepare('PRAGMA table_info(users)'),
+          db.prepare('PRAGMA table_info(webauthn_credentials)'),
+          db.prepare('PRAGMA table_info(login_attempts_ip)'),
+          db.prepare('PRAGMA table_info(rate_limit_buckets)'),
+          db.prepare(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN (${triggerPlaceholders})`)
+            .bind(...requiredTriggers),
+          db.prepare('SELECT id FROM instance_file_usage WHERE id = 1'),
+          db.prepare("SELECT name FROM rate_limit_counters WHERE name IN ('login', 'strict')"),
+        ], db);
       const versionRow = versionResult.results?.[0] ?? null;
       const schemaVersion = typeof versionRow?.value === 'string' ? versionRow.value : null;
       const found = new Set((tableResult.results || []).map((row: any) => row.name));
@@ -321,11 +350,16 @@ export class StorageService {
         new Set((result?.results || []).map((row: any) => row.name));
       const present = columnNames(columnResult);
       const webauthnColumns = columnNames(webauthnResult);
+      const foundTriggers = new Set((triggerResult.results || []).map((row: any) => row.name));
+      const foundCounters = new Set((counterResult.results || []).map((row: any) => row.name));
       const hasRequiredTables = ['account_signatures', 'user_key_id', 'totp_secret', 'totp_recovery_code', 'verify_devices']
         .every((column) => present.has(column))
         && REQUIRED_WEBAUTHN_CREDENTIAL_COLUMNS.every((column) => webauthnColumns.has(column))
         && columnNames(loginAttemptsResult).has('version')
-        && columnNames(bucketsResult).has('version');
+        && columnNames(bucketsResult).has('version')
+        && requiredTriggers.every((trigger) => foundTriggers.has(trigger))
+        && (singletonResult.results || []).length === 1
+        && foundCounters.has('login') && foundCounters.has('strict');
       return [schemaVersion, hasRequiredTables];
     } catch {
       return [null, false];
@@ -410,8 +444,11 @@ export class StorageService {
       : true;
     const schemaReran = schemaVersion !== STORAGE_SCHEMA_VERSION || schemaMissingRequiredTables;
     let criticalSchemaFailures: string[] = [];
+    // deep31440: schema ensure, migrations and the version stamp
+    // all anchor to the primary (see coldSchemaCheck).
+    const primaryDb = primaryConsistentDb(this.db);
     if (schemaReran) {
-      const ensured = await ensureStorageSchema(this.db);
+      const ensured = await ensureStorageSchema(primaryDb);
       criticalSchemaFailures = ensured.criticalFailures;
       if (criticalSchemaFailures.length) {
         // A unique index / trigger could not be built. Do not stamp
@@ -442,8 +479,8 @@ export class StorageService {
     // ~6 serial remote-D1 round trips in front of the first login.
     if (schemaReran) {
       const [pushMigration, accountMigration] = await Promise.allSettled([
-        migratePushInstallationCredentials(this.db, this.accountEncryptionKey),
-        migrateAccountCredentials(this.db, this.accountEncryptionKey),
+        migratePushInstallationCredentials(primaryDb, this.accountEncryptionKey),
+        migrateAccountCredentials(primaryDb, this.accountEncryptionKey),
         // Schema (and the auth_requests table) exists by now; clear any
         // legacy login-approval rows left from before the feature removal.
         this.maybePruneExpiredAuthRequests(true),
@@ -460,7 +497,7 @@ export class StorageService {
       // cold isolate retries both instead of skipping them forever
       // behind a current version marker.
       if (!criticalSchemaFailures.length && !migrationFailed) {
-        await saveConfigValue(this.db, STORAGE_SCHEMA_VERSION_KEY, STORAGE_SCHEMA_VERSION);
+        await saveConfigValue(primaryDb, STORAGE_SCHEMA_VERSION_KEY, STORAGE_SCHEMA_VERSION);
       }
     }
 
@@ -1530,9 +1567,11 @@ export class StorageService {
     userId: string,
     deviceIdentifier: string,
     pushUuid: string,
-    pushToken: string
+    pushToken: string,
+    expectedCreatedAt?: string | null
   ): Promise<boolean> {
-    return updateStoredDevicePushToken(this.db, userId, deviceIdentifier, pushUuid, pushToken);
+    return updateStoredDevicePushToken(
+      this.db, userId, deviceIdentifier, pushUuid, pushToken, expectedCreatedAt);
   }
 
   async restoreDevicePushTokenIfCurrent(
@@ -1540,10 +1579,12 @@ export class StorageService {
     deviceIdentifier: string,
     pushUuid: string,
     failedPushToken: string,
-    previousPushToken: string | null
+    previousPushToken: string | null,
+    expectedCreatedAt?: string | null
   ): Promise<boolean> {
     return restoreStoredDevicePushTokenIfCurrent(
-      this.db, userId, deviceIdentifier, pushUuid, failedPushToken, previousPushToken);
+      this.db, userId, deviceIdentifier, pushUuid, failedPushToken,
+      previousPushToken, expectedCreatedAt);
   }
 
   async clearDevicePushToken(userId: string, deviceIdentifier: string, expectedSecurityStamp?: string): Promise<{ pushUuid: string | null; cleared: boolean } | null> {
