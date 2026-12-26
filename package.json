@@ -116,7 +116,7 @@
     "sharp": "0.35.5",
     "browserslist": "4.28.7",
     "baseline-browser-mapping": "2.11.0",
-    "node-html-parser": "9.0.21",
+    "node-html-parser": "9.0.22",
     "semver": "7.8.6"
   },
   "devDependencies": {
@@ -125,7 +125,7 @@
     "@tailwindcss/vite": "^4.3.3",
     "@types/node": "^26.6.4",
     "fast-check": "^5.0.1",
-    "node-html-parser": "9.0.21",
+    "node-html-parser": "9.0.22",
     "opencc-js": "^1.4.2",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.23.15",
