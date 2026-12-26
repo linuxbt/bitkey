@@ -708,6 +708,11 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     // Optional 2FA: enabled by any supported per-user provider.
     let trustedTwoFactorTokenToReturn: string | undefined;
     let passedByRememberToken = false;
+    // deep14640: captured for the login-success audit row below —
+    // which provider actually passed (or remember-token trust, and
+    // whether a fresh remember token is about to be issued) was
+    // previously invisible in the success record.
+    let loginTwoFactorProvider: string | null = null;
     // deep2760: remember-token issuance is deferred until the
     // device session is resolved below.
     let rememberTokenPending = false;
@@ -715,6 +720,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     const effectiveYubiKeyPublicIds = userYubiKeyPublicIds(user);
     if (effectiveTotpSecret || effectiveYubiKeyPublicIds.length > 0 || effectiveWebAuthnCredentials.length > 0) {
       const normalizedTwoFactorProvider = String(twoFactorProvider ?? '').trim();
+      loginTwoFactorProvider = normalizedTwoFactorProvider || null;
       const usingRememberProvider = normalizedTwoFactorProvider === String(TWO_FACTOR_PROVIDER_REMEMBER);
       const normalizedTwoFactorToken = webSession && usingRememberProvider
         ? trustCookie ?? ''
@@ -1069,6 +1075,9 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         webSession: shouldUseWebSession(request),
         deviceIdentifier: deviceInfo.deviceIdentifier,
         deviceType: deviceInfo.deviceType,
+        twoFactorProvider: loginTwoFactorProvider,
+        passedByRememberToken,
+        rememberTokenPending,
         ...auditRequestMetadata(request),
       },
     });
@@ -1820,6 +1829,22 @@ export async function handleRevocation(request: Request, env: Env): Promise<Resp
           .catch(() => undefined);
       }
       notifyUserLogout(env, record.userId, record.deviceIdentifier ?? null);
+      // deep14640: a revocation that actually hit a live (or spent)
+      // token leaves an audit trace — sampled per account so a
+      // replayed token cannot flood the log. Unknown tokens stay
+      // silent and the RFC 7009 200 answer is unchanged either way.
+      await safeWriteAuditEventSampled(env, {
+        actorUserId: record.userId,
+        action: 'auth.token.revoked',
+        category: 'auth',
+        level: 'info',
+        targetType: 'user',
+        targetId: record.userId,
+        metadata: {
+          deviceIdentifier: record.deviceIdentifier ?? undefined,
+          ...auditRequestMetadata(request),
+        },
+      }, `auth.token.revoked:${record.userId}`);
     }
   }
 

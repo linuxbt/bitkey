@@ -639,14 +639,25 @@ export async function loadRemoteAttachmentIndex(
       // Destination binding + anti-rollback (deep360 #3): a validly
       // signed index from another destination, or an older generation
       // replayed over a newer one, must not drive sync-skip/pruning.
+      // deep14640: a present index must also have recorded state,
+      // and its generation must be exactly the recorded one (payload
+      // hash matching) or the single next generation — the crash
+      // window where the put landed but the state write did not
+      // (signature still verifies that payload). No state at all
+      // (state row lost / database restored without it) or a jump
+      // further ahead is unauthenticated and goes through the
+      // rebuild path, which re-registers from the signed archives
+      // and records fresh state on save; pruning skips that run.
       const binding = await expectedIndexBinding(env, destinationIdentity);
       if (index.destinationBinding !== binding) {
         index.authenticated = false;
       } else {
         const state = await readRemoteAttachmentIndexState(env, binding);
-        if (state && (index.generation < state.generation
+        if (!state
+          || (index.generation !== state.generation
+            && index.generation !== state.generation + 1)
           || (index.generation === state.generation
-            && await sha256HexOfBytes(file.bytes) !== state.payloadHash))) {
+            && await sha256HexOfBytes(file.bytes) !== state.payloadHash)) {
           index.authenticated = false;
         }
       }
@@ -794,8 +805,8 @@ export async function saveRemoteAttachmentIndex(
   }
   // Record the generation only after the put succeeds. If this write
   // fails the save reports failure (blob pruning then skips); a later
-  // load of the newer index still authenticates (generation ahead of
-  // the recorded state is fine, behind it is a rollback).
+  // load of the newer index still authenticates as exactly the one
+  // generation ahead of the recorded state (deep14640).
   await env.DB.prepare(
     'INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
   ).bind(

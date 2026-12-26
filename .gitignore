@@ -496,3 +496,10 @@ auth_token.json
 auth_token.txt
 session*.json
 session*.txt
+
+# deep14640: separator-less backup/export/vault zip renames and
+# local wrangler config (pinned IDs) must never be committable.
+backup*.zip
+export*.zip
+vault*.zip
+wrangler.toml.local

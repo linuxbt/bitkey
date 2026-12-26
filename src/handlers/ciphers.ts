@@ -234,6 +234,33 @@ function invalidTypedCipherField(cipherData: any): string | null {
           && value.some((entry) => !entry || typeof entry !== 'object' || Array.isArray(entry))) {
           return 'Cipher login.uris entries must be objects';
         }
+        // deep14640: uris[].match is an integer enum or null, like
+        // field type/linkedId above — "1"/1.5/true used to coerce
+        // through normalization on the live write paths.
+        if (listKey === 'uris' && Array.isArray(value)) {
+          for (const entry of value) {
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+            for (const inner of ['match', 'Match']) {
+              if (!Object.prototype.hasOwnProperty.call(entry, inner)) continue;
+              const match = (entry as Record<string, unknown>)[inner];
+              if (match != null && !Number.isInteger(match)) {
+                return 'Cipher login.uris match must be an integer or null';
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  // deep14640: secureNote.type likewise — integer or null only.
+  for (const spelling of ['secureNote', 'SecureNote']) {
+    const secureNote = cipherData?.[spelling];
+    if (!secureNote || typeof secureNote !== 'object' || Array.isArray(secureNote)) continue;
+    for (const inner of ['type', 'Type']) {
+      if (!Object.prototype.hasOwnProperty.call(secureNote, inner)) continue;
+      const value = secureNote[inner];
+      if (value != null && !Number.isInteger(value)) {
+        return 'Cipher secureNote type must be an integer or null';
       }
     }
   }

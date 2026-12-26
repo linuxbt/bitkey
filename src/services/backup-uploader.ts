@@ -137,13 +137,22 @@ async function fetchBackup(
   // deep1440: one deadline covers DNS verification + transfer; a
   // slow resolver must not extend the total beyond the transfer cap.
   const deadlineMs = Date.now() + BACKUP_TRANSFER_TIMEOUT_MS;
-  await Promise.race([
-    assertResolvedAddressesPublic(url, dnsOptions.resolve),
-    new Promise<never>((_resolve, reject) => {
-      setTimeout(() => reject(new Error('Backup destination DNS verification timed out')),
-        BACKUP_TRANSFER_TIMEOUT_MS);
-    }),
-  ]);
+  // deep14640: clear the deadline timer once verification settles
+  // — an uncleared 120s timer kept the isolate/process alive long
+  // after the transfer finished.
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      assertResolvedAddressesPublic(url, dnsOptions.resolve),
+      new Promise<never>((_resolve, reject) => {
+        deadlineTimer = setTimeout(
+          () => reject(new Error('Backup destination DNS verification timed out')),
+          BACKUP_TRANSFER_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+  }
   const remainingMs = Math.max(1, deadlineMs - Date.now());
   const response = await fetch(url, { ...init, redirect: 'manual', signal: AbortSignal.timeout(remainingMs) });
   if (response.status >= 300 && response.status < 400) {
@@ -322,6 +331,14 @@ function requireNonEmptyBackupPath(path: string): string {
 // such segments, which used to fail the whole listing.
 function hasDotSegment(path: string): boolean {
   return path.replace(/\\/g, '/').split('/').some((part) => part === '.' || part === '..');
+}
+
+// deep14640: a listing entry carrying a backslash or control
+// character is skipped individually — normalizeRelativePath would
+// rewrite '\' to '/' downstream, so acting on the listed path
+// could target a different object than the one listed.
+function hasUnsafeListEntryChars(path: string): boolean {
+  return /[\\\u0000-\u001F\u007F]/.test(path);
 }
 
 function basename(path: string): string {
@@ -696,6 +713,11 @@ function parseWebDavResponsePath(baseUrl: string, href: string): string {
   // deep1440: an href pointing at another origin is not an entry of
   // this destination, whatever its path looks like.
   if (target.origin !== base.origin) throw new Error('WebDAV href origin mismatch');
+  // deep14640: an encoded slash/backslash (%2f/%5c) inside a path
+  // segment must be refused before decoding — decoded, it would
+  // forge extra segments and alias the entry to a different
+  // object than the one the server listed.
+  if (/%2f|%5c/i.test(target.pathname)) throw new Error('WebDAV href has encoded separator');
   const basePath = trimSlashes(decodeURIComponent(base.pathname));
   const entryPath = trimSlashes(decodeURIComponent(target.pathname));
   if (!basePath) return entryPath;
@@ -757,7 +779,7 @@ async function listWebDavEntries(config: WebDavBackupDestination, relativePath: 
         ? ''
         : fullPath.slice(rootFullPath.length + 1)
       : fullPath;
-    if (!relative || hasDotSegment(relative)) continue;
+    if (!relative || hasDotSegment(relative) || hasUnsafeListEntryChars(relative)) continue;
     let directParent: string | null;
     try {
       directParent = parentPath(relative);
@@ -1024,7 +1046,7 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
       const normalizedRelative = trimSlashes(relative);
       if (!normalizedRelative) continue;
       const itemPath = trimTrailingSlashes(normalizedRelative);
-      if (hasDotSegment(itemPath)) continue;
+      if (hasDotSegment(itemPath) || hasUnsafeListEntryChars(itemPath)) continue;
       let prefixParent: string | null;
       try {
         prefixParent = parentPath(itemPath);
@@ -1050,7 +1072,8 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
           : ''
         : fullKey;
       const normalizedRelative = trimSlashes(relative);
-      if (!normalizedRelative || hasDotSegment(normalizedRelative)) continue;
+      if (!normalizedRelative || hasDotSegment(normalizedRelative)
+        || hasUnsafeListEntryChars(normalizedRelative)) continue;
       let contentParent: string | null;
       try {
         contentParent = parentPath(normalizedRelative);

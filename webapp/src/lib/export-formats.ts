@@ -379,8 +379,16 @@ function mapCipherEncrypted(cipher: Cipher): Record<string, unknown> {
   // never instead of them — the outer copy may be newer than the
   // sealed snapshot, and dropping it lost the current content on
   // re-import (deep2640 kept data but discarded the outer fields).
-  if (cipher.data != null && parseSealedCipherBlob(cipher.data, cipher.key)) {
-    out.data = cipher.data;
+  const sealedBlob = cipher.data != null ? parseSealedCipherBlob(cipher.data, cipher.key) : null;
+  if (sealedBlob) {
+    // deep14640: rebuild the sealed blob from its three known fields
+    // so extra keys riding in the stored JSON never leak into the
+    // export (they are not part of the sealed format).
+    out.data = JSON.stringify({
+      format_version: sealedBlob.format_version,
+      wrapped_cek: sealedBlob.wrapped_cek,
+      envelope: sealedBlob.envelope,
+    });
   }
 
   return out;

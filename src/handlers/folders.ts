@@ -207,16 +207,23 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
   if (folderName !== undefined && (typeof folderName !== 'string' || !folderName.trim())) {
     return errorResponse('Name must be a nonempty string', 400);
   }
-  if (typeof folderName === 'string' && folderName.trim() && !isValidEncString(folderName.trim())) {
-    return errorResponse('Folder name must be an encrypted string', 400);
-  }
-  if (typeof folderName === 'string' && folderName.trim().length > LIMITS.request.folderNameMaxLength) {
-    return errorResponse(`Name must be ${LIMITS.request.folderNameMaxLength} characters or fewer`, 400);
-  }
   // deep1320: no-op rename (absent or identical name) writes nothing
   // and does not bump the revision date.
+  // deep14640: a no-op on a legacy folder whose stored name is not
+  // an EncString answers 404 like get/list/sync (the folder is
+  // invisible there) instead of echoing the plaintext name back.
+  // Renaming to a valid EncString stays the repair path below.
   if (typeof folderName !== 'string' || folderName.trim() === folder.name) {
+    if (!isValidEncString(folder.name)) {
+      return errorResponse('Folder not found', 404);
+    }
     return jsonResponse(folderToResponse(folder));
+  }
+  if (folderName.trim() && !isValidEncString(folderName.trim())) {
+    return errorResponse('Folder name must be an encrypted string', 400);
+  }
+  if (folderName.trim().length > LIMITS.request.folderNameMaxLength) {
+    return errorResponse(`Name must be ${LIMITS.request.folderNameMaxLength} characters or fewer`, 400);
   }
   folder.name = folderName.trim();
   // Strictly newer than the version read: exact-match CAS below then

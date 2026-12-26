@@ -225,6 +225,42 @@ function isMalformedImportedDate(value: unknown): boolean {
   return true;
 }
 
+// deep14640: state/creation dates arrive under several aliases; a
+// null first spelling must not shadow a real later one. Take the
+// first non-null value, and flag when several non-null spellings
+// normalize to different instants (the losers are reported via
+// skippedNested instead of vanishing). Spellings that normalize
+// alike (same instant, different format) are not a conflict.
+function readImportedStateAlias(
+  source: any, aliases: string[], now: string
+): { value: unknown; conflict: boolean } {
+  const present: unknown[] = [];
+  if (source && typeof source === 'object') {
+    for (const key of aliases) {
+      if (Object.prototype.hasOwnProperty.call(source, key)
+        && source[key] != null) {
+        present.push(source[key]);
+      }
+    }
+  }
+  if (!present.length) return { value: undefined, conflict: false };
+  const normalized = present.map((value) => normalizeImportedStateDate(value, now));
+  return {
+    value: present[0],
+    conflict: normalized.some((value) => value !== normalized[0]),
+  };
+}
+
+// deep14640: a nested plaintext date (fido2 creationDate, login
+// passwordRevisionDate, passwordHistory lastUsedDate) that is
+// present but not a parseable date string is dropped/nulled by
+// normalization; report it via skippedNested. Empty string is an
+// unset marker, not malformed.
+function isMalformedNestedDate(value: unknown): boolean {
+  if (value == null || value === '') return false;
+  return typeof value !== 'string' || Number.isNaN(Date.parse(value));
+}
+
 function normalizeOptionalId(value: unknown): string | null {
   if (value == null) return null;
   const normalized = String(value).trim();
@@ -535,6 +571,25 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       skippedCiphers.push({ index: i, sourceId, reason: `Cipher ${malformedTyped[0]} must be an object.` });
       continue;
     }
+    // deep14640: state/creation dates are resolved here, before
+    // the alias-conflict skip below: a null first spelling must
+    // not shadow a real later one, and several non-null spellings
+    // that normalize differently import with the first and report
+    // the rest via skippedNested instead of losing the whole item
+    // (the live write paths keep the strict conflict refusal).
+    const deletedAlias = readImportedStateAlias(c,
+      ['deletedDate', 'DeletedDate', 'deletedAt', 'DeletedAt', 'deleted', 'trashed'], now);
+    const archivedAlias = readImportedStateAlias(c,
+      ['archivedDate', 'ArchivedDate', 'archivedAt', 'ArchivedAt', 'archived'], now);
+    const creationAlias = readImportedStateAlias(c,
+      ['creationDate', 'CreationDate', 'createdAt', 'CreatedAt'], now);
+    for (const key of [
+      'deletedDate', 'DeletedDate', 'deletedAt', 'DeletedAt', 'deleted', 'trashed',
+      'archivedDate', 'ArchivedDate', 'archivedAt', 'ArchivedAt', 'archived',
+      'creationDate', 'CreationDate', 'createdAt', 'CreatedAt',
+    ]) {
+      delete (c as Record<string, unknown>)[key];
+    }
     // deep6240: nested alias conflict (both spellings, different
     // values) skips the item, like the live write path's 400 —
     // folding silently would drop whichever half was meant.
@@ -570,7 +625,12 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       }
       const coerced: string[] = [];
       const checkScalar = (value: unknown, label: string) => {
-        if (value != null && typeof value !== 'number') coerced.push(label);
+        // deep14640: a numeric but non-integer / out-of-int32
+        // scalar is truncated/clamped by normalization just like
+        // a string one is coerced — report both.
+        if (value != null && (typeof value !== 'number'
+          || !Number.isInteger(value)
+          || value < -2147483648 || value > 2147483647)) coerced.push(label);
       };
       if (Array.isArray(fields)) {
         for (const field of fields) {
@@ -601,6 +661,30 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       if (coerced.length) {
         dropped.push(`scalar value(s) coerced: ${[...new Set(coerced)].join(', ')}`);
       }
+      // deep14640: malformed nested plaintext dates are nulled /
+      // replaced by normalization; report them like the top-level
+      // state dates below instead of dropping them silently.
+      const malformedNestedDates: string[] = [];
+      if (isPlainRecord(rawLogin)) {
+        if (isMalformedNestedDate(
+          readAliasedImportProp(rawLogin, ['passwordRevisionDate', 'PasswordRevisionDate']))) {
+          malformedNestedDates.push('login.passwordRevisionDate');
+        }
+        const rawFido2List = readAliasedImportProp(rawLogin, ['fido2Credentials', 'Fido2Credentials']);
+        if (Array.isArray(rawFido2List) && rawFido2List.some((cred) => isPlainRecord(cred)
+          && isMalformedNestedDate(
+            readAliasedImportProp(cred, ['creationDate', 'CreationDate'])))) {
+          malformedNestedDates.push('login.fido2Credentials.creationDate');
+        }
+      }
+      if (Array.isArray(passwordHistory) && passwordHistory.some((entry) => isPlainRecord(entry)
+        && isMalformedNestedDate(
+          readAliasedImportProp(entry, ['lastUsedDate', 'LastUsedDate'])))) {
+        malformedNestedDates.push('passwordHistory.lastUsedDate');
+      }
+      if (malformedNestedDates.length) {
+        dropped.push(`malformed ${malformedNestedDates.join(', ')} value(s) ignored`);
+      }
       if (dropped.length) pendingNestedReason = dropped.join('; ') + '.';
     }
     const login = normalizeCipherLoginForStorage(rawLogin);
@@ -618,7 +702,7 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       skippedCiphers.push({ index: i, sourceId, reason: 'Login uris/fido2Credentials must be arrays.' });
       continue;
     }
-    const rawDeletedValue = readAliasedImportProp(c, ['deletedDate', 'DeletedDate', 'deletedAt', 'DeletedAt', 'deleted', 'trashed']);
+    const rawDeletedValue = deletedAlias.value;
     const rawDeletedAt = normalizeImportedStateDate(rawDeletedValue, now);
     // deep4080: an imported trash stamp older than the 30-day
     // retention would be purge-deleted by the next sweep right
@@ -629,27 +713,47 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     // deep2760: deleted and archived are independent states; a
     // trashed-then-archived (or archived-then-trashed) import keeps
     // both stamps instead of clearing archivedAt.
-    const rawArchivedValue = readAliasedImportProp(c, ['archivedDate', 'ArchivedDate', 'archivedAt', 'ArchivedAt', 'archived']);
+    const rawArchivedValue = archivedAlias.value;
     const archivedAt = normalizeImportedStateDate(rawArchivedValue, now);
     // deep3240: keep the source creation date (clamped to
     // [2000-01-01, now] like deleted/archived) instead of stamping
     // every imported item with the import time.
-    const rawCreationDate = readAliasedImportProp<unknown>(
-      c, ['creationDate', 'CreationDate', 'createdAt', 'CreatedAt']);
+    const rawCreationDate = creationAlias.value;
     const importedCreatedAt = (typeof rawCreationDate === 'string'
       || typeof rawCreationDate === 'number')
       ? normalizeImportedStateDate(rawCreationDate, now)
       : null;
     // deep13440: report malformed deleted/archived/creation dates
     // (ignored above / import time substituted) via skippedNested.
+    // deep14640: a creationDate that is neither string nor number
+    // (boolean/object/array) is malformed too, even though the
+    // boolean markers are meaningful for deleted/archived.
     const malformedDates = [
       ['deletedDate', rawDeletedValue],
       ['archivedDate', rawArchivedValue],
-      ['creationDate', rawCreationDate],
     ].filter(([, value]) => isMalformedImportedDate(value))
       .map(([label]) => label);
+    if (rawCreationDate !== undefined
+      && (typeof rawCreationDate !== 'string' && typeof rawCreationDate !== 'number'
+        || isMalformedImportedDate(rawCreationDate))) {
+      malformedDates.push('creationDate');
+    }
     if (malformedDates.length) {
       const reason = `malformed ${malformedDates.join(', ')} value(s) ignored`;
+      pendingNestedReason = pendingNestedReason
+        ? `${pendingNestedReason} ${reason}.`
+        : `${reason}.`;
+    }
+    // deep14640: several non-null alias spellings that normalize
+    // to different instants — the first won above; report the
+    // discarded spellings instead of dropping them silently.
+    const conflictingDates = [
+      ['deletedDate', deletedAlias.conflict],
+      ['archivedDate', archivedAlias.conflict],
+      ['creationDate', creationAlias.conflict],
+    ].filter(([, conflict]) => conflict).map(([label]) => label);
+    if (conflictingDates.length) {
+      const reason = `conflicting ${conflictingDates.join(', ')} alias value(s) ignored`;
       pendingNestedReason = pendingNestedReason
         ? `${pendingNestedReason} ${reason}.`
         : `${reason}.`;

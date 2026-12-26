@@ -69,8 +69,15 @@ const sendInsertGate =
   + ' AND existing.user_id IS NEW.user_id AND existing.type = 1'
   + ' AND ' + newSendSize + ' <= ' + effectiveSendSize('existing') + ')';
 
-const newSendBytes = "CASE WHEN NEW.type = 1 AND json_valid(NEW.data) THEN json_extract(NEW.data, '$.size') ELSE 0 END";
-const oldSendBytes = "CASE WHEN OLD.type = 1 THEN COALESCE(CASE WHEN json_valid(OLD.data) THEN json_extract(OLD.data, '$.size') END, 0) ELSE 0 END";
+// deep14640: AFTER-trigger deltas clamp exactly like the
+// reconcile below (MAX(0, numeric size, else 0)). A legacy
+// negative/text size subtracted raw on delete/update minted
+// instance quota (or poisoned the counter to text), while the
+// reconcile had counted that row as 0.
+const clampedSize = (expr: string) =>
+  `MAX(0, CASE WHEN typeof(${expr}) IN ('integer', 'real') THEN ${expr} ELSE 0 END)`;
+const newSendBytes = `CASE WHEN NEW.type = 1 AND json_valid(NEW.data) THEN ${clampedSize("json_extract(NEW.data, '$.size')")} ELSE 0 END`;
+const oldSendBytes = `CASE WHEN OLD.type = 1 AND json_valid(OLD.data) THEN ${clampedSize("json_extract(OLD.data, '$.size')")} ELSE 0 END`;
 
 export const STORAGE_QUOTA_TRIGGERS = [
   // Replace (not CREATE IF NOT EXISTS): an existing install must not
@@ -101,14 +108,14 @@ export const STORAGE_QUOTA_TRIGGERS = [
     `BEGIN SELECT RAISE(ABORT, '${INSTANCE_FILE_QUOTA_ERROR}'); END`,
   // AFTER triggers count actual changes, including upserts and cascading deletes.
   // The aggregate changes in the same statement without scanning every user's files.
-  'CREATE TRIGGER instance_attachments_insert AFTER INSERT ON attachments BEGIN UPDATE instance_file_usage SET bytes = bytes + NEW.size, objects = objects + 1; END',
-  'CREATE TRIGGER instance_attachments_delete AFTER DELETE ON attachments BEGIN UPDATE instance_file_usage SET bytes = bytes - OLD.size, objects = objects - 1; END',
-  'CREATE TRIGGER instance_attachments_update AFTER UPDATE OF size ON attachments WHEN NEW.size <> OLD.size BEGIN UPDATE instance_file_usage SET bytes = bytes + NEW.size - OLD.size; END',
-  `CREATE TRIGGER instance_sends_insert AFTER INSERT ON sends WHEN NEW.type = 1 BEGIN UPDATE instance_file_usage SET bytes = bytes + ${newSendBytes}, objects = objects + 1; END`,
-  `CREATE TRIGGER instance_sends_delete AFTER DELETE ON sends WHEN OLD.type = 1 BEGIN UPDATE instance_file_usage SET bytes = bytes - ${oldSendBytes}, objects = objects - 1; END`,
+  `CREATE TRIGGER instance_attachments_insert AFTER INSERT ON attachments BEGIN UPDATE instance_file_usage SET bytes = MAX(0, bytes + ${clampedSize('NEW.size')}), objects = objects + 1; END`,
+  `CREATE TRIGGER instance_attachments_delete AFTER DELETE ON attachments BEGIN UPDATE instance_file_usage SET bytes = MAX(0, bytes - ${clampedSize('OLD.size')}), objects = MAX(0, objects - 1); END`,
+  `CREATE TRIGGER instance_attachments_update AFTER UPDATE OF size ON attachments WHEN NEW.size <> OLD.size BEGIN UPDATE instance_file_usage SET bytes = MAX(0, bytes + ${clampedSize('NEW.size')} - ${clampedSize('OLD.size')}); END`,
+  `CREATE TRIGGER instance_sends_insert AFTER INSERT ON sends WHEN NEW.type = 1 BEGIN UPDATE instance_file_usage SET bytes = MAX(0, bytes + ${newSendBytes}), objects = objects + 1; END`,
+  `CREATE TRIGGER instance_sends_delete AFTER DELETE ON sends WHEN OLD.type = 1 BEGIN UPDATE instance_file_usage SET bytes = MAX(0, bytes - ${oldSendBytes}), objects = MAX(0, objects - 1); END`,
   'CREATE TRIGGER instance_sends_update AFTER UPDATE OF type, data ON sends ' +
     `WHEN ${newSendBytes} <> ${oldSendBytes} OR NEW.type <> OLD.type BEGIN ` +
-    `UPDATE instance_file_usage SET bytes = bytes + ${newSendBytes} - ${oldSendBytes}, objects = objects + (NEW.type = 1) - (OLD.type = 1); END`,
+    `UPDATE instance_file_usage SET bytes = MAX(0, bytes + ${newSendBytes} - ${oldSendBytes}), objects = MAX(0, objects + (NEW.type = 1) - (OLD.type = 1)); END`,
   // Derived state, never imported from a backup. Preserve over-limit installations and allow cleanup.
   'INSERT OR REPLACE INTO instance_file_usage(id, bytes, objects) SELECT 1, ' +
     // deep1800: reconcile clamps negative/non-numeric legacy sizes

@@ -70,6 +70,20 @@ function countAttachmentMetadata(items: BitwardenCipherInput[]): number {
   return count;
 }
 
+// Vault caps (cipherMaxFields / cipherMaxUris): the server skips a
+// whole item whose fields/uris exceed them, so import truncates to
+// the cap and counts the excess for the summary warning (reusing
+// unsupportedSections) instead of losing the entire item.
+const MAX_IMPORT_FIELDS = 200;
+const MAX_IMPORT_URIS = 100;
+
+function truncatedSections(droppedFieldCount: number, droppedUriCount: number): string[] {
+  const sections: string[] = [];
+  if (droppedFieldCount > 0) sections.push(`custom fields over the ${MAX_IMPORT_FIELDS} limit (truncated)`);
+  if (droppedUriCount > 0) sections.push(`login URIs over the ${MAX_IMPORT_URIS} limit (truncated)`);
+  return sections;
+}
+
 export interface BitwardenJsonInput {
   encrypted?: boolean;
   passwordProtected?: boolean;
@@ -145,6 +159,8 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
   const folderRelationships: Array<{ key: number; value: number }> = [];
   let droppedPasskeyCount = 0;
   let droppedHistoryCount = 0;
+  let droppedFieldCount = 0;
+  let droppedUriCount = 0;
   let extraCollectionCount = 0;
   for (const item of itemsRaw) {
     // deep1320: non-object entries are skipped and counted, never
@@ -162,6 +178,14 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
       ? item.passwordHistory.filter((x) => !!x?.password)
       : null;
     if (historyRaw && historyRaw.length > 100) droppedHistoryCount += historyRaw.length - 100;
+    const fieldsRaw = Array.isArray(item?.fields) ? item.fields : null;
+    if (fieldsRaw && fieldsRaw.length > MAX_IMPORT_FIELDS) {
+      droppedFieldCount += fieldsRaw.length - MAX_IMPORT_FIELDS;
+    }
+    const urisRaw = Array.isArray(item?.login?.uris) ? item.login.uris : null;
+    if (urisRaw && urisRaw.length > MAX_IMPORT_URIS) {
+      droppedUriCount += urisRaw.length - MAX_IMPORT_URIS;
+    }
     ciphers.push({
       ...(item && typeof item === 'object' ? item as Record<string, unknown> : {}),
       id: item?.id ?? null,
@@ -186,16 +210,16 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
             password: item.login.password ?? null,
             totp: item.login.totp ?? null,
             fido2Credentials: fidoRaw ? fidoRaw.slice(0, 50) : null,
-            uris: Array.isArray(item.login.uris)
-              ? item.login.uris.map((u) => ({ ...u, uri: u?.uri ?? null, uriChecksum: u?.uriChecksum ?? null, match: u?.match ?? null }))
+            uris: urisRaw
+              ? urisRaw.slice(0, MAX_IMPORT_URIS).map((u) => ({ ...u, uri: u?.uri ?? null, uriChecksum: u?.uriChecksum ?? null, match: u?.match ?? null }))
               : null,
           }
         : null,
       card: item?.card ?? null,
       identity: item?.identity ?? null,
       secureNote: item?.secureNote ?? null,
-      fields: Array.isArray(item?.fields)
-        ? item.fields.map((f) => ({
+      fields: fieldsRaw
+        ? fieldsRaw.slice(0, MAX_IMPORT_FIELDS).map((f) => ({
             name: f?.name ?? null,
             value: f?.value ?? null,
             type: Number(f?.type ?? 0) || 0,
@@ -247,12 +271,17 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
       const cipher = ciphers[ciphers.length - 1];
       const uniqueExtra = [...new Set(extraCollectionNames)];
       const fields = Array.isArray(cipher.fields) ? [...(cipher.fields as Array<Record<string, unknown>>)] : [];
-      for (const name of uniqueExtra) {
+      // Preserving the grouping must not push fields back over the
+      // cap (the server would skip the whole item); names that do
+      // not fit count as truncated fields instead.
+      const preservedExtra = uniqueExtra.slice(0, Math.max(0, MAX_IMPORT_FIELDS - fields.length));
+      droppedFieldCount += uniqueExtra.length - preservedExtra.length;
+      for (const name of preservedExtra) {
         fields.push({ name: 'Additional collections', value: name, type: 0, linkedId: null });
       }
       cipher.fields = fields;
       // Counted so the summary warns, same as the encrypted path.
-      extraCollectionCount += uniqueExtra.length;
+      extraCollectionCount += preservedExtra.length;
     }
   }
 
@@ -264,11 +293,16 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
     droppedAttachmentCount: countAttachmentMetadata(itemsRaw),
     droppedPasskeyCount,
     droppedHistoryCount,
-    ...(extraCollectionCount > 0
+    ...(extraCollectionCount + droppedFieldCount + droppedUriCount > 0
       ? {
-          unsupportedSectionCount: extraCollectionCount,
-          additionalGroupingCount: extraCollectionCount,
-          unsupportedSections: ['additional collections (preserved as custom fields; only the first grouping became a folder)'],
+          unsupportedSectionCount: extraCollectionCount + droppedFieldCount + droppedUriCount,
+          ...(extraCollectionCount > 0 ? { additionalGroupingCount: extraCollectionCount } : {}),
+          unsupportedSections: [
+            ...(extraCollectionCount > 0
+              ? ['additional collections (preserved as custom fields; only the first grouping became a folder)']
+              : []),
+            ...truncatedSections(droppedFieldCount, droppedUriCount),
+          ],
         }
       : {}),
   };
@@ -299,6 +333,8 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
   );
   let droppedPasskeyCount = 0;
   let droppedHistoryCount = 0;
+  let droppedFieldCount = 0;
+  let droppedUriCount = 0;
   // deep1320: non-object entries are skipped and counted; folder
   // relationships below remap through keptIndexByRawIndex.
   const keptIndexByRawIndex = new Map<number, number>();
@@ -313,10 +349,20 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
   const ciphers = keptItemsRaw.map((x) => {
     const cipher = { ...(x as Record<string, unknown>) };
     const login = cipher.login as Record<string, unknown> | null;
+    if (Array.isArray(cipher.fields) && cipher.fields.length > MAX_IMPORT_FIELDS) {
+      droppedFieldCount += cipher.fields.length - MAX_IMPORT_FIELDS;
+      cipher.fields = cipher.fields.slice(0, MAX_IMPORT_FIELDS);
+    }
+    const loginPatch: Record<string, unknown> = {};
+    if (login && Array.isArray(login.uris) && login.uris.length > MAX_IMPORT_URIS) {
+      droppedUriCount += login.uris.length - MAX_IMPORT_URIS;
+      loginPatch.uris = login.uris.slice(0, MAX_IMPORT_URIS);
+    }
     if (login && Array.isArray(login.fido2Credentials) && login.fido2Credentials.length > 50) {
       droppedPasskeyCount += login.fido2Credentials.length - 50;
-      cipher.login = { ...login, fido2Credentials: login.fido2Credentials.slice(0, 50) };
+      loginPatch.fido2Credentials = login.fido2Credentials.slice(0, 50);
     }
+    if (login && Object.keys(loginPatch).length) cipher.login = { ...login, ...loginPatch };
     if (Array.isArray(cipher.passwordHistory) && cipher.passwordHistory.length > 100) {
       droppedHistoryCount += cipher.passwordHistory.length - 100;
       cipher.passwordHistory = cipher.passwordHistory.slice(0, 100);
@@ -356,8 +402,14 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
     droppedAttachmentCount: countAttachmentMetadata(itemsRaw),
     droppedPasskeyCount,
     droppedHistoryCount,
-    ...(extraCollectionCount > 0
-      ? { unsupportedSectionCount: extraCollectionCount, unsupportedSections: ['additional collections'] }
+    ...(extraCollectionCount + droppedFieldCount + droppedUriCount > 0
+      ? {
+          unsupportedSectionCount: extraCollectionCount + droppedFieldCount + droppedUriCount,
+          unsupportedSections: [
+            ...(extraCollectionCount > 0 ? ['additional collections'] : []),
+            ...truncatedSections(droppedFieldCount, droppedUriCount),
+          ],
+        }
       : {}),
   };
 }

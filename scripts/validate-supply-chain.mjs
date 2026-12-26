@@ -1400,6 +1400,15 @@ const MUST_IGNORE = [
   'api-keys.json',
   'nested/auth_token.txt',
   'session-20261226.json',
+  // deep14640: separator-less zip renames + local wrangler config.
+  'backup20261226.zip',
+  'nested/backup20261226.zip',
+  'export20261226.zip',
+  'nested/export20261226.zip',
+  'vault20261226.zip',
+  'nested/vault20261226.zip',
+  'wrangler.toml.local',
+  'nested/wrangler.toml.local',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.

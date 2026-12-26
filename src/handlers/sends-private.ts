@@ -195,6 +195,19 @@ function invalidSendEncStringFields(
   return null;
 }
 
+// deep14640: file.fileName and a top-level fileName are two
+// sources for the same name; when both are sent and disagree,
+// neither may silently win (create used the nested one, update
+// likewise dropped the top-level half). Identical values and an
+// absent/null top-level field stay accepted.
+function conflictingTopLevelSendFileName(body: unknown, nestedFileName: unknown): boolean {
+  const topLevel = getAliasedProp(body, ['fileName', 'FileName']);
+  if (!topLevel.present || topLevel.value == null) return false;
+  return typeof topLevel.value !== 'string'
+    || typeof nestedFileName !== 'string'
+    || topLevel.value.trim() !== nestedFileName.trim();
+}
+
 function textRawPresent(body: unknown): boolean {
   return getAliasedProp(body, ['text', 'Text']).present;
 }
@@ -699,6 +712,9 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
   const fileData = sanitizeSendData(fileRaw.value, 'file');
   if (!fileData || typeof fileData.fileName !== 'string' || !fileData.fileName) {
     return errorResponse('Send data not provided', 400);
+  }
+  if (conflictingTopLevelSendFileName(body, fileData.fileName)) {
+    return errorResponse('Conflicting values for fileName', 400);
   }
   const fileEncError = invalidSendEncStringFields([
     ['name', nameRaw.value, undefined],
@@ -1212,6 +1228,12 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
       const incoming = fileRaw.present
         ? sanitizeSendData(fileRaw.value, 'file', storedFileData)
         : { fileName: fileNameRaw.value };
+      // deep14640: both sources sent and disagreeing is a 400,
+      // not a silent nested-wins rename.
+      if (fileRaw.present
+        && conflictingTopLevelSendFileName(body, incoming?.fileName)) {
+        return errorResponse('Conflicting values for fileName', 400);
+      }
       const nextFileName = typeof incoming?.fileName === 'string'
         ? incoming.fileName.trim() : '';
       if (!nextFileName) {

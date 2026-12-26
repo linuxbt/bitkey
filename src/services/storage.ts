@@ -221,7 +221,7 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // Existing D1 installs only rerun ensureStorageSchema() when this value
 // differs from config.schema.version, so an unbumped change there
 // never reaches them.
-const STORAGE_SCHEMA_VERSION = '2026-12-24-deep3840'; // deep3840: send quota non-growth gate + ciphers(user_id,created_at) index reach existing DBs
+const STORAGE_SCHEMA_VERSION = '2026-12-26-deep14640'; // deep14640: instance file-usage AFTER triggers clamp legacy sizes like the reconcile; existing DBs must reinstall them
 const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'used_refresh_tokens', 'instance_file_usage', 'user_vault_usage', 'login_attempts_ip', 'rate_limit_buckets', 'rate_limit_counters'] as const;
 const REQUIRED_WEBAUTHN_CREDENTIAL_COLUMNS = [
   'purpose', 'credential_id', 'counter', 'encrypted_direct_user_key',

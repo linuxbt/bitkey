@@ -25,7 +25,7 @@ function register(env: Partial<Env>, adminSetupKey: string) {
       keys: { publicKey: 'A'.repeat(392), encryptedPrivateKey: '7.AA==' },
       adminSetupKey,
     }),
-  }), { DB: {}, ...env } as unknown as Env);
+  }), { DB: {}, ACCOUNT_ENCRYPTION_KEY: randomBytes(32).toString('base64'), ...env } as unknown as Env);
 }
 
 test('first-admin setup refuses low-diversity ADMIN_SETUP_KEY and JWT_SECRET', async (ctx) => {

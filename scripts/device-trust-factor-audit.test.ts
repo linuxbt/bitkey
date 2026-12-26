@@ -325,8 +325,8 @@ test('initial registration enforces setup-key length and distinct server secrets
 
   const distinct = await register({
     DB: {}, JWT_SECRET: jwt, ADMIN_SETUP_KEY: setup,
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 3).toString('base64'),
-    BACKUP_SETTINGS_ENCRYPTION_KEY: Buffer.alloc(32, 4).toString('base64'),
+    ACCOUNT_ENCRYPTION_KEY: Buffer.from(Array.from({ length: 32 }, (_, i) => i * 7 + 1)).toString('base64'),
+    BACKUP_SETTINGS_ENCRYPTION_KEY: Buffer.from(Array.from({ length: 32 }, (_, i) => i * 11 + 3)).toString('base64'),
   } as unknown as Env, setup);
   assert.equal(distinct.status, 200);
 });

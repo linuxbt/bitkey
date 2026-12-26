@@ -1139,12 +1139,17 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           }
           const created = await createSend(authedFetch, session, draft, fileName ? setSendUploadPercent : undefined);
           upsertSend(created);
+          let autoCopyFailed = false;
           if (autoCopyLink && created.key && session.symEncKey && session.symMacKey) {
             const keyPart = await buildSendShareKey(created.key, session.symEncKey, session.symMacKey);
             const shareUrl = buildPublicSendUrl(window.location.origin, created.accessId, keyPart);
-            await copyTextToClipboard(shareUrl, { notify: false, lockGeneration });
+            // deep14640: notify:false silences the clipboard helper, so
+            // a failed auto-copy must be reported here or the user
+            // pastes whatever was on the clipboard before.
+            autoCopyFailed = !(await copyTextToClipboard(shareUrl, { notify: false, lockGeneration }));
           }
           onNotify('success', t('txt_send_created'));
+          if (autoCopyFailed) onNotify('error', t('txt_copy_failed'));
         } catch (error) {
           onNotify('error', error instanceof Error ? error.message : t('txt_create_send_failed'));
           throw error;
@@ -1201,12 +1206,14 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
             collectProofInput
           );
           upsertSend(updated);
+          let autoCopyFailed = false;
           if (autoCopyLink && updated.key && session.symEncKey && session.symMacKey) {
             const keyPart = await buildSendShareKey(updated.key, session.symEncKey, session.symMacKey);
             const shareUrl = buildPublicSendUrl(window.location.origin, updated.accessId, keyPart);
-            await copyTextToClipboard(shareUrl, { notify: false, lockGeneration });
+            autoCopyFailed = !(await copyTextToClipboard(shareUrl, { notify: false, lockGeneration }));
           }
           onNotify('success', t('txt_send_updated'));
+          if (autoCopyFailed) onNotify('error', t('txt_copy_failed'));
         } catch (error) {
           onNotify('error', error instanceof Error ? error.message : t('txt_update_send_failed'));
           throw error;

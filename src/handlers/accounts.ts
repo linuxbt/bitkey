@@ -270,10 +270,27 @@ function hasLowCharacterDiversity(secret: string): boolean {
 // while any two configured values are equal, and the setup key itself
 // needs the same minimum length as the JWT secret — it is the only thing
 // standing between the internet and the first admin account.
+// deep14640: the three 32-byte server keys must be canonical
+// standard Base64 (44 chars, one pad, re-encoding round-trips —
+// the same shape their crypto consumers require) and clear the
+// same distinct-character floor: a constant-byte key is canonical
+// Base64 yet has almost no entropy, and a hand-typed passphrase
+// in one of these slots only failed later, at first use.
+function isCanonicalServerKey(value: string): boolean {
+  if (!/^[A-Za-z0-9+/]{43}=$/.test(value) || hasLowCharacterDiversity(value)) return false;
+  try {
+    const bytes = Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
+    return bytes.length === 32 && btoa(String.fromCharCode(...bytes)) === value;
+  } catch {
+    return false;
+  }
+}
+
 function serverSecretsUnsafeReason(
   env: Env
 ): 'setup_key_too_short' | 'setup_key_low_diversity' | 'jwt_secret_low_diversity'
-  | 'secrets_not_distinct' | null {
+  | 'secrets_not_distinct' | 'account_key_missing' | 'account_key_invalid'
+  | 'backup_settings_key_invalid' | 'backup_key_invalid' | null {
   const setupKey = typeof env.ADMIN_SETUP_KEY === 'string' ? env.ADMIN_SETUP_KEY.trim() : '';
   if (setupKey && setupKey.length < LIMITS.auth.jwtSecretMinLength) return 'setup_key_too_short';
   if (setupKey && hasLowCharacterDiversity(setupKey)) return 'setup_key_low_diversity';
@@ -287,6 +304,24 @@ function serverSecretsUnsafeReason(
     env.ADMIN_SETUP_KEY,
   ].map((value) => (typeof value === 'string' ? value.trim() : '')).filter(Boolean);
   if (new Set(configured).size !== configured.length) return 'secrets_not_distinct';
+  // deep14640: ACCOUNT_ENCRYPTION_KEY is required before the first
+  // admin exists — registering without it leaves 2FA secrets with
+  // nothing to seal them under. The backup keys stay optional, but
+  // a configured one must already be a real key, not a placeholder
+  // that only fails at first backup. This whole check runs only
+  // at userCount 0, so a live instance is never locked out by it.
+  const accountKey = typeof env.ACCOUNT_ENCRYPTION_KEY === 'string'
+    ? env.ACCOUNT_ENCRYPTION_KEY.trim() : '';
+  if (!accountKey) return 'account_key_missing';
+  if (!isCanonicalServerKey(accountKey)) return 'account_key_invalid';
+  const backupSettingsKey = typeof env.BACKUP_SETTINGS_ENCRYPTION_KEY === 'string'
+    ? env.BACKUP_SETTINGS_ENCRYPTION_KEY.trim() : '';
+  if (backupSettingsKey && !isCanonicalServerKey(backupSettingsKey)) {
+    return 'backup_settings_key_invalid';
+  }
+  const backupKey = typeof env.BACKUP_ENCRYPTION_KEY === 'string'
+    ? env.BACKUP_ENCRYPTION_KEY.trim() : '';
+  if (backupKey && !isCanonicalServerKey(backupKey)) return 'backup_key_invalid';
   return null;
 }
 
@@ -539,6 +574,18 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     }
     if (secretsUnsafe === 'secrets_not_distinct') {
       return errorResponse('JWT_SECRET, ACCOUNT_ENCRYPTION_KEY, BACKUP_SETTINGS_ENCRYPTION_KEY, BACKUP_ENCRYPTION_KEY and ADMIN_SETUP_KEY must all be distinct values', 403);
+    }
+    if (secretsUnsafe === 'account_key_missing') {
+      return errorResponse('ACCOUNT_ENCRYPTION_KEY must be set to an independent random 32-byte key encoded as standard Base64 before initial registration', 403);
+    }
+    if (secretsUnsafe === 'account_key_invalid') {
+      return errorResponse('ACCOUNT_ENCRYPTION_KEY must be an independent random 32-byte key encoded as standard Base64', 403);
+    }
+    if (secretsUnsafe === 'backup_settings_key_invalid') {
+      return errorResponse('BACKUP_SETTINGS_ENCRYPTION_KEY must be an independent random 32-byte key encoded as standard Base64', 403);
+    }
+    if (secretsUnsafe === 'backup_key_invalid') {
+      return errorResponse('BACKUP_ENCRYPTION_KEY must be an independent random 32-byte key encoded as standard Base64', 403);
     }
     const submittedKey = typeof body.adminSetupKey === 'string' ? body.adminSetupKey.trim() : '';
     if (!submittedKey || !constantTimeEquals(await hashApiKey(submittedKey), await hashApiKey(configuredKey))) {
@@ -2330,6 +2377,11 @@ export async function handleGetTotpRecoveryCode(request: Request, env: Env, user
     user.totpRecoveryCode = createRecoveryCode();
     user.updatedAt = new Date().toISOString();
     await storage.saveUser(user);
+    // deep14640: a code minted here is persisted before it is
+    // surfaced; record it like the enrollment mints so a throw
+    // after this point still delivers it via the tracked header
+    // instead of leaving a live code the user never saw.
+    recordMintedRecoveryCode(user.totpRecoveryCode);
   }
 
   await writeAuditEvent(storage, {

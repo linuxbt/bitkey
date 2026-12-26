@@ -128,10 +128,12 @@ export async function claimAttachmentUpload(db: D1Database, attachment: Attachme
 
 export async function retryAttachmentUpload(db: D1Database, attachment: Attachment, userId: string): Promise<void> {
   // Release a claim back to pending so the client can retry the upload.
-  // upload_pending = 0 is accepted for rows claimed by the pre-two-phase
-  // code path during a rolling deploy.
+  // deep14640: only a claimed row (2) may go back to pending — a
+  // completed row (0) reopened here would let a later upload
+  // overwrite a live blob; the pre-two-phase rolling-deploy rows
+  // this once tolerated are long gone.
   await db.prepare(
-    'UPDATE attachments SET upload_pending = 1, upload_pending_since = ? WHERE id = ? AND cipher_id = ? AND size = ? AND upload_pending IN (0, 2) ' +
+    'UPDATE attachments SET upload_pending = 1, upload_pending_since = ? WHERE id = ? AND cipher_id = ? AND size = ? AND upload_pending = 2 ' +
     'AND EXISTS (SELECT 1 FROM ciphers WHERE id = attachments.cipher_id AND user_id = ? AND (TRIM(deleted_at, char(9,10,13,32)) IS NULL OR TRIM(deleted_at, char(9,10,13,32)) = \'\'))'
   ).bind(Date.now(), attachment.id, attachment.cipherId, attachment.size, userId).run();
 }

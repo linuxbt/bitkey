@@ -147,6 +147,11 @@ const ALLOWED_METADATA_KEYS = new Set([
   'restoreWarnings',
   'userKeyPreserved',
   'runtimeAuthStateCleared',
+  // deep14640: login-success second-factor outcome actually
+  // emitted (provider id + boolean trust flags, no token material).
+  'twoFactorProvider',
+  'passedByRememberToken',
+  'rememberTokenPending',
 ]);
 
 // deep2520: boolean metadata keys keep only real booleans. A
@@ -175,6 +180,10 @@ const BOOLEAN_METADATA_KEYS = new Set([
   'updatedMasterPasswordHint',
   'userKeyPreserved',
   'runtimeAuthStateCleared',
+  // deep14640: boolean-enforced, so the 'token' substring in
+  // these names does not trip the sensitive-key drop.
+  'passedByRememberToken',
+  'rememberTokenPending',
 ]);
 
 const AUDIT_RETENTION_DAY_OPTIONS = [7, 30, 90, 180, 365] as const;
