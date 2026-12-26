@@ -149,14 +149,19 @@ For most backend or shared changes:
 
 ```sh
 node scripts/validate-supply-chain.mjs
+npm ci --legacy-peer-deps
 npx --no-install tsc -p tsconfig.json --noEmit
 npm run test:all
 npm run build
 ```
 
-For webapp text or locale changes:
+For webapp text or locale changes (the web vault has no separate
+`package.json`; the root `npm ci` below installs its dependencies too,
+so do not run `npm ci` inside `webapp/`):
 
 ```sh
+node scripts/validate-supply-chain.mjs
+npm ci --legacy-peer-deps
 npm run i18n:validate
 npx --no-install tsc -p webapp/tsconfig.json --noEmit
 npm run build

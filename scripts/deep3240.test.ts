@@ -19,7 +19,8 @@ const read = (p: string) => readFileSync(new URL(`../${p}`, import.meta.url), 'u
 test('deep3240: yubikey short-circuit hides secret, totp short-circuit budgets', () => {
   const accounts = read('src/handlers/accounts.ts');
   assert.match(accounts, /includeSecretKey: false/);
-  assert.match(accounts, /options\.includeSecretKey === false/);
+  // deep19440: includeSecretKey:false now omits the client id too.
+  assert.match(accounts, /options\.includeSecretKey !== false/);
   const budgets = accounts.match(/reserveStepUpProofBudget\(env, user\.id\)/g) || [];
   assert.ok(budgets.length >= 3, `expected >=3 budget reservations, got ${budgets.length}`);
   const passkeys = read('src/handlers/account-passkeys.ts');

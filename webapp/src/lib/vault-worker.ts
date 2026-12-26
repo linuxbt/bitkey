@@ -8,6 +8,9 @@ type WorkerResponse<T> = WorkerSuccess<T> | WorkerFailure;
 let worker: Worker | null = null;
 let nextJobId = 1;
 const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>();
+// deep19440: same bound as the KDF worker (kdf.ts) — a hung decrypt
+// worker must not hang vault unlock/sync forever.
+const VAULT_WORKER_TIMEOUT_MS = 180_000;
 
 function getWorker(): Worker | null {
   if (typeof Worker === 'undefined') return null;
@@ -24,13 +27,17 @@ function getWorker(): Worker | null {
     }
     job.reject(new Error(message.error || 'Decrypt failed'));
   });
-  worker.addEventListener('error', () => {
+  const onWorkerError = () => {
     for (const [, job] of pending) {
       job.reject(new Error('Decrypt worker failed'));
     }
     pending.clear();
     worker = null;
-  });
+  };
+  worker.addEventListener('error', onWorkerError);
+  // deep19440: an unserializable reply fires messageerror, not error;
+  // route it through the same rejection path so jobs never hang.
+  worker.addEventListener('messageerror', onWorkerError);
   return worker;
 }
 
@@ -41,7 +48,20 @@ function postJob<T>(payload: { kind: 'vault-core'; payload: DecryptVaultCoreArgs
   }
   const id = nextJobId++;
   return new Promise<T>((resolve, reject) => {
-    pending.set(id, { resolve, reject });
+    const timer = setTimeout(() => {
+      if (!pending.has(id)) return;
+      try { instance.terminate(); } catch { /* already gone */ }
+      if (worker === instance) worker = null;
+      // Terminating strands every other pending job until its own
+      // timer; reject them all now (their wrappers clear timers).
+      const stranded = [...pending.values()];
+      pending.clear();
+      for (const job of stranded) job.reject(new Error('Decrypt worker timed out'));
+    }, VAULT_WORKER_TIMEOUT_MS);
+    pending.set(id, {
+      resolve: (value) => { clearTimeout(timer); resolve(value); },
+      reject: (error) => { clearTimeout(timer); reject(error); },
+    });
     instance.postMessage({ id, ...payload });
   });
 }

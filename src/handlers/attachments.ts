@@ -326,9 +326,12 @@ export async function handleCreateAttachment(
     notifyCipherUpdateForRequest(request, env, cipher, revisionInfo.revisionDate);
   }
 
-  // Get updated cipher for response
+  // Get updated cipher for response. deep19440: completed rows plus
+  // the just-created pending one only — other pending/claimed
+  // uploads stay hidden like everywhere else (deep6240).
   const updatedCipher = await storage.getCipherForUser(cipherId, userId);
-  const attachments = await storage.getAttachmentsByCipher(cipherId);
+  const attachments = await storage.getAttachmentsByCipher(cipherId, { completedOnly: true });
+  if (!attachments.some((row) => row.id === attachmentId)) attachments.push(attachment);
   const uploadToken = await createAttachmentUploadToken(userId, cipherId, attachmentId, jwtSecret);
 
   return jsonResponse({
@@ -785,7 +788,9 @@ async function finishAttachmentDelete(
     }
   }
   const updatedCipher = await storage.getCipherForUser(cipherId, cipher.userId);
-  const attachments = await storage.getAttachmentsByCipher(cipherId);
+  // deep19440: completed only, like sync/cipher reads — a pending
+  // or claimed upload must not surface in the delete response.
+  const attachments = await storage.getAttachmentsByCipher(cipherId, { completedOnly: true });
   // The cipher may have been permanently deleted concurrently; the
   // attachment deletion still succeeded, so report it with a null
   // cipher instead of 500ing on the missing row.
@@ -1001,7 +1006,7 @@ export async function reclaimExpiredPendingAttachments(
 ): Promise<number> {
   const cutoff = nowMs - LIMITS.storage.pendingUploadTtlMs;
   // deep5760: claimed rows only await a put that already had its
-  // body parsed; reconcile them after an hour, not 24h.
+  // body parsed; reconcile them after an hour, not the 2h pending TTL.
   const claimedCutoff = nowMs - 60 * 60 * 1000;
   const rows = await env.DB
     .prepare(
@@ -1032,8 +1037,8 @@ export async function reclaimExpiredPendingAttachments(
         const promoted = await env.DB
           .prepare('UPDATE attachments SET upload_pending = 0, upload_pending_since = NULL WHERE id = ? AND upload_pending = 2 AND upload_pending_since <= ? RETURNING id')
           // deep6000: claimed rows reconcile at the 1h cutoff the
-          // SELECT used; binding the 24h pending cutoff here made
-          // the deep5760 shortening a no-op for 1-24h rows.
+          // SELECT used; binding the pending cutoff here made
+          // the deep5760 shortening a no-op for claimed rows.
           .bind(row.id, claimedCutoff)
           .first<{ id: string }>();
         if (promoted) { reclaimed += 1; if (row.user_id) affectedUsers.add(row.user_id); }
@@ -1045,7 +1050,7 @@ export async function reclaimExpiredPendingAttachments(
     const deleted = await env.DB
       .prepare('DELETE FROM attachments WHERE id = ? AND upload_pending IN (1, 2) AND upload_pending_since IS NOT NULL AND upload_pending_since <= ? RETURNING id')
       // deep6000: per-state cutoff, matching the SELECT (claimed
-      // 1h, pending 24h).
+      // 1h, pending 2h).
       .bind(row.id, row.upload_pending === 2 ? claimedCutoff : cutoff)
       .first<{ id: string }>();
     if (deleted) {

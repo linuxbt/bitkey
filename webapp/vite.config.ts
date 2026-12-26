@@ -789,6 +789,11 @@ export default defineConfig(({ mode }) => {
           // with pinned IDs). backup*.zip/export*.zip already above.
           '**/vault*.zip',
           '**/wrangler.toml.local',
+          // deep19440: mirror the bare/prefixed dev-vars and local
+          // wrangler shapes added to .gitignore.
+          '**/dev.vars',
+          '**/*.dev.vars',
+          '**/wrangler*.toml.local',
         ],
       },
       proxy: {

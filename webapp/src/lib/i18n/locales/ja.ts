@@ -1076,6 +1076,7 @@ const ja: Record<string, string> = {
   "txt_save_profile": "プロフィールを保存",
   "txt_save_profile_failed": "プロフィールを保存できませんでした",
   "txt_search_sends": "Send を検索...",
+  "txt_skip_to_main_content": "メインコンテンツへスキップ",
   "txt_session_refresh_failed": "セッションを更新できませんでした。もう一度ログインしてください。",
   "txt_session_refresh_temporarily_unavailable": "セッションの確認が一時的に利用できません。ログイン状態は維持され、自動で再試行します。",
   "txt_search_your_secure_vault": "保管庫を検索...",

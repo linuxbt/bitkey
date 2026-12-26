@@ -1026,6 +1026,7 @@ const zhCN: Record<string, string> = {
   "txt_save_profile": "保存资料",
   "txt_save_profile_failed": "保存资料失败",
   "txt_search_sends": "搜索 Send...",
+  "txt_skip_to_main_content": "跳到主要内容",
   "txt_session_refresh_failed": "会话刷新失败，请重新登录",
   "txt_session_refresh_temporarily_unavailable": "暂时无法验证会话，登录状态已保留，稍后会自动重试",
   "txt_search_your_secure_vault": "搜索你的密码库...",

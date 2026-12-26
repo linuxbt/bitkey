@@ -1076,6 +1076,7 @@ const zhTW: Record<string, string> = {
   "txt_save_profile": "儲存資料",
   "txt_save_profile_failed": "儲存資料失敗",
   "txt_search_sends": "搜尋 Send...",
+  "txt_skip_to_main_content": "跳到主要內容",
   "txt_session_refresh_failed": "工作階段重新整理失敗，請重新登入",
   "txt_session_refresh_temporarily_unavailable": "暫時無法驗證工作階段，登入狀態已保留，稍後會自動重試",
   "txt_search_your_secure_vault": "搜尋你的密碼庫...",

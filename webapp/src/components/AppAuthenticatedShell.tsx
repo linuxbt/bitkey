@@ -169,6 +169,7 @@ export default function AppAuthenticatedShell(props: AppAuthenticatedShellProps)
 
   return (
     <div className="app-page">
+      <a href="#main-content" className="skip-link">{t('txt_skip_to_main_content')}</a>
       <div className="app-shell">
         <header className="topbar">
           <div className="brand">
@@ -215,7 +216,7 @@ export default function AppAuthenticatedShell(props: AppAuthenticatedShellProps)
               {groupedNav}
             </nav>
           </aside>
-          <main className="content">
+          <main id="main-content" tabIndex={-1} className="content">
             <div key={routeAnimationKey} className={`route-stage ${isDomainRulesRoute ? 'route-stage-fixed' : ''} ${isLogRoute ? 'route-stage-log-fixed' : ''}`}>
               <AppMainRoutes {...props.mainRoutesProps} />
             </div>

@@ -437,6 +437,19 @@ function normalizeSendDataSizeField(data: Record<string, unknown>): Record<strin
   return normalized;
 }
 
+// deep19440: response data is whitelist-filtered by type before
+// normalization, mirroring the write path — a legacy row's extra
+// fields (or the other type's payload) must not ride sync/access
+// responses verbatim.
+function responseSendData(send: Send, type: SendType): Record<string, unknown> {
+  const parsed = parseStoredSendData(send);
+  const filtered: Record<string, unknown> = {};
+  for (const key of SEND_DATA_FIELDS[type === SendType.File ? 'file' : 'text']) {
+    if (Object.prototype.hasOwnProperty.call(parsed, key)) filtered[key] = parsed[key];
+  }
+  return normalizeSendDataSizeField(filtered);
+}
+
 // deep17040: one epoch-seconds/ms reading of deletionDate, shared by
 // availability and purge-due so a future epoch is available until it
 // passes instead of reading as unparseable garbage in one place only.
@@ -480,7 +493,10 @@ export function isSendAvailable(
   }
 
   if (send.expirationDate) {
-    const expirationMs = new Date(send.expirationDate).getTime();
+    // deep19440: same epoch/ISO parser as deletionDate — a legacy
+    // epoch expiration read as unparseable garbage here while the
+    // response layer rendered it as a future ISO date.
+    const expirationMs = parseStoredSendDateMs(send.expirationDate);
     // deep840: an unparseable date fails closed, never open.
     if (Number.isNaN(expirationMs) || now >= expirationMs) {
       return false;
@@ -645,7 +661,7 @@ export async function reclaimExpiredPendingSendUploads(
 ): Promise<number> {
   const cutoff = nowMs - LIMITS.storage.pendingUploadTtlMs;
   // Claimed rows only await a put that already had its body parsed;
-  // reconcile them after an hour, matching attachments, not 24h.
+  // reconcile them after an hour, matching attachments, not the 2h pending TTL.
   const claimedCutoff = nowMs - 60 * 60 * 1000;
   const rows = await env.DB
     .prepare(
@@ -971,8 +987,8 @@ export function isSendSyncCompatible(send: Send): boolean {
 }
 
 export function sendToResponse(send: Send): SendResponse {
-  const data = normalizeSendDataSizeField(parseStoredSendData(send));
   const type = wireSendType(send.type);
+  const data = responseSendData(send, type);
   return {
     id: send.id,
     accessId: toAccessId(send.id),
@@ -1010,8 +1026,8 @@ export function sendToResponse(send: Send): SendResponse {
 }
 
 export function sendToAccessResponse(send: Send, creatorIdentifier: string | null): Record<string, unknown> {
-  const data = normalizeSendDataSizeField(parseStoredSendData(send));
   const type = wireSendType(send.type);
+  const data = responseSendData(send, type);
   return {
     id: send.id,
     type,

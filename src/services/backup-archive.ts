@@ -509,6 +509,65 @@ export function assertManifestShape(manifestBytes: Uint8Array, manifest: unknown
 }
 
 
+/**
+ * Raw central-directory scan for a db.enc entry name (deep19440).
+ * The guarded unzip below throws on the first duplicate/oversized
+ * entry in central-directory order, so a V4 archive whose duplicate
+ * entry precedes db.enc never reached the onEntry callback and was
+ * misdetected as a plaintext archive (burning step-up/quota before
+ * the import rejected it). This scan reads only entry names from
+ * the central directory — nothing is inflated — and is used only
+ * when the guarded unzip failed, so the deflate path is untouched.
+ * Any structural anomaly returns false (the archive stays
+ * untrusted/stale via the caller's catch path either way).
+ */
+function archiveCentralDirectoryHasDbEnc(bytes: Uint8Array): boolean {
+  try {
+    if (bytes.byteLength < 22) return false;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    // End of central directory: last 22 bytes plus an optional
+    // comment of up to 64KiB. Scan backwards for its signature and
+    // require the comment length to land exactly on EOF.
+    const scanFloor = Math.max(0, bytes.byteLength - 22 - 0xffff);
+    let eocd = -1;
+    for (let i = bytes.byteLength - 22; i >= scanFloor; i -= 1) {
+      if (view.getUint32(i, true) === 0x06054b50
+        && i + 22 + view.getUint16(i + 20, true) === bytes.byteLength) {
+        eocd = i;
+        break;
+      }
+    }
+    if (eocd < 0) return false;
+    const entryCount = view.getUint16(eocd + 10, true);
+    const directorySize = view.getUint32(eocd + 12, true);
+    const directoryOffset = view.getUint32(eocd + 16, true);
+    // ZIP64 sentinel values are not produced by our exporter; a
+    // forged archive using them stays undetected here and is still
+    // rejected by the guarded unzip / import path.
+    if (entryCount === 0xffff || directorySize === 0xffffffff
+      || directoryOffset === 0xffffffff) return false;
+    if (directoryOffset + directorySize > eocd) return false;
+    const decoder = new TextDecoder();
+    let offset = directoryOffset;
+    const directoryEnd = directoryOffset + directorySize;
+    for (let entry = 0; entry < entryCount; entry += 1) {
+      if (offset + 46 > directoryEnd) return false;
+      if (view.getUint32(offset, true) !== 0x02014b50) return false;
+      const nameLength = view.getUint16(offset + 28, true);
+      const extraLength = view.getUint16(offset + 30, true);
+      const commentLength = view.getUint16(offset + 32, true);
+      const nameStart = offset + 46;
+      const nameEnd = nameStart + nameLength;
+      if (nameEnd + extraLength + commentLength > directoryEnd) return false;
+      if (decoder.decode(bytes.subarray(nameStart, nameEnd)) === 'db.enc') return true;
+      offset = nameEnd + extraLength + commentLength;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function readArchiveExportedAt(bytes: Uint8Array): {
   signedExportedAt: string | null;
   manifestExportedAt: string | null;
@@ -546,6 +605,11 @@ function readArchiveExportedAt(bytes: Uint8Array): {
   } catch {
     // Not a readable archive: exportedAt stays null and stale=true so the
     // confirmation flow treats it as untrusted instead of guessing.
+    // deep19440: the throw may have happened before the db.enc entry
+    // was reached (duplicate/oversized entry earlier in central-
+    // directory order); fall back to the raw name scan so a V4
+    // archive is still detected and refused before quota/step-up.
+    if (!encryptedV4) encryptedV4 = archiveCentralDirectoryHasDbEnc(bytes);
   }
   return { signedExportedAt, manifestExportedAt, encryptedV4 };
 }

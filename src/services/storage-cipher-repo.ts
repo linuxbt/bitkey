@@ -103,6 +103,13 @@ const CIPHER_SCALAR_DATA_KEYS = new Set([
   'last_known_revision_date',
   'archived_date',
   'deleted_date',
+  // deep19440: PascalCase created/updated stamps and the
+  // preserve-revision request flag must never persist in the data
+  // payload either (normalizeCipherForStorage deletes them too).
+  'CreatedAt',
+  'UpdatedAt',
+  'preserveRevisionDate',
+  'PreserveRevisionDate',
 ]);
 
 export function buildCipherData(cipher: Cipher, folderId: string | null): string {

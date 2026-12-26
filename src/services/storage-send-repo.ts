@@ -261,8 +261,31 @@ export async function completeClaimedSendFileUpload(
   return result.meta.changes >= 1;
 }
 
+// deep19440: a stored Send date is still in the future only in one
+// of the two shapes parseStoredSendDateMs accepts — ISO text or a
+// legacy epoch (seconds/ms) — mirroring the trash-purge expression.
+// The old lexical `> nowIso` compare read a future epoch as past
+// (it sorts before any ISO year) and a garbage string sorting after
+// the year as future; both now fail/pass correctly, and anything
+// else (NULL, empty, garbage) matches no branch: fail-closed.
+// Binds, in order: nowIso (ISO instant), nowIso (ISO date), nowMs.
+function sendDateStillFuturePredicate(column: string): string {
+  const value = `TRIM(${column}, char(9,10,13,32))`;
+  return `((${value} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' ` +
+    `AND date(${value}) IS NOT NULL AND ${value} > ?) ` +
+    `OR (length(${value}) = 10 ` +
+    `AND ${value} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' ` +
+    `AND date(${value}) IS NOT NULL AND ${value} > date(?)) ` +
+    `OR (${value} GLOB '[0-9]*' AND length(${value}) BETWEEN 10 AND 13 ` +
+    `AND ${value} NOT GLOB '*[^0-9]*' ` +
+    `AND (CASE WHEN length(${value}) <= 10 THEN CAST(${value} AS INTEGER) * 1000 ` +
+    `ELSE CAST(${value} AS INTEGER) END) > ?))`;
+}
+
 export async function incrementSendAccessCount(db: D1Database, sendId: string): Promise<boolean> {
-  const now = new Date().toISOString();
+  const nowDate = new Date();
+  const now = nowDate.toISOString();
+  const nowMs = nowDate.getTime();
   const result = await db
     .prepare(
       // Never move updated_at backwards: owner writes may stamp it 1ms
@@ -272,10 +295,12 @@ export async function incrementSendAccessCount(db: D1Database, sendId: string): 
       'WHERE id = ? ' +
       'AND COALESCE(disabled, 0) = 0 ' +
       'AND (max_access_count IS NULL OR access_count < max_access_count) ' +
-      "AND (expiration_date IS NULL OR expiration_date = '' OR expiration_date > ?) " +
-      'AND deletion_date > ?'
+      // Expiration is optional: NULL/empty means no expiry.
+      `AND (expiration_date IS NULL OR TRIM(expiration_date, char(9,10,13,32)) = '' ` +
+      `OR ${sendDateStillFuturePredicate('expiration_date')}) ` +
+      `AND ${sendDateStillFuturePredicate('deletion_date')}`
     )
-    .bind(now, sendId, now, now)
+    .bind(now, sendId, now, now, nowMs, now, now, nowMs)
     .run();
   return (result.meta.changes ?? 0) > 0;
 }

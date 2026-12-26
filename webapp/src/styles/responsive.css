@@ -119,7 +119,7 @@
   }
 
   .mobile-page-title {
-    @apply inline;
+    @apply not-sr-only inline overflow-hidden text-ellipsis whitespace-nowrap;
   }
 
   .topbar-actions .user-chip,

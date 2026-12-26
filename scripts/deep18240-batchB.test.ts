@@ -257,8 +257,9 @@ test('deep18240-2: sendToResponse sanitizes dates, numbers and type', () => {
   assert.equal(legacy.key, 'plain key');
   assert.equal(legacy.notes, null);
   assert.equal(legacy.text.hidden, false);
-  assert.equal(legacy.text.size, '0');
-  assert.equal(typeof legacy.text.sizeName, 'string');
+  // deep19440: file-only fields no longer ride a text payload.
+  assert.equal('size' in legacy.text, false);
+  assert.equal('sizeName' in legacy.text, false);
 
   // Access response shares the date/type sanitation.
   const access = sendToAccessResponse(

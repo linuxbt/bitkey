@@ -493,8 +493,14 @@ export class StorageService {
 
   // One D1 batch = one remote round trip; partial test doubles may
   // not implement batch, so fall back to sequential execution there.
-  async batchStatements(statements: D1PreparedStatement[]): Promise<any[]> {
-    if (typeof this.db.batch === 'function') return this.db.batch(statements);
+  // deep19440: the batch must run on the same handle that prepared
+  // the statements — preparing on a primary-anchored session and
+  // batching on the base handle would drop the session constraint.
+  async batchStatements(
+    statements: D1PreparedStatement[],
+    db: D1Database = this.db
+  ): Promise<any[]> {
+    if (typeof db.batch === 'function') return db.batch(statements);
     const results: any[] = [];
     for (const statement of statements) {
       const all = (statement as any).all;
@@ -514,22 +520,26 @@ export class StorageService {
     device: Device | null;
     deviceCount: number;
   }> {
-    await ensureAccountPasskeySchema(this.db);
+    // deep19440: anchor the login lookup to the primary — a lagging
+    // read replica could miss a just-changed password/2FA/device row
+    // (or resurrect a revoked one) at the exact moment it is checked.
+    const db = primaryConsistentDb(this.db);
+    await ensureAccountPasskeySchema(db);
     const normalizedEmail = email.toLowerCase();
     const [userResult, credentialResult, deviceResult, deviceCountResult] = await this.batchStatements([
-      this.db.prepare(`SELECT ${USER_SELECT_COLUMNS} FROM users WHERE email = ?`).bind(normalizedEmail),
-      this.db.prepare(
+      db.prepare(`SELECT ${USER_SELECT_COLUMNS} FROM users WHERE email = ?`).bind(normalizedEmail),
+      db.prepare(
         'SELECT * FROM webauthn_credentials WHERE purpose = ? ' +
         'AND user_id = (SELECT id FROM users WHERE email = ?) ORDER BY created_at ASC'
       ).bind('twoFactor', normalizedEmail),
-      this.db.prepare(
+      db.prepare(
         `SELECT ${DEVICE_SELECT_COLUMNS} FROM devices WHERE device_identifier = ? ` +
         'AND user_id = (SELECT id FROM users WHERE email = ?) LIMIT 1'
       ).bind(deviceIdentifier ?? '', normalizedEmail),
-      this.db.prepare(
+      db.prepare(
         'SELECT COUNT(*) AS count FROM devices WHERE user_id = (SELECT id FROM users WHERE email = ?)'
       ).bind(normalizedEmail),
-    ]);
+    ], db);
     const userRow = userResult.results?.[0] ?? null;
     return {
       user: userRow ? await mapUserRow(userRow, this.accountEncryptionKey) : null,
@@ -554,8 +564,14 @@ export class StorageService {
     );
   }
 
-  async getUserById(id: string): Promise<User | null> {
-    return findStoredUserById(this.db, id, this.accountEncryptionKey);
+  async getUserById(
+    id: string,
+    options: { primaryConsistent?: boolean } = {}
+  ): Promise<User | null> {
+    // deep19440: only callers re-checking a just-proven actor opt
+    // into the primary anchor; ordinary reads stay unanchored.
+    const db = options.primaryConsistent ? primaryConsistentDb(this.db) : this.db;
+    return findStoredUserById(db, id, this.accountEncryptionKey);
   }
 
   // Access-token verification lookup in ONE batch round trip: user
@@ -566,12 +582,16 @@ export class StorageService {
     user: User | null;
     device: Device | null;
   }> {
+    // deep19440: anchor token verification to the primary — a
+    // lagging replica could keep honoring a just-revoked device or
+    // a just-rotated security stamp.
+    const db = primaryConsistentDb(this.db);
     const [userResult, deviceResult] = await this.batchStatements([
-      this.db.prepare(`SELECT ${USER_SELECT_COLUMNS} FROM users WHERE id = ?`).bind(userId),
-      this.db.prepare(
+      db.prepare(`SELECT ${USER_SELECT_COLUMNS} FROM users WHERE id = ?`).bind(userId),
+      db.prepare(
         `SELECT ${DEVICE_SELECT_COLUMNS} FROM devices WHERE user_id = ? AND device_identifier = ? LIMIT 1`
       ).bind(userId, deviceIdentifier ?? ''),
-    ]);
+    ], db);
     const userRow = userResult.results?.[0] ?? null;
     return {
       user: userRow ? await mapUserRow(userRow, this.accountEncryptionKey) : null,

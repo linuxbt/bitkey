@@ -1,3 +1,4 @@
+import { LIMITS } from '../config/limits';
 import type { Attachment, Cipher } from '../types';
 
 type SafeBind = (stmt: D1PreparedStatement, ...values: any[]) => D1PreparedStatement;
@@ -41,8 +42,10 @@ export const ATTACHMENT_UPLOAD_CLAIMED = 2;
  * the dead row (and its quota reservation) lingers. Completed uploads
  * (upload_pending = 0) and claimed uploads (2, reconciled against the blob
  * store by backup export) are never touched by the cleanup.
+ * deep19440: single-sourced from LIMITS (2h) so the cron reclaim,
+ * the backup-export cleanup and the file-Send reclaim cannot drift.
  */
-export const PENDING_ATTACHMENT_TTL_MS = 24 * 60 * 60 * 1000;
+export const PENDING_ATTACHMENT_TTL_MS = LIMITS.storage.pendingUploadTtlMs;
 
 export async function cleanupExpiredPendingAttachments(
   db: D1Database,

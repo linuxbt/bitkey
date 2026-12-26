@@ -767,10 +767,21 @@ const CIPHER_SNAKE_SCALAR_ALIASES = [
   'created_at', 'updated_at', 'archived_at', 'archived_date',
   'deleted_at', 'deleted_date',
 ] as const;
+// deep19440: PascalCase created/updated stamps and the
+// preserve-revision request flag are deleted outright, never folded
+// into createdAt/updatedAt (the columns are server-owned) and never
+// persisted or echoed. buildCipherData strips the same set.
+const CIPHER_NON_PERSISTED_FIELDS = [
+  'CreatedAt', 'UpdatedAt', 'preserveRevisionDate', 'PreserveRevisionDate',
+] as const;
 
 export function normalizeCipherForStorage(cipher: Cipher): Cipher {
   foldPascalAliases(cipher as any, CIPHER_PASCAL_ALIASES);
-  for (const key of [...CIPHER_SERVER_OWNED_FIELDS, ...CIPHER_SNAKE_SCALAR_ALIASES]) {
+  for (const key of [
+    ...CIPHER_SERVER_OWNED_FIELDS,
+    ...CIPHER_SNAKE_SCALAR_ALIASES,
+    ...CIPHER_NON_PERSISTED_FIELDS,
+  ]) {
     delete (cipher as any)[key];
   }
   cipher.login = normalizeCipherLoginForStorage(getAliasedProp(cipher as any, ['login', 'Login']).value);
@@ -1891,6 +1902,11 @@ export function cipherToResponse(
   // spellings of the server-owned scalars either (storage strips
   // them on write; the response layer now matches).
   for (const alias of CIPHER_SNAKE_SCALAR_ALIASES) {
+    delete (passthrough as any)[alias];
+  }
+  // deep19440: nor PascalCase created/updated stamps or the
+  // preserve-revision request flag from a legacy stored row.
+  for (const alias of CIPHER_NON_PERSISTED_FIELDS) {
     delete (passthrough as any)[alias];
   }
   stripDecAndProofFieldsDeep(passthrough);

@@ -1409,6 +1409,11 @@ const MUST_IGNORE = [
   'nested/vault20261226.zip',
   'wrangler.toml.local',
   'nested/wrangler.toml.local',
+  // deep19440: bare/prefixed dev-vars + any local wrangler config.
+  'staging.dev.vars',
+  'nested/staging.dev.vars',
+  'wrangler.kv.toml.local',
+  'nested/wrangler.kv.toml.local',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.

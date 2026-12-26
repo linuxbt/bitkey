@@ -142,8 +142,13 @@
     maxUserSendRows: 2000,
     // Abandoned pending/claimed upload rows (attachment + file Send)
     // are reclaimed by the cron sweep once older than this, releasing
-    // their file-quota reservation (deep360 #24).
-    pendingUploadTtlMs: 24 * 60 * 60 * 1000,
+    // their file-quota reservation (deep360 #24). deep19440: 2h, not
+    // 24h — a normal upload claims within minutes of the metadata
+    // create (upload token lives 5 minutes; renew reissues the token
+    // but never resets the pending clock), and no import/restore flow
+    // parks a pending row, so 24h only let abandoned reservations
+    // hold the file quota a day longer.
+    pendingUploadTtlMs: 2 * 60 * 60 * 1000,
     // Hard row caps for unauthenticated temporary tables.
     maxUnauthenticatedTempRows: 100000,
   },

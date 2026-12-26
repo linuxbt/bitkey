@@ -72,7 +72,9 @@ export async function freshActorAfterProof(
   storage: StorageService,
   snapshot: Pick<User, 'id' | 'status' | 'role' | 'securityStamp' | 'masterPasswordHash'>
 ): Promise<User | null> {
-  const fresh = await storage.getUserById(snapshot.id);
+  // deep19440: primary-anchored re-read — a lagging replica would
+  // hand back the pre-proof row and defeat the freshness check.
+  const fresh = await storage.getUserById(snapshot.id, { primaryConsistent: true });
   if (!fresh || fresh.status !== 'active' || snapshot.status !== 'active') return null;
   if (fresh.role !== snapshot.role
     || fresh.securityStamp !== snapshot.securityStamp

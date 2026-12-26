@@ -194,6 +194,34 @@ async function writeAuditLog(
 }
 
 /**
+ * Audit write after an operation has already committed (deep19440):
+ * a failed audit row must not turn the completed operation into a
+ * reported failure — that invites a needless re-run of an operation
+ * that already took effect (settings saved, archive deleted, key
+ * retired/reset/pinned). Audits that gate releasing bytes (export /
+ * download) stay strict and do not use this wrapper.
+ */
+async function writeAuditBestEffort(
+  label: string,
+  write: () => Promise<void>
+): Promise<void> {
+  try {
+    await write();
+  } catch (error) {
+    console.warn(`${label} completed but its audit log write failed`, {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+async function writeAuditLogBestEffort(
+  label: string,
+  ...args: Parameters<typeof writeAuditLog>
+): Promise<void> {
+  await writeAuditBestEffort(label, () => writeAuditLog(...args));
+}
+
+/**
  * Audit write after a restore has already succeeded: a failed audit
  * row must not turn the completed restore into a reported failure
  * (that invites a needless re-run against cleared trust anchors).
@@ -201,13 +229,52 @@ async function writeAuditLog(
 async function writeRestoreAuditLogBestEffort(
   ...args: Parameters<typeof writeAuditLog>
 ): Promise<void> {
-  try {
-    await writeAuditLog(...args);
-  } catch (error) {
-    console.warn('Restore completed but its audit log write failed', {
-      error: error instanceof Error ? error.message : String(error),
-    });
+  await writeAuditLogBestEffort('Restore', ...args);
+}
+
+/**
+ * Acquire the backup job lease for a manual operation that must not
+ * run concurrently with a backup/restore/purge (deep19440): the same
+ * DO maintenance lease the scheduled purges hold (see
+ * acquireScheduledMaintenanceLease in src/index.ts). Returns a
+ * release function, or null when another run holds the lease.
+ * A heartbeat keeps the lease alive during long operations; the
+ * caller must release in a finally block so exception paths free it.
+ * Exported for regression tests.
+ */
+export async function acquireBackupMaintenanceLease(
+  env: Env
+): Promise<(() => Promise<void>) | null> {
+  const stub = env.BACKUP_TRANSFER_RUNNER.get(
+    env.BACKUP_TRANSFER_RUNNER.idFromName('configured-backup-runner'));
+  const response = await stub.fetch(
+    'https://backup-transfer/internal/acquire-maintenance-lease', { method: 'POST' });
+  if (response.status === 409) return null;
+  if (!response.ok) {
+    throw new Error(`Maintenance lease request failed: ${response.status}`);
   }
+  const { token } = await response.json<{ token: string }>();
+  if (!token || typeof token !== 'string') {
+    throw new Error('Maintenance lease request failed: missing token');
+  }
+  const heartbeat = setInterval(() => {
+    void stub.fetch('https://backup-transfer/internal/touch-maintenance-lease', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    }).catch(() => undefined);
+  }, 30_000);
+  let released = false;
+  return async () => {
+    if (released) return;
+    released = true;
+    clearInterval(heartbeat);
+    await stub.fetch('https://backup-transfer/internal/release-maintenance-lease', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+  };
 }
 
 function getBackupDestinationSummary(destination: BackupDestinationRecord | null): Record<string, unknown> {
@@ -2858,7 +2925,9 @@ export async function handleUpdateAdminBackupSettings(request: Request, env: Env
     }
     return attachRotatedRecoveryCode(errorResponse(error instanceof Error ? error.message : 'Backup settings could not be saved', 409), stepUpResult);
   }
-  await writeAuditLog(storage, actorUser.id, 'admin.backup.settings.update', 'backup', null, {
+  // deep19440: settings are already saved; audit is best-effort so a
+  // failed audit row does not report the committed save as failed.
+  await writeAuditLogBestEffort('Backup settings update', storage, actorUser.id, 'admin.backup.settings.update', 'backup', null, {
     destinationCount: next.destinations.length,
     scheduledDestinationCount: next.destinations.filter((destination) => destination.schedule.enabled).length,
   }, request);
@@ -3214,17 +3283,35 @@ export async function handleDeleteAdminRemoteBackup(request: Request, env: Env, 
   } catch (error) {
     return errorResponse(error instanceof Error ? error.message : 'Remote backup delete failed', 409);
   }
-  const stepUpError = await requireStepUpProof(actorUser, env, body as Record<string, unknown>, stepUpResult);
-  if (stepUpError) return attachRotatedRecoveryCode(stepUpError, stepUpResult);
+  // deep19440: hold the DO maintenance/job lease across the delete
+  // so it cannot race a backup run uploading/pruning the same
+  // destination. Acquired before step-up so a busy lease (409) does
+  // not burn the single-use proof.
+  let releaseLease: (() => Promise<void>) | null;
   try {
+    releaseLease = await acquireBackupMaintenanceLease(env);
+  } catch (error) {
+    return attachRotatedRecoveryCode(
+      errorResponse(error instanceof Error ? error.message : 'Remote backup delete failed', 409), stepUpResult);
+  }
+  if (!releaseLease) {
+    return attachRotatedRecoveryCode(
+      errorResponse('Another backup or restore run is already in progress', 409), stepUpResult);
+  }
+  try {
+    const stepUpError = await requireStepUpProof(actorUser, env, body as Record<string, unknown>, stepUpResult);
+    if (stepUpError) return attachRotatedRecoveryCode(stepUpError, stepUpResult);
     await deleteRemoteBackupFile(destination, path, env.BACKUP_ALLOWED_HOSTS);
-    await writeAuditLog(storage, actorUser.id, 'admin.backup.remote.delete', 'backup', null, {
+    // deep19440: the archive is already deleted; audit best-effort.
+    await writeAuditLogBestEffort('Remote backup delete', storage, actorUser.id, 'admin.backup.remote.delete', 'backup', null, {
       ...getBackupDestinationSummary(destination),
       remotePath: path,
     }, request);
     return attachRotatedRecoveryCode(jsonResponse({ object: 'backup-remote-delete', deleted: true, path }), stepUpResult);
   } catch (error) {
     return attachRotatedRecoveryCode(errorResponse(error instanceof Error ? error.message : 'Remote backup delete failed', 409), stepUpResult);
+  } finally {
+    await releaseLease().catch(() => undefined);
   }
 }
 
@@ -3388,79 +3475,103 @@ export async function handleAdminExportBackup(request: Request, env: Env, actorU
     return errorResponse('Backup export payload is invalid', 400);
   }
   const stepUpResult: TwoFactorStepUpResult = {};
-  const verificationError = await requireBackupUserVerification(actorUser, String(body?.masterPasswordHash || ''), env, (body || {}) as Record<string, unknown>, { stepUpResult });
+  // Password first, then the lease, then step-up (deep19440): a busy
+  // lease returns 409 without burning the single-use proof, and an
+  // unverified session cannot hold the lease.
+  const verificationError = await requireBackupUserVerification(actorUser, String(body?.masterPasswordHash || ''), env, (body || {}) as Record<string, unknown>, { stepUp: false });
   if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
-  let archive: BackupArchiveBundle;
+  // Hold the DO maintenance/job lease for the whole export (archive
+  // snapshot + blob reads are two phases; the entry quiesce check
+  // alone let a purge/restore start mid-export and delete blobs the
+  // snapshot still referenced). Same lease as the scheduled purges.
+  let releaseLease: (() => Promise<void>) | null;
   try {
-    const progress = async (event: {
-      step: string;
-      fileName?: string;
-      stageTitle: string;
-      stageDetail: string;
-      includeAttachments: boolean;
-    }) => {
+    releaseLease = await acquireBackupMaintenanceLease(env);
+  } catch (error) {
+    return attachRotatedRecoveryCode(
+      errorResponse(error instanceof Error ? error.message : 'Backup export failed', 500), stepUpResult);
+  }
+  if (!releaseLease) {
+    return attachRotatedRecoveryCode(
+      errorResponse('Another backup or restore run is already in progress', 409), stepUpResult);
+  }
+  try {
+    const stepUpError = await requireStepUpProof(actorUser, env, (body || {}) as Record<string, unknown>, stepUpResult);
+    if (stepUpError) return attachRotatedRecoveryCode(stepUpError, stepUpResult);
+    let archive: BackupArchiveBundle;
+    try {
+      const progress = async (event: {
+        step: string;
+        fileName?: string;
+        stageTitle: string;
+        stageDetail: string;
+        includeAttachments: boolean;
+      }) => {
+        await notifyUserBackupProgress(
+          env,
+          actorUser.id,
+          {
+            operation: 'backup-export',
+            source: 'local',
+            step: `export_${event.step}`,
+            fileName: event.fileName || '',
+            stageTitle: event.stageTitle,
+            stageDetail: event.stageDetail,
+          },
+          targetDeviceIdentifier
+        );
+      };
+      archive = await buildBackupArchive(env, new Date(), {
+        includeAttachments: body?.includeAttachments === true,
+        progress,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Backup export failed';
       await notifyUserBackupProgress(
         env,
         actorUser.id,
         {
           operation: 'backup-export',
           source: 'local',
-          step: `export_${event.step}`,
-          fileName: event.fileName || '',
-          stageTitle: event.stageTitle,
-          stageDetail: event.stageDetail,
+          step: 'export_failed',
+          fileName: '',
+          stageTitle: 'txt_backup_export_progress_failed_title',
+          stageDetail: 'txt_backup_export_progress_failed_detail',
+          done: true,
+          ok: false,
+          error: message,
         },
         targetDeviceIdentifier
       );
-    };
-    archive = await buildBackupArchive(env, new Date(), {
-      includeAttachments: body?.includeAttachments === true,
-      progress,
-    });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : 'Backup export failed';
-    await notifyUserBackupProgress(
-      env,
-      actorUser.id,
-      {
-        operation: 'backup-export',
-        source: 'local',
-        step: 'export_failed',
-        fileName: '',
-        stageTitle: 'txt_backup_export_progress_failed_title',
-        stageDetail: 'txt_backup_export_progress_failed_detail',
-        done: true,
-        ok: false,
-        error: message,
+      return attachRotatedRecoveryCode(errorResponse(message, message.includes('blob missing') ? 409 : 500), stepUpResult);
+    }
+
+    await writeAuditLog(storage, actorUser.id, 'admin.backup.export', 'backup', null, {
+      users: archive.manifest.tableCounts.users,
+      ciphers: archive.manifest.tableCounts.ciphers,
+      attachments: archive.manifest.tableCounts.attachments,
+      compressedBytes: archive.bytes.byteLength,
+      includesAttachments: archive.manifest.includes.attachments,
+      // deep5280: a local export that skipped pending attachments is
+      // incomplete; surface it in the audit row and (below) to the
+      // caller, like the remote run's sizeWarnings already do.
+      skippedPendingAttachments: archive.manifest.skippedPendingAttachments || 0,
+      sizeWarnings: archive.manifest.sizeWarnings || [],
+    }, request);
+
+    return attachRotatedRecoveryCode(new Response(archive.bytes, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/zip',
+        'Content-Disposition': contentDispositionAttachment(archive.fileName, 'bitkey_backup.zip'),
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Backup-Skipped-Pending-Attachments': String(archive.manifest.skippedPendingAttachments || 0),
       },
-      targetDeviceIdentifier
-    );
-    return attachRotatedRecoveryCode(errorResponse(message, message.includes('blob missing') ? 409 : 500), stepUpResult);
+    }), stepUpResult);
+  } finally {
+    await releaseLease().catch(() => undefined);
   }
-
-  await writeAuditLog(storage, actorUser.id, 'admin.backup.export', 'backup', null, {
-    users: archive.manifest.tableCounts.users,
-    ciphers: archive.manifest.tableCounts.ciphers,
-    attachments: archive.manifest.tableCounts.attachments,
-    compressedBytes: archive.bytes.byteLength,
-    includesAttachments: archive.manifest.includes.attachments,
-    // deep5280: a local export that skipped pending attachments is
-    // incomplete; surface it in the audit row and (below) to the
-    // caller, like the remote run's sizeWarnings already do.
-    skippedPendingAttachments: archive.manifest.skippedPendingAttachments || 0,
-    sizeWarnings: archive.manifest.sizeWarnings || [],
-  }, request);
-
-  return attachRotatedRecoveryCode(new Response(archive.bytes, {
-    status: 200,
-    headers: {
-      'Content-Type': 'application/zip',
-      'Content-Disposition': contentDispositionAttachment(archive.fileName, 'bitkey_backup.zip'),
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-      'X-Backup-Skipped-Pending-Attachments': String(archive.manifest.skippedPendingAttachments || 0),
-    },
-  }), stepUpResult);
 }
 
 export async function handleDownloadAdminBackupAttachment(request: Request, env: Env, actorUser: User): Promise<Response> {
@@ -3627,6 +3738,22 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
         errorResponse(
           signaturePrecheck.warning || 'Backup signature verification failed', 400),
         stepUpResult);
+    }
+    // deep19440: an external destination id that does not exist in
+    // the current settings can never import; refuse it before the
+    // daily restore quota is deducted instead of burning the slot
+    // and failing inside the durable object. The DO re-validates
+    // authoritatively (settings may change in between).
+    if (externalDestinationId) {
+      try {
+        const settings = await loadBackupSettings(
+          new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), env, 'UTC');
+        requireBackupDestination(settings, externalDestinationId);
+      } catch (error) {
+        return attachRotatedRecoveryCode(
+          errorResponse(error instanceof Error ? error.message : 'Backup destination not found', 409),
+          stepUpResult);
+      }
     }
     const restoreReservation: { bucketKey?: string } = {};
     const denied = await enforceInstanceDailyLimit(env.DB, 'restores', 1, restoreReservation);
@@ -3825,15 +3952,17 @@ export async function handleResetBackupSignerKey(request: Request, env: Env, act
     const result = await resetBackupSignerKey(env, actorUser.id, {
       pinPreviousSigner: body?.pinPreviousSigner === true,
     });
-    await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
-      actorUserId: actorUser.id,
-      action: 'backup_signer_key_reset',
-      category: 'security',
-      level: 'security',
-      targetType: 'backup_signer_key',
-      targetId: (result as { keyId?: string })?.keyId || null,
-      metadata: { pinPreviousSigner: body?.pinPreviousSigner === true, ...auditRequestMetadata(request) },
-    });
+    // deep19440: operation already committed; audit best-effort.
+    await writeAuditBestEffort('Backup signer key reset', () => writeAuditEvent(
+      new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
+        actorUserId: actorUser.id,
+        action: 'backup_signer_key_reset',
+        category: 'security',
+        level: 'security',
+        targetType: 'backup_signer_key',
+        targetId: (result as { keyId?: string })?.keyId || null,
+        metadata: { pinPreviousSigner: body?.pinPreviousSigner === true, ...auditRequestMetadata(request) },
+      }));
     return attachRotatedRecoveryCode(
       jsonResponse({ object: 'backup-signer-key', ...result }), stepUpResult);
   } catch (error) {
@@ -3913,15 +4042,17 @@ export async function handleRetireBackupPublicKey(request: Request, env: Env, ac
       }
       return disabled.disabledCount;
     });
-    await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
-      actorUserId: actorUser.id,
-      action: 'backup_public_key_retired',
-      category: 'security',
-      level: 'security',
-      targetType: 'backup_public_key',
-      targetId: keyId,
-      metadata: { disabledScheduleCount: disabledCount, ...auditRequestMetadata(request) },
-    });
+    // deep19440: operation already committed; audit best-effort.
+    await writeAuditBestEffort('Backup public key retirement', () => writeAuditEvent(
+      new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
+        actorUserId: actorUser.id,
+        action: 'backup_public_key_retired',
+        category: 'security',
+        level: 'security',
+        targetType: 'backup_public_key',
+        targetId: keyId,
+        metadata: { disabledScheduleCount: disabledCount, ...auditRequestMetadata(request) },
+      }));
     return attachRotatedRecoveryCode(
       jsonResponse({ object: 'backup-public-key', retired: keyId, disabledScheduleCount: disabledCount }),
       stepUpResult);
@@ -3999,15 +4130,17 @@ export async function handleAddTrustedBackupSignerKey(request: Request, env: Env
   try {
     const { addTrustedBackupSignerKey } = await import('../services/backup-v4');
     await addTrustedBackupSignerKey(env, keyId, String(body?.publicKey || ''));
-    await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
-      actorUserId: actorUser.id,
-      action: 'backup_trusted_signer_key_added',
-      category: 'security',
-      level: 'security',
-      targetType: 'backup_trusted_signer_key',
-      targetId: keyId,
-      metadata: { keyId },
-    });
+    // deep19440: operation already committed; audit best-effort.
+    await writeAuditBestEffort('Trusted signer key addition', () => writeAuditEvent(
+      new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
+        actorUserId: actorUser.id,
+        action: 'backup_trusted_signer_key_added',
+        category: 'security',
+        level: 'security',
+        targetType: 'backup_trusted_signer_key',
+        targetId: keyId,
+        metadata: { keyId },
+      }));
     return attachRotatedRecoveryCode(
       jsonResponse({ object: 'backup-trusted-signer-key', keyId }), stepUpResult);
   } catch (error) {
@@ -4046,15 +4179,17 @@ export async function handleDeleteTrustedBackupSignerKey(request: Request, env: 
     const { removeTrustedBackupSignerKey } = await import('../services/backup-v4');
     const removed = await removeTrustedBackupSignerKey(env, keyId);
     if (removed > 0) {
-      await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
-        actorUserId: actorUser.id,
-        action: 'backup_trusted_signer_key_removed',
-        category: 'security',
-        level: 'security',
-        targetType: 'backup_trusted_signer_key',
-        targetId: keyId,
-        metadata: { keyId },
-      });
+      // deep19440: operation already committed; audit best-effort.
+      await writeAuditBestEffort('Trusted signer key removal', () => writeAuditEvent(
+        new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
+          actorUserId: actorUser.id,
+          action: 'backup_trusted_signer_key_removed',
+          category: 'security',
+          level: 'security',
+          targetType: 'backup_trusted_signer_key',
+          targetId: keyId,
+          metadata: { keyId },
+        }));
     }
     if (removed === 0) {
       return attachRotatedRecoveryCode(

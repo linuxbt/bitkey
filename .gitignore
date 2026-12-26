@@ -503,3 +503,9 @@ backup*.zip
 export*.zip
 vault*.zip
 wrangler.toml.local
+
+# deep19440: bare/prefixed dev-vars and any local wrangler config
+# (pinned IDs). *.dev.vars cannot match the .dev.vars.example template.
+dev.vars
+*.dev.vars
+wrangler*.toml.local

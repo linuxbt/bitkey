@@ -27,9 +27,35 @@
   letter-spacing: -0.035em;
 }
 
+/* deep19440: sr-only on desktop (not display:none) so the page h1
+   stays in the accessibility tree; mobile restores it inline. */
 .mobile-page-title {
-  @apply hidden min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-[19px] font-extrabold leading-tight text-slate-900;
+  @apply sr-only min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-[19px] font-extrabold leading-tight text-slate-900;
   max-width: min(58vw, 240px);
+}
+
+/* deep19440: skip link, visually hidden until focused. */
+.skip-link {
+  @apply sr-only;
+}
+
+.skip-link:focus {
+  position: fixed;
+  top: 8px;
+  left: 8px;
+  z-index: 100;
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: 8px 12px;
+  overflow: visible;
+  clip: auto;
+  clip-path: none;
+  white-space: normal;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 8px;
 }
 
 .brand-logo {

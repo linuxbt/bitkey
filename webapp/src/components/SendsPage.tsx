@@ -391,7 +391,7 @@ export default function SendsPage(props: SendsPageProps) {
 
       <section className="list-col">
         <div className="list-head">
-          <input autoComplete="off"
+          <input autoComplete="off" spellcheck={false} autoCapitalize="none" autoCorrect="off"
             type="search"
             aria-label={t('txt_search_sends')}
             className="search-input"

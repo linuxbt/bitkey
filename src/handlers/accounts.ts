@@ -1569,15 +1569,14 @@ async function yubiKeySettingsResponse(storage: StorageService, env: Env, user: 
     ...yubiKeyResponse(user),
     YubicoConfigured: !!credentials?.clientId,
     YubicoCanManage: canManageCredentials,
-    ...(canManageCredentials
+    ...(canManageCredentials && options.includeSecretKey !== false
       ? {
           YubicoClientId: credentials?.clientId ?? '',
-          // deep3240: the identical-resubmit short-circuit below runs
-          // without step-up proof, so it must not re-disclose the
-          // Yubico secret key; only step-up-proven paths include it.
-          ...(options.includeSecretKey === false
-            ? {}
-            : { YubicoSecretKey: credentials?.secretKey ?? '' }),
+          // deep3240/deep19440: the identical-resubmit short-circuit
+          // below runs without step-up proof, so it must not
+          // re-disclose the Yubico client id or secret key; only
+          // step-up-proven paths include them.
+          YubicoSecretKey: credentials?.secretKey ?? '',
         }
       : {}),
   };
