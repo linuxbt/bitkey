@@ -270,7 +270,7 @@ The offline record and opt-in preference use a randomly salted account hash to a
 
 ## Security upgrade and backup compatibility
 
-Variable count, in one place: without remote backups there are five variables — `ADMIN_SETUP_KEY`, `JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY` and `WEBAUTHN_RP_ID` (or `WEBAUTHN_ALLOWED_ORIGINS` instead) as runtime Secrets, plus the `SKIP_DEPENDENCY_INSTALL=1` build variable; delete `ADMIN_SETUP_KEY` after registering the first administrator, leaving four. Remote backups add three more Secrets: `BACKUP_SETTINGS_ENCRYPTION_KEY`, `BACKUP_ALLOWED_HOSTS` and `BACKUP_ENCRYPTION_KEY`. `JWT_SECRET` is a strong random string of at least 32 characters and `ACCOUNT_ENCRYPTION_KEY` a 32-byte random value encoded as standard Base64 (44 characters ending in `=`), each generated independently. Keep these outside the repository and build variables. Preserve the account key to read existing 2FA data. Instance backups use the hybrid ML-KEM-1024 + P-384 recovery key described in [backup recovery keys](#backup-recovery-keys) instead of a server-held symmetric backup key.
+Variable count, in one place: without remote backups there are five variables — `ADMIN_SETUP_KEY`, `JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY` and `WEBAUTHN_RP_ID` (or `WEBAUTHN_ALLOWED_ORIGINS` instead, or both — with both set there are six variables and five remain after registration; the RP ID then comes from `WEBAUTHN_RP_ID` and the allowed origins are the union of both) as runtime Secrets, plus the `SKIP_DEPENDENCY_INSTALL=1` build variable; delete `ADMIN_SETUP_KEY` after registering the first administrator, leaving four. Remote backups add three more Secrets: `BACKUP_SETTINGS_ENCRYPTION_KEY`, `BACKUP_ALLOWED_HOSTS` and `BACKUP_ENCRYPTION_KEY`. `JWT_SECRET` is a strong random string of at least 32 characters and `ACCOUNT_ENCRYPTION_KEY` a 32-byte random value encoded as standard Base64 (44 characters ending in `=`), each generated independently. Keep these outside the repository and build variables. Preserve the account key to read existing 2FA data. Instance backups use the hybrid ML-KEM-1024 + P-384 recovery key described in [backup recovery keys](#backup-recovery-keys) instead of a server-held symmetric backup key.
 
 **Remote backup upgrade**
 
@@ -334,7 +334,7 @@ npm ci --legacy-peer-deps
 npx --no-install tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_YYYYMMDD_HHMMSS_abcde.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --signer-key $HOME\BitkeyRecovery\backup-signer-public.json --out-dir .\restored
 ```
 
-Import the produced `bitkey-restore-*.zip` under Administration settings, Backup, Restore backup. The server never sees the recovery private key. The decrypted archive is plaintext vault data: the CLI writes it owner-only (`0600` on POSIX), and it must be deleted as soon as the restore completes.
+Import the produced `bitkey-restore-*.zip` under Administration settings, Backup, Restore backup. The server never sees the recovery private key. When `BACKUP_ENCRYPTION_KEY` was set at backup time, the CLI removes only the outer ML-KEM-1024 + P-384 layer: the produced archive still carries the inner `db.inner` ciphertext, the server decrypts that inner layer in memory, and plaintext never crosses the network. Without the inner layer, the decrypted archive is plaintext vault data. Either way the CLI writes it owner-only (`0600` on POSIX), and it must be deleted as soon as the restore completes.
 
 Initialization migrates plaintext 2FA secrets/recovery codes to authenticated encryption and existing API keys to hashes. Missing account encryption keys block migration instead of discarding credentials. Existing API keys work only when enabled and cannot be read back. Newly created keys are shown once. Password/related 2FA changes invalidate API keys, and key rotation revokes sessions. Legacy refresh sessions lacking security stamps or absolute expiry require login again.
 
@@ -342,7 +342,7 @@ Initialization migrates plaintext 2FA secrets/recovery codes to authenticated en
 
 Instance backup format 4 encrypts `db.enc` with ML-KEM-1024 + P-384 hybrid KEM + XAES-256-GCM and authenticates `manifest.json`. The manifest is readable and can reveal attachment IDs, sizes and counts. Attachments retain their client-side encryption. Remote backups can store them separately from the ZIP. Download and decrypt attachments as part of a restore test.
 
-Instance backup restore requires a plaintext archive. Decrypt the format 4 archive locally with your recovery file and passphrase first. Keep the original instance and trusted backups before upgrading, then create a format 4 backup and test a full decrypt-and-restore. The recovery private key is required for any restore; it never leaves your device. The destination instance re-encrypts restored 2FA secrets with its `ACCOUNT_ENCRYPTION_KEY`.
+Instance backup restore takes the archive the recovery CLI produces after local decryption: with `BACKUP_ENCRYPTION_KEY` set it still contains the inner `db.inner` ciphertext (the server decrypts the inner layer in memory, so plaintext never crosses the network); without it, it is a plaintext archive. Decrypt the format 4 archive locally with your recovery file and passphrase first. Keep the original instance and trusted backups before upgrading, then create a format 4 backup and test a full decrypt-and-restore. The recovery private key is required for any restore; it never leaves your device. The destination instance re-encrypts restored 2FA secrets with its `ACCOUNT_ENCRYPTION_KEY`.
 
 Instance backups exclude Sends, devices, refresh sessions, API keys, push credentials and global Yubico credentials. **Replacement restore clears these existing records**, so preserve Sends separately. Restored outbound backup schedules require administrator reactivation. Scheduled-backup intervals run 1–720 hours: at ≤24 hours a schedule starts at the selected time in the selected timezone, repeats every chosen number of hours and resets from that start time each day; above 24 hours it repeats on a fixed anchor-date grid (48 hours means every other day at the start time) with no daily reset. Backup destinations require HTTPS and cannot redirect. Restores check account and attachment quotas before writing files.
 
@@ -415,7 +415,7 @@ This section is self-contained for a first deployment. The [beginner guide](./Bi
    - **Remote backup only:** `BACKUP_SETTINGS_ENCRYPTION_KEY` — needed only for remote backups; another independent 32-byte standard-Base64 value, required before saving WebDAV/S3 backup settings. Do not set it if you do not use remote backups.
    - **Remote backup only:** `BACKUP_ENCRYPTION_KEY` — needed only for remote backups (recommended then); another independent 32-byte standard-Base64 value; inner XAES-256-GCM backup layer so a restore uploads only ciphertext (unset keeps single-layer backups whose restore uploads the plaintext archive). Once inner-layer backups exist, losing it makes them unrestorable.
    - **Required (temporary):** `ADMIN_SETUP_KEY` — one-time first-administrator key you choose (strong random string; type **Secret**, not Text); delete it after registration.
-   - **Required:** `WEBAUTHN_RP_ID` — bare hostname of your domain (no protocol), required for web-vault passkeys; alternatively `WEBAUTHN_ALLOWED_ORIGINS` with `https://<your-domain>` (no trailing slash).
+   - **Required:** `WEBAUTHN_RP_ID` — bare hostname of your domain (no protocol), required for web-vault passkeys; alternatively `WEBAUTHN_ALLOWED_ORIGINS` with `https://<your-domain>` (no trailing slash). Either one or both may be set; with both, the RP ID is `WEBAUTHN_RP_ID` and the allowed origins are the union of both variables.
    - **Remote backup only:** `BACKUP_ALLOWED_HOSTS` — comma-separated exact trusted hostnames (type **Secret**).
    Apply/deploy the configuration if the dashboard prompts.
 5. Give the Worker a URL: **Settings → Domains & Routes → Add → Custom Domain**, or set `workers_dev = true` in both Wrangler templates (`wrangler.kv.toml` and `wrangler.toml`, mirrored in `wrangler.my.toml` if you have one) and redeploy (see [Worker URLs](#worker-urls)). Without one, a successful deployment has no public address.
@@ -493,7 +493,8 @@ npx --no-install wrangler secret put BACKUP_ENCRYPTION_KEY -c wrangler.kv.toml
 # One-time first-administrator key you choose; delete after registration:
 npx --no-install wrangler secret put ADMIN_SETUP_KEY -c wrangler.kv.toml
 # Web-vault passkeys: WEBAUTHN_RP_ID is the bare hostname; or set
-# WEBAUTHN_ALLOWED_ORIGINS=https://<your-domain> instead (choose one):
+# WEBAUTHN_ALLOWED_ORIGINS=https://<your-domain> instead (either, or
+# both — with both, allowed origins are the union):
 npx --no-install wrangler secret put WEBAUTHN_RP_ID -c wrangler.kv.toml
 # Only for remote backups, exact trusted hostnames, comma-separated:
 npx --no-install wrangler secret put BACKUP_ALLOWED_HOSTS -c wrangler.kv.toml

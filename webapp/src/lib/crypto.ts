@@ -2,7 +2,7 @@ import { Decoder, Encoder } from 'cbor-x';
 import { assertCborStructure } from '@shared/cbor-precheck';
 
 export const WEB_CRYPTO_UNAVAILABLE_MESSAGE =
-  'Secure browser cryptography is unavailable. Open NodeWarden over HTTPS in a supported browser.';
+  'Secure browser cryptography is unavailable. Open Bitkey over HTTPS in a supported browser.';
 
 export class WebCryptoUnavailableError extends Error {
   constructor() {

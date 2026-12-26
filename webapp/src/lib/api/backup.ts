@@ -211,6 +211,9 @@ export interface AdminBackupExportPayload {
   // deep5280: pending attachments the export skipped (no uploaded
   // blob); the archive does not contain them and the UI must warn.
   skippedPendingAttachments: number;
+  // deep43440 D5: invalid-id/blob rows the export skipped
+  // (X-Backup-Skipped-Invalid-Attachments); same warn duty.
+  skippedInvalidAttachments: number;
 }
 
 export interface BackupExportClientProgressEvent {
@@ -259,7 +262,10 @@ export async function exportAdminBackup(
   const skippedHeader = Number(resp.headers.get('X-Backup-Skipped-Pending-Attachments'));
   const skippedPendingAttachments = Number.isInteger(skippedHeader) && skippedHeader > 0
     ? skippedHeader : 0;
-  return { fileName, mimeType, bytes, skippedPendingAttachments };
+  const skippedInvalidHeader = Number(resp.headers.get('X-Backup-Skipped-Invalid-Attachments'));
+  const skippedInvalidAttachments = Number.isInteger(skippedInvalidHeader) && skippedInvalidHeader > 0
+    ? skippedInvalidHeader : 0;
+  return { fileName, mimeType, bytes, skippedPendingAttachments, skippedInvalidAttachments };
 }
 
 export async function buildCompleteAdminBackupExport(
@@ -550,7 +556,7 @@ export async function downloadRemoteBackup(
   // Remote archives report skipped pending attachments through the
   // run's sizeWarnings at backup time; a later download has no
   // fresh count to surface here.
-  return { fileName, mimeType, bytes, skippedPendingAttachments: 0 };
+  return { fileName, mimeType, bytes, skippedPendingAttachments: 0, skippedInvalidAttachments: 0 };
 }
 
 export function extractBackupFileChecksumPrefix(fileName: string): string | null {

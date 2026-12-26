@@ -59,7 +59,7 @@ WEBAUTHN_ALLOWED_ORIGINS=https://localhost:8787
 # WEBAUTHN_RP_ID=localhost
 #
 # Passkey display name shown by prompts. The code default is
-# "NodeWarden" (DEFAULT_RP_NAME in src/utils/account-passkeys.ts);
+# "Bitkey" (DEFAULT_RP_NAME in src/utils/account-passkeys.ts);
 # set this only to show a different name.
 # WEBAUTHN_RP_NAME=Bitkey
 #

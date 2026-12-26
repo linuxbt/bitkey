@@ -76,7 +76,7 @@ function PasswordHistoryDialog(props: {
           {props.entries.map((entry, index) => (
             <div key={`password-history-${index}-${entry.lastUsedDate || 'none'}`} className="password-history-item">
               <div className="password-history-copy">
-                <button type="button" className="btn btn-secondary small password-history-copy-btn" aria-label={t('txt_copy')} onClick={() => copyToClipboard(entry.password)}>
+                <button type="button" className="btn btn-secondary small password-history-copy-btn" aria-label={`${t('txt_copy')} ${t('txt_password')}`} onClick={() => copyToClipboard(entry.password)}>
                   <Clipboard size={16} />
                 </button>
               </div>
@@ -208,7 +208,7 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
                   <strong className="value-ellipsis" title={props.selectedCipher.login.decUsername || ''}>{props.selectedCipher.login.decUsername || ''}</strong>
                 </div>
                 <div className="kv-actions">
-                  <button type="button" className="btn btn-secondary small" onClick={() => copyToClipboard(props.selectedCipher.login?.decUsername || '', { secret: false })}>
+                  <button type="button" className="btn btn-secondary small" aria-label={`${t('txt_copy')} ${t('txt_username')}`} onClick={() => copyToClipboard(props.selectedCipher.login?.decUsername || '', { secret: false })}>
                     <Clipboard size={14} className="btn-icon" /> {t('txt_copy')}
                   </button>
                 </div>
@@ -219,11 +219,11 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
                   <strong>{props.showPassword ? props.selectedCipher.login.decPassword || '' : maskSecret(props.selectedCipher.login.decPassword || '')}</strong>
                 </div>
                 <div className="kv-actions">
-                  <button type="button" className="btn btn-secondary small" onClick={props.onToggleShowPassword}>
+                  <button type="button" className="btn btn-secondary small" aria-label={`${props.showPassword ? t('txt_hide') : t('txt_reveal')} ${t('txt_password')}`} onClick={props.onToggleShowPassword}>
                     {props.showPassword ? <EyeOff size={14} className="btn-icon" /> : <Eye size={14} className="btn-icon" />}
                     {props.showPassword ? t('txt_hide') : t('txt_reveal')}
                   </button>
-                  <button type="button" className="btn btn-secondary small" onClick={() => copyToClipboard(props.selectedCipher.login?.decPassword || '')}>
+                  <button type="button" className="btn btn-secondary small" aria-label={`${t('txt_copy')} ${t('txt_password')}`} onClick={() => copyToClipboard(props.selectedCipher.login?.decPassword || '')}>
                     <Clipboard size={14} className="btn-icon" /> {t('txt_copy')}
                   </button>
                   <button type="button" className="btn btn-secondary small" disabled={checkingBreach || !props.selectedCipher.login?.decPassword} onClick={() => void checkBreach()}>
@@ -270,7 +270,7 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
                     </div>
                   </div>
                   <div className="kv-actions">
-                    <button type="button" className="btn btn-secondary small" onClick={() => copyToClipboard(props.totpLive?.code || '')}>
+                    <button type="button" className="btn btn-secondary small" aria-label={`${t('txt_copy')} ${t('txt_totp')}`} onClick={() => copyToClipboard(props.totpLive?.code || '')}>
                       <Clipboard size={14} className="btn-icon" /> {t('txt_copy')}
                     </button>
                   </div>
@@ -308,7 +308,7 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
                         <ExternalLink size={14} className="btn-icon" /> {t('txt_open')}
                       </button>
                       )}
-                      <button type="button" className="btn btn-secondary small" onClick={() => copyToClipboard(value)}>
+                      <button type="button" className="btn btn-secondary small" aria-label={`${t('txt_copy')} ${t('txt_website')}`} onClick={() => copyToClipboard(value)}>
                         <Clipboard size={14} className="btn-icon" /> {t('txt_copy')}
                       </button>
                     </div>}
@@ -361,14 +361,14 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
                   </strong>
                 </div>
                 <div className="kv-actions">
-                  <button type="button" className="btn btn-secondary small" onClick={() => {
+                  <button type="button" className="btn btn-secondary small" aria-label={`${sshPrivateKeyVisible ? t('txt_hide') : t('txt_reveal')} ${t('txt_private_key')}`} onClick={() => {
                     setSshRevealRevisionKey(sshRevisionKey);
                     setShowSshPrivateKey((value) => (sshPrivateKeyVisible ? !value : true));
                   }}>
                     {sshPrivateKeyVisible ? <EyeOff size={14} className="btn-icon" /> : <Eye size={14} className="btn-icon" />}
                     {sshPrivateKeyVisible ? t('txt_hide') : t('txt_reveal')}
                   </button>
-                  <button type="button" className="btn btn-secondary small" onClick={() => copyToClipboard(props.selectedCipher.sshKey?.decPrivateKey || '')}>
+                  <button type="button" className="btn btn-secondary small" aria-label={`${t('txt_copy')} ${t('txt_private_key')}`} onClick={() => copyToClipboard(props.selectedCipher.sshKey?.decPrivateKey || '')}>
                     <Clipboard size={14} className="btn-icon" /> {t('txt_copy')}
                   </button>
                 </div>
@@ -381,7 +381,7 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
                   </strong>
                 </div>
                 <div className="kv-actions">
-                  <button type="button" className="btn btn-secondary small" onClick={() => copyToClipboard(props.selectedCipher.sshKey?.decPublicKey || '', { secret: false })}>
+                  <button type="button" className="btn btn-secondary small" aria-label={`${t('txt_copy')} ${t('txt_public_key')}`} onClick={() => copyToClipboard(props.selectedCipher.sshKey?.decPublicKey || '', { secret: false })}>
                     <Clipboard size={14} className="btn-icon" /> {t('txt_copy')}
                   </button>
                 </div>
@@ -394,7 +394,7 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
                   </strong>
                 </div>
                 <div className="kv-actions">
-                  <button type="button" className="btn btn-secondary small" onClick={() => copyToClipboard(props.selectedCipher.sshKey?.decFingerprint || '', { secret: false })}>
+                  <button type="button" className="btn btn-secondary small" aria-label={`${t('txt_copy')} ${t('txt_fingerprint')}`} onClick={() => copyToClipboard(props.selectedCipher.sshKey?.decFingerprint || '', { secret: false })}>
                     <Clipboard size={14} className="btn-icon" /> {t('txt_copy')}
                   </button>
                 </div>
@@ -487,7 +487,7 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
                             </label>
                           </div>
                           <div className="kv-actions">
-                            <button type="button" className="btn btn-secondary small" onClick={() => copyToClipboard(rawValue)}>
+                            <button type="button" className="btn btn-secondary small" aria-label={`${t('txt_copy')} ${fieldName}`} onClick={() => copyToClipboard(rawValue)}>
                               <Clipboard size={14} className="btn-icon" /> {t('txt_copy')}
                             </button>
                           </div>
@@ -509,12 +509,12 @@ export default function VaultDetailView(props: VaultDetailViewProps) {
                         </div>
                         <div className="kv-actions">
                         {fieldType === 1 && (
-                          <button type="button" className="btn btn-secondary small" onClick={() => props.onToggleHiddenField(index)}>
+                          <button type="button" className="btn btn-secondary small" aria-label={`${isHiddenVisible ? t('txt_hide') : t('txt_reveal')} ${fieldName}`} onClick={() => props.onToggleHiddenField(index)}>
                             {isHiddenVisible ? <EyeOff size={14} className="btn-icon" /> : <Eye size={14} className="btn-icon" />}
                             {isHiddenVisible ? t('txt_hide') : t('txt_reveal')}
                           </button>
                         )}
-                        <button type="button" className="btn btn-secondary small" onClick={() => copyToClipboard(rawValue)}>
+                        <button type="button" className="btn btn-secondary small" aria-label={`${t('txt_copy')} ${fieldName}`} onClick={() => copyToClipboard(rawValue)}>
                           <Clipboard size={14} className="btn-icon" /> {t('txt_copy')}
                         </button>
                         </div>

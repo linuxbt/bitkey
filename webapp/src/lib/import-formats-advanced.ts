@@ -17,6 +17,7 @@ import {
   txt,
   uriDedupeKey,
   val,
+  validCardMonth,
 } from '@/lib/import-format-shared';
 
 // deep37440: preserved-but-degraded data is counted and named so the
@@ -60,9 +61,11 @@ export function parseMSecureCsv(textRaw: string): CiphersImportPayload {
       let expYear: string | null = null;
       const exp = splitPipedField(row[5] || '');
       const m = exp.match(/^(\d{1,2})\s*\/\s*(\d{2,4})$/);
-      if (m) {
-        expMonth = m[1];
+      if (m && validCardMonth(m[1])) {
+        expMonth = validCardMonth(m[1]);
         expYear = m[2].length === 2 ? `20${m[2]}` : m[2];
+      } else if (exp) {
+        processKvp(cipher, 'Expiry', exp, false);
       }
       let code: string | null = null;
       let holder: string | null = null;
@@ -168,10 +171,13 @@ export function parseMykiCsv(textRaw: string): CiphersImportPayload {
         cardholderName: val(row.cardName),
         number: val(row.cardNumber),
         brand: cardBrand(val(row.cardNumber)),
-        expMonth: val(row.exp_month),
+        expMonth: validCardMonth(row.exp_month),
         expYear: val(row.exp_year),
         code: val(row.cvv),
       };
+      if (txt(row.exp_month) && !validCardMonth(row.exp_month)) {
+        processKvp(cipher, 'exp_month', row.exp_month, false);
+      }
       unmapped(cipher, row, mapped);
     } else if (has('firstName', 'lastName', 'email', 'firstAddressLine', 'city')) {
       const mapped = new Set([
@@ -228,6 +234,11 @@ export function parseMykiCsv(textRaw: string): CiphersImportPayload {
       cipher.login = null;
       cipher.secureNote = { type: 0 };
       cipher.notes = val(txt(row.content).replace(/\s+$/g, ''));
+      // deep43440 E14: content took the notes slot; additionalInfo
+      // is preserved as a custom field instead of being overwritten.
+      if (txt(row.additionalInfo) && txt(row.additionalInfo) !== txt(row.content)) {
+        processKvp(cipher, 'additionalInfo', row.additionalInfo, false);
+      }
       unmapped(cipher, row, mapped);
     } else if (txt(row.additionalInfo)) {
       cipher.type = 2;
@@ -304,8 +315,14 @@ export function parseZohoVaultCsv(textRaw: string): CiphersImportPayload {
     cipher.notes = val(row.Notes);
     cipher.name = val(row['Password Name'], val(row['Secret Name'], '--'));
     const login = cipher.login as Record<string, unknown>;
-    const uri = normalizeUri(txt(row['Password URL']) || txt(row['Secret URL']));
+    const primaryUrl = txt(row['Password URL']);
+    const secondaryUrl = txt(row['Secret URL']);
+    const uri = normalizeUri(primaryUrl || secondaryUrl);
     login.uris = uri ? [{ uri, match: null }] : null;
+    // deep43440 E14: the次选 URL is preserved, not dropped.
+    if (primaryUrl && secondaryUrl && primaryUrl !== secondaryUrl) {
+      processKvp(cipher, 'Secret URL', row['Secret URL'], false);
+    }
     login.totp = val(row.login_totp);
 
     const parseData = (data: string) => {
@@ -329,6 +346,17 @@ export function parseZohoVaultCsv(textRaw: string): CiphersImportPayload {
     };
     parseData(row.SecretData || '');
     parseData(row.CustomData || '');
+    // deep43440 E14: unmapped columns ride as custom fields.
+    const mappedZoho = new Set(['Password Name', 'Secret Name', 'Favorite',
+      'Notes', 'Password URL', 'Secret URL', 'login_totp', 'SecretData',
+      'CustomData', 'Folder Name']);
+    for (const [key, value] of Object.entries(row)) {
+      if (!mappedZoho.has(key)) processKvp(cipher, key, value, false);
+    }
+    if (txt(row['Password Name']) && txt(row['Secret Name'])
+      && txt(row['Password Name']) !== txt(row['Secret Name'])) {
+      processKvp(cipher, 'Secret Name', row['Secret Name'], false);
+    }
 
     convertToNoteIfNeeded(cipher);
     const idx = result.ciphers.push(cipher) - 1;
@@ -350,11 +378,11 @@ function parseNordpassExpiry(raw: string): { expMonth: string | null; expYear: s
   if (!value) return { expMonth: null, expYear: null };
   const expandYear = (y: string) => (y.length === 2 ? `20${y}` : y);
   let m = value.match(/^(\d{1,2})\s*[/\-]\s*(\d{2}|\d{4})$/); // MM/YY, MM/YYYY
-  if (m) return { expMonth: String(Number(m[1])), expYear: expandYear(m[2]) };
+  if (m && validCardMonth(m[1])) return { expMonth: validCardMonth(m[1]), expYear: expandYear(m[2]) };
   m = value.match(/^(\d{4})\s*[/\-]\s*(\d{1,2})$/); // YYYY-MM
-  if (m) return { expMonth: String(Number(m[2])), expYear: m[1] };
+  if (m && validCardMonth(m[2])) return { expMonth: validCardMonth(m[2]), expYear: m[1] };
   m = value.match(/^(\d{2})(\d{2})$/); // MMYY
-  if (m) return { expMonth: String(Number(m[1])), expYear: expandYear(m[2]) };
+  if (m && validCardMonth(m[1])) return { expMonth: validCardMonth(m[1]), expYear: expandYear(m[2]) };
   return { expMonth: null, expYear: null };
 }
 
@@ -480,7 +508,7 @@ export function parseNordpassCsv(textRaw: string): CiphersImportPayload {
           brand: cardBrand(val(r.cardnumber)),
           code: val(r.cvc),
           // expiry_month/expiry_year kept as fallback for hand-made files.
-          expMonth: expiry.expMonth ?? val(r.expiry_month),
+          expMonth: expiry.expMonth ?? validCardMonth(r.expiry_month),
           expYear: expiry.expYear ?? val(r.expiry_year),
         },
         identity: null,

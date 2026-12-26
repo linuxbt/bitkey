@@ -509,3 +509,37 @@ wrangler.toml.local
 dev.vars
 *.dev.vars
 wrangler*.toml.local
+
+# deep43440 G7: credential/export shapes in config-file extensions and
+# plain .gz archives (data extensions only; source stays committable).
+*credential*.yaml
+*credential*.yml
+*credential*.ini
+*credential*.toml
+*token*.yaml
+*token*.yml
+*token*.ini
+*token*.toml
+*auth*.yaml
+*auth*.yml
+*auth*.ini
+*auth*.toml
+*session*.yaml
+*session*.yml
+*session*.ini
+*session*.toml
+*cookies*.yaml
+*cookies*.yml
+*cookies*.ini
+*cookies*.toml
+api-key.json
+api_key.json
+backup*.gz
+*-backup.gz
+*_backup.gz
+export*.gz
+*-export.gz
+*_export.gz
+vault*.gz
+*-vault.gz
+*_vault.gz

@@ -79,6 +79,10 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
   // mark the NEW file/passphrase as verified with the old result.
   const readBackSeqRef = useRef(0);
   const importSeqRef = useRef(0);
+  // deep43440 D2: generation is async; closing/clearing mid-flight
+  // must discard the result instead of repopulating material (and
+  // the passphrase fields) after clearSecrets ran.
+  const generateSeqRef = useRef(0);
 
   useEffect(() => {
     if (!open) return;
@@ -119,15 +123,19 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
     readBackSeqRef.current += 1;
     setReadBackFile(null);
     setReadBackVerifiedKeyId('');
+    const seq = generateSeqRef.current + 1;
+    generateSeqRef.current = seq;
     try {
       const next = await generateBackupRecoveryKey(passphrase);
+      if (seq !== generateSeqRef.current) return;
       setMaterial(next);
       setPassphrase('');
       setPassphraseConfirm('');
     } catch (err) {
+      if (seq !== generateSeqRef.current) return;
       setError(errorMessage(err, t('txt_backup_recovery_key_generate_failed')));
     } finally {
-      setGenerating(false);
+      if (seq === generateSeqRef.current) setGenerating(false);
     }
   }
 
@@ -325,6 +333,8 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
   function clearSecrets() {
     readBackSeqRef.current += 1;
     importSeqRef.current += 1;
+    generateSeqRef.current += 1;
+    setGenerating(false);
     setPassphrase('');
     setPassphraseConfirm('');
     setMaterial(null);

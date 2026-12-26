@@ -1,5 +1,5 @@
 import type { CiphersImportPayload } from '@/lib/api/vault';
-import { addFolder, cardBrand, isDeletedOrArchivedImportItem, makeLoginCipher, nameFromUrl, normalizeUri, parseCsv, parseSerializedUriList, parseSerializedUris, isSecretFieldName, processKvp, secretVal, setLoginPassword, skipImportItem, txt, uriDedupeKey, val } from '@/lib/import-format-shared';
+import { addFolder, cardBrand, validCardMonth, isDeletedOrArchivedImportItem, makeLoginCipher, nameFromUrl, normalizeUri, parseCsv, parseSerializedUriList, parseSerializedUris, isSecretFieldName, processKvp, secretVal, setLoginPassword, skipImportItem, txt, uriDedupeKey, val } from '@/lib/import-format-shared';
 
 type BitwardenCsvFieldLine = {
   key: string;
@@ -147,9 +147,19 @@ function filterNodeWardenObject(raw: unknown, prefix: NodeWardenCsvObjectPrefix)
   return out;
 }
 
+const NODEWARDEN_CSV_FIDO2_FIELDS = [
+  'credentialId', 'keyValue', 'rpId', 'keyType', 'keyAlgorithm',
+  'keyCurve', 'counter', 'discoverable', 'userHandle', 'userName',
+  'rpName', 'userDisplayName', 'creationDate',
+] as const;
+
 interface NodeWardenCsvData {
   fields: Array<{ name: string | null; value: string | null; type: number; linkedId: number | null }>;
   object: Record<string, unknown> | null;
+  // deep43440 E2: extension-JSON passkeys/history (absent in older
+  // exports; unknown keys were always ignored by this parser).
+  fido2Credentials: Array<Record<string, unknown>>;
+  passwordHistory: Array<{ password: string | null; lastUsedDate: string | null }>;
   login: {
     autofillOnPageLoad: boolean | null;
     passwordRevisionDate: string | null;
@@ -202,7 +212,31 @@ function parseNodeWardenCsvData(row: Record<string, string>): NodeWardenCsvData 
             : [],
         }
       : null;
-    return { fields, object, login };
+    const fido2Credentials = (Array.isArray(parsed.fido2Credentials) ? parsed.fido2Credentials : [])
+      .filter((credential) => !!credential && typeof credential === 'object' && !Array.isArray(credential))
+      .map((credential) => {
+        const record = credential as Record<string, unknown>;
+        const out: Record<string, unknown> = {};
+        for (const key of NODEWARDEN_CSV_FIDO2_FIELDS) {
+          const value = record[key];
+          out[key] = value == null || typeof value === 'string'
+            || typeof value === 'number' || typeof value === 'boolean' ? (value ?? null) : null;
+        }
+        return out;
+      })
+      .filter((credential) => Object.values(credential)
+        .some((value) => value != null && !(typeof value === 'string' && !value.trim())));
+    const passwordHistory = (Array.isArray(parsed.passwordHistory) ? parsed.passwordHistory : [])
+      .filter((entry) => !!entry && typeof entry === 'object' && !Array.isArray(entry))
+      .map((entry) => {
+        const record = entry as Record<string, unknown>;
+        return {
+          password: record.password == null ? null : String(record.password),
+          lastUsedDate: record.lastUsedDate == null ? null : String(record.lastUsedDate),
+        };
+      })
+      .filter((entry) => !!entry.password);
+    return { fields, object, login, fido2Credentials, passwordHistory };
   } catch {
     return 'invalid';
   }
@@ -350,6 +384,19 @@ export function parseSafariCsv(textRaw: string): CiphersImportPayload {
   return result;
 }
 
+function applyCsvPasswordHistory(
+  result: CiphersImportPayload,
+  cipher: Record<string, unknown>,
+  data: NodeWardenCsvData
+): void {
+  if (!data.passwordHistory.length) return;
+  if (data.passwordHistory.length > 100) {
+    result.droppedHistoryCount = (result.droppedHistoryCount || 0)
+      + data.passwordHistory.length - 100;
+  }
+  cipher.passwordHistory = data.passwordHistory.slice(0, 100);
+}
+
 export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
@@ -398,6 +445,7 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
         const cipher = attachState(typedCsvCipher(
           row, numericType, filterNodeWardenObject(nodeWardenData.object, prefix), exactFields
         ));
+        applyCsvPasswordHistory(result, cipher, nodeWardenData);
         preserveCsvLoginColumns(cipher, row);
         const idx = result.ciphers.push(cipher) - 1;
         addFolder(result, row.folder, idx);
@@ -422,6 +470,7 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
           driversLicense: null,
           passport: null,
         });
+        applyCsvPasswordHistory(result, cipher, nodeWardenData);
         preserveCsvLoginColumns(cipher, row);
         const idx = result.ciphers.push(cipher) - 1;
         addFolder(result, row.folder, idx);
@@ -460,6 +509,15 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
           return true;
         });
       login.uris = uriPairs.length ? uriPairs : null;
+      // deep43440 E2: restore passkeys/history from the extension
+      // JSON, truncating to the vault caps with dropped counts.
+      if (nodeWardenData.fido2Credentials.length > 50) {
+        result.droppedPasskeyCount = (result.droppedPasskeyCount || 0)
+          + nodeWardenData.fido2Credentials.length - 50;
+      }
+      login.fido2Credentials = nodeWardenData.fido2Credentials.length
+        ? nodeWardenData.fido2Credentials.slice(0, 50) : null;
+      applyCsvPasswordHistory(result, cipher, nodeWardenData);
       const idx = result.ciphers.push(attachState(cipher)) - 1;
       addFolder(result, row.folder, idx);
       continue;
@@ -606,7 +664,7 @@ export function parseAvastJson(textRaw: string): CiphersImportPayload {
         number: val(value?.cardNumber),
         code: val(value?.cvv),
         brand: cardBrand(val(value?.cardNumber)),
-        expMonth: val(value?.expirationDate?.month),
+        expMonth: validCardMonth(value?.expirationDate?.month),
         expYear: val(value?.expirationDate?.year),
       },
       identity: null,

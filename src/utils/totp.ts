@@ -164,6 +164,13 @@ export function totpSecretByteLength(secretRaw: string | undefined | null): numb
 export function isTotpSecretStrongEnough(secretRaw: string | undefined | null): boolean {
   const length = totpSecretByteLength(secretRaw);
   if (length < TOTP_MIN_SECRET_BYTES || length > TOTP_MAX_SECRET_BYTES) return false;
+  // deep43440 H8: byte length is not entropy — a patterned secret
+  // (e.g. one base32 character repeated) clears 80 bits of length
+  // with almost no guessing cost. Enrollment requires at least 8
+  // distinct characters; verification is untouched, so an already
+  // enrolled patterned secret keeps working for login/disable.
+  const normalized = normalizeBase32(parseTotpInput(secretRaw || '').secret);
+  if (new Set(normalized).size < 8) return false;
   // deep1800: verification only ever computes 6-digit/30s codes, so
   // an otpauth URI declaring other digits/period would enroll a
   // factor the authenticator app and this server disagree on.

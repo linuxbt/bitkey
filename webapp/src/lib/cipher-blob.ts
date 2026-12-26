@@ -24,7 +24,14 @@ const itemTypes = ['', 'login', 'secureNote', 'card', 'identity', 'sshKey', 'ban
 export async function expandSealedCipher(cipher: Cipher, userEnc: Uint8Array, userKid: Uint8Array): Promise<Cipher> {
   const blob = parseSealedCipherBlob(cipher.data, cipher.key);
   if (!blob || !cipher.key) throw new Error('Invalid sealed vault item');
-  const bytes = await decryptVaultItemEnvelope(cipher.key, blob.wrapped_cek, blob.envelope, userEnc, userKid);
+  // deep43440 H10: the decrypted plaintext bytes and the item key
+  // are this function's own; userEnc/userKid are caller-owned
+  // session keys and stay untouched. The result carries only
+  // re-sealed strings, so wiping in finally cannot corrupt it.
+  let bytes: Uint8Array | null = null;
+  let item: Awaited<ReturnType<typeof unwrapXaesKey>> | null = null;
+  try {
+  bytes = await decryptVaultItemEnvelope(cipher.key, blob.wrapped_cek, blob.envelope, userEnc, userKid);
   assertCborStructure(bytes, { maxBytes: 4 * 1024 * 1024 });
   const { version, content } = decoder.decode(bytes);
   const kind = itemTypes[cipher.type];
@@ -35,9 +42,18 @@ export async function expandSealedCipher(cipher: Cipher, userEnc: Uint8Array, us
   // JSON imports have no attachments. Never replace a key that also protects attached files.
   const replaceKey = blob.wrapped_cek.startsWith('2.');
   if (replaceKey && cipher.attachments?.length) throw new Error('Unsupported attachment key');
-  const item = replaceKey ? createXaesKey() : await unwrapXaesKey(cipher.key, userEnc, userKid);
-  const key = replaceKey ? await encryptBw(encodeXaesKey(item.enc, item.kid, false), userEnc, userKid, 'coseKey') : cipher.key;
-  const seal = (value: unknown) => value == null ? null : encryptStr(String(value), item.enc, item.kid);
+  item = replaceKey ? createXaesKey() : await unwrapXaesKey(cipher.key, userEnc, userKid);
+  let key = cipher.key;
+  if (replaceKey) {
+    const encodedItemKey = encodeXaesKey(item.enc, item.kid, false);
+    try {
+      key = await encryptBw(encodedItemKey, userEnc, userKid, 'coseKey');
+    } finally {
+      encodedItemKey.fill(0);
+    }
+  }
+  const itemKey = item;
+  const seal = (value: unknown) => value == null ? null : encryptStr(String(value), itemKey.enc, itemKey.kid);
   const sealFields = async (values: Record<string, unknown>) => Object.fromEntries(await Promise.all(
     Object.entries(values).map(async ([name, value]) => [name, await seal(value)])
   ));
@@ -72,4 +88,11 @@ export async function expandSealedCipher(cipher: Cipher, userEnc: Uint8Array, us
     Object.assign(result, { [kind]: sealed });
   }
   return result;
+  } finally {
+    bytes?.fill(0);
+    item?.enc.fill(0);
+    item?.kid.fill(0);
+    const encoded = (item as { encoded?: Uint8Array } | null)?.encoded;
+    encoded?.fill(0);
+  }
 }

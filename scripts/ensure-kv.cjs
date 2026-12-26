@@ -96,14 +96,17 @@ const warn = (message) => (typeof console.warn === 'function' ? console.warn(mes
 // order its keys are in and whichever quote style it uses.
 function tomlBlocks(toml, section) {
   const blocks = [];
+  // deep43440 G5: TOML allows whitespace inside the header
+  // ([[ kv_namespaces ]], leading indent); wrangler accepts it, so
+  // the block finder must too or it refuses to pin a valid config.
   const headerRe = section === 'r2_buckets'
-    ? /^\[\[r2_buckets\]\][^\n]*$/gm
-    : /^\[\[kv_namespaces\]\][^\n]*$/gm;
+    ? /^\s*\[\[\s*r2_buckets\s*\]\][^\n]*$/gm
+    : /^\s*\[\[\s*kv_namespaces\s*\]\][^\n]*$/gm;
   let match;
   while ((match = headerRe.exec(toml)) !== null) {
     const start = match.index;
     const rest = toml.slice(start + match[0].length);
-    const nextHeader = rest.search(/^\[\[?[A-Za-z0-9_.-]+\]\]?[^\n]*$/m);
+    const nextHeader = rest.search(/^\s*\[\[?\s*[A-Za-z0-9_.-]+\s*\]\]?[^\n]*$/m);
     const end = nextHeader === -1 ? toml.length : start + match[0].length + nextHeader;
     blocks.push({ start, end, text: toml.slice(start, end) });
   }

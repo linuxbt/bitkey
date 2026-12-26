@@ -15,6 +15,7 @@ import { parsePagination, encodeContinuationToken } from '../utils/pagination';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 import { parseBulkIds } from '../utils/bulk-ids';
 import { isValidEncString, sanitizeResponseDate } from './ciphers';
+import { isCanonicalEncString } from '../utils/canonical-base64';
 import { LIMITS } from '../config/limits';
 import { readOptionalJsonBody, verifySensitiveOperationProof } from '../services/sensitive-operation';
 import { attachRotatedRecoveryCode, type TwoFactorStepUpResult } from '../services/two-factor-step-up';
@@ -185,7 +186,7 @@ export async function handleCreateFolder(request: Request, env: Env, userId: str
   }
   // deep1080: folder names are EncStrings; plaintext must not land in
   // storage/sync/backups (same rule as cipher names).
-  if (!isValidEncString(folderName.trim())) {
+  if (!isValidEncString(folderName.trim()) || !isCanonicalEncString(folderName.trim())) {
     return errorResponse('Folder name must be an encrypted string', 400);
   }
   if (folderName.trim().length > LIMITS.request.folderNameMaxLength) {
@@ -261,7 +262,10 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
     }
     return jsonResponse(folderToResponse(folder));
   }
-  if (folderName.trim() && !isValidEncString(folderName.trim())) {
+  // deep43440 H2: a NEW name must be canonical; the no-op echo above
+  // already returned for the stored name, so reads are not re-judged.
+  if (folderName.trim() && (!isValidEncString(folderName.trim())
+    || !isCanonicalEncString(folderName.trim()))) {
     return errorResponse('Folder name must be an encrypted string', 400);
   }
   if (folderName.trim().length > LIMITS.request.folderNameMaxLength) {

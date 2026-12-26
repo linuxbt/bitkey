@@ -160,15 +160,30 @@ export function getOfflineUnlockKdfConfig(email: string): PreloginKdfConfig | nu
   return { kdfType, kdfIterations, kdfMemory, kdfParallelism };
 }
 
-async function profileCipher(keys: VaultKeys, account: string, config: UnlockConfig, expiresAt: number) {
+// deep43440 H10: callback form so the derived material (and the
+// decoded vault keys) are wiped in finally; returning subarray
+// views of `material` left the whole buffer alive with no owner
+// responsible for wiping it. keys.symEncKey/symMacKey strings are
+// caller-owned session state and are not touched.
+async function withProfileCipher<T>(
+  keys: VaultKeys, account: string, config: UnlockConfig, expiresAt: number,
+  use: (cipher: { enc: Uint8Array; kid: Uint8Array }) => Promise<T>
+): Promise<T> {
   const { profileKey, kdfType, kdfIterations, kdfMemory, kdfParallelism } = config;
   const context = JSON.stringify(['bitkey.offline.profile.v2', account, profileKey, kdfType, kdfIterations, kdfMemory, kdfParallelism, expiresAt]);
   const encKey = base64ToBytes(keys.symEncKey);
   const macKey = base64ToBytes(keys.symMacKey);
-  // deep840: exact key material lengths (32-byte enc key, 16-byte kid).
-  if (encKey.length !== 32 || macKey.length !== 16) throw new Error('Invalid offline unlock key material');
-  const material = await hkdf(encKey, macKey, context, 48);
-  return { enc: material.subarray(0, 32), kid: material.subarray(32) };
+  let material: Uint8Array | null = null;
+  try {
+    // deep840: exact key material lengths (32-byte enc key, 16-byte kid).
+    if (encKey.length !== 32 || macKey.length !== 16) throw new Error('Invalid offline unlock key material');
+    material = await hkdf(encKey, macKey, context, 48);
+    return await use({ enc: material.subarray(0, 32), kid: material.subarray(32) });
+  } finally {
+    encKey.fill(0);
+    macKey.fill(0);
+    material?.fill(0);
+  }
 }
 
 export async function saveOfflineUnlockRecord(args: UnlockConfig & { email: string; profile: Profile; expiresAt?: number }, keys: VaultKeys): Promise<void> {
@@ -185,11 +200,11 @@ export async function saveOfflineUnlockRecord(args: UnlockConfig & { email: stri
     const account = consent.includes('@') ? accountTag(args.email) : consent;
     const profile = offlineProfile(args.profile);
     const expiresAt = args.expiresAt ?? offlineUnlockExpiresAt();
-    const { enc, kid } = await profileCipher(keys, account, config, expiresAt);
     // The expiry lives inside the encrypted profile as well as in the
     // cipher context: editing the outer expiresAt alone then fails
     // decryption / the equality check at unlock instead of renewing.
-    const encryptedProfile = await encryptStr(JSON.stringify({ ...profile, expiresAt }), enc, kid);
+    const encryptedProfile = await withProfileCipher(keys, account, config, expiresAt,
+      ({ enc, kid }) => encryptStr(JSON.stringify({ ...profile, expiresAt }), enc, kid));
     if (generation !== writeGeneration || consent !== localStorage.getItem(OFFLINE_UNLOCK_OPT_IN_KEY) ||
         previous !== localStorage.getItem(OFFLINE_UNLOCK_KEY)) return;
     const record: OfflineRecord = { version: 2, account, ...config, encryptedProfile, expiresAt, expiryBinding: 1 };
@@ -219,7 +234,12 @@ export async function unlockOfflineVault(
   const kdf = getOfflineUnlockKdfConfig(session.email);
   if (!kdf) throw new Error('Offline unlock is not available on this device.');
   const derived = await deriveLoginHashLocally(session.email, password, kdf);
-  return unlockOfflineVaultWithMasterKey(session, profile, derived.masterKey);
+  try {
+    return await unlockOfflineVaultWithMasterKey(session, profile, derived.masterKey);
+  } finally {
+    // deep43440 H10: derived here, never handed out.
+    derived.masterKey.fill(0);
+  }
 }
 
 export async function unlockOfflineVaultWithMasterKey(
@@ -236,8 +256,8 @@ export async function unlockOfflineVaultWithMasterKey(
   const keys = await unlockVaultKey(record.profileKey, masterKey);
   let details: OfflineProfile;
   try {
-    const { enc, kid } = await profileCipher(keys, record.account, record, record.expiresAt);
-    const parsed = JSON.parse(await decryptStr(record.encryptedProfile, enc, kid)) as OfflineProfile & { expiresAt?: unknown };
+    const parsed = JSON.parse(await withProfileCipher(keys, record.account, record, record.expiresAt,
+      ({ enc, kid }) => decryptStr(record.encryptedProfile, enc, kid))) as OfflineProfile & { expiresAt?: unknown };
     // The bound expiry must match the outer one exactly and still be
     // inside the window: a tampered outer expiresAt (the renewal
     // attack) fails here even if it stays under the plausibility cap.

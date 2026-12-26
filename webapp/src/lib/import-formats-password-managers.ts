@@ -16,6 +16,7 @@ import {
   splitFullName,
   txt,
   val,
+  validCardMonth,
 } from '@/lib/import-format-shared';
 
 // deep37440: preserved-but-degraded data is counted and named so the
@@ -246,12 +247,21 @@ export function parseKeeperCsv(textRaw: string): CiphersImportPayload {
     const uri = normalizeUri(row[4] || '');
     login.uris = uri ? [{ uri, match: null }] : null;
     cipher.notes = val(row[5]);
+    // deep43440 E14: column 6 sat between notes and the custom
+    // key/value pairs and was dropped; preserve it (masked, its
+    // content is unlabelled) as a custom field.
+    if (txt(row[6])) processKvp(cipher, 'Keeper custom field', row[6], true);
     if (row.length > 7) {
       for (let i = 7; i < row.length; i += 2) {
         const k = txt(row[i]);
         const v = txt(row[i + 1]);
         if (!k) continue;
-        if (k === 'TFC:Keeper') (cipher.login as Record<string, unknown>).totp = val(v);
+        if (k === 'TFC:Keeper') {
+          // deep43440 E6: duplicate TOTP slot -> hidden custom field.
+          const login = cipher.login as Record<string, unknown>;
+          if (!txt(login.totp)) login.totp = val(v);
+          else if (txt(login.totp) !== v) processKvp(cipher, k, row[i + 1] ?? '', true);
+        }
         else processKvp(cipher, k, row[i + 1] ?? '', false);
       }
     }
@@ -360,8 +370,8 @@ export function parseKeeperJson(textRaw: string): CiphersImportPayload {
         }
         if (card && fieldType === 'cardExpirationDate' && value) {
           const m = value.match(/^(\d{1,2})\s*[/\-]\s*(\d{2}|\d{4})$/);
-          if (m && !txt(card.expMonth)) {
-            card.expMonth = String(Number(m[1]));
+          if (m && validCardMonth(m[1]) && !txt(card.expMonth)) {
+            card.expMonth = validCardMonth(m[1]);
             card.expYear = m[2].length === 2 ? `20${m[2]}` : m[2];
             continue;
           }
@@ -380,6 +390,12 @@ export function parseKeeperJson(textRaw: string): CiphersImportPayload {
             identity.lastName = name.lastName;
             continue;
           }
+        }
+        if (identity && fieldType === 'address' && obj
+          && (txt(identity.address1) || txt(identity.city))) {
+          // deep43440 E6: second address preserved, not overwriting.
+          processKvp(cipher, label, JSON.stringify(obj), false);
+          continue;
         }
         if (identity && fieldType === 'address' && obj) {
           identity.address1 = val(obj.street1 ?? obj.street ?? obj.address1);
@@ -400,9 +416,12 @@ export function parseKeeperJson(textRaw: string): CiphersImportPayload {
         if (identity && fieldType === 'login' && !txt(identity.username) && value) {
           identity.username = value; continue;
         }
-        if (ssh && fieldType === 'privateKey' && value) { ssh.privateKey = value; continue; }
-        if (ssh && fieldType === 'publicKey' && value) { ssh.publicKey = value; continue; }
-        if (ssh && (fieldType === 'keyFingerprint' || fieldType === 'fingerprint') && value) {
+        // deep43440 E6: duplicate SSH slots -> custom fields
+        // (private key hidden), never overwrite the first.
+        if (ssh && fieldType === 'privateKey' && value && !txt(ssh.privateKey)) { ssh.privateKey = value; continue; }
+        if (ssh && fieldType === 'publicKey' && value && !txt(ssh.publicKey)) { ssh.publicKey = value; continue; }
+        if (ssh && (fieldType === 'keyFingerprint' || fieldType === 'fingerprint') && value
+          && !txt(ssh.keyFingerprint)) {
           ssh.keyFingerprint = value; ssh.fingerprint = value; continue;
         }
         // Unmapped typed field: preserve verbatim (structured values
@@ -412,7 +431,11 @@ export function parseKeeperJson(textRaw: string): CiphersImportPayload {
           : rawValue === null || rawValue === undefined
             ? ''
             : JSON.stringify(rawValue);
-        if (preserved) processKvp(cipher, label, preserved, false);
+        if (preserved) {
+          const secretField = ['password', 'cardNumber', 'cardSecurityCode',
+            'privateKey', 'oneTimeCode'].includes(fieldType);
+          processKvp(cipher, label, preserved, secretField);
+        }
       }
     }
     const idx = result.ciphers.push(cipher) - 1;

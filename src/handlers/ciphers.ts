@@ -28,6 +28,7 @@ import { parsePagination, encodeContinuationToken } from '../utils/pagination';
 import { readActingDeviceIdentifier } from '../utils/device';
 import { auditRequestMetadata, buildAuditLog, maybePruneAuditLogsAfterWrite, writeAuditEvent } from '../services/audit-events';
 import { readNullableFullUpdateField } from './cipher-full-update';
+import { isCanonicalEncString } from '../utils/canonical-base64';
 import { parseBulkIds } from '../utils/bulk-ids';
 import { parseSealedCipherBlob, sealedCipherBlobHasDuplicateTopLevelKeys } from '../../shared/cipher-blob';
 import { LIMITS } from '../config/limits';
@@ -865,7 +866,11 @@ export function normalizeCipherForStorage(cipher: Cipher): Cipher {
   ]) {
     delete (cipher as any)[key];
   }
-  cipher.login = normalizeCipherLoginForStorage(getAliasedProp(cipher as any, ['login', 'Login']).value);
+  // deep43440 B4: a FIDO2 credential without a usable
+  // creationDate falls back to the cipher's own creation stamp,
+  // not to "now" (which rewrote history on every legacy edit).
+  cipher.login = normalizeCipherLoginForStorage(
+    getAliasedProp(cipher as any, ['login', 'Login']).value, cipher.createdAt);
   delete cipher.Login;
   // Fold PascalCase typed-object aliases into camelCase and normalize
   // inner keys, so plaintext cannot hide under Card/Identity/etc. in the
@@ -1190,7 +1195,60 @@ function normalizeCipherLoginUrisForCompatibility(
   return out.length ? out : null;
 }
 
-export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): string | null {
+export function validateCipherEncryptedFieldsForCompatibility(
+  cipher: Cipher,
+  storedEchoSource?: unknown,
+): string | null {
+  // deep43440 H2: write-path canonical base64. Every EncString-shaped
+  // string in the incoming cipher (fields, login, card, identity,
+  // ssh, fields, history, fido2, attachments) must be canonical;
+  // reads/sync never re-judge stored values. The payload is already
+  // size-capped by the request limits, and the walk is depth-capped.
+  // Update echo exemption (same bar as folder rename / attachment
+  // metadata): a legacy stored value echoed back verbatim may be
+  // re-saved, so an old non-canonical item stays editable. The
+  // exemption is a multiset of the exact stored spellings — each
+  // echo consumes one stored occurrence, so copying a legacy value
+  // into an extra field, or writing any new/changed field with a
+  // non-canonical spelling, is still refused. Create/import pass no
+  // stored source and get no exemption.
+  const isNonCanonicalEncString = (value: string): boolean => {
+    const trimmed = value.trim();
+    return /^[0-7]\.[A-Za-z0-9+/=_|-]+$/.test(trimmed)
+      && isValidEncString(trimmed)
+      && !isCanonicalEncString(trimmed);
+  };
+  const storedEchoes = new Map<string, number>();
+  const collectStoredEchoes = (value: unknown, depth: number): void => {
+    if (typeof value === 'string') {
+      if (isNonCanonicalEncString(value)) {
+        storedEchoes.set(value, (storedEchoes.get(value) ?? 0) + 1);
+      }
+      return;
+    }
+    if (!value || typeof value !== 'object' || depth > 8) return;
+    for (const entry of Object.values(value as Record<string, unknown>)) {
+      collectStoredEchoes(entry, depth + 1);
+    }
+  };
+  if (storedEchoSource !== undefined) collectStoredEchoes(storedEchoSource, 0);
+  const hasNonCanonicalEncString = (value: unknown, depth: number): boolean => {
+    if (typeof value === 'string') {
+      if (!isNonCanonicalEncString(value)) return false;
+      const echoesLeft = storedEchoes.get(value) ?? 0;
+      if (echoesLeft > 0) {
+        storedEchoes.set(value, echoesLeft - 1);
+        return false;
+      }
+      return true;
+    }
+    if (!value || typeof value !== 'object' || depth > 6) return false;
+    return Object.values(value as Record<string, unknown>)
+      .some((entry) => hasNonCanonicalEncString(entry, depth + 1));
+  };
+  if (hasNonCanonicalEncString(cipher, 0)) {
+    return 'Cipher encrypted fields must use canonical base64.';
+  }
   if (cipher.name != null && !optionalEncStringWithin(cipher.name, LIMITS.request.cipherNameMaxEncLength)) return `Cipher name must be an encrypted string up to ${LIMITS.request.cipherNameMaxEncLength} characters.`;
   // deep2760: '' is the official cleared-field marker for optional
   // encrypted fields; only the required name still rejects it.
@@ -2440,6 +2498,11 @@ function unwrapCipherBody(body: any): { cipherData: any; error: string | null } 
 
 // POST /api/ciphers
 export async function handleCreateCipher(request: Request, env: Env, userId: string): Promise<Response> {
+  // deep43440 B1: anchor to the D1 primary at entry, like
+  // folders/sync — a lagging replica handed back stale rows
+  // and made CAS/budget reads disagree with the write. The
+  // rebound env carries the session into every helper below.
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: any;
@@ -2577,10 +2640,14 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
 
 // PUT /api/ciphers/:id
 export async function handleUpdateCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   // stalefix: read the row from the primary so a lagging replica
   // cannot make a just-synced client copy look out of date (or fail
-  // the CAS against a version the client already has).
-  const storage = new StorageService(primaryConsistentDb(env.DB), env.ACCOUNT_ENCRYPTION_KEY);
+  // the CAS against a version the client already has). env.DB is
+  // already the primary session from the entry anchor above, so
+  // the budget/proof helpers below share the same handle.
+  const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const existingCipher = await storage.getCipherForUser(id, userId);
 
   if (!existingCipher || existingCipher.userId !== userId) {
@@ -2808,11 +2875,15 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   if (cipher.name == null && !parseSealedCipherBlob(cipher.data, cipher.key)) {
     return errorResponse('Cipher name is required', 400);
   }
-  const compatibilityError = validateCipherEncryptedFieldsForCompatibility(cipher);
-  if (compatibilityError) return errorResponse(compatibilityError, 400);
+  // deep43440 H2 echo exemption: stored cipher fields (and stored
+  // attachment metadata, when the client echoes it) re-saved
+  // verbatim stay editable; new/changed fields must be canonical.
   const storedForEcho = (cipherData.attachments || cipherData.Attachments || cipherData.attachments2 || cipherData.Attachments2)
     ? await storage.getAttachmentsByCipher(existingCipher.id)
     : [];
+  const compatibilityError = validateCipherEncryptedFieldsForCompatibility(
+    cipher, [existingCipher, storedForEcho]);
+  if (compatibilityError) return errorResponse(compatibilityError, 400);
   const attachmentMetadataError = validateIncomingAttachmentMetadata(cipherData, storedForEcho);
   if (attachmentMetadataError) return errorResponse(attachmentMetadataError, 400);
   // deep960: same total-size precheck as import, before any budget
@@ -3119,6 +3190,8 @@ export async function handleDeleteCipher(
   // round trip on every delete.
   prefetchedCipher?: Cipher
 ): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cipher = prefetchedCipher ?? await storage.getCipherForDelete(id, userId);
 
@@ -3284,6 +3357,8 @@ async function deleteCapturedAttachmentBlobs(
 // deletion; permanent delete is only via the dedicated endpoints and
 // only for items already in the trash.
 export async function handleDeleteCipherCompat(request: Request, env: Env, userId: string, id: string): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cipher = await storage.getCipherForDelete(id, userId);
   if (!cipher || cipher.userId !== userId) {
@@ -3305,6 +3380,8 @@ const PERMANENT_DELETE_WORDING = {
 // session alone (official clients included) is refused with guidance.
 // Soft delete and restore stay session-only.
 export async function handlePermanentDeleteCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cipher = await storage.getCipherForDelete(id, userId);
 
@@ -3365,6 +3442,8 @@ async function corruptCipherColumnUpdate(
 
 // PUT /api/ciphers/:id/restore
 export async function handleRestoreCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cipher = await storage.getCipherForDelete(id, userId);
 
@@ -3403,6 +3482,8 @@ export async function handleRestoreCipher(request: Request, env: Env, userId: st
 
 // PUT /api/ciphers/:id/partial - Update only favorite/folderId
 export async function handlePartialUpdateCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   // deep20640: like restore/archive, a corrupt-data row must be
   // reachable for filing (folder/favorite); getCipherForUser 404ed
@@ -3628,6 +3709,8 @@ async function bulkCipherBudgetGate(
 
 // POST/PUT /api/ciphers/move - Bulk move to folder
 export async function handleBulkMoveCiphers(request: Request, env: Env, userId: string): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: { ids?: string[]; folderId?: string | null } & Record<string, unknown>;
@@ -3748,6 +3831,8 @@ function parseCipherIdList(body: { ids?: unknown }): string[] | null {
 
 // PUT/POST /api/ciphers/:id/archive
 export async function handleArchiveCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cipher = await storage.getCipherForDelete(id, userId);
 
@@ -3815,6 +3900,8 @@ export async function handleArchiveCipher(request: Request, env: Env, userId: st
 
 // PUT/POST /api/ciphers/:id/unarchive
 export async function handleUnarchiveCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cipher = await storage.getCipherForDelete(id, userId);
 
@@ -3857,6 +3944,8 @@ export async function handleUnarchiveCipher(request: Request, env: Env, userId: 
 
 // PUT/POST /api/ciphers/archive
 export async function handleBulkArchiveCiphers(request: Request, env: Env, userId: string): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: { ids?: unknown } & Record<string, unknown>;
@@ -3913,6 +4002,8 @@ export async function handleBulkArchiveCiphers(request: Request, env: Env, userI
 
 // PUT/POST /api/ciphers/unarchive
 export async function handleBulkUnarchiveCiphers(request: Request, env: Env, userId: string): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: { ids?: unknown };
@@ -3938,6 +4029,8 @@ export async function handleBulkUnarchiveCiphers(request: Request, env: Env, use
 
 // POST /api/ciphers/delete - Bulk soft delete
 export async function handleBulkDeleteCiphers(request: Request, env: Env, userId: string): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: { ids?: string[] } & Record<string, unknown>;
@@ -4001,6 +4094,8 @@ export async function handleBulkDeleteCiphers(request: Request, env: Env, userId
 
 // PUT /api/ciphers/restore (POST retained for older NodeWarden clients)
 export async function handleBulkRestoreCiphers(request: Request, env: Env, userId: string): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: { ids?: string[] };
@@ -4026,6 +4121,8 @@ export async function handleBulkRestoreCiphers(request: Request, env: Env, userI
 
 // POST /api/ciphers/delete-permanent - Bulk permanent delete
 export async function handleBulkPermanentDeleteCiphers(request: Request, env: Env, userId: string): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: { ids?: string[] };
@@ -4094,6 +4191,8 @@ export async function handleBulkPermanentDeleteCiphers(request: Request, env: En
 // permanently (rows first, then attachment blobs), bounded per sweep.
 export const TRASH_RETENTION_DAYS = 30;
 export async function purgeExpiredTrash(env: Env, now: Date = new Date()): Promise<number> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   // Never purge against a half-swapped database: rows deleted here would
   // be resurrected (or their blobs orphaned) by the restore swap. The
   // next scheduled sweep after the quiesce lifts drains the backlog.

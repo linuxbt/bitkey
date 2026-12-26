@@ -198,7 +198,7 @@ export function resolveParentChannel(request, connectorOrigin, allowedOrigins = 
 // extension, or this origin, and the auto-execute below would fire
 // an authenticator prompt on a page the user never chose. The real
 // ancestors cannot be forged: when any of them is a cross-origin
-// https page, the ceremony runs only on a click of the connector
+// http(s) page, the ceremony runs only on a click of the connector
 // button (and a parent 'start' message cannot trigger it either).
 // Desktop (bw-desktop-file:/file:), extension, same-origin and
 // top-level flows have no such ancestor and are unchanged; a file:
@@ -207,7 +207,7 @@ export function ancestorRequiresClick(ancestorOrigins, connectorOrigin) {
   if (!ancestorOrigins) return false;
   for (let index = 0; index < ancestorOrigins.length; index += 1) {
     const origin = normalizeAllowedOrigin(ancestorOrigins[index]);
-    if (origin && origin !== connectorOrigin && origin.startsWith('https://')) return true;
+    if (origin && origin !== connectorOrigin && (origin.startsWith('https://') || origin.startsWith('http://'))) return true;
   }
   return false;
 }

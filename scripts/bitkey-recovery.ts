@@ -29,8 +29,9 @@
  * (backup-public.json) cannot register and must not be pasted anywhere.
  */
 import { createHash } from 'node:crypto';
-import { chmodSync, closeSync, fsyncSync, constants as fsConstants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, fsyncSync, constants as fsConstants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { unzipSync, zipSync } from 'fflate';
 import {
   decryptBackup,
@@ -1086,6 +1087,29 @@ async function readStdinLine(): Promise<string> {
   }
 }
 
+/**
+ * deep43440 D11: strip terminal escape sequences from one stdin
+ * chunk, carrying an incomplete trailing sequence (ESC alone,
+ * ESC [ params with no final byte, ESC O with no final) into the
+ * next chunk. Without the carry, a sequence split across chunks
+ * left its tail (e.g. "[A") to be folded into the passphrase.
+ */
+export function stripHiddenInputEscapes(
+  data: string,
+  pending: string
+): { cleaned: string; pending: string } {
+  const combined = pending + data;
+  const match = combined.match(/\u001b(?:\[[0-9;]*|O)?$/);
+  // A real sequence is a few bytes; an endless parameter run is
+  // dropped, not buffered.
+  const incomplete = match && match[0].length <= 32 ? match : null;
+  const complete = incomplete ? combined.slice(0, incomplete.index) : combined;
+  return {
+    cleaned: complete.replace(/\u001b(\[[0-9;]*[A-Za-z~]|O[A-Za-z]|.)/g, ''),
+    pending: incomplete ? incomplete[0] : '',
+  };
+}
+
 async function readHidden(prompt: string): Promise<string> {
   const { stdin, stdout } = process;
   if (!stdin.isTTY) {
@@ -1094,6 +1118,7 @@ async function readHidden(prompt: string): Promise<string> {
   stdout.write(prompt);
   return new Promise<string>((resolve, reject) => {
     const chars: string[] = [];
+    let pendingEscape = '';
     stdin.setRawMode(true);
     stdin.resume();
     stdin.setEncoding('utf8');
@@ -1101,7 +1126,9 @@ async function readHidden(prompt: string): Promise<string> {
       // deep1440: swallow escape sequences (arrow/function keys) and
       // other control characters instead of folding them into the
       // passphrase.
-      const cleaned = data.replace(/\u001b(\[[0-9;]*[A-Za-z~]|O[A-Za-z]|.)/g, '');
+      const stripped = stripHiddenInputEscapes(data, pendingEscape);
+      pendingEscape = stripped.pending;
+      const cleaned = stripped.cleaned;
       for (const char of cleaned) {
         if (char < ' ' && char !== '\r' && char !== '\n' && char !== '\u0003' && char !== '\b') continue;
         if (char === '\r' || char === '\n') {
@@ -1320,7 +1347,19 @@ async function main(): Promise<void> {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || process.argv[1]?.endsWith('bitkey-recovery.ts')) {
+// deep43440 G10: entry detection compares realpaths, not a filename
+// suffix — importing this module from another script whose path
+// merely ends with the same name must not run the CLI, and invoking
+// through a symlink must still run it.
+const isRecoveryEntry = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+if (isRecoveryEntry) {
   main().catch((error) => {
     // deep2880: error text can embed attacker-controlled names from a
     // crafted archive; strip C0/C1/ESC (and DEL) controls so they

@@ -154,7 +154,10 @@ export async function handleSync(request: Request, env: Env, userId: string, cur
   // above; the row stays stored and owner list/get still return
   // it for repair or deletion.
   const sendResponses = sends
-    .filter((send) => !isSendDeletionDue(send) && isSendSyncCompatible(send))
+    // deep43440 C3: a legacy Send whose id is not a UUID breaks
+    // strict clients' whole sync parse, like ciphers/folders above.
+    .filter((send) => isSyncUuid(send.id)
+      && !isSendDeletionDue(send) && isSendSyncCompatible(send))
     .map(sendToResponse);
   const syncResponse: SyncResponse = {
     revisionStamp: new Date(revisionDate).getTime() || 0,

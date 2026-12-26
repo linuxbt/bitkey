@@ -1094,6 +1094,10 @@ export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> 
     ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, createdAt, mac, epoch).run();
     if (Number(update.meta?.changes ?? 0) !== 0) return signer;
   }
+  // deep43440 D10: our generated signer lost / will not be
+  // returned; wipe its private key (the sealed copy, if the row
+  // was claimed by us, is unaffected — that path returned above).
+  signer.privateKey.fill(0);
   // A concurrent request won the state (or claimed the row); use the
   // winner, authenticated the same way as any stored row. The winner
   // may not have claimed the row yet, so wait for it to appear
@@ -1916,17 +1920,22 @@ export async function signRemoteAttachmentIndex(
   canonicalPayload: string
 ): Promise<RemoteAttachmentIndexSignature> {
   const signer = await ensureBackupSignerKey(env);
-  const signedAt = new Date().toISOString();
-  const payloadSha256Hex = await sha256Hex(new TextEncoder().encode(canonicalPayload));
-  return {
-    signerKeyId: signer.keyId,
-    signedAt,
-    signature: signBackupDigest(
-      signer.privateKey,
-      remoteAttachmentIndexSignedFields(signer.keyId, signedAt, payloadSha256Hex),
-      signer.alg
-    ),
-  };
+  try {
+    const signedAt = new Date().toISOString();
+    const payloadSha256Hex = await sha256Hex(new TextEncoder().encode(canonicalPayload));
+    return {
+      signerKeyId: signer.keyId,
+      signedAt,
+      signature: signBackupDigest(
+        signer.privateKey,
+        remoteAttachmentIndexSignedFields(signer.keyId, signedAt, payloadSha256Hex),
+        signer.alg
+      ),
+    };
+  } finally {
+    // deep43440 D10: per-run unsealed copy, wipe after signing.
+    signer.privateKey.fill(0);
+  }
 }
 
 export async function verifyRemoteAttachmentIndexSignature(

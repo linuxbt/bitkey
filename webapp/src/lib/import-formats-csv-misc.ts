@@ -16,6 +16,7 @@ import {
   skipImportItem,
   txt,
   val,
+  validCardMonth,
 } from '@/lib/import-format-shared';
 
 // deep37440: data preserved in a degraded shape (custom field instead
@@ -176,8 +177,12 @@ export function parseButtercupCsv(textRaw: string): CiphersImportPayload {
       const codeNames = ['cvc', 'cvv', 'securitycode', 'code'];
       const expiryNames = ['expiry', 'expirydate', 'expiration', 'expirationdate', 'expdate'];
       const expiry = txt(column(row, expiryNames));
-      const m = expiry.match(/^(\d{1,2})\s*[/\-]\s*(\d{2}|\d{4})$/) || expiry.match(/^(\d{4})\s*[/\-]\s*(\d{1,2})$/);
-      const yearFirst = !!m && m[1].length === 4;
+      const rawMatch = expiry.match(/^(\d{1,2})\s*[/\-]\s*(\d{2}|\d{4})$/) || expiry.match(/^(\d{4})\s*[/\-]\s*(\d{1,2})$/);
+      const yearFirst = !!rawMatch && rawMatch[1].length === 4;
+      // deep43440 E12: invalid month -> no native expiry, the raw
+      // column stays unconsumed and is preserved as a field below.
+      const m = rawMatch && validCardMonth(yearFirst ? rawMatch[2] : rawMatch[1])
+        ? rawMatch : null;
       cipher.type = 3;
       cipher.login = null;
       cipher.card = {
@@ -308,8 +313,8 @@ export function parseEncryptrCsv(textRaw: string): CiphersImportPayload {
       let expMonth: string | null = null;
       let expYear: string | null = null;
       const parts = expiry.split('/');
-      if (parts.length > 1) {
-        expMonth = txt(parts[0]);
+      if (parts.length > 1 && validCardMonth(parts[0])) {
+        expMonth = validCardMonth(parts[0]);
         const y = txt(parts[1]);
         expYear = y.length === 2 ? `20${y}` : y || null;
       }
@@ -366,7 +371,15 @@ export function parseKeePassXCsv(textRaw: string): CiphersImportPayload {
       if (standardColumns.has(key)) continue;
       processKvp(cipher, key, value, false);
     }
-    if (/(^|\/)(recycle bin|trash)$/i.test(txt(row.Group).replace(/^Root\//, ''))) { skipImportItem(result); continue; }
+    // deep43440 E13: any path segment named recycle bin/trash
+    // (Root/Recycle Bin/Sub, Trash/Old, ...) is deleted content,
+    // not only a trailing segment.
+    const groupSegments = txt(row.Group).split(/[\\/]+/)
+      .map((segment) => segment.trim().toLowerCase()).filter(Boolean);
+    if (groupSegments.some((segment) => segment === 'recycle bin' || segment === 'trash')) {
+      skipImportItem(result);
+      continue;
+    }
     const idx = result.ciphers.push(cipher) - 1;
     addFolder(result, txt(row.Group).replace(/^Root\//, ''), idx);
   }
@@ -462,12 +475,23 @@ export function parseDashlaneCsv(textRaw: string): CiphersImportPayload {
       const uri = normalizeUri(row.url || '');
       login.uris = uri ? [{ uri, match: null }] : null;
       cipher.notes = val(row.note);
+      // deep43440 E14: category AND collections are groupings;
+      // the次选 one is preserved + counted, and any other
+      // unmapped column rides as a custom field.
+      const mappedDashlane = new Set(['username', 'username2', 'username3',
+        'title', 'password', 'note', 'url', 'category', 'collections',
+        'otpSecret', 'otpUrl', 'totp']);
+      for (const [key, value] of Object.entries(row)) {
+        if (!mappedDashlane.has(key)) processKvp(cipher, key, value, false);
+      }
       const idx = result.ciphers.push(cipher) - 1;
-      addFolder(result, row.category || row.collections, idx);
+      const groupings = [...new Set([txt(row.category), txt(row.collections)].filter(Boolean))];
+      if (groupings.length) addFolder(result, groupings[0], idx);
+      preserveAdditionalGroupings(result, cipher, 'Additional collections', groupings.slice(1));
       continue;
     }
     if (keys[0] === 'title' && keys[1] === 'note') {
-      result.ciphers.push({
+      const noteCipher: Record<string, unknown> = {
         type: 2,
         name: val(row.title, '--'),
         notes: val(row.note),
@@ -481,7 +505,11 @@ export function parseDashlaneCsv(textRaw: string): CiphersImportPayload {
         fields: null,
         passwordHistory: null,
         sshKey: null,
-      });
+      };
+      for (const [key, value] of Object.entries(row)) {
+        if (key !== 'title' && key !== 'note') processKvp(noteCipher, key, value, false);
+      }
+      result.ciphers.push(noteCipher);
       continue;
     }
     skipImportItem(result);

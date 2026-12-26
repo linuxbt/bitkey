@@ -72,7 +72,9 @@ export function useDialogLifecycle(active: boolean, onCancel?: (() => void) | nu
   useEffect(() => {
     if (!active || !onCancel || typeof window === 'undefined') return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
+      // deep43440 F4: Escape during IME composition cancels the
+      // composition, not the dialog.
+      if (event.key !== 'Escape' || event.isComposing) return;
       event.preventDefault();
       onCancel();
     };

@@ -429,17 +429,39 @@ export function parseEpochMaybe(epoch: unknown): string | null {
   return d.toISOString();
 }
 
+// deep43440 E12: card month must be 1-12; anything else is not a
+// month and returns null so callers take their preserve-as-field
+// path instead of storing month 13/00 in the native slot.
+export function validCardMonth(value: unknown): string | null {
+  const text = txt(value);
+  if (!/^\d{1,2}$/.test(text)) return null;
+  const month = Number(text);
+  return month >= 1 && month <= 12 ? String(month) : null;
+}
+
 export function parseCardExpiry(raw: string): { month: string | null; year: string | null } {
   const s = txt(raw);
   if (!s) return { month: null, year: null };
   const yyyymm = s.match(/^(\d{4})(\d{2})$/);
-  if (yyyymm) return { month: String(Number(yyyymm[2])), year: yyyymm[1] };
+  if (yyyymm) {
+    const month = validCardMonth(yyyymm[2]);
+    return month ? { month, year: yyyymm[1] } : { month: null, year: null };
+  }
   const mmYYYY = s.match(/^(\d{1,2})\/(\d{4})$/);
-  if (mmYYYY) return { month: String(Number(mmYYYY[1])), year: mmYYYY[2] };
+  if (mmYYYY) {
+    const month = validCardMonth(mmYYYY[1]);
+    return month ? { month, year: mmYYYY[2] } : { month: null, year: null };
+  }
   const mmYY = s.match(/^(\d{1,2})\/(\d{2})$/);
-  if (mmYY) return { month: String(Number(mmYY[1])), year: `20${mmYY[2]}` };
+  if (mmYY) {
+    const month = validCardMonth(mmYY[1]);
+    return month ? { month, year: `20${mmYY[2]}` } : { month: null, year: null };
+  }
   const dashed = s.match(/^(\d{4})-(\d{2})/);
-  if (dashed) return { month: String(Number(dashed[2])), year: dashed[1] };
+  if (dashed) {
+    const month = validCardMonth(dashed[2]);
+    return month ? { month, year: dashed[1] } : { month: null, year: null };
+  }
   return { month: null, year: null };
 }
 
@@ -507,10 +529,14 @@ export function parseCsv(raw: string): CsvRow[] {
   const seenHeaders = new Set<string>();
   for (const header of headers) {
     if (!header) continue;
-    if (seenHeaders.has(header)) {
+    // deep43440 E7: headers differing only by case are the same
+    // column to every parser here; keeping both silently shadowed
+    // one of them.
+    const key = header.toLowerCase();
+    if (seenHeaders.has(key)) {
       throw new Error(`CSV file has a duplicate column header: ${header}`);
     }
-    seenHeaders.add(header);
+    seenHeaders.add(key);
   }
   const out: CsvRow[] = [];
   for (let i = 1; i < nonEmpty.length; i++) {
@@ -523,6 +549,12 @@ export function parseCsv(raw: string): CsvRow[] {
     const obj: CsvRow = {};
     for (let c = 0; c < headers.length; c++) {
       if (headers[c]) obj[headers[c]] = values[c] ?? '';
+      else if ((values[c] ?? '').length > 0) {
+        // deep43440 E7: a value under an empty header has no column
+        // to land in; dropping it silently lost data.
+        throw new Error(
+          `CSV row ${i + 1} has a value in a column with an empty header`);
+      }
     }
     out.push(obj);
   }

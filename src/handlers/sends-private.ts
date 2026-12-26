@@ -48,6 +48,7 @@ import {
 } from './sends-shared';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 import { isValidEncString } from './ciphers';
+import { isCanonicalEncString } from '../utils/canonical-base64';
 import { readOptionalJsonBody, verifySensitiveOperationProof } from '../services/sensitive-operation';
 import { attachRotatedRecoveryCode, type TwoFactorStepUpResult } from '../services/two-factor-step-up';
 
@@ -198,7 +199,7 @@ function invalidSendEncStringFields(
   for (const [label, value] of fields) {
     if (value === undefined || value === null || value === '') continue;
     if (typeof value !== 'string') return errorResponse(`Invalid ${label}`, 400);
-    if (!isValidEncString(value.trim())) {
+    if (!isValidEncString(value.trim()) || !isCanonicalEncString(value.trim())) {
       return errorResponse(`Send ${label} must be an encrypted string`, 400);
     }
   }

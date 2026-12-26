@@ -28,10 +28,23 @@ function coseKeyId(key: Map<unknown, unknown>): Uint8Array {
 
 function verifyingPublicKey(verifyingKey: string): { kid: Uint8Array; publicKey: Uint8Array } {
   const cose = decodeCoseKey(verifyingKey);
-  if (cose.get(1) !== 7 || cose.get(3) !== COSE_ALG_ML_DSA_44) throw new Error('Unsupported account signing key');
+  // deep43440 H6: exact producer shape — COSE_Key with exactly the
+  // five entries {1:7, 2:kid(16), 3:-48, 4:[2] (verify only),
+  // -1:ML-DSA-44 public key (1312 bytes)}. Extra entries, a signing
+  // key_ops, or a truncated key are not values createAccountSignatures
+  // (or the official client) writes.
+  const ops = cose.get(4);
+  if (cose.size !== 5 || cose.get(1) !== 7 || cose.get(3) !== COSE_ALG_ML_DSA_44
+      || !Array.isArray(ops) || ops.length !== 1 || ops[0] !== 2) {
+    throw new Error('Unsupported account signing key');
+  }
   const publicKey = cose.get(-1);
-  if (!(publicKey instanceof Uint8Array)) throw new Error('Invalid account signing key');
-  return { kid: coseKeyId(cose), publicKey };
+  if (!(publicKey instanceof Uint8Array) || publicKey.length !== 1312) {
+    throw new Error('Invalid account signing key');
+  }
+  const kid = coseKeyId(cose);
+  if (kid.length !== 16) throw new Error('Invalid COSE key id');
+  return { kid, publicKey };
 }
 
 // Verify a COSE_Sign1 value produced by sign(). The signature must commit to
@@ -41,15 +54,23 @@ function verifyCoseSign1(encoded: string, verifyingKey: string, namespace: 1 | 2
   const { kid, publicKey } = verifyingPublicKey(verifyingKey);
   const decoded = decodeCborChecked(base64ToBytes(encoded), 64 * 1024);
   if (!Array.isArray(decoded) || decoded.length !== 4) throw new Error('Invalid account signature');
-  const [protectedBytes, , payload, signature] = decoded;
+  const [protectedBytes, unprotected, payload, signature] = decoded;
   if (!(protectedBytes instanceof Uint8Array) || !(payload instanceof Uint8Array) || !(signature instanceof Uint8Array)) {
+    throw new Error('Invalid account signature');
+  }
+  // deep43440 H6: the producer writes an empty unprotected header
+  // map; anything there is unauthenticated metadata riding along.
+  if (!(unprotected instanceof Map) || unprotected.size !== 0) {
     throw new Error('Invalid account signature');
   }
   const headers = decodeCborChecked(protectedBytes, 4096);
   // In COSE_Sign1 protected headers the key id is parameter 4 (kid); in a
   // COSE_Key it is parameter 2.
   const headerKid = headers instanceof Map ? headers.get(4) : null;
-  if (!(headers instanceof Map) || headers.get(1) !== COSE_ALG_ML_DSA_44 ||
+  // deep43440 H6: protected headers are exactly {1:-48, 3:60 (CBOR
+  // content type), 4:kid, -80000:namespace} — four entries, no more.
+  if (!(headers instanceof Map) || headers.size !== 4 || headers.get(1) !== COSE_ALG_ML_DSA_44 ||
+      headers.get(3) !== 60 ||
       headers.get(-80000) !== namespace || !(headerKid instanceof Uint8Array) || !bytesEqual(headerKid, kid)) {
     throw new Error('Account signature metadata mismatch');
   }

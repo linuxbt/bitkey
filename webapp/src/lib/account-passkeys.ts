@@ -159,10 +159,15 @@ async function getPublicKeyCredentialWithPrf(
 // entropy this wrap assumes; refuse it instead of HKDF-stretching a
 // short secret into a vault-unlock key.
 const MIN_PRF_OUTPUT_BYTES = 32;
+// deep43440 H9: an over-long PRF output is not a real authenticator
+// PRF result (32 bytes by spec); treat it as no PRF instead of
+// HKDF-ing arbitrary-length material into an unlock key.
+const MAX_PRF_OUTPUT_BYTES = 128;
 
-async function prfOutputToKey(prfOutput: ArrayBuffer): Promise<Uint8Array> {
-  if (!prfOutput || prfOutput.byteLength < MIN_PRF_OUTPUT_BYTES) {
-    throw new AccountPasskeyPrfUnavailableError();
+async function prfOutputToKey(prfOutput: ArrayBuffer): Promise<Uint8Array | undefined> {
+  if (!prfOutput || prfOutput.byteLength < MIN_PRF_OUTPUT_BYTES
+      || prfOutput.byteLength > MAX_PRF_OUTPUT_BYTES) {
+    return undefined;
   }
   const prf = new Uint8Array(prfOutput);
   let master: Uint8Array | null = null;
@@ -241,7 +246,7 @@ export async function assertAccountPasskey(
   return {
     token: response.token,
     deviceResponse: assertionRequest(credential),
-    prfKey: prfResult && prfResult.byteLength >= MIN_PRF_OUTPUT_BYTES ? await prfOutputToKey(prfResult) : undefined,
+    prfKey: prfResult ? await prfOutputToKey(prfResult) : undefined,
   };
 }
 
@@ -269,7 +274,8 @@ export async function createAccountPasskeyCredential(
     throw new Error(t('txt_no_passkey_created'));
   }
   const prfResult = readPrfFirstResult(credential);
-  const supportsPrf = (prfResult !== undefined && prfResult.byteLength >= MIN_PRF_OUTPUT_BYTES)
+  const supportsPrf = (prfResult !== undefined && prfResult.byteLength >= MIN_PRF_OUTPUT_BYTES
+      && prfResult.byteLength <= MAX_PRF_OUTPUT_BYTES)
     || (credential.getClientExtensionResults() as any).prf?.enabled === true;
   return {
     token: response.token,
@@ -277,7 +283,7 @@ export async function createAccountPasskeyCredential(
     deviceResponse: credential,
     request: attestationRequest(credential),
     supportsPrf,
-    prfKey: prfResult && prfResult.byteLength >= MIN_PRF_OUTPUT_BYTES ? await prfOutputToKey(prfResult) : undefined,
+    prfKey: prfResult ? await prfOutputToKey(prfResult) : undefined,
   };
 }
 
@@ -323,16 +329,21 @@ export async function buildAccountPasskeyPrfKeySet(
     await getLoginWithPrfSalt()
   );
   const prfResult = readPrfFirstResult(assertion);
-  if (!prfResult || prfResult.byteLength < MIN_PRF_OUTPUT_BYTES) {
+  const prfKey = prfResult ? await prfOutputToKey(prfResult) : undefined;
+  if (!prfKey) {
     throw new AccountPasskeyPrfUnavailableError();
   }
-  return buildAccountPasskeyPrfKeySetFromPrfKey(await prfOutputToKey(prfResult), userKey);
+  return buildAccountPasskeyPrfKeySetFromPrfKey(prfKey, userKey);
 }
 
 export async function buildAccountPasskeyPrfKeySetFromPrfKey(
   prfKey: Uint8Array,
   userKey: { symEncKey: string; symMacKey: string }
 ): Promise<AccountPasskeyPrfKeySet> {
+  // deep43440 H9: prfOutputToKey always yields enc(32)+kid(16);
+  // anything else sliced below would silently wrap under a
+  // truncated/padded key.
+  if (prfKey.length !== 48) throw new AccountPasskeyPrfUnavailableError();
   const userEnc = base64ToBytes(userKey.symEncKey);
   const userKid = base64ToBytes(userKey.symMacKey);
   const userKeyBytes = encodeXaesKey(userEnc, userKid);
@@ -361,6 +372,7 @@ export async function unlockVaultKeyWithAccountPasskeyPrf(
   prfKey: Uint8Array,
   option: AccountPasskeyPrfOption
 ): Promise<{ symEncKey: string; symMacKey: string }> {
+  if (prfKey.length !== 48) throw new AccountPasskeyPrfUnavailableError();
   const mlkemEncryptedUserKey = option.MlkemEncryptedUserKey || option.mlkemEncryptedUserKey;
   const mlkemEncryptedPrivateKey = option.MlkemEncryptedPrivateKey || option.mlkemEncryptedPrivateKey;
   if (mlkemEncryptedUserKey && mlkemEncryptedPrivateKey) {

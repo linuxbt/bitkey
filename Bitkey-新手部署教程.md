@@ -210,7 +210,7 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
 
 **仅远程备份需要** `BACKUP_ALLOWED_HOSTS`：在 Worker 的 **Settings → Variables and Secrets** 中添加运行时变量 `BACKUP_ALLOWED_HOSTS`，类型选 `Secret`（不要选 `Text`）。直接填写可信的最终主机名，用英文逗号分隔，例如 `dav.example.com,vault.s3.example.com`。S3 虚拟主机模式要包含桶名。
 
-可选变量（同样一律用 **Secret** 类型）：`WEBAUTHN_RP_NAME` 是 Passkey 提示中显示的名称（默认 `NodeWarden`）；`YUBICO_VALIDATION_URLS` 是逗号分隔的 HTTPS Yubico 验证端点（自建镜像），不设置则用 Yubico 默认端点，非 HTTPS/私有/回环地址会被忽略。
+可选变量（同样一律用 **Secret** 类型）：`WEBAUTHN_RP_NAME` 是 Passkey 提示中显示的名称（默认 `Bitkey`）；`YUBICO_VALIDATION_URLS` 是逗号分隔的 HTTPS Yubico 验证端点（自建镜像），不设置则用 Yubico 默认端点，非 HTTPS/私有/回环地址会被忽略。
 
 选 `Secret` 后，Cloudflare 控制台会隐藏白名单原文。Bitkey 中有权查看备份设置的管理员仍能看到已配置的备份地址。
 
@@ -356,7 +356,7 @@ preview_urls = false
 
 #### 从远程备份还原（本地解密）
 
-远程备份（WebDAV / S3）里下载到的 ZIP 是 ML-KEM-1024 加密的 V4 归档，服务器无法解密，必须在自己的设备上用恢复私钥解密后再导入。
+远程备份（WebDAV / S3）里下载到的 ZIP 是用混合恢复钥匙 ML-KEM-1024+P-384 加密的 V4 归档，服务器无法解密外层，必须在自己的设备上用恢复私钥解密后再导入。备份时设了 `BACKUP_ENCRYPTION_KEY` 的，解密产物仍带内层 `db.inner` 密文，服务端在内存里解内层，明文全程不过网络；未设内层的，产物是明文包。
 
 1. 在管理后台 **备份中心** 下载远程备份 ZIP（文件名形如 `bitkey_backup_20261219_030000_xxxx.zip`），或直接在 WebDAV / S3 里取同名文件。
 2. 在管理后台 **备份中心 → 备份签名密钥 → 导出签名公钥** 下载签名公钥 JSON 并保存为 `$HOME\BitkeyRecovery\backup-signer-public.json`（与恢复文件同目录）（若提示尚无 signer，先跑一次备份）。同一数据也可从 `GET /api/admin/backup/signer-public-key` 取得。签名校验是强制的，没有它无法解密 V4 归档。建议把它和恢复私钥一起离线保存，并在同一面板固定到实例（见下方“固定签名公钥”）。
@@ -368,12 +368,12 @@ preview_urls = false
    npx --no-install tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_backup_xxx.zip --recovery-file $HOME\BitkeyRecovery\backup-private.bitkey --signer-key $HOME\BitkeyRecovery\backup-signer-public.json --out-dir .\restored
    ~~~
 
-4. 输入恢复通行短语。成功后 `restored` 目录会生成 `bitkey-restore-<时间戳>.zip`；它是明文保险库数据，POSIX 系统上以仅所有者可读写（`0600`）落盘。
-5. 回到管理后台 **备份中心 → 还原**，上传这个明文 ZIP 完成还原。还原一完成就删掉明文包，绝不要提交到仓库（`.gitignore` 已覆盖 `bitkey-restore*.zip`，但那只是兜底，不是存放方式）。
+4. 输入恢复通行短语。成功后 `restored` 目录会生成 `bitkey-restore-<时间戳>.zip`；带内层时它仍含 `db.inner` 密文，未带内层时它是明文保险库数据，POSIX 系统上以仅所有者可读写（`0600`）落盘。
+5. 回到管理后台 **备份中心 → 还原**，上传这个 ZIP 完成还原。还原一完成就删掉恢复包，绝不要提交到仓库（`.gitignore` 已覆盖 `bitkey-restore*.zip`，但那只是兜底，不是存放方式）。
 
 没有签名或没有提供 `--signer-key` 的归档会被直接拒绝；旧版无签名备份必须先在新版本上重新导出。
 
-上传明文 ZIP 时，服务端也会再次校验 `signature.json`。信任语义是 OR、且 pin 优先：只要固定了签名公钥，任一 pinned 公钥验签通过即充分，本实例自己的 signer 不再参与校验——新实例即使已生成自己的 signer，也能恢复由 pinned 公钥签署的旧档；pin 存在期间，Cloudflare 侧 signer 被替换也不能为伪造归档背书。没有 pin 时，归档必须通过本实例 signer 的验签。未签名或被篡改的归档会在写入任何数据之前被拒绝。
+上传恢复包 ZIP 时，服务端也会再次校验 `signature.json`。信任语义是 OR、且 pin 优先：只要固定了签名公钥，任一 pinned 公钥验签通过即充分，本实例自己的 signer 不再参与校验——新实例即使已生成自己的 signer，也能恢复由 pinned 公钥签署的旧档；pin 存在期间，Cloudflare 侧 signer 被替换也不能为伪造归档背书。没有 pin 时，归档必须通过本实例 signer 的验签。未签名或被篡改的归档会在写入任何数据之前被拒绝。
 
 **说明**：文件名里的校验和（`bitkey_backup_..._xxxxx.zip` 后缀）只作为“下载完整性提示”，缺少后缀或开启 `allowChecksumMismatch` 时可跳过，它不是来源认证边界。真正的来源认证是强制的 `signature.json`（ML-DSA-87）验签：没有签名或签名与受信任公钥不匹配的归档会被直接拒绝。
 
@@ -404,7 +404,7 @@ preview_urls = false
 - 恢复文件导入注册：已有恢复文件可在备份恢复密钥面板导入，通行短语在本地输入以回答持有证明挑战，私钥不离开设备；只有公钥无法注册。
 - 下载回读验证：远程备份上传后会下载回读并校验哈希，通过后才清理旧备份，同大小的损坏上传不能替换最后一份好备份（每次远程备份多一次全量下载）。
 - 退役激活恢复密钥会先提示并关闭全部远程备份计划；已有备份仍可还原，新备份等替代密钥注册。
-- V4 远程恢复是本地解密再导入：服务端无法解密 V4 归档。下载后用恢复 CLI 以恢复文件+固定签名公钥在本地解密，再导入明文包并立即删除。
+- V4 远程恢复是本地解密再导入：服务端无法解密 V4 归档的外层 ML-KEM-1024+P-384。下载后用恢复 CLI 以恢复文件+固定签名公钥在本地解密，再导入恢复包并立即删除。设了 `BACKUP_ENCRYPTION_KEY` 时恢复包仍带内层 `db.inner` 密文、服务端在内存里解内层，明文不过网络；未设时恢复包是明文包。
 - 备份间隔语义：间隔范围 1–720 小时。间隔 ≤24 小时时，计划在所选时区的所选时间启动、按所选小时数重复、每天从该启动时间重置；间隔 >24 小时时按固定锚点日期起算的锚点网格重复（如 48 小时即隔天同一时间），不按天重置。错过的时槽在下一个 tick 补跑、每槽只尝试一次。
 - CSV 保真：CSV 密码/TOTP 逐字节保留，公式中和只对非秘密列；不要用电子表格打开 CSV 导出。
 - bfcache 锁定回读：通过前进/后退缓存回到标签页（或解冻/重新可见）时会回读已存的锁定状态，在其他标签页锁定的保险库不会以未锁定状态从缓存页复活。

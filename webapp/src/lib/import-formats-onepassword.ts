@@ -191,7 +191,7 @@ export function parseOnePasswordCsv(textRaw: string, isMac: boolean): CiphersImp
           card.cardholderName = rawVal;
           continue;
         }
-        if ((!txt(card.expMonth) || !txt(card.expYear)) && lower.includes('expiry date')) {
+        if (!txt(card.expMonth) && !txt(card.expYear) && lower.includes('expiry date')) {
           const { month, year } = parseCardExpiry(rawVal);
           card.expMonth = month;
           card.expYear = year;
@@ -232,13 +232,21 @@ export function parseOnePasswordCsv(textRaw: string, isMac: boolean): CiphersImp
       // deep37440: "section: X" columns were excluded wholesale, so
       // every field grouped under a section vanished. They fall
       // through to custom fields under their full column name.
-      if (!ignored.has(lower) && !isTotpFieldName(onePasswordCsvFieldLabel(lower))) {
+      // deep43440 E6: a duplicate TOTP column falls through to a
+      // hidden custom field instead of being excluded wholesale.
+      if (!ignored.has(lower)
+        && (!isTotpFieldName(onePasswordCsvFieldLabel(lower))
+          || (Number(cipher.type) === 1
+            && txt((cipher.login as Record<string, unknown>).totp)
+            && txt((cipher.login as Record<string, unknown>).totp) !== rawVal))) {
         if (!altUsername && lower === 'email') altUsername = rawVal;
         if (lower === 'created date' || lower === 'modified date') {
           const readable = parseEpochMaybe(rawVal);
           processKvp(cipher, `1Password ${property}`, readable || rawVal, false);
         } else {
-          const hidden = lower.includes('password') || lower.includes('key') || lower.includes('secret');
+          const hidden = lower.includes('password') || lower.includes('key') || lower.includes('secret')
+            || isTotpFieldName(onePasswordCsvFieldLabel(lower))
+            || lower.includes('number') || lower.includes('verification');
           processKvp(cipher, property, exactVal, hidden);
         }
       }
@@ -309,7 +317,7 @@ function parseOnePasswordFieldsIntoCipher(
         card.cardholderName = value;
         continue;
       }
-      if ((!txt(card.expMonth) || !txt(card.expYear)) && designation === 'expiry') {
+      if (!txt(card.expMonth) && !txt(card.expYear) && designation === 'expiry') {
         const { month, year } = parseCardExpiry(value);
         card.expMonth = month;
         card.expYear = year;
@@ -348,11 +356,18 @@ function parseOnePasswordFieldsIntoCipher(
       }
       if (designation === 'address' && raw && typeof raw === 'object') {
         const addr = raw as Record<string, unknown>;
-        applyOnePasswordAddress(identity, addr);
+        // deep43440 E6: second address preserved, not overwriting.
+        if (txt(identity.address1) || txt(identity.city)) {
+          processKvp(cipher, fieldName, JSON.stringify(addr), false);
+        } else {
+          applyOnePasswordAddress(identity, addr);
+        }
         continue;
       }
     }
-    processKvp(cipher, fieldName, exactValue, k === 'concealed');
+    processKvp(cipher, fieldName, exactValue,
+      k === 'concealed' || ['ccnum', 'cvv'].includes(designation)
+      || designation.startsWith('totp_') || isTotpFieldName(designation));
   }
 }
 
@@ -542,7 +557,8 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
           const fieldType = txt(loginField?.fieldType);
           if (Number(cipher.type) === 1) {
             const login = cipher.login as Record<string, unknown>;
-            if (designation === 'username' || isOnePasswordUsernameField(fieldLabel)) {
+            if ((designation === 'username' || isOnePasswordUsernameField(fieldLabel))
+              && !txt(login.username)) {
               login.username = lv;
               continue;
             }
@@ -550,12 +566,14 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
               setLoginPassword(cipher, fieldName || 'password', exactLv);
               continue;
             }
-            if (designation.includes('totp') || isTotpFieldName(fieldName) || isTotpFieldName(fieldType)) {
+            if ((designation.includes('totp') || isTotpFieldName(fieldName) || isTotpFieldName(fieldType))
+              && !txt(login.totp)) {
               login.totp = lv;
               continue;
             }
           }
-          processKvp(cipher, fieldName || designation || 'field', exactLv, fieldType === 'P');
+          processKvp(cipher, fieldName || designation || 'field', exactLv,
+            fieldType === 'P' || designation.includes('totp') || isTotpFieldName(fieldName));
         }
 
         for (const section of item?.details?.sections || []) {
@@ -571,20 +589,20 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
 
             if (Number(cipher.type) === 3 && cipher.card) {
               const card = cipher.card as Record<string, unknown>;
-              if (fieldId === 'creditCardNumber' || fieldType === 'creditcardnumber') {
+              if ((fieldId === 'creditCardNumber' || fieldType === 'creditcardnumber') && !txt(card.number)) {
                 card.number = fieldValue;
                 card.brand = cardBrand(fieldValue);
                 continue;
               }
-              if (fieldId === 'creditCardVerificationNumber') {
+              if (fieldId === 'creditCardVerificationNumber' && !txt(card.code)) {
                 card.code = fieldValue;
                 continue;
               }
-              if (fieldId === 'creditCardCardholder') {
+              if (fieldId === 'creditCardCardholder' && !txt(card.cardholderName)) {
                 card.cardholderName = fieldValue;
                 continue;
               }
-              if (fieldId === 'creditCardExpiry') {
+              if (fieldId === 'creditCardExpiry' && !txt(card.expMonth) && !txt(card.expYear)) {
                 const { month, year } = parseCardExpiry(fieldValue);
                 card.expMonth = month;
                 card.expYear = year;
@@ -592,48 +610,52 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
               }
             } else if (Number(cipher.type) === 4 && cipher.identity) {
               const identity = cipher.identity as Record<string, unknown>;
-              if (fieldId === 'firstName') {
+              if (fieldId === 'firstName' && !txt(identity.firstName)) {
                 identity.firstName = fieldValue;
                 continue;
               }
-              if (fieldId === 'lastName') {
+              if (fieldId === 'lastName' && !txt(identity.lastName)) {
                 identity.lastName = fieldValue;
                 continue;
               }
-              if (fieldId === 'initial') {
+              if (fieldId === 'initial' && !txt(identity.middleName)) {
                 identity.middleName = fieldValue;
                 continue;
               }
-              if (fieldId === 'company') {
+              if (fieldId === 'company' && !txt(identity.company)) {
                 identity.company = fieldValue;
                 continue;
               }
-              if (fieldId === 'email') {
+              if (fieldId === 'email' && !txt(identity.email)) {
                 identity.email = fieldValue;
                 continue;
               }
-              if (fieldId === 'phone') {
+              if (fieldId === 'phone' && !txt(identity.phone)) {
                 identity.phone = fieldValue;
                 continue;
               }
-              if (fieldId === 'username') {
+              if (fieldId === 'username' && !txt(identity.username)) {
                 identity.username = fieldValue;
                 continue;
               }
               if (fieldId === 'address' && fieldValueObj && typeof fieldValueObj === 'object') {
                 const addr = fieldValueObj as Record<string, unknown>;
-                applyOnePasswordAddress(identity, addr);
+                if (txt(identity.address1) || txt(identity.city)) {
+                  processKvp(cipher, fieldTitleLocal || 'address', JSON.stringify(addr), false);
+                } else {
+                  applyOnePasswordAddress(identity, addr);
+                }
                 continue;
               }
-              if (fieldId === 'socialSecurityNumber') {
+              if (fieldId === 'socialSecurityNumber' && !txt(identity.ssn)) {
                 identity.ssn = fieldValue;
                 continue;
               }
-              if (fieldId === 'passportNumber') {
+              if (fieldId === 'passportNumber' && !txt(identity.passportNumber)) {
                 identity.passportNumber = fieldValue;
                 continue;
               }
-              if (fieldId === 'licenseNumber') {
+              if (fieldId === 'licenseNumber' && !txt(identity.licenseNumber)) {
                 identity.licenseNumber = fieldValue;
                 continue;
               }
@@ -673,16 +695,36 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
               // level of the sshKey value, not only under metadata;
               // reading metadata alone imported a private key with
               // no public key.
-              cipher.sshKey = {
+              const nextSsh = {
                 privateKey: val(metadata.privateKey ?? ssh.privateKey),
                 publicKey: val(metadata.publicKey ?? ssh.publicKey),
                 keyFingerprint: val(metadata.fingerprint ?? ssh.fingerprint ?? ssh.keyFingerprint),
                 fingerprint: val(metadata.fingerprint ?? ssh.fingerprint ?? ssh.keyFingerprint),
               };
+              const existingSsh = cipher.sshKey as Record<string, unknown>;
+              if (!txt(existingSsh.privateKey) && !txt(existingSsh.publicKey)) {
+                cipher.sshKey = nextSsh;
+              } else {
+                // deep43440 E6: second SSH key -> custom fields
+                // (private hidden), never overwrite the first.
+                if (nextSsh.privateKey && nextSsh.privateKey !== existingSsh.privateKey) {
+                  processKvp(cipher, 'Additional SSH private key', nextSsh.privateKey, true);
+                }
+                if (nextSsh.publicKey && nextSsh.publicKey !== existingSsh.publicKey) {
+                  processKvp(cipher, 'Additional SSH public key', nextSsh.publicKey, false);
+                }
+                if (nextSsh.keyFingerprint
+                  && nextSsh.keyFingerprint !== existingSsh.keyFingerprint) {
+                  processKvp(cipher, 'Additional SSH key fingerprint', nextSsh.keyFingerprint, false);
+                }
+              }
               continue;
             }
 
-            const hidden = fieldType === 'concealed' || fieldType === 'totp' || fieldType === 'otp';
+            const hidden = fieldType === 'concealed' || fieldType === 'totp' || fieldType === 'otp'
+              || ['creditCardNumber', 'creditCardVerificationNumber', 'socialSecurityNumber',
+                'passportNumber', 'licenseNumber'].includes(fieldId)
+              || fieldType === 'creditcardnumber';
             processKvp(cipher, fieldTitleLocal || fieldId || 'field', fieldValue, hidden);
           }
         }

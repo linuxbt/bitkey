@@ -67,8 +67,13 @@ function countAttachmentMetadata(items: BitwardenCipherInput[]): number {
     // alias and counts as dropped too.
     for (const key of ['attachments', 'attachments2'] as const) {
       const list = (item as Record<string, unknown> | null)?.[key];
+      // deep43440 E8: a non-array metadata value, and non-object
+      // (e.g. string) entries inside the array, are dropped
+      // attachments too — count them instead of only objects.
       if (Array.isArray(list)) {
-        count += list.filter((entry) => entry && typeof entry === 'object').length;
+        count += list.filter((entry) => entry != null && entry !== '').length;
+      } else if (list != null && list !== '') {
+        count += 1;
       }
     }
   }
@@ -139,6 +144,10 @@ function collectionFolderIndexes(
   for (const collection of collectionsRaw) {
     const name = txt(collection?.name);
     const id = txt(collection?.id);
+    // deep43440 E5: duplicate collection id keeps the first
+    // grouping; later ones are counted, not silently overwriting
+    // the id -> folder mapping.
+    if (id && indexByCollectionId.has(id)) { countUnnamed(); continue; }
     if (!name) { countUnnamed(); continue; }
     // Reuse an identical folder/collection name instead of creating a
     // duplicate folder for the same grouping.
@@ -178,9 +187,11 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
   for (const folder of foldersRaw) {
     const name = txt(folder?.name);
     if (!name) { skippedCount += 1; continue; }
+    const id = txt(folder?.id);
+    // deep43440 E5: duplicate folder id keeps the first folder.
+    if (id && folderIndexById.has(id)) { skippedCount += 1; continue; }
     const idx = folders.length;
     folders.push({ name });
-    const id = txt(folder?.id);
     if (id) folderIndexById.set(id, idx);
   }
 
@@ -371,6 +382,8 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
     const name = String(folder?.name ?? '');
     if (!txt(name)) { skippedCount += 1; continue; }
     const folderId = txt(folder?.id);
+    // deep43440 E5: duplicate folder id keeps the first folder.
+    if (folderId && folderIndexByLegacyId.has(folderId)) { skippedCount += 1; continue; }
     if (folderId) folderIndexByLegacyId.set(folderId, folders.length);
     folders.push({ name });
   }
@@ -402,23 +415,40 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
   const ciphers = keptItemsRaw.map((x) => {
     const cipher = { ...(x as Record<string, unknown>) };
     const login = cipher.login as Record<string, unknown> | null;
-    if (Array.isArray(cipher.fields) && cipher.fields.length > MAX_IMPORT_FIELDS) {
-      droppedFieldCount += cipher.fields.length - MAX_IMPORT_FIELDS;
-      cipher.fields = cipher.fields.slice(0, MAX_IMPORT_FIELDS);
+    // deep43440 E4: filter empty shells BEFORE cap truncation,
+    // exactly like the plaintext path — leading blanks must not
+    // push real entries past the cap (EncString values are
+    // non-empty strings, so the same emptiness checks apply).
+    if (Array.isArray(cipher.fields)) {
+      const kept = cipher.fields.filter((field) => !isEmptyImportField(field));
+      if (kept.length > MAX_IMPORT_FIELDS) {
+        droppedFieldCount += kept.length - MAX_IMPORT_FIELDS;
+      }
+      cipher.fields = kept.slice(0, MAX_IMPORT_FIELDS);
     }
     const loginPatch: Record<string, unknown> = {};
-    if (login && Array.isArray(login.uris) && login.uris.length > MAX_IMPORT_URIS) {
-      droppedUriCount += login.uris.length - MAX_IMPORT_URIS;
-      loginPatch.uris = login.uris.slice(0, MAX_IMPORT_URIS);
+    if (login && Array.isArray(login.uris)) {
+      const kept = login.uris.filter((uri) => !isEmptyImportUri(uri));
+      if (kept.length > MAX_IMPORT_URIS) {
+        droppedUriCount += kept.length - MAX_IMPORT_URIS;
+      }
+      loginPatch.uris = kept.slice(0, MAX_IMPORT_URIS);
     }
-    if (login && Array.isArray(login.fido2Credentials) && login.fido2Credentials.length > 50) {
-      droppedPasskeyCount += login.fido2Credentials.length - 50;
-      loginPatch.fido2Credentials = login.fido2Credentials.slice(0, 50);
+    if (login && Array.isArray(login.fido2Credentials)) {
+      const kept = login.fido2Credentials.filter((cred) => !isEmptyImportFido2(cred));
+      if (kept.length > 50) {
+        droppedPasskeyCount += kept.length - 50;
+      }
+      loginPatch.fido2Credentials = kept.slice(0, 50);
     }
     if (login && Object.keys(loginPatch).length) cipher.login = { ...login, ...loginPatch };
-    if (Array.isArray(cipher.passwordHistory) && cipher.passwordHistory.length > 100) {
-      droppedHistoryCount += cipher.passwordHistory.length - 100;
-      cipher.passwordHistory = cipher.passwordHistory.slice(0, 100);
+    if (Array.isArray(cipher.passwordHistory)) {
+      const kept = cipher.passwordHistory.filter(
+        (entry) => !!(entry as { password?: unknown } | null)?.password);
+      if (kept.length > 100) {
+        droppedHistoryCount += kept.length - 100;
+      }
+      cipher.passwordHistory = kept.slice(0, 100);
     }
     cipher.organizationId = null;
     cipher.collectionIds = null;

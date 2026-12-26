@@ -313,7 +313,7 @@ export default function VaultPage(props: VaultPageProps) {
     const onKeyDown = (event: KeyboardEvent) => {
       // deep37440: only the open menu handles Escape; a closed
       // menu must not steal focus from whatever Escape was for.
-      if (event.key !== 'Escape' || !createMenuOpen) return;
+      if (event.key !== 'Escape' || event.isComposing || !createMenuOpen) return;
       createMenuRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
       setCreateMenuOpen(false);
     };
@@ -334,7 +334,7 @@ export default function VaultPage(props: VaultPageProps) {
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || !sortMenuOpen) return;
+      if (event.key !== 'Escape' || event.isComposing || !sortMenuOpen) return;
       sortMenuRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
       setSortMenuOpen(false);
     };
@@ -355,7 +355,7 @@ export default function VaultPage(props: VaultPageProps) {
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || !folderSortMenuOpen) return;
+      if (event.key !== 'Escape' || event.isComposing || !folderSortMenuOpen) return;
       folderSortMenuRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
       setFolderSortMenuOpen(false);
     };
@@ -1420,6 +1420,8 @@ const folderName = useCallback((id: string | null | undefined): string => {
   const handleSelectSortMode = useCallback((value: VaultSortMode) => {
     setSortMode(value);
     setSortMenuOpen(false);
+    // deep43440 F6: focus back to the sort trigger on selection.
+    sortMenuRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
   }, []);
   const handleSyncVault = useCallback(() => { void syncVault(); }, [props.onRefresh]);
   const handleOpenBulkDelete = useCallback(() => setBulkDeleteOpen(true), []);
@@ -1510,6 +1512,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
   const handleSelectFolderSortMode = useCallback((value: VaultSortMode) => {
     setFolderSortMode(value);
     setFolderSortMenuOpen(false);
+    folderSortMenuRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
   }, []);
   const handleMobileSidebarMaskClick = useCallback(() => {
     if (!mobileSidebarOpen) return;

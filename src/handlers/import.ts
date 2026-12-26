@@ -10,6 +10,7 @@ import { parseSealedCipherBlob, sealedCipherBlobHasDuplicateTopLevelKeys } from 
 import { isValidEncString, nestedCipherAliasConflict, topLevelCipherAliasConflict, normalizeCipherForStorage, normalizeCipherLoginForStorage, normalizeCipherSshKeyForCompatibility, stripSensitiveProofFields, validateCipherEncryptedFieldsForCompatibility } from './ciphers';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 import { buildCipherData } from '../services/storage-cipher-repo';
+import { isCanonicalEncString } from '../utils/canonical-base64';
 
 // Bitwarden client import request format
 interface CiphersImportRequest {
@@ -338,6 +339,69 @@ async function findExistingImportRows(
   return owners;
 }
 
+// deep43440 E3: unknown non-empty keys must not vanish silently.
+// Top-level unknown collections (sends, collections, ...) cannot be
+// honored by this endpoint, so they refuse the request; item-level
+// unknown keys are dropped by the whitelist rebuild and reported
+// via skippedNested. Known compatibility keys (official-client
+// metadata, empty org collections, dec* plaintext mirrors that are
+// stripped by design) stay allowed.
+const IMPORT_TOP_LEVEL_KEYS = new Set([
+  'folders', 'Folders', 'ciphers', 'Ciphers',
+  'folderRelationships', 'FolderRelationships',
+]);
+function isNonEmptyImportCollection(value: unknown): boolean {
+  if (Array.isArray(value)) return value.length > 0;
+  if (isPlainRecord(value)) return Object.keys(value).length > 0;
+  return false;
+}
+const IMPORT_ITEM_KNOWN_KEYS = new Set([
+  'id', 'Id', 'object', 'Object', 'organizationId', 'OrganizationId',
+  'folderId', 'FolderId', 'collectionIds', 'CollectionIds',
+  'type', 'Type', 'name', 'Name', 'notes', 'Notes',
+  'favorite', 'Favorite', 'reprompt', 'Reprompt', 'key', 'Key',
+  'login', 'Login', 'card', 'Card', 'identity', 'Identity',
+  'secureNote', 'SecureNote', 'fields', 'Fields',
+  'passwordHistory', 'PasswordHistory', 'sshKey', 'SshKey',
+  'bankAccount', 'BankAccount', 'driversLicense', 'DriversLicense',
+  'passport', 'Passport', 'data', 'Data',
+  'attachments', 'Attachments', 'attachments2', 'Attachments2',
+  'deletedDate', 'DeletedDate', 'deletedAt', 'DeletedAt', 'deleted', 'trashed',
+  'archivedDate', 'ArchivedDate', 'archivedAt', 'ArchivedAt', 'archived',
+  'creationDate', 'CreationDate', 'createdAt', 'CreatedAt',
+  'revisionDate', 'RevisionDate', 'updatedAt', 'UpdatedAt',
+  'edit', 'Edit', 'viewPassword', 'ViewPassword',
+  'permissions', 'Permissions', 'lastKnownRevisionDate',
+]);
+const IMPORT_LOGIN_KNOWN_KEYS = new Set([
+  'username', 'Username', 'password', 'Password', 'totp', 'Totp', 'TOTP',
+  'uris', 'Uris', 'uri', 'Uri', 'autofillOnPageLoad', 'AutofillOnPageLoad',
+  'httpAuthenticationEnabled', 'HttpAuthenticationEnabled',
+  'passwordRevisionDate', 'PasswordRevisionDate',
+  'fido2Credentials', 'Fido2Credentials',
+]);
+function unknownImportKeys(
+  source: unknown, known: Set<string>, prefix: string, out: string[]
+): void {
+  if (!isPlainRecord(source)) return;
+  for (const [key, value] of Object.entries(source)) {
+    if (known.has(key) || /^dec[A-Z]/.test(key)) continue;
+    // Empty/null unknown values carry nothing to lose.
+    if (value == null || value === '' || value === false
+      || (Array.isArray(value) && value.length === 0)
+      || (isPlainRecord(value) && Object.keys(value).length === 0)) continue;
+    out.push(prefix ? `${prefix}.${key}` : key);
+  }
+}
+function aliasedKnownSet(keys: readonly string[]): Set<string> {
+  const out = new Set<string>();
+  for (const key of keys) {
+    out.add(key);
+    out.add(key.charAt(0).toUpperCase() + key.slice(1));
+  }
+  return out;
+}
+
 // POST /api/ciphers/import - Bitwarden client import endpoint
 export async function handleCiphersImport(request: Request, env: Env, userId: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
@@ -380,6 +444,14 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       return errorResponse(`Import field ${key} must not be sent as both ${key} and ${alias}`, 400);
     }
     rawImport[key] ??= rawImport[alias];
+  }
+  for (const [key, value] of Object.entries(rawImport)) {
+    if (IMPORT_TOP_LEVEL_KEYS.has(key)) continue;
+    if (isNonEmptyImportCollection(value)) {
+      return errorResponse(
+        `Import field ${key} is not supported by this endpoint; ` +
+        'remove it or import it through its own flow instead of losing it silently', 400);
+    }
   }
   const folders = Array.isArray(importData.folders) ? importData.folders : [];
   const ciphers = Array.isArray(importData.ciphers) ? importData.ciphers : [];
@@ -441,7 +513,8 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     // Skip only that folder; its items import unfiled and the skip is
     // reported, mirroring the oversized-name handling above. (The old
     // fallback stored the plaintext literal 'Folder'.)
-    if (typeof importedFolderName !== 'string' || !isValidEncString(importedFolderName.trim())) {
+    if (typeof importedFolderName !== 'string' || !isValidEncString(importedFolderName.trim())
+      || !isCanonicalEncString(importedFolderName.trim())) {
       skippedFolders.push({
         index: i,
         reason: 'Folder name must be an encrypted string; folder skipped, its items import unfiled.',
@@ -588,6 +661,48 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     const fields = readAliasedImportProp<any[] | null>(c, ['fields', 'Fields']);
     const passwordHistory = readAliasedImportProp<any[] | null>(c, ['passwordHistory', 'PasswordHistory']);
     const key = readAliasedImportProp<string | null>(c, ['key', 'Key']);
+    // deep43440 E3: collect unknown non-empty item/nested keys for
+    // the skippedNested report (added once addPendingReason exists).
+    const unknownKeys: string[] = [];
+    unknownImportKeys(c, IMPORT_ITEM_KNOWN_KEYS, '', unknownKeys);
+    unknownImportKeys(rawLogin, IMPORT_LOGIN_KNOWN_KEYS, 'login', unknownKeys);
+    unknownImportKeys(card, aliasedKnownSet(IMPORT_CARD_KEYS), 'card', unknownKeys);
+    unknownImportKeys(identity, aliasedKnownSet(IMPORT_IDENTITY_KEYS), 'identity', unknownKeys);
+    unknownImportKeys(sshKey,
+      aliasedKnownSet(['privateKey', 'publicKey', 'keyFingerprint', 'fingerprint']),
+      'sshKey', unknownKeys);
+    unknownImportKeys(bankAccount, aliasedKnownSet(IMPORT_BANK_ACCOUNT_KEYS), 'bankAccount', unknownKeys);
+    unknownImportKeys(driversLicense, aliasedKnownSet(IMPORT_DRIVERS_LICENSE_KEYS), 'driversLicense', unknownKeys);
+    unknownImportKeys(passport, aliasedKnownSet(IMPORT_PASSPORT_KEYS), 'passport', unknownKeys);
+    unknownImportKeys(secureNote, aliasedKnownSet(['type']), 'secureNote', unknownKeys);
+    if (Array.isArray(fields)) {
+      for (const field of fields) {
+        unknownImportKeys(field,
+          aliasedKnownSet(['name', 'value', 'type', 'linkedId']), 'fields[]', unknownKeys);
+      }
+    }
+    if (Array.isArray(passwordHistory)) {
+      for (const entry of passwordHistory) {
+        unknownImportKeys(entry,
+          aliasedKnownSet(['password', 'lastUsedDate']), 'passwordHistory[]', unknownKeys);
+      }
+    }
+    if (isPlainRecord(rawLogin)) {
+      const rawUriList = readAliasedImportProp(rawLogin, ['uris', 'Uris']);
+      if (Array.isArray(rawUriList)) {
+        for (const uri of rawUriList) {
+          unknownImportKeys(uri,
+            aliasedKnownSet(['uri', 'uriChecksum', 'match']), 'login.uris[]', unknownKeys);
+        }
+      }
+      const rawFido2List = readAliasedImportProp(rawLogin, ['fido2Credentials', 'Fido2Credentials']);
+      if (Array.isArray(rawFido2List)) {
+        for (const cred of rawFido2List) {
+          unknownImportKeys(cred, aliasedKnownSet(IMPORT_FIDO2_KEYS),
+            'login.fido2Credentials[]', unknownKeys);
+        }
+      }
+    }
     // Typed sub-objects must be objects when present; a string/array
     // here previously spread into character-index junk or threw on
     // nested .map (login.uris as a non-array crashed the batch).
@@ -642,6 +757,10 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     };
     if (duplicateSourceId) {
       addPendingReason('Duplicate source id in this import; attachment targeting by source id is ambiguous.');
+    }
+    if (unknownKeys.length) {
+      addPendingReason(
+        `Unknown import field(s) dropped: ${[...new Set(unknownKeys)].slice(0, 20).join(', ')}.`);
     }
     {
       const dropped: string[] = [];
@@ -742,7 +861,7 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       if (malformedNestedDates.length) {
         dropped.push(`malformed ${malformedNestedDates.join(', ')} value(s) ignored`);
       }
-      if (dropped.length) pendingNestedReason = dropped.join('; ') + '.';
+      if (dropped.length) addPendingReason(dropped.join('; ') + '.');
     }
     const login = normalizeCipherLoginForStorage(rawLogin);
     // deep12240: check the raw shapes — normalization now nulls a
@@ -985,7 +1104,7 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
         ['privateKey', 'publicKey', 'keyFingerprint', 'fingerprint']) as Record<string, unknown>;
       const isUsableEnc = (value: unknown) =>
         typeof value === 'string' && value.trim() !== '' && value.length <= 100000
-        && isValidEncString(value.trim());
+        && isValidEncString(value.trim()) && isCanonicalEncString(value.trim());
       const keyFingerprint = sshPicked.keyFingerprint;
       const fingerprint = sshPicked.fingerprint;
       pickedSshKey = !isUsableEnc(keyFingerprint) && isUsableEnc(fingerprint)
@@ -1247,14 +1366,28 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       return errorResponse(VAULT_DATA_QUOTA_ERROR, 413);
     }
     // Reserve the whole request before any folder or cipher batch can commit.
-    const denied = await enforceInstanceDailyLimit(env.DB, 'imports', 1, importReservation);
-    if (denied) return denied;
-    const overLimit = await enforceInstanceDailyLimit(
-      env.DB, 'importItems', missingItems, importItemsReservation);
-    if (overLimit) {
-      // deep1200: nothing was imported; refund the imports unit.
-      await refundInstanceDailyLimit(env.DB, 'imports', 1, importReservation.bucketKey);
-      return overLimit;
+    // deep43440 E11: a throw from either reservation stage refunds
+    // whichever stage already charged (bucketKey set), instead of
+    // leaking the first unit when the second stage errors.
+    try {
+      const denied = await enforceInstanceDailyLimit(env.DB, 'imports', 1, importReservation);
+      if (denied) return denied;
+      const overLimit = await enforceInstanceDailyLimit(
+        env.DB, 'importItems', missingItems, importItemsReservation);
+      if (overLimit) {
+        // deep1200: nothing was imported; refund the imports unit.
+        await refundInstanceDailyLimit(env.DB, 'imports', 1, importReservation.bucketKey);
+        return overLimit;
+      }
+    } catch (error) {
+      if (importItemsReservation.bucketKey) {
+        await refundInstanceDailyLimit(
+          env.DB, 'importItems', missingItems, importItemsReservation.bucketKey);
+      }
+      if (importReservation.bucketKey) {
+        await refundInstanceDailyLimit(env.DB, 'imports', 1, importReservation.bucketKey);
+      }
+      throw error;
     }
   }
 

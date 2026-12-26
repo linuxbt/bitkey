@@ -910,6 +910,33 @@ async function checkLockfileRegistry() {
   return Object.keys(lock.packages || {}).filter((k) => k !== '').length;
 }
 
+// deep43440 G6: the lockfile top level is exactly the five keys npm
+// writes for lockfileVersion 3, and its name/version bind to
+// package.json (the root "" entry alone could agree while the
+// top-level identity was swapped). Exported for tests.
+export function validateLockfileTopLevel(lock, pkg) {
+  const problems = [];
+  if (!lock || typeof lock !== 'object' || Array.isArray(lock)) {
+    return ['package-lock.json: top level is not an object'];
+  }
+  const keys = Object.keys(lock).sort();
+  const expected = ['lockfileVersion', 'name', 'packages', 'requires', 'version'];
+  if (JSON.stringify(keys) !== JSON.stringify(expected)) {
+    problems.push(
+      `package-lock.json: top-level keys must be exactly ${expected.join(', ')}, found ${keys.join(', ') || '(none)'}`);
+  }
+  if (lock.lockfileVersion !== 3) {
+    problems.push(`package-lock.json: lockfileVersion must be 3, found ${JSON.stringify(lock.lockfileVersion)}`);
+  }
+  if (lock.name !== pkg?.name) {
+    problems.push(`package-lock.json: name ${lock.name} != package.json name ${pkg?.name}`);
+  }
+  if (lock.version !== pkg?.version) {
+    problems.push(`package-lock.json: version ${lock.version} != package.json version ${pkg?.version}`);
+  }
+  return problems;
+}
+
 function checkLockfile() {
   if (rejectShrinkwrap()) return 0;
   const lock = readJson('package-lock.json');
@@ -924,6 +951,7 @@ function checkLockfile() {
   const overrides = Object.fromEntries(
     Object.entries(pkg.overrides || {}).filter(([, spec]) => typeof spec === 'string')
   );
+  for (const p of validateLockfileTopLevel(lock, pkg)) fail(p);
   for (const p of validateLockfilePackages(lock.packages, overrides)) fail(p);
   for (const p of validateLockfileRoot(lock.packages?.[''], pkg)) fail(p);
   const npmrcPath = path.join(ROOT, '.npmrc');
@@ -1213,10 +1241,24 @@ export function validateDomainSync(rules, meta, baselineRules = null) {
     if (meta.resolvedSha !== undefined && !/^[0-9a-f]{40}$/.test(meta.resolvedSha)) {
       problems.push(`global_domains meta: resolvedSha is not a full commit SHA: ${meta.resolvedSha}`);
     }
-    for (const url of meta.sourceUrls || []) {
-      if (!/^https:\/\/raw\.githubusercontent\.com\/bitwarden\/server\/[A-Za-z0-9._/-]+$/.test(url)) {
-        problems.push(`global_domains meta: sourceUrl outside bitwarden/server raw content: ${url}`);
-      }
+    // deep43440 G11: even without a baseline, sourceUrls must be
+    // exactly the two upstream files (at the pinned resolvedSha, or
+    // the recorded ref for the pre-resolvedSha committed meta) —
+    // a third URL, a swapped file, or a .. path segment is
+    // provenance tampering, not metadata drift.
+    const sourceRef = meta.resolvedSha || meta.ref;
+    const expectedUrls = DOMAIN_SOURCE_FILES.map(
+      (f) => `https://raw.githubusercontent.com/bitwarden/server/${sourceRef}/${f}`
+    );
+    if (!sourceRef || JSON.stringify(meta.sourceUrls) !== JSON.stringify(expectedUrls)
+      || (meta.sourceUrls || []).some(
+        (url) => typeof url !== 'string' || url.split('/').includes('..'))) {
+      problems.push(
+        `global_domains meta: sourceUrls must be exactly the two upstream files at ${sourceRef}: ${JSON.stringify(meta.sourceUrls)}`);
+    }
+    if (meta.sourceFiles !== undefined
+      && JSON.stringify(meta.sourceFiles) !== JSON.stringify(DOMAIN_SOURCE_FILES)) {
+      problems.push(`global_domains meta: unexpected sourceFiles ${JSON.stringify(meta.sourceFiles)}`);
     }
   }
   return problems;
@@ -1497,6 +1539,22 @@ const MUST_IGNORE = [
   // anchor only asserts git check-ignore, so the generated file's
   // presence during a CF build does not trip the validator.
   'wrangler.deploy.toml',
+  // deep43440 G7: config-extension credential shapes + plain .gz.
+  'credentials.yaml',
+  'nested/credential.yml',
+  'my-credentials.ini',
+  'nested/token.toml',
+  'auth.yaml',
+  'nested/session.yml',
+  'cookies.ini',
+  'nested/auth-token.toml',
+  'api-key.json',
+  'nested/api_key.json',
+  'backup.gz',
+  'nested/my-backup.gz',
+  'export20261226.gz',
+  'nested/vault.gz',
+  'foo_vault.gz',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.
@@ -1831,7 +1889,31 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
       if (zoneName && pattern && pattern !== zoneName && !pattern.endsWith(`.${zoneName}`)) {
         problems.push(`${label}: [[routes]] pattern ${pattern} is not under zone_name ${zoneName}`);
       }
+      // deep43440 G4: a pinned zone_id is a Cloudflare 32-hex id;
+      // anything else routes the deploy at a zone that cannot exist
+      // (or a pasted placeholder).
+      if (block.zone_id !== undefined && !/^[0-9a-fA-F]{32}$/.test(unquote(block.zone_id).trim())) {
+        problems.push(`${label}: [[routes]] zone_id must be a 32-hex Cloudflare zone id`);
+      }
     }
+    // deep43440 G3: duplicate identity blocks. The drift comparison
+    // below compares sorted lists between the two configs, so the
+    // same duplicated block in BOTH passed; wrangler resolves a
+    // repeated D1 binding / DO name / migration tag unpredictably.
+    const uniqueBlocks = (section, keyOf, what) => {
+      const seen = new Set();
+      for (const block of cfg.get(section) || []) {
+        const identity = keyOf(block);
+        if (!identity) continue;
+        if (seen.has(identity)) {
+          problems.push(`${label}: duplicate [[${section}]] block for ${what} ${identity}`);
+        }
+        seen.add(identity);
+      }
+    };
+    uniqueBlocks('d1_databases', (b) => unquote(b.binding).trim(), 'binding');
+    uniqueBlocks('durable_objects.bindings', (b) => unquote(b.name).trim(), 'name');
+    uniqueBlocks('migrations', (b) => unquote(b.tag).trim(), 'tag');
   }
   const drift = (what, expected, actual) =>
     problems.push(
@@ -2015,6 +2097,29 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
   // instance's data — and the Worker/database names the guides and
   // ensure-kv resolve by must agree between the two templates.
   if (options.templatePair) {
+    // deep43440 G2: main, build.command and the five [assets] keys
+    // are pinned to their known values in BOTH tracked templates.
+    // Drift comparison alone let the same wrong value land in both
+    // files (a swapped entrypoint or assets directory deploys from
+    // every path at once); changing one is a reviewed edit here.
+    const pinned = [
+      ['', 'main', '"src/index.ts"'],
+      ['build', 'command', '"npm run build"'],
+      ['assets', 'binding', '"ASSETS"'],
+      ['assets', 'directory', '"./dist"'],
+      ['assets', 'html_handling', '"none"'],
+      ['assets', 'not_found_handling', '"single-page-application"'],
+      ['assets', 'run_worker_first', 'true'],
+    ];
+    for (const [cfg, label] of [[template, 'wrangler.kv.toml'], [local, localLabel]]) {
+      for (const [section, key, expected] of pinned) {
+        const actual = cfg.get(section)?.[0]?.[key];
+        if (actual !== expected) {
+          problems.push(
+            `${label}: ${section ? `[${section}] ` : ''}${key} must be ${expected}, found ${actual ?? '(missing)'}`);
+        }
+      }
+    }
     const templateName = template.get('')?.[0]?.name;
     const otherName = local.get('')?.[0]?.name;
     if (templateName !== otherName) {
@@ -2071,6 +2176,12 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
       const id = unquote(value).trim();
       return !id || /\s/.test(id) || /replace|placeholder|your[_-]|xxx/i.test(id) || id.includes('替换');
     };
+    // deep43440 G4: pinned IDs must also have the real shape — a
+    // D1 database_id is a UUID, a KV namespace id is 32 hex. A
+    // well-formed-looking wrong value (another resource's id, a
+    // truncated paste) otherwise deploys against nothing/wrong data.
+    const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+    const HEX32_RE = /^[0-9a-fA-F]{32}$/;
     for (const block of local.get('d1_databases') || []) {
       if (block.preview_database_id !== undefined && isPlaceholderId(block.preview_database_id)) {
         problems.push(
@@ -2083,6 +2194,15 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
           `${localLabel}: [[d1_databases]] ${unquote(block.binding) || 'DB'} has no pinned database_id ` +
             '(missing or placeholder) — pin the existing database ID; name-only resolution can attach to the production database'
         );
+      } else if (!UUID_RE.test(unquote(block.database_id).trim())) {
+        problems.push(
+          `${localLabel}: [[d1_databases]] ${unquote(block.binding) || 'DB'} database_id is not a UUID — pin the existing database ID verbatim`);
+      }
+      if (block.preview_database_id !== undefined
+        && !isPlaceholderId(block.preview_database_id)
+        && !UUID_RE.test(unquote(block.preview_database_id).trim())) {
+        problems.push(
+          `${localLabel}: [[d1_databases]] ${unquote(block.binding) || 'DB'} preview_database_id is not a UUID`);
       }
     }
     for (const block of local.get('kv_namespaces') || []) {
@@ -2100,6 +2220,15 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
           `${localLabel}: [[kv_namespaces]] ${unquote(block.binding) || 'ATTACHMENTS_KV'} has no pinned id ` +
             '(missing or placeholder) — pin the existing namespace ID; name-only resolution provisions an empty namespace on rename'
         );
+      } else if (!HEX32_RE.test(unquote(block.id).trim())) {
+        problems.push(
+          `${localLabel}: [[kv_namespaces]] ${unquote(block.binding) || 'ATTACHMENTS_KV'} id is not a 32-hex KV namespace id — pin the existing namespace ID verbatim`);
+      }
+      if (block.preview_id !== undefined
+        && !isPlaceholderId(block.preview_id)
+        && !HEX32_RE.test(unquote(block.preview_id).trim())) {
+        problems.push(
+          `${localLabel}: [[kv_namespaces]] ${unquote(block.binding) || 'ATTACHMENTS_KV'} preview_id is not a 32-hex KV namespace id`);
       }
     }
     for (const block of local.get('r2_buckets') || []) {

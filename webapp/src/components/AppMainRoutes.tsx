@@ -158,7 +158,7 @@ export interface AppMainRoutesProps {
   onLoadAuditLogSettings: () => Promise<AuditLogSettings>;
   onSaveAuditLogSettings: (settings: AuditLogSettings, masterPassword: string, stepUpCode?: string) => Promise<AuditLogSettings>;
   onClearAuditLogs: (masterPassword: string, stepUpCode?: string) => Promise<number>;
-  onExportBackup: (masterPassword: string, includeAttachments?: boolean, stepUpCode?: string) => Promise<number>;
+  onExportBackup: (masterPassword: string, includeAttachments?: boolean, stepUpCode?: string) => Promise<{ skippedPendingAttachments: number; skippedInvalidAttachments: number }>;
   onImportBackup: (masterPassword: string, file: File, replaceExisting?: boolean, stepUpCode?: string, externalDestinationId?: string | null) => Promise<AdminBackupImportResponse>;
   onImportBackupAllowingChecksumMismatch: (masterPassword: string, file: File, replaceExisting?: boolean, stepUpCode?: string, externalDestinationId?: string | null) => Promise<AdminBackupImportResponse>;
   onLoadBackupSettings: () => Promise<AdminBackupSettings>;

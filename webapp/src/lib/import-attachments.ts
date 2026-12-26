@@ -211,9 +211,16 @@ export async function consumeExistingAttachmentByContent(args: {
 export async function parseNodeWardenAttachmentArray(
   raw: unknown
 ): Promise<{ attachments: ImportAttachmentFileLike[]; skippedCount: number }> {
-  if (!Array.isArray(raw)) return { attachments: [], skippedCount: 0 };
+  // deep43440 E8: a present-but-non-array attachment collection is
+  // one dropped collection, not a clean empty import.
+  if (!Array.isArray(raw)) {
+    return { attachments: [], skippedCount: raw == null ? 0 : 1 };
+  }
   const out: ImportAttachmentFileLike[] = [];
   let skippedCount = 0;
+  let totalDecodedBytes = 0;
+  const MAX_SINGLE_ATTACHMENT_BYTES = 100 * 1024 * 1024;
+  const MAX_TOTAL_ATTACHMENT_BYTES = 256 * 1024 * 1024;
   for (const entry of raw) {
     if (!entry || typeof entry !== 'object') { skippedCount += 1; continue; }
     const row = entry as Record<string, unknown>;
@@ -227,6 +234,20 @@ export async function parseNodeWardenAttachmentArray(
     const isZeroByte = !base64 && row.size === 0
       && expectedHash === 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
     if (!base64 && !isZeroByte) { skippedCount += 1; continue; }
+    // deep43440 E9: estimate decoded size from the base64 length
+    // (3 bytes per 4 chars, minus padding) and skip oversized /
+    // over-total records BEFORE decoding — decoding first held the
+    // whole oversized blob in memory just to reject it.
+    if (!isZeroByte) {
+      const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+      const estimatedBytes = Math.max(0, Math.floor(base64.length * 3 / 4) - padding);
+      if (estimatedBytes > MAX_SINGLE_ATTACHMENT_BYTES
+        || totalDecodedBytes + estimatedBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+        skippedCount += 1;
+        continue;
+      }
+      totalDecodedBytes += estimatedBytes;
+    }
     try {
       const bytes = isZeroByte ? new Uint8Array(0) : base64ToBytes(base64);
       // deep37440: a recorded size must match the decoded bytes —

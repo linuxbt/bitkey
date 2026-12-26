@@ -213,7 +213,13 @@ export async function deriveLoginHashLocally(
     : config;
   const masterKey = await deriveMasterKey(email, password, kdf);
   const hash = await pbkdf2(masterKey, password, 1, 32);
-  return { ...kdf, hash: bytesToBase64(hash), masterKey };
+  try {
+    return { ...kdf, hash: bytesToBase64(hash), masterKey };
+  } finally {
+    // deep43440 H10: masterKey is returned (caller-owned, not wiped
+    // here); the hash bytes are this function's copy.
+    hash.fill(0);
+  }
 }
 
 export async function getPreloginKdfConfig(email: string, _fallbackIterations: number): Promise<PreloginKdfConfig> {
@@ -878,14 +884,29 @@ export async function updateProfile(
 }
 
 export async function unlockVaultKey(profileKey: string, masterKey: Uint8Array): Promise<{ symEncKey: string; symMacKey: string }> {
-  const encKey = await hkdfExpand(masterKey, 'enc', 32);
-  const macKey = await hkdfExpand(masterKey, 'mac', 32);
-  const keyBytes = await decryptLegacyBw(profileKey, encKey, macKey);
-  const key = parseXaesKey(keyBytes);
-  return {
-    symEncKey: bytesToBase64(key.enc),
-    symMacKey: bytesToBase64(key.kid),
-  };
+  // deep43440 H10: wipe every intermediate this function owns.
+  // masterKey stays caller-owned (callers may reuse it for the
+  // offline record), so it is deliberately not wiped here.
+  let encKey: Uint8Array | null = null;
+  let macKey: Uint8Array | null = null;
+  let keyBytes: Uint8Array | null = null;
+  let key: ReturnType<typeof parseXaesKey> | null = null;
+  try {
+    encKey = await hkdfExpand(masterKey, 'enc', 32);
+    macKey = await hkdfExpand(masterKey, 'mac', 32);
+    keyBytes = await decryptLegacyBw(profileKey, encKey, macKey);
+    key = parseXaesKey(keyBytes);
+    return {
+      symEncKey: bytesToBase64(key.enc),
+      symMacKey: bytesToBase64(key.kid),
+    };
+  } finally {
+    encKey?.fill(0);
+    macKey?.fill(0);
+    keyBytes?.fill(0);
+    key?.enc.fill(0);
+    key?.kid.fill(0);
+  }
 }
 
 export async function enrollMissingAccountSignatures(
@@ -927,14 +948,27 @@ export async function changeMasterPassword(
   }
 ): Promise<void> {
   const current = await deriveLoginHash(args.email, args.currentPassword, args.currentIterations);
+  // deep43440 H10: all key material below is this function's own
+  // (including current.masterKey, derived here and never handed
+  // out), so the finally wipes it on success and failure alike.
+  const owned: Array<Uint8Array | null> = [current.masterKey];
+  try {
   const oldEnc = await hkdfExpand(current.masterKey, 'enc', 32);
+  owned.push(oldEnc);
   const oldMac = await hkdfExpand(current.masterKey, 'mac', 32);
+  owned.push(oldMac);
   const userSym = await decryptLegacyBw(args.profileKey, oldEnc, oldMac);
-  parseXaesKey(userSym);
+  owned.push(userSym);
+  const parsedUserSym = parseXaesKey(userSym);
+  owned.push(parsedUserSym.enc, parsedUserSym.kid);
   const nextMasterKey = await deriveMasterKey(args.email, args.newPassword, current);
+  owned.push(nextMasterKey);
   const nextHash = await pbkdf2(nextMasterKey, args.newPassword, 1, 32);
+  owned.push(nextHash);
   const nextEnc = await hkdfExpand(nextMasterKey, 'enc', 32);
+  owned.push(nextEnc);
   const nextMac = await hkdfExpand(nextMasterKey, 'mac', 32);
+  owned.push(nextMac);
   const newKey = await encryptLegacyBw(userSym, nextEnc, nextMac);
   const newMasterPasswordHash = bytesToBase64(nextHash);
 
@@ -967,6 +1001,9 @@ export async function changeMasterPassword(
     }),
   });
   if (!resp.ok) throw new Error('Change master password failed');
+  } finally {
+    for (const bytes of owned) bytes?.fill(0);
+  }
 }
 
 /**

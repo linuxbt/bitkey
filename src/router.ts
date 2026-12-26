@@ -5,7 +5,7 @@ import { UserWriteConflictError } from './services/storage-user-repo';
 import { RateLimitService, enforceInstanceDailyLimit, refundInstanceDailyLimit, getClientIdentifier } from './services/ratelimit';
 import { handleCors, errorResponse } from './utils/response';
 import { LIMITS } from './config/limits';
-import { knownDummyServerSecretName } from './config/known-dummy-secrets';
+import { isLowEntropyServerKey, knownDummyServerSecretName } from './config/known-dummy-secrets';
 import {
   RestoreQuiesceWriteBlockedError,
   gateD1WritesDuringRestoreQuiesce,
@@ -18,6 +18,8 @@ import { attachRotatedRecoveryCode, runWithRotatedRecoveryCodeTracking, type Two
 import { handlePublicRoute } from './router-public';
 import { INSTANCE_FILE_QUOTA_ERROR, STORAGE_QUOTA_ERROR, VAULT_DATA_QUOTA_ERROR } from './services/storage-quota';
 
+let jwtLowDiversityWarned = false;
+
 function jwtSecretUnsafeReason(env: Env): 'missing' | 'too_short' | null {
   const secret = (env.JWT_SECRET || '').trim();
   if (!secret) return 'missing';
@@ -29,6 +31,10 @@ function canServeWithUnsafeJwtSecret(path: string, method: string): boolean {
   if (method === 'OPTIONS') return true;
   if (method === 'GET' && (path === '/api/web-bootstrap' || path === '/web-bootstrap')) return true;
   if (method === 'GET' && (path === '/config' || path === '/api/config' || path === '/api/version')) return true;
+  // deep43440 C8: HEAD is the bodyless twin of the GET probes
+  // above (health checks use it); the public route already serves
+  // HEAD for both paths.
+  if (method === 'HEAD' && (path === '/config' || path === '/api/version')) return true;
   if (method === 'GET' && path === '/.well-known/appspecific/com.chrome.devtools.json') return true;
   if (method === 'GET' && path === '/fill-assist/manifest.json') return true;
   if (method === 'GET' && /^\/fill-assist\/[^/]+$/i.test(path)) return true;
@@ -312,6 +318,15 @@ async function handleRequestInner(
     const secretIssue = jwtSecretUnsafeReason(env);
     if (secretIssue && !canServeWithUnsafeJwtSecret(path, method)) {
       return errorResponse('Server configuration error: JWT_SECRET is not set or too weak', 500);
+    }
+    // deep43440 H1: a long but low-diversity JWT_SECRET on a live
+    // instance only warns (once per isolate) — refusing it would
+    // lock out every session; first-admin setup already refuses to
+    // create such an instance. Rotate it at the next opportunity.
+    if (!secretIssue && !jwtLowDiversityWarned
+      && isLowEntropyServerKey((env.JWT_SECRET || '').trim())) {
+      jwtLowDiversityWarned = true;
+      console.warn('JWT_SECRET has low character diversity; replace it with a strong random value (existing sessions will need to sign in again)');
     }
 
     // Fail closed on the public example/dummy secret values: they pass

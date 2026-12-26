@@ -121,6 +121,7 @@ const CipherListItem = memo(function CipherListItem(props: CipherListItemProps) 
   const duplicateGroupHue = props.duplicateGroupIndex === null ? null : (props.duplicateGroupIndex * 137.508) % 360;
   return (
     <div
+      aria-current={props.selected ? 'true' : undefined}
       className={`list-item ${props.selected ? 'active' : ''} ${duplicateGroupHue === null ? '' : 'duplicate-group-item'}`}
       style={duplicateGroupHue === null ? undefined : { '--duplicate-group-hue': `${duplicateGroupHue}deg` }}
       onClick={(event) => {
@@ -132,6 +133,7 @@ const CipherListItem = memo(function CipherListItem(props: CipherListItemProps) 
       <input
         type="checkbox"
         className="row-check"
+        aria-label={props.cipher.decName || t('txt_no_name')}
         checked={props.checked}
         onClick={(event) => event.stopPropagation()}
         onInput={(e) => props.onToggleSelected(props.cipher.id, (e.currentTarget as HTMLInputElement).checked)}
@@ -202,7 +204,7 @@ export default function VaultListPanel(props: VaultListPanelProps) {
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.isComposing) return;
       // Return focus to the trigger that opened this menu.
       mobileFilterRef.current
         ?.querySelector<HTMLButtonElement>(`[data-mobile-filter-trigger="${mobileFilterOpen}"]`)
@@ -247,6 +249,13 @@ export default function VaultListPanel(props: VaultListPanelProps) {
               onClick={() => {
                 option.onSelect();
                 setMobileFilterOpen(null);
+                // deep43440 F6: selection returns focus to the
+                // trigger (the menu item is about to unmount, which
+                // would drop focus to <body>). The create menu is
+                // exempt: it opens the editor, which takes focus.
+                mobileFilterRef.current
+                  ?.querySelector<HTMLButtonElement>(`[data-mobile-filter-trigger="${key}"]`)
+                  ?.focus();
               }}
               role="menuitemradio"
               aria-checked={option.active}
@@ -356,7 +365,7 @@ export default function VaultListPanel(props: VaultListPanelProps) {
                     onCompositionStart={props.onSearchCompositionStart}
                     onCompositionEnd={(e) => props.onSearchCompositionEnd((e.currentTarget as HTMLInputElement).value)}
                     onKeyDown={(e) => {
-                      if (e.key !== 'Escape' || !props.searchInput) return;
+                      if (e.key !== 'Escape' || e.isComposing || !props.searchInput) return;
                       e.preventDefault();
                       props.onClearSearch();
                     }}

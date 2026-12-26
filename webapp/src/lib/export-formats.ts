@@ -221,7 +221,21 @@ async function decryptMaybe(
   fieldLabel = 'field'
 ): Promise<string | null> {
   if (value === null || value === undefined) return null;
-  if (typeof value !== 'string') return String(value);
+  if (typeof value !== 'string') {
+    // deep43440 E1: an object/array where a scalar field belongs is
+    // corrupt data — String() would export "[object Object]" as if
+    // it were the value. Record a decrypt failure and abort like
+    // an undecryptable cipher string. Numbers/booleans keep the
+    // legacy String() compatibility.
+    if (typeof value === 'object') {
+      if (failures) {
+        failures.push(fieldLabel);
+        return null;
+      }
+      throw new PlainExportDecryptError([fieldLabel]);
+    }
+    return String(value);
+  }
   const raw = value;
   if (!raw) return '';
   if (!isCipherString(raw)) return raw;
@@ -913,7 +927,27 @@ function buildBitwardenCsvNodeWardenData(item: Record<string, unknown>, type: nu
       uriMatches,
     };
   }
-  return JSON.stringify({ v: 1, fields, object, login });
+  // deep43440 E2: passkeys + password history have no CSV columns
+  // either; carry them in the extension JSON (whitelisted keys,
+  // same shape as the JSON export). Older importers parse this
+  // column by picking known keys only, so the new keys are ignored
+  // there instead of breaking the row.
+  const rawLoginForFido2 = type === 1 && isRecord(item.login)
+    ? item.login as Record<string, unknown> : null;
+  const fido2Credentials = Array.isArray(rawLoginForFido2?.fido2Credentials)
+    ? rawLoginForFido2.fido2Credentials
+        .filter((credential) => isRecord(credential))
+        .map((credential) => pickExportFields(credential, EXPORT_FIDO2_FIELDS))
+    : [];
+  const passwordHistory = (Array.isArray(item.passwordHistory) ? item.passwordHistory : [])
+    .filter((entry) => isRecord(entry))
+    .map((entry) => ({
+      password: (entry as Record<string, unknown>).password == null
+        ? null : csvText((entry as Record<string, unknown>).password),
+      lastUsedDate: (entry as Record<string, unknown>).lastUsedDate == null
+        ? null : csvText((entry as Record<string, unknown>).lastUsedDate),
+    }));
+  return JSON.stringify({ v: 1, fields, object, login, fido2Credentials, passwordHistory });
 }
 
 function buildFolderNameById(foldersRaw: unknown): Map<string, string> {
@@ -1015,29 +1049,42 @@ export async function derivePasswordProtectedKey(kdf: PreloginKdfConfig, passwor
   const kdfType = kdf.kdfType;
   const saltTextBytes = new TextEncoder().encode(saltB64);
 
-  let keyMaterial: Uint8Array;
-  if (kdfType === 1) {
-    const memoryKiB = kdf.kdfMemory! * 1024;
-    const maxmem = memoryKiB * 1024 + 1024 * 1024;
-    // Bitwarden hashes the case-sensitive Base64 text for Argon2id only.
-    const salt = new Uint8Array(await requireWebCrypto().subtle.digest('SHA-256', saltTextBytes));
-    keyMaterial = await argon2idAsync(new TextEncoder().encode(password), salt, {
-      t: iterations,
-      m: memoryKiB,
-      p: kdf.kdfParallelism!,
-      dkLen: 32,
-      maxmem,
-      asyncTick: 10,
-    });
-  } else if (kdfType === 0) {
-    keyMaterial = await pbkdf2(password, saltTextBytes, iterations, 32);
-  } else {
-    throw new Error('Unsupported KDF type');
-  }
+  let keyMaterial: Uint8Array | null = null;
+  try {
+    if (kdfType === 1) {
+      const memoryKiB = kdf.kdfMemory! * 1024;
+      const maxmem = memoryKiB * 1024 + 1024 * 1024;
+      // Bitwarden hashes the case-sensitive Base64 text for Argon2id only.
+      const salt = new Uint8Array(await requireWebCrypto().subtle.digest('SHA-256', saltTextBytes));
+      const passwordBytes = new TextEncoder().encode(password);
+      try {
+        keyMaterial = await argon2idAsync(passwordBytes, salt, {
+          t: iterations,
+          m: memoryKiB,
+          p: kdf.kdfParallelism!,
+          dkLen: 32,
+          maxmem,
+          asyncTick: 10,
+        });
+      } finally {
+        passwordBytes.fill(0);
+        salt.fill(0);
+      }
+    } else if (kdfType === 0) {
+      keyMaterial = await pbkdf2(password, saltTextBytes, iterations, 32);
+    } else {
+      throw new Error('Unsupported KDF type');
+    }
 
-  const enc = await hkdfExpand(keyMaterial, 'enc', 32);
-  const mac = await hkdfExpand(keyMaterial, 'mac', 32);
-  return { enc, mac };
+    const enc = await hkdfExpand(keyMaterial, 'enc', 32);
+    const mac = await hkdfExpand(keyMaterial, 'mac', 32);
+    return { enc, mac };
+  } finally {
+    // deep43440 H10: enc/mac are returned (caller-owned); the
+    // intermediate keyMaterial and salt bytes are wiped here.
+    keyMaterial?.fill(0);
+    saltTextBytes.fill(0);
+  }
 }
 
 export async function buildPasswordProtectedBitwardenJsonString(args: PasswordProtectedArgs): Promise<string> {

@@ -354,6 +354,19 @@ async function cachedAppShell(request, withOfflineFallback = true) {
       // A poisoned or type-confused shell entry is evicted, not served.
       try { await cache.delete(key, options); } catch { /* keep looking */ }
     }
+    // deep43440 F3: the current version's shell cache missed (fresh
+    // deploy whose precache has not landed, eviction race) — the
+    // previous version's shell, kept at activate, is still a valid
+    // offline shell. Cross-cache lookup only after the current
+    // cache missed, and the candidate must pass the full shell
+    // validation (HTML content type + root mount point + same-origin
+    // shell final URL), not just exist.
+    for (const key of ['/', '/index.html']) {
+      let cached;
+      try { cached = await caches.match(key); } catch { continue; }
+      if (!cached) continue;
+      if (await isShellResponse(cached, key)) return cached;
+    }
   } catch { /* fall through to the offline fallback */ }
   if (!withOfflineFallback) return null;
   return new Response(OFFLINE_FALLBACK_HTML, {
@@ -428,18 +441,29 @@ async function cacheFirst(request) {
   // deep1680: key by pathname only (like connectorNavigation) — a
   // query string on a static asset must not persist in Cache Storage
   // keys, and query variants of one asset share one entry.
-  const shellCache = await caches.open(APP_SHELL_CACHE);
-  const cachedShell = await shellCache.match(pathname);
-  if (cachedShell) {
-    if (isExpectedStaticResponse(pathname, cachedShell)) return cachedShell;
-    try { await shellCache.delete(pathname); } catch { /* refetch below */ }
+  // deep43440 F1: Cache Storage can reject open/match (quota,
+  // private mode, eviction races); a static asset must degrade to
+  // the network, never fail the load the network could answer.
+  let shellCache = null;
+  try { shellCache = await caches.open(APP_SHELL_CACHE); } catch { shellCache = null; }
+  if (shellCache) {
+    let cachedShell = null;
+    try { cachedShell = await shellCache.match(pathname); } catch { cachedShell = null; }
+    if (cachedShell) {
+      if (isExpectedStaticResponse(pathname, cachedShell)) return cachedShell;
+      try { await shellCache.delete(pathname); } catch { /* refetch below */ }
+    }
   }
 
-  const runtimeCache = await caches.open(RUNTIME_CACHE);
-  const cachedRuntime = await runtimeCache.match(pathname);
-  if (cachedRuntime) {
-    if (isExpectedStaticResponse(pathname, cachedRuntime)) return cachedRuntime;
-    try { await runtimeCache.delete(pathname); } catch { /* refetch below */ }
+  let runtimeCache = null;
+  try { runtimeCache = await caches.open(RUNTIME_CACHE); } catch { runtimeCache = null; }
+  if (runtimeCache) {
+    let cachedRuntime = null;
+    try { cachedRuntime = await runtimeCache.match(pathname); } catch { cachedRuntime = null; }
+    if (cachedRuntime) {
+      if (isExpectedStaticResponse(pathname, cachedRuntime)) return cachedRuntime;
+      try { await runtimeCache.delete(pathname); } catch { /* refetch below */ }
+    }
   }
 
   // deep4320: cross-cache fallback — the previous version's caches
@@ -460,7 +484,7 @@ async function cacheFirst(request) {
   }
 
   const response = await fetch(request);
-  if (isExpectedStaticResponse(pathname, response)) {
+  if (runtimeCache && isExpectedStaticResponse(pathname, response)) {
     void runtimeCache.put(pathname, response.clone())
       .then(() => trimRuntimeCache(runtimeCache, 120))
       .catch(() => { /* cache write is best-effort */ });
@@ -652,15 +676,25 @@ function assertNoSymlinkedBuildPaths(): void {
       if (entry.isSymbolicLink()) {
         throw new Error(`Refusing to build: symlinked public asset ${full}`);
       }
+      // deep43440 G1: every path segment is checked, not just the
+      // leaf file — a secret-shaped or dot directory (public/backup/,
+      // public/.hidden/) publishes its whole subtree verbatim, so
+      // the segment itself must refuse before recursing into it.
+      if (entry.name.startsWith('.') || PUBLIC_SECRET_SHAPE_RE.test(entry.name)) {
+        throw new Error(
+          `Refusing to build: public asset ${full} is not a publishable static asset ` +
+          '(secret/export-shaped or dot path segment; public/ is copied verbatim into dist)');
+      }
       if (entry.isDirectory()) {
         walk(full);
         continue;
       }
       const ext = path.extname(entry.name).toLowerCase();
       const extensionlessLicense = entry.name === 'LICENSE';
-      if ((!extensionlessLicense && !PUBLIC_ASSET_EXTENSIONS.has(ext))
-        || entry.name.startsWith('.')
-        || PUBLIC_SECRET_SHAPE_RE.test(entry.name)) {
+      // deep43440 G1: a non-directory must be a regular file — a
+      // FIFO/socket/device node is not a publishable asset.
+      if (!entry.isFile()
+        || (!extensionlessLicense && !PUBLIC_ASSET_EXTENSIONS.has(ext))) {
         throw new Error(
           `Refusing to build: public asset ${full} is not a publishable static asset ` +
           '(secret/export-shaped or non-allowlisted extension; public/ is copied verbatim into dist)');
@@ -1028,6 +1062,39 @@ export default defineConfig(({ mode }) => {
           '**/attachments/**',
           '**/credentials/**',
           '**/secrets/**',
+          // deep43440 G7: mirror the .gitignore config-extension
+          // credential shapes + plain .gz archives.
+          '**/*credential*.yaml',
+          '**/*credential*.yml',
+          '**/*credential*.ini',
+          '**/*credential*.toml',
+          '**/*token*.yaml',
+          '**/*token*.yml',
+          '**/*token*.ini',
+          '**/*token*.toml',
+          '**/*auth*.yaml',
+          '**/*auth*.yml',
+          '**/*auth*.ini',
+          '**/*auth*.toml',
+          '**/*session*.yaml',
+          '**/*session*.yml',
+          '**/*session*.ini',
+          '**/*session*.toml',
+          '**/*cookies*.yaml',
+          '**/*cookies*.yml',
+          '**/*cookies*.ini',
+          '**/*cookies*.toml',
+          '**/api-key.json',
+          '**/api_key.json',
+          '**/backup*.gz',
+          '**/*-backup.gz',
+          '**/*_backup.gz',
+          '**/export*.gz',
+          '**/*-export.gz',
+          '**/*_export.gz',
+          '**/vault*.gz',
+          '**/*-vault.gz',
+          '**/*_vault.gz',
         ],
       },
       proxy: {

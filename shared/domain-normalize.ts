@@ -274,6 +274,8 @@ const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
   'on.aws', 'firebasedatabase.app', 'platform.sh',
   'platformsh.site', 'myworkday.com', 'myworkdayjobs.com',
   'workday.com',
+  // deep43440 C2: Bolt / Mintlify tenant hosts.
+  'bolt.host', 'mintlify.app', 'mintlify.site',
 ]);
 
 // Second-level labels that registries under a ccTLD reserve as

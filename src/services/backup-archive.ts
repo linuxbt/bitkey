@@ -1109,8 +1109,15 @@ export function validateBackupPayloadContents(
     if (!String(row.private_key || '').startsWith('7.')) {
       throw new Error('Instance restore requires Argon2id accounts and XAES-GCM vaults');
     }
-    if (row.account_signatures != null && !readAccountSignatures(JSON.parse(String(row.account_signatures)))) {
-      throw new Error('Backup archive contains invalid account signatures');
+    if (row.account_signatures != null) {
+      // deep43440 D7: malformed JSON is the same invalid-archive
+      // refusal as a well-formed-but-wrong shape, not a raw
+      // SyntaxError leaking parser internals.
+      let parsedSignatures: unknown = null;
+      try { parsedSignatures = JSON.parse(String(row.account_signatures)); } catch { parsedSignatures = null; }
+      if (!readAccountSignatures(parsedSignatures)) {
+        throw new Error('Backup archive contains invalid account signatures');
+      }
     }
     if (userIds.has(id)) throw new Error(`Backup archive contains duplicate user id: ${id}`);
     userIds.add(id);
@@ -1335,6 +1342,14 @@ export async function buildBackupArchive(
         skippedInvalidAttachmentIds.push(String(row.id || ''));
         continue;
       }
+      // deep43440 D8: a completed row whose declared size is not a
+      // non-negative safe integer (hand-edited/legacy corruption)
+      // would poison manifest totals and fail restore validation;
+      // skip it into the invalid count like a bad id.
+      if (typeof row.size !== 'number' || !Number.isSafeInteger(row.size) || row.size < 0) {
+        skippedInvalidAttachmentIds.push(String(row.id || ''));
+        continue;
+      }
       completedAttachmentRows.push(exported);
       continue;
     }
@@ -1518,11 +1533,23 @@ export async function buildBackupArchive(
     );
   }
   if (externalAttachments) {
-    sizeWarnings.push(
-      `Attachments total ${Math.ceil(declaredAttachmentBytes / (1024 * 1024))} MiB, beyond the ` +
-      `${Math.floor(MAX_BACKUP_EXTRACTED_BYTES / (1024 * 1024))} MiB inline archive limit: attachment bytes are ` +
-      'stored as external blobs on the destination and this archive alone is not self-contained'
-    );
+    // deep43440 D9: name the actual trigger — a count-driven
+    // external switch with tiny attachments must not claim the
+    // byte limit was exceeded (and vice versa).
+    if (tooManyInlineEntries) {
+      sizeWarnings.push(
+        `${attachmentBlobs.length} attachments exceed the ${MAX_BACKUP_ARCHIVE_ENTRY_COUNT}-entry ` +
+        'inline archive limit: attachment bytes are stored as external blobs on the ' +
+        'destination and this archive alone is not self-contained'
+      );
+    }
+    if (declaredAttachmentBytes > 0 && estimatedExtractedBytes > MAX_BACKUP_EXTRACTED_BYTES) {
+      sizeWarnings.push(
+        `Attachments total ${Math.ceil(declaredAttachmentBytes / (1024 * 1024))} MiB, beyond the ` +
+        `${Math.floor(MAX_BACKUP_EXTRACTED_BYTES / (1024 * 1024))} MiB inline archive limit: attachment bytes are ` +
+        'stored as external blobs on the destination and this archive alone is not self-contained'
+      );
+    }
   }
   if (dbJsonByteLength > MAX_BACKUP_DB_JSON_BYTES * 0.8) {
     sizeWarnings.push(`Backup database is at ${Math.round((dbJsonByteLength / MAX_BACKUP_DB_JSON_BYTES) * 100)}% of the ${Math.floor(MAX_BACKUP_DB_JSON_BYTES / (1024 * 1024))} MiB restore limit`);
@@ -1533,8 +1560,13 @@ export async function buildBackupArchive(
   // Manifest itself caps at 16 MiB on restore (attachmentBlobs grows
   // ~384B/entry): never ship a backup this instance would refuse to
   // read back, and warn at 80% like the other size limits.
+  // deep43440 D9: sha256Hex is filled in after the fetch below, so
+  // the serialized estimate lacks it; reserve its full field length
+  // (`"sha256Hex": "<64 hex>",` plus indent) per blob or a manifest
+  // near the cap estimates under and ships unrestorable.
   const estimatedManifestBytes = 4096 + (includeAttachments
     ? encoder.encode(JSON.stringify(attachmentBlobs, null, BACKUP_JSON_INDENT)).byteLength
+      + attachmentBlobs.length * 96
     : 0);
   if (estimatedManifestBytes > MAX_BACKUP_MANIFEST_BYTES) {
     throw new Error(
@@ -1714,11 +1746,19 @@ export async function buildBackupArchive(
     archiveManifestHash: await sha256Hex(files['manifest.json']),
     attachmentsHash: await sha256Hex(encoder.encode(buildAttachmentsDigestInput(attachmentDigestEntries))),
   };
+  // deep43440 D10: the unsealed signer private key is a per-run
+  // copy; wipe it once the signature exists (success or throw).
+  let archiveSignature: string;
+  try {
+    archiveSignature = signBackupDigest(signer.privateKey, signedFields, signer.alg);
+  } finally {
+    signer.privateKey.fill(0);
+  }
   files['signature.json'] = encoder.encode(JSON.stringify({
     scheme: BACKUP_SIGNATURE_SCHEME,
     alg: signer.alg,
     signerKeyId: signer.keyId,
-    signature: signBackupDigest(signer.privateKey, signedFields, signer.alg),
+    signature: archiveSignature,
     signedFields,
   }, null, BACKUP_JSON_INDENT));
 

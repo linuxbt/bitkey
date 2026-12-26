@@ -1,6 +1,6 @@
 import { Env, Attachment, Cipher } from '../types';
 import { notifyUserCipherUpdate, notifyUserVaultSync } from '../durable/notifications-hub';
-import { StorageService } from '../services/storage';
+import { StorageService, primaryConsistentDb } from '../services/storage';
 import { enforceInstanceDailyLimit, refundInstanceDailyLimit } from '../services/ratelimit';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { buildDirectUploadUrl, getSafeJwtSecret, parseDirectUploadPayload } from '../utils/direct-upload';
@@ -14,6 +14,7 @@ import {
   verifyFileDownloadToken,
 } from '../utils/jwt';
 import { cipherToResponse, formatAttachmentSizeName, isValidEncString, normalizeAttachmentSize } from './ciphers';
+import { isCanonicalEncString } from '../utils/canonical-base64';
 import { LIMITS } from '../config/limits';
 import { readActingDeviceIdentifier } from '../utils/device';
 import {
@@ -253,6 +254,11 @@ export async function handleCreateAttachment(
   userId: string,
   cipherId: string
 ): Promise<Response> {
+  // deep43440 B1: anchor to the D1 primary at entry, like
+  // folders/sync — a lagging replica handed back stale rows
+  // and made CAS/budget reads disagree with the write. The
+  // rebound env carries the session into every helper below.
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   // Verify cipher exists and belongs to user
@@ -282,10 +288,12 @@ export async function handleCreateAttachment(
   // Attachment metadata is client-encrypted; a plaintext fileName or key
   // must never reach storage (it was previously stored and only masked
   // out of cipher responses).
-  if (!isValidEncString(body.fileName) || body.fileName.trim().length > LIMITS.request.attachmentFileNameMaxLength) {
+  if (!isValidEncString(body.fileName) || !isCanonicalEncString(body.fileName.trim())
+    || body.fileName.trim().length > LIMITS.request.attachmentFileNameMaxLength) {
     return errorResponse(`fileName must be an encrypted string up to ${LIMITS.request.attachmentFileNameMaxLength} characters`, 400);
   }
-  if (!isValidEncString(body.key) || body.key.trim().length > LIMITS.request.attachmentKeyMaxLength) {
+  if (!isValidEncString(body.key) || !isCanonicalEncString(body.key.trim())
+    || body.key.trim().length > LIMITS.request.attachmentKeyMaxLength) {
     return errorResponse(`key must be an encrypted string up to ${LIMITS.request.attachmentKeyMaxLength} characters`, 400);
   }
 
@@ -377,6 +385,8 @@ export async function handleUploadAttachment(
   cipherId: string,
   attachmentId: string
 ): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   // Verify cipher exists and belongs to user
@@ -411,6 +421,8 @@ export async function handleRenewAttachmentUpload(
   cipherId: string,
   attachmentId: string
 ): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cipher = await storage.getCipherForUser(cipherId, userId);
   if (!cipher || cipher.userId !== userId) {
@@ -454,6 +466,8 @@ export async function handlePublicUploadAttachment(
   cipherId: string,
   attachmentId: string
 ): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const jwtSecret = getSafeJwtSecret(env);
   if (!jwtSecret) {
     return errorResponse('Server configuration error', 500);
@@ -501,6 +515,8 @@ export async function handleGetAttachment(
   cipherId: string,
   attachmentId: string
 ): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   // Verify cipher exists and belongs to user
@@ -585,6 +601,8 @@ export async function handleUpdateAttachmentMetadata(
   cipherId: string,
   attachmentId: string
 ): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   const cipher = await storage.getCipherForUser(cipherId, userId);
@@ -621,6 +639,7 @@ export async function handleUpdateAttachmentMetadata(
     const fileName = String(body.fileName || '').trim();
     if (!fileName) return errorResponse('fileName is required', 400);
     if (!isValidEncString(fileName)
+      || (!isCanonicalEncString(fileName) && fileName !== String(expected.fileName || '').trim())
       || fileName.length > LIMITS.request.attachmentFileNameMaxLength) {
       return errorResponse(`fileName must be an encrypted string up to ${LIMITS.request.attachmentFileNameMaxLength} characters`, 400);
     }
@@ -629,6 +648,7 @@ export async function handleUpdateAttachmentMetadata(
   if (Object.prototype.hasOwnProperty.call(body, 'key')) {
     const key = body.key == null ? null : String(body.key || '').trim();
     if (key && (!isValidEncString(key)
+      || (!isCanonicalEncString(key) && key !== String(expected.key || '').trim())
       || key.length > LIMITS.request.attachmentKeyMaxLength)) {
       return errorResponse(`key must be an encrypted string up to ${LIMITS.request.attachmentKeyMaxLength} characters`, 400);
     }
@@ -683,6 +703,8 @@ export async function handlePublicDownloadAttachment(
   cipherId: string,
   attachmentId: string
 ): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const secret = getSafeJwtSecret(env);
   if (!secret) return errorResponse('Server configuration error', 500);
 
@@ -882,6 +904,8 @@ export async function handleDeleteAttachment(
   cipherId: string,
   attachmentId: string
 ): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   const cipher = await storage.getCipherForUser(cipherId, userId);
@@ -918,6 +942,8 @@ export async function handleBulkDeleteAttachments(
   userId: string,
   cipherId: string
 ): Promise<Response> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const cipher = await storage.getCipherForUser(cipherId, userId);
   if (!cipher || cipher.userId !== userId) {
@@ -977,6 +1003,8 @@ export async function deleteAllAttachmentsForCipher(
   env: Env,
   cipherId: string
 ): Promise<void> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   await deleteAllAttachmentsForCiphers(env, [cipherId]);
 }
 
@@ -984,6 +1012,8 @@ export async function deleteAllAttachmentsForCiphers(
   env: Env,
   cipherIds: string[]
 ): Promise<void> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const attachmentsByCipher = await storage.getAttachmentsByCipherIds(cipherIds);
   const attachments = Array.from(attachmentsByCipher.entries()).flatMap(([ownedCipherId, items]) =>
@@ -1072,6 +1102,8 @@ export async function reclaimExpiredPendingAttachments(
   nowMs: number = Date.now(),
   limit: number = ORPHAN_SWEEP_MAX_DELETES_PER_RUN
 ): Promise<number> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const cutoff = nowMs - LIMITS.storage.pendingUploadTtlMs;
   // deep5760: claimed rows only await a put that already had its
   // body parsed; reconcile them after an hour, not the 2h pending TTL.
@@ -1166,6 +1198,8 @@ export async function sweepOrphanedAttachmentBlobs(
   env: Env,
   options: { maxKeys?: number; maxDeletes?: number; nowMs?: number } = {}
 ): Promise<OrphanSweepResult> {
+  // deep43440 B1: primary-anchored entry (see above).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const nowMs = options.nowMs ?? Date.now();
   const maxKeys = Math.max(1, Math.min(ORPHAN_SWEEP_MAX_KEYS_PER_RUN, options.maxKeys ?? ORPHAN_SWEEP_MAX_KEYS_PER_RUN));
   const maxDeletes = Math.max(1, Math.min(ORPHAN_SWEEP_MAX_DELETES_PER_RUN, options.maxDeletes ?? ORPHAN_SWEEP_MAX_DELETES_PER_RUN));

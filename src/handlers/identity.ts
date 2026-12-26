@@ -1611,6 +1611,24 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         return identityErrorResponse('Invalid origin', 'invalid_request', 403);
       }
     }
+    // deep43440 C6: alias spellings of the same field must agree.
+    // send_id vs sendId (or the four password-hash spellings)
+    // carrying different values is ambiguous — refuse before the
+    // budget below is consumed, never silently pick one spelling.
+    // Empty spellings do not shadow a filled one; identical values
+    // pass.
+    const aliasedSendValues = (names: string[]): string[] => Array.from(new Set(
+      names.map((name) => String(body[name] ?? '').trim()).filter(Boolean)
+    ));
+    const sendIdValues = aliasedSendValues(['send_id', 'sendId']);
+    const passwordHashValues = aliasedSendValues([
+      'password_hash_b64', 'passwordHashB64', 'passwordHash', 'password_hash',
+    ]);
+    if (sendIdValues.length > 1 || passwordHashValues.length > 1) {
+      return identityErrorResponse(
+        'Conflicting send_access fields', 'invalid_request', 400
+      );
+    }
     // Dedicated budget: Send password guessing stays at 15/min per IP instead
     // of sharing the wider general public bucket.
     const sendAccessLimit = await rateLimit.consumeBudget(
@@ -1625,7 +1643,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       );
     }
 
-    const sendId = String(body.send_id || body.sendId || '').trim();
+    const sendId = sendIdValues[0] ?? '';
     if (!sendId) {
       return identityJsonResponse(
         {
@@ -1641,9 +1659,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       );
     }
 
-    const passwordHashB64 = String(
-      body.password_hash_b64 || body.passwordHashB64 || body.passwordHash || body.password_hash || ''
-    ).trim() || null;
+    const passwordHashB64 = passwordHashValues[0] ?? null;
     const password = typeof body.password === 'string' && body.password.length ? body.password : null;
 
     const result = await issueSendAccessToken(

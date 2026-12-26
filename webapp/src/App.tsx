@@ -1365,13 +1365,16 @@ export default function App() {
     };
     window.addEventListener('pointerdown', markActivity, { passive: true });
     window.addEventListener('keydown', markActivity);
-    window.addEventListener('scroll', markActivity, { passive: true });
+    // deep43440 F10: capture — scroll does not bubble from inner
+    // scroll containers, so a bubble-phase window listener missed
+    // activity inside the vault list/detail panes.
+    window.addEventListener('scroll', markActivity, { passive: true, capture: true });
     window.addEventListener('touchstart', markActivity, { passive: true });
     window.addEventListener('storage', handleStorage);
     return () => {
       window.removeEventListener('pointerdown', markActivity);
       window.removeEventListener('keydown', markActivity);
-      window.removeEventListener('scroll', markActivity);
+      window.removeEventListener('scroll', markActivity, { capture: true });
       window.removeEventListener('touchstart', markActivity);
       window.removeEventListener('storage', handleStorage);
     };

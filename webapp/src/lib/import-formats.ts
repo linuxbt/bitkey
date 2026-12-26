@@ -243,6 +243,12 @@ function countSourceDroppedPasskeysAndHistory(
   if (['buttercup_csv', 'myki_csv', 'netwrix_csv', 'keepassx_csv'].includes(source)) {
     return { passkeys: 0, history: 0, deletedObjects: 0 };
   }
+  // deep43440 E6/E7: positional CSV sources (Keeper et al.) have no
+  // header row; the first data row repeats label cells (TFC:Keeper
+  // pairs), which the header duplicate check would wrongly refuse.
+  if (POSITIONAL_CSV_SOURCES.has(source)) {
+    return { passkeys: 0, history: 0, deletedObjects: 0 };
+  }
   let passkeys = 0;
   let history = 0;
   for (const row of parseCsv(textRaw)) {
@@ -351,6 +357,26 @@ export function parseImportPayloadBySource(source: ImportSourceId, textRaw: stri
   noteDroppedPasskeys(payload, dropped.passkeys);
   noteDroppedHistory(payload, dropped.history);
   for (let i = 0; i < dropped.deletedObjects; i++) skipImportItem(payload);
+  // deep43440 E14: parsers preserving unmapped columns as custom
+  // fields can exceed the vault's 200-field cap, which would make
+  // the server skip the whole item. Truncate centrally and count
+  // the excess (Bitwarden parsers already truncated + counted
+  // their own, so only remaining excess lands here).
+  let truncatedFieldCount = 0;
+  for (const cipher of payload.ciphers || []) {
+    if (Array.isArray(cipher.fields) && cipher.fields.length > 200) {
+      truncatedFieldCount += cipher.fields.length - 200;
+      cipher.fields = cipher.fields.slice(0, 200);
+    }
+  }
+  if (truncatedFieldCount > 0) {
+    payload.unsupportedSectionCount =
+      (payload.unsupportedSectionCount || 0) + truncatedFieldCount;
+    payload.unsupportedSections = [...new Set([
+      ...(payload.unsupportedSections || []),
+      'custom fields over the 200 limit (truncated)',
+    ])];
+  }
   return payload;
 }
 

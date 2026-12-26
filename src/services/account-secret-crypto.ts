@@ -1,4 +1,5 @@
 import { hashApiKey, isStoredApiKeyHash } from '../utils/api-key';
+import { isLowEntropyServerKey } from '../config/known-dummy-secrets';
 
 const PREFIX = 'aesgcm:v1:';
 
@@ -45,11 +46,22 @@ export async function migrateAccountCredentials(db: D1Database, secret?: string)
   }
 }
 
-async function keyFor(rawSecret: string | undefined): Promise<CryptoKey> {
+// deep43440 H1: a constant-byte / patterned ACCOUNT_ENCRYPTION_KEY
+// is canonical base64 with almost no guessing cost. Sealing (write)
+// under it is refused with a visible config error — the migration
+// caller already logs the failure and withholds the schema stamp,
+// so it retries instead of silently sealing under a weak key.
+// Opening (read) stays allowed so existing sealed secrets remain
+// readable until the key is rotated (same rule as the backup keys).
+async function keyFor(rawSecret: string | undefined, purpose: 'seal' | 'open'): Promise<CryptoKey> {
   const secret = typeof rawSecret === 'string' ? rawSecret.trim() : rawSecret;
   if (!secret || !/^[A-Za-z0-9+/]{43}=$/.test(secret)) throw new AccountSecretConfigError('ACCOUNT_ENCRYPTION_KEY must be a base64-encoded random 32-byte key');
   const bytes = Uint8Array.from(atob(secret), c => c.charCodeAt(0));
   if (bytes.length !== 32 || btoa(String.fromCharCode(...bytes)) !== secret) throw new AccountSecretConfigError('Invalid ACCOUNT_ENCRYPTION_KEY');
+  if (purpose === 'seal' && isLowEntropyServerKey(secret)) {
+    throw new AccountSecretConfigError(
+      'ACCOUNT_ENCRYPTION_KEY has low entropy (too few distinct characters): sealing new account secrets is refused until it is replaced with an independent random 32-byte key encoded as standard Base64. Existing sealed secrets stay readable with the old value; rotate it only together with re-sealing them.');
+  }
   return crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt', 'decrypt']);
 }
 
@@ -57,7 +69,7 @@ export async function sealAccountSecret(value: string | null | undefined, secret
   // deep1200: '' means no secret; never seal it into a present value.
   if (value == null || value === '') return null;
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const encrypted = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(`${userId}:${field}`) }, await keyFor(secret), new TextEncoder().encode(value)));
+  const encrypted = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(`${userId}:${field}`) }, await keyFor(secret, 'seal'), new TextEncoder().encode(value)));
   return PREFIX + bytesToBase64Chunked(iv) + ':' + bytesToBase64Chunked(encrypted);
 }
 
@@ -81,7 +93,7 @@ export async function openAccountSecret(value: string | null | undefined, secret
     throw new AccountSecretConfigError('Invalid encrypted account secret');
   }
   try {
-    return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(`${userId}:${field}`) }, await keyFor(secret), encrypted));
+    return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(`${userId}:${field}`) }, await keyFor(secret, 'open'), encrypted));
   } catch (error) {
     if (error instanceof AccountSecretConfigError) throw error;
     throw new AccountSecretConfigError('Cannot decrypt stored account secret: ACCOUNT_ENCRYPTION_KEY does not match the key used when the secret was stored');

@@ -72,7 +72,7 @@ import { assertBackupInnerKeyDecryptable } from '../services/backup-inner-crypto
 import { StorageService } from '../services/storage';
 import { AuthService } from '../services/auth';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
-import { getBlobObject } from '../services/blob-store';
+import { getBlobObject, blobObjectExists } from '../services/blob-store';
 import { sanitizeDownloadContentType } from '../utils/content-type';
 import { contentDispositionAttachment } from '../utils/content-disposition';
 import { notifyUserBackupProgress, notifyUserBackupRestoreProgress } from '../durable/notifications-hub';
@@ -1475,7 +1475,7 @@ export async function executeConfiguredBackup(
     lastAttemptLocalDate: getBackupLocalDateKey(now, destination.schedule.timezone),
     lastErrorAt: null,
     lastErrorMessage: null,
-  }), currentSettings.destinations.map((d) => d.id));
+  })); // deep43440 D3: no keep-list — a destination added mid-run must not lose its runtime; settings saves prune removed ones
 
   try {
     await touchLease();
@@ -1869,7 +1869,7 @@ export async function executeConfiguredBackup(
         lastUploadedFileName: archive.fileName,
         lastUploadedSizeBytes: archive.bytes.byteLength,
         lastUploadedDestination: upload.remotePath,
-      }), currentSettings.destinations.map((d) => d.id));
+      })); // deep43440 D3: no keep-list — a destination added mid-run must not lose its runtime; settings saves prune removed ones
     });
     if (finishWarnings.length) {
       pruneErrorMessage = [pruneErrorMessage, ...finishWarnings].filter(Boolean).join(' | ');
@@ -1941,7 +1941,7 @@ export async function executeConfiguredBackup(
         ...runtime,
         lastErrorAt: new Date().toISOString(),
         lastErrorMessage: errorMessage,
-      }), currentSettings.destinations.map((d) => d.id));
+      })); // deep43440 D3: no keep-list — a destination added mid-run must not lose its runtime; settings saves prune removed ones
     });
     await bestEffort(touchLease);
     await bestEffort(() => writeAuditLog(storage, actorUserId, `admin.backup.remote.${trigger}.failed`, 'backup', null, {
@@ -3044,8 +3044,17 @@ export async function handleUpdateAdminBackupSettings(request: Request, env: Env
     } catch (error) {
       return errorResponse(error instanceof Error ? error.message : 'Backup settings are invalid', 400);
     }
-    const gateError = await remoteBackupEnableGateError(env, normalized.destinations)
-      .catch(() => null);
+    // deep43440 D6: a gate precheck exception (only reachable with
+    // an enabled schedule — the gate short-circuits otherwise) is a
+    // guaranteed locked-path failure; refuse 409 here instead of
+    // swallowing it, burning step-up, then failing in the lock.
+    let gateError: string | null;
+    try {
+      gateError = await remoteBackupEnableGateError(env, normalized.destinations);
+    } catch (error) {
+      return errorResponse(
+        error instanceof Error ? error.message : 'Backup settings could not be saved', 409);
+    }
     if (gateError) return errorResponse(gateError, 409);
   }
   const stepUpError = await requireStepUpProof(actorUser, env, body as Record<string, unknown>, stepUpResult);
@@ -3860,16 +3869,26 @@ export async function handleDownloadAdminBackupAttachment(request: Request, env:
       return errorResponse('Backup attachment download payload is invalid', 400);
     }
 
+    // deep43440 D4: password first, then blobName shape + existence
+    // (metadata-only) — a malformed/missing blob must not burn the
+    // single-use step-up proof. The body fetch stays after step-up.
     const verificationError = await requireBackupUserVerification(
       actorUser,
       String(input.masterPasswordHash || ''),
       env,
       input as Record<string, unknown>,
-      { stepUpResult }
+      { stepUp: false }
     );
-    if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
+    if (verificationError) return verificationError;
 
     const blobName = ensureBackupBlobName(String(input.blobName || ''));
+    if (!await blobObjectExists(env, blobName)) {
+      return errorResponse('Backup attachment blob not found', 404);
+    }
+    const stepUpError = await requireStepUpProof(
+      actorUser, env, input as Record<string, unknown>, stepUpResult);
+    if (stepUpError) return attachRotatedRecoveryCode(stepUpError, stepUpResult);
+
     const object = await getBlobObject(env, blobName);
     if (!object) {
       return attachRotatedRecoveryCode(errorResponse('Backup attachment blob not found', 404), stepUpResult);

@@ -466,6 +466,7 @@ export default function SendsPage(props: SendsPageProps) {
           {filteredSends.map((send, index) => (
             <div
               key={send.id}
+              aria-current={selectedId === send.id ? 'true' : undefined}
               className={`list-item stagger-item stagger-delay-${Math.min(index, 10)} ${selectedId === send.id ? 'active' : ''}`}
               onClick={(event) => {
                 if (saveInFlightRef.current) return;
@@ -486,6 +487,7 @@ export default function SendsPage(props: SendsPageProps) {
               <input autoComplete="off"
                 type="checkbox"
                 className="row-check"
+                aria-label={send.decName || t('txt_no_name')}
                 checked={!!selectedMap[send.id]}
                 onClick={(event) => event.stopPropagation()}
                 onInput={(e) =>

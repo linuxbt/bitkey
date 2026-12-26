@@ -10,10 +10,18 @@ export function registerNodeWardenServiceWorker(): void {
   // controlled, the running shell may reference retired chunks.
   // Tell the owner once (persistent toast) to refresh; the first
   // install (no prior controller) stays silent.
-  const hadController = Boolean(navigator.serviceWorker.controller);
+  // deep43440 F2: mutable — a tab that started uncontrolled (first
+  // install) silently adopts the first controller, and a LATER
+  // takeover in the same tab is an update worth notifying about.
+  // The const version never notified those tabs at all.
+  let hadController = Boolean(navigator.serviceWorker.controller);
   let updateNotified = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (!hadController || updateNotified) return;
+    if (!hadController) {
+      hadController = true;
+      return;
+    }
+    if (updateNotified) return;
     updateNotified = true;
     dispatchAppNotify('warning', t('txt_app_update_available'), { persistent: true });
   });

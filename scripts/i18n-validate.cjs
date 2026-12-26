@@ -7,10 +7,38 @@ const { localeDir, localeFiles, readLocale } = require('./i18n-utils.cjs');
 const locales = Object.fromEntries(
   localeFiles.map(([locale, fileName, variableName]) => [locale, readLocale(fileName, variableName)])
 );
+// deep43440 G9: the locale set lives in three places — this script's
+// localeFiles, AVAILABLE_LOCALES in webapp/src/lib/i18n.ts, and the
+// files on disk in the locales directory. They must be exactly
+// equal: a locale file nobody loads, a loader entry with no file, or
+// a script-side entry the UI never offers all drift silently.
+const localeSetErrors = [];
+{
+  const fs = require('fs');
+  const path = require('path');
+  const scriptLocales = localeFiles.map(([locale]) => locale).sort();
+  const diskLocales = fs.readdirSync(localeDir)
+    .filter((name) => name.endsWith('.ts'))
+    .map((name) => name.slice(0, -3))
+    .sort();
+  const i18nSource = fs.readFileSync(
+    path.join(__dirname, '..', 'webapp', 'src', 'lib', 'i18n.ts'), 'utf8');
+  const availableBlock = i18nSource.match(
+    /AVAILABLE_LOCALES[^=]*=\s*\[([\s\S]*?)\];/);
+  const uiLocales = availableBlock
+    ? [...availableBlock[1].matchAll(/value:\s*'([^']+)'/g)].map((m) => m[1]).sort()
+    : [];
+  const sameSet = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  if (!sameSet(scriptLocales, diskLocales) || !sameSet(scriptLocales, uiLocales)) {
+    localeSetErrors.push({
+      localeSetMismatch: { scriptLocales, diskLocales, uiLocales },
+    });
+  }
+}
 const base = locales.en;
 const baseKeys = Object.keys(base).sort();
 const placeholderRe = /\{\w+\}/g;
-const errors = [];
+const errors = [...localeSetErrors];
 const intentionallyEnglishKeys = new Set([
   'txt_backup_destination_detail_note',
   'txt_backup_protocol_webdav',

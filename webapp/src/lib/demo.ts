@@ -1579,7 +1579,7 @@ export function createDemoMainRoutesProps(base: AppMainRoutesProps, notify: Noti
     },
     onExportBackup: async (_masterPassword: string) => {
       notify('success', t('txt_backup_export_success'));
-      return 0;
+      return { skippedPendingAttachments: 0, skippedInvalidAttachments: 0 };
     },
     onImportBackup: async (_masterPassword: string, _file: File, _replaceExisting?: boolean) => {
       resetDemoVaultState(state);

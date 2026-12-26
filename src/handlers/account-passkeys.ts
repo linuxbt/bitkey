@@ -10,6 +10,7 @@ import { AuthService } from '../services/auth';
 import { errorResponse, jsonResponse } from '../utils/response';
 import { generateUUID } from '../utils/uuid';
 import { base64UrlToBytes, bytesToBase64Url, parseClientDataJSON } from '../utils/passkey';
+import { isCanonicalBase64, isCanonicalEncString } from '../utils/canonical-base64';
 import {
   accountPasskeyCredentialToResponse,
   accountPasskeyPrfStatus,
@@ -164,7 +165,8 @@ function mlkemBlobVersion(value: unknown): 3 | null {
     return null;
   }
   const base64Bytes = (input: unknown): number => {
-    if (typeof input !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(input)) return -1;
+    // deep43440 H2: PRF blob fields are canonical standard base64.
+    if (typeof input !== 'string' || !isCanonicalBase64(input)) return -1;
     try {
       return base64UrlToBytes(input).length;
     } catch {
@@ -188,6 +190,7 @@ function mlkemBlobVersion(value: unknown): 3 | null {
       typeof blob.kem !== 'string' || !blob.kem.startsWith('ML-KEM-') ||
       typeof blob.userKey !== 'string' || !blob.userKey.startsWith('7.') ||
       blob.userKey.length < 98 || !isSerializedEncString(blob.userKey) ||
+      !isCanonicalEncString(blob.userKey) ||
       blob.userKeyLabel !== 'bitkey-passkey-userkey') {
     return null;
   }
@@ -200,7 +203,8 @@ function mlkemBlobVersion(value: unknown): 3 | null {
       typeof blob.ecdhEncryptedPrivateKey === 'string' &&
       blob.ecdhEncryptedPrivateKey.startsWith('7.') &&
       blob.ecdhEncryptedPrivateKey.length >= 98 &&
-      isSerializedEncString(blob.ecdhEncryptedPrivateKey);
+      isSerializedEncString(blob.ecdhEncryptedPrivateKey) &&
+      isCanonicalEncString(blob.ecdhEncryptedPrivateKey);
     return valid ? 3 : null;
   }
   return null;
@@ -216,7 +220,8 @@ function readPrfKeySet(body: Record<string, any>) {
   if (encryptedDirectUserKey !== null && (typeof encryptedDirectUserKey !== 'string' ||
       encryptedDirectUserKey.length > MAX_PRF_KEY_FIELD_LENGTH ||
       encryptedDirectUserKey.length < 98 ||
-      !encryptedDirectUserKey.startsWith('7.') || !isSerializedEncString(encryptedDirectUserKey))) {
+      !encryptedDirectUserKey.startsWith('7.') || !isSerializedEncString(encryptedDirectUserKey) ||
+      !isCanonicalEncString(encryptedDirectUserKey))) {
     throw new Error('Invalid direct encrypted user key');
   }
   const mlkemEncryptedUserKey = body.mlkemEncryptedUserKey ?? null;
@@ -232,13 +237,14 @@ function readPrfKeySet(body: Record<string, any>) {
   // (2092 base64 chars with one pad); anything else is not a real
   // producer value.
   if (mlkemPublicKey !== null && (mlkemPublicKey.length !== 2092 ||
-      !/^[A-Za-z0-9+/]{2091}=$/.test(mlkemPublicKey))) {
+      !/^[A-Za-z0-9+/]{2091}=$/.test(mlkemPublicKey) || !isCanonicalBase64(mlkemPublicKey))) {
     throw new Error('Invalid ML-KEM public key');
   }
   if (mlkemEncryptedPrivateKey !== null &&
       (mlkemEncryptedPrivateKey.length > MAX_PRF_KEY_FIELD_LENGTH ||
       mlkemEncryptedPrivateKey.length < 98 ||
-      !mlkemEncryptedPrivateKey.startsWith('7.') || !isSerializedEncString(mlkemEncryptedPrivateKey))) {
+      !mlkemEncryptedPrivateKey.startsWith('7.') || !isSerializedEncString(mlkemEncryptedPrivateKey) ||
+      !isCanonicalEncString(mlkemEncryptedPrivateKey))) {
     throw new Error('Invalid ML-KEM encrypted private key');
   }
   // The RSA-wrapped user-key copy was deleted outright: any legacy RSA

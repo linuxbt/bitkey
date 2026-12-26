@@ -148,7 +148,15 @@ export function expandCustomEquivalentDomainsWithGlobals(
 }
 
 function createCustomDomainId(domains: string[], index: number): string {
-  return `custom:${domains.slice().sort().join('|')}:${index}`;
+  const id = `custom:${domains.slice().sort().join('|')}:${index}`;
+  // deep43440 C5: a generated id must obey the same 512 cap as a
+  // supplied one; a huge group fell back to an unbounded id that
+  // later saves then replaced (unstable identity). The short form
+  // keeps index + group size; the caller's :dup loop still
+  // guarantees uniqueness.
+  return id.length <= MAX_CUSTOM_DOMAIN_ID_LENGTH
+    ? id
+    : `custom:${index}:${domains.length}`;
 }
 
 export function normalizeCustomEquivalentDomains(input: unknown): CustomEquivalentDomain[] {

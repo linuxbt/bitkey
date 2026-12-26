@@ -62,7 +62,10 @@ export default function useBackupActions(options: UseBackupActionsOptions) {
           done: true,
           ok: true,
         });
-        return payload.skippedPendingAttachments;
+        return {
+          skippedPendingAttachments: payload.skippedPendingAttachments,
+          skippedInvalidAttachments: payload.skippedInvalidAttachments,
+        };
       },
 
       async importBackup(masterPasswordHash: string, file: File, replaceExisting: boolean = false, stepUpCode?: string, externalDestinationId?: string | null) {

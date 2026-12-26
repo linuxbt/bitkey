@@ -175,12 +175,17 @@ export async function encryptBackup(options: BackupEncryptOptions): Promise<Uint
   }
 
   // 1. Hybrid KEM encapsulation (ML-KEM-1024 + P-384, CFRG combiner)
+  // deep43440 D10: every derived secret is wiped in the outer
+  // finally, including failures during header/key derivation —
+  // previously the try only started after prk/manifestKey existed.
   const { mlkemCiphertext, ecdhCiphertext, sharedSecret } = await hybridEncapsulate(
     options.publicKey,
     options.ecdhPublicKey,
     'backup'
   );
-
+  let prk!: Uint8Array;
+  let manifestKey!: Uint8Array;
+  try {
   // 2. Header + key derivation
   const keyId = await computeHybridKeyId(options.publicKey, options.ecdhPublicKey);
   const header = buildHeaderFor(keyId, mlkemCiphertext, ecdhCiphertext, chunkSize, options.chunks.length);
@@ -202,12 +207,10 @@ export async function encryptBackup(options: BackupEncryptOptions): Promise<Uint
     chunkSize: header.chunkSize,
     chunkCount: header.chunkCount,
   });
-  const prk = await extractPrk(sharedSecret, header.kdfSalt);
-  const manifestKey = await deriveManifestKey(prk, headerBinding);
+  prk = await extractPrk(sharedSecret, header.kdfSalt);
+  manifestKey = await deriveManifestKey(prk, headerBinding);
 
-  // 3. Encrypt manifest and chunks, then serialize. All derived key material is
-  // wiped on both the success and the error path.
-  try {
+  // 3. Encrypt manifest and chunks, then serialize.
     const encryptedManifest = await encryptManifest(manifest, manifestKey, headerBinding);
     const encryptedChunks: V4EncryptedBlob[] = [];
     for (let i = 0; i < options.chunks.length; i += 1) {
@@ -221,8 +224,8 @@ export async function encryptBackup(options: BackupEncryptOptions): Promise<Uint
     return encodeContainer({ header, manifest: encryptedManifest, chunks: encryptedChunks });
   } finally {
     sharedSecret.fill(0);
-    prk.fill(0);
-    manifestKey.fill(0);
+    prk?.fill(0);
+    manifestKey?.fill(0);
   }
 }
 
@@ -259,6 +262,8 @@ export async function decryptBackup(options: BackupDecryptOptions): Promise<Back
   if (expectedKeyId !== header.keyId) {
     throw new Error('Recovery key does not match the backup recipient fingerprint');
   }
+  let prk!: Uint8Array;
+  let manifestKey!: Uint8Array;
   const sharedSecret = await hybridDecapsulate(
     {
       mlkemCiphertext: header.kemCiphertext,
@@ -271,6 +276,9 @@ export async function decryptBackup(options: BackupDecryptOptions): Promise<Back
     'backup'
   );
 
+  // deep43440 D10: outer finally wipes sharedSecret/prk/manifestKey
+  // even when header binding or HKDF derivation itself throws.
+  try {
   // 2. HKDF key derivation
   const headerBinding = await computeHeaderBinding({
     formatVersion: header.formatVersion,
@@ -283,12 +291,10 @@ export async function decryptBackup(options: BackupDecryptOptions): Promise<Back
     chunkSize: header.chunkSize,
     chunkCount: header.chunkCount,
   });
-  const prk = await extractPrk(sharedSecret, header.kdfSalt);
-  const manifestKey = await deriveManifestKey(prk, headerBinding);
+  prk = await extractPrk(sharedSecret, header.kdfSalt);
+  manifestKey = await deriveManifestKey(prk, headerBinding);
 
-  // 3. Decrypt and validate the manifest, then the chunks. Derived key material
-  // is wiped on both the success and the error path.
-  try {
+  // 3. Decrypt and validate the manifest, then the chunks.
     options.onProgress?.('manifest', 0, 1);
     const manifest = await decryptManifest(decoded.manifest, manifestKey, headerBinding);
     validateManifest(manifest, header);
@@ -319,8 +325,8 @@ export async function decryptBackup(options: BackupDecryptOptions): Promise<Back
     return { manifest, chunks };
   } finally {
     sharedSecret.fill(0);
-    prk.fill(0);
-    manifestKey.fill(0);
+    prk?.fill(0);
+    manifestKey?.fill(0);
   }
 }
 
@@ -343,23 +349,32 @@ export interface GenerateRecoveryResult {
 
 export async function generateRecoveryKey(options: GenerateRecoveryOptions): Promise<GenerateRecoveryResult> {
   const pair = await generateHybridKeyPair();
-  const keyId = await computeHybridKeyId(pair.mlkemPublicKey, pair.ecdhPublicKey);
-  const recoveryFile = await encryptHybridPrivateKeyFile(
-    {
-      mlkemPrivateKey: pair.mlkemSecretKey,
-      ecdhPrivateKey: pair.ecdhPrivateKey,
+  try {
+    const keyId = await computeHybridKeyId(pair.mlkemPublicKey, pair.ecdhPublicKey);
+    const recoveryFile = await encryptHybridPrivateKeyFile(
+      {
+        mlkemPrivateKey: pair.mlkemSecretKey,
+        ecdhPrivateKey: pair.ecdhPrivateKey,
+        ecdhPublicKey: pair.ecdhPublicKey,
+      },
+      options.passphrase
+    );
+    return {
+      publicKey: pair.mlkemPublicKey,
       ecdhPublicKey: pair.ecdhPublicKey,
-    },
-    options.passphrase
-  );
-  return {
-    publicKey: pair.mlkemPublicKey,
-    ecdhPublicKey: pair.ecdhPublicKey,
-    privateKey: pair.mlkemSecretKey,
-    ecdhPrivateKey: pair.ecdhPrivateKey,
-    recoveryFile,
-    keyId,
-  };
+      privateKey: pair.mlkemSecretKey,
+      ecdhPrivateKey: pair.ecdhPrivateKey,
+      recoveryFile,
+      keyId,
+    };
+  } catch (error) {
+    // deep43440 D10: on failure nothing is returned, so wipe the
+    // fresh private pair instead of leaving it in memory. On
+    // success the caller owns (and must wipe) the returned keys.
+    pair.mlkemSecretKey.fill(0);
+    pair.ecdhPrivateKey.fill(0);
+    throw error;
+  }
 }
 
 /**
@@ -450,6 +465,45 @@ export interface ImportPublicKeyResult {
 
 export async function importPublicKey(json: string): Promise<ImportPublicKeyResult> {
   if (typeof json !== 'string') throw new Error('Invalid public key JSON');
+  // deep43440 H12: bound the input before parsing (the real file is
+  // ~3 KiB), refuse duplicate keys JSON.parse would silently
+  // collapse, and require exactly the producer's key set — extra
+  // keys are unauthenticated smuggled content in a trust-anchor file.
+  if (new TextEncoder().encode(json).byteLength > 64 * 1024) {
+    throw new Error('Invalid public key JSON: file too large');
+  }
+  {
+    const seen = new Set<string>();
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let stringStart = -1;
+    for (let i = 0; i < json.length; i += 1) {
+      const char = json[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (char === '\\') escaped = true;
+        else if (char === '"') {
+          inString = false;
+          if (depth === 1 && stringStart >= 0) {
+            let j = i + 1;
+            while (j < json.length && /\s/.test(json[j])) j += 1;
+            if (json[j] === ':') {
+              let key = json.slice(stringStart + 1, i);
+              try { key = JSON.parse(json.slice(stringStart, i + 1)) as string; } catch { /* raw */ }
+              if (seen.has(key)) throw new Error('Invalid public key JSON: duplicate keys');
+              seen.add(key);
+            }
+          }
+          stringStart = -1;
+        }
+        continue;
+      }
+      if (char === '"') { inString = true; stringStart = i; }
+      else if (char === '{' || char === '[') depth += 1;
+      else if (char === '}' || char === ']') depth -= 1;
+    }
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(json);
@@ -458,6 +512,13 @@ export async function importPublicKey(json: string): Promise<ImportPublicKeyResu
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid public key format');
   const record = parsed as Record<string, unknown>;
+  const expectedKeys = [
+    'classical', 'ecdhPublicKey', 'ecdhPublicKeyEncoding', 'format',
+    'formatVersion', 'kem', 'keyId', 'publicKey', 'publicKeyEncoding',
+  ];
+  if (JSON.stringify(Object.keys(record).sort()) !== JSON.stringify(expectedKeys)) {
+    throw new Error('Invalid public key format: unexpected fields');
+  }
   if (record.format !== 'bitkey-backup-public') throw new Error('Invalid public key format');
   if (record.formatVersion !== BACKUP_HYBRID_FORMAT_VERSION) {
     throw new Error('Unsupported format version');

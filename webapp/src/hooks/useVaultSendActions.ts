@@ -1461,6 +1461,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         // the package stays restorable, instead of producing an
         // archive the importer refuses whole.
         let skippedOversizedAttachments = 0;
+        let skippedTotalLimitAttachments = 0;
         let damagedUnusedFolders = 0;
 
         const getPlainJson = async () => {
@@ -1503,6 +1504,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           skippedTrashedAttachments = 0;
           skippedInvalidAttachments = 0;
           skippedOversizedAttachments = 0;
+          skippedTotalLimitAttachments = 0;
           // deep1440: bound total attachment bytes held in memory
           // during ZIP export (per-file and aggregate).
           let totalAttachmentBytes = 0;
@@ -1553,6 +1555,16 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
                 skippedInvalidAttachments += 1;
                 continue;
               }
+              // deep43440 E10: declared size over the 100 MiB
+              // single-file import limit skips (counted) before any
+              // download, instead of fetching/decrypting it first —
+              // and never fails the whole export.
+              const declaredSizeEarly = Number((attachment as { size?: unknown })?.size);
+              if (Number.isFinite(declaredSizeEarly)
+                && declaredSizeEarly > 100 * 1024 * 1024) {
+                skippedOversizedAttachments += 1;
+                continue;
+              }
               let info;
               try {
                 info = await getAttachmentDownloadInfo(authedFetch, cipherId, attachmentId);
@@ -1564,8 +1576,13 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
                 throw error;
               }
               const declaredSize = Number((attachment as { size?: unknown })?.size);
-              if (Number.isFinite(declaredSize) && declaredSize > MAX_EXPORT_ATTACHMENT_BYTES) {
-                throw new Error('Attachment export exceeds the 128 MiB in-browser limit');
+              if (Number.isFinite(declaredSize)
+                && totalAttachmentBytes + declaredSize > MAX_EXPORT_ATTACHMENT_BYTES) {
+                // deep43440 E10: cumulative limit skips this and
+                // later attachments with a warning, not a failed
+                // whole export.
+                skippedTotalLimitAttachments += 1;
+                continue;
               }
               const fileResp = await fetch(info.url, { cache: 'no-store' });
               if (fileResp.status === 404) {
@@ -1576,7 +1593,9 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
               const contentLength = Number(fileResp.headers.get('content-length'));
               if (Number.isFinite(contentLength)
                 && totalAttachmentBytes + contentLength > MAX_EXPORT_ATTACHMENT_BYTES) {
-                throw new Error('Attachment export exceeds the 128 MiB in-browser limit');
+                skippedTotalLimitAttachments += 1;
+                await fileResp.body?.cancel().catch(() => undefined);
+                continue;
               }
               // deep3120: capped streaming read — arrayBuffer() held
               // the whole body before the aggregate check ran, so a
@@ -1586,7 +1605,10 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
                 encryptedBytes = await readResponseBytesWithProgress(
                   fileResp, undefined, MAX_EXPORT_ATTACHMENT_BYTES - totalAttachmentBytes);
               } catch {
-                throw new Error('Attachment export exceeds the 128 MiB in-browser limit');
+                // Stream exceeded the remaining aggregate cap
+                // (missing/lying content-length): skip + warn.
+                skippedTotalLimitAttachments += 1;
+                continue;
               }
               totalAttachmentBytes += encryptedBytes.length;
 
@@ -1784,6 +1806,9 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         }
         if (skippedOversizedAttachments > 0) {
           onNotify('warning', t('txt_export_attachments_skipped_oversized', { count: skippedOversizedAttachments }));
+        }
+        if (skippedTotalLimitAttachments > 0) {
+          onNotify('warning', t('txt_export_attachments_skipped_total_limit', { count: skippedTotalLimitAttachments }));
         }
         if (damagedUnusedFolders > 0) {
           onNotify('warning', t('txt_export_damaged_unused_folders', { count: damagedUnusedFolders }));

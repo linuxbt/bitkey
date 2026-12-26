@@ -73,6 +73,8 @@ export async function buildMlkemUserKeyBlob(
   prfKey: Uint8Array,
   userKeyBytes: Uint8Array
 ): Promise<MlkemPasskeyMaterial> {
+  // deep43440 H9: exact prfOutputToKey output length (enc 32 + kid 16).
+  if (prfKey.length !== 48) throw new Error(t('txt_account_passkey_prf_not_available'));
   const pair = await generateHybridKeyPair();
   const prfEnc = prfKey.slice(0, 32);
   const prfKid = prfKey.slice(32, 48);
@@ -122,6 +124,7 @@ export async function unlockUserKeyWithMlkem(
     mlkemEncryptedPrivateKey?: string;
   }
 ): Promise<{ symEncKey: string; symMacKey: string }> {
+  if (prfKey.length !== 48) throw new Error(t('txt_account_passkey_prf_not_available'));
   const blob = parseMlkemPasskeyBlob(option.MlkemEncryptedUserKey || option.mlkemEncryptedUserKey);
   const encryptedMlkemPrivateKey = option.MlkemEncryptedPrivateKey || option.mlkemEncryptedPrivateKey || '';
   if (!blob || !encryptedMlkemPrivateKey) {

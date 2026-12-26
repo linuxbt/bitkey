@@ -27,6 +27,7 @@ import { notifyUserLogout, notifyUserVaultSync } from '../durable/notifications-
 import { readActingDeviceIdentifier } from '../utils/device';
 import { isYubiKeyEnabled, isYubiKeyPublicId, requestYubicoApiCredentials, verifyYubicoOtp, yubiKeyPublicIdFromOtp, userYubiKeyPublicIds } from '../utils/yubico-otp';
 import { freshActorAfterProof } from '../services/sensitive-operation';
+import { isCanonicalBase64, isCanonicalEncString } from '../utils/canonical-base64';
 import {
   getYubicoCredentials,
   initializeYubicoCredentialsOnce,
@@ -45,12 +46,15 @@ const TOTP_BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 // securityStamp, refresh-token invalidation, and client compatibility together.
 // Password hints are non-secret reminders; never treat them as recovery secrets.
 function looksLikeXaesEncString(value: string): boolean {
-  return /^7\.[A-Za-z0-9+/]+={0,2}$/.test(value);
+  // deep43440 H2: canonical base64 segment, not just the charset.
+  return /^7\.[A-Za-z0-9+/]+={0,2}$/.test(value) && isCanonicalEncString(value);
 }
 
 function looksLikeWrappedUserKey(value: string): boolean {
   // 16-byte IV, 80-byte encrypted COSE user key and 32-byte HMAC.
-  return /^2\.[A-Za-z0-9+/]{22}==\|[A-Za-z0-9+/]{107}=\|[A-Za-z0-9+/]{43}=$/.test(value);
+  // deep43440 H2: every segment canonical (zero trailing bits).
+  return /^2\.[A-Za-z0-9+/]{22}==\|[A-Za-z0-9+/]{107}=\|[A-Za-z0-9+/]{43}=$/.test(value)
+    && isCanonicalEncString(value);
 }
 
 // deep25440 G4: shape alone (392/736 base64 chars) accepts any bytes
@@ -547,7 +551,7 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
   // deep1440: the client master-password hash is canonically 44-char
   // base64 (32 bytes, one pad). Anything else is not a real client
   // hash; refuse before it is stored as the account verifier input.
-  if (!/^[A-Za-z0-9+/]{43}=$/.test(masterPasswordHash)) {
+  if (!/^[A-Za-z0-9+/]{43}=$/.test(masterPasswordHash) || !isCanonicalBase64(masterPasswordHash)) {
     return errorResponse('masterPasswordHash is not a valid client hash', 400);
   }
   // SECURITY FIX [P5]: enforce RFC 5322 basic structure; reject empty local,
@@ -1484,7 +1488,7 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
   }
 
   // deep1440: same canonical 44-char base64 shape as registration.
-  if (!/^[A-Za-z0-9+/]{43}=$/.test(newMasterPasswordHash)) {
+  if (!/^[A-Za-z0-9+/]{43}=$/.test(newMasterPasswordHash) || !isCanonicalBase64(newMasterPasswordHash)) {
     return attachRotatedIfCurrent(errorResponse('newMasterPasswordHash is not a valid client hash', 400), stepUpResult, user);
   }
 
@@ -1605,12 +1609,18 @@ function deviceVerificationSettingsResponse(_user: User): Record<string, unknown
   };
 }
 
-async function yubiKeySettingsResponse(storage: StorageService, env: Env, user: User, options: { includeSecretKey?: boolean } = {}): Promise<Record<string, unknown>> {
+async function yubiKeySettingsResponse(storage: StorageService, env: Env, user: User, options: { includeSecretKey?: boolean; omitKeySlots?: boolean } = {}): Promise<Record<string, unknown>> {
   void storage;
   const credentials = await getYubicoCredentials(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const canManageCredentials = user.role === 'admin' && user.status === 'active';
   return {
-    ...yubiKeyResponse(user),
+    // deep43440 A1: the identical-resubmit short-circuit runs
+    // without step-up proof, so it confirms state only — the
+    // Key1..Key5 slot public ids stay undisclosed there (the
+    // step-up-proven read still returns them).
+    ...(options.omitKeySlots
+      ? { Enabled: isYubiKeyEnabled(user), Nfc: !!user.yubikeyNfc, Object: 'twoFactorYubiKey' }
+      : yubiKeyResponse(user)),
     YubicoConfigured: !!credentials?.clientId,
     YubicoCanManage: canManageCredentials,
     ...(canManageCredentials && options.includeSecretKey !== false
@@ -1927,7 +1937,7 @@ export async function handlePutTwoFactorYubiKey(request: Request, env: Env, user
   if (user.totpRecoveryCode
     && submittedNfc === !!user.yubikeyNfc
     && submittedPublicIds.every((publicId, index) => publicId === (storedPublicIds[index] ?? null))) {
-    return jsonResponse(await yubiKeySettingsResponse(storage, env, user, { includeSecretKey: false }));
+    return jsonResponse(await yubiKeySettingsResponse(storage, env, user, { includeSecretKey: false, omitKeySlots: true }));
   }
   // deep3600: pure local checks before step-up, so a doomed
   // registration never burns a one-time proof — a public-id-only

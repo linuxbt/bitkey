@@ -38,12 +38,17 @@ function getKdfWorker(): Worker | null {
       else job.reject(new Error('KDF worker returned an invalid result length'));
     } else job.reject(new Error(event.data.error || 'KDF worker failed'));
   });
-  kdfWorker.addEventListener('error', () => {
+  const failWorker = () => {
     for (const [, job] of pending) job.reject(new Error('KDF worker failed'));
     pending.clear();
     kdfWorker = null;
     kdfWorkerBroken = true;
-  });
+  };
+  kdfWorker.addEventListener('error', failWorker);
+  // deep43440 F9: a message that cannot be deserialized fires
+  // messageerror, not error — without this the pending jobs hang
+  // until the 180s timeout instead of falling back at once.
+  kdfWorker.addEventListener('messageerror', failWorker);
   return kdfWorker;
 }
 
@@ -68,14 +73,23 @@ function deriveInWorker(password: string, salt: Uint8Array, kdf: KdfConfig): Pro
       resolve: (value) => { clearTimeout(timer); resolve(value); },
       reject: (error) => { clearTimeout(timer); reject(error); },
     });
-    worker.postMessage({
-      id,
-      password,
-      salt,
-      parallelism: kdf.kdfParallelism!,
-      iterations: kdf.kdfIterations,
-      memorySize: kdf.kdfMemory! * 1024,
-    });
+    try {
+      worker.postMessage({
+        id,
+        password,
+        salt,
+        parallelism: kdf.kdfParallelism!,
+        iterations: kdf.kdfIterations,
+        memorySize: kdf.kdfMemory! * 1024,
+      });
+    } catch (error) {
+      // deep43440 F9: a synchronous postMessage failure (dead
+      // worker, uncloneable payload) must clear the pending entry
+      // and its timer, not strand both until the timeout.
+      pending.delete(id);
+      clearTimeout(timer);
+      reject(error instanceof Error ? error : new Error('KDF worker failed'));
+    }
   });
 }
 

@@ -200,6 +200,10 @@ export function normalizeIconHost(rawHost: string): string | null {
       'no-ip.com', 'no-ip.org', 'no-ip.biz', 'no-ip.info',
       'dyndns.org', 'dyndns.com', 'dyndns.biz', 'dyndns.info',
       'dyndns.tv', 'dyndns.ws',
+      // deep43440 C1: No-IP / Dynu / FreeDNS / deSEC dynamic names.
+      'ddns.net', 'zapto.org', 'hopto.org', 'sytes.net',
+      'myftp.org', 'servegame.com', 'dynu.com', 'afraid.org',
+      'dynv6.net', 'dedyn.io',
     ];
     if (DDNS_SUFFIXES.some((suffix) => canonical === suffix
       || canonical.endsWith(`.${suffix}`))) return null;
@@ -237,9 +241,18 @@ async function fetchIconSource(source: { url: string; headers?: HeadersInit }, d
       signal: controller.signal,
       cf: {
         cacheEverything: true,
-        cacheTtl: LIMITS.cache.iconTtlSeconds,
+        // deep43440 C7: a flat 7-day TTL also pinned upstream
+        // 404/5xx answers at the edge for a week; only a real icon
+        // (2xx) earns the long TTL, misses/errors retry soon.
+        cacheTtlByStatus: {
+          '200-299': LIMITS.cache.iconTtlSeconds,
+          '404': 300,
+          '500-599': 60,
+        },
       },
-    } as RequestInit & { cf: { cacheEverything: boolean; cacheTtl: number } });
+    } as RequestInit & {
+      cf: { cacheEverything: boolean; cacheTtlByStatus: Record<string, number> };
+    });
   } finally {
     clearTimeout(timeout);
   }
