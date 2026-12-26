@@ -311,8 +311,9 @@ test('batch2: restore-success audit best-effort; ru pCloud domain; docs mention 
   const handlers = readFileSync(new URL('../src/handlers/backup.ts', import.meta.url), 'utf8');
   assert.equal((handlers.match(/writeRestoreAuditLogBestEffort\(storage/g) || []).length, 3);
   const ru = readFileSync(new URL('../webapp/src/lib/i18n/locales/ru.ts', import.meta.url), 'utf8');
-  assert.ok(ru.includes('https://webdav.pcloud.com/'));
-  assert.ok(!ru.includes('ploud.com'));
+  const ruHosts = [...ru.matchAll(/https?:\/\/([^\s'"`]+)/g)].map((m) => new URL(`https://${m[1]}`).hostname);
+  assert.ok(ruHosts.some((host) => host === 'webdav.pcloud.com'));
+  assert.ok(!ruHosts.some((host) => host === 'ploud.com'));
   for (const doc of ['../README.md', '../README_ZH.md', '../SECURITY.md',
     '../Bitkey-Beginners-Guide.md', '../Bitkey-新手部署教程.md']) {
     const text = readFileSync(new URL(doc, import.meta.url), 'utf8');

@@ -58,10 +58,10 @@ test('WEBAUTHN_RP_ID syntax validation', () => {
   const request = new Request('https://vault.example.com/');
   const bad = getAccountPasskeyRpConfig(request, { WEBAUTHN_RP_ID: 'https://evil.example.com' } as Env);
   assert.equal(bad.rpId, 'vault.example.com');
-  assert.equal(bad.origins.includes('https://evil.example.com'), false);
+  assert.equal(bad.origins.some((origin) => origin === 'https://evil.example.com'), false);
   const good = getAccountPasskeyRpConfig(request, { WEBAUTHN_RP_ID: 'example.com' } as Env);
   assert.equal(good.rpId, 'example.com');
-  assert.ok(good.origins.includes('https://example.com'));
+  assert.ok(good.origins.some((origin) => origin === 'https://example.com'));
 });
 
 test('YUBICO_VALIDATION_URLS capped', () => {

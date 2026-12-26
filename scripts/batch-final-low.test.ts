@@ -25,7 +25,9 @@ test('package.json prompts for BACKUP_ENCRYPTION_KEY binding', () => {
 test('guides: generic DB 500 wording and icon upstreams named', () => {
   for (const doc of ['Bitkey-Beginners-Guide.md', 'Bitkey-新手部署教程.md']) {
     const text = read(doc);
-    assert.ok(text.includes('favicon.im') && text.includes('icons.bitwarden.net'), doc);
+    const hosts = [...text.matchAll(/[a-z0-9-]+(?:\.[a-z0-9-]+)+/gi)].map((m) => m[0].toLowerCase());
+    assert.ok(hosts.some((host) => host === 'favicon.im')
+      && hosts.some((host) => host === 'icons.bitwarden.net'), doc);
     assert.ok(!text.includes('names the database initialization failure verbatim'), doc);
     assert.ok(!text.includes('直接显示数据库初始化失败的具体原因'), doc);
   }

@@ -265,7 +265,7 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
   if (bulkRename) {
     const denied = await verifySensitiveOperationProof(
       env, storage, userId,
-      body && typeof body === 'object' ? body as Record<string, unknown> : {},
+      body as Record<string, unknown>,
       FOLDER_RENAME_WORDING, stepUpResult
     );
     if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
@@ -391,7 +391,7 @@ export async function handleBulkDeleteFolders(request: Request, env: Env, userId
   const stepUpResult: TwoFactorStepUpResult = {};
   const denied = await verifySensitiveOperationProof(
     env, storage, userId,
-    body && typeof body === 'object' ? body as Record<string, unknown> : {},
+    body as Record<string, unknown>,
     FOLDER_DELETE_WORDING, stepUpResult
   );
   if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
