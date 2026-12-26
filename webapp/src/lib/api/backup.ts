@@ -240,18 +240,21 @@ export async function exportAdminBackup(
   });
   if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_export_failed')));
 
-  // deep1440: server archives cap at 64 MiB; refuse a larger
-  // response before buffering it whole.
+  // deep1440/deep12240: server archives cap at 64 MiB. Stream the
+  // body with that hard cap instead of buffering it whole first, so a
+  // missing or understated Content-Length cannot make the tab buffer
+  // an unbounded response before the size check runs.
   const MAX_BACKUP_EXPORT_BYTES = 64 * 1024 * 1024;
-  const contentLength = Number(resp.headers.get('content-length'));
-  if (Number.isFinite(contentLength) && contentLength > MAX_BACKUP_EXPORT_BYTES) {
-    throw new Error(t('txt_backup_export_failed'));
-  }
   const mimeType = String(resp.headers.get('Content-Type') || 'application/zip').trim() || 'application/zip';
   const fileName = parseContentDispositionFileName(resp, 'bitkey_backup.zip');
-  const bytes = new Uint8Array(await resp.arrayBuffer());
-  if (bytes.length > MAX_BACKUP_EXPORT_BYTES) {
-    throw new Error(t('txt_backup_export_failed'));
+  let bytes: Uint8Array;
+  try {
+    bytes = await readResponseBytesWithProgress(resp, undefined, MAX_BACKUP_EXPORT_BYTES);
+  } catch (error) {
+    if (error instanceof Error && error.message === 'Download exceeds the maximum allowed size') {
+      throw new Error(t('txt_backup_export_failed'));
+    }
+    throw error;
   }
   const skippedHeader = Number(resp.headers.get('X-Backup-Skipped-Pending-Attachments'));
   const skippedPendingAttachments = Number.isInteger(skippedHeader) && skippedHeader > 0

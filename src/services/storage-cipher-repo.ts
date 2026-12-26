@@ -76,6 +76,33 @@ const CIPHER_SCALAR_DATA_KEYS = new Set([
   'ArchivedDate',
   'DeletedAt',
   'DeletedDate',
+  // deep12240: server-owned org/permission state and snake_case
+  // scalar spellings, mirroring normalizeCipherForStorage — none of
+  // these may persist in the data payload under any spelling.
+  'organizationId',
+  'collectionIds',
+  'edit',
+  'viewPassword',
+  'organizationUseTotp',
+  'encryptedFor',
+  'permissions',
+  'OrganizationId',
+  'CollectionIds',
+  'Edit',
+  'ViewPassword',
+  'OrganizationUseTotp',
+  'EncryptedFor',
+  'Permissions',
+  'organization_id',
+  'collection_ids',
+  'view_password',
+  'organization_use_totp',
+  'encrypted_for',
+  'creation_date',
+  'revision_date',
+  'last_known_revision_date',
+  'archived_date',
+  'deleted_date',
 ]);
 
 export function buildCipherData(cipher: Cipher, folderId: string | null): string {

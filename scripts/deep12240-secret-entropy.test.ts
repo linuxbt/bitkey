@@ -1,0 +1,70 @@
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import test from 'node:test';
+import { handleRegister } from '../src/handlers/accounts';
+import { AuthService } from '../src/services/auth';
+import { StorageService } from '../src/services/storage';
+import type { Env } from '../src/types';
+
+// deep12240: ADMIN_SETUP_KEY / JWT_SECRET low-entropy floor at
+// first-admin setup. Length >= 32 alone accepted 'a' * 32; now a
+// distinct-character floor (>= 8) refuses repeated-character and
+// short-pattern values, while random hex/base64 secrets and the
+// exact 8-distinct boundary pass.
+
+const wrappedKey = `2.${'A'.repeat(22)}==|${'B'.repeat(107)}=|${'C'.repeat(43)}=`;
+
+function register(env: Partial<Env>, adminSetupKey: string) {
+  return handleRegister(new Request('https://vault.example.test/api/accounts/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: 'owner@example.test',
+      masterPasswordHash: `${'A'.repeat(43)}=`,
+      key: wrappedKey,
+      keys: { publicKey: 'A'.repeat(392), encryptedPrivateKey: '7.AA==' },
+      adminSetupKey,
+    }),
+  }), { DB: {}, ...env } as unknown as Env);
+}
+
+test('first-admin setup refuses low-diversity ADMIN_SETUP_KEY and JWT_SECRET', async (ctx) => {
+  ctx.mock.method(StorageService.prototype, 'getUserCount', async () => 0);
+  ctx.mock.method(StorageService.prototype, 'createFirstUser', async () => true);
+  ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
+  ctx.mock.method(AuthService.prototype, 'hashPasswordServer', async () => 'server-verifier');
+
+  const randomHex = () => randomBytes(32).toString('hex');
+  const randomBase64 = () => randomBytes(32).toString('base64');
+
+  // 32 copies of one character, and a 4-char pattern repeated.
+  for (const setupKey of ['a'.repeat(32), 'abcd'.repeat(8), 'password'.repeat(4)]) {
+    const response = await register(
+      { JWT_SECRET: randomHex(), ADMIN_SETUP_KEY: setupKey }, setupKey);
+    assert.equal(response.status, 403, setupKey.slice(0, 8));
+    assert.match(await response.text(),
+      /ADMIN_SETUP_KEY must be a strong random value with at least 8 different characters/);
+  }
+
+  // Same floor on JWT_SECRET (setup key itself is fine).
+  const setupKey = randomHex();
+  for (const jwtSecret of ['b'.repeat(32), 'abcd'.repeat(8)]) {
+    const response = await register(
+      { JWT_SECRET: jwtSecret, ADMIN_SETUP_KEY: setupKey }, setupKey);
+    assert.equal(response.status, 403, jwtSecret.slice(0, 8));
+    assert.match(await response.text(),
+      /JWT_SECRET must be a strong random value with at least 8 different characters/);
+  }
+
+  // Random hex and base64 secrets pass; exactly 8 distinct
+  // characters is the accepted boundary.
+  for (const [jwtSecret, key] of [
+    [randomHex(), randomHex()],
+    [randomBase64(), randomBase64()],
+    [randomHex(), 'abcdefgh'.repeat(4)],
+  ]) {
+    const response = await register(
+      { JWT_SECRET: jwtSecret, ADMIN_SETUP_KEY: key }, key);
+    assert.equal(response.status, 200, await response.text());
+  }
+});

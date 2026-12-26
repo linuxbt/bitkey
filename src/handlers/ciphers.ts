@@ -167,6 +167,29 @@ function invalidTypedCipherField(cipherData: any): string | null {
       return `Cipher ${key} must be an array`;
     }
   }
+  // deep12240: login.uris/fido2Credentials present but not an array
+  // (either spelling) used to slip through — a string uris persisted
+  // verbatim into storage/sync, a string fido2Credentials was
+  // silently nulled by normalization, dropping the passkey while the
+  // write reported success. Non-object uris entries likewise were
+  // dropped silently instead of refused like FIDO2 entries.
+  for (const loginKey of ['login', 'Login']) {
+    const login = cipherData?.[loginKey];
+    if (!login || typeof login !== 'object' || Array.isArray(login)) continue;
+    for (const listKey of ['uris', 'fido2Credentials'] as const) {
+      for (const spelling of [listKey, listKey.charAt(0).toUpperCase() + listKey.slice(1)]) {
+        if (!Object.prototype.hasOwnProperty.call(login, spelling)) continue;
+        const value = login[spelling];
+        if (value !== null && value !== undefined && !Array.isArray(value)) {
+          return `Cipher login.${listKey} must be an array`;
+        }
+        if (listKey === 'uris' && Array.isArray(value)
+          && value.some((entry) => !entry || typeof entry !== 'object' || Array.isArray(entry))) {
+          return 'Cipher login.uris entries must be objects';
+        }
+      }
+    }
+  }
   for (const key of ['name', 'notes', 'folderId', 'key', 'data']) {
     const prop = getAliasedProp(cipherData, [key, key.charAt(0).toUpperCase() + key.slice(1)]);
     if (prop.present && prop.value !== null && prop.value !== undefined && typeof prop.value !== 'string') {
@@ -196,9 +219,14 @@ function cipherScalarTypeError(
   }
   const loginObject = login.value;
   if (loginObject && typeof loginObject === 'object' && !Array.isArray(loginObject)) {
-    const autofill = getAliasedProp(loginObject, ['autofillOnPageLoad', 'AutofillOnPageLoad']);
-    if (autofill.present && autofill.value != null && typeof autofill.value !== 'boolean') {
-      return 'autofillOnPageLoad must be a boolean or null';
+    // deep12240: httpAuthenticationEnabled is the same boolean/null
+    // login setting as autofillOnPageLoad; a string "false" used to
+    // ride the passthrough into storage and echo back on sync.
+    for (const key of ['autofillOnPageLoad', 'httpAuthenticationEnabled'] as const) {
+      const prop = getAliasedProp(loginObject, [key, key.charAt(0).toUpperCase() + key.slice(1)]);
+      if (prop.present && prop.value != null && typeof prop.value !== 'boolean') {
+        return `${key} must be a boolean or null`;
+      }
     }
   }
   return null;
@@ -250,6 +278,10 @@ function sanitizeOptionalResponseDate(value: unknown, fallback: string): string 
 function readCipherArchivedAt(source: any, fallback: string | null = null): string | null {
   const archived = getAliasedProp(source, ['archivedAt', 'ArchivedAt', 'archivedDate', 'ArchivedDate']);
   if (!archived.present) return fallback;
+  // deep12240: echoing the stored value verbatim keeps it, even a
+  // legacy unparseable stamp — normalization below would otherwise
+  // read it as null and silently unarchive the item on any edit.
+  if (fallback && archived.value === fallback) return fallback;
   const normalized = normalizeCipherTimestamp(archived.value);
   // deep2880: an already-archived item keeps its stored archive
   // timestamp — clients that stamp "now" on every full update must
@@ -258,6 +290,27 @@ function readCipherArchivedAt(source: any, fallback: string | null = null): stri
   // (no fallback) still takes the supplied timestamp.
   if (fallback && normalized) return fallback;
   return normalized;
+}
+
+// deep12240: a present, non-null, non-empty archived stamp that does
+// not parse used to normalize to null — silently unarchiving on
+// update (or never archiving on create) while reporting success.
+// Refuse it like other malformed scalars. Explicit null/empty keeps
+// its meaning, and echoing the stored legacy value verbatim stays
+// allowed so such rows remain editable.
+function cipherArchivedAtError(cipherData: any, storedArchivedAt: string | null): string | null {
+  if (!cipherData || typeof cipherData !== 'object') return null;
+  for (const key of ['archivedAt', 'ArchivedAt', 'archivedDate', 'ArchivedDate']) {
+    if (!Object.prototype.hasOwnProperty.call(cipherData, key)) continue;
+    const value = cipherData[key];
+    if (value == null) continue;
+    if (typeof value === 'string' && value.trim() === '') continue;
+    if (storedArchivedAt != null && value === storedArchivedAt) continue;
+    if (typeof value !== 'string' || Number.isNaN(Date.parse(value))) {
+      return 'archivedAt must be a valid date or null';
+    }
+  }
+  return null;
 }
 
 
@@ -550,7 +603,7 @@ export function topLevelCipherAliasConflict(cipherData: any): string | null {
 export function nestedCipherAliasConflict(cipherData: any): string | null {
   if (!cipherData || typeof cipherData !== 'object' || Array.isArray(cipherData)) return null;
   const containers: Array<[string, readonly string[]]> = [
-    ['login', ['username', 'password', 'totp', 'uri', 'uris', 'fido2Credentials', 'autofillOnPageLoad', 'passwordRevisionDate']],
+    ['login', ['username', 'password', 'totp', 'uri', 'uris', 'fido2Credentials', 'autofillOnPageLoad', 'httpAuthenticationEnabled', 'passwordRevisionDate']],
     ['card', CARD_ENCRYPTED_KEYS],
     ['identity', IDENTITY_ENCRYPTED_KEYS],
     ['bankAccount', BANK_ACCOUNT_ENCRYPTED_KEYS],
@@ -624,8 +677,28 @@ function foldPascalAliases(target: Record<string, any>, keys: readonly string[])
   }
 }
 
+// deep12240: server-owned org/permission state (single-user
+// instance: response layer already forces null/[]/true) and snake_case
+// spellings of scalar columns must not persist in the stored payload
+// under any spelling — client-claimed values rode the passthrough
+// into storage/sync/backups. buildCipherData strips the same set.
+const CIPHER_SERVER_OWNED_FIELDS = [
+  'organizationId', 'collectionIds', 'edit', 'viewPassword',
+  'organizationUseTotp', 'encryptedFor', 'permissions',
+] as const;
+const CIPHER_SNAKE_SCALAR_ALIASES = [
+  'user_id', 'folder_id', 'organization_id', 'collection_ids',
+  'view_password', 'organization_use_totp', 'encrypted_for',
+  'creation_date', 'revision_date', 'last_known_revision_date',
+  'created_at', 'updated_at', 'archived_at', 'archived_date',
+  'deleted_at', 'deleted_date',
+] as const;
+
 export function normalizeCipherForStorage(cipher: Cipher): Cipher {
   foldPascalAliases(cipher as any, CIPHER_PASCAL_ALIASES);
+  for (const key of [...CIPHER_SERVER_OWNED_FIELDS, ...CIPHER_SNAKE_SCALAR_ALIASES]) {
+    delete (cipher as any)[key];
+  }
   cipher.login = normalizeCipherLoginForStorage(getAliasedProp(cipher as any, ['login', 'Login']).value);
   delete cipher.Login;
   // Fold PascalCase typed-object aliases into camelCase and normalize
@@ -725,13 +798,15 @@ export function normalizeCipherForStorage(cipher: Cipher): Cipher {
   }
   if (cipher.login && typeof cipher.login === 'object') {
     const login = (cipher.login ?? (cipher as any).Login) as any;
-    if (login.autofillOnPageLoad !== undefined) {
-      // Legacy rows only (write paths reject non-booleans): 1/0 map
-      // to true/false, anything else ("false") is unset, never true.
-      login.autofillOnPageLoad = typeof login.autofillOnPageLoad === 'boolean'
-        ? login.autofillOnPageLoad
-        : login.autofillOnPageLoad === 1 ? true
-          : login.autofillOnPageLoad === 0 ? false : null;
+    for (const key of ['autofillOnPageLoad', 'httpAuthenticationEnabled'] as const) {
+      if (login[key] !== undefined) {
+        // Legacy rows only (write paths reject non-booleans): 1/0 map
+        // to true/false, anything else ("false") is unset, never true.
+        login[key] = typeof login[key] === 'boolean'
+          ? login[key]
+          : login[key] === 1 ? true
+            : login[key] === 0 ? false : null;
+      }
     }
     if (login.passwordRevisionDate !== undefined) {
       login.passwordRevisionDate = normalizeCipherTimestamp(login.passwordRevisionDate);
@@ -746,9 +821,12 @@ export function normalizeCipherForStorage(cipher: Cipher): Cipher {
   }
   cipher.folderId = normalizeOptionalId(cipher.folderId);
   const hasArchivedAt = Object.prototype.hasOwnProperty.call(cipher as object, 'archivedAt');
-  cipher.archivedAt = hasArchivedAt
-    ? normalizeCipherTimestamp(cipher.archivedAt) ?? null
-    : normalizeCipherTimestamp(cipher.archivedDate) ?? null;
+  const rawArchivedAt = hasArchivedAt ? cipher.archivedAt : cipher.archivedDate;
+  // deep12240: a non-empty unparseable stamp reaching normalization
+  // is a stored legacy value (live writes refuse new ones); keep it
+  // verbatim instead of nulling it into a silent unarchive.
+  cipher.archivedAt = normalizeCipherTimestamp(rawArchivedAt)
+    ?? (typeof rawArchivedAt === 'string' && rawArchivedAt.trim() !== '' ? rawArchivedAt : null);
   // deep2160: an empty-string deletedAt is not a trash timestamp.
   if (typeof cipher.deletedAt === 'string' && cipher.deletedAt.trim() === '') {
     cipher.deletedAt = null;
@@ -783,12 +861,17 @@ function normalizeLoginAliases(source: Record<string, any>, keys: readonly strin
 export function normalizeCipherLoginForStorage(login: any, fallbackCreationDate?: string | null): any {
   if (!login || typeof login !== 'object') return login ?? null;
   const normalized = normalizeLoginAliases(login, [
-    'username', 'password', 'totp', 'uri', 'uris', 'fido2Credentials', 'autofillOnPageLoad', 'passwordRevisionDate',
+    'username', 'password', 'totp', 'uri', 'uris', 'fido2Credentials', 'autofillOnPageLoad', 'httpAuthenticationEnabled', 'passwordRevisionDate',
   ]);
   if (Array.isArray(normalized.uris)) {
     normalized.uris = normalized.uris
       .filter((uri) => !!uri && typeof uri === 'object' && !Array.isArray(uri))
       .map((uri) => normalizeLoginAliases(uri, ['uri', 'uriChecksum', 'match']));
+  } else if ('uris' in normalized) {
+    // deep12240: defense for legacy/internal rows — live writes
+    // refuse a non-array uris, but normalization must never carry
+    // one into storage/sync verbatim.
+    normalized.uris = null;
   }
   normalized.fido2Credentials = Array.isArray(normalized.fido2Credentials)
     ? normalized.fido2Credentials.map((credential) => {
@@ -827,11 +910,13 @@ export function normalizeCipherLoginForCompatibility(
   if (!next) return null;
   // Canonical boolean/null on the wire: a legacy "false"/1 must not
   // echo back for the client to re-send (write paths reject it).
-  if ('autofillOnPageLoad' in next) {
-    next.autofillOnPageLoad = typeof next.autofillOnPageLoad === 'boolean'
-      ? next.autofillOnPageLoad
-      : next.autofillOnPageLoad === 1 ? true
-        : next.autofillOnPageLoad === 0 ? false : null;
+  for (const key of ['autofillOnPageLoad', 'httpAuthenticationEnabled'] as const) {
+    if (key in next) {
+      next[key] = typeof next[key] === 'boolean'
+        ? next[key]
+        : next[key] === 1 ? true
+          : next[key] === 0 ? false : null;
+    }
   }
   next.uris = normalizeCipherLoginUrisForCompatibility(next.uris, {
     requiresUriChecksum,
@@ -905,11 +990,23 @@ export function validateCipherEncryptedFieldsForCompatibility(cipher: Cipher): s
     if (login.totp != null && login.totp !== '' && !optionalEncStringWithin(login.totp, LIMITS.request.loginTotpMaxEncLength)) return `Login TOTP must be an encrypted string up to ${LIMITS.request.loginTotpMaxEncLength} characters.`;
     if (login.uri != null && login.uri !== '' && !optionalEncStringWithin(login.uri, 10000)) return 'Login URI must be an encrypted string up to 10000 characters.';
 
+    // deep12240: shape defense matching the live-write check, for
+    // any caller that reaches validation without it.
+    for (const listKey of ['uris', 'fido2Credentials'] as const) {
+      for (const spelling of [listKey, listKey.charAt(0).toUpperCase() + listKey.slice(1)]) {
+        const value = login[spelling];
+        if (value != null && !Array.isArray(value)) {
+          return `Login ${listKey} must be an array.`;
+        }
+      }
+    }
     const uris = login.uris ?? login.Uris;
     if (Array.isArray(uris)) {
       if (uris.length > LIMITS.request.cipherMaxUris) return `Login URIs exceed the maximum of ${LIMITS.request.cipherMaxUris} entries.`;
       for (const uri of uris) {
-        if (!uri || typeof uri !== 'object') continue;
+        if (!uri || typeof uri !== 'object' || Array.isArray(uri)) {
+          return 'Login URI entry must be an object.';
+        }
         if (uri.uri != null && uri.uri !== '' && !optionalEncStringWithin(uri.uri, 10000)) return 'Login URI must be an encrypted string up to 10000 characters.';
         if (uri.uriChecksum != null && uri.uriChecksum !== '' && !optionalEncStringWithin(uri.uriChecksum, 10000)) return 'Login URI checksum must be an encrypted string up to 10000 characters.';
       }
@@ -1986,6 +2083,8 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
   }
   const createScalarError = cipherScalarTypeError(createReprompt, createLogin);
   if (createScalarError) return errorResponse(createScalarError, 400);
+  const createArchivedError = cipherArchivedAtError(cipherData, null);
+  if (createArchivedError) return errorResponse(createArchivedError, 400);
   const now = new Date().toISOString();
   // Opaque passthrough: spread ALL client fields to preserve unknown/future ones,
   // then override only server-controlled fields.
@@ -2152,6 +2251,8 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   }
   const updateScalarError = cipherScalarTypeError(incomingReprompt, incomingLogin);
   if (updateScalarError) return errorResponse(updateScalarError, 400);
+  const updateArchivedError = cipherArchivedAtError(cipherData, existingCipher.archivedAt ?? null);
+  if (updateArchivedError) return errorResponse(updateArchivedError, 400);
   // typefix: a client that does not carry newer cipher types (SSH
   // key and beyond) reports a downgraded type and/or omits (or nulls)
   // the typed payload. Refusing the whole edit made such items
@@ -2265,6 +2366,15 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   }
   stripSensitiveProofFields(cipher);
   normalizeCipherForStorage(cipher);
+  // deep12240: an already-archived item keeps its stored stamp
+  // verbatim (deep2880) — normalization canonicalizes/clamps, and
+  // the lenient date parser even reads some legacy garbage as a
+  // real date. Explicit null/empty already nulled it above and
+  // still unarchives.
+  if (existingCipher.archivedAt && cipher.archivedAt) {
+    cipher.archivedAt = existingCipher.archivedAt;
+    cipher.archivedDate = existingCipher.archivedAt;
+  }
   // deep2400: preserveRevisionDate is for the web URI/checksum
   // repair only. The web header is self-asserted, so any other
   // content change still advances updatedAt like an ordinary edit.

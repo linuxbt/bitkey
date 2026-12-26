@@ -1,6 +1,11 @@
 import type { Cipher } from '@/lib/types';
+import { readResponseBytesWithProgress } from './download';
 
 const PWNED_PASSWORDS_RANGE_URL = 'https://api.pwnedpasswords.com/range/';
+// deep12240: a padded range response is tens of KiB; cap the streamed
+// body at 2 MiB so a hostile or broken endpoint cannot make the tab
+// buffer an unbounded response via text().
+const MAX_PWNED_RANGE_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_CONCURRENT_BREACH_CHECKS = 5;
 const COMMON_PASSWORDS = new Set([
   'password', 'password1', '123456', '12345678', '123456789', 'qwerty', 'abc123', 'letmein', 'welcome', 'iloveyou', 'admin', 'changeme',
@@ -90,7 +95,9 @@ export async function checkPasswordHashLeaked(
       signal: controller.signal,
     });
     if (!response.ok) throw new Error(`Pwned Passwords returned ${response.status}.`);
-    return parseRangeResponse(await response.text(), hash.slice(5));
+    const bytes = await readResponseBytesWithProgress(
+      response, undefined, MAX_PWNED_RANGE_RESPONSE_BYTES);
+    return parseRangeResponse(new TextDecoder().decode(bytes), hash.slice(5));
   } catch (error) {
     // External cancel (leave page / re-scan) must stay distinguishable from timeout/network failures.
     if (signal?.aborted) {

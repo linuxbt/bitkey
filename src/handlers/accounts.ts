@@ -250,15 +250,35 @@ function jwtSecretUnsafeReason(env: Env): 'missing' | 'too_short' | null {
   return null;
 }
 
+// deep12240: length alone is not entropy — 32 copies of one character
+// (or a short pattern repeated) passed the old minimum. Require a
+// floor of distinct characters at first-admin setup. A random hex
+// secret (32+ chars, 16-symbol alphabet) falls below 8 distinct
+// characters with probability ~3.5e-8 and random base64 far less, so
+// generated secrets are unaffected; only hand-typed low-diversity
+// values are refused. This gates initial registration only — a live
+// instance with accounts is never locked out by it.
+const MIN_SERVER_SECRET_DISTINCT_CHARS = 8;
+
+function hasLowCharacterDiversity(secret: string): boolean {
+  return new Set(secret).size < MIN_SERVER_SECRET_DISTINCT_CHARS;
+}
+
 // The four server secrets must be independent: reusing one value across
 // roles collapses their separation (a leaked setup key would double as the
 // JWT signing secret, and so on). Initial registration stays disabled
 // while any two configured values are equal, and the setup key itself
 // needs the same minimum length as the JWT secret — it is the only thing
 // standing between the internet and the first admin account.
-function serverSecretsUnsafeReason(env: Env): 'setup_key_too_short' | 'secrets_not_distinct' | null {
+function serverSecretsUnsafeReason(
+  env: Env
+): 'setup_key_too_short' | 'setup_key_low_diversity' | 'jwt_secret_low_diversity'
+  | 'secrets_not_distinct' | null {
   const setupKey = typeof env.ADMIN_SETUP_KEY === 'string' ? env.ADMIN_SETUP_KEY.trim() : '';
   if (setupKey && setupKey.length < LIMITS.auth.jwtSecretMinLength) return 'setup_key_too_short';
+  if (setupKey && hasLowCharacterDiversity(setupKey)) return 'setup_key_low_diversity';
+  const jwtSecret = typeof env.JWT_SECRET === 'string' ? env.JWT_SECRET.trim() : '';
+  if (jwtSecret && hasLowCharacterDiversity(jwtSecret)) return 'jwt_secret_low_diversity';
   const configured = [
     env.JWT_SECRET,
     env.ACCOUNT_ENCRYPTION_KEY,
@@ -508,6 +528,14 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     const secretsUnsafe = serverSecretsUnsafeReason(env);
     if (secretsUnsafe === 'setup_key_too_short') {
       return errorResponse(`ADMIN_SETUP_KEY must be at least ${LIMITS.auth.jwtSecretMinLength} characters`, 403);
+    }
+    if (secretsUnsafe === 'setup_key_low_diversity') {
+      return errorResponse(
+        `ADMIN_SETUP_KEY must be a strong random value with at least ${MIN_SERVER_SECRET_DISTINCT_CHARS} different characters`, 403);
+    }
+    if (secretsUnsafe === 'jwt_secret_low_diversity') {
+      return errorResponse(
+        `JWT_SECRET must be a strong random value with at least ${MIN_SERVER_SECRET_DISTINCT_CHARS} different characters`, 403);
     }
     if (secretsUnsafe === 'secrets_not_distinct') {
       return errorResponse('JWT_SECRET, ACCOUNT_ENCRYPTION_KEY, BACKUP_SETTINGS_ENCRYPTION_KEY, BACKUP_ENCRYPTION_KEY and ADMIN_SETUP_KEY must all be distinct values', 403);

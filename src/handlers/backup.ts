@@ -2050,10 +2050,12 @@ export interface RemoteBackupSignaturePrecheck {
 }
 
 /**
- * Signature precheck for a downloaded remote archive, run by the
- * integrity inspection (reported as signatureVerified + warning) and
+ * Signature precheck for a backup archive, run by the remote
+ * integrity inspection (reported as signatureVerified + warning),
  * by remote restore after the filename checksum but BEFORE the
- * single-use step-up proof and the daily restore quota, so a forged
+ * single-use step-up proof and the daily restore quota, and by
+ * local import after the filename checksum / exportedAt
+ * confirmation but BEFORE the daily restore quota, so a forged
  * or tampered archive burns neither. The signed dbJsonHash is bound
  * explicitly to the actual db.json / db.inner bytes in the archive;
  * db.inner is hashed as ciphertext and never decrypted here. The
@@ -2074,7 +2076,7 @@ export async function verifyRemoteBackupArchiveSignature(
     ({ signatureVerified: false, warning });
   try {
     if (bytes.byteLength > MAX_BACKUP_ARCHIVE_BYTES) {
-      return fail('Remote backup archive is too large; its signature was not verified');
+      return fail('Backup archive is too large; its signature was not verified');
     }
     const entryCaps = {
       'manifest.json': MAX_BACKUP_MANIFEST_BYTES,
@@ -2136,8 +2138,8 @@ export async function verifyRemoteBackupArchiveSignature(
     return { signatureVerified: true, warning: null };
   } catch (error) {
     return fail(error instanceof Error && error.message
-      ? `Remote backup signature verification failed: ${error.message}`
-      : 'Remote backup signature verification failed');
+      ? `Backup signature verification failed: ${error.message}`
+      : 'Backup signature verification failed');
   }
 }
 
@@ -3152,7 +3154,7 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
     const signaturePrecheck = await verifyRemoteBackupArchiveSignature(env, remoteFile.bytes);
     if (!signaturePrecheck.signatureVerified) {
       return errorResponse(
-        signaturePrecheck.warning || 'Remote backup signature verification failed', 400);
+        signaturePrecheck.warning || 'Backup signature verification failed', 400);
     }
     const stepUpError = await requireStepUpProof(
       actorUser, env, body as Record<string, unknown>, stepUpResult);
@@ -3469,6 +3471,19 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
     if (!checksumOk && !allowChecksumMismatch) {
       return attachRotatedRecoveryCode(
         errorResponse('Backup file checksum does not match its filename', 400), stepUpResult);
+    }
+    // deep12240: signature precheck on the uploaded bytes, after the
+    // filename checksum and exportedAt confirmation but BEFORE the
+    // daily restore quota (same precheck as remote restore): a
+    // forged/tampered archive is refused 400 here instead of burning
+    // the day's restore slot and failing inside the durable object.
+    // The DO import keeps its own final signature verification.
+    const signaturePrecheck = await verifyRemoteBackupArchiveSignature(env, archiveBytes);
+    if (!signaturePrecheck.signatureVerified) {
+      return attachRotatedRecoveryCode(
+        errorResponse(
+          signaturePrecheck.warning || 'Backup signature verification failed', 400),
+        stepUpResult);
     }
     const restoreReservation: { bucketKey?: string } = {};
     const denied = await enforceInstanceDailyLimit(env.DB, 'restores', 1, restoreReservation);

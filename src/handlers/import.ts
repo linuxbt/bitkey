@@ -31,6 +31,7 @@ interface CiphersImportRequest {
       password?: string | null;
       totp?: string | null;
       autofillOnPageLoad?: boolean | null;
+      httpAuthenticationEnabled?: boolean | null;
       uri?: string | null;
       passwordRevisionDate?: string | null;
       [key: string]: any;
@@ -550,6 +551,8 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
         }
         const autofill = readAliasedImportProp(rawLogin, ['autofillOnPageLoad', 'AutofillOnPageLoad']);
         if (autofill != null && typeof autofill !== 'boolean') coerced.push('login.autofillOnPageLoad');
+        const httpAuth = readAliasedImportProp(rawLogin, ['httpAuthenticationEnabled', 'HttpAuthenticationEnabled']);
+        if (httpAuth != null && typeof httpAuth !== 'boolean') coerced.push('login.httpAuthenticationEnabled');
       }
       if (isPlainRecord(secureNote)) {
         checkScalar(readAliasedImportProp(secureNote, ['type', 'Type']), 'secureNote.type');
@@ -562,10 +565,16 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       if (dropped.length) pendingNestedReason = dropped.join('; ') + '.';
     }
     const login = normalizeCipherLoginForStorage(rawLogin);
+    // deep12240: check the raw shapes — normalization now nulls a
+    // non-array uris defensively, which would hide the malformed
+    // import instead of skipping/reporting the item.
+    const rawUris = isPlainRecord(rawLogin)
+      ? readAliasedImportProp(rawLogin, ['uris', 'Uris'])
+      : null;
     const rawFido2 = isPlainRecord(rawLogin)
       ? readAliasedImportProp(rawLogin, ['fido2Credentials', 'Fido2Credentials'])
       : null;
-    if (login && ((login.uris != null && !Array.isArray(login.uris))
+    if (login && ((rawUris != null && !Array.isArray(rawUris))
       || (rawFido2 != null && !Array.isArray(rawFido2)))) {
       skippedCiphers.push({ index: i, sourceId, reason: 'Login uris/fido2Credentials must be arrays.' });
       continue;
@@ -717,6 +726,9 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
           : null,
         totp: login.totp ?? null,
         autofillOnPageLoad: typeof login.autofillOnPageLoad === 'boolean' ? login.autofillOnPageLoad : null,
+        // deep12240: retain the http-auth login setting like
+        // autofillOnPageLoad instead of dropping it on import.
+        httpAuthenticationEnabled: typeof login.httpAuthenticationEnabled === 'boolean' ? login.httpAuthenticationEnabled : null,
         fido2Credentials: Array.isArray(login.fido2Credentials)
           ? login.fido2Credentials.filter(isPlainRecord)
             .map((cred: any) => pickAliasedFields(cred, IMPORT_FIDO2_KEYS))

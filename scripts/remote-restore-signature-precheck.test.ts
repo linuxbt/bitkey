@@ -129,6 +129,9 @@ test('genuine db.json and db.inner archives verify; tampering fails explicitly',
   const manifestResult = await verifyRemoteBackupArchiveSignature(env, zipSync(tamperedManifest));
   assert.equal(manifestResult.signatureVerified, false);
   assert.match(manifestResult.warning || '', /signature verification failed/);
+  // deep12240: precheck wording is source-neutral (local import
+  // reuses it), never "Remote ...".
+  assert.doesNotMatch(manifestResult.warning || '', /Remote/);
 
   // Unsigned and both-payload archives fail closed with a reason.
   const unsigned = { ...plainFiles };
@@ -175,6 +178,24 @@ test('restore precheck ordering, inspect fields, DO final verification retained'
     handler.indexOf('export async function handleDeleteAdminRemoteBackup'));
   assert.match(inspect, /signatureVerified: signaturePrecheck\.signatureVerified/);
   assert.match(inspect, /warnings\.push\(signaturePrecheck\.warning\)/);
+
+  // deep12240: local import runs the same precheck after the
+  // filename checksum / exportedAt confirmation and BEFORE the
+  // daily restore quota, refusing 400 without deducting it.
+  const localImport = handler.slice(
+    handler.indexOf('export async function handleAdminImportBackup'),
+    handler.indexOf('export async function seedDefaultBackupSettings'));
+  const localChecksum = localImport.indexOf('verifyBackupArchiveFileNameChecksum(');
+  const localExportedAt = localImport.indexOf('assertBackupArchiveExportedAtConfirmed(');
+  const localPrecheck = localImport.indexOf(
+    'verifyRemoteBackupArchiveSignature(env, archiveBytes)');
+  const localQuota = localImport.indexOf("enforceInstanceDailyLimit(env.DB, 'restores'");
+  assert.ok(localChecksum >= 0 && localExportedAt > localChecksum
+    && localPrecheck > localExportedAt && localQuota > localPrecheck,
+    'local import signature precheck must run after checksum/exportedAt, before quota');
+  assert.match(localImport,
+    /if \(!signaturePrecheck\.signatureVerified\) \{[\s\S]*?errorResponse\([\s\S]*?400\)/);
+  assert.doesNotMatch(handler, /Remote backup (archive is too large|signature verification failed)/);
 
   // Final verification in the import path (run by the durable
   // runner on its re-downloaded bytes) is untouched.
