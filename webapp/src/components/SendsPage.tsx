@@ -4,7 +4,7 @@ import { copyTextToClipboard } from '@/lib/clipboard';
 import LoadingState from '@/components/LoadingState';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import type { Send, SendDraft } from '@/lib/types';
-import { t } from '@/lib/i18n';
+import { getLocale, t } from '@/lib/i18n';
 import SensitiveProofFields, { EMPTY_SENSITIVE_PROOF } from '@/components/SensitiveProofFields';
 import type { SensitiveProofInput } from '@/lib/api/shared';
 import { sendAccessWidened, sendDeletionMovedEarlier } from '@/lib/api/send';
@@ -41,7 +41,7 @@ function formatSendDate(value: string | null | undefined): string {
   if (!value) return t('txt_dash');
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) return t('txt_dash');
-  return parsed.toLocaleString();
+  return parsed.toLocaleString(getLocale());
 }
 
 function buildDefaultDraft(): SendDraft {

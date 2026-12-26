@@ -212,7 +212,9 @@ export async function saveSend(
  * cannot both pass a stale blob-exists read and overwrite each other:
  * exactly one wins, the rest get 409. The guard also binds owner, file
  * type and the file id inside the stored data, so a claim can never be
- * spent on a different file than the metadata describes.
+ * spent on a different file than the metadata describes. deep15840:
+ * json_valid guards every json_extract here — a legacy/corrupt data
+ * value must read as no-match, not throw inside the claim.
  */
 export async function claimSendFileUpload(
   db: D1Database,
@@ -223,7 +225,7 @@ export async function claimSendFileUpload(
   const result = await db.prepare(
     'UPDATE sends SET file_upload_pending = 2, file_upload_pending_since = ? ' +
     "WHERE id = ? AND user_id = ? AND type = 1 AND file_upload_pending = 1 " +
-    "AND json_extract(data, '$.id') = ?"
+    "AND json_valid(data) AND json_extract(data, '$.id') = ?"
   ).bind(Date.now(), sendId, userId, fileId).run();
   return result.meta.changes >= 1;
 }
@@ -240,7 +242,7 @@ export async function retrySendFileUpload(
   await db.prepare(
     'UPDATE sends SET file_upload_pending = 1, file_upload_pending_since = ? ' +
     "WHERE id = ? AND user_id = ? AND type = 1 AND file_upload_pending = 2 " +
-    "AND json_extract(data, '$.id') = ?"
+    "AND json_valid(data) AND json_extract(data, '$.id') = ?"
   ).bind(Date.now(), sendId, userId, fileId).run();
 }
 
@@ -254,7 +256,7 @@ export async function completeClaimedSendFileUpload(
   const result = await db.prepare(
     'UPDATE sends SET file_upload_pending = 0, file_upload_pending_since = NULL ' +
     "WHERE id = ? AND user_id = ? AND type = 1 AND file_upload_pending = 2 " +
-    "AND json_extract(data, '$.id') = ?"
+    "AND json_valid(data) AND json_extract(data, '$.id') = ?"
   ).bind(sendId, userId, fileId).run();
   return result.meta.changes >= 1;
 }
@@ -278,8 +280,14 @@ export async function incrementSendAccessCount(db: D1Database, sendId: string): 
   return (result.meta.changes ?? 0) > 0;
 }
 
-export async function deleteSend(db: D1Database, id: string, userId: string): Promise<void> {
-  await db.prepare('DELETE FROM sends WHERE id = ? AND user_id = ?').bind(id, userId).run();
+// deep15840: RETURNING the deleted id — false when a concurrent
+// request already removed the row, so the caller must not delete
+// the blob, bump the revision, or audit a deletion it did not do
+// (same rule bulkDeleteSends already follows).
+export async function deleteSend(db: D1Database, id: string, userId: string): Promise<boolean> {
+  const row = await db.prepare('DELETE FROM sends WHERE id = ? AND user_id = ? RETURNING id')
+    .bind(id, userId).first<{ id: string }>();
+  return !!row;
 }
 
 export async function getSendsByIds(

@@ -1515,7 +1515,7 @@ export async function handleUpdateDeviceToken(
   // deep5280: same rollback-on-relay-failure as device registration;
   // the token update itself still answers 200 either way.
   if (tokenChanged) {
-    await persistPushTokenWithRelayRegistration(env, {
+    const persisted = await persistPushTokenWithRelayRegistration(env, {
       userId,
       deviceIdentifier: normalized,
       type: device.type,
@@ -1525,6 +1525,20 @@ export async function handleUpdateDeviceToken(
     () => storage.updateDevicePushToken(userId, normalized, pushUuid, pushToken),
     () => storage.restoreDevicePushTokenIfCurrent(
       userId, normalized, pushUuid, pushToken, device.pushToken ?? null));
+    // deep15840: a persisted push-token change leaves a sampled
+    // audit trace (never the token value); a rolled-back change
+    // stored nothing and is not audited. No new budget.
+    if (persisted) {
+      await safeWriteAuditEventSampled(env, {
+        actorUserId: userId,
+        action: 'device.push_token.update',
+        category: 'device',
+        level: 'info',
+        targetType: 'device',
+        targetId: normalized,
+        metadata: auditRequestMetadata(request),
+      }, `device.push_token.update:${userId}:${normalized}`);
+    }
   } else {
     await storage.updateDevicePushToken(userId, normalized, pushUuid, pushToken);
   }

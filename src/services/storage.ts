@@ -1354,8 +1354,8 @@ export class StorageService {
     return incrementStoredSendAccessCount(this.db, sendId);
   }
 
-  async deleteSend(id: string, userId: string): Promise<void> {
-    await deleteStoredSend(this.db, id, userId);
+  async deleteSend(id: string, userId: string): Promise<boolean> {
+    return deleteStoredSend(this.db, id, userId);
   }
 
   async getSendsByIds(ids: string[], userId: string): Promise<Send[]> {

@@ -589,7 +589,7 @@ const zhCN: Record<string, string> = {
   "txt_unarchive": "取消归档",
   "txt_delete_selected": "删除",
   "txt_delete_selected_items": "删除所选项目",
-  "txt_delete_selected_items_permanently": "Delete Selected Items Permanently",
+  "txt_delete_selected_items_permanently": "永久删除所选项目",
   "txt_delete_send_failed": "删除 Send 失败",
   "txt_delete_this_user_and_all_user_data": "删除此用户及其所有数据？",
   "txt_delete_user": "删除用户",

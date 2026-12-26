@@ -3,7 +3,7 @@ import { ChevronLeft, ChevronRight, Clipboard, Plus, RefreshCw, Trash2, UserChec
 import { copyTextToClipboard } from '@/lib/clipboard';
 import LoadingState from '@/components/LoadingState';
 import type { AdminInvite, AdminUser } from '@/lib/types';
-import { t } from '@/lib/i18n';
+import { getLocale, t } from '@/lib/i18n';
 
 interface AdminPageProps {
   currentUserId: string;
@@ -27,7 +27,7 @@ export default function AdminPage(props: AdminPageProps) {
   const inviteHoursValid = Number.isInteger(inviteHours) && inviteHours >= 1 && inviteHours <= 720;
   const [page, setPage] = useState(1);
   const pageSize = 20;
-  const formatExpiresAt = (x?: string) => (x ? new Date(x).toLocaleString() : t('txt_dash'));
+  const formatExpiresAt = (x?: string) => (x ? new Date(x).toLocaleString(getLocale()) : t('txt_dash'));
   const totalPages = Math.max(1, Math.ceil(props.invites.length / pageSize));
   const safePage = Math.min(page, totalPages);
   const pagedInvites = props.invites.slice((safePage - 1) * pageSize, safePage * pageSize);

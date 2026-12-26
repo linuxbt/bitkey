@@ -3,7 +3,7 @@ import { CheckSquare, Clock3, Pencil, RefreshCw, ShieldCheck, ShieldOff, Trash2 
 import ConfirmDialog from '@/components/ConfirmDialog';
 import LoadingState from '@/components/LoadingState';
 import type { AuthorizedDevice } from '@/lib/types';
-import { t } from '@/lib/i18n';
+import { getLocale, t } from '@/lib/i18n';
 
 interface SecurityDevicesPageProps {
   devices: AuthorizedDevice[];
@@ -24,7 +24,7 @@ function formatDateTime(value: string | null | undefined): string {
   if (!value) return t('txt_dash');
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return t('txt_dash');
-  return date.toLocaleString();
+  return date.toLocaleString(getLocale());
 }
 
 function isPermanentTrust(value: string | null | undefined): boolean {

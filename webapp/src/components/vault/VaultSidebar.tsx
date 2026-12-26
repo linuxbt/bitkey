@@ -27,7 +27,7 @@ import {
 } from 'lucide-preact';
 import { Link } from 'wouter';
 import type { Folder } from '@/lib/types';
-import { t } from '@/lib/i18n';
+import { getLocale, t } from '@/lib/i18n';
 import { buildFolderTree, flattenFolderTree } from '@/lib/folder-tree';
 import { getFolderSortOptions, handleMenuArrowKeys, type SidebarFilter, type VaultSortMode } from '@/components/vault/vault-page-helpers';
 
@@ -54,7 +54,7 @@ export default function VaultSidebar(props: VaultSidebarProps) {
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const folderSortOptions = getFolderSortOptions();
   const nameCollator = useMemo(
-    () => new Intl.Collator(undefined, { sensitivity: 'base', numeric: true }),
+    () => new Intl.Collator(getLocale(), { sensitivity: 'base', numeric: true }),
     []
   );
   const sortedFolders = useMemo(() => {
@@ -85,7 +85,7 @@ export default function VaultSidebar(props: VaultSidebarProps) {
         String(a.decName || ''), String(b.decName || '')
       );
       if (nameDiff !== 0) return nameDiff;
-      return String(a.id || '').localeCompare(String(b.id || ''));
+      return String(a.id || '').localeCompare(String(b.id || ''), getLocale());
     });
     return sorted;
   }, [props.folders, props.folderSortMode, nameCollator]);

@@ -11,7 +11,7 @@ import {
   StickyNote,
 } from 'lucide-preact';
 import { copyTextToClipboard } from '@/lib/clipboard';
-import { t } from '@/lib/i18n';
+import { getLocale, t } from '@/lib/i18n';
 import { cipherRequiresReprompt } from '@/lib/reprompt';
 import type { Cipher, CipherAttachment, CustomFieldType, VaultDraft, VaultDraftLoginUri } from '@/lib/types';
 import { firstCipherUri, hostFromUri, websiteIconUrl } from '@/lib/website-utils';
@@ -759,7 +759,7 @@ export function formatHistoryTime(value: string | null | undefined): string {
   if (!value) return t('txt_dash');
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return value;
-  return date.toLocaleString();
+  return date.toLocaleString(getLocale());
 }
 
 export function parseAttachmentSizeBytes(attachment: CipherAttachment): number {

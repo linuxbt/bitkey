@@ -39,7 +39,7 @@ import { getLockGeneration, isLockGenerationCurrent } from '@/lib/lock-generatio
 import { computeSshFingerprint, generateDefaultSshKeyMaterial } from '@/lib/ssh';
 import { ChevronLeft } from 'lucide-preact';
 import type { Cipher, CustomFieldType, Folder, VaultDraft, VaultDraftField } from '@/lib/types';
-import { t } from '@/lib/i18n';
+import { getLocale, t } from '@/lib/i18n';
 import { EMPTY_SENSITIVE_PROOF } from '@/components/SensitiveProofFields';
 import type { SensitiveProofInput } from '@/lib/api/shared';
 
@@ -429,7 +429,7 @@ export default function VaultPage(props: VaultPageProps) {
   }, [props.folders]);
 
   const nameCollator = useMemo(
-    () => new Intl.Collator(undefined, { sensitivity: 'base', numeric: true }),
+    () => new Intl.Collator(getLocale(), { sensitivity: 'base', numeric: true }),
     []
   );
 
@@ -529,7 +529,7 @@ export default function VaultPage(props: VaultPageProps) {
         return nameCollator.compare(
           cipherMetaById.get(a.id)?.name || '',
           cipherMetaById.get(b.id)?.name || ''
-        ) || String(a.id || '').localeCompare(String(b.id || ''));
+        ) || String(a.id || '').localeCompare(String(b.id || ''), getLocale());
       }
 
       const metaA = cipherMetaById.get(a.id);
@@ -545,7 +545,7 @@ export default function VaultPage(props: VaultPageProps) {
         if (nameDiff !== 0) return nameDiff;
       }
 
-      return String(a.id || '').localeCompare(String(b.id || ''));
+      return String(a.id || '').localeCompare(String(b.id || ''), getLocale());
     });
 
     return next;

@@ -589,23 +589,50 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
     }
     const submittedKey = typeof body.adminSetupKey === 'string' ? body.adminSetupKey.trim() : '';
     if (!submittedKey || !constantTimeEquals(await hashApiKey(submittedKey), await hashApiKey(configuredKey))) {
+      // deep15840: guessing at the setup key leaves a sampled audit
+      // trace (reason only — never the submitted value). The
+      // configuration errors above stay explicit and unaudited:
+      // the owner needs them verbatim to fix the deployment.
+      await safeWriteAuditEventSampled(env, {
+        action: 'user.register.setup_key.failed',
+        category: 'security',
+        level: 'warn',
+        targetType: 'registration',
+        metadata: {
+          reason: submittedKey ? 'setup_key_invalid' : 'setup_key_missing',
+          ...auditRequestMetadata(request),
+        },
+      }, 'user.register.setup_key.failed');
       return errorResponse('A valid ADMIN_SETUP_KEY is required for initial registration', 403);
     }
   } else if (!isInviteEnabled()) {
     return errorResponse('Registration is disabled', 403);
   } else if (!inviteCode) {
+    // deep15840: sampled like the setup-key failure above.
+    await safeWriteAuditEventSampled(env, {
+      action: 'user.register.invite.failed',
+      category: 'security',
+      level: 'warn',
+      targetType: 'registration',
+      metadata: { reason: 'invite_missing', ...auditRequestMetadata(request) },
+    }, 'user.register.invite.failed');
     return errorResponse('Invite code is required', 403);
   } else {
     // deep13440: a 64-hex value is the stored invite hash, never a
     // real code (codes are 40 hex); refuse before the pre-check so
     // the hash cannot redeem itself via the legacy plaintext arm.
-    if (isStoredInviteHash(inviteCode)) {
-      return errorResponse('Invite code is invalid or expired', 403);
-    }
     // deep840 A6: read-only invite pre-check before the expensive
     // password hashing; markInviteUsed below stays authoritative.
-    const invite = await storage.getInvite(inviteCode);
+    const invite = isStoredInviteHash(inviteCode) ? null : await storage.getInvite(inviteCode);
     if (!invite || invite.status !== 'active' || Date.parse(invite.expiresAt) <= Date.now()) {
+      // deep15840: reason only, never the submitted code.
+      await safeWriteAuditEventSampled(env, {
+        action: 'user.register.invite.failed',
+        category: 'security',
+        level: 'warn',
+        targetType: 'registration',
+        metadata: { reason: 'invite_invalid_or_expired', ...auditRequestMetadata(request) },
+      }, 'user.register.invite.failed');
       return errorResponse('Invite code is invalid or expired', 403);
     }
   }
@@ -663,6 +690,15 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
 
   const inviteMarked = await storage.markInviteUsed(inviteCode, user.id);
   if (!inviteMarked) {
+    // deep15840: lost the race / expired between pre-check and
+    // mark — same sampled failure as the pre-check refusal.
+    await safeWriteAuditEventSampled(env, {
+      action: 'user.register.invite.failed',
+      category: 'security',
+      level: 'warn',
+      targetType: 'registration',
+      metadata: { reason: 'invite_invalid_or_expired', ...auditRequestMetadata(request) },
+    }, 'user.register.invite.failed');
     return errorResponse('Invite code is invalid or expired', 403);
   }
 
@@ -1191,11 +1227,11 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
     const revisionDate = await storage.updateRevisionDate(userId);
     notifyUserVaultSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
   }
-  await writeAuditEvent(storage, {
+  const keysAudit = {
     actorUserId: user.id,
     action: 'account.keys.update',
-    category: 'security',
-    level: 'security',
+    category: 'security' as const,
+    level: 'security' as const,
     targetType: 'user',
     targetId: user.id,
     metadata: {
@@ -1207,7 +1243,15 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
       ...(staleWrappingClearFailed ? { reason: 'stale_wrapping_clear_failed' } : {}),
       ...auditRequestMetadata(request),
     },
-  });
+  };
+  // deep15840: a byte-identical re-submission changes nothing;
+  // sample its audit so repeats cannot flood the log. A real
+  // rotation / signature enrollment stays unsampled.
+  if (setKeysNoChange) {
+    await safeWriteAuditEventSampled(env, keysAudit, `account.keys.update:${user.id}`);
+  } else {
+    await writeAuditEvent(storage, keysAudit);
+  }
 
   return attachRotatedIfCurrent(jsonResponse(keysResponse(user)), stepUpResult, user);
 }
@@ -1582,12 +1626,21 @@ export async function handleGetTwoFactorAuthenticator(request: Request, env: Env
   }
 
   // deep3480: disclosing factor secrets leaves an audit trace
-  // (action only, never the secret value).
-  await writeAuditEvent(storage, {
-    actorUserId: userId, action: 'two_factor.authenticator.disclose', category: 'security',
-    level: 'security', targetType: 'user', targetId: userId,
+  // (action only, never the secret value). deep15840: with no
+  // authenticator enrolled the response carries a fresh random
+  // secret, not a stored one — sample that case so repeats cannot
+  // flood the log; disclosing the enrolled secret stays unsampled.
+  const authenticatorAudit = {
+    actorUserId: userId, action: 'two_factor.authenticator.disclose', category: 'security' as const,
+    level: 'security' as const, targetType: 'user', targetId: userId,
     metadata: { ...auditRequestMetadata(request) },
-  });
+  };
+  if (isTotpEnabled(user.totpSecret)) {
+    await writeAuditEvent(storage, authenticatorAudit);
+  } else {
+    await safeWriteAuditEventSampled(env, authenticatorAudit,
+      `two_factor.authenticator.disclose:${userId}`);
+  }
   const key = normalizeStoredTotpSecret(user.totpSecret) || randomBase32Secret();
   const userVerificationToken = await createTotpUserVerificationToken(env, user, key);
   return attachRotatedIfCurrent(jsonResponse({
@@ -1620,11 +1673,20 @@ export async function handleGetTwoFactorYubiKey(request: Request, env: Env, user
     return attachRotatedIfCurrent(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult, user);
   }
 
-  await writeAuditEvent(storage, {
-    actorUserId: userId, action: 'two_factor.yubikey.disclose', category: 'security',
-    level: 'security', targetType: 'user', targetId: userId,
+  // deep15840: same rule as the authenticator disclose — sample
+  // only when nothing real is disclosed (no YubiKey enrolled and
+  // no admin Yubico credentials in the response).
+  const yubikeyAudit = {
+    actorUserId: userId, action: 'two_factor.yubikey.disclose', category: 'security' as const,
+    level: 'security' as const, targetType: 'user', targetId: userId,
     metadata: { ...auditRequestMetadata(request) },
-  });
+  };
+  if (isYubiKeyEnabled(user) || (user.role === 'admin' && user.status === 'active')) {
+    await writeAuditEvent(storage, yubikeyAudit);
+  } else {
+    await safeWriteAuditEventSampled(env, yubikeyAudit,
+      `two_factor.yubikey.disclose:${userId}`);
+  }
   return attachRotatedIfCurrent(jsonResponse({
     ...await yubiKeySettingsResponse(storage, env, user),
     ...rotatedRecoveryCodeField(stepUpResult, user),
@@ -2750,15 +2812,22 @@ async function apiKey(request: Request, env: Env, userId: string, rotate: boolea
     }
     auditAction = rotate ? 'account.api_key.rotate' : 'account.api_key.create';
   }
-  await writeAuditEvent(storage, {
+  const apiKeyAudit = {
     actorUserId: user.id,
     action: auditAction,
-    category: 'security',
-    level: rotate ? 'security' : 'info',
+    category: 'security' as const,
+    level: rotate ? 'security' as const : 'info' as const,
     targetType: 'user',
     targetId: user.id,
     metadata: auditRequestMetadata(request),
-  });
+  };
+  // deep15840: viewing (hasApiKey only, nothing minted) is sampled
+  // so repeats cannot flood the log; create/rotate stay unsampled.
+  if (auditAction === 'account.api_key.view') {
+    await safeWriteAuditEventSampled(env, apiKeyAudit, `account.api_key.view:${user.id}`);
+  } else {
+    await writeAuditEvent(storage, apiKeyAudit);
+  }
 
   return attachRotatedIfCurrent(jsonResponse({
     apiKey: generatedKey,

@@ -384,10 +384,17 @@ async function cacheFirst(request) {
   // page from before the deploy is asking for. Same content-type
   // validation as the current caches; a type-confused entry is
   // ignored, not served.
-  try {
-    const cachedAny = await caches.match(pathname);
-    if (cachedAny && isExpectedStaticResponse(pathname, cachedAny)) return cachedAny;
-  } catch { /* fall through to the network */ }
+  // deep15840: only a hashed /assets/ chunk may come from another
+  // version's cache — its name pins its bytes. An unhashed path
+  // (logo, manifest, connector script, ...) missed in the current
+  // caches goes to the network instead of serving the previous
+  // version's stale copy.
+  if (/^\\/assets\\/[^/]+-[A-Za-z0-9_-]{8}\\.[^/]+$/.test(pathname)) {
+    try {
+      const cachedAny = await caches.match(pathname);
+      if (cachedAny && isExpectedStaticResponse(pathname, cachedAny)) return cachedAny;
+    } catch { /* fall through to the network */ }
+  }
 
   const response = await fetch(request);
   if (isExpectedStaticResponse(pathname, response)) {

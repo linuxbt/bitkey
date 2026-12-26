@@ -7,7 +7,7 @@ import { downloadBytesAsFile, readResponseBytesWithProgress } from '@/lib/downlo
 import NotFoundPage from '@/components/NotFoundPage';
 import StandalonePageFrame from '@/components/StandalonePageFrame';
 import { getDemoPublicSend, IS_DEMO_MODE } from '@/lib/demo';
-import { t } from '@/lib/i18n';
+import { getLocale, t } from '@/lib/i18n';
 import { looksLikeCipherString } from '@/lib/app-support';
 
 interface PublicSendPageProps {
@@ -58,7 +58,7 @@ function formatSendDate(value: string | null | undefined): string {
   if (!value) return '';
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) return '';
-  return parsed.toLocaleString();
+  return parsed.toLocaleString(getLocale());
 }
 
 function optionalString(value: unknown): string | null {

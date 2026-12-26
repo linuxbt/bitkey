@@ -4,7 +4,7 @@ import { Link } from 'wouter';
 import { maskSecret } from '@/components/vault/vault-page-helpers';
 import { RepromptDialog, useRepromptGate } from '@/components/RepromptGate';
 import { getPasswordSecurityState, readPasswordSecurityState, startPasswordSecurityScan, subscribePasswordSecurityState } from '@/lib/password-security-cache';
-import { t } from '@/lib/i18n';
+import { getLocale, t } from '@/lib/i18n';
 import type { Cipher } from '@/lib/types';
 
 interface PasswordSecurityPageProps {
@@ -27,7 +27,7 @@ function vaultFingerprint(ciphers: Cipher[]): string {
 }
 
 function formatCheckedAt(value: number): string {
-  return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(value);
+  return new Intl.DateTimeFormat(getLocale(), { dateStyle: 'medium', timeStyle: 'short' }).format(value);
 }
 
 export default function PasswordSecurityPage(props: PasswordSecurityPageProps) {

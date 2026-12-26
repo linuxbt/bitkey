@@ -639,7 +639,7 @@ const zhTW: Record<string, string> = {
   "txt_unarchive": "取消歸檔",
   "txt_delete_selected": "刪除",
   "txt_delete_selected_items": "刪除所選項目",
-  "txt_delete_selected_items_permanently": "Delete Selected Items Permanently",
+  "txt_delete_selected_items_permanently": "永久刪除所選項目",
   "txt_delete_send_failed": "刪除 Send 失敗",
   "txt_delete_this_user_and_all_user_data": "刪除此使用者及其所有資料？",
   "txt_delete_user": "刪除使用者",

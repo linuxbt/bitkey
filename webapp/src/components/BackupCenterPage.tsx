@@ -1242,7 +1242,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
       />
 
       {restoreProgress && typeof document !== 'undefined' ? createPortal((
-        <div className="restore-progress-overlay" aria-live="polite">
+        <div className="restore-progress-overlay">
           <section className="restore-progress-card restore-progress-modal">
           <div className="restore-progress-head">
             <div>
@@ -1254,12 +1254,20 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
                 {t('txt_backup_progress_subject', { name: restoreProgress.fileLabel })}
               </p>
             </div>
-            <div className="restore-progress-elapsed">
+            <div className="restore-progress-elapsed" aria-hidden="true">
               {t('txt_backup_restore_progress_elapsed', { seconds: String(restoreElapsedSeconds) })}
             </div>
           </div>
-          <div className="restore-progress-meter">
+          <div
+            className="restore-progress-meter"
+            role="progressbar"
+            aria-label={t(restoreProgress.currentTitleKey)}
+            aria-valuemin={0}
+            aria-valuemax={restoreProgress.phases.length}
+            aria-valuenow={restoreProgress.phaseIndex + 1}
+          >
             <span
+              aria-hidden="true"
               className="restore-progress-meter-bar"
               style={{
                 width: `${((restoreProgress.phaseIndex + 1) / restoreProgress.phases.length) * 100}%`,
@@ -1267,7 +1275,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
             />
           </div>
           <div className="restore-progress-current">
-            <strong>{t(restoreProgress.currentTitleKey)}</strong>
+            <strong aria-live="polite">{t(restoreProgress.currentTitleKey)}</strong>
             <p>{t(restoreProgress.currentDetailKey)}</p>
           </div>
           <ol className="restore-progress-list">

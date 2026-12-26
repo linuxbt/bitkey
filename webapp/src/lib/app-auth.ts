@@ -29,6 +29,7 @@ import {
   saveOfflineUnlockRecord,
   unlockOfflineVaultWithMasterKey,
 } from '@/lib/offline-auth';
+import { getLockGeneration, isLockGenerationCurrent } from '@/lib/lock-generation';
 import { probeNodeWardenService } from '@/lib/network-status';
 import { setWebsiteIconsEnabled } from '@/lib/website-icon-settings';
 import type { AccountPasskeyPrfOption, AppPhase, Profile, SessionState, TokenSuccess, WebBootstrapResponse } from '@/lib/types';
@@ -514,17 +515,55 @@ function deferBackground(task: () => Promise<void>): void {
 function saveOfflineInBackground(
   args: Parameters<typeof saveOfflineUnlockRecord>[0],
   keys: Parameters<typeof saveOfflineUnlockRecord>[1]
-): void {
+): Promise<void> {
   const started = performance.now();
   // Start now, just do not await: saveOfflineUnlockRecord captures
   // its write generation synchronously, so a clearOfflineUnlockRecord
   // landing while the write is in flight (anchor-pin failure in
   // finalizeLogin, logout, opting out) aborts the pending write
   // instead of being overwritten by it.
-  trackBackground(saveOfflineUnlockRecord(args, keys).then(
+  const saving = saveOfflineUnlockRecord(args, keys).then(
     () => loginTiming('save-offline-background', started),
     () => loginTiming('save-offline-failed', started)
-  ));
+  );
+  trackBackground(saving);
+  return saving;
+}
+
+// deep15840: the record above is saved with the transient profile
+// (name falls back to the email, role to the cached snapshot), so
+// offline unlock would restore that stale name/role. Once the real
+// profile hydrates, rewrite the record with it. Guards against
+// resurrecting a record cleared in the meantime (logout / lock /
+// opt-out): the lock generation must be unchanged and a record for
+// this account must still exist; a clear landing after that check
+// still aborts the write via saveOfflineUnlockRecord's own
+// generation/previous-value checks. A hydrated profile for a
+// different email never rewrites (and never clears) the record.
+function saveOfflineThenRefreshWithHydratedProfile(
+  args: Parameters<typeof saveOfflineUnlockRecord>[0],
+  keys: Parameters<typeof saveOfflineUnlockRecord>[1],
+  profilePromise: Promise<Profile>
+): void {
+  const generation = getLockGeneration();
+  const initialSave = saveOfflineInBackground(args, keys);
+  trackBackground(
+    initialSave
+      .then(() => profilePromise)
+      .then((hydratedProfile) => {
+        if (!isLockGenerationCurrent(generation)) return;
+        if (hydratedProfile.email.trim().toLowerCase() !== args.email) return;
+        if (!hasOfflineUnlockRecord(args.email)) return;
+        saveOfflineInBackground(
+          { ...args, profile: hydratedProfile, profileKey: hydratedProfile.key || args.profileKey },
+          keys
+        );
+      })
+      .catch(() => {
+        // Profile hydration failed (finalizeLogin handles pin
+        // failures); the transient-profile record stays as saved.
+      })
+  );
 }
 
 export async function completeLogin(
@@ -583,7 +622,7 @@ export async function completeLogin(
       );
     });
   }
-  saveOfflineInBackground({
+  saveOfflineThenRefreshWithHydratedProfile({
     email: normalizedEmail,
     profile,
     profileKey: profile.key,
@@ -591,7 +630,7 @@ export async function completeLogin(
     kdfType: token.Kdf ?? 1,
     kdfMemory: token.KdfMemory ?? null,
     kdfParallelism: token.KdfParallelism ?? null,
-  }, keys);
+  }, keys, profilePromise);
   loginTiming('completeLogin', loginStarted);
   return {
     session: { ...baseSession, ...keys },
@@ -631,7 +670,7 @@ async function completeLoginWithVaultKeys(
   await verifyProfileAccountKeys(profile);
   const profilePromise = getProfile(tempFetch);
   timeProfileFetch(profilePromise);
-  saveOfflineInBackground({
+  saveOfflineThenRefreshWithHydratedProfile({
     email: normalizedEmail,
     profile,
     profileKey: profile.key,
@@ -639,7 +678,7 @@ async function completeLoginWithVaultKeys(
     kdfType: token.Kdf ?? 1,
     kdfMemory: token.KdfMemory ?? null,
     kdfParallelism: token.KdfParallelism ?? null,
-  }, keys);
+  }, keys, profilePromise);
   loginTiming('completeLogin', loginStarted);
   return {
     session: { ...baseSession, ...keys },

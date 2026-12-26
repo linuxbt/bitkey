@@ -223,7 +223,7 @@ const ru: Record<string, string> = {
   "txt_backup_running_now": "Бег...",
   "txt_backup_remote_run_success": "Удаленное резервное копирование завершено",
   "txt_backup_remote_run_success_verified": "Удаленное резервное копирование завершено, проверка целостности пройдена.",
-  "txt_backup_remote_run_prune_warning": "Backup completed, but cleanup/size warnings were reported: {detail}",
+  "txt_backup_remote_run_prune_warning": "Резервное копирование завершено, но были сообщены предупреждения об очистке/размере: {detail}",
   "txt_backup_remote_run_failed": "Удаленное резервное копирование не удалось",
   "txt_backup_remote_title": "Удаленное резервное копирование",
   "txt_backup_remote_note": "Просмотрите сохраненное место назначения и выберите резервную копию ZIP для загрузки или восстановления.",
@@ -1226,8 +1226,8 @@ const ru: Record<string, string> = {
   "txt_import_zip_unsafe_file_name": "ZIP-архив содержит небезопасное имя файла.",
   "txt_import_no_json_found_in_zip": "В zip-архиве не найдены импортируемые данные JSON.",
   "txt_import_data_json_not_found": "data.json не найден в zip-архиве.",
-  "txt_import_zip_duplicate_data_json": "ZIP archive contains more than one data.json; import aborted.",
-  "txt_export_attachment_name_decrypt_failed": "An attachment name could not be decrypted; ZIP export aborted.",
+  "txt_import_zip_duplicate_data_json": "ZIP-архив содержит более одного data.json; импорт прерван.",
+  "txt_export_attachment_name_decrypt_failed": "Не удалось расшифровать имя вложения; экспорт ZIP прерван.",
   "txt_export_attachments_skipped_missing": "Экспорт завершён, но {count} файл(ов) вложений отсутствовало (404) и было пропущено.",
   "txt_export_damaged_unused_folders": "Экспорт завершён, но {count} неиспользуемых папок не удалось расшифровать, они экспортированы с пустым именем.",
   "txt_backup_archive_bounds_exceeded": "Архив резервной копии превышает пределы восстановления (слишком много записей, дубликаты или слишком большой) и был отклонён.",
@@ -1522,7 +1522,7 @@ Object.assign(ru, {
 
 Object.assign(ru, { "txt_password_security_last_checked": "Последняя проверка: {value}" });
 Object.assign(ru, { "txt_no_password_risks_in_filter": "В этой категории нет рисков для паролей" });
-Object.assign(ru, { "txt_password_security_show_all": "Show all", "txt_password_security_hide_all": "Hide all", "txt_password_security_jump": "Go to item", "txt_password_security_exposed_short": "Exposed {count} times", "txt_password_security_weak_short": "Weak password", "txt_password_security_reused_short": "Reused","txt_master_password_too_short": "Основной пароль должен содержать не менее 16 символов",
+Object.assign(ru, { "txt_password_security_show_all": "Показать все", "txt_password_security_hide_all": "Скрыть все", "txt_password_security_jump": "Перейти к записи", "txt_password_security_exposed_short": "Утечек: {count}", "txt_password_security_weak_short": "Слабый пароль", "txt_password_security_reused_short": "Повторно используется","txt_master_password_too_short": "Основной пароль должен содержать не менее 16 символов",
   "txt_master_password_too_predictable": "Основной пароль слишком предсказуем; попробуйте парольную фразу или случайную строку",
   "txt_master_password_common_fragment": "Основной пароль содержит часто используемый фрагмент",
   "txt_master_password_low_variety": "В основном пароле слишком мало разнообразия символов",

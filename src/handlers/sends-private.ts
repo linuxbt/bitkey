@@ -1448,7 +1448,13 @@ export async function handleDeleteSend(request: Request, env: Env, userId: strin
 
   const fileData = send.type === SendType.File ? parseStoredSendData(send) : null;
   const fileId = fileData && typeof fileData.id === 'string' ? fileData.id : null;
-  await storage.deleteSend(sendId, userId);
+  // deep15840: a concurrent delete already removed the row — this
+  // call deleted nothing, so skip the blob delete, revision bump,
+  // sync notify and audit, and still answer 200 (the Send is gone,
+  // which is what the caller asked for).
+  if (!await storage.deleteSend(sendId, userId)) {
+    return attachRotatedRecoveryCode(new Response(null, { status: 200 }), stepUpResult);
+  }
   if (fileId) {
     // The row is already gone; a blob-store failure only orphans the
     // object (reconciliation cleans it) and must not 500 the delete.

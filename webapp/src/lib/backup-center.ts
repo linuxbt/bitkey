@@ -6,7 +6,7 @@ import {
   createDefaultBackupSettings,
 } from '@shared/backup-schema';
 import type { RemoteBackupBrowserResponse, RemoteBackupItem } from './api/backup';
-import { t } from './i18n';
+import { getLocale, t } from './i18n';
 
 export interface PersistedRemoteBrowserState {
   cache: Record<string, RemoteBackupBrowserResponse>;
@@ -73,7 +73,7 @@ export function formatDateTime(value: string | null | undefined): string {
   if (!value) return t('txt_backup_never');
   const parsed = new Date(value);
   if (!Number.isFinite(parsed.getTime())) return value;
-  return parsed.toLocaleString();
+  return parsed.toLocaleString(getLocale());
 }
 
 export function formatBytes(value: number | null | undefined): string {
@@ -107,7 +107,7 @@ export function compareRemoteItems(a: RemoteBackupItem, b: RemoteBackupItem): nu
   if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
   const timeDiff = getRemoteItemSortTime(b) - getRemoteItemSortTime(a);
   if (timeDiff !== 0) return timeDiff;
-  return b.name.localeCompare(a.name, 'en');
+  return b.name.localeCompare(a.name, getLocale());
 }
 
 export function getRemoteBrowserCacheKey(destinationId: string, path: string = ''): string {

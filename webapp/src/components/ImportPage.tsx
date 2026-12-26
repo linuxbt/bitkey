@@ -30,7 +30,7 @@ import {
 import { base64ToBytes, decryptLegacyStr, decryptStr, parseLegacyBw } from '@/lib/crypto';
 import { parseNodeWardenAttachmentArray, partitionAmbiguousIdOnlyAttachments, remapImportAttachmentsAfterDedupe } from '@/lib/import-attachments';
 import { decodeImportTextBytes } from '@/lib/import-format-shared';
-import { t } from '@/lib/i18n';
+import { getLocale, t } from '@/lib/i18n';
 import { validateExportPasswordStrength } from '@/lib/password-security';
 import type { Folder } from '@/lib/types';
 
@@ -1201,7 +1201,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
                 <option value="">{t('txt_select_folder_placeholder')}</option>
                 {folders
                   .slice()
-                  .sort((a, b) => String(a.decName || '').localeCompare(String(b.decName || '')))
+                  .sort((a, b) => String(a.decName || '').localeCompare(String(b.decName || ''), getLocale()))
                   .map((folder) => (
                     <option key={folder.id} value={folder.id}>
                       {folder.decName || folder.id}

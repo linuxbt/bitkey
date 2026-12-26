@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Clipboard, Eye, Globe } from 'lucide-preact';
 import { copyTextToClipboard as copyTextWithFeedback } from '@/lib/clipboard';
 import { calcTotpNow, type TotpCodeResult } from '@/lib/crypto';
-import { t } from '@/lib/i18n';
+import { getLocale, t } from '@/lib/i18n';
 import type { Cipher } from '@/lib/types';
 import LoadingState from '@/components/LoadingState';
 import { RepromptDialog, useRepromptGate } from '@/components/RepromptGate';
@@ -82,7 +82,7 @@ function TotpRow(props: TotpRowProps) {
           <span className="totp-timer-value">{props.live ? props.live.remain : 0}</span>
         </div>
         {props.repromptSatisfied ? (
-          <button type="button" className="btn btn-secondary small totp-copy-btn" onClick={() => props.onCopy(props.cipher)} aria-label={t('txt_copy')}>
+          <button type="button" className="btn btn-secondary small totp-copy-btn" onClick={() => props.onCopy(props.cipher)} aria-label={`${t('txt_copy')}: ${name}`}>
             <Clipboard size={14} className="btn-icon" />
           </button>
         ) : (
@@ -126,7 +126,7 @@ export default function TotpCodesPage(props: TotpCodesPageProps) {
   }
 
   const nameCollator = useMemo(
-    () => new Intl.Collator(undefined, { sensitivity: 'base', numeric: true }),
+    () => new Intl.Collator(getLocale(), { sensitivity: 'base', numeric: true }),
     []
   );
 

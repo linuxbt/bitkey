@@ -107,7 +107,7 @@ function formatDateTime(value: string | null | undefined): string {
   if (!value) return t('txt_dash');
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return t('txt_dash');
-  return date.toLocaleString();
+  return date.toLocaleString(getLocale());
 }
 
 export default function SettingsPage(props: SettingsPageProps) {

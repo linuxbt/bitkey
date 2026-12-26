@@ -151,7 +151,7 @@ function formatTargetType(type: string): string {
 
 function formatTime(value: string): string {
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString(getLocale());
 }
 
 function formatMetaValue(value: unknown): string {

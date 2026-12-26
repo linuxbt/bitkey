@@ -683,6 +683,18 @@ export async function handlePublicDownloadAttachment(
   if (!attachment || attachment.cipherId !== cipherId) {
     return errorResponse('Attachment not found', 404);
   }
+  // deep15840: a still-pending/claimed upload has no completed
+  // blob to serve; refuse before fetching the blob or consuming
+  // the single-use token, so finishing the upload leaves the
+  // ticket still usable.
+  const pendingRow = await env.DB
+    .prepare('SELECT upload_pending FROM attachments WHERE id = ? AND cipher_id = ?')
+    .bind(attachmentId, cipherId)
+    .first<{ upload_pending: number | null }>()
+    .catch(() => null);
+  if (!pendingRow || Number(pendingRow.upload_pending ?? 0) !== 0) {
+    return errorResponse('Attachment not found', 404);
+  }
   const cipherRow = await storage.getCipher(cipherId).catch(() => null);
   // deep3840: a trashed cipher's attachments do not download.
   // Check before fetching the blob or consuming the single-use

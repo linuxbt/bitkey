@@ -200,7 +200,8 @@ async function persistIdentityDevicePushToken(
   userId: string,
   deviceSession: { identifier: string; sessionStamp: string } | null,
   deviceType: number,
-  body: Record<string, string>
+  body: Record<string, string>,
+  request: Request
 ): Promise<void> {
   if (!deviceSession) return;
   const pushToken = readDevicePushToken(body);
@@ -212,6 +213,8 @@ async function persistIdentityDevicePushToken(
   if (!device) return;
 
   const pushUuid = device.pushUuid || generateUUID();
+  const tokenChanged = pushToken !== String(device.pushToken || '')
+    || pushUuid !== String(device.pushUuid || '');
   // deep3120: if the device row vanished concurrently the update
   // lands nowhere — do not register a relay installation for a
   // pushUuid nothing references.
@@ -235,6 +238,19 @@ async function persistIdentityDevicePushToken(
     pushTokenLength: pushToken.length,
     relayRegistered: registered,
   });
+  // deep15840: same sampled audit as the device token endpoint —
+  // only a persisted change, never the token value, no new budget.
+  if (tokenChanged && registered) {
+    await safeWriteAuditEventSampled(env, {
+      actorUserId: userId,
+      action: 'device.push_token.update',
+      category: 'device',
+      level: 'info',
+      targetType: 'device',
+      targetId: deviceSession.identifier,
+      metadata: auditRequestMetadata(request),
+    }, `device.push_token.update:${userId}:${deviceSession.identifier}`);
+  }
 }
 
 function shouldUseWebSession(request: Request): boolean {
@@ -1123,7 +1139,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     if (deviceSession) {
       // Best-effort: login already committed; a push-token write
       // failure must not turn it into a 500.
-      await persistIdentityDevicePushToken(env, storage, user.id, deviceSession, deviceInfo.deviceType, body)
+      await persistIdentityDevicePushToken(env, storage, user.id, deviceSession, deviceInfo.deviceType, body, request)
         .catch(() => undefined);
     }
     const accessToken = await auth.generateAccessToken(user, deviceSession);
@@ -1265,7 +1281,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     if (deviceSession) {
       // Best-effort: login already committed; a push-token write
       // failure must not turn it into a 500.
-      await persistIdentityDevicePushToken(env, storage, user.id, deviceSession, deviceInfo.deviceType, body)
+      await persistIdentityDevicePushToken(env, storage, user.id, deviceSession, deviceInfo.deviceType, body, request)
         .catch(() => undefined);
     }
 
@@ -1475,7 +1491,7 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     if (deviceSession) {
       // Best-effort: login already committed; a push-token write
       // failure must not turn it into a 500.
-      await persistIdentityDevicePushToken(env, storage, user.id, deviceSession, deviceInfo.deviceType, body)
+      await persistIdentityDevicePushToken(env, storage, user.id, deviceSession, deviceInfo.deviceType, body, request)
         .catch(() => undefined);
     }
 

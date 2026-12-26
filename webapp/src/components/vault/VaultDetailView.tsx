@@ -76,7 +76,7 @@ function PasswordHistoryDialog(props: {
           {props.entries.map((entry, index) => (
             <div key={`password-history-${index}-${entry.lastUsedDate || 'none'}`} className="password-history-item">
               <div className="password-history-copy">
-                <button type="button" className="btn btn-secondary small password-history-copy-btn" onClick={() => copyToClipboard(entry.password)}>
+                <button type="button" className="btn btn-secondary small password-history-copy-btn" aria-label={t('txt_copy')} onClick={() => copyToClipboard(entry.password)}>
                   <Clipboard size={16} />
                 </button>
               </div>

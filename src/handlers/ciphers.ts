@@ -1887,6 +1887,12 @@ export function cipherToResponse(
   for (const alias of ['Card', 'Identity', 'BankAccount', 'DriversLicense', 'Passport', 'SecureNote', 'SshKey', 'Fields', 'PasswordHistory', 'Attachments', 'Attachments2', 'attachments2']) {
     delete (passthrough as any)[alias];
   }
+  // deep15840: legacy stored rows must not echo snake_case
+  // spellings of the server-owned scalars either (storage strips
+  // them on write; the response layer now matches).
+  for (const alias of CIPHER_SNAKE_SCALAR_ALIASES) {
+    delete (passthrough as any)[alias];
+  }
   stripDecAndProofFieldsDeep(passthrough);
   // Internal corrupt-row marker must never reach the wire.
   delete (passthrough as any).__corruptCipherData;
