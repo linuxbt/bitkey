@@ -41,6 +41,7 @@ import {
   purgeExpiredSend,
   purgeExpiredSendsForUser,
   sanitizeSendData,
+  SEND_PASSWORD_SET_SENTINEL,
   sendToResponse,
   setSendPassword,
   validateDeletionDate,
@@ -651,7 +652,10 @@ export async function handleCreateSend(request: Request, env: Env, userId: strin
     deletionDate: deletionDate.toISOString(),
   };
 
-  if (typeof passwordRaw.value === 'string' && passwordRaw.value.length > 0) {
+  // deep21840: the response sentinel is not a password; a create
+  // echoing it (cloned payload) must not mint a known password.
+  if (typeof passwordRaw.value === 'string' && passwordRaw.value.length > 0
+    && passwordRaw.value !== SEND_PASSWORD_SET_SENTINEL) {
     await setSendPassword(send, passwordRaw.value);
   } else if (send.authType === SendAuthType.Password) {
     return errorResponse('Password is required for password auth', 400);
@@ -828,7 +832,9 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
     fileUploadPendingSince: Date.now(),
   };
 
-  if (typeof passwordRaw.value === 'string' && passwordRaw.value.length > 0) {
+  // deep21840: sentinel on create is not a password (see text create).
+  if (typeof passwordRaw.value === 'string' && passwordRaw.value.length > 0
+    && passwordRaw.value !== SEND_PASSWORD_SET_SENTINEL) {
     await setSendPassword(send, passwordRaw.value);
   } else if (send.authType === SendAuthType.Password) {
     return errorResponse('Password is required for password auth', 400);
@@ -1334,7 +1340,7 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   // mutation below: setting/changing the password, dropping
   // authType to None, or clearing emails all
   // weaken (or re-key) the Send's protection and take proof. A
-  // round-tripped verifier or password: null is "unchanged" and stays
+  // round-tripped sentinel/verifier or password: null is "unchanged" and stays
   // session-only, as do ordinary edits.
   // An empty-string password on update means "unchanged", like null:
   // clients that always send the field must not silently strip the
@@ -1343,11 +1349,15 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   // both proof-gated.
   const passwordChange = passwordRaw.present && typeof passwordRaw.value === 'string'
     && passwordRaw.value.length > 0
-    && passwordRaw.value !== originalPasswordHash;
+    && passwordRaw.value !== originalPasswordHash
+    && passwordRaw.value !== SEND_PASSWORD_SET_SENTINEL;
   // Some clients round-trip the opaque password field from the owner response.
-  // Preserve it rather than treating the server verifier as a new password.
+  // Preserve it rather than treating it as a new password: that is
+  // the deep21840 sentinel today, and the stored verifier itself
+  // for a stale client still holding a pre-sentinel response.
   if (passwordRaw.present && typeof passwordRaw.value === 'string' && passwordRaw.value.length > 0
-    && passwordRaw.value !== send.passwordHash) {
+    && passwordRaw.value !== send.passwordHash
+    && passwordRaw.value !== SEND_PASSWORD_SET_SENTINEL) {
     await setSendPassword(send, passwordRaw.value);
   }
 
@@ -1507,9 +1517,13 @@ export async function handleDeleteSend(request: Request, env: Env, userId: strin
   if (fileId) {
     // The row is already gone; a blob-store failure only orphans the
     // object (reconciliation cleans it) and must not 500 the delete.
-    await deleteBlobObject(env, getSendFileObjectKey(send.id, fileId)).catch((error) => {
+    // deep21840: an illegal legacy key segment throws while building
+    // the key, before .catch could attach — skip that blob instead.
+    try {
+      await deleteBlobObject(env, getSendFileObjectKey(send.id, fileId));
+    } catch (error) {
       console.warn('Send blob delete failed; object orphaned for reconciliation', error);
-    });
+    }
   }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
@@ -1559,7 +1573,16 @@ export async function handleBulkDeleteSends(request: Request, env: Env, userId: 
   const blobKeys = deletedSends.flatMap((send) => {
     if (send.type !== SendType.File) return [];
     const data = parseStoredSendData(send);
-    return typeof data.id === 'string' ? [getSendFileObjectKey(send.id, data.id)] : [];
+    if (typeof data.id !== 'string') return [];
+    // deep21840: one illegal legacy key segment must not 500 the
+    // whole bulk delete after the rows are already gone; skip only
+    // that blob (orphan reconciliation owns it).
+    try {
+      return [getSendFileObjectKey(send.id, data.id)];
+    } catch {
+      console.warn('Send blob delete skipped; invalid key segment, object orphaned for reconciliation');
+      return [];
+    }
   });
   // deep3120: bounded-concurrency blob deletes (was serial: a
   // large batch paid one remote round trip per file Send).

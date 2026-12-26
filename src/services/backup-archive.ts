@@ -825,7 +825,16 @@ function getRequiredZipEntries(db: BackupPayload['db']): string[] {
 }
 
 function ensureRowArray(value: unknown, table: string): SqlRow[] {
-  if (!Array.isArray(value)) {
+  // deep21840: every row must be a plain object. A null / scalar /
+  // array / class-instance row used to slip past the array check
+  // and surface later as a TypeError or a misleading per-field
+  // error; reject it here with the same invalid-archive error as
+  // a non-array table.
+  if (!Array.isArray(value) || value.some((row) => {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return true;
+    const prototype = Object.getPrototypeOf(row);
+    return prototype !== Object.prototype && prototype !== null;
+  })) {
     throw new Error(`Backup archive table ${table} is invalid`);
   }
   return value as SqlRow[];

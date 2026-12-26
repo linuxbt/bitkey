@@ -37,6 +37,15 @@ const SEND_PASSWORD_ITERATIONS = 600_000; // deep1080: OWASP floor for new hashe
 const MAX_SEND_PASSWORD_ITERATIONS = 1_000_000;
 export const SEND_PASSWORD_LIMIT_SCOPE = 'send-password';
 
+// deep21840: owner responses / sync carry this fixed sentinel in the
+// Send `password` field instead of the stored verifier — clients
+// only need truthiness ("a password is set"), and the verifier must
+// not ride every sync into client caches. The update handler
+// recognizes an echoed sentinel as "password unchanged" (never as a
+// new password), so round-tripping clients keep working; the value
+// is deliberately not a plausible hash/EncString.
+export const SEND_PASSWORD_SET_SENTINEL = 'bitkey:send-password-set';
+
 export function notifyVaultSyncForRequest(
   request: Request,
   env: Env,
@@ -698,11 +707,20 @@ export async function reclaimExpiredPendingSendUploads(
       // deep1440: a transient blob-store error is not "blob missing":
       // skip the row this sweep instead of deleting a Send whose
       // upload may have landed.
+      // deep21840: an illegal legacy key segment is not transient —
+      // no blob can exist under an unaddressable key, so fall
+      // through to the row delete instead of skipping it forever.
       let object;
+      let blobKey: string | null = null;
       try {
-        object = await getBlobObject(env, getSendFileObjectKey(row.id, fileId));
-      } catch {
-        continue;
+        blobKey = getSendFileObjectKey(row.id, fileId);
+      } catch { /* unaddressable blob: treat as missing */ }
+      if (blobKey) {
+        try {
+          object = await getBlobObject(env, blobKey);
+        } catch {
+          continue;
+        }
       }
       if (object && object.size === declaredSize) {
         await object.body?.cancel().catch(() => undefined);
@@ -724,7 +742,11 @@ export async function reclaimExpiredPendingSendUploads(
       reclaimed += 1;
       affectedUsers.add(row.user_id);
       if (fileId) {
-        await deleteBlobObject(env, getSendFileObjectKey(row.id, fileId)).catch(() => undefined);
+        // deep21840: key construction can throw on an illegal legacy
+        // segment before .catch attaches; skip only that blob.
+        try {
+          await deleteBlobObject(env, getSendFileObjectKey(row.id, fileId));
+        } catch { /* orphaned blob: reconciliation owns it */ }
       }
     }
   }
@@ -1011,7 +1033,9 @@ export function sendToResponse(send: Send): SendResponse {
     key: typeof send.key === 'string' ? send.key : '',
     maxAccessCount: wireMaxAccessCount(send.maxAccessCount),
     accessCount: clampedWireCount(send.accessCount, 2_147_483_647),
-    password: typeof send.passwordHash === 'string' ? send.passwordHash : null,
+    // deep21840: sentinel, never the stored verifier (see above).
+    password: typeof send.passwordHash === 'string' && send.passwordHash
+      ? SEND_PASSWORD_SET_SENTINEL : null,
     emails: typeof send.emails === 'string' ? send.emails : null,
     authType: wireSendAuthType(send.authType),
     disabled: !!send.disabled,

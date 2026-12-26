@@ -168,8 +168,14 @@ async function isShellResponse(response, requestPathname) {
 }
 
 async function precacheUrl(cache, url) {
-  const response = await fetch(url);
   const pathname = new URL(url, self.location.origin).pathname;
+  // deep21840: unhashed paths (shell, logos, manifest, connector
+  // pages/scripts) must bypass the HTTP cache when a new service
+  // worker precaches them — a heuristically-cached stale copy would
+  // otherwise be pinned into the new version's shell cache. Hashed
+  // /assets/ chunks are content-addressed, so the HTTP cache is fine.
+  const hashedAsset = /^\\/assets\\/[^/]+-[A-Za-z0-9_-]{8}\\.[^/]+$/.test(pathname);
+  const response = await fetch(url, hashedAsset ? undefined : { cache: 'reload' });
   const valid = isShellPath(pathname)
     ? await isShellResponse(response, pathname)
     : CONNECTOR_PATHS.has(pathname)

@@ -1,4 +1,4 @@
-const { localeFiles, readLocale } = require('./i18n-utils.cjs');
+const { localeDir, localeFiles, readLocale } = require('./i18n-utils.cjs');
 
 // CONTRACT:
 // This is the authoritative locale consistency gate. It checks key parity,
@@ -79,16 +79,45 @@ for (const [locale, table] of Object.entries(locales)) {
   }
 }
 
+// deep21840: duplicate keys in a locale file are silently collapsed
+// by the object literal readLocale evaluates (last wins), so parity
+// checks never see the shadowed entry. Scan the raw source of every
+// locale for repeated key definitions.
+{
+  const fs = require('fs');
+  const path = require('path');
+  for (const [locale, fileName] of localeFiles) {
+    const text = fs.readFileSync(path.join(localeDir, fileName), 'utf8');
+    const seen = new Map();
+    for (const match of text.matchAll(/^\s*"([a-z][a-z0-9_]*)"\s*:/gm)) {
+      seen.set(match[1], (seen.get(match[1]) || 0) + 1);
+    }
+    for (const [key, count] of seen) {
+      if (count > 1) errors.push({ locale, duplicateKey: key, count });
+    }
+  }
+}
+
 // deep6000: referenced keys must exist. Parity alone let a typo'd
 // t('txt_...') ship green and render the raw key name in the UI.
-// Scan webapp sources (locales excluded) for static txt_* literals;
+// Scan webapp sources (locales excluded) for static key literals;
 // a literal ending in '_' is a prefix constant and must prefix at
 // least one en key, as must a template-literal prefix.
+// deep21840: scan every key prefix present in en (txt_/nav_/backup_/
+// import_/...), not only txt_ — a typo'd nav_* reference rendered the
+// raw key just the same. Prefixes are derived from the en keys so a
+// future prefix is covered without editing this gate.
 {
   const fs = require('fs');
   const path = require('path');
   const srcRoot = path.join(__dirname, '..', 'webapp', 'src');
   const baseKeySet = new Set(baseKeys);
+  const keyPrefixes = [...new Set(baseKeys.map((key) => key.slice(0, key.indexOf('_') + 1)))]
+    .filter((prefix) => /^[a-z]+_$/.test(prefix))
+    .sort();
+  const prefixAlternation = keyPrefixes.map((prefix) => prefix.slice(0, -1)).join('|');
+  const literalRe = new RegExp(`['"\`]((?:${prefixAlternation})_[a-z0-9_]+)['"\`]`, 'g');
+  const templatePrefixRe = new RegExp(`\`((?:${prefixAlternation})_[a-z0-9_]*)\\$\\{`, 'g');
   const referenced = new Map();
   const prefixes = new Map();
   const walk = (dir) => {
@@ -99,11 +128,11 @@ for (const [locale, table] of Object.entries(locales)) {
       } else if (/\.(ts|tsx)$/.test(entry.name)) {
         const text = fs.readFileSync(full, 'utf8');
         const rel = path.relative(srcRoot, full);
-        for (const match of text.matchAll(/['"`](txt_[a-z0-9_]+)['"`]/g)) {
+        for (const match of text.matchAll(literalRe)) {
           if (match[1].endsWith('_')) prefixes.set(match[1], rel);
           else if (!referenced.has(match[1])) referenced.set(match[1], rel);
         }
-        for (const match of text.matchAll(/`(txt_[a-z0-9_]*)\$\{/g)) {
+        for (const match of text.matchAll(templatePrefixRe)) {
           prefixes.set(match[1], rel);
         }
       }

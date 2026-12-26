@@ -341,6 +341,19 @@ function hasUnsafeListEntryChars(path: string): boolean {
   return /[\\\u0000-\u001F\u007F]/.test(path);
 }
 
+// deep21840: an S3 listing entry whose relative path carries an
+// empty segment (leading '/', '//' inside, or a trailing '/' on a
+// file key) is an alias of a different object once downstream
+// normalization collapses the extra slashes — acting on the listed
+// path could target that other object. Skip it individually
+// instead of normalizing it into the listing. A CommonPrefixes
+// entry legitimately ends in exactly one '/', so that single
+// trailing slash is allowed there.
+function hasEmptyListSegment(path: string, allowTrailingSlash: boolean): boolean {
+  const value = allowTrailingSlash && path.endsWith('/') ? path.slice(0, -1) : path;
+  return value.split('/').some((part) => part === '');
+}
+
 function basename(path: string): string {
   const normalized = trimSlashes(path);
   if (!normalized) return '';
@@ -1034,7 +1047,11 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
     }
 
     for (const prefix of extractXmlBlocks(xml, 'CommonPrefixes')) {
-      const fullPrefix = trimSlashes(extractXmlFirst(prefix, 'Prefix') || '');
+      // deep21840: keep the raw prefix — trimming slashes first
+      // would normalize empty-segment aliases into real entries.
+      // Only the exact configured root is stripped; extra slashes
+      // in the relative remainder mark the entry as an alias.
+      const fullPrefix = extractXmlFirst(prefix, 'Prefix') || '';
       if (!fullPrefix) continue;
       const relative = rootPrefix
         ? fullPrefix === rootPrefix
@@ -1043,9 +1060,9 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
             ? fullPrefix.slice(rootPrefix.length + 1)
             : ''
         : fullPrefix;
-      const normalizedRelative = trimSlashes(relative);
-      if (!normalizedRelative) continue;
-      const itemPath = trimTrailingSlashes(normalizedRelative);
+      if (!relative || hasEmptyListSegment(relative, true)) continue;
+      const itemPath = relative.endsWith('/') ? relative.slice(0, -1) : relative;
+      if (!itemPath) continue;
       if (hasDotSegment(itemPath) || hasUnsafeListEntryChars(itemPath)) continue;
       let prefixParent: string | null;
       try {
@@ -1064,15 +1081,18 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
     }
 
     for (const content of extractXmlBlocks(xml, 'Contents')) {
-      const fullKey = trimSlashes(extractXmlFirst(content, 'Key') || '');
-      if (!fullKey || (targetPrefix && fullKey === trimSlashes(targetPrefix))) continue;
+      // deep21840: raw key, same alias rule as CommonPrefixes
+      // above; a file key gets no trailing-slash allowance.
+      const fullKey = extractXmlFirst(content, 'Key') || '';
+      if (!fullKey || (targetPrefix && fullKey === targetPrefix)) continue;
       const relative = rootPrefix
         ? fullKey.startsWith(`${rootPrefix}/`)
           ? fullKey.slice(rootPrefix.length + 1)
           : ''
         : fullKey;
-      const normalizedRelative = trimSlashes(relative);
-      if (!normalizedRelative || hasDotSegment(normalizedRelative)
+      const normalizedRelative = relative;
+      if (!normalizedRelative || hasEmptyListSegment(normalizedRelative, false)
+        || hasDotSegment(normalizedRelative)
         || hasUnsafeListEntryChars(normalizedRelative)) continue;
       let contentParent: string | null;
       try {

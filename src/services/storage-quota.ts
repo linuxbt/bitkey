@@ -19,14 +19,24 @@ function usage(user: string, excludedAttachment = "''", excludedSend = "''"): { 
   };
 }
 
-function check(size: string, existing: ReturnType<typeof usage>, gate?: string): string {
-  // Size type/sign is always checked. The quota totals are checked
-  // unconditionally unless `gate` limits them to growth / owner
-  // moves (deep3600 attachment triggers below). The gate lives in
-  // the trigger body, not WHEN: SQLite WHEN cannot contain subqueries
-  // and the owner comparison needs one.
+function check(size: string, existing: ReturnType<typeof usage>, gate?: string, allowInvalidSize?: string): string {
+  // Size type/sign is checked unless `allowInvalidSize` proves a
+  // non-growth rewrite of a legacy non-integer row (deep21840
+  // below). The quota totals are checked unconditionally unless
+  // `gate` limits them to growth / owner moves (deep3600 attachment
+  // triggers below). The gate lives in the trigger body, not WHEN:
+  // SQLite WHEN cannot contain subqueries and the owner comparison
+  // needs one.
   const totals = existing.bytes + ' + ' + size + ' > ' + LIMITS.storage.maxUserFileBytes + ' OR ' + existing.objects + ' + 1 > ' + LIMITS.storage.maxUserFileObjects;
-  return "SELECT CASE WHEN typeof(" + size + ") <> 'integer' OR " + size + ' < 0 OR ' + (gate ? '(' + gate + ') AND (' + totals + ')' : totals) + " THEN RAISE(ABORT, '" + STORAGE_QUOTA_ERROR + "') END;";
+  const invalidSize = "(typeof(" + size + ") <> 'integer' OR " + size + ' < 0)'
+    + (allowInvalidSize ? ' AND NOT (' + allowInvalidSize + ')' : '');
+  // A proven non-growth rewrite also skips the totals: an unchanged
+  // text size reads as "growth" to the gate (SQLite type ordering
+  // puts text above numbers), yet usage does not move.
+  const gatedTotals = gate
+    ? '(' + gate + ')' + (allowInvalidSize ? ' AND NOT (' + allowInvalidSize + ')' : '') + ' AND (' + totals + ')'
+    : totals;
+  return 'SELECT CASE WHEN ' + invalidSize + ' OR ' + gatedTotals + " THEN RAISE(ABORT, '" + STORAGE_QUOTA_ERROR + "') END;";
 }
 
 // deep3600: an already over-quota account (limit lowered, legacy
@@ -69,6 +79,42 @@ const sendInsertGate =
   + ' AND existing.user_id IS NEW.user_id AND existing.type = 1'
   + ' AND ' + newSendSize + ' <= ' + effectiveSendSize('existing') + ')';
 
+// deep21840: a legacy non-integer size (real from a JSON `123.0`,
+// text, negative, NULL) must not brick every later non-growth
+// update — rename/disable/re-password of that row is not growth.
+// The waiver is narrow: same owner, and either the size value is
+// byte-identical to the stored one (IS, so '100' IS 100 is false)
+// or a non-negative real no larger than the effective stored size
+// (usage() counts reals, so a real shrink cannot mint quota).
+// Changing an integer size TO a string/negative/NULL — which
+// usage() would count as 0 while the blob stays — is never waived,
+// and neither is a brand-new row or an owner move.
+const attachmentOwnerSame =
+  '(SELECT user_id FROM ciphers WHERE id = NEW.cipher_id) IS (SELECT user_id FROM ciphers WHERE id = OLD.cipher_id)';
+const attachmentUpdateAllowInvalidSize =
+  '(' + attachmentOwnerSame
+  + " AND (NEW.size IS OLD.size OR (typeof(NEW.size) = 'real' AND NEW.size >= 0"
+  + " AND NEW.size <= CASE WHEN typeof(OLD.size) IN ('integer', 'real') AND OLD.size > 0 THEN OLD.size ELSE 0 END)))";
+const attachmentInsertAllowInvalidSize =
+  'EXISTS (SELECT 1 FROM attachments existing JOIN ciphers existing_cipher ON existing_cipher.id = existing.cipher_id'
+  + ' WHERE existing.id = NEW.id'
+  + ' AND existing_cipher.user_id IS (SELECT user_id FROM ciphers WHERE id = NEW.cipher_id)'
+  + " AND (NEW.size IS existing.size OR (typeof(NEW.size) = 'real' AND NEW.size >= 0"
+  + " AND NEW.size <= CASE WHEN typeof(existing.size) IN ('integer', 'real') AND existing.size > 0 THEN existing.size ELSE 0 END)))";
+const rawSendSize = (row: string) =>
+  '(CASE WHEN ' + row + '.type = 1 AND json_valid(' + row + ".data) THEN json_extract(" + row + ".data, '$.size') END)";
+const sendUpdateAllowInvalidSize =
+  '(NEW.user_id IS OLD.user_id AND OLD.type = 1'
+  + ' AND (' + newSendSize + ' IS ' + rawSendSize('OLD')
+  + " OR (typeof(" + newSendSize + ") = 'real' AND " + newSendSize + ' >= 0'
+  + ' AND ' + newSendSize + ' <= ' + effectiveSendSize('OLD') + ')))';
+const sendInsertAllowInvalidSize =
+  'EXISTS (SELECT 1 FROM sends existing WHERE existing.id = NEW.id'
+  + ' AND existing.user_id IS NEW.user_id AND existing.type = 1'
+  + ' AND (' + newSendSize + ' IS ' + rawSendSize('existing')
+  + " OR (typeof(" + newSendSize + ") = 'real' AND " + newSendSize + ' >= 0'
+  + ' AND ' + newSendSize + ' <= ' + effectiveSendSize('existing') + ')))';
+
 // deep14640: AFTER-trigger deltas clamp exactly like the
 // reconcile below (MAX(0, numeric size, else 0)). A legacy
 // negative/text size subtracted raw on delete/update minted
@@ -96,10 +142,10 @@ export const STORAGE_QUOTA_TRIGGERS = [
   'DROP TRIGGER IF EXISTS instance_sends_insert',
   'DROP TRIGGER IF EXISTS instance_sends_delete',
   'DROP TRIGGER IF EXISTS instance_sends_update',
-  'CREATE TRIGGER quota_attachments_insert BEFORE INSERT ON attachments BEGIN ' + check('NEW.size', usage('(SELECT user_id FROM ciphers WHERE id = NEW.cipher_id)', 'NEW.id'), attachmentInsertGate) + ' END',
-  'CREATE TRIGGER quota_attachments_update BEFORE UPDATE ON attachments BEGIN ' + check('NEW.size', usage('(SELECT user_id FROM ciphers WHERE id = NEW.cipher_id)', 'NEW.id'), attachmentUpdateGate) + ' END',
-  'CREATE TRIGGER quota_sends_insert BEFORE INSERT ON sends WHEN NEW.type = 1 BEGIN ' + check(newSendSize, usage('NEW.user_id', "''", 'NEW.id'), sendInsertGate) + ' END',
-  'CREATE TRIGGER quota_sends_update BEFORE UPDATE ON sends WHEN NEW.type = 1 BEGIN ' + check(newSendSize, usage('NEW.user_id', "''", 'NEW.id'), sendUpdateGate) + ' END',
+  'CREATE TRIGGER quota_attachments_insert BEFORE INSERT ON attachments BEGIN ' + check('NEW.size', usage('(SELECT user_id FROM ciphers WHERE id = NEW.cipher_id)', 'NEW.id'), attachmentInsertGate, attachmentInsertAllowInvalidSize) + ' END',
+  'CREATE TRIGGER quota_attachments_update BEFORE UPDATE ON attachments BEGIN ' + check('NEW.size', usage('(SELECT user_id FROM ciphers WHERE id = NEW.cipher_id)', 'NEW.id'), attachmentUpdateGate, attachmentUpdateAllowInvalidSize) + ' END',
+  'CREATE TRIGGER quota_sends_insert BEFORE INSERT ON sends WHEN NEW.type = 1 BEGIN ' + check(newSendSize, usage('NEW.user_id', "''", 'NEW.id'), sendInsertGate, sendInsertAllowInvalidSize) + ' END',
+  'CREATE TRIGGER quota_sends_update BEFORE UPDATE ON sends WHEN NEW.type = 1 BEGIN ' + check(newSendSize, usage('NEW.user_id', "''", 'NEW.id'), sendUpdateGate, sendUpdateAllowInvalidSize) + ' END',
   'CREATE TRIGGER quota_cipher_owner BEFORE UPDATE OF user_id ON ciphers WHEN NEW.user_id <> OLD.user_id BEGIN SELECT CASE WHEN ' + usage('NEW.user_id').bytes + " + (SELECT COALESCE(SUM(MAX(0, CASE WHEN typeof(size) IN ('integer', 'real') THEN size ELSE 0 END)), 0) FROM attachments WHERE cipher_id = OLD.id) > " + LIMITS.storage.maxUserFileBytes + ' OR ' + usage('NEW.user_id').objects + ' + (SELECT COUNT(*) FROM attachments WHERE cipher_id = OLD.id) > ' + LIMITS.storage.maxUserFileObjects + " THEN RAISE(ABORT, '" + STORAGE_QUOTA_ERROR + "') END; END",
   `CREATE TRIGGER instance_users_insert BEFORE INSERT ON users WHEN (SELECT COUNT(*) FROM users) >= ${LIMITS.storage.maxInstanceUsers} BEGIN SELECT RAISE(ABORT, '${INSTANCE_ACCOUNT_QUOTA_ERROR}'); END`,
   'CREATE TABLE IF NOT EXISTS instance_file_usage (id INTEGER PRIMARY KEY CHECK(id = 1), bytes INTEGER NOT NULL, objects INTEGER NOT NULL)',

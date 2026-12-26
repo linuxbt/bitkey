@@ -10,7 +10,7 @@ so please keep changes focused and check the related parts of the project.
 ## Local Development
 
 ```powershell
-node scripts/validate-supply-chain.mjs
+node scripts/validate-supply-chain.mjs --lockfile-registry && node scripts/validate-supply-chain.mjs
 npm ci --legacy-peer-deps
 Copy-Item .dev.vars.example .dev.vars   # POSIX: cp .dev.vars.example .dev.vars
 # Replace every dummy value in .dev.vars with a local throwaway one.
@@ -19,8 +19,9 @@ npm run dev:kv
 
 Open `https://localhost:8787` (dev scripts use `--local-protocol https`; accept the self-signed-certificate warning for localhost) and register the first administrator with the
 `ADMIN_SETUP_KEY` from `.dev.vars`. `.dev.vars` is gitignored; never put
-production values in it. Run the supply-chain validator (lockfile
-sources, global-domain rules, `.gitignore` anchors) BEFORE `npm ci`, as
+production values in it. Run the supply-chain validator (registry-bound
+lockfile metadata, lockfile sources, global-domain rules, `.gitignore`
+anchors) BEFORE `npm ci`, as
 above and as CI does: it is dependency-free (plain Node), so it can gate
 the install instead of running after dependency code already executed.
 
@@ -148,7 +149,7 @@ dependencies on other platforms.
 For most backend or shared changes:
 
 ```sh
-node scripts/validate-supply-chain.mjs
+node scripts/validate-supply-chain.mjs --lockfile-registry && node scripts/validate-supply-chain.mjs
 npm ci --legacy-peer-deps
 npx --no-install tsc -p tsconfig.json --noEmit
 npm run test:all
@@ -160,7 +161,7 @@ For webapp text or locale changes (the web vault has no separate
 so do not run `npm ci` inside `webapp/`):
 
 ```sh
-node scripts/validate-supply-chain.mjs
+node scripts/validate-supply-chain.mjs --lockfile-registry && node scripts/validate-supply-chain.mjs
 npm ci --legacy-peer-deps
 npm run i18n:validate
 npx --no-install tsc -p webapp/tsconfig.json --noEmit

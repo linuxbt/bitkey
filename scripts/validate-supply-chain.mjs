@@ -1414,6 +1414,11 @@ const MUST_IGNORE = [
   'nested/staging.dev.vars',
   'wrangler.kv.toml.local',
   'nested/wrangler.kv.toml.local',
+  // deep21840: deploy:kv generates wrangler.deploy.toml with pinned
+  // D1/KV IDs (ensure-kv); it must never become committable. The
+  // anchor only asserts git check-ignore, so the generated file's
+  // presence during a CF build does not trip the validator.
+  'wrangler.deploy.toml',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.

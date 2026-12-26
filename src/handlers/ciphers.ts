@@ -2893,9 +2893,21 @@ async function captureAttachmentBlobsByCipher(
   const byCipher = await storage.getAttachmentsByCipherIds(cipherIds);
   const captured = new Map<string, CapturedAttachmentBlobs>();
   for (const [cipherId, attachments] of byCipher.entries()) {
+    // deep21840: a legacy row whose cipher/attachment id is not a
+    // legal blob-key segment must not poison the whole permanent
+    // delete / trash purge batch — its row still deletes, only the
+    // (unaddressable) blob is skipped for orphan reconciliation.
+    const blobKeys: string[] = [];
+    for (const attachment of attachments) {
+      try {
+        blobKeys.push(getAttachmentObjectKey(cipherId, attachment.id));
+      } catch {
+        console.warn('Permanent cipher delete skipped an attachment blob with an invalid key segment');
+      }
+    }
     captured.set(cipherId, {
       attachmentIds: attachments.map((attachment) => attachment.id),
-      blobKeys: attachments.map((attachment) => getAttachmentObjectKey(cipherId, attachment.id)),
+      blobKeys,
     });
   }
   return captured;

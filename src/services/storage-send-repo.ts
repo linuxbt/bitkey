@@ -268,14 +268,20 @@ export async function completeClaimedSendFileUpload(
 // (it sorts before any ISO year) and a garbage string sorting after
 // the year as future; both now fail/pass correctly, and anything
 // else (NULL, empty, garbage) matches no branch: fail-closed.
-// Binds, in order: nowIso (ISO instant), nowIso (ISO date), nowMs.
+// deep21840: the ISO branches compare instants via unixepoch, not
+// lexically — an offset stamp (…T12:00:00+05:00) sorts after a Z
+// "now" it actually precedes, so a past expiration/deletion could
+// still increment. Date-only reads as midnight UTC, as Date.parse
+// does. GLOB + date() guards stay, so garbage/invalid-calendar
+// stamps still match no branch; 'subsec' keeps ms precision.
+// Binds, in order: nowIso, nowIso, nowMs.
 function sendDateStillFuturePredicate(column: string): string {
   const value = `TRIM(${column}, char(9,10,13,32))`;
   return `((${value} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' ` +
-    `AND date(${value}) IS NOT NULL AND ${value} > ?) ` +
+    `AND date(${value}) IS NOT NULL AND unixepoch(${value}, 'subsec') > unixepoch(?, 'subsec')) ` +
     `OR (length(${value}) = 10 ` +
     `AND ${value} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' ` +
-    `AND date(${value}) IS NOT NULL AND ${value} > date(?)) ` +
+    `AND date(${value}) IS NOT NULL AND unixepoch(${value}, 'subsec') > unixepoch(?, 'subsec')) ` +
     `OR (${value} GLOB '[0-9]*' AND length(${value}) BETWEEN 10 AND 13 ` +
     `AND ${value} NOT GLOB '*[^0-9]*' ` +
     `AND (CASE WHEN length(${value}) <= 10 THEN CAST(${value} AS INTEGER) * 1000 ` +

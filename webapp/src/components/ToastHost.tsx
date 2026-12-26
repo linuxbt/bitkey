@@ -7,9 +7,13 @@ interface ToastHostProps {
 }
 
 export default function ToastHost({ toasts, onClose }: ToastHostProps) {
-  if (!toasts.length) return null;
+  // deep21840: the live region stays mounted (empty) at all times.
+  // Rendering it together with the first toast let screen readers
+  // miss the announcement, since the region and its content arrived
+  // in the same DOM update. The empty stack has no height, so it
+  // neither shows nor intercepts clicks.
   return (
-    <ul className="toast-stack">
+    <ul className="toast-stack" aria-live="polite">
       {toasts.map((toast) => (
         <li key={toast.id} className={`toast-item ${toast.type}`} role={toast.type === 'error' ? 'alert' : 'status'} aria-live={toast.type === 'error' ? 'assertive' : 'polite'}>
           <div className="toast-text">{toast.text}</div>

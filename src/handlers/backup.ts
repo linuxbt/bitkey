@@ -1853,20 +1853,28 @@ export async function executeConfiguredBackup(
     };
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : 'Backup upload failed';
-    await touchLease().catch(() => undefined);
-    destination.runtime = await updateBackupDestinationRuntime(storage, destination.id, (runtime) => ({
-      ...runtime,
-      lastErrorAt: new Date().toISOString(),
-      lastErrorMessage: errorMessage,
-    }), currentSettings.destinations.map((d) => d.id));
-
-    await touchLease();
-    await writeAuditLog(storage, actorUserId, `admin.backup.remote.${trigger}.failed`, 'backup', null, {
+    // deep21840: failure bookkeeping is best-effort, step by step.
+    // A lease/runtime/audit/progress failure here used to replace
+    // the original backup error (and skip the remaining steps);
+    // each step is attempted, none may mask the root cause.
+    const bestEffort = async (run: () => Promise<unknown>) => {
+      try { await run(); } catch { /* keep the original error */ }
+    };
+    await bestEffort(touchLease);
+    await bestEffort(async () => {
+      destination.runtime = await updateBackupDestinationRuntime(storage, destination.id, (runtime) => ({
+        ...runtime,
+        lastErrorAt: new Date().toISOString(),
+        lastErrorMessage: errorMessage,
+      }), currentSettings.destinations.map((d) => d.id));
+    });
+    await bestEffort(touchLease);
+    await bestEffort(() => writeAuditLog(storage, actorUserId, `admin.backup.remote.${trigger}.failed`, 'backup', null, {
       ...getBackupDestinationSummary(destination),
       error: errorMessage,
       ...(auditMetadata || {}),
-    });
-    await progress?.({
+    }));
+    await bestEffort(async () => progress?.({
       operation: 'backup-remote-run',
       step: 'remote_run_failed',
       fileName: '',
@@ -1875,7 +1883,7 @@ export async function executeConfiguredBackup(
       done: true,
       ok: false,
       error: errorMessage,
-    });
+    }));
     throw error;
   }
 }
