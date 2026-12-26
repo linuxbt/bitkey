@@ -471,6 +471,13 @@ async function twoFactorRequiredResponse(
   );
 }
 
+// deep49440 H7: every identity 429 carries Retry-After (seconds,
+// at least 1) so clients back off instead of hammering the budget.
+function retryAfterHeader(retryAfterSeconds: number | undefined | null): Record<string, string> {
+  const seconds = Math.max(1, Math.ceil(Number(retryAfterSeconds) || 0));
+  return { 'Retry-After': String(seconds) };
+}
+
 function failedLoginResponse(
   result: { locked: boolean; retryAfterSeconds?: number },
   message: string
@@ -481,7 +488,8 @@ function failedLoginResponse(
     return identityErrorResponse(
       `Too many failed login attempts. Account locked for ${Math.ceil(result.retryAfterSeconds! / 60)} minutes.`,
       'TooManyRequests',
-      429
+      429,
+      retryAfterHeader(result.retryAfterSeconds)
     );
   }
   return identityErrorResponse(message, 'invalid_grant', 400);
@@ -528,7 +536,8 @@ async function recordFailedTwoFactorAndBuildResponse(
     return identityErrorResponse(
       `Too many failed login attempts. Account locked for ${Math.ceil(failed.retryAfterSeconds! / 60)} minutes.`,
       'TooManyRequests',
-      429
+      429,
+      retryAfterHeader(failed.retryAfterSeconds)
     );
   }
   return identityErrorResponse('Two-step token is invalid. Try again.', 'invalid_grant', 400);
@@ -668,7 +677,8 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       return identityErrorResponse(
         `Too many failed login attempts. Try again in ${Math.ceil(retryAfterSeconds / 60)} minutes.`,
         'TooManyRequests',
-        429
+        429,
+        retryAfterHeader(retryAfterSeconds)
       );
     }
     const user = lookup.user;
@@ -845,7 +855,8 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
               return identityErrorResponse(
             `Too many failed two-factor attempts. Try again in ${Math.ceil((totpBudget.retryAfterSeconds ?? 3600) / 60)} minutes.`,
             'TooManyRequests',
-            429
+            429,
+            retryAfterHeader(totpBudget.retryAfterSeconds ?? 3600)
           );
         }
         const matchedCounter = await findMatchingTotpCounter(effectiveTotpSecret, normalizedTwoFactorToken);
@@ -1239,7 +1250,8 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       return identityErrorResponse(
         `Too many failed login attempts. Try again in ${Math.ceil(loginCheck.retryAfterSeconds! / 60)} minutes.`,
         'TooManyRequests',
-        429
+        429,
+        retryAfterHeader(loginCheck.retryAfterSeconds)
       );
     }
 
@@ -1431,7 +1443,8 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       return identityErrorResponse(
         `Too many failed login attempts. Try again in ${Math.ceil(retryAfterSeconds / 60)} minutes.`,
         'TooManyRequests',
-        429
+        429,
+        retryAfterHeader(retryAfterSeconds)
       );
     }
 
@@ -1639,7 +1652,8 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       return identityErrorResponse(
         `Rate limit exceeded. Try again in ${sendAccessLimit.retryAfterSeconds} seconds.`,
         'TooManyRequests',
-        429
+        429,
+        retryAfterHeader(sendAccessLimit.retryAfterSeconds)
       );
     }
 

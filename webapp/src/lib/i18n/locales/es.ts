@@ -1680,6 +1680,18 @@ Object.assign(es, { "txt_password_security_show_all": "Mostrar todo", "txt_passw
   "txt_backup_warn_archive_near_limit": "El archivo de la copia está al {percent} % del límite de restauración de {limit} MiB",
   "txt_backup_warn_manifest_near_limit": "El manifiesto de la copia está al {percent} % del límite de restauración de {limit} MiB",
   "txt_backup_warn_no_inner_layer_export": "BACKUP_ENCRYPTION_KEY no está definido: esta copia no tiene capa de cifrado interna, así que restaurarla sube el archivo de restauración en texto plano. Define el Secret para que el texto plano no pase por la red al restaurar",
+  "txt_admin_load_users_failed": "No se pudieron cargar los usuarios",
+  "txt_admin_load_invites_failed": "No se pudieron cargar las invitaciones",
+  "txt_admin_update_user_status_failed": "No se pudo actualizar el estado del usuario",
+  "txt_admin_delete_user_failed": "No se pudo eliminar el usuario",
+  "txt_admin_load_audit_logs_failed": "No se pudieron cargar los registros de auditoría",
+  "txt_admin_load_audit_log_settings_failed": "No se pudieron cargar los ajustes del registro de auditoría",
+  "txt_admin_save_audit_log_settings_failed": "No se pudieron guardar los ajustes del registro de auditoría",
+  "txt_admin_clear_audit_logs_failed": "No se pudieron borrar los registros de auditoría",
+  "txt_backup_recommend_infinicloud_my_page_link": "Mi página",
+  "txt_backup_recommend_backblaze_buckets_link": "Buckets",
+  "txt_backup_recommend_backblaze_application_keys_link": "Claves de aplicación",
+  "txt_backup_replace_confirm_attachments_deleted": "Esta copia de seguridad no incluye adjuntos, por lo que al reemplazar también se eliminarán los adjuntos actuales.",
 });
 
 export default es;

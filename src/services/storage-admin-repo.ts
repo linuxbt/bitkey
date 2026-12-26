@@ -1,5 +1,5 @@
 import type { AuditLog, Invite } from '../types';
-import { inviteId, legacyInvitePlaintextArm } from '../utils/invite-id';
+import { inviteId, isStoredInviteHash, legacyInvitePlaintextArm } from '../utils/invite-id';
 
 export interface AuditLogListOptions {
   limit: number;
@@ -89,14 +89,38 @@ export async function createInvite(db: D1Database, invite: Invite): Promise<bool
   return Number(result.meta.changes ?? 0) > 0;
 }
 
-export async function getInvite(db: D1Database, code: string): Promise<Invite | null> {
-  // invites.code stores SHA-256(code); the plaintext arm keeps
-  // pre-hash stock invites redeemable (markInviteUsed migrates).
-  const row = await db
-    .prepare('SELECT code, created_by, used_by, expires_at, status, created_at, updated_at FROM invites WHERE code IN (?, ?)')
-    .bind(await inviteId(code), legacyInvitePlaintextArm(code))
-    .first<any>();
-  if (!row) return null;
+// deep49440 F6: a legacy plaintext invite row is rewritten to its
+// SHA-256 hash the first time a list/get touches it, instead of
+// sitting in D1 as a bearer secret until redemption. The UPDATE is
+// a CAS on the exact plaintext primary key: a concurrent migration
+// or redemption wins and this call then just reports the hash; a
+// concurrent delete leaves no hash row and reports null. A hash
+// row already present beside the plaintext (duplicate stock) makes
+// the UPDATE fail on the primary key — the plaintext row is left
+// for the admin delete path rather than failing the read.
+async function migrateLegacyInviteCode(
+  db: D1Database,
+  plaintextCode: string
+): Promise<string | null> {
+  const hash = await inviteId(plaintextCode);
+  try {
+    const result = await db
+      .prepare('UPDATE invites SET code = ? WHERE code = ?')
+      .bind(hash, plaintextCode)
+      .run();
+    if (Number(result.meta?.changes ?? 0) > 0) return hash;
+  } catch {
+    return plaintextCode;
+  }
+  const current = await db
+    .prepare('SELECT code FROM invites WHERE code = ? LIMIT 1')
+    .bind(hash)
+    .first<{ code: string }>()
+    .catch(() => null);
+  return current ? hash : null;
+}
+
+function inviteFromRow(row: any): Invite {
   return {
     code: row.code,
     createdBy: row.created_by,
@@ -106,6 +130,23 @@ export async function getInvite(db: D1Database, code: string): Promise<Invite | 
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+export async function getInvite(db: D1Database, code: string): Promise<Invite | null> {
+  // invites.code stores SHA-256(code); the plaintext arm keeps
+  // pre-hash stock invites redeemable (markInviteUsed migrates).
+  const row = await db
+    .prepare('SELECT code, created_by, used_by, expires_at, status, created_at, updated_at FROM invites WHERE code IN (?, ?)')
+    .bind(await inviteId(code), legacyInvitePlaintextArm(code))
+    .first<any>();
+  if (!row) return null;
+  const invite = inviteFromRow(row);
+  if (!isStoredInviteHash(invite.code)) {
+    const migrated = await migrateLegacyInviteCode(db, invite.code);
+    if (migrated === null) return null;
+    invite.code = migrated;
+  }
+  return invite;
 }
 
 export async function listInvites(
@@ -126,15 +167,19 @@ export async function listInvites(
   if (limit !== undefined) binds.push(limit, offset);
   const res = await db.prepare(query).bind(...binds).all<any>();
 
-  return (res.results || []).map((row) => ({
-    code: row.code,
-    createdBy: row.created_by,
-    usedBy: row.used_by ?? null,
-    expiresAt: row.expires_at,
-    status: row.status,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  }));
+  const invites = (res.results || []).map(inviteFromRow);
+  // deep49440 F6: migrate legacy plaintext rows on read (CAS per
+  // row; a row deleted concurrently drops out of the page).
+  const migratedInvites: Invite[] = [];
+  for (const invite of invites) {
+    if (!isStoredInviteHash(invite.code)) {
+      const migrated = await migrateLegacyInviteCode(db, invite.code);
+      if (migrated === null) continue;
+      invite.code = migrated;
+    }
+    migratedInvites.push(invite);
+  }
+  return migratedInvites;
 }
 
 export async function markInviteUsed(db: D1Database, code: string, userId: string): Promise<boolean> {

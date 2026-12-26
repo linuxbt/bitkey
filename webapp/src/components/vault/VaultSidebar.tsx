@@ -41,6 +41,7 @@ interface VaultSidebarProps {
   folderSortMenuOpen: boolean;
   folderSortMenuRef: RefObject<HTMLDivElement>;
   onCloseMobileSidebar: () => void;
+  sidebarRef?: RefObject<HTMLElement>;
   onChangeFilter: (filter: SidebarFilter) => void;
   onOpenDeleteAllFolders: () => void;
   onOpenCreateFolder: (parent?: Folder) => void;
@@ -124,7 +125,7 @@ export default function VaultSidebar(props: VaultSidebarProps) {
   }
 
   return (
-    <aside className={`sidebar ${props.isMobileLayout ? 'mobile-sidebar-sheet' : ''} ${props.isMobileLayout && props.mobileSidebarOpen ? 'open' : ''}`}>
+    <aside ref={props.sidebarRef} tabIndex={-1} className={`sidebar ${props.isMobileLayout ? 'mobile-sidebar-sheet' : ''} ${props.isMobileLayout && props.mobileSidebarOpen ? 'open' : ''}`}>
       {props.isMobileLayout && (
         <div className="mobile-sidebar-head">
           <div className="mobile-sidebar-title">{t('txt_folders')}</div>

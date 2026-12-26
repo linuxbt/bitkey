@@ -1,5 +1,18 @@
 const OFFICIAL_DESKTOP_ORIGIN = 'bw-desktop-file://bundle';
 
+// deep49440 H1: the official browser-extension origins are public
+// store IDs, hard-coded here (keep in sync with
+// OFFICIAL_BITWARDEN_BROWSER_EXTENSION_ORIGINS in
+// src/utils/origins.ts) instead of fetched from /api/web-bootstrap:
+// bootstrap must not echo the operator-configured https origins to
+// unauthenticated callers, and the extension parent only ever needs
+// these three.
+export const OFFICIAL_EXTENSION_ORIGINS = [
+  'chrome-extension://nngceckbapebfimnlniiiahkandclblb',
+  'chrome-extension://jbkfoedolllekgbhcbcoahefnbanhhlh',
+  'chrome-extension://ccnckbpmaceehanjmeomladnmlffdjgn',
+];
+
 function safeDecodeURIComponent(value) {
   let decoded = String(value || '');
   for (let index = 0; index < 2 && /%[0-9a-f]{2}/i.test(decoded); index += 1) {
@@ -212,18 +225,10 @@ export function ancestorRequiresClick(ancestorOrigins, connectorOrigin) {
   return false;
 }
 
-async function loadAllowedParentOrigins() {
-  try {
-    const response = await fetch('/api/web-bootstrap', {
-      headers: { Accept: 'application/json' },
-      credentials: 'omit',
-    });
-    if (!response.ok) return [];
-    const body = await response.json();
-    return Array.isArray(body?.webAuthnAllowedOrigins) ? body.webAuthnAllowedOrigins : [];
-  } catch (_error) {
-    return [];
-  }
+function loadAllowedParentOrigins() {
+  // deep49440 H1: hard-coded official extension origins only; no
+  // bootstrap fetch (see OFFICIAL_EXTENSION_ORIGINS above).
+  return OFFICIAL_EXTENSION_ORIGINS;
 }
 
 function browserErrorMessage(error) {
@@ -288,7 +293,7 @@ async function initializePage() {
   try {
     request = parseConnectorRequest(window.location.search);
     publicKey = normalizePublicKeyOptions(request.webauthnJson, window.location.hostname);
-    channel = resolveParentChannel(request, window.location.origin, await loadAllowedParentOrigins());
+    channel = resolveParentChannel(request, window.location.origin, loadAllowedParentOrigins());
     clickOnly = request.parentProtocol === 'file:'
       || ancestorRequiresClick(window.location.ancestorOrigins, window.location.origin);
     setButton(false);

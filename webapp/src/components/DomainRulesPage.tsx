@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Check, ChevronDown, ChevronUp, ExternalLink, Pencil, Plus, RefreshCw, Save, Trash2, X } from 'lucide-preact';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import LoadingState from '@/components/LoadingState';
 import { t } from '@/lib/i18n';
+import { installDirtyDraftLinkGuard } from '@/lib/dirty-draft-navigation';
 import type { CustomEquivalentDomain, DomainRules } from '@/lib/types';
 import { normalizeEquivalentDomain } from '@shared/domain-normalize';
 
@@ -150,6 +151,9 @@ export default function DomainRulesPage(props: DomainRulesPageProps) {
   const [saveConfirmOpen, setSaveConfirmOpen] = useState(false);
   const [saveMasterPassword, setSaveMasterPassword] = useState('');
   const [saveStepUpCode, setSaveStepUpCode] = useState('');
+  // deep49440 D2: discard confirmation for unsaved rule drafts.
+  const [discardDraftConfirmOpen, setDiscardDraftConfirmOpen] = useState(false);
+  const pendingDiscardActionRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     setCustomRules(toEditableCustomRules(props.rules));
@@ -176,6 +180,55 @@ export default function DomainRulesPage(props: DomainRulesPageProps) {
     if (!needle) return sortedGlobals;
     return sortedGlobals.filter((entry) => entry.domains.some((domain) => domain.includes(needle)));
   }, [filter, sortedGlobals]);
+
+  // deep49440 D2: unsaved rule edits (custom rules, global-rule
+  // exclusions, an in-progress new/edit form with content) are lost
+  // when the page unmounts or a refresh reloads props.rules over
+  // them, so leaving/refreshing must ask first, like the vault/Send
+  // editors. Compared normalized, so re-typing the same domains or
+  // toggling a rule back off does not look dirty.
+  const rulesDraftDirty = useMemo(() => {
+    if (!props.rules) return false;
+    const baselineRules = toEditableCustomRules(props.rules)
+      .map((rule) => ({ domains: normalizeDomainList(rule.domains), excluded: rule.excluded }));
+    const draftRules = customRules
+      .map((rule) => ({ domains: normalizeDomainList(rule.domains), excluded: rule.excluded }));
+    if (JSON.stringify(draftRules) !== JSON.stringify(baselineRules)) return true;
+    const baselineExcluded = new Set(
+      (props.rules.globalEquivalentDomains || []).filter((entry) => entry.excluded).map((entry) => entry.type)
+    );
+    if (excludedTypes.size !== baselineExcluded.size
+      || [...excludedTypes].some((type) => !baselineExcluded.has(type))) return true;
+    if (newRuleDomains?.some((domain) => domain.trim())) return true;
+    if (editingRuleId) {
+      const original = customRules.find((rule) => rule.id === editingRuleId);
+      const editing = normalizeDomainList(editingDomains);
+      if (JSON.stringify(editing) !== JSON.stringify(normalizeDomainList(original?.domains || []))) return true;
+    }
+    return false;
+  }, [props.rules, customRules, excludedTypes, newRuleDomains, editingRuleId, editingDomains]);
+  const rulesDraftDirtyRef = useRef(false);
+  rulesDraftDirtyRef.current = rulesDraftDirty;
+  const requestDiscardRulesDraft = useCallback((action: () => void): void => {
+    if (!rulesDraftDirtyRef.current) {
+      action();
+      return;
+    }
+    pendingDiscardActionRef.current = action;
+    setDiscardDraftConfirmOpen(true);
+  }, []);
+  useEffect(() => {
+    if (!rulesDraftDirty || typeof window === 'undefined') return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [rulesDraftDirty]);
+  useEffect(
+    () => installDirtyDraftLinkGuard(() => rulesDraftDirtyRef.current, requestDiscardRulesDraft),
+    [requestDiscardRulesDraft]
+  );
 
   function setCustomRuleEnabled(index: number, enabled: boolean): void {
     setCustomRules((rules) => rules.map((rule, ruleIndex) => ruleIndex === index ? { ...rule, excluded: !enabled } : rule));
@@ -393,7 +446,7 @@ export default function DomainRulesPage(props: DomainRulesPageProps) {
             <Save size={14} className="btn-icon" />
             {saving ? t('txt_saving') : t('txt_save')}
           </button>
-          <button type="button" className="btn btn-secondary" disabled={props.loading} onClick={props.onRefresh}>
+          <button type="button" className="btn btn-secondary" disabled={props.loading} onClick={() => requestDiscardRulesDraft(props.onRefresh)}>
             <RefreshCw size={14} className="btn-icon" />
             {t('txt_sync')}
           </button>
@@ -608,6 +661,25 @@ export default function DomainRulesPage(props: DomainRulesPageProps) {
           />
         </label>
       </ConfirmDialog>
+
+      <ConfirmDialog
+        open={discardDraftConfirmOpen}
+        title={t('txt_discard_unsaved_changes')}
+        message={t('txt_discard_unsaved_changes_message')}
+        confirmText={t('txt_discard')}
+        cancelText={t('txt_cancel')}
+        danger
+        onConfirm={() => {
+          const action = pendingDiscardActionRef.current;
+          pendingDiscardActionRef.current = null;
+          setDiscardDraftConfirmOpen(false);
+          action?.();
+        }}
+        onCancel={() => {
+          pendingDiscardActionRef.current = null;
+          setDiscardDraftConfirmOpen(false);
+        }}
+      />
     </div>
   );
 }

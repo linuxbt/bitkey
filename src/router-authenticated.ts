@@ -335,7 +335,15 @@ export async function handleAuthenticatedRoute(
     return handleBulkMoveCiphers(request, env, userId);
   }
 
-  const cipherMatch = path.match(/^\/api\/ciphers\/([a-f0-9-]+)(\/.*)?$/i);
+  // deep49440 B4: single-item ids are [^/]+, not UUID-shaped —
+  // legacy/imported non-UUID cipher, attachment and folder rows
+  // were unreachable for read/repair/delete. Reserved words are
+  // safe: the bulk routes above (import/delete/delete-permanent/
+  // restore/archive/unarchive/move/create, folders/delete) match
+  // first for their methods, and any other method on a reserved
+  // word lands in the single-item handler, which 404s on the
+  // missing row before any write, proof or budget.
+  const cipherMatch = path.match(/^\/api\/ciphers\/([^/]+)(\/.*)?$/i);
   if (cipherMatch) {
     const cipherId = cipherMatch[1];
     const subPath = cipherMatch[2] || '';
@@ -362,7 +370,7 @@ export async function handleAuthenticatedRoute(
     if (subPath === '/attachment/v2' && method === 'POST') return handleCreateAttachment(request, env, userId, cipherId);
     if (subPath === '/attachment' && method === 'POST') return handleCreateAttachment(request, env, userId, cipherId);
 
-    const attachmentMatch = subPath.match(/^\/attachment\/([a-f0-9-]+)$/i);
+    const attachmentMatch = subPath.match(/^\/attachment\/([^/]+)$/i);
     if (attachmentMatch) {
       const attachmentId = attachmentMatch[1];
       if (method === 'POST' || method === 'PUT') return handleUploadAttachment(request, env, userId, cipherId, attachmentId);
@@ -370,12 +378,12 @@ export async function handleAuthenticatedRoute(
       if (method === 'DELETE') return handleDeleteAttachment(request, env, userId, cipherId, attachmentId);
     }
 
-    const attachmentRenewMatch = subPath.match(/^\/attachment\/([a-f0-9-]+)\/renew$/i);
+    const attachmentRenewMatch = subPath.match(/^\/attachment\/([^/]+)\/renew$/i);
     if (attachmentRenewMatch && method === 'GET') {
       return handleRenewAttachmentUpload(request, env, userId, cipherId, attachmentRenewMatch[1]);
     }
 
-    const attachmentMetadataMatch = subPath.match(/^\/attachment\/([a-f0-9-]+)\/metadata$/i);
+    const attachmentMetadataMatch = subPath.match(/^\/attachment\/([^/]+)\/metadata$/i);
     if (attachmentMetadataMatch && (method === 'POST' || method === 'PUT')) {
       return handleUpdateAttachmentMetadata(request, env, userId, cipherId, attachmentMetadataMatch[1]);
     }
@@ -384,7 +392,7 @@ export async function handleAuthenticatedRoute(
       return handleBulkDeleteAttachments(request, env, userId, cipherId);
     }
 
-    const attachmentDeleteMatch = subPath.match(/^\/attachment\/([a-f0-9-]+)\/delete$/i);
+    const attachmentDeleteMatch = subPath.match(/^\/attachment\/([^/]+)\/delete$/i);
     if (attachmentDeleteMatch && method === 'POST') {
       return handleDeleteAttachment(request, env, userId, cipherId, attachmentDeleteMatch[1]);
     }
@@ -400,7 +408,7 @@ export async function handleAuthenticatedRoute(
     return handleBulkDeleteFolders(request, env, userId);
   }
 
-  const folderMatch = path.match(/^\/api\/folders\/([a-f0-9-]+)$/i);
+  const folderMatch = path.match(/^\/api\/folders\/([^/]+)$/i);
   if (folderMatch) {
     const folderId = folderMatch[1];
     if (method === 'GET') return handleGetFolder(request, env, userId, folderId);

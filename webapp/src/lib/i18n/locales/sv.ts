@@ -1680,6 +1680,18 @@ Object.assign(sv, { "txt_password_security_show_all": "Visa alla", "txt_password
   "txt_backup_warn_archive_near_limit": "Säkerhetskopiearkivet ligger på {percent} % av återställningsgränsen på {limit} MiB",
   "txt_backup_warn_manifest_near_limit": "Säkerhetskopians manifest ligger på {percent} % av återställningsgränsen på {limit} MiB",
   "txt_backup_warn_no_inner_layer_export": "BACKUP_ENCRYPTION_KEY är inte inställd: den här säkerhetskopian har inget inre krypteringslager, så en återställning laddar upp återställningsarkivet i klartext. Ställ in Secret så att klartext inte går över nätverket vid återställning",
+  "txt_admin_load_users_failed": "Det gick inte att läsa in användare",
+  "txt_admin_load_invites_failed": "Det gick inte att läsa in inbjudningar",
+  "txt_admin_update_user_status_failed": "Det gick inte att uppdatera användarstatus",
+  "txt_admin_delete_user_failed": "Det gick inte att ta bort användaren",
+  "txt_admin_load_audit_logs_failed": "Det gick inte att läsa in granskningsloggar",
+  "txt_admin_load_audit_log_settings_failed": "Det gick inte att läsa in inställningarna för granskningsloggen",
+  "txt_admin_save_audit_log_settings_failed": "Det gick inte att spara inställningarna för granskningsloggen",
+  "txt_admin_clear_audit_logs_failed": "Det gick inte att rensa granskningsloggarna",
+  "txt_backup_recommend_infinicloud_my_page_link": "Min sida",
+  "txt_backup_recommend_backblaze_buckets_link": "Buckets",
+  "txt_backup_recommend_backblaze_application_keys_link": "Programnycklar",
+  "txt_backup_replace_confirm_attachments_deleted": "Denna säkerhetskopia innehåller inga bilagor, så ersättningen tar också bort de nuvarande bilagorna.",
 });
 
 export default sv;

@@ -1,6 +1,7 @@
 import { DurableObject, waitUntil } from 'cloudflare:workers';
 import type { Env } from '../types';
 import { notifyMobilePush } from '../services/push-relay';
+import { primaryConsistentDb } from '../services/primary-db';
 import { hashNotificationStamp } from '../utils/notification-stamp';
 
 const SIGNALR_RECORD_SEPARATOR = 0x1e;
@@ -437,7 +438,11 @@ export class NotificationsHub extends DurableObject<Env> {
     deviceSessionStampHash: string | null
   ): Promise<boolean> {
     try {
-      const user = await this.env.DB
+      // deep49440 G4: revocation reads anchor to the primary — a
+      // lagging replica kept a revoked/banned session's socket
+      // receiving sync traffic until replication caught up.
+      const db = primaryConsistentDb(this.env.DB);
+      const user = await db
         .prepare('SELECT security_stamp, status FROM users WHERE id = ?')
         .bind(userId)
         .first<{ security_stamp: string; status: string }>();
@@ -445,7 +450,7 @@ export class NotificationsHub extends DurableObject<Env> {
       if (await hashNotificationStamp(user.security_stamp) !== securityStampHash) return false;
       if (deviceIdentifier) {
         if (!deviceSessionStampHash) return false;
-        const device = await this.env.DB
+        const device = await db
           .prepare('SELECT session_stamp, banned FROM devices WHERE user_id = ? AND device_identifier = ?')
           .bind(userId, deviceIdentifier)
           .first<{ session_stamp: string | null; banned: number }>();

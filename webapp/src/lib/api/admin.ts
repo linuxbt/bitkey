@@ -1,17 +1,18 @@
 import type { AdminInvite, AdminUser, AuditLogCategory, AuditLogEntry, AuditLogLevel, AuditLogListResult, AuditLogSettings, ListResponse } from '../types';
-import { parseJson, type AuthedFetch } from './shared';
+import { parseErrorMessage, parseJson, type AuthedFetch } from './shared';
+import { t } from '../i18n';
 import type { TwoFactorStepUpProof } from './auth';
 
 export async function listAdminUsers(authedFetch: AuthedFetch): Promise<AdminUser[]> {
   const resp = await authedFetch('/api/admin/users');
-  if (!resp.ok) throw new Error('Failed to load users');
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_admin_load_users_failed')));
   const body = await parseJson<ListResponse<AdminUser>>(resp);
   return body?.data || [];
 }
 
 export async function listAdminInvites(authedFetch: AuthedFetch): Promise<AdminInvite[]> {
   const resp = await authedFetch('/api/admin/invites?includeInactive=true');
-  if (!resp.ok) throw new Error('Failed to load invites');
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_admin_load_invites_failed')));
   const body = await parseJson<ListResponse<AdminInvite>>(resp);
   return body?.data || [];
 }
@@ -22,7 +23,7 @@ export async function createInvite(authedFetch: AuthedFetch, hours: number, mast
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ expiresInHours: hours, masterPasswordHash, ...stepUp }),
   });
-  if (!resp.ok) throw new Error('Create invite failed');
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_create_invite_failed')));
   // The create response is the one place the invite code/link is revealed;
   // the list endpoint only returns a masked code and an opaque id.
   return parseJson<AdminInvite>(resp);
@@ -34,7 +35,7 @@ export async function deleteInvite(authedFetch: AuthedFetch, code: string, maste
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ masterPasswordHash, ...stepUp }),
   });
-  if (!resp.ok) throw new Error('Delete invite failed');
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_delete_invite_failed')));
 }
 
 export async function deleteInvalidInvites(authedFetch: AuthedFetch, masterPasswordHash: string, stepUp: TwoFactorStepUpProof = {}): Promise<void> {
@@ -43,7 +44,7 @@ export async function deleteInvalidInvites(authedFetch: AuthedFetch, masterPassw
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ masterPasswordHash, ...stepUp }),
   });
-  if (!resp.ok) throw new Error('Delete invalid invites failed');
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_delete_invalid_invites_failed')));
 }
 
 export async function deleteAllInvites(authedFetch: AuthedFetch, masterPasswordHash: string, stepUp: TwoFactorStepUpProof = {}): Promise<void> {
@@ -52,7 +53,7 @@ export async function deleteAllInvites(authedFetch: AuthedFetch, masterPasswordH
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ masterPasswordHash, ...stepUp }),
   });
-  if (!resp.ok) throw new Error('Delete all invites failed');
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_delete_all_invites_failed')));
 }
 
 export async function setUserStatus(
@@ -67,7 +68,7 @@ export async function setUserStatus(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ status, masterPasswordHash, ...stepUp }),
   });
-  if (!resp.ok) throw new Error('Update user status failed');
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_admin_update_user_status_failed')));
 }
 
 export async function deleteUser(authedFetch: AuthedFetch, userId: string, masterPasswordHash: string, stepUp: TwoFactorStepUpProof = {}, selfConfirm?: { confirmSelfDelete: true; confirmEmail: string }): Promise<void> {
@@ -76,7 +77,7 @@ export async function deleteUser(authedFetch: AuthedFetch, userId: string, maste
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ masterPasswordHash, ...stepUp, ...(selfConfirm || {}) }),
   });
-  if (!resp.ok) throw new Error('Delete user failed');
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_admin_delete_user_failed')));
 }
 
 export interface AuditLogFilters {
@@ -100,7 +101,7 @@ export async function listAuditLogs(authedFetch: AuthedFetch, filters: AuditLogF
   if (filters.to) params.set('to', filters.to);
 
   const resp = await authedFetch(`/api/admin/logs?${params.toString()}`);
-  if (!resp.ok) throw new Error('Failed to load audit logs');
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_admin_load_audit_logs_failed')));
   const body = await parseJson<ListResponse<AuditLogEntry>>(resp);
   return {
     logs: body?.data || [],
@@ -113,7 +114,7 @@ export async function listAuditLogs(authedFetch: AuthedFetch, filters: AuditLogF
 
 export async function getAuditLogSettings(authedFetch: AuthedFetch): Promise<AuditLogSettings> {
   const resp = await authedFetch('/api/admin/logs/settings');
-  if (!resp.ok) throw new Error('Failed to load audit log settings');
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_admin_load_audit_log_settings_failed')));
   const body = await parseJson<AuditLogSettings & { object?: string }>(resp);
   return {
     retentionDays: body?.retentionDays ?? null,
@@ -127,7 +128,7 @@ export async function saveAuditLogSettings(authedFetch: AuthedFetch, settings: A
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...settings, masterPasswordHash, ...stepUp }),
   });
-  if (!resp.ok) throw new Error('Failed to save audit log settings');
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_admin_save_audit_log_settings_failed')));
   const body = await parseJson<AuditLogSettings & { object?: string }>(resp);
   return {
     retentionDays: body?.retentionDays ?? null,
@@ -138,7 +139,7 @@ export async function saveAuditLogSettings(authedFetch: AuthedFetch, settings: A
 export async function clearAuditLogs(authedFetch: AuthedFetch, masterPasswordHash: string, stepUp: TwoFactorStepUpProof = {}): Promise<number> {
   const resp = await authedFetch('/api/admin/logs', { method: 'DELETE',
     headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ masterPasswordHash, ...stepUp }) });
-  if (!resp.ok) throw new Error('Failed to clear audit logs');
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_admin_clear_audit_logs_failed')));
   const body = await parseJson<{ deleted?: number }>(resp);
   return Number(body?.deleted || 0);
 }

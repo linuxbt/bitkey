@@ -166,6 +166,10 @@ interface NodeWardenCsvData {
     httpAuthenticationEnabled: boolean | null;
     uriMatches: Array<number | null>;
   } | null;
+  // deep49440 C8: extension-JSON secureNote.type / creationDate
+  // (absent in older exports).
+  secureNoteType: number | null;
+  creationDate: string | null;
 }
 
 // Parse the nodewarden_data_json column written by current exports.
@@ -236,7 +240,14 @@ function parseNodeWardenCsvData(row: Record<string, string>): NodeWardenCsvData 
         };
       })
       .filter((entry) => !!entry.password);
-    return { fields, object, login, fido2Credentials, passwordHistory };
+    const rawSecureNote = parsed.secureNote && typeof parsed.secureNote === 'object'
+      ? (parsed.secureNote as Record<string, unknown>) : null;
+    const secureNoteType = rawSecureNote
+      && typeof rawSecureNote.type === 'number' && Number.isInteger(rawSecureNote.type)
+      ? rawSecureNote.type : null;
+    const creationDate = typeof parsed.creationDate === 'string' && parsed.creationDate.trim()
+      ? parsed.creationDate.trim() : null;
+    return { fields, object, login, fido2Credentials, passwordHistory, secureNoteType, creationDate };
   } catch {
     return 'invalid';
   }
@@ -424,6 +435,12 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
       // dates; the else-if dropped archivedDate on restore.
       if (deletedDate) cipher.deletedDate = deletedDate;
       if (archivedDate) cipher.archivedDate = archivedDate;
+      // deep49440 C8: creation time from the extension JSON; the
+      // plaintext import pipeline passes it to the server, which
+      // validates/clamps it like the JSON import path.
+      if (nodeWardenData && nodeWardenData.creationDate) {
+        cipher.creationDate = nodeWardenData.creationDate;
+      }
       return cipher;
     };
     const type = txt(row.type).toLowerCase() || 'login';
@@ -462,7 +479,7 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
           login: null,
           card: null,
           identity: null,
-          secureNote: { type: 0 },
+          secureNote: { type: nodeWardenData.secureNoteType ?? 0 },
           fields: exactFields,
           passwordHistory: null,
           sshKey: null,

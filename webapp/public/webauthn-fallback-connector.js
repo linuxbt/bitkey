@@ -2,7 +2,16 @@
   var params = new URLSearchParams(window.location.search);
   var sentSuccess = false;
   var running = false;
-  var allowedParentOriginsPromise = null;
+  // deep49440 H1: official browser-extension origins are public
+  // store IDs, hard-coded (keep in sync with
+  // OFFICIAL_BITWARDEN_BROWSER_EXTENSION_ORIGINS in
+  // src/utils/origins.ts); bootstrap no longer echoes configured
+  // https origins, and the extension parent needs only these.
+  var OFFICIAL_EXTENSION_ORIGINS = [
+    "chrome-extension://nngceckbapebfimnlniiiahkandclblb",
+    "chrome-extension://jbkfoedolllekgbhcbcoahefnbanhhlh",
+    "chrome-extension://ccnckbpmaceehanjmeomladnmlffdjgn",
+  ];
 
   var text = pickText(params.get("locale") || navigator.language || "en");
   document.documentElement.lang = params.get("locale") || navigator.language || "en";
@@ -80,22 +89,7 @@
   }
 
   function allowedParentOrigins() {
-    if (allowedParentOriginsPromise) return allowedParentOriginsPromise;
-    allowedParentOriginsPromise = fetch("/api/web-bootstrap", {
-      headers: { Accept: "application/json" },
-      credentials: "omit",
-    }).then(function (response) {
-      if (!response.ok) return [];
-      return response.json();
-    }).then(function (body) {
-      var origins = Array.isArray(body && body.webAuthnAllowedOrigins)
-        ? body.webAuthnAllowedOrigins
-        : [];
-      return origins.map(normalizeOrigin).filter(Boolean);
-    }).catch(function () {
-      return [];
-    });
-    return allowedParentOriginsPromise;
+    return OFFICIAL_EXTENSION_ORIGINS;
   }
 
   function trustedParentOrigin(allowedOrigins) {
@@ -123,7 +117,7 @@
   }
 
   async function postResult(message) {
-    var parentOrigin = trustedParentOrigin(await allowedParentOrigins());
+    var parentOrigin = trustedParentOrigin(allowedParentOrigins());
     if (parentOrigin) {
       if (window.opener && !window.opener.closed) {
         window.opener.postMessage(message, parentOrigin);
@@ -263,7 +257,7 @@
 
     try {
       // deep2280: untrusted parents must not trigger a credential prompt.
-      if (!trustedParentOrigin(await allowedParentOrigins())) {
+      if (!trustedParentOrigin(allowedParentOrigins())) {
         // deep3120: reset running — this early return bypassed the
         // catch, leaving the button dead for every later click.
         running = false;

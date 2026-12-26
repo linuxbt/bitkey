@@ -21,7 +21,7 @@ import {
   notifyUserCiphersSync,
   notifyUserVaultSync,
 } from '../durable/notifications-hub';
-import { jsonResponse, errorResponse } from '../utils/response';
+import { jsonResponse, errorResponse, unsupportedResponse } from '../utils/response';
 import { generateUUID } from '../utils/uuid';
 import { deleteBlobObject, getAttachmentObjectKey } from '../services/blob-store';
 import { parsePagination, encodeContinuationToken } from '../utils/pagination';
@@ -2468,6 +2468,36 @@ const CIPHER_WRAPPER_SIBLINGS = new Set([
   'totpToken', 'TotpToken', 'recoveryCode', 'RecoveryCode',
   'preserveRevisionDate', 'PreserveRevisionDate',
 ]);
+// deep49440 H2: this is a single-user instance with no
+// organizations/collections. A create/update/partial carrying a
+// non-empty organizationId/collectionIds (either spelling) used to
+// be silently stripped and stored as a personal item, so the client
+// believed the item was shared while it was not. Refuse with 501
+// instead; null / empty-string / [] (what personal-item clients
+// echo) pass unchanged.
+export function hasUnsupportedOrganizationScope(data: any): boolean {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  for (const key of ['organizationId', 'OrganizationId']) {
+    const value = data[key];
+    if (value !== undefined && value !== null
+      && !(typeof value === 'string' && value.trim() === '')) return true;
+  }
+  for (const key of ['collectionIds', 'CollectionIds']) {
+    const value = data[key];
+    if (value === undefined || value === null) continue;
+    if (Array.isArray(value)) {
+      if (value.some((entry) => entry !== null && entry !== undefined
+        && !(typeof entry === 'string' && entry.trim() === ''))) return true;
+    } else if (!(typeof value === 'string' && value.trim() === '')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const ORGANIZATION_SCOPE_UNSUPPORTED =
+  'Organization and collection ciphers are not supported by this server.';
+
 function unwrapCipherBody(body: any): { cipherData: any; error: string | null } {
   const hasCamel = Object.prototype.hasOwnProperty.call(body, 'cipher');
   const hasPascal = Object.prototype.hasOwnProperty.call(body, 'Cipher');
@@ -2520,6 +2550,9 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
   // Android client sends PascalCase "Cipher" for organization ciphers
   const { cipherData, error: createWrapperError } = unwrapCipherBody(body);
   if (createWrapperError) return errorResponse(createWrapperError, 400);
+  if (hasUnsupportedOrganizationScope(cipherData)) {
+    return unsupportedResponse(ORGANIZATION_SCOPE_UNSUPPORTED);
+  }
   const createShapeError = cipherPayloadShapeError(cipherData);
   if (createShapeError) return errorResponse(createShapeError, 400);
   const createTypedError = invalidTypedCipherField(cipherData);
@@ -2669,6 +2702,9 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
   // Android client sends PascalCase "Cipher" for organization ciphers
   const { cipherData, error: updateWrapperError } = unwrapCipherBody(body);
   if (updateWrapperError) return errorResponse(updateWrapperError, 400);
+  if (hasUnsupportedOrganizationScope(cipherData)) {
+    return unsupportedResponse(ORGANIZATION_SCOPE_UNSUPPORTED);
+  }
   // deep1080: an empty full-update must not clear folder/notes/fields/
   // typed payload via replacement semantics; return current as no-op.
   if (Object.keys(cipherData).length === 0) {
@@ -3505,6 +3541,9 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return errorResponse('Invalid JSON', 400);
   }
+  if (hasUnsupportedOrganizationScope(body)) {
+    return unsupportedResponse(ORGANIZATION_SCOPE_UNSUPPORTED);
+  }
   if (body.favorite !== undefined && typeof body.favorite !== 'boolean') {
     return errorResponse('favorite must be a boolean', 400);
   }
@@ -3558,20 +3597,29 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
       const folderOk = await verifyFolderOwnership(storage, folderId, userId);
       if (!folderOk) return errorResponse('Folder not found', 404);
     }
-    // A folder move counts toward the bulk volume budget (deep360
-    // #32); favorite-only partial updates and no-op moves do not.
-    if (normalizeOptionalId(cipher.folderId) !== folderId) {
-      const denied = await bulkCipherBudgetGate(
-        env, storage, userId, body as Record<string, unknown>, 1,
-        { action: 'Moving vault items', webVaultHint: 'move vault items' },
-        stepUpResult, budgetReservation
-      );
-      if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
-    }
     cipher.folderId = folderId;
   }
   if (body.favorite !== undefined) {
     cipher.favorite = body.favorite;
+  }
+  // deep49440 B2: a folder move counts toward the bulk volume
+  // budget (deep360 #32), and so does an actual favorite flip —
+  // looping the single-item partial endpoint could otherwise
+  // favorite-scramble the whole vault session-only. Same-value
+  // echoes count nothing, and move+favorite in one request count
+  // once (one item changed, one unit), exactly like the bulk
+  // operations count actually-affected items.
+  const folderChanged = normalizeOptionalId(cipher.folderId) !== originalFolderId;
+  const favoriteChanged = !!cipher.favorite !== originalFavorite;
+  if (folderChanged || favoriteChanged) {
+    const denied = await bulkCipherBudgetGate(
+      env, storage, userId, body as Record<string, unknown>, 1,
+      folderChanged
+        ? { action: 'Moving vault items', webVaultHint: 'move vault items' }
+        : { action: 'Changing vault item favorites', webVaultHint: 'change vault item favorites' },
+      stepUpResult, budgetReservation
+    );
+    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
   }
   // deep1320: no-op partial update returns current state with real
   // attachments, without a write or revision bump.

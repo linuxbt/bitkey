@@ -1370,8 +1370,17 @@ export async function buildBackupArchive(
         skippedInvalidAttachmentIds.push(attachmentId);
         continue;
       }
+      // deep49440 C3: same declared-size type check as the
+      // completed branch (deep43440 D8). Coercing via Number()
+      // promoted a claimed row whose size is a string/fraction/
+      // null (null matching an empty blob), exporting a row the
+      // restore validation then rejects; count it invalid instead.
+      if (typeof row.size !== 'number' || !Number.isSafeInteger(row.size) || row.size < 0) {
+        skippedInvalidAttachmentIds.push(attachmentId);
+        continue;
+      }
       const object = claimedKey ? await getBlobObject(env, claimedKey) : null;
-      if (object && object.size === (Number(row.size) || 0)) {
+      if (object && object.size === row.size) {
         await object.body?.cancel().catch(() => undefined);
         // Housekeeping only: if promotion fails the row stays claimed and
         // the next export re-verifies it; this archive already checked the

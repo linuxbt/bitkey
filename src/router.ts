@@ -34,7 +34,7 @@ function canServeWithUnsafeJwtSecret(path: string, method: string): boolean {
   // deep43440 C8: HEAD is the bodyless twin of the GET probes
   // above (health checks use it); the public route already serves
   // HEAD for both paths.
-  if (method === 'HEAD' && (path === '/config' || path === '/api/version')) return true;
+  if (method === 'HEAD' && (path === '/config' || path === '/api/config' || path === '/api/version')) return true;
   if (method === 'GET' && path === '/.well-known/appspecific/com.chrome.devtools.json') return true;
   if (method === 'GET' && path === '/fill-assist/manifest.json') return true;
   if (method === 'GET' && /^\/fill-assist\/[^/]+$/i.test(path)) return true;
@@ -48,8 +48,8 @@ function isImportRequest(request: Request, path: string, method: string): boolea
 
   if (method === 'POST') {
     if (path === '/api/ciphers/import') return true;
-    if (/^\/api\/ciphers\/[a-f0-9-]+\/attachment\/v2$/i.test(path)) return true;
-    if (/^\/api\/ciphers\/[a-f0-9-]+\/attachment\/[a-f0-9-]+$/i.test(path)) return true;
+    if (/^\/api\/ciphers\/[^/]+\/attachment\/v2$/i.test(path)) return true;
+    if (/^\/api\/ciphers\/[^/]+\/attachment\/[^/]+$/i.test(path)) return true;
   }
 
   return false;
@@ -98,7 +98,7 @@ function isUnauthenticatedBodyPath(path: string): boolean {
 
 function isLargeUploadPath(path: string): boolean {
   return (
-    /^\/api\/ciphers\/[a-f0-9-]+\/attachment\/[a-f0-9-]+$/i.test(path) ||
+    /^\/api\/ciphers\/[^/]+\/attachment\/[^/]+$/i.test(path) ||
     /^\/api\/sends\/[a-f0-9-]+\/file\/[a-f0-9-]+$/i.test(path) ||
     path === '/api/admin/backup/import'
   );

@@ -57,6 +57,9 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
   const [retiring, setRetiring] = useState(false);
   const [activeKey, setActiveKey] = useState<BackupPublicKeyResponse | null>(null);
   const [activeKeyUnavailable, setActiveKeyUnavailable] = useState(false);
+  // deep49440 C9: until the active-key load settles, "no active
+  // key" is unknown, not a fact — do not render none_active.
+  const [activeKeyLoaded, setActiveKeyLoaded] = useState(false);
   const [error, setError] = useState('');
   const [downloaded, setDownloaded] = useState(false);
   // Download read-back: the file the user re-selects from disk after
@@ -89,7 +92,10 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
     let cancelled = false;
     void props.onLoadPublicKey()
       .then((response) => {
-        if (!cancelled) setActiveKey(response);
+        if (!cancelled) {
+          setActiveKey(response);
+          setActiveKeyLoaded(true);
+        }
       })
       .catch(() => {
         if (!cancelled) setActiveKeyUnavailable(true);
@@ -220,6 +226,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
       });
       const response = await props.onRegisterPublicKey(material.publicKeyJson, masterPassword, stepUpCode);
       setActiveKey(response);
+      setActiveKeyLoaded(true);
       setActiveKeyUnavailable(false);
       setRetireNotice(null);
       // deep6240: registration succeeded — the generated material
@@ -286,6 +293,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
       });
       const response = await props.onRegisterPublicKey(importVerified.publicKeyJson, masterPassword, stepUpCode);
       setActiveKey(response);
+      setActiveKeyLoaded(true);
       setActiveKeyUnavailable(false);
       setRetireNotice(null);
       setMasterPassword('');
@@ -314,6 +322,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
     try {
       const response = await props.onRetirePublicKey(activeKey.keyId, masterPassword, stepUpCode);
       setActiveKey(null);
+      setActiveKeyLoaded(true);
       setMasterPassword('');
       setStepUpCode('');
       setRetireNotice({
@@ -399,7 +408,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
             {t('txt_backup_recovery_key_active', { keyId: activeKey.keyId })}
           </span>
         </div>
-      ) : activeKeyUnavailable ? null : (
+      ) : activeKeyUnavailable || !activeKeyLoaded ? null : (
         <div className="backup-recovery-active muted">{t('txt_backup_recovery_key_none_active')}</div>
       )}
 

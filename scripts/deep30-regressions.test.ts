@@ -40,7 +40,7 @@ async function fixture(ctx: test.TestContext) {
   await ensureStorageSchema(db);
   sqlite.prepare("INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,security_stamp,created_at,updated_at) VALUES('owner','owner@example.test','verifier','key',0,600000,'stamp','now','now')").run();
   const safeBind = (stmt: D1PreparedStatement, ...values: any[]) => stmt.bind(...values.map((v) => v === undefined ? null : v));
-  const env = { DB: db, JWT_SECRET: 'x'.repeat(40), ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64') } as unknown as Env;
+  const env = { DB: db, JWT_SECRET: 'x'.repeat(40), ACCOUNT_ENCRYPTION_KEY: '1R0HPuhHr2ritABBgTyGtH42ZXVGjc18CDDjFvgCpY4=' } // deep49440 F1: seal refuses constant-byte keys as unknown as Env;
   return { sqlite, db, safeBind, env };
 }
 

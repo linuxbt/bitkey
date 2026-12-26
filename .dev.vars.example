@@ -16,6 +16,19 @@
 # Production uses Cloudflare Secrets (Settings > Variables and Secrets)
 # with independently generated values; this file is only read by
 # `wrangler dev` on your own machine.
+#
+# Variable count (same accounting as the deployment guides): without remote
+# backups, production needs five variables — ADMIN_SETUP_KEY
+# (temporary, delete after registration), JWT_SECRET,
+# ACCOUNT_ENCRYPTION_KEY, WEBAUTHN_RP_ID (or WEBAUTHN_ALLOWED_ORIGINS),
+# and the SKIP_DEPENDENCY_INSTALL=1 *build* variable (not a runtime
+# variable, so it does not belong in this file) — four remain after
+# registration. Remote backups add three more, all remote-backup
+# only: BACKUP_SETTINGS_ENCRYPTION_KEY, BACKUP_ALLOWED_HOSTS and
+# BACKUP_ENCRYPTION_KEY. The commented optional variables at the
+# bottom (WEBAUTHN_RP_NAME, HIDE_WEB_VAULT, DISABLE_ICON_DOWNLOAD,
+# ENABLE_PUSH_RELAY, YUBICO_VALIDATION_URLS) are not counted and
+# unset means the default.
 
 # Strong random string, at least 32 characters (local-only value).
 JWT_SECRET=CHANGE-ME-generate-a-random-value
@@ -25,7 +38,10 @@ JWT_SECRET=CHANGE-ME-generate-a-random-value
 ACCOUNT_ENCRYPTION_KEY=CHANGE-ME-generate-a-random-value
 
 # Third independent 32-byte standard-Base64 value. Required before saving
-# WebDAV/S3 backup destination settings locally.
+# WebDAV/S3 backup destination settings locally. Remote-backup only:
+# if you are not testing remote backups, either generate a real value
+# anyway or delete/comment this line — a leftover placeholder value
+# fails the whole site closed (500), it is not ignored.
 BACKUP_SETTINGS_ENCRYPTION_KEY=CHANGE-ME-generate-a-random-value
 
 # Optional inner backup layer: another independent 32-byte standard-Base64

@@ -52,6 +52,7 @@ export interface BitwardenCipherInput {
   attachments?: Array<Record<string, unknown>> | null;
   deletedDate?: string | null;
   archivedDate?: string | null;
+  creationDate?: string | null;
   [key: string]: unknown;
 }
 
@@ -286,6 +287,10 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
       // of resurrecting it as a normal item.
       deletedDate: txt(item?.deletedDate) || null,
       archivedDate: txt(item?.archivedDate) || null,
+      // deep49440 C6: keep the source creation time (server
+      // validates/clamps); only a string value passes through.
+      creationDate: typeof item?.creationDate === 'string' && item.creationDate.trim()
+        ? item.creationDate.trim() : null,
       sshKey: item?.sshKey ?? null,
       bankAccount: item?.bankAccount ?? null,
       driversLicense: item?.driversLicense ?? null,

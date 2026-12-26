@@ -52,9 +52,141 @@ const SERVER_SECRET_NAMES = [
 // and warn instead.
 export const MIN_SERVER_KEY_DISTINCT_CHARS = 8;
 
+// deep49440 F8: distinct-character count is not entropy either — a
+// short block repeated to length ("abcd1234" x4, a base32 TOTP
+// secret built from one 8-char block) clears the distinct floor
+// with only the block's guessing cost. A value whose whole length
+// is one period repeated at least three times (truncated final
+// repeat allowed) is patterned, however diverse the block looks.
+// A random key has such a period with negligible probability.
+function hasPeriodicSequence(length: number, equal: (a: number, b: number) => boolean): boolean {
+  if (length < 12) return false;
+  const maxPeriod = Math.floor(length / 3);
+  for (let period = 1; period <= maxPeriod; period += 1) {
+    let periodic = true;
+    for (let index = period; index < length; index += 1) {
+      if (!equal(index, index - period)) { periodic = false; break; }
+    }
+    if (periodic) return true;
+  }
+  return false;
+}
+
+export function hasPeriodicPattern(value: string | undefined | null): boolean {
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  if (hasPeriodicSequence(trimmed.length, (a, b) => trimmed[a] === trimmed[b])) {
+    return true;
+  }
+  // The encoded spelling can hide a byte-level period (a repeating
+  // 8-byte block does not repeat in base64 text), so judge the
+  // decoded bytes of a canonical base64/base64url/hex value too.
+  for (const bytes of decodedSecretRepresentations(trimmed)) {
+    const periodic = hasPeriodicSequence(
+      bytes.length, (a, b) => bytes[a] === bytes[b]);
+    bytes.fill(0);
+    if (periodic) return true;
+  }
+  return false;
+}
+
 export function isLowEntropyServerKey(value: string | undefined | null): boolean {
   const trimmed = typeof value === 'string' ? value.trim() : '';
-  return trimmed.length > 0 && new Set(trimmed).size < MIN_SERVER_KEY_DISTINCT_CHARS;
+  return trimmed.length > 0
+    && (new Set(trimmed).size < MIN_SERVER_KEY_DISTINCT_CHARS
+      || hasPeriodicPattern(trimmed));
+}
+
+// deep49440 F4: the five server secrets must be distinct as bytes,
+// not just as spellings — the same 32 bytes written as standard
+// base64 in one slot and base64url/hex/raw text in another are one
+// key wearing two encodings, and role separation collapses exactly
+// as if the strings matched. Representations considered per value:
+// its UTF-8 bytes, its hex decoding, and its canonical
+// base64/base64url decoding. Only representations of at least 16
+// bytes participate, so short values cannot collide by accident.
+const MIN_SECRET_REPRESENTATION_BYTES = 16;
+
+function decodedSecretRepresentations(value: string): Uint8Array[] {
+  const out: Uint8Array[] = [];
+  if (/^[0-9a-fA-F]+$/.test(value) && value.length % 2 === 0
+    && value.length / 2 >= MIN_SECRET_REPRESENTATION_BYTES) {
+    const bytes = new Uint8Array(value.length / 2);
+    for (let index = 0; index < bytes.length; index += 1) {
+      bytes[index] = Number.parseInt(value.slice(index * 2, index * 2 + 2), 16);
+    }
+    out.push(bytes);
+  }
+  const unpadded = value.replace(/=+$/, '');
+  const standard = /^[A-Za-z0-9+/]+$/.test(unpadded);
+  const url = /^[A-Za-z0-9_-]+$/.test(unpadded);
+  if ((standard || url) && unpadded.length % 4 !== 1) {
+    try {
+      const binary = atob(unpadded.replace(/-/g, '+').replace(/_/g, '/')
+        .padEnd(Math.ceil(unpadded.length / 4) * 4, '='));
+      const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+      // Canonical spelling only (zero trailing bits): a lenient
+      // decoding of a non-canonical string is not an encoding an
+      // operator could have copied the key in.
+      const reencoded = btoa(binary).replace(/=+$/, '');
+      const canonical = standard
+        ? reencoded === unpadded
+        : reencoded.replace(/\+/g, '-').replace(/\//g, '_') === unpadded;
+      if (canonical && bytes.length >= MIN_SECRET_REPRESENTATION_BYTES) {
+        out.push(bytes);
+      } else {
+        bytes.fill(0);
+      }
+    } catch {
+      // Not decodable; the raw/hex representations still apply.
+    }
+  }
+  return out;
+}
+
+function secretByteRepresentations(value: string): Uint8Array[] {
+  const trimmed = value.trim();
+  const representations = decodedSecretRepresentations(trimmed);
+  const raw = new TextEncoder().encode(trimmed);
+  if (raw.length >= MIN_SECRET_REPRESENTATION_BYTES) representations.push(raw);
+  else raw.fill(0);
+  return representations;
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let index = 0; index < a.length; index += 1) diff |= a[index] ^ b[index];
+  return diff === 0;
+}
+
+/** True when two configured secrets are the same bytes in any encoding. */
+export function serverSecretsShareBytes(
+  a: string | undefined | null,
+  b: string | undefined | null
+): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  if (!a.trim() || !b.trim()) return false;
+  const left = secretByteRepresentations(a);
+  const right = secretByteRepresentations(b);
+  try {
+    return left.some((x) => right.some((y) => bytesEqual(x, y)));
+  } finally {
+    for (const bytes of [...left, ...right]) bytes.fill(0);
+  }
+}
+
+/** True when any two of the configured secrets share bytes (F4). */
+export function anyServerSecretsShareBytes(
+  values: Array<string | undefined | null>
+): boolean {
+  const configured = values.filter(
+    (value): value is string => typeof value === 'string' && value.trim().length > 0);
+  for (let i = 0; i < configured.length; i += 1) {
+    for (let j = i + 1; j < configured.length; j += 1) {
+      if (serverSecretsShareBytes(configured[i], configured[j])) return true;
+    }
+  }
+  return false;
 }
 
 /** Name of the first configured server secret that is a known dummy, or null. */

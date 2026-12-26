@@ -5,7 +5,7 @@ import { handleRequest } from './router';
 import { StorageService } from './services/storage';
 import { migrateLegacySendPasswords } from './services/storage-send-repo';
 import { migrateLegacyMasterPasswords } from './services/storage-user-repo';
-import { applyCors, jsonResponse } from './utils/response';
+import { applyCors, errorResponse, jsonResponse } from './utils/response';
 import { runScheduledBackupIfDue, type MaintenanceLeaseHandle } from './handlers/backup';
 import { purgeAllExpiredSends } from './handlers/sends-shared';
 import { purgeExpiredTrash } from './handlers/ciphers';
@@ -209,14 +209,21 @@ async function acquireScheduledMaintenanceLease(
   }
   const { token } = await response.json<{ token: string }>();
   let leaseLost = false;
+  // deep49440 G8: a successful heartbeat clears the latch — one
+  // transient DO/network failure used to poison the handle for
+  // the whole operation even though the lease was still held and
+  // later heartbeats succeeded. The sequence guard keeps a slow
+  // earlier response from overwriting a newer verdict.
+  let heartbeatSeq = 0;
   const heartbeat = setInterval(() => {
+    const seq = ++heartbeatSeq;
     void stub.fetch('https://backup-transfer/internal/touch-maintenance-lease', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token }),
     }).then((touchResponse) => {
-      if (!touchResponse.ok) leaseLost = true;
-    }).catch(() => { leaseLost = true; });
+      if (seq === heartbeatSeq) leaseLost = !touchResponse.ok;
+    }).catch(() => { if (seq === heartbeatSeq) leaseLost = true; });
   }, 30_000);
   let released = false;
   const release = (async () => {
@@ -309,8 +316,16 @@ async function fetchInner(request: Request, env: Env, ctx: ExecutionContext): Pr
         const method = normalizedRequest.method;
         const bootstrap = method === 'GET' && (requestPath === '/api/web-bootstrap' || requestPath === '/web-bootstrap');
         const registration = method === 'POST' && requestPath === '/api/accounts/register';
-        if (!bootstrap && !registration && method !== 'OPTIONS') {
-          return applyCors(normalizedRequest, jsonResponse({ message: 'Administrator setup required', error: 'Administrator setup required' }, 403), env);
+        // deep49440 H5: the public config/version probes official
+        // clients run before login stay available pre-setup (they
+        // carry no account data); everything else keeps the gate.
+        const publicProbe = (method === 'GET' || method === 'HEAD')
+          && (requestPath === '/config' || requestPath === '/api/config'
+            || requestPath === '/api/version');
+        if (!bootstrap && !registration && !publicProbe && method !== 'OPTIONS') {
+          // Unified error shape (message/error/error_description/
+          // ErrorModel), like every other API refusal.
+          return applyCors(normalizedRequest, errorResponse('Administrator setup required', 403), env);
         }
       }
     }

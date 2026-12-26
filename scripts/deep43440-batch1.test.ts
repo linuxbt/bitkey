@@ -318,8 +318,8 @@ test('deep43440 C8: HEAD /config and /api/version serve with unsafe JWT secret',
   const get = await handleRequest(
     new Request('https://vault.test/config', { method: 'GET' }), env);
   assert.equal(get.status, 200);
-  // Scope lock: only the two named HEAD probes were added.
+  // deep49440 H5: HEAD /api/config joined the probe exemption.
   const apiConfigHead = await handleRequest(
     new Request('https://vault.test/api/config', { method: 'HEAD' }), env);
-  assert.equal(apiConfigHead.status, 500);
+  assert.equal(apiConfigHead.status, 200);
 });

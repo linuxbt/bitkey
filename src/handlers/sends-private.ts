@@ -1,5 +1,5 @@
 import { Env, Send, SendAuthType, SendType } from '../types';
-import { StorageService } from '../services/storage';
+import { StorageService, primaryConsistentDb } from '../services/storage';
 import { enforceInstanceDailyLimit, refundInstanceDailyLimit, RateLimitService } from '../services/ratelimit';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { buildDirectUploadUrl, getSafeJwtSecret, parseDirectUploadPayload } from '../utils/direct-upload';
@@ -459,6 +459,10 @@ async function processSendFileUpload(
 }
 
 export async function handleGetSends(request: Request, env: Env, userId: string): Promise<Response> {
+  // deep49440 B1: primary-anchored entry; the rebound env carries
+  // the session into every helper below (lagging-replica reads made
+  // CAS/budget/owner checks disagree with the write).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   await purgeExpiredSendsForUser(env, storage, userId, request);
   const url = new URL(request.url);
@@ -522,6 +526,10 @@ export async function handleGetSends(request: Request, env: Env, userId: string)
 }
 
 export async function handleGetSend(request: Request, env: Env, userId: string, sendId: string): Promise<Response> {
+  // deep49440 B1: primary-anchored entry; the rebound env carries
+  // the session into every helper below (lagging-replica reads made
+  // CAS/budget/owner checks disagree with the write).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, userId);
 
@@ -533,6 +541,10 @@ export async function handleGetSend(request: Request, env: Env, userId: string, 
 }
 
 export async function handleCreateSend(request: Request, env: Env, userId: string): Promise<Response> {
+  // deep49440 B1: primary-anchored entry; the rebound env carries
+  // the session into every helper below (lagging-replica reads made
+  // CAS/budget/owner checks disagree with the write).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: unknown;
@@ -698,6 +710,10 @@ export async function handleCreateSend(request: Request, env: Env, userId: strin
 }
 
 export async function handleCreateFileSendV2(request: Request, env: Env, userId: string): Promise<Response> {
+  // deep49440 B1: primary-anchored entry; the rebound env carries
+  // the session into every helper below (lagging-replica reads made
+  // CAS/budget/owner checks disagree with the write).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const maxFileSize = getBlobStorageMaxBytes(env, LIMITS.send.maxFileSizeBytes);
 
@@ -902,6 +918,10 @@ export async function handleGetSendFileUpload(
   sendId: string,
   fileId: string
 ): Promise<Response> {
+  // deep49440 B1: primary-anchored entry; the rebound env carries
+  // the session into every helper below (lagging-replica reads made
+  // CAS/budget/owner checks disagree with the write).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, userId);
   if (!send || send.userId !== userId) {
@@ -963,6 +983,10 @@ export async function handleUploadSendFile(
   sendId: string,
   fileId: string
 ): Promise<Response> {
+  // deep49440 B1: primary-anchored entry; the rebound env carries
+  // the session into every helper below (lagging-replica reads made
+  // CAS/budget/owner checks disagree with the write).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, userId);
   if (!send || send.userId !== userId) {
@@ -985,6 +1009,10 @@ export async function handlePublicUploadSendFile(
   sendId: string,
   fileId: string
 ): Promise<Response> {
+  // deep49440 B1: primary-anchored entry; the rebound env carries
+  // the session into every helper below (lagging-replica reads made
+  // CAS/budget/owner checks disagree with the write).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const jwtSecret = getSafeJwtSecret(env);
   if (!jwtSecret) {
     return errorResponse('Server configuration error', 500);
@@ -1020,6 +1048,10 @@ export async function handlePublicUploadSendFile(
 }
 
 export async function handleUpdateSend(request: Request, env: Env, userId: string, sendId: string): Promise<Response> {
+  // deep49440 B1: primary-anchored entry; the rebound env carries
+  // the session into every helper below (lagging-replica reads made
+  // CAS/budget/owner checks disagree with the write).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, userId);
   // Past its deletion date the Send is purged, not editable: pushing the
@@ -1523,6 +1555,10 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
 }
 
 export async function handleDeleteSend(request: Request, env: Env, userId: string, sendId: string): Promise<Response> {
+  // deep49440 B1: primary-anchored entry; the rebound env carries
+  // the session into every helper below (lagging-replica reads made
+  // CAS/budget/owner checks disagree with the write).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, userId);
   if (!send || send.userId !== userId) {
@@ -1570,6 +1606,10 @@ export async function handleDeleteSend(request: Request, env: Env, userId: strin
 }
 
 export async function handleBulkDeleteSends(request: Request, env: Env, userId: string): Promise<Response> {
+  // deep49440 B1: primary-anchored entry; the rebound env carries
+  // the session into every helper below (lagging-replica reads made
+  // CAS/budget/owner checks disagree with the write).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
 
   let body: { ids?: unknown } & Record<string, unknown>;
@@ -1645,6 +1685,10 @@ export async function handleBulkDeleteSends(request: Request, env: Env, userId: 
 }
 
 export async function handleRemoveSendPassword(request: Request, env: Env, userId: string, sendId: string): Promise<Response> {
+  // deep49440 B1: primary-anchored entry; the rebound env carries
+  // the session into every helper below (lagging-replica reads made
+  // CAS/budget/owner checks disagree with the write).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, userId);
   if (!send || send.userId !== userId || await purgeExpiredSend(env, storage, send, request)) {
@@ -1681,6 +1725,10 @@ export async function handleRemoveSendPassword(request: Request, env: Env, userI
 }
 
 export async function handleRemoveSendAuth(request: Request, env: Env, userId: string, sendId: string): Promise<Response> {
+  // deep49440 B1: primary-anchored entry; the rebound env carries
+  // the session into every helper below (lagging-replica reads made
+  // CAS/budget/owner checks disagree with the write).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSendForUser(sendId, userId);
   if (!send || send.userId !== userId || await purgeExpiredSend(env, storage, send, request)) {

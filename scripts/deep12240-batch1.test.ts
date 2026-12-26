@@ -123,7 +123,9 @@ test('deep12240: normalize strips org/permission and snake scalar aliases', () =
   const cipher: any = {
     type: 1, name: enc(1),
     login: { username: enc(2), HttpAuthenticationEnabled: true },
-    organizationId: 'org-1', collectionIds: ['c1'], edit: false,
+    // deep49440 H2: non-empty org/collection scope is now 501;
+    // null/[] echoes still strip like the other server-owned fields.
+    organizationId: null, collectionIds: [], edit: false,
     viewPassword: false, organizationUseTotp: true, encryptedFor: 'u2',
     permissions: { delete: false },
     OrganizationId: 'org-2', CollectionIds: ['c2'], Edit: false,
@@ -222,7 +224,9 @@ test('deep12240: create keeps httpAuth, strips org fields, archived semantics', 
   const f = await fixture(ctx);
   let res = await handleCreateCipher(f.req({
     ...loginPayload(52, { httpAuthenticationEnabled: true }),
-    organizationId: 'org-1', collectionIds: ['c1'], edit: false,
+    // deep49440 H2: non-empty org/collection scope is now 501;
+    // null/[] echoes still strip like the other server-owned fields.
+    organizationId: null, collectionIds: [], edit: false,
     viewPassword: false, organizationUseTotp: true, encryptedFor: 'u2',
     permissions: { delete: false }, organization_id: 'org-2',
     folder_id: 'f9', created_at: 'x',

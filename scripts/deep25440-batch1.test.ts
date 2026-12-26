@@ -250,8 +250,10 @@ test('deep25440 H4: handwritten error JSON carries message', async (ctx) => {
 
 test('deep25440 H4: index administrator-setup error carries message', async (ctx) => {
   const f = await fixture(ctx, false);
+  // deep49440 H5: /api/config is a pre-setup probe now (200);
+  // a non-probe path still gets the unified 403 setup shape.
   const res = await worker.fetch(
-    new Request('https://vault.test/api/config', {
+    new Request('https://vault.test/api/sync', {
       headers: { 'CF-Connecting-IP': '203.0.113.10' },
     }),
     f.env, { waitUntil() {} } as unknown as ExecutionContext);

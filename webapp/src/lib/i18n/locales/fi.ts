@@ -1680,6 +1680,18 @@ Object.assign(fi, { "txt_password_security_show_all": "Näytä kaikki", "txt_pas
   "txt_backup_warn_archive_near_limit": "Varmuuskopioarkisto on {percent} % {limit} MiB:n palautusrajasta",
   "txt_backup_warn_manifest_near_limit": "Varmuuskopion manifesti on {percent} % {limit} MiB:n palautusrajasta",
   "txt_backup_warn_no_inner_layer_export": "BACKUP_ENCRYPTION_KEY ei ole asetettu: tässä varmuuskopiossa ei ole sisäistä salauskerrosta, joten sen palauttaminen lataa selväkielisen palautusarkiston. Aseta Secret, jotta selväkieli ei kulje verkossa palautuksen aikana",
+  "txt_admin_load_users_failed": "Käyttäjien lataaminen epäonnistui",
+  "txt_admin_load_invites_failed": "Kutsujen lataaminen epäonnistui",
+  "txt_admin_update_user_status_failed": "Käyttäjän tilan päivittäminen epäonnistui",
+  "txt_admin_delete_user_failed": "Käyttäjän poistaminen epäonnistui",
+  "txt_admin_load_audit_logs_failed": "Tarkastuslokien lataaminen epäonnistui",
+  "txt_admin_load_audit_log_settings_failed": "Tarkastuslokin asetusten lataaminen epäonnistui",
+  "txt_admin_save_audit_log_settings_failed": "Tarkastuslokin asetusten tallentaminen epäonnistui",
+  "txt_admin_clear_audit_logs_failed": "Tarkastuslokien tyhjentäminen epäonnistui",
+  "txt_backup_recommend_infinicloud_my_page_link": "Oma sivu",
+  "txt_backup_recommend_backblaze_buckets_link": "Buckets",
+  "txt_backup_recommend_backblaze_application_keys_link": "Sovellusavaimet",
+  "txt_backup_replace_confirm_attachments_deleted": "Tämä varmuuskopio ei sisällä liitteitä, joten korvaaminen poistaa myös nykyiset liitteet.",
 });
 
 export default fi;

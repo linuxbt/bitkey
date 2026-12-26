@@ -41,6 +41,7 @@ import {
 import { base64UrlToBytes, bytesToBase64Url } from '../crypto/backup-v4/base64.js';
 import { writeAuditEvent } from './audit-events';
 import { assertManifestAttachmentBlobsShape } from '../../shared/backup-schema.js';
+import { isLowEntropyServerKey } from '../config/known-dummy-secrets';
 
 const BACKUP_PUBLIC_KEY_TABLE = 'backup_public_keys';
 
@@ -713,6 +714,34 @@ async function deriveSignerKeyEncryptionKey(rootSecret: string | undefined, salt
 // JWT_SECRET: the README allows rotating JWT_SECRET after migration, and a
 // rotation must not make the stored signer key unreadable.
 async function sealSignerPrivateKey(env: Env, privateKey: Uint8Array): Promise<string> {
+  // deep49440 F1: sealing (encrypt direction) requires the same
+  // canonical, non-low-entropy ACCOUNT_ENCRYPTION_KEY every other
+  // encrypt path demands — HKDF over a hand-typed or constant-byte
+  // value made the signer envelope guessable. Unsealing stays
+  // tolerant (openSignerPrivateKey derives from the raw value as
+  // before), so an envelope sealed before this gate still opens;
+  // only writing a new one is refused. The derivation itself is
+  // unchanged, so existing envelopes stay readable.
+  const accountKey = typeof env.ACCOUNT_ENCRYPTION_KEY === 'string'
+    ? env.ACCOUNT_ENCRYPTION_KEY.trim() : '';
+  let canonical = /^[A-Za-z0-9+/]{43}=$/.test(accountKey);
+  if (canonical) {
+    try {
+      const bytes = Uint8Array.from(atob(accountKey), (char) => char.charCodeAt(0));
+      canonical = bytes.length === 32
+        && btoa(String.fromCharCode(...bytes)) === accountKey;
+      bytes.fill(0);
+    } catch {
+      canonical = false;
+    }
+  }
+  if (!canonical || isLowEntropyServerKey(accountKey)) {
+    throw new Error(
+      'ACCOUNT_ENCRYPTION_KEY must be an independent random 32-byte key encoded as standard Base64 ' +
+      'with sufficient entropy before the backup signer key can be sealed. ' +
+      'Existing sealed signer keys stay readable; replace the key and reset the signer ' +
+      'via POST /api/admin/backup/signer-key/reset.');
+  }
   const key = await deriveSignerKeyEncryptionKey(env.ACCOUNT_ENCRYPTION_KEY, 'bitkey.backup-signer.private-key.v2');
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ciphertext = await crypto.subtle.encrypt(
@@ -1005,49 +1034,57 @@ async function loadAuthenticatedSigner(env: Env, row: BackupSignerRow): Promise<
     throw new Error(UNAUTHENTICATED_SIGNER_ERROR);
   }
   const opened = await openSignerPrivateKey(env, row.private_key);
-  if (!hasMac && !await proveLegacySignerRow(row, opened.privateKey)) {
-    throw new Error(UNAUTHENTICATED_SIGNER_ERROR);
-  }
-  let privateKeyEnvelope = row.private_key;
-  if (opened.needsRewrap) {
-    privateKeyEnvelope = await sealSignerPrivateKey(env, opened.privateKey);
-  }
-  // Upgrade legacy rows in place: assign an epoch + MAC (and record
-  // the state) once the pair has proved itself.
-  if (!hasMac || opened.needsRewrap || (Number(row.epoch) || 0) === 0) {
-    const epoch = (Number(row.epoch) || 0) > 0
-      ? Number(row.epoch)
-      : await nextTrustAnchorEpoch(env, TRUST_ANCHOR_STATE_SIGNER, 0);
-    const mac = await signerRowMac(env, { ...row, private_key: privateKeyEnvelope, epoch });
-    if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup signer key');
-    await writeTrustAnchorState(env, TRUST_ANCHOR_STATE_SIGNER, epoch, row.key_id);
-    const upgrade = await env.DB.prepare(
-      `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET private_key = ?, mac = ?, epoch = ?
-       WHERE singleton = 1 AND key_id = ? AND mac = ?`
-    ).bind(privateKeyEnvelope, mac, epoch, row.key_id, String(row.mac || '')).run();
-    if (Number(upgrade.meta?.changes ?? 0) === 0) {
-      // CAS lost: a concurrent request upgraded (or replaced) the row
-      // first. Accept only if the stored row is the same key, now
-      // MAC-authenticated; anything else is a signer swap — fail closed
-      // instead of signing with a key the row no longer holds.
-      const current = await env.DB.prepare(
-        `SELECT key_id, alg, public_key, private_key, created_at, mac, epoch FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
-      ).first<BackupSignerRow>();
-      if (!current || current.key_id !== row.key_id
-        || current.public_key !== row.public_key
-        || !String(current.mac || '').trim()
-        || !await signerRowAuthenticated(env, current)) {
-        throw new Error(UNAUTHENTICATED_SIGNER_ERROR);
+  // deep49440 F11: a load that fails after unsealing (proof,
+  // rewrap, upgrade CAS, alg resolution) wipes the unsealed copy;
+  // only a successful return transfers ownership to the caller.
+  try {
+    if (!hasMac && !await proveLegacySignerRow(row, opened.privateKey)) {
+      throw new Error(UNAUTHENTICATED_SIGNER_ERROR);
+    }
+    let privateKeyEnvelope = row.private_key;
+    if (opened.needsRewrap) {
+      privateKeyEnvelope = await sealSignerPrivateKey(env, opened.privateKey);
+    }
+    // Upgrade legacy rows in place: assign an epoch + MAC (and record
+    // the state) once the pair has proved itself.
+    if (!hasMac || opened.needsRewrap || (Number(row.epoch) || 0) === 0) {
+      const epoch = (Number(row.epoch) || 0) > 0
+        ? Number(row.epoch)
+        : await nextTrustAnchorEpoch(env, TRUST_ANCHOR_STATE_SIGNER, 0);
+      const mac = await signerRowMac(env, { ...row, private_key: privateKeyEnvelope, epoch });
+      if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup signer key');
+      await writeTrustAnchorState(env, TRUST_ANCHOR_STATE_SIGNER, epoch, row.key_id);
+      const upgrade = await env.DB.prepare(
+        `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET private_key = ?, mac = ?, epoch = ?
+         WHERE singleton = 1 AND key_id = ? AND mac = ?`
+      ).bind(privateKeyEnvelope, mac, epoch, row.key_id, String(row.mac || '')).run();
+      if (Number(upgrade.meta?.changes ?? 0) === 0) {
+        // CAS lost: a concurrent request upgraded (or replaced) the row
+        // first. Accept only if the stored row is the same key, now
+        // MAC-authenticated; anything else is a signer swap — fail closed
+        // instead of signing with a key the row no longer holds.
+        const current = await env.DB.prepare(
+          `SELECT key_id, alg, public_key, private_key, created_at, mac, epoch FROM ${BACKUP_SIGNER_KEY_TABLE} WHERE singleton = 1`
+        ).first<BackupSignerRow>();
+        if (!current || current.key_id !== row.key_id
+          || current.public_key !== row.public_key
+          || !String(current.mac || '').trim()
+          || !await signerRowAuthenticated(env, current)) {
+          throw new Error(UNAUTHENTICATED_SIGNER_ERROR);
+        }
       }
     }
+    const publicKey = base64UrlToBytes(row.public_key);
+    return {
+      keyId: row.key_id,
+      alg: resolveStoredDsa(row.alg, publicKey.byteLength),
+      publicKey,
+      privateKey: opened.privateKey,
+    };
+  } catch (error) {
+    opened.privateKey.fill(0);
+    throw error;
   }
-  const publicKey = base64UrlToBytes(row.public_key);
-  return {
-    keyId: row.key_id,
-    alg: resolveStoredDsa(row.alg, publicKey.byteLength),
-    publicKey,
-    privateKey: opened.privateKey,
-  };
 }
 
 export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> {
@@ -1065,16 +1102,28 @@ export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> 
     return loadAuthenticatedSigner(env, existing);
   }
   const signer = await generateBackupSignerKey();
-  const sealed = await sealSignerPrivateKey(env, signer.privateKey);
   const createdAt = new Date().toISOString();
-  const epoch = await nextTrustAnchorEpoch(
-    env, TRUST_ANCHOR_STATE_SIGNER, Number(existing.epoch) || 0);
-  const mac = await signerRowMac(env, {
-    key_id: signer.keyId, alg: signer.alg,
-    public_key: bytesToBase64Url(signer.publicKey),
-    private_key: sealed, created_at: createdAt, epoch,
-  });
-  if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup signer key');
+  let sealed: string;
+  let epoch: number;
+  let mac: string | null;
+  try {
+    sealed = await sealSignerPrivateKey(env, signer.privateKey);
+    epoch = await nextTrustAnchorEpoch(
+      env, TRUST_ANCHOR_STATE_SIGNER, Number(existing.epoch) || 0);
+    mac = await signerRowMac(env, {
+      key_id: signer.keyId, alg: signer.alg,
+      public_key: bytesToBase64Url(signer.publicKey),
+      private_key: sealed, created_at: createdAt, epoch,
+    });
+  } catch (error) {
+    // deep49440 F11: generated-but-never-stored signer is wiped.
+    signer.privateKey.fill(0);
+    throw error;
+  }
+  if (!mac) {
+    signer.privateKey.fill(0);
+    throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup signer key');
+  }
   // State first, like every other trust anchor: claiming the row
   // before recording the state left a crash window where the row
   // existed but no state matched it, bricking the signer for every
@@ -1091,7 +1140,8 @@ export async function ensureBackupSignerKey(env: Env): Promise<BackupSignerKey> 
   if (!stateError) {
     const update = await env.DB.prepare(
       `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET key_id = ?, alg = ?, public_key = ?, private_key = ?, created_at = ?, mac = ?, epoch = ? WHERE singleton = 1 AND key_id = ''`
-    ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, createdAt, mac, epoch).run();
+    ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, createdAt, mac, epoch).run()
+      .catch((error) => { signer.privateKey.fill(0); throw error; });
     if (Number(update.meta?.changes ?? 0) !== 0) return signer;
   }
   // deep43440 D10: our generated signer lost / will not be
@@ -1194,7 +1244,11 @@ export async function resetBackupSignerKey(
       } else if (!String(existing.mac || '').trim()) {
         try {
           const opened = await openSignerPrivateKey(env, existing.private_key);
-          proven = await proveLegacySignerRow(existing, opened.privateKey);
+          try {
+            proven = await proveLegacySignerRow(existing, opened.privateKey);
+          } finally {
+            opened.privateKey.fill(0);
+          }
         } catch {
           proven = false;
         }
@@ -1215,92 +1269,99 @@ export async function resetBackupSignerKey(
   }
 
   const signer = await generateBackupSignerKey();
-  const sealed = await sealSignerPrivateKey(env, signer.privateKey);
-  const now = new Date().toISOString();
-  const epoch = await nextTrustAnchorEpoch(
-    env, TRUST_ANCHOR_STATE_SIGNER, Number(existing?.epoch) || 0);
-  const mac = await signerRowMac(env, {
-    key_id: signer.keyId, alg: signer.alg,
-    public_key: bytesToBase64Url(signer.publicKey),
-    private_key: sealed, created_at: now, epoch,
-  });
-  if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup signer key');
-  // State first (deep600 #14): replaying the pre-reset row afterwards
-  // mismatches epoch+subject even though its MAC still verifies.
-  await writeTrustAnchorState(env, TRUST_ANCHOR_STATE_SIGNER, epoch, signer.keyId);
-  let changes: number;
-  if (existing) {
-    const update = await env.DB.prepare(
-      `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET key_id = ?, alg = ?, public_key = ?, private_key = ?, created_at = ?, mac = ?, epoch = ?
-       WHERE singleton = 1 AND key_id = ?`
-    ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, now, mac, epoch,
-      String(existing.key_id || '')).run();
-    changes = Number(update.meta?.changes ?? 0);
-  } else {
-    const insert = await env.DB.prepare(
-      `INSERT OR IGNORE INTO ${BACKUP_SIGNER_KEY_TABLE} (singleton, key_id, alg, public_key, private_key, created_at, mac, epoch)
-       VALUES (1, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, now, mac, epoch).run();
-    changes = Number(insert.meta?.changes ?? 0);
-  }
-  if (changes !== 1) {
-    throw new Error('Backup signer key changed concurrently; retry the reset');
-  }
-
-  let pinnedPreviousSigner = false;
-  if (options.pinPreviousSigner && previousKeyId && previousPublicKey
-      && previousKeyId !== signer.keyId) {
-    try {
-      await addTrustedBackupSignerKey(env, previousKeyId, previousPublicKey);
-      pinnedPreviousSigner = true;
-    } catch (error) {
-      // Already pinned is fine; anything else must not hide that the reset
-      // itself succeeded. deep3600: the throw below used to skip the
-      // audit write entirely, so a completed reset left no trail —
-      // record it here, marked pinFailed, then throw as before.
-      if (!(error instanceof Error && /UNIQUE constraint failed/i.test(error.message))) {
-        await writeSignerResetAuditBestEffort(env, {
-          actorUserId: userId,
-          action: 'backup_signer_key_reset',
-          category: 'security',
-          level: 'security',
-          targetType: 'backup_signer_key',
-          targetId: signer.keyId,
-          // pinFailed is the explicit marker; reason duplicates it
-          // under a key the audit metadata allowlist already keeps.
-          metadata: {
-            keyId: signer.keyId, previousKeyId,
-            pinnedPreviousSigner: false, pinFailed: true,
-            reason: 'previous_signer_pin_failed',
-          },
-        });
-        throw new Error(
-          `Signer key was reset to ${signer.keyId}, but pinning the previous signer failed: ${
-            error instanceof Error ? error.message : String(error)}. `
-          + `Previous signer keyId=${previousKeyId} publicKey=${previousPublicKey} — pin it manually to keep old archives restorable`
-        );
-      }
-      pinnedPreviousSigner = true;
+  // deep49440 F11: the reset result carries only the public key;
+  // the generated private key is wiped on every path (sealed copy
+  // in D1 is unaffected).
+  try {
+    const sealed = await sealSignerPrivateKey(env, signer.privateKey);
+    const now = new Date().toISOString();
+    const epoch = await nextTrustAnchorEpoch(
+      env, TRUST_ANCHOR_STATE_SIGNER, Number(existing?.epoch) || 0);
+    const mac = await signerRowMac(env, {
+      key_id: signer.keyId, alg: signer.alg,
+      public_key: bytesToBase64Url(signer.publicKey),
+      private_key: sealed, created_at: now, epoch,
+    });
+    if (!mac) throw new Error('A root secret (ACCOUNT_ENCRYPTION_KEY) is required to authenticate the backup signer key');
+    // State first (deep600 #14): replaying the pre-reset row afterwards
+    // mismatches epoch+subject even though its MAC still verifies.
+    await writeTrustAnchorState(env, TRUST_ANCHOR_STATE_SIGNER, epoch, signer.keyId);
+    let changes: number;
+    if (existing) {
+      const update = await env.DB.prepare(
+        `UPDATE ${BACKUP_SIGNER_KEY_TABLE} SET key_id = ?, alg = ?, public_key = ?, private_key = ?, created_at = ?, mac = ?, epoch = ?
+         WHERE singleton = 1 AND key_id = ?`
+      ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, now, mac, epoch,
+        String(existing.key_id || '')).run();
+      changes = Number(update.meta?.changes ?? 0);
+    } else {
+      const insert = await env.DB.prepare(
+        `INSERT OR IGNORE INTO ${BACKUP_SIGNER_KEY_TABLE} (singleton, key_id, alg, public_key, private_key, created_at, mac, epoch)
+         VALUES (1, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(signer.keyId, signer.alg, bytesToBase64Url(signer.publicKey), sealed, now, mac, epoch).run();
+      changes = Number(insert.meta?.changes ?? 0);
     }
-  }
+    if (changes !== 1) {
+      throw new Error('Backup signer key changed concurrently; retry the reset');
+    }
 
-  await writeSignerResetAuditBestEffort(env, {
-    actorUserId: userId,
-    action: 'backup_signer_key_reset',
-    category: 'security',
-    level: 'security',
-    targetType: 'backup_signer_key',
-    targetId: signer.keyId,
-    metadata: { keyId: signer.keyId, previousKeyId, pinnedPreviousSigner },
-  });
-  return {
-    keyId: signer.keyId,
-    publicKey: bytesToBase64Url(signer.publicKey),
-    alg: signer.alg,
-    previousKeyId,
-    previousPublicKey,
-    pinnedPreviousSigner,
-  };
+    let pinnedPreviousSigner = false;
+    if (options.pinPreviousSigner && previousKeyId && previousPublicKey
+        && previousKeyId !== signer.keyId) {
+      try {
+        await addTrustedBackupSignerKey(env, previousKeyId, previousPublicKey);
+        pinnedPreviousSigner = true;
+      } catch (error) {
+        // Already pinned is fine; anything else must not hide that the reset
+        // itself succeeded. deep3600: the throw below used to skip the
+        // audit write entirely, so a completed reset left no trail —
+        // record it here, marked pinFailed, then throw as before.
+        if (!(error instanceof Error && /UNIQUE constraint failed/i.test(error.message))) {
+          await writeSignerResetAuditBestEffort(env, {
+            actorUserId: userId,
+            action: 'backup_signer_key_reset',
+            category: 'security',
+            level: 'security',
+            targetType: 'backup_signer_key',
+            targetId: signer.keyId,
+            // pinFailed is the explicit marker; reason duplicates it
+            // under a key the audit metadata allowlist already keeps.
+            metadata: {
+              keyId: signer.keyId, previousKeyId,
+              pinnedPreviousSigner: false, pinFailed: true,
+              reason: 'previous_signer_pin_failed',
+            },
+          });
+          throw new Error(
+            `Signer key was reset to ${signer.keyId}, but pinning the previous signer failed: ${
+              error instanceof Error ? error.message : String(error)}. `
+            + `Previous signer keyId=${previousKeyId} publicKey=${previousPublicKey} — pin it manually to keep old archives restorable`
+          );
+        }
+        pinnedPreviousSigner = true;
+      }
+    }
+
+    await writeSignerResetAuditBestEffort(env, {
+      actorUserId: userId,
+      action: 'backup_signer_key_reset',
+      category: 'security',
+      level: 'security',
+      targetType: 'backup_signer_key',
+      targetId: signer.keyId,
+      metadata: { keyId: signer.keyId, previousKeyId, pinnedPreviousSigner },
+    });
+    return {
+      keyId: signer.keyId,
+      publicKey: bytesToBase64Url(signer.publicKey),
+      alg: signer.alg,
+      previousKeyId,
+      previousPublicKey,
+      pinnedPreviousSigner,
+    };
+  } finally {
+    signer.privateKey.fill(0);
+  }
 }
 
 export async function getBackupSignerPublicKeyExport(

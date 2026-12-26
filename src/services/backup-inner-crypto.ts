@@ -1,5 +1,5 @@
 import type { Env } from '../types';
-import { isLowEntropyServerKey } from '../config/known-dummy-secrets';
+import { isLowEntropyServerKey, serverSecretsShareBytes } from '../config/known-dummy-secrets';
 import { encrypt as xaesEncrypt, decrypt as xaesDecrypt } from '../crypto/backup-v4/xaes';
 
 // CONTRACT: optional inner encryption layer for instance backups.
@@ -90,7 +90,12 @@ function innerKeyBytes(env: Env, purpose: 'encrypt' | 'decrypt'): Uint8Array {
       || !/^[A-Za-z0-9+/]{43}=$/.test(encoded) || decoded.length !== 32
       || bytesToBase64(decoded) !== encoded
       || [env.JWT_SECRET, env.ACCOUNT_ENCRYPTION_KEY, env.BACKUP_SETTINGS_ENCRYPTION_KEY, env.ADMIN_SETUP_KEY]
-        .some((other) => typeof other === 'string' && other.trim() === encoded)) {
+        .some((other) => typeof other === 'string'
+          && (other.trim() === encoded
+            // deep49440 F4: same bytes in another encoding
+            // (base64url/hex/raw) are the same key; refuse on
+            // encrypt, keep decrypting existing data.
+            || (purpose === 'encrypt' && serverSecretsShareBytes(other, encoded))))) {
     decoded.fill(0);
     throw new BackupInnerKeyError('BACKUP_ENCRYPTION_KEY must be an independent base64-encoded random 32-byte key');
   }

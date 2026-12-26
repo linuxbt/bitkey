@@ -1757,6 +1757,18 @@ const zhTW: Record<string, string> = {
   "txt_backup_warn_archive_near_limit": "備份封存檔已達 {limit} MiB 還原上限的 {percent}%",
   "txt_backup_warn_manifest_near_limit": "備份清單已達 {limit} MiB 還原上限的 {percent}%",
   "txt_backup_warn_no_inner_layer_export": "未設定 BACKUP_ENCRYPTION_KEY：此備份沒有內層加密，還原它會上傳明文還原封存檔。請設定該 Secret，使還原時明文不經過網路",
+  "txt_admin_load_users_failed": "載入使用者失敗",
+  "txt_admin_load_invites_failed": "載入邀請失敗",
+  "txt_admin_update_user_status_failed": "更新使用者狀態失敗",
+  "txt_admin_delete_user_failed": "刪除使用者失敗",
+  "txt_admin_load_audit_logs_failed": "載入稽核日誌失敗",
+  "txt_admin_load_audit_log_settings_failed": "載入稽核日誌設定失敗",
+  "txt_admin_save_audit_log_settings_failed": "儲存稽核日誌設定失敗",
+  "txt_admin_clear_audit_logs_failed": "清空稽核日誌失敗",
+  "txt_backup_recommend_infinicloud_my_page_link": "我的頁面",
+  "txt_backup_recommend_backblaze_buckets_link": "儲存桶",
+  "txt_backup_recommend_backblaze_application_keys_link": "應用程式金鑰",
+  "txt_backup_replace_confirm_attachments_deleted": "此備份不包含附件，替換還原還會刪除目前附件。",
 };
 
 export default zhTW;

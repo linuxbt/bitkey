@@ -12,7 +12,7 @@ export default function NotFoundPage(props: NotFoundPageProps) {
     <main className="not-found-page">
       <section className="not-found-shell" aria-labelledby="not-found-title">
         <div className="not-found-brand">
-          <img src="/nodewarden-logo.svg" alt="Bitkey logo" className="not-found-logo" />
+          <img src="/nodewarden-logo.svg" alt="" className="not-found-logo" />
           <span className="not-found-wordmark">Bitkey</span>
         </div>
         <div className="not-found-copy">

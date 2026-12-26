@@ -882,7 +882,7 @@ export default function VaultEditor(props: VaultEditorProps) {
           </button>
         )}
       </div>
-      {props.localError && <div className="local-error">{props.localError}</div>}
+      {props.localError && <div className="local-error" role="alert">{props.localError}</div>}
       {totpQrOpen && typeof document !== 'undefined' ? createPortal((
         <div className="dialog-mask totp-scan-mask open" onClick={(event) => event.target === event.currentTarget && setTotpQrOpen(false)}>
           <section ref={totpQrTrap.ref} tabIndex={-1} onKeyDown={totpQrTrap.onKeyDown} className="dialog-card totp-scan-dialog open" role="dialog" aria-modal="true" aria-label={t('txt_scan_totp_qr')}>

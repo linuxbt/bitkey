@@ -359,7 +359,7 @@ export default function PublicSendPage(props: PublicSendPageProps) {
             <Eye size={14} className="inline-status-icon" /> {t('txt_send_unavailable')}
           </p>
         )}
-        {!!error && <p className="local-error">{error}</p>}
+        {!!error && <p className="local-error" role="alert">{error}</p>}
       </StandalonePageFrame>
     </div>
   );

@@ -1,3 +1,5 @@
+import { hasPeriodicPattern } from '../config/known-dummy-secrets';
+
 const TOTP_STEP_SECONDS = 30;
 const TOTP_DIGITS = 6;
 const TOTP_WINDOW = 1; // current step ±1 (owner decision 2026-12-25, reverted from current-step-only): tolerates small clock drift between authenticator and server
@@ -171,6 +173,9 @@ export function isTotpSecretStrongEnough(secretRaw: string | undefined | null): 
   // enrolled patterned secret keeps working for login/disable.
   const normalized = normalizeBase32(parseTotpInput(secretRaw || '').secret);
   if (new Set(normalized).size < 8) return false;
+  // deep49440 F8: a repeated block ("ABCDEFGH" x4) clears the
+  // distinct floor with only the block's guessing cost.
+  if (hasPeriodicPattern(normalized)) return false;
   // deep1800: verification only ever computes 6-digit/30s codes, so
   // an otpauth URI declaring other digits/period would enroll a
   // factor the authenticator app and this server disagree on.

@@ -666,13 +666,29 @@ for (const flag of ['ENABLE_API_KEY', 'ENABLE_SEND', 'ENABLE_INVITES']) {
 const PUBLIC_ASSET_EXTENSIONS = new Set([
   '.png', '.ico', '.svg', '.webmanifest', '.html', '.js', '.md',
 ]);
+// deep49440 E6: code/document assets (.html/.js/.md) publish by
+// exact relative-path whitelist, not by extension — any other
+// html/js/md dropped into public/ would otherwise ship verbatim
+// and be served unauthenticated (a stray export, notes file or
+// injected page). Adding one is a deliberate edit here.
+const PUBLIC_CODE_ASSET_ALLOWLIST = new Set([
+  'webauthn-connector.html',
+  'webauthn-connector.js',
+  'webauthn-fallback-connector.html',
+  'webauthn-fallback-connector.js',
+  'webauthn-mobile-connector.html',
+  'webauthn-mobile-connector.js',
+  'payment-logos/NOTICE.md',
+]);
+const PUBLIC_CODE_ASSET_EXTENSIONS = new Set(['.html', '.js', '.md']);
 const PUBLIC_SECRET_SHAPE_RE =
   /(^|[._-])(secret|secrets|credential|credentials|export|backup|recovery|restore|token|password|passwd|private|keystore|seed|mnemonic|vault)([._-]|$)|^\.env|\.(env|pem|key|p12|pfx|kdbx|zip|json|csv|sql|toml|ya?ml|txt)$/i;
 function assertNoSymlinkedBuildPaths(): void {
   const publicDir = path.resolve(rootDir, 'public');
-  const walk = (dir: string): void => {
+  const walk = (dir: string, relPrefix = ''): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
       if (entry.isSymbolicLink()) {
         throw new Error(`Refusing to build: symlinked public asset ${full}`);
       }
@@ -686,7 +702,7 @@ function assertNoSymlinkedBuildPaths(): void {
           '(secret/export-shaped or dot path segment; public/ is copied verbatim into dist)');
       }
       if (entry.isDirectory()) {
-        walk(full);
+        walk(full, rel);
         continue;
       }
       const ext = path.extname(entry.name).toLowerCase();
@@ -698,6 +714,11 @@ function assertNoSymlinkedBuildPaths(): void {
         throw new Error(
           `Refusing to build: public asset ${full} is not a publishable static asset ` +
           '(secret/export-shaped or non-allowlisted extension; public/ is copied verbatim into dist)');
+      }
+      if (PUBLIC_CODE_ASSET_EXTENSIONS.has(ext) && !PUBLIC_CODE_ASSET_ALLOWLIST.has(rel)) {
+        throw new Error(
+          `Refusing to build: public asset ${full} is not a publishable static asset ` +
+          '(html/js/md publish by exact filename whitelist only; public/ is copied verbatim into dist)');
       }
     }
   };
@@ -1095,6 +1116,59 @@ export default defineConfig(({ mode }) => {
           '**/vault*.gz',
           '**/*-vault.gz',
           '**/*_vault.gz',
+          // deep49440 E7: mirror the remaining .gitignore
+          // secret/export shapes (plain backup/export txt+csv+json
+          // names, recovery-key text, wallet/tmp files) and the new
+          // certificate/markdown/html/spreadsheet/authenticator
+          // dump shapes, so the dev server never serves them from
+          // the allowed repo root.
+          '**/backup.json',
+          '**/backup-data.json',
+          '**/backup.txt',
+          '**/export.txt',
+          '**/vault-backup.txt',
+          '**/backup-*.txt',
+          '**/export-*.txt',
+          '**/*-export.txt',
+          '**/backup-*.csv',
+          '**/export-*.csv',
+          '**/*recovery-key*.txt',
+          '**/*.wallet',
+          '**/*.tmp-*',
+          '**/*.crt',
+          '**/*.cer',
+          '**/backup.md',
+          '**/export.md',
+          '**/vault.md',
+          '**/passwords.md',
+          '**/credentials.md',
+          '**/secrets.md',
+          '**/*-export.md',
+          '**/*_export.md',
+          '**/backup.html',
+          '**/export.html',
+          '**/vault.html',
+          '**/passwords.html',
+          '**/credentials.html',
+          '**/secrets.html',
+          '**/*-export.html',
+          '**/*_export.html',
+          '**/backup.xlsx',
+          '**/export.xlsx',
+          '**/vault.xlsx',
+          '**/passwords.xlsx',
+          '**/credentials.xlsx',
+          '**/secrets.xlsx',
+          '**/*-export.xlsx',
+          '**/*_export.xlsx',
+          '**/backup.xls',
+          '**/export.xls',
+          '**/vault.xls',
+          '**/passwords.xls',
+          '**/*authenticator*.json',
+          '**/*authenticator*.txt',
+          '**/*totp*.json',
+          '**/*totp*.txt',
         ],
       },
       proxy: {

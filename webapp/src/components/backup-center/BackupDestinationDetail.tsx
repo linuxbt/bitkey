@@ -108,7 +108,7 @@ function renderRecommendedProviderDetails(provider: RecommendedProvider) {
         <div className="backup-recommendation-steps">
           <div className="backup-recommendation-step">
             <strong>1.</strong> {t('txt_backup_recommend_infinicloud_step_2_prefix')}{' '}
-            <a href="https://infini-cloud.net/en/modules/mypage/usage/" target="_blank" rel="noreferrer">My Page</a>
+            <a href="https://infini-cloud.net/en/modules/mypage/usage/" target="_blank" rel="noreferrer">{t('txt_backup_recommend_infinicloud_my_page_link')}</a>
             {t('txt_backup_recommend_infinicloud_step_2_suffix')}
           </div>
           <div className="backup-recommendation-step">
@@ -124,7 +124,7 @@ function renderRecommendedProviderDetails(provider: RecommendedProvider) {
         <div className="backup-recommendation-steps">
           <div className="backup-recommendation-step">
             <strong>1.</strong> {t('txt_backup_recommend_backblaze_step_2_prefix')}{' '}
-            <a href={provider.bucketsUrl} target="_blank" rel="noreferrer">Buckets</a>
+            <a href={provider.bucketsUrl} target="_blank" rel="noreferrer">{t('txt_backup_recommend_backblaze_buckets_link')}</a>
             {t('txt_backup_recommend_backblaze_step_2_suffix')}
           </div>
           <div className="backup-recommendation-step">
@@ -132,7 +132,7 @@ function renderRecommendedProviderDetails(provider: RecommendedProvider) {
           </div>
           <div className="backup-recommendation-step">
             <strong>3.</strong> {t('txt_backup_recommend_backblaze_step_4_prefix')}{' '}
-            <a href={provider.applicationKeysUrl} target="_blank" rel="noreferrer">Application Keys</a>
+            <a href={provider.applicationKeysUrl} target="_blank" rel="noreferrer">{t('txt_backup_recommend_backblaze_application_keys_link')}</a>
             {t('txt_backup_recommend_backblaze_step_4_suffix')}
           </div>
           <div className="backup-recommendation-step">

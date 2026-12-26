@@ -36,6 +36,7 @@ import {
 import { calcTotpNow, type TotpCodeResult } from '@/lib/crypto';
 import { repromptApprovalKey } from '@/lib/reprompt';
 import { installDirtyDraftLinkGuard } from '@/lib/dirty-draft-navigation';
+import { useMobileSidebarFocus } from '@/lib/mobile-sidebar';
 import { getLockGeneration, isLockGenerationCurrent } from '@/lib/lock-generation';
 import { computeSshFingerprint, generateDefaultSshKeyMaterial } from '@/lib/ssh';
 import { ChevronLeft } from 'lucide-preact';
@@ -245,6 +246,12 @@ export default function VaultPage(props: VaultPageProps) {
     mobileSidebarToggleKeyRef.current = props.mobileSidebarToggleKey;
     setMobileSidebarOpen((open) => !open);
   }, [props.mobileSidebarToggleKey]);
+  // deep49440 D7: Escape closes the mobile sheet, focus moves in
+  // on open and back to the toggle on close.
+  const mobileSidebarRef = useMobileSidebarFocus<HTMLElement>(
+    isMobileLayout && mobileSidebarOpen,
+    useCallback(() => setMobileSidebarOpen(false), [])
+  );
 
   useEffect(() => {
     const onQuickAdd = () => {
@@ -1538,6 +1545,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
           folderSortMenuOpen={folderSortMenuOpen}
           folderSortMenuRef={folderSortMenuRef}
           onCloseMobileSidebar={handleCloseMobileSidebar}
+          sidebarRef={mobileSidebarRef}
           onChangeFilter={setSidebarFilter}
           onOpenDeleteAllFolders={handleOpenDeleteAllFolders}
           onOpenCreateFolder={handleOpenCreateFolder}

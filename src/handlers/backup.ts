@@ -280,14 +280,21 @@ export async function acquireBackupMaintenanceLease(
   // DO unreachable) is recorded, not swallowed — assertLeaseHeld()
   // then refuses the destructive/byte-releasing step.
   let leaseLost = false;
+  // deep49440 G8: a successful heartbeat clears the latch — one
+  // transient DO/network failure used to poison the handle for
+  // the whole operation even though the lease was still held and
+  // later heartbeats succeeded. The sequence guard keeps a slow
+  // earlier response from overwriting a newer verdict.
+  let heartbeatSeq = 0;
   const heartbeat = setInterval(() => {
+    const seq = ++heartbeatSeq;
     void stub.fetch('https://backup-transfer/internal/touch-maintenance-lease', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token }),
     }).then((touchResponse) => {
-      if (!touchResponse.ok) leaseLost = true;
-    }).catch(() => { leaseLost = true; });
+      if (seq === heartbeatSeq) leaseLost = !touchResponse.ok;
+    }).catch(() => { if (seq === heartbeatSeq) leaseLost = true; });
   }, 30_000);
   let released = false;
   const release = (async () => {
@@ -1169,11 +1176,41 @@ export async function rebuildRemoteArchiveRegistry(
       // entries commit only once the archive is accepted.
       const refsSet = new Set<string>();
       const pendingBlobs = new Map<string, { sizeBytes: number; sha256Hex?: string }>();
+      const seenBlobs = new Map<string, { sizeBytes: number; sha256Hex?: string }>();
       let refsOverCap = false;
-      for (const blob of manifest.attachmentBlobs || []) {
-        const blobName = String(blob?.blobName || '').trim();
-        if (!blobName || !isSafeBackupAttachmentBlobName(blobName)) continue;
-        if (refsSet.has(blobName)) continue;
+      // deep49440 C2: a malformed blob entry (non-string/unsafe
+      // blobName, or a size that is not a safe integer within
+      // 0..2^31) must not be silently dropped while the archive
+      // registers without that ref — orphan pruning could then
+      // delete a blob this archive still references, and a coerced
+      // size (string/fraction/huge) poisons the blob index. Any
+      // anomaly skips + negative-caches the whole archive,
+      // unregistered, like the over-cap case below.
+      let invalidBlobEntry = manifest.attachmentBlobs !== undefined
+        && !Array.isArray(manifest.attachmentBlobs);
+      for (const blob of Array.isArray(manifest.attachmentBlobs) ? manifest.attachmentBlobs : []) {
+        const blobName = typeof blob?.blobName === 'string' ? blob.blobName : '';
+        const sizeBytes = blob?.sizeBytes;
+        if (!blobName || blobName !== blobName.trim()
+          || !isSafeBackupAttachmentBlobName(blobName)
+          || typeof sizeBytes !== 'number' || !Number.isSafeInteger(sizeBytes)
+          || sizeBytes < 0 || sizeBytes > 2 ** 31) {
+          invalidBlobEntry = true;
+          break;
+        }
+        const sha256Hex = typeof blob.sha256Hex === 'string'
+          && /^[0-9a-f]{64}$/i.test(blob.sha256Hex) ? blob.sha256Hex.toLowerCase() : undefined;
+        const seen = seenBlobs.get(blobName);
+        if (seen) {
+          // Identical repeats dedupe (deep37440 C-L3); a repeat
+          // disagreeing on size/hash is an anomaly.
+          if (seen.sizeBytes !== sizeBytes || seen.sha256Hex !== sha256Hex) {
+            invalidBlobEntry = true;
+            break;
+          }
+          continue;
+        }
+        seenBlobs.set(blobName, { sizeBytes, ...(sha256Hex ? { sha256Hex } : {}) });
         refsSet.add(blobName);
         if (refsSet.size > REMOTE_ATTACHMENT_INDEX_MAX_REFS) {
           refsOverCap = true;
@@ -1183,10 +1220,7 @@ export async function rebuildRemoteArchiveRegistry(
         // manifest). Sync-skip still content-hash-verifies the remote
         // blob before trusting it (deep480 #3), so this cannot skip
         // over a missing/corrupt blob.
-        const sizeBytes = Number(blob.sizeBytes);
-        const sha256Hex = typeof blob.sha256Hex === 'string'
-          && /^[0-9a-f]{64}$/i.test(blob.sha256Hex) ? blob.sha256Hex.toLowerCase() : undefined;
-        if (Number.isFinite(sizeBytes) && sizeBytes >= 0 && !index.blobs.has(blobName)) {
+        if (!index.blobs.has(blobName)) {
           pendingBlobs.set(blobName, { sizeBytes, ...(sha256Hex ? { sha256Hex } : {}) });
         }
       }
@@ -1197,7 +1231,7 @@ export async function rebuildRemoteArchiveRegistry(
           refsOverCap = true;
         }
       }
-      if (refsOverCap) {
+      if (refsOverCap || invalidBlobEntry) {
         recordFailure(fileName, listedSize || file.bytes.byteLength);
         skipped.push(fileName);
         continue;
@@ -3302,7 +3336,7 @@ export async function handleDownloadAdminRemoteBackup(request: Request, env: Env
  * export (the backup is incomplete) and a missing inner
  * encryption layer (restore uploads plaintext). Synthesized from
  * the structured manifest fields — never echoing manifest text,
- * which a forged archive controls — at most two bounded strings,
+ * which a forged archive controls — at most four bounded strings,
  * matching the existing warnings: string[] shape the UI joins
  * into the restore guidance. When the signature was not verified
  * (always the case for V4 archives server-side), each warning is
@@ -3315,6 +3349,16 @@ export function remoteInspectManifestWarnings(
   if (!manifest) return [];
   const prefix = signatureVerified ? '' : 'Unverified manifest: ';
   const warnings: string[] = [];
+  // deep49440 C1: an archive exported without attachments restores
+  // attachment-less; that must be named before restore, not only
+  // discoverable from the structured field below. Only an explicit
+  // false counts — a missing/malformed includes object invents
+  // nothing.
+  if (manifest.includes?.attachments === false) {
+    warnings.push(
+      `${prefix}This backup was exported without attachments; ` +
+      'restoring it does not restore any attachment files');
+  }
   const skipped = manifest.skippedPendingAttachments;
   if (typeof skipped === 'number' && Number.isSafeInteger(skipped) && skipped > 0) {
     warnings.push(
@@ -3333,7 +3377,7 @@ export function remoteInspectManifestWarnings(
       `${prefix}This backup has no inner encryption layer (BACKUP_ENCRYPTION_KEY was ` +
       'not set at export), so restoring it uploads the plaintext restore archive');
   }
-  return warnings.slice(0, 3).map((warning) => warning.slice(0, 512));
+  return warnings.slice(0, 4).map((warning) => warning.slice(0, 512));
 }
 
 export async function handleInspectAdminRemoteBackup(request: Request, env: Env, actorUser: User): Promise<Response> {
@@ -3456,6 +3500,10 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
       // deep18240: structured counterparts of the manifest
       // warnings above (null when the manifest is unreadable);
       // additive fields, existing consumers ignore them.
+      // deep49440 C1: includesAttachments likewise (null when the
+      // manifest is unreadable or the flag is not a boolean).
+      includesAttachments: typeof archiveManifest?.includes?.attachments === 'boolean'
+        ? archiveManifest.includes.attachments : null,
       skippedPendingAttachments: archiveManifest
         && typeof archiveManifest.skippedPendingAttachments === 'number'
         && Number.isSafeInteger(archiveManifest.skippedPendingAttachments)

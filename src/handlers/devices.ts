@@ -878,33 +878,30 @@ export async function handleGetAuthorizedDevices(request: Request, env: Env, use
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const pagination = parsePagination(new URL(request.url))
     ?? { limit: LIMITS.pagination.maxPageSize, offset: 0 };
-  const [deviceRows, trusted, onlineDeviceIdentifiers] = await Promise.all([
-    storage.getDevicesByUserId(userId, pagination.limit + 1, pagination.offset),
-    storage.getTrustedDeviceTokenSummariesByUserId(userId, pagination.limit + 1),
+  // deep49440 H3: one deterministic union page (stored devices +
+  // trusted-only placeholders, device_identifier tiebreaker) —
+  // paging the two sources separately skipped/repeated rows.
+  const [rows, onlineDeviceIdentifiers] = await Promise.all([
+    storage.getAuthorizedDevicePage(userId, pagination.limit + 1, pagination.offset),
     getOnlineUserDevices(env, userId),
   ]);
-  const devices = deviceRows.slice(0, pagination.limit);
+  const hasNext = rows.length > pagination.limit;
+  const page = hasNext ? rows.slice(0, pagination.limit) : rows;
   const onlineSet = new Set(onlineDeviceIdentifiers);
 
-  const trustedByIdentifier = new Map(trusted.map(row => [row.deviceIdentifier, row]));
-
-  const knownIdentifiers = new Set<string>();
-  const data: Array<Record<string, unknown>> = devices.map(device => {
-    knownIdentifiers.add(device.deviceIdentifier);
-    const trustedInfo = trustedByIdentifier.get(device.deviceIdentifier);
-    return {
-      ...buildDeviceResponse(device),
-      online: onlineSet.has(device.deviceIdentifier),
-      trusted: !!trustedInfo,
-      canTrustPermanently: trustedInfo?.canTrustPermanently ?? false,
-      trustedTokenCount: trustedInfo?.tokenCount || 0,
-      trustedUntil: trustedInfo?.expiresAt ? new Date(trustedInfo.expiresAt).toISOString() : null,
-      object: 'device',
-    };
-  });
-
-  for (const row of trusted) {
-    if (knownIdentifiers.has(row.deviceIdentifier)) continue;
+  const data: Array<Record<string, unknown>> = page.map((row) => {
+    const trustedInfo = row.trusted;
+    if (row.device) {
+      return {
+        ...buildDeviceResponse(row.device),
+        online: onlineSet.has(row.deviceIdentifier),
+        trusted: !!trustedInfo,
+        canTrustPermanently: trustedInfo?.canTrustPermanently ?? false,
+        trustedTokenCount: trustedInfo?.tokenCount || 0,
+        trustedUntil: trustedInfo?.expiresAt ? new Date(trustedInfo.expiresAt).toISOString() : null,
+        object: 'device',
+      };
+    }
     const placeholderDevice: Device = {
       userId,
       deviceIdentifier: row.deviceIdentifier,
@@ -922,7 +919,7 @@ export async function handleGetAuthorizedDevices(request: Request, env: Env, use
       createdAt: '',
       updatedAt: '',
     };
-    data.push({
+    return {
       ...buildDeviceResponse(placeholderDevice),
       // deep3240: PascalCase twin, like buildDeviceResponse emits.
       IsTrusted: true,
@@ -932,18 +929,15 @@ export async function handleGetAuthorizedDevices(request: Request, env: Env, use
       hasStoredDevice: false,
       online: onlineSet.has(row.deviceIdentifier),
       trusted: true,
-      canTrustPermanently: row.canTrustPermanently,
-      trustedTokenCount: row.tokenCount,
-      trustedUntil: row.expiresAt ? new Date(row.expiresAt).toISOString() : null,
+      canTrustPermanently: trustedInfo?.canTrustPermanently ?? false,
+      trustedTokenCount: trustedInfo?.tokenCount || 0,
+      trustedUntil: trustedInfo?.expiresAt ? new Date(trustedInfo.expiresAt).toISOString() : null,
       object: 'device',
-    });
-  }
+    };
+  });
 
-  const hasNext = deviceRows.length > pagination.limit
-    || trusted.length > pagination.limit
-    || data.length > pagination.limit;
   return jsonResponse({
-    data: data.slice(0, pagination.limit),
+    data,
     object: 'list',
     continuationToken: hasNext ? encodeContinuationToken(pagination.offset + pagination.limit) : null,
   });

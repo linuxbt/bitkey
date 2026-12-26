@@ -1760,6 +1760,18 @@ Object.assign(en, {
   "txt_backup_warn_archive_near_limit": "Backup archive is at {percent}% of the {limit} MiB restore limit",
   "txt_backup_warn_manifest_near_limit": "Backup manifest is at {percent}% of the {limit} MiB restore limit",
   "txt_backup_warn_no_inner_layer_export": "BACKUP_ENCRYPTION_KEY is not set: this backup has no inner encryption layer, so restoring it uploads the plaintext restore archive. Set the Secret to keep plaintext off the network on restore",
+  "txt_admin_load_users_failed": "Failed to load users",
+  "txt_admin_load_invites_failed": "Failed to load invites",
+  "txt_admin_update_user_status_failed": "Failed to update user status",
+  "txt_admin_delete_user_failed": "Failed to delete user",
+  "txt_admin_load_audit_logs_failed": "Failed to load audit logs",
+  "txt_admin_load_audit_log_settings_failed": "Failed to load audit log settings",
+  "txt_admin_save_audit_log_settings_failed": "Failed to save audit log settings",
+  "txt_admin_clear_audit_logs_failed": "Failed to clear audit logs",
+  "txt_backup_recommend_infinicloud_my_page_link": "My Page",
+  "txt_backup_recommend_backblaze_buckets_link": "Buckets",
+  "txt_backup_recommend_backblaze_application_keys_link": "Application Keys",
+  "txt_backup_replace_confirm_attachments_deleted": "This backup does not include attachments, so replacing will also delete the current attachments.",
 });
 
 export default en;

@@ -4,6 +4,10 @@ import { applyAuditLogRetention } from './audit-events';
 import { isRestoreQuiesceActive } from './backup-import';
 import { cleanupRateLimitTables } from './ratelimit';
 import { StorageService } from './storage';
+import {
+  INSTANCE_FILE_USAGE_RECONCILE_SQL,
+  USER_VAULT_USAGE_RECONCILE_SQLS,
+} from './storage-quota';
 
 // Deterministic lifecycle caps for session-class tables, run from cron
 // (every 5 minutes) instead of relying on probabilistic write-time
@@ -356,6 +360,35 @@ export async function runMaintenanceSweep(
       'FROM audit_logs) WHERE rn > ? LIMIT ?)',
       [MAINTENANCE_CAPS.auditLogsPerActor, maxDeletes], deleted, 'auditLogsPerActorCap',
       auditCapBatches);
+  }
+  if (await quiesced()) return { skipped: true, deleted, heavyCapsRun, dailyCapsRun };
+
+  // --- Orphaned attachment rows + derived-counter reconcile (daily) -----
+  // deep49440 G2: an attachment row whose cipher is gone (FK
+  // cascade not guaranteed on D1) held instance file quota
+  // forever and kept its blob "live" for the orphan-blob sweep.
+  // Bounded batches like every other cap; the row delete fires
+  // the instance-usage AFTER DELETE trigger, and the blob itself
+  // is then reclaimed by sweepOrphanedAttachmentBlobs under its
+  // usual age gate. Daily tier: the NOT EXISTS probe scans the
+  // attachments table, and orphan rows are inert until then.
+  // deep49440 G1: both derived quota counters (instance file
+  // usage singleton, per-user vault usage) reconcile from the
+  // real tables on the same daily slot — trigger drift otherwise
+  // repaired only at a schema-version bump. Orphan rows go
+  // first so the reconcile already excludes them. Same
+  // statements the schema bootstrap runs (storage-quota.ts).
+  if (dailyCapsRun) {
+    await runBoundedDeleteBatches(db,
+      'DELETE FROM attachments WHERE id IN (' +
+      'SELECT id FROM attachments WHERE NOT EXISTS (' +
+      'SELECT 1 FROM ciphers WHERE ciphers.id = attachments.cipher_id) LIMIT ?)',
+      [maxDeletes], deleted, 'orphanedAttachmentRows');
+    if (await quiesced()) return { skipped: true, deleted, heavyCapsRun, dailyCapsRun };
+    await db.prepare(INSTANCE_FILE_USAGE_RECONCILE_SQL).run();
+    for (const sql of USER_VAULT_USAGE_RECONCILE_SQLS) {
+      await db.prepare(sql).run();
+    }
   }
   if (await quiesced()) return { skipped: true, deleted, heavyCapsRun, dailyCapsRun };
 

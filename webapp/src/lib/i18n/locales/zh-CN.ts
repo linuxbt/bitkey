@@ -1710,6 +1710,18 @@ Object.assign(zhCN, {
   "txt_backup_warn_archive_near_limit": "备份归档已达 {limit} MiB 恢复上限的 {percent}%",
   "txt_backup_warn_manifest_near_limit": "备份清单已达 {limit} MiB 恢复上限的 {percent}%",
   "txt_backup_warn_no_inner_layer_export": "未设置 BACKUP_ENCRYPTION_KEY：此备份没有内层加密，恢复它会上传明文恢复归档。请设置该 Secret，使恢复时明文不经过网络",
+  "txt_admin_load_users_failed": "加载用户失败",
+  "txt_admin_load_invites_failed": "加载邀请失败",
+  "txt_admin_update_user_status_failed": "更新用户状态失败",
+  "txt_admin_delete_user_failed": "删除用户失败",
+  "txt_admin_load_audit_logs_failed": "加载审计日志失败",
+  "txt_admin_load_audit_log_settings_failed": "加载审计日志设置失败",
+  "txt_admin_save_audit_log_settings_failed": "保存审计日志设置失败",
+  "txt_admin_clear_audit_logs_failed": "清空审计日志失败",
+  "txt_backup_recommend_infinicloud_my_page_link": "我的页面",
+  "txt_backup_recommend_backblaze_buckets_link": "存储桶",
+  "txt_backup_recommend_backblaze_application_keys_link": "应用密钥",
+  "txt_backup_replace_confirm_attachments_deleted": "此备份不包含附件，替换恢复还会删除当前附件。",
 });
 
 export default zhCN;

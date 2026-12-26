@@ -5,7 +5,7 @@ import {
   notifyUserSendUpdate,
   notifyUserVaultSync,
 } from '../durable/notifications-hub';
-import { StorageService } from '../services/storage';
+import { StorageService, primaryConsistentDb } from '../services/storage';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { readActingDeviceIdentifier } from '../utils/device';
 import { LIMITS } from '../config/limits';
@@ -793,6 +793,11 @@ export async function reclaimExpiredPendingSendUploads(
 // Instance-wide sweep for the scheduled trigger; bounded per call so a
 // backlog drains over successive runs instead of one long invocation.
 export async function purgeAllExpiredSends(env: Env, limit: number = 100): Promise<number> {
+  // deep49440 B1: primary-anchored entry (cron caller in
+  // src/index.ts passes the raw env); a lagging replica must not
+  // resurrect purged rows or miss due ones. The rebound env also
+  // carries into reclaimExpiredPendingSendUploads below.
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   // Never purge against a half-swapped database: rows deleted here would
   // be resurrected (or their blobs orphaned) by the restore swap. The
   // next scheduled sweep after the quiesce lifts drains the backlog.

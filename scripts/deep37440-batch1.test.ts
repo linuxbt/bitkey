@@ -294,8 +294,8 @@ test('C-L3: rebuild refs dedupe and over-cap archives skip + negative-cache', as
   assert.deepEqual(okRun.registered, [archive.fileName]);
   assert.equal(roomy.archives.get(archive.fileName).length, 1);
   const src = read('src/handlers/backup.ts');
-  assert.ok(src.indexOf('if (refsSet.has(blobName)) continue;') >= 0,
-    'duplicate manifest refs are deduped');
+  assert.ok(src.indexOf('const seen = seenBlobs.get(blobName);') >= 0,
+    'duplicate manifest refs are deduped (deep49440 C2 seenBlobs)');
 });
 
 test('G-M1: domains reorder-only update is a no-op; audit-cap drain scales', async (ctx) => {

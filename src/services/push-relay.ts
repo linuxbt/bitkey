@@ -1,6 +1,7 @@
 import type { Env } from '../types';
 import { openAccountSecret, sealAccountSecret } from './account-secret-crypto';
 import { envBooleanOr } from '../utils/env-bool';
+import { primaryConsistentDb } from './primary-db';
 
 // Mobile push relay (Bitwarden's push service) is opt-in via
 // ENABLE_PUSH_RELAY=1 and off by default: a fresh or upgraded deployment
@@ -573,7 +574,10 @@ export async function notifyMobilePush(
   // update never goes out over the account-wide push relay.
   if (input.targetDeviceIdentifier) return;
   if (!isPushRelayEnabled(env)) return;
-  const hasPushDevice = await env.DB
+  // deep49440 G4: the active/not-banned gate reads the primary —
+  // a lagging replica pushed to a just-banned/revoked device.
+  const db = primaryConsistentDb(env.DB);
+  const hasPushDevice = await db
     .prepare(
       'SELECT 1 FROM devices JOIN users ON users.id = devices.user_id ' +
       "WHERE devices.user_id = ? AND users.status = 'active' AND COALESCE(devices.banned, 0) = 0 " +
@@ -585,7 +589,7 @@ export async function notifyMobilePush(
 
   let actingPushUuid: string | null = null;
   if (input.contextId) {
-    const row = await env.DB
+    const row = await db
       .prepare('SELECT push_uuid FROM devices WHERE user_id = ? AND device_identifier = ? LIMIT 1')
       .bind(input.userId, input.contextId)
       .first<{ push_uuid: string | null }>();

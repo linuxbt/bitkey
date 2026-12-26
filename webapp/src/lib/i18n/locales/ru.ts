@@ -1680,6 +1680,18 @@ Object.assign(ru, { "txt_password_security_show_all": "Показать все",
   "txt_backup_warn_archive_near_limit": "Архив резервной копии составляет {percent}% от лимита восстановления {limit} MiB",
   "txt_backup_warn_manifest_near_limit": "Манифест резервной копии составляет {percent}% от лимита восстановления {limit} MiB",
   "txt_backup_warn_no_inner_layer_export": "BACKUP_ENCRYPTION_KEY не задан: у этой резервной копии нет внутреннего слоя шифрования, поэтому при восстановлении загружается архив восстановления в открытом виде. Задайте Secret, чтобы открытый текст не проходил по сети при восстановлении",
+  "txt_admin_load_users_failed": "Не удалось загрузить пользователей",
+  "txt_admin_load_invites_failed": "Не удалось загрузить приглашения",
+  "txt_admin_update_user_status_failed": "Не удалось обновить статус пользователя",
+  "txt_admin_delete_user_failed": "Не удалось удалить пользователя",
+  "txt_admin_load_audit_logs_failed": "Не удалось загрузить журналы аудита",
+  "txt_admin_load_audit_log_settings_failed": "Не удалось загрузить настройки журнала аудита",
+  "txt_admin_save_audit_log_settings_failed": "Не удалось сохранить настройки журнала аудита",
+  "txt_admin_clear_audit_logs_failed": "Не удалось очистить журналы аудита",
+  "txt_backup_recommend_infinicloud_my_page_link": "Моя страница",
+  "txt_backup_recommend_backblaze_buckets_link": "Бакеты",
+  "txt_backup_recommend_backblaze_application_keys_link": "Ключи приложения",
+  "txt_backup_replace_confirm_attachments_deleted": "Эта резервная копия не содержит вложений, поэтому замена также удалит текущие вложения.",
 });
 
 export default ru;

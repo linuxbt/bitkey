@@ -1,6 +1,6 @@
 import { Env, Cipher, Folder, CipherType } from '../types';
 import { notifyUserVaultSync } from '../durable/notifications-hub';
-import { StorageService } from '../services/storage';
+import { StorageService, primaryConsistentDb } from '../services/storage';
 import { enforceInstanceDailyLimit, refundInstanceDailyLimit } from '../services/ratelimit';
 import { exceedsVaultDataQuota, exceedsVaultRowQuota, getUserVaultDataBytes, VAULT_DATA_QUOTA_ERROR, vaultDataRowBytes } from '../services/storage-quota';
 import { errorResponse, jsonResponse } from '../utils/response';
@@ -404,6 +404,10 @@ function aliasedKnownSet(keys: readonly string[]): Set<string> {
 
 // POST /api/ciphers/import - Bitwarden client import endpoint
 export async function handleCiphersImport(request: Request, env: Env, userId: string): Promise<Response> {
+  // deep49440 G6: primary-anchored entry; the rebound env carries
+  // the session into every helper below (dedup/quota reads must not
+  // trail the rows a just-finished import wrote).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const url = new URL(request.url);
   const returnCipherMap = url.searchParams.get('returnCipherMap') === '1';

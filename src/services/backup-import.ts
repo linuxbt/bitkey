@@ -14,6 +14,7 @@ import {
 import { sealAccountSecret } from './account-secret-crypto';
 import { createPasswordVerifier, isLegacyClientHash } from './password-verifier';
 import { assertPlaintextRestoreSignature, tombstoneAllBackupTrustAnchors } from './backup-v4';
+import { primaryConsistentDb } from './primary-db';
 
 // CONTRACT:
 // Restore is intentionally whitelist-based. Old backups may contain retired
@@ -259,7 +260,11 @@ export async function isRestoreQuiesceActive(db: D1Database): Promise<boolean> {
 
 async function readRestoreQuiesceActive(db: D1Database): Promise<boolean> {
   try {
-    const row = await db
+    // deep49440 G5: anchor the quiesce read to the primary — a
+    // lagging replica reporting "no lease" admitted writes the
+    // swap then silently overwrote. (The 1s cache above still
+    // bounds the read rate; this only fixes which copy answers.)
+    const row = await primaryConsistentDb(db)
       .prepare('SELECT value FROM config WHERE key = ?')
       .bind(RESTORE_QUIESCE_CONFIG_KEY)
       .first<{ value: string }>();
@@ -554,11 +559,27 @@ async function promoteStagedBlobs(env: Env, stagedBlobs: StagedBlob[], quiesce?:
   }
 }
 
-async function deleteStagedBlobs(env: Env, stagedBlobs: StagedBlob[], quiesce?: RestoreQuiesce): Promise<void> {
+/**
+ * deep49440 C4: per-blob delete failures are collected and
+ * returned (count + first message) instead of swallowed, so
+ * post-promotion callers can surface them as warnings; the
+ * callers' own .catch could never fire while this swallowed
+ * internally. Every blob is still attempted. Pre-swap failure
+ * cleanup ignores the return, preserving the original error.
+ */
+async function deleteStagedBlobs(
+  env: Env, stagedBlobs: StagedBlob[], quiesce?: RestoreQuiesce
+): Promise<{ failures: number; firstError: string | null }> {
+  let failures = 0;
+  let firstError: string | null = null;
   for (const staged of stagedBlobs) {
     if (quiesce) await renewRestoreQuiesce(env.DB, quiesce).catch(() => undefined);
-    await deleteBlobObject(env, staged.stagedKey).catch(() => undefined);
+    await deleteBlobObject(env, staged.stagedKey).catch((error) => {
+      failures += 1;
+      firstError ??= error instanceof Error ? error.message : String(error);
+    });
   }
+  return { failures, firstError };
 }
 
 /**
@@ -880,7 +901,10 @@ async function clearBackupTrustAnchorsVerified(env: Env): Promise<void> {
 /** True when the live config carries this restore's swap marker. */
 async function restoreSwapCommitted(db: D1Database, quiesce: RestoreQuiesce): Promise<boolean> {
   try {
-    const row = await db
+    // deep49440 G5: primary-anchored, like the quiesce read — a
+    // lagging replica missing the marker would report "not
+    // committed" for a swap that did commit.
+    const row = await primaryConsistentDb(db)
       .prepare('SELECT value FROM config WHERE key = ?')
       .bind(RESTORE_SWAP_MARKER_CONFIG_KEY)
       .first<{ value: string }>();
@@ -1048,6 +1072,18 @@ export function buildResetImportTargetStatements(db: D1Database): D1PreparedStat
     // predating the counter table from failing the whole swap.
     'CREATE TABLE IF NOT EXISTS user_vault_usage (user_id TEXT PRIMARY KEY, bytes INTEGER NOT NULL DEFAULT 0, cipher_rows INTEGER NOT NULL DEFAULT 0, folder_rows INTEGER NOT NULL DEFAULT 0, send_rows INTEGER NOT NULL DEFAULT 0, domain_rows INTEGER NOT NULL DEFAULT 0)',
     'DELETE FROM user_vault_usage',
+    // deep49440 G1: same for the instance file-usage singleton.
+    // The attachment/Send deletes above fired the AFTER DELETE
+    // triggers debiting it (clamped at zero), so resetting here —
+    // after those deletes, before the restored rows insert and
+    // credit it via the AFTER INSERT triggers — removes only
+    // drift/residue without double-counting. REPLACE (not UPDATE)
+    // also recreates a lost singleton and never trips the
+    // instance_files_limit BEFORE UPDATE trigger. Create-then-
+    // replace keeps a database predating the table from failing
+    // the whole swap.
+    'CREATE TABLE IF NOT EXISTS instance_file_usage (id INTEGER PRIMARY KEY CHECK(id = 1), bytes INTEGER NOT NULL, objects INTEGER NOT NULL)',
+    'INSERT OR REPLACE INTO instance_file_usage(id, bytes, objects) VALUES(1, 0, 0)',
   ].map((sql) => db.prepare(sql));
 }
 
@@ -1331,10 +1367,13 @@ function prepareImportPayloadForTarget(env: Env, payload: BackupPayload, files: 
     const skippedItems = (payload.db.attachments || []).map((row) => {
       const cipherId = String(row.cipher_id || '').trim();
       const attachmentId = String(row.id || '').trim();
+      const path = `attachments/${cipherId}/${attachmentId}.bin`;
       return {
         kind: 'attachment' as const,
-        path: `attachments/${cipherId}/${attachmentId}.bin`,
-        sizeBytes: Number(row.size || 0) || 0,
+        path,
+        // deep49440 C5: report the inline bytes actually present,
+        // not the declared row size.
+        sizeBytes: files[path]?.byteLength ?? (Number(row.size || 0) || 0),
       };
     });
 
@@ -1562,7 +1601,22 @@ async function prepareRemoteAttachmentPayload(
     const path = ref ? `attachments/${ref.blobName}` : `attachments/${lookupKey}`;
     const inlinePath = `attachments/${cipherId}/${attachmentId}.bin`;
 
-    if (files[inlinePath]) {
+    const inlineBytes = files[inlinePath];
+    if (inlineBytes) {
+      // deep49440 C5: CLI-merged inline blobs bypassed the
+      // storage-kind precheck below, so a KV-oversized (or
+      // storage-less) inline attachment was kept, failed only at
+      // staging, and counted under the generic restore-failed
+      // reason. Precheck on the actual byteLength — the declared
+      // row/manifest size can understate it — and count the skip
+      // here like the external branch.
+      if (storageKind === null
+        || (storageKind === 'kv' && inlineBytes.byteLength > KV_MAX_OBJECT_BYTES)) {
+        skippedItems.push({
+          kind: 'attachment', path: inlinePath, sizeBytes: inlineBytes.byteLength,
+        });
+        continue;
+      }
       nextAttachments.push(row);
       continue;
     }
@@ -1731,14 +1785,25 @@ async function restoreRemoteAttachmentFiles(
 
 async function cleanupOrphanedBlobFiles(
   env: Env, beforeKeys: Set<string>, afterKeys: Set<string>, quiesce?: RestoreQuiesce
-): Promise<void> {
+): Promise<{ failures: number; firstError: string | null }> {
   const staleKeys = Array.from(beforeKeys).filter((key) => !afterKeys.has(key));
+  // deep49440 C4: collect per-blob delete failures and keep
+  // deleting the rest; one failure used to abort the remaining
+  // orphans and the caller swallowed it, leaving residue with no
+  // warning. A lost quiesce lease still aborts (throw) before any
+  // further delete.
+  let failures = 0;
+  let firstError: string | null = null;
   for (const key of staleKeys) {
     // Deleting blobs after the gate lapses could delete a fresh
     // upload that reused the key; renew (and abort on loss) per blob.
     if (quiesce) await renewRestoreQuiesce(env.DB, quiesce);
-    await deleteBlobObject(env, key);
+    await deleteBlobObject(env, key).catch((error) => {
+      failures += 1;
+      firstError ??= error instanceof Error ? error.message : String(error);
+    });
   }
+  return { failures, firstError };
 }
 
 async function importBackupRows(db: D1Database, payload: BackupPayload['db'], useShadowTables: boolean = false): Promise<void> {
@@ -1939,18 +2004,22 @@ export async function importBackupArchiveBytes(
     }
     await env.DB.prepare('DELETE FROM config WHERE key = ?')
       .bind(RESTORE_SWAP_MARKER_CONFIG_KEY).run().catch(() => undefined);
-    await deleteStagedBlobs(env, stagedBlobs).catch((error) => {
+    // deep49440 C4: delete failures collect into warnings
+    // (deleteStagedBlobs returns them; it no longer swallows).
+    const stagedDelete = await deleteStagedBlobs(env, stagedBlobs);
+    if (stagedDelete.failures) {
       postPromotionWarnings.push(
-        'Restore completed, but staged attachment blobs could not be deleted: ' +
-        (error instanceof Error ? error.message : String(error)));
-    });
+        `Restore completed, but ${stagedDelete.failures} staged attachment blob(s) ` +
+        `could not be deleted: ${stagedDelete.firstError}`);
+    }
     stagedBlobs = [];
     if (pendingPromotion) {
-      await deleteStagedBlobs(env, pendingPromotion.stagedBlobs).catch((error) => {
+      const earlierDelete = await deleteStagedBlobs(env, pendingPromotion.stagedBlobs);
+      if (earlierDelete.failures) {
         postPromotionWarnings.push(
-          'Restore completed, but earlier staged attachment blobs could not be deleted: ' +
-          (error instanceof Error ? error.message : String(error)));
-      });
+          `Restore completed, but ${earlierDelete.failures} earlier staged attachment ` +
+          `blob(s) could not be deleted: ${earlierDelete.firstError}`);
+      }
     }
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
     // Orphan cleanup deletes blobs, so it only runs while the quiesce
@@ -1962,7 +2031,19 @@ export async function importBackupArchiveBytes(
     if (leaseAliveForCleanup && replaceExisting && previousBlobKeys.size) {
       const nextBlobKeys = await collectCurrentBlobKeys(env.DB).catch(() => null);
       if (nextBlobKeys) {
-        await cleanupOrphanedBlobFiles(env, previousBlobKeys, nextBlobKeys, quiesce).catch(() => undefined);
+        // deep49440 C4: orphan-delete failures (and a lease lost
+        // mid-cleanup) surface as a warning, not silence.
+        const orphanCleanup = await cleanupOrphanedBlobFiles(
+          env, previousBlobKeys, nextBlobKeys, quiesce)
+          .catch((error) => ({
+            failures: 1,
+            firstError: error instanceof Error ? error.message : String(error),
+          }));
+        if (orphanCleanup.failures) {
+          postPromotionWarnings.push(
+            `Restore completed, but ${orphanCleanup.failures} orphaned pre-restore ` +
+            `blob(s) could not be deleted: ${orphanCleanup.firstError}`);
+        }
       }
     }
 
@@ -2197,18 +2278,22 @@ export async function importRemoteBackupArchiveBytes(
     }
     await env.DB.prepare('DELETE FROM config WHERE key = ?')
       .bind(RESTORE_SWAP_MARKER_CONFIG_KEY).run().catch(() => undefined);
-    await deleteStagedBlobs(env, stagedBlobs).catch((error) => {
+    // deep49440 C4: delete failures collect into warnings
+    // (deleteStagedBlobs returns them; it no longer swallows).
+    const stagedDelete = await deleteStagedBlobs(env, stagedBlobs);
+    if (stagedDelete.failures) {
       postPromotionWarnings.push(
-        'Restore completed, but staged attachment blobs could not be deleted: ' +
-        (error instanceof Error ? error.message : String(error)));
-    });
+        `Restore completed, but ${stagedDelete.failures} staged attachment blob(s) ` +
+        `could not be deleted: ${stagedDelete.firstError}`);
+    }
     stagedBlobs = [];
     if (pendingPromotion) {
-      await deleteStagedBlobs(env, pendingPromotion.stagedBlobs).catch((error) => {
+      const earlierDelete = await deleteStagedBlobs(env, pendingPromotion.stagedBlobs);
+      if (earlierDelete.failures) {
         postPromotionWarnings.push(
-          'Restore completed, but earlier staged attachment blobs could not be deleted: ' +
-          (error instanceof Error ? error.message : String(error)));
-      });
+          `Restore completed, but ${earlierDelete.failures} earlier staged attachment ` +
+          `blob(s) could not be deleted: ${earlierDelete.firstError}`);
+      }
     }
     await resetRestoreArtifacts(env.DB).catch(() => undefined);
 
@@ -2221,7 +2306,19 @@ export async function importRemoteBackupArchiveBytes(
     if (leaseAliveForCleanup && replaceExisting && previousBlobKeys.size) {
       const nextBlobKeys = await collectCurrentBlobKeys(env.DB).catch(() => null);
       if (nextBlobKeys) {
-        await cleanupOrphanedBlobFiles(env, previousBlobKeys, nextBlobKeys, quiesce).catch(() => undefined);
+        // deep49440 C4: orphan-delete failures (and a lease lost
+        // mid-cleanup) surface as a warning, not silence.
+        const orphanCleanup = await cleanupOrphanedBlobFiles(
+          env, previousBlobKeys, nextBlobKeys, quiesce)
+          .catch((error) => ({
+            failures: 1,
+            firstError: error instanceof Error ? error.message : String(error),
+          }));
+        if (orphanCleanup.failures) {
+          postPromotionWarnings.push(
+            `Restore completed, but ${orphanCleanup.failures} orphaned pre-restore ` +
+            `blob(s) could not be deleted: ${orphanCleanup.firstError}`);
+        }
       }
     }
 

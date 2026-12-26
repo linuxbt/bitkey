@@ -1,7 +1,7 @@
 import type { Env } from '../types';
 import { AuthService } from '../services/auth';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
-import { StorageService } from '../services/storage';
+import { StorageService, primaryConsistentDb } from '../services/storage';
 import {
   attachRotatedRecoveryCode,
   verifyExistingTwoFactorStepUp,
@@ -151,6 +151,10 @@ async function readPayload(request: Request): Promise<Record<string, unknown>> {
 }
 
 export async function handleGetDomains(env: Env, userId: string): Promise<Response> {
+  // deep49440 B1: primary-anchored entry; the rebound env carries
+  // the session into every helper below (lagging-replica reads made
+  // CAS/budget/owner checks disagree with the write).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const settings = await storage.getUserDomainSettings(userId);
   return jsonResponse(buildDomainsResponse(
@@ -173,6 +177,10 @@ const DOMAIN_RULES_WEB_VAULT_GUIDANCE =
   'Use the Web Vault to change domain rules with your master password and, if enabled, your two-factor code or recovery code.';
 
 export async function handleUpdateDomains(request: Request, env: Env, userId: string): Promise<Response> {
+  // deep49440 B1: primary-anchored entry; the rebound env carries
+  // the session into every helper below (lagging-replica reads made
+  // CAS/budget/owner checks disagree with the write).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const payload = await readPayload(request);
 

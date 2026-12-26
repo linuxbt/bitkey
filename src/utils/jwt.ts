@@ -1,5 +1,6 @@
 import type { JWTPayload } from '../types';
 import { LIMITS } from '../config/limits';
+import { isCanonicalBase64UrlSegment } from './canonical-base64';
 
 const ISSUER = 'nodewarden';
 const AUDIENCES = {
@@ -87,6 +88,10 @@ async function verifyToken<T>(token: string, secret: string, purpose: Purpose): 
     const parts = token.split('.');
     if (parts.length !== 3) return null;
     if (parts[0].length > 256 || parts[1].length > 4096 || parts[2].length !== 43) return null;
+    // deep49440 F7: canonical unpadded base64url in every segment —
+    // padded/standard-alphabet/nonzero-trailing-bit spellings of the
+    // same signed bytes are refused, not normalized.
+    if (!parts.every((part) => isCanonicalBase64UrlSegment(part))) return null;
     const [headerB64, payloadB64, signatureB64] = parts;
     const header = JSON.parse(decoder.decode(base64UrlDecode(headerB64)));
     if (header?.alg !== 'HS256' || header.typ !== 'JWT') return null;

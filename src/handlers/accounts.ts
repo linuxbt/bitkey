@@ -27,7 +27,8 @@ import { notifyUserLogout, notifyUserVaultSync } from '../durable/notifications-
 import { readActingDeviceIdentifier } from '../utils/device';
 import { isYubiKeyEnabled, isYubiKeyPublicId, requestYubicoApiCredentials, verifyYubicoOtp, yubiKeyPublicIdFromOtp, userYubiKeyPublicIds } from '../utils/yubico-otp';
 import { freshActorAfterProof } from '../services/sensitive-operation';
-import { isCanonicalBase64, isCanonicalEncString } from '../utils/canonical-base64';
+import { isCanonicalBase64, isCanonicalBase64UrlSegment, isCanonicalEncString } from '../utils/canonical-base64';
+import { anyServerSecretsShareBytes, isLowEntropyServerKey } from '../config/known-dummy-secrets';
 import {
   getYubicoCredentials,
   initializeYubicoCredentialsOnce,
@@ -185,6 +186,11 @@ async function verifyTotpUserVerificationToken(env: Env, user: User, key: string
     if (segments.length !== 2) return false; // deep1080: exactly 2
     const [payloadB64, signatureB64] = segments;
     if (!payloadB64 || !signatureB64) return false;
+    // deep49440 F7: canonical unpadded base64url in both segments
+    // (the signature compare already pinned its spelling; the
+    // payload segment now gets the same rule).
+    if (!isCanonicalBase64UrlSegment(payloadB64)
+      || !isCanonicalBase64UrlSegment(signatureB64)) return false;
     const expected = base64UrlEncodeBytes(await hmacSha256(env.JWT_SECRET, `bitkey:totp-user-verification-token:v1:${payloadB64}`));
     if (!constantTimeEquals(expected, signatureB64)) return false;
     const payload = JSON.parse(new TextDecoder().decode(base64UrlDecodeBytes(payloadB64))) as {
@@ -294,7 +300,10 @@ function jwtSecretUnsafeReason(env: Env): 'missing' | 'too_short' | null {
 const MIN_SERVER_SECRET_DISTINCT_CHARS = 8;
 
 function hasLowCharacterDiversity(secret: string): boolean {
-  return new Set(secret).size < MIN_SERVER_SECRET_DISTINCT_CHARS;
+  // deep49440 F8: shared floor — distinct characters plus the
+  // periodic-pattern check (a repeated block is low entropy
+  // however diverse the block itself looks).
+  return isLowEntropyServerKey(secret);
 }
 
 // The four server secrets must be independent: reusing one value across
@@ -336,7 +345,11 @@ function serverSecretsUnsafeReason(
     env.BACKUP_ENCRYPTION_KEY,
     env.ADMIN_SETUP_KEY,
   ].map((value) => (typeof value === 'string' ? value.trim() : '')).filter(Boolean);
-  if (new Set(configured).size !== configured.length) return 'secrets_not_distinct';
+  // deep49440 F4: distinct as bytes, not spellings — the same key
+  // in base64 in one slot and base64url/hex/raw in another is one
+  // key, and role separation collapses just the same.
+  if (new Set(configured).size !== configured.length
+    || anyServerSecretsShareBytes(configured)) return 'secrets_not_distinct';
   // deep14640: ACCOUNT_ENCRYPTION_KEY is required before the first
   // admin exists — registering without it leaves 2FA secrets with
   // nothing to seal them under. The backup keys stay optional, but

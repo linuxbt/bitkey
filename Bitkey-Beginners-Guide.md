@@ -163,6 +163,9 @@ These are **Worker runtime Secrets**, not variables under **Settings > Builds**.
 | `BACKUP_ENCRYPTION_KEY` | **Remote backup only** — needed only if you use remote backups (recommended then): another independent 32-byte standard-Base64 value. Inner XAES-256-GCM backup layer so restore uploads only ciphertext; unset keeps single-layer backups (see below). |
 | `WEBAUTHN_RP_NAME` | Optional: display name shown by passkey prompts (default `Bitkey`). Set as a Secret like the other WebAuthn variables. |
 | `YUBICO_VALIDATION_URLS` | Optional: comma-separated HTTPS Yubico validation endpoints (self-hosted mirrors); unset uses Yubico's default endpoint. Non-HTTPS/private/loopback URLs are ignored. |
+| `HIDE_WEB_VAULT` | Optional: `1` hides the server-hosted Web Vault UI/assets (client APIs and the Passkey connector stay up); unset/`0` shows it. Any other non-empty value fails closed (hidden). |
+| `DISABLE_ICON_DOWNLOAD` | Optional: website icon lookups are off by default; only the exact value `0` enables sending vault website domains to third-party icon services. |
+| `ENABLE_PUSH_RELAY` | Optional: mobile push relay is off by default; `1` enables registration with Bitwarden's push service (a runtime Secret despite the `ENABLE_` prefix, not a build variable). |
 
 Without remote backups, the required set is five variables: `ADMIN_SETUP_KEY` (temporary, delete after registration), `JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY`, `WEBAUTHN_RP_ID`, and the `SKIP_DEPENDENCY_INSTALL=1` build variable from section 3 — four remain after registration. Remote backups add three more, all **remote backup only**: `BACKUP_SETTINGS_ENCRYPTION_KEY` (required before saving WebDAV/S3 backup settings), `BACKUP_ALLOWED_HOSTS`, and `BACKUP_ENCRYPTION_KEY` (recommended inner layer; permanent once inner-layer backups exist). Preserve the permanent Secrets for the life of the instance and keep offline copies.
 

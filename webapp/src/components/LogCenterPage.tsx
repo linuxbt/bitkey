@@ -588,7 +588,7 @@ export default function LogCenterPage(props: LogCenterPageProps) {
             })}
             {loading && !logs.length && <LoadingState lines={5} compact />}
             {!loading && !logs.length && <div className="empty empty-comfortable">{t('txt_no_logs_found')}</div>}
-            {!!error && <div className="local-error">{error}</div>}
+            {!!error && <div className="local-error" role="alert">{error}</div>}
           </div>
           <div className="actions log-pagination">
             <button type="button" className="btn btn-secondary small" disabled={loading || offset <= 0} onClick={() => void load(Math.max(0, offset - PAGE_SIZE))}>

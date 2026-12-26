@@ -125,6 +125,16 @@ const clampedSize = (expr: string) =>
 const newSendBytes = `CASE WHEN NEW.type = 1 AND json_valid(NEW.data) THEN ${clampedSize("json_extract(NEW.data, '$.size')")} ELSE 0 END`;
 const oldSendBytes = `CASE WHEN OLD.type = 1 AND json_valid(OLD.data) THEN ${clampedSize("json_extract(OLD.data, '$.size')")} ELSE 0 END`;
 
+// deep49440 G1: derived-counter reconcile statements, shared by the
+// schema bootstrap (below) and the daily maintenance sweep, so both
+// repair drift with exactly the measure the triggers maintain.
+export const INSTANCE_FILE_USAGE_RECONCILE_SQL =
+  'INSERT OR REPLACE INTO instance_file_usage(id, bytes, objects) SELECT 1, ' +
+  // deep1800: reconcile clamps negative/non-numeric legacy sizes
+  // to 0 instead of seeding a negative (quota-minting) counter.
+  "(SELECT COALESCE(SUM(MAX(0, CASE WHEN typeof(size) IN ('integer', 'real') THEN size ELSE 0 END)), 0) FROM attachments) + (SELECT COALESCE(SUM(MAX(0, CASE WHEN json_valid(data) AND typeof(json_extract(data, '$.size')) IN ('integer', 'real') THEN json_extract(data, '$.size') ELSE 0 END)), 0) FROM sends WHERE type = 1), " +
+  '(SELECT COUNT(*) FROM attachments) + (SELECT COUNT(*) FROM sends WHERE type = 1)';
+
 export const STORAGE_QUOTA_TRIGGERS = [
   // Replace (not CREATE IF NOT EXISTS): an existing install must not
   // keep stale quota definitions after limits/logic change. Drops and
@@ -163,11 +173,7 @@ export const STORAGE_QUOTA_TRIGGERS = [
     `WHEN ${newSendBytes} <> ${oldSendBytes} OR NEW.type <> OLD.type BEGIN ` +
     `UPDATE instance_file_usage SET bytes = MAX(0, bytes + ${newSendBytes} - ${oldSendBytes}), objects = MAX(0, objects + (NEW.type = 1) - (OLD.type = 1)); END`,
   // Derived state, never imported from a backup. Preserve over-limit installations and allow cleanup.
-  'INSERT OR REPLACE INTO instance_file_usage(id, bytes, objects) SELECT 1, ' +
-    // deep1800: reconcile clamps negative/non-numeric legacy sizes
-    // to 0 instead of seeding a negative (quota-minting) counter.
-    "(SELECT COALESCE(SUM(MAX(0, CASE WHEN typeof(size) IN ('integer', 'real') THEN size ELSE 0 END)), 0) FROM attachments) + (SELECT COALESCE(SUM(MAX(0, CASE WHEN json_valid(data) AND typeof(json_extract(data, '$.size')) IN ('integer', 'real') THEN json_extract(data, '$.size') ELSE 0 END)), 0) FROM sends WHERE type = 1), " +
-    '(SELECT COUNT(*) FROM attachments) + (SELECT COUNT(*) FROM sends WHERE type = 1)',
+  INSTANCE_FILE_USAGE_RECONCILE_SQL,
 ];
 
 
@@ -269,6 +275,22 @@ function vaultAfterTriggers(table: string): string[] {
 }
 
 const vaultTables = Object.keys(vaultRowBytes);
+// deep49440 G1: see INSTANCE_FILE_USAGE_RECONCILE_SQL. REPLACE
+// first, delete stale after (deep31440) — clearing first left the
+// counter empty if the rebuild then failed.
+export const USER_VAULT_USAGE_RECONCILE_SQLS = [
+  'INSERT OR REPLACE INTO user_vault_usage(user_id, bytes, cipher_rows, folder_rows, send_rows, domain_rows) ' +
+    'SELECT user_id, SUM(bytes), SUM(cipher_rows), SUM(folder_rows), SUM(send_rows), SUM(domain_rows) FROM (' +
+    `SELECT user_id, SUM(${B('data')}+${B('name')}+${B('notes')}+${B('key')}) AS bytes, COUNT(*) AS cipher_rows, 0 AS folder_rows, 0 AS send_rows, 0 AS domain_rows FROM ciphers GROUP BY user_id UNION ALL ` +
+    `SELECT user_id, SUM(${B('name')}), 0, COUNT(*), 0, 0 FROM folders GROUP BY user_id UNION ALL ` +
+    `SELECT user_id, SUM(${B('data')}+${B('name')}+${B('notes')}+${B('key')}), 0, 0, COUNT(*), 0 FROM sends GROUP BY user_id UNION ALL ` +
+    `SELECT user_id, SUM(${B('equivalent_domains')}+${B('custom_equivalent_domains')}+${B('excluded_global_equivalent_domains')}), 0, 0, 0, COUNT(*) FROM domain_settings GROUP BY user_id` +
+    ') GROUP BY user_id',
+  'DELETE FROM user_vault_usage WHERE user_id NOT IN (' +
+    'SELECT user_id FROM ciphers UNION SELECT user_id FROM folders ' +
+    'UNION SELECT user_id FROM sends UNION SELECT user_id FROM domain_settings)',
+] as const;
+
 export const VAULT_DATA_QUOTA_TRIGGERS = [
   'CREATE TABLE IF NOT EXISTS user_vault_usage (user_id TEXT PRIMARY KEY, bytes INTEGER NOT NULL DEFAULT 0, cipher_rows INTEGER NOT NULL DEFAULT 0, folder_rows INTEGER NOT NULL DEFAULT 0, send_rows INTEGER NOT NULL DEFAULT 0, domain_rows INTEGER NOT NULL DEFAULT 0)',
   // Folder-clear compatibility predicates match the legacy folderId
@@ -297,19 +319,7 @@ export const VAULT_DATA_QUOTA_TRIGGERS = [
   ]),
   // Reconcile the derived counter from the real tables. Runs once per
   // schema bootstrap (version-gated in storage.ts), never per request.
-  // deep31440: REPLACE first, delete stale after — clearing first
-  // left the counter empty (quota under-counted) if the rebuild
-  // then failed or the fallback path split the pair.
-  'INSERT OR REPLACE INTO user_vault_usage(user_id, bytes, cipher_rows, folder_rows, send_rows, domain_rows) ' +
-    'SELECT user_id, SUM(bytes), SUM(cipher_rows), SUM(folder_rows), SUM(send_rows), SUM(domain_rows) FROM (' +
-    `SELECT user_id, SUM(${B('data')}+${B('name')}+${B('notes')}+${B('key')}) AS bytes, COUNT(*) AS cipher_rows, 0 AS folder_rows, 0 AS send_rows, 0 AS domain_rows FROM ciphers GROUP BY user_id UNION ALL ` +
-    `SELECT user_id, SUM(${B('name')}), 0, COUNT(*), 0, 0 FROM folders GROUP BY user_id UNION ALL ` +
-    `SELECT user_id, SUM(${B('data')}+${B('name')}+${B('notes')}+${B('key')}), 0, 0, COUNT(*), 0 FROM sends GROUP BY user_id UNION ALL ` +
-    `SELECT user_id, SUM(${B('equivalent_domains')}+${B('custom_equivalent_domains')}+${B('excluded_global_equivalent_domains')}), 0, 0, 0, COUNT(*) FROM domain_settings GROUP BY user_id` +
-    ') GROUP BY user_id',
-  'DELETE FROM user_vault_usage WHERE user_id NOT IN (' +
-    'SELECT user_id FROM ciphers UNION SELECT user_id FROM folders ' +
-    'UNION SELECT user_id FROM sends UNION SELECT user_id FROM domain_settings)',
+  ...USER_VAULT_USAGE_RECONCILE_SQLS,
 ];
 
 // Byte count of one vault row exactly as the quota triggers measure it:

@@ -410,16 +410,24 @@ export async function registerAccount(args: {
   adminSetupKey?: string;
   fallbackIterations: number;
 }): Promise<{ ok: true } | { ok: false; message: string }> {
+  // deep49440 F11: registration key material is wiped on every
+  // path — nothing here is retained after the register request.
+  let masterKey: Uint8Array | null = null;
+  let masterHash: Uint8Array | null = null;
+  let encKey: Uint8Array | null = null;
+  let macKey: Uint8Array | null = null;
+  let sym: ReturnType<typeof createXaesKey> | null = null;
+  let privateKey: Uint8Array | null = null;
   try {
     const { email, name, password, masterPasswordHint, inviteCode, fallbackIterations } = args;
     const kdf = { ...ACCOUNT_KDF, kdfIterations: fallbackIterations ?? ACCOUNT_KDF.kdfIterations };
     assertValidKdfConfig(kdf);
     const webCrypto = requireWebCrypto();
-    const masterKey = await deriveMasterKey(email, password, kdf);
-    const masterHash = await pbkdf2(masterKey, password, 1, 32);
-    const encKey = await hkdfExpand(masterKey, 'enc', 32);
-    const macKey = await hkdfExpand(masterKey, 'mac', 32);
-    const sym = createXaesKey();
+    masterKey = await deriveMasterKey(email, password, kdf);
+    masterHash = await pbkdf2(masterKey, password, 1, 32);
+    encKey = await hkdfExpand(masterKey, 'enc', 32);
+    macKey = await hkdfExpand(masterKey, 'mac', 32);
+    sym = createXaesKey();
     const encryptedVaultKey = await encryptLegacyBw(sym.encoded, encKey, macKey);
 
     const keyPair = await webCrypto.subtle.generateKey(
@@ -433,7 +441,7 @@ export async function registerAccount(args: {
       ['encrypt', 'decrypt']
     );
     const publicKey = new Uint8Array(await webCrypto.subtle.exportKey('spki', keyPair.publicKey));
-    const privateKey = new Uint8Array(await webCrypto.subtle.exportKey('pkcs8', keyPair.privateKey));
+    privateKey = new Uint8Array(await webCrypto.subtle.exportKey('pkcs8', keyPair.privateKey));
     const encryptedPrivateKey = await encryptBw(privateKey, sym.enc, sym.kid, 'pkcs8');
     const { createAccountSignatures } = await import('../account-signatures');
     const signatures = await createAccountSignatures(publicKey, sym);
@@ -471,6 +479,15 @@ export async function registerAccount(args: {
       return { ok: false, message: t('txt_web_crypto_unavailable') };
     }
     return { ok: false, message: error instanceof Error ? translateServerError(error.message, error.message) : t('txt_register_failed') };
+  } finally {
+    masterKey?.fill(0);
+    masterHash?.fill(0);
+    encKey?.fill(0);
+    macKey?.fill(0);
+    sym?.enc.fill(0);
+    sym?.kid.fill(0);
+    sym?.encoded.fill(0);
+    privateKey?.fill(0);
   }
 }
 

@@ -853,6 +853,42 @@ export async function validateLockfileRegistry(packages, fetchVersion) {
   return problems.sort();
 }
 
+// deep49440 E1: other package managers' lockfiles and shadow
+// install configs. This gate validates package-lock.json only; a
+// yarn/pnpm/bun/deno lockfile (or their workspace/install config)
+// in the tree means some other tool can install a different,
+// unvalidated dependency graph from the same checkout, and
+// Workers Builds / CI auto-detection may pick that tool up.
+export const FOREIGN_PACKAGE_MANAGER_FILES = [
+  'yarn.lock',
+  '.yarnrc',
+  '.yarnrc.yml',
+  '.yarn',
+  'pnpm-lock.yaml',
+  'pnpm-workspace.yaml',
+  '.pnpmrc',
+  'bun.lock',
+  'bun.lockb',
+  'bunfig.toml',
+  'deno.lock',
+  'deno.json',
+  'deno.jsonc',
+  '.pnp.cjs',
+  '.pnp.loader.mjs',
+];
+export function foreignPackageManagerProblems(presentFiles) {
+  return (presentFiles || []).map((name) =>
+    `${name}: present (only the validated package-lock.json may drive installs; ` +
+    'remove the other package manager lockfile/config)');
+}
+function rejectForeignPackageManagerFiles() {
+  const present = FOREIGN_PACKAGE_MANAGER_FILES.filter((name) => {
+    try { lstatSync(path.join(ROOT, name)); return true; } catch { return false; }
+  });
+  for (const problem of foreignPackageManagerProblems(present)) fail(problem);
+  return present.length > 0;
+}
+
 function rejectShrinkwrap() {
   // deep5760: npm ci prefers npm-shrinkwrap.json over the validated
   // package-lock.json; its mere presence bypasses this gate.
@@ -862,7 +898,7 @@ function rejectShrinkwrap() {
 }
 
 async function checkLockfileRegistry() {
-  if (rejectShrinkwrap()) return 0;
+  if (rejectShrinkwrap() || rejectForeignPackageManagerFiles()) return 0;
   const lock = readJson('package-lock.json');
   const fetchVersion = async (name, version) => {
     // This gate runs before `npm ci` on the deploy/CI path (deep600
@@ -938,9 +974,15 @@ export function validateLockfileTopLevel(lock, pkg) {
 }
 
 function checkLockfile() {
-  if (rejectShrinkwrap()) return 0;
+  if (rejectShrinkwrap() || rejectForeignPackageManagerFiles()) return 0;
   const lock = readJson('package-lock.json');
   const pkg = readJson('package.json');
+  // deep49440 E1: a packageManager pin for another manager makes
+  // corepack provision that tool instead of the validated npm path.
+  if (pkg.packageManager !== undefined
+    && !/^npm@\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(String(pkg.packageManager))) {
+    fail(`package.json: packageManager ${JSON.stringify(pkg.packageManager)} is not an npm pin (only the validated npm lockfile path may drive installs)`);
+  }
   // deep1080: a non-string override (nested object form) must fail
   // loudly, not be silently dropped from validation.
   for (const [depName, spec] of Object.entries(pkg.overrides || {})) {
@@ -1555,6 +1597,21 @@ const MUST_IGNORE = [
   'export20261226.gz',
   'nested/vault.gz',
   'foo_vault.gz',
+  // deep49440 E7: certificate + markdown/html/spreadsheet dump +
+  // authenticator export shapes, nested credential/secret dirs.
+  'cert.crt',
+  'nested/cert.cer',
+  'backup.md',
+  'nested/export.md',
+  'vault.html',
+  'nested/passwords.html',
+  'backup.xlsx',
+  'nested/vault.xlsx',
+  'passwords.xls',
+  'authenticator-backup.json',
+  'nested/totp-export.txt',
+  'nested/credentials/prod.json',
+  'nested/secrets/prod.txt',
 ];
 // Source files that must stay committable even though their names
 // resemble exports/credentials, plus templates that ship on purpose.
@@ -2104,6 +2161,13 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
     // every path at once); changing one is a reviewed edit here.
     const pinned = [
       ['', 'main', '"src/index.ts"'],
+      // deep49440 E3: keep_vars / compatibility_flags / crons are
+      // pinned too — drift comparison alone let the same wrong
+      // value (vars wiped on deploy, nodejs_compat dropped, cron
+      // schedule changed) land in both templates at once.
+      ['', 'keep_vars', 'true'],
+      ['', 'compatibility_flags', '["nodejs_compat"]'],
+      ['triggers', 'crons', '[ "*/5 * * * *" ]'],
       ['build', 'command', '"npm run build"'],
       ['assets', 'binding', '"ASSETS"'],
       ['assets', 'directory', '"./dist"'],

@@ -168,7 +168,7 @@ async function backupFixture(ctx: test.TestContext) {
   const env = {
     DB: db,
     JWT_SECRET: 'test-jwt-secret',
-    ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64'),
+    ACCOUNT_ENCRYPTION_KEY: Buffer.from(Array.from({length:32},(_,i)=>i*7+3)).toString('base64'),
     BACKUP_SETTINGS_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
     ATTACHMENTS_KV: {
       getWithMetadata: async () => ({ value: null, metadata: null }),
@@ -288,7 +288,7 @@ async function importEnv(ctx: test.TestContext, userId = 'u1') {
   sqlite.prepare(
     "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,created_at,updated_at) VALUES(?,'u@example.test','hash','key',1,6,256,4,'stamp','admin','active','now','now')"
   ).run(userId);
-  return { DB: db, ACCOUNT_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64') } as Env;
+  return { DB: db, ACCOUNT_ENCRYPTION_KEY: Buffer.from(Array.from({length:32},(_,i)=>i*7+3)).toString('base64') } as Env;
 }
 
 const importRequest = (body: unknown) => new Request(

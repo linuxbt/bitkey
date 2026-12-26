@@ -173,7 +173,7 @@ export default function AppAuthenticatedShell(props: AppAuthenticatedShellProps)
       <div className="app-shell">
         <header className="topbar">
           <div className="brand">
-            <img src="/nodewarden-logo.svg" alt="Bitkey logo" className="brand-logo" />
+            <img src="/nodewarden-logo.svg" alt="" className="brand-logo" />
             <span className="brand-wordmark">Bitkey</span>
             <h1 className="mobile-page-title">{props.currentPageTitle}</h1>
           </div>

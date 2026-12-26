@@ -1680,6 +1680,18 @@ Object.assign(fr, { "txt_password_security_show_all": "Tout afficher", "txt_pass
   "txt_backup_warn_archive_near_limit": "L'archive de sauvegarde est à {percent} % de la limite de restauration de {limit} MiB",
   "txt_backup_warn_manifest_near_limit": "Le manifeste de sauvegarde est à {percent} % de la limite de restauration de {limit} MiB",
   "txt_backup_warn_no_inner_layer_export": "BACKUP_ENCRYPTION_KEY n'est pas défini : cette sauvegarde n'a pas de couche de chiffrement interne, sa restauration envoie donc l'archive de restauration en clair. Définissez le Secret pour que le texte en clair ne transite pas par le réseau lors de la restauration",
+  "txt_admin_load_users_failed": "Échec du chargement des utilisateurs",
+  "txt_admin_load_invites_failed": "Échec du chargement des invitations",
+  "txt_admin_update_user_status_failed": "Échec de la mise à jour du statut de l'utilisateur",
+  "txt_admin_delete_user_failed": "Échec de la suppression de l'utilisateur",
+  "txt_admin_load_audit_logs_failed": "Échec du chargement des journaux d'audit",
+  "txt_admin_load_audit_log_settings_failed": "Échec du chargement des paramètres du journal d'audit",
+  "txt_admin_save_audit_log_settings_failed": "Échec de l'enregistrement des paramètres du journal d'audit",
+  "txt_admin_clear_audit_logs_failed": "Échec de l'effacement des journaux d'audit",
+  "txt_backup_recommend_infinicloud_my_page_link": "Ma page",
+  "txt_backup_recommend_backblaze_buckets_link": "Buckets",
+  "txt_backup_recommend_backblaze_application_keys_link": "Clés d'application",
+  "txt_backup_replace_confirm_attachments_deleted": "Cette sauvegarde ne contient pas de pièces jointes, donc le remplacement supprimera aussi les pièces jointes actuelles.",
 });
 
 export default fr;

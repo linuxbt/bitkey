@@ -485,7 +485,9 @@ export async function handlePublicRoute(
     return handleWebsiteIcon(env, iconMatch[1], fallbackMode);
   }
 
-  const publicAttachmentMatch = path.match(/^\/api\/attachments\/([a-f0-9-]+)\/([a-f0-9-]+)$/i);
+  // deep49440 B4: [^/]+ ids, like the authenticated routes; the
+  // signed-token claims below must still match both ids exactly.
+  const publicAttachmentMatch = path.match(/^\/api\/attachments\/([^/]+)\/([^/]+)$/i);
   if (publicAttachmentMatch && method === 'GET') {
     const token = new URL(request.url).searchParams.get('token');
     if (!token) return errorResponse('Token required', 401);
@@ -500,7 +502,7 @@ export async function handlePublicRoute(
     return handlePublicDownloadAttachment(request, env, publicAttachmentMatch[1], publicAttachmentMatch[2]);
   }
 
-  const publicAttachmentUploadMatch = path.match(/^\/api\/ciphers\/([a-f0-9-]+)\/attachment\/([a-f0-9-]+)$/i);
+  const publicAttachmentUploadMatch = path.match(/^\/api\/ciphers\/([^/]+)\/attachment\/([^/]+)$/i);
   if (publicAttachmentUploadMatch && (method === 'POST' || method === 'PUT') && new URL(request.url).searchParams.has('token')) {
     // deep5040: Origin + token precheck before the bucket, like the
     // Send upload path (deep4320).

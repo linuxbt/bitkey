@@ -210,7 +210,9 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
 
 **仅远程备份需要** `BACKUP_ALLOWED_HOSTS`：在 Worker 的 **Settings → Variables and Secrets** 中添加运行时变量 `BACKUP_ALLOWED_HOSTS`，类型选 `Secret`（不要选 `Text`）。直接填写可信的最终主机名，用英文逗号分隔，例如 `dav.example.com,vault.s3.example.com`。S3 虚拟主机模式要包含桶名。
 
-可选变量（同样一律用 **Secret** 类型）：`WEBAUTHN_RP_NAME` 是 Passkey 提示中显示的名称（默认 `Bitkey`）；`YUBICO_VALIDATION_URLS` 是逗号分隔的 HTTPS Yubico 验证端点（自建镜像），不设置则用 Yubico 默认端点，非 HTTPS/私有/回环地址会被忽略。
+可选变量（同样一律用 **Secret** 类型，不设置即默认）：`WEBAUTHN_RP_NAME` 是 Passkey 提示中显示的名称（默认 `Bitkey`）；`YUBICO_VALIDATION_URLS` 是逗号分隔的 HTTPS Yubico 验证端点（自建镜像），不设置则用 Yubico 默认端点，非 HTTPS/私有/回环地址会被忽略；`HIDE_WEB_VAULT=1` 隐藏服务器托管的 Web Vault 界面/静态资源（客户端 API 与 Passkey connector 不受影响），不设置或 `0` 显示，其它非空值 fail-closed（保持隐藏）；`DISABLE_ICON_DOWNLOAD` 只有确切的 `0` 才开启网站图标查询（把保险库网站域名发给第三方图标服务），默认关闭；`ENABLE_PUSH_RELAY=1` 开启移动推送中继（向 Bitwarden 推送服务注册），默认关闭，它是运行时 Secret、不是构建变量。
+
+变量口径：不用远程备份共 5 个——`ADMIN_SETUP_KEY`（临时，注册后删）、`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`WEBAUTHN_RP_ID`（或 `WEBAUTHN_ALLOWED_ORIGINS` 二选一）和构建变量 `SKIP_DEPENDENCY_INSTALL=1`，注册后剩 4 个；用远程备份再加 3 个（`BACKUP_SETTINGS_ENCRYPTION_KEY`、`BACKUP_ALLOWED_HOSTS`、`BACKUP_ENCRYPTION_KEY`，均为仅远程备份需要）；上面的可选变量不计入、不设置不影响部署。
 
 选 `Secret` 后，Cloudflare 控制台会隐藏白名单原文。Bitkey 中有权查看备份设置的管理员仍能看到已配置的备份地址。
 

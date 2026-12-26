@@ -1680,6 +1680,18 @@ Object.assign(it, { "txt_password_security_show_all": "Mostra tutto", "txt_passw
   "txt_backup_warn_archive_near_limit": "L'archivio del backup è al {percent}% del limite di ripristino di {limit} MiB",
   "txt_backup_warn_manifest_near_limit": "Il manifesto del backup è al {percent}% del limite di ripristino di {limit} MiB",
   "txt_backup_warn_no_inner_layer_export": "BACKUP_ENCRYPTION_KEY non è impostata: questo backup non ha uno strato di cifratura interno, quindi ripristinarlo carica l'archivio di ripristino in chiaro. Imposta il Secret per tenere il testo in chiaro fuori dalla rete durante il ripristino",
+  "txt_admin_load_users_failed": "Caricamento degli utenti non riuscito",
+  "txt_admin_load_invites_failed": "Caricamento degli inviti non riuscito",
+  "txt_admin_update_user_status_failed": "Aggiornamento dello stato dell'utente non riuscito",
+  "txt_admin_delete_user_failed": "Eliminazione dell'utente non riuscita",
+  "txt_admin_load_audit_logs_failed": "Caricamento dei registri di controllo non riuscito",
+  "txt_admin_load_audit_log_settings_failed": "Caricamento delle impostazioni del registro di controllo non riuscito",
+  "txt_admin_save_audit_log_settings_failed": "Salvataggio delle impostazioni del registro di controllo non riuscito",
+  "txt_admin_clear_audit_logs_failed": "Cancellazione dei registri di controllo non riuscita",
+  "txt_backup_recommend_infinicloud_my_page_link": "La mia pagina",
+  "txt_backup_recommend_backblaze_buckets_link": "Buckets",
+  "txt_backup_recommend_backblaze_application_keys_link": "Chiavi applicazione",
+  "txt_backup_replace_confirm_attachments_deleted": "Questo backup non include allegati, quindi la sostituzione eliminerà anche gli allegati attuali.",
 });
 
 export default it;

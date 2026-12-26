@@ -144,7 +144,7 @@ export default function SecurityDevicesPage(props: SecurityDevicesPageProps) {
             </div>
           </div>
           {!!props.error && (
-            <div className="local-error">
+            <div className="local-error" role="alert">
               <span>{props.error}</span>
               <button type="button" className="btn btn-secondary small" disabled={props.loading} onClick={props.onRefresh}>
                 <RefreshCw size={14} className="btn-icon" />

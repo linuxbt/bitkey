@@ -947,7 +947,18 @@ function buildBitwardenCsvNodeWardenData(item: Record<string, unknown>, type: nu
       lastUsedDate: (entry as Record<string, unknown>).lastUsedDate == null
         ? null : csvText((entry as Record<string, unknown>).lastUsedDate),
     }));
-  return JSON.stringify({ v: 1, fields, object, login, fido2Credentials, passwordHistory });
+  // deep49440 C8: secureNote.type and creationDate have no CSV
+  // columns either; without them a note round-trip reset the note
+  // type to 0 and every item's creation time to the import time.
+  const secureNote = type === 2 && isRecord(item.secureNote)
+    ? {
+        type: typeof item.secureNote.type === 'number' && Number.isInteger(item.secureNote.type)
+          ? item.secureNote.type : null,
+      }
+    : null;
+  const creationDate = typeof item.creationDate === 'string' && item.creationDate.trim()
+    ? item.creationDate.trim() : null;
+  return JSON.stringify({ v: 1, fields, object, login, fido2Credentials, passwordHistory, secureNote, creationDate });
 }
 
 function buildFolderNameById(foldersRaw: unknown): Map<string, string> {
@@ -1095,10 +1106,19 @@ export async function buildPasswordProtectedBitwardenJsonString(args: PasswordPr
 
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const saltB64 = bytesToBase64(salt);
+  salt.fill(0);
   const key = await derivePasswordProtectedKey(args.kdf, password, saltB64);
 
-  const validation = await encryptLegacyBw(new TextEncoder().encode(randomGuid()), key.enc, key.mac);
-  const data = await encryptLegacyBw(new TextEncoder().encode(args.plaintextJson), key.enc, key.mac);
+  let validation: string;
+  let data: string;
+  try {
+    validation = await encryptLegacyBw(new TextEncoder().encode(randomGuid()), key.enc, key.mac);
+    data = await encryptLegacyBw(new TextEncoder().encode(args.plaintextJson), key.enc, key.mac);
+  } finally {
+    // deep49440 F11: file key wiped once the export is sealed.
+    key.enc.fill(0);
+    key.mac.fill(0);
+  }
 
   const kdfType = args.kdf.kdfType;
   const out: Record<string, unknown> = {

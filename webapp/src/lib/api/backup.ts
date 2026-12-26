@@ -85,6 +85,13 @@ export interface BackupFileIntegrityCheckResult {
    */
   attachmentStorage?: 'inline' | 'external';
   externalAttachmentCount?: number;
+  /**
+   * deep49440 C1: manifest includes.attachments (null when the
+   * manifest is unreadable or the flag is not a boolean). A replace
+   * restore from an archive without attachments deletes the current
+   * attachments, so the confirm dialog must say so.
+   */
+  includesAttachments?: boolean | null;
 }
 
 /** Shown instead of attempting a server-side restore of a V4 archive. */
@@ -144,6 +151,8 @@ export interface RemoteBackupIntegrityResponse {
   integrity: BackupFileIntegrityCheckResult;
   attachmentStorage?: 'inline' | 'external';
   externalAttachmentCount?: number;
+  /** deep49440 C1: top-level manifest includes.attachments. */
+  includesAttachments?: boolean | null;
   /** Server guidance for external archives; shown before restore. */
   externalAttachmentGuidance?: string;
   legacyExternalAttachmentsWithoutHash?: number | null;
@@ -578,6 +587,7 @@ function readLocalArchiveExportedAt(bytes: Uint8Array): {
   encryptedV4: boolean;
   attachmentStorage: 'inline' | 'external';
   externalAttachmentCount: number;
+  includesAttachments: boolean | null;
   archiveBoundsExceeded: boolean;
 } {
   let signedExportedAt: string | null = null;
@@ -585,6 +595,7 @@ function readLocalArchiveExportedAt(bytes: Uint8Array): {
   let encryptedV4 = false;
   let attachmentStorage: 'inline' | 'external' = 'inline';
   let externalAttachmentCount = 0;
+  let includesAttachments: boolean | null = null;
   // deep2040: whole-archive precheck from the central directory
   // (the filter sees every entry before anything inflates): entry
   // count, duplicate names and cumulative sizes are bounded like
@@ -632,7 +643,13 @@ function readLocalArchiveExportedAt(bytes: Uint8Array): {
         exportedAt?: unknown;
         attachmentStorage?: unknown;
         attachmentBlobs?: unknown;
+        includes?: { attachments?: unknown } | null;
       };
+      // deep49440 C1: only a real boolean counts; anything else
+      // stays unknown (null), never guessed as included/excluded.
+      if (typeof manifest?.includes?.attachments === 'boolean') {
+        includesAttachments = manifest.includes.attachments;
+      }
       if (typeof manifest?.exportedAt === 'string' && manifest.exportedAt.trim()) {
         manifestExportedAt = manifest.exportedAt.trim();
       }
@@ -653,18 +670,18 @@ function readLocalArchiveExportedAt(bytes: Uint8Array): {
     if (archiveBoundsExceeded) {
       return {
         signedExportedAt: null, manifestExportedAt: null, encryptedV4,
-        attachmentStorage, externalAttachmentCount, archiveBoundsExceeded,
+        attachmentStorage, externalAttachmentCount, includesAttachments, archiveBoundsExceeded,
       };
     }
   }
-  return { signedExportedAt, manifestExportedAt, encryptedV4, attachmentStorage, externalAttachmentCount, archiveBoundsExceeded };
+  return { signedExportedAt, manifestExportedAt, encryptedV4, attachmentStorage, externalAttachmentCount, includesAttachments, archiveBoundsExceeded };
 }
 
 export async function verifyBackupFileIntegrity(bytes: Uint8Array, fileName: string): Promise<BackupFileIntegrityCheckResult> {
   const expectedPrefix = extractBackupFileChecksumPrefix(fileName);
   const actualHash = await sha256Hex(bytes);
   const actualPrefix = actualHash.slice(0, BACKUP_FILE_HASH_PREFIX_LENGTH);
-  const { signedExportedAt, manifestExportedAt, encryptedV4, attachmentStorage, externalAttachmentCount, archiveBoundsExceeded } = readLocalArchiveExportedAt(bytes);
+  const { signedExportedAt, manifestExportedAt, encryptedV4, attachmentStorage, externalAttachmentCount, includesAttachments, archiveBoundsExceeded } = readLocalArchiveExportedAt(bytes);
   if (archiveBoundsExceeded) {
     throw new Error(t('txt_backup_archive_bounds_exceeded'));
   }
@@ -693,6 +710,7 @@ export async function verifyBackupFileIntegrity(bytes: Uint8Array, fileName: str
     serverRestorable: !encryptedV4,
     attachmentStorage,
     externalAttachmentCount,
+    includesAttachments,
   };
 }
 

@@ -71,3 +71,18 @@ export function isCanonicalEncString(value: unknown): value is string {
   const parts = value.slice(dot + 1).split('|');
   return parts.length > 0 && parts.every((part) => isCanonicalBase64Segment(part));
 }
+
+/**
+ * deep49440 F7: one unpadded base64url segment in canonical form —
+ * url alphabet only (no standard +/, no padding, no whitespace) and
+ * zero trailing bits. Token producers (JWT / UVT / passkey UVT)
+ * always emit this spelling; accepting padded/standard/non-canonical
+ * variants makes one signed token present under several spellings.
+ */
+export function isCanonicalBase64UrlSegment(value: unknown): value is string {
+  return typeof value === 'string'
+    && value.length > 0
+    && !value.includes('=')
+    && /^[A-Za-z0-9_-]+$/.test(value)
+    && isCanonicalBase64Segment(value);
+}

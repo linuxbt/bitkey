@@ -155,6 +155,8 @@ import {
   getDevice as findStoredDevice,
   getDevicePushUuid as findStoredDevicePushUuid,
   getDevicesByUserId as listStoredDevicesByUserId,
+  getAuthorizedDevicePage as listStoredAuthorizedDevicePage,
+  type AuthorizedDevicePageRow,
   getTrustedDeviceTokenSummariesByUserId as listStoredTrustedTokenSummaries,
   getTrustedTwoFactorDeviceTokenUserId as findStoredTrustedTokenUserId,
   saveTrustedTwoFactorDeviceToken as saveStoredTrustedDeviceToken,
@@ -204,11 +206,11 @@ import {
   updateAccountPasskeyCounter as updateStoredAccountPasskeyCounter,
   updateAccountPasskeyEncryption as updateStoredAccountPasskeyEncryption,
   ensureAccountPasskeySchema,
-  accountPasskeySchemaReady,
-  markAccountPasskeySchemaReady,
   mapCredentialRow,
 } from './storage-account-passkey-repo';
-import { RateLimitService } from './ratelimit';
+import { primaryConsistentDb } from './primary-db';
+
+export { primaryConsistentDb } from './primary-db';
 
 const TWO_FACTOR_REMEMBER_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
@@ -234,32 +236,6 @@ const REQUIRED_WEBAUTHN_CREDENTIAL_COLUMNS = [
 // - All methods are scoped by userId where applicable.
 // - Uses SQL constraints (PK/unique/FK) to avoid KV-style index race conditions.
 // - Revision date is maintained per user for Bitwarden sync.
-
-// stalefix: with D1 read replication enabled, an unanchored read may
-// be served by a lagging replica. For sync and cipher update that
-// manufactures "client copy out of date" right after a resync (the
-// sync body, or the update handler's cipher read, trails the row the
-// client just synced). Anchor those paths to the primary; without
-// replication (or in local/test runtimes without sessions) this is
-// the same database as before.
-export function primaryConsistentDb(db: D1Database): D1Database {
-  const withSession = (db as { withSession?: unknown }).withSession;
-  if (typeof withSession !== 'function') return db;
-  try {
-    const session = (db as D1Database).withSession('first-primary') as unknown as D1Database;
-    // speedfix: the session is a fresh handle identity every
-    // request, and the schema-ready marks are keyed by handle.
-    // Without the carry-over, getSyncBootstrap re-ran
-    // ensureAccountPasskeySchema's ~11 serial DDL round trips on
-    // every sync (5-12s over remote D1). Same database, same
-    // schema: inherit the base handle's marks, invent none.
-    if (accountPasskeySchemaReady(db)) markAccountPasskeySchemaReady(session);
-    if (RateLimitService.tablesReady(db)) RateLimitService.markTablesReady(session);
-    return session;
-  } catch {
-    return db;
-  }
-}
 
 export class StorageService {
   private static attachmentTokenTableReady = false;
@@ -328,7 +304,7 @@ export class StorageService {
       // version, required tables, and the columns the login /
       // rate-limit paths select unconditionally.
       const [versionResult, tableResult, columnResult, webauthnResult, loginAttemptsResult, bucketsResult,
-        triggerResult, singletonResult, counterResult] =
+        triggerResult, singletonResult, counterResult, uniqueIndexResult] =
         await this.batchStatements([
           db.prepare('SELECT value FROM config WHERE key = ?').bind(STORAGE_SCHEMA_VERSION_KEY),
           db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`)
@@ -339,8 +315,26 @@ export class StorageService {
           db.prepare('PRAGMA table_info(rate_limit_buckets)'),
           db.prepare(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN (${triggerPlaceholders})`)
             .bind(...requiredTriggers),
-          db.prepare('SELECT id FROM instance_file_usage WHERE id = 1'),
+          // deep49440 G7: the singleton row must also carry sane
+          // values — a text/negative bytes or objects counter
+          // (legacy drift, partial restore) left the version
+          // current while every instance-quota decision read
+          // garbage. Failing the probe reruns the schema ensure,
+          // whose reconcile rewrites the singleton from the real
+          // attachment/Send rows.
+          db.prepare(
+            'SELECT typeof(id) AS id_type, typeof(bytes) AS bytes_type, bytes, ' +
+            'typeof(objects) AS objects_type, objects FROM instance_file_usage WHERE id = 1'),
           db.prepare("SELECT name FROM rate_limit_counters WHERE name IN ('login', 'strict')"),
+          // deep49440 G7: the two unique indexes the schema ensure
+          // treats as critical (refresh-token family singularity,
+          // WebAuthn credential-id singularity) — a dropped or
+          // downgraded-to-plain index left the version current and
+          // the guarantee silently gone. Name + UNIQUE in the
+          // stored DDL, not name alone.
+          db.prepare(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'index' " +
+            "AND name IN ('idx_refresh_tokens_family', 'idx_webauthn_credentials_credential_id')"),
         ], db);
       const versionRow = versionResult.results?.[0] ?? null;
       const schemaVersion = typeof versionRow?.value === 'string' ? versionRow.value : null;
@@ -352,13 +346,24 @@ export class StorageService {
       const webauthnColumns = columnNames(webauthnResult);
       const foundTriggers = new Set((triggerResult.results || []).map((row: any) => row.name));
       const foundCounters = new Set((counterResult.results || []).map((row: any) => row.name));
+      const uniqueIndexes = new Map<string, string>((uniqueIndexResult.results || [])
+        .map((row: any) => [row.name, String(row.sql || '')]));
+      const singleton = (singletonResult.results || [])[0] as any;
+      const singletonSane = (singletonResult.results || []).length === 1
+        && singleton.id_type === 'integer'
+        && (singleton.bytes_type === 'integer' || singleton.bytes_type === 'real')
+        && Number.isFinite(Number(singleton.bytes)) && Number(singleton.bytes) >= 0
+        && (singleton.objects_type === 'integer' || singleton.objects_type === 'real')
+        && Number.isFinite(Number(singleton.objects)) && Number(singleton.objects) >= 0;
       const hasRequiredTables = ['account_signatures', 'user_key_id', 'totp_secret', 'totp_recovery_code', 'verify_devices']
         .every((column) => present.has(column))
         && REQUIRED_WEBAUTHN_CREDENTIAL_COLUMNS.every((column) => webauthnColumns.has(column))
         && columnNames(loginAttemptsResult).has('version')
         && columnNames(bucketsResult).has('version')
         && requiredTriggers.every((trigger) => foundTriggers.has(trigger))
-        && (singletonResult.results || []).length === 1
+        && singletonSane
+        && ['idx_refresh_tokens_family', 'idx_webauthn_credentials_credential_id']
+          .every((name) => /^create unique index\b/i.test(uniqueIndexes.get(name) || ''))
         && foundCounters.has('login') && foundCounters.has('strict');
       return [schemaVersion, hasRequiredTables];
     } catch {
@@ -1617,6 +1622,10 @@ export class StorageService {
 
   async getTrustedDeviceTokenSummariesByUserId(userId: string, limit?: number): Promise<TrustedDeviceTokenSummary[]> {
     return listStoredTrustedTokenSummaries(this.db, userId, limit);
+  }
+
+  async getAuthorizedDevicePage(userId: string, limit?: number, offset?: number): Promise<AuthorizedDevicePageRow[]> {
+    return listStoredAuthorizedDevicePage(this.db, userId, limit, offset);
   }
 
   async hasExtendableTrustedTwoFactorTokenByDevice(userId: string, deviceIdentifier: string): Promise<boolean> {

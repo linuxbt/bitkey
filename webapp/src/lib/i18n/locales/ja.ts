@@ -1757,6 +1757,18 @@ const ja: Record<string, string> = {
   "txt_backup_warn_archive_near_limit": "バックアップアーカイブは復元上限 {limit} MiB の {percent}% に達しています",
   "txt_backup_warn_manifest_near_limit": "バックアップマニフェストは復元上限 {limit} MiB の {percent}% に達しています",
   "txt_backup_warn_no_inner_layer_export": "BACKUP_ENCRYPTION_KEY が設定されていません。このバックアップには内側の暗号化レイヤーがないため、復元すると平文の復元アーカイブがアップロードされます。復元時に平文がネットワークを通らないよう Secret を設定してください",
+  "txt_admin_load_users_failed": "ユーザーの読み込みに失敗しました",
+  "txt_admin_load_invites_failed": "招待の読み込みに失敗しました",
+  "txt_admin_update_user_status_failed": "ユーザーステータスの更新に失敗しました",
+  "txt_admin_delete_user_failed": "ユーザーの削除に失敗しました",
+  "txt_admin_load_audit_logs_failed": "監査ログの読み込みに失敗しました",
+  "txt_admin_load_audit_log_settings_failed": "監査ログ設定の読み込みに失敗しました",
+  "txt_admin_save_audit_log_settings_failed": "監査ログ設定の保存に失敗しました",
+  "txt_admin_clear_audit_logs_failed": "監査ログの消去に失敗しました",
+  "txt_backup_recommend_infinicloud_my_page_link": "マイページ",
+  "txt_backup_recommend_backblaze_buckets_link": "バケット",
+  "txt_backup_recommend_backblaze_application_keys_link": "アプリケーションキー",
+  "txt_backup_replace_confirm_attachments_deleted": "このバックアップには添付ファイルが含まれていないため、置き換えると現在の添付ファイルも削除されます。",
 };
 
 export default ja;

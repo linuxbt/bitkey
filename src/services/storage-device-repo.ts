@@ -345,7 +345,7 @@ export async function getDevicesByUserId(
   const res = await db
     .prepare(
       'SELECT user_id, device_identifier, name, type, session_stamp, encrypted_user_key, encrypted_public_key, encrypted_private_key, push_uuid, push_token, banned, banned_at, device_note, last_seen_at, created_at, updated_at ' +
-        'FROM devices WHERE user_id = ? ORDER BY COALESCE(last_seen_at, created_at) DESC, updated_at DESC LIMIT ? OFFSET ?'
+        'FROM devices WHERE user_id = ? ORDER BY COALESCE(last_seen_at, created_at) DESC, updated_at DESC, device_identifier ASC LIMIT ? OFFSET ?'
     )
     .bind(userId, boundedLimit, boundedOffset)
     .all<any>();
@@ -505,7 +505,7 @@ export async function getTrustedDeviceTokenSummariesByUserId(
     db
       .prepare(
         "SELECT device_identifier, MAX(expires_at) AS expires_at, COUNT(*) AS token_count, MAX(token GLOB 'client:sha256:*') AS can_extend " +
-          'FROM trusted_two_factor_device_tokens WHERE user_id = ? AND expires_at > ? GROUP BY device_identifier ORDER BY expires_at DESC LIMIT ?'
+          'FROM trusted_two_factor_device_tokens WHERE user_id = ? AND expires_at > ? GROUP BY device_identifier ORDER BY expires_at DESC, device_identifier ASC LIMIT ?'
       )
       .bind(userId, now, Math.max(1, Math.min(Math.floor(limit) || 1, LIMITS.pagination.maxPageSize + 1))),
   ]);
@@ -515,6 +515,68 @@ export async function getTrustedDeviceTokenSummariesByUserId(
     expiresAt: Number(row.expires_at || 0),
     tokenCount: Number(row.token_count || 0),
     canTrustPermanently: row.can_extend === 1,
+  }));
+}
+
+// deep49440 H3: one deterministic page over the union of stored
+// devices and trusted-only placeholders. The handler used to page
+// the two sources separately and merge in memory: placeholders
+// were sliced off full pages, reappeared on later pages, and equal
+// sort keys ordered arbitrarily, so paging could skip or repeat
+// devices. Stored devices keep their recency order, placeholders
+// follow by trust expiry, and device_identifier is the final
+// tiebreaker everywhere, making the order total.
+export interface AuthorizedDevicePageRow {
+  deviceIdentifier: string;
+  device: Device | null;
+  trusted: TrustedDeviceTokenSummary | null;
+}
+
+export async function getAuthorizedDevicePage(
+  db: D1Database,
+  userId: string,
+  limit: number = LIMITS.pagination.maxPageSize,
+  offset: number = 0
+): Promise<AuthorizedDevicePageRow[]> {
+  const now = Date.now();
+  const boundedLimit = Math.max(1, Math.min(Math.floor(limit) || 1, LIMITS.pagination.maxPageSize + 1));
+  const boundedOffset = Math.max(0, Math.floor(offset) || 0);
+  const [, res] = await db.batch([
+    db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE expires_at <= ?').bind(now),
+    db.prepare(
+      'WITH trusted AS (' +
+      "SELECT device_identifier, MAX(expires_at) AS expires_at, COUNT(*) AS token_count, MAX(token GLOB 'client:sha256:*') AS can_extend " +
+      'FROM trusted_two_factor_device_tokens WHERE user_id = ? AND expires_at > ? GROUP BY device_identifier' +
+      '), ids AS (' +
+      'SELECT device_identifier, 0 AS placeholder, COALESCE(last_seen_at, created_at) AS sort_at, updated_at AS sort_updated ' +
+      'FROM devices WHERE user_id = ? ' +
+      'UNION ALL ' +
+      "SELECT t.device_identifier, 1, '', '' FROM trusted t " +
+      'WHERE NOT EXISTS (SELECT 1 FROM devices d WHERE d.user_id = ? AND d.device_identifier = t.device_identifier)' +
+      ') ' +
+      'SELECT ids.device_identifier AS device_identifier, ids.placeholder AS placeholder, ' +
+      'd.user_id AS user_id, d.name AS name, d.type AS type, d.session_stamp AS session_stamp, ' +
+      'd.encrypted_user_key AS encrypted_user_key, d.encrypted_public_key AS encrypted_public_key, ' +
+      'd.encrypted_private_key AS encrypted_private_key, d.push_uuid AS push_uuid, d.push_token AS push_token, ' +
+      'd.banned AS banned, d.banned_at AS banned_at, d.device_note AS device_note, ' +
+      'd.last_seen_at AS last_seen_at, d.created_at AS created_at, d.updated_at AS updated_at, ' +
+      't.expires_at AS trusted_expires_at, t.token_count AS trusted_token_count, t.can_extend AS trusted_can_extend ' +
+      'FROM ids ' +
+      'LEFT JOIN devices d ON d.user_id = ? AND d.device_identifier = ids.device_identifier ' +
+      'LEFT JOIN trusted t ON t.device_identifier = ids.device_identifier ' +
+      'ORDER BY ids.placeholder ASC, ids.sort_at DESC, ids.sort_updated DESC, ' +
+      'CASE WHEN ids.placeholder = 1 THEN COALESCE(t.expires_at, 0) ELSE 0 END DESC, ids.device_identifier ASC LIMIT ? OFFSET ?'
+    ).bind(userId, now, userId, userId, userId, boundedLimit, boundedOffset),
+  ]);
+  return ((res.results || []) as any[]).map((row) => ({
+    deviceIdentifier: row.device_identifier,
+    device: row.placeholder ? null : mapDeviceRow(row),
+    trusted: row.trusted_token_count == null ? null : {
+      deviceIdentifier: row.device_identifier,
+      expiresAt: Number(row.trusted_expires_at || 0),
+      tokenCount: Number(row.trusted_token_count || 0),
+      canTrustPermanently: row.trusted_can_extend === 1,
+    },
   }));
 }
 

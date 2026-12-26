@@ -543,3 +543,56 @@ export*.gz
 vault*.gz
 *-vault.gz
 *_vault.gz
+
+# deep49440 E7: remaining dump/certificate shapes (data extensions
+# and exact names only; source stays committable). Certificate
+# files, markdown/html/spreadsheet vault dumps, authenticator/TOTP
+# exports and nested credential/secret directories.
+*.crt
+*.cer
+backup.md
+export.md
+vault.md
+passwords.md
+credentials.md
+secrets.md
+*-export.md
+*_export.md
+backup.html
+export.html
+vault.html
+passwords.html
+credentials.html
+secrets.html
+*-export.html
+*_export.html
+backup.xlsx
+export.xlsx
+vault.xlsx
+passwords.xlsx
+credentials.xlsx
+secrets.xlsx
+*-export.xlsx
+*_export.xlsx
+backup.xls
+export.xls
+vault.xls
+passwords.xls
+*authenticator*.json
+*authenticator*.txt
+*totp*.json
+*totp*.txt
+**/credentials/*.json
+**/credentials/*.txt
+**/credentials/*.yaml
+**/credentials/*.yml
+**/credentials/*.ini
+**/credentials/*.toml
+**/credentials/*.csv
+**/secrets/*.json
+**/secrets/*.txt
+**/secrets/*.yaml
+**/secrets/*.yml
+**/secrets/*.ini
+**/secrets/*.toml
+**/secrets/*.csv

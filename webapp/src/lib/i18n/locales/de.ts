@@ -1680,6 +1680,18 @@ Object.assign(de, { "txt_password_security_show_all": "Alle anzeigen", "txt_pass
   "txt_backup_warn_archive_near_limit": "Das Sicherungsarchiv liegt bei {percent} % des Wiederherstellungslimits von {limit} MiB",
   "txt_backup_warn_manifest_near_limit": "Das Sicherungsmanifest liegt bei {percent} % des Wiederherstellungslimits von {limit} MiB",
   "txt_backup_warn_no_inner_layer_export": "BACKUP_ENCRYPTION_KEY ist nicht gesetzt: Diese Sicherung hat keine innere Verschlüsselungsschicht, daher lädt ihre Wiederherstellung das Klartext-Wiederherstellungsarchiv hoch. Setzen Sie das Secret, damit Klartext bei der Wiederherstellung nicht über das Netzwerk geht",
+  "txt_admin_load_users_failed": "Benutzer konnten nicht geladen werden",
+  "txt_admin_load_invites_failed": "Einladungen konnten nicht geladen werden",
+  "txt_admin_update_user_status_failed": "Benutzerstatus konnte nicht aktualisiert werden",
+  "txt_admin_delete_user_failed": "Benutzer konnte nicht gelöscht werden",
+  "txt_admin_load_audit_logs_failed": "Audit-Logs konnten nicht geladen werden",
+  "txt_admin_load_audit_log_settings_failed": "Audit-Log-Einstellungen konnten nicht geladen werden",
+  "txt_admin_save_audit_log_settings_failed": "Audit-Log-Einstellungen konnten nicht gespeichert werden",
+  "txt_admin_clear_audit_logs_failed": "Audit-Logs konnten nicht gelöscht werden",
+  "txt_backup_recommend_infinicloud_my_page_link": "Meine Seite",
+  "txt_backup_recommend_backblaze_buckets_link": "Buckets",
+  "txt_backup_recommend_backblaze_application_keys_link": "Anwendungsschlüssel",
+  "txt_backup_replace_confirm_attachments_deleted": "Dieses Backup enthält keine Anhänge, daher löscht das Ersetzen auch die aktuellen Anhänge.",
 });
 
 export default de;

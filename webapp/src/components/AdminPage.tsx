@@ -56,7 +56,7 @@ export default function AdminPage(props: AdminPageProps) {
   return (
     <div className="stack">
       {!!props.error && (
-        <div className="local-error">
+        <div className="local-error" role="alert">
           <span>{props.error}</span>
           <button type="button" className="btn btn-secondary small" onClick={props.onRefresh}>
             <RefreshCw size={14} className="btn-icon" />

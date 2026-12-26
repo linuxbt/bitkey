@@ -485,6 +485,8 @@ interface ArchiveManifestShape {
   attachmentStorage?: unknown;
   attachmentBlobs?: Array<{ blobName?: unknown; sizeBytes?: unknown; sha256Hex?: unknown }>;
   skippedPendingAttachments?: unknown;
+  skippedInvalidAttachments?: unknown;
+  includes?: { attachments?: unknown } | null;
   innerEncryption?: unknown;
   sizeWarnings?: unknown;
 }
@@ -740,8 +742,9 @@ export async function assertPlaintextRestoreSignature(
  * the manifest claim): warn exactly when no inner container was
  * present, preferring the manifest's own warning text and falling
  * back to a synthesized one for archives exported before the
- * warning existed. Bounded: at most 4 pending texts + 1 inner
- * text, each truncated to 512 chars.
+ * warning existed. Bounded: at most 4 pending + 4 invalid texts,
+ * 1 attachment-less text and 1 inner text, each truncated to
+ * 512 chars.
  */
 export function manifestIntegrityWarnings(
   archiveManifest: ArchiveManifestShape,
@@ -762,6 +765,28 @@ export function manifestIntegrityWarnings(
     warnings.push(
       `${Number(archiveManifest.skippedPendingAttachments)} pending attachment(s) had no ` +
       'uploaded blob and were skipped at export; this backup does not contain them');
+  }
+  // deep49440 C1: invalid-id/segment skips and an attachment-less
+  // export are likewise completeness facts the decrypt output must
+  // name; the filter used to drop both, presenting an incomplete
+  // backup as whole. Prefer the manifest's own invalid-skip text,
+  // fall back to the structured count; only an explicit
+  // includes.attachments === false warns.
+  const invalidWarnings = sizeWarnings
+    .filter((warning) => warning.includes('invalid id/blob segment'))
+    .slice(0, 4);
+  if (invalidWarnings.length) {
+    for (const warning of invalidWarnings) warnings.push(warning.slice(0, 512));
+  } else if (Number.isSafeInteger(archiveManifest.skippedInvalidAttachments)
+    && Number(archiveManifest.skippedInvalidAttachments) > 0) {
+    warnings.push(
+      `${Number(archiveManifest.skippedInvalidAttachments)} attachment(s) with an invalid ` +
+      'id/blob segment were skipped at export; this backup does not contain them');
+  }
+  if (archiveManifest.includes?.attachments === false) {
+    warnings.push(
+      'This backup was exported without attachments; ' +
+      'restoring it does not restore any attachment files');
   }
   if (!innerLayer) {
     const innerWarning = sizeWarnings

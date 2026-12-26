@@ -183,9 +183,21 @@ function resolveId(title) {
       );
     }
   }
-  const hit =
-    list.find((namespace) => namespace.title === title) ||
-    list.find((namespace) => namespace.title === `${title}-${BINDING.toLowerCase().replace(/_/g, '-')}`);
+  // deep49440 E2: BOTH candidate titles existing is ambiguous —
+  // the bare title and the binding-suffixed title are different
+  // namespaces, and preferring one silently orphans the other's
+  // attachments. Fail instead of guessing.
+  const bareHit = list.find((namespace) => namespace.title === title);
+  const suffixedHit = list.find(
+    (namespace) => namespace.title === `${title}-${BINDING.toLowerCase().replace(/_/g, '-')}`);
+  if (bareHit && suffixedHit && String(bareHit.id) !== String(suffixedHit.id)) {
+    throw new Error(
+      `[ensure-kv] both "${title}" and "${suffixedHit.title}" KV namespaces exist; ` +
+        'refusing to guess which one holds the attachments. ' +
+        'Pin the correct id in your local gitignored wrangler.my.toml.'
+    );
+  }
+  const hit = bareHit || suffixedHit;
   if (hit && !/^[0-9a-fA-F]{32}$/.test(String(hit.id || ''))) {
     throw new Error(`[ensure-kv] namespace "${hit.title}" has a malformed id; refusing to pin it`);
   }

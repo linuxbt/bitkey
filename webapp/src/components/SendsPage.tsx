@@ -10,6 +10,7 @@ import type { SensitiveProofInput } from '@/lib/api/shared';
 import { sendAccessWidened, sendDeletionMovedEarlier } from '@/lib/api/send';
 import { looksLikeCipherString } from '@/lib/app-support';
 import { installDirtyDraftLinkGuard } from '@/lib/dirty-draft-navigation';
+import { useMobileSidebarFocus } from '@/lib/mobile-sidebar';
 
 interface SendsPageProps {
   sends: Send[];
@@ -217,6 +218,12 @@ export default function SendsPage(props: SendsPageProps) {
     mobileSidebarToggleKeyRef.current = props.mobileSidebarToggleKey;
     setMobileSidebarOpen((open) => !open);
   }, [props.mobileSidebarToggleKey]);
+  // deep49440 D7: Escape closes the mobile sheet, focus moves in
+  // on open and back to the toggle on close.
+  const mobileSidebarRef = useMobileSidebarFocus<HTMLElement>(
+    isMobileLayout && mobileSidebarOpen,
+    useCallback(() => setMobileSidebarOpen(false), [])
+  );
 
   useEffect(() => {
     try {
@@ -375,7 +382,7 @@ export default function SendsPage(props: SendsPageProps) {
           }}
         />
       )}
-      <aside className={`sidebar ${isMobileLayout ? 'mobile-sidebar-sheet' : ''} ${isMobileLayout && mobileSidebarOpen ? 'open' : ''}`}>
+      <aside ref={mobileSidebarRef} tabIndex={-1} className={`sidebar ${isMobileLayout ? 'mobile-sidebar-sheet' : ''} ${isMobileLayout && mobileSidebarOpen ? 'open' : ''}`}>
         {isMobileLayout && (
           <div className="mobile-sidebar-head">
             <div className="mobile-sidebar-title">{t('txt_all_sends')}</div>

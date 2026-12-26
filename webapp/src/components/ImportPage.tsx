@@ -264,14 +264,20 @@ export async function decryptPasswordProtectedExport(parsed: BitwardenPasswordPr
   }
   const key = await derivePasswordProtectedFileKey(parsed, password);
   try {
-    await decryptLegacyStr(validation, key.enc, key.mac);
-  } catch {
-    throw new Error(t('txt_invalid_file_password'));
-  }
-  try {
-    return JSON.parse(await decryptLegacyStr(parsed.data, key.enc, key.mac));
-  } catch {
-    throw new Error(t('txt_import_decrypt_failed'));
+    try {
+      await decryptLegacyStr(validation, key.enc, key.mac);
+    } catch {
+      throw new Error(t('txt_invalid_file_password'));
+    }
+    try {
+      return JSON.parse(await decryptLegacyStr(parsed.data, key.enc, key.mac));
+    } catch {
+      throw new Error(t('txt_import_decrypt_failed'));
+    }
+  } finally {
+    // deep49440 F11: file key wiped after the import decrypt.
+    key.enc.fill(0);
+    key.mac.fill(0);
   }
 }
 

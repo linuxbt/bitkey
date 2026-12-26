@@ -1,6 +1,7 @@
 import type { Env } from '../types';
 import { constantTimeEquals } from './api-key';
 import { base64UrlToBytes, bytesToBase64Url } from './passkey';
+import { isCanonicalBase64UrlSegment } from './canonical-base64';
 
 const USER_VERIFICATION_TOKEN_TYPE = 'nodewarden.user-verification.v1';
 const USER_VERIFICATION_TOKEN_TTL_MS = 5 * 60 * 1000;
@@ -90,6 +91,12 @@ export async function verifyPasskeyUserVerificationToken(
     if (String(token || '').length > 4096) return false;
     const parts = String(token || '').split('.');
     if (parts.length !== 3) return false;
+    // deep49440 F7: canonical base64url segments and the exact
+    // HS256/JWT header the minter writes — the header used to go
+    // unchecked, so alg/typ confusion rode on the signature alone.
+    if (!parts.every((part) => isCanonicalBase64UrlSegment(part))) return false;
+    const header = decodeJson<{ alg?: unknown; typ?: unknown }>(parts[0]);
+    if (!header || header.alg !== 'HS256' || header.typ !== 'JWT') return false;
     const data = `${parts[0]}.${parts[1]}`;
     const expected = await hmacSha256(env.JWT_SECRET, data);
     const actual = base64UrlToBytes(parts[2]);

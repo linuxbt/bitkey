@@ -1,5 +1,5 @@
 import { Env, SendAuthType, SendType } from '../types';
-import { StorageService } from '../services/storage';
+import { StorageService, primaryConsistentDb } from '../services/storage';
 import { RateLimitService, getClientIdentifier } from '../services/ratelimit';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { sanitizeDownloadContentType } from '../utils/content-type';
@@ -136,6 +136,10 @@ async function isFileSendReady(env: Env, send: { id: string; type: SendType; fil
 }
 
 export async function handleAccessSend(request: Request, env: Env, accessId: string): Promise<Response> {
+  // deep49440 B1: primary-anchored entry; the rebound env carries
+  // the session into every helper below (lagging-replica reads made
+  // CAS/budget/owner checks disagree with the write).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const sendId = fromAccessId(accessId);
   if (!sendId) {
@@ -203,7 +207,12 @@ export async function handleAccessSend(request: Request, env: Env, accessId: str
     // delivering the text now would honor the old password. Re-read
     // and compare before the content leaves (the count stays spent).
     const current = await storage.getSend(send.id);
-    if (!current || await sendPasswordVersion(current) !== passwordVersion
+    // deep49440 B3: every fresh-row re-check below also re-proves
+    // owner-active + sync-compatible (entry proved them on the
+    // pre-verification snapshot; a ban or a row corrupted
+    // mid-request must not deliver under the old snapshot).
+    if (!current || !await isSendOwnerActive(env, current) || !isSendSyncCompatible(current)
+      || await sendPasswordVersion(current) !== passwordVersion
       || !isSendAvailable(current, { ignoreMaxAccessCount: true })) {
       return errorResponse('Send authorization changed', 401);
     }
@@ -219,7 +228,8 @@ export async function handleAccessSend(request: Request, env: Env, accessId: str
   // password verification (disabled/rotated mid-request).
   const passwordVersion = await sendPasswordVersion(send);
   const current = await storage.getSend(send.id);
-  if (!current || await sendPasswordVersion(current) !== passwordVersion
+  if (!current || !await isSendOwnerActive(env, current) || !isSendSyncCompatible(current)
+    || await sendPasswordVersion(current) !== passwordVersion
     || !isSendAvailable(current) || !await isFileSendReady(env, current)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
@@ -233,6 +243,10 @@ export async function handleAccessSendFile(
   idOrAccessId: string,
   fileId: string
 ): Promise<Response> {
+  // deep49440 B1: primary-anchored entry; the rebound env carries
+  // the session into every helper below (lagging-replica reads made
+  // CAS/budget/owner checks disagree with the write).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const safeSecret = getSafeJwtSecret(env);
   if (!safeSecret.ok) return safeSecret.response;
   const { secret } = safeSecret;
@@ -320,7 +334,8 @@ export async function handleAccessSendFile(
     ? (typeof parseStoredSendData(current).id === 'string'
       ? parseStoredSendData(current).id as string : null)
     : null;
-  if (!current || !isSendAvailable(current, { ignoreMaxAccessCount: true })
+  if (!current || !await isSendOwnerActive(env, current) || !isSendSyncCompatible(current)
+    || !isSendAvailable(current, { ignoreMaxAccessCount: true })
     || current.type !== SendType.File || !await isFileSendReady(env, current)
     || currentFileId !== fileId
     || verifiedPasswordVersion !== await sendPasswordVersion(current)) {
@@ -342,6 +357,10 @@ export async function handleAccessSendFile(
 }
 
 export async function handleAccessSendV2(request: Request, env: Env): Promise<Response> {
+  // deep49440 B1: primary-anchored entry; the rebound env carries
+  // the session into every helper below (lagging-replica reads made
+  // CAS/budget/owner checks disagree with the write).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const jwt = getSafeJwtSecret(env);
   if (!jwt.ok) return jwt.response;
 
@@ -371,7 +390,8 @@ export async function handleAccessSendV2(request: Request, env: Env): Promise<Re
     // Re-read after counting: a password rotation landing mid-request
     // must not let the old authorization deliver the text.
     const current = await storage.getSend(send.id);
-    if (!current || claims.passwordVersion !== await sendPasswordVersion(current)
+    if (!current || !await isSendOwnerActive(env, current) || !isSendSyncCompatible(current)
+      || claims.passwordVersion !== await sendPasswordVersion(current)
       || !isSendAvailable(current, { ignoreMaxAccessCount: true })) {
       return errorResponse('Send authorization changed', 401);
     }
@@ -383,7 +403,8 @@ export async function handleAccessSendV2(request: Request, env: Env): Promise<Re
   }
 
   const current = await storage.getSend(send.id);
-  if (!current || claims.passwordVersion !== await sendPasswordVersion(current)
+  if (!current || !await isSendOwnerActive(env, current) || !isSendSyncCompatible(current)
+    || claims.passwordVersion !== await sendPasswordVersion(current)
     || !isSendAvailable(current) || !await isFileSendReady(env, current)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
@@ -392,6 +413,10 @@ export async function handleAccessSendV2(request: Request, env: Env): Promise<Re
 }
 
 export async function handleAccessSendFileV2(request: Request, env: Env, fileId: string): Promise<Response> {
+  // deep49440 B1: primary-anchored entry; the rebound env carries
+  // the session into every helper below (lagging-replica reads made
+  // CAS/budget/owner checks disagree with the write).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const jwt = getSafeJwtSecret(env);
   if (!jwt.ok) return jwt.response;
 
@@ -436,7 +461,8 @@ export async function handleAccessSendFileV2(request: Request, env: Env, fileId:
     ? (typeof parseStoredSendData(current).id === 'string'
       ? parseStoredSendData(current).id as string : null)
     : null;
-  if (!current || !isSendAvailable(current, { ignoreMaxAccessCount: true })
+  if (!current || !await isSendOwnerActive(env, current) || !isSendSyncCompatible(current)
+    || !isSendAvailable(current, { ignoreMaxAccessCount: true })
     || current.type !== SendType.File || !await isFileSendReady(env, current)
     || currentFileId !== fileId
     || claims.passwordVersion !== await sendPasswordVersion(current)) {
@@ -463,6 +489,10 @@ export async function handleDownloadSendFile(
   sendId: string,
   fileId: string
 ): Promise<Response> {
+  // deep49440 B1: primary-anchored entry; the rebound env carries
+  // the session into every helper below (lagging-replica reads made
+  // CAS/budget/owner checks disagree with the write).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const jwt = getSafeJwtSecret(env);
   if (!jwt.ok) return jwt.response;
 
@@ -564,6 +594,10 @@ export async function issueSendAccessToken(
   rateLimit?: RateLimitService,
   clientIdentifier?: string
 ): Promise<{ token: string } | { error: Response }> {
+  // deep49440 B1: primary-anchored entry; the rebound env carries
+  // the session into every helper below (lagging-replica reads made
+  // CAS/budget/owner checks disagree with the write).
+  env = { ...env, DB: primaryConsistentDb(env.DB) };
   const jwt = getSafeJwtSecret(env);
   if (!jwt.ok) {
     return { error: jwt.response };
@@ -691,7 +725,10 @@ export async function issueSendAccessToken(
       env,
       send.id,
       rateLimit && clientIdentifier ? clientIdentifier : null,
-      rateLimit
+      // deep49440 B1: the caller's limiter rides the unanchored
+      // handle; the same service on the anchored env keeps the
+      // password-budget reads primary-consistent too.
+      rateLimit ? new RateLimitService(env.DB) : undefined
     );
     if ('retryAfterSeconds' in reserved) {
       return {

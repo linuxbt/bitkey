@@ -1322,7 +1322,10 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           const cipherPayload = await buildCipherImportPayload(session, draft);
           const sourceId = String(raw.id || '').trim();
           if (sourceId) cipherPayload.id = sourceId;
-          for (const stateKey of ['deletedDate', 'archivedDate'] as const) {
+          // deep49440 C6: creationDate rides along too — the server
+          // import validates/clamps it, but dropping it here reset
+          // every plaintext-imported item's creation time to now.
+          for (const stateKey of ['deletedDate', 'archivedDate', 'creationDate'] as const) {
             const stateValue = raw[stateKey];
             if (typeof stateValue === 'string' && stateValue.trim()) cipherPayload[stateKey] = stateValue;
           }

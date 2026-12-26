@@ -1,6 +1,7 @@
 import { createPortal } from 'preact/compat';
-import { useEffect, useRef, useState } from 'preact/hooks';
-import ConfirmDialog, { useDialogFocusTrap } from '@/components/ConfirmDialog';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import ConfirmDialog, { useDialogFocusTrap, useDialogLifecycle } from '@/components/ConfirmDialog';
+import { installDirtyDraftLinkGuard } from '@/lib/dirty-draft-navigation';
 import {
   type AdminBackupImportResponse,
   type AdminBackupRunResponse,
@@ -265,11 +266,23 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
   // standalone dialogs (import summary, password history, TOTP QR):
   // initial focus moves inside, Tab wraps, focus restores on close.
   const restoreProgressTrap = useDialogFocusTrap<HTMLElement>(!!restoreProgress);
+  // deep49440 D8: the progress overlay is modal like the other
+  // standalone dialogs, so it takes the body scroll lock too
+  // (useDialogLifecycle with no cancel: a restore in flight is not
+  // Escape-cancellable, only scroll-locked).
+  useDialogLifecycle(!!restoreProgress, null);
   const [confirmLocalRestoreOpen, setConfirmLocalRestoreOpen] = useState(false);
   const [confirmReplaceOpen, setConfirmReplaceOpen] = useState(false);
   const [confirmRemoteReplaceOpen, setConfirmRemoteReplaceOpen] = useState(false);
   const [confirmIntegrityWarningOpen, setConfirmIntegrityWarningOpen] = useState(false);
   const [confirmDeleteDestinationOpen, setConfirmDeleteDestinationOpen] = useState(false);
+  // deep49440 D2: discard confirmation for unsaved destination drafts.
+  const [discardDraftConfirmOpen, setDiscardDraftConfirmOpen] = useState(false);
+  const pendingDiscardActionRef = useRef<(() => void) | null>(null);
+  // deep49440 C1: includes.attachments of the remote archive being
+  // restored (the replace dialog opens after the integrity result
+  // itself has been consumed by the exportedAt/replace flow).
+  const [remoteRestoreIncludesAttachments, setRemoteRestoreIncludesAttachments] = useState<boolean | null>(null);
   const [confirmRemoteDeleteOpen, setConfirmRemoteDeleteOpen] = useState(false);
   const [pendingBackupVerification, setPendingBackupVerification] = useState<PendingBackupVerification | null>(null);
   const [backupPasswordValue, setBackupPasswordValue] = useState('');
@@ -313,6 +326,39 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
   // unsaved draft edits are not what will be used.
   const selectedDestinationDirty = !!selectedDestination && !!savedSelectedDestination
     && destinationConfigKey(selectedDestination) !== destinationConfigKey(savedSelectedDestination);
+  // deep49440 D2: any unsaved destination draft (edited, newly added
+  // or deleted-but-unsaved) is lost when the page unmounts, so
+  // leaving via a shell link or refresh/close must ask first, like
+  // the vault/Send editors. Runtime metadata is excluded via
+  // destinationConfigKey, so a scheduled run does not look dirty.
+  const destinationDraftsDirty = !!savedSettings
+    && JSON.stringify(settings.destinations.map((d) => [d.id, destinationConfigKey(d)]).sort())
+      !== JSON.stringify(savedSettings.destinations.map((d) => [d.id, destinationConfigKey(d)]).sort());
+  const destinationDraftsDirtyRef = useRef(false);
+  destinationDraftsDirtyRef.current = destinationDraftsDirty;
+  const requestDiscardDestinationDrafts = useCallback((action: () => void): void => {
+    if (!destinationDraftsDirtyRef.current) {
+      action();
+      return;
+    }
+    pendingDiscardActionRef.current = action;
+    setDiscardDraftConfirmOpen(true);
+  }, []);
+  useEffect(() => {
+    if (!destinationDraftsDirty || typeof window === 'undefined') return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [destinationDraftsDirty]);
+  useEffect(
+    () => installDirtyDraftLinkGuard(
+      () => destinationDraftsDirtyRef.current,
+      requestDiscardDestinationDrafts
+    ),
+    [requestDiscardDestinationDrafts]
+  );
   const disableWhileBusy = exporting || importing || savingSettings || runningRemoteBackup || backupPasswordSubmitting;
   const currentRemoteBrowserPath = savedSelectedDestination ? (remoteBrowserPathByDestination[savedSelectedDestination.id] || '') : '';
   const currentRemoteBrowserKey = savedSelectedDestination ? getRemoteBrowserCacheKey(savedSelectedDestination.id, currentRemoteBrowserPath) : '';
@@ -676,6 +722,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
         ...payload.integrity,
         attachmentStorage: payload.attachmentStorage || payload.integrity.attachmentStorage,
         externalAttachmentCount: payload.externalAttachmentCount ?? payload.integrity.externalAttachmentCount,
+        includesAttachments: payload.includesAttachments ?? payload.integrity.includesAttachments ?? null,
       },
       ...(guidance ? { guidance } : {}),
     };
@@ -1095,6 +1142,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
       const integrity = knownIntegrity
         ? { result: knownIntegrity }
         : await inspectRemoteBackupFile(masterPassword, savedSelectedDestination.id, path);
+      setRemoteRestoreIncludesAttachments(integrity.result.includesAttachments ?? null);
       if (!allowChecksumMismatch && !integrity.result.matches) {
         setPendingRestoreIntegrity(
           'source' in integrity
@@ -1478,7 +1526,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
       <ConfirmDialog
         open={confirmReplaceOpen}
         title={t('txt_backup_replace_confirm_title')}
-        message={t('txt_backup_replace_confirm_message')}
+        message={`${t('txt_backup_replace_confirm_message')}${(pendingLocalIntegrity?.includesAttachments ?? (pendingRestoreIntegrity?.source === 'local' ? pendingRestoreIntegrity.result.includesAttachments : null)) === false ? ` ${t('txt_backup_replace_confirm_attachments_deleted')}` : ''}`}
         confirmText={importing ? t('txt_backup_restoring') : t('txt_backup_clear_and_restore')}
         cancelText={t('txt_cancel')}
         confirmDisabled={importing}
@@ -1500,7 +1548,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
       <ConfirmDialog
         open={confirmRemoteReplaceOpen}
         title={t('txt_backup_replace_confirm_title')}
-        message={t('txt_backup_replace_confirm_message')}
+        message={`${t('txt_backup_replace_confirm_message')}${remoteRestoreIncludesAttachments === false ? ` ${t('txt_backup_replace_confirm_attachments_deleted')}` : ''}`}
         confirmText={restoringRemotePath ? t('txt_backup_restoring') : t('txt_backup_clear_and_restore')}
         cancelText={t('txt_cancel')}
         confirmDisabled={!!restoringRemotePath}
@@ -1557,7 +1605,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
       <ConfirmDialog
         open={!!pendingExportedAtConfirm}
         title={t('txt_backup_restore_exported_at_title')}
-        message={pendingExportedAtConfirm ? `${buildExportedAtMessage(pendingExportedAtConfirm.integrity)}${pendingExportedAtConfirm.guidance ? ` ${pendingExportedAtConfirm.guidance}` : ''}` : ''}
+        message={pendingExportedAtConfirm ? `${buildExportedAtMessage(pendingExportedAtConfirm.integrity)}${pendingExportedAtConfirm.replaceExisting && pendingExportedAtConfirm.integrity.includesAttachments === false ? ` ${t('txt_backup_replace_confirm_attachments_deleted')}` : ''}${pendingExportedAtConfirm.guidance ? ` ${pendingExportedAtConfirm.guidance}` : ''}` : ''}
         variant={pendingExportedAtConfirm?.integrity.exportedAtStale ? 'warning' : undefined}
         confirmText={t('txt_backup_restore_exported_at_confirm')}
         cancelText={t('txt_cancel')}
@@ -1612,6 +1660,25 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
         onCancel={() => {
           if (savingSettings) return;
           setConfirmDeleteDestinationOpen(false);
+        }}
+      />
+
+      <ConfirmDialog
+        open={discardDraftConfirmOpen}
+        title={t('txt_discard_unsaved_changes')}
+        message={t('txt_discard_unsaved_changes_message')}
+        confirmText={t('txt_discard')}
+        cancelText={t('txt_cancel')}
+        danger
+        onConfirm={() => {
+          const action = pendingDiscardActionRef.current;
+          pendingDiscardActionRef.current = null;
+          setDiscardDraftConfirmOpen(false);
+          action?.();
+        }}
+        onCancel={() => {
+          pendingDiscardActionRef.current = null;
+          setDiscardDraftConfirmOpen(false);
         }}
       />
     </div>
