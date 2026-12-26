@@ -610,7 +610,7 @@ export default function SendsPage(props: SendsPageProps) {
                   <div className="password-wrap">
                     <input autoComplete="off" className="input" type="password" value="••••••••" disabled />
                     {!isCreating && (
-                      <button type="button" className="password-toggle text-red-600 hover:text-red-700" onClick={() => setDraft({ ...draft, hasPassword: false, password: '' })} title={t('txt_remove')}>
+                      <button type="button" className="password-toggle text-red-600 hover:text-red-700" onClick={() => setDraft({ ...draft, hasPassword: false, password: '' })} title={t('txt_remove')} aria-label={t('txt_remove')}>
                         <Trash2 size={16} />
                       </button>
                     )}
@@ -618,7 +618,7 @@ export default function SendsPage(props: SendsPageProps) {
                 ) : (
                   <div className="password-wrap">
                     <input autoComplete="off" spellcheck={false} autoCapitalize="none" autoCorrect="off" className="input" type={showPassword ? 'text' : 'password'} value={draft.password} onInput={(e) => setDraft({ ...draft, password: (e.currentTarget as HTMLInputElement).value })} />
-                    <button type="button" className="password-toggle" onClick={() => setShowPassword((v) => !v)}>
+                    <button type="button" className="password-toggle" title={showPassword ? t('txt_hide') : t('txt_reveal')} aria-label={showPassword ? t('txt_hide') : t('txt_reveal')} aria-pressed={showPassword} onClick={() => setShowPassword((v) => !v)}>
                       {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
                     </button>
                   </div>

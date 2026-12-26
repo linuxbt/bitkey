@@ -365,7 +365,7 @@ export async function registerBackupPublicKey(
       ...stepUp,
     }),
   });
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Backup public key registration failed'));
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_recovery_key_register_failed')));
   const body = await parseJson<BackupPublicKeyResponse>(resp);
   if (!body || body.object !== 'backup-public-key') throw new Error('Invalid backup public key response');
   return body;
@@ -383,7 +383,7 @@ export async function retireBackupPublicKey(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ keyId, masterPasswordHash, userVerificationToken, ...stepUp }),
   });
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Backup public key retirement failed'));
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_recovery_key_retire_failed')));
   const body = await parseJson<BackupPublicKeyResponse>(resp);
   if (!body || body.object !== 'backup-public-key') throw new Error('Invalid backup public key response');
   return body;
@@ -411,7 +411,7 @@ export async function exportBackupSignerPublicKey(
   authedFetch: AuthedFetch
 ): Promise<BackupSignerPublicKeyResponse> {
   const resp = await authedFetch('/api/admin/backup/signer-public-key', { method: 'GET' });
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Backup signer public key export failed'));
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_signer_key_export_failed')));
   const body = await parseJson<BackupSignerPublicKeyResponse>(resp);
   if (!body || body.object !== 'backup-signer-key') throw new Error('Invalid backup signer public key response');
   return body;
@@ -477,7 +477,7 @@ export async function addTrustedBackupSignerKey(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ keyId, publicKey, ...verification }),
   });
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Trusted signer key registration failed'));
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_signer_key_pin_failed')));
 }
 
 export async function removeTrustedBackupSignerKey(
@@ -490,7 +490,7 @@ export async function removeTrustedBackupSignerKey(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ keyId, ...verification }),
   });
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Trusted signer key deletion failed'));
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_backup_signer_key_unpin_failed')));
 }
 
 export async function runAdminBackupNow(

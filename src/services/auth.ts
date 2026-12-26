@@ -4,6 +4,7 @@ import { verifyJWT, createJWT, createRefreshToken } from '../utils/jwt';
 import { getRefreshTokenSlidingTtlMs, LIMITS } from '../config/limits';
 import { StorageService } from './storage';
 import { RateLimitService } from './ratelimit';
+import { safeWriteAuditEventSampled } from './audit-events';
 import {
   createPasswordVerifier,
   needsPasswordVerifierUpgrade,
@@ -48,10 +49,34 @@ export class AuthService {
   }
 
   async verifyPassword(inputHash: string, storedHash: string | null, email: string, userId?: string): Promise<boolean> {
+    // deep13440: an authenticated check (userId present) that fails
+    // or is budget-refused leaves a sampled audit trace at this one
+    // choke point, covering every caller; reason only, never the
+    // submitted value. The admin path additionally writes its own
+    // admin.password.failed (sampled separately), so an admin
+    // failure can land two rows in a window — accepted: the pair
+    // distinguishes "admin action" from the generic proof failure,
+    // and sampling bounds both. Unauthenticated callers (login,
+    // public recovery) keep their own failure auditing.
+    const auditFailure = async (reason: string): Promise<void> => {
+      if (!userId) return;
+      await safeWriteAuditEventSampled(this.env, {
+        actorUserId: userId,
+        action: 'auth.password.failed',
+        category: 'auth',
+        level: 'warn',
+        targetType: 'user',
+        targetId: userId,
+        metadata: { reason },
+      }, `auth.password.failed:${userId}`);
+    };
     // deep1320: credential length cap at the single choke point, so
     // every master-password check rejects oversized input before any
     // hashing/KDF work. Real client hashes are ~44 chars.
-    if (typeof inputHash !== 'string' || inputHash.length > 1024) return false;
+    if (typeof inputHash !== 'string' || inputHash.length > 1024) {
+      await auditFailure('invalid_input');
+      return false;
+    }
     // Authenticated master-password checks are a guessing oracle for a
     // stolen session, so they draw on a cross-IP per-account budget
     // (5 retained failures/hour) instead of a
@@ -73,10 +98,14 @@ export class AuthService {
       const subjectHash = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
       budgetKey = `account:login:password:${subjectHash}`;
       const budget = await limiter.reserveAccountLoginAttempt(budgetKey, { authenticated: true });
-      if (!budget.allowed) return false;
+      if (!budget.allowed) {
+        await auditFailure('budget_exceeded');
+        return false;
+      }
       budgetWindowAnchor = budget.windowAnchor;
     }
     const valid = await verifyPasswordVerifier(inputHash, storedHash, email);
+    if (!valid) await auditFailure('invalid_password');
     if (valid && limiter && budgetKey) {
       try {
         await limiter.refundAccountLoginAttempt(budgetKey, { authenticated: true, windowAnchor: budgetWindowAnchor });

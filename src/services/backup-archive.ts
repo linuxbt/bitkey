@@ -310,6 +310,44 @@ async function sha256HexOfStream(
   return Array.from(hash.digest()).map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+/**
+ * Collect an inline attachment body with the declared size as a hard
+ * cap (deep13440): buffering via Response.arrayBuffer() first and
+ * checking the length afterwards let a blob whose stored bytes far
+ * exceed its metadata row exhaust Worker memory before the mismatch
+ * was noticed. The stream is cancelled as soon as it passes the cap.
+ */
+async function readBlobBytesWithLimit(
+  body: ReadableStream | null,
+  expectedBytes: number
+): Promise<Uint8Array> {
+  if (!body) {
+    if (expectedBytes === 0) return new Uint8Array();
+    throw new Error('Backup attachment size does not match metadata');
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > expectedBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error('Backup attachment size does not match metadata');
+    }
+    chunks.push(value);
+  }
+  if (total !== expectedBytes) {
+    throw new Error('Backup attachment size does not match metadata');
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return bytes;
+}
+
 function getDateParts(date: Date, timeZone: string): string {
   const formatter = new Intl.DateTimeFormat('en-CA', {
     timeZone,
@@ -644,7 +682,7 @@ function isSafeBackupAttachmentEntryName(value: string): boolean {
   return isSafeBackupAttachmentBlobName(relative);
 }
 
-function validateBackupEntryName(name: string): void {
+export function validateBackupEntryName(name: string): void {
   const normalized = String(name || '').trim();
   if (normalized !== name || !normalized) {
     throw new Error('Backup archive contains an invalid file name');
@@ -1397,10 +1435,22 @@ export async function buildBackupArchive(
           });
         continue;
       }
-      const bytes = new Uint8Array(await new Response(object.body).arrayBuffer());
-      if (bytes.byteLength !== blob.sizeBytes) {
+      // deep13440: the stored object's own size must agree with the
+      // metadata row before any byte is read, and the read itself is
+      // capped at the declared size — a swapped/oversized blob must
+      // not be buffered whole before the mismatch check.
+      if (object.size !== blob.sizeBytes) {
+        await object.body?.cancel().catch(() => undefined);
         throw new Error(`Backup attachment size does not match metadata: ${blob.blobName}`);
       }
+      const bytes = await readBlobBytesWithLimit(object.body, blob.sizeBytes)
+        .catch((error) => {
+          if (error instanceof Error
+            && error.message === 'Backup attachment size does not match metadata') {
+            throw new Error(`Backup attachment size does not match metadata: ${blob.blobName}`);
+          }
+          throw error;
+        });
       blob.sha256Hex = await sha256Hex(bytes);
       attachmentFiles[`attachments/${blob.blobName}.bin`] = bytes;
     }

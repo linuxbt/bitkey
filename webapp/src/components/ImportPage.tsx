@@ -87,6 +87,10 @@ export interface ImportResultSummary {
   // Chunk-local skipped folder indexes, remapped to source-folder
   // indexes by the chunk aggregator for distinct counting.
   skippedFolderIndexes?: number[];
+  // deep13440: items imported with nested entries dropped by the
+  // server (count = affected items), with per-item reasons.
+  skippedNestedCount?: number;
+  serverSkippedNestedItems?: Array<{ index: number; reason: string }>;
   // Source sections the importer does not support (count + section names).
   unsupportedSectionCount: number;
   unsupportedSections: string[];
@@ -722,12 +726,16 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
         ...row,
         index: row.index + chunk.cipherStart,
       }));
+      const shiftedSkippedNested = (summary.serverSkippedNestedItems || []).map((row) => ({
+        ...row,
+        index: row.index + chunk.cipherStart,
+      }));
       for (const localIndex of summary.skippedFolderIndexes || []) {
         const sourceIndex = chunk.folderIndexes[localIndex];
         if (sourceIndex !== undefined) skippedSourceFolders.add(sourceIndex);
       }
       if (!aggregate) {
-        aggregate = { ...summary, serverSkippedItems: shiftedSkipped };
+        aggregate = { ...summary, serverSkippedItems: shiftedSkipped, serverSkippedNestedItems: shiftedSkippedNested };
       } else {
         const typeCounts: Map<string, number> = new Map(aggregate.typeCounts.map((row) => [row.label, row.count] as [string, number]));
         for (const row of summary.typeCounts) typeCounts.set(row.label, (typeCounts.get(row.label) || 0) + row.count);
@@ -749,6 +757,8 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           skippedFolderCount: (aggregate.skippedFolderCount || 0) + (summary.skippedFolderCount || 0),
           skippedRelationshipCount: (aggregate.skippedRelationshipCount || 0) + (summary.skippedRelationshipCount || 0),
           skippedFolderIndexes: [],
+          skippedNestedCount: (aggregate.skippedNestedCount || 0) + (summary.skippedNestedCount || 0),
+          serverSkippedNestedItems: [...(aggregate.serverSkippedNestedItems || []), ...shiftedSkippedNested],
         };
       }
     }
@@ -1426,7 +1436,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             setImportSummary(null);
           }}
         >
-          <section ref={importSummaryTrap.ref} tabIndex={-1} onKeyDown={importSummaryTrap.onKeyDown} className="dialog-card import-summary-dialog" role="dialog" aria-modal="true" aria-label={importSummary.skippedCount > 0 || (importSummary.skippedFolderCount || 0) > 0 || (importSummary.skippedRelationshipCount || 0) > 0 || importSummary.droppedAttachmentCount > 0 || importSummary.droppedPasskeyCount > 0 || importSummary.droppedHistoryCount > 0 || importSummary.unsupportedSectionCount > 0 || (importSummary.serverSkippedItems.length > 0 || (importSummary.duplicateCount || 0) > 0 || (importSummary.oversizedWarnings?.length || 0) > 0) ? t('txt_import_completed_with_warnings') : t('txt_import_success')}>
+          <section ref={importSummaryTrap.ref} tabIndex={-1} onKeyDown={importSummaryTrap.onKeyDown} className="dialog-card import-summary-dialog" role="dialog" aria-modal="true" aria-label={importSummary.skippedCount > 0 || (importSummary.skippedFolderCount || 0) > 0 || (importSummary.skippedRelationshipCount || 0) > 0 || importSummary.droppedAttachmentCount > 0 || importSummary.droppedPasskeyCount > 0 || importSummary.droppedHistoryCount > 0 || importSummary.unsupportedSectionCount > 0 || (importSummary.serverSkippedItems.length > 0 || (importSummary.skippedNestedCount || 0) > 0 || (importSummary.duplicateCount || 0) > 0 || (importSummary.oversizedWarnings?.length || 0) > 0) ? t('txt_import_completed_with_warnings') : t('txt_import_success')}>
             <button
               type="button"
               className="import-summary-close"
@@ -1435,7 +1445,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             >
               X
             </button>
-            <h3 className="dialog-title">{importSummary.skippedCount > 0 || (importSummary.skippedFolderCount || 0) > 0 || (importSummary.skippedRelationshipCount || 0) > 0 || importSummary.droppedAttachmentCount > 0 || importSummary.droppedPasskeyCount > 0 || importSummary.droppedHistoryCount > 0 || importSummary.unsupportedSectionCount > 0 || (importSummary.serverSkippedItems.length > 0 || (importSummary.duplicateCount || 0) > 0 || (importSummary.oversizedWarnings?.length || 0) > 0) ? t('txt_import_completed_with_warnings') : t('txt_import_success')}</h3>
+            <h3 className="dialog-title">{importSummary.skippedCount > 0 || (importSummary.skippedFolderCount || 0) > 0 || (importSummary.skippedRelationshipCount || 0) > 0 || importSummary.droppedAttachmentCount > 0 || importSummary.droppedPasskeyCount > 0 || importSummary.droppedHistoryCount > 0 || importSummary.unsupportedSectionCount > 0 || (importSummary.serverSkippedItems.length > 0 || (importSummary.skippedNestedCount || 0) > 0 || (importSummary.duplicateCount || 0) > 0 || (importSummary.oversizedWarnings?.length || 0) > 0) ? t('txt_import_completed_with_warnings') : t('txt_import_success')}</h3>
             <div className="dialog-message">{t('txt_import_success_number_of_items', { count: importSummary.totalItems })}</div>
             {importSummary.skippedCount > 0 && (
               <div className="dialog-message import-summary-warning" role="alert">
@@ -1519,6 +1529,28 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
                 {importSummary.serverSkippedItems.length > 50 && (
                   <div className="dialog-message">
                     {t('txt_import_server_skipped_more', { count: String(importSummary.serverSkippedItems.length - 50) })}
+                  </div>
+                )}
+              </div>
+            )}
+            {(importSummary.skippedNestedCount || 0) > 0 && (
+              <div className="import-summary-failed-list">
+                <div className="import-summary-failed-title">
+                  {t('txt_import_skipped_nested_title', { count: String(importSummary.skippedNestedCount) })}
+                </div>
+                {(importSummary.serverSkippedNestedItems?.length || 0) > 0 && (
+                  <ul>
+                    {importSummary.serverSkippedNestedItems!.slice(0, 50).map((row) => (
+                      <li key={row.index}>
+                        <strong>{`#${row.index + 1}`}</strong>
+                        {row.reason ? `: ${row.reason}` : ''}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {(importSummary.serverSkippedNestedItems?.length || 0) > 50 && (
+                  <div className="dialog-message">
+                    {t('txt_import_server_skipped_more', { count: String(importSummary.serverSkippedNestedItems!.length - 50) })}
                   </div>
                 )}
               </div>

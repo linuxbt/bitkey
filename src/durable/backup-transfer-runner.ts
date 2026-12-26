@@ -125,6 +125,39 @@ async function sha256HexOfStream(
   return Array.from(hash.digest(), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+/**
+ * Collect a blob body with the declared size as a hard cap
+ * (deep13440): the upload re-read used to buffer via
+ * Response.arrayBuffer() and check the length afterwards, so a blob
+ * swapped for a far larger object between the hash pass and this
+ * read was held whole before the mismatch was noticed. Returns null
+ * on any size mismatch; the stream is cancelled past the cap.
+ */
+async function readBlobBytesWithLimit(
+  body: ReadableStream | null, expectedBytes: number
+): Promise<Uint8Array | null> {
+  if (!body) return expectedBytes === 0 ? new Uint8Array() : null;
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > expectedBytes) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  if (total !== expectedBytes) return null;
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return bytes;
+}
+
 /** Download-and-hash in its own scope so the buffer is released on return. */
 async function remoteBlobHashMatches(
   session: ReturnType<typeof createRemoteBackupTransferSession>,
@@ -488,7 +521,11 @@ export class BackupTransferRunner {
         targetDeviceIdentifier
       );
 
-      const remoteFile = await downloadRemoteBackupFile(destination, path, this.env.BACKUP_ALLOWED_HOSTS);
+      // deep13440: restore only ever accepts archives up to the
+      // 64 MiB restore cap; do not buffer a larger remote object
+      // (up to the generic download cap) just to reject it later.
+      const remoteFile = await downloadRemoteBackupFile(
+        destination, path, this.env.BACKUP_ALLOWED_HOSTS, MAX_BACKUP_ARCHIVE_BYTES);
       const checksumOk = await verifyBackupArchiveFileNameChecksum(remoteFile.bytes, remoteFile.fileName || path);
       if (!checksumOk && !body.allowChecksumMismatch) {
         return badRequest('Remote backup file checksum does not match its filename');
@@ -593,7 +630,11 @@ export class BackupTransferRunner {
         return badRequest('Remote attachment download payload is invalid');
       }
       const maxBytes = Number(body?.maxBytes);
-      const cap = Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : BACKUP_DOWNLOAD_MAX_BYTES;
+      // deep13440: a known 0-byte blob keeps its 0 cap; only an
+      // absent/invalid cap (legacy caller) falls back to the generic
+      // download cap. Number(null) is 0, so null counts as absent.
+      const cap = body?.maxBytes !== undefined && body?.maxBytes !== null
+        && Number.isFinite(maxBytes) && maxBytes >= 0 ? maxBytes : BACKUP_DOWNLOAD_MAX_BYTES;
       // deep5760: only a real 404 is a missing blob; transient
       // failures must not be cached as absent (restore then deleted
       // the row and swapped anyway). Same rule as the batch path.
@@ -634,7 +675,11 @@ export class BackupTransferRunner {
        // row.size), so a write-only storage attacker cannot swap in a huge
        // blob and OOM this runner. The total buffered batch is capped as well.
        const maxBlobBytes = Number(body?.maxBlobBytes);
-       const perBlobCap = Number.isFinite(maxBlobBytes) && maxBlobBytes > 0 ? maxBlobBytes : BACKUP_DOWNLOAD_MAX_BYTES;
+       // deep13440: maxBlobBytes 0 is a known cap (every blob in the
+       // batch is 0 bytes), not "unknown"; only absent/invalid falls
+       // back to the generic download cap.
+       const perBlobCap = body?.maxBlobBytes !== undefined && body?.maxBlobBytes !== null
+         && Number.isFinite(maxBlobBytes) && maxBlobBytes >= 0 ? maxBlobBytes : BACKUP_DOWNLOAD_MAX_BYTES;
        // deep1080: per-blob caps from the signed sizes — the batch max
        // must not let a small blob be swapped for a much larger one.
        const blobSizes = (body as { blobSizes?: Record<string, unknown> })?.blobSizes || {};
@@ -651,11 +696,14 @@ export class BackupTransferRunner {
        for (let i = 0; i < blobNames.length; i += 1) {
          const blobName = blobNames[i];
          const ownCap = Number(blobSizes[blobName]);
-         const cap = Number.isFinite(ownCap) && ownCap > 0 ? ownCap : perBlobCap;
+         // deep13440: a present 0 is the signed cap for a 0-byte
+         // blob; only a missing/invalid entry uses the batch cap.
+         const hasOwnCap = blobSizes[blobName] !== undefined && blobSizes[blobName] !== null
+           && Number.isFinite(ownCap) && ownCap >= 0;
+         const cap = hasOwnCap ? ownCap : perBlobCap;
          // deep3240: a blob whose signed size already exceeds the
          // remaining batch budget is not downloaded at all.
-         if (Number.isFinite(ownCap) && ownCap > 0
-           && bufferedBytes + ownCap > batchBudget) {
+         if (hasOwnCap && bufferedBytes + ownCap > batchBudget) {
            truncated = true;
            break;
          }
@@ -818,8 +866,15 @@ export class BackupTransferRunner {
         for (let attempt = 1; attempt <= 2 && !verified; attempt += 1) {
           await assertBackupRunStillValid(this.env, storage, fencing, 'attachment blob upload');
           const uploadObject = await getBlobObject(this.env, blobName);
+          // deep13440: re-verify the object's own size before reading
+          // and cap the read at the declared size (see
+          // readBlobBytesWithLimit) instead of buffering whole.
+          if (uploadObject && uploadObject.size !== attachment.sizeBytes) {
+            await uploadObject.body?.cancel().catch(() => undefined);
+          }
           let bytes: Uint8Array | null = uploadObject
-            ? new Uint8Array(await new Response(uploadObject.body).arrayBuffer())
+            && uploadObject.size === attachment.sizeBytes
+            ? await readBlobBytesWithLimit(uploadObject.body, attachment.sizeBytes)
             : null;
           if (!bytes || bytes.byteLength !== attachment.sizeBytes
               || sha256HexOfBytes(bytes) !== localSha256) {

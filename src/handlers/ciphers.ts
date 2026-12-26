@@ -167,6 +167,53 @@ function invalidTypedCipherField(cipherData: any): string | null {
       return `Cipher ${key} must be an array`;
     }
   }
+  // deep13440: live-write entries must be plain objects — a
+  // string/null/array entry used to be dropped silently by
+  // normalization while the write reported success. A history
+  // entry's password must be a non-empty EncString (missing/''
+  // imported as a broken shell), and field type/linkedId accept
+  // only an integer or null ("1"/1.5/true used to coerce).
+  // Import keeps its drop/coerce-and-report semantics; this check
+  // runs only on the live create/update paths.
+  for (const spelling of ['fields', 'Fields']) {
+    const fields = cipherData?.[spelling];
+    if (!Array.isArray(fields)) continue;
+    for (const field of fields) {
+      if (!field || typeof field !== 'object' || Array.isArray(field)) {
+        return 'Cipher fields entries must be objects';
+      }
+      for (const key of ['type', 'linkedId']) {
+        for (const inner of [key, key.charAt(0).toUpperCase() + key.slice(1)]) {
+          if (!Object.prototype.hasOwnProperty.call(field, inner)) continue;
+          const value = field[inner];
+          if (value != null && !Number.isInteger(value)) {
+            return `Cipher field ${key} must be an integer or null`;
+          }
+        }
+      }
+    }
+  }
+  for (const spelling of ['passwordHistory', 'PasswordHistory']) {
+    const history = cipherData?.[spelling];
+    if (!Array.isArray(history)) continue;
+    for (const entry of history) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        return 'Cipher passwordHistory entries must be objects';
+      }
+      const password = getAliasedProp(entry, ['password', 'Password']);
+      if (!isValidEncString(password.value)) {
+        return 'Cipher passwordHistory entry password must be a non-empty encrypted string';
+      }
+      // A differing PascalCase password beside a valid camelCase
+      // one is an alias conflict (checked below); an identical
+      // malformed pair is already refused above.
+      if (Object.prototype.hasOwnProperty.call(entry, 'Password')
+        && entry.Password !== password.value
+        && !isValidEncString(entry.Password)) {
+        return 'Cipher passwordHistory entry password must be a non-empty encrypted string';
+      }
+    }
+  }
   // deep12240: login.uris/fido2Credentials present but not an array
   // (either spelling) used to slip through — a string uris persisted
   // verbatim into storage/sync, a string fido2Credentials was

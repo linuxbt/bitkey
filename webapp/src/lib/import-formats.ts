@@ -690,6 +690,10 @@ export const IMPORT_FIELD_ENC_LIMITS = {
   fieldValue: 100000,
   cardField: 1000,
   typedField: 10000,
+  // deep13440: server caps every sshKey EncString at 100000
+  // (validateCipherEncryptedFieldsForCompatibility), not the
+  // 10000 typed-field cap; a long private key must not warn.
+  sshKey: 100000,
   folderName: 1000,
 } as const;
 
@@ -750,7 +754,8 @@ export function findOversizedImportFields(payload: CiphersImportPayload): Oversi
     for (const section of ['identity', 'sshKey', 'bankAccount', 'driversLicense', 'passport'] as const) {
       const obj = cipher?.[section] as Record<string, unknown> | null;
       if (obj && typeof obj === 'object') {
-        for (const [key, value] of Object.entries(obj)) check(index, name, `${section}.${key}`, value, L.typedField);
+        const limit = section === 'sshKey' ? L.sshKey : L.typedField;
+        for (const [key, value] of Object.entries(obj)) check(index, name, `${section}.${key}`, value, limit);
       }
     }
   });

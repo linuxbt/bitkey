@@ -490,13 +490,15 @@ npx --no-install wrangler login
 npm run deploy
 ```
 
-然后设置运行时 Secret（每条命令会提示输入值；各自独立生成并离线备份）。`JWT_SECRET` 为至少 32 字符的强随机字符串；两个加密密钥为 32 个随机字节的标准 Base64（44 字符，末尾 `=`）：
+然后设置运行时 Secret（每条命令会提示输入值；各自独立生成并离线备份）。`JWT_SECRET` 为至少 32 字符的强随机字符串；下面各加密密钥均为 32 个随机字节的标准 Base64（44 字符，末尾 `=`）：
 
 ```powershell
 npx --no-install wrangler secret put JWT_SECRET -c wrangler.kv.toml
 npx --no-install wrangler secret put ACCOUNT_ENCRYPTION_KEY -c wrangler.kv.toml
-# 第三个长期 Secret；保存 WebDAV/S3 备份设置前必需：
+# 仅远程备份需要；保存 WebDAV/S3 备份设置前必需：
 npx --no-install wrangler secret put BACKUP_SETTINGS_ENCRYPTION_KEY -c wrangler.kv.toml
+# 可选、仅远程备份需要（届时推荐）；备份内层加密，产生内层备份后长期保留：
+npx --no-install wrangler secret put BACKUP_ENCRYPTION_KEY -c wrangler.kv.toml
 # 自选的一次性首管理员密钥；注册后删除：
 npx --no-install wrangler secret put ADMIN_SETUP_KEY -c wrangler.kv.toml
 # Web Vault Passkey（确切来源，不带尾部斜杠）：

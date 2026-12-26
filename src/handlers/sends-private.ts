@@ -33,6 +33,7 @@ import {
   parseSendAuthType,
   parseSendType,
   parseStoredSendData,
+  invalidSendTextHidden,
   isSendDeletionDue,
   isSendOwnerActive,
   purgeExpiredSend,
@@ -527,6 +528,9 @@ export async function handleCreateSend(request: Request, env: Env, userId: strin
   const deletionValidation = validateDeletionDate(deletionDate);
   if (deletionValidation) return deletionValidation;
 
+  if (invalidSendTextHidden(textRaw.value)) {
+    return errorResponse('Invalid hidden', 400);
+  }
   const sendData = sanitizeSendData(textRaw.value, 'text');
   if (!sendData || typeof sendData.text !== 'string' || !sendData.text) {
     return errorResponse('Send data not provided', 400);
@@ -1169,6 +1173,9 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   if (send.type === SendType.Text) {
     const textRaw = getAliasedProp(body, ['text', 'Text']);
     if (textRaw.present) {
+      if (invalidSendTextHidden(textRaw.value)) {
+        return errorResponse('Invalid hidden', 400);
+      }
       const storedTextData = parseStoredSendData({ ...send, data: originalData });
       const textData = sanitizeSendData(textRaw.value, 'text', storedTextData);
       if (!textData) {

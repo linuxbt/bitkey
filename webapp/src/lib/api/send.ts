@@ -1,3 +1,4 @@
+import { t } from '../i18n';
 import { base64ToBytes, bytesToBase64, decryptBw, decryptBwFileData, decryptStr, encryptBw, encryptBwFileData, encryptStr, pbkdf2 } from '../crypto';
 import { deriveSendKeyParts as toSendKeyParts, looksLikeCipherString } from '../app-support';
 import type { Send, SendDraft, SessionState } from '../types';
@@ -211,7 +212,7 @@ export async function getSendById(authedFetch: AuthedFetch, sendId: string): Pro
   if (!id) throw new Error('Send id is required');
   const resp = await authedFetch(`/api/sends/${encodeURIComponent(id)}`);
   if (resp.status === 404) throw createApiError('Send not found', 404);
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Load send failed'));
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_load_failed')));
   const body = await parseJson<Send>(resp);
   if (!body?.id) throw new Error('Load send failed');
   return body;
@@ -271,7 +272,7 @@ export async function createSend(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Create send failed'));
+    if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_create_send_failed')));
     const body = await parseJson<Send>(resp);
     if (!body?.id) throw new Error('Create send failed');
     return body;
@@ -306,7 +307,7 @@ export async function createSend(
       expirationDate: expirationIso,
     }),
   });
-  if (!fileResp.ok) throw new Error(await parseErrorMessage(fileResp, 'Create file send failed'));
+  if (!fileResp.ok) throw new Error(await parseErrorMessage(fileResp, t('txt_create_send_failed')));
 
   const uploadInfo = await parseJson<{ url?: string; sendResponse?: Send; fileUploadType?: number }>(fileResp);
   const uploadUrl = uploadInfo?.url;
@@ -405,7 +406,7 @@ export async function updateSend(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Update send failed'));
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_update_send_failed')));
   const body = await parseJson<Send>(resp);
   if (!body?.id) throw new Error('Update send failed');
   return body;
@@ -453,7 +454,7 @@ export async function deleteSend(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(proof),
   });
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Delete send failed'));
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_delete_send_failed')));
 }
 
 export async function bulkDeleteSends(
@@ -470,7 +471,7 @@ export async function bulkDeleteSends(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ids: uniqueIds, ...proof }),
   });
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Bulk delete sends failed'));
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_bulk_delete_sends_failed')));
 }
 
 async function buildPublicSendAccessPayload(password?: string, keyPart?: string | null): Promise<Record<string, unknown>> {
@@ -508,7 +509,7 @@ export async function accessPublicSend(
     signal: options?.signal,
   });
   if (!resp.ok) {
-    const message = await parseErrorMessage(resp, 'Failed to access send');
+    const message = await parseErrorMessage(resp, t('txt_failed_to_open_send'));
     throw createApiError(message, resp.status);
   }
   return (await parseJson<unknown>(resp)) || null;

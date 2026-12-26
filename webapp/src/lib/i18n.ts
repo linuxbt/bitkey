@@ -174,6 +174,22 @@ export function translateServerError(message: string | null | undefined, fallbac
     );
   }
 
+  // deep13440: provider 2xx-with-error forms. 207/200 reuse the
+  // existing per-action status keys; the listing-shape forms have
+  // no status, so they get their own keys.
+  const providerEmbeddedErrorMatch = normalized.match(/^(WebDAV|S3) (upload|delete) failed: (207 multistatus|200 response carried an XML error(?: \([^)]+\))?)$/i);
+  if (providerEmbeddedErrorMatch) {
+    const provider = providerEmbeddedErrorMatch[1].toLowerCase() === 'webdav' ? 'webdav' : 's3';
+    const status = providerEmbeddedErrorMatch[3].startsWith('207') ? '207' : '200';
+    return t(`txt_backup_error_${provider}_${providerEmbeddedErrorMatch[2].toLowerCase()}_failed_status`, { status });
+  }
+  if (/^WebDAV listing failed: response is not a multistatus document$/i.test(normalized)) {
+    return t('txt_backup_error_webdav_listing_invalid_response');
+  }
+  if (/^S3 listing failed: response is not a ListBucketResult document$/i.test(normalized)) {
+    return t('txt_backup_error_s3_listing_invalid_response');
+  }
+
   const providerStatusMatch = normalized.match(/^(WebDAV|S3) (directory creation|upload|listing|download|delete|existence check) failed: (\d+)$/i);
   if (providerStatusMatch) {
     const provider = providerStatusMatch[1].toLowerCase() === 'webdav' ? 'webdav' : 's3';

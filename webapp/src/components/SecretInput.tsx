@@ -32,7 +32,7 @@ export default function SecretInput(props: JSX.InputHTMLAttributes<HTMLInputElem
           onInput?.(event as never);
         }}
       />
-      <button type="button" className="eye-btn" title={action} aria-label={action} onClick={() => setVisible(!visible)}>
+      <button type="button" className="eye-btn" title={action} aria-label={action} aria-pressed={visible} onClick={() => setVisible(!visible)}>
         {visible ? <EyeOff size={16} /> : <Eye size={16} />}
       </button>
     </div>

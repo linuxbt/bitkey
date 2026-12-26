@@ -29,7 +29,7 @@ import { Link } from 'wouter';
 import type { Folder } from '@/lib/types';
 import { t } from '@/lib/i18n';
 import { buildFolderTree, flattenFolderTree } from '@/lib/folder-tree';
-import { getFolderSortOptions, type SidebarFilter, type VaultSortMode } from '@/components/vault/vault-page-helpers';
+import { getFolderSortOptions, handleMenuArrowKeys, type SidebarFilter, type VaultSortMode } from '@/components/vault/vault-page-helpers';
 
 interface VaultSidebarProps {
   folders: Folder[];
@@ -192,17 +192,21 @@ export default function VaultSidebar(props: VaultSidebarProps) {
                 className={`folder-sort-btn ${props.folderSortMenuOpen ? 'active' : ''}`}
                 title={t('txt_sort')}
                 aria-label={t('txt_sort')}
+                aria-haspopup="menu"
+                aria-expanded={props.folderSortMenuOpen}
                 onClick={props.onToggleFolderSortMenu}
               >
                 <ArrowUpDown size={13} />
               </button>
               {props.folderSortMenuOpen && (
-                <div className="sort-menu">
+                <div className="sort-menu" role="menu" onKeyDown={handleMenuArrowKeys}>
                   {folderSortOptions.map((option) => (
                     <button
                       key={option.value}
                       type="button"
                       className={`sort-menu-item ${props.folderSortMode === option.value ? 'active' : ''}`}
+                      role="menuitemradio"
+                      aria-checked={props.folderSortMode === option.value}
                       onClick={() => props.onSelectFolderSortMode(option.value)}
                     >
                       <span>{option.label}</span>

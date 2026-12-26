@@ -278,9 +278,13 @@ export async function handleCreateAttachment(
     return errorResponse(`key must be an encrypted string up to ${LIMITS.request.attachmentKeyMaxLength} characters`, 400);
   }
 
-  const fileSize = body.fileSize || 0;
+  // deep13440: fileSize must be explicit — a missing/0/string
+  // value used to default to a 0-byte metadata row the upload
+  // could never honestly complete.
+  const fileSize = body.fileSize;
   const maxFileSize = getBlobStorageMaxBytes(env, LIMITS.attachment.maxFileSizeBytes);
-  if (!Number.isSafeInteger(fileSize) || fileSize < 0 || fileSize > maxFileSize) {
+  if (typeof fileSize !== 'number' || !Number.isSafeInteger(fileSize)
+    || fileSize <= 0 || fileSize > maxFileSize) {
     return errorResponse('Invalid attachment file size or file exceeds storage limit', 400);
   }
   // deep1440: trashed ciphers take no new attachments, and with no

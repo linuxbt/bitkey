@@ -479,13 +479,16 @@ npx --no-install wrangler login
 npm run deploy
 ```
 
-Then set the runtime Secrets (each command prompts for the value; generate independently and keep offline copies). `JWT_SECRET` is a strong random string of at least 32 characters; the two encryption keys are 32 random bytes in standard Base64 (44 characters ending in `=`):
+Then set the runtime Secrets (each command prompts for the value; generate independently and keep offline copies). `JWT_SECRET` is a strong random string of at least 32 characters; the encryption keys below are each 32 random bytes in standard Base64 (44 characters ending in `=`):
 
 ```powershell
 npx --no-install wrangler secret put JWT_SECRET -c wrangler.kv.toml
 npx --no-install wrangler secret put ACCOUNT_ENCRYPTION_KEY -c wrangler.kv.toml
-# Third permanent Secret; required before saving WebDAV/S3 backup settings:
+# Remote backup only; required before saving WebDAV/S3 backup settings:
 npx --no-install wrangler secret put BACKUP_SETTINGS_ENCRYPTION_KEY -c wrangler.kv.toml
+# Optional, remote backup only (recommended then); inner backup layer,
+# keep permanently once inner-layer backups exist:
+npx --no-install wrangler secret put BACKUP_ENCRYPTION_KEY -c wrangler.kv.toml
 # One-time first-administrator key you choose; delete after registration:
 npx --no-install wrangler secret put ADMIN_SETUP_KEY -c wrangler.kv.toml
 # Web-vault passkeys (exact origin, no trailing slash):

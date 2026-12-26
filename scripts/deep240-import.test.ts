@@ -169,6 +169,9 @@ test('9: oversized-field precheck mirrors server caps, folder names included', (
   assert.equal(IMPORT_FIELD_ENC_LIMITS.uri, 10000);
   assert.equal(IMPORT_FIELD_ENC_LIMITS.cardField, 1000);
   assert.equal(IMPORT_FIELD_ENC_LIMITS.typedField, 10000);
+  // deep13440 B5: sshKey EncStrings cap at 100000 server-side, not
+  // the 10000 typed-field cap.
+  assert.equal(IMPORT_FIELD_ENC_LIMITS.sshKey, 100000);
 
   const payload: any = {
     ciphers: [
@@ -190,4 +193,23 @@ test('9: oversized-field precheck mirrors server caps, folder names included', (
   assert.ok(oversized.some((r) => r.index === 1 && r.field === 'notes' && r.limit === 100000));
   assert.ok(oversized.some((r) => r.field === 'folder.name' && r.limit === 1000));
   assert.equal(oversized.filter((r) => r.field === 'folder.name').length, 1);
+
+  // deep13440 B5: a 20000-char SSH private key encrypts past the
+  // 10000 typed-field cap but within the 100000 sshKey cap, so it
+  // must not warn; an 80000-char one must warn at limit 100000.
+  const sshPayload: any = {
+    ciphers: [
+      { type: 5, name: 'SSH ok', sshKey: { privateKey: 'k'.repeat(20000) }, fields: [] },
+      { type: 5, name: 'SSH huge', sshKey: { privateKey: 'k'.repeat(80000) }, fields: [] },
+    ],
+    folders: [],
+    folderRelationships: [],
+  };
+  const sshOversized = findOversizedImportFields(sshPayload);
+  assert.ok(
+    !sshOversized.some((r) => r.index === 0),
+    `20000-char SSH field must not warn: ${JSON.stringify(sshOversized)}`);
+  assert.ok(sshOversized.some(
+    (r) => r.index === 1 && r.field === 'sshKey.privateKey' && r.limit === 100000),
+  JSON.stringify(sshOversized));
 });

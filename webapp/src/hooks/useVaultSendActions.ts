@@ -1335,7 +1335,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           : undefined;
         const serverSkipped = new Set(importResult.skippedIndexes);
         const importedCiphers = payload.ciphers.filter((_, index) => !serverSkipped.has(index));
-        return summarizeImportResult(importedCiphers, mode === 'original' ? Math.max(0, nextPayload.folders.length - importResult.skippedFolderCount) : 0, attachmentSummary, payload.skippedCount || 0, payload.droppedAttachmentCount || 0, payload.droppedPasskeyCount || 0, payload.droppedHistoryCount || 0, importResult.skippedItems, payload.unsupportedSectionCount || 0, payload.unsupportedSections || [], payload.additionalGroupingCount || 0, importResult.skippedFolderCount, importResult.skippedRelationshipCount, importResult.skippedFolderIndexes);
+        return summarizeImportResult(importedCiphers, mode === 'original' ? Math.max(0, nextPayload.folders.length - importResult.skippedFolderCount) : 0, attachmentSummary, payload.skippedCount || 0, payload.droppedAttachmentCount || 0, payload.droppedPasskeyCount || 0, payload.droppedHistoryCount || 0, importResult.skippedItems, payload.unsupportedSectionCount || 0, payload.unsupportedSections || [], payload.additionalGroupingCount || 0, importResult.skippedFolderCount, importResult.skippedRelationshipCount, importResult.skippedFolderIndexes, importResult.skippedNestedCount, importResult.skippedNestedItems);
       },
 
       async importEncryptedRaw(
@@ -1379,7 +1379,9 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           payload.additionalGroupingCount || 0,
           importResult.skippedFolderCount,
           importResult.skippedRelationshipCount,
-          importResult.skippedFolderIndexes
+          importResult.skippedFolderIndexes,
+          importResult.skippedNestedCount,
+          importResult.skippedNestedItems
         );
       },
 

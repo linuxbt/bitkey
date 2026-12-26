@@ -33,6 +33,7 @@ import {
   getCreateTypeOptions,
   getDuplicateDetectionOptions,
   getVaultSortOptions,
+  handleMenuArrowKeys,
   VaultListIcon,
   type DuplicateDetectionMode,
   type SidebarFilter,
@@ -201,7 +202,12 @@ export default function VaultListPanel(props: VaultListPanelProps) {
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setMobileFilterOpen(null);
+      if (event.key !== 'Escape') return;
+      // Return focus to the trigger that opened this menu.
+      mobileFilterRef.current
+        ?.querySelector<HTMLButtonElement>(`[data-mobile-filter-trigger="${mobileFilterOpen}"]`)
+        ?.focus();
+      setMobileFilterOpen(null);
     };
     document.addEventListener('pointerdown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
@@ -224,6 +230,7 @@ export default function VaultListPanel(props: VaultListPanelProps) {
         className={`mobile-vault-filter-trigger ${mobileFilterOpen === key ? 'active' : ''}`}
         aria-haspopup="menu"
         aria-expanded={mobileFilterOpen === key}
+        data-mobile-filter-trigger={key}
         onClick={() => setMobileFilterOpen((open) => open === key ? null : key)}
       >
         <span className="mobile-vault-filter-trigger-icon">{selected?.icon || fallbackIcon}</span>
@@ -231,7 +238,7 @@ export default function VaultListPanel(props: VaultListPanelProps) {
         <ChevronDown size={13} className="mobile-vault-filter-chevron" />
       </button>
       {mobileFilterOpen === key && (
-        <div className="sort-menu mobile-vault-filter-menu" role="menu">
+        <div className="sort-menu mobile-vault-filter-menu" role="menu" onKeyDown={handleMenuArrowKeys}>
           {options.map((option) => (
             <button
               key={option.value}
@@ -263,14 +270,16 @@ export default function VaultListPanel(props: VaultListPanelProps) {
         className={`btn btn-primary small ${props.isMobileLayout ? 'mobile-fab-trigger' : 'desktop-create-trigger'}`}
         aria-label={t('txt_add')}
         title={t('txt_add')}
+        aria-haspopup="menu"
+        aria-expanded={props.createMenuOpen}
         onClick={props.onToggleCreateMenu}
       >
         <Plus size={14} className="btn-icon" />
       </button>
       {props.createMenuOpen && (
-        <div className="create-menu">
+        <div className="create-menu" role="menu" onKeyDown={handleMenuArrowKeys}>
           {createTypeOptions.map((option) => (
-            <button key={option.type} type="button" className="create-menu-item" onClick={() => props.onStartCreate(option.type)}>
+            <button key={option.type} type="button" className="create-menu-item" role="menuitem" onClick={() => props.onStartCreate(option.type)}>
               <CreateTypeIcon type={option.type} />
               <span>{option.label}</span>
             </button>
@@ -376,17 +385,21 @@ export default function VaultListPanel(props: VaultListPanelProps) {
                   className={`btn btn-secondary small sort-trigger sort-trigger-labeled ${props.sortMenuOpen ? 'active' : ''}`}
                   aria-label={t('txt_sort')}
                   title={t('txt_sort')}
+                  aria-haspopup="menu"
+                  aria-expanded={props.sortMenuOpen}
                   onClick={props.onToggleSortMenu}
                 >
                   <ArrowUpDown size={14} className="btn-icon" /> <span>{t('txt_sort')}</span>
                 </button>
                 {props.sortMenuOpen && (
-                  <div className="sort-menu">
+                  <div className="sort-menu" role="menu" onKeyDown={handleMenuArrowKeys}>
                     {vaultSortOptions.map((option) => (
                       <button
                         key={option.value}
                         type="button"
                         className={`sort-menu-item ${props.sortMode === option.value ? 'active' : ''}`}
+                        role="menuitemradio"
+                        aria-checked={props.sortMode === option.value}
                         onClick={() => props.onSelectSortMode(option.value)}
                       >
                         <span>{option.label}</span>

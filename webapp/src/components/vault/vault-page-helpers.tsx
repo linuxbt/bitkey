@@ -18,6 +18,23 @@ import { firstCipherUri, hostFromUri, websiteIconUrl } from '@/lib/website-utils
 import { normalizeEquivalentDomain } from '@shared/domain-normalize';
 import WebsiteIcon from './WebsiteIcon';
 
+// deep13440: arrow/Home/End navigation for role="menu" popups, so
+// the menu roles match keyboard behavior.
+export function handleMenuArrowKeys(event: KeyboardEvent): void {
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+  const menu = event.currentTarget as HTMLElement | null;
+  if (!menu) return;
+  const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
+  if (!items.length) return;
+  event.preventDefault();
+  const current = items.indexOf(document.activeElement as HTMLButtonElement);
+  const next = event.key === 'Home' ? 0
+    : event.key === 'End' ? items.length - 1
+    : event.key === 'ArrowDown' ? (current + 1) % items.length
+    : (current - 1 + items.length) % items.length;
+  items[next].focus();
+}
+
 export type TypeFilter = 'login' | 'card' | 'identity' | 'note' | 'ssh' | 'bank' | 'license' | 'passport';
 export type VaultSortMode = 'edited' | 'created' | 'name';
 export type DuplicateDetectionMode = 'exact' | 'login-site' | 'login-credentials' | 'password';

@@ -39,7 +39,7 @@ export async function getFolderById(authedFetch: AuthedFetch, folderId: string):
   if (!id) throw new Error('Folder id is required');
   const resp = await authedFetch(`/api/folders/${encodeURIComponent(id)}`);
   if (resp.status === 404) throw createApiError('Folder not found', 404);
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Load folder failed'));
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_load_failed')));
   const body = await parseJson<Folder>(resp);
   if (!body?.id) throw new Error('Load folder failed');
   return body;
@@ -84,7 +84,7 @@ export async function deleteFolder(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(proof),
   });
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Delete folder failed'));
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_delete_folder_failed')));
 }
 
 export async function bulkDeleteFolders(
@@ -101,7 +101,7 @@ export async function bulkDeleteFolders(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ids: uniqueIds, ...proof }),
   });
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Bulk delete folders failed'));
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_delete_folder_failed')));
 }
 
 export async function updateFolder(
@@ -137,7 +137,7 @@ export async function getCipherById(authedFetch: AuthedFetch, cipherId: string):
   if (!id) throw new Error('Cipher id is required');
   const resp = await authedFetch(`/api/ciphers/${encodeURIComponent(id)}`);
   if (resp.status === 404) throw createApiError('Cipher not found', 404);
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Load cipher failed'));
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_load_failed')));
   const body = await parseJson<Cipher>(resp);
   if (!body?.id) throw new Error('Load cipher failed');
   return body;
@@ -205,6 +205,13 @@ export interface ImportCiphersResult {
   skippedFolderCount: number;
   skippedFolderIndexes: number[];
   skippedRelationshipCount: number;
+  // deep13440: items that imported but lost nested entries
+  // (non-object fields/history/uris, SSH without key material).
+  // Count is affected items (one server row per item); the header
+  // X-Import-Skipped-Nested-Entries is the fallback when the body
+  // carries no per-item rows.
+  skippedNestedCount: number;
+  skippedNestedItems: Array<{ index: number; reason: string }>;
 }
 
 const IMPORT_ITEM_LIMIT = 20000;
@@ -238,7 +245,7 @@ export async function importCiphers(
     },
     body: JSON.stringify(wirePayload),
   });
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Import failed'));
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_import_failed')));
   const headerCount = (name: string): number => {
     const value = Number(resp.headers.get(name));
     return Number.isInteger(value) && value > 0 ? value : 0;
@@ -246,11 +253,13 @@ export async function importCiphers(
   const skippedCount = headerCount('X-Import-Skipped-Items');
   const headerSkippedFolders = headerCount('X-Import-Skipped-Folders');
   const skippedRelationshipCount = headerCount('X-Import-Skipped-Relationships');
+  const headerSkippedNested = headerCount('X-Import-Skipped-Nested-Entries');
   if (!returnCipherMap) {
     return {
       cipherMap: null, skippedCount, skippedIndexes: [], skippedItems: [],
       skippedFolderCount: headerSkippedFolders, skippedFolderIndexes: [],
       skippedRelationshipCount,
+      skippedNestedCount: headerSkippedNested, skippedNestedItems: [],
     };
   }
 
@@ -259,6 +268,7 @@ export async function importCiphers(
       cipherMap?: Array<{ index?: number; sourceId?: string | null; id?: string }>;
       skipped?: Array<{ index?: number; reason?: string }>;
       skippedFolders?: Array<{ index?: number; reason?: string }>;
+      skippedNested?: Array<{ index?: number; reason?: string }>;
     }>(resp)) || {};
   const skippedFolderIndexes = (Array.isArray(body.skippedFolders) ? body.skippedFolders : [])
     .map((row) => Number(row?.index))
@@ -271,11 +281,19 @@ export async function importCiphers(
     }))
     .filter((row) => Number.isInteger(row.index) && row.index >= 0);
   const skippedIndexes = skippedItems.map((row) => row.index);
+  const skippedNestedItems = (Array.isArray(body.skippedNested) ? body.skippedNested : [])
+    .map((row) => ({
+      index: Number(row?.index),
+      reason: String(row?.reason || '').trim(),
+    }))
+    .filter((row) => Number.isInteger(row.index) && row.index >= 0);
+  const skippedNestedCount = Math.max(headerSkippedNested, skippedNestedItems.length);
   if (!Array.isArray(body.cipherMap)) {
     return {
       cipherMap: [], skippedCount: Math.max(skippedCount, skippedIndexes.length),
       skippedIndexes, skippedItems,
       skippedFolderCount, skippedFolderIndexes, skippedRelationshipCount,
+      skippedNestedCount, skippedNestedItems,
     };
   }
 
@@ -299,6 +317,8 @@ export async function importCiphers(
     skippedFolderCount,
     skippedFolderIndexes,
     skippedRelationshipCount,
+    skippedNestedCount,
+    skippedNestedItems,
   };
 }
 
@@ -320,7 +340,7 @@ export async function getAttachmentDownloadInfo(
   if (!resp.ok) {
     // deep2040: carry the status so export can skip a 404 (blob gone)
     // without masking other failures as skippable.
-    const error = new Error(await parseErrorMessage(resp, 'Failed to load attachment')) as Error & { status?: number };
+    const error = new Error(await parseErrorMessage(resp, t('txt_load_failed'))) as Error & { status?: number };
     error.status = resp.status;
     throw error;
   }
@@ -414,7 +434,7 @@ export async function uploadCipherAttachment(
     } catch {
       // ignore rollback failure
     }
-    throw new Error(await parseErrorMessage(uploadResp, 'Upload attachment failed'));
+    throw new Error(await parseErrorMessage(uploadResp, t('txt_upload_attachment_failed')));
   }
 }
 
@@ -549,7 +569,7 @@ async function uploadRepairedAttachmentBlob(
     headers: { 'Content-Type': 'application/octet-stream' },
     body: payload,
   });
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Repair attachment upload failed'));
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_upload_attachment_failed')));
 }
 
 export async function downloadCipherAttachmentDecrypted(
@@ -1799,7 +1819,7 @@ export async function permanentDeleteCipher(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(proof),
   });
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Permanent delete item failed'));
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_permanent_delete_item_failed')));
 }
 
 export async function archiveCipher(authedFetch: AuthedFetch, cipherId: string): Promise<Cipher> {
@@ -1837,7 +1857,7 @@ export async function bulkDeleteCiphers(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ids: uniqueIds, ...(proof || {}) }),
   });
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Bulk delete failed'));
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_bulk_delete_failed')));
 }
 
 export async function bulkArchiveCiphers(
@@ -1852,7 +1872,7 @@ export async function bulkArchiveCiphers(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ids: uniqueIds, ...(proof || {}) }),
   });
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Bulk archive failed'));
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_bulk_archive_failed')));
 }
 
 export async function bulkPermanentDeleteCiphers(
@@ -1869,7 +1889,7 @@ export async function bulkPermanentDeleteCiphers(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ids: uniqueIds, ...proof }),
   });
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Bulk permanent delete failed'));
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_bulk_permanent_delete_failed')));
 }
 
 export async function bulkRestoreCiphers(authedFetch: AuthedFetch, ids: string[]): Promise<void> {
@@ -1909,5 +1929,5 @@ export async function bulkMoveCiphers(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ids: uniqueIds, folderId, ...(proof || {}) }),
   });
-  if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Bulk move failed'));
+  if (!resp.ok) throw new Error(await parseErrorMessage(resp, t('txt_bulk_move_failed')));
 }

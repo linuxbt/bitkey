@@ -342,6 +342,21 @@ export function sanitizeSendData(
   return data;
 }
 
+// deep13440: text.hidden present but not boolean/null is a 400 at
+// the write paths, not a silent rewrite to false by
+// sanitizeSendData ("false"/1 used to flip the flag's meaning).
+// sanitizeSendData keeps its coercion as defense for stored data.
+export function invalidSendTextHidden(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const record = raw as Record<string, unknown>;
+  for (const key of ['hidden', 'Hidden']) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+    const value = record[key];
+    if (value !== undefined && value !== null && typeof value !== 'boolean') return true;
+  }
+  return false;
+}
+
 export function parseStoredSendData(send: Send): Record<string, unknown> {
   try {
     const parsed = JSON.parse(send.data) as unknown;
@@ -776,7 +791,9 @@ export function parseFileLength(value: unknown): { ok: true; value: number } | {
   if (parsed === null) {
     return { ok: false, response: errorResponse('Invalid send length', 400) };
   }
-  if (parsed < 0) {
+  // deep13440: 0 is as invalid as negative — a zero-length file
+  // Send could never complete its upload honestly.
+  if (parsed <= 0) {
     return { ok: false, response: errorResponse("Send size can't be negative", 400) };
   }
   return { ok: true, value: parsed };

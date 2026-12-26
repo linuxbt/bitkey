@@ -13,7 +13,7 @@ import { INSTANCE_ACCOUNT_QUOTA_ERROR } from '../services/storage-quota';
 import { auditRequestMetadata, writeAuditEvent, safeWriteAuditEvent, safeWriteAuditEventSampled } from '../services/audit-events';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { generateUUID } from '../utils/uuid';
-import { inviteId } from '../utils/invite-id';
+import { inviteId, isStoredInviteHash } from '../utils/invite-id';
 import { ACCOUNT_KDF, validateKdfConfig } from '../../shared/kdf';
 import { readAccountSignatures } from '../../shared/account-signatures';
 import { isInviteEnabled } from '../../shared/features';
@@ -549,6 +549,12 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
   } else if (!inviteCode) {
     return errorResponse('Invite code is required', 403);
   } else {
+    // deep13440: a 64-hex value is the stored invite hash, never a
+    // real code (codes are 40 hex); refuse before the pre-check so
+    // the hash cannot redeem itself via the legacy plaintext arm.
+    if (isStoredInviteHash(inviteCode)) {
+      return errorResponse('Invite code is invalid or expired', 403);
+    }
     // deep840 A6: read-only invite pre-check before the expensive
     // password hashing; markInviteUsed below stays authoritative.
     const invite = await storage.getInvite(inviteCode);

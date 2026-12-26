@@ -17,6 +17,7 @@ import {
   readBackupArchiveManifest,
   verifyBackupArchiveFileNameChecksum,
   unzipBackupArchiveEntries,
+  validateBackupEntryName,
   validateZipEntrySizes,
 } from '../services/backup-archive';
 import {
@@ -1841,7 +1842,10 @@ async function downloadRemoteAttachmentViaDurableObject(
       // deep2040: the single-file fallback carries the signed
         // per-blob cap like the batch path; without it a swapped
         // huge blob was buffered whole before the size check.
-      ...(maxBytes && maxBytes > 0 ? { maxBytes } : {}),
+        // deep13440: a known 0-byte blob keeps its 0 cap; only an
+        // unknown size (undefined) omits it for the legacy fallback.
+      ...(maxBytes !== undefined && Number.isFinite(maxBytes) && maxBytes >= 0
+        ? { maxBytes } : {}),
     }),
   });
   if (response.status === 404) {
@@ -1869,8 +1873,12 @@ async function downloadRemoteAttachmentBatchViaDurableObject(
   const sizes = new Map<string, number>();
   let maxBlobBytes = 0;
   for (const name of names) {
-    const size = Number(blobSizes?.get(name) || 0);
-    if (Number.isFinite(size) && size > 0) {
+    // deep13440: map presence is "known size" — a known 0-byte blob
+    // keeps its 0 cap; only a missing entry is unknown (legacy
+    // fallback in the runner).
+    if (!blobSizes?.has(name)) continue;
+    const size = Number(blobSizes.get(name));
+    if (Number.isFinite(size) && size >= 0) {
       sizes.set(name, size);
       maxBlobBytes = Math.max(maxBlobBytes, size);
     }
@@ -1886,7 +1894,13 @@ async function downloadRemoteAttachmentBatchViaDurableObject(
     body: JSON.stringify({
       destination,
       blobNames: names,
-      ...(sizes.size ? { maxBlobBytes, blobSizes: Object.fromEntries(sizes) } : {}),
+      // deep13440: blobSizes carries known 0 caps; maxBlobBytes is
+      // only the fallback for unknown entries, so a 0 max (every
+      // known blob is 0 bytes) is omitted rather than capping an
+      // unknown-size blob in the same batch at 0.
+      ...(sizes.size
+        ? { ...(maxBlobBytes > 0 ? { maxBlobBytes } : {}), blobSizes: Object.fromEntries(sizes) }
+        : {}),
     }),
   });
   if (!response.ok) {
@@ -2087,6 +2101,11 @@ export async function verifyRemoteBackupArchiveSignature(
     let hasDbEnc = false;
     const attachmentNames: string[] = [];
     const files = unzipBackupArchiveEntries(bytes, entryCaps, (name) => {
+      // deep13440: every entry name must pass the same allowlist the
+      // formal parse applies, so an archive carrying an unsupported
+      // entry fails the precheck instead of passing it and only
+      // failing in the runner after step-up/quota are spent.
+      validateBackupEntryName(name);
       if (name === 'db.enc') hasDbEnc = true;
       else if (name.startsWith('attachments/')) attachmentNames.push(name);
     });
@@ -2302,8 +2321,11 @@ export function createRemoteAttachmentLoader(options: {
     let batchDeclaredBytes = 0;
     for (const name of options.blobNames.slice(start, start + batchSize)) {
       if (cache.has(name)) continue;
-      const declared = Number(options.blobSizes.get(name) || 0);
-      const declaredBytes = Number.isFinite(declared) && declared > 0 ? declared : maxCachedBytes;
+      // deep13440: a known 0-byte blob charges 0 against the
+      // prefetch budget; only an unknown size is budget-filling.
+      const declared = options.blobSizes.has(name)
+        ? Number(options.blobSizes.get(name)) : Number.NaN;
+      const declaredBytes = Number.isFinite(declared) && declared >= 0 ? declared : maxCachedBytes;
       if (batchNames.length && cachedBytes + batchDeclaredBytes + declaredBytes > maxCachedBytes) break;
       batchNames.push(name);
       batchDeclaredBytes += declaredBytes;
@@ -2336,12 +2358,14 @@ export function createRemoteAttachmentLoader(options: {
     } catch {
       // Batch failed or was truncated by the size budget: fetch only the
       // requested blob. Caching the whole batch here was the OOM path.
-      const declaredSingle = Number(options.blobSizes.get(normalized) || 0);
+      const declaredSingle = options.blobSizes.has(normalized)
+        ? Number(options.blobSizes.get(normalized)) : Number.NaN;
       // deep5760: downloadSingle returns null only on a real 404;
       // transient failures propagate so restore aborts pre-swap.
+      // deep13440: known 0 passes a 0 cap; unknown stays undefined.
       cacheSet(normalized, await options.downloadSingle(
         normalized,
-        Number.isFinite(declaredSingle) && declaredSingle > 0 ? declaredSingle : undefined
+        Number.isFinite(declaredSingle) && declaredSingle >= 0 ? declaredSingle : undefined
       ));
     }
     return cacheTake(normalized) ?? null;
@@ -2974,7 +2998,13 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
     const settings = await loadBackupSettings(storage, env, 'UTC');
     const path = ensureRemoteRestoreCandidate(String(body.path || ''));
     const destination = requireBackupDestination(settings, body.destinationId || null);
-    const remoteFile = await downloadRemoteBackupFile(destination, path, env.BACKUP_ALLOWED_HOSTS);
+    // deep13440: inspect/restore only ever accept archives up to
+    // the 64 MiB restore cap; cap the download there instead of
+    // buffering up to the generic download cap. (The explicit
+    // download endpoint keeps the generic cap: the admin may fetch
+    // an oversized archive to decrypt/inspect it locally.)
+    const remoteFile = await downloadRemoteBackupFile(
+      destination, path, env.BACKUP_ALLOWED_HOSTS, MAX_BACKUP_ARCHIVE_BYTES);
     const integrity = await inspectBackupArchiveFileNameChecksum(remoteFile.bytes, remoteFile.fileName || path);
     // Signature precheck at inspect time too, so the admin sees
     // signatureVerified (and the warning when it fails) before
@@ -3127,7 +3157,8 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
     const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
     const settings = await loadBackupSettings(storage, env, 'UTC');
     const destination = requireBackupDestination(settings, body.destinationId || null);
-    const remoteFile = await downloadRemoteBackupFile(destination, path, env.BACKUP_ALLOWED_HOSTS);
+    const remoteFile = await downloadRemoteBackupFile(
+      destination, path, env.BACKUP_ALLOWED_HOSTS, MAX_BACKUP_ARCHIVE_BYTES);
     if (isEncryptedV4BackupArchive(remoteFile.bytes)) {
       return errorResponse(ENCRYPTED_V4_RESTORE_GUIDANCE, 409);
     }
@@ -3629,6 +3660,12 @@ export async function handleBackupPublicKeyPopChallenge(request: Request, env: E
   }
   const publicKeyJson = String(body?.publicKeyJson || '').trim();
   if (!publicKeyJson) return errorResponse('publicKeyJson is required', 400);
+  // deep13440: same 16384 cap as the registration path, enforced
+  // before the master-password check so an oversized payload burns
+  // no verification budget.
+  if (publicKeyJson.length > 16384) {
+    return errorResponse('Backup public key payload is too large', 400);
+  }
   const verificationError = await requireBackupUserVerification(
     actorUser, String(body?.masterPasswordHash || ''), env,
     (body || {}) as Record<string, unknown>, { stepUp: false });

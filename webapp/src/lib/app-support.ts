@@ -135,7 +135,9 @@ export function summarizeImportResult(
   additionalGroupingCount = 0,
   skippedFolderCount = 0,
   skippedRelationshipCount = 0,
-  skippedFolderIndexes: number[] = []
+  skippedFolderIndexes: number[] = [],
+  skippedNestedCount = 0,
+  serverSkippedNestedItems: Array<{ index: number; reason: string }> = []
 ): ImportResultSummary {
   const typeLabel = (type: number): string => {
     if (type === 1) return t('txt_login');
@@ -179,6 +181,8 @@ export function summarizeImportResult(
     skippedFolderCount: Math.max(0, skippedFolderCount || 0),
     skippedRelationshipCount: Math.max(0, skippedRelationshipCount || 0),
     skippedFolderIndexes: Array.isArray(skippedFolderIndexes) ? skippedFolderIndexes : [],
+    skippedNestedCount: Math.max(0, skippedNestedCount || 0),
+    serverSkippedNestedItems: Array.isArray(serverSkippedNestedItems) ? serverSkippedNestedItems : [],
   };
 }
 

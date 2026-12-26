@@ -1,7 +1,7 @@
 import type { User } from '../types';
 import { sealAccountSecret, openAccountSecret } from './account-secret-crypto';
 import { createPasswordVerifier, isLegacyClientHash } from './password-verifier';
-import { inviteId } from '../utils/invite-id';
+import { inviteId, legacyInvitePlaintextArm } from '../utils/invite-id';
 
 type SafeBind = (stmt: D1PreparedStatement, ...values: any[]) => D1PreparedStatement;
 export const USER_SELECT_COLUMNS =
@@ -346,7 +346,7 @@ export async function createInvitedUser(
     "AND EXISTS (SELECT 1 FROM users WHERE role = 'admin' AND status = 'active')"
   );
   const result = await safeBind(
-    stmt, ...await userInsertValues(user, secret), await inviteId(inviteCode), inviteCode, user.id
+    stmt, ...await userInsertValues(user, secret), await inviteId(inviteCode), legacyInvitePlaintextArm(inviteCode), user.id
   ).run();
   return (result.meta.changes ?? 0) > 0;
 }

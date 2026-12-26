@@ -207,6 +207,24 @@ function normalizeImportedStateDate(value: unknown, now: string): string | null 
   return clamp(new Date(trimmed));
 }
 
+// deep13440: a present-but-unparseable imported date is ignored by
+// normalizeImportedStateDate (compatibility semantics unchanged),
+// but the loss is reported via skippedNested instead of vanishing.
+// Unset markers (null/false/''/'false'/'0'/0) and the boolean-true
+// "use import time" marker are not malformed; parseable values
+// that merely clamp into range are not either.
+function isMalformedImportedDate(value: unknown): boolean {
+  if (value == null || value === false || value === true) return false;
+  if (typeof value === 'number') return !Number.isFinite(value) || value < 0;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    const lower = trimmed.toLowerCase();
+    if (!trimmed || lower === 'false' || lower === '0' || lower === 'true') return false;
+    return Number.isNaN(Date.parse(trimmed));
+  }
+  return true;
+}
+
 function normalizeOptionalId(value: unknown): string | null {
   if (value == null) return null;
   const normalized = String(value).trim();
@@ -408,6 +426,16 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   // items/folders — silently importing unfiled hid the loss.
   const cipherFolderMap = new Map<number, string>();
   let skippedRelationships = 0;
+  // deep13440: cipher indices whose folder assignment already
+  // counted as skipped, so a dangling direct folderId on the same
+  // item (below) is not double-counted for one lost assignment.
+  const skippedRelationshipCiphers = new Set<number>();
+  const countSkippedRelationship = (key: unknown) => {
+    skippedRelationships++;
+    if (Number.isInteger(key) && (key as number) >= 0 && (key as number) < ciphers.length) {
+      skippedRelationshipCiphers.add(key as number);
+    }
+  };
   for (const rel of folderRelationships) {
     if (!rel || typeof rel !== 'object') { skippedRelationships++; continue; }
     // deep1320: integer in-range indices only (Key/Value aliases
@@ -416,22 +444,22 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
         && (rel as any).key !== (rel as any).Key)
       || ((rel as any).value !== undefined && (rel as any).Value !== undefined
         && (rel as any).value !== (rel as any).Value)) {
-      skippedRelationships++;
+      countSkippedRelationship((rel as any).key ?? (rel as any).Key);
       continue;
     }
     const key = (rel as any).key ?? (rel as any).Key;
     const value = (rel as any).value ?? (rel as any).Value;
-    if (!Number.isInteger(key) || !Number.isInteger(value)) { skippedRelationships++; continue; }
+    if (!Number.isInteger(key) || !Number.isInteger(value)) { countSkippedRelationship(key); continue; }
     if (key < 0 || key >= ciphers.length || value < 0 || value >= folders.length) {
-      skippedRelationships++;
+      countSkippedRelationship(key);
       continue;
     }
-    if (cipherFolderMap.has(key)) { skippedRelationships++; continue; }
+    if (cipherFolderMap.has(key)) { countSkippedRelationship(key); continue; }
     const folderId = folderIdMap.get(value);
     if (folderId) {
       cipherFolderMap.set(key, folderId);
     } else {
-      skippedRelationships++;
+      countSkippedRelationship(key);
     }
   }
   // deep2520: an imported folderId naming a legacy folder whose
@@ -470,6 +498,17 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     const c = ciphers[i] as CiphersImportRequest['ciphers'][number];
     const importedFolderId = normalizeOptionalId(readAliasedImportProp<string | null>(c, ['folderId', 'FolderId']));
     const folderId = cipherFolderMap.get(i) || (importedFolderId && existingFolderIds.has(importedFolderId) ? importedFolderId : null);
+    // deep13440: a direct folderId naming no existing (visible)
+    // folder imports unfiled; count that lost assignment like a
+    // skipped relationship, unless this item's assignment already
+    // counted via an invalid relationship or a valid relationship
+    // supplied the folder instead.
+    if (!cipherFolderMap.has(i) && importedFolderId
+      && !existingFolderIds.has(importedFolderId)
+      && !skippedRelationshipCiphers.has(i)) {
+      skippedRelationships++;
+      skippedRelationshipCiphers.add(i);
+    }
     const rawSourceId = readAliasedImportProp<unknown>(c, ['id', 'Id']);
     const sourceId = typeof rawSourceId === 'string' && rawSourceId.trim() ? rawSourceId.trim() : null;
     const rawLogin = readAliasedImportProp<any | null>(c, ['login', 'Login']);
@@ -579,10 +618,8 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       skippedCiphers.push({ index: i, sourceId, reason: 'Login uris/fido2Credentials must be arrays.' });
       continue;
     }
-    const rawDeletedAt = normalizeImportedStateDate(
-      readAliasedImportProp(c, ['deletedDate', 'DeletedDate', 'deletedAt', 'DeletedAt', 'deleted', 'trashed']),
-      now
-    );
+    const rawDeletedValue = readAliasedImportProp(c, ['deletedDate', 'DeletedDate', 'deletedAt', 'DeletedAt', 'deleted', 'trashed']);
+    const rawDeletedAt = normalizeImportedStateDate(rawDeletedValue, now);
     // deep4080: an imported trash stamp older than the 30-day
     // retention would be purge-deleted by the next sweep right
     // after a "successful" import; floor it so the item keeps a
@@ -592,10 +629,8 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     // deep2760: deleted and archived are independent states; a
     // trashed-then-archived (or archived-then-trashed) import keeps
     // both stamps instead of clearing archivedAt.
-    const archivedAt = normalizeImportedStateDate(
-      readAliasedImportProp(c, ['archivedDate', 'ArchivedDate', 'archivedAt', 'ArchivedAt', 'archived']),
-      now
-    );
+    const rawArchivedValue = readAliasedImportProp(c, ['archivedDate', 'ArchivedDate', 'archivedAt', 'ArchivedAt', 'archived']);
+    const archivedAt = normalizeImportedStateDate(rawArchivedValue, now);
     // deep3240: keep the source creation date (clamped to
     // [2000-01-01, now] like deleted/archived) instead of stamping
     // every imported item with the import time.
@@ -605,6 +640,20 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       || typeof rawCreationDate === 'number')
       ? normalizeImportedStateDate(rawCreationDate, now)
       : null;
+    // deep13440: report malformed deleted/archived/creation dates
+    // (ignored above / import time substituted) via skippedNested.
+    const malformedDates = [
+      ['deletedDate', rawDeletedValue],
+      ['archivedDate', rawArchivedValue],
+      ['creationDate', rawCreationDate],
+    ].filter(([, value]) => isMalformedImportedDate(value))
+      .map(([label]) => label);
+    if (malformedDates.length) {
+      const reason = `malformed ${malformedDates.join(', ')} value(s) ignored`;
+      pendingNestedReason = pendingNestedReason
+        ? `${pendingNestedReason} ${reason}.`
+        : `${reason}.`;
+    }
     const importedName = readAliasedImportProp<string | null>(c, ['name', 'Name']);
     const importedNotes = readAliasedImportProp<string | null>(c, ['notes', 'Notes']);
     const importedType = readAliasedImportProp<unknown>(c, ['type', 'Type']);
@@ -798,8 +847,11 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     // deep1920: SSH item whose key material normalized away
     // (missing/plaintext fingerprint or keys) must not import as
     // an empty shell reported as success.
-    if (Number(importedType) === 5 && !cipher.sshKey && !sealedData && !pendingNestedReason) {
-      pendingNestedReason = 'SSH key item imported without valid key material.';
+    if (Number(importedType) === 5 && !cipher.sshKey && !sealedData) {
+      const reason = 'SSH key item imported without valid key material.';
+      pendingNestedReason = pendingNestedReason
+        ? `${pendingNestedReason} ${reason}`
+        : reason;
     }
     const compatibilityError = validateCipherEncryptedFieldsForCompatibility(cipher);
     if (compatibilityError) {

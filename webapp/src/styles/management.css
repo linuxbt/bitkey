@@ -114,7 +114,6 @@
 .backup-help-trigger:focus-visible {
   border-color: #7ea4ef;
   background: #e1ecff;
-  outline: none;
 }
 
 .backup-help-bubble {

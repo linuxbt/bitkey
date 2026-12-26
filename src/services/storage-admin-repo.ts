@@ -1,5 +1,5 @@
 import type { AuditLog, Invite } from '../types';
-import { inviteId } from '../utils/invite-id';
+import { inviteId, legacyInvitePlaintextArm } from '../utils/invite-id';
 
 export interface AuditLogListOptions {
   limit: number;
@@ -94,7 +94,7 @@ export async function getInvite(db: D1Database, code: string): Promise<Invite | 
   // pre-hash stock invites redeemable (markInviteUsed migrates).
   const row = await db
     .prepare('SELECT code, created_by, used_by, expires_at, status, created_at, updated_at FROM invites WHERE code IN (?, ?)')
-    .bind(await inviteId(code), code)
+    .bind(await inviteId(code), legacyInvitePlaintextArm(code))
     .first<any>();
   if (!row) return null;
   return {
@@ -149,7 +149,7 @@ export async function markInviteUsed(db: D1Database, code: string, userId: strin
       // SET code = hash migrates a legacy plaintext row on first use.
       "UPDATE invites SET status = 'used', used_by = ?, updated_at = ?, code = ? WHERE code IN (?, ?) AND status = 'active' AND expires_at > ?"
     )
-    .bind(userId, now, hash, hash, code, now)
+    .bind(userId, now, hash, hash, legacyInvitePlaintextArm(code), now)
     .run();
   return (result.meta.changes ?? 0) > 0;
 }
@@ -163,7 +163,7 @@ export async function assignInviteUsedBy(db: D1Database, code: string, userId: s
       // mark assignable. Another attempt's row never matches.
       "UPDATE invites SET used_by = ?, updated_at = ? WHERE code IN (?, ?) AND status = 'used' AND (used_by IS NULL OR used_by = ?)"
     )
-    .bind(userId, now, await inviteId(code), code, userId)
+    .bind(userId, now, await inviteId(code), legacyInvitePlaintextArm(code), userId)
     .run();
   return (result.meta.changes ?? 0) > 0;
 }
@@ -177,7 +177,7 @@ export async function revertInviteUsed(db: D1Database, code: string, userId: str
       // never reactivated by someone else's failure path.
       "UPDATE invites SET status = 'active', used_by = NULL, updated_at = ? WHERE code IN (?, ?) AND status = 'used' AND used_by = ?"
     )
-    .bind(now, await inviteId(code), code, userId)
+    .bind(now, await inviteId(code), legacyInvitePlaintextArm(code), userId)
     .run();
   return (result.meta.changes ?? 0) > 0;
 }
