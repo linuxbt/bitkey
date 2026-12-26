@@ -947,6 +947,29 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     // create/update paths, so PascalCase plaintext cannot ride the
     // import passthrough past validation.
     stripSensitiveProofFields(cipher);
+    // deep17040: normalizeCipherForStorage nulls a typed payload that
+    // does not match the item type; a non-empty one is real content
+    // being dropped, so report it via skippedNested instead of
+    // importing as a clean success. Empty shells (all-null fields,
+    // secureNote {type:0}) stay silent. Nulling itself is unchanged.
+    {
+      const typedKeys = ['login', 'secureNote', 'card', 'identity',
+        'sshKey', 'bankAccount', 'driversLicense', 'passport'] as const;
+      const hasContent = (value: unknown): boolean => {
+        if (value == null || value === '' || value === false || value === 0) return false;
+        if (Array.isArray(value)) return value.some(hasContent);
+        if (typeof value === 'object') return Object.values(value).some(hasContent);
+        return true;
+      };
+      const droppedTyped = typedKeys.filter((key, index) =>
+        index + 1 !== Number(importedType) && hasContent((cipher as any)[key]));
+      if (droppedTyped.length) {
+        const reason = `Non-matching ${droppedTyped.join(', ')} payload dropped for cipher type ${Number(importedType)}.`;
+        pendingNestedReason = pendingNestedReason
+          ? `${pendingNestedReason} ${reason}`
+          : reason;
+      }
+    }
     normalizeCipherForStorage(cipher);
     // deep1920: SSH item whose key material normalized away
     // (missing/plaintext fingerprint or keys) must not import as

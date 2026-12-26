@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ChevronLeft, ChevronRight, Database, RefreshCw, Save, Search, Server, Settings2, ShieldAlert, Smartphone, Trash2, UserRound } from 'lucide-preact';
 import LoadingState from '@/components/LoadingState';
 import type { AuditLogFilters } from '@/lib/api/admin';
@@ -231,7 +231,11 @@ export default function LogCenterPage(props: LogCenterPageProps) {
   const page = Math.floor(offset / PAGE_SIZE) + 1;
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
+  // deep17040: only the latest load may land — a slow earlier
+  // response (filter/page change) must not overwrite newer results.
+  const loadSeqRef = useRef(0);
   const load = useCallback(async (nextOffset = offset) => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError('');
     try {
@@ -244,6 +248,7 @@ export default function LogCenterPage(props: LogCenterPageProps) {
         q: search,
         ...rangeFilter,
       });
+      if (seq !== loadSeqRef.current) return;
       setLogs(result.logs);
       setTotal(result.total);
       setHasMore(result.hasMore);
@@ -251,10 +256,11 @@ export default function LogCenterPage(props: LogCenterPageProps) {
       setSelectedId((current) => current && result.logs.some((log) => log.id === current) ? current : result.logs[0]?.id || null);
       setMobileDetailOpen(false);
     } catch {
+      if (seq !== loadSeqRef.current) return;
       setError(t('txt_load_logs_failed'));
       props.onNotify('error', t('txt_load_logs_failed'));
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   }, [category, level, offset, props, range, search]);
 

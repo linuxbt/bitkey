@@ -407,6 +407,22 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
+/**
+ * The index file is present but its contents are unusable (corrupt
+ * JSON/shape, or over the size cap with existence confirmed) —
+ * deep17040. Distinct from a transport/permission failure, where the
+ * contents are merely unreadable and may still be a valid registry:
+ * a corrupt index is discarded and rebuilt/overwritten like an
+ * unauthenticated one (pruning still skips that round), while an
+ * unreadable one stays fail-closed and is never overwritten.
+ */
+export class RemoteAttachmentIndexCorruptError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RemoteAttachmentIndexCorruptError';
+  }
+}
+
 // Strict parse: ANY malformed entry makes the whole index untrusted.
 // Silently dropping a damaged archive->blob reference (or treating a
 // corrupt payload as an empty index) would let retention pruning
@@ -416,21 +432,21 @@ function parseRemoteAttachmentIndex(bytes: Uint8Array): {
   signature: RemoteAttachmentIndexPayload['signature'];
 } {
   if (bytes.byteLength > REMOTE_ATTACHMENT_INDEX_MAX_BYTES) {
-    throw new Error('Remote attachment index is corrupt (exceeds size limit)');
+    throw new RemoteAttachmentIndexCorruptError('Remote attachment index is corrupt (exceeds size limit)');
   }
   let payload: unknown;
   try {
     payload = JSON.parse(new TextDecoder().decode(bytes));
   } catch {
-    throw new Error('Remote attachment index is corrupt (invalid JSON)');
+    throw new RemoteAttachmentIndexCorruptError('Remote attachment index is corrupt (invalid JSON)');
   }
   if (!isPlainRecord(payload) || payload.version !== 1 || !isPlainRecord(payload.blobs)
     || (payload.archives !== undefined && !isPlainRecord(payload.archives))) {
-    throw new Error('Remote attachment index is corrupt (unexpected shape)');
+    throw new RemoteAttachmentIndexCorruptError('Remote attachment index is corrupt (unexpected shape)');
   }
   const blobEntries = Object.entries(payload.blobs);
   if (blobEntries.length > REMOTE_ATTACHMENT_INDEX_MAX_BLOBS) {
-    throw new Error('Remote attachment index is corrupt (too many blob entries)');
+    throw new RemoteAttachmentIndexCorruptError('Remote attachment index is corrupt (too many blob entries)');
   }
   const blobs = new Map<string, { sizeBytes: number; sha256Hex?: string }>();
   for (const [key, value] of blobEntries) {
@@ -439,7 +455,7 @@ function parseRemoteAttachmentIndex(bytes: Uint8Array): {
       || value.sizeBytes > 2 ** 31
       || (value.sha256Hex !== undefined
         && (typeof value.sha256Hex !== 'string' || !/^[0-9a-f]{64}$/i.test(value.sha256Hex)))) {
-      throw new Error('Remote attachment index is corrupt (invalid blob entry)');
+      throw new RemoteAttachmentIndexCorruptError('Remote attachment index is corrupt (invalid blob entry)');
     }
     blobs.set(key, {
       sizeBytes: value.sizeBytes,
@@ -450,7 +466,7 @@ function parseRemoteAttachmentIndex(bytes: Uint8Array): {
   }
   const archiveEntries = Object.entries(payload.archives || {});
   if (archiveEntries.length > REMOTE_ATTACHMENT_INDEX_MAX_ARCHIVES) {
-    throw new Error('Remote attachment index is corrupt (too many archive entries)');
+    throw new RemoteAttachmentIndexCorruptError('Remote attachment index is corrupt (too many archive entries)');
   }
   const archives = new Map<string, string[]>();
   let totalRefs = 0;
@@ -458,11 +474,11 @@ function parseRemoteAttachmentIndex(bytes: Uint8Array): {
     if (!key.trim() || key.length > REMOTE_ATTACHMENT_INDEX_MAX_KEY_LENGTH || !Array.isArray(value)
       || value.some((blobName) => typeof blobName !== 'string' || !blobName.trim()
         || blobName.length > REMOTE_ATTACHMENT_INDEX_MAX_KEY_LENGTH)) {
-      throw new Error('Remote attachment index is corrupt (invalid archive entry)');
+      throw new RemoteAttachmentIndexCorruptError('Remote attachment index is corrupt (invalid archive entry)');
     }
     totalRefs += value.length;
     if (totalRefs > REMOTE_ATTACHMENT_INDEX_MAX_REFS) {
-      throw new Error('Remote attachment index is corrupt (too many archive references)');
+      throw new RemoteAttachmentIndexCorruptError('Remote attachment index is corrupt (too many archive references)');
     }
     archives.set(key, [...value]);
   }
@@ -473,22 +489,22 @@ function parseRemoteAttachmentIndex(bytes: Uint8Array): {
     || (rawGeneration !== undefined
       && (typeof rawGeneration !== 'number' || !Number.isSafeInteger(rawGeneration) || rawGeneration < 0))
     || (rawRegisteredAt !== undefined && !isPlainRecord(rawRegisteredAt))) {
-    throw new Error('Remote attachment index is corrupt (invalid binding/generation)');
+    throw new RemoteAttachmentIndexCorruptError('Remote attachment index is corrupt (invalid binding/generation)');
   }
   const archiveRegisteredAt = new Map<string, string>();
   for (const [key, value] of Object.entries(rawRegisteredAt || {})) {
     if (!key.trim() || key.length > REMOTE_ATTACHMENT_INDEX_MAX_KEY_LENGTH
       || typeof value !== 'string' || !Number.isFinite(Date.parse(value))) {
-      throw new Error('Remote attachment index is corrupt (invalid archive registration time)');
+      throw new RemoteAttachmentIndexCorruptError('Remote attachment index is corrupt (invalid archive registration time)');
     }
     archiveRegisteredAt.set(key, value);
   }
   if (archiveRegisteredAt.size > REMOTE_ATTACHMENT_INDEX_MAX_ARCHIVES) {
-    throw new Error('Remote attachment index is corrupt (too many archive entries)');
+    throw new RemoteAttachmentIndexCorruptError('Remote attachment index is corrupt (too many archive entries)');
   }
   const rawFailures = (payload as { rebuildFailures?: unknown }).rebuildFailures;
   if (rawFailures !== undefined && !isPlainRecord(rawFailures)) {
-    throw new Error('Remote attachment index is corrupt (invalid rebuild failures)');
+    throw new RemoteAttachmentIndexCorruptError('Remote attachment index is corrupt (invalid rebuild failures)');
   }
   const rebuildFailures = new Map<string, { sizeBytes: number; failedAt: string; attempts: number }>();
   for (const [key, value] of Object.entries(rawFailures || {})) {
@@ -496,14 +512,14 @@ function parseRemoteAttachmentIndex(bytes: Uint8Array): {
       || typeof value.sizeBytes !== 'number' || !Number.isSafeInteger(value.sizeBytes) || value.sizeBytes < 0
       || typeof value.failedAt !== 'string' || !Number.isFinite(Date.parse(value.failedAt))
       || typeof value.attempts !== 'number' || !Number.isSafeInteger(value.attempts) || value.attempts < 1) {
-      throw new Error('Remote attachment index is corrupt (invalid rebuild failure entry)');
+      throw new RemoteAttachmentIndexCorruptError('Remote attachment index is corrupt (invalid rebuild failure entry)');
     }
     rebuildFailures.set(key, {
       sizeBytes: value.sizeBytes, failedAt: value.failedAt, attempts: value.attempts,
     });
   }
   if (rebuildFailures.size > REMOTE_ATTACHMENT_INDEX_MAX_ARCHIVES) {
-    throw new Error('Remote attachment index is corrupt (too many rebuild failures)');
+    throw new RemoteAttachmentIndexCorruptError('Remote attachment index is corrupt (too many rebuild failures)');
   }
   const rawSignature = (payload as { signature?: unknown }).signature;
   const signature = isPlainRecord(rawSignature)
@@ -537,12 +553,18 @@ function parseRemoteAttachmentIndex(bytes: Uint8Array): {
  * Only a CONFIRMED-absent index (clear 404-style download error, or an
  * ambiguous error such as 403/530 followed by an existence/listing
  * check proving the file is not there) yields an empty index. Every
- * other failure — 403/530 with the file present or unconfirmable,
- * corrupt JSON, unexpected shape, malformed entries — throws, and the
- * caller must then skip retention pruning entirely and leave the
- * remote index untouched: treating an unreadable index as empty used
- * to overwrite the archive registry and prune attachment blobs that
- * retained older archives still referenced.
+ * other failure throws, and the caller must then skip retention
+ * pruning entirely. The throw is typed (deep17040): a present but
+ * corrupt index (downloaded bytes fail parse, or the download hit
+ * the size cap with existence confirmed) throws
+ * RemoteAttachmentIndexCorruptError and is rebuilt/overwritten like
+ * an unauthenticated one — leaving it in place made every run
+ * re-upload all blobs and skip pruning forever. A transport/
+ * permission failure (403/530 with the file present or
+ * unconfirmable) throws a plain error and the remote index is left
+ * untouched: treating an unreadable index as empty used to overwrite
+ * the archive registry and prune attachment blobs that retained
+ * older archives still referenced.
  */
 const REMOTE_ATTACHMENT_INDEX_STATE_PREFIX = 'backup.remote-attachment-index-state.v1.';
 
@@ -605,27 +627,37 @@ export async function loadRemoteAttachmentIndex(
     // Ambiguous (403 can mean "missing key, no list permission" on S3
     // or a real permission failure; some WebDAV providers answer 530
     // for a missing file): only an independent check proving absence
-    // may produce an empty index.
-    let confirmedAbsent = false;
+    // may produce an empty index. Presence is tri-state — confirmed
+    // present / confirmed absent / unconfirmable — because an
+    // over-cap download only counts as corrupt (deep17040) when the
+    // file is confirmed to be there.
+    let present: boolean | null = null;
     try {
-      confirmedAbsent = !(await session.exists(REMOTE_ATTACHMENT_INDEX_PATH));
+      present = await session.exists(REMOTE_ATTACHMENT_INDEX_PATH);
     } catch {
       try {
         const listing = await session.list('attachments');
-        confirmedAbsent = !listing.items.some(
+        present = listing.items.some(
           (item) => !item.isDirectory && item.name === '.nodewarden-attachment-index.v1.json'
         );
       } catch {
-        confirmedAbsent = false;
+        present = null;
       }
     }
-    if (confirmedAbsent) {
+    if (present === false) {
       const empty = emptyRemoteAttachmentIndex();
       if (env) {
         empty.destinationBinding = await expectedIndexBinding(env, destinationIdentity);
         empty.generation = (await readRemoteAttachmentIndexState(env, empty.destinationBinding))?.generation || 0;
       }
       return empty;
+    }
+    if (present === true && normalized.includes('exceeds size limit')) {
+      // deep17040: the file is there but over the 16 MiB cap, so it
+      // can never parse — corrupt, not merely unreadable. (An
+      // unconfirmable existence check stays fail-closed below.)
+      throw new RemoteAttachmentIndexCorruptError(
+        'Remote attachment index is corrupt (exceeds size limit)');
     }
     throw new Error(`Remote attachment index could not be read: ${message}`);
   }
@@ -1352,12 +1384,15 @@ export async function executeConfiguredBackup(
     // The attachment index is loaded even when this destination excludes
     // attachments: retention pruning needs the per-archive blob references
     // to reclaim orphaned external blobs of older retained archives.
-    // Fail-closed: an unreadable/corrupt index (403, damaged JSON, ...)
-    // never counts as empty. The backup itself still runs — attachment
-    // blobs are simply re-uploaded against an empty in-memory index —
-    // but the remote index is left untouched (never overwritten) and
+    // Fail-closed: an unreadable index (403, ...) never counts as
+    // empty. The backup itself still runs — attachment blobs are
+    // simply re-uploaded against an empty in-memory index — but the
+    // remote index is left untouched (never overwritten) and
     // retention pruning is skipped entirely below, so blobs referenced
-    // by retained older archives cannot be pruned as "orphans".
+    // by retained older archives cannot be pruned as "orphans". A
+    // present-but-corrupt index (deep17040) is the one exception: it
+    // can never become readable again, so it takes the unauthenticated
+    // rebuild path below (pruning still skips this round).
     let remoteAttachmentIndex: RemoteAttachmentIndex = emptyRemoteAttachmentIndex();
     let remoteAttachmentIndexTrusted = false;
     let remoteAttachmentIndexRebuilt = false;
@@ -1388,6 +1423,20 @@ export async function executeConfiguredBackup(
       }
     } catch (error) {
       remoteAttachmentIndexError = error instanceof Error ? error.message : String(error);
+      if (error instanceof RemoteAttachmentIndexCorruptError) {
+        // deep17040: present but corrupt/over-cap — same handling as
+        // unauthenticated above. Contents are already discarded (the
+        // in-memory index is still the empty initial one), pruning
+        // skips this round (trusted stays false), and the persist
+        // below overwrites it with a signed rebuild whose archive
+        // registry is recovered from the signed archives; the save
+        // keeps generation monotonic (max of in-memory/recorded + 1).
+        // Transport/permission failures do not land here and the
+        // remote index stays untouched.
+        remoteAttachmentIndexRebuilt = true;
+        remoteAttachmentIndexError =
+          `${remoteAttachmentIndexError}; rebuilding it from current state`;
+      }
       console.warn('Remote attachment index unavailable; retention pruning skipped', {
         error: remoteAttachmentIndexError,
       });
@@ -1490,8 +1539,9 @@ export async function executeConfiguredBackup(
     // orphan cleanup can tell its blobs apart from truly orphaned ones.
     // If the index cannot be persisted, archive pruning still runs but
     // blob pruning is skipped (references would be incomplete). An
-    // untrusted (unreadable/corrupt) index is never overwritten: the
-    // registry it holds is exactly what pruning would need.
+    // unreadable index is never overwritten: the registry it holds is
+    // exactly what pruning would need. (Unauthenticated and corrupt
+    // indexes are overwritten with the signed rebuild below.)
     let indexPersisted = false;
     let indexSaveError: string | null = null;
     const persistRemoteAttachmentIndex = async (): Promise<void> => {
@@ -1535,9 +1585,9 @@ export async function executeConfiguredBackup(
     if (remoteAttachmentIndexTrusted) {
       await persistRemoteAttachmentIndex();
     } else if (remoteAttachmentIndexRebuilt) {
-      // Overwrite the unauthenticated index with a signed rebuild. An
-      // unreadable/corrupt index (neither trusted nor rebuilt) is still
-      // never overwritten.
+      // Overwrite the unauthenticated/corrupt index with a signed
+      // rebuild. An unreadable index (neither trusted nor rebuilt) is
+      // still never overwritten.
       await persistRemoteAttachmentIndex();
     }
     let prunedFileCount = 0;

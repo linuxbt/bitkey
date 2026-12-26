@@ -580,7 +580,11 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
   }
   // deep1320: credential field length caps before hashing/parsing.
   const credentialCaps: Array<[unknown, number]> = [
-    [body.twoFactorToken ?? body.TwoFactorToken, 16384],
+    // deep17040: each alias capped separately — a short first
+    // spelling must not shadow an overlong second one (readBodyValue
+    // skips blank aliases, so the huge one can still be the token).
+    [body.twoFactorToken, 16384],
+    [body.TwoFactorToken, 16384],
     [body.refresh_token, 4096],
     [body.client_secret, 4096],
     [body.token, 8192],
@@ -1622,6 +1626,12 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         ? parseCookieValue(request, WEB_REFRESH_COOKIE)
         : null
     );
+    // deep17040: the cookie fallback gets the same 4096 cap the body
+    // field has above; an overlong cookie token is refused before
+    // any budget-key hashing or lookup, like an overlong body one.
+    if (presentedToken && presentedToken.length > 4096) {
+      return identityErrorResponse('Invalid request payload', 'invalid_request', 400);
+    }
     if (!presentedToken) {
       return identityErrorResponse('Refresh token is required', 'invalid_request', 400);
     }
@@ -1821,13 +1831,14 @@ export async function handleRevocation(request: Request, env: Env): Promise<Resp
   // deep3120: an over-long token is invalid, never looked up (real
   // refresh tokens are far below this); the RFC 7009 answer stays
   // 200 either way. Only an absent token falls back to the cookie.
-  const token = rawToken.length > 4096
+  // deep17040: the cookie fallback gets the same 4096 cap — an
+  // overlong cookie token is never looked up either.
+  const cookieToken = !rawToken && shouldUseWebSession(request)
+    ? (parseCookieValue(request, WEB_REFRESH_COOKIE) || '')
+    : '';
+  const token = rawToken.length > 4096 || cookieToken.length > 4096
     ? ''
-    : rawToken || (
-      shouldUseWebSession(request)
-        ? (parseCookieValue(request, WEB_REFRESH_COOKIE) || '')
-        : ''
-    );
+    : rawToken || cookieToken;
   if (token) {
     // deep840 A2: revoking a refresh token also rotates the device
     // session stamp (access tokens die immediately) and pushes logout.

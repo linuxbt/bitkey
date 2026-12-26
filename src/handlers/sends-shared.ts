@@ -377,6 +377,14 @@ function normalizeSendDataSizeField(data: Record<string, unknown>): Record<strin
   return normalized;
 }
 
+// deep17040: one epoch-seconds/ms reading of deletionDate, shared by
+// availability and purge-due so a future epoch is available until it
+// passes instead of reading as unparseable garbage in one place only.
+function sendDeletionEpochMs(raw: string): number | null {
+  if (!/^\d{10,13}$/.test(raw)) return null;
+  return raw.length <= 10 ? Number(raw) * 1000 : Number(raw);
+}
+
 export function isSendAvailable(
   send: Send,
   options: { ignoreMaxAccessCount?: boolean } = {}
@@ -396,7 +404,8 @@ export function isSendAvailable(
     }
   }
 
-  const deletionMs = new Date(send.deletionDate).getTime();
+  const deletionMs = sendDeletionEpochMs(String(send.deletionDate ?? '').trim())
+    ?? new Date(send.deletionDate).getTime();
   if (Number.isNaN(deletionMs) || now >= deletionMs) {
     return false;
   }
@@ -416,10 +425,8 @@ export function isSendDeletionDue(send: Send, nowMs: number = Date.now()): boole
   const raw = String(send.deletionDate ?? '').trim();
   // Numeric epoch column (seconds or ms): compare as epoch, not as
   // unparseable garbage that purge would delete immediately.
-  if (/^\d{10,13}$/.test(raw)) {
-    const epochMs = raw.length <= 10 ? Number(raw) * 1000 : Number(raw);
-    return nowMs >= epochMs;
-  }
+  const epochMs = sendDeletionEpochMs(raw);
+  if (epochMs !== null) return nowMs >= epochMs;
   const deletionMs = new Date(raw).getTime();
   // ISO-shaped but invalid calendar date (2026-99-99T...): do not
   // purge on a typo'd future date; owner can still edit it back.
@@ -494,6 +501,18 @@ export async function purgeExpiredSend(
 // over successive calls instead of fanning out unboundedly inside a
 // single request (deep360 #26).
 const SEND_PURGE_BATCH_LIMIT = 100;
+// deep17040: batch order must not let not-due rows starve due ones.
+// Plain lexical order put future-epoch rows (date() IS NULL, so they
+// are candidates the per-row check then spares) ahead of due ISO rows
+// forever once 100 accumulated. Parseable due ISO rows go first,
+// garbage-date due rows next, and known not-due rows (future epoch,
+// invalid-calendar ISO typo) last. Binds: nowIso, nowMs.
+const SEND_PURGE_ORDER_BY =
+  "ORDER BY CASE WHEN deletion_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND deletion_date <= ? THEN 0 " +
+  "WHEN (length(deletion_date) BETWEEN 10 AND 13 AND deletion_date NOT GLOB '*[^0-9]*' " +
+  'AND CASE WHEN length(deletion_date) <= 10 THEN CAST(deletion_date AS INTEGER) * 1000 ELSE CAST(deletion_date AS INTEGER) END > ?) ' +
+  "OR (deletion_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND date(deletion_date) IS NULL) THEN 2 " +
+  'ELSE 1 END, deletion_date ASC';
 export async function purgeExpiredSendsForUser(
   env: Env,
   storage: StorageService,
@@ -505,9 +524,11 @@ export async function purgeExpiredSendsForUser(
   // above); the per-row purgeExpiredSend check still has the final
   // say, so a JS-parseable future date SQLite rejects is selected
   // but never deleted.
+  const nowDate = new Date();
+  const nowIso = nowDate.toISOString();
   const rows = await env.DB
-    .prepare('SELECT id FROM sends WHERE user_id = ? AND ((deletion_date GLOB \'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*\' AND deletion_date <= ?) OR date(deletion_date) IS NULL) ORDER BY deletion_date ASC LIMIT ?')
-    .bind(userId, new Date().toISOString(), SEND_PURGE_BATCH_LIMIT)
+    .prepare('SELECT id FROM sends WHERE user_id = ? AND ((deletion_date GLOB \'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*\' AND deletion_date <= ?) OR date(deletion_date) IS NULL) ' + SEND_PURGE_ORDER_BY + ' LIMIT ?')
+    .bind(userId, nowIso, nowIso, nowDate.getTime(), SEND_PURGE_BATCH_LIMIT)
     .all<{ id: string }>();
   const purgedIds: string[] = [];
   for (const row of rows.results || []) {
@@ -560,7 +581,14 @@ export async function reclaimExpiredPendingSendUploads(
   for (const row of rows.results || []) {
     if (await isRestoreQuiesceActive(env.DB)) break;
     let data: Record<string, unknown> = {};
-    try { data = JSON.parse(row.data) as Record<string, unknown>; } catch { /* treated as no file id */ }
+    try {
+      const parsed: unknown = JSON.parse(row.data);
+      // deep17040: 'null'/array/scalar data parsed fine but is not a
+      // record; reading .id off null threw and stuck the whole sweep.
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        data = parsed as Record<string, unknown>;
+      }
+    } catch { /* treated as no file id */ }
     const fileId = typeof data.id === 'string' ? data.id : null;
     const declaredSize = typeof data.size === 'number' ? data.size : Number(data.size);
     if (row.file_upload_pending === 2 && fileId) {
@@ -626,12 +654,13 @@ export async function purgeAllExpiredSends(env: Env, limit: number = 100): Promi
     });
   });
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const now = new Date().toISOString();
+  const nowDate = new Date();
+  const now = nowDate.toISOString();
   // deep4800: unparseable deletion_date rows are purge candidates
   // too (see purgeExpiredSendsForUser); purgeExpiredSend re-checks.
   const rows = await env.DB
-    .prepare('SELECT id FROM sends WHERE ((deletion_date GLOB \'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*\' AND deletion_date <= ?) OR date(deletion_date) IS NULL) ORDER BY deletion_date ASC LIMIT ?')
-    .bind(now, Math.max(1, Math.min(limit, 500)))
+    .prepare('SELECT id FROM sends WHERE ((deletion_date GLOB \'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*\' AND deletion_date <= ?) OR date(deletion_date) IS NULL) ' + SEND_PURGE_ORDER_BY + ' LIMIT ?')
+    .bind(now, now, nowDate.getTime(), Math.max(1, Math.min(limit, 500)))
     .all<{ id: string }>();
   let purged = 0;
   const purgedByUser = new Map<string, string[]>();

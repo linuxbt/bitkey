@@ -1101,6 +1101,19 @@ export async function sweepOrphanedAttachmentBlobs(
     cursor = null;
     cursorBackend = null;
   }
+  // deep17040: check the cursor's backend before listing — a foreign
+  // cursor (backend switched KV<->R2) can make list itself throw, so
+  // the post-list mismatch check below never ran and every later
+  // sweep died on the same stale cursor. Clear it and skip this run;
+  // the next run restarts from the new keyspace's beginning.
+  if (cursor && cursorBackend && cursorBackend !== getBlobStorageKind(env)) {
+    await env.DB
+      .prepare('DELETE FROM config WHERE key = ?')
+      .bind(ORPHAN_SWEEP_CURSOR_KEY)
+      .run()
+      .catch(() => undefined);
+    return { scanned: 0, deleted: 0, skipped: true, reclaimed };
+  }
   const page = await listBlobKeys(env, { limit: maxKeys, cursor });
   if (!page) return { scanned: 0, deleted: 0, skipped: true, reclaimed };
   if (cursorBackend && cursorBackend !== page.backend) {

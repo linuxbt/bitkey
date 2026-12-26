@@ -332,7 +332,10 @@ export default function SendsPage(props: SendsPageProps) {
   }
 
   function getAccessUrl(send: Send): string {
-    const rawUrl = send.shareUrl || `/send/${send.accessId}`;
+    // deep17040: shareUrl carries the share key; without it (decrypt
+    // failed / no key) there is no usable link — never fabricate a
+    // keyless /send/<accessId> URL and report it copied.
+    const rawUrl = send.shareUrl || '';
     if (/^https?:\/\//i.test(rawUrl)) return rawUrl;
     if (rawUrl.startsWith('/#/')) return `${window.location.origin}${rawUrl}`;
     if (rawUrl.startsWith('#/')) return `${window.location.origin}/${rawUrl}`;
@@ -341,6 +344,7 @@ export default function SendsPage(props: SendsPageProps) {
   }
 
   function copyAccessUrl(send: Send): void {
+    if (!send.shareUrl) return;
     const url = getAccessUrl(send);
     void copyTextToClipboard(url, { successMessage: t('txt_link_copied') });
   }
@@ -707,7 +711,7 @@ export default function SendsPage(props: SendsPageProps) {
 
             <div className="detail-actions">
               <div className="actions">
-                <button type="button" className="btn btn-secondary small" onClick={() => copyAccessUrl(selectedSend)}>
+                <button type="button" className="btn btn-secondary small" disabled={!selectedSend.shareUrl} onClick={() => copyAccessUrl(selectedSend)}>
                   <Copy size={14} className="btn-icon" /> {t('txt_copy_link')}
                 </button>
                 <button type="button" className="btn btn-secondary small" onClick={() => { const initial = draftFromSend(selectedSend); draftBaselineRef.current = draftSnapshot(initial); setDraft(initial); setIsCreating(false); setIsEditing(true); setShowPassword(false); setSensitiveProof(EMPTY_SENSITIVE_PROOF); }}>

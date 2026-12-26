@@ -693,7 +693,7 @@ id = "替换为你现有KV命名空间的真实ID"
 
 ### 构建报 Node 版本不符合要求
 
-仓库 package.json 的 engines 是实际依据。2.1 可选择 Node 24.22.1 或兼容的后续 24.x 版本；不要使用更低的 24.x。Cloudflare 支持构建环境版本配置，可按其界面/文档设置 NODE_VERSION 后重新构建。不要为了消除提示把 engines 随意删掉。
+仓库 package.json 的 engines 是实际依据。2.2.0 的 engines 为 Node `^22.23.4 || ^24.22.1 || ^26.12.1`（例如可选择 Node 24.22.1 或兼容的后续 24.x 版本；不要使用更低的 24.x）。Cloudflare 支持构建环境版本配置，可按其界面/文档设置 NODE_VERSION 后重新构建。不要为了消除提示把 engines 随意删掉。
 
 ### 推送了，Cloudflare 没更新
 

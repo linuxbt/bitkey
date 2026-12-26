@@ -457,7 +457,12 @@ export default function SettingsPage(props: SettingsPageProps) {
     if (next === getLocale()) return;
     setSelectedLocale(next);
     await setLocale(next);
-    window.location.reload();
+    // deep17040: a superseded or failed (English-fallback) switch
+    // must not reload — the newer choice reloads when it lands, and
+    // reloading after a fallback would discard it. Reflect the
+    // locale actually in effect instead.
+    if (getLocale() === next) window.location.reload();
+    else setSelectedLocale((current) => (current === next ? getLocale() : current));
   }
 
   function closeTotpManageDialog(): void {

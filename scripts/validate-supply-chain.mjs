@@ -1858,6 +1858,49 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
       `${localLabel} drift: attachment storage is ${shapeName(localStorage)} but the template is ${shapeName(templateStorage)} — mirror the storage binding in both files`
     );
   }
+  // deep17040: template-vs-template only (the local copy keeps its
+  // identity exemptions below). Neither tracked template may carry a
+  // pinned/preview resource ID — a real ID committed to one template
+  // would silently point every fresh deploy from it at that
+  // instance's data — and the Worker/database names the guides and
+  // ensure-kv resolve by must agree between the two templates.
+  if (options.templatePair) {
+    const templateName = template.get('')?.[0]?.name;
+    const otherName = local.get('')?.[0]?.name;
+    if (templateName !== otherName) {
+      problems.push(
+        `${localLabel} drift: name is ${otherName ?? '(missing)'} but wrangler.kv.toml has ${templateName ?? '(missing)'}`
+      );
+    }
+    const dbNames = (cfg) => (cfg.get('d1_databases') || []).map((b) => unquote(b.database_name)).sort();
+    if (JSON.stringify(dbNames(template)) !== JSON.stringify(dbNames(local))) {
+      problems.push(
+        `${localLabel} drift: [[d1_databases]] database_name is ${dbNames(local).join(',') || '(missing)'} ` +
+          `but wrangler.kv.toml has ${dbNames(template).join(',') || '(missing)'}`
+      );
+    }
+    for (const [cfg, label] of [[template, 'wrangler.kv.toml'], [local, localLabel]]) {
+      for (const block of cfg.get('d1_databases') || []) {
+        for (const key of ['database_id', 'preview_database_id']) {
+          if (block[key] !== undefined) {
+            problems.push(`${label}: tracked template must not pin ${key} — pin IDs only in the local wrangler.my.toml`);
+          }
+        }
+      }
+      for (const block of cfg.get('kv_namespaces') || []) {
+        for (const key of ['id', 'preview_id']) {
+          if (block[key] !== undefined) {
+            problems.push(`${label}: tracked template must not pin kv_namespaces ${key} — pin IDs only in the local wrangler.my.toml`);
+          }
+        }
+      }
+      for (const block of cfg.get('r2_buckets') || []) {
+        if (block.preview_bucket_name !== undefined) {
+          problems.push(`${label}: tracked template must not pin preview_bucket_name — pin IDs only in the local wrangler.my.toml`);
+        }
+      }
+    }
+  }
   // Pinned IDs (local copy only): name-only resolution is a
   // first-deploy bootstrap, not a steady state. A missing or
   // placeholder database_id / KV id in wrangler.my.toml means
@@ -1927,7 +1970,7 @@ function checkConfigDrift(requireLocal, templatesOnly = false) {
   // Templates carry no pinned production IDs by design, so the pin
   // requirement applies only to the local copy below.
   const otherTemplate = readFileSync(path.join(ROOT, 'wrangler.toml'), 'utf8');
-  for (const p of compareWranglerConfigs(template, otherTemplate, 'wrangler.toml', { warnings, compareRoutes: true })) fail(p);
+  for (const p of compareWranglerConfigs(template, otherTemplate, 'wrangler.toml', { warnings, compareRoutes: true, templatePair: true })) fail(p);
   checked += 1;
   const localPath = path.join(ROOT, 'wrangler.my.toml');
   if (!templatesOnly && existsSync(localPath)) {

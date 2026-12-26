@@ -170,7 +170,7 @@ export default function PasswordGeneratorPage() {
           {customWordsTooFew && <p className="generator-options-note" role="alert">{t('txt_generator_custom_words_too_few')}</p>}
           <div className="actions generator-actions">
             <button type="button" className="btn btn-primary" disabled={sshKeyLoading || customWordsTooFew} onClick={regenerate}>{sshKeyLoading ? <LoaderCircle size={16} className="btn-icon generator-spinner" /> : <RefreshCw size={16} className="btn-icon" />}{t('txt_regenerate')}</button>
-            <button type="button" className="btn btn-secondary" disabled={(settings.mode === 'sshKey' && !sshKey) || !generated || customWordsTooFew} onClick={() => void copy()}><Copy size={16} className="btn-icon" />{copied ? t('txt_copied') : settings.mode === 'sshKey' ? t('txt_generator_copy_public_key') : t('txt_copy')}</button>
+            <button type="button" className="btn btn-secondary" disabled={sshKeyLoading || (settings.mode === 'sshKey' && !sshKey) || !generated || customWordsTooFew} onClick={() => void copy()}><Copy size={16} className="btn-icon" />{copied ? t('txt_copied') : settings.mode === 'sshKey' ? t('txt_generator_copy_public_key') : t('txt_copy')}</button>
           </div>
           <p className="generator-security-note"><Check size={15} />{t(settings.mode === 'sshKey' ? 'txt_generator_ssh_security_note' : 'txt_generator_security_note')}</p>
         </section>

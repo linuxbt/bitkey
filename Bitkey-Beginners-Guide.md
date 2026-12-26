@@ -649,7 +649,7 @@ A fresh deployment should end up with three things: the Worker, D1 database `bit
 
 ### The build rejects the Node.js version
 
-Use the requirements in the repository's `package.json` as the source of truth. For 2.1, the Node 24 range begins at `24.22.1`. Use a compatible build image or its `NODE_VERSION` setting. Do not remove `engines` merely to silence the error.
+Use the requirements in the repository's `package.json` as the source of truth. For 2.2.0, `engines` allows Node `^22.23.4 || ^24.22.1 || ^26.12.1` (for example 24.22.1 or a later compatible 24.x; do not use an older 24.x). Use a compatible build image or its `NODE_VERSION` setting. Do not remove `engines` merely to silence the error.
 
 ### I pushed, but Cloudflare has not updated
 

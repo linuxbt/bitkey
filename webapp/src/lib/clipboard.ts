@@ -33,6 +33,11 @@ export const CLIPBOARD_CLEAR_AFTER_MS = 60_000;
 let pendingSecret: string | null = null;
 // deep3240: copy sequence — only the latest copy registers pending.
 let copySequence = 0;
+// deep5040/deep17040: serialize copy writes AND the pending-clear
+// read+write on one queue. Unserialized, a clear whose readText
+// resolved before a fresh copy landed could write '' after it and
+// erase the just-copied secret.
+let copyWriteQueue: Promise<unknown> = Promise.resolve();
 let clearTimer: ReturnType<typeof setTimeout> | null = null;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let retryListenersArmed = false;
@@ -127,9 +132,19 @@ async function clipboardReadGranted(): Promise<boolean> {
   }
 }
 
-async function attemptPendingClear(): Promise<boolean> {
+function attemptPendingClear(): Promise<boolean> {
+  // Capture the target at enqueue time: a copy queued ahead of this
+  // clear replaces pendingSecret, and the clear must then no-op
+  // instead of clearing the newer secret it finds when it runs.
   const text = pendingSecret;
-  if (!text) return true;
+  if (!text) return Promise.resolve(true);
+  const run = copyWriteQueue.then(() => attemptPendingClearSerialized(text));
+  copyWriteQueue = run.catch(() => undefined);
+  return run;
+}
+
+async function attemptPendingClearSerialized(text: string): Promise<boolean> {
+  if (pendingSecret !== text) return true; // A newer copy superseded it.
   if (!clipboardAvailable() || !(await clipboardReadGranted())) {
     if (pendingSecret === text) armRetry();
     return false;
@@ -202,13 +217,10 @@ export function scheduleClipboardClear(text: string, clearAfterMs: number = CLIP
   }, clearAfterMs);
 }
 
-// deep5040: serialize the write+registration section. Two
-// concurrent copies used to interleave writeText resolutions: the
-// earlier secret could land on the clipboard AFTER the later copy
-// registered its pending-clear, leaving a secret with no clear
-// scheduled (or clearing the wrong value).
-let copyWriteQueue: Promise<unknown> = Promise.resolve();
-
+// deep5040: the write+registration section runs on copyWriteQueue
+// (declared above): two concurrent copies used to interleave
+// writeText resolutions, so the earlier secret could land after the
+// later copy registered its pending-clear.
 export function copyTextToClipboard(value: string, options: CopyTextOptions = {}): Promise<boolean> {
   // deep5520: capture the lock generation at call time, not when the
   // queued write finally runs — a copy queued behind another write

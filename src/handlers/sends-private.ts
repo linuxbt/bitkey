@@ -1045,7 +1045,14 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
 
   const deletionRaw = getAliasedProp(body, ['deletionDate', 'DeletionDate']);
   let deletionMovedEarlier = false;
-  if (deletionRaw.present) {
+  // deep17040: echoing the stored deletionDate verbatim keeps it
+  // as-is (same exemption as expirationDate below) instead of
+  // 400ing every edit of a legacy row whose stored value is
+  // unparseable, epoch-shaped, or beyond the new-value window.
+  // Any different value still goes through strict parse/validate.
+  if (deletionRaw.present
+    && !(typeof deletionRaw.value === 'string' && deletionRaw.value !== ''
+      && deletionRaw.value === originalSendSnapshot.deletionDate)) {
     const deletionDate = parseDate(deletionRaw.value);
     if (!deletionDate) return errorResponse('Invalid deletionDate', 400);
     const deletionValidation = validateDeletionDate(deletionDate);
@@ -1409,7 +1416,21 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   }
 
   send.updatedAt = nextUpdatedAtAfter(expectedUpdatedAt);
-  if (!(await storage.saveSend(send, { mustExist: true, expectedUpdatedAt }))) {
+  let saved: boolean;
+  try {
+    saved = await storage.saveSend(send, { mustExist: true, expectedUpdatedAt });
+  } catch (error) {
+    // deep17040: a throwing save burns no more overwrite allowance
+    // than a failed CAS (below) — refund under the same condition,
+    // then rethrow so the failure still surfaces as before.
+    if ((textOverwritten || deletionMovedLater) && !sensitiveChange && !bulkOverwrite) {
+      await new RateLimitService(env.DB).refundBudgetWithWindow(
+        overwriteBudgetKey, SEND_OVERWRITE_WINDOW_SECONDS, 1, overwriteBucketKey
+      ).catch(() => undefined);
+    }
+    throw error;
+  }
+  if (!saved) {
     // deep1080: a failed CAS must not burn the overwrite allowance.
     if ((textOverwritten || deletionMovedLater) && !sensitiveChange && !bulkOverwrite) {
       await new RateLimitService(env.DB).refundBudgetWithWindow(
