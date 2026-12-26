@@ -27,6 +27,15 @@ import { uriDedupeKey } from '../import-format-shared';
 import { t } from '../i18n';
 
 type CipherLoginData = NonNullable<Cipher['login']>;
+
+// deep37440: the editor carries the Passkey list as it looked when
+// editing began, so a save can tell "the user deleted this" apart
+// from "another client added this after the editor opened". It is
+// client-side only and never sent to the server (the payload is
+// built field by field below).
+export type VaultDraftWithPasskeyBaseline = VaultDraft & {
+  loginFido2BaselineCredentials?: Array<Record<string, unknown>>;
+};
 const NODEWARDEN_WEB_REPAIR_HEADER = 'X-NodeWarden-Web';
 
 export async function getFolders(authedFetch: AuthedFetch, cacheKey: string): Promise<Folder[]> {
@@ -173,6 +182,11 @@ export interface CiphersImportPayload {
   // unsupported sections). Also included in unsupportedSectionCount
   // for backward-compatible warning totals; never sent to the server.
   additionalGroupingCount?: number;
+  // Client-side only: folder/collection references (or chunking
+  // relationships) that could not be applied — unknown id, unnamed
+  // folder, invalid/duplicate relationship. Added to the server's
+  // skipped-relationship count in the summary; never sent.
+  skippedRelationshipCount?: number;
   // Sent as the Idempotency-Key header, never in the body. The import
   // page mints one key per selected file + import options and reuses it
   // when the same import is retried after a failure, so the server can
@@ -234,6 +248,8 @@ export async function importCiphers(
     droppedHistoryCount: _droppedHistoryCount,
     unsupportedSectionCount: _unsupportedSectionCount,
     unsupportedSections: _unsupportedSections,
+    additionalGroupingCount: _additionalGroupingCount,
+    skippedRelationshipCount: _skippedRelationshipCount,
     idempotencyKey,
     ...wirePayload
   } = payload;
@@ -1140,6 +1156,134 @@ async function normalizeFido2Credentials(
   return out.length ? out : null;
 }
 
+// deep37440: three-way Passkey merge for item updates. The draft is
+// authoritative for what the user did (a Passkey deleted in the
+// editor stays deleted — previously the stored cipher's list won
+// and the deletion silently resurrected on save), the baseline
+// (list when editing began) identifies those deletions, and the
+// current stored list contributes only what changed concurrently:
+// additions by another client are kept, deletions by another
+// client are not resurrected from the stale draft. Credentials are
+// matched by decrypted credentialId, because a concurrent save
+// re-encrypts every field and ciphertext bytes never match.
+const FIDO2_MERGE_FIELDS = [
+  'credentialId', 'keyType', 'keyAlgorithm', 'keyCurve', 'keyValue',
+  'rpId', 'rpName', 'userHandle', 'userName', 'userDisplayName',
+  'counter', 'discoverable',
+] as const;
+
+interface Fido2MergeEntry {
+  credential: Record<string, unknown>;
+  identity: string;
+  content: string;
+}
+
+async function describeFido2Credentials(
+  credentials: Array<Record<string, unknown>>,
+  keyPairs: Array<{ enc: Uint8Array; mac: Uint8Array }>
+): Promise<Fido2MergeEntry[]> {
+  const entries: Fido2MergeEntry[] = [];
+  for (const credential of credentials || []) {
+    if (!credential || typeof credential !== 'object') continue;
+    const plain: Record<string, string | null> = {};
+    for (const field of FIDO2_MERGE_FIELDS) {
+      const raw = credential[field];
+      if (raw == null) {
+        plain[field] = null;
+        continue;
+      }
+      const text = String(raw).trim();
+      if (!looksLikeCipherString(text)) {
+        plain[field] = text;
+        continue;
+      }
+      let decrypted: string | null = null;
+      for (const keys of keyPairs) {
+        try {
+          decrypted = await decryptStr(text, keys.enc, keys.mac);
+          break;
+        } catch {
+          // Try the next key (item key vs legacy user key).
+        }
+      }
+      // Undecryptable under either key: match on the raw ciphertext
+      // so identical copies still merge instead of duplicating.
+      plain[field] = decrypted ?? `enc:${text}`;
+    }
+    const content = JSON.stringify({
+      ...plain,
+      creationDate: typeof credential.creationDate === 'string' ? credential.creationDate : null,
+    });
+    const credentialId = String(plain.credentialId || '').trim();
+    entries.push({
+      credential,
+      identity: credentialId ? `id:${credentialId}` : `content:${content}`,
+      content,
+    });
+  }
+  return entries;
+}
+
+async function mergeFido2Credentials(
+  baseline: Array<Record<string, unknown>>,
+  draft: Array<Record<string, unknown>>,
+  current: Array<Record<string, unknown>>,
+  keyPairs: Array<{ enc: Uint8Array; mac: Uint8Array }>
+): Promise<Array<Record<string, unknown>>> {
+  const [baseEntries, draftEntries, currentEntries] = await Promise.all([
+    describeFido2Credentials(baseline, keyPairs),
+    describeFido2Credentials(draft, keyPairs),
+    describeFido2Credentials(current, keyPairs),
+  ]);
+  const groupByIdentity = (entries: Fido2MergeEntry[]): Map<string, Fido2MergeEntry[]> => {
+    const groups = new Map<string, Fido2MergeEntry[]>();
+    for (const entry of entries) {
+      const group = groups.get(entry.identity);
+      if (group) group.push(entry);
+      else groups.set(entry.identity, [entry]);
+    }
+    return groups;
+  };
+  const baseGroups = groupByIdentity(baseEntries);
+  const draftGroups = groupByIdentity(draftEntries);
+  const currentGroups = groupByIdentity(currentEntries);
+  const countOf = (groups: Map<string, Fido2MergeEntry[]>, identity: string): number =>
+    groups.get(identity)?.length || 0;
+
+  const merged: Array<Record<string, unknown>> = [];
+  const draftOccurrence = new Map<string, number>();
+  for (const entry of draftEntries) {
+    const occurrence = (draftOccurrence.get(entry.identity) || 0) + 1;
+    draftOccurrence.set(entry.identity, occurrence);
+    const baseCount = countOf(baseGroups, entry.identity);
+    const currentCount = countOf(currentGroups, entry.identity);
+    const baseEntry = baseGroups.get(entry.identity)?.[occurrence - 1];
+    // No baseline counterpart means the user added it; a changed
+    // counterpart means the user modified it. Either way the draft
+    // version wins. An untouched credential keeps the current
+    // stored version, so a concurrent counter update survives.
+    const userChanged = !baseEntry || baseEntry.content !== entry.content;
+    if (occurrence <= baseCount && occurrence > currentCount && !userChanged) {
+      continue; // deleted by another client: do not resurrect it
+    }
+    const currentEntry = currentGroups.get(entry.identity)?.[occurrence - 1];
+    merged.push(!userChanged && currentEntry ? currentEntry.credential : entry.credential);
+  }
+  const currentOccurrence = new Map<string, number>();
+  for (const entry of currentEntries) {
+    const occurrence = (currentOccurrence.get(entry.identity) || 0) + 1;
+    currentOccurrence.set(entry.identity, occurrence);
+    // Present now, absent from the baseline and not already carried
+    // by the draft: added concurrently, keep it. Anything the user
+    // deleted was in the baseline, so it never re-enters here.
+    if (occurrence > countOf(baseGroups, entry.identity)
+      && occurrence > countOf(draftGroups, entry.identity)) {
+      merged.push(entry.credential);
+    }
+  }
+  return merged;
+}
+
 async function getCipherKeys(
   cipher: Cipher | null,
   userEnc: Uint8Array,
@@ -1552,10 +1696,31 @@ async function buildCipherPayload(
 
   if (type === 1) {
     const passwordChanged = String(cipher?.login?.decPassword || '') !== String(draft.loginPassword || '');
-    const existingFido2 =
+    // deep37440: the draft's Passkey list is authoritative on
+    // update (the stored list winning resurrected editor deletions).
+    // With an editor baseline, merge three ways against the current
+    // stored list so a concurrent addition is not erased and a
+    // concurrent deletion is not resurrected. Without a baseline
+    // (create/import, background repair whose draft mirrors the
+    // cipher) the draft list is used as-is.
+    const draftFido2 = Array.isArray(draft.loginFido2Credentials)
+      ? draft.loginFido2Credentials
+      : [];
+    const baselineFido2 = (draft as VaultDraftWithPasskeyBaseline).loginFido2BaselineCredentials;
+    const currentFido2 =
       cipher?.login && Array.isArray((cipher.login as any).fido2Credentials)
         ? (cipher.login as any).fido2Credentials
-        : draft.loginFido2Credentials;
+        : [];
+    const mergedFido2 = cipher && Array.isArray(baselineFido2)
+      ? await mergeFido2Credentials(
+          baselineFido2,
+          draftFido2,
+          currentFido2,
+          sameBytes(keys.enc, userEnc) && sameBytes(keys.mac, userMac)
+            ? [keys]
+            : [keys, { enc: userEnc, mac: userMac }]
+        )
+      : draftFido2;
     const existingLogin =
       cipher?.login && typeof cipher.login === 'object'
         ? { ...(cipher.login as Record<string, unknown>) }
@@ -1578,7 +1743,13 @@ async function buildCipherPayload(
       passwordRevisionDate: cipher && passwordChanged
         ? now
         : draft.loginPasswordRevisionDate ?? existingLogin.passwordRevisionDate ?? (passwordChanged ? now : null),
-      fido2Credentials: await normalizeFido2Credentials(existingFido2, keys.enc, keys.mac),
+      fido2Credentials: await normalizeFido2Credentials(mergedFido2, keys.enc, keys.mac),
+      // deep37440: legacy login.uri from plaintext import is
+      // encrypted and kept; an existing item's stored uri rides
+      // through existingLogin when the draft carries none.
+      ...(draft.loginLegacyUri
+        ? { uri: await encryptTextValue(draft.loginLegacyUri, keys.enc, keys.mac) }
+        : {}),
       uris: await encryptUris(draft.loginUris || [], keys.enc, keys.mac),
     };
     payload.passwordHistory = await buildUpdatedPasswordHistory(cipher, draft, keys.enc, keys.mac);
@@ -1685,7 +1856,16 @@ async function buildCipherPayload(
       keys.mac
     );
   } else if (type === 2) {
-    payload.secureNote = { ...stripDecodedObjectFields(cipher?.secureNote), type: 0 };
+    // deep37440: preserve secureNote.type (draft from import,
+    // else the existing item's) instead of resetting to 0.
+    payload.secureNote = {
+      ...stripDecodedObjectFields(cipher?.secureNote),
+      type: typeof draft.secureNoteType === 'number' && Number.isInteger(draft.secureNoteType)
+        ? draft.secureNoteType
+        : typeof cipher?.secureNote?.type === 'number' && Number.isInteger(cipher.secureNote.type)
+          ? cipher.secureNote.type
+          : 0,
+    };
   }
 
   return payload;
@@ -1774,7 +1954,7 @@ async function decryptedContentFingerprint(
   cipher: Cipher,
   userEnc: Uint8Array,
   userMac: Uint8Array
-): Promise<string | null> {
+): Promise<{ rest: string; fido2: string; history: string } | null> {
   const draft = draftFromDecryptedCipher(cipher) as unknown as Record<string, unknown>;
   delete draft.revisionDate;
   delete draft.loginFido2Credentials;
@@ -1815,7 +1995,14 @@ async function decryptedContentFingerprint(
         lastUsedDate: typeof entry?.lastUsedDate === 'string' ? entry.lastUsedDate : null,
       });
     }
-    return JSON.stringify({ draft, fido2, history });
+    // Split so the retry can allow a Passkey-only difference (which
+    // the three-way merge in buildCipherPayload resolves) while any
+    // other content or history difference stays a real conflict.
+    return {
+      rest: JSON.stringify(draft),
+      fido2: JSON.stringify(fido2),
+      history: JSON.stringify(history),
+    };
   } catch {
     return null;
   }
@@ -1851,14 +2038,39 @@ async function retryUpdateAfterStaleCopy(
     if (freshDecrypted.unresolved || hasUnresolvedEncryptedFields(freshDecrypted)) return null;
     const freshFingerprint = await decryptedContentFingerprint(freshDecrypted, userEnc, userMac);
     const baseFingerprint = await decryptedContentFingerprint(cipher, userEnc, userMac);
-    if (!freshFingerprint || !baseFingerprint || freshFingerprint !== baseFingerprint) {
+    if (!freshFingerprint || !baseFingerprint
+      || freshFingerprint.rest !== baseFingerprint.rest
+      || freshFingerprint.history !== baseFingerprint.history) {
       return null;
+    }
+    // deep37440: a Passkey-only difference (another client added or
+    // removed a credential, or its counter moved) is merged, not
+    // treated as a conflict and not overwritten: the retry carries
+    // the editor baseline, so buildCipherPayload applies the user's
+    // deletions to the fresh list without resurrecting them and
+    // without erasing the concurrent addition. Without a baseline,
+    // the base cipher's list is the baseline only when it is known
+    // to be the revision editing started from; otherwise a differing
+    // Passkey list stays a surfaced conflict.
+    let baselineFido2 = (draft as VaultDraftWithPasskeyBaseline).loginFido2BaselineCredentials;
+    if (!Array.isArray(baselineFido2)) {
+      if (freshFingerprint.fido2 !== baseFingerprint.fido2
+        && !(draft.revisionDate && draft.revisionDate === cipher.revisionDate)) {
+        return null;
+      }
+      baselineFido2 = Array.isArray(cipher.login?.fido2Credentials)
+        ? cipher.login.fido2Credentials.map((credential) => ({ ...credential }))
+        : [];
     }
     return await updateCipher(
       authedFetch,
       session,
       freshDecrypted,
-      { ...draft, revisionDate: fresh.revisionDate },
+      {
+        ...draft,
+        revisionDate: fresh.revisionDate,
+        loginFido2BaselineCredentials: baselineFido2,
+      } as VaultDraft,
       extraPayload,
       { ...options, conflictRetryAttempted: true }
     );

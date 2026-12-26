@@ -1,5 +1,5 @@
 import type { CiphersImportPayload } from '@/lib/api/vault';
-import { addFolder, cardBrand, isDeletedOrArchivedImportItem, makeLoginCipher, nameFromUrl, normalizeUri, parseCsv, parseSerializedUris, isSecretFieldName, processKvp, secretVal, setLoginPassword, skipImportItem, txt, val } from '@/lib/import-format-shared';
+import { addFolder, cardBrand, isDeletedOrArchivedImportItem, makeLoginCipher, nameFromUrl, normalizeUri, parseCsv, parseSerializedUriList, parseSerializedUris, isSecretFieldName, processKvp, secretVal, setLoginPassword, skipImportItem, txt, uriDedupeKey, val } from '@/lib/import-format-shared';
 
 type BitwardenCsvFieldLine = {
   key: string;
@@ -62,7 +62,7 @@ const NODEWARDEN_CSV_OBJECT_FIELDS: Record<NodeWardenCsvObjectPrefix, readonly s
 // current exports carry exact JSON in nodewarden_data_json instead.
 function parseBitwardenCsvFieldLines(rawFields: unknown): BitwardenCsvFieldLine[] {
   return String(rawFields || '')
-    .split(/\r?\n/)
+    .split(/\r\n|\r|\n/)
     .filter((line) => line.length > 0)
     .reduce<BitwardenCsvFieldLine[]>((acc, line) => {
       const delim = line.indexOf(': ');
@@ -246,11 +246,44 @@ function typedCsvCipher(
   };
 }
 
+// deep37440: login columns on a typed/note CSV row used to be
+// silently dropped. Preserve any present value as a custom field
+// (secret-typed for password/TOTP) instead of losing it.
+function preserveCsvLoginColumns(cipher: Record<string, unknown>, row: Record<string, string>): void {
+  const columns: Array<[string, string | undefined, boolean]> = [
+    ['login_uri', row.login_uri || row.uri, false],
+    ['login_username', row.login_username || row.username, false],
+    ['login_password', row.login_password || row.password, true],
+    ['login_totp', row.login_totp || row.totp, true],
+  ];
+  for (const [label, value, secret] of columns) {
+    if (value && (secret ? value.length > 0 : txt(value))) {
+      processKvp(cipher, label, value, secret);
+    }
+  }
+}
+
+// deep37440: an empty-shell browser row (no credential, no note,
+// and no usable name+URL pair) imports as a '--' cipher with
+// nothing in it; skip and count it instead.
+function isEmptyShellBrowserRow(parts: {
+  name?: string; url?: string; username?: string;
+  password?: string; note?: string; totp?: string;
+}): boolean {
+  if (txt(parts.username) || (parts.password && parts.password.length > 0)
+    || txt(parts.note) || txt(parts.totp)) return false;
+  return !(txt(parts.name) && txt(parts.name) !== '--' && txt(parts.url));
+}
+
 export function parseChromeCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
     if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
+    if (isEmptyShellBrowserRow({
+      name: row.name, url: row.url, username: row.username,
+      password: row.password, note: row.note,
+    })) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     const m = txt(row.url).match(/^android:\/\/.*@([^/]+)\//);
     const uri = m ? `androidapp://${m[1]}` : normalizeUri(row.url || '');
@@ -267,7 +300,12 @@ export function parseChromeCsv(textRaw: string): CiphersImportPayload {
 
 export function parseFirefoxCsv(textRaw: string): CiphersImportPayload {
   const allRows = parseCsv(textRaw);
-  const rows = allRows.filter((r) => txt(r.url) !== 'chrome://FirefoxAccounts' && !isDeletedOrArchivedImportItem(r));
+  const rows = allRows.filter((r) => txt(r.url) !== 'chrome://FirefoxAccounts'
+    && !isDeletedOrArchivedImportItem(r)
+    && !isEmptyShellBrowserRow({
+      name: r.url || r.hostname, url: r.url || r.hostname,
+      username: r.username, password: r.password,
+    }));
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   result.skippedCount = allRows.length - rows.length;
   for (const row of rows) {
@@ -294,6 +332,10 @@ export function parseSafariCsv(textRaw: string): CiphersImportPayload {
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
     if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
+    if (isEmptyShellBrowserRow({
+      name: row.Title, url: row.Url || row.URL, username: row.Username,
+      password: row.Password, note: row.Notes, totp: row.OTPAuth,
+    })) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(row.Title, '--');
     const login = cipher.login as Record<string, unknown>;
@@ -356,6 +398,7 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
         const cipher = attachState(typedCsvCipher(
           row, numericType, filterNodeWardenObject(nodeWardenData.object, prefix), exactFields
         ));
+        preserveCsvLoginColumns(cipher, row);
         const idx = result.ciphers.push(cipher) - 1;
         addFolder(result, row.folder, idx);
         continue;
@@ -379,6 +422,7 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
           driversLicense: null,
           passport: null,
         });
+        preserveCsvLoginColumns(cipher, row);
         const idx = result.ciphers.push(cipher) - 1;
         addFolder(result, row.folder, idx);
         continue;
@@ -394,7 +438,10 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
       setLoginPassword(cipher, 'login_password', row.login_password);
       setLoginPassword(cipher, 'password', row.password);
       login.totp = val(row.login_totp, val(row.totp));
-      const uris = parseSerializedUris(row.login_uri || row.uri || '');
+      // deep37440: pair uriMatches by ORIGINAL position (duplicates
+      // kept), then dedupe the pairs — deduping the URI list first
+      // shifted later matches onto the wrong URI.
+      const uris = parseSerializedUriList(row.login_uri || row.uri || '', true);
       // Login settings + per-URI match types ride in the extension
       // JSON (no CSV columns exist for them); restore both.
       const csvLogin = nodeWardenData.login;
@@ -403,9 +450,16 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
         login.passwordRevisionDate = csvLogin.passwordRevisionDate;
         login.httpAuthenticationEnabled = csvLogin.httpAuthenticationEnabled;
       }
-      login.uris = uris.length
-        ? uris.map((uri, i) => ({ uri, match: csvLogin?.uriMatches[i] ?? null }))
-        : null;
+      const seenUriKeys = new Set<string>();
+      const uriPairs = uris
+        .map((uri, i) => ({ uri, match: csvLogin?.uriMatches[i] ?? null }))
+        .filter((pair) => {
+          const key = uriDedupeKey(pair.uri);
+          if (seenUriKeys.has(key)) return false;
+          seenUriKeys.add(key);
+          return true;
+        });
+      login.uris = uriPairs.length ? uriPairs : null;
       const idx = result.ciphers.push(attachState(cipher)) - 1;
       addFolder(result, row.folder, idx);
       continue;
@@ -421,6 +475,7 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
         row, legacy.type, restoreNodeWardenObject(fieldLines.slice(legacy.metadataStart + 1), prefix), []
       );
       applyBitwardenCustomFields(cipher, fieldLines.slice(0, legacy.metadataStart));
+      preserveCsvLoginColumns(cipher, row);
       const idx = result.ciphers.push(cipher) - 1;
       addFolder(result, row.folder, idx);
       continue;
@@ -442,6 +497,7 @@ export function parseBitwardenCsv(textRaw: string): CiphersImportPayload {
         sshKey: null,
       };
       applyBitwardenCustomFields(cipher, fieldLines);
+      preserveCsvLoginColumns(cipher, row);
       const idx = result.ciphers.push(cipher) - 1;
       addFolder(result, row.folder, idx);
       continue;

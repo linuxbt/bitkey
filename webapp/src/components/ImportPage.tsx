@@ -28,7 +28,7 @@ import {
   normalizeBitwardenImport,
 } from '@/lib/import-formats-bitwarden';
 import { base64ToBytes, decryptLegacyStr, decryptStr, parseLegacyBw } from '@/lib/crypto';
-import { parseNodeWardenAttachmentArray, partitionAmbiguousIdOnlyAttachments, remapImportAttachmentsAfterDedupe } from '@/lib/import-attachments';
+import { parseNodeWardenAttachmentArray, partitionAmbiguousIdOnlyAttachments, remapImportAttachmentsAfterDedupe, resolveImportAttachmentTarget } from '@/lib/import-attachments';
 import { decodeImportTextBytes } from '@/lib/import-format-shared';
 import { getLocale, t } from '@/lib/i18n';
 import { validateExportPasswordStrength } from '@/lib/password-security';
@@ -191,11 +191,38 @@ export function partitionOutOfRangeIndexAttachments(
 // count only when they can actually mount. An out-of-range index
 // attachment imports nothing, so it must not cancel the warning for
 // attachment metadata that really is being dropped.
+// deep37440: the same applies to every unmountable shape — an
+// ambiguous id-only attachment, an unknown source id, and an
+// index/id mismatch all import nothing and must not offset the
+// dropped count. Resolution mirrors the mounting resolver.
 export function countMountableBundledAttachments(
   attachments: ImportAttachmentFile[],
-  cipherCount: number
+  cipherCount: number,
+  ciphers?: Array<Record<string, unknown>>
 ): number {
-  return partitionOutOfRangeIndexAttachments(attachments, cipherCount).mountable.length;
+  if (!ciphers) {
+    return partitionOutOfRangeIndexAttachments(attachments, cipherCount).mountable.length;
+  }
+  const cipherMap = ciphers.map((cipher, index) => ({
+    index,
+    sourceId: String(cipher?.id || '').trim() || null,
+    id: String(cipher?.id || '').trim() || `index:${index}`,
+  }));
+  let count = 0;
+  const seenIdentities = new Set<string>();
+  for (const attachment of attachments) {
+    const resolved = resolveImportAttachmentTarget(attachment, cipherMap);
+    if (!resolved.targetCipherId) continue;
+    const identity = attachment.attachmentId && attachment.sha256
+      ? `${resolved.targetCipherId}\n${attachment.attachmentId}\n${attachment.sha256}`
+      : null;
+    if (identity) {
+      if (seenIdentities.has(identity)) continue;
+      seenIdentities.add(identity);
+    }
+    count += 1;
+  }
+  return count;
 }
 
 export async function derivePasswordProtectedFileKey(
@@ -377,6 +404,11 @@ export function readZipText(bytes: Uint8Array, source: ImportSourceId): { text: 
   if (!fileNames.length) throw new Error(t('txt_import_empty_zip_archive'));
 
   const preferred = source === 'onepassword_1pux' ? ['export.data', 'export.json'] : ['protonpass.json', 'export.json'];
+  // deep37440: collect every canonical candidate first — two
+  // different canonical payloads (export.data AND export.json)
+  // are ambiguous, and a bundle with several non-canonical JSON
+  // files must refuse instead of silently taking the first.
+  const canonicalHits: string[] = [];
   for (const p of preferred) {
     // deep23040: the basename must match exactly (root entry or a
     // '/'-delimited tail) — 'xexport.json' is not the canonical
@@ -387,11 +419,19 @@ export function readZipText(bytes: Uint8Array, source: ImportSourceId): { text: 
       return lower === p || lower.endsWith(`/${p}`);
     });
     if (hits.length > 1) throw new Error(t('txt_import_zip_duplicate_data_json'));
-    if (hits.length === 1) return { text: decodeImportTextBytes(unzipped[hits[0]]), droppedAttachmentCount };
+    canonicalHits.push(...hits);
+  }
+  if (canonicalHits.length > 1) throw new Error(t('txt_import_zip_duplicate_data_json'));
+  if (canonicalHits.length === 1) {
+    return { text: decodeImportTextBytes(unzipped[canonicalHits[0]]), droppedAttachmentCount };
   }
 
-  const firstJson = fileNames.find((n) => n.toLowerCase().endsWith('.json') || n.toLowerCase().endsWith('.data'));
-  if (firstJson) return { text: decodeImportTextBytes(unzipped[firstJson]), droppedAttachmentCount };
+  const jsonCandidates = fileNames.filter(
+    (n) => n.toLowerCase().endsWith('.json') || n.toLowerCase().endsWith('.data'));
+  if (jsonCandidates.length > 1) throw new Error(t('txt_import_zip_duplicate_data_json'));
+  if (jsonCandidates.length === 1) {
+    return { text: decodeImportTextBytes(unzipped[jsonCandidates[0]]), droppedAttachmentCount };
+  }
   throw new Error(t('txt_import_no_json_found_in_zip'));
 }
 
@@ -434,6 +474,9 @@ interface PendingPasswordImportContext {
   source: 'bitwarden_json' | 'nodewarden_json' | 'bitwarden_zip';
   attachments: ImportAttachmentFile[];
   options: ImportOptionsSnapshot;
+  // deep37440: ignored ZIP entries counted before the password
+  // dialog must survive it into the summary.
+  extraSkippedCount?: number;
 }
 
 interface PendingZipImportContext {
@@ -496,7 +539,7 @@ function validateBitwardenZipEntries(entries: Awaited<ReturnType<ZipReader<unkno
 export async function readBitwardenZipPayload(
   file: File,
   passwordRaw: string
-): Promise<{ jsonText: string; attachments: ImportAttachmentFile[] }> {
+): Promise<{ jsonText: string; attachments: ImportAttachmentFile[]; ignoredEntryCount: number }> {
   const password = String(passwordRaw || '');
   assertImportZipSize(file.size);
   const reader = new ZipReader(new BlobReader(file), { useWebWorkers: false });
@@ -507,6 +550,10 @@ export async function readBitwardenZipPayload(
 
     let jsonText = '';
     let totalAttachmentBytes = 0;
+    // deep37440: entries that are neither data.json nor
+    // attachments/<id>/<file> are counted for the summary instead
+    // of vanishing silently.
+    let ignoredEntryCount = 0;
     const attachments: ImportAttachmentFile[] = [];
     const options = password ? { password } : undefined;
 
@@ -518,7 +565,10 @@ export async function readBitwardenZipPayload(
 
       const lower = name.toLowerCase();
       const attachmentMatch = bitwardenZipAttachmentMatch(name);
-      if (lower !== 'data.json' && !attachmentMatch) continue;
+      if (lower !== 'data.json' && !attachmentMatch) {
+        ignoredEntryCount += 1;
+        continue;
+      }
       const maxBytes = lower === 'data.json'
         ? Math.min(zipJsEntrySize(entry)!, MAX_IMPORT_TEXT_ENTRY_BYTES)
         : Math.min(zipJsEntrySize(entry)!, MAX_IMPORT_ATTACHMENT_BYTES, MAX_IMPORT_ATTACHMENT_TOTAL_BYTES - totalAttachmentBytes);
@@ -557,7 +607,7 @@ export async function readBitwardenZipPayload(
     }
 
     if (!jsonText) throw new Error(t('txt_import_data_json_not_found'));
-    return { jsonText, attachments };
+    return { jsonText, attachments, ignoredEntryCount };
   } catch (error) {
     if (looksLikeZipPasswordError(error)) {
       if (!password) throw new ZipNeedsPasswordError(t('txt_import_zip_password_required'));
@@ -884,7 +934,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       encryptedPayload.droppedAttachmentCount = Math.max(
         0,
         (encryptedPayload.droppedAttachmentCount || 0) -
-          countMountableBundledAttachments(attachments, encryptedPayload.ciphers.length)
+          countMountableBundledAttachments(attachments, encryptedPayload.ciphers.length, encryptedPayload.ciphers)
       );
       assertImportPayloadNotEmpty(encryptedPayload);
       return runImportWithChunks(onImportEncryptedRaw, encryptedPayload, attachments, options);
@@ -894,7 +944,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     payload.droppedAttachmentCount = Math.max(
       0,
       (payload.droppedAttachmentCount || 0) -
-        countMountableBundledAttachments(attachments, payload.ciphers.length)
+        countMountableBundledAttachments(attachments, payload.ciphers.length, payload.ciphers)
     );
     assertImportPayloadNotEmpty(payload);
     return runImportWithChunks(onImport, payload, attachments, options);
@@ -905,10 +955,12 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
   ): Promise<{ attachments: ImportAttachmentFile[]; skippedCount: number }> {
     if (!isRecord(parsed)) return { attachments: [], skippedCount: 0 };
     const direct = await parseNodeWardenAttachmentArray(parsed.nodewardenAttachments);
-    if (direct.attachments.length || direct.skippedCount) return direct;
-
     const encryptedPayload = String(parsed.nodewardenAttachmentsEnc || '').trim();
-    if (!encryptedPayload) return { attachments: [], skippedCount: 0 };
+    // deep37440: both the plain and encrypted attachment arrays
+    // present — the encrypted half used to be silently ignored
+    // whenever the plain half had anything in it. Parse both and
+    // merge (identical records deduped by identity+hash).
+    if (!encryptedPayload) return direct;
     if (!accountKeys?.encB64 || !accountKeys?.macB64) {
       throw new Error(t('txt_vault_key_unavailable'));
     }
@@ -922,7 +974,23 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
       accountMac.fill(0);
     }
     const unpacked = JSON.parse(plain) as Record<string, unknown>;
-    return parseNodeWardenAttachmentArray(unpacked.nodewardenAttachments);
+    const encrypted = await parseNodeWardenAttachmentArray(unpacked.nodewardenAttachments);
+    const seen = new Set<string>();
+    const attachments: ImportAttachmentFile[] = [];
+    for (const attachment of [...direct.attachments, ...encrypted.attachments]) {
+      const identity = attachment.attachmentId && attachment.sha256
+        ? `${attachment.sourceCipherId || ''}\n${attachment.sourceCipherIndex ?? ''}\n${attachment.attachmentId}\n${attachment.sha256}`
+        : null;
+      if (identity) {
+        if (seen.has(identity)) continue;
+        seen.add(identity);
+      }
+      attachments.push(attachment);
+    }
+    return {
+      attachments,
+      skippedCount: direct.skippedCount + encrypted.skippedCount,
+    };
   }
 
   async function runNodeWardenJsonImport(parsed: unknown, extraAttachments: ImportAttachmentFile[], options: ImportOptionsSnapshot): Promise<ImportResultSummary> {
@@ -935,7 +1003,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
     if (ctx.source === 'nodewarden_json') {
       return runNodeWardenJsonImport(parsed, ctx.attachments, ctx.options);
     }
-    return runBitwardenJsonImport(parsed, ctx.attachments, 0, ctx.options);
+    return runBitwardenJsonImport(parsed, ctx.attachments, ctx.extraSkippedCount || 0, ctx.options);
   }
 
   async function handleSubmit() {
@@ -964,12 +1032,13 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
               source: 'bitwarden_zip',
               attachments: bundle.attachments,
               options,
+              extraSkippedCount: bundle.ignoredEntryCount,
             });
             setImportPassword('');
             setPasswordDialogOpen(true);
             return;
           }
-          const summary = await runBitwardenJsonImport(parsed, bundle.attachments, 0, options);
+          const summary = await runBitwardenJsonImport(parsed, bundle.attachments, bundle.ignoredEntryCount, options);
           setImportSummary(summary);
           setFile(null);
           return;
@@ -1074,11 +1143,12 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
           source: 'bitwarden_zip',
           attachments: bundle.attachments,
           options: pending.options,
+          extraSkippedCount: bundle.ignoredEntryCount,
         });
         setImportPassword('');
         setPasswordDialogOpen(true);
       } else {
-        const summary = await runBitwardenJsonImport(parsed, bundle.attachments, 0, pending.options);
+        const summary = await runBitwardenJsonImport(parsed, bundle.attachments, bundle.ignoredEntryCount, pending.options);
         setImportSummary(summary);
         setFile(null);
       }

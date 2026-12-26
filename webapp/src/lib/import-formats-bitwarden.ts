@@ -63,11 +63,33 @@ export interface BitwardenCipherInput {
 function countAttachmentMetadata(items: BitwardenCipherInput[]): number {
   let count = 0;
   for (const item of items) {
-    if (Array.isArray(item?.attachments)) {
-      count += item.attachments.filter((entry) => entry && typeof entry === 'object').length;
+    // deep37440: attachments2 is the same metadata under its
+    // alias and counts as dropped too.
+    for (const key of ['attachments', 'attachments2'] as const) {
+      const list = (item as Record<string, unknown> | null)?.[key];
+      if (Array.isArray(list)) {
+        count += list.filter((entry) => entry && typeof entry === 'object').length;
+      }
     }
   }
   return count;
+}
+
+// deep37440: empty entries are filtered BEFORE cap truncation, so
+// leading blanks cannot push real entries past the cap.
+function isEmptyImportField(field: unknown): boolean {
+  if (!field || typeof field !== 'object' || Array.isArray(field)) return true;
+  const row = field as Record<string, unknown>;
+  return !txt(row.name) && !txt(row.value) && row.linkedId == null;
+}
+function isEmptyImportUri(uri: unknown): boolean {
+  if (!uri || typeof uri !== 'object' || Array.isArray(uri)) return true;
+  return !txt((uri as Record<string, unknown>).uri);
+}
+function isEmptyImportFido2(credential: unknown): boolean {
+  if (!credential || typeof credential !== 'object' || Array.isArray(credential)) return true;
+  return Object.values(credential as Record<string, unknown>)
+    .every((value) => value == null || (typeof value === 'string' && !value.trim()));
 }
 
 // Vault caps (cipherMaxFields / cipherMaxUris): the server skips a
@@ -135,8 +157,18 @@ function collectionFolderIndexes(
 
 export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
   const parsed = raw as BitwardenJsonInput | null;
+  // deep37440: a top-level array is not a Bitwarden export object;
+  // name the actual shape instead of reporting an empty import.
+  if (Array.isArray(raw)) {
+    throw new Error('Invalid Bitwarden JSON: expected an export object with folders/items, got a top-level array');
+  }
   if (!parsed || typeof parsed !== 'object') throw new Error('Invalid Bitwarden JSON');
   if (parsed.encrypted === true) throw new Error('Encrypted export requires encrypted import flow.');
+  for (const key of ['folders', 'items', 'collections'] as const) {
+    if (parsed[key] != null && !Array.isArray(parsed[key])) {
+      throw new Error(`Invalid Bitwarden JSON: ${key} must be an array`);
+    }
+  }
 
   const foldersRaw = Array.isArray(parsed.folders) ? parsed.folders : [];
   const itemsRaw = Array.isArray(parsed.items) ? parsed.items : [];
@@ -162,6 +194,7 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
   let droppedFieldCount = 0;
   let droppedUriCount = 0;
   let extraCollectionCount = 0;
+  let skippedRelationshipCount = 0;
   for (const item of itemsRaw) {
     // deep1320: non-object entries are skipped and counted, never
     // imported as an empty 'Untitled' cipher.
@@ -172,17 +205,23 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
     // Vault caps (cipherMaxFido2Credentials / cipherMaxPasswordHistory):
     // excess entries are counted for the summary warning instead of
     // being silently truncated downstream or failing the whole import.
-    const fidoRaw = Array.isArray(item?.login?.fido2Credentials) ? item.login.fido2Credentials : null;
+    const fidoRaw = Array.isArray(item?.login?.fido2Credentials)
+      ? item.login.fido2Credentials.filter((x) => !isEmptyImportFido2(x))
+      : null;
     if (fidoRaw && fidoRaw.length > 50) droppedPasskeyCount += fidoRaw.length - 50;
     const historyRaw = Array.isArray(item?.passwordHistory)
       ? item.passwordHistory.filter((x) => !!x?.password)
       : null;
     if (historyRaw && historyRaw.length > 100) droppedHistoryCount += historyRaw.length - 100;
-    const fieldsRaw = Array.isArray(item?.fields) ? item.fields : null;
+    const fieldsRaw = Array.isArray(item?.fields)
+      ? item.fields.filter((x) => !isEmptyImportField(x))
+      : null;
     if (fieldsRaw && fieldsRaw.length > MAX_IMPORT_FIELDS) {
       droppedFieldCount += fieldsRaw.length - MAX_IMPORT_FIELDS;
     }
-    const urisRaw = Array.isArray(item?.login?.uris) ? item.login.uris : null;
+    const urisRaw = Array.isArray(item?.login?.uris)
+      ? item.login.uris.filter((x) => !isEmptyImportUri(x))
+      : null;
     if (urisRaw && urisRaw.length > MAX_IMPORT_URIS) {
       droppedUriCount += urisRaw.length - MAX_IMPORT_URIS;
     }
@@ -254,13 +293,17 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
     // into an unrelated empty folder).
     const folderId = txt(item?.folderId);
     let folderIndex = folderId ? folderIndexById.get(folderId) : undefined;
+    // deep37440: an unknown folder/collection reference (including
+    // one naming an unnamed, unimportable folder) is counted, not
+    // silently unfiled.
+    if (folderId && folderIndex === undefined) skippedRelationshipCount += 1;
     const collectionIds = Array.isArray(item?.collectionIds)
-      ? item.collectionIds.map((id) => txt(id)).filter(Boolean)
+      ? [...new Set(item.collectionIds.map((id) => txt(id)).filter(Boolean))]
       : [];
     const extraCollectionNames: string[] = [];
     for (const collectionId of collectionIds) {
       const idx = collectionIndexById.get(collectionId);
-      if (idx === undefined) continue;
+      if (idx === undefined) { skippedRelationshipCount += 1; continue; }
       if (folderIndex === undefined) folderIndex = idx;
       else if (idx !== folderIndex) extraCollectionNames.push(folders[idx].name);
     }
@@ -293,6 +336,7 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
     droppedAttachmentCount: countAttachmentMetadata(itemsRaw),
     droppedPasskeyCount,
     droppedHistoryCount,
+    skippedRelationshipCount,
     ...(extraCollectionCount + droppedFieldCount + droppedUriCount > 0
       ? {
           unsupportedSectionCount: extraCollectionCount + droppedFieldCount + droppedUriCount,
@@ -309,17 +353,26 @@ export function normalizeBitwardenImport(raw: unknown): CiphersImportPayload {
 }
 
 export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput): CiphersImportPayload {
+  if (Array.isArray(raw)) {
+    throw new Error('Invalid Bitwarden JSON: expected an export object with folders/items, got a top-level array');
+  }
   const itemsRaw = Array.isArray(raw.items) ? raw.items : [];
   const foldersRaw = Array.isArray(raw.folders) ? raw.folders : [];
 
-  const folders = foldersRaw.map((f) => ({ name: String(f?.name ?? '') }));
-  // Unnamed folders cannot be recreated on import; count them so the
-  // summary warns instead of silently dropping them.
-  let skippedCount = folders.filter((f) => !txt(f.name)).length;
+  // deep37440: unnamed folders cannot be recreated and must not
+  // participate in relationships — they leave the payload entirely
+  // (counted as skipped), and references to them count as skipped
+  // relationships below, instead of riding to the server as a
+  // folder it skips plus a relationship it cannot apply.
+  const folders: Array<{ name: string }> = [];
+  let skippedCount = 0;
   const folderIndexByLegacyId = new Map<string, number>();
-  for (let i = 0; i < foldersRaw.length; i++) {
-    const folderId = txt(foldersRaw[i]?.id);
-    if (folderId) folderIndexByLegacyId.set(folderId, i);
+  for (const folder of foldersRaw) {
+    const name = String(folder?.name ?? '');
+    if (!txt(name)) { skippedCount += 1; continue; }
+    const folderId = txt(folder?.id);
+    if (folderId) folderIndexByLegacyId.set(folderId, folders.length);
+    folders.push({ name });
   }
   // Collections (organization exports, with or without folders) become
   // folders, same as the plaintext path. Names stay as-is: in an
@@ -377,15 +430,18 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
   // plaintext marker field can be added); count them for the summary
   // warning instead of dropping them silently.
   let extraCollectionCount = 0;
+  let skippedRelationshipCount = 0;
   for (let i = 0; i < itemsRaw.length; i++) {
+    if (!keptIndexByRawIndex.has(i)) continue;
     const folderId = txt(itemsRaw[i]?.folderId);
     let folderIndex = folderId ? folderIndexByLegacyId.get(folderId) : undefined;
+    if (folderId && folderIndex === undefined) skippedRelationshipCount += 1;
     const collectionIds = Array.isArray(itemsRaw[i]?.collectionIds)
-      ? (itemsRaw[i].collectionIds as string[]).map((id) => txt(id)).filter(Boolean)
+      ? [...new Set((itemsRaw[i].collectionIds as string[]).map((id) => txt(id)).filter(Boolean))]
       : [];
     for (const collectionId of collectionIds) {
       const idx = collectionIndexById.get(collectionId);
-      if (idx === undefined) continue;
+      if (idx === undefined) { skippedRelationshipCount += 1; continue; }
       if (folderIndex === undefined) folderIndex = idx;
       else if (idx !== folderIndex) extraCollectionCount += 1;
     }
@@ -402,6 +458,7 @@ export function normalizeBitwardenEncryptedAccountImport(raw: BitwardenJsonInput
     droppedAttachmentCount: countAttachmentMetadata(itemsRaw),
     droppedPasskeyCount,
     droppedHistoryCount,
+    skippedRelationshipCount,
     ...(extraCollectionCount + droppedFieldCount + droppedUriCount > 0
       ? {
           unsupportedSectionCount: extraCollectionCount + droppedFieldCount + droppedUriCount,

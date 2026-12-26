@@ -155,7 +155,7 @@ export function normalizeCustomEquivalentDomains(input: unknown): CustomEquivale
   if (!Array.isArray(input)) return [];
 
   const rules: CustomEquivalentDomain[] = [];
-  const seenGroups = new Set<string>();
+  const seenGroups = new Map<string, number>();
   const seenIds = new Set<string>();
   let totalDomains = 0;
   for (const [index, item] of input.entries()) {
@@ -177,8 +177,19 @@ export function normalizeCustomEquivalentDomains(input: unknown): CustomEquivale
     if (domains.length < 2) break;
 
     const key = domains.slice().sort().join('\n');
-    if (seenGroups.has(key)) continue;
-    seenGroups.add(key);
+    const seenIndex = seenGroups.get(key);
+    if (seenIndex !== undefined) {
+      // deep37440 B5: a duplicate group with conflicting excluded
+      // flags resolves excluded-wins — the safer reading (the
+      // group does not autofill) must not depend on entry order.
+      // The update handler refuses the conflict with 400; this
+      // covers stored/imported data reaching the normalizer.
+      if ((record.excluded ?? record.Excluded) === true) {
+        rules[seenIndex].excluded = true;
+      }
+      continue;
+    }
+    seenGroups.set(key, rules.length);
     totalDomains += domains.length;
 
     const rawId = String(record.id ?? record.Id ?? '').trim();
@@ -199,6 +210,52 @@ export function normalizeCustomEquivalentDomains(input: unknown): CustomEquivale
     });
   }
   return rules;
+}
+
+// deep37440 B5: the same normalized group arriving twice with
+// different excluded flags is ambiguous at the write path (which
+// reading did the client mean?) — the handler refuses it; the
+// normalizer above resolves stored/imported copies excluded-wins.
+export function hasCustomEquivalentDomainExcludedConflict(input: unknown): boolean {
+  if (!Array.isArray(input)) return false;
+  const excludedByGroup = new Map<string, boolean>();
+  for (const item of input) {
+    const record = Array.isArray(item)
+      ? { domains: item, excluded: false }
+      : item && typeof item === 'object'
+        ? item as Record<string, unknown>
+        : null;
+    if (!record) continue;
+    const domains = normalizeEquivalentDomains([record.domains ?? record.Domains])[0];
+    if (!domains) continue;
+    const key = domains.slice().sort().join('\n');
+    const excluded = (record.excluded ?? record.Excluded) === true;
+    const seen = excludedByGroup.get(key);
+    if (seen !== undefined && seen !== excluded) return true;
+    excludedByGroup.set(key, excluded);
+  }
+  return false;
+}
+
+// deep37440 B4: semantic (post-normalization) comparison keys for
+// alias-conflict detection. Order, casing and www./scheme noise
+// that normalization erases are not conflicts; anything that
+// survives normalization and differs is.
+export function equivalentDomainGroupsSemanticKey(input: unknown): string {
+  return JSON.stringify(
+    mergeEquivalentDomainGroups(normalizeEquivalentDomains(input)));
+}
+
+export function customEquivalentDomainsSemanticKey(input: unknown): string {
+  const rules = normalizeCustomEquivalentDomains(input)
+    .map((rule) => ({ domains: [...rule.domains].sort(), excluded: rule.excluded }))
+    .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b), 'en'));
+  return JSON.stringify(rules);
+}
+
+export function excludedGlobalTypesSemanticKey(input: unknown): string {
+  return JSON.stringify(
+    [...normalizeExcludedGlobalTypes(input)].sort((a, b) => a - b));
 }
 
 export function customRulesToActiveEquivalentDomains(rules: CustomEquivalentDomain[]): string[][] {

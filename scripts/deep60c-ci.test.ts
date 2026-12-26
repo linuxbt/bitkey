@@ -52,8 +52,10 @@ test('Semgrep gate fails on unsuppressed ERROR-level findings only', () => {
 test('Scorecard gate blocks binary high-signal checks, not posture', () => {
   assert.match(extra, /Fail on gated Scorecard checks/);
   assert.match(extra, /GATED = \{"Dangerous-Workflow", "Binary-Artifacts"\}/);
-  // Scorecard still evaluates the default branch only.
-  assert.match(extra, /if: github\.ref == 'refs\/heads\/main'/);
+  // Scorecard still evaluates the default branch only (deep37440
+  // F7: expressed via the repository default branch, not a
+  // hardcoded main).
+  assert.match(extra, /if: github\.ref == format\('refs\/heads\/\{0\}', github\.event\.repository\.default_branch\)/);
 });
 
 test('no gate is neutralised with continue-on-error', () => {
@@ -67,6 +69,14 @@ test('CI packages the Worker with a credential-free dry-run', () => {
   // Both shipped configs, both define-injection paths.
   assert.match(extra, /config: wrangler\.kv\.toml/);
   assert.match(extra, /config: wrangler\.toml/);
+  // deep37440 F7: the generated deploy copy leg exists in the
+  // workflow, CI.md's gate table and its required-checks list.
+  assert.match(extra, /config: wrangler\.deploy\.toml/);
+  assert.match(ciDoc, /Worker bundle dry-run \(wrangler\.deploy\.toml\)/);
+  assert.match(ciDoc, /generated `wrangler\.deploy\.toml` copy/);
+  // The regression job runs registry validation before the full gate.
+  assert.match(extra, /validate-supply-chain\.mjs --lockfile-registry && node scripts\/validate-supply-chain\.mjs\n/);
+  assert.match(ciDoc, /--lockfile-registry && node scripts\/validate-supply-chain\.mjs/);
   // No Cloudflare credentials and no real deploy anywhere in CI.
   for (const workflow of [codeql, extra]) {
     assert.doesNotMatch(workflow, /CLOUDFLARE_API_TOKEN|CLOUDFLARE_ACCOUNT_ID/);

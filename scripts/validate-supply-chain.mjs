@@ -673,10 +673,14 @@ export function validateLockfileRoot(lockRoot, pkg) {
   // deep2040: root lifecycle scripts run on the deploy machine
   // during npm ci/install; this package needs none, so any of them
   // appearing is install-time code smuggled past the dependency
-  // allowlists above.
-  for (const hook of ['preinstall', 'install', 'postinstall', 'prepare',
-    'prepublish', 'prepublishOnly', 'prepack', 'postpack']) {
-    if (pkg?.scripts && Object.prototype.hasOwnProperty.call(pkg.scripts, hook)) {
+  // allowlists above. deep37440 F2: npm also runs pre<X>/post<X>
+  // around ANY script X (prebuild, postdeploy, pretest, ...), so a
+  // fixed hook list misses the general shape — every pre*/post*
+  // script key is refused, plus the bare lifecycle names that do
+  // not carry the prefix.
+  for (const hook of Object.keys(pkg?.scripts || {})) {
+    if (/^(pre|post)/.test(hook)
+      || ['install', 'prepare', 'prepublishOnly'].includes(hook)) {
       problems.push(`package.json: lifecycle script "${hook}" is not allowed (install-time code)`);
     }
   }
@@ -775,7 +779,10 @@ export async function validateLockfileRegistry(packages, fetchVersion) {
     byIdentity.get(identity).copies.push({ key, entry });
   }
   const queue = [...byIdentity.values()];
-  const fields = ['dependencies', 'optionalDependencies', 'peerDependencies', 'peerDependenciesMeta', 'bundleDependencies', 'bundledDependencies', 'os', 'cpu', 'engines'];
+  // deep37440 F4: libc joins os/cpu/engines — it selects which
+    // native binary variant npm installs, so an unbound libc in the
+    // lockfile is the same substitution shape as an unbound cpu.
+    const fields = ['dependencies', 'optionalDependencies', 'peerDependencies', 'peerDependenciesMeta', 'bundleDependencies', 'bundledDependencies', 'os', 'cpu', 'libc', 'engines'];
   async function worker() {
     while (queue.length) {
       const { name, version, copies } = queue.shift();
@@ -1009,8 +1016,14 @@ export function validateDomainRules(rules, label) {
         problems.push(`${where}: not a plain lowercase hostname: ${JSON.stringify(domain)}`);
         continue;
       }
-      if (domain === 'localhost' || domain.endsWith('.local') || domain.endsWith('.internal')) {
-        problems.push(`${where}: local/internal domain must not be an equivalent domain: ${domain}`);
+      // deep37440 F6: reserved TLDs (RFC 2606/6761 + special-use)
+      // can never be a real credential site; an equivalent-domain
+      // entry under one only widens autofill to a name anyone can
+      // claim locally. Small fixed list, checked by TLD label.
+      const tld = domain.split('.').pop();
+      if (domain === 'localhost'
+        || ['local', 'internal', 'example', 'invalid', 'test', 'localhost', 'onion', 'alt'].includes(tld)) {
+        problems.push(`${where}: reserved/local domain must not be an equivalent domain: ${domain}`);
       }
       if (!isCanonicalGlobalDomain(domain)) {
         problems.push(`${where}: not a canonical registrable domain (runtime would truncate or drop it): ${domain}`);
@@ -1216,10 +1229,24 @@ export function validateCustomDomainRules(customRules, bitwardenRules) {
   if (Array.isArray(customRules) && customRules.length === 0) return [];
   const problems = validateDomainRules(customRules, 'global_domains.custom.json');
   const upstreamTypes = new Set((bitwardenRules || []).map((r) => r?.type));
+  // deep37440 F6: a custom domain that already sits in an upstream
+  // group merges the two credential groups at runtime even when the
+  // custom type itself is fresh — intersection is an error, not
+  // just type collision.
+  const upstreamDomains = new Map();
+  for (const rule of bitwardenRules || []) {
+    for (const domain of rule?.domains || []) upstreamDomains.set(domain, rule?.type);
+  }
   for (const rule of Array.isArray(customRules) ? customRules : []) {
     if (upstreamTypes.has(rule?.type)) {
       problems.push(
         `global_domains.custom.json: type ${rule.type} collides with a bitwarden rule type`);
+    }
+    for (const domain of rule?.domains || []) {
+      if (upstreamDomains.has(domain)) {
+        problems.push(
+          `global_domains.custom.json: domain ${domain} already appears in bitwarden rule type ${upstreamDomains.get(domain)} (custom/upstream intersection merges credential groups)`);
+      }
     }
   }
   return problems;
@@ -1947,6 +1974,20 @@ export function compareWranglerConfigs(templateText, localText, localLabel = 'wr
       );
     }
     if (shape.extra.length) problems.push(`${label}: unexpected storage bindings [${shape.extra.join(', ')}]`);
+    // deep37440 F5: a duplicated storage binding block (two
+    // [[kv_namespaces]] ATTACHMENTS_KV, two R2 ATTACHMENTS, or the
+    // same binding name in both sections) passed the shape check
+    // above — hasKv/hasR2 only test presence — while wrangler
+    // resolves the duplicate unpredictably. Any repeated storage
+    // binding name is an error.
+    const seenStorage = new Set();
+    for (const binding of shape.bindings) {
+      const name = binding.split(':')[1];
+      if (seenStorage.has(name)) {
+        problems.push(`${label}: duplicate storage binding block for ${name} (repeated [[kv_namespaces]]/[[r2_buckets]] binding)`);
+      }
+      seenStorage.add(name);
+    }
   }
   // Cross-shape drift: the local copy may be *ahead* into the dual
   // migration state, but it may not silently drop a binding the

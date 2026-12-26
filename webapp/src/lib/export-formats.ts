@@ -281,6 +281,45 @@ function mapCipherCommonMetadata(cipher: Cipher): Record<string, unknown> {
   return out;
 }
 
+
+// deep37440 D-M5: account-encrypted export typed payloads are
+// whitelist-built. Arbitrary keys riding in stored login/sshKey/
+// bankAccount/driversLicense/passport objects (dec* plaintext
+// mirrors aside, already stripped) must not leak into the export
+// file; every official field is kept, folding a PascalCase alias
+// when the camelCase spelling is absent so legacy rows lose
+// nothing legitimate.
+const EXPORT_TYPED_FIELDS: Record<string, readonly string[]> = {
+  bankAccount: ['bankName', 'nameOnAccount', 'accountType', 'accountNumber', 'routingNumber', 'branchNumber', 'pin', 'swiftCode', 'iban', 'bankContactPhone'],
+  driversLicense: ['firstName', 'middleName', 'lastName', 'dateOfBirth', 'licenseNumber', 'issuingCountry', 'issuingState', 'issueDate', 'expirationDate', 'issuingAuthority', 'licenseClass'],
+  passport: ['surname', 'givenName', 'dateOfBirth', 'sex', 'birthPlace', 'nationality', 'issuingCountry', 'passportNumber', 'passportType', 'nationalIdentificationNumber', 'issuingAuthority', 'issueDate', 'expirationDate'],
+};
+const EXPORT_FIDO2_FIELDS = [
+  'credentialId', 'keyValue', 'rpId', 'keyType', 'keyAlgorithm',
+  'keyCurve', 'counter', 'discoverable', 'userHandle', 'userName',
+  'rpName', 'userDisplayName', 'creationDate',
+] as const;
+
+function pickExportFields(
+  source: unknown,
+  keys: readonly string[]
+): Record<string, unknown> | null {
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+  const record = source as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(record, key)) {
+      out[key] = cloneValue(record[key] ?? null);
+    } else {
+      const alias = key.charAt(0).toUpperCase() + key.slice(1);
+      out[key] = Object.prototype.hasOwnProperty.call(record, alias)
+        ? cloneValue(record[alias] ?? null)
+        : null;
+    }
+  }
+  return out;
+}
+
 function mapCipherEncrypted(cipher: Cipher): Record<string, unknown> {
   const out = mapCipherCommonMetadata(cipher);
   out.name = cipher.name ?? null;
@@ -298,19 +337,25 @@ function mapCipherEncrypted(cipher: Cipher): Record<string, unknown> {
   const login = cipher.login;
   out.login = login
     ? {
-        ...(cloneWithoutDecodedFields(login) || {}),
         username: login.username ?? null,
         password: login.password ?? null,
         totp: login.totp ?? null,
+        // Legacy single-URI field and login settings are official
+        // fields and stay; anything else in the stored object does
+        // not ride into the export.
+        uri: (login as Record<string, unknown>).uri
+          ?? (login as Record<string, unknown>).Uri ?? null,
+        autofillOnPageLoad: typeof login.autofillOnPageLoad === 'boolean'
+          ? login.autofillOnPageLoad : null,
+        httpAuthenticationEnabled: typeof login.httpAuthenticationEnabled === 'boolean'
+          ? login.httpAuthenticationEnabled : null,
+        passwordRevisionDate: normalizeString(login.passwordRevisionDate),
         uris: Array.isArray(login.uris)
-          ? login.uris.map((uri) => ({
-              ...(cloneWithoutDecodedFields(uri) || {}),
-              uri: uri?.uri ?? null,
-              uriChecksum: uri?.uriChecksum ?? null,
-              match: (uri as { match?: unknown })?.match ?? null,
-            }))
+          ? login.uris.map((uri) => pickExportFields(uri, ['uri', 'uriChecksum', 'match']))
           : [],
-        fido2Credentials: Array.isArray(login.fido2Credentials) ? cloneValue(login.fido2Credentials) : [],
+        fido2Credentials: Array.isArray(login.fido2Credentials)
+          ? login.fido2Credentials.map((credential) => pickExportFields(credential, EXPORT_FIDO2_FIELDS))
+          : [],
       }
     : null;
 
@@ -363,7 +408,6 @@ function mapCipherEncrypted(cipher: Cipher): Record<string, unknown> {
 
   out.sshKey = cipher.sshKey
     ? {
-        ...(cloneWithoutDecodedFields(cipher.sshKey) || {}),
         privateKey: cipher.sshKey.privateKey ?? null,
         publicKey: cipher.sshKey.publicKey ?? null,
         keyFingerprint: cipher.sshKey.keyFingerprint ?? cipher.sshKey.fingerprint ?? null,
@@ -371,9 +415,9 @@ function mapCipherEncrypted(cipher: Cipher): Record<string, unknown> {
         fingerprint: cipher.sshKey.keyFingerprint ?? cipher.sshKey.fingerprint ?? null,
       }
     : null;
-  out.bankAccount = cloneWithoutDecodedFields(cipher.bankAccount) ?? null;
-  out.driversLicense = cloneWithoutDecodedFields(cipher.driversLicense) ?? null;
-  out.passport = cloneWithoutDecodedFields(cipher.passport) ?? null;
+  out.bankAccount = pickExportFields(cipher.bankAccount, EXPORT_TYPED_FIELDS.bankAccount);
+  out.driversLicense = pickExportFields(cipher.driversLicense, EXPORT_TYPED_FIELDS.driversLicense);
+  out.passport = pickExportFields(cipher.passport, EXPORT_TYPED_FIELDS.passport);
 
   // deep4320: a sealed blob rides along beside the outer fields,
   // never instead of them — the outer copy may be newer than the
@@ -1129,7 +1173,25 @@ export function uniqueAttachmentFileName(cipherId: string, originalName: string,
   }
 }
 
+// deep37440 D-M3: the importer refuses a single attachment entry
+// over 100 MiB, so an export carrying one is a package that can
+// never be restored whole. Refuse at build time (before any file
+// is produced) instead of shipping an unrecoverable archive; the
+// export flow skips-and-warns such attachments before this point.
+export const EXPORT_ATTACHMENT_MAX_BYTES = 100 * 1024 * 1024;
+
+export function assertExportAttachmentSizes(attachments: ZipAttachmentEntry[]): void {
+  for (const attachment of attachments) {
+    if (attachment.bytes.byteLength > EXPORT_ATTACHMENT_MAX_BYTES) {
+      throw new Error(
+        `Attachment "${attachment.fileName || 'attachment.bin'}" exceeds the 100 MiB ` +
+        'single-file import limit and cannot be restored from an export package');
+    }
+  }
+}
+
 export function buildBitwardenZipBytes(dataJson: string, attachments: ZipAttachmentEntry[]): Uint8Array {
+  assertExportAttachmentSizes(attachments);
   const files: Record<string, Uint8Array> = {
     'data.json': strToU8(dataJson),
   };
@@ -1256,6 +1318,7 @@ export async function buildNodeWardenAttachmentRecords(
   attachments: ZipAttachmentEntry[],
   cipherIndexById?: Map<string, number>
 ): Promise<NodeWardenAttachmentRecord[]> {
+  assertExportAttachmentSizes(attachments);
   const out: NodeWardenAttachmentRecord[] = [];
   for (const attachment of attachments) {
     const cipherId = String(attachment.cipherId || '').trim();

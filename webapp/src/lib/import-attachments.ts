@@ -182,13 +182,18 @@ export async function consumeExistingAttachmentByContent(args: {
       continue;
     }
     let hash = args.hashCache.get(candidate.id);
-    if (hash === undefined) {
+    if (!hash) {
       try {
         hash = await sha256HexOfBytes(await args.download(candidate.id));
+        args.hashCache.set(candidate.id, hash);
       } catch {
+        // deep37440: a download failure is not "file absent" —
+        // never cache it, so a later incoming copy (or a retry)
+        // re-attempts the download instead of treating the
+        // existing file as permanently unmatched/missing.
         hash = null;
+        args.hashCache.delete(candidate.id);
       }
-      args.hashCache.set(candidate.id, hash);
     }
     if (hash && hash === incomingHash) {
       args.consumedIds.add(candidate.id);
@@ -214,10 +219,25 @@ export async function parseNodeWardenAttachmentArray(
     const row = entry as Record<string, unknown>;
     const fileName = String(row.fileName || '').trim() || 'attachment.bin';
     const base64 = String(row.data || '').trim();
-    if (!base64) { skippedCount += 1; continue; }
+    const expectedHash = String(row.sha256 || '').trim().toLowerCase();
+    // deep37440 D-M2: a zero-byte attachment exports as empty
+    // data with size 0 and the empty-input SHA-256; accept exactly
+    // that shape so it round-trips. Empty data in any other shape
+    // is a missing/corrupt record and stays skipped.
+    const isZeroByte = !base64 && row.size === 0
+      && expectedHash === 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+    if (!base64 && !isZeroByte) { skippedCount += 1; continue; }
     try {
-      const bytes = base64ToBytes(base64);
-      const expectedHash = String(row.sha256 || '').trim().toLowerCase();
+      const bytes = isZeroByte ? new Uint8Array(0) : base64ToBytes(base64);
+      // deep37440: a recorded size must match the decoded bytes —
+      // a mismatched record is corrupt/swapped and is counted,
+      // never mounted. (Absent size stays legacy-accepted.)
+      if (row.size !== undefined && row.size !== null
+        && (typeof row.size !== 'number' || !Number.isSafeInteger(row.size)
+          || row.size < 0 || row.size !== bytes.byteLength)) {
+        skippedCount += 1;
+        continue;
+      }
       const actualHash = await sha256HexOfBytes(bytes);
       if (expectedHash && expectedHash !== actualHash) { skippedCount += 1; continue; }
       const indexRaw = row.cipherIndex;

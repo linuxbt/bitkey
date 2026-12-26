@@ -268,14 +268,14 @@ FROM sends WHERE password_hash = '$invalid$';
 
 ## 本次安全升级与备份兼容性
 
-变量口径统一如下：不用远程备份共 5 个变量——运行时 Secret `ADMIN_SETUP_KEY`、`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`WEBAUTHN_RP_ID`（或改用 `WEBAUTHN_ALLOWED_ORIGINS`，二选一），加构建变量 `SKIP_DEPENDENCY_INSTALL=1`；首管理员注册后删除 `ADMIN_SETUP_KEY`，剩 4 个。用远程备份再加 3 个 Secret：`BACKUP_SETTINGS_ENCRYPTION_KEY`、`BACKUP_ALLOWED_HOSTS`、`BACKUP_ENCRYPTION_KEY`。部署前在 Worker 的运行时 Secrets 中配置以下独立随机密钥，不要放进仓库或构建变量：
+变量口径统一如下：不用远程备份共 5 个变量——运行时 Secret `ADMIN_SETUP_KEY`、`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`WEBAUTHN_RP_ID`（或改用 `WEBAUTHN_ALLOWED_ORIGINS`，二选一或都设；都设时共 6 个、注册后删 `ADMIN_SETUP_KEY` 剩 5 个），加构建变量 `SKIP_DEPENDENCY_INSTALL=1`；首管理员注册后删除 `ADMIN_SETUP_KEY`，剩 4 个。用远程备份再加 3 个 Secret：`BACKUP_SETTINGS_ENCRYPTION_KEY`、`BACKUP_ALLOWED_HOSTS`、`BACKUP_ENCRYPTION_KEY`。部署前在 Worker 的运行时 Secrets 中配置以下独立随机密钥，不要放进仓库或构建变量：
 
 | Secret | 格式与用途 |
 |---|---|
 | `JWT_SECRET`（必需） | 至少 32 字符的强随机字符串，用于签发令牌和迁移旧版备份连接配置。 |
 | `ACCOUNT_ENCRYPTION_KEY`（必需） | 32 个随机字节的标准 Base64（44 字符，末尾为 `=`），加密数据库中的两步验证秘密和恢复码。 |
 | `ADMIN_SETUP_KEY`（必需，临时） | 自选的一次性首管理员密钥（强随机字符串）；注册后删除。 |
-| `WEBAUTHN_RP_ID`（必需） | 域名的裸主机名，Web Vault Passkey 必需；或改用 `WEBAUTHN_ALLOWED_ORIGINS=https://<您的域名>`（二选一，不要都设）。 |
+| `WEBAUTHN_RP_ID`（必需） | 域名的裸主机名，Web Vault Passkey 必需；或改用 `WEBAUTHN_ALLOWED_ORIGINS=https://<您的域名>`（二选一或都设：都设时 RP ID 取 `WEBAUTHN_RP_ID`、允许来源取两者并集）。 |
 | `BACKUP_SETTINGS_ENCRYPTION_KEY`（仅远程备份） | 保存或迁移备份连接配置时必需。单独生成 32 个随机字节并使用标准 Base64 编码，用于加密 WebDAV/S3 凭据。 |
 | `BACKUP_ALLOWED_HOSTS`（仅远程备份） | 逗号分隔的可信最终主机名白名单。 |
 | `BACKUP_ENCRYPTION_KEY`（仅远程备份，推荐） | 单独生成 32 个随机字节并使用标准 Base64 编码，作备份内层 XAES-256-GCM 加密，恢复时只上传密文；不设置则保持单层备份、恢复上传明文恢复包。产生内层备份后丢失该密钥则无法恢复。 |
@@ -429,7 +429,7 @@ Android、iOS 和桌面端尚待实测。浏览器扩展的双向编辑同步、
    - **仅远程备份需要：**`BACKUP_SETTINGS_ENCRYPTION_KEY`——只在用远程备份时才需要；另一个独立的 32 字节标准 Base64 值，保存 WebDAV/S3 备份设置前必需。不用远程备份就不要设置。
    - **仅远程备份需要：**`BACKUP_ENCRYPTION_KEY`——只在用远程备份时才需要（届时推荐设置）；另一个独立的 32 字节标准 Base64 值；备份内层 XAES-256-GCM 加密，恢复只上传密文（不设置保持单层、恢复上传明文恢复包）。产生内层备份后丢失则无法恢复。
    - **必需（临时）：**`ADMIN_SETUP_KEY`——您自选的一次性首管理员密钥（强随机字符串；类型选 **Secret**，不要选 Text）；注册后删除。
-   - **必需：**`WEBAUTHN_RP_ID`——填域名的裸主机名（不带协议），Web Vault Passkey 必需；备选 `WEBAUTHN_ALLOWED_ORIGINS` 填 `https://<您的域名>`（不带尾部 `/`）。
+   - **必需：**`WEBAUTHN_RP_ID`——填域名的裸主机名（不带协议），Web Vault Passkey 必需；备选 `WEBAUTHN_ALLOWED_ORIGINS` 填 `https://<您的域名>`（不带尾部 `/`）；二选一或都设都可以，都设时允许来源取两者并集。
    - **仅远程备份需要：**`BACKUP_ALLOWED_HOSTS`——逗号分隔的可信最终主机名（类型选 **Secret**）。
    如控制台提示，应用/部署该配置。
 5. 给 Worker 一个地址：**Settings → Domains & Routes → Add → Custom Domain** 绑定自定义域名，或在两份 Wrangler 模板（`wrangler.kv.toml` 与 `wrangler.toml`，有 `wrangler.my.toml` 时同步改同一项）中设 `workers_dev = true` 后重新部署（见[访问地址设置](#访问地址设置)）。两者都没有时，部署成功也没有公开地址。
@@ -504,7 +504,7 @@ npx --no-install wrangler secret put BACKUP_ENCRYPTION_KEY -c wrangler.kv.toml
 # 自选的一次性首管理员密钥；注册后删除：
 npx --no-install wrangler secret put ADMIN_SETUP_KEY -c wrangler.kv.toml
 # Web Vault Passkey：WEBAUTHN_RP_ID 填裸主机名；或改设
-# WEBAUTHN_ALLOWED_ORIGINS=https://<您的域名>（二选一）：
+# WEBAUTHN_ALLOWED_ORIGINS=https://<您的域名>（二选一或都设）：
 npx --no-install wrangler secret put WEBAUTHN_RP_ID -c wrangler.kv.toml
 # 仅远程备份需要：逗号分隔的可信最终主机名：
 npx --no-install wrangler secret put BACKUP_ALLOWED_HOSTS -c wrangler.kv.toml

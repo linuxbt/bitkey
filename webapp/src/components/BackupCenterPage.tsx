@@ -206,6 +206,20 @@ function getBackupProgressPhases(
   return REMOTE_RUN_PROGRESS_PHASES;
 }
 
+// deep37440: dirty check for the selected destination. Runtime is
+// operational metadata (last run/success/error), not user config, so
+// it is excluded — a scheduled run updating runtime must not make
+// an untouched draft look unsaved.
+function destinationConfigKey(destination: BackupDestinationRecord): string {
+  return JSON.stringify({
+    name: destination.name,
+    type: destination.type,
+    includeAttachments: destination.includeAttachments,
+    destination: destination.destination,
+    schedule: destination.schedule,
+  });
+}
+
 function getBackupProgressTitleKey(state: BackupProgressState): string {
   if (state.operation === 'backup-export') return 'txt_backup_export_progress_title';
   if (state.operation === 'backup-remote-run') return 'txt_backup_remote_run_progress_title';
@@ -223,6 +237,12 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
   // check — selecting file B while file A is still being inspected
   // must not let A's late result open a restore dialog for B.
   const localFileCheckGenerationRef = useRef(0);
+  // deep37440: generation guard for loadRemoteBrowser — a slow
+  // listing for destination/path A must not apply (cache, page,
+  // refreshed-at, error toast, loading flag) after a newer listing
+  // for B started, nor resurrect a listing a save/delete just
+  // invalidated.
+  const remoteBrowserLoadGenerationRef = useRef(0);
   const restoreProgressTimerRef = useRef<number | null>(null);
   const restoreProgressPendingRef = useRef<BackupProgressState | null>(null);
 
@@ -289,6 +309,10 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
   const selectedDestination = getDestinationById(settings, selectedDestinationId);
   const savedSelectedDestination = getDestinationById(savedSettings, selectedDestinationId);
   const selectedDestinationIsSaved = !!savedSelectedDestination;
+  // deep37440: run/browse act on the saved destination server-side;
+  // unsaved draft edits are not what will be used.
+  const selectedDestinationDirty = !!selectedDestination && !!savedSelectedDestination
+    && destinationConfigKey(selectedDestination) !== destinationConfigKey(savedSelectedDestination);
   const disableWhileBusy = exporting || importing || savingSettings || runningRemoteBackup || backupPasswordSubmitting;
   const currentRemoteBrowserPath = savedSelectedDestination ? (remoteBrowserPathByDestination[savedSelectedDestination.id] || '') : '';
   const currentRemoteBrowserKey = savedSelectedDestination ? getRemoteBrowserCacheKey(savedSelectedDestination.id, currentRemoteBrowserPath) : '';
@@ -404,6 +428,12 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
     });
   }, [props.currentUserId, remoteBrowserCache, remoteBrowserPageByKey, remoteBrowserPathByDestination, remoteBrowserRefreshedAt, selectedDestinationId]);
 
+  useEffect(() => () => {
+    // deep37440: an in-flight listing must not toast or write cache
+    // state after the page unmounts (logout/lock).
+    remoteBrowserLoadGenerationRef.current += 1;
+  }, []);
+
   // No auto-load on mount/destination change: listing now requires the
   // master password, so it only runs on an explicit refresh (password
   // prompt) or reusing the password just entered for a run/delete. A
@@ -489,12 +519,22 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
     options?: { force?: boolean }
   ): Promise<boolean> {
     const cacheKey = getRemoteBrowserCacheKey(destinationId, path);
+    // deep37440: only the latest load may apply its result. A
+    // superseded load reports success to its caller (the newer
+    // load owns the outcome and any error toast) and touches no
+    // state — including the loading flag the newer load still owns.
+    const generation = remoteBrowserLoadGenerationRef.current + 1;
+    remoteBrowserLoadGenerationRef.current = generation;
     setRemoteBrowserPathByDestination((current) => ({ ...current, [destinationId]: path }));
-    if (!options?.force && remoteBrowserCache[cacheKey]) return true;
+    if (!options?.force && remoteBrowserCache[cacheKey]) {
+      setLoadingRemoteBrowser(false);
+      return true;
+    }
 
     setLoadingRemoteBrowser(true);
     try {
       const browser = await props.onListRemoteBackups(masterPassword, destinationId, path);
+      if (generation !== remoteBrowserLoadGenerationRef.current) return true;
       const nextBrowser = {
         ...browser,
         items: browser.items.slice().sort(compareRemoteItems),
@@ -504,6 +544,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
       setRemoteBrowserRefreshedAt((current) => ({ ...current, [cacheKey]: Date.now() }));
       return true;
     } catch (error) {
+      if (generation !== remoteBrowserLoadGenerationRef.current) return true;
       const message = error instanceof Error ? error.message : t('txt_backup_remote_load_failed');
       setLocalError(message);
       if (pendingBackupVerification?.action === 'listRemote') {
@@ -512,11 +553,18 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
       props.onNotify('error', message);
       return false;
     } finally {
-      setLoadingRemoteBrowser(false);
+      if (generation === remoteBrowserLoadGenerationRef.current) {
+        setLoadingRemoteBrowser(false);
+      }
     }
   }
 
   function requestRemoteBrowserLoad(destinationId: string, path: string = ''): void {
+    // deep37440: browsing lists the saved destination, not the
+    // unsaved draft being edited — say so before the password prompt.
+    if (destinationId === selectedDestinationId && selectedDestinationDirty) {
+      props.onNotify('warning', t('txt_backup_remote_saved_basis'));
+    }
     setRemoteBrowserPathByDestination((current) => ({ ...current, [destinationId]: path }));
     openBackupPasswordPrompt({ action: 'listRemote', destinationId, path });
   }
@@ -662,6 +710,10 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
     setLocalError('');
     try {
       const saved = await props.onSaveSettings(masterPassword, payload, stepUpCode);
+      // deep37440: an in-flight listing for the deleted destination
+      // must not resurrect its cache entry below.
+      remoteBrowserLoadGenerationRef.current += 1;
+      setLoadingRemoteBrowser(false);
       const nextDraftDestinations = settings.destinations.filter((destination) => destination.id !== destinationIdToDelete);
       const nextSelected = getFirstVisibleDestinationId({ destinations: nextDraftDestinations }) || getFirstVisibleDestinationId(saved);
       setSavedSettings(saved);
@@ -817,6 +869,10 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
         || null;
       setSavedSettings(saved);
       applySavedDestinationToDrafts(saved, nextSelected);
+      // deep37440: an in-flight listing against the pre-save config
+      // must not repopulate the cache invalidated below.
+      remoteBrowserLoadGenerationRef.current += 1;
+      setLoadingRemoteBrowser(false);
       if (destinationIdToInvalidate) {
         setRemoteBrowserCache((current) => Object.fromEntries(Object.entries(current).filter(([key]) => !key.startsWith(`${destinationIdToInvalidate}:`))));
         setRemoteBrowserPathByDestination((current) => Object.fromEntries(Object.entries(current).filter(([key]) => key !== destinationIdToInvalidate)));
@@ -849,6 +905,11 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
 
   async function handleRunRemoteBackup() {
     if (!selectedDestination || runningRemoteBackup || remoteBackupBlocked) return;
+    // deep37440: the run uses the saved destination server-side,
+    // not unsaved draft edits — say so before the password prompt.
+    if (selectedDestinationDirty) {
+      props.onNotify('warning', t('txt_backup_remote_run_saved_basis'));
+    }
     openBackupPasswordPrompt({ action: 'runRemoteBackup' });
   }
 
@@ -863,15 +924,27 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
       });
       const result = await props.onRunRemoteBackup(masterPassword, selectedDestination.id, stepUpCode);
       setSavedSettings(result.settings);
-      setSettings(result.settings);
+      // deep37440: the run used the saved config; unsaved draft
+      // edits (warned about before the prompt) must survive it.
+      // Only the run's runtime state merges into the draft.
+      const ranDestination = getDestinationById(result.settings, selectedDestination.id);
+      setSettings((current) => ({
+        destinations: current.destinations.map((destination) => (
+          destination.id === selectedDestination.id && ranDestination
+            ? { ...destination, runtime: ranDestination.runtime }
+            : destination
+        )),
+      }));
       setSelectedDestinationId(selectedDestination.id);
       await loadRemoteBrowser(masterPassword, selectedDestination.id, currentRemoteBrowserPath, { force: true });
       props.onNotify('success', t('txt_backup_remote_run_success_verified', { name: result.result.fileName }));
       // deep1320: prune/size warnings are surfaced, not hidden
       // behind the success toast.
+      // deep37440: sizeWarnings are fixed English operator strings
+      // like the restore warnings — localize the known shapes.
       const pruneWarnings = [
         result.result.pruneError || '',
-        ...(result.result.sizeWarnings || []),
+        ...(result.result.sizeWarnings || []).map((warning) => localizeBackupWarning(warning)),
       ].filter(Boolean);
       if (pruneWarnings.length) {
         props.onNotify('warning', t('txt_backup_remote_run_prune_warning', { detail: pruneWarnings.join(' | ') }));

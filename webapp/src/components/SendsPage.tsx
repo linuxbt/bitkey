@@ -276,6 +276,14 @@ export default function SendsPage(props: SendsPageProps) {
 
   async function saveDraft(): Promise<void> {
     if (!draft || saveInFlightRef.current) return;
+    // deep37440: the Send being edited may have been deleted by
+    // another client (sync dropped it, so selectedSend is null).
+    // Keep the draft in the editor and tell the user; falling
+    // through both save branches below would silently clear it.
+    if (!isCreating && !selectedSend) {
+      props.onNotify('error', t('txt_send_deleted'));
+      return;
+    }
     if (!draft.name.trim()) {
       props.onNotify('error', t('txt_name_is_required'));
       return;

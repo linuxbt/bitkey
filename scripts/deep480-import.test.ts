@@ -116,8 +116,8 @@ test('2: out-of-range cipherIndex attachments are held back as failures', () => 
   assert.match(page, /partitionOutOfRangeIndexAttachments\(workingAttachments, working\.ciphers\.length\)/);
   assert.match(page, /heldBackAttachments = \[\.\.\.ambiguousAttachments, \.\.\.outOfRangeAttachments\]/);
   assert.match(page, /result\.attachmentCount \+= heldBackAttachments\.length/);
-  assert.match(page, /countMountableBundledAttachments\(attachments, encryptedPayload\.ciphers\.length\)/);
-  assert.match(page, /countMountableBundledAttachments\(attachments, payload\.ciphers\.length\)/);
+  assert.match(page, /countMountableBundledAttachments\(attachments, encryptedPayload\.ciphers\.length, encryptedPayload\.ciphers\)/);
+  assert.match(page, /countMountableBundledAttachments\(attachments, payload\.ciphers\.length, payload\.ciphers\)/);
   assert.doesNotMatch(page, /droppedAttachmentCount \|\| 0\) - attachments\.length/);
 });
 

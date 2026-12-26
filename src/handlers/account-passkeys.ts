@@ -765,6 +765,21 @@ export async function handleDeleteTwoFactorWebAuthn(request: Request, env: Env, 
   if (!await verifyExistingTwoFactorStepUp(env, storage, user, body, stepUpResult)) {
     return attachRotatedRecoveryCode(errorResponse('Two-factor step-up verification failed.', 400), stepUpResult);
   }
+  // deep37440 A1: the index-based id is positional — a concurrent
+  // add/delete during step-up shifts the list, and deleting by the
+  // stale position would remove a different credential than the
+  // one the user named. Re-read and require the same credential
+  // still sits at the requested index.
+  const freshCredentials = await storage.getAccountPasskeyCredentialsByUserId(userId, 'twoFactor');
+  if (freshCredentials[requestedId - 1]?.id !== credential.id) {
+    return attachRotatedRecoveryCode(
+      errorResponse('WebAuthn credential list changed concurrently; retry', 409), stepUpResult);
+  }
+  if (freshCredentials.length < 2
+    && !isTotpEnabled(user.totpSecret) && !isYubiKeyEnabled(user)) {
+    return attachRotatedRecoveryCode(
+      errorResponse('Unable to delete WebAuthn credential.', 400), stepUpResult);
+  }
 
   user.securityStamp = generateUUID();
   user.apiKey = null;
@@ -1090,6 +1105,13 @@ export async function handleUpdateAccountPasskeyEncryption(request: Request, env
   if (!currentCredential || currentCredential.userId !== userId
     || currentCredential.purpose !== 'login') {
     return errorResponse('Passkey not found', 404);
+  }
+  // deep37440 A2: official Bitwarden only updates the PRF key set
+  // of a credential registered with PRF support. Without this, a
+  // non-PRF credential could be silently upgraded to carry key
+  // material its authenticator never proved it can unwrap.
+  if (!currentCredential.supportsPrf) {
+    return errorResponse('Passkey does not support PRF encryption', 400);
   }
   const updated = await storage.updateAccountPasskeyEncryption(
     userId,

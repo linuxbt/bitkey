@@ -23,6 +23,14 @@ import {
   val,
 } from '@/lib/import-format-shared';
 
+// deep37440: preserved-but-degraded data is counted and named so the
+// import summary warns instead of reporting a clean migration.
+function noteUnsupported(result: CiphersImportPayload, label: string, count = 1): void {
+  if (count <= 0) return;
+  result.unsupportedSectionCount = (result.unsupportedSectionCount || 0) + count;
+  result.unsupportedSections = [...new Set([...(result.unsupportedSections || []), label])];
+}
+
 function onePasswordTypeHints(typeName: string): 1 | 2 | 3 | 4 {
   const t = txt(typeName).toLowerCase();
   if (t.includes('creditcard') || t.includes('credit card')) return 3;
@@ -80,6 +88,20 @@ function readOnePasswordFieldValue(rawValue: unknown): { value: string; kind: st
   }
   if (kind === 'address' || kind === 'sshKey') return { value: '', kind, raw };
   return { value: typeof raw === 'string' ? raw : txt(raw), kind, raw };
+}
+
+// deep37440: the second address line (address2/street2/line2, or a
+// newline inside street) was dropped; identity has an address2 slot.
+function applyOnePasswordAddress(identity: Record<string, unknown>, addr: Record<string, unknown>): void {
+  const street = txt(addr.street ?? addr.address1 ?? addr.line1);
+  const streetLines = street.split(/\r?\n/).map((line) => txt(line)).filter(Boolean);
+  identity.address1 = val(streetLines[0]);
+  identity.address2 = val(addr.address2 ?? addr.street2 ?? addr.line2 ?? addr.addressLine2)
+    ?? val(streetLines.slice(1).join(', '));
+  identity.city = val(addr.city);
+  identity.state = val(addr.state);
+  identity.postalCode = val(addr.zip ?? addr.postalCode);
+  identity.country = txt(addr.country) ? txt(addr.country).toUpperCase() : null;
 }
 
 export function parseOnePasswordCsv(textRaw: string, isMac: boolean): CiphersImportPayload {
@@ -207,7 +229,10 @@ export function parseOnePasswordCsv(textRaw: string, isMac: boolean): CiphersImp
         }
       }
 
-      if (!ignored.has(lower) && !isTotpFieldName(onePasswordCsvFieldLabel(lower)) && !lower.startsWith('section:') && !lower.startsWith('section ')) {
+      // deep37440: "section: X" columns were excluded wholesale, so
+      // every field grouped under a section vanished. They fall
+      // through to custom fields under their full column name.
+      if (!ignored.has(lower) && !isTotpFieldName(onePasswordCsvFieldLabel(lower))) {
         if (!altUsername && lower === 'email') altUsername = rawVal;
         if (lower === 'created date' || lower === 'modified date') {
           const readable = parseEpochMaybe(rawVal);
@@ -323,11 +348,7 @@ function parseOnePasswordFieldsIntoCipher(
       }
       if (designation === 'address' && raw && typeof raw === 'object') {
         const addr = raw as Record<string, unknown>;
-        identity.address1 = val(addr.street);
-        identity.city = val(addr.city);
-        identity.country = txt(addr.country) ? txt(addr.country).toUpperCase() : null;
-        identity.postalCode = val(addr.zip);
-        identity.state = val(addr.state);
+        applyOnePasswordAddress(identity, addr);
         continue;
       }
     }
@@ -358,7 +379,13 @@ export function parseOnePassword1Pif(textRaw: string): CiphersImportPayload {
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const line of lines) {
     const trimmed = line.trim();
-    if (!trimmed || !trimmed.startsWith('{')) continue;
+    if (!trimmed) continue;
+    // The "***...***" separator lines between 1pif items are format
+    // framing, not data. Any other non-JSON line is source content
+    // that cannot be imported: count it instead of silently
+    // reporting a complete migration (deep37440).
+    if (/^\*+\S*\*+$/.test(trimmed)) continue;
+    if (!trimmed.startsWith('{')) { skipImportItem(result); continue; }
     let item: any;
     try {
       item = JSON.parse(trimmed);
@@ -406,6 +433,13 @@ export function parseOnePassword1Pif(textRaw: string): CiphersImportPayload {
     }
     if (Number(cipher.type) === 1) {
       setLoginUris(cipher.login as Record<string, unknown>, uris);
+    } else {
+      // deep37440: location/URLs on a card/identity/note item were
+      // dropped; preserve each distinct URI as a custom field.
+      for (const uri of [...new Set(uris)]) processKvp(cipher, 'URL', uri, false);
+      if (uris.length) {
+        noteUnsupported(result, '1Password URLs on non-login items (preserved as custom fields)', new Set(uris).size);
+      }
     }
     setLoginPassword(cipher, 'password', details?.password);
     cipher.notes = val(details?.notesPlain);
@@ -588,11 +622,7 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
               }
               if (fieldId === 'address' && fieldValueObj && typeof fieldValueObj === 'object') {
                 const addr = fieldValueObj as Record<string, unknown>;
-                identity.address1 = val(addr.street);
-                identity.city = val(addr.city);
-                identity.state = val(addr.state);
-                identity.postalCode = val(addr.zip);
-                identity.country = txt(addr.country) ? txt(addr.country).toUpperCase() : null;
+                applyOnePasswordAddress(identity, addr);
                 continue;
               }
               if (fieldId === 'socialSecurityNumber') {
@@ -639,11 +669,15 @@ export function parseOnePassword1PuxJson(textRaw: string): CiphersImportPayload 
             } else if (Number(cipher.type) === 5 && cipher.sshKey && fieldType === 'sshkey' && fieldValueObj && typeof fieldValueObj === 'object') {
               const ssh = fieldValueObj as Record<string, any>;
               const metadata = ssh.metadata && typeof ssh.metadata === 'object' ? ssh.metadata : {};
+              // deep37440: publicKey/fingerprint may sit at the top
+              // level of the sshKey value, not only under metadata;
+              // reading metadata alone imported a private key with
+              // no public key.
               cipher.sshKey = {
                 privateKey: val(metadata.privateKey ?? ssh.privateKey),
-                publicKey: val(metadata.publicKey),
-                keyFingerprint: val(metadata.fingerprint),
-                fingerprint: val(metadata.fingerprint),
+                publicKey: val(metadata.publicKey ?? ssh.publicKey),
+                keyFingerprint: val(metadata.fingerprint ?? ssh.fingerprint ?? ssh.keyFingerprint),
+                fingerprint: val(metadata.fingerprint ?? ssh.fingerprint ?? ssh.keyFingerprint),
               };
               continue;
             }

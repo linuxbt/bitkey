@@ -201,15 +201,29 @@ function resolveId(title) {
   }
 
   const out = wrangler(['kv', 'namespace', 'create', title]);
-  const id = (out.match(/id\s*=\s*"([0-9a-fA-F]{32})"/) || [])[1];
-  if (!id) throw new Error(`[ensure-kv] could not parse new namespace id from:\n${out}\n${MANUAL_STEPS}`);
-  // Verify the namespace really exists now; a create that reported
-  // success without producing one must fail here, not after deploy.
+  const parsedId = (out.match(/id\s*=\s*"([0-9a-fA-F]{32})"/) || [])[1];
+  // deep37440 F8: do not trust the id scraped from create output
+  // (it can quote an example or another namespace); re-resolve by
+  // title from a fresh list and pin only that namespace. A create
+  // that reported success without producing the titled namespace,
+  // duplicate titles, or a scraped id that disagrees with the
+  // titled namespace all fail here, not after deploy.
   const after = parseNamespaceList(wrangler(['kv', 'namespace', 'list']));
-  if (!after.some((namespace) => namespace.id === id)) {
+  const titled = after.filter((namespace) => namespace.title === title);
+  if (titled.length !== 1) {
     throw new Error(
-      `[ensure-kv] FAILED: created namespace "${title}" (${id}) does not appear in kv namespace list; ` +
-        'deploy stopped.\n' + MANUAL_STEPS
+      `[ensure-kv] FAILED: created namespace "${title}" appears ${titled.length} times in kv namespace list; ` +
+        'deploy stopped instead of guessing.\n' + MANUAL_STEPS
+    );
+  }
+  const id = titled[0].id;
+  if (!/^[0-9a-fA-F]{32}$/.test(String(id || ''))) {
+    throw new Error(`[ensure-kv] namespace "${title}" has a malformed id; refusing to pin it`);
+  }
+  if (parsedId && parsedId.toLowerCase() !== String(id).toLowerCase()) {
+    throw new Error(
+      `[ensure-kv] FAILED: create output id does not match the namespace titled "${title}" in kv namespace list; ` +
+        'deploy stopped instead of pinning a guessed id.\n' + MANUAL_STEPS
     );
   }
   console.log(`[ensure-kv] created namespace "${title}" (${id})`);
@@ -236,7 +250,10 @@ function pinId(toml, id) {
   // deep1800: an existing empty id = "" line is replaced in place;
   // inserting a second id key would make the TOML invalid (duplicate
   // key) and fail the deploy after provisioning.
-  const emptyIdLine = block.text.match(/^[^\n]*\bid\s*=\s*(["'])\1[^\n]*\n?/m);
+  // deep37440 F8: anchor at line start (after indent) — the old
+  // unanchored match also rewrote a comment or another key's line
+  // that merely contained `id = ""`.
+  const emptyIdLine = block.text.match(/^\s*id\s*=\s*(["'])\1[^\n]*\n?/m);
   let updated;
   if (emptyIdLine) {
     const at = block.start + emptyIdLine.index;

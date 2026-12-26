@@ -422,11 +422,18 @@ export function chunkImportPayload(
   const folders = payload.folders || [];
   const ciphers = payload.ciphers || [];
   const folderOfCipher = new Map<number, number>();
+  // deep37440: invalid (out-of-range/non-integer) and duplicate
+  // relationships are counted for the summary instead of being
+  // silently dropped by chunking. An exact repeat of the kept
+  // relationship is a duplicate too — it applied nothing extra.
+  let skippedRelationshipCount = payload.skippedRelationshipCount || 0;
   for (const rel of payload.folderRelationships || []) {
     if (Number.isInteger(rel?.key) && Number.isInteger(rel?.value) &&
         rel.key >= 0 && rel.key < ciphers.length && rel.value >= 0 && rel.value < folders.length &&
         !folderOfCipher.has(rel.key)) {
       folderOfCipher.set(rel.key, rel.value);
+    } else {
+      skippedRelationshipCount += 1;
     }
   }
   const referencedFolders = new Set(folderOfCipher.values());
@@ -508,6 +515,7 @@ export function chunkImportPayload(
       chunkPayload.unsupportedSectionCount = payload.unsupportedSectionCount;
       chunkPayload.unsupportedSections = payload.unsupportedSections;
       chunkPayload.additionalGroupingCount = payload.additionalGroupingCount;
+      chunkPayload.skippedRelationshipCount = skippedRelationshipCount;
     }
     return {
       payload: chunkPayload,
@@ -736,8 +744,38 @@ export function findOversizedImportFields(payload: CiphersImportPayload): Oversi
       check(index, name, 'login.username', login.username, L.username);
       check(index, name, 'login.password', login.password, L.password);
       check(index, name, 'login.totp', login.totp, L.totp);
+      // deep37440: legacy single-URI field, URI checksums, FIDO2
+      // credential fields, password history and secureNote were
+      // missing from the precheck, so oversized values there only
+      // surfaced as server-skipped items after import.
+      check(index, name, 'login.uri', login.uri, L.uri);
       if (Array.isArray(login.uris)) {
-        login.uris.forEach((uri, i) => check(index, name, `login.uris[${i}]`, (uri as Record<string, unknown>)?.uri, L.uri));
+        login.uris.forEach((uri, i) => {
+          const row = uri as Record<string, unknown>;
+          check(index, name, `login.uris[${i}]`, row?.uri, L.uri);
+          check(index, name, `login.uris[${i}].uriChecksum`, row?.uriChecksum, L.uri);
+        });
+      }
+      if (Array.isArray(login.fido2Credentials)) {
+        login.fido2Credentials.forEach((credential, i) => {
+          if (!credential || typeof credential !== 'object') return;
+          for (const [key, value] of Object.entries(credential as Record<string, unknown>)) {
+            if (key === 'creationDate') continue;
+            check(index, name, `login.fido2Credentials[${i}].${key}`, value, L.typedField);
+          }
+        });
+      }
+    }
+    if (Array.isArray(cipher?.passwordHistory)) {
+      cipher.passwordHistory.forEach((entry, i) => {
+        check(index, name, `passwordHistory[${i}].password`,
+          (entry as Record<string, unknown>)?.password, L.typedField);
+      });
+    }
+    const secureNote = cipher?.secureNote as Record<string, unknown> | null;
+    if (secureNote && typeof secureNote === 'object') {
+      for (const [key, value] of Object.entries(secureNote)) {
+        check(index, name, `secureNote.${key}`, value, L.typedField);
       }
     }
     if (Array.isArray(cipher?.fields)) {

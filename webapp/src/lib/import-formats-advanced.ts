@@ -15,8 +15,17 @@ import {
   setLoginPassword,
   skipImportItem,
   txt,
+  uriDedupeKey,
   val,
 } from '@/lib/import-format-shared';
+
+// deep37440: preserved-but-degraded data is counted and named so the
+// import summary warns instead of reporting a clean migration.
+function noteUnsupported(result: CiphersImportPayload, label: string, count = 1): void {
+  if (count <= 0) return;
+  result.unsupportedSectionCount = (result.unsupportedSectionCount || 0) + count;
+  result.unsupportedSections = [...new Set([...(result.unsupportedSections || []), label])];
+}
 
 function splitPipedField(raw: string, preserveExact = false): string {
   const s = preserveExact ? String(raw ?? '') : txt(raw);
@@ -75,15 +84,34 @@ export function parseMSecureCsv(textRaw: string): CiphersImportPayload {
         expYear,
         brand: cardBrand(cardNumber),
       };
-    } else if (row.length > 3) {
+    } else {
+      // deep37440: unknown/unmapped mSecure types were flattened into
+      // a note of raw "Label|index|value" lines, losing field
+      // structure (and secret masking). Parse piped fields into
+      // custom fields, keep non-piped lines as notes, and count the
+      // unmapped type.
       cipher.type = 2;
       cipher.login = null;
       cipher.secureNote = { type: 0 };
       const noteLines: string[] = [];
       for (let i = 3; i < row.length; i++) {
-        if (txt(row[i])) noteLines.push(row[i]);
+        const entry = row[i] ?? '';
+        if (!txt(entry)) continue;
+        const parts = entry.split('|');
+        if (parts.length >= 3 && /^\d*$/.test(txt(parts[1]))) {
+          const label = txt(parts[0]) || 'field';
+          const value = parts.slice(2).join('|');
+          if (value) processKvp(cipher, label, value, false);
+        } else if (parts.length === 2 && txt(parts[0]) && txt(parts[1])) {
+          processKvp(cipher, txt(parts[0]), parts[1], false);
+        } else {
+          noteLines.push(entry.split('\\n').join('\n'));
+        }
       }
       cipher.notes = noteLines.join('\n') || null;
+      if (type && !['secure note', 'note'].includes(type.toLowerCase())) {
+        noteUnsupported(result, `mSecure type "${type}" (fields preserved as custom fields)`);
+      }
     }
 
     if (txt(type) && Number(cipher.type) !== 1 && Number(cipher.type) !== 3) {
@@ -113,7 +141,13 @@ export function parseMykiCsv(textRaw: string): CiphersImportPayload {
     cipher.name = val(row.nickname, '--');
     cipher.notes = val(txt(row.additionalInfo).replace(/\s+$/g, ''));
 
-    if (row.url !== undefined) {
+    // deep37440: type was decided by which columns exist in the
+    // header, so every row in a mixed/union-header file got the
+    // first matching type and empty rows became empty logins.
+    // Decide per row from the values actually present; columns of
+    // the other types still survive via unmapped().
+    const has = (...keys: string[]) => keys.some((k) => txt(row[k]) !== '');
+    if (has('url', 'username', 'password', 'twofaSecret')) {
       const mapped = new Set([...mappedBase, 'url', 'username', 'password', 'twofaSecret']);
       const login = cipher.login as Record<string, unknown>;
       const uri = normalizeUri(row.url || '');
@@ -122,11 +156,11 @@ export function parseMykiCsv(textRaw: string): CiphersImportPayload {
       login.password = secretVal(row.password);
       login.totp = val(row.twofaSecret);
       unmapped(cipher, row, mapped);
-    } else if (row.authToken !== undefined) {
+    } else if (has('authToken')) {
       const mapped = new Set([...mappedBase, 'authToken']);
       (cipher.login as Record<string, unknown>).totp = val(row.authToken);
       unmapped(cipher, row, mapped);
-    } else if (row.cardNumber !== undefined) {
+    } else if (has('cardNumber', 'cardName', 'cvv')) {
       const mapped = new Set([...mappedBase, 'cardNumber', 'cardName', 'exp_month', 'exp_year', 'cvv']);
       cipher.type = 3;
       cipher.login = null;
@@ -139,7 +173,7 @@ export function parseMykiCsv(textRaw: string): CiphersImportPayload {
         code: val(row.cvv),
       };
       unmapped(cipher, row, mapped);
-    } else if (row.firstName !== undefined) {
+    } else if (has('firstName', 'lastName', 'email', 'firstAddressLine', 'city')) {
       const mapped = new Set([
         ...mappedBase,
         'title',
@@ -152,6 +186,7 @@ export function parseMykiCsv(textRaw: string): CiphersImportPayload {
         'city',
         'country',
         'zipCode',
+        'number',
       ]);
       cipher.type = 4;
       cipher.login = null;
@@ -169,7 +204,7 @@ export function parseMykiCsv(textRaw: string): CiphersImportPayload {
         postalCode: val(row.zipCode),
       };
       unmapped(cipher, row, mapped);
-    } else if (row.idType !== undefined) {
+    } else if (has('idType', 'idNumber')) {
       const mapped = new Set([...mappedBase, 'idName', 'idNumber', 'idCountry']);
       const fullName = txt((row as Record<string, string>).idName);
       const parts = fullName.split(/\s+/).filter(Boolean);
@@ -187,13 +222,18 @@ export function parseMykiCsv(textRaw: string): CiphersImportPayload {
         licenseNumber: idType !== 'Passport' && idType !== 'Social Security' ? idNumber : null,
       };
       unmapped(cipher, row, mapped);
-    } else if (row.content !== undefined) {
+    } else if (has('content')) {
       const mapped = new Set([...mappedBase, 'content']);
       cipher.type = 2;
       cipher.login = null;
       cipher.secureNote = { type: 0 };
       cipher.notes = val(txt(row.content).replace(/\s+$/g, ''));
       unmapped(cipher, row, mapped);
+    } else if (txt(row.additionalInfo)) {
+      cipher.type = 2;
+      cipher.login = null;
+      cipher.secureNote = { type: 0 };
+      unmapped(cipher, row, mappedBase);
     } else {
       skipImportItem(result);
       continue;
@@ -355,17 +395,44 @@ export function parseNordpassCsv(textRaw: string): CiphersImportPayload {
       login.username = val(r.username);
       login.password = secretVal(r.password);
       const uris: string[] = [];
-      const main = normalizeUri(r.url || '');
-      if (main) uris.push(main);
+      const seenUris = new Set<string>();
+      const pushUri = (raw: unknown) => {
+        const n = normalizeUri(txt(raw));
+        if (!n) return;
+        // deep37440: additional_urls repeats of the main URL (or of
+        // each other) imported as duplicate URIs.
+        const key = uriDedupeKey(n);
+        if (seenUris.has(key)) return;
+        seenUris.add(key);
+        uris.push(n);
+      };
+      pushUri(r.url);
       if (txt(r.additional_urls)) {
+        // deep37440: additional_urls is not always a JSON string
+        // array — variant exports carry a JSON array of {url}
+        // objects or a delimited string, both of which used to be
+        // dumped raw into a custom field (URLs unusable for
+        // autofill). Parse all three shapes; only a value with no
+        // recognizable URL at all is preserved raw.
+        let parsedList: unknown[] | null = null;
         try {
-          const extra = JSON.parse(r.additional_urls) as string[];
-          for (const u of extra || []) {
-            const n = normalizeUri(u || '');
-            if (n) uris.push(n);
-          }
+          const parsed = JSON.parse(r.additional_urls) as unknown;
+          if (Array.isArray(parsed)) parsedList = parsed;
+          else if (typeof parsed === 'string') parsedList = [parsed];
         } catch {
-          // Preserve the raw value instead of silently dropping URLs.
+          parsedList = null;
+        }
+        const candidates = parsedList
+          ? parsedList.map((entry) =>
+              entry && typeof entry === 'object'
+                ? txt((entry as Record<string, unknown>).url ?? (entry as Record<string, unknown>).uri)
+                : txt(entry))
+          : r.additional_urls
+              .split(/[\r\n;]+|,\s*(?=[a-z][a-z0-9+.-]*:\/\/|www\.|[a-z0-9.-]+\.[a-z]{2,}(?:[/:?#]|$))/i)
+              .map((entry) => txt(entry));
+        const before = uris.length;
+        for (const candidate of candidates) pushUri(candidate);
+        if (uris.length === before && !candidates.some((c) => seenUris.has(uriDedupeKey(normalizeUri(c) || '')))) {
           processKvp(cipher, 'additional_urls', r.additional_urls, false);
         }
       }
@@ -391,6 +458,7 @@ export function parseNordpassCsv(textRaw: string): CiphersImportPayload {
         passwordHistory: null,
         sshKey: null,
       };
+      if (txt(r.additional_urls)) processKvp(cipher, 'additional_urls', r.additional_urls, false);
       applyNordpassCustomFields(cipher, r.custom_fields);
       const idx = result.ciphers.push(cipher) - 1;
       addFolder(result, r.folder, idx);
@@ -425,6 +493,7 @@ export function parseNordpassCsv(textRaw: string): CiphersImportPayload {
       if (txt(r.pin)) processKvp(cipher, 'PIN', r.pin, true);
       if (txt(r.zipcode)) processKvp(cipher, 'zipcode', r.zipcode, false);
       if (txt(r.expirydate) && !expiry.expMonth) processKvp(cipher, 'expirydate', r.expirydate, false);
+      if (txt(r.additional_urls)) processKvp(cipher, 'additional_urls', r.additional_urls, false);
       applyNordpassCustomFields(cipher, r.custom_fields);
       const idx = result.ciphers.push(cipher) - 1;
       addFolder(result, r.folder, idx);
@@ -463,6 +532,7 @@ export function parseNordpassCsv(textRaw: string): CiphersImportPayload {
         passwordHistory: null,
         sshKey: null,
       };
+      if (txt(r.additional_urls)) processKvp(cipher, 'additional_urls', r.additional_urls, false);
       applyNordpassCustomFields(cipher, r.custom_fields);
       const idx = result.ciphers.push(cipher) - 1;
       addFolder(result, r.folder, idx);
@@ -489,9 +559,32 @@ export function parsePassmanJson(textRaw: string): CiphersImportPayload {
     const email = txt(c.email);
     const desc = txt(c.description);
     cipher.notes = `${login.username && email && txt(login.username) !== email ? `Email: ${email}\n` : ''}${desc}` || null;
-    for (const cf of c.custom_fields || []) {
-      const t = txt(cf.field_type);
-      if (t === 'text' || t === 'password') processKvp(cipher, cf.label || '', cf.value || '', t === 'password');
+    const customFields = Array.isArray(c.custom_fields)
+      ? c.custom_fields
+      : c.custom_fields && typeof c.custom_fields === 'object'
+        ? Object.values(c.custom_fields)
+        : [];
+    for (const cf of customFields) {
+      const t = txt(cf?.field_type);
+      const rawValue = cf?.value;
+      const value = typeof rawValue === 'string'
+        ? rawValue
+        : rawValue === null || rawValue === undefined
+          ? ''
+          : typeof rawValue === 'object'
+            ? JSON.stringify(rawValue)
+            : String(rawValue);
+      if (!value) continue;
+      if (t === 'text' || t === 'password' || !t) {
+        processKvp(cipher, cf.label || '', value, t === 'password');
+      } else {
+        // deep37440: non-text/password field types (email, url, date,
+        // file, checkbox, ...) were silently dropped. Preserve the
+        // value as a custom field (hidden for file/secret-shaped
+        // types) and count it.
+        processKvp(cipher, cf.label || t, value, t === 'file');
+        noteUnsupported(result, `Passman custom field type "${t}" (preserved as a custom field)`);
+      }
     }
     const idx = result.ciphers.push(cipher) - 1;
     // Passman items carry several tags but only one folder here: the
@@ -589,10 +682,44 @@ export function parsePsonoJson(textRaw: string): CiphersImportPayload {
         card: null,
         identity: null,
         secureNote: { type: 0 },
-        fields: null,
+        fields: [],
         passwordHistory: null,
         sshKey: null,
       } as Record<string, unknown>;
+      if (type === 'environment_variables') {
+        // deep37440: only title/notes were kept; the variables
+        // themselves — the entire point of the entry — were dropped.
+        // Accept the array-of-{key,value}, object-map and
+        // KEY=value-text shapes and preserve each variable as a
+        // hidden custom field.
+        const vars = item.environment_variables_variables
+          ?? item.environment_variables
+          ?? item.variables;
+        const putVar = (key: unknown, value: unknown) => {
+          const name = txt(key);
+          if (!name || value === null || value === undefined) return;
+          processKvp(secure, name, typeof value === 'string' ? value : JSON.stringify(value), true);
+        };
+        if (Array.isArray(vars)) {
+          for (const entry of vars) {
+            if (entry && typeof entry === 'object') {
+              putVar(entry.key ?? entry.name ?? entry.variable, entry.value ?? entry.val);
+            } else if (typeof entry === 'string') {
+              const eq = entry.indexOf('=');
+              if (eq > 0) putVar(entry.slice(0, eq), entry.slice(eq + 1));
+              else if (txt(entry)) processKvp(secure, 'environment variable', entry, true);
+            }
+          }
+        } else if (vars && typeof vars === 'object') {
+          for (const [key, value] of Object.entries(vars)) putVar(key, value);
+        } else if (typeof vars === 'string' && txt(vars)) {
+          for (const line of vars.split(/\r?\n/)) {
+            const eq = line.indexOf('=');
+            if (eq > 0) putVar(line.slice(0, eq), line.slice(eq + 1));
+            else if (txt(line)) processKvp(secure, 'environment variable', line, true);
+          }
+        }
+      }
       const idx = result.ciphers.push(secure) - 1;
       if (folderName) addFolder(result, folderName, idx);
       return;

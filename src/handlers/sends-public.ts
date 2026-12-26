@@ -513,6 +513,27 @@ export async function handleDownloadSendFile(
   if (!object) {
     return errorResponse('Send file not found', 404);
   }
+  // deep37440 B1: mirror the attachment download — validate the
+  // blob body and its actual size against the stored size BEFORE
+  // consuming the single-use token, so a swapped/truncated blob or
+  // a body-less object must not burn the recipient's only
+  // download. A legacy row with no stored size can only be
+  // checked for a body; a present-but-unparseable size fails
+  // closed (token unspent) instead of skipping the comparison.
+  const storedSizeRaw = data.size;
+  const storedSize = typeof storedSizeRaw === 'number'
+    ? storedSizeRaw
+    : typeof storedSizeRaw === 'string' && /^\d+$/.test(storedSizeRaw.trim())
+      ? Number(storedSizeRaw.trim())
+      : null;
+  const sizeMissing = storedSizeRaw === undefined || storedSizeRaw === null
+    || (typeof storedSizeRaw === 'string' && storedSizeRaw.trim() === '');
+  if (!object.body
+    || (!sizeMissing && (!Number.isSafeInteger(storedSize) || (storedSize as number) < 0
+      || object.size !== storedSize))) {
+    await object.body?.cancel().catch(() => undefined);
+    return errorResponse('Send file not found', 404);
+  }
   const firstUse = await storage.consumeAttachmentDownloadToken(`send:${claims.jti}`, claims.exp);
   if (!firstUse) {
     await object.body?.cancel().catch(() => undefined);

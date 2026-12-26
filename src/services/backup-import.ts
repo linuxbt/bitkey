@@ -1025,17 +1025,29 @@ export function buildResetImportTargetStatements(db: D1Database): D1PreparedStat
     // instance must not survive into the restored one: live refresh
     // tokens would keep old sessions valid, and the replay guards
     // (used refresh / TOTP / user-verification tokens) reference
-    // users being swapped out. Audit logs, rate limits, used
-    // attachment-download tokens and derived usage counters stay:
-    // audit/rate-limit history is instance history, download-token
-    // replay protection must outlive the swap, and counters are
-    // trigger-maintained from the swapped rows.
+    // users being swapped out. Audit logs, rate limits and used
+    // attachment-download tokens stay: audit/rate-limit history is
+    // instance history and download-token replay protection must
+    // outlive the swap. (The derived vault-usage counter is
+    // cleared at the end of this list — see deep37440 G-ML2.)
     'DELETE FROM used_refresh_tokens',
     'DELETE FROM refresh_tokens',
     'DELETE FROM totp_login_replays',
     'DELETE FROM used_user_verification_tokens',
     'DELETE FROM users',
     'DELETE FROM config',
+    // deep37440 G-ML2: derived vault-usage counters must not carry
+    // residue into the restored instance. The vault-row deletes
+    // above already fired the AFTER DELETE triggers debiting the
+    // counter, so clearing it here — after those deletes, before
+    // the restored rows insert and credit it via the AFTER INSERT
+    // triggers — removes only drift/residue (e.g. a pre-restore
+    // user absent from the backup, or a counter that had drifted
+    // high) without double-counting: restored rows credit from
+    // zero exactly once. Create-then-delete keeps a database
+    // predating the counter table from failing the whole swap.
+    'CREATE TABLE IF NOT EXISTS user_vault_usage (user_id TEXT PRIMARY KEY, bytes INTEGER NOT NULL DEFAULT 0, cipher_rows INTEGER NOT NULL DEFAULT 0, folder_rows INTEGER NOT NULL DEFAULT 0, send_rows INTEGER NOT NULL DEFAULT 0, domain_rows INTEGER NOT NULL DEFAULT 0)',
+    'DELETE FROM user_vault_usage',
   ].map((sql) => db.prepare(sql));
 }
 

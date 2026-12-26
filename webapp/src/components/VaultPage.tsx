@@ -109,6 +109,12 @@ export default function VaultPage(props: VaultPageProps) {
   // cancel, mobile back) with unsaved changes asks first instead of
   // silently discarding them, and beforeunload covers refresh/close.
   const draftBaselineRef = useRef<string | null>(null);
+  // deep37440: Passkey list as the editor opened it. Attached to the
+  // draft only at save time so the update can merge three ways
+  // (editor deletions applied, concurrent additions kept) instead
+  // of resurrecting a deleted Passkey or erasing a concurrent one.
+  // Kept out of draft state so dirty-check snapshots are unchanged.
+  const passkeyBaselineRef = useRef<Array<Record<string, unknown>> | null>(null);
   const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
   const pendingDiscardActionRef = useRef<(() => void) | null>(null);
   const discardApprovedRef = useRef(false);
@@ -305,7 +311,9 @@ export default function VaultPage(props: VaultPageProps) {
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
+      // deep37440: only the open menu handles Escape; a closed
+      // menu must not steal focus from whatever Escape was for.
+      if (event.key !== 'Escape' || !createMenuOpen) return;
       createMenuRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
       setCreateMenuOpen(false);
     };
@@ -326,7 +334,7 @@ export default function VaultPage(props: VaultPageProps) {
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || !sortMenuOpen) return;
       sortMenuRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
       setSortMenuOpen(false);
     };
@@ -347,7 +355,7 @@ export default function VaultPage(props: VaultPageProps) {
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || !folderSortMenuOpen) return;
       folderSortMenuRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
       setFolderSortMenuOpen(false);
     };
@@ -623,6 +631,7 @@ export default function VaultPage(props: VaultPageProps) {
     setIsEditing(false);
     setIsCreating(false);
     draftBaselineRef.current = null;
+    passkeyBaselineRef.current = null;
     setDraft(null);
   }, [cipherById, props.ciphers.length, props.loading, isEditing, isCreating]);
 
@@ -832,6 +841,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
     }
     const empty = createEmptyDraft(type);
     draftBaselineRef.current = draftSnapshot(empty);
+    passkeyBaselineRef.current = null;
     // deep4320: a proof typed for the previous edit/delete context
     // must not carry into the next one.
     setSensitiveProof(EMPTY_SENSITIVE_PROOF);
@@ -855,6 +865,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
     if (!selectedCipher) return;
     const initial = draftFromCipher(selectedCipher);
     draftBaselineRef.current = draftSnapshot(initial);
+    passkeyBaselineRef.current = initial.loginFido2Credentials.map((credential) => ({ ...credential }));
     // deep4320: a proof typed for the previous edit/delete context
     // must not carry into the next one.
     setSensitiveProof(EMPTY_SENSITIVE_PROOF);
@@ -874,6 +885,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
     if (saveInFlightRef.current) return;
     const returnToDetail = isMobileLayout && !isCreating && !!selectedCipher;
     draftBaselineRef.current = null;
+    passkeyBaselineRef.current = null;
     // deep4320: a proof typed for the previous edit/delete context
     // must not carry into the next one.
     setSensitiveProof(EMPTY_SENSITIVE_PROOF);
@@ -1098,7 +1110,17 @@ const folderName = useCallback((id: string | null | undefined): string => {
         } else if (editedCipher) {
           const removeAttachmentIds = Object.keys(removedAttachmentIds).filter((id) => !!removedAttachmentIds[id]);
           const repromptRemoved = Number(editedCipher.reprompt || 0) === 1 && !nextDraft.reprompt;
-          await props.onUpdate(editedCipher, nextDraft, {
+          // deep37440: carry the editor-open Passkey baseline into
+          // the update merge; an empty baseline is meaningful (any
+          // stored Passkey then arrived concurrently), so only a
+          // missing baseline leaves the draft untouched.
+          const draftWithPasskeyBaseline = passkeyBaselineRef.current
+            ? {
+                ...nextDraft,
+                loginFido2BaselineCredentials: passkeyBaselineRef.current.map((credential) => ({ ...credential })),
+              } as VaultDraft
+            : nextDraft;
+          await props.onUpdate(editedCipher, draftWithPasskeyBaseline, {
             addFiles: attachmentQueue,
             removeAttachmentIds,
             proof: removeAttachmentIds.length || repromptRemoved || editedCipher.expandedKeyReplaced
@@ -1110,6 +1132,7 @@ const folderName = useCallback((id: string | null | undefined): string => {
         setIsCreating(false);
         setIsEditing(false);
         draftBaselineRef.current = null;
+        passkeyBaselineRef.current = null;
         setDraft(null);
         setLocalError('');
         setAttachmentQueue([]);

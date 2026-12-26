@@ -347,6 +347,17 @@ export function importCipherToDraft(cipher: Record<string, unknown>, folderId: s
         seenUris.add(key);
         return true;
       });
+    // deep37440: legacy login.uri (pre-uris single-URI field)
+    // survives plaintext import: kept on the draft for the
+    // payload builder and folded into loginUris when not already
+    // listed, so autofill sees it too.
+    const legacyUri = asText(login.uri).trim();
+    if (legacyUri) {
+      draft.loginLegacyUri = legacyUri;
+      if (!uris.some((u) => uriDedupeKey(u.uri) === uriDedupeKey(legacyUri))) {
+        uris.push({ uri: legacyUri, match: null, originalUri: legacyUri, extra: {} });
+      }
+    }
     draft.loginUris = uris.length ? uris : [{ uri: '', match: null, originalUri: '', extra: {} }];
     if (!draft.loginTotp) {
       const totpFieldIndex = draft.customFields.findIndex((field) => isImportTotpFieldName(field.label));
@@ -434,6 +445,13 @@ export function importCipherToDraft(cipher: Record<string, unknown>, folderId: s
     draft.passportIssuingAuthority = asText(passport.issuingAuthority);
     draft.passportIssueDate = asText(passport.issueDate);
     draft.passportExpirationDate = asText(passport.expirationDate);
+  }
+  if (type === 2) {
+    const secureNote = (cipher.secureNote || {}) as Record<string, unknown>;
+    const noteType = secureNote.type;
+    draft.secureNoteType = typeof noteType === 'number' && Number.isInteger(noteType)
+      ? noteType
+      : null;
   }
 
   return draft;

@@ -18,6 +18,14 @@ import {
   val,
 } from '@/lib/import-format-shared';
 
+// deep37440: preserved-but-degraded data is counted and named so the
+// import summary warns instead of reporting a clean migration.
+function noteUnsupported(result: CiphersImportPayload, label: string, count = 1): void {
+  if (count <= 0) return;
+  result.unsupportedSectionCount = (result.unsupportedSectionCount || 0) + count;
+  result.unsupportedSections = [...new Set([...(result.unsupportedSections || []), label])];
+}
+
 export function parseEnpassCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsvRows(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
@@ -31,7 +39,13 @@ export function parseEnpassCsv(textRaw: string): CiphersImportPayload {
     if (r.length < 2) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(r[0], '--');
-    cipher.notes = val(r[r.length - 1]);
+    // Layout is title, (field, value)*, notes — even column count.
+    // deep37440: an odd count (notes omitted / dangling field) used
+    // to discard every field pair; parse the complete pairs, keep
+    // the last value with its field, and count the degraded row.
+    const oddColumns = r.length > 2 && r.length % 2 === 1;
+    cipher.notes = oddColumns ? null : val(r[r.length - 1]);
+    if (oddColumns) noteUnsupported(result, 'Enpass rows with an odd column count (fields preserved, notes column missing)');
     const hasLoginHints = r.some((x) => ['username', 'password', 'email', 'url'].includes(txt(x).toLowerCase()));
     const hasCardHints = r.some((x) => ['cardholder', 'number', 'expiry date'].includes(txt(x).toLowerCase()));
     if (r.length === 2 || !hasLoginHints) {
@@ -44,8 +58,9 @@ export function parseEnpassCsv(textRaw: string): CiphersImportPayload {
       cipher.login = null;
       cipher.card = { cardholderName: null, number: null, brand: null, expMonth: null, expYear: null, code: null };
     }
-    if (r.length > 2 && r.length % 2 === 0) {
-      for (let i = 0; i < r.length - 2; i += 2) {
+    if (r.length > 2) {
+      const pairEnd = oddColumns ? r.length - 1 : r.length - 2;
+      for (let i = 0; i < pairEnd; i += 2) {
         const fieldName = txt(r[i + 1]);
         const rawFieldValue = r[i + 2] ?? '';
         const fieldValue = txt(rawFieldValue);
@@ -254,17 +269,151 @@ export function parseKeeperJson(textRaw: string): CiphersImportPayload {
     if (isDeletedOrArchivedImportItem(record)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(record.title, '--');
-    const login = cipher.login as Record<string, unknown>;
-    login.username = val(record.login);
-    login.password = secretVal(record.password);
-    const uri = normalizeUri(record.login_url || '');
-    login.uris = uri ? [{ uri, match: null }] : null;
     cipher.notes = val(record.notes);
+    // deep37440: typed Keeper records ({type, fields:[{type,label,
+    // value:[...]}], custom:[...]}) were read through the legacy
+    // login/password/login_url slots only, importing as empty
+    // logins with every field lost. Restore the record type and map
+    // typed fields onto native slots; anything unmapped is preserved
+    // as a custom field.
+    const recordType = txt(record.type).toLowerCase();
+    const typedFields: any[] = [
+      ...(Array.isArray(record.fields) ? record.fields : []),
+      ...(Array.isArray(record.custom) ? record.custom : []),
+    ];
+    if (['bankcard', 'paymentcard', 'creditcard', 'card'].includes(recordType)) {
+      cipher.type = 3;
+      cipher.login = null;
+      cipher.card = { cardholderName: null, number: null, brand: null, expMonth: null, expYear: null, code: null };
+    } else if (['address', 'identity', 'driverlicense', 'passport', 'ssncard', 'birthcertificate'].includes(recordType)) {
+      cipher.type = 4;
+      cipher.login = null;
+      cipher.identity = {
+        firstName: null, middleName: null, lastName: null, username: null,
+        email: null, phone: null, company: null, address1: null, address2: null,
+        city: null, state: null, postalCode: null, country: null,
+        ssn: null, passportNumber: null, licenseNumber: null,
+      };
+    } else if (['securenote', 'note'].includes(recordType)) {
+      cipher.type = 2;
+      cipher.login = null;
+      cipher.secureNote = { type: 0 };
+    } else if (['sshkeys', 'sshkey'].includes(recordType)) {
+      cipher.type = 5;
+      cipher.login = null;
+      cipher.sshKey = { privateKey: null, publicKey: null, keyFingerprint: null, fingerprint: null };
+    } else if (recordType && !['login', 'password', 'general'].includes(recordType)) {
+      noteUnsupported(result, `Keeper record type "${txt(record.type)}" (fields preserved)`);
+      processKvp(cipher, 'Keeper record type', txt(record.type), false);
+    }
+
+    const login = cipher.login as Record<string, unknown> | null;
+    if (login) {
+      login.username = val(record.login);
+      login.password = secretVal(record.password);
+      const uri = normalizeUri(record.login_url || '');
+      login.uris = uri ? [{ uri, match: null }] : null;
+    } else {
+      if (txt(record.login)) processKvp(cipher, 'login', String(record.login), false);
+      if (record.password) processKvp(cipher, 'password', String(record.password), true);
+      if (txt(record.login_url)) processKvp(cipher, 'login_url', String(record.login_url), false);
+    }
     const cf = record.custom_fields || {};
-    if (cf['TFC:Keeper']) login.totp = val(cf['TFC:Keeper']);
+    if (login && cf['TFC:Keeper']) login.totp = val(cf['TFC:Keeper']);
     for (const key of Object.keys(cf)) {
-      if (key === 'TFC:Keeper') continue;
-      processKvp(cipher, key, String(cf[key] ?? ''), false);
+      if (key === 'TFC:Keeper' && login) continue;
+      processKvp(cipher, key, String(cf[key] ?? ''), key === 'TFC:Keeper');
+    }
+
+    const fieldValues = (field: any): unknown[] => {
+      const raw = field?.value;
+      if (Array.isArray(raw)) return raw;
+      return raw === null || raw === undefined || raw === '' ? [] : [raw];
+    };
+    for (const field of typedFields) {
+      const fieldType = txt(field?.type);
+      const label = txt(field?.label) || fieldType || 'field';
+      for (const rawValue of fieldValues(field)) {
+        const value = typeof rawValue === 'string' ? rawValue : txt(rawValue);
+        const obj = rawValue && typeof rawValue === 'object' ? rawValue as Record<string, unknown> : null;
+        const card = cipher.card as Record<string, unknown> | null;
+        const identity = cipher.identity as Record<string, unknown> | null;
+        const ssh = cipher.sshKey as Record<string, unknown> | null;
+        if (fieldType === 'password') { setLoginPassword(cipher, label, rawValue); continue; }
+        if (login && (fieldType === 'login' || fieldType === 'email') && !txt(login.username) && value) {
+          login.username = value; continue;
+        }
+        if (login && fieldType === 'url' && value) {
+          const uri = normalizeUri(value);
+          const existing = Array.isArray(login.uris) ? login.uris as Array<Record<string, unknown>> : [];
+          if (uri && !existing.some((u) => u.uri === uri)) login.uris = [...existing, { uri, match: null }];
+          continue;
+        }
+        if (login && fieldType === 'oneTimeCode' && !txt(login.totp) && value) {
+          login.totp = value; continue;
+        }
+        if (card && fieldType === 'cardNumber' && !txt(card.number) && value) {
+          card.number = value; card.brand = cardBrand(value); continue;
+        }
+        if (card && fieldType === 'cardSecurityCode' && !txt(card.code) && value) {
+          card.code = value; continue;
+        }
+        if (card && fieldType === 'cardExpirationDate' && value) {
+          const m = value.match(/^(\d{1,2})\s*[/\-]\s*(\d{2}|\d{4})$/);
+          if (m && !txt(card.expMonth)) {
+            card.expMonth = String(Number(m[1]));
+            card.expYear = m[2].length === 2 ? `20${m[2]}` : m[2];
+            continue;
+          }
+        }
+        if (fieldType === 'name' && (card || identity)) {
+          const full = obj
+            ? [txt(obj.first), txt(obj.middle), txt(obj.last)].filter(Boolean).join(' ')
+            : value;
+          if (card && !txt(card.cardholderName) && full) { card.cardholderName = full; continue; }
+          if (identity && !txt(identity.firstName) && full) {
+            const name = obj
+              ? { firstName: val(obj.first), middleName: val(obj.middle), lastName: val(obj.last) }
+              : splitFullName(full);
+            identity.firstName = name.firstName;
+            identity.middleName = name.middleName;
+            identity.lastName = name.lastName;
+            continue;
+          }
+        }
+        if (identity && fieldType === 'address' && obj) {
+          identity.address1 = val(obj.street1 ?? obj.street ?? obj.address1);
+          identity.address2 = val(obj.street2 ?? obj.address2);
+          identity.city = val(obj.city);
+          identity.state = val(obj.state);
+          identity.postalCode = val(obj.zip ?? obj.postalCode);
+          identity.country = txt(obj.country) ? txt(obj.country).toUpperCase() : null;
+          continue;
+        }
+        if (identity && fieldType === 'email' && !txt(identity.email) && value) {
+          identity.email = value; continue;
+        }
+        if (identity && fieldType === 'phone') {
+          const phone = obj ? txt(obj.number ?? obj.phone) : value;
+          if (!txt(identity.phone) && phone) { identity.phone = phone; continue; }
+        }
+        if (identity && fieldType === 'login' && !txt(identity.username) && value) {
+          identity.username = value; continue;
+        }
+        if (ssh && fieldType === 'privateKey' && value) { ssh.privateKey = value; continue; }
+        if (ssh && fieldType === 'publicKey' && value) { ssh.publicKey = value; continue; }
+        if (ssh && (fieldType === 'keyFingerprint' || fieldType === 'fingerprint') && value) {
+          ssh.keyFingerprint = value; ssh.fingerprint = value; continue;
+        }
+        // Unmapped typed field: preserve verbatim (structured values
+        // as JSON) instead of dropping it.
+        const preserved = typeof rawValue === 'string'
+          ? rawValue
+          : rawValue === null || rawValue === undefined
+            ? ''
+            : JSON.stringify(rawValue);
+        if (preserved) processKvp(cipher, label, preserved, false);
+      }
     }
     const idx = result.ciphers.push(cipher) - 1;
     if (Array.isArray(record.folders)) {

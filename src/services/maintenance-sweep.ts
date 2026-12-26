@@ -63,6 +63,11 @@ export const MAINTENANCE_CAPS = {
   webauthnChallengesPerScopeUser: 20,
   maxDeletesPerStatement: 5000,
   maxBatchesPerCap: 4,
+  // deep37440 G-M1: the audit per-actor cap drains in proportion
+  // to the measured excess (below), up to this per-run ceiling —
+  // the flat 4 batches/day could never catch an actor far past
+  // the ceiling while new rows kept arriving.
+  auditCapMaxBatchesPerRun: 20,
   heavyIntervalMs: 60 * 60 * 1000,
   dailyIntervalMs: 24 * 60 * 60 * 1000,
   tickMs: 5 * 60 * 1000,
@@ -175,6 +180,20 @@ async function runBoundedDelete(
 // Loop a bounded delete until a partial batch signals the backlog is
 // drained (or the per-run batch budget is spent). The SQL's final
 // bind must be the per-statement LIMIT.
+// deep37440 G-M1: batches needed to drain the measured audit
+// excess this run, floored at the usual per-cap budget and capped
+// so one sweep stays bounded.
+export function auditCapBatchesForExcess(excessRows: number): number {
+  const excess = Number.isFinite(excessRows) ? Math.max(0, Math.floor(excessRows)) : 0;
+  return Math.min(
+    MAINTENANCE_CAPS.auditCapMaxBatchesPerRun,
+    Math.max(
+      MAINTENANCE_CAPS.maxBatchesPerCap,
+      Math.ceil(excess / MAINTENANCE_CAPS.maxDeletesPerStatement)
+    )
+  );
+}
+
 async function runBoundedDeleteBatches(
   db: D1Database,
   sql: string,
@@ -315,12 +334,28 @@ export async function runMaintenanceSweep(
     await applyAuditLogRetention(storage);
   }
   if (dailyCapsRun) {
+    // deep37440 G-M1: size this run's drain to the actual excess
+    // over the per-actor ceiling (one grouped count on the daily
+    // tier, where the window scan already runs).
+    let auditCapBatches: number = MAINTENANCE_CAPS.maxBatchesPerCap;
+    try {
+      const excessRow = await db.prepare(
+        'SELECT COALESCE(SUM(cnt - ?), 0) AS excess FROM (' +
+        "SELECT COUNT(*) AS cnt FROM audit_logs GROUP BY COALESCE(actor_user_id, '')) " +
+        'WHERE cnt > ?'
+      ).bind(MAINTENANCE_CAPS.auditLogsPerActor, MAINTENANCE_CAPS.auditLogsPerActor)
+        .first<{ excess: number }>();
+      auditCapBatches = auditCapBatchesForExcess(Number(excessRow?.excess ?? 0));
+    } catch {
+      // Excess unreadable: the flat budget still drains.
+    }
     await runBoundedDeleteBatches(db,
       'DELETE FROM audit_logs WHERE id IN (' +
       'SELECT id FROM (SELECT id, ROW_NUMBER() OVER (' +
       "PARTITION BY COALESCE(actor_user_id, '') ORDER BY created_at DESC, id DESC) AS rn " +
       'FROM audit_logs) WHERE rn > ? LIMIT ?)',
-      [MAINTENANCE_CAPS.auditLogsPerActor, maxDeletes], deleted, 'auditLogsPerActorCap');
+      [MAINTENANCE_CAPS.auditLogsPerActor, maxDeletes], deleted, 'auditLogsPerActorCap',
+      auditCapBatches);
   }
   if (await quiesced()) return { skipped: true, deleted, heavyCapsRun, dailyCapsRun };
 

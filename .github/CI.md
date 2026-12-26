@@ -2,7 +2,7 @@
 
 CI is a gate, not a deployment pipeline. No workflow in this repository
 holds Cloudflare credentials, and no workflow deploys the Worker; merging
-to `main` deploys nothing by itself. Deployment is separate — and note
+to `main` does not deploy anything by itself. Deployment is separate — and note
 (deep2760, matching the deployment guides): Cloudflare Workers Builds
 deploys automatically on every push to the production branch, without
 waiting for CI. Pushing or syncing a fork first and checking CI later
@@ -25,9 +25,9 @@ high-signal findings do.
 | Gitleaks, OSV, `npm audit --audit-level=high`, actionlint, zizmor | push, pull request, weekly schedule, manual | Fail on findings as configured in the workflow. |
 | Type checks, `test:all`, web build, feature-flag matrix | push, pull request, weekly schedule, manual | Fail on any error. |
 | i18n validation (`npm run i18n:validate`, in the regression job) | push, pull request, weekly schedule, manual | Fails on missing/extra locale keys, duplicate key definitions in a locale file (double-, single- or backtick-quoted), empty translations, placeholder mismatches, a referenced `t('...')` key/prefix missing from English, or a locale file with more than 40 strings left identical to English (intentionally-English protocol/log keys excluded). |
-| Supply-chain validation (`node scripts/validate-supply-chain.mjs` in the regression job after checkout/Node setup and before `npm ci`; the feature-flag and Worker dry-run jobs run `--lockfile` plus `--lockfile-registry` before their `npm ci`; the `npm-audit` job runs `--lockfile` before `npm audit`) | push, pull request, weekly schedule, manual | Fails if any lockfile tarball resolves outside `registry.npmjs.org` or lacks sha512 integrity, if a package carries a non-allowlisted install script or `bin` entry (registry metadata also binds `bin`/install scripts, so a hidden `hasInstallScript` fails), if a wrangler config uses a section outside the allowlist, if the global equivalent-domain rules/meta are malformed, or if `.gitignore` stops ignoring plaintext backup credentials/exports or starts ignoring source files (`git check-ignore` anchors). |
+| Supply-chain validation (`node scripts/validate-supply-chain.mjs --lockfile-registry && node scripts/validate-supply-chain.mjs` in the regression job after checkout/Node setup and before `npm ci`; the feature-flag and Worker dry-run jobs run `--lockfile` plus `--lockfile-registry` before their `npm ci`; the `npm-audit` job runs `--lockfile` before `npm audit`) | push, pull request, weekly schedule, manual | Fails if any lockfile tarball resolves outside `registry.npmjs.org` or lacks sha512 integrity, if a package carries a non-allowlisted install script or `bin` entry (registry metadata also binds `bin`/install scripts, so a hidden `hasInstallScript` fails), if a wrangler config uses a section outside the allowlist, if the global equivalent-domain rules/meta are malformed, or if `.gitignore` stops ignoring plaintext backup credentials/exports or starts ignoring source files (`git check-ignore` anchors). |
 | Global-domain sync (`sync-global-domains.yml`) | weekly schedule, manual | Not a merge gate but gated before it opens its PR: the upstream ref is resolved to an immutable commit SHA (recorded as `resolvedSha`), every upstream rule is validated, implausibly large changes (>25% rules/domains) fail, then domain/lockfile validation, `test:all` and the web build run in the sync job — a PR opened with the workflow token does not trigger `pull_request` workflows, so the gate cannot live there. Review the domain diff by hand before merging regardless. |
-| Worker bundle dry-run | push, pull request, weekly schedule, manual | `wrangler deploy --dry-run` for both `wrangler.kv.toml` (feature defines off) and `wrangler.toml` (defines on), via `scripts/worker.cjs` so the `ENABLE_*` define injection is compiled too. No upload, no credentials. |
+| Worker bundle dry-run | push, pull request, weekly schedule, manual | `wrangler deploy --dry-run` for `wrangler.kv.toml` (feature defines off), `wrangler.toml` (defines on) and the generated `wrangler.deploy.toml` copy `deploy:kv` ships (materialized from `wrangler.kv.toml` in CI; `ensure-kv` itself needs credentials and stays out), via `scripts/worker.cjs` so the `ENABLE_*` define injection is compiled too. No upload, no credentials. |
 
 The weekly schedule (Mondays, UTC) rescans the default branch so new
 advisories and scanner rules are evaluated against unchanged code, not
@@ -92,6 +92,7 @@ seeing new rules and CVEs. Bump them by hand:
    | `Feature-flag matrix (send-apikey-invites-on)` | `security-extra.yml` |
    | `Worker bundle dry-run (wrangler.kv.toml)` | `security-extra.yml` |
    | `Worker bundle dry-run (wrangler.toml)` | `security-extra.yml` |
+   | `Worker bundle dry-run (wrangler.deploy.toml)` | `security-extra.yml` |
    | `Semgrep CE Scan` | `security-extra.yml` |
    | `GitHub Actions Syntax Scan` (actionlint) | `security-extra.yml` |
    | `GitHub Actions Security Scan` (zizmor) | `security-extra.yml` |

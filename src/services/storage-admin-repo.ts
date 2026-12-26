@@ -276,6 +276,11 @@ export async function createAuditLog(db: D1Database, log: AuditLog): Promise<voi
 // (same batch size as the ratelimit cron cleanup) instead of one
 // unbounded DELETE over a potentially huge table.
 const AUDIT_DELETE_BATCH_ROWS = 5000;
+// deep37440 G-L5: total batches per prune/clear call. The loops
+// below were unbounded — one call over a huge table ran until it
+// drained, however long that took. Remainder drains on the next
+// sweep/save/clear; the returned count is what this call removed.
+export const AUDIT_DELETE_MAX_BATCHES_PER_CALL = 20;
 
 // deep4320: the retention settings a prune was computed from, as
 // the exact stored config value (null = no row stored, the
@@ -303,7 +308,7 @@ export async function pruneAuditLogs(
 ): Promise<number> {
   const { sql, binds } = auditPruneGuardSql(guard);
   let total = 0;
-  for (;;) {
+  for (let batch = 0; batch < AUDIT_DELETE_MAX_BATCHES_PER_CALL; batch += 1) {
     const result = await db
       .prepare('DELETE FROM audit_logs WHERE id IN (SELECT id FROM audit_logs WHERE created_at < ? LIMIT ?)' + sql)
       .bind(beforeIso, AUDIT_DELETE_BATCH_ROWS, ...binds)
@@ -312,6 +317,7 @@ export async function pruneAuditLogs(
     total += changes;
     if (changes < AUDIT_DELETE_BATCH_ROWS) return total;
   }
+  return total;
 }
 
 export async function pruneAuditLogsToMax(
@@ -322,7 +328,7 @@ export async function pruneAuditLogsToMax(
   const { sql, binds } = auditPruneGuardSql(guard);
   const limit = Math.max(1, Math.floor(maxEntries));
   let total = 0;
-  for (;;) {
+  for (let batch = 0; batch < AUDIT_DELETE_MAX_BATCHES_PER_CALL; batch += 1) {
     const result = await db
       .prepare(
         'DELETE FROM audit_logs WHERE id IN (' +
@@ -338,11 +344,12 @@ export async function pruneAuditLogsToMax(
     total += changes;
     if (changes < AUDIT_DELETE_BATCH_ROWS) return total;
   }
+  return total;
 }
 
 export async function clearAuditLogs(db: D1Database): Promise<number> {
   let total = 0;
-  for (;;) {
+  for (let batch = 0; batch < AUDIT_DELETE_MAX_BATCHES_PER_CALL; batch += 1) {
     const result = await db
       .prepare('DELETE FROM audit_logs WHERE id IN (SELECT id FROM audit_logs LIMIT ?)')
       .bind(AUDIT_DELETE_BATCH_ROWS)
@@ -351,11 +358,20 @@ export async function clearAuditLogs(db: D1Database): Promise<number> {
     total += changes;
     if (changes < AUDIT_DELETE_BATCH_ROWS) return total;
   }
+  return total;
 }
+
+// deep37440 G-L9: same ceiling the admin handler enforces, applied
+// at the repo too so no caller can force an unbounded OFFSET scan
+// (or a NaN/Infinity bind).
+export const MAX_AUDIT_LIST_OFFSET = 1_000_000;
 
 export async function listAuditLogs(db: D1Database, options: AuditLogListOptions): Promise<AuditLogListResult> {
   const limit = Math.max(1, Math.min(200, Math.floor(options.limit || 50)));
-  const offset = Math.max(0, Math.floor(options.offset || 0));
+  const rawOffset = Math.floor(options.offset || 0);
+  const offset = Number.isNaN(rawOffset) || rawOffset <= 0
+    ? 0
+    : Math.min(MAX_AUDIT_LIST_OFFSET, rawOffset);
   const { where, params } = buildAuditWhere(options);
 
   const rows = await db

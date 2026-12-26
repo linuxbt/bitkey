@@ -1183,11 +1183,15 @@ export async function sweepOrphanedAttachmentBlobs(
   });
   let cursor: string | null = null;
   let cursorBackend: string | null = null;
+  // deep37440 G-L3: exact stored values, so an unchanged ledger /
+  // cursor is not rewritten every cron tick.
+  let storedCursorValue: string | null = null;
   try {
     const row = await env.DB
       .prepare('SELECT value FROM config WHERE key = ?')
       .bind(ORPHAN_SWEEP_CURSOR_KEY)
       .first<{ value: string }>();
+    storedCursorValue = row ? String(row.value ?? '') : null;
     if (row?.value) {
       const parsed = JSON.parse(row.value) as { backend?: string; cursor?: string };
       cursorBackend = typeof parsed.backend === 'string' ? parsed.backend : null;
@@ -1225,11 +1229,13 @@ export async function sweepOrphanedAttachmentBlobs(
 
   // First-sighting ledger for backends without upload times (KV).
   let firstSeen: Record<string, number> = {};
+  let storedFirstSeenValue: string | null = null;
   try {
     const row = await env.DB
       .prepare('SELECT value FROM config WHERE key = ?')
       .bind(ORPHAN_SWEEP_FIRST_SEEN_KEY)
       .first<{ value: string }>();
+    storedFirstSeenValue = row ? String(row.value ?? '') : null;
     if (row?.value) {
       const parsed = JSON.parse(row.value) as { backend?: string; seen?: Record<string, unknown> };
       if (parsed.backend === page.backend && parsed.seen && typeof parsed.seen === 'object') {
@@ -1404,10 +1410,18 @@ export async function sweepOrphanedAttachmentBlobs(
       .filter(([key, ts]) => currentPageKeys.has(key) || nowMs - ts < ORPHAN_FIRST_SEEN_RETENTION_MS)
       .sort((a, b) => Number(currentPageKeys.has(b[0])) - Number(currentPageKeys.has(a[0])) || a[1] - b[1])
       .slice(0, ORPHAN_FIRST_SEEN_MAX_ENTRIES);
-    await env.DB
-      .prepare('INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-      .bind(ORPHAN_SWEEP_FIRST_SEEN_KEY, JSON.stringify({ backend: page.backend, seen: Object.fromEntries(entries) }))
-      .run();
+    // Canonical key order so the unchanged check above compares
+    // content, not this page's slot-priority ordering.
+    const serializedLedger = JSON.stringify({
+      backend: page.backend,
+      seen: Object.fromEntries([...entries].sort((a, b) => a[0].localeCompare(b[0], 'en'))),
+    });
+    if (serializedLedger !== storedFirstSeenValue) {
+      await env.DB
+        .prepare('INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+        .bind(ORPHAN_SWEEP_FIRST_SEEN_KEY, serializedLedger)
+        .run();
+    }
   } catch (error) {
     console.warn('Orphan sweep first-seen persist failed', {
       error: error instanceof Error ? error.message : String(error),
@@ -1420,11 +1434,14 @@ export async function sweepOrphanedAttachmentBlobs(
   // whole cycle.
   try {
     if (!deleteCapHit && !deleteFailed && page.cursor) {
-      await env.DB
-        .prepare('INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-        .bind(ORPHAN_SWEEP_CURSOR_KEY, JSON.stringify({ backend: page.backend, cursor: page.cursor }))
-        .run();
-    } else if (!deleteCapHit && !deleteFailed) {
+      const serializedCursor = JSON.stringify({ backend: page.backend, cursor: page.cursor });
+      if (serializedCursor !== storedCursorValue) {
+        await env.DB
+          .prepare('INSERT INTO config(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+          .bind(ORPHAN_SWEEP_CURSOR_KEY, serializedCursor)
+          .run();
+      }
+    } else if (!deleteCapHit && !deleteFailed && storedCursorValue !== null) {
       await env.DB
         .prepare('DELETE FROM config WHERE key = ?')
         .bind(ORPHAN_SWEEP_CURSOR_KEY)

@@ -342,7 +342,17 @@ export function sanitizeSendData(
   const source = raw as Record<string, unknown>;
   const data: Record<string, unknown> = {};
   for (const key of SEND_DATA_FIELDS[kind]) {
-    if (Object.prototype.hasOwnProperty.call(source, key)) data[key] = source[key];
+    if (Object.prototype.hasOwnProperty.call(source, key)) {
+      data[key] = source[key];
+    } else {
+      // deep37440 B3: fold the inner PascalCase alias when the
+      // camelCase spelling is absent (Text/Hidden, FileName/Id/
+      // Size/SizeName) — a PascalCase-only payload used to lose
+      // its content entirely. Conflicting duplicates are refused
+      // upstream by findSendAliasConflict; camelCase wins here.
+      const alias = key.charAt(0).toUpperCase() + key.slice(1);
+      if (Object.prototype.hasOwnProperty.call(source, alias)) data[key] = source[alias];
+    }
   }
   // deep2040: hidden is a boolean on the wire; a string/object value
   // stored verbatim would read truthy in clients ("false" included).
@@ -353,8 +363,10 @@ export function sanitizeSendData(
   if (kind === 'text' && typeof data.text === 'string') data.text = data.text.trim();
   if (kind === 'file' && typeof data.fileName === 'string') data.fileName = data.fileName.trim();
   if (stored) {
+    const aliasKeys = new Set(SEND_DATA_FIELDS[kind].map(
+      (key) => key.charAt(0).toUpperCase() + key.slice(1)));
     for (const [key, value] of Object.entries(source)) {
-      if (!(key in data) && key !== 'response'
+      if (!(key in data) && key !== 'response' && !aliasKeys.has(key)
         && JSON.stringify(value) === JSON.stringify(stored[key])) {
         data[key] = value;
       }

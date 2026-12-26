@@ -375,8 +375,13 @@ function readBodyString(body: Record<string, unknown>, names: string[]): string 
   return '';
 }
 
-function isBasicEmailAddress(value: string): boolean {
+export function isBasicEmailAddress(value: string): boolean {
   if (value.length < 3) return false;
+  // deep37440 A3: control (Cc) and format (Cf: zero-width, bidi
+  // overrides, BOM, soft hyphen) characters make visually identical
+  // but distinct account identities and poison logs/headers. The
+  // whitespace check below only catches some Cc; Cf passed through.
+  if (/[\p{Cc}\p{Cf}]/u.test(value)) return false;
   let atIndex = -1;
   for (let index = 0; index < value.length; index += 1) {
     const char = value[index];

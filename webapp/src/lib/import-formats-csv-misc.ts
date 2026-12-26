@@ -18,6 +18,16 @@ import {
   val,
 } from '@/lib/import-format-shared';
 
+// deep37440: data preserved in a degraded shape (custom field instead
+// of its native slot, or an entry shape this importer cannot fully
+// represent) is counted and named so the import summary warns instead
+// of reporting a clean migration.
+function noteUnsupported(result: CiphersImportPayload, label: string, count = 1): void {
+  if (count <= 0) return;
+  result.unsupportedSectionCount = (result.unsupportedSectionCount || 0) + count;
+  result.unsupportedSections = [...new Set([...(result.unsupportedSections || []), label])];
+}
+
 export function parseArcCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
@@ -43,13 +53,21 @@ export function parseAscendoCsv(textRaw: string): CiphersImportPayload {
     if (row.length < 2) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(row[0], '--');
-    cipher.notes = val(row[row.length - 1]);
-    if (row.length > 2 && row.length % 2 === 0) {
-      for (let i = 0; i < row.length - 2; i += 2) {
+    // Layout is name, (field, value)*, notes — an even column count.
+    // An odd count (notes column omitted, or a dangling field) used
+    // to discard every field pair; parse the complete pairs that are
+    // present, keep the last pair's value as its field value, and
+    // count the row as degraded instead of losing the credentials.
+    const oddColumns = row.length > 2 && row.length % 2 === 1;
+    cipher.notes = oddColumns ? null : val(row[row.length - 1]);
+    if (oddColumns) noteUnsupported(result, 'Ascendo rows with an odd column count (fields preserved, notes column missing)');
+    if (row.length > 2) {
+      const pairEnd = oddColumns ? row.length - 1 : row.length - 2;
+      for (let i = 0; i < pairEnd; i += 2) {
         const field = txt(row[i + 1]);
         const rawFieldValue = row[i + 2] ?? '';
         const fieldValue = txt(rawFieldValue);
-        if (!field || !rawFieldValue) continue;
+        if (!rawFieldValue) continue;
         const low = field.toLowerCase();
         const login = cipher.login as Record<string, unknown>;
         if (['password', 'pass', 'passwd'].includes(low)) {
@@ -74,7 +92,10 @@ export function parseBlackberryCsv(textRaw: string): CiphersImportPayload {
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   for (const row of rows) {
     if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
-    if (txt(row.grouping) === 'list') continue;
+    // 'list' rows are grouping definitions, not entries — but they
+    // were dropped uncounted, so a file of only lists reported a
+    // clean empty import. Count them as skipped.
+    if (txt(row.grouping) === 'list') { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.favorite = txt(row.fav) === '1';
     cipher.name = val(row.name, '--');
@@ -118,19 +139,106 @@ export function parseButtercupCsv(textRaw: string): CiphersImportPayload {
   const rows = parseCsv(textRaw);
   const result: CiphersImportPayload = { ciphers: [], folders: [], folderRelationships: [] };
   const official = new Set(['!group_id', '!group_name', '!type', 'title', 'username', 'password', 'url', 'note', 'id']);
+  // deep37440: !type was ignored and every entry imported as a login,
+  // so notes/cards/identities lost their type (and a note with no
+  // credentials could still carry username/password columns that
+  // vanished on conversion). Map the type, pull the type's native
+  // slots out of the flattened columns, and preserve every leftover
+  // column as a custom field.
+  const column = (row: Record<string, string>, names: string[]): string => {
+    for (const key of Object.keys(row)) {
+      if (names.includes(key.toLowerCase().replace(/[\s_-]+/g, '')) && txt(row[key])) return row[key];
+    }
+    return '';
+  };
+  const consumed = (row: Record<string, string>, names: string[]): Set<string> => {
+    const out = new Set<string>();
+    for (const key of Object.keys(row)) {
+      if (names.includes(key.toLowerCase().replace(/[\s_-]+/g, ''))) out.add(key);
+    }
+    return out;
+  };
   for (const row of rows) {
     if (isDeletedOrArchivedImportItem(row)) { skipImportItem(result); continue; }
     const cipher = makeLoginCipher();
     cipher.name = val(row.title, '--');
-    const login = cipher.login as Record<string, unknown>;
-    login.username = val(row.username);
-    login.password = secretVal(row.password);
-    const uri = normalizeUri(row.URL || row.url || row.Url || '');
-    login.uris = uri ? [{ uri, match: null }] : null;
     cipher.notes = val(row.note || row.Note || row.notes || row.Notes);
-
+    const rawType = txt(row['!type']);
+    const type = rawType.toLowerCase().replace(/[\s-]+/g, '_');
+    let used = new Set<string>();
+    if (type === 'note' || type === 'secure_note' || type === 'securenote') {
+      cipher.type = 2;
+      cipher.login = null;
+      cipher.secureNote = { type: 0 };
+    } else if (type === 'credit_card' || type === 'creditcard' || type === 'card') {
+      const holderNames = ['cardholdername', 'cardholder', 'nameoncard'];
+      const numberNames = ['cardnumber', 'number', 'ccnumber'];
+      const codeNames = ['cvc', 'cvv', 'securitycode', 'code'];
+      const expiryNames = ['expiry', 'expirydate', 'expiration', 'expirationdate', 'expdate'];
+      const expiry = txt(column(row, expiryNames));
+      const m = expiry.match(/^(\d{1,2})\s*[/\-]\s*(\d{2}|\d{4})$/) || expiry.match(/^(\d{4})\s*[/\-]\s*(\d{1,2})$/);
+      const yearFirst = !!m && m[1].length === 4;
+      cipher.type = 3;
+      cipher.login = null;
+      cipher.card = {
+        cardholderName: val(column(row, holderNames)),
+        number: val(column(row, numberNames)),
+        brand: cardBrand(val(column(row, numberNames))),
+        code: val(column(row, codeNames)),
+        expMonth: m ? String(Number(yearFirst ? m[2] : m[1])) : null,
+        expYear: m ? ((yearFirst ? m[1] : m[2]).length === 2 ? `20${yearFirst ? m[1] : m[2]}` : (yearFirst ? m[1] : m[2])) : null,
+      };
+      used = new Set([...consumed(row, holderNames), ...consumed(row, numberNames),
+        ...consumed(row, codeNames), ...(m ? consumed(row, expiryNames) : [])]);
+    } else if (type === 'identity') {
+      const slots: Array<[string, string[]]> = [
+        ['firstName', ['firstname']],
+        ['middleName', ['middlename']],
+        ['lastName', ['lastname']],
+        ['username', ['username']],
+        ['email', ['email']],
+        ['phone', ['phone', 'phonenumber']],
+        ['company', ['company', 'organization']],
+        ['address1', ['address1', 'address', 'streetaddress', 'street']],
+        ['address2', ['address2']],
+        ['city', ['city']],
+        ['state', ['state', 'province']],
+        ['postalCode', ['postalcode', 'zipcode', 'zip']],
+        ['country', ['country']],
+        ['ssn', ['ssn', 'socialsecuritynumber']],
+        ['passportNumber', ['passportnumber', 'passport']],
+        ['licenseNumber', ['licensenumber', 'driverslicense']],
+      ];
+      const identity: Record<string, unknown> = {};
+      for (const [slot, names] of slots) {
+        identity[slot] = val(column(row, names));
+        for (const key of consumed(row, names)) used.add(key);
+      }
+      cipher.type = 4;
+      cipher.login = null;
+      cipher.identity = identity;
+    } else {
+      if (type && type !== 'login' && type !== 'password') {
+        noteUnsupported(result, `Buttercup entry type "${rawType}" (imported as a login/note, type preserved as a custom field)`);
+        processKvp(cipher, '!type', rawType, false);
+      }
+      const login = cipher.login as Record<string, unknown>;
+      login.username = val(row.username);
+      login.password = secretVal(row.password);
+      const uri = normalizeUri(row.URL || row.url || row.Url || '');
+      login.uris = uri ? [{ uri, match: null }] : null;
+      convertToNoteIfNeeded(cipher);
+    }
+    if (Number(cipher.type) !== 1) {
+      // Credentials flattened onto a non-login entry have no native
+      // slot; keep them as custom fields instead of dropping them.
+      if (txt(row.username) && ![...used].some((k) => k.toLowerCase() === 'username')) processKvp(cipher, 'username', row.username, false);
+      if (row.password) processKvp(cipher, 'password', row.password, true);
+      const rawUrl = row.URL || row.url || row.Url || '';
+      if (txt(rawUrl)) processKvp(cipher, 'url', rawUrl, false);
+    }
     for (const key of Object.keys(row)) {
-      if (official.has(key.toLowerCase())) continue;
+      if (official.has(key.toLowerCase()) || used.has(key)) continue;
       processKvp(cipher, key, row[key], false);
     }
     const idx = result.ciphers.push(cipher) - 1;
@@ -177,12 +285,24 @@ export function parseEncryptrCsv(textRaw: string): CiphersImportPayload {
     const text = val(row.Text);
     if (text) cipher.notes = txt(cipher.notes) ? `${txt(cipher.notes)}\n\n${text}` : text;
     const type = txt(row['Entry Type']);
+    const preserveLoginColumns = () => {
+      if (txt(row.Username)) processKvp(cipher, 'Username', row.Username, false);
+      if (row.Password) processKvp(cipher, 'Password', row.Password, true);
+      if (txt(row['Site URL'])) processKvp(cipher, 'Site URL', row['Site URL'], false);
+    };
+    const preserveCardColumns = () => {
+      if (txt(row['Name on card'])) processKvp(cipher, 'Name on card', row['Name on card'], false);
+      if (txt(row['Card Number'])) processKvp(cipher, 'Card Number', row['Card Number'], true);
+      if (txt(row.Expiry)) processKvp(cipher, 'Expiry', row.Expiry, false);
+      if (txt(row.CVV)) processKvp(cipher, 'CVV', row.CVV, true);
+    };
     if (type === 'Password') {
       const login = cipher.login as Record<string, unknown>;
       login.username = val(row.Username);
       login.password = secretVal(row.Password);
       const uri = normalizeUri(row['Site URL'] || '');
       login.uris = uri ? [{ uri, match: null }] : null;
+      preserveCardColumns();
     } else if (type === 'Credit Card') {
       const expiry = txt(row.Expiry);
       let expMonth: string | null = null;
@@ -203,6 +323,22 @@ export function parseEncryptrCsv(textRaw: string): CiphersImportPayload {
         expMonth,
         expYear,
       };
+      if (expiry && !expMonth) processKvp(cipher, 'Expiry', row.Expiry, false);
+      preserveLoginColumns();
+    } else {
+      // deep37440: an unknown/blank entry type used to fall through
+      // to a bare note, silently discarding its Username/Password/
+      // Site URL (and card) columns. Keep the login natively when
+      // login data is present, preserve card columns as fields, and
+      // count the unrecognized type.
+      noteUnsupported(result, `Encryptr entry type "${type || '(blank)'}" (login/card fields preserved)`);
+      processKvp(cipher, 'Entry Type', type, false);
+      const login = cipher.login as Record<string, unknown>;
+      login.username = val(row.Username);
+      login.password = secretVal(row.Password);
+      const uri = normalizeUri(row['Site URL'] || '');
+      login.uris = uri ? [{ uri, match: null }] : null;
+      preserveCardColumns();
     }
     convertToNoteIfNeeded(cipher);
     result.ciphers.push(cipher);
@@ -368,6 +504,10 @@ export function parseDashlaneJson(textRaw: string): CiphersImportPayload {
       count = value.filter((entry) => entry && typeof entry === 'object' && Object.keys(entry as object).length > 0).length;
     } else if (value && typeof value === 'object' && Object.keys(value as object).length > 0) {
       count = 1;
+    } else if (/^[A-Z][A-Z0-9_]*$/.test(section) && txt(value) !== '') {
+      // A section-shaped key carrying a scalar instead of a list is
+      // malformed section data, not metadata: count it, don't drop it.
+      count = 1;
     }
     if (count > 0) {
       result.unsupportedSectionCount = (result.unsupportedSectionCount || 0) + count;
@@ -375,6 +515,18 @@ export function parseDashlaneJson(textRaw: string): CiphersImportPayload {
     }
   }
   const auth = data.AUTHENTIFIANT;
+  // deep37440: a non-array AUTHENTIFIANT section (object/scalar from a
+  // hand-edited or variant export) used to import zero items and
+  // report clean success. Count it as skipped + named instead.
+  if (auth !== undefined && auth !== null && !Array.isArray(auth)) {
+    const hasContent = typeof auth === 'object'
+      ? Object.keys(auth as object).length > 0
+      : txt(auth) !== '';
+    if (hasContent) {
+      skipImportItem(result);
+      noteUnsupported(result, 'AUTHENTIFIANT (not a list; entries not imported)');
+    }
+  }
   if (Array.isArray(auth)) {
     for (const item of auth) {
       if (!item || typeof item !== 'object') { skipImportItem(result); continue; }
@@ -459,6 +611,12 @@ export function parseKeePassXml(textRaw: string): CiphersImportPayload {
     for (const entry of qd(group, 'Entry')) {
       if (isRecycleBin) { skipImportItem(result); continue; }
       const cipher = makeLoginCipher();
+      // deep37440: a repeated standard field (second Title/UserName/
+      // URL/otp) used to overwrite the first value silently. The
+      // first occurrence takes the native slot; repeats are preserved
+      // as custom fields. Notes append and Password already kept
+      // extras via setLoginPassword.
+      const seenStandard = new Set<string>();
       for (const s of qd(entry, 'String')) {
         const key = txt(qd(s, 'Key')[0]?.textContent);
         const valueNode = qd(s, 'Value')[0];
@@ -466,20 +624,52 @@ export function parseKeePassXml(textRaw: string): CiphersImportPayload {
         const value = txt(rawValue);
         if (!rawValue) continue;
         const login = cipher.login as Record<string, unknown>;
+        const hidden = ['True', 'true', '1'].includes(valueNode?.getAttribute('ProtectInMemory') || '')
+          || ['True', 'true', '1'].includes(valueNode?.getAttribute('Protected') || '');
+        if (['Title', 'UserName', 'URL', 'otp'].includes(key) && seenStandard.has(key)) {
+          if (value) processKvp(cipher, key, rawValue, hidden || key === 'otp');
+          continue;
+        }
         if (key === 'Password') setLoginPassword(cipher, key, rawValue);
         else if (!value) continue;
-        else if (key === 'Title') cipher.name = value;
-        else if (key === 'UserName') login.username = value;
+        else if (key === 'Title') { cipher.name = value; seenStandard.add(key); }
+        else if (key === 'UserName') { login.username = value; seenStandard.add(key); }
         else if (key === 'URL') {
           const uri = normalizeUri(value);
           login.uris = uri ? [{ uri, match: null }] : null;
-        } else if (key === 'otp') login.totp = value.replace('key=', '');
+          seenStandard.add(key);
+        } else if (key === 'otp') { login.totp = value.replace('key=', ''); seenStandard.add(key); }
         else if (key === 'Notes') cipher.notes = `${txt(cipher.notes)}${txt(cipher.notes) ? '\n' : ''}${value}`;
-        else {
-          const hidden = ['True', 'true', '1'].includes(valueNode?.getAttribute('ProtectInMemory') || '')
-            || ['True', 'true', '1'].includes(valueNode?.getAttribute('Protected') || '');
-          processKvp(cipher, key, rawValue, hidden);
+        else processKvp(cipher, key, rawValue, hidden);
+      }
+      // Entry-level elements with no native slot were dropped
+      // uncounted: Tags and CustomData values are preserved as
+      // custom fields; AutoType/Binaries cannot be carried and are
+      // counted. (UUID/Times/IconID are metadata; History and
+      // DeletedObjects are counted by the dispatcher.)
+      for (const tagsNode of qd(entry, 'Tags')) {
+        const tags = txt(tagsNode.textContent);
+        if (!tags) continue;
+        processKvp(cipher, 'Tags', tags, false);
+        noteUnsupported(result, 'KeePass Tags (preserved as a custom field)');
+      }
+      for (const customData of qd(entry, 'CustomData')) {
+        let preserved = 0;
+        for (const s of qd(customData, 'String')) {
+          const key = txt(qd(s, 'Key')[0]?.textContent);
+          const rawValue = qd(s, 'Value')[0]?.textContent ?? '';
+          if (!rawValue) continue;
+          processKvp(cipher, key || 'CustomData', rawValue, false);
+          preserved += 1;
         }
+        if (preserved) noteUnsupported(result, 'KeePass CustomData (preserved as custom fields)');
+      }
+      if (qd(entry, 'AutoType').length) {
+        noteUnsupported(result, 'KeePass AutoType (not imported)');
+      }
+      for (const binaries of qd(entry, 'Binaries')) {
+        const count = qd(binaries, 'Binary').length;
+        if (count) noteUnsupported(result, 'KeePass entry binaries (not imported)', count);
       }
       const idx = result.ciphers.push(cipher) - 1;
       if (!isRoot && folder >= 0) result.folderRelationships.push({ key: idx, value: folder });

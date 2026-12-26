@@ -288,6 +288,31 @@ async function writeSendAudit(
   });
 }
 
+// deep37440 B2: once the Send row is saved, a revision-bump
+// failure is housekeeping (same rule as attachment creation) —
+// reporting the create failed makes the client retry and
+// duplicate the Send (or strand a pending file Send whose upload
+// token it never received). Notify only on a landed bump.
+async function bumpRevisionAfterSendCreate(
+  request: Request,
+  env: Env,
+  storage: StorageService,
+  send: Send
+): Promise<void> {
+  const revisionDate = await storage.updateRevisionDate(send.userId)
+    .catch((error) => {
+      console.warn('Send created but revision bump failed', {
+        sendId: send.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    });
+  if (revisionDate) {
+    notifyVaultSyncForRequest(request, env, send.userId, revisionDate);
+    notifySendCreateForRequest(request, env, send.id, send.userId, revisionDate);
+  }
+}
+
 async function processSendFileUpload(
   request: Request,
   env: Env,
@@ -666,9 +691,7 @@ export async function handleCreateSend(request: Request, env: Env, userId: strin
   }
 
   await storage.saveSend(send);
-  const revisionDate = await storage.updateRevisionDate(userId);
-  notifyVaultSyncForRequest(request, env, userId, revisionDate);
-  notifySendCreateForRequest(request, env, send.id, userId, revisionDate);
+  await bumpRevisionAfterSendCreate(request, env, storage, send);
 
   return jsonResponse(sendToResponse(send));
 }
@@ -856,11 +879,12 @@ export async function handleCreateFileSendV2(request: Request, env: Env, userId:
   if (!jwtSecret) {
     return errorResponse('Server configuration error', 500);
   }
-  await storage.saveSend(send);
-  const revisionDate = await storage.updateRevisionDate(userId);
-  notifyVaultSyncForRequest(request, env, userId, revisionDate);
-  notifySendCreateForRequest(request, env, send.id, userId, revisionDate);
+  // deep37440 B2: pre-sign the upload token BEFORE saving the
+  // row (attachment-creation rule), so a signing failure cannot
+  // strand a pending file Send the client was told failed.
   const uploadToken = await createSendFileUploadToken(userId, send.id, fileId, jwtSecret);
+  await storage.saveSend(send);
+  await bumpRevisionAfterSendCreate(request, env, storage, send);
 
   return jsonResponse({
     fileUploadType: 1,

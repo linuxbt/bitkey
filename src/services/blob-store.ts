@@ -231,6 +231,12 @@ export async function blobObjectExists(env: Env, key: string): Promise<boolean> 
 }
 
 export async function deleteBlobObject(env: Env, key: string): Promise<void> {
+  // deep37440 G-L4: no backend bound is not a successful delete —
+  // silently resolving let callers drop the row/quota reservation
+  // believing the bytes were gone. Mirror putBlobObject's error.
+  if (!hasR2Storage(env) && !hasKvStorage(env)) {
+    throw new Error('Attachment storage is not configured');
+  }
   warnDualBlobStorageOnce(env);
   // Delete from every bound backend: with both bound, removing only the
   // preferred (R2) copy would leave the KV copy readable via the read

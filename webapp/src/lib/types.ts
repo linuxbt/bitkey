@@ -359,6 +359,10 @@ export interface VaultDraft {
   loginAutofillOnPageLoad?: boolean | null;
   loginHttpAuthenticationEnabled?: boolean | null;
   loginPasswordRevisionDate?: string | null;
+  // deep37440: legacy login.uri and secureNote.type carried
+  // through plaintext import instead of being reset/dropped.
+  loginLegacyUri?: string | null;
+  secureNoteType?: number | null;
   cardholderName: string;
   cardNumber: string;
   cardBrand: string;

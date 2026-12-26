@@ -1107,11 +1107,28 @@ export async function rebuildRemoteArchiveRegistry(
     await options.keepAlive?.();
     try {
       const remainingBudget = REMOTE_ARCHIVE_REGISTRY_REBUILD_MAX_BYTES_PER_RUN - downloadedBytes;
+      const downloadCap = Math.min(MAX_BACKUP_ARCHIVE_BYTES, remainingBudget);
       let file: Awaited<ReturnType<RemoteBackupTransferSession['download']>>;
       try {
-        file = await session.download(
-          fileName, Math.min(MAX_BACKUP_ARCHIVE_BYTES, remainingBudget));
+        file = await session.download(fileName, downloadCap);
       } catch (error) {
+        // deep37440 C-M1: a size-limit failure is a property of
+        // the archive (its real size exceeds the cap the listing
+        // understated), not a transport failure: charge the cap
+        // actually transferred against this run's byte budget and
+        // negative-cache it, instead of re-downloading up to the
+        // cap on every run with the bytes uncounted. When the cap
+        // was the remaining run budget (below the archive cap),
+        // the archive may be legitimate — defer it, uncached.
+        if (error instanceof Error && /exceeds size limit/.test(error.message)) {
+          downloadedBytes += downloadCap;
+          if (downloadCap >= MAX_BACKUP_ARCHIVE_BYTES) {
+            recordFailure(fileName, listedSize);
+            skipped.push(fileName);
+            continue;
+          }
+          break;
+        }
         // deep3240: a transport failure says nothing about the
         // archive; do not negative-cache it for hours.
         downloadFailed = true;
@@ -1144,11 +1161,24 @@ export async function rebuildRemoteArchiveRegistry(
       const manifest = JSON.parse(new TextDecoder().decode(manifestBytes)) as {
         attachmentBlobs?: Array<{ blobName?: unknown; sizeBytes?: unknown; sha256Hex?: unknown }>;
       };
-      const refs: string[] = [];
+      // deep37440 C-L3: dedupe refs (a manifest repeating one blob
+      // inflated the registry past the index ref cap, making every
+      // later index save refuse) and skip + negative-cache an
+      // archive whose unique refs would exceed the cap, instead
+      // of registering it and poisoning the whole index. Blob
+      // entries commit only once the archive is accepted.
+      const refsSet = new Set<string>();
+      const pendingBlobs = new Map<string, { sizeBytes: number; sha256Hex?: string }>();
+      let refsOverCap = false;
       for (const blob of manifest.attachmentBlobs || []) {
         const blobName = String(blob?.blobName || '').trim();
         if (!blobName || !isSafeBackupAttachmentBlobName(blobName)) continue;
-        refs.push(blobName);
+        if (refsSet.has(blobName)) continue;
+        refsSet.add(blobName);
+        if (refsSet.size > REMOTE_ATTACHMENT_INDEX_MAX_REFS) {
+          refsOverCap = true;
+          break;
+        }
         // Restore the blob index entry too (size+hash from the signed
         // manifest). Sync-skip still content-hash-verifies the remote
         // blob before trusting it (deep480 #3), so this cannot skip
@@ -1157,9 +1187,23 @@ export async function rebuildRemoteArchiveRegistry(
         const sha256Hex = typeof blob.sha256Hex === 'string'
           && /^[0-9a-f]{64}$/i.test(blob.sha256Hex) ? blob.sha256Hex.toLowerCase() : undefined;
         if (Number.isFinite(sizeBytes) && sizeBytes >= 0 && !index.blobs.has(blobName)) {
-          index.blobs.set(blobName, { sizeBytes, ...(sha256Hex ? { sha256Hex } : {}) });
+          pendingBlobs.set(blobName, { sizeBytes, ...(sha256Hex ? { sha256Hex } : {}) });
         }
       }
+      if (!refsOverCap) {
+        const existingRefs = Array.from(index.archives.values())
+          .reduce((sum, existing) => sum + existing.length, 0);
+        if (existingRefs + refsSet.size > REMOTE_ATTACHMENT_INDEX_MAX_REFS) {
+          refsOverCap = true;
+        }
+      }
+      if (refsOverCap) {
+        recordFailure(fileName, listedSize || file.bytes.byteLength);
+        skipped.push(fileName);
+        continue;
+      }
+      for (const [blobName, entry] of pendingBlobs) index.blobs.set(blobName, entry);
+      const refs = [...refsSet];
       index.archives.set(fileName, refs);
       if (!index.archiveRegisteredAt.has(fileName)) {
         // deep3240: a future exportedAt must not pin this archive as
@@ -3330,10 +3374,16 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
     // decryption just to count legacy blobs. A null manifest leaves
     // the count unknown (null).
     const archiveManifest = readBackupArchiveManifest(remoteFile.bytes);
-    const legacyExternalAttachmentsWithoutHash: number | null = archiveManifest
-      ? (archiveManifest.attachmentBlobs || []).filter((blob) => !blob.sha256Hex).length
-      : null;
     const externalAttachments = archiveManifest?.attachmentStorage === 'external';
+    // deep37440 C-L1: only external blobs restore with size-only
+    // verification; inline blobs are inside the signed archive, so
+    // counting their missing manifest hashes warned about a
+    // downgrade that does not apply.
+    const legacyExternalAttachmentsWithoutHash: number | null = archiveManifest
+      ? (externalAttachments
+        ? (archiveManifest.attachmentBlobs || []).filter((blob) => !blob.sha256Hex).length
+        : 0)
+      : null;
     const warnings: string[] = [];
     if (!signaturePrecheck.signatureVerified && signaturePrecheck.warning) {
       warnings.push(signaturePrecheck.warning);

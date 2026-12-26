@@ -1342,7 +1342,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           : undefined;
         const serverSkipped = new Set(importResult.skippedIndexes);
         const importedCiphers = payload.ciphers.filter((_, index) => !serverSkipped.has(index));
-        return summarizeImportResult(importedCiphers, mode === 'original' ? Math.max(0, nextPayload.folders.length - importResult.skippedFolderCount) : 0, attachmentSummary, payload.skippedCount || 0, payload.droppedAttachmentCount || 0, payload.droppedPasskeyCount || 0, payload.droppedHistoryCount || 0, importResult.skippedItems, payload.unsupportedSectionCount || 0, payload.unsupportedSections || [], payload.additionalGroupingCount || 0, importResult.skippedFolderCount, importResult.skippedRelationshipCount, importResult.skippedFolderIndexes, importResult.skippedNestedCount, importResult.skippedNestedItems);
+        return summarizeImportResult(importedCiphers, mode === 'original' ? Math.max(0, nextPayload.folders.length - importResult.skippedFolderCount) : 0, attachmentSummary, payload.skippedCount || 0, payload.droppedAttachmentCount || 0, payload.droppedPasskeyCount || 0, payload.droppedHistoryCount || 0, importResult.skippedItems, payload.unsupportedSectionCount || 0, payload.unsupportedSections || [], payload.additionalGroupingCount || 0, importResult.skippedFolderCount, importResult.skippedRelationshipCount + (payload.skippedRelationshipCount || 0), importResult.skippedFolderIndexes, importResult.skippedNestedCount, importResult.skippedNestedItems);
       },
 
       async importEncryptedRaw(
@@ -1385,7 +1385,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           payload.unsupportedSections || [],
           payload.additionalGroupingCount || 0,
           importResult.skippedFolderCount,
-          importResult.skippedRelationshipCount,
+          importResult.skippedRelationshipCount + (payload.skippedRelationshipCount || 0),
           importResult.skippedFolderIndexes,
           importResult.skippedNestedCount,
           importResult.skippedNestedItems
@@ -1456,6 +1456,11 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         // two warnings are literal until then.)
         let skippedTrashedAttachments = 0;
         let skippedInvalidAttachments = 0;
+        // deep37440 D-M3: single attachments over the 100 MiB
+        // import limit are skipped with a warning so the rest of
+        // the package stays restorable, instead of producing an
+        // archive the importer refuses whole.
+        let skippedOversizedAttachments = 0;
         let damagedUnusedFolders = 0;
 
         const getPlainJson = async () => {
@@ -1497,6 +1502,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           skippedMissingAttachments = 0;
           skippedTrashedAttachments = 0;
           skippedInvalidAttachments = 0;
+          skippedOversizedAttachments = 0;
           // deep1440: bound total attachment bytes held in memory
           // during ZIP export (per-file and aggregate).
           let totalAttachmentBytes = 0;
@@ -1613,6 +1619,10 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
                 }
               }
               if (!plainBytes) throw new Error(`Failed to decrypt attachment ${attachmentId}`);
+              if (plainBytes.byteLength > 100 * 1024 * 1024) {
+                skippedOversizedAttachments += 1;
+                continue;
+              }
               const fileNameRaw = String(info.fileName || attachment?.fileName || '').trim();
               let fileName = fileNameRaw || `attachment-${attachmentId}`;
               if (fileNameRaw && looksLikeCipherString(fileNameRaw)) {
@@ -1771,6 +1781,9 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         }
         if (skippedInvalidAttachments > 0) {
           onNotify('warning', t('txt_export_attachments_skipped_invalid', { count: skippedInvalidAttachments }));
+        }
+        if (skippedOversizedAttachments > 0) {
+          onNotify('warning', t('txt_export_attachments_skipped_oversized', { count: skippedOversizedAttachments }));
         }
         if (damagedUnusedFolders > 0) {
           onNotify('warning', t('txt_export_damaged_unused_folders', { count: damagedUnusedFolders }));

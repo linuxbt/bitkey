@@ -1144,6 +1144,23 @@ export interface BackupSignerResetResult {
  * being trusted. The replacement is CAS-guarded on the previous keyId so a
  * concurrent reset cannot silently interleave.
  */
+// deep37440 C-L2: the signer replacement commits before its audit
+// row; an audit failure (including constructing the storage
+// handle) must never mask that committed result as a failed reset
+// — the admin would retry against a signer that already changed.
+async function writeSignerResetAuditBestEffort(
+  env: Env,
+  event: Parameters<typeof writeAuditEvent>[1]
+): Promise<void> {
+  try {
+    await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), event);
+  } catch (error) {
+    console.warn('Backup signer reset audit write failed', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 export async function resetBackupSignerKey(
   env: Env,
   userId: string,
@@ -1238,7 +1255,7 @@ export async function resetBackupSignerKey(
       // audit write entirely, so a completed reset left no trail —
       // record it here, marked pinFailed, then throw as before.
       if (!(error instanceof Error && /UNIQUE constraint failed/i.test(error.message))) {
-        await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
+        await writeSignerResetAuditBestEffort(env, {
           actorUserId: userId,
           action: 'backup_signer_key_reset',
           category: 'security',
@@ -1263,7 +1280,7 @@ export async function resetBackupSignerKey(
     }
   }
 
-  await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
+  await writeSignerResetAuditBestEffort(env, {
     actorUserId: userId,
     action: 'backup_signer_key_reset',
     category: 'security',

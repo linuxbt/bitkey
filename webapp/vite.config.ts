@@ -148,11 +148,14 @@ function isExpectedStaticResponse(pathname, response) {
 // The shell is HTML at a shell path whose body is the app document
 // (root mount point), not just any text/html the origin or a captive
 // portal happened to return for that navigation.
-async function isShellResponse(response, requestPathname) {
+async function isShellResponse(response, requestPathname, responseUrl = response.url) {
   if (!isHtmlResponse(response)) return false;
-  if (response.url) {
+  // deep37440: callers validating a synchronously-taken clone pass
+  // the original final URL explicitly; the redirect target check
+  // must not depend on what a clone reports as its URL.
+  if (responseUrl) {
     try {
-      const finalUrl = new URL(response.url);
+      const finalUrl = new URL(responseUrl);
       if (finalUrl.origin !== self.location.origin) return false;
       if (finalUrl.pathname !== requestPathname && !isShellPath(finalUrl.pathname)) return false;
     } catch {
@@ -267,12 +270,31 @@ async function networkFirstNavigation(request) {
   if (response.type === 'opaqueredirect') {
     return { response, warming: Promise.resolve() };
   }
+  // deep37440: the network response goes back first; shell
+  // validation, cache writes and dependency warming run as the
+  // waitUntil warming task. Cache Storage can reject (quota,
+  // private mode, eviction races) and a slow write must neither
+  // delay nor fail a navigation the network already answered.
+  // Clones are taken synchronously, before the browser starts
+  // consuming the returned body.
   let warming = Promise.resolve();
-  if (isShellPath(pathname) && await isShellResponse(response, pathname)) {
-    const cache = await caches.open(APP_SHELL_CACHE);
-    await cache.put('/', response.clone());
-    await cache.put('/index.html', response.clone());
-    warming = warmStaticDependencies(response.clone());
+  if (response.ok && isShellPath(pathname)) {
+    try {
+      const validationCopy = response.clone();
+      const shellCopy = response.clone();
+      const indexCopy = response.clone();
+      const warmingCopy = response.clone();
+      const finalUrl = response.url;
+      warming = (async () => {
+        try {
+          if (!(await isShellResponse(validationCopy, pathname, finalUrl))) return;
+          const cache = await caches.open(APP_SHELL_CACHE);
+          try { await cache.put('/', shellCopy); } catch { /* best effort */ }
+          try { await cache.put('/index.html', indexCopy); } catch { /* best effort */ }
+          await warmStaticDependencies(warmingCopy);
+        } catch { /* cache warming is best-effort */ }
+      })();
+    } catch { /* cloning failed: serve the response uncached */ }
   }
   if (response.ok) return { response, warming };
   // deep2520: only a 5xx (server error, e.g. mid-deploy) falls
@@ -312,21 +334,27 @@ async function warmStaticDependencies(response) {
 }
 
 async function cachedAppShell(request, withOfflineFallback = true) {
-  const cache = await caches.open(APP_SHELL_CACHE);
-  const url = new URL(request.url);
-  const candidates = [
-    [request, { ignoreSearch: true }],
-    [url.pathname, { ignoreSearch: true }],
-    ['/', undefined],
-    ['/index.html', undefined],
-  ];
-  for (const [key, options] of candidates) {
-    const cached = await cache.match(key, options);
-    if (!cached) continue;
-    if (isHtmlResponse(cached)) return cached;
-    // A poisoned or type-confused shell entry is evicted, not served.
-    try { await cache.delete(key, options); } catch { /* keep looking */ }
-  }
+  // deep37440: a Cache Storage failure here must degrade to the
+  // offline fallback (or null for the 5xx path), never reject the
+  // navigation.
+  try {
+    const cache = await caches.open(APP_SHELL_CACHE);
+    const url = new URL(request.url);
+    const candidates = [
+      [request, { ignoreSearch: true }],
+      [url.pathname, { ignoreSearch: true }],
+      ['/', undefined],
+      ['/index.html', undefined],
+    ];
+    for (const [key, options] of candidates) {
+      let cached;
+      try { cached = await cache.match(key, options); } catch { continue; }
+      if (!cached) continue;
+      if (isHtmlResponse(cached)) return cached;
+      // A poisoned or type-confused shell entry is evicted, not served.
+      try { await cache.delete(key, options); } catch { /* keep looking */ }
+    }
+  } catch { /* fall through to the offline fallback */ }
   if (!withOfflineFallback) return null;
   return new Response(OFFLINE_FALLBACK_HTML, {
     status: 200,
@@ -336,34 +364,63 @@ async function cachedAppShell(request, withOfflineFallback = true) {
 
 async function connectorNavigation(request) {
   const pathname = new URL(request.url).pathname;
-  const runtimeCache = await caches.open(RUNTIME_CACHE);
+  // deep37440: cache access is best-effort around the network
+  // response. Previously a rejected cache write landed in the same
+  // catch as a failed fetch, so a quota error replaced the fresh
+  // connector page with the offline fallback; a slow write also
+  // delayed the page. The write now runs as the waitUntil warming
+  // task and its failure changes nothing the user sees.
+  let runtimeCache = null;
+  try { runtimeCache = await caches.open(RUNTIME_CACHE); } catch { runtimeCache = null; }
+  let response;
   try {
-    const response = await fetch(request);
-    if (isHtmlResponse(response) && finalUrlPathIs(response, pathname)) {
-      // Key by pathname only: connector URLs can carry sensitive query
-      // parameters that must not persist in Cache Storage. The offline
-      // fallback below already matches with ignoreSearch.
-      await runtimeCache.put(pathname, response.clone());
-      await trimRuntimeCache(runtimeCache, 120);
-    }
-    return response;
+    response = await fetch(request);
   } catch {
-    const shellCache = await caches.open(APP_SHELL_CACHE);
-    for (const cache of [shellCache, runtimeCache]) {
-      const cached = await cache.match(request, { ignoreSearch: true });
-      if (cached && isHtmlResponse(cached)) return cached;
-    }
-    return new Response('WebAuthn connector is unavailable while offline.', {
-      status: 503,
-      headers: { 'Content-Type': 'text/plain; charset=UTF-8', 'X-Frame-Options': 'DENY', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store' },
-    });
+    try {
+      let shellCache = null;
+      try { shellCache = await caches.open(APP_SHELL_CACHE); } catch { shellCache = null; }
+      for (const cache of [shellCache, runtimeCache]) {
+        if (!cache) continue;
+        let cached;
+        try { cached = await cache.match(request, { ignoreSearch: true }); } catch { continue; }
+        if (cached && isHtmlResponse(cached)) {
+          return { response: cached, warming: Promise.resolve() };
+        }
+      }
+    } catch { /* fall through to the offline response */ }
+    return {
+      response: new Response('WebAuthn connector is unavailable while offline.', {
+        status: 503,
+        headers: { 'Content-Type': 'text/plain; charset=UTF-8', 'X-Frame-Options': 'DENY', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store' },
+      }),
+      warming: Promise.resolve(),
+    };
   }
+  let warming = Promise.resolve();
+  if (runtimeCache && isHtmlResponse(response) && finalUrlPathIs(response, pathname)) {
+    // The async task evaluates the clone synchronously, before the
+    // browser starts consuming the returned body. Key by pathname
+    // only: connector URLs can carry sensitive query parameters
+    // that must not persist in Cache Storage. The offline fallback
+    // above already matches with ignoreSearch.
+    warming = (async () => {
+      try {
+        await runtimeCache.put(pathname, response.clone());
+        await trimRuntimeCache(runtimeCache, 120);
+      } catch { /* cache write is best-effort */ }
+    })();
+  }
+  return { response, warming };
 }
 
 async function trimRuntimeCache(cache, maxEntries) {
-  const keys = await cache.keys();
-  if (keys.length <= maxEntries) return;
-  await Promise.all(keys.slice(0, keys.length - maxEntries).map((key) => cache.delete(key)));
+  // deep37440: trimming is cache housekeeping; its failure must
+  // never surface to a navigation or connector page.
+  try {
+    const keys = await cache.keys();
+    if (keys.length <= maxEntries) return;
+    await Promise.allSettled(keys.slice(0, keys.length - maxEntries).map((key) => cache.delete(key)));
+  } catch { /* best effort */ }
 }
 
 async function cacheFirst(request) {
@@ -404,7 +461,9 @@ async function cacheFirst(request) {
 
   const response = await fetch(request);
   if (isExpectedStaticResponse(pathname, response)) {
-    void runtimeCache.put(pathname, response.clone()).then(() => trimRuntimeCache(runtimeCache, 120));
+    void runtimeCache.put(pathname, response.clone())
+      .then(() => trimRuntimeCache(runtimeCache, 120))
+      .catch(() => { /* cache write is best-effort */ });
   }
   return response;
 }
@@ -421,7 +480,11 @@ self.addEventListener('fetch', (event) => {
   // Only the three known connector documents get this treatment; any
   // other *-connector.html path is an ordinary navigation.
   if (CONNECTOR_PATHS.has(url.pathname)) {
-    event.respondWith(connectorNavigation(request));
+    // deep37440: same shape as navigation below — the network
+    // response is served first, the cache write rides waitUntil.
+    const connector = connectorNavigation(request);
+    event.respondWith(connector.then((result) => result.response));
+    event.waitUntil(connector.then((result) => result.warming).catch(() => {}));
     return;
   }
 
@@ -569,6 +632,18 @@ for (const flag of ['ENABLE_API_KEY', 'ENABLE_SEND', 'ENABLE_INVITES']) {
 // would publish whatever it points at, and a symlinked dist would
 // make emptyOutDir/write land outside the tree. Assert at config
 // load — before any build step touches either path.
+// deep37440 F1: verbatim copying also publishes anything else that
+// lands in public/ — a vault export, backup archive or credential
+// file dropped there (or committed by mistake) would ship in dist
+// and be served unauthenticated. Only the extensions public/ uses
+// today may publish, and secret/export-shaped names are refused
+// even with an allowed extension. Adding a new asset type is a
+// deliberate edit to this allowlist.
+const PUBLIC_ASSET_EXTENSIONS = new Set([
+  '.png', '.ico', '.svg', '.webmanifest', '.html', '.js', '.md',
+]);
+const PUBLIC_SECRET_SHAPE_RE =
+  /(^|[._-])(secret|secrets|credential|credentials|export|backup|recovery|restore|token|password|passwd|private|keystore|seed|mnemonic|vault)([._-]|$)|^\.env|\.(env|pem|key|p12|pfx|kdbx|zip|json|csv|sql|toml|ya?ml|txt)$/i;
 function assertNoSymlinkedBuildPaths(): void {
   const publicDir = path.resolve(rootDir, 'public');
   const walk = (dir: string): void => {
@@ -577,7 +652,19 @@ function assertNoSymlinkedBuildPaths(): void {
       if (entry.isSymbolicLink()) {
         throw new Error(`Refusing to build: symlinked public asset ${full}`);
       }
-      if (entry.isDirectory()) walk(full);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      const ext = path.extname(entry.name).toLowerCase();
+      const extensionlessLicense = entry.name === 'LICENSE';
+      if ((!extensionlessLicense && !PUBLIC_ASSET_EXTENSIONS.has(ext))
+        || entry.name.startsWith('.')
+        || PUBLIC_SECRET_SHAPE_RE.test(entry.name)) {
+        throw new Error(
+          `Refusing to build: public asset ${full} is not a publishable static asset ` +
+          '(secret/export-shaped or non-allowlisted extension; public/ is copied verbatim into dist)');
+      }
     }
   };
   try {

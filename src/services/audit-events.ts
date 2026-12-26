@@ -167,7 +167,8 @@ const BOOLEAN_METADATA_KEYS = new Set([
   'success',
   'enabled',
   'pinPreviousSigner',
-  'legacyExternalAttachmentsWithoutHash',
+  // deep37440 C-L1: legacyExternalAttachmentsWithoutHash is a
+  // count, not a boolean — listing it here dropped it from audit.
   'reactivated',
   'used',
   'updatedKey',
@@ -302,6 +303,8 @@ function sanitizeMetadata(metadata: Record<string, unknown>): Record<string, unk
     if (SENSITIVE_KEY_RE.test(key)
       && !BOOLEAN_METADATA_KEYS.has(key)
       && key !== 'kem' && key !== 'publicKeyBytes'
+      // deep37440 C-L1: a count of hash-less blobs, not hash material.
+      && key !== 'legacyExternalAttachmentsWithoutHash'
       && key !== 'keyId' && key !== 'previousKeyId') continue;
     if (Array.isArray(value)) {
       clean[key] = value.length;
@@ -442,9 +445,14 @@ export function buildAuditLog(event: AuditEventInput): AuditLog {
     }
     metadataJson = JSON.stringify(kept);
   }
+  // deep37440 G-ML3: an overlong actor id becomes null, never a
+  // truncated prefix — a prefix can collide with (and be read as)
+  // a different real actor.
+  const actorUserId = event.actorUserId == null ? null : String(event.actorUserId);
   return {
     id: generateUUID(),
-    actorUserId: truncateAuditString(event.actorUserId, MAX_TARGET_ID_LENGTH),
+    actorUserId: actorUserId && actorUserId.length <= MAX_TARGET_ID_LENGTH
+      ? actorUserId : null,
     action: event.action,
     category: event.category,
     level: event.level || 'info',
@@ -463,17 +471,22 @@ export async function maybePruneAuditLogsAfterWrite(storage: StorageService): Pr
   }
 }
 
-async function insertAuditEvent(storage: StorageService, event: AuditEventInput): Promise<void> {
-  await storage.createAuditLog(buildAuditLog(event));
-  await maybePruneAuditLogs(storage);
+// Returns false when the row itself did not land (the sampled
+// writer rolls its window back then); the opportunistic prune
+// after a landed row is best-effort and never flips the result.
+async function insertAuditEvent(storage: StorageService, event: AuditEventInput): Promise<boolean> {
+  try {
+    await storage.createAuditLog(buildAuditLog(event));
+  } catch (error) {
+    console.error('audit log write failed', error);
+    return false;
+  }
+  await maybePruneAuditLogsAfterWrite(storage);
+  return true;
 }
 
 export async function writeAuditEvent(storage: StorageService, event: AuditEventInput): Promise<void> {
-  try {
-    await insertAuditEvent(storage, event);
-  } catch (error) {
-    console.error('audit log write failed', error);
-  }
+  await insertAuditEvent(storage, event);
 }
 
 export async function safeWriteAuditEvent(env: Env, event: AuditEventInput): Promise<void> {
@@ -532,13 +545,46 @@ export async function safeWriteAuditEventSampled(
   const count = (state?.suppressed ?? 0) + 1;
   // Claim the window synchronously, before awaiting the write, so a
   // concurrent burst in this isolate coalesces instead of all writing.
+  const claimed = { lastWrittenAt: nowMs, suppressed: 0 };
   auditSampleState.delete(sampleKey);
-  auditSampleState.set(sampleKey, { lastWrittenAt: nowMs, suppressed: 0 });
+  auditSampleState.set(sampleKey, claimed);
   pruneAuditSampleState(nowMs, intervalMs, sampleKey);
 
-  await safeWriteAuditEvent(env, count > 1
-    ? { ...event, metadata: { ...(event.metadata || {}), count } }
-    : event);
+  let written = false;
+  try {
+    written = await insertAuditEvent(
+      new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY),
+      count > 1
+        ? { ...event, metadata: { ...(event.metadata || {}), count } }
+        : event);
+  } catch {
+    written = false;
+  }
+  if (!written) {
+    // deep37440 G-ML3: the row never landed, so the claimed window
+    // must not suppress the next event for a full interval and the
+    // coalesced count must not vanish: roll the window back to the
+    // previous write (or already-expired when there was none) and
+    // record the whole count back into suppressed, plus any
+    // repeats coalesced while the failed write was in flight. A
+    // newer claim that already replaced ours keeps its window and
+    // inherits the count.
+    const current = auditSampleState.get(sampleKey);
+    if (current === claimed) {
+      auditSampleState.set(sampleKey, {
+        lastWrittenAt: state ? state.lastWrittenAt : nowMs - intervalMs,
+        suppressed: count + claimed.suppressed,
+      });
+    } else if (current) {
+      current.suppressed += count;
+    } else {
+      auditSampleState.set(sampleKey, {
+        lastWrittenAt: nowMs - intervalMs,
+        suppressed: count + claimed.suppressed,
+      });
+    }
+    return false;
+  }
   return true;
 }
 

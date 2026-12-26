@@ -10,7 +10,11 @@ import {
 import { freshActorAfterProof } from '../services/sensitive-operation';
 import {
   buildDomainsResponse,
+  customEquivalentDomainsSemanticKey,
   customRulesToActiveEquivalentDomains,
+  equivalentDomainGroupsSemanticKey,
+  excludedGlobalTypesSemanticKey,
+  hasCustomEquivalentDomainExcludedConflict,
   normalizeCustomEquivalentDomains,
   normalizeEquivalentDomains,
   normalizeExcludedGlobalTypes,
@@ -35,6 +39,104 @@ function firstPresent(payload: Record<string, unknown>, keys: string[]): unknown
     if (Object.prototype.hasOwnProperty.call(payload, key)) return payload[key];
   }
   return undefined;
+}
+
+// deep37440 G-M1: canonical comparison of all three stored groups.
+// Rule/group/domain order carries no autofill meaning, so a
+// reorder-only resubmit is a no-op: it must not bump the revision,
+// notify clients, write an audit row, or burn a step-up code.
+function canonicalDomainSettings(settings: {
+  equivalentDomains: string[][];
+  customEquivalentDomains: Array<{ id: string; domains: string[]; excluded: boolean }>;
+  excludedGlobalEquivalentDomains: number[];
+}): string {
+  const groups = settings.equivalentDomains
+    .map((group) => [...group].sort())
+    .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b), 'en'));
+  const rules = settings.customEquivalentDomains
+    .map((rule) => ({ id: rule.id, domains: [...rule.domains].sort(), excluded: rule.excluded }))
+    .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b), 'en'));
+  const excluded = [...settings.excludedGlobalEquivalentDomains].sort((a, b) => a - b);
+  return JSON.stringify([groups, rules, excluded]);
+}
+
+// deep37440 B4: camelCase/PascalCase (and excluded/global) alias
+// spellings of one field must agree SEMANTICALLY — compared after
+// normalization, so order/casing/www noise that normalization
+// erases passes, while a genuinely different second spelling is a
+// 400 instead of being silently shadowed by firstPresent. Inner
+// rule aliases (domains/Domains, id/Id, excluded/Excluded,
+// type/Type) get the same rule.
+function domainAliasConflict(payload: Record<string, unknown>): string | null {
+  const present = (keys: string[]) => keys.filter(
+    (key) => Object.prototype.hasOwnProperty.call(payload, key));
+  const groups: Array<[string, string[], (value: unknown) => string]> = [
+    ['equivalentDomains', ['equivalentDomains', 'EquivalentDomains'],
+      equivalentDomainGroupsSemanticKey],
+    ['customEquivalentDomains', ['customEquivalentDomains', 'CustomEquivalentDomains'],
+      customEquivalentDomainsSemanticKey],
+    ['excludedGlobalEquivalentDomains', [
+      'excludedGlobalEquivalentDomains', 'ExcludedGlobalEquivalentDomains',
+      'globalEquivalentDomains', 'GlobalEquivalentDomains',
+    ], excludedGlobalTypesSemanticKey],
+  ];
+  for (const [field, keys, semanticKey] of groups) {
+    const keysPresent = present(keys);
+    if (keysPresent.length < 2) continue;
+    const first = semanticKey(payload[keysPresent[0]]);
+    if (keysPresent.slice(1).some((key) => semanticKey(payload[key]) !== first)) {
+      return field;
+    }
+  }
+  const passwordKeys = present(['masterPasswordHash', 'MasterPasswordHash']);
+  if (passwordKeys.length > 1) {
+    const values = passwordKeys.map((key) => {
+      const value = payload[key];
+      return typeof value === 'string' ? value.trim() : null;
+    });
+    if (values.some((value) => value !== values[0])) return 'masterPasswordHash';
+  }
+  // Inner aliases inside custom rules and global entries.
+  for (const key of present(['customEquivalentDomains', 'CustomEquivalentDomains'])) {
+    const rules = payload[key];
+    if (!Array.isArray(rules)) continue;
+    for (const item of rules) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const record = item as Record<string, unknown>;
+      if ('domains' in record && 'Domains' in record
+        && equivalentDomainGroupsSemanticKey([record.domains])
+          !== equivalentDomainGroupsSemanticKey([record.Domains])) {
+        return 'customEquivalentDomains.domains';
+      }
+      if ('id' in record && 'Id' in record
+        && String(record.id ?? '').trim() !== String(record.Id ?? '').trim()) {
+        return 'customEquivalentDomains.id';
+      }
+      if ('excluded' in record && 'Excluded' in record
+        && (record.excluded === true) !== (record.Excluded === true)) {
+        return 'customEquivalentDomains.excluded';
+      }
+    }
+  }
+  for (const key of present([
+    'excludedGlobalEquivalentDomains', 'ExcludedGlobalEquivalentDomains',
+    'globalEquivalentDomains', 'GlobalEquivalentDomains',
+  ])) {
+    const entries = payload[key];
+    if (!Array.isArray(entries)) continue;
+    for (const item of entries) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const record = item as Record<string, unknown>;
+      if ('type' in record && 'Type' in record && record.type !== record.Type) {
+        return 'globalEquivalentDomains.type';
+      }
+      if ('excluded' in record && 'Excluded' in record
+        && (record.excluded === true) !== (record.Excluded === true)) {
+        return 'globalEquivalentDomains.excluded';
+      }
+    }
+  }
+  return null;
 }
 
 async function readPayload(request: Request): Promise<Record<string, unknown>> {
@@ -90,6 +192,32 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
       return errorResponse(`${field} must be an array`, 400);
     }
   }
+  // deep37440 B4: every alias spelling present must be an array —
+  // a non-array second spelling was silently shadowed.
+  for (const key of [
+    'equivalentDomains', 'EquivalentDomains',
+    'customEquivalentDomains', 'CustomEquivalentDomains',
+    'excludedGlobalEquivalentDomains', 'ExcludedGlobalEquivalentDomains',
+    'globalEquivalentDomains', 'GlobalEquivalentDomains',
+  ]) {
+    if (Object.prototype.hasOwnProperty.call(payload, key)
+      && payload[key] !== undefined && !Array.isArray(payload[key])) {
+      return errorResponse(`${key} must be an array`, 400);
+    }
+  }
+  const aliasConflict = domainAliasConflict(payload);
+  if (aliasConflict) {
+    return errorResponse(`Conflicting values for ${aliasConflict}`, 400);
+  }
+  // deep37440 B5: duplicate custom group with conflicting
+  // excluded flags is refused here (normalizer resolves stored
+  // copies excluded-wins).
+  const customForConflict = firstPresent(payload, [
+    'customEquivalentDomains', 'CustomEquivalentDomains']);
+  if (hasCustomEquivalentDomainExcludedConflict(customForConflict)) {
+    return errorResponse(
+      'Conflicting excluded values for a custom equivalent domain group', 400);
+  }
   const equivalentRaw = shapeFields[0][1];
   if (Array.isArray(equivalentRaw) && equivalentRaw.some((group) => !Array.isArray(group))) {
     return errorResponse('equivalentDomains entries must be arrays', 400);
@@ -142,9 +270,11 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
   // deep2760: a normalized no-op saves nothing, bumps nothing,
   // audits nothing — and, compared before step-up, burns no
   // one-time code. (Password above still gates the route.)
-  const sortedExcluded = (types: number[]) => [...types].sort((a, b) => a - b);
-  if (JSON.stringify([equivalentDomains, customEquivalentDomains, sortedExcluded(excludedGlobalEquivalentDomains)])
-    === JSON.stringify([current.equivalentDomains, current.customEquivalentDomains, sortedExcluded(current.excludedGlobalEquivalentDomains)])) {
+  // deep37440 G-M1: the comparison is canonical across all three
+  // groups, so a reorder-only resubmit is also a no-op.
+  if (canonicalDomainSettings({
+    equivalentDomains, customEquivalentDomains, excludedGlobalEquivalentDomains,
+  }) === canonicalDomainSettings(current)) {
     return jsonResponse(buildDomainsResponse(
       current.equivalentDomains,
       current.customEquivalentDomains,
@@ -190,6 +320,19 @@ export async function handleUpdateDomains(request: Request, env: Env, userId: st
   // deep5040: actor freshness re-check after proof, before the write.
   if (!await freshActorAfterProof(storage, user)) {
     return attachRotatedRecoveryCode(errorResponse('Account changed during verification; retry', 409), stepUpResult);
+  }
+  // deep37440 G-M1: a concurrent update during proof may have
+  // already landed exactly these rules; writing again would bump,
+  // notify and audit a change that is no longer a change.
+  const latest = await storage.getUserDomainSettings(userId);
+  if (canonicalDomainSettings({
+    equivalentDomains, customEquivalentDomains, excludedGlobalEquivalentDomains,
+  }) === canonicalDomainSettings(latest)) {
+    return attachRotatedRecoveryCode(jsonResponse(buildDomainsResponse(
+      latest.equivalentDomains,
+      latest.customEquivalentDomains,
+      latest.excludedGlobalEquivalentDomains
+    )), stepUpResult);
   }
 
   // Domain rules ride the sync payload, so a change (including revoking

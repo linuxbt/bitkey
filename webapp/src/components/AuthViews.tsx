@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { AlertTriangle, ArrowLeft, Eye, EyeOff, KeyRound, LogIn, LogOut, Unlock, UserPlus } from 'lucide-preact';
 import NetworkStatusBadge from '@/components/NetworkStatusBadge';
 import StandalonePageFrame from '@/components/StandalonePageFrame';
@@ -62,8 +62,30 @@ function PasswordField(props: {
   autoFocus?: boolean;
   autoComplete?: string;
   placeholder?: string;
+  // deep37440: which auth context this field belongs to (login /
+  // register / register-confirm / passkey-password / locked). The
+  // field is reused positionally across mode switches, so the
+  // reveal state must reset when the context changes — revealing
+  // the login password must not leave the register master password
+  // (or the unlock password) typing in plaintext.
+  resetKey: string;
 }) {
   const [show, setShow] = useState(false);
+  // deep37440: same rule as SecretInput — an external value change
+  // (parent cleared the password after submit/logout, account
+  // switch) re-masks; typing while revealed does not.
+  const lastTypedRef = useRef<string | null>(null);
+  useEffect(() => {
+    setShow(false);
+    lastTypedRef.current = props.value;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.resetKey]);
+  useEffect(() => {
+    if (lastTypedRef.current !== null && props.value !== lastTypedRef.current) {
+      setShow(false);
+    }
+    lastTypedRef.current = props.value;
+  }, [props.value]);
   return (
     <label className="field">
       <span>{props.label}</span>
@@ -75,7 +97,11 @@ function PasswordField(props: {
           autoCapitalize="none"
           autoCorrect="off"
           value={props.value}
-          onInput={(e) => props.onInput((e.currentTarget as HTMLInputElement).value)}
+          onInput={(e) => {
+            const next = (e.currentTarget as HTMLInputElement).value;
+            lastTypedRef.current = next;
+            props.onInput(next);
+          }}
           autoFocus={props.autoFocus}
           autoComplete={props.autoComplete}
           placeholder={props.placeholder}
@@ -153,6 +179,7 @@ export default function AuthViews(props: AuthViewsProps) {
             <PasswordField
               label={t('txt_master_password')}
               value={props.unlockPassword}
+              resetKey="locked"
               autoFocus
               autoComplete="current-password"
               placeholder={props.unlockPlaceholder}
@@ -247,12 +274,14 @@ export default function AuthViews(props: AuthViewsProps) {
             <PasswordField
               label={t('txt_master_password')}
               value={props.registerValues.password}
+              resetKey="register"
               autoComplete="new-password"
               onInput={(v) => props.onChangeRegister({ ...props.registerValues, password: v })}
             />
             <PasswordField
               label={t('txt_confirm_master_password')}
               value={props.registerValues.password2}
+              resetKey="register-confirm"
               autoComplete="new-password"
               onInput={(v) => props.onChangeRegister({ ...props.registerValues, password2: v })}
             />
@@ -333,6 +362,7 @@ export default function AuthViews(props: AuthViewsProps) {
               <PasswordField
                 label={t('txt_master_password')}
                 value={props.passkeyPassword}
+                resetKey="passkey-password"
                 autoFocus
                 autoComplete="current-password"
                 placeholder={props.authPlaceholder}
@@ -365,6 +395,7 @@ export default function AuthViews(props: AuthViewsProps) {
           <PasswordField
             label={t('txt_master_password')}
             value={props.loginValues.password}
+            resetKey="login"
             autoComplete="current-password"
             placeholder={props.authPlaceholder}
             onInput={(v) => props.onChangeLogin({ ...props.loginValues, password: v })}

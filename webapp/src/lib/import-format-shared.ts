@@ -51,6 +51,9 @@ export function skipImportItem(result: CiphersImportPayload): void {
 // custom fields that merely mention files.
 const DROPPED_ATTACHMENT_ARRAY_KEYS = new Set([
   'attachments',
+  // deep37440: the attachments2 alias carries the same metadata
+  // and must count as dropped too, not vanish uncounted.
+  'attachments2',
   'fileattachments',
   'file_attachments',
   'attachedfiles',
@@ -209,6 +212,12 @@ export function normalizeUri(raw: string): string | null {
   // different resource (signed URLs, deep links). Overlong URIs are
   // named by the oversized-field precheck and skipped by the server
   // with a reason, instead of importing a mangled URI as success.
+  // deep37440: a non-HTTP scheme (mailto:, tel:, androidapp:, ...)
+  // is already a complete URI — never rewrite it to
+  // http://mailto:... just because it contains a dot. A dotted
+  // prefix followed by a port is host:port, not a scheme.
+  const scheme = s.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):([\s\S]*)$/);
+  if (scheme && !(scheme[1].includes('.') && /^\d/.test(scheme[2]))) return s;
   if (!s.includes('://') && s.includes('.')) return `http://${s}`;
   return s;
 }
@@ -329,8 +338,22 @@ function parseCsvRowCells(source: string): string[] {
 }
 
 export function parseSerializedUris(raw: string): string[] {
+  return parseSerializedUriList(raw, false);
+}
+
+// deep37440: duplicate-preserving variant. The Bitwarden CSV
+// uriMatches extension aligns by position with the exported URI
+// list; deduping here first shifted every later match onto the
+// wrong URI when the list contained a repeat. Callers that pair
+// per-URI metadata parse with duplicates kept, then dedupe the
+// pairs.
+export function parseSerializedUriList(raw: string, keepDuplicates: boolean): string[] {
   const source = txt(raw);
   if (!source) return [];
+  const finish = (parts: string[]): string[] => {
+    if (!keepDuplicates) return normalizeUriList(parts);
+    return parts.map((part) => normalizeUri(part)).filter((uri): uri is string => !!uri);
+  };
 
   // Nested-CSV shape: a quoted field at the start or right after a
   // comma. This is how a URI containing a comma/quote round-trips;
@@ -339,11 +362,11 @@ export function parseSerializedUris(raw: string): string[] {
   // exporters keep the heuristic, which protects commas inside a
   // single unquoted URI.
   if (/(^|,)\s*"/.test(source)) {
-    return normalizeUriList(parseCsvRowCells(source).map((part) => txt(part)).filter(Boolean));
+    return finish(parseCsvRowCells(source).map((part) => txt(part)).filter(Boolean));
   }
 
   const newlineParts = source
-    .split(/\r?\n/)
+    .split(/\r\n|\r|\n/)
     .map((part) => txt(part))
     .filter(Boolean);
 
@@ -352,12 +375,12 @@ export function parseSerializedUris(raw: string): string[] {
       ? newlineParts
       : source.includes(',')
         ? source
-            .split(/,(?=\s*(?:[a-z][a-z0-9+.-]*:\/\/|www\.|[a-z0-9.-]+\.[a-z]{2,}(?:[/:?#]|$)))/i)
+            .split(/,(?=\s*(?:[a-z][a-z0-9+.-]*:\/\/|(?:mailto|tel|sms|androidapp|iosapp|otpauth):|www\.|[a-z0-9.-]+\.[a-z]{2,}(?:[/:?#]|$)))/i)
             .map((part) => txt(part))
             .filter(Boolean)
         : [source];
 
-  return normalizeUriList(parts);
+  return finish(parts);
 }
 
 export function nameFromUrl(raw: string): string | null {
@@ -420,7 +443,7 @@ export function parseCardExpiry(raw: string): { month: string | null; year: stri
   return { month: null, year: null };
 }
 
-export function parseCsv(raw: string): CsvRow[] {
+function parseCsvCellRows(raw: string): string[][] {
   const rows: string[][] = [];
   let cell = '';
   let row: string[] = [];
@@ -450,7 +473,11 @@ export function parseCsv(raw: string): CsvRow[] {
       fieldStart = true;
       continue;
     }
-    if (ch === '\n') {
+    // deep37440: CR, LF and CRLF all terminate a row — a
+    // CR-only file (classic Mac / some exporters) used to parse
+    // as one giant row and import nothing/garbage.
+    if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && raw[i + 1] === '\n') i++;
       row.push(cell);
       rows.push(row);
       row = [];
@@ -458,19 +485,41 @@ export function parseCsv(raw: string): CsvRow[] {
       fieldStart = true;
       continue;
     }
-    if (ch === '\r') continue;
     if (ch !== ' ' && ch !== '\t') fieldStart = false;
     cell += ch;
   }
   row.push(cell);
   rows.push(row);
+  return rows;
+}
+
+export function parseCsv(raw: string): CsvRow[] {
+  const rows = parseCsvCellRows(raw);
   const headerIndex = rows.findIndex((r) => r.some((c) => txt(c)));
   if (headerIndex < 0) return [];
   const nonEmpty = rows.slice(headerIndex).filter((r) => r.some((c) => c.length > 0));
   const headers = nonEmpty[0].map((h, index) => txt(index === 0 ? h.replace(/^\uFEFF/, '') : h));
+  // deep37440: a duplicated header silently overwrote the first
+  // column with the second; a row wider than the header silently
+  // dropped its extra cells. Both are refused loudly instead of
+  // importing a shifted/partial credential set as success.
+  // Trailing empty cells (a trailing comma) stay harmless.
+  const seenHeaders = new Set<string>();
+  for (const header of headers) {
+    if (!header) continue;
+    if (seenHeaders.has(header)) {
+      throw new Error(`CSV file has a duplicate column header: ${header}`);
+    }
+    seenHeaders.add(header);
+  }
   const out: CsvRow[] = [];
   for (let i = 1; i < nonEmpty.length; i++) {
     const values = nonEmpty[i];
+    if (values.length > headers.length
+      && values.slice(headers.length).some((c) => c.length > 0)) {
+      throw new Error(
+        `CSV row ${i + 1} has more columns than the header row`);
+    }
     const obj: CsvRow = {};
     for (let c = 0; c < headers.length; c++) {
       if (headers[c]) obj[headers[c]] = values[c] ?? '';
@@ -481,50 +530,7 @@ export function parseCsv(raw: string): CsvRow[] {
 }
 
 export function parseCsvRows(raw: string): string[][] {
-  const rows: string[][] = [];
-  let cell = '';
-  let row: string[] = [];
-  let inQuotes = false;
-  // deep1320: a quote only opens a quoted field at a field start;
-  // mid-field quotes (e.g. in a password) stay literal.
-  let fieldStart = true;
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i];
-    if (inQuotes) {
-      if (ch === '"') {
-        if (raw[i + 1] === '"') {
-          cell += '"';
-          i++;
-        } else inQuotes = false;
-      } else cell += ch;
-      continue;
-    }
-    if (ch === '"' && fieldStart) {
-      inQuotes = true;
-      fieldStart = false;
-      continue;
-    }
-    if (ch === ',') {
-      row.push(cell);
-      cell = '';
-      fieldStart = true;
-      continue;
-    }
-    if (ch === '\n') {
-      row.push(cell);
-      rows.push(row);
-      row = [];
-      cell = '';
-      fieldStart = true;
-      continue;
-    }
-    if (ch === '\r') continue;
-    if (ch !== ' ' && ch !== '\t') fieldStart = false;
-    cell += ch;
-  }
-  row.push(cell);
-  rows.push(row);
-  return rows.filter((r) => r.some((c) => txt(c)));
+  return parseCsvCellRows(raw).filter((r) => r.some((c) => txt(c)));
 }
 
 export function processKvp(cipher: Record<string, unknown>, key: string, value: string, hidden = false): void {
