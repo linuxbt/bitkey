@@ -4,6 +4,9 @@ import { enforceInstanceDailyLimit, refundInstanceDailyLimit } from '../services
 import {
   type BackupArchiveBundle,
   MAX_BACKUP_ARCHIVE_BYTES,
+  MAX_BACKUP_DB_JSON_BYTES,
+  MAX_BACKUP_MANIFEST_BYTES,
+  MAX_BACKUP_SIGNATURE_BYTES,
   buildBackupArchive,
   assertBackupArchiveExportedAtConfirmed,
   inspectBackupArchiveFileNameChecksum,
@@ -2041,6 +2044,103 @@ async function sha256HexOfBytes(bytes: Uint8Array): Promise<string> {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+export interface RemoteBackupSignaturePrecheck {
+  signatureVerified: boolean;
+  warning: string | null;
+}
+
+/**
+ * Signature precheck for a downloaded remote archive, run by the
+ * integrity inspection (reported as signatureVerified + warning) and
+ * by remote restore after the filename checksum but BEFORE the
+ * single-use step-up proof and the daily restore quota, so a forged
+ * or tampered archive burns neither. The signed dbJsonHash is bound
+ * explicitly to the actual db.json / db.inner bytes in the archive;
+ * db.inner is hashed as ciphertext and never decrypted here. The
+ * manifest signature itself is then verified with the same check
+ * the durable-object import runs (assertPlaintextRestoreSignature:
+ * signer trust, manifest hash, attachments hash), which stays in
+ * place as the final verification on the re-downloaded bytes — this
+ * precheck only fails earlier, it does not replace it. Encrypted V4
+ * archives (db.enc) cannot be bound server-side: the signed payload
+ * hash covers bytes inside the outer container, so they report
+ * unverified with a warning instead of a false pass.
+ */
+export async function verifyRemoteBackupArchiveSignature(
+  env: Env,
+  bytes: Uint8Array
+): Promise<RemoteBackupSignaturePrecheck> {
+  const fail = (warning: string): RemoteBackupSignaturePrecheck =>
+    ({ signatureVerified: false, warning });
+  try {
+    if (bytes.byteLength > MAX_BACKUP_ARCHIVE_BYTES) {
+      return fail('Remote backup archive is too large; its signature was not verified');
+    }
+    const entryCaps = {
+      'manifest.json': MAX_BACKUP_MANIFEST_BYTES,
+      'signature.json': MAX_BACKUP_SIGNATURE_BYTES,
+      'db.json': MAX_BACKUP_DB_JSON_BYTES,
+      'db.inner': MAX_BACKUP_DB_JSON_BYTES + 1024,
+    };
+    let hasDbEnc = false;
+    const attachmentNames: string[] = [];
+    const files = unzipBackupArchiveEntries(bytes, entryCaps, (name) => {
+      if (name === 'db.enc') hasDbEnc = true;
+      else if (name.startsWith('attachments/')) attachmentNames.push(name);
+    });
+    if (hasDbEnc) {
+      return fail(
+        'Encrypted Backup V4 archive signature cannot be verified by the server ' +
+        '(the signed payload is inside the encrypted container); decrypt it locally ' +
+        'with the recovery CLI, whose output archive is signature-checked before restore');
+    }
+    if (files['db.json'] && files['db.inner']) {
+      return fail('Backup archive contains both db.json and db.inner; refusing to restore');
+    }
+    const dbBytes = files['db.inner'] || files['db.json'];
+    if (!files['manifest.json'] || !dbBytes) {
+      return fail(
+        'Backup archive is missing manifest.json or a db.json/db.inner within the ' +
+        'restore size limit; its signature cannot be verified');
+    }
+    if (!files['signature.json']) {
+      return fail('Backup archive is not signed; signed archives are required');
+    }
+    let signedDbJsonHash = '';
+    try {
+      const signature = JSON.parse(new TextDecoder().decode(files['signature.json'])) as {
+        signedFields?: { dbJsonHash?: unknown };
+      };
+      signedDbJsonHash = String(signature?.signedFields?.dbJsonHash ?? '').trim().toLowerCase();
+    } catch {
+      return fail('Backup signature is malformed');
+    }
+    if (!/^[0-9a-f]{64}$/.test(signedDbJsonHash)
+      || signedDbJsonHash !== await sha256HexOfBytes(dbBytes)) {
+      return fail(
+        'Backup signature dbJsonHash does not match the archive db.json/db.inner bytes; ' +
+        'the archive may be forged or tampered with');
+    }
+    // Inline attachment bytes feed the signed attachmentsHash, so the
+    // full check needs them too. Extraction stays bounded by the
+    // selective unzipper's declared-size caps (64 MiB total).
+    const verifyFiles = attachmentNames.length
+      ? unzipBackupArchiveEntries(bytes, {
+        ...entryCaps,
+        ...Object.fromEntries(
+          attachmentNames.map((name) => [name, MAX_BACKUP_ARCHIVE_BYTES])),
+      })
+      : files;
+    const { assertPlaintextRestoreSignature } = await import('../services/backup-v4');
+    await assertPlaintextRestoreSignature(env, verifyFiles);
+    return { signatureVerified: true, warning: null };
+  } catch (error) {
+    return fail(error instanceof Error && error.message
+      ? `Remote backup signature verification failed: ${error.message}`
+      : 'Remote backup signature verification failed');
+  }
+}
+
 /** Stash the confirmation; returns the stored value for exact-match cleanup.
  * deep4320: CAS — a live stash is never overwritten by a concurrent
  * restore (the first restore's runner would consume/mismatch the
@@ -2874,6 +2974,10 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
     const destination = requireBackupDestination(settings, body.destinationId || null);
     const remoteFile = await downloadRemoteBackupFile(destination, path, env.BACKUP_ALLOWED_HOSTS);
     const integrity = await inspectBackupArchiveFileNameChecksum(remoteFile.bytes, remoteFile.fileName || path);
+    // Signature precheck at inspect time too, so the admin sees
+    // signatureVerified (and the warning when it fails) before
+    // confirming exportedAt or spending a step-up code on restore.
+    const signaturePrecheck = await verifyRemoteBackupArchiveSignature(env, remoteFile.bytes);
     // Surface the legacy downgrade BEFORE restore: external attachment
     // blobs whose signed manifest entry carries no SHA-256 can only be
     // size-checked at restore time. Best-effort (encrypted V4 archives
@@ -2888,12 +2992,30 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
     }
     const archiveManifest = readBackupArchiveManifest(remoteFile.bytes);
     const externalAttachments = archiveManifest?.attachmentStorage === 'external';
+    const warnings: string[] = [];
+    if (!signaturePrecheck.signatureVerified && signaturePrecheck.warning) {
+      warnings.push(signaturePrecheck.warning);
+    }
+    if (legacyExternalAttachmentsWithoutHash) {
+      warnings.push(
+        `${legacyExternalAttachmentsWithoutHash} external attachment blob(s) in this legacy archive have no ` +
+        'SHA-256 in the signed manifest and will be restored with size-only verification');
+    } else if (legacyExternalAttachmentsWithoutHash === null && !integrity.encryptedV4) {
+      // deep6000: manifest parse failure on a non-V4 archive
+      // left the legacy downgrade state unknown with no warning
+      // at all (V4 parse failure is expected and already
+      // covered by the external guidance).
+      warnings.push(
+        'Could not parse this archive manifest; whether its external attachment blobs ' +
+        'carry SHA-256 hashes is unknown');
+    }
     await writeAuditLog(storage, actorUser.id, 'admin.backup.remote.inspect', 'backup', destination.id, {
       ...getBackupDestinationSummary(destination),
       remotePath: path,
       fileName: remoteFile.fileName || path.split('/').pop() || path,
       externalAttachmentCount: externalAttachments ? (archiveManifest?.attachmentBlobs || []).length : 0,
       legacyExternalAttachmentsWithoutHash,
+      signatureVerified: signaturePrecheck.signatureVerified,
     }, request);
     return jsonResponse({
       object: 'backup-remote-integrity',
@@ -2914,25 +3036,8 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
         }
         : {}),
       legacyExternalAttachmentsWithoutHash,
-      ...(legacyExternalAttachmentsWithoutHash
-        ? {
-          warnings: [
-            `${legacyExternalAttachmentsWithoutHash} external attachment blob(s) in this legacy archive have no ` +
-            'SHA-256 in the signed manifest and will be restored with size-only verification',
-          ],
-        }
-        // deep6000: manifest parse failure on a non-V4 archive
-        // left the legacy downgrade state unknown with no warning
-        // at all (V4 parse failure is expected and already
-        // covered by the external guidance).
-        : legacyExternalAttachmentsWithoutHash === null && !integrity.encryptedV4
-          ? {
-            warnings: [
-              'Could not parse this archive manifest; whether its external attachment blobs ' +
-              'carry SHA-256 hashes is unknown',
-            ],
-          }
-          : {}),
+      signatureVerified: signaturePrecheck.signatureVerified,
+      ...(warnings.length ? { warnings } : {}),
     });
   } catch (error) {
     return errorResponse(error instanceof Error ? error.message : 'Remote backup integrity inspection failed', 409);
@@ -3039,6 +3144,18 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
       remoteFile.bytes, remoteFile.fileName || path);
     if (!checksumOk && body.allowChecksumMismatch !== true) {
       return errorResponse('Remote backup file checksum does not match its filename', 400);
+    }
+    // Signature precheck on the same downloaded bytes, still before
+    // the single-use step-up proof and the daily restore quota: a
+    // forged/tampered archive (manifest signature or signed
+    // dbJsonHash not binding the actual db.json/db.inner bytes) is
+    // refused explicitly here instead of burning both and failing
+    // in the durable runner. The runner/import final signature
+    // verification on its re-downloaded bytes is unchanged.
+    const signaturePrecheck = await verifyRemoteBackupArchiveSignature(env, remoteFile.bytes);
+    if (!signaturePrecheck.signatureVerified) {
+      return errorResponse(
+        signaturePrecheck.warning || 'Remote backup signature verification failed', 400);
     }
     const stepUpError = await requireStepUpProof(
       actorUser, env, body as Record<string, unknown>, stepUpResult);

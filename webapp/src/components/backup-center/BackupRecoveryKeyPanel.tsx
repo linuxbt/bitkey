@@ -4,6 +4,7 @@ import { t } from '@/lib/i18n';
 import {
   BACKUP_RECOVERY_MIN_PASSPHRASE_LENGTH,
   generateBackupRecoveryKey,
+  validateRecoveryPassphrase,
   verifyBackupRecoveryFile,
   type BackupRecoveryKeyMaterial,
 } from '@/lib/backup-recovery';
@@ -38,7 +39,7 @@ const MAX_RECOVERY_FILE_BYTES = 64 * 1024;
 
 async function readSelectedRecoveryFile(file: File): Promise<SelectedRecoveryFile> {
   if (file.size > MAX_RECOVERY_FILE_BYTES) {
-    throw new Error('That file is too large to be a recovery file.');
+    throw new Error(t('txt_backup_recovery_key_file_too_large'));
   }
   return { name: file.name, text: await file.text() };
 }
@@ -88,11 +89,19 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
     };
   }, [open]);
 
-  const passphraseTooShort = passphrase.length > 0 && passphrase.length < BACKUP_RECOVERY_MIN_PASSPHRASE_LENGTH;
+  // An active key blocks generation and import-registration (the
+  // server refuses a second active key); retire it first, below.
+  const hasActiveKey = !!activeKey?.keyId;
+  // Shared policy, not length-only: the error names the missing
+  // requirement (length, uppercase, lowercase, digit, special
+  // character, or edge whitespace) before generation is attempted.
+  const passphraseError = passphrase ? validateRecoveryPassphrase(passphrase) : null;
   const passphraseMismatch = passphraseConfirm.length > 0 && passphrase !== passphraseConfirm;
   const canGenerate =
+    !hasActiveKey &&
     !generating &&
-    passphrase.length >= BACKUP_RECOVERY_MIN_PASSPHRASE_LENGTH &&
+    passphrase.length > 0 &&
+    !passphraseError &&
     passphrase === passphraseConfirm;
   const readBackVerified = !!material && readBackVerifiedKeyId === material.keyId && !!readBackFile;
 
@@ -145,7 +154,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
       setReadBackFile(await readSelectedRecoveryFile(file));
       setError('');
     } catch (err) {
-      setError(errorMessage(err, 'Could not read the selected recovery file.'));
+      setError(errorMessage(err, t('txt_backup_recovery_key_read_failed')));
     }
   }
 
@@ -157,16 +166,13 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
       const verified = await verifyBackupRecoveryFile(readBackFile.text, registerPassphrase);
       if (verified.keyId !== material.keyId) {
         setReadBackVerifiedKeyId('');
-        setError(
-          'The selected file is a different recovery key than the one just generated. ' +
-          'Select the backup-private file you just downloaded.'
-        );
+        setError(t('txt_backup_recovery_key_readback_mismatch'));
         return;
       }
       setReadBackVerifiedKeyId(verified.keyId);
     } catch (err) {
       setReadBackVerifiedKeyId('');
-      setError(errorMessage(err, 'Recovery file verification failed.'));
+      setError(errorMessage(err, t('txt_backup_recovery_key_verify_failed')));
     } finally {
       setVerifyingReadBack(false);
     }
@@ -179,7 +185,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
     // in-memory material would happily register a key nobody holds.
     // Registration requires the re-selected downloaded file to have
     // verified against the passphrase, and PoP answers from that file.
-    if (!material || registering || !masterPassword.trim() || !readBackVerified || !registerPassphrase) return;
+    if (hasActiveKey || !material || registering || !masterPassword.trim() || !readBackVerified || !registerPassphrase) return;
     setRegistering(true);
     setError('');
     try {
@@ -215,12 +221,12 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
       setImportFile(await readSelectedRecoveryFile(file));
       setError('');
     } catch (err) {
-      setError(errorMessage(err, 'Could not read the selected recovery file.'));
+      setError(errorMessage(err, t('txt_backup_recovery_key_read_failed')));
     }
   }
 
   async function handleVerifyImport() {
-    if (!importFile || !importPassphrase || verifyingImport) return;
+    if (hasActiveKey || !importFile || !importPassphrase || verifyingImport) return;
     setVerifyingImport(true);
     setError('');
     try {
@@ -230,14 +236,14 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
       setImportVerified(verified);
     } catch (err) {
       setImportVerified(null);
-      setError(errorMessage(err, 'Recovery file verification failed.'));
+      setError(errorMessage(err, t('txt_backup_recovery_key_verify_failed')));
     } finally {
       setVerifyingImport(false);
     }
   }
 
   async function handleRegisterImported() {
-    if (!importFile || !importVerified || registering || !masterPassword.trim() || !importPassphrase) return;
+    if (hasActiveKey || !importFile || !importVerified || registering || !masterPassword.trim() || !importPassphrase) return;
     setRegistering(true);
     setError('');
     try {
@@ -258,7 +264,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
       props.onNotify(
         'success',
         response.reactivated
-          ? 'Retired recovery key reactivated. Remote backup schedules stay off until you re-enable them.'
+          ? t('txt_backup_recovery_key_reactivated')
           : t('txt_backup_recovery_key_registered')
       );
     } catch (err) {
@@ -364,10 +370,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
       {retireNotice ? (
         <div className="backup-recovery-warning" role="alert">
           <p>
-            {`Recovery key ${retireNotice.keyId} retired. ` +
-              `${retireNotice.disabledScheduleCount} remote backup schedule(s) were turned off and will not run ` +
-              'until you register a recovery key and re-enable them. ' +
-              'Retirement is reversible until another key replaces it: import this key\u2019s recovery file below to reactivate it.'}
+            {t('txt_backup_recovery_key_retired_notice', { keyId: retireNotice.keyId, count: retireNotice.disabledScheduleCount })}
           </p>
         </div>
       ) : null}
@@ -375,6 +378,16 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
       {open ? (
         <div className="backup-recovery-body">
           <p className="backup-recovery-note">{t('txt_backup_recovery_key_local_only')}</p>
+
+          {hasActiveKey ? (
+            <div className="backup-recovery-warning" role="alert">
+              <p>
+                {`A recovery key is already active (${activeKey?.keyId}). ` +
+                  'Generating a new key and importing/registering another key are disabled: ' +
+                  'retire the active key below first.'}
+              </p>
+            </div>
+          ) : null}
 
           {!material ? (
             <>
@@ -385,7 +398,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                   type="password"
                   autoComplete="off"
                   value={passphrase}
-                  disabled={generating}
+                  disabled={generating || hasActiveKey}
                   onInput={(event) => setPassphrase((event.currentTarget as HTMLInputElement).value)}
                 />
                 <small className="field-help">
@@ -398,11 +411,11 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                   type="password"
                   autoComplete="off"
                   value={passphraseConfirm}
-                  disabled={generating}
+                  disabled={generating || hasActiveKey}
                   onInput={(event) => setPassphraseConfirm((event.currentTarget as HTMLInputElement).value)}
                 />
               </label>
-              {passphraseTooShort ? <p className="field-error">{t('txt_backup_recovery_key_passphrase_too_short', { min: String(BACKUP_RECOVERY_MIN_PASSPHRASE_LENGTH) })}</p> : null}
+              {passphraseError ? <p className="field-error">{passphraseError}</p> : null}
               {passphraseMismatch ? <p className="field-error">{t('txt_backup_recovery_key_passphrase_mismatch')}</p> : null}
               <button type="button" className="btn btn-primary" disabled={!canGenerate || props.disableWhileBusy} onClick={() => void handleGenerate()}>
                 {generating ? t('txt_backup_recovery_key_generating') : t('txt_backup_recovery_key_generate')}
@@ -419,7 +432,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                 <input
                   type="file"
                   accept=".json,.bitkey,application/json"
-                  disabled={verifyingImport || registering}
+                  disabled={hasActiveKey || verifyingImport || registering}
                   onChange={(event) => void handleSelectImportFile((event.currentTarget as HTMLInputElement).files?.[0] || null)}
                 />
               </label>
@@ -430,7 +443,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                   type="password"
                   autoComplete="off"
                   value={importPassphrase}
-                  disabled={verifyingImport || registering}
+                  disabled={hasActiveKey || verifyingImport || registering}
                   onInput={(event) => {
                     setImportPassphrase((event.currentTarget as HTMLInputElement).value);
                     setImportVerified(null);
@@ -440,7 +453,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
               <button
                 type="button"
                 className="btn btn-secondary"
-                disabled={verifyingImport || registering || props.disableWhileBusy || !importFile || !importPassphrase}
+                disabled={hasActiveKey || verifyingImport || registering || props.disableWhileBusy || !importFile || !importPassphrase}
                 onClick={() => void handleVerifyImport()}
               >
                 {verifyingImport ? t('txt_backup_recovery_key_verifying') : t('txt_backup_recovery_key_verify_file')}
@@ -455,7 +468,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                   <button
                     type="button"
                     className="btn btn-primary"
-                    disabled={registering || props.disableWhileBusy || !masterPassword.trim()}
+                    disabled={hasActiveKey || registering || props.disableWhileBusy || !masterPassword.trim()}
                     onClick={() => void handleRegisterImported()}
                   >
                     {registering ? t('txt_backup_recovery_key_registering') : t('txt_backup_recovery_key_register')}
@@ -521,7 +534,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                 </button>
                 {readBackVerified ? (
                   <p className="backup-recovery-downloaded">
-                    {`Downloaded copy verified for key ${readBackVerifiedKeyId}.`}
+                    {t('txt_backup_recovery_key_readback_verified', { keyId: readBackVerifiedKeyId })}
                   </p>
                 ) : null}
               </div>
@@ -544,13 +557,13 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                   <p className="field-error">{t('txt_backup_recovery_key_download_first')}</p>
                 ) : !readBackVerified ? (
                   <p className="field-error">
-                    Verify the downloaded recovery file above before registering.
+                    {t('txt_backup_recovery_key_verify_before_register')}
                   </p>
                 ) : null}
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={registering || props.disableWhileBusy || !masterPassword.trim() || !readBackVerified || !registerPassphrase}
+                  disabled={hasActiveKey || registering || props.disableWhileBusy || !masterPassword.trim() || !readBackVerified || !registerPassphrase}
                   onClick={() => void handleRegister()}
                 >
                   {registering ? t('txt_backup_recovery_key_registering') : t('txt_backup_recovery_key_register')}
@@ -568,8 +581,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
               <h4>{t('txt_backup_recovery_key_retire_title')}</h4>
               <p>{t('txt_backup_recovery_key_retire_help')}</p>
               <p>
-                The number of remote backup schedules this turns off is shown after retiring;
-                they stay off until you register a recovery key and re-enable them.
+                {t('txt_backup_recovery_key_retire_schedule_note')}
               </p>
               {masterPasswordField(retiring)}
               {stepUpField}

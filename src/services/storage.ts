@@ -213,9 +213,14 @@ import { RateLimitService } from './ratelimit';
 const TWO_FACTOR_REMEMBER_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // IMPORTANT:
-// Bump this whenever src/services/storage-schema.ts or migrations/0001_init.sql
-// changes. Existing D1 installs only rerun ensureStorageSchema() when this value
-// differs from config.schema.version.
+// Bump this whenever src/services/storage-schema.ts,
+// src/services/storage-quota.ts (its quota triggers/indexes are part of
+// the schema ensureStorageSchema() installs), migrations/0001_init.sql,
+// or a src/config/limits.ts value baked into that DDL (the storage
+// quotas storage-quota.ts interpolates into its triggers) changes.
+// Existing D1 installs only rerun ensureStorageSchema() when this value
+// differs from config.schema.version, so an unbumped change there
+// never reaches them.
 const STORAGE_SCHEMA_VERSION = '2026-12-24-deep3840'; // deep3840: send quota non-growth gate + ciphers(user_id,created_at) index reach existing DBs
 const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'used_refresh_tokens', 'instance_file_usage', 'user_vault_usage', 'login_attempts_ip', 'rate_limit_buckets', 'rate_limit_counters'] as const;
 const REQUIRED_WEBAUTHN_CREDENTIAL_COLUMNS = [

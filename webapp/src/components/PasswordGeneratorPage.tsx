@@ -141,7 +141,7 @@ export default function PasswordGeneratorPage() {
     <section className="generator-page" aria-label={t('txt_password_generator')}>
       <div className="generator-layout">
         <section className="generator-output-card">
-          <div className="settings-category-tabs generator-mode-tabs" role="tablist" aria-label={t('txt_generator_type')}>
+          <div className="settings-category-tabs generator-mode-tabs" role="group" aria-label={t('txt_generator_type')}>
             {([
               ['password', 'txt_password'],
               ['passphrase', 'txt_passphrase'],
@@ -150,7 +150,7 @@ export default function PasswordGeneratorPage() {
               ['email', 'txt_generator_email_alias'],
               ['sshKey', 'txt_generator_ssh_key'],
             ] as const).map(([mode, label]) => (
-              <button key={mode} type="button" role="tab" aria-selected={settings.mode === mode} className={`settings-category-tab ${settings.mode === mode ? 'active' : ''}`} onClick={() => changeMode(mode)}>{t(label)}</button>
+              <button key={mode} type="button" aria-pressed={settings.mode === mode} className={`settings-category-tab ${settings.mode === mode ? 'active' : ''}`} onClick={() => changeMode(mode)}>{t(label)}</button>
             ))}
           </div>
           {settings.mode === 'sshKey' ? (

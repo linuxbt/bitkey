@@ -147,6 +147,8 @@ export interface RemoteBackupIntegrityResponse {
   /** Server guidance for external archives; shown before restore. */
   externalAttachmentGuidance?: string;
   legacyExternalAttachmentsWithoutHash?: number | null;
+  /** Manifest signature + signed dbJsonHash binding verified server-side. */
+  signatureVerified?: boolean;
   warnings?: string[];
 }
 

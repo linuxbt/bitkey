@@ -242,9 +242,10 @@ export async function bulkDeleteFolders(
   let deletedCount = 0;
   chunks.forEach((chunk, index) => {
     const result = results[index * 5 + 4];
-    deletedCount += Array.isArray(result?.results)
-      ? result.results.length
-      // A driver that drops RETURNING rows from batch results:
+    deletedCount += Array.isArray(result?.results) && result.results.length > 0
+      ? Math.min(result.results.length, chunk.length)
+      // A driver that drops RETURNING rows from batch results
+      // (D1 drops them as an empty array, not a missing one):
       // fall back to the capped change count.
       : Math.min(Math.max(Number(result?.meta?.changes ?? 0), 0), chunk.length);
   });

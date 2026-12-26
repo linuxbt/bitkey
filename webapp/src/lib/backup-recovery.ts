@@ -23,6 +23,10 @@ import { base64UrlToBytes } from '../../../src/crypto/backup-v4/base64';
 import { RECOVERY_PASSPHRASE_MIN_LENGTH, validateRecoveryPassphrase } from '../../../src/crypto/backup-v4/passphrase-policy';
 
 export const BACKUP_RECOVERY_MIN_PASSPHRASE_LENGTH = RECOVERY_PASSPHRASE_MIN_LENGTH;
+// Re-exported so the panel validates with the exact shared policy
+// (length + uppercase/lowercase/digit/special + edge whitespace)
+// instead of a length-only local check that drifted from it.
+export { validateRecoveryPassphrase };
 
 export interface BackupRecoveryKeyMaterial {
   /** backup-private.bitkey contents (JSON). Shown to the user exactly once. */

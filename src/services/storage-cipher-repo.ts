@@ -476,9 +476,12 @@ export async function deleteCipher(
 // deep4320: rows a bulk UPDATE actually changed, from its RETURNING
 // rows — meta.changes also counts quota-trigger writes on D1, so it
 // overstates the count the bulk budget refund is computed from. A
-// driver that drops RETURNING rows falls back to the capped count.
+// driver that drops RETURNING rows falls back to the capped count:
+// D1 run() drops them as an EMPTY results array (not a missing one),
+// so an empty array with a positive meta.changes takes the same
+// fallback instead of reporting zero changed rows for a landed write.
 function countChangedRows(result: any, chunkLength: number): number {
-  return Array.isArray(result?.results)
+  return Array.isArray(result?.results) && result.results.length > 0
     ? Math.min(result.results.length, chunkLength)
     : Math.min(Math.max(Number(result?.meta?.changes ?? 0), 0), chunkLength);
 }

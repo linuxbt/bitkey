@@ -61,8 +61,10 @@ small {
 }
 
 :focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 22%, transparent);
+  /* Solid primary outline (not a low-alpha halo) so the focus
+     indicator keeps >= 3:1 contrast in both themes. */
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
 }
 
 /* --- custom scrollbar --- */

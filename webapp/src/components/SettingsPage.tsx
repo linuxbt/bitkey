@@ -674,11 +674,27 @@ export default function SettingsPage(props: SettingsPageProps) {
   ];
   if (__BITKEY_ENABLE_API_KEY__) settingsSections.push({ id: 'keys', label: t('txt_keys') });
 
+  // Roving tabindex: only the selected tab is in the tab order.
+  // ArrowLeft/ArrowRight/Home/End move focus and select (automatic
+  // activation, matching click).
+  const handleSettingsTabKeyDown = (event: KeyboardEvent, index: number) => {
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight') nextIndex = (index + 1) % settingsSections.length;
+    else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + settingsSections.length) % settingsSections.length;
+    else if (event.key === 'Home') nextIndex = 0;
+    else if (event.key === 'End') nextIndex = settingsSections.length - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const next = settingsSections[nextIndex];
+    setActiveSection(next.id);
+    document.getElementById(`settings-tab-${next.id}`)?.focus();
+  };
+
   return (
     <div className="settings-page-categorized">
       <div className="settings-category-layout">
         <div className="settings-category-tabs" role="tablist" aria-label={t('nav_account_settings')}>
-          {settingsSections.map((section) => (
+          {settingsSections.map((section, index) => (
             <button
               key={section.id}
               type="button"
@@ -686,8 +702,10 @@ export default function SettingsPage(props: SettingsPageProps) {
               id={`settings-tab-${section.id}`}
               aria-selected={activeSection === section.id}
               aria-controls={`settings-panel-${section.id}`}
+              tabIndex={activeSection === section.id ? 0 : -1}
               className={`settings-category-tab ${activeSection === section.id ? 'active' : ''}`}
               onClick={() => setActiveSection(section.id)}
+              onKeyDown={(event) => handleSettingsTabKeyDown(event, index)}
             >
               {section.label}
             </button>
@@ -1188,11 +1206,11 @@ export default function SettingsPage(props: SettingsPageProps) {
                 {yubiKeyConfigOpen && (
                   <div className="settings-vertical-fields">
                     <label className="field">
-                      <span>Client ID</span>
+                      <span>{t('txt_yubikey_client_id')}</span>
                       <input autoComplete="off" className="input" value={yubiKeyYubicoClientId} onInput={(e) => setYubiKeyYubicoClientId((e.currentTarget as HTMLInputElement).value)} />
                     </label>
                     <label className="field">
-                      <span>Secret key</span>
+                      <span>{t('txt_yubikey_secret_key')}</span>
                       <SecretInput autoComplete="off" value={yubiKeyYubicoSecretKey} onInput={(e) => setYubiKeyYubicoSecretKey(e.currentTarget.value)} />
                     </label>
                     <label className="field">

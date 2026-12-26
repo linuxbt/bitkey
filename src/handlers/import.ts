@@ -856,6 +856,10 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   const missingCiphers = cipherRows.filter((cipher) => !existingCipherOwners.has(cipher.id));
   const missingItems = missingFolders.length + missingCiphers.length;
   const replayedItems = folderRows.length + cipherRows.length - missingItems;
+  // Reservations live outside the block below so the chunk-failure
+  // catch can refund against the exact bucket that was charged.
+  const importReservation: { bucketKey?: string } = {};
+  const importItemsReservation: { bucketKey?: string } = {};
   if (missingItems > 0) {
     // Vault-data quota precheck for the whole batch, before any budget
     // is reserved or any row is written: without it the quota trigger
@@ -886,10 +890,10 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
       return errorResponse(VAULT_DATA_QUOTA_ERROR, 413);
     }
     // Reserve the whole request before any folder or cipher batch can commit.
-    const importReservation: { bucketKey?: string } = {};
     const denied = await enforceInstanceDailyLimit(env.DB, 'imports', 1, importReservation);
     if (denied) return denied;
-    const overLimit = await enforceInstanceDailyLimit(env.DB, 'importItems', missingItems);
+    const overLimit = await enforceInstanceDailyLimit(
+      env.DB, 'importItems', missingItems, importItemsReservation);
     if (overLimit) {
       // deep1200: nothing was imported; refund the imports unit.
       await refundInstanceDailyLimit(env.DB, 'imports', 1, importReservation.bucketKey);
@@ -960,6 +964,29 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     // still bump the revision so clients sync the partial import
     // instead of trusting a stale snapshot.
     if (missingItems > 0) {
+      // The daily importItems budget was reserved for every missing
+      // row up front, but only the rows that actually landed may
+      // stay charged: refunding nothing double-charged the unlanded
+      // remainder on retry (the retry reserves it again), while
+      // refunding everything would let a landed partial import be
+      // re-spent on a different, larger payload. Recheck the
+      // missing ids and refund only the unlanded part, into the
+      // bucket that was charged. Best-effort: if the recheck itself
+      // fails, the charge stands (fail closed) and the original
+      // error still wins.
+      try {
+        const [landedFolders, landedCiphers] = await Promise.all([
+          findExistingImportRows(env.DB, 'folders', missingFolders.map((folder) => folder.id)),
+          findExistingImportRows(env.DB, 'ciphers', missingCiphers.map((cipher) => cipher.id)),
+        ]);
+        const landed = [...landedFolders.values(), ...landedCiphers.values()]
+          .filter((ownerId) => ownerId === userId).length;
+        const unlanded = missingItems - landed;
+        if (unlanded > 0) {
+          await refundInstanceDailyLimit(
+            env.DB, 'importItems', unlanded, importItemsReservation.bucketKey);
+        }
+      } catch { /* original error wins; unrefunded budget fails closed */ }
       const partialRevision = await storage.updateRevisionDate(userId).catch(() => null);
       if (partialRevision) notifyUserVaultSync(env, userId, partialRevision, readActingDeviceIdentifier(request));
     }
