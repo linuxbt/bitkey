@@ -1069,7 +1069,7 @@ function sanitizeFileName(name: string, fallback = 'attachment.bin'): string {
   return sanitizeZipFileName(name, fallback);
 }
 
-function uniqueAttachmentFileName(cipherId: string, originalName: string, used: Set<string>): string {
+export function uniqueAttachmentFileName(cipherId: string, originalName: string, used: Set<string>): string {
   const safe = sanitizeFileName(originalName);
   // deep2520: collision keys are case-insensitive — "A.txt" and
   // "a.txt" are distinct zip entries but one file on Windows/macOS
@@ -1093,7 +1093,24 @@ function uniqueAttachmentFileName(cipherId: string, originalName: string, used: 
     }
     idx += 1;
   }
-  return `${base}-${Date.now()}${ext}`;
+  // deep23040: the exhausted-suffix fallback must stay unique too —
+  // keep incrementing (sanitizing and registering each candidate)
+  // until one is unused, instead of returning an unregistered
+  // timestamp name that can collide with a sibling entry. The base
+  // is pre-truncated so sanitize truncation can never erase the
+  // distinguishing counter and loop on the same candidate.
+  const shortBase = truncateToUtf8Bytes(base, 120) || 'attachment';
+  const shortExt = zipNameEncoder.encode(ext).byteLength <= 32 ? ext : '';
+  let fallbackIdx = idx;
+  for (;;) {
+    const candidate = sanitizeZipFileName(`${shortBase}-${Date.now()}-${fallbackIdx}${shortExt}`);
+    const key = `${cipherId}/${candidate}`.toLowerCase();
+    if (!used.has(key)) {
+      used.add(key);
+      return candidate;
+    }
+    fallbackIdx += 1;
+  }
 }
 
 export function buildBitwardenZipBytes(dataJson: string, attachments: ZipAttachmentEntry[]): Uint8Array {

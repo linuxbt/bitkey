@@ -70,8 +70,23 @@ async function fixture(ctx: test.TestContext) {
     await sealAccountSecret(RECOVERY, ACCOUNT_KEY, OWNER, 'totp_recovery_code')
   );
   sqlite.prepare("INSERT INTO config(key,value) VALUES('registered','true')").run();
+  const blobs = new Map<string, Uint8Array>();
   const env = {
     DB: db,
+    // deep23040: a ready file Send's blob must exist before access
+    // counting, so the fixture carries the uploaded bytes.
+    ATTACHMENTS_KV: {
+      get: async (key: string) => blobs.get(key) ?? null,
+      getWithMetadata: async (key: string) => ({
+        value: blobs.get(key)?.buffer ?? null, metadata: null,
+      }),
+      put: async (key: string, value: Uint8Array) => { blobs.set(key, value); },
+      delete: async (key: string) => { blobs.delete(key); },
+      list: async ({ prefix }: { prefix: string }) => ({
+        keys: [...blobs.keys()].filter((key) => key.startsWith(prefix)).map((name) => ({ name })),
+        list_complete: true, cursor: '',
+      }),
+    },
     JWT_SECRET: 'deep480-test-secret-with-more-than-32-chars',
     ACCOUNT_ENCRYPTION_KEY: ACCOUNT_KEY,
     NOTIFICATIONS_HUB: {
@@ -106,6 +121,7 @@ async function fixture(ctx: test.TestContext) {
       '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', inDays(30),
       pendingState, pendingState ? Date.now() : null
     );
+    blobs.set(`sends/${id}/${fileId}`, new Uint8Array([1, 2, 3]));
     return sendToResponse({ id } as Send).accessId;
   };
   const one = (sql: string, ...args: any[]) => sqlite.prepare(sql).get(...args) as any;

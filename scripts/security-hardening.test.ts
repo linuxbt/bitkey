@@ -37,8 +37,14 @@ function mockSendBudget(ctx: test.TestContext) {
 }
 
 const clientHash = Buffer.alloc(32, 7).toString('base64');
+const enc = (seed: number) =>
+  `2.${Buffer.alloc(16, seed).toString('base64')}|${Buffer.alloc(32, seed).toString('base64')}|${Buffer.alloc(32, seed + 1).toString('base64')}`;
+// deep23040: public Send entries refuse sync-incompatible rows, so
+// the fixture carries real EncStrings like an official client row.
 const send = (): Send => ({
-  id: 'send', userId: 'owner', type: 0, name: 'encrypted', data: '{}', key: 'encrypted-key',
+  id: 'send', userId: 'owner', type: 0, name: enc(1),
+  data: JSON.stringify({ text: enc(2), hidden: false }), key: enc(3),
+  fileUploadPending: 0,
   passwordHash: null, passwordSalt: null, passwordIterations: null, authType: 0,
   disabled: false, accessCount: 0, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
   deletionDate: new Date(Date.now() + 86400000).toISOString(),
@@ -245,7 +251,7 @@ test('secondary master-password verification limits guesses per account across c
   const auth = new AuthService({ DB: db } as Env);
   const stored = await auth.hashPasswordServer('correct');
   // Authenticated checks draw on the cross-IP account budget
-  // (30 retained failures/hour), keyed like identity's password login
+  // (5 retained failures/hour), keyed like identity's password login
   // but on the separated authenticated row (deep360 #33), so
   // unauthenticated guessing cannot lock out step-up proof.
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('password:owner@example.test'));
@@ -372,13 +378,13 @@ test('Send create, owner edit, public access and OAuth access preserve normal pa
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async (hash: string) => hash === 'proof-hash');
   ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', async () => 0);
   const created = await handleCreateSend(request({
-    type: 0, name: 'encrypted name', key: 'encrypted key', text: { text: 'encrypted text' },
+    type: 0, name: enc(1), key: enc(3), text: { text: enc(2) },
     password: clientHash, deletionDate: new Date(Date.now() + 86400000).toISOString(),
   }), env, 'owner');
   assert.equal(created.status, 200);
   const response = await created.json() as any;
   assert.notEqual(response.password, clientHash);
-  assert.equal((await handleUpdateSend(request({ name: 'updated', password: response.password }), env, 'owner', current!.id)).status, 200);
+  assert.equal((await handleUpdateSend(request({ name: enc(9), password: response.password }), env, 'owner', current!.id)).status, 200);
   assert.equal(current!.passwordHash, response.password);
   assert.equal((await handleAccessSend(request({ password_hash_b64: clientHash }), env, response.accessId)).status, 200);
   assert.equal((await handleAccessSend(request({ password: current!.passwordHash }), env, response.accessId)).status, 400);
@@ -426,7 +432,7 @@ test('passkey user verification token is single-use and rejects replays', async 
 
 test('changing Send passwords revokes existing access and file download tokens', async (ctx) => {
   mockSendBudget(ctx);
-  const current = { ...send(), id: '00112233-4455-6677-8899-aabbccddeeff', type: 1, data: JSON.stringify({ id: 'file', fileName: 'encrypted' }) };
+  const current = { ...send(), id: '00112233-4455-6677-8899-aabbccddeeff', type: 1, data: JSON.stringify({ id: 'file', fileName: enc(4), size: 3 }) };
   await setSendPassword(current, clientHash);
   ctx.mock.method(StorageService.prototype, 'getSend', async () => structuredClone(current));
   ctx.mock.method(StorageService.prototype, 'incrementSendAccessCount', async () => true);
@@ -435,6 +441,14 @@ test('changing Send passwords revokes existing access and file download tokens',
   const env = {
     JWT_SECRET: 'strong-test-secret-with-more-than-32-characters',
     DB: { prepare: () => ({ bind: () => ({ first: async () => null }) }) },
+    // deep23040: the file blob exists, so access counting proceeds.
+    ATTACHMENTS_KV: {
+      list: async ({ prefix }: { prefix: string }) => ({
+        keys: [{ name: prefix }], list_complete: true, cursor: '',
+      }),
+      getWithMetadata: async () => ({ value: null, metadata: null }),
+      delete: async () => {},
+    },
     NOTIFICATIONS_HUB: { idFromName: (id: string) => id, get: () => ({ fetch: async () => new Response() }) },
   } as unknown as Env;
   const access = await issueSendAccessToken(env, current.id, clientHash);

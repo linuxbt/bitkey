@@ -928,7 +928,18 @@ function parseStrictInteger(value: unknown): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) ? value : null;
 }
 
-export function parseMaxAccessCount(value: unknown): { ok: true; value: number | null } | { ok: false; response: Response } {
+export function parseMaxAccessCount(
+  value: unknown,
+  storedValue?: number | null
+): { ok: true; value: number | null } | { ok: false; response: Response } {
+  // deep23040: wireMaxAccessCount clamps a legacy stored cap above
+  // 1_000_000 to 1_000_000 in responses; echoing that clamped value
+  // back on update is an unchanged echo, not a deliberate lowering,
+  // so the stored over-limit value is retained.
+  if (typeof storedValue === 'number' && Number.isFinite(storedValue)
+    && storedValue > 1_000_000 && value === 1_000_000) {
+    return { ok: true, value: storedValue };
+  }
   const parsed = parseStrictInteger(value);
   if (value === undefined || value === null || value === '') {
     return { ok: true, value: null };

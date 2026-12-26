@@ -448,6 +448,37 @@ function normalizeRuntime(value: unknown): BackupRuntimeState {
   };
 }
 
+/**
+ * deep23040: a destination id repointed at a different place
+ * (type / target / account / path) must not inherit the old
+ * place's runtime: lastAttemptAt/lastSuccessAt would consume the
+ * new destination's schedule slot and lastUploaded* would describe
+ * a file that is not there. Credential rotation alone (secret /
+ * password change, same account and path) is not a repoint and
+ * keeps the runtime.
+ */
+export function isBackupDestinationRepointed(
+  previous: BackupDestinationRecord,
+  next: Pick<BackupDestinationRecord, 'type' | 'destination'>
+): boolean {
+  if (previous.type !== next.type) return true;
+  if (next.type === 's3') {
+    const prev = previous.destination as S3BackupDestination;
+    const dest = next.destination as S3BackupDestination;
+    return prev.endpoint !== dest.endpoint
+      || prev.bucket !== dest.bucket
+      || prev.accessKeyId !== dest.accessKeyId
+      || (prev.region || 'auto') !== (dest.region || 'auto')
+      || (prev.addressingStyle || 'path-style') !== (dest.addressingStyle || 'path-style')
+      || (prev.rootPath || '') !== (dest.rootPath || '');
+  }
+  const prev = previous.destination as WebDavBackupDestination;
+  const dest = next.destination as WebDavBackupDestination;
+  return prev.baseUrl !== dest.baseUrl
+    || prev.username !== dest.username
+    || (prev.remotePath || '') !== (dest.remotePath || '');
+}
+
 function defaultDestinationName(type: BackupDestinationType, index: number): string {
   return createDefaultBackupDestinationName(type, index);
 }
@@ -475,7 +506,7 @@ function normalizeDestinationRecord(
   assertBackupFieldLength(id, 'Backup destination id', 128);
   const type = getDestinationType(input.type);
   const previous = previousById.get(id);
-  const runtime = previous?.runtime ? normalizeRuntime(previous.runtime) : normalizeRuntime(input.runtime);
+  let runtime = previous?.runtime ? normalizeRuntime(previous.runtime) : normalizeRuntime(input.runtime);
   const name = asTrimmedString(input.name) || previous?.name || defaultDestinationName(type, index + 1);
   assertBackupFieldLength(name, 'Backup destination name', 200);
   const scheduleSource = isPlainObject(input.schedule) ? input.schedule : {};
@@ -548,6 +579,12 @@ function normalizeDestinationRecord(
         throw new Error('Re-enter the backup credentials when changing account or path');
       }
     }
+  }
+  // deep23040: repointing this id resets its runtime (see
+  // isBackupDestinationRepointed); the CAS save drops the stored
+  // runtime entry for the same ids so the reset persists.
+  if (previous && isBackupDestinationRepointed(previous, { type, destination })) {
+    runtime = normalizeRuntime(null);
   }
 
   return {
@@ -666,7 +703,10 @@ async function loadBackupRuntimeStates(storage: StorageService): Promise<Map<str
 // never clobbered. No stale ids means no write at all.
 async function pruneStaleBackupRuntimeStates(
   storage: StorageService,
-  currentDestinationIds: ReadonlySet<string>
+  currentDestinationIds: ReadonlySet<string>,
+  // deep23040: ids repointed by this save — their stored runtime
+  // describes the old destination and is dropped the same way.
+  resetDestinationIds: ReadonlySet<string> = new Set()
 ): Promise<void> {
   for (let attempt = 0; attempt < 5; attempt += 1) {
     const raw = await storage.getConfigValue(BACKUP_RUNTIME_CONFIG_KEY);
@@ -679,7 +719,7 @@ async function pruneStaleBackupRuntimeStates(
     }
     if (!isPlainObject(parsed) || !isPlainObject(parsed.destinations)) return;
     const staleIds = Object.keys(parsed.destinations)
-      .filter((id) => !currentDestinationIds.has(id));
+      .filter((id) => !currentDestinationIds.has(id) || resetDestinationIds.has(id));
     if (!staleIds.length) return;
     const destinations = { ...parsed.destinations };
     for (const id of staleIds) delete destinations[id];
@@ -977,7 +1017,8 @@ export async function saveBackupSettingsCas(
   storage: StorageService,
   env: Env,
   settings: BackupSettings,
-  expectedRaw: string | null
+  expectedRaw: string | null,
+  resetRuntimeDestinationIds?: Iterable<string>
 ): Promise<string> {
   const encrypted = await encryptBackupSettingsEnvelope(serializeBackupSettings(settings), env);
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL)').run();
@@ -996,7 +1037,8 @@ export async function saveBackupSettingsCas(
     if (await storage.getConfigValue(BACKUP_SETTINGS_CONFIG_KEY) !== encrypted) return;
     await pruneStaleBackupRuntimeStates(
       storage,
-      new Set(settings.destinations.map((destination) => destination.id))
+      new Set(settings.destinations.map((destination) => destination.id)),
+      new Set(resetRuntimeDestinationIds || [])
     );
   })().catch(() => undefined);
   return encrypted;

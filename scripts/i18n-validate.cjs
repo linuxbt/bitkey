@@ -89,8 +89,11 @@ for (const [locale, table] of Object.entries(locales)) {
   for (const [locale, fileName] of localeFiles) {
     const text = fs.readFileSync(path.join(localeDir, fileName), 'utf8');
     const seen = new Map();
-    for (const match of text.matchAll(/^\s*"([a-z][a-z0-9_]*)"\s*:/gm)) {
-      seen.set(match[1], (seen.get(match[1]) || 0) + 1);
+    // deep23040: keys may be double-quoted, single-quoted or
+    // backtick-quoted; all three shadow the same way.
+    for (const match of text.matchAll(/^\s*(?:"([a-z][a-z0-9_]*)"|'([a-z][a-z0-9_]*)'|`([a-z][a-z0-9_]*)`)\s*:/gm)) {
+      const key = match[1] || match[2] || match[3];
+      seen.set(key, (seen.get(key) || 0) + 1);
     }
     for (const [key, count] of seen) {
       if (count > 1) errors.push({ locale, duplicateKey: key, count });

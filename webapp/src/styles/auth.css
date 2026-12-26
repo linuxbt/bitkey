@@ -500,7 +500,9 @@
 
 .offline-mode-notice strong {
   @apply block text-center text-[13px] font-extrabold;
-  color: color-mix(in srgb, var(--warning) 82%, var(--text));
+  /* deep23040: 65% mix reaches WCAG AA on the notice background in
+     both themes (82% was ~3.9:1 in light). */
+  color: color-mix(in srgb, var(--warning) 65%, var(--text));
 }
 
 .offline-mode-notice > div {

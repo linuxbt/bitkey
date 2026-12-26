@@ -29,7 +29,7 @@
  * (backup-public.json) cannot register and must not be pasted anywhere.
  */
 import { createHash } from 'node:crypto';
-import { chmodSync, closeSync, fsyncSync, constants as fsConstants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, fsyncSync, constants as fsConstants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { unzipSync, zipSync } from 'fflate';
 import {
@@ -160,7 +160,7 @@ export async function keygen(options: KeygenOptions): Promise<KeygenOutput> {
     // target is refused outright: following it would write the new
     // private key wherever the link points. (POSIX modes are largely
     // ignored on Windows; keep the directory itself private there.)
-    const writeAtomic = (name: string, contents: string, mode?: number): void => {
+    const writeAtomic = (name: string, contents: string | Buffer, mode?: number): void => {
       const target = join(options.outDir, name);
       if (options.forceOverwrite) {
         try {
@@ -190,14 +190,77 @@ export async function keygen(options: KeygenOptions): Promise<KeygenOutput> {
         throw error;
       }
     };
-    // deep3240: private recovery file LAST — a crash mid-keygen
-    // leaves only public artifacts, never a private key whose
-    // public half/fingerprint were never written (or vice versa a
-    // registered public key with no recovery file is impossible to
-    // mistake for complete).
-    writeAtomic('backup-public.json', exported.json);
-    writeAtomic('fingerprint.txt', keyId + '\n');
-    writeAtomic('backup-private.bitkey', serializeRecoveryFile(recoveryFile), 0o600);
+    // deep23040: snapshot the old contents (force-overwrite) BEFORE
+    // writing anything, and roll back already-written files on any
+    // write failure — a half-replaced set (new public/fingerprint,
+    // old private, or vice versa) must never be left behind.
+    // Symlinked targets are not read (writeAtomic refuses them);
+    // a non-regular target fails here, before any write.
+    const previous = new Map<string, { contents: Buffer; mode: number } | null>();
+    for (const name of KEYGEN_FILES) {
+      const target = join(options.outDir, name);
+      let stat;
+      try {
+        stat = lstatSync(target);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          previous.set(name, null);
+          continue;
+        }
+        throw error;
+      }
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        previous.set(name, null);
+        continue;
+      }
+      previous.set(name, { contents: readFileSync(target), mode: stat.mode & 0o777 });
+    }
+    const written: string[] = [];
+    const writeTracked = (name: string, contents: string, mode?: number): void => {
+      writeAtomic(name, contents, mode);
+      written.push(name);
+    };
+    try {
+      // deep3240: private recovery file LAST — a crash mid-keygen
+      // leaves only public artifacts, never a private key whose
+      // public half/fingerprint were never written (or vice versa a
+      // registered public key with no recovery file is impossible to
+      // mistake for complete).
+      writeTracked('backup-public.json', exported.json);
+      writeTracked('fingerprint.txt', keyId + '\n');
+      writeTracked('backup-private.bitkey', serializeRecoveryFile(recoveryFile), 0o600);
+    } catch (error) {
+      const rollbackErrors: string[] = [];
+      for (const name of written.reverse()) {
+        const old = previous.get(name);
+        try {
+          if (old) {
+            // Restore through the same atomic rename; the target is
+            // the file just written (never a symlink).
+            const temp = join(options.outDir, `.${name}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`);
+            try {
+              writeFileSync(temp, old.contents, { mode: old.mode, flag: 'wx' });
+              chmodSync(temp, old.mode);
+              renameSync(temp, join(options.outDir, name));
+            } catch (rollbackError) {
+              try { unlinkSync(temp); } catch { /* already gone */ }
+              throw rollbackError;
+            }
+          } else {
+            unlinkSync(join(options.outDir, name));
+          }
+        } catch (rollbackError) {
+          rollbackErrors.push(
+            `${name}: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`);
+        }
+      }
+      if (rollbackErrors.length) {
+        throw new Error(
+          `${error instanceof Error ? error.message : String(error)} ` +
+          `(rollback incomplete: ${rollbackErrors.join('; ')})`);
+      }
+      throw error;
+    }
     return { publicKeyJson: exported.json, fingerprint: keyId, recoveryFile: serializeRecoveryFile(recoveryFile) };
   } finally {
     pair.mlkemSecretKey.fill(0);

@@ -2760,19 +2760,37 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
     );
   }
   // Rejected updates must not modify attachment metadata either.
-  const attachmentMetadataStored = await syncIncomingAttachmentMetadata(
-    storage, cipher.id, cipherData, userId, attachmentMetadataSnapshot);
-  if (!attachmentMetadataStored) {
-    // A CAS-skipped metadata write must not echo back as if stored:
-    // drop the embedded copy so the response carries the DB values.
-    delete (cipher as any).attachments;
-    delete (cipher as any).attachments2;
-    delete (cipher as any).Attachments;
-    delete (cipher as any).Attachments2;
+  // deep23040: the cipher row already landed above, so a metadata
+  // sync throw must still bump the revision (and notify) before it
+  // propagates — otherwise other clients keep the stale copy until
+  // an unrelated write. The throw itself is never swallowed into a
+  // success response; a bump failure only surfaces when the metadata
+  // sync itself succeeded (the original error wins otherwise).
+  let revisionDate = '';
+  let attachmentMetadataFailed = false;
+  try {
+    const attachmentMetadataStored = await syncIncomingAttachmentMetadata(
+      storage, cipher.id, cipherData, userId, attachmentMetadataSnapshot);
+    if (!attachmentMetadataStored) {
+      // A CAS-skipped metadata write must not echo back as if stored:
+      // drop the embedded copy so the response carries the DB values.
+      delete (cipher as any).attachments;
+      delete (cipher as any).attachments2;
+      delete (cipher as any).Attachments;
+      delete (cipher as any).Attachments2;
+    }
+  } catch (error) {
+    attachmentMetadataFailed = true;
+    throw error;
+  } finally {
+    try {
+      revisionDate = await storage.updateRevisionDate(userId);
+      notifyVaultSyncForRequest(request, env, userId, revisionDate);
+      notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
+    } catch (error) {
+      if (!attachmentMetadataFailed) throw error;
+    }
   }
-  const revisionDate = await storage.updateRevisionDate(userId);
-  notifyVaultSyncForRequest(request, env, userId, revisionDate);
-  notifyCipherUpdateForRequest(request, env, cipher, revisionDate);
   const attachments = await storage.getAttachmentsByCipher(cipher.id, { completedOnly: true });
   const responseOptions = cipherResponseOptionsForRequest(request);
 
@@ -3783,7 +3801,13 @@ export async function purgeExpiredTrash(env: Env, now: Date = new Date()): Promi
     // affinity): purge once the epoch is past the cutoff.
     ` OR (${trashedAt} GLOB '[0-9]*' AND length(${trashedAt}) BETWEEN 10 AND 13 AND ${trashedAt} NOT GLOB '*[^0-9]*' ` +
     `AND (CASE WHEN length(${trashedAt}) <= 10 THEN CAST(${trashedAt} AS INTEGER) * 1000 ELSE CAST(${trashedAt} AS INTEGER) END) < unixepoch(?, 'subsec') * 1000)` +
-    `) ORDER BY ${trashedAt} ASC LIMIT 200`
+    // deep23040: order the bounded batch by the same instant the due
+    // predicate compares (offset ISO / epoch stamps sort wrong
+    // lexically, so the oldest due rows could starve behind newer
+    // ones batch after batch).
+    `) ORDER BY (CASE WHEN ${trashedAt} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND date(${trashedAt}) IS NOT NULL THEN unixepoch(${trashedAt}, 'subsec') * 1000 ` +
+    `WHEN ${trashedAt} GLOB '[0-9]*' AND length(${trashedAt}) BETWEEN 10 AND 13 AND ${trashedAt} NOT GLOB '*[^0-9]*' ` +
+    `THEN (CASE WHEN length(${trashedAt}) <= 10 THEN CAST(${trashedAt} AS INTEGER) * 1000 ELSE CAST(${trashedAt} AS INTEGER) END) END) ASC LIMIT 200`
   ).bind(cutoff, cutoff).all<{ id: string; user_id: string }>();
   const expired = rows.results ?? [];
   if (!expired.length) return 0;

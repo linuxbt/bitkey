@@ -35,7 +35,9 @@ import {
   BACKUP_SETTINGS_CONFIG_KEY,
   BackupSettingsConflictError,
   BackupSettingsUnreadableError,
+  allowedBackupOrigin,
   findBackupDestination,
+  isBackupDestinationRepointed,
   requireBackupDestination,
   saveBackupSettings,
   saveBackupSettingsCas,
@@ -56,11 +58,13 @@ import {
   createRemoteBackupTransferSession,
   deleteRemoteBackupFile,
   downloadRemoteBackupFile,
+  ensureDestinationConfigReady,
   ensureRemoteRestoreCandidate,
   listRemoteBackupEntries,
   pruneRemoteBackupArchives,
   uploadBackupArchive,
 } from '../services/backup-uploader';
+import { assertBackupInnerKeyValid } from '../services/backup-inner-crypto';
 import { StorageService } from '../services/storage';
 import { AuthService } from '../services/auth';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
@@ -2221,6 +2225,10 @@ async function sha256HexOfBytes(bytes: Uint8Array): Promise<string> {
 export interface RemoteBackupSignaturePrecheck {
   signatureVerified: boolean;
   warning: string | null;
+  /** deep23040: the archive carries a db.inner payload, so restore
+   * needs a valid BACKUP_ENCRYPTION_KEY — checked by callers before
+   * step-up/quota are spent. */
+  hasInner: boolean;
 }
 
 /**
@@ -2246,8 +2254,9 @@ export async function verifyRemoteBackupArchiveSignature(
   env: Env,
   bytes: Uint8Array
 ): Promise<RemoteBackupSignaturePrecheck> {
+  let hasInner = false;
   const fail = (warning: string): RemoteBackupSignaturePrecheck =>
-    ({ signatureVerified: false, warning });
+    ({ signatureVerified: false, warning, hasInner });
   try {
     if (bytes.byteLength > MAX_BACKUP_ARCHIVE_BYTES) {
       return fail('Backup archive is too large; its signature was not verified');
@@ -2275,6 +2284,7 @@ export async function verifyRemoteBackupArchiveSignature(
         '(the signed payload is inside the encrypted container); decrypt it locally ' +
         'with the recovery CLI, whose output archive is signature-checked before restore');
     }
+    hasInner = !!files['db.inner'];
     if (files['db.json'] && files['db.inner']) {
       return fail('Backup archive contains both db.json and db.inner; refusing to restore');
     }
@@ -2314,7 +2324,7 @@ export async function verifyRemoteBackupArchiveSignature(
       : files;
     const { assertPlaintextRestoreSignature } = await import('../services/backup-v4');
     await assertPlaintextRestoreSignature(env, verifyFiles);
-    return { signatureVerified: true, warning: null };
+    return { signatureVerified: true, warning: null, hasInner };
   } catch (error) {
     return fail(error instanceof Error && error.message
       ? `Backup signature verification failed: ${error.message}`
@@ -2819,6 +2829,52 @@ export async function remoteBackupEnableGateError(
 }
 
 /**
+ * deep23040: an archive with an inner layer can never restore
+ * while BACKUP_ENCRYPTION_KEY is unset or malformed — refuse with
+ * the named key error BEFORE the single-use step-up proof / daily
+ * restore quota are spent, instead of failing inside the runner.
+ * Returns the error message, or null when restore may proceed.
+ */
+export function backupInnerKeyGateError(env: Env, hasInner: boolean): string | null {
+  if (!hasInner) return null;
+  try {
+    assertBackupInnerKeyValid(env);
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error.message : 'BACKUP_ENCRYPTION_KEY is invalid';
+  }
+}
+
+/**
+ * deep23040: read-only precheck before the single-use step-up
+ * proof on manual backup / local export — the failures it catches
+ * (no active hybrid recovery key, incomplete destination config,
+ * destination host outside BACKUP_ALLOWED_HOSTS) are guaranteed
+ * run failures, so they must not burn the code. Returns the error
+ * message, or null when the run may proceed. Local export has no
+ * destination; only the active-key check applies there.
+ */
+export async function backupRunPrecheckError(
+  env: Env,
+  destination: BackupDestinationRecord | null
+): Promise<string | null> {
+  try {
+    const { getActiveBackupPublicKey } = await import('../services/backup-v4');
+    const activeKey = await getActiveBackupPublicKey(env);
+    if (!activeKey?.ecdhPublicKey) {
+      return 'No active backup public key: configure Backup encryption before exporting';
+    }
+    if (destination) {
+      ensureDestinationConfigReady(destination);
+      allowedBackupOrigin(destination, env.BACKUP_ALLOWED_HOSTS);
+    }
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error.message : 'Backup precheck failed';
+  }
+}
+
+/**
  * Retiring the recovery key must not leave enabled remote schedules behind:
  * without an active hybrid key every run would fail closed, so disable all
  * schedules as part of retirement. Returns the previous settings so the
@@ -2946,7 +3002,16 @@ export async function handleUpdateAdminBackupSettings(request: Request, env: Env
       const gateError = await remoteBackupEnableGateError(env, normalized.destinations);
       if (gateError) throw new BackupSettingsConflictError(gateError);
       await assertLockHeld();
-      await saveBackupSettingsCas(storage, env, normalized, expectedRaw);
+      // deep23040: ids repointed by this save drop their stored
+      // runtime in the same post-commit prune; credential rotation
+      // alone keeps it.
+      const resetRuntimeIds = normalized.destinations
+        .filter((destination) => {
+          const prev = previous.destinations.find((entry) => entry.id === destination.id);
+          return !!prev && isBackupDestinationRepointed(prev, destination);
+        })
+        .map((destination) => destination.id);
+      await saveBackupSettingsCas(storage, env, normalized, expectedRaw, resetRuntimeIds);
       return normalized;
     });
   } catch (error) {
@@ -2987,14 +3052,21 @@ export async function handleRunAdminConfiguredBackup(request: Request, env: Env,
     // stale destinationId must not burn the code. (Lease-busy still
     // surfaces after step-up; only the DO knows it authoritatively.)
     // A settings load failure defers to the runner's own error.
+    // deep23040: same read-only precheck for the active hybrid key,
+    // destination config completeness and the allowed-hosts origin.
+    let precheckDestination: BackupDestinationRecord | null = null;
     try {
       const settings = await loadBackupSettings(
         new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), env, 'UTC');
-      requireBackupDestination(settings, body?.destinationId || null);
+      precheckDestination = requireBackupDestination(settings, body?.destinationId || null);
     } catch (error) {
       if (error instanceof Error && error.message === 'Backup destination not found') {
         return errorResponse(error.message, 409);
       }
+    }
+    if (precheckDestination) {
+      const precheckError = await backupRunPrecheckError(env, precheckDestination);
+      if (precheckError) return errorResponse(precheckError, 409);
     }
     const stepUpError = await requireStepUpProof(
       actorUser, env, (body || {}) as Record<string, unknown>, stepUpResult);
@@ -3420,6 +3492,11 @@ export async function handleRestoreAdminRemoteBackup(request: Request, env: Env,
       return errorResponse(
         signaturePrecheck.warning || 'Backup signature verification failed', 400);
     }
+    // deep23040: inner-layer archive + unset/malformed
+    // BACKUP_ENCRYPTION_KEY is a guaranteed failure; refuse 409
+    // with the named key error before step-up/quota.
+    const innerKeyError = backupInnerKeyGateError(env, signaturePrecheck.hasInner);
+    if (innerKeyError) return errorResponse(innerKeyError, 409);
     const stepUpError = await requireStepUpProof(
       actorUser, env, body as Record<string, unknown>, stepUpResult);
     if (stepUpError) return attachRotatedRecoveryCode(stepUpError, stepUpResult);
@@ -3514,6 +3591,11 @@ export async function handleAdminExportBackup(request: Request, env: Env, actorU
   // unverified session cannot hold the lease.
   const verificationError = await requireBackupUserVerification(actorUser, String(body?.masterPasswordHash || ''), env, (body || {}) as Record<string, unknown>, { stepUp: false });
   if (verificationError) return attachRotatedRecoveryCode(verificationError, stepUpResult);
+  // deep23040: read-only active-hybrid-key precheck before the
+  // lease and the single-use step-up proof (local export has no
+  // destination config/origin to check).
+  const precheckError = await backupRunPrecheckError(env, null);
+  if (precheckError) return attachRotatedRecoveryCode(errorResponse(precheckError, 409), stepUpResult);
   // Hold the DO maintenance/job lease for the whole export (archive
   // snapshot + blob reads are two phases; the entry quiesce check
   // alone let a purge/restore start mid-export and delete blobs the
@@ -3781,6 +3863,13 @@ export async function handleAdminImportBackup(request: Request, env: Env, actorU
         errorResponse(
           signaturePrecheck.warning || 'Backup signature verification failed', 400),
         stepUpResult);
+    }
+    // deep23040: inner-layer archive + unset/malformed
+    // BACKUP_ENCRYPTION_KEY refuses 409 before the daily quota
+    // (step-up was already consumed by design, before body reads).
+    const innerKeyError = backupInnerKeyGateError(env, signaturePrecheck.hasInner);
+    if (innerKeyError) {
+      return attachRotatedRecoveryCode(errorResponse(innerKeyError, 409), stepUpResult);
     }
     // deep19440: an external destination id that does not exist in
     // the current settings can never import; refuse it before the

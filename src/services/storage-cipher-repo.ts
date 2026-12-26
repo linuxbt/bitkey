@@ -125,10 +125,26 @@ export function buildCipherData(cipher: Cipher, folderId: string | null): string
   return JSON.stringify(payload);
 }
 
+// deep23040: favorite is a stored boolean flag, not truthiness —
+// a legacy 'false'/'yes'/2 must not read as favorited.
+function isFavoriteValue(value: unknown): boolean {
+  return value === 1 || value === '1' || value === true;
+}
+
 function parseCipherRow(row: CipherRow | null | undefined): Cipher | null {
   if (!row?.data) return null;
   try {
-    const parsed = JSON.parse(row.data) as Cipher;
+    const parsedRaw: unknown = JSON.parse(row.data);
+    // deep23040: data that parses to a non-plain-object (array,
+    // string, number, boolean, null) is corrupt like unparseable
+    // JSON: return null so list/sync drop the row and the
+    // delete/bulk paths fall back to the corrupt stub, instead of
+    // spreading indices/characters into a phantom cipher.
+    if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
+      console.error('Corrupted cipher data, id:', row.id);
+      return null;
+    }
+    const parsed = parsedRaw as Cipher;
     // deep4320: normalize the column first — a legacy empty-string
     // folder_id is not null, so `column ?? json` never fell through
     // to the JSON reference and the item read as unfiled.
@@ -145,7 +161,7 @@ function parseCipherRow(row: CipherRow | null | undefined): Cipher | null {
       folderId,
       name: row.name ?? parsed.name ?? null,
       notes: row.notes ?? parsed.notes ?? null,
-      favorite: row.favorite != null ? !!row.favorite : !!parsed.favorite,
+      favorite: row.favorite != null ? isFavoriteValue(row.favorite) : isFavoriteValue(parsed.favorite),
       reprompt: row.reprompt ?? parsed.reprompt ?? 0,
       key: row.key ?? parsed.key ?? null,
       createdAt: row.created_at,
@@ -207,7 +223,7 @@ function corruptCipherStub(row: CipherRow): Cipher {
     folderId: normalizeOptionalId(row.folder_id),
     name: row.name ?? null,
     notes: row.notes ?? null,
-    favorite: !!row.favorite,
+    favorite: isFavoriteValue(row.favorite),
     login: null, card: null, identity: null, secureNote: null, sshKey: null,
     fields: null, passwordHistory: null,
     reprompt: row.reprompt ?? 0,

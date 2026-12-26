@@ -290,7 +290,7 @@ preview_urls = false
 
 **使用默认域名**。没有自定义域名时，可按以下步骤单独开启 `workers.dev`。
 
-1. 在自己的 GitHub 仓库中打开两份 Wrangler 模板——[wrangler.kv.toml](./wrangler.kv.toml)（`npm run deploy` 使用）与 [wrangler.toml](./wrangler.toml)（直接 `npx wrangler deploy` 使用），逐份点击编辑。配置校验器会比较两份模板，同一项设置在两份文件中必须同值。
+1. 在自己的 GitHub 仓库中打开两份 Wrangler 模板——[wrangler.kv.toml](./wrangler.kv.toml)（`npm run deploy` 将其复制为被 gitignore 的 `wrangler.deploy.toml` 后使用）与 [wrangler.toml](./wrangler.toml)（直接 `npx wrangler deploy` 使用），逐份点击编辑。配置校验器会比较两份模板，同一项设置在两份文件中必须同值。
 2. 在**两份模板**中都找到文件开头、`[build]` 之前的 `workers_dev = false`，改成 `workers_dev = true`；有本地 `wrangler.my.toml` 时同步改同一项。各文件均保留 `preview_urls = false`。这两项是 Wrangler 配置，无需添加 Worker 环境变量。
 3. 提交到生产分支，等待自动部署完成。本地部署时运行 `npm run deploy`。在 **Settings → Domains & Routes** 确认 `workers.dev` 已启用，打开列出的 HTTPS 地址。后续使用自定义域名时，确认新地址可用后把两份模板（及 `wrangler.my.toml`，如有）中的 `workers_dev` 改回 `false` 并重新部署。
 
@@ -535,7 +535,7 @@ Build variable: SKIP_DEPENDENCY_INSTALL=1
 Deploy command: npm run deploy
 ~~~
 
-该命令虽然经过 deploy:kv 脚本，但最终读取的是你修改后的 wrangler.kv.toml，新增的 R2 绑定也会一起部署。
+该命令虽然经过 deploy:kv 脚本，但它先把你修改后的 wrangler.kv.toml 复制为被 gitignore 的 wrangler.deploy.toml，最终读取的是该副本，新增的 R2 绑定也会一起部署；`ensure-kv` 解析出的 KV 命名空间 ID 只写进该被 gitignore 的副本，绝不写进受跟踪的模板。
 
 迁移期间**必须保留** ATTACHMENTS_KV 绑定：双绑时新文件写入 R2，读取先查 R2、未命中回退 KV，删除两边都删，并在日志警告。旧 KV 文件因此继续可读；复制到 R2 并核对无误前删掉 KV 绑定，旧附件会成孤儿（见 7.5）。
 
@@ -653,7 +653,7 @@ id = "替换为你现有KV命名空间的真实ID"
 
 3. 用 `npm run deploy:local` 部署（先对 `wrangler.my.toml` 跑 `ensure-kv`，再以 `-c wrangler.my.toml` 部署）；本地开发用同一文件的 `npm run dev:local`。把 `wrangler.my.toml` 与其他恢复材料一起离线备份——它故意不进 git。`npm run deploy:local` / `dev:local` 部署前先跑配置漂移检测：`wrangler.my.toml` 缺失直接报错，其中 `database_id` / KV `id` 缺失或仍是占位符也直接报错（本地部署强制固定 ID），改 R2 绑定、`workers_dev`、`preview_urls` 等结构项只改一份模板（`wrangler.kv.toml` 与 `wrangler.toml` 必须同值，校验器会比较两份模板）或没同步 `wrangler.my.toml`（或反之）也会报错中止——按报错把两边对齐，不要绕过检测。唯一刻意的例外是 KV→R2 迁移期：双绑是允许的，漂移检测只打印迁移警告、不中止，这样 7.5 的「加 R2、保留 KV」顺序用 `deploy:local` 也走得通。
 
-这是修改原来的对应块，不是再追加一套重复绑定；发布前检查 ID 对应的确实是当前在用的数据。已有 KV ID 时项目脚本直接使用它，不再按名称选择；没有固定 ID 时，脚本每次按名称复用或新建命名空间都会打印警告——看到警告先核对，别默认这次部署连的是对的数据。若 `ensure-kv` 把解析出的 ID 写进了受跟踪的 `wrangler.kv.toml`（普通 `npm run deploy` 路径），把 ID 移到 `wrangler.my.toml` 并还原模板，不要提交它。
+这是修改原来的对应块，不是再追加一套重复绑定；发布前检查 ID 对应的确实是当前在用的数据。已有 KV ID 时项目脚本直接使用它，不再按名称选择；没有固定 ID 时，脚本每次按名称复用或新建命名空间都会打印警告——看到警告先核对，别默认这次部署连的是对的数据。普通 `npm run deploy` 路径下，`ensure-kv` 只把解析出的 ID 写进 `wrangler.deploy.toml`——即为本次部署复制的、被 gitignore 的 `wrangler.kv.toml` 副本——受跟踪模板不会被改动，该副本也不要提交；本地部署仍按上文把 ID 固定到 `wrangler.my.toml`。
 
 资源 ID 是定位资源的标识，不能代替账号授权，提交进**私有** fork 不算凭据泄露——但从来不是必需的。若你用 Cloudflare Workers Builds（Git 集成）部署，构建只能看到仓库：要么把固定 ID 放在私有 fork 的模板里，要么把该 Worker 改为本地 `npm run deploy:local` 部署。不要把生产 ID 发到公开 fork。
 

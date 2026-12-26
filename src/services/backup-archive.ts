@@ -1231,6 +1231,7 @@ export async function buildBackupArchive(
   // unrelated edit. Owners are read before the cleanup delete; a
   // row completed in between only earns its owner a harmless bump.
   const pendingCleanupOwners = new Set<string>();
+  let expiredOwnerQueryFailed = false;
   const expiredOwnerRows = await env.DB
     .prepare(
       'SELECT DISTINCT c.user_id AS user_id FROM attachments a ' +
@@ -1240,10 +1241,20 @@ export async function buildBackupArchive(
     )
     .bind(date.getTime() - PENDING_ATTACHMENT_TTL_MS)
     .all<{ user_id: string }>()
-    .catch(() => ({ results: [] as Array<{ user_id: string }> }));
+    .catch(() => {
+      expiredOwnerQueryFailed = true;
+      return { results: [] as Array<{ user_id: string }> };
+    });
   // Abandoned pending uploads must not poison every later backup: drop
-  // the expired ones, skip (and report) the rest below.
-  const expiredPending = await cleanupExpiredPendingAttachments(env.DB, date.getTime());
+  // the expired ones, skip (and report) the rest below. deep23040:
+  // when the owner query failed, skip the cleanup this round —
+  // deleting rows whose owners are unknown leaves their clients
+  // showing the dead attachment with no revision bump; the rows
+  // stay pending, are skipped/counted below, and the next export
+  // retries the cleanup.
+  const expiredPending = expiredOwnerQueryFailed
+    ? 0
+    : await cleanupExpiredPendingAttachments(env.DB, date.getTime());
   if (expiredPending > 0) {
     console.warn('Backup export removed expired pending attachment rows', { count: expiredPending });
     for (const row of expiredOwnerRows.results || []) {
@@ -1284,6 +1295,14 @@ export async function buildBackupArchive(
     const state = Number(row.upload_pending || 0);
     const { upload_pending: _uploadPending, upload_pending_since: _uploadPendingSince, ...exported } = row;
     if (state === ATTACHMENT_UPLOAD_COMPLETED) {
+      // deep23040: a completed row with an empty attachment/cipher
+      // id can never form a blob name (or pass restore validation);
+      // skip it into the same skipped-warning count as pending rows
+      // instead of failing the whole export on the blob key.
+      if (!String(row.id || '').trim() || !String(row.cipher_id || '').trim()) {
+        skippedAttachmentIds.push(String(row.id || ''));
+        continue;
+      }
       completedAttachmentRows.push(exported);
       continue;
     }

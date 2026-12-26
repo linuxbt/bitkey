@@ -97,7 +97,16 @@ export class AuthService {
       const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`password:${subject}`));
       const subjectHash = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
       budgetKey = `account:login:password:${subjectHash}`;
-      const budget = await limiter.reserveAccountLoginAttempt(budgetKey, { authenticated: true });
+      let budget: Awaited<ReturnType<RateLimitService['reserveAccountLoginAttempt']>>;
+      try {
+        budget = await limiter.reserveAccountLoginAttempt(budgetKey, { authenticated: true });
+      } catch {
+        // deep23040: a limiter failure must fail closed in the same
+        // shape as budget_exceeded (audit + false) — never a 500,
+        // and never proceed to verify unbudgeted.
+        await auditFailure('budget_exceeded');
+        return false;
+      }
       if (!budget.allowed) {
         await auditFailure('budget_exceeded');
         return false;

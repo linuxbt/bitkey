@@ -1204,10 +1204,12 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
 
   const maxAccessRaw = getAliasedProp(body, ['maxAccessCount', 'MaxAccessCount']);
   if (maxAccessRaw.present) {
-    // Echoing a legacy stored value (e.g. 0) stays allowed.
+    // Echoing a legacy stored value (e.g. 0) stays allowed, as does
+    // echoing the clamped wire value of an over-limit stored cap
+    // (deep23040: the stored value is retained, not lowered).
     const parsedMax = maxAccessRaw.value === originalMaxAccessCount
       ? { ok: true as const, value: originalMaxAccessCount }
-      : parseMaxAccessCount(maxAccessRaw.value);
+      : parseMaxAccessCount(maxAccessRaw.value, originalMaxAccessCount);
     if (!parsedMax.ok) return parsedMax.response;
     // Raising a finite cap, or clearing it to unlimited (null/''),
     // widens access; lowering/equal, or any cap where unlimited was

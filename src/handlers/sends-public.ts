@@ -13,6 +13,7 @@ import {
   verifySendFileDownloadToken,
 } from '../utils/jwt';
 import {
+  blobObjectExists,
   getBlobObject,
   getSendFileObjectKey,
 } from '../services/blob-store';
@@ -25,6 +26,7 @@ import {
   hasEmailAuth,
   isSendAvailable,
   isSendOwnerActive,
+  isSendSyncCompatible,
   notifySendUpdatePublic,
   notifyVaultSyncForRequest,
   parseStoredSendData,
@@ -141,7 +143,10 @@ export async function handleAccessSend(request: Request, env: Env, accessId: str
   }
 
   const send = await storage.getSend(sendId);
-  if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send, request) || !isSendAvailable(send) || !await isFileSendReady(env, send)) {
+  // deep23040: a sync-incompatible legacy row (non-EncString name/key/
+  // content) is inaccessible on every public entry point, merged into
+  // the same 404 before any password budget or access count is spent.
+  if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send, request) || !isSendAvailable(send) || !isSendSyncCompatible(send) || !await isFileSendReady(env, send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
 
@@ -235,7 +240,7 @@ export async function handleAccessSendFile(
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await resolveSendFromIdOrAccessId(storage, idOrAccessId);
   if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send, request)
-    || !isSendAvailable(send) || send.type !== SendType.File
+    || !isSendAvailable(send) || !isSendSyncCompatible(send) || send.type !== SendType.File
     || !await isFileSendReady(env, send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
@@ -291,7 +296,11 @@ export async function handleAccessSendFile(
 
   // Re-check readiness at the counting point: an upload claim released
   // back to pending during password verification must not be counted.
-  if (!await isFileSendReady(env, send)) {
+  // deep23040: a ready flag with the blob itself missing (lost object)
+  // must not burn maxAccessCount either — check existence before the
+  // count, same 404 as unavailable.
+  if (!await isFileSendReady(env, send)
+    || !await blobObjectExists(env, getSendFileObjectKey(send.id, fileId))) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
   // deep1440: capture the password version that was just verified;
@@ -349,7 +358,7 @@ export async function handleAccessSendV2(request: Request, env: Env): Promise<Re
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSend(claims.sub);
   if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send, request) || !isSendAvailable(send)
-    || !await isFileSendReady(env, send)) {
+    || !isSendSyncCompatible(send) || !await isFileSendReady(env, send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
   if (claims.passwordVersion !== await sendPasswordVersion(send)) return errorResponse('Send authorization changed', 401);
@@ -399,7 +408,7 @@ export async function handleAccessSendFileV2(request: Request, env: Env, fileId:
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const send = await storage.getSend(claims.sub);
   if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send, request)
-    || !isSendAvailable(send) || send.type !== SendType.File
+    || !isSendAvailable(send) || !isSendSyncCompatible(send) || send.type !== SendType.File
     || !await isFileSendReady(env, send)) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
@@ -411,7 +420,10 @@ export async function handleAccessSendFileV2(request: Request, env: Env, fileId:
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
 
-  if (!await isFileSendReady(env, send)) {
+  // deep23040: missing blob must not burn maxAccessCount (see the
+  // legacy file path); existence is checked before counting.
+  if (!await isFileSendReady(env, send)
+    || !await blobObjectExists(env, getSendFileObjectKey(send.id, fileId))) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
   const updated = await storage.incrementSendAccessCount(send.id);
@@ -476,7 +488,7 @@ export async function handleDownloadSendFile(
   // download). Expiration/deletion/disabled are still enforced, and
   // the token itself is single-use.
   if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send, request)
-    || !isSendAvailable(send, { ignoreMaxAccessCount: true }) || send.type !== SendType.File) {
+    || !isSendAvailable(send, { ignoreMaxAccessCount: true }) || !isSendSyncCompatible(send) || send.type !== SendType.File) {
     return errorResponse(SEND_INACCESSIBLE_MSG, 404);
   }
   if (claims.passwordVersion !== await sendPasswordVersion(send)) return errorResponse('Send authorization changed', 401);
@@ -540,7 +552,7 @@ export async function issueSendAccessToken(
   const send = await resolveSendFromIdOrAccessId(storage, sendIdOrAccessId);
 
   if (!send || !await isSendOwnerActive(env, send) || await purgeExpiredSend(env, storage, send) || !isSendAvailable(send)
-    || !await isFileSendReady(env, send)) {
+    || !isSendSyncCompatible(send) || !await isFileSendReady(env, send)) {
     return {
       error: jsonResponse(
         {

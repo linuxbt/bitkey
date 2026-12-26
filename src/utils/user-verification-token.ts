@@ -1,4 +1,5 @@
 import type { Env } from '../types';
+import { constantTimeEquals } from './api-key';
 import { base64UrlToBytes, bytesToBase64Url } from './passkey';
 
 const USER_VERIFICATION_TOKEN_TYPE = 'nodewarden.user-verification.v1';
@@ -111,8 +112,9 @@ export async function verifyPasskeyUserVerificationToken(
     // deep6000: stamp-bound like the TOTP UVT; pre-change tokens
     // (no digest, <=5min life) are refused and simply re-minted by
     // logging in again.
+    // deep23040: constant-time digest compare, like the TOTP UVT.
     if (typeof payload.stampDigest !== 'string'
-      || payload.stampDigest !== await stampDigest(env, securityStamp)) return false;
+      || !constantTimeEquals(payload.stampDigest, await stampDigest(env, securityStamp))) return false;
     // One-time consumption: caller supplies an atomic D1-backed hook.
     if (consumeJti) {
       const consumed = await consumeJti(payload.jti);

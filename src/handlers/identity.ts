@@ -1008,7 +1008,8 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     let deviceSession: { identifier: string; sessionStamp: string } | null = null;
     if (deviceInfo.deviceIdentifier) {
       const upsertChanges = Number(finalResults[0]?.meta?.changes ?? 0);
-      if (upsertChanges > 0 && lookup.device) {
+      const lookupStamp = String(lookup.device?.sessionStamp || '').trim();
+      if (upsertChanges > 0 && lookup.device && lookupStamp) {
         // Upsert preserves an existing session stamp, so the final
         // stamp is known without a read-back round trip.
         deviceSession = { identifier: deviceInfo.deviceIdentifier, sessionStamp: candidateStamp };
@@ -1019,12 +1020,19 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         // tokens bound to the candidate would hand back a session
         // that is invalid on first use. Re-read the stored stamp
         // (first login only) and rebind the refresh token to it.
+        // deep23040: an existing row whose lookup stamp was empty
+        // is the same race (concurrent first fill), so it takes
+        // this re-read + rebind path too instead of assuming the
+        // candidate landed.
         const persisted = await storage.getDevice(user.id, deviceInfo.deviceIdentifier);
         const storedStamp = String(persisted?.sessionStamp || '').trim();
         // deep2760: deleted, banned or stamp-less at re-read is a
         // revocation — drop the refresh token minted in the batch
         // and refuse instead of issuing an unbound access token.
-        if (!persisted || persisted.banned || !storedStamp) {
+        // deep23040: for the empty-stamp existing row, a recreated
+        // row (different created_at) is likewise a revocation.
+        if (!persisted || persisted.banned || !storedStamp
+          || (lookup.device && persisted.createdAt !== lookup.device.createdAt)) {
           await storage.deleteRefreshToken(preparedRefresh.token).catch(() => undefined);
           return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
         }
@@ -1067,10 +1075,31 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         // deep3600: stamp rotated mid-login (guarded upsert did
         // not land) refuses instead of adopting the new stamp.
         // An empty lookup stamp may still adopt a concurrent fill.
-        if (String(lookup.device.sessionStamp || '').trim()
+        if (lookupStamp
           && String(persisted.sessionStamp || '').trim() !== candidateStamp) {
           await storage.deleteRefreshToken(preparedRefresh.token).catch(() => undefined);
           return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
+        }
+        // deep23040: empty lookup stamp + concurrent first fill —
+        // the guarded upsert did not land precisely because the
+        // fill's stamp is neither empty nor this candidate.
+        // Adopting it for the access token while the refresh token
+        // stays pre-bound to the candidate hands back a session
+        // dead on first refresh; rebind like the first-login path.
+        if (persisted.sessionStamp !== candidateStamp) {
+          const confirm = await storage.getDevice(user.id, deviceInfo.deviceIdentifier);
+          if (!confirm || confirm.banned || confirm.createdAt !== persisted.createdAt
+            || confirm.sessionStamp !== persisted.sessionStamp) {
+            await storage.deleteRefreshToken(preparedRefresh.token).catch(() => undefined);
+            return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
+          }
+          const rebound = await storage.rebindRefreshTokenDeviceStamp(
+            preparedRefresh.token, candidateStamp, persisted.sessionStamp
+          ).catch(() => false);
+          if (!rebound) {
+            await storage.deleteRefreshToken(preparedRefresh.token).catch(() => undefined);
+            return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
+          }
         }
         deviceSession = { identifier: persisted.deviceIdentifier, sessionStamp: persisted.sessionStamp };
       }

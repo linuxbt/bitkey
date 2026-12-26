@@ -1508,8 +1508,15 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
 
           for (const cipher of activeCiphers) {
             const cipherId = String(cipher.id || '').trim();
-            if (!cipherId) continue;
             const attachments = Array.isArray(cipher.attachments) ? cipher.attachments : [];
+            // deep23040: an empty-id cipher/attachment can never be
+            // fetched; count it into the skipped warning (ZIP and
+            // NodeWarden share this collection) instead of dropping
+            // it silently.
+            if (!cipherId) {
+              skippedMissingAttachments += attachments.length;
+              continue;
+            }
             if (!attachments.length) continue;
 
             let itemEnc = userEnc;
@@ -1528,7 +1535,10 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
             for (const attachment of attachments) {
               assertStillUnlocked();
               const attachmentId = String(attachment?.id || '').trim();
-              if (!attachmentId) continue;
+              if (!attachmentId) {
+                skippedMissingAttachments += 1;
+                continue;
+              }
               let info;
               try {
                 info = await getAttachmentDownloadInfo(authedFetch, cipherId, attachmentId);

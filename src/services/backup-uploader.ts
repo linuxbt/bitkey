@@ -596,7 +596,9 @@ async function buildAwsV4Authorization(
   return `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
 }
 
-function ensureDestinationConfigReady(destination: BackupDestinationRecord): void {
+/** Destination config completeness, shared by the run path and the
+ * pre-step-up read-only precheck (deep23040). */
+export function ensureDestinationConfigReady(destination: BackupDestinationRecord): void {
   if (destination.type === 'webdav') {
     const config = destination.destination as WebDavConfig;
     if (!String(config.baseUrl || '').trim()) throw new Error('WebDAV server URL is required');
@@ -1015,7 +1017,11 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
   const targetPrefixBase = normalizeS3ObjectKey(config, currentPath);
   const targetPrefix = trimSlashes(targetPrefixBase) ? `${trimSlashes(targetPrefixBase)}/` : '';
   const rootPrefix = trimSlashes(config.rootPath);
-  const items: RemoteBackupItem[] = [];
+  // deep23040: dedupe during accumulation (a buggy endpoint
+  // repeating entries across pages must not inflate the count);
+  // the item cap below applies to the deduped size. Last wins,
+  // matching the previous end-of-listing dedupe.
+  const items = new Map<string, RemoteBackupItem>();
   let continuationToken = '';
   const seenTokens = new Set<string>();
   // deep2160: total listing byte budget across pages (each page is
@@ -1071,7 +1077,7 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
         continue; // one malformed entry must not poison the listing
       }
       if ((prefixParent || '') !== currentPath) continue;
-      items.push({
+      items.set(`d:${itemPath}`, {
         path: itemPath,
         name: basename(itemPath) || itemPath,
         isDirectory: true,
@@ -1101,7 +1107,7 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
         continue; // one malformed entry must not poison the listing
       }
       if ((contentParent || '') !== currentPath) continue;
-      items.push({
+      items.set(`f:${normalizedRelative}`, {
         path: normalizedRelative,
         name: basename(normalizedRelative) || normalizedRelative,
         isDirectory: false,
@@ -1112,7 +1118,7 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
       });
     }
 
-    if (items.length > MAX_S3_LIST_ITEMS) {
+    if (items.size > MAX_S3_LIST_ITEMS) {
       throw new Error('S3 listing item limit exceeded');
     }
     continuationToken = extractXmlFirst(xml, 'NextContinuationToken') || '';
@@ -1136,14 +1142,11 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
     }
   } while (continuationToken);
 
-  const deduped = new Map<string, RemoteBackupItem>();
-  for (const item of items) deduped.set(`${item.isDirectory ? 'd' : 'f'}:${item.path}`, item);
-
   return {
     provider: 's3',
     currentPath,
     parentPath: parentPath(currentPath),
-    items: sortRemoteItems(Array.from(deduped.values())),
+    items: sortRemoteItems(Array.from(items.values())),
   };
 }
 

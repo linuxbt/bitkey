@@ -286,7 +286,7 @@ preview_urls = false
 
 **Use the default hostname** by enabling `workers.dev` on its own.
 
-1. In your own GitHub repository, open both Wrangler templates, [wrangler.kv.toml](./wrangler.kv.toml) (used by `npm run deploy`) and [wrangler.toml](./wrangler.toml) (used by a direct `npx wrangler deploy`), and select Edit on each. The config validator compares the two templates, so the same setting must carry the same value in both.
+1. In your own GitHub repository, open both Wrangler templates, [wrangler.kv.toml](./wrangler.kv.toml) (the template `npm run deploy` copies to the gitignored `wrangler.deploy.toml`) and [wrangler.toml](./wrangler.toml) (used by a direct `npx wrangler deploy`), and select Edit on each. The config validator compares the two templates, so the same setting must carry the same value in both.
 2. In **both** templates, above `[build]`, change the existing `workers_dev = false` to `workers_dev = true`, and mirror the same change in your local `wrangler.my.toml` if you have one. Keep `preview_urls = false` in all of them. These are Wrangler settings. No Worker environment variables are needed.
 3. Commit to your production branch and wait for automatic deployment, or run `npm run deploy` locally. Under **Settings → Domains & Routes**, verify that `workers.dev` is enabled and open the listed HTTPS address. To switch to a custom domain later, verify the new URL first, then change `workers_dev` back to `false` in both templates (and `wrangler.my.toml` if present) and redeploy.
 
@@ -502,7 +502,7 @@ Build variable: SKIP_DEPENDENCY_INSTALL=1
 Deploy command: npm run deploy
 ```
 
-Although the script is named `deploy:kv`, its final Wrangler deployment reads your modified `wrangler.kv.toml`, including the R2 binding.
+Although the script is named `deploy:kv`, it first copies your modified `wrangler.kv.toml` to the gitignored `wrangler.deploy.toml` and its final Wrangler deployment reads that copy, including the R2 binding; `ensure-kv` writes the resolved KV namespace ID only into that gitignored copy, never into the tracked template.
 
 During migration you **must keep** `ATTACHMENTS_KV` bound: with both stores present, new files are written to R2, reads check R2 first and fall back to KV on a miss, deletes remove both copies, and a warning is logged. Old KV files therefore stay readable; removing the KV binding before the copy is verified orphans them (see 7.5).
 
@@ -609,7 +609,7 @@ id = "REPLACE_WITH_YOUR_EXISTING_KV_NAMESPACE_ID"
 
 3. Deploy with `npm run deploy:local` (runs `ensure-kv` against `wrangler.my.toml`, then deploys with `-c wrangler.my.toml`); use `npm run dev:local` for local development against the same file. Keep an offline backup of `wrangler.my.toml` with your other recovery material — it is deliberately not in git. `npm run deploy:local` / `dev:local` run a config-drift check first: a missing `wrangler.my.toml` is an error, a missing or placeholder `database_id` / KV `id` in it is an error (pinning is enforced for local deploys), and changing structural items such as the R2 binding, `workers_dev` or `preview_urls` in either template (`wrangler.kv.toml` and `wrangler.toml` must agree; the validator compares them) without mirroring them in `wrangler.my.toml` (or vice versa) aborts the deploy — align both files as the error says instead of bypassing the check. The one deliberate exception is the KV→R2 migration state: dual binding is allowed by the drift check, which prints a migration warning instead of aborting, so the add-R2-keep-KV order in section 7.5 works with `deploy:local` too.
 
-Replace the existing blocks; do not append duplicate bindings. Confirm that both IDs belong to the resources already holding your data. When the KV ID is pinned, the deployment script uses it instead of selecting a namespace by name; when it is not, the script prints a warning whenever it reuses or creates a namespace by name — read that warning before assuming the deploy hit the right data. If `ensure-kv` ever writes a resolved ID into the tracked `wrangler.kv.toml` (the plain `npm run deploy` path), move it into `wrangler.my.toml` and revert the template instead of committing it.
+Replace the existing blocks; do not append duplicate bindings. Confirm that both IDs belong to the resources already holding your data. When the KV ID is pinned, the deployment script uses it instead of selecting a namespace by name; when it is not, the script prints a warning whenever it reuses or creates a namespace by name — read that warning before assuming the deploy hit the right data. On the plain `npm run deploy` path, `ensure-kv` writes the resolved ID only into `wrangler.deploy.toml`, the gitignored copy of `wrangler.kv.toml` made for that deploy — the tracked templates are never modified, and that copy must not be committed; pin the ID in `wrangler.my.toml` as above for local deploys.
 
 Resource IDs identify resources and do not grant account access, so committing them to a **private** fork is not a credential leak — but it is never required. If you deploy through Cloudflare Workers Builds (Git integration), the build only sees the repository: either keep the pinned IDs in your private fork's templates, or switch that Worker to local `npm run deploy:local` deployments. Do not publish production IDs in a public fork.
 

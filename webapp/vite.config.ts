@@ -830,6 +830,23 @@ export default defineConfig(({ mode }) => {
           '**/*.bak',
           '**/wrangler*.json',
           '**/wrangler*.jsonc',
+          // deep23040: align with .gitignore sidecar/editor/export
+          // shapes (SQLite WAL/SHM/journal, ensure-kv tmp configs,
+          // editor backups/rejects, 1Password export).
+          '**/*.sqlite3-wal',
+          '**/*.sqlite3-shm',
+          '**/*.sqlite3-journal',
+          '**/*.db-wal',
+          '**/*.db-shm',
+          '**/*.db-journal',
+          '**/*.sqlite-wal',
+          '**/*.sqlite-shm',
+          '**/*.sqlite-journal',
+          '**/*.toml.tmp-*',
+          '**/*~',
+          '**/*.orig',
+          '**/*.rej',
+          '**/*.1pux',
         ],
       },
       proxy: {

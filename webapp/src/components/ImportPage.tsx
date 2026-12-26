@@ -337,7 +337,7 @@ function createImportTextZipFilter(
   };
 }
 
-function readZipText(bytes: Uint8Array, source: ImportSourceId): { text: string; droppedAttachmentCount: number } {
+export function readZipText(bytes: Uint8Array, source: ImportSourceId): { text: string; droppedAttachmentCount: number } {
   assertImportZipSize(bytes.byteLength);
   let droppedAttachmentCount = 0;
   const unzippedRaw = unzipSync(bytes, {
@@ -355,8 +355,16 @@ function readZipText(bytes: Uint8Array, source: ImportSourceId): { text: string;
 
   const preferred = source === 'onepassword_1pux' ? ['export.data', 'export.json'] : ['protonpass.json', 'export.json'];
   for (const p of preferred) {
-    const hit = fileNames.find((n) => n.toLowerCase().endsWith(p.toLowerCase()));
-    if (hit) return { text: decodeImportTextBytes(unzipped[hit]), droppedAttachmentCount };
+    // deep23040: the basename must match exactly (root entry or a
+    // '/'-delimited tail) — 'xexport.json' is not the canonical
+    // payload — and two same-basename candidates in different
+    // folders are ambiguous, so refuse instead of picking the first.
+    const hits = fileNames.filter((n) => {
+      const lower = n.toLowerCase();
+      return lower === p || lower.endsWith(`/${p}`);
+    });
+    if (hits.length > 1) throw new Error(t('txt_import_zip_duplicate_data_json'));
+    if (hits.length === 1) return { text: decodeImportTextBytes(unzipped[hits[0]]), droppedAttachmentCount };
   }
 
   const firstJson = fileNames.find((n) => n.toLowerCase().endsWith('.json') || n.toLowerCase().endsWith('.data'));

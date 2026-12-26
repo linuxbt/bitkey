@@ -104,7 +104,7 @@ test('genuine db.json and db.inner archives verify; tampering fails explicitly',
   assert.ok(plainFiles['db.json']);
   assert.deepEqual(
     await verifyRemoteBackupArchiveSignature(env, zipSync(plainFiles)),
-    { signatureVerified: true, warning: null }
+    { signatureVerified: true, warning: null, hasInner: false }
   );
 
   // The encrypted V4 form itself cannot be bound server-side.
@@ -153,7 +153,7 @@ test('genuine db.json and db.inner archives verify; tampering fails explicitly',
   const { BACKUP_ENCRYPTION_KEY: _dropped, ...envWithoutInnerKey } = env as any;
   assert.deepEqual(
     await verifyRemoteBackupArchiveSignature(envWithoutInnerKey as Env, zipSync(innerFiles)),
-    { signatureVerified: true, warning: null }
+    { signatureVerified: true, warning: null, hasInner: true }
   );
   const tamperedInner = { ...innerFiles, 'db.inner': Uint8Array.from(innerFiles['db.inner']) };
   tamperedInner['db.inner'][tamperedInner['db.inner'].length - 1] ^= 1;
