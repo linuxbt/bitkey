@@ -603,8 +603,13 @@ const SEND_PURGE_BATCH_LIMIT = 100;
 // forever once 100 accumulated. Parseable due ISO rows go first,
 // garbage-date due rows next, and known not-due rows (future epoch,
 // invalid-calendar ISO typo) last. Binds: nowIso, nowMs.
+// deep20640: due-ness compares instants via unixepoch, not
+// lexically — an offset stamp (…T05:00:00+05:00) sorts after a Z
+// 'now' it actually precedes (and vice versa). GLOB guard stays;
+// an invalid-calendar stamp reads unixepoch NULL, so it never
+// lands in tier 0 and the date() IS NULL tier-2 arm still spares it.
 const SEND_PURGE_ORDER_BY =
-  "ORDER BY CASE WHEN deletion_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND deletion_date <= ? THEN 0 " +
+  "ORDER BY CASE WHEN deletion_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND unixepoch(deletion_date, 'subsec') <= unixepoch(?, 'subsec') THEN 0 " +
   "WHEN (length(deletion_date) BETWEEN 10 AND 13 AND deletion_date NOT GLOB '*[^0-9]*' " +
   'AND CASE WHEN length(deletion_date) <= 10 THEN CAST(deletion_date AS INTEGER) * 1000 ELSE CAST(deletion_date AS INTEGER) END > ?) ' +
   "OR (deletion_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND date(deletion_date) IS NULL) THEN 2 " +
@@ -623,7 +628,7 @@ export async function purgeExpiredSendsForUser(
   const nowDate = new Date();
   const nowIso = nowDate.toISOString();
   const rows = await env.DB
-    .prepare('SELECT id FROM sends WHERE user_id = ? AND ((deletion_date GLOB \'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*\' AND deletion_date <= ?) OR date(deletion_date) IS NULL) ' + SEND_PURGE_ORDER_BY + ' LIMIT ?')
+    .prepare('SELECT id FROM sends WHERE user_id = ? AND ((deletion_date GLOB \'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*\' AND unixepoch(deletion_date, \'subsec\') <= unixepoch(?, \'subsec\')) OR date(deletion_date) IS NULL) ' + SEND_PURGE_ORDER_BY + ' LIMIT ?')
     .bind(userId, nowIso, nowIso, nowDate.getTime(), SEND_PURGE_BATCH_LIMIT)
     .all<{ id: string }>();
   const purgedIds: string[] = [];
@@ -638,7 +643,9 @@ export async function purgeExpiredSendsForUser(
     const revisionDate = await storage.updateRevisionDate(userId);
     const contextId = request ? readActingDeviceIdentifier(request) : null;
     notifyUserVaultSync(env, userId, revisionDate, contextId);
-    for (const sendId of purgedIds) {
+    // deep20640: per-Send delete events capped at 100 like bulk
+    // folder/Send delete; the vault-sync event covers the rest.
+    for (const sendId of purgedIds.slice(0, 100)) {
       notifyUserSendDelete(env, { userId, sendId, revisionDate, contextId });
     }
   }
@@ -755,7 +762,7 @@ export async function purgeAllExpiredSends(env: Env, limit: number = 100): Promi
   // deep4800: unparseable deletion_date rows are purge candidates
   // too (see purgeExpiredSendsForUser); purgeExpiredSend re-checks.
   const rows = await env.DB
-    .prepare('SELECT id FROM sends WHERE ((deletion_date GLOB \'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*\' AND deletion_date <= ?) OR date(deletion_date) IS NULL) ' + SEND_PURGE_ORDER_BY + ' LIMIT ?')
+    .prepare('SELECT id FROM sends WHERE ((deletion_date GLOB \'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*\' AND unixepoch(deletion_date, \'subsec\') <= unixepoch(?, \'subsec\')) OR date(deletion_date) IS NULL) ' + SEND_PURGE_ORDER_BY + ' LIMIT ?')
     .bind(now, now, nowDate.getTime(), Math.max(1, Math.min(limit, 500)))
     .all<{ id: string }>();
   let purged = 0;
@@ -774,7 +781,8 @@ export async function purgeAllExpiredSends(env: Env, limit: number = 100): Promi
   for (const [userId, sendIds] of purgedByUser) {
     const revisionDate = await storage.updateRevisionDate(userId);
     notifyUserVaultSync(env, userId, revisionDate, null);
-    for (const sendId of sendIds) {
+    // deep20640: capped at 100 per user, as in the per-user purge.
+    for (const sendId of sendIds.slice(0, 100)) {
       notifyUserSendDelete(env, { userId, sendId, revisionDate, contextId: null });
     }
   }

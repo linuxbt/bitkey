@@ -3065,7 +3065,11 @@ export async function handleRestoreCipher(request: Request, env: Env, userId: st
 // PUT /api/ciphers/:id/partial - Update only favorite/folderId
 export async function handlePartialUpdateCipher(request: Request, env: Env, userId: string, id: string): Promise<Response> {
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const cipher = await storage.getCipherForUser(id, userId);
+  // deep20640: like restore/archive, a corrupt-data row must be
+  // reachable for filing (folder/favorite); getCipherForUser 404ed
+  // it forever. The stub carries only columns — the save below
+  // writes columns directly for it, never a full saveCipher.
+  const cipher = await storage.getCipherForDelete(id, userId);
 
   if (!cipher || cipher.userId !== userId) {
     return errorResponse('Cipher not found', 404);
@@ -3164,7 +3168,14 @@ export async function handlePartialUpdateCipher(request: Request, env: Env, user
 
   let partialStored: boolean;
   try {
-    partialStored = await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt });
+    partialStored = (cipher as any).__corruptCipherData
+      ? await corruptCipherColumnUpdate(
+        env,
+        'UPDATE ciphers SET folder_id = ?, favorite = ?, updated_at = ? WHERE id = ? AND user_id = ? AND updated_at = ?',
+        [normalizeOptionalId(cipher.folderId), cipher.favorite ? 1 : 0,
+          cipher.updatedAt, id, userId, expectedUpdatedAt]
+      )
+      : await storage.saveCipher(cipher, { mustExist: true, expectedUpdatedAt });
   } catch (error) {
     await refundBulkBudget(env, userId, budgetReservation, 0);
     throw error;
@@ -3751,11 +3762,15 @@ export async function purgeExpiredTrash(env: Env, now: Date = new Date()): Promi
     `SELECT id, user_id FROM ciphers WHERE typeof(${trashedAt}) = 'text' AND (` +
     // Valid ISO only: an invalid calendar date (2026-99-99T...) sorts
     // before the cutoff lexically but must never purge.
-    `(${trashedAt} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND date(${trashedAt}) IS NOT NULL AND ${trashedAt} < ?)` +
+    // deep20640: compare instants, not lexically — an offset stamp
+    // (…T05:00:00+05:00) sorts after a Z cutoff it actually precedes.
+    // GLOB + date() guards stay, so garbage/invalid-calendar stamps
+    // still never purge; 'subsec' keeps millisecond precision.
+    `(${trashedAt} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND date(${trashedAt}) IS NOT NULL AND unixepoch(${trashedAt}, 'subsec') < unixepoch(?, 'subsec'))` +
     // Numeric epoch column (seconds or ms, stored as text by TEXT
     // affinity): purge once the epoch is past the cutoff.
     ` OR (${trashedAt} GLOB '[0-9]*' AND length(${trashedAt}) BETWEEN 10 AND 13 AND ${trashedAt} NOT GLOB '*[^0-9]*' ` +
-    `AND (CASE WHEN length(${trashedAt}) <= 10 THEN CAST(${trashedAt} AS INTEGER) * 1000 ELSE CAST(${trashedAt} AS INTEGER) END) < unixepoch(?) * 1000)` +
+    `AND (CASE WHEN length(${trashedAt}) <= 10 THEN CAST(${trashedAt} AS INTEGER) * 1000 ELSE CAST(${trashedAt} AS INTEGER) END) < unixepoch(?, 'subsec') * 1000)` +
     `) ORDER BY ${trashedAt} ASC LIMIT 200`
   ).bind(cutoff, cutoff).all<{ id: string; user_id: string }>();
   const expired = rows.results ?? [];

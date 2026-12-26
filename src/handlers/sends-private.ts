@@ -62,13 +62,15 @@ const SEND_DELETE_WORDING = {
   webVaultHint: 'delete Sends',
 };
 
-// Text-Send content overwrite and deletion-date extension volume budget,
+// Text-Send content/name/notes overwrite and deletion-date extension
+// volume budget,
 // same allowance and window as the cipher content-overwrite gate (20
 // updates/hour): a stolen session must not be able to rewrite every text
 // Send's content (no server-side version history) or keep every Send
 // alive past its owner-set deletion date, one session-only edit at a
-// time. An update counts once when the stored text data actually changes
-// (byte-identical round-trips do not) or the deletion date moves later
+// time. An update counts once when the stored text data, name or notes
+// actually change (byte-identical round-trips / echoing the stored
+// name/notes do not) or the deletion date moves later
 // (equal/omitted does not; earlier already takes proof above). Past the
 // allowance the update takes the same master-password + step-up proof as
 // Send deletion, and a successful proof resets the allowance. Ordinary
@@ -117,7 +119,8 @@ function sendUpdateProofWording(
   emailRevealed: boolean,
   keyRewritten: boolean,
   bulkContentOverwrite = false,
-  bulkDeletionExtension = false
+  bulkDeletionExtension = false,
+  bulkMetadataOverwrite = false
 ): { action: string; webVaultHint: string } {
   const actions: string[] = [];
   const hints: string[] = [];
@@ -148,6 +151,10 @@ function sendUpdateProofWording(
   if (bulkDeletionExtension) {
     actions.push('bulk-extending Send deletion dates');
     hints.push('bulk-extend Send deletion dates');
+  }
+  if (bulkMetadataOverwrite) {
+    actions.push('bulk-overwriting Send names/notes');
+    hints.push('bulk-overwrite Send names/notes');
   }
   const join = (parts: string[]) => parts.length <= 1
     ? parts.join('')
@@ -1360,6 +1367,13 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
     || (!!originalEmails && !send.emails);
   const sensitiveChange = protectionChange || deletionMovedEarlier
     || accessWidened || emailRevealed || keyRewritten;
+  // deep20640: an actual name/notes change is an overwrite of stored
+  // Send content like a text rewrite; echoing the stored values (the
+  // ordinary client round-trip, whitespace-trimmed above) is not.
+  const metadataOverwritten = send.name !== originalSendName
+    || send.notes !== originalSendNotes;
+  const budgetCountedChange = textOverwritten || deletionMovedLater
+    || metadataOverwritten;
   // deep2520: a byte-equivalent round-trip writes nothing — no CAS
   // save, no revision bump, no sync fan-out, and no budget/proof
   // burn. Compared field-by-field against the pre-edit snapshot
@@ -1389,7 +1403,7 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   const overwriteBudgetKey = `${userId}:send-overwrite`;
   let bulkOverwrite = false;
   let overwriteBucketKey: string | undefined;
-  if ((textOverwritten || deletionMovedLater) && !sensitiveChange) {
+  if (budgetCountedChange && !sensitiveChange) {
     try {
       const allowance = await new RateLimitService(env.DB).consumeBudgetWithWindow(
         overwriteBudgetKey, SEND_OVERWRITE_FREE_PER_HOUR, SEND_OVERWRITE_WINDOW_SECONDS
@@ -1408,7 +1422,8 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
     // above is validated first so an invalid request never burns a code.
     const wording = sendUpdateProofWording(
       protectionChange, deletionMovedEarlier, accessWidened, emailRevealed, keyRewritten,
-      bulkOverwrite && textOverwritten, bulkOverwrite && deletionMovedLater
+      bulkOverwrite && textOverwritten, bulkOverwrite && deletionMovedLater,
+      bulkOverwrite && metadataOverwritten
     );
     const denied = await verifySensitiveOperationProof(
       env, storage, userId,
@@ -1416,7 +1431,7 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
       wording, stepUpResult
     );
     if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
-    if (textOverwritten || deletionMovedLater) {
+    if (budgetCountedChange) {
       // One proof covers the next allowance block of overwrites/extensions.
       try {
         await new RateLimitService(env.DB).clearBudgetWithWindow(
@@ -1436,7 +1451,7 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
     // deep17040: a throwing save burns no more overwrite allowance
     // than a failed CAS (below) — refund under the same condition,
     // then rethrow so the failure still surfaces as before.
-    if ((textOverwritten || deletionMovedLater) && !sensitiveChange && !bulkOverwrite) {
+    if (budgetCountedChange && !sensitiveChange && !bulkOverwrite) {
       await new RateLimitService(env.DB).refundBudgetWithWindow(
         overwriteBudgetKey, SEND_OVERWRITE_WINDOW_SECONDS, 1, overwriteBucketKey
       ).catch(() => undefined);
@@ -1445,7 +1460,7 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   }
   if (!saved) {
     // deep1080: a failed CAS must not burn the overwrite allowance.
-    if ((textOverwritten || deletionMovedLater) && !sensitiveChange && !bulkOverwrite) {
+    if (budgetCountedChange && !sensitiveChange && !bulkOverwrite) {
       await new RateLimitService(env.DB).refundBudgetWithWindow(
         overwriteBudgetKey, SEND_OVERWRITE_WINDOW_SECONDS, 1, overwriteBucketKey
       ).catch(() => undefined);
@@ -1557,7 +1572,11 @@ export async function handleBulkDeleteSends(request: Request, env: Env, userId: 
   }
   if (revisionDate) {
     notifyVaultSyncForRequest(request, env, userId, revisionDate);
-    for (const send of deletedSends) {
+    // deep20640: per-Send delete events capped like bulk folder
+    // delete (folders.ts); past the cap the vault-sync event above
+    // already tells clients to resync, covering the rest.
+    const MAX_SEND_DELETE_EVENTS = 100;
+    for (const send of deletedSends.slice(0, MAX_SEND_DELETE_EVENTS)) {
       notifySendDeleteForRequest(request, env, send.id, userId, revisionDate);
     }
     await writeSendAudit(storage, request, userId, 'send.delete.bulk', {

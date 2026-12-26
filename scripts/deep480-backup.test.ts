@@ -359,7 +359,13 @@ test('4: cron chain serializes backup before purges; lease blocks purges', async
       ['trash purge', async () => { order.push('purge'); }],
       ['sweep', async () => { order.push('sweep'); }],
     ],
-    acquirePurgeLease: async () => { order.push('lease'); return async () => { order.push('release'); }; },
+    acquirePurgeLease: async () => {
+      order.push('lease');
+      const release = (async () => { order.push('release'); }) as
+        (() => Promise<void>) & { assertLeaseHeld(): void };
+      release.assertLeaseHeld = () => undefined;
+      return release;
+    },
   });
   assert.deepEqual(order.slice(0, 3), ['backup-start', 'backup-end', 'lease'],
     'purges start only after backup completes and lease is held');

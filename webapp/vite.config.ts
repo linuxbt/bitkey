@@ -794,6 +794,36 @@ export default defineConfig(({ mode }) => {
           '**/dev.vars',
           '**/*.dev.vars',
           '**/wrangler*.toml.local',
+          // deep20640: remaining .gitignore secret/restore shapes the
+          // dev server could otherwise serve from the allowed repo
+          // root (renamed wrangler configs, plaintext restore
+          // archives and drill output, recovery/backup/export dumps,
+          // key containers, wireguard/terraform/wallet files, editor
+          // backups, wrangler JSON configs). None of these shapes
+          // matches a frontend asset.
+          '**/wrangler.*.toml',
+          '**/bitkey-restore*.zip',
+          '**/*.restore.zip',
+          '**/restored/**',
+          '**/recovered/**',
+          '**/decrypted/**',
+          '**/restore-drill/**',
+          '**/recovery*.json',
+          '**/*_backup*.zip',
+          '**/export.csv',
+          '**/*.sql',
+          '**/*.dump',
+          '**/*.keystore',
+          '**/*.der',
+          '**/*.asc',
+          '**/*.p8',
+          '**/*.pkcs12',
+          '**/*wireguard*.conf',
+          '**/*.tfvars',
+          '**/wallet.dat',
+          '**/*.bak',
+          '**/wrangler*.json',
+          '**/wrangler*.jsonc',
         ],
       },
       proxy: {

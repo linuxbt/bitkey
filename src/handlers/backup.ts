@@ -233,18 +233,29 @@ async function writeRestoreAuditLogBestEffort(
 }
 
 /**
+ * Maintenance-lease handle (deep20640): call it to release, and call
+ * assertLeaseHeld() at the point of no return — it throws once a
+ * heartbeat has discovered the lease is gone, so the caller aborts
+ * instead of finishing unleased. Same shape in src/index.ts.
+ */
+export interface MaintenanceLeaseHandle {
+  (): Promise<void>;
+  assertLeaseHeld(): void;
+}
+
+/**
  * Acquire the backup job lease for a manual operation that must not
  * run concurrently with a backup/restore/purge (deep19440): the same
  * DO maintenance lease the scheduled purges hold (see
  * acquireScheduledMaintenanceLease in src/index.ts). Returns a
- * release function, or null when another run holds the lease.
+ * release handle, or null when another run holds the lease.
  * A heartbeat keeps the lease alive during long operations; the
  * caller must release in a finally block so exception paths free it.
  * Exported for regression tests.
  */
 export async function acquireBackupMaintenanceLease(
   env: Env
-): Promise<(() => Promise<void>) | null> {
+): Promise<MaintenanceLeaseHandle | null> {
   const stub = env.BACKUP_TRANSFER_RUNNER.get(
     env.BACKUP_TRANSFER_RUNNER.idFromName('configured-backup-runner'));
   const response = await stub.fetch(
@@ -257,15 +268,21 @@ export async function acquireBackupMaintenanceLease(
   if (!token || typeof token !== 'string') {
     throw new Error('Maintenance lease request failed: missing token');
   }
+  // deep20640: a failed heartbeat (lease taken over/expired, or the
+  // DO unreachable) is recorded, not swallowed — assertLeaseHeld()
+  // then refuses the destructive/byte-releasing step.
+  let leaseLost = false;
   const heartbeat = setInterval(() => {
     void stub.fetch('https://backup-transfer/internal/touch-maintenance-lease', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token }),
-    }).catch(() => undefined);
+    }).then((touchResponse) => {
+      if (!touchResponse.ok) leaseLost = true;
+    }).catch(() => { leaseLost = true; });
   }, 30_000);
   let released = false;
-  return async () => {
+  const release = (async () => {
     if (released) return;
     released = true;
     clearInterval(heartbeat);
@@ -274,7 +291,13 @@ export async function acquireBackupMaintenanceLease(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token }),
     });
+  }) as MaintenanceLeaseHandle;
+  release.assertLeaseHeld = () => {
+    if (leaseLost) {
+      throw new Error('Maintenance lease lost; aborting before further changes');
+    }
   };
+  return release;
 }
 
 function getBackupDestinationSummary(destination: BackupDestinationRecord | null): Record<string, unknown> {
@@ -3287,7 +3310,7 @@ export async function handleDeleteAdminRemoteBackup(request: Request, env: Env, 
   // so it cannot race a backup run uploading/pruning the same
   // destination. Acquired before step-up so a busy lease (409) does
   // not burn the single-use proof.
-  let releaseLease: (() => Promise<void>) | null;
+  let releaseLease: MaintenanceLeaseHandle | null;
   try {
     releaseLease = await acquireBackupMaintenanceLease(env);
   } catch (error) {
@@ -3301,6 +3324,9 @@ export async function handleDeleteAdminRemoteBackup(request: Request, env: Env, 
   try {
     const stepUpError = await requireStepUpProof(actorUser, env, body as Record<string, unknown>, stepUpResult);
     if (stepUpError) return attachRotatedRecoveryCode(stepUpError, stepUpResult);
+    // deep20640: lease lost during step-up — abort before deleting
+    // unleased (caught below as a 409, nothing deleted).
+    releaseLease.assertLeaseHeld();
     await deleteRemoteBackupFile(destination, path, env.BACKUP_ALLOWED_HOSTS);
     // deep19440: the archive is already deleted; audit best-effort.
     await writeAuditLogBestEffort('Remote backup delete', storage, actorUser.id, 'admin.backup.remote.delete', 'backup', null, {
@@ -3484,7 +3510,7 @@ export async function handleAdminExportBackup(request: Request, env: Env, actorU
   // snapshot + blob reads are two phases; the entry quiesce check
   // alone let a purge/restore start mid-export and delete blobs the
   // snapshot still referenced). Same lease as the scheduled purges.
-  let releaseLease: (() => Promise<void>) | null;
+  let releaseLease: MaintenanceLeaseHandle | null;
   try {
     releaseLease = await acquireBackupMaintenanceLease(env);
   } catch (error) {
@@ -3559,6 +3585,15 @@ export async function handleAdminExportBackup(request: Request, env: Env, actorU
       sizeWarnings: archive.manifest.sizeWarnings || [],
     }, request);
 
+    // deep20640: lease lost during the build — withhold the bytes
+    // rather than release a snapshot taken unleased.
+    try {
+      releaseLease.assertLeaseHeld();
+    } catch (error) {
+      return attachRotatedRecoveryCode(
+        errorResponse(error instanceof Error ? error.message : 'Backup export failed', 409),
+        stepUpResult);
+    }
     return attachRotatedRecoveryCode(new Response(archive.bytes, {
       status: 200,
       headers: {
@@ -3862,15 +3897,19 @@ export async function handleRegisterBackupPublicKey(request: Request, env: Env, 
       ), stepUpResult);
     }
     const result = await registerBackupPublicKey(env, publicKeyJson, actorUser.id);
-    await writeAuditEvent(new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
-      actorUserId: actorUser.id,
-      action: 'backup_public_key_registered',
-      category: 'security',
-      level: 'security',
-      targetType: 'backup_public_key',
-      targetId: result.keyId,
-      metadata: { reactivated: result.reactivated, ...auditRequestMetadata(request) },
-    });
+    // deep20640: registration already committed; a failed audit row
+    // must not report failure and invite a needless re-registration
+    // (same rule as retire/reset/pin, deep19440).
+    await writeAuditBestEffort('Backup public key registration', () => writeAuditEvent(
+      new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY), {
+        actorUserId: actorUser.id,
+        action: 'backup_public_key_registered',
+        category: 'security',
+        level: 'security',
+        targetType: 'backup_public_key',
+        targetId: result.keyId,
+        metadata: { reactivated: result.reactivated, ...auditRequestMetadata(request) },
+      }));
     return attachRotatedRecoveryCode(
       jsonResponse({ object: 'backup-public-key', keyId: result.keyId, reactivated: result.reactivated, reauthenticated: !!result.reauthenticated }),
       stepUpResult);

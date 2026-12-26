@@ -6,7 +6,7 @@ import { StorageService } from './services/storage';
 import { migrateLegacySendPasswords } from './services/storage-send-repo';
 import { migrateLegacyMasterPasswords } from './services/storage-user-repo';
 import { applyCors, jsonResponse } from './utils/response';
-import { runScheduledBackupIfDue } from './handlers/backup';
+import { runScheduledBackupIfDue, type MaintenanceLeaseHandle } from './handlers/backup';
 import { purgeAllExpiredSends } from './handlers/sends-shared';
 import { purgeExpiredTrash } from './handlers/ciphers';
 import { sweepOrphanedAttachmentBlobs } from './handlers/attachments';
@@ -145,14 +145,14 @@ async function ensureDatabaseInitialized(env: Env): Promise<void> {
 export async function runScheduledWorkChain(deps: {
   backup: () => Promise<void>;
   purges: Array<[string, () => Promise<unknown>]>;
-  acquirePurgeLease: () => Promise<(() => Promise<void>) | null>;
+  acquirePurgeLease: () => Promise<MaintenanceLeaseHandle | null>;
 }): Promise<void> {
   try {
     await deps.backup();
   } catch (error) {
     console.error('Scheduled backup failed:', error);
   }
-  let release: (() => Promise<void>) | null = null;
+  let release: MaintenanceLeaseHandle | null = null;
   try {
     release = await deps.acquirePurgeLease();
   } catch (error) {
@@ -164,13 +164,24 @@ export async function runScheduledWorkChain(deps: {
     return;
   }
   try {
-    await Promise.all(deps.purges.map(async ([name, purge]) => {
+    // deep20640: purge groups run one at a time, re-checking the
+    // lease between groups — a heartbeat that discovered the lease
+    // is gone aborts the remaining groups instead of purging
+    // unleased alongside a backup/restore. A single group's own
+    // failure still does not block the rest.
+    for (const [name, purge] of deps.purges) {
+      try {
+        release.assertLeaseHeld();
+      } catch (error) {
+        console.error('Scheduled purges aborted: maintenance lease lost:', error);
+        break;
+      }
       try {
         await purge();
       } catch (error) {
         console.error('Scheduled %s failed:', name, error);
       }
-    }));
+    }
   } finally {
     await release().catch(() => undefined);
   }
@@ -179,14 +190,15 @@ export async function runScheduledWorkChain(deps: {
 /**
  * Acquire the backup job lease for the purge phase via the runner
  * Durable Object (same instance/lease as backup and restore runs).
- * Returns a release function, or null when a backup/restore is in
- * flight. A heartbeat keeps the lease alive during long purges; if
- * it is lost, purges already running finish their bounded batches
- * and the next tick re-acquires.
+ * Returns a release handle, or null when a backup/restore is in
+ * flight. A heartbeat keeps the lease alive during long purges; a
+ * failed heartbeat is recorded on the handle (deep20640) and
+ * runScheduledWorkChain aborts the remaining purge groups at the
+ * next assertLeaseHeld() check.
  */
 async function acquireScheduledMaintenanceLease(
   env: Env
-): Promise<(() => Promise<void>) | null> {
+): Promise<MaintenanceLeaseHandle | null> {
   const stub = env.BACKUP_TRANSFER_RUNNER.get(
     env.BACKUP_TRANSFER_RUNNER.idFromName('configured-backup-runner'));
   const response = await stub.fetch(
@@ -196,21 +208,33 @@ async function acquireScheduledMaintenanceLease(
     throw new Error(`Maintenance lease request failed: ${response.status}`);
   }
   const { token } = await response.json<{ token: string }>();
+  let leaseLost = false;
   const heartbeat = setInterval(() => {
     void stub.fetch('https://backup-transfer/internal/touch-maintenance-lease', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token }),
-    }).catch(() => undefined);
+    }).then((touchResponse) => {
+      if (!touchResponse.ok) leaseLost = true;
+    }).catch(() => { leaseLost = true; });
   }, 30_000);
-  return async () => {
+  let released = false;
+  const release = (async () => {
+    if (released) return;
+    released = true;
     clearInterval(heartbeat);
     await stub.fetch('https://backup-transfer/internal/release-maintenance-lease', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token }),
     });
+  }) as MaintenanceLeaseHandle;
+  release.assertLeaseHeld = () => {
+    if (leaseLost) {
+      throw new Error('Maintenance lease lost; aborting before further changes');
+    }
   };
+  return release;
 }
 
 async function fetchInner(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {

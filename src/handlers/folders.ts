@@ -6,6 +6,7 @@ import {
   notifyUserVaultSync,
 } from '../durable/notifications-hub';
 import { StorageService } from '../services/storage';
+import { RateLimitService } from '../services/ratelimit';
 import { jsonResponse, errorResponse } from '../utils/response';
 import { readActingDeviceIdentifier } from '../utils/device';
 import { generateUUID } from '../utils/uuid';
@@ -19,13 +20,30 @@ import { attachRotatedRecoveryCode, type TwoFactorStepUpResult } from '../servic
 
 // Deleting a folder (single or bulk) is destructive-class: it clears
 // the folder from every cipher in it, and a stolen session must not be
-// able to wipe the owner's organization without fresh proof. Creating,
-// renaming and listing folders stay session-only, as does a bulk batch
-// naming no existing folder (a no-op never burns a one-time code).
+// able to wipe the owner's organization without fresh proof. Creating
+// and listing folders stay session-only, as does a bulk batch naming
+// no existing folder (a no-op never burns a one-time code).
+//
+// deep20640: an actual rename overwrites stored vault content, so it
+// draws on the existing cipher-overwrite volume budget (same key,
+// 20/hour allowance and window as cipher content edits — no new
+// mechanism): a stolen session must not rename every folder one
+// session-only edit at a time. Echoing the stored name (or omitting
+// it) is the no-op below and burns nothing; past the allowance the
+// rename takes the same master-password + step-up proof as folder
+// deletion, and a successful proof resets the allowance. Ordinary
+// renames within the allowance stay session-only.
 const FOLDER_DELETE_WORDING = {
   action: 'Deleting a folder',
   webVaultHint: 'delete folders',
 };
+
+const FOLDER_RENAME_WORDING = {
+  action: 'Bulk-renaming folders',
+  webVaultHint: 'bulk-rename folders',
+};
+const FOLDER_RENAME_FREE_PER_HOUR = 20;
+const FOLDER_RENAME_WINDOW_SECONDS = 3600;
 
 function notifyVaultSyncForRequest(
   request: Request,
@@ -225,17 +243,68 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
   if (folderName.trim().length > LIMITS.request.folderNameMaxLength) {
     return errorResponse(`Name must be ${LIMITS.request.folderNameMaxLength} characters or fewer`, 400);
   }
+  // Volume budget (see FOLDER_RENAME_FREE_PER_HOUR): counted only
+  // here, after every validation and the no-op check, so a refused
+  // or echo rename never burns allowance. Limiter-store failure
+  // falls open, as with the cipher/Send gates.
+  const renameBudgetKey = `${userId}:cipher-overwrite`;
+  const stepUpResult: TwoFactorStepUpResult = {};
+  let bulkRename = false;
+  let renameBucketKey: string | undefined;
+  let renameAllowanceConsumed = false;
+  try {
+    const allowance = await new RateLimitService(env.DB).consumeBudgetWithWindow(
+      renameBudgetKey, FOLDER_RENAME_FREE_PER_HOUR, FOLDER_RENAME_WINDOW_SECONDS
+    );
+    bulkRename = !allowance.allowed;
+    renameBucketKey = allowance.bucketKey;
+    renameAllowanceConsumed = allowance.allowed;
+  } catch {
+    bulkRename = false;
+  }
+  if (bulkRename) {
+    const denied = await verifySensitiveOperationProof(
+      env, storage, userId,
+      body && typeof body === 'object' ? body as Record<string, unknown> : {},
+      FOLDER_RENAME_WORDING, stepUpResult
+    );
+    if (denied) return attachRotatedRecoveryCode(denied, stepUpResult);
+    // One proof covers the next allowance block of renames/overwrites.
+    try {
+      await new RateLimitService(env.DB).clearBudgetWithWindow(
+        renameBudgetKey, FOLDER_RENAME_WINDOW_SECONDS, renameBucketKey
+      );
+    } catch {
+      // Allowance stays exhausted; the next rename proves again.
+    }
+  }
+  const refundRenameAllowance = async (): Promise<void> => {
+    if (!renameAllowanceConsumed) return;
+    renameAllowanceConsumed = false;
+    await new RateLimitService(env.DB).refundBudgetWithWindow(
+      renameBudgetKey, FOLDER_RENAME_WINDOW_SECONDS, 1, renameBucketKey
+    ).catch(() => undefined);
+  };
   folder.name = folderName.trim();
   // Strictly newer than the version read: exact-match CAS below then
   // cannot pass on a same-ms race or resurrect a deleted folder.
   const parsedExpected = Date.parse(expectedUpdatedAt);
   folder.updatedAt = new Date(Math.max(Date.now(), Number.isFinite(parsedExpected) ? parsedExpected + 1 : 0)).toISOString();
 
-  if (!(await storage.saveFolder(folder, { mustExist: true, expectedUpdatedAt }))) {
+  let renameStored: boolean;
+  try {
+    renameStored = await storage.saveFolder(folder, { mustExist: true, expectedUpdatedAt });
+  } catch (error) {
+    // A throwing save burns no allowance, as with a failed CAS.
+    await refundRenameAllowance();
+    throw error;
+  }
+  if (!renameStored) {
+    await refundRenameAllowance();
     const current = await storage.getFolderForUser(id, userId);
-    return current
+    return attachRotatedRecoveryCode(current
       ? errorResponse('The folder was changed by another request. Resync and try again.', 409)
-      : errorResponse('Folder not found', 404);
+      : errorResponse('Folder not found', 404), stepUpResult);
   }
   const revisionDate = await storage.updateRevisionDate(userId);
   notifyVaultSyncForRequest(request, env, userId, revisionDate);
@@ -246,7 +315,7 @@ export async function handleUpdateFolder(request: Request, env: Env, userId: str
     contextId: readActingDeviceIdentifier(request),
   });
 
-  return jsonResponse(folderToResponse(folder));
+  return attachRotatedRecoveryCode(jsonResponse(folderToResponse(folder)), stepUpResult);
 }
 
 // DELETE /api/folders/:id

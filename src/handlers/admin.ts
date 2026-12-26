@@ -61,7 +61,9 @@ async function requireMasterPasswordHash(
   // re-read the actor so a ban, demotion, password change or stamp
   // rotation landing during proof verification refuses the write
   // instead of riding the stale snapshot.
-  const freshActor = await storage.getUserById(actorUser.id);
+  // deep20640: primary-anchored like freshActorAfterProof — a lagging
+  // replica would hand back the pre-proof row and defeat the check.
+  const freshActor = await storage.getUserById(actorUser.id, { primaryConsistent: true });
   if (!freshActor || !isAdmin(freshActor)
     || freshActor.securityStamp !== actorUser.securityStamp
     || freshActor.masterPasswordHash !== actorUser.masterPasswordHash) {

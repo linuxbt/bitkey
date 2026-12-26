@@ -686,6 +686,8 @@ export interface BulkDeleteTrashedResult {
 // a live cipher. `trashedBefore` additionally pins the retention
 // cutoff for the trash purge: an item restored and re-trashed after
 // the sweep read it carries a fresh deleted_at and survives.
+// deep20640: the cutoff compares instants via unixepoch (offset
+// stamps sort wrong lexically); GLOB + date() guards stay.
 export async function bulkDeleteCiphers(
   db: D1Database,
   sqlChunkSize: SqlChunkSize,
@@ -723,9 +725,9 @@ export async function bulkDeleteCiphers(
         const binds: unknown[] = [userId, JSON.stringify(chunk)];
         if (options.trashedBefore) {
           sql += ` AND typeof(${TRASHED_AT_EXPRESSION}) = 'text' AND (`
-            + `(${TRASHED_AT_EXPRESSION} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND date(${TRASHED_AT_EXPRESSION}) IS NOT NULL AND ${TRASHED_AT_EXPRESSION} < ?)`
+            + `(${TRASHED_AT_EXPRESSION} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND date(${TRASHED_AT_EXPRESSION}) IS NOT NULL AND unixepoch(${TRASHED_AT_EXPRESSION}, 'subsec') < unixepoch(?, 'subsec'))`
             + ` OR (${TRASHED_AT_EXPRESSION} GLOB '[0-9]*' AND length(${TRASHED_AT_EXPRESSION}) BETWEEN 10 AND 13 AND ${TRASHED_AT_EXPRESSION} NOT GLOB '*[^0-9]*'`
-            + ` AND (CASE WHEN length(${TRASHED_AT_EXPRESSION}) <= 10 THEN CAST(${TRASHED_AT_EXPRESSION} AS INTEGER) * 1000 ELSE CAST(${TRASHED_AT_EXPRESSION} AS INTEGER) END) < unixepoch(?) * 1000))`;
+            + ` AND (CASE WHEN length(${TRASHED_AT_EXPRESSION}) <= 10 THEN CAST(${TRASHED_AT_EXPRESSION} AS INTEGER) * 1000 ELSE CAST(${TRASHED_AT_EXPRESSION} AS INTEGER) END) < unixepoch(?, 'subsec') * 1000))`;
           binds.push(options.trashedBefore, options.trashedBefore);
         }
         sql += ' RETURNING id';
@@ -743,9 +745,9 @@ export async function bulkDeleteCiphers(
         if (options.trashedBefore) {
           // deep2160: purge-due requires a text ISO-prefixed stamp.
           sql += ` AND typeof(${TRASHED_AT_EXPRESSION}) = 'text' AND (`
-            + `(${TRASHED_AT_EXPRESSION} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND date(${TRASHED_AT_EXPRESSION}) IS NOT NULL AND ${TRASHED_AT_EXPRESSION} < ?)`
+            + `(${TRASHED_AT_EXPRESSION} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND date(${TRASHED_AT_EXPRESSION}) IS NOT NULL AND unixepoch(${TRASHED_AT_EXPRESSION}, 'subsec') < unixepoch(?, 'subsec'))`
             + ` OR (${TRASHED_AT_EXPRESSION} GLOB '[0-9]*' AND length(${TRASHED_AT_EXPRESSION}) BETWEEN 10 AND 13 AND ${TRASHED_AT_EXPRESSION} NOT GLOB '*[^0-9]*'`
-            + ` AND (CASE WHEN length(${TRASHED_AT_EXPRESSION}) <= 10 THEN CAST(${TRASHED_AT_EXPRESSION} AS INTEGER) * 1000 ELSE CAST(${TRASHED_AT_EXPRESSION} AS INTEGER) END) < unixepoch(?) * 1000))`;
+            + ` AND (CASE WHEN length(${TRASHED_AT_EXPRESSION}) <= 10 THEN CAST(${TRASHED_AT_EXPRESSION} AS INTEGER) * 1000 ELSE CAST(${TRASHED_AT_EXPRESSION} AS INTEGER) END) < unixepoch(?, 'subsec') * 1000))`;
           binds.push(options.trashedBefore, options.trashedBefore);
         }
         sql += ' RETURNING id';

@@ -1,7 +1,7 @@
 import { Env, TokenResponse, User } from '../types';
 import { ACCOUNT_KDF, validateKdfConfig } from '../../shared/kdf';
 import { isApiKeyEnabled, isSendEnabled } from '../../shared/features';
-import { StorageService } from '../services/storage';
+import { StorageService, primaryConsistentDb } from '../services/storage';
 import { AuthService } from '../services/auth';
 import { RateLimitService, getClientIdentifier } from '../services/ratelimit';
 import { jsonResponse, errorResponse, identityErrorResponse } from '../utils/response';
@@ -1108,10 +1108,15 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
     // Any miss (including no device row at the cap) simply skips
     // the token; the login itself is unaffected.
     if (rememberTokenPending && deviceSession) {
+      // deep20640: primary-anchored guard reads — a lagging replica
+      // could miss a just-landed ban/stamp rotation and mint (or keep)
+      // remember trust the fresh state already revoked.
+      const primaryStorage = new StorageService(
+        primaryConsistentDb(env.DB), env.ACCOUNT_ENCRYPTION_KEY);
       const guardHolds = async (): Promise<boolean> => {
         const [freshUser, freshDevice] = await Promise.all([
-          storage.getUserById(user.id),
-          storage.getDevice(user.id, deviceSession.identifier),
+          primaryStorage.getUserById(user.id),
+          primaryStorage.getDevice(user.id, deviceSession.identifier),
         ]);
         return !!freshUser && freshUser.status === 'active'
           && freshUser.securityStamp === user.securityStamp
