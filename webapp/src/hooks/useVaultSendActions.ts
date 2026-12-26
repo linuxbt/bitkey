@@ -1486,6 +1486,15 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           const MAX_EXPORT_ATTACHMENT_BYTES = 128 * 1024 * 1024;
           // Organization items are exported too (collections become folders);
           // only trashed items are excluded from attachment collection.
+          // deep11040: trashed items' attachments are not collected, but
+          // count them into the skipped-attachment warning instead of
+          // dropping them silently (collection scope unchanged).
+          skippedMissingAttachments += rawCiphers.reduce(
+            (count, cipher) => count + (cipher.deletedDate && Array.isArray(cipher.attachments)
+              ? cipher.attachments.length
+              : 0),
+            0,
+          );
           const activeCiphers = rawCiphers.filter((cipher) => !cipher.deletedDate);
 
           for (const cipher of activeCiphers) {

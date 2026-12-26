@@ -1477,8 +1477,8 @@ export class StorageService {
     return updateStoredDeviceKeys(this.db, userId, deviceIdentifier, keys, expected);
   }
 
-  async updateDeviceName(userId: string, deviceIdentifier: string, name: string): Promise<boolean> {
-    return updateStoredDeviceName(this.db, userId, deviceIdentifier, name);
+  async updateDeviceName(userId: string, deviceIdentifier: string, name: string, expectedSecurityStamp?: string): Promise<boolean> {
+    return updateStoredDeviceName(this.db, userId, deviceIdentifier, name, expectedSecurityStamp);
   }
 
   async touchDeviceLastSeen(userId: string, deviceIdentifier: string): Promise<boolean> {
@@ -1505,8 +1505,8 @@ export class StorageService {
       this.db, userId, deviceIdentifier, pushUuid, failedPushToken, previousPushToken);
   }
 
-  async clearDevicePushToken(userId: string, deviceIdentifier: string): Promise<{ pushUuid: string | null; cleared: boolean } | null> {
-    return clearStoredDevicePushToken(this.db, userId, deviceIdentifier);
+  async clearDevicePushToken(userId: string, deviceIdentifier: string, expectedSecurityStamp?: string): Promise<{ pushUuid: string | null; cleared: boolean } | null> {
+    return clearStoredDevicePushToken(this.db, userId, deviceIdentifier, expectedSecurityStamp);
   }
 
   async getDevicePushUuid(userId: string, deviceIdentifier: string): Promise<string | null> {

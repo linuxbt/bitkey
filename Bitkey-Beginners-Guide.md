@@ -154,17 +154,17 @@ These are **Worker runtime Secrets**, not variables under **Settings > Builds**.
 
 | Name | Required value and purpose |
 |---|---|
-| `JWT_SECRET` | A strong random string of at least 32 characters. Signs tokens and allows migration of old backup settings. |
-| `ACCOUNT_ENCRYPTION_KEY` | An independently generated 32-byte value in standard Base64: 44 characters ending in `=`. Encrypts stored 2FA secrets and recovery codes. |
-| `BACKUP_SETTINGS_ENCRYPTION_KEY` | Third permanent Secret, required before saving WebDAV/S3 backup settings: another independent 32-byte standard-Base64 value. Encrypts backup destination credentials. Set it now if you may ever use remote backups. |
-| `ADMIN_SETUP_KEY` | One-time first-administrator key you choose yourself (see below). Not permanent: delete it after registration. |
-| `WEBAUTHN_ALLOWED_ORIGINS` or `WEBAUTHN_RP_ID` | Required for web-vault passkeys (see below). |
-| `BACKUP_ALLOWED_HOSTS` | Required before remote (WebDAV/S3) backups: exact trusted hostnames (see below). |
-| `BACKUP_ENCRYPTION_KEY` | Recommended: another independent 32-byte standard-Base64 value. Inner XAES-256-GCM backup layer so restore uploads only ciphertext; unset keeps single-layer backups (see below). |
+| `JWT_SECRET` | **Required.** A strong random string of at least 32 characters. Signs tokens and allows migration of old backup settings. |
+| `ACCOUNT_ENCRYPTION_KEY` | **Required.** An independently generated 32-byte value in standard Base64: 44 characters ending in `=`. Encrypts stored 2FA secrets and recovery codes. |
+| `BACKUP_SETTINGS_ENCRYPTION_KEY` | **Remote backup only** — needed only if you use remote backups; do not set it otherwise. Required before saving WebDAV/S3 backup settings: another independent 32-byte standard-Base64 value. Encrypts backup destination credentials. |
+| `ADMIN_SETUP_KEY` | **Required (temporary).** One-time first-administrator key you choose yourself (see below). Not permanent: delete it after registration. |
+| `WEBAUTHN_RP_ID` (recommended) or `WEBAUTHN_ALLOWED_ORIGINS` | **Required** for web-vault passkeys (see below). |
+| `BACKUP_ALLOWED_HOSTS` | **Remote backup only.** Required before remote (WebDAV/S3) backups: exact trusted hostnames (see below). |
+| `BACKUP_ENCRYPTION_KEY` | **Remote backup only** — needed only if you use remote backups (recommended then): another independent 32-byte standard-Base64 value. Inner XAES-256-GCM backup layer so restore uploads only ciphertext; unset keeps single-layer backups (see below). |
 | `WEBAUTHN_RP_NAME` | Optional: display name shown by passkey prompts (default `NodeWarden`). Set as a Secret like the other WebAuthn variables. |
 | `YUBICO_VALIDATION_URLS` | Optional: comma-separated HTTPS Yubico validation endpoints (self-hosted mirrors); unset uses Yubico's default endpoint. Non-HTTPS/private/loopback URLs are ignored. |
 
-The **three permanent Secrets** are `JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY` and `BACKUP_SETTINGS_ENCRYPTION_KEY`, plus a recommended fourth, `BACKUP_ENCRYPTION_KEY`, for the backup inner layer. The first two are always required; the third is required as soon as remote backup settings are saved; the fourth becomes permanent once inner-layer backups exist. Preserve them for the life of the instance and keep offline copies.
+Without remote backups, the required set is five variables: `ADMIN_SETUP_KEY` (temporary, delete after registration), `JWT_SECRET`, `ACCOUNT_ENCRYPTION_KEY`, `WEBAUTHN_RP_ID`, and the `SKIP_DEPENDENCY_INSTALL=1` build variable from section 3 — four remain after registration. Remote backups add three more, all **remote backup only**: `BACKUP_SETTINGS_ENCRYPTION_KEY` (required before saving WebDAV/S3 backup settings), `BACKUP_ALLOWED_HOSTS`, and `BACKUP_ENCRYPTION_KEY` (recommended inner layer; permanent once inner-layer backups exist). Preserve the permanent Secrets for the life of the instance and keep offline copies.
 
 **No RSA compatibility switch**
 
@@ -212,7 +212,7 @@ Keep secure copies of the values and their names. Normal code updates do not req
 
 **For remote backups**, generate a separate 32-byte Base64 Secret named `BACKUP_SETTINGS_ENCRYPTION_KEY` using the same command. Keep the original `JWT_SECRET` until the [settings migration checks](./README.md#security-upgrade-and-backup-compatibility) pass.
 
-**Backup inner encryption (recommended):** generate one more independent 32-byte Base64 Secret named `BACKUP_ENCRYPTION_KEY`. When set, backup creation first encrypts the database plaintext with it using XAES-256-GCM (inner layer), then encrypts that with your recovery key ML-KEM-1024+P-384 (outer layer). On restore the local CLI decrypts only the outer layer and uploads inner ciphertext (`db.inner`); the server decrypts the inner layer in memory, so plaintext never crosses the network. When unset, backups keep the previous single layer and restore uploads the plaintext archive, with a warning in the backup manifest. An inner-layer backup refuses to restore while `BACKUP_ENCRYPTION_KEY` is unset or wrong, and losing the key makes inner-layer backups unrestorable — keep an offline copy with the other permanent Secrets. Older backups without the inner layer restore as before.
+**Backup inner encryption (remote backup only, recommended then):** generate one more independent 32-byte Base64 Secret named `BACKUP_ENCRYPTION_KEY`. When set, backup creation first encrypts the database plaintext with it using XAES-256-GCM (inner layer), then encrypts that with your recovery key ML-KEM-1024+P-384 (outer layer). On restore the local CLI decrypts only the outer layer and uploads inner ciphertext (`db.inner`); the server decrypts the inner layer in memory, so plaintext never crosses the network. When unset, backups keep the previous single layer and restore uploads the plaintext archive, with a warning in the backup manifest. An inner-layer backup refuses to restore while `BACKUP_ENCRYPTION_KEY` is unset or wrong, and losing the key makes inner-layer backups unrestorable — keep an offline copy with the other permanent Secrets. Older backups without the inner layer restore as before.
 
 Under the Worker's **Settings → Variables and Secrets**, add the runtime variable `BACKUP_ALLOWED_HOSTS` as a `Secret` (not `Text`). Enter a comma-separated list of trusted final hostnames, such as `dav.example.com,vault.s3.example.com`. Include the bucket name for virtual-hosted S3.
 
@@ -239,15 +239,15 @@ There is no expiry and no reissue step: the value stays in the Worker configurat
 
 If registration is already complete, the key is ignored. If you lost the value before registering, set a new `ADMIN_SETUP_KEY` under Variables and Secrets and deploy again.
 
-#### Web Vault passkey origins (`WEBAUTHN_ALLOWED_ORIGINS` or `WEBAUTHN_RP_ID`)
+#### Web Vault passkey origins (`WEBAUTHN_RP_ID` or `WEBAUTHN_ALLOWED_ORIGINS`)
 
 On the unreleased 2.2 branch the server no longer trusts the request's own origin: passkey ceremonies in the web vault verify against the configured origin list plus the official-client constants only. With neither variable set, browser passkeys in the web vault fail to verify (official Bitwarden clients, extensions and desktop are unaffected).
 
 Set one (or both) under **Settings → Variables and Secrets**, type **Secret** (so the dashboard hides your domain; do not use **Text**). Do not put your real domain in a public repository's `wrangler.toml`. If you already set it as Text it keeps working; to convert, delete the Text entry first, then re-add the same name as Secret (both types cannot share a name).
 
-**Option 1 (recommended): `WEBAUTHN_ALLOWED_ORIGINS`** — value: the exact origin(s) you open the web vault with, `https://<your-domain>` (protocol prefix, no trailing `/`), comma-separated for multiple domains. Non-HTTPS and private/loopback entries are ignored.
+**Option 1 (recommended): `WEBAUTHN_RP_ID`** — value: the full host name without a protocol, e.g. `vault.example.com` (not a parent domain). The server derives `https://vault.example.com` and fixes the passkey RP ID to the same value.
 
-**Option 2: `WEBAUTHN_RP_ID`** — value: the full host name without a protocol, e.g. `vault.example.com` (not a parent domain). The server derives `https://vault.example.com` and fixes the passkey RP ID to the same value.
+**Option 2 (alternative): `WEBAUTHN_ALLOWED_ORIGINS`** — value: the exact origin(s) you open the web vault with, `https://<your-domain>` (protocol prefix, no trailing `/`), comma-separated for multiple domains. Non-HTTPS and private/loopback entries are ignored.
 
 Save and redeploy if prompted, then verify by registering a passkey in the web vault.
 

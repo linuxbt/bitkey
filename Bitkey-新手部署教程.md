@@ -204,11 +204,11 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
 
 这里的 32 指随机字节数，共 256 位。标准 Base64 编码后有 44 个字符，和上面生成 64 个十六进制字符的 `JWT_SECRET` 使用的随机字节数相同。加密密钥只接受标准 Base64。直接填写 32 个字符或 64 个十六进制字符都无法通过校验。请安全保管两个值，正常升级时保留原值。未经迁移直接更换账户密钥会导致已有两步验证数据无法解密，旧备份也必须用导出时的备份密钥恢复。
 
-**使用远程备份时**，请用上面的命令再单独生成一个 32 字节的标准 Base64 密钥，保存为 Secret `BACKUP_SETTINGS_ENCRYPTION_KEY`。在[备份配置迁移核验](./README_ZH.md#本次安全升级与备份兼容性)通过前，保留原 `JWT_SECRET`。
+**仅远程备份需要** `BACKUP_SETTINGS_ENCRYPTION_KEY`（不用远程备份不要设置）：使用远程备份时，请用上面的命令再单独生成一个 32 字节的标准 Base64 密钥，保存为 Secret `BACKUP_SETTINGS_ENCRYPTION_KEY`。在[备份配置迁移核验](./README_ZH.md#本次安全升级与备份兼容性)通过前，保留原 `JWT_SECRET`。
 
-**备份内层加密（推荐）**：再单独生成一个 32 字节标准 Base64 密钥，保存为 Secret `BACKUP_ENCRYPTION_KEY`（与其它密钥互不相同）。设置后，备份创建时先用它以 XAES-256-GCM 加密数据库明文（内层），再用您的恢复钥匙 ML-KEM-1024+P-384 加密（外层）；恢复时本地 CLI 只解外层，上传的仍是内层密文（`db.inner`），服务端在内存里解内层，明文全程不过网络。不设置则保持旧单层备份，恢复时上传明文恢复包，备份清单里会有警告。带内层的备份在未设置或设置错 `BACKUP_ENCRYPTION_KEY` 时拒绝恢复；丢失该密钥则带内层的备份无法恢复，须与其它长期 Secret 一起离线备份。旧备份（无内层）不受影响，仍按原方式恢复。
+**备份内层加密（仅远程备份需要，届时推荐）**：只在用远程备份时才需要 `BACKUP_ENCRYPTION_KEY`；再单独生成一个 32 字节标准 Base64 密钥，保存为 Secret `BACKUP_ENCRYPTION_KEY`（与其它密钥互不相同）。设置后，备份创建时先用它以 XAES-256-GCM 加密数据库明文（内层），再用您的恢复钥匙 ML-KEM-1024+P-384 加密（外层）；恢复时本地 CLI 只解外层，上传的仍是内层密文（`db.inner`），服务端在内存里解内层，明文全程不过网络。不设置则保持旧单层备份，恢复时上传明文恢复包，备份清单里会有警告。带内层的备份在未设置或设置错 `BACKUP_ENCRYPTION_KEY` 时拒绝恢复；丢失该密钥则带内层的备份无法恢复，须与其它长期 Secret 一起离线备份。旧备份（无内层）不受影响，仍按原方式恢复。
 
-在 Worker 的 **Settings → Variables and Secrets** 中添加运行时变量 `BACKUP_ALLOWED_HOSTS`，类型选 `Secret`（不要选 `Text`）。直接填写可信的最终主机名，用英文逗号分隔，例如 `dav.example.com,vault.s3.example.com`。S3 虚拟主机模式要包含桶名。
+**仅远程备份需要** `BACKUP_ALLOWED_HOSTS`：在 Worker 的 **Settings → Variables and Secrets** 中添加运行时变量 `BACKUP_ALLOWED_HOSTS`，类型选 `Secret`（不要选 `Text`）。直接填写可信的最终主机名，用英文逗号分隔，例如 `dav.example.com,vault.s3.example.com`。S3 虚拟主机模式要包含桶名。
 
 可选变量（同样一律用 **Secret** 类型）：`WEBAUTHN_RP_NAME` 是 Passkey 提示中显示的名称（默认 `NodeWarden`）；`YUBICO_VALIDATION_URLS` 是逗号分隔的 HTTPS Yubico 验证端点（自建镜像），不设置则用 Yubico 默认端点，非 HTTPS/私有/回环地址会被忽略。
 
@@ -241,19 +241,19 @@ try { $rng.GetBytes($bytes); -join ($bytes | ForEach-Object { $_.ToString('x2') 
 
 如果实例已完成初始化，该密钥会被忽略。如果在注册前丢失了值，在 Variables and Secrets 中设置新的 `ADMIN_SETUP_KEY` 并重新部署即可。
 
-#### Web Vault Passkey 来源（`WEBAUTHN_ALLOWED_ORIGINS` 或 `WEBAUTHN_RP_ID`）
+#### Web Vault Passkey 来源（`WEBAUTHN_RP_ID` 或 `WEBAUTHN_ALLOWED_ORIGINS`）
 
 未发布的 2.2 分支起，服务端不再信任请求自身的 origin：Web Vault 中的 Passkey 仪式只按配置的来源列表加官方客户端常量校验。两个变量都不设时，Web Vault 浏览器 Passkey 验不过（官方 Bitwarden 客户端、扩展、桌面端不受影响）。
 
 在 **Settings → Variables and Secrets** 中二选一（或都设），类型选 **Secret**（控制台不显示您的域名；不要选 **Text**）。真实域名不要写进公开仓库的 `wrangler.toml`。已按 Text 设好的照样能用；要转换须先删 Text 条目，再同名加 Secret（同名不能两种类型共存）。
 
-**方式一（推荐）：`WEBAUTHN_ALLOWED_ORIGINS`**——值填打开 Web Vault 的确切来源，格式 `https://<您的域名>`（带协议、不带尾部 `/`），多个域名逗号分隔。非 HTTPS 与私有/回环地址会被忽略。
+**方式一（推荐）：`WEBAUTHN_RP_ID`**——值填完整主机名、不带协议，如 `vault.example.com`（不要填父域名）。服务端由此推导 `https://vault.example.com` 并把 Passkey RP ID 固定为同一值。
 
-**方式二：`WEBAUTHN_RP_ID`**——值填完整主机名、不带协议，如 `vault.example.com`（不要填父域名）。服务端由此推导 `https://vault.example.com` 并把 Passkey RP ID 固定为同一值。
+**方式二（备选）：`WEBAUTHN_ALLOWED_ORIGINS`**——值填打开 Web Vault 的确切来源，格式 `https://<您的域名>`（带协议、不带尾部 `/`），多个域名逗号分隔。非 HTTPS 与私有/回环地址会被忽略。
 
 保存后如提示请重新部署，再在 Web Vault 注册一个 Passkey 验证生效。
 
-**三个长期 Secret** 指 `JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`：前两个始终必需，第三个在保存 WebDAV/S3 远程备份设置前必需（将来可能用远程备份的，建议现在就一并设置）。三者都要在实例存续期间保留并离线备份。`ADMIN_SETUP_KEY` 是一次性首管理员密钥，注册后可删，不算长期 Secret。
+**变量口径**：不用远程备份共 5 个——`ADMIN_SETUP_KEY`（临时，注册后删除）、`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`WEBAUTHN_RP_ID`，加第 3 节的构建变量 `SKIP_DEPENDENCY_INSTALL=1`，注册后剩 4 个；用远程备份再加 3 个（均**仅远程备份需要**）：`BACKUP_SETTINGS_ENCRYPTION_KEY`（保存 WebDAV/S3 备份设置前必需）、`BACKUP_ALLOWED_HOSTS`、`BACKUP_ENCRYPTION_KEY`（内层加密，产生内层备份后为长期 Secret）。长期 Secret 都要在实例存续期间保留并离线备份；`ADMIN_SETUP_KEY` 是一次性首管理员密钥，注册后可删，不算长期 Secret。
 
 **占位值会被全站拒绝**：`JWT_SECRET`、`ACCOUNT_ENCRYPTION_KEY`、`BACKUP_SETTINGS_ENCRYPTION_KEY`、`BACKUP_ENCRYPTION_KEY`、`ADMIN_SETUP_KEY` 任一留着已知 dummy/占位值（含 `.dev.vars.example` 原值），全站请求返回 `500`，且 cron 全部跳过——定时备份、清理、维护清扫都不跑，实例不会自己备份。已设置的钥匙都必须换成真随机值；暂时不用远程备份就不要设置 `BACKUP_SETTINGS_ENCRYPTION_KEY`/`BACKUP_ENCRYPTION_KEY`，注册完成后 `ADMIN_SETUP_KEY` 直接删除，不要留占位。
 

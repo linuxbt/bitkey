@@ -202,11 +202,19 @@ export async function updateDeviceName(
   db: D1Database,
   userId: string,
   deviceIdentifier: string,
-  name: string
+  name: string,
+  expectedSecurityStamp?: string
 ): Promise<boolean> {
+  // deep11040: when the rename carried a proof, bind the update to
+  // the stamp that proof verified against (same predicate shape as
+  // deleteDevice); a stamp rotation since proof updates 0 rows.
   const result = await db
-    .prepare('UPDATE devices SET device_note = ? WHERE user_id = ? AND device_identifier = ?')
-    .bind(String(name || '').trim(), userId, deviceIdentifier)
+    .prepare(
+      'UPDATE devices SET device_note = ? WHERE user_id = ? AND device_identifier = ? ' +
+      "AND (? IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active' AND security_stamp = ?))"
+    )
+    .bind(String(name || '').trim(), userId, deviceIdentifier,
+      expectedSecurityStamp ?? null, userId, expectedSecurityStamp ?? null)
     .run();
   return Number(result.meta.changes ?? 0) > 0;
 }
@@ -397,7 +405,8 @@ export async function restoreDevicePushTokenIfCurrent(
 export async function clearDevicePushToken(
   db: D1Database,
   userId: string,
-  deviceIdentifier: string
+  deviceIdentifier: string,
+  expectedSecurityStamp?: string
 ): Promise<{ pushUuid: string | null; cleared: boolean } | null> {
   const existing = await db
     .prepare('SELECT push_uuid, push_token FROM devices WHERE user_id = ? AND device_identifier = ? LIMIT 1')
@@ -413,10 +422,14 @@ export async function clearDevicePushToken(
   const result = await db
     .prepare(
       'UPDATE devices SET push_token = NULL, updated_at = ? ' +
-      'WHERE user_id = ? AND device_identifier = ? AND push_uuid IS ? AND push_token IS ?'
+      'WHERE user_id = ? AND device_identifier = ? AND push_uuid IS ? AND push_token IS ? ' +
+      // deep11040: bind to the stamp the proof verified against;
+      // a rotation since proof clears nothing (cleared=false path).
+      "AND (? IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active' AND security_stamp = ?))"
     )
     .bind(new Date().toISOString(), userId, deviceIdentifier,
-      existing.push_uuid ?? null, existing.push_token ?? null)
+      existing.push_uuid ?? null, existing.push_token ?? null,
+      expectedSecurityStamp ?? null, userId, expectedSecurityStamp ?? null)
     .run();
   if (Number(result.meta.changes ?? 0) === 0) {
     const current = await db

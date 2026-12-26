@@ -1789,6 +1789,14 @@ export async function verifyBackupArchiveManifestSignature(
   const signedFields = signature.signedFields;
   if (!/^[0-9a-f]{64}$/i.test(signerKeyId) || !signatureValue || !signedFields) return null;
   if (String(signedFields.signerKeyId ?? '') !== signerKeyId) return null;
+  // deep11040: mirror the recovery CLI's assertSignedFieldsShape
+  // tolerant shape check — a non-empty signed keyId must be hex64
+  // and a non-empty signed exportedAt must be ISO-Z; empty values
+  // pass (older archives may omit them).
+  const signedKeyId = String(signedFields.keyId ?? '');
+  if (signedKeyId && !/^[0-9a-f]{64}$/i.test(signedKeyId)) return null;
+  const signedExportedAt = String(signedFields.exportedAt ?? '');
+  if (signedExportedAt && !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(signedExportedAt)) return null;
   if (String(signedFields.archiveManifestHash ?? '') !== await sha256Hex(manifestBytes)) return null;
   const manifestEntries: Array<{ name: string; sha256Hex: string }> = [];
   for (const blob of manifest.attachmentBlobs || []) {

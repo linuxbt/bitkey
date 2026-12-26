@@ -1060,6 +1060,9 @@ export async function handleUpdateDeviceName(
   // session cannot relabel devices to mislead the owner.
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
   const stepUpResult: TwoFactorStepUpResult = {};
+  // deep11040: keep the stamp the proof verified against and bind
+  // the rename to it; acting-device rename stays session-only.
+  let proofSecurityStamp: string | undefined;
   if (actingDeviceIdentifier(request) !== normalized) {
     // deep3600: renaming a device that does not exist is a no-op
     // 404 — answer it before proof so it cannot burn a one-time
@@ -1069,10 +1072,11 @@ export async function handleUpdateDeviceName(
     }
     const verification = await verifyDeviceSecurityChangeBody(body, env, userId, true, stepUpResult);
     if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
+    proofSecurityStamp = verification;
   }
 
   const before = await storage.getDevice(userId, normalized);
-  const updated = await storage.updateDeviceName(userId, normalized, name);
+  const updated = await storage.updateDeviceName(userId, normalized, name, proofSecurityStamp);
   if (!updated) return attachRotatedRecoveryCode(errorResponse('Device not found', 404), stepUpResult);
 
   const device = await storage.getDevice(userId, normalized);
@@ -1569,7 +1573,9 @@ export async function handleClearDeviceToken(
   if (verification instanceof Response) return attachRotatedRecoveryCode(verification, stepUpResult);
 
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);
-  const cleared = await storage.clearDevicePushToken(userId, normalized);
+  // deep11040: bind the clear to the stamp the proof verified
+  // against; a rotation since proof clears nothing (409 path).
+  const cleared = await storage.clearDevicePushToken(userId, normalized, verification);
   if (cleared?.pushUuid) {
     await unregisterMobilePushDevice(env, cleared.pushUuid);
   }

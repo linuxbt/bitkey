@@ -421,14 +421,14 @@ Android、iOS 和桌面端尚待实测。浏览器扩展的双向编辑同步、
 1. Fork [Bitkey 仓库](https://github.com/linuxbt/bitkey)到自己的 GitHub 账号（Cloudflare 看不到仓库时改名，见常见问题）。
 2. 进入 [Cloudflare Workers & Pages](https://dash.cloudflare.com/?to=/:account/workers-and-pages/create)，选择 Continue with GitHub 并选择你的仓库。项目名用 `bitkey`；如出现资源选择，D1 创建/选择 `bitkey-db`，KV 创建/选择 `bitkey`。不需要 R2。
 3. 构建命令填 `node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry && npm ci --legacy-peer-deps && npm run build:ci`，部署命令填 `npm run deploy`（默认 KV；`npm run deploy:kv` 等效），根目录 `/`，生产分支 `main`，并设置构建变量 `SKIP_DEPENDENCY_INSTALL=1`，避免 Workers Builds 在 lockfile/registry 校验之前自动安装依赖。若向导在首次安装时不提供构建变量入口，首次安装/部署完成后立刻到 **Settings → Builds** 补设 `SKIP_DEPENDENCY_INSTALL=1`（并核对构建命令），**务必在同步或推送任何更新之前先设好**。先部署一次，让 Worker 存在。注意 cron 触发器首次部署即生效；Secret 设置完成（无 dummy 值、`JWT_SECRET` 足够强）且首管理员注册完成之前，定时备份/清理都是 no-op，但注册前仍须核对绑定（第 6 步），并尽快走完第 4–7 步。
-4. 打开 Worker → **Settings → Variables and Secrets**，添加以下**运行时 Secret**（类型选 **Secret**，不是构建变量；各自独立生成、不要复用主密码、离线备份）：
-   - `JWT_SECRET`——至少 32 字符的强随机字符串（建议 64 位十六进制）。
-   - `ACCOUNT_ENCRYPTION_KEY`——32 个随机字节的标准 Base64（44 字符，末尾 `=`）。
-   - `BACKUP_SETTINGS_ENCRYPTION_KEY`——第三个长期 Secret，另一个独立的 32 字节标准 Base64 值；保存 WebDAV/S3 备份设置前必需，将来可能用远程备份的现在就设置。
-   - `BACKUP_ENCRYPTION_KEY`——推荐的第四个长期 Secret，另一个独立的 32 字节标准 Base64 值；备份内层 XAES-256-GCM 加密，恢复只上传密文（不设置保持单层、恢复上传明文恢复包）。产生内层备份后丢失则无法恢复。
-   - `ADMIN_SETUP_KEY`——您自选的一次性首管理员密钥（强随机字符串；类型选 **Secret**，不要选 Text）；注册后删除。
-   - `WEBAUTHN_ALLOWED_ORIGINS`——`https://<您的域名>`（不带尾部 `/`），Web Vault Passkey 必需；或用 `WEBAUTHN_RP_ID` 填裸主机名。
-   - 仅远程备份需要：`BACKUP_ALLOWED_HOSTS`——逗号分隔的可信最终主机名（建议 Secret 类型）。
+4. 打开 Worker → **Settings → Variables and Secrets**，添加以下**运行时 Secret**（类型选 **Secret**，不是构建变量；各自独立生成、不要复用主密码、离线备份）。不用远程备份只需下面标**必需**的（加上第 3 步的构建变量 `SKIP_DEPENDENCY_INSTALL=1`；`ADMIN_SETUP_KEY` 注册后删除，剩 4 个）；标**仅远程备份需要**的 3 个只在用远程（WebDAV/S3）备份时才加：
+   - **必需：**`JWT_SECRET`——至少 32 字符的强随机字符串（建议 64 位十六进制）。
+   - **必需：**`ACCOUNT_ENCRYPTION_KEY`——32 个随机字节的标准 Base64（44 字符，末尾 `=`）。
+   - **仅远程备份需要：**`BACKUP_SETTINGS_ENCRYPTION_KEY`——只在用远程备份时才需要；另一个独立的 32 字节标准 Base64 值，保存 WebDAV/S3 备份设置前必需。不用远程备份就不要设置。
+   - **仅远程备份需要：**`BACKUP_ENCRYPTION_KEY`——只在用远程备份时才需要（届时推荐设置）；另一个独立的 32 字节标准 Base64 值；备份内层 XAES-256-GCM 加密，恢复只上传密文（不设置保持单层、恢复上传明文恢复包）。产生内层备份后丢失则无法恢复。
+   - **必需（临时）：**`ADMIN_SETUP_KEY`——您自选的一次性首管理员密钥（强随机字符串；类型选 **Secret**，不要选 Text）；注册后删除。
+   - **必需：**`WEBAUTHN_RP_ID`——填域名的裸主机名（不带协议），Web Vault Passkey 必需；备选 `WEBAUTHN_ALLOWED_ORIGINS` 填 `https://<您的域名>`（不带尾部 `/`）。
+   - **仅远程备份需要：**`BACKUP_ALLOWED_HOSTS`——逗号分隔的可信最终主机名（类型选 **Secret**）。
    如控制台提示，应用/部署该配置。
 5. 给 Worker 一个地址：**Settings → Domains & Routes → Add → Custom Domain** 绑定自定义域名，或在两份 Wrangler 模板（`wrangler.kv.toml` 与 `wrangler.toml`，有 `wrangler.my.toml` 时同步改同一项）中设 `workers_dev = true` 后重新部署（见[访问地址设置](#访问地址设置)）。两者都没有时，部署成功也没有公开地址。
 6. 核对 **Bindings**：`DB` → D1 `bitkey-db`，`ATTACHMENTS_KV` → KV `bitkey`（Durable Objects 与 `ASSETS` 来自配置）。然后在本地被 gitignore 的 `wrangler.my.toml` 中固定 D1/KV 的 ID（见下方 CLI 部署说明）。

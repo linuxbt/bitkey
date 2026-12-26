@@ -172,7 +172,7 @@ function renderRecommendedProviderDetails(provider: RecommendedProvider) {
         <div className="backup-recommendation-steps">
           <div className="backup-recommendation-step">
             <strong>1.</strong> {t('txt_backup_recommend_tigris_step_2_prefix')}{' '}
-            <a href={provider.bucketUrl} target="_blank" rel="noreferrer">Create Bucket</a>
+            <a href={provider.bucketUrl} target="_blank" rel="noreferrer">{t('txt_backup_recommend_tigris_bucket_link')}</a>
             {t('txt_backup_recommend_tigris_step_2_suffix')}
           </div>
           <div className="backup-recommendation-step">

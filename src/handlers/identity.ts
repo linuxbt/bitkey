@@ -972,27 +972,13 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         "AND NOT EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active' AND security_stamp = ?)"
       )
       .bind(user.id, user.securityStamp, user.id, user.securityStamp));
-    // Audit only after the final batch commits: a batch failure
-    // must not leave a login-success audit row behind.
+    // Success audit is written after deviceSession resolution
+    // below: a batch failure or a refused login must not leave a
+    // login-success audit row behind.
     const finalResults = await storage.batchStatements(finalStatements);
     if (Number(finalResults[refreshGuardIndex]?.meta?.changes ?? 0) > 0) {
       return identityErrorResponse('ClientId or clientSecret is incorrect. Try again', 'invalid_grant', 400);
     }
-    await safeWriteAuditEvent(env, {
-      actorUserId: user.id,
-      action: 'auth.login.success',
-      category: 'auth',
-      level: 'info',
-      targetType: 'user',
-      targetId: user.id,
-      metadata: {
-        grantType,
-        webSession: shouldUseWebSession(request),
-        deviceIdentifier: deviceInfo.deviceIdentifier,
-        deviceType: deviceInfo.deviceType,
-        ...auditRequestMetadata(request),
-      },
-    });
     let deviceSession: { identifier: string; sessionStamp: string } | null = null;
     if (deviceInfo.deviceIdentifier) {
       const upsertChanges = Number(finalResults[0]?.meta?.changes ?? 0);
@@ -1067,6 +1053,25 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
       // binding), but login itself still succeeds: filling the cap
       // must not lock the owner out of a new client.
     }
+    // deep11040: success audit only now that deviceSession
+    // resolution passed — a login refused above (deleted/banned/
+    // stamp-rotated device) must not leave a login-success row.
+    // Budget clears in the final batch are unchanged.
+    await safeWriteAuditEvent(env, {
+      actorUserId: user.id,
+      action: 'auth.login.success',
+      category: 'auth',
+      level: 'info',
+      targetType: 'user',
+      targetId: user.id,
+      metadata: {
+        grantType,
+        webSession: shouldUseWebSession(request),
+        deviceIdentifier: deviceInfo.deviceIdentifier,
+        deviceType: deviceInfo.deviceType,
+        ...auditRequestMetadata(request),
+      },
+    });
     // deep2760: remember token issuance, now that the device
     // session is resolved. Guard on fresh state — user still
     // active with the stamp the token is bound to, device row

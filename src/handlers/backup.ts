@@ -2980,17 +2980,14 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
     const signaturePrecheck = await verifyRemoteBackupArchiveSignature(env, remoteFile.bytes);
     // Surface the legacy downgrade BEFORE restore: external attachment
     // blobs whose signed manifest entry carries no SHA-256 can only be
-    // size-checked at restore time. Best-effort (encrypted V4 archives
-    // do not parse server-side; their manifest is not readable here).
-    let legacyExternalAttachmentsWithoutHash: number | null = null;
-    try {
-      const parsed = await parseBackupArchive(remoteFile.bytes, env, { allowExternalAttachmentBlobs: true });
-      legacyExternalAttachmentsWithoutHash = (parsed.payload.manifest.attachmentBlobs || [])
-        .filter((blob) => !blob.sha256Hex).length;
-    } catch {
-      legacyExternalAttachmentsWithoutHash = null;
-    }
+    // size-checked at restore time. Counted from the plaintext
+    // manifest alone (deep11040) — no full archive parse / inner
+    // decryption just to count legacy blobs. A null manifest leaves
+    // the count unknown (null).
     const archiveManifest = readBackupArchiveManifest(remoteFile.bytes);
+    const legacyExternalAttachmentsWithoutHash: number | null = archiveManifest
+      ? (archiveManifest.attachmentBlobs || []).filter((blob) => !blob.sha256Hex).length
+      : null;
     const externalAttachments = archiveManifest?.attachmentStorage === 'external';
     const warnings: string[] = [];
     if (!signaturePrecheck.signatureVerified && signaturePrecheck.warning) {
