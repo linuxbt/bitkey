@@ -48,7 +48,7 @@ export default function RecoverTwoFactorPage(props: RecoverTwoFactorPageProps) {
                 autoComplete="current-password"
                 onInput={(e) => props.onChange({ ...props.values, password: (e.currentTarget as HTMLInputElement).value })}
               />
-              <button type="button" className="eye-btn" onClick={() => setShowPassword((v) => !v)}>
+              <button type="button" className="eye-btn" aria-label={showPassword ? t('txt_hide') : t('txt_reveal')} aria-pressed={showPassword} onClick={() => setShowPassword((v) => !v)}>
                 {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
               </button>
             </div>

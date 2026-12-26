@@ -7,7 +7,7 @@ import { errorResponse, jsonResponse } from '../utils/response';
 import { readActingDeviceIdentifier } from '../utils/device';
 import { LIMITS } from '../config/limits';
 import { parseSealedCipherBlob } from '../../shared/cipher-blob';
-import { isValidEncString, nestedCipherAliasConflict, normalizeCipherForStorage, normalizeCipherLoginForStorage, normalizeCipherSshKeyForCompatibility, stripSensitiveProofFields, validateCipherEncryptedFieldsForCompatibility } from './ciphers';
+import { isValidEncString, nestedCipherAliasConflict, topLevelCipherAliasConflict, normalizeCipherForStorage, normalizeCipherLoginForStorage, normalizeCipherSshKeyForCompatibility, stripSensitiveProofFields, validateCipherEncryptedFieldsForCompatibility } from './ciphers';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 import { buildCipherData } from '../services/storage-cipher-repo';
 
@@ -356,6 +356,16 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   for (let i = 0; i < folders.length; i++) {
     const importedFolder = isPlainRecord(folders[i]) ? folders[i] : null;
     const importedFolderName = readAliasedImportProp<string>(importedFolder, ['name', 'Name']);
+    if (importedFolder
+      && Object.prototype.hasOwnProperty.call(importedFolder, 'name')
+      && Object.prototype.hasOwnProperty.call(importedFolder, 'Name')
+      && (importedFolder as any).name !== (importedFolder as any).Name) {
+      skippedFolders.push({
+        index: i,
+        reason: 'Conflicting values for folder name; folder skipped, its items import unfiled.',
+      });
+      continue;
+    }
     if (typeof importedFolderName === 'string'
       && importedFolderName.length > LIMITS.request.folderNameMaxLength) {
       skippedFolders.push({
@@ -401,6 +411,13 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     if (!rel || typeof rel !== 'object') { skippedRelationships++; continue; }
     // deep1320: integer in-range indices only (Key/Value aliases
     // accepted); a duplicate cipher key keeps the first relation.
+    if (((rel as any).key !== undefined && (rel as any).Key !== undefined
+        && (rel as any).key !== (rel as any).Key)
+      || ((rel as any).value !== undefined && (rel as any).Value !== undefined
+        && (rel as any).value !== (rel as any).Value)) {
+      skippedRelationships++;
+      continue;
+    }
     const key = (rel as any).key ?? (rel as any).Key;
     const value = (rel as any).value ?? (rel as any).Value;
     if (!Number.isInteger(key) || !Number.isInteger(value)) { skippedRelationships++; continue; }
@@ -481,7 +498,7 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     // deep6240: nested alias conflict (both spellings, different
     // values) skips the item, like the live write path's 400 —
     // folding silently would drop whichever half was meant.
-    const nestedConflict = nestedCipherAliasConflict(c);
+    const nestedConflict = topLevelCipherAliasConflict(c) || nestedCipherAliasConflict(c);
     if (nestedConflict) {
       skippedCiphers.push({
         index: i, sourceId,
@@ -800,6 +817,18 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
   // A batch where every cipher was precheck-skipped imports nothing:
   // fail loudly (and write no folders) instead of reporting success.
   // Mixed batches import the qualified items and report the skips.
+  // Folder-only import where every folder was skipped imports
+  // nothing: fail loudly like the all-ciphers-skipped batch instead
+  // of a 200 the client reads as success.
+  if (ciphers.length === 0 && folders.length > 0
+    && folderRows.length === 0 && skippedFolders.length > 0) {
+    const first = skippedFolders[0];
+    return errorResponse(
+      `Import failed: all ${skippedFolders.length} folder(s) were skipped as unimportable ` +
+      `(first: folder ${first.index + 1}: ${first.reason})`,
+      400
+    );
+  }
   if (ciphers.length > 0 && cipherRows.length === 0 && skippedCiphers.length > 0) {
     const first = skippedCiphers[0];
     return errorResponse(

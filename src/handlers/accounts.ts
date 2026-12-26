@@ -980,7 +980,10 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
   if (body.key && !looksLikeWrappedUserKey(body.key)) {
     return attachRotatedIfCurrent(errorResponse('key is not a valid encrypted string', 400), stepUpResult, user);
   }
-  if (body.encryptedPrivateKey && !looksLikeXaesEncString(body.encryptedPrivateKey)) {
+  // Same 16384 cap registration applies: a real wrapped RSA-4096
+  // private key is ~3.2k chars; unbounded values only bloat storage.
+  if (body.encryptedPrivateKey && (body.encryptedPrivateKey.length > 16384
+    || !looksLikeXaesEncString(body.encryptedPrivateKey))) {
     return attachRotatedIfCurrent(errorResponse('encryptedPrivateKey is not a valid encrypted string', 400), stepUpResult, user);
   }
   if (body.publicKey && (!/^[A-Za-z0-9+/]+={0,2}$/.test(body.publicKey) || body.publicKey.length < 64 || body.publicKey.length > 4096)) {
@@ -1283,7 +1286,7 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
   if (!looksLikeWrappedUserKey(nextKey)) {
     return attachRotatedIfCurrent(errorResponse('new key is not a valid encrypted string', 400), stepUpResult, user);
   }
-  if (nextPrivateKey && !looksLikeXaesEncString(nextPrivateKey)) {
+  if (nextPrivateKey && (nextPrivateKey.length > 16384 || !looksLikeXaesEncString(nextPrivateKey))) {
     return attachRotatedIfCurrent(errorResponse('new encryptedPrivateKey is not a valid encrypted string', 400), stepUpResult, user);
   }
   // deep840 A5: key pair only as a unit, publicKey format checked

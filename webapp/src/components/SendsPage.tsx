@@ -388,6 +388,8 @@ export default function SendsPage(props: SendsPageProps) {
       <section className="list-col">
         <div className="list-head">
           <input autoComplete="off"
+            type="search"
+            aria-label={t('txt_search_sends')}
             className="search-input"
             placeholder={t('txt_search_sends')}
             value={search}

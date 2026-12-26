@@ -172,6 +172,20 @@ async function encryptTextValue(value: string, enc: Uint8Array, mac: Uint8Array)
   return encryptStr(s, enc, mac);
 }
 
+// Send text is content verbatim: a whitespace-only text is a real
+// Send, not an empty one (encryptTextValue's trim gate is for
+// name/notes). Only a truly empty string is missing.
+async function encryptSendTextValue(value: string, enc: Uint8Array, mac: Uint8Array): Promise<string | null> {
+  const s = String(value || '');
+  if (!s.length) return null;
+  return encryptStr(s, enc, mac);
+}
+
+// Server cap is on the encrypted file length (100 MiB, less on KV
+// backends); precheck before buffering/encrypting the whole file in
+// memory so an oversized pick fails fast instead of after the work.
+export const SEND_FILE_MAX_PLAIN_BYTES = 100 * 1024 * 1024 - 1024;
+
 async function hashSendPasswordB64(password: string, sendKeyMaterial: Uint8Array): Promise<string> {
   const hash = await pbkdf2(password, sendKeyMaterial, SEND_PASSWORD_ITERATIONS, 32);
   return bytesToBase64(hash);
@@ -233,7 +247,7 @@ export async function createSend(
     // is judged (leading/trailing whitespace is content).
     const text = String(draft.text || '');
     if (!text.length) throw new Error('Send text is required');
-    const textCipher = await encryptTextValue(text, sendKey.enc, sendKey.mac);
+    const textCipher = await encryptSendTextValue(text, sendKey.enc, sendKey.mac);
 
     const payload = {
       type: 0,
@@ -264,6 +278,9 @@ export async function createSend(
   }
 
   if (!draft.file) throw new Error('File is required');
+  if (draft.file.size > SEND_FILE_MAX_PLAIN_BYTES) {
+    throw new Error('Send file is too large (maximum 100 MB)');
+  }
   const fileNameCipher = await encryptTextValue(draft.file.name, sendKey.enc, sendKey.mac);
   if (!fileNameCipher) throw new Error('Invalid file name');
   const plainFileBytes = new Uint8Array(await draft.file.arrayBuffer());
@@ -341,7 +358,7 @@ export async function updateSend(
     throw new Error('Updating file content is not supported yet');
   }
 
-  const textCipher = await encryptTextValue(String(draft.text || ''), sendKey.enc, sendKey.mac);
+  const textCipher = await encryptSendTextValue(String(draft.text || ''), sendKey.enc, sendKey.mac);
 
   const passwordRaw = String(draft.password || '');
   const passwordHash = passwordRaw ? await hashSendPasswordB64(passwordRaw, sendKeyMaterial) : null;

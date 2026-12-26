@@ -3,7 +3,7 @@ import { createPortal } from 'preact/compat';
 import { unzipSync, type UnzipFileInfo } from 'fflate';
 import { BlobReader, ZipReader, configure as configureZipJs } from '@zip.js/zip.js';
 import { Download, FileUp } from 'lucide-preact';
-import ConfirmDialog, { useDialogLifecycle } from '@/components/ConfirmDialog';
+import ConfirmDialog, { useDialogFocusTrap, useDialogLifecycle } from '@/components/ConfirmDialog';
 import type { CiphersImportPayload } from '@/lib/api/vault';
 import {
   type EncryptedJsonMode,
@@ -579,6 +579,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
   }
 
   useDialogLifecycle(!!importSummary, importSummary ? () => setImportSummary(null) : null);
+  const importSummaryTrap = useDialogFocusTrap<HTMLElement>(!!importSummary);
   const commonSourceSet = new Set<ImportSourceId>(COMMON_IMPORT_SOURCE_IDS);
   const commonSources = IMPORT_SOURCES.filter((item) => commonSourceSet.has(item.id as ImportSourceId));
   const otherSources = IMPORT_SOURCES.filter((item) => !commonSourceSet.has(item.id as ImportSourceId));
@@ -1425,7 +1426,7 @@ export default function ImportPage({ onImport, onImportEncryptedRaw, accountKeys
             setImportSummary(null);
           }}
         >
-          <section className="dialog-card import-summary-dialog" role="dialog" aria-modal="true" aria-label={importSummary.skippedCount > 0 || (importSummary.skippedFolderCount || 0) > 0 || (importSummary.skippedRelationshipCount || 0) > 0 || importSummary.droppedAttachmentCount > 0 || importSummary.droppedPasskeyCount > 0 || importSummary.droppedHistoryCount > 0 || importSummary.unsupportedSectionCount > 0 || (importSummary.serverSkippedItems.length > 0 || (importSummary.duplicateCount || 0) > 0 || (importSummary.oversizedWarnings?.length || 0) > 0) ? t('txt_import_completed_with_warnings') : t('txt_import_success')}>
+          <section ref={importSummaryTrap.ref} tabIndex={-1} onKeyDown={importSummaryTrap.onKeyDown} className="dialog-card import-summary-dialog" role="dialog" aria-modal="true" aria-label={importSummary.skippedCount > 0 || (importSummary.skippedFolderCount || 0) > 0 || (importSummary.skippedRelationshipCount || 0) > 0 || importSummary.droppedAttachmentCount > 0 || importSummary.droppedPasskeyCount > 0 || importSummary.droppedHistoryCount > 0 || importSummary.unsupportedSectionCount > 0 || (importSummary.serverSkippedItems.length > 0 || (importSummary.duplicateCount || 0) > 0 || (importSummary.oversizedWarnings?.length || 0) > 0) ? t('txt_import_completed_with_warnings') : t('txt_import_success')}>
             <button
               type="button"
               className="import-summary-close"

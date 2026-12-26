@@ -195,15 +195,22 @@ async function processAttachmentUpload(
     // row references. If the row still exists (already promoted by a
     // backup export, or still claimed), the blob is referenced and a
     // later delete will remove row-then-blob in order.
-    let row: { cipher_id: string } | null;
+    let row: { cipher_id: string; upload_pending: number | null } | null;
     try {
       row = await env.DB
-        .prepare('SELECT cipher_id FROM attachments WHERE id = ?')
+        .prepare('SELECT cipher_id, upload_pending FROM attachments WHERE id = ?')
         .bind(attachment.id)
-        .first<{ cipher_id: string }>();
+        .first<{ cipher_id: string; upload_pending: number | null }>();
     } catch {
       // Cannot prove the row is gone: never delete a possibly-live
       // blob on a read error. The claimed row reconciles at export.
+      return errorResponse('Attachment storage write could not be confirmed', 500);
+    }
+    if (row && row.cipher_id === cipherId && Number(row.upload_pending) !== 0) {
+      // The blob landed but completion could not be confirmed (row
+      // still claimed/pending): a 201 here told the client the
+      // attachment was ready while sync/list hide it as incomplete.
+      // Fail loudly; the claimed row reconciles at export/reclaim.
       return errorResponse('Attachment storage write could not be confirmed', 500);
     }
     if (!row || row.cipher_id !== cipherId) {

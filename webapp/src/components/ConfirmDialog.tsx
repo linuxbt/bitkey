@@ -81,6 +81,55 @@ export function useDialogLifecycle(active: boolean, onCancel?: (() => void) | nu
   }, [active, onCancel]);
 }
 
+/** Focus trap for the standalone aria-modal dialogs that do not go
+ * through ConfirmDialog (import summary, password history, TOTP QR):
+ * initial focus moves inside, Tab wraps, focus restores on close. */
+export function useDialogFocusTrap<T extends HTMLElement>(active: boolean) {
+  const ref = useRef<T | null>(null);
+  const restoreFocusRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (!active || typeof document === 'undefined') return;
+    const activeElement = document.activeElement;
+    restoreFocusRef.current = activeElement instanceof HTMLElement ? activeElement : null;
+    const frameId = window.requestAnimationFrame(() => {
+      const root = ref.current;
+      if (!root) return;
+      const focusable = getFocusableElements(root);
+      (focusable[0] || root).focus({ preventScroll: true });
+    });
+    return () => {
+      window.cancelAnimationFrame(frameId);
+      const target = restoreFocusRef.current;
+      restoreFocusRef.current = null;
+      if (target && document.contains(target)) target.focus({ preventScroll: true });
+    };
+  }, [active]);
+  function onKeyDown(event: KeyboardEvent) {
+    if (event.key !== 'Tab') return;
+    const root = ref.current;
+    if (!root) return;
+    const focusable = getFocusableElements(root);
+    if (focusable.length === 0) {
+      event.preventDefault();
+      root.focus({ preventScroll: true });
+      return;
+    }
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    const activeElement = document.activeElement;
+    if (event.shiftKey) {
+      if (activeElement === first || activeElement === root || !root.contains(activeElement)) {
+        event.preventDefault();
+        last.focus({ preventScroll: true });
+      }
+    } else if (activeElement === last || activeElement === root || !root.contains(activeElement)) {
+      event.preventDefault();
+      first.focus({ preventScroll: true });
+    }
+  }
+  return { ref, onKeyDown };
+}
+
 export default function ConfirmDialog(props: ConfirmDialogProps) {
   const [present, setPresent] = useState(props.open);
   const [closing, setClosing] = useState(false);
@@ -135,13 +184,16 @@ export default function ConfirmDialog(props: ConfirmDialogProps) {
     return () => window.cancelAnimationFrame(frameId);
   }, [props.open, props.danger]);
 
+  // Restore focus the moment closing starts: during the 240ms exit
+  // animation the card is inert (below), so leaving focus inside it
+  // would strand keyboard/AT users on a disappearing dialog.
   useEffect(() => {
-    if (props.open || present || typeof document === 'undefined') return;
+    if (props.open || typeof document === 'undefined') return;
     const target = restoreFocusRef.current;
+    if (!target) return;
     restoreFocusRef.current = null;
-    if (!target || !document.contains(target)) return;
-    target.focus({ preventScroll: true });
-  }, [props.open, present]);
+    if (document.contains(target)) target.focus({ preventScroll: true });
+  }, [props.open]);
 
   useEffect(() => {
     return () => {
@@ -152,6 +204,7 @@ export default function ConfirmDialog(props: ConfirmDialogProps) {
   }, []);
 
   function handleDialogKeyDown(event: KeyboardEvent) {
+    if (closing) return;
     if (event.key !== 'Tab') return;
     const card = cardRef.current;
     if (!card) return;
@@ -195,6 +248,8 @@ export default function ConfirmDialog(props: ConfirmDialogProps) {
         className={`dialog-card ${props.variant === 'warning' ? 'warning' : ''} ${props.open && !closing ? 'open' : ''} ${closing ? 'closing' : ''}`}
         role="dialog"
         aria-modal="true"
+        aria-hidden={closing || undefined}
+        {...(closing ? { inert: true } as Record<string, unknown> : {})}
         aria-labelledby={titleId}
         aria-describedby={hasMessage ? messageId : undefined}
         tabIndex={-1}

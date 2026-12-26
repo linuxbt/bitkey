@@ -152,11 +152,18 @@ export function parseYubicoValidationUrl(value: string): URL | null {
   return url;
 }
 
-function validationUrls(env: Env): URL[] {
+// Bound the mirror list: every configured URL is fetched on each
+// YubiKey verification, so an unbounded list is an amplification /
+// latency knob. Five mirrors is already generous (Yubico ships five).
+export const YUBICO_MAX_VALIDATION_URLS = 5;
+const YUBICO_MAX_VALIDATION_URL_LENGTH = 2048;
+
+export function validationUrls(env: Env): URL[] {
   const configured = String(env['globalSettings__yubico__validationUrls'] || env.YUBICO_VALIDATION_URLS || '')
     .split(',')
     .map((value) => value.trim())
-    .filter(Boolean);
+    .filter((value) => value.length > 0 && value.length <= YUBICO_MAX_VALIDATION_URL_LENGTH)
+    .slice(0, YUBICO_MAX_VALIDATION_URLS);
   const urls = (configured.length > 0 ? configured : [YUBICO_DEFAULT_VALIDATION_URL])
     .map(parseYubicoValidationUrl)
     .filter((url): url is URL => url !== null);

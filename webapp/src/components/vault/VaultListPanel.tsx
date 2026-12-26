@@ -334,6 +334,8 @@ export default function VaultListPanel(props: VaultListPanelProps) {
                   {/* deep2760: search terms probe vault contents; keep them
                       out of browser autocomplete/spellcheck services. */}
                   <input
+                    type="search"
+                    aria-label={t('txt_search_items_count', { count: props.totalCipherCount })}
                     autoComplete="off"
                     spellcheck={false}
                     autoCapitalize="none"

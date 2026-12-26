@@ -1432,10 +1432,35 @@ export async function recoverTwoFactor(
 }
 
 export async function getAuthorizedDevices(authedFetch: AuthedFetch): Promise<AuthorizedDevice[]> {
-  const resp = await authedFetch('/api/devices/authorized');
-  if (!resp.ok) throw new Error(t('txt_load_devices_failed'));
-  const body = await parseJson<{ object: 'list'; data: AuthorizedDevice[] }>(resp);
-  return body?.data || [];
+  // The server caps each page (500) and returns a continuation token;
+  // follow it and merge, or devices past page one silently vanish
+  // from device management. De-duplicate by identifier: trusted-only
+  // placeholders can reappear across pages. Page count is bounded so
+  // a looping token cannot spin forever.
+  const merged: AuthorizedDevice[] = [];
+  const seen = new Set<string>();
+  let continuationToken: string | null = null;
+  for (let page = 0; page < 20; page += 1) {
+    const path = continuationToken
+      ? `/api/devices/authorized?pageSize=500&continuationToken=${encodeURIComponent(continuationToken)}`
+      : '/api/devices/authorized';
+    const resp = await authedFetch(path);
+    if (!resp.ok) throw new Error(t('txt_load_devices_failed'));
+    const body = await parseJson<{
+      object: 'list';
+      data: AuthorizedDevice[];
+      continuationToken?: string | null;
+    }>(resp);
+    for (const device of body?.data || []) {
+      const key = device.identifier || device.id;
+      if (key && seen.has(key)) continue;
+      if (key) seen.add(key);
+      merged.push(device);
+    }
+    continuationToken = body?.continuationToken || null;
+    if (!continuationToken) break;
+  }
+  return merged;
 }
 
 export async function revokeAuthorizedDeviceTrust(

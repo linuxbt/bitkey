@@ -19,7 +19,7 @@ export type Locale =
   | 'ja';
 
 import enMessages from './i18n/locales/en';
-const LOCALE_STORAGE_KEY = 'nodewarden.locale';
+export const LOCALE_STORAGE_KEY = 'nodewarden.locale';
 
 type MessageTable = Record<string, string>;
 
@@ -108,7 +108,20 @@ async function loadFallbackMessages(): Promise<MessageTable> {
 
 export type I18nParams = Record<string, string | number | null | undefined>;
 
+let localeStorageSyncInstalled = false;
+
 export async function initI18n(): Promise<void> {
+  // Language changed in another tab: that tab reloads to apply it
+  // (SettingsPage.changeLocale); mirror the reload here so tabs do
+  // not keep rendering the old language until manual refresh. The
+  // originating tab never receives its own storage event.
+  if (!localeStorageSyncInstalled && typeof window !== 'undefined') {
+    localeStorageSyncInstalled = true;
+    window.addEventListener('storage', (event) => {
+      if (event.key !== LOCALE_STORAGE_KEY && event.key !== null) return;
+      if (isLocale(event.newValue) && event.newValue !== locale) window.location.reload();
+    });
+  }
   try {
     activeMessages = await loadLocaleMessages(locale);
   } catch (error) {

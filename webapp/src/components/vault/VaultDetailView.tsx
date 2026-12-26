@@ -1,7 +1,7 @@
 import { createPortal } from 'preact/compat';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { AlertTriangle, Archive, Clipboard, Download, Eye, EyeOff, ExternalLink, Folder, Paperclip, Pencil, RefreshCw, RotateCcw, ShieldCheck, ShieldAlert, Trash2, X } from 'lucide-preact';
-import { useDialogLifecycle } from '@/components/ConfirmDialog';
+import { useDialogFocusTrap, useDialogLifecycle } from '@/components/ConfirmDialog';
 import { looksLikeCipherString } from '@/lib/app-support';
 import { repromptApprovalKey } from '@/lib/reprompt';
 import type { TotpCodeResult } from '@/lib/crypto';
@@ -60,11 +60,12 @@ function PasswordHistoryDialog(props: {
   onClose: () => void;
 }) {
   useDialogLifecycle(props.open, props.onClose);
+  const dialogTrap = useDialogFocusTrap<HTMLElement>(props.open);
 
   if (!props.open || typeof document === 'undefined') return null;
   return createPortal(
     <div className="dialog-mask open" onClick={(event) => event.target === event.currentTarget && props.onClose()}>
-      <section className="dialog-card password-history-dialog open" role="dialog" aria-modal="true" aria-label={t('txt_password_history')}>
+      <section ref={dialogTrap.ref} tabIndex={-1} onKeyDown={dialogTrap.onKeyDown} className="dialog-card password-history-dialog open" role="dialog" aria-modal="true" aria-label={t('txt_password_history')}>
         <div className="password-history-head">
           <h3 className="dialog-title">{t('txt_password_history')}</h3>
           <button type="button" className="password-history-close" aria-label={t('txt_close')} onClick={props.onClose}>

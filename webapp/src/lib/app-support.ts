@@ -26,7 +26,33 @@ export interface WebVaultSignalRInvocation {
 
 export function looksLikeCipherString(value: unknown): boolean {
   const text = String(value || '').trim();
-  return /^7\.[A-Za-z0-9+/]+={0,2}$/.test(text) || /^\d+\.[A-Za-z0-9+/=]+\|[A-Za-z0-9+/=]+(?:\|[A-Za-z0-9+/=]+)?$/.test(text);
+  const dot = text.indexOf('.');
+  if (dot !== 1 || !/^[0-7]$/.test(text[0])) return false;
+  const type = Number(text[0]);
+  const parts = text.slice(2).split('|');
+  // Decoded-length checks, not just shape: plaintext that merely
+  // resembles an EncString ("2.hello|world|again", "7.notes") used
+  // to be judged ciphertext and hidden/replaced by fallbacks.
+  const decodedLength = (part: string): number => {
+    if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(part) || part.length % 4 === 1) return -1;
+    const padding = part.endsWith('==') ? 2 : part.endsWith('=') ? 1 : 0;
+    if (padding && part.length % 4 !== 0) return -1;
+    return Math.floor((part.length * 3) / 4) - padding;
+  };
+  const lengths = parts.map(decodedLength);
+  if (lengths.some((length) => length <= 0)) return false;
+  if (type === 7) return parts.length === 1 && lengths[0] >= 64;
+  if (type === 2) {
+    return parts.length === 3 && lengths[0] === 16
+      && lengths[1] % 16 === 0 && lengths[2] === 32;
+  }
+  if (type === 0 || type === 1) {
+    return parts.length >= 2 && parts.length <= 3 && lengths[0] === 16
+      && lengths[1] % 16 === 0 && (parts.length === 2 || lengths[2] === 32);
+  }
+  if (type === 3 || type === 4) return parts.length === 1 && lengths[0] >= 128;
+  return parts.length >= 1 && parts.length <= 2 && lengths[0] >= 128
+    && (parts.length === 1 || lengths[1] === 32);
 }
 
 function asText(value: unknown): string {
@@ -272,7 +298,9 @@ export function importCipherToDraft(cipher: Record<string, unknown>, folderId: s
     .map((raw) => {
       const field = (raw || {}) as Record<string, unknown>;
       const label = asText(field.name).trim();
-      if (!label) return null;
+      // Unlabelled fields with data (value/linkedId) survive import;
+      // dropping them silently lost the value. Empty rows still skip.
+      if (!label && !asText(field.value) && field.linkedId == null) return null;
       const parsedType = Number(field.type ?? 0);
       const fieldType = parsedType === 1 || parsedType === 2 || parsedType === 3 ? (parsedType as 1 | 2 | 3) : 0;
       return {

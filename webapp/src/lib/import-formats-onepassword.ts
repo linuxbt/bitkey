@@ -347,7 +347,7 @@ function parseOnePasswordPasswordHistory(
   const parsed = (history || [])
     .map((h) => ({ password: secretVal(h?.value), lastUsedDate: parseEpochMaybe(h?.time) }))
     .filter((x) => !!x.password)
-    .sort((a, b) => String(b.lastUsedDate || '').localeCompare(String(a.lastUsedDate || '')));
+    .sort((a, b) => (Date.parse(String(b.lastUsedDate || '')) || 0) - (Date.parse(String(a.lastUsedDate || '')) || 0));
   if (parsed.length > 100) noteDroppedHistory(result, parsed.length - 100);
   const kept = parsed.slice(0, 100);
   cipher.passwordHistory = kept.length ? kept : null;

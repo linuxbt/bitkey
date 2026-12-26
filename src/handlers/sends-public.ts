@@ -5,6 +5,7 @@ import { jsonResponse, errorResponse } from '../utils/response';
 import { sanitizeDownloadContentType } from '../utils/content-type';
 import { contentDispositionAttachment } from '../utils/content-disposition';
 import { sendPasswordVersion } from '../services/send-password';
+import { isValidEncString } from './ciphers';
 import {
   createSendAccessToken,
   createSendFileDownloadToken,
@@ -508,7 +509,8 @@ export async function handleDownloadSendFile(
   // deep3480: the stored fileName is an EncString the server cannot
   // decrypt; serving it as the download name yields gibberish.
   const rawFileName = typeof data.fileName === 'string' ? data.fileName : fileId;
-  const fileName = /^\d+\.[^|]+\|/.test(rawFileName) ? 'send-file' : rawFileName;
+  // Type-7 EncStrings have no '|' segment; the old regex missed them.
+  const fileName = isValidEncString(rawFileName) ? 'send-file' : rawFileName;
 
   return new Response(object.body, {
     headers: {

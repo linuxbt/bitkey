@@ -410,15 +410,12 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
             </div>
 
             <div className="backup-recovery-block backup-recovery-import">
-              <h4>Register an existing recovery key</h4>
+              <h4>{t('txt_backup_recovery_key_import_title')}</h4>
               <p>
-                Already have a recovery file (for example generated with the Bitkey recovery CLI as
-                backup-private.bitkey), or want to reactivate a retired key? Select the file and enter
-                its passphrase to verify it locally, then register its public key. The private key
-                never leaves this browser.
+                {t('txt_backup_recovery_key_import_help')}
               </p>
               <label className="field">
-                <span className="field-label">Recovery file (backup-private.bitkey / backup-private-*.json)</span>
+                <span className="field-label">{t('txt_backup_recovery_key_import_file')}</span>
                 <input
                   type="file"
                   accept=".json,.bitkey,application/json"
@@ -446,12 +443,12 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                 disabled={verifyingImport || registering || props.disableWhileBusy || !importFile || !importPassphrase}
                 onClick={() => void handleVerifyImport()}
               >
-                {verifyingImport ? 'Verifying...' : 'Verify recovery file'}
+                {verifyingImport ? t('txt_backup_recovery_key_verifying') : t('txt_backup_recovery_key_verify_file')}
               </button>
               {importVerified ? (
                 <>
                   <p className="backup-recovery-downloaded">
-                    {`Verified recovery key: ${importVerified.keyId}`}
+                    {t('txt_backup_recovery_key_verified', { keyId: importVerified.keyId })}
                   </p>
                   {masterPasswordField(registering)}
                   {stepUpField}
@@ -486,14 +483,12 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
               </div>
 
               <div className="backup-recovery-block">
-                <h4>Verify your downloaded copy</h4>
+                <h4>{t('txt_backup_recovery_key_readback_title')}</h4>
                 <p>
-                  Re-select the backup-private file you just downloaded and enter its passphrase.
-                  Registration stays disabled until that on-disk copy verifies, so backups are
-                  never encrypted to a key whose only copy was lost in the download.
+                  {t('txt_backup_recovery_key_readback_help')}
                 </p>
                 <label className="field">
-                  <span className="field-label">Downloaded recovery file (backup-private-*.json)</span>
+                  <span className="field-label">{t('txt_backup_recovery_key_readback_file')}</span>
                   <input
                     type="file"
                     accept=".json,.bitkey,application/json"
@@ -522,7 +517,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                   disabled={verifyingReadBack || registering || props.disableWhileBusy || !downloaded || !readBackFile || !registerPassphrase}
                   onClick={() => void handleVerifyReadBack()}
                 >
-                  {verifyingReadBack ? 'Verifying...' : 'Verify downloaded file'}
+                  {verifyingReadBack ? t('txt_backup_recovery_key_verifying') : t('txt_backup_recovery_key_verify_downloaded')}
                 </button>
                 {readBackVerified ? (
                   <p className="backup-recovery-downloaded">

@@ -586,8 +586,9 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         }
         const optimistic = optimisticCipherFromDraft(draft, null);
         patchDecryptedCiphers((prev) => [optimistic, ...prev.filter((cipher) => cipher.id !== optimistic.id)]);
+        let created: Cipher | null = null;
         try {
-          const created = await createVaultCipher(authedFetch, session, draft);
+          created = await createVaultCipher(authedFetch, session, draft);
           for (const file of attachments) {
             setUploadingAttachmentName(file.name);
             setAttachmentUploadPercent(0);
@@ -597,6 +598,16 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           await decryptAndReplaceOptimistic(optimistic.id, finalCipher);
           onNotify('success', t('txt_item_created'));
         } catch (error) {
+          if (created) {
+            // The item itself landed; only an attachment failed.
+            // Surface the created item and close the editor instead
+            // of throwing: a retry from the still-creating form
+            // would create a duplicate item.
+            const landed = await getCipherById(authedFetch, created.id).catch(() => created as Cipher);
+            await decryptAndReplaceOptimistic(optimistic.id, landed).catch(() => {});
+            onNotify('error', error instanceof Error ? error.message : t('txt_upload_attachment_failed'));
+            return;
+          }
           patchDecryptedCiphers((prev) => prev.filter((cipher) => cipher.id !== optimistic.id));
           onNotify('error', error instanceof Error ? error.message : t('txt_create_item_failed'));
           throw error;
@@ -838,7 +849,12 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
             (proof) => bulkDeleteCiphers(authedFetch, ids, proof), collectProofInput
           );
           const deletedDate = new Date().toISOString();
+          // Server bulk ops are partial-success: refetch after the
+          // optimistic patch so items that did not change (already
+          // trashed/archived/moved, or changed concurrently) show
+          // their real state instead of the patched one.
           patchCipherBatch(ids, (cipher) => ({ ...cipher, deletedDate, archivedDate: null }));
+          await refetchCiphers().catch(() => {});
           onNotify('success', t('txt_deleted_selected_items'));
         } catch (error) {
           onNotify('error', error instanceof Error ? error.message : t('txt_bulk_delete_failed'));
@@ -859,6 +875,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
           );
           const archivedDate = new Date().toISOString();
           patchCipherBatch(ids, (cipher) => ({ ...cipher, archivedDate, deletedDate: null }));
+          await refetchCiphers().catch(() => {});
           onNotify('success', t('txt_archived_selected_items'));
         } catch (error) {
           onNotify('error', error instanceof Error ? error.message : t('txt_bulk_archive_failed'));
@@ -876,6 +893,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         try {
           await bulkUnarchiveCiphers(authedFetch, ids);
           patchCipherBatch(ids, (cipher) => ({ ...cipher, archivedDate: null }));
+          await refetchCiphers().catch(() => {});
           onNotify('success', t('txt_unarchived_selected_items'));
         } catch (error) {
           onNotify('error', error instanceof Error ? error.message : t('txt_bulk_unarchive_failed'));
@@ -895,6 +913,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
             (proof) => bulkMoveCiphers(authedFetch, ids, folderId, proof), collectProofInput
           );
           patchCipherBatch(ids, (cipher) => ({ ...cipher, folderId }));
+          await refetchCiphers().catch(() => {});
           onNotify('success', t('txt_moved_selected_items'));
         } catch (error) {
           onNotify('error', error instanceof Error ? error.message : t('txt_bulk_move_failed'));
@@ -1002,6 +1021,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         try {
           await bulkRestoreCiphers(authedFetch, ids);
           patchCipherBatch(ids, (cipher) => ({ ...cipher, deletedDate: null }));
+          await refetchCiphers().catch(() => {});
           onNotify('success', t('txt_restored_selected_items'));
         } catch (error) {
           onNotify('error', error instanceof Error ? error.message : t('txt_bulk_restore_failed'));
@@ -1019,6 +1039,7 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
         try {
           await bulkPermanentDeleteCiphers(authedFetch, ids, await sensitiveProof(proof));
           patchCipherBatch(ids, () => null);
+          await refetchCiphers().catch(() => {});
           onNotify('success', t('txt_deleted_selected_items_permanently'));
         } catch (error) {
           onNotify('error', error instanceof Error ? error.message : t('txt_bulk_permanent_delete_failed'));
@@ -1527,27 +1548,43 @@ export default function useVaultSendActions(options: UseVaultSendActionsOptions)
               }
               totalAttachmentBytes += encryptedBytes.length;
 
-              let fileEnc = itemEnc;
-              let fileMac = itemMac;
+              // Legacy attachments may carry their key wrapped under
+              // the user key (pre-item-key format) or no attachment
+              // key at all (blob encrypted directly under the item or
+              // user key) — the same candidates the download path
+              // tries. ZIP export used to try only the item-key
+              // unwrap, so legacy attachments aborted the export.
+              const candidates: Array<{ enc: Uint8Array; mac: Uint8Array }> = [];
               const attachmentKeyCipher = String(info.key || attachment?.key || '').trim();
               if (attachmentKeyCipher && looksLikeCipherString(attachmentKeyCipher)) {
-                try {
-                  const rawAttachmentKey = await unwrapXaesKey(attachmentKeyCipher, itemEnc, itemMac);
-                  fileEnc = rawAttachmentKey.enc;
-                  fileMac = rawAttachmentKey.kid;
-                } catch {
-                  // fallback to item key
+                for (const wrap of [{ enc: itemEnc, mac: itemMac }, { enc: userEnc, mac: userMac }]) {
+                  try {
+                    const rawAttachmentKey = await unwrapXaesKey(attachmentKeyCipher, wrap.enc, wrap.mac);
+                    candidates.push({ enc: rawAttachmentKey.enc, mac: rawAttachmentKey.kid });
+                  } catch {
+                    // try the next wrapping key
+                  }
                 }
               }
-
-              const plainBytes = await decryptBwFileData(encryptedBytes, fileEnc, fileMac);
+              candidates.push({ enc: itemEnc, mac: itemMac }, { enc: userEnc, mac: userMac });
+              let plainBytes: Uint8Array | null = null;
+              for (const candidate of candidates) {
+                try {
+                  plainBytes = await decryptBwFileData(encryptedBytes, candidate.enc, candidate.mac);
+                  break;
+                } catch {
+                  // try the next candidate
+                }
+              }
+              if (!plainBytes) throw new Error(`Failed to decrypt attachment ${attachmentId}`);
               const fileNameRaw = String(info.fileName || attachment?.fileName || '').trim();
               let fileName = fileNameRaw || `attachment-${attachmentId}`;
               if (fileNameRaw && looksLikeCipherString(fileNameRaw)) {
                 // deep1320: an undecryptable attachment name aborts
                 // the ZIP export instead of shipping the raw
                 // EncString as a filename in a misleading archive.
-                fileName = await decryptStr(fileNameRaw, itemEnc, itemMac).catch(() => '');
+                fileName = await decryptStr(fileNameRaw, itemEnc, itemMac)
+                  .catch(() => decryptStr(fileNameRaw, userEnc, userMac).catch(() => ''));
                 if (!fileName.trim()) throw new Error(t('txt_export_attachment_name_decrypt_failed'));
               }
 

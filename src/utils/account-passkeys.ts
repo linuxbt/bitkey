@@ -169,9 +169,25 @@ export async function verifyAccountPasskeyToken(
   }
 }
 
+// An RP ID is a bare registrable hostname: no scheme, port, path,
+// userinfo, wildcard or trailing dot. A malformed configured value
+// (operator pasted the full origin) must never become the rpId or
+// derive an allowed origin; fall back to the request hostname.
+export function isValidWebAuthnRpId(value: string): boolean {
+  if (!value || value.length > 253 || value !== value.toLowerCase()) return false;
+  if (/[\s/:@?#\[\]\\_*]/.test(value) || value.startsWith('.') || value.endsWith('.')) return false;
+  return value.split('.').every((label) =>
+    label.length >= 1 && label.length <= 63 &&
+    /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label));
+}
+
 export function getAccountPasskeyRpConfig(request: Request, env: Env): { rpId: string; rpName: string; origins: string[] } {
   const url = new URL(request.url);
-  const configuredRpId = String(env.WEBAUTHN_RP_ID || '').trim();
+  const rawConfiguredRpId = String(env.WEBAUTHN_RP_ID || '').trim().toLowerCase();
+  const configuredRpId = isValidWebAuthnRpId(rawConfiguredRpId) ? rawConfiguredRpId : '';
+  if (rawConfiguredRpId && !configuredRpId) {
+    console.warn('WEBAUTHN_RP_ID is not a bare hostname; ignoring it');
+  }
   const rpId = configuredRpId || url.hostname;
   const rpName = String(env.WEBAUTHN_RP_NAME || '').trim() || DEFAULT_RP_NAME;
   // Expected origins come only from configuration plus the canonical

@@ -398,7 +398,17 @@ export function isSendAvailable(
 // and any file blob are purged and the Send can no longer be edited
 // back to life by pushing the date out again.
 export function isSendDeletionDue(send: Send, nowMs: number = Date.now()): boolean {
-  const deletionMs = new Date(send.deletionDate).getTime();
+  const raw = String(send.deletionDate ?? '').trim();
+  // Numeric epoch column (seconds or ms): compare as epoch, not as
+  // unparseable garbage that purge would delete immediately.
+  if (/^\d{10,13}$/.test(raw)) {
+    const epochMs = raw.length <= 10 ? Number(raw) * 1000 : Number(raw);
+    return nowMs >= epochMs;
+  }
+  const deletionMs = new Date(raw).getTime();
+  // ISO-shaped but invalid calendar date (2026-99-99T...): do not
+  // purge on a typo'd future date; owner can still edit it back.
+  if (Number.isNaN(deletionMs) && /^\d{4}-\d{2}-\d{2}T/.test(raw)) return false;
   return Number.isNaN(deletionMs) || nowMs >= deletionMs;
 }
 

@@ -1,5 +1,6 @@
 import type { Send } from '../types';
 import { normalizeSendPasswordHash, protectSendPasswordHash } from './send-password';
+import { updateRevisionDate } from './storage-revision-repo';
 
 type SafeBind = (stmt: D1PreparedStatement, ...values: any[]) => D1PreparedStatement;
 type SqlChunkSize = (fixedBindCount: number) => number;
@@ -60,6 +61,10 @@ async function protectLegacySend(db: D1Database, row: any): Promise<Send | null>
       "AND COALESCE(password_salt, '') = '' AND (password_iterations IS NULL OR password_iterations = 0)"
     ).bind(verifier, normalized ? 0 : 1, bumpedUpdatedAt, send.id, send.userId, send.passwordHash).run();
     if (Number(updated.meta.changes) > 0) {
+      // Legacy protection changes password_hash/disabled: bump the
+      // user revision so clients resync instead of keeping the
+      // pre-protection Send snapshot.
+      await updateRevisionDate(db, send.userId).catch(() => undefined);
       send.passwordHash = verifier;
       send.updatedAt = bumpedUpdatedAt;
       if (!normalized) {

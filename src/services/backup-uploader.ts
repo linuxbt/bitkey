@@ -758,7 +758,12 @@ async function listWebDavEntries(config: WebDavBackupDestination, relativePath: 
         : fullPath.slice(rootFullPath.length + 1)
       : fullPath;
     if (!relative || hasDotSegment(relative)) continue;
-    const directParent = parentPath(relative);
+    let directParent: string | null;
+    try {
+      directParent = parentPath(relative);
+    } catch {
+      continue; // one malformed entry must not poison the listing
+    }
     if ((directParent || '') !== currentPath) continue;
 
     const resourceTypeBlock = extractXmlFirst(block, 'resourcetype') || '';
@@ -1020,7 +1025,13 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
       if (!normalizedRelative) continue;
       const itemPath = trimTrailingSlashes(normalizedRelative);
       if (hasDotSegment(itemPath)) continue;
-      if ((parentPath(itemPath) || '') !== currentPath) continue;
+      let prefixParent: string | null;
+      try {
+        prefixParent = parentPath(itemPath);
+      } catch {
+        continue; // one malformed entry must not poison the listing
+      }
+      if ((prefixParent || '') !== currentPath) continue;
       items.push({
         path: itemPath,
         name: basename(itemPath) || itemPath,
@@ -1039,8 +1050,14 @@ async function listS3Entries(config: S3BackupDestination, relativePath: string):
           : ''
         : fullKey;
       const normalizedRelative = trimSlashes(relative);
-      if (!normalizedRelative || hasDotSegment(normalizedRelative)
-        || (parentPath(normalizedRelative) || '') !== currentPath) continue;
+      if (!normalizedRelative || hasDotSegment(normalizedRelative)) continue;
+      let contentParent: string | null;
+      try {
+        contentParent = parentPath(normalizedRelative);
+      } catch {
+        continue; // one malformed entry must not poison the listing
+      }
+      if ((contentParent || '') !== currentPath) continue;
       items.push({
         path: normalizedRelative,
         name: basename(normalizedRelative) || normalizedRelative,

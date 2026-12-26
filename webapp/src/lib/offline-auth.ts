@@ -6,7 +6,7 @@ import { validateKdfConfig } from '../../../shared/kdf';
 
 // Keep the storage slot so a successful upgrade replaces the old record in one write.
 const OFFLINE_UNLOCK_KEY = 'nodewarden.web.offline-unlock.v1';
-const OFFLINE_UNLOCK_OPT_IN_KEY = 'bitkey.offline-unlock.enabled';
+export const OFFLINE_UNLOCK_OPT_IN_KEY = 'bitkey.offline-unlock.enabled';
 const OFFLINE_UNLOCK_EXPIRED_KEY = 'bitkey.offline-unlock.expired';
 // Offline unlock material must not live forever: a stolen browser profile
 // (or a master-password change on another device) would otherwise keep

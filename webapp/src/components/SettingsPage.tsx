@@ -7,7 +7,7 @@ import { AVAILABLE_LOCALES, getLocale, setLocale, t, type Locale } from '@/lib/i
 import KdfSettings from '@/components/KdfSettings';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import SecretInput from '@/components/SecretInput';
-import { isOfflineUnlockEnabled, setOfflineUnlockEnabled } from '@/lib/offline-auth';
+import { isOfflineUnlockEnabled, OFFLINE_UNLOCK_OPT_IN_KEY, setOfflineUnlockEnabled } from '@/lib/offline-auth';
 import { getLockGeneration, isLockGenerationCurrent } from '@/lib/lock-generation';
 
 interface SettingsPageProps {
@@ -176,6 +176,19 @@ export default function SettingsPage(props: SettingsPageProps) {
     }
     setTotpLocked(true);
   }, [props.totpEnabled]);
+
+  // The opt-in tag is per-account local state: re-read it when the
+  // account changes or another tab toggles it, so the checkbox never
+  // shows a stale checked state for the wrong account/tab.
+  useEffect(() => {
+    const sync = () => setOfflineUnlock(isOfflineUnlockEnabled(props.profile.email));
+    sync();
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === OFFLINE_UNLOCK_OPT_IN_KEY || event.key === null) sync();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [props.profile.email]);
 
   useEffect(() => {
     setPasswordHint(props.profile.masterPasswordHint || '');
@@ -664,20 +677,24 @@ export default function SettingsPage(props: SettingsPageProps) {
   return (
     <div className="settings-page-categorized">
       <div className="settings-category-layout">
-        <nav className="settings-category-tabs" aria-label={t('nav_account_settings')}>
+        <div className="settings-category-tabs" role="tablist" aria-label={t('nav_account_settings')}>
           {settingsSections.map((section) => (
             <button
               key={section.id}
               type="button"
+              role="tab"
+              id={`settings-tab-${section.id}`}
+              aria-selected={activeSection === section.id}
+              aria-controls={`settings-panel-${section.id}`}
               className={`settings-category-tab ${activeSection === section.id ? 'active' : ''}`}
               onClick={() => setActiveSection(section.id)}
             >
               {section.label}
             </button>
           ))}
-        </nav>
+        </div>
 
-        <section className="settings-category-panel">
+        <section className="settings-category-panel" role="tabpanel" id={`settings-panel-${activeSection}`} aria-labelledby={`settings-tab-${activeSection}`}>
           {activeSection === 'appearance' && (
             <div className="settings-section-stack">
               <section className="settings-submodule">

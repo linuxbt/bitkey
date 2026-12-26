@@ -1415,8 +1415,18 @@ export async function executeConfiguredBackup(
     let upload: Awaited<ReturnType<typeof uploadBackupArchive>> | null = null;
     let uploadVerificationMethod: 'download' | null = null;
     // deep1080: if an archive with this name already existed, a failed
-    // verification must not delete the older good copy.
-    const archivePreExisted = await remoteSession.exists(archive.fileName).catch(() => true);
+    // verification must not delete the older good copy. If the
+    // existence check itself fails we cannot tell a pre-existing good
+    // copy from our own partial upload, so abort before uploading:
+    // assuming "pre-existed" left a failed-verification ZIP behind as
+    // a residual archive that retention/restore then had to judge.
+    let archivePreExisted: boolean;
+    try {
+      archivePreExisted = await remoteSession.exists(archive.fileName);
+    } catch (error) {
+      throw new Error(
+        `Remote backup existence check failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
     let uploadVerificationAttempts = 0;
     for (let attempt = 1; attempt <= maxArchiveUploadAttempts; attempt++) {
       uploadVerificationAttempts = attempt;

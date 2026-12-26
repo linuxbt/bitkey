@@ -1013,8 +1013,9 @@ async function encryptCustomFields(
   const out: Array<Record<string, unknown>> = [];
   for (const field of fields || []) {
     const label = String(field.label || '').trim();
-    if (hasUnlabelledFieldData(field)) throw new Error(t('txt_field_label_is_required'));
-    if (!label) continue;
+    if (!label && !hasUnlabelledFieldData(field)) continue;
+    // Unlabelled data (imported) encrypts with an empty name instead
+    // of being dropped; the editor still requires a label on save.
     out.push({
       ...cipherFieldMetadata(field.extra || {}).extra,
       type: parseFieldType(field.type),
@@ -1229,7 +1230,9 @@ export async function repairCipherUriChecksums(
   let repaired = 0;
 
   for (const cipher of ciphers) {
-    if (!cipher?.id || cipher.type !== 1 || !cipher.login || !Array.isArray(cipher.login.uris)) continue;
+    // Trashed items are read-only server-side; attempting repair
+    // on one throws and blocks repair of every later item.
+    if (!cipher?.id || cipher.deletedDate || cipher.type !== 1 || !cipher.login || !Array.isArray(cipher.login.uris)) continue;
     let keys: { enc: Uint8Array; mac: Uint8Array; key: string | null } = {
       enc: userEnc,
       mac: userMac,
@@ -1267,7 +1270,7 @@ export async function repairCipherUriChecksums(
       headers: { 'Content-Type': 'application/json', [NODEWARDEN_WEB_REPAIR_HEADER]: '1' },
       body: JSON.stringify(payload),
     });
-    if (!resp.ok) throw new Error(await parseErrorMessage(resp, 'Repair URI checksum failed'));
+    if (!resp.ok) continue; // one item must not block the repair chain
     repaired += 1;
   }
 
@@ -1460,7 +1463,7 @@ export async function repairCipherKeyMismatches(
   let repaired = 0;
 
   for (const cipher of ciphers) {
-    if (!cipher?.id || !looksLikeCipherString(cipher.key)) continue;
+    if (!cipher?.id || cipher.deletedDate || !looksLikeCipherString(cipher.key)) continue;
     // itemfix2: expanding a legacy sealed item generated a fresh
     // per-item key that is not stored yet; an unattended repair
     // rewrite must not be the write that installs it (the editor
@@ -1471,14 +1474,18 @@ export async function repairCipherKeyMismatches(
     const draft = draftFromDecryptedCipher(cipher);
     // Leave nameless fields with data for the user to label in the editor.
     if (draft.customFields.some(hasUnlabelledFieldData)) continue;
-    await updateCipher(
-      authedFetch,
-      session,
-      cipher,
-      draft,
-      { preserveRevisionDate: true },
-      { webRepair: true }
-    );
+    try {
+      await updateCipher(
+        authedFetch,
+        session,
+        cipher,
+        draft,
+        { preserveRevisionDate: true },
+        { webRepair: true }
+      );
+    } catch {
+      continue; // one item must not block the repair chain
+    }
     repaired += 1;
   }
 

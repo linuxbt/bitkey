@@ -86,6 +86,8 @@ export function buildCipherData(cipher: Cipher, folderId: string | null): string
   for (const key of CIPHER_SCALAR_DATA_KEYS) {
     delete payload[key];
   }
+  // Internal corrupt-row marker is never persisted.
+  delete payload.__corruptCipherData;
   return JSON.stringify(payload);
 }
 
@@ -100,8 +102,9 @@ function parseCipherRow(row: CipherRow | null | undefined): Cipher | null {
       ?? normalizeOptionalId(parsed.folderId)
       ?? normalizeOptionalId((parsed as Record<string, unknown>).folder_id)
       ?? normalizeOptionalId((parsed as Record<string, unknown>).FolderId);
+    const { __corruptCipherData: _corruptMarker, ...parsedRest } = parsed as Cipher & Record<string, unknown>;
     return {
-      ...parsed,
+      ...parsedRest,
       id: row.id,
       userId: row.user_id,
       type: Number(row.type) || Number(parsed.type) || 1,
@@ -682,17 +685,18 @@ export async function bulkDeleteCiphers(
           ` AND json_extract(pin.value, '$.stamp') = ${TRASHED_AT_EXPRESSION})`;
         const binds: unknown[] = [userId, JSON.stringify(chunk)];
         if (options.trashedBefore) {
-          sql += ` AND typeof(${TRASHED_AT_EXPRESSION}) = 'text'`
-            + ` AND ${TRASHED_AT_EXPRESSION} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*'`
-            + ` AND ${TRASHED_AT_EXPRESSION} < ?`;
-          binds.push(options.trashedBefore);
+          sql += ` AND typeof(${TRASHED_AT_EXPRESSION}) = 'text' AND (`
+            + `(${TRASHED_AT_EXPRESSION} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND date(${TRASHED_AT_EXPRESSION}) IS NOT NULL AND ${TRASHED_AT_EXPRESSION} < ?)`
+            + ` OR (${TRASHED_AT_EXPRESSION} GLOB '[0-9]*' AND length(${TRASHED_AT_EXPRESSION}) BETWEEN 10 AND 13 AND ${TRASHED_AT_EXPRESSION} NOT GLOB '*[^0-9]*'`
+            + ` AND (CASE WHEN length(${TRASHED_AT_EXPRESSION}) <= 10 THEN CAST(${TRASHED_AT_EXPRESSION} AS INTEGER) * 1000 ELSE CAST(${TRASHED_AT_EXPRESSION} AS INTEGER) END) < unixepoch(?) * 1000))`;
+          binds.push(options.trashedBefore, options.trashedBefore);
         }
         sql += ' RETURNING id';
         const res = await db.prepare(sql).bind(...binds).all<{ id: string }>();
         for (const row of res.results ?? []) deletedIds.push(row.id);
       }
     } else {
-      const chunkSize = sqlChunkSize(options.trashedBefore ? 2 : 1);
+      const chunkSize = sqlChunkSize(options.trashedBefore ? 3 : 1);
       for (let i = 0; i < uniqueIds.length; i += chunkSize) {
         const chunk = uniqueIds.slice(i, i + chunkSize);
         const placeholders = chunk.map(() => '?').join(',');
@@ -701,10 +705,11 @@ export async function bulkDeleteCiphers(
         const binds: unknown[] = [userId, ...chunk];
         if (options.trashedBefore) {
           // deep2160: purge-due requires a text ISO-prefixed stamp.
-          sql += ` AND typeof(${TRASHED_AT_EXPRESSION}) = 'text'`
-            + ` AND ${TRASHED_AT_EXPRESSION} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*'`
-            + ` AND ${TRASHED_AT_EXPRESSION} < ?`;
-          binds.push(options.trashedBefore);
+          sql += ` AND typeof(${TRASHED_AT_EXPRESSION}) = 'text' AND (`
+            + `(${TRASHED_AT_EXPRESSION} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND date(${TRASHED_AT_EXPRESSION}) IS NOT NULL AND ${TRASHED_AT_EXPRESSION} < ?)`
+            + ` OR (${TRASHED_AT_EXPRESSION} GLOB '[0-9]*' AND length(${TRASHED_AT_EXPRESSION}) BETWEEN 10 AND 13 AND ${TRASHED_AT_EXPRESSION} NOT GLOB '*[^0-9]*'`
+            + ` AND (CASE WHEN length(${TRASHED_AT_EXPRESSION}) <= 10 THEN CAST(${TRASHED_AT_EXPRESSION} AS INTEGER) * 1000 ELSE CAST(${TRASHED_AT_EXPRESSION} AS INTEGER) END) < unixepoch(?) * 1000))`;
+          binds.push(options.trashedBefore, options.trashedBefore);
         }
         sql += ' RETURNING id';
         const res = await db.prepare(sql).bind(...binds).all<{ id: string }>();

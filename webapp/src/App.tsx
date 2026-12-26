@@ -463,6 +463,11 @@ export default function App() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const onStorage = (event: StorageEvent) => {
+      if (event.key === THEME_STORAGE_KEY || event.key === null) {
+        // Theme changed in another tab applies here without reload;
+        // the write effect re-stores the same value (no-op there).
+        setThemePreference(readThemePreference());
+      }
       if (event.key === LOCK_TIMEOUT_STORAGE_KEY) {
         const next = readLockTimeoutMinutes();
         // A storage write carries no proof: apply tightening (or the
@@ -2469,6 +2474,11 @@ export default function App() {
     if (location === SETTINGS_HOME_ROUTE) return t('txt_settings');
     return t('nav_my_vault');
   })();
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    document.title = phase === 'app' ? `${currentPageTitle} · Bitkey` : 'Bitkey';
+  }, [currentPageTitle, phase]);
 
   useEffect(() => {
     if (phase !== 'app') return;

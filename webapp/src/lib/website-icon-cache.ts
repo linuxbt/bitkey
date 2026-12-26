@@ -50,6 +50,13 @@ function expireRecordIfNeeded(record: WebsiteIconRecord): void {
   }
   if (record.status === 'loading' && record.loadStartedAt && now - record.loadStartedAt >= WEBSITE_ICON_LOAD_TIMEOUT_MS) {
     clearLoadTimer(record);
+    if (record.loader) {
+      record.loader.onload = null;
+      record.loader.onerror = null;
+      record.loader.removeAttribute('src');
+      record.loader.src = '';
+    }
+    record.loadToken += 1;
     record.status = 'error';
     record.errorAt = now;
     record.imageUrl = null;
@@ -161,6 +168,15 @@ export function beginWebsiteIconLoad(host: string, src: string): boolean {
   record.timeoutId = setTimeout(() => {
     const current = ensureRecord(host);
     if (current.loadToken !== token || current.status !== 'loading') return;
+    // Detach + abort: a late onload after timeout must not
+    // resurrect the icon (token alone still matched).
+    if (current.loader) {
+      current.loader.onload = null;
+      current.loader.onerror = null;
+      current.loader.removeAttribute('src');
+      current.loader.src = '';
+    }
+    current.loadToken += 1;
     current.imageUrl = null;
     current.errorAt = Date.now();
     current.loadStartedAt = 0;

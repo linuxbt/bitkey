@@ -173,6 +173,8 @@ function invalidTypedCipherField(cipherData: any): string | null {
       return `Cipher ${key} must be a string`;
     }
   }
+  const topLevelConflict = topLevelCipherAliasConflict(cipherData);
+  if (topLevelConflict) return `Conflicting values for ${topLevelConflict}`;
   const nestedConflict = nestedCipherAliasConflict(cipherData);
   if (nestedConflict) return `Conflicting values for ${nestedConflict}`;
   return null;
@@ -508,6 +510,38 @@ function aliasConflictIn(source: any, keys: readonly string[]): string | null {
       && (JSON.stringify(source[key]) ?? 'undefined')
         !== (JSON.stringify(source[alias]) ?? 'undefined')) {
       return key;
+    }
+  }
+  return null;
+}
+
+
+// Top-level camelCase/PascalCase duplicates with different values:
+// readAliasedProp picks camelCase, so the PascalCase half used to be
+// dropped silently on create/update/import. Identical duplicates
+// stay accepted (clients echo both spellings).
+export function topLevelCipherAliasConflict(cipherData: any): string | null {
+  if (!cipherData || typeof cipherData !== 'object' || Array.isArray(cipherData)) return null;
+  const conflict = aliasConflictIn(cipherData, [
+    'id', 'userId', 'type', 'name', 'notes', 'folderId', 'favorite',
+    'reprompt', 'key', 'data', 'organizationId', 'collectionIds',
+    'login', 'card', 'identity', 'secureNote', 'sshKey',
+    'bankAccount', 'driversLicense', 'passport',
+    'fields', 'passwordHistory', 'attachments', 'attachments2',
+    'creationDate', 'revisionDate',
+  ]);
+  if (conflict) return conflict;
+  for (const group of [
+    ['archivedAt', 'ArchivedAt', 'archivedDate', 'ArchivedDate'],
+    ['deletedAt', 'DeletedAt', 'deletedDate', 'DeletedDate'],
+  ]) {
+    const present = group.filter((key) =>
+      Object.prototype.hasOwnProperty.call(cipherData, key));
+    if (present.length < 2) continue;
+    const first = JSON.stringify(cipherData[present[0]]) ?? 'undefined';
+    if (present.slice(1).some((key) =>
+      (JSON.stringify(cipherData[key]) ?? 'undefined') !== first)) {
+      return present[0];
     }
   }
   return null;
@@ -1683,6 +1717,8 @@ export function cipherToResponse(
     delete (passthrough as any)[alias];
   }
   stripDecAndProofFieldsDeep(passthrough);
+  // Internal corrupt-row marker must never reach the wire.
+  delete (passthrough as any).__corruptCipherData;
   const responseCipherKey = optionalEncString(cipher.key);
   const normalizedLogin = normalizeCipherLoginForCompatibility(
     readCipherProp(cipher, ['login', 'Login']).value,
@@ -1905,6 +1941,10 @@ export async function handleCreateCipher(request: Request, env: Env, userId: str
 
   // Handle nested cipher object (from some clients)
   // Android client sends PascalCase "Cipher" for organization ciphers
+  if (body.cipher !== undefined && body.Cipher !== undefined
+    && JSON.stringify(body.cipher) !== JSON.stringify(body.Cipher)) {
+    return errorResponse('Conflicting values for cipher', 400);
+  }
   const cipherData = body.Cipher || body.cipher || body;
   if (!cipherData || typeof cipherData !== 'object' || Array.isArray(cipherData)) {
     return errorResponse('Invalid JSON', 400);
@@ -2050,6 +2090,10 @@ export async function handleUpdateCipher(request: Request, env: Env, userId: str
 
   // Handle nested cipher object
   // Android client sends PascalCase "Cipher" for organization ciphers
+  if (body.cipher !== undefined && body.Cipher !== undefined
+    && JSON.stringify(body.cipher) !== JSON.stringify(body.Cipher)) {
+    return errorResponse('Conflicting values for cipher', 400);
+  }
   const cipherData = body.Cipher || body.cipher || body;
   if (!cipherData || typeof cipherData !== 'object' || Array.isArray(cipherData)) {
     return errorResponse('Invalid JSON', 400);
@@ -3498,10 +3542,16 @@ export async function purgeExpiredTrash(env: Env, now: Date = new Date()): Promi
   // numeric/garbage deleted_at sorts before any cutoff string and
   // must never make a live row purge-eligible.
   const rows = await env.DB.prepare(
-    `SELECT id, user_id FROM ciphers WHERE typeof(${trashedAt}) = 'text' ` +
-    `AND ${trashedAt} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' ` +
-    `AND ${trashedAt} < ? ORDER BY ${trashedAt} ASC LIMIT 200`
-  ).bind(cutoff).all<{ id: string; user_id: string }>();
+    `SELECT id, user_id FROM ciphers WHERE typeof(${trashedAt}) = 'text' AND (` +
+    // Valid ISO only: an invalid calendar date (2026-99-99T...) sorts
+    // before the cutoff lexically but must never purge.
+    `(${trashedAt} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND date(${trashedAt}) IS NOT NULL AND ${trashedAt} < ?)` +
+    // Numeric epoch column (seconds or ms, stored as text by TEXT
+    // affinity): purge once the epoch is past the cutoff.
+    ` OR (${trashedAt} GLOB '[0-9]*' AND length(${trashedAt}) BETWEEN 10 AND 13 AND ${trashedAt} NOT GLOB '*[^0-9]*' ` +
+    `AND (CASE WHEN length(${trashedAt}) <= 10 THEN CAST(${trashedAt} AS INTEGER) * 1000 ELSE CAST(${trashedAt} AS INTEGER) END) < unixepoch(?) * 1000)` +
+    `) ORDER BY ${trashedAt} ASC LIMIT 200`
+  ).bind(cutoff, cutoff).all<{ id: string; user_id: string }>();
   const expired = rows.results ?? [];
   if (!expired.length) return 0;
   const storage = new StorageService(env.DB, env.ACCOUNT_ENCRYPTION_KEY);

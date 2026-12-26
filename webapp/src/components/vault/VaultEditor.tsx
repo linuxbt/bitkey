@@ -3,7 +3,7 @@ import { createPortal } from 'preact/compat';
 import { ArrowDown, ArrowUp, CheckCheck, Download, Paperclip, Plus, QrCode, RefreshCw, Star, StarOff, Trash2, Upload, X } from 'lucide-preact';
 import jsQR from 'jsqr';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { useDialogLifecycle } from '@/components/ConfirmDialog';
+import { useDialogFocusTrap, useDialogLifecycle } from '@/components/ConfirmDialog';
 import SecretInput from '@/components/SecretInput';
 import SensitiveProofFields from '@/components/SensitiveProofFields';
 import type { SensitiveProofInput } from '@/lib/api/shared';
@@ -165,6 +165,7 @@ export default function VaultEditor(props: VaultEditorProps) {
   const [totpQrStatus, setTotpQrStatus] = useState('');
   const [totpQrBusy, setTotpQrBusy] = useState(false);
   useDialogLifecycle(totpQrOpen, () => setTotpQrOpen(false));
+  const totpQrTrap = useDialogFocusTrap<HTMLElement>(totpQrOpen);
 
   const stopTotpQrScanner = () => {
     if (totpQrFrameRef.current != null) {
@@ -884,7 +885,7 @@ export default function VaultEditor(props: VaultEditorProps) {
       {props.localError && <div className="local-error">{props.localError}</div>}
       {totpQrOpen && typeof document !== 'undefined' ? createPortal((
         <div className="dialog-mask totp-scan-mask open" onClick={(event) => event.target === event.currentTarget && setTotpQrOpen(false)}>
-          <section className="dialog-card totp-scan-dialog open" role="dialog" aria-modal="true" aria-label={t('txt_scan_totp_qr')}>
+          <section ref={totpQrTrap.ref} tabIndex={-1} onKeyDown={totpQrTrap.onKeyDown} className="dialog-card totp-scan-dialog open" role="dialog" aria-modal="true" aria-label={t('txt_scan_totp_qr')}>
             <div className="totp-scan-head">
               <h3 className="dialog-title">{t('txt_scan_totp_qr')}</h3>
               <button

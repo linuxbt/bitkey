@@ -543,6 +543,7 @@ export default function DomainRulesPage(props: DomainRulesPageProps) {
             <h3>{t('txt_global_equivalent_domains')}</h3>
             <div className="domain-rules-heading-actions">
               <input
+                type="search" aria-label={t('txt_search_domains')}
                 autoComplete="off" spellcheck={false} autoCapitalize="none" autoCorrect="off"
                 className="input domain-rules-filter"
                 value={filter}

@@ -85,7 +85,7 @@ export default function AppAuthenticatedShell(props: AppAuthenticatedShellProps)
 
   function renderSideLink(href: string, active: boolean, icon: ComponentChildren, label: string) {
     return (
-      <Link href={href} className={`side-link ${active ? 'active' : ''}`}>
+      <Link href={href} className={`side-link ${active ? 'active' : ''}`} aria-current={active ? 'page' : undefined}>
         {icon}
         <span>{label}</span>
       </Link>
@@ -94,7 +94,7 @@ export default function AppAuthenticatedShell(props: AppAuthenticatedShellProps)
 
   function renderSubLink(href: string, active: boolean, label: string) {
     return (
-      <Link href={href} className={`side-sub-link ${active ? 'active' : ''}`}>
+      <Link href={href} className={`side-sub-link ${active ? 'active' : ''}`} aria-current={active ? 'page' : undefined}>
         <span>{label}</span>
       </Link>
     );
@@ -119,7 +119,7 @@ export default function AppAuthenticatedShell(props: AppAuthenticatedShellProps)
           <span>{title}</span>
           <ChevronDown size={15} className="side-group-chevron" />
         </button>
-        <div className={`side-subnav ${open ? 'open' : ''}`}>
+        <div className={`side-subnav ${open ? 'open' : ''}`} aria-hidden={!open} {...(!open ? { inert: true } as Record<string, unknown> : {})}>
           <div className="side-subnav-inner">
             {children}
           </div>
@@ -174,7 +174,7 @@ export default function AppAuthenticatedShell(props: AppAuthenticatedShellProps)
           <div className="brand">
             <img src="/nodewarden-logo.svg" alt="Bitkey logo" className="brand-logo" />
             <span className="brand-wordmark">Bitkey</span>
-            <span className="mobile-page-title">{props.currentPageTitle}</span>
+            <h1 className="mobile-page-title">{props.currentPageTitle}</h1>
           </div>
           <div className="topbar-actions">
             <NetworkStatusBadge />
@@ -211,9 +211,9 @@ export default function AppAuthenticatedShell(props: AppAuthenticatedShellProps)
 
         <div className="app-main">
           <aside className="app-side">
-            <div className="side-nav-main">
+            <nav className="side-nav-main" aria-label={t('txt_menu')}>
               {groupedNav}
-            </div>
+            </nav>
           </aside>
           <main className="content">
             <div key={routeAnimationKey} className={`route-stage ${isDomainRulesRoute ? 'route-stage-fixed' : ''} ${isLogRoute ? 'route-stage-log-fixed' : ''}`}>
@@ -223,25 +223,25 @@ export default function AppAuthenticatedShell(props: AppAuthenticatedShellProps)
         </div>
 
         <nav className="mobile-tabbar" aria-label={t('txt_menu')}>
-          <Link href="/vault" className={`mobile-tab ${props.mobilePrimaryRoute === '/vault' ? 'active' : ''}`}>
+          <Link href="/vault" className={`mobile-tab ${props.mobilePrimaryRoute === '/vault' ? 'active' : ''}`} aria-current={props.mobilePrimaryRoute === '/vault' ? 'page' : undefined}>
             <KeyRound size={18} />
             <span>{t('nav_my_vault')}</span>
           </Link>
-          <Link href="/vault/totp" className={`mobile-tab ${props.mobilePrimaryRoute === '/vault/totp' ? 'active' : ''}`}>
+          <Link href="/vault/totp" className={`mobile-tab ${props.mobilePrimaryRoute === '/vault/totp' ? 'active' : ''}`} aria-current={props.mobilePrimaryRoute === '/vault/totp' ? 'page' : undefined}>
             <Clock3 size={18} />
             <span>{t('txt_verification_code')}</span>
           </Link>
-          <Link href="/generator" className={`mobile-tab ${props.mobilePrimaryRoute === '/generator' ? 'active' : ''}`}>
+          <Link href="/generator" className={`mobile-tab ${props.mobilePrimaryRoute === '/generator' ? 'active' : ''}`} aria-current={props.mobilePrimaryRoute === '/generator' ? 'page' : undefined}>
             <Sparkles size={18} />
             <span>{t('nav_generator')}</span>
           </Link>
           {__BITKEY_ENABLE_SEND__ && (
-            <Link href="/sends" className={`mobile-tab ${props.mobilePrimaryRoute === '/sends' ? 'active' : ''}`}>
+            <Link href="/sends" className={`mobile-tab ${props.mobilePrimaryRoute === '/sends' ? 'active' : ''}`} aria-current={props.mobilePrimaryRoute === '/sends' ? 'page' : undefined}>
               <SendIcon size={18} />
               <span>{t('nav_sends')}</span>
             </Link>
           )}
-          <Link href="/settings" className={`mobile-tab ${props.mobilePrimaryRoute === '/settings' ? 'active' : ''}`}>
+          <Link href="/settings" className={`mobile-tab ${props.mobilePrimaryRoute === '/settings' ? 'active' : ''}`} aria-current={props.mobilePrimaryRoute === '/settings' ? 'page' : undefined}>
             <SettingsIcon size={18} />
             <span>{t('txt_settings')}</span>
           </Link>
