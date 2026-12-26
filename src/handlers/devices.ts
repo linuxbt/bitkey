@@ -11,7 +11,7 @@ import {
   verifyExistingTwoFactorStepUp,
   type TwoFactorStepUpResult,
 } from '../services/two-factor-step-up';
-import { errorResponse, jsonResponse } from '../utils/response';
+import { errorResponse, jsonResponse, unsupportedResponse } from '../utils/response';
 import { isValidDeviceIdentifier, readAuthRequestDeviceInfo } from '../utils/device';
 import { parseBulkIds } from '../utils/bulk-ids';
 import { encodeContinuationToken, parsePagination } from '../utils/pagination';
@@ -1551,6 +1551,8 @@ export async function handleUpdateDeviceToken(
 }
 
 // PUT/POST /api/devices/:deviceIdentifier/web-push-auth
+// deep25440 H2: web push auth is not implemented; answer 501 instead
+// of a false 200 that tells the client the subscription was stored.
 export async function handleUpdateDeviceWebPushAuth(
   request: Request,
   env: Env,
@@ -1561,7 +1563,7 @@ export async function handleUpdateDeviceWebPushAuth(
   void env;
   void userId;
   void deviceIdentifier;
-  return new Response(null, { status: 200 });
+  return unsupportedResponse('Web push authentication is not supported by this server.');
 }
 
 // PUT/POST /api/devices/:deviceIdentifier/clear-token

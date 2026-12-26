@@ -110,6 +110,13 @@ const CIPHER_SCALAR_DATA_KEYS = new Set([
   'UpdatedAt',
   'preserveRevisionDate',
   'PreserveRevisionDate',
+  // deep25440: snake_case typed-payload spellings, mirroring
+  // normalizeCipherForStorage / cipherToResponse.
+  'secure_note',
+  'ssh_key',
+  'bank_account',
+  'drivers_license',
+  'password_history',
 ]);
 
 export function buildCipherData(cipher: Cipher, folderId: string | null): string {

@@ -168,7 +168,7 @@ export async function deleteFolderAtomic(
       'INSERT INTO user_revisions(user_id, revision_date) SELECT ?, ? WHERE changes() > 0 ' +
       'ON CONFLICT(user_id) DO UPDATE SET revision_date = ' +
       'CASE WHEN user_revisions.revision_date >= excluded.revision_date ' +
-      "THEN strftime('%Y-%m-%dT%H:%M:%fZ', user_revisions.revision_date, '+0.001 seconds') " +
+      "THEN COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', user_revisions.revision_date, '+0.001 seconds'), excluded.revision_date) " +
       'ELSE excluded.revision_date END ' +
       'RETURNING revision_date'
     ).bind(userId, fallbackRevisionDate),
@@ -194,7 +194,7 @@ export async function deleteFolderAtomic(
     'INSERT INTO user_revisions(user_id, revision_date) VALUES (?, ?) ' +
     'ON CONFLICT(user_id) DO UPDATE SET revision_date = ' +
     'CASE WHEN user_revisions.revision_date >= excluded.revision_date ' +
-    "THEN strftime('%Y-%m-%dT%H:%M:%fZ', user_revisions.revision_date, '+0.001 seconds') " +
+    "THEN COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', user_revisions.revision_date, '+0.001 seconds'), excluded.revision_date) " +
     'ELSE excluded.revision_date END ' +
     'RETURNING revision_date'
   ).bind(userId, fallbackRevisionDate).first<{ revision_date?: string }>();

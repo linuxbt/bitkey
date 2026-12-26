@@ -1228,6 +1228,7 @@ const de: Record<string, string> = {
   "txt_import_no_json_found_in_zip": "Keine importierbaren JSON-Daten im ZIP-Archiv gefunden.",
   "txt_import_data_json_not_found": "data.json wurde im ZIP-Archiv nicht gefunden.",
   "txt_import_zip_duplicate_data_json": "Das ZIP-Archiv enthält mehr als eine data.json; Import abgebrochen.",
+  "txt_import_zip_duplicate_entry": "Das ZIP-Archiv enthält doppelte Dateipfade; Import abgebrochen.",
   "txt_export_attachment_name_decrypt_failed": "Ein Anhangname konnte nicht entschlüsselt werden; ZIP-Export abgebrochen.",
   "txt_export_attachments_skipped_missing": "Export abgeschlossen, aber {count} Anhangdatei(en) fehlten (404) und wurden übersprungen.",
   "txt_export_damaged_unused_folders": "Export abgeschlossen, aber {count} ungenutzte(r) Ordner konnte(n) nicht entschlüsselt werden und wurde(n) mit leerem Namen exportiert.",

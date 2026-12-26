@@ -442,7 +442,6 @@ export interface WebBootstrapResponse {
   jwtUnsafeReason?: 'missing' | 'too_short' | null;
   jwtSecretMinLength?: number;
   registrationInviteRequired?: boolean;
-  webAuthnAllowedOrigins?: string[];
   websiteIconsEnabled?: boolean;
 }
 

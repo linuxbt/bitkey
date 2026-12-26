@@ -200,9 +200,29 @@ const SESSION_TIMEOUT_ACTION_STORAGE_KEY = 'nodewarden.session.timeout-action.v1
 // using. Carries only a timestamp, throttled writes.
 const LAST_ACTIVITY_STORAGE_KEY = 'nodewarden.lock.last-activity.v1';
 const LOCK_TIMEOUT_VALUES = new Set<LockTimeoutMinutes>([0, 1, 5, 15, 30]);
+// deep25440: localStorage access itself can throw (blocked cookies/
+// storage, private-mode quotas). These readers run in state
+// initializers, so an unguarded throw took the whole app down
+// instead of falling back to defaults.
+function safeLocalStorageGet(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeLocalStorageSet(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Storage unavailable: the in-memory value still applies.
+  }
+}
+
 function readThemePreference(): ThemePreference {
   if (typeof window === 'undefined') return 'system';
-  const stored = String(window.localStorage.getItem(THEME_STORAGE_KEY) || '').trim();
+  const stored = String(safeLocalStorageGet(THEME_STORAGE_KEY) || '').trim();
   if (stored === 'light' || stored === 'dark' || stored === 'system') return stored;
   return 'system';
 }
@@ -214,7 +234,7 @@ function resolveSystemTheme(): 'light' | 'dark' {
 
 function readLockTimeoutMinutes(): LockTimeoutMinutes {
   if (typeof window === 'undefined') return 15;
-  const stored = window.localStorage.getItem(LOCK_TIMEOUT_STORAGE_KEY);
+  const stored = safeLocalStorageGet(LOCK_TIMEOUT_STORAGE_KEY);
   if (stored === null || stored.trim() === '') return 15;
   const value = Number(stored);
   return LOCK_TIMEOUT_VALUES.has(value as LockTimeoutMinutes) ? (value as LockTimeoutMinutes) : 15;
@@ -222,7 +242,7 @@ function readLockTimeoutMinutes(): LockTimeoutMinutes {
 
 function readSessionTimeoutAction(): SessionTimeoutAction {
   if (typeof window === 'undefined') return 'lock';
-  const value = String(window.localStorage.getItem(SESSION_TIMEOUT_ACTION_STORAGE_KEY) || '').trim();
+  const value = String(safeLocalStorageGet(SESSION_TIMEOUT_ACTION_STORAGE_KEY) || '').trim();
   return value === 'logout' ? 'logout' : 'lock';
 }
 
@@ -428,7 +448,7 @@ export default function App() {
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    window.localStorage.setItem(THEME_STORAGE_KEY, themePreference);
+    safeLocalStorageSet(THEME_STORAGE_KEY, themePreference);
   }, [themePreference]);
 
   useEffect(() => {
@@ -448,12 +468,12 @@ export default function App() {
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    window.localStorage.setItem(LOCK_TIMEOUT_STORAGE_KEY, String(lockTimeoutMinutes));
+    safeLocalStorageSet(LOCK_TIMEOUT_STORAGE_KEY, String(lockTimeoutMinutes));
   }, [lockTimeoutMinutes]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    window.localStorage.setItem(SESSION_TIMEOUT_ACTION_STORAGE_KEY, sessionTimeoutAction);
+    safeLocalStorageSet(SESSION_TIMEOUT_ACTION_STORAGE_KEY, sessionTimeoutAction);
   }, [sessionTimeoutAction]);
 
   // Lock settings changed in another tab apply here too: without this a

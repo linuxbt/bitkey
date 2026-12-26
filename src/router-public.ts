@@ -35,7 +35,7 @@ import { canonicalWebsiteIconContentType } from './utils/content-type';
 import { errorResponse, jsonResponse, unsupportedResponse } from './utils/response';
 import { StorageService } from './services/storage';
 import type { Env } from './types';
-import { getConfiguredWebAuthnAllowedOrigins, isConfiguredWebAuthnAllowedOrigin } from './utils/origins';
+import { isConfiguredWebAuthnAllowedOrigin } from './utils/origins';
 import { buildConfigResponse } from './config-response';
 import { isInviteEnabled } from '../shared/features';
 import { getSafeJwtSecret } from './utils/direct-upload';
@@ -60,7 +60,6 @@ export interface WebBootstrapResponse {
   jwtSecretMinLength: number;
   registrationInviteRequired: boolean;
   registrationEnabled: boolean;
-  webAuthnAllowedOrigins: string[];
   websiteIconsEnabled: boolean;
 }
 
@@ -105,7 +104,7 @@ function sendAccessOriginBlock(request: Request, env: Env): Response | null {
   if (!origin) return null;
   if (origin === new URL(request.url).origin) return null;
   if (isConfiguredWebAuthnAllowedOrigin(env, origin)) return null;
-  return new Response(JSON.stringify({ error: 'Forbidden origin' }), {
+  return new Response(JSON.stringify({ message: 'Forbidden origin', error: 'Forbidden origin' }), {
     status: 403,
     headers: { 'Content-Type': 'application/json' },
   });
@@ -386,7 +385,6 @@ export async function buildWebBootstrapResponse(env: Env): Promise<WebBootstrapR
     jwtSecretMinLength: LIMITS.auth.jwtSecretMinLength,
     registrationInviteRequired: userCount > 0,
     registrationEnabled: userCount === 0 || isInviteEnabled(),
-    webAuthnAllowedOrigins: getConfiguredWebAuthnAllowedOrigins(env),
     websiteIconsEnabled: isWebsiteIconProxyEnabled(env),
   };
 }
@@ -664,7 +662,7 @@ export async function handlePublicRoute(
     // deep4080: origin check before the bucket deduction, so a
     // cross-site POST cannot burn the victim IP's login bucket.
     if (!isSameOriginWriteRequest(request)) {
-      return new Response(JSON.stringify({ error: 'Forbidden origin' }), {
+      return new Response(JSON.stringify({ message: 'Forbidden origin', error: 'Forbidden origin' }), {
         status: 403,
         headers: { 'Content-Type': 'application/json' },
       });
@@ -690,7 +688,7 @@ export async function handlePublicRoute(
   if (path === '/api/accounts/register' && method === 'POST') {
     // deep4080: origin check before the bucket deduction (above).
     if (!isSameOriginWriteRequest(request)) {
-      return new Response(JSON.stringify({ error: 'Forbidden origin' }), {
+      return new Response(JSON.stringify({ message: 'Forbidden origin', error: 'Forbidden origin' }), {
         status: 403,
         headers: { 'Content-Type': 'application/json' },
       });

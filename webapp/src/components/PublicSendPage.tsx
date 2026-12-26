@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { Clipboard, Download, Eye, Lock } from 'lucide-preact';
+import { Clipboard, Download, Eye, EyeOff, Lock } from 'lucide-preact';
 import { accessPublicSend, accessPublicSendFile, decryptPublicSend, decryptPublicSendFileBytes } from '@/lib/api/send';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { toBufferSource } from '@/lib/crypto';
@@ -26,6 +26,7 @@ interface PublicSendData {
   type: 0 | 1;
   decName?: string | null;
   decText?: string | null;
+  decTextHidden?: boolean;
   decFileName?: string | null;
   expirationDate?: string | null;
   file?: PublicSendFileData | null;
@@ -96,6 +97,9 @@ function parsePublicSendData(value: unknown): PublicSendData | null {
     type: rawType,
     decName: optionalString(source.decName),
     decText: optionalString(source.decText),
+    // deep25440: the sender's hidden flag (text.hidden) rides along
+    // in the access payload; the page masks the text until revealed.
+    decTextHidden: asRecord(source.text)?.hidden === true,
     decFileName: optionalString(source.decFileName),
     expirationDate: optionalString(source.expirationDate),
     file,
@@ -112,6 +116,7 @@ export default function PublicSendPage(props: PublicSendPageProps) {
   const [sendData, setSendData] = useState<PublicSendData | null>(initialDemoSend);
   const [busy, setBusy] = useState(false);
   const [downloadPercent, setDownloadPercent] = useState<number | null>(null);
+  const [textRevealed, setTextRevealed] = useState(false);
   const loadRequestRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
   const downloadGenerationRef = useRef(0);
@@ -154,6 +159,7 @@ export default function PublicSendPage(props: PublicSendPageProps) {
       if (controller.signal.aborted || requestId !== loadRequestRef.current) return;
       const parsed = parsePublicSendData(decrypted);
       if (!parsed) throw new Error(t('txt_send_unavailable'));
+      setTextRevealed(false);
       setSendData(parsed);
       setNeedPassword(false);
       // deep2760: a text Send needs the password no more once unlocked;
@@ -239,6 +245,7 @@ export default function PublicSendPage(props: PublicSendPageProps) {
     // data and error immediately (never show/send them under the new
     // link) and invalidates any in-flight download.
     downloadGenerationRef.current += 1;
+    setTextRevealed(false);
     setPassword('');
     setSendData(null);
     setError('');
@@ -302,17 +309,35 @@ export default function PublicSendPage(props: PublicSendPageProps) {
               <div className="card public-send-card">
                 <div className="public-send-card-head">
                   <span>{t('txt_text_send')}</span>
-                  <button
-                    type="button"
-                    className="btn btn-secondary small public-send-copy-btn"
-                    disabled={!sendData.decText}
-                    onClick={() => void copyTextToClipboard(sendData.decText || '')}
-                  >
-                    <Clipboard size={14} className="btn-icon" />
-                    {t('txt_copy')}
-                  </button>
+                  <span className="public-send-actions">
+                    {sendData.decTextHidden ? (
+                      <button
+                        type="button"
+                        className="btn btn-secondary small public-send-reveal-btn"
+                        aria-pressed={textRevealed}
+                        onClick={() => setTextRevealed((current) => !current)}
+                      >
+                        {textRevealed
+                          ? <><EyeOff size={14} className="btn-icon" /> {t('txt_hide')}</>
+                          : <><Eye size={14} className="btn-icon" /> {t('txt_reveal')}</>}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="btn btn-secondary small public-send-copy-btn"
+                      disabled={!sendData.decText}
+                      onClick={() => void copyTextToClipboard(sendData.decText || '')}
+                    >
+                      <Clipboard size={14} className="btn-icon" />
+                      {t('txt_copy')}
+                    </button>
+                  </span>
                 </div>
-                <div className="notes">{sendData.decText || ''}</div>
+                <div className="notes">
+                  {sendData.decTextHidden && !textRevealed
+                    ? '••••••••••••'
+                    : (sendData.decText || '')}
+                </div>
               </div>
             ) : (
               <div className="card public-send-card">

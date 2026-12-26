@@ -273,6 +273,7 @@ async function fetchInner(request: Request, env: Env, ctx: ExecutionContext): Pr
       console.error('DB init error (not forwarded to client):', dbInitError);
       const resp = jsonResponse(
         {
+          message: 'Database initialization failed',
           error: 'Database not initialized',
           // Generic to unauthenticated callers: the verbatim init
           // failure (table/column/binding names) is logged above.
@@ -296,6 +297,7 @@ async function fetchInner(request: Request, env: Env, ctx: ExecutionContext): Pr
       } catch (error) {
         console.error('User count check failed:', error);
         return applyCors(normalizedRequest, jsonResponse({
+          message: 'Database error',
           error: 'Database error',
           error_description: 'Database error',
           ErrorModel: { Message: 'Database error', Object: 'error' },
@@ -308,7 +310,7 @@ async function fetchInner(request: Request, env: Env, ctx: ExecutionContext): Pr
         const bootstrap = method === 'GET' && (requestPath === '/api/web-bootstrap' || requestPath === '/web-bootstrap');
         const registration = method === 'POST' && requestPath === '/api/accounts/register';
         if (!bootstrap && !registration && method !== 'OPTIONS') {
-          return applyCors(normalizedRequest, jsonResponse({ error: 'Administrator setup required' }, 403), env);
+          return applyCors(normalizedRequest, jsonResponse({ message: 'Administrator setup required', error: 'Administrator setup required' }, 403), env);
         }
       }
     }
@@ -330,6 +332,7 @@ export default {
     } catch (error) {
       console.error('Unhandled fetch error:', error);
       const resp = jsonResponse({
+        message: 'Internal server error',
         error: 'Internal server error',
         error_description: 'Internal server error',
         ErrorModel: { Message: 'Internal server error', Object: 'error' },

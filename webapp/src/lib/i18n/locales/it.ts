@@ -1228,6 +1228,7 @@ const it: Record<string, string> = {
   "txt_import_no_json_found_in_zip": "Nessun dato JSON importabile trovato nell'archivio ZIP.",
   "txt_import_data_json_not_found": "data.json non trovato nell'archivio ZIP.",
   "txt_import_zip_duplicate_data_json": "L'archivio ZIP contiene più di un data.json; importazione annullata.",
+  "txt_import_zip_duplicate_entry": "L'archivio ZIP contiene percorsi di file duplicati; importazione annullata.",
   "txt_export_attachment_name_decrypt_failed": "Impossibile decifrare il nome di un allegato; esportazione ZIP annullata.",
   "txt_export_attachments_skipped_missing": "Esportazione completata, ma {count} file allegato/i mancavano (404) e sono stati saltati.",
   "txt_export_damaged_unused_folders": "Esportazione completata, ma {count} cartella/e inutilizzata/e non è stato possibile decifrarla/e ed è stata esportata con nome vuoto.",

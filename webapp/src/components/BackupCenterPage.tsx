@@ -216,6 +216,10 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
   const persistedRemoteStateUserIdRef = useRef(props.currentUserId);
   const persistedRemoteState = persistedRemoteStateRef.current;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  // deep25440: generation guard for the async local-file integrity
+  // check — selecting file B while file A is still being inspected
+  // must not let A's late result open a restore dialog for B.
+  const localFileCheckGenerationRef = useRef(0);
   const restoreProgressTimerRef = useRef<number | null>(null);
   const restoreProgressPendingRef = useRef<BackupProgressState | null>(null);
 
@@ -544,6 +548,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
   }
 
   function resetSelectedFile() {
+    localFileCheckGenerationRef.current += 1;
     setSelectedFile(null);
     setPendingLocalIntegrity(null);
     setExternalDestinationId('');
@@ -719,6 +724,12 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
       props.onNotify('error', message);
       return;
     }
+    // deep25440: close the confirm/integrity dialogs underneath
+    // before the password prompt opens — stacked modals left the
+    // lower dialog live (focus trap / cancel) behind the prompt.
+    setConfirmLocalRestoreOpen(false);
+    setConfirmReplaceOpen(false);
+    setConfirmIntegrityWarningOpen(false);
     openBackupPasswordPrompt({
       action: 'import',
       replaceExisting,
@@ -920,7 +931,10 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
   }
 
   async function handleSelectedLocalFile(nextFile: File | null) {
+    const generation = localFileCheckGenerationRef.current + 1;
+    localFileCheckGenerationRef.current = generation;
     setSelectedFile(nextFile);
+    setPendingLocalIntegrity(null);
     setLocalError('');
     resetPendingIntegrityWarning();
     setConfirmLocalRestoreOpen(false);
@@ -928,6 +942,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
 
     try {
       const integrity = await inspectLocalBackupFile(nextFile);
+      if (generation !== localFileCheckGenerationRef.current) return;
       setPendingLocalIntegrity(integrity);
       if (integrity.attachmentStorage === 'external') {
         // Default to the currently selected saved destination; the
@@ -945,6 +960,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
       }
       setConfirmLocalRestoreOpen(true);
     } catch (error) {
+      if (generation !== localFileCheckGenerationRef.current) return;
       const message = error instanceof Error ? error.message : t('txt_backup_integrity_check_failed');
       setLocalError(message);
       props.onNotify('error', message);
@@ -966,6 +982,10 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
   ) {
     if (restoringRemotePath) return;
     if (!savedSelectedDestination) return;
+    // deep25440: same stacked-modal rule as local restore.
+    setConfirmRemoteReplaceOpen(false);
+    setConfirmIntegrityWarningOpen(false);
+    setPendingExportedAtConfirm(null);
     openBackupPasswordPrompt({
       action: 'restoreRemote',
       path,
@@ -1133,7 +1153,11 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
         accept=".zip,application/zip"
         disabled={disableWhileBusy}
         onChange={(event) => {
-          const nextFile = (event.currentTarget as HTMLInputElement).files?.[0] || null;
+          const input = event.currentTarget as HTMLInputElement;
+          const nextFile = input.files?.[0] || null;
+          // deep25440: reset immediately so re-selecting the same
+          // file (after cancel/error) fires onChange again.
+          input.value = '';
           void handleSelectedLocalFile(nextFile);
         }}
       />

@@ -1228,6 +1228,7 @@ const fi: Record<string, string> = {
   "txt_import_no_json_found_in_zip": "ZIP-arkistosta ei löytynyt tuotavaa JSON-dataa.",
   "txt_import_data_json_not_found": "data.json ei löytynyt ZIP-arkistosta.",
   "txt_import_zip_duplicate_data_json": "ZIP-arkisto sisältää useamman kuin yhden data.json-tiedoston; tuonti keskeytetty.",
+  "txt_import_zip_duplicate_entry": "ZIP-arkisto sisältää päällekkäisiä tiedostopolkuja; tuonti keskeytetty.",
   "txt_export_attachment_name_decrypt_failed": "Liitteen nimeä ei voitu purkaa; ZIP-vienti keskeytetty.",
   "txt_export_attachments_skipped_missing": "Vienti valmistui, mutta {count} liitetiedosto(a) puuttui (404) ja ohitettiin.",
   "txt_export_damaged_unused_folders": "Vienti valmistui, mutta {count} käyttämätöntä kansiota ei voitu purkaa, ja ne vietiin tyhjällä nimellä.",

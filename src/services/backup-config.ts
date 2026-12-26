@@ -3,6 +3,7 @@ import { isBlockedIpLiteral } from '../utils/ip-address';
 import { StorageService } from './storage';
 import {
   BackupSettingsKeyError,
+  backupSettingsKeyLowEntropy,
   decryptBackupSettingsRuntime,
   encryptBackupSettingsEnvelope,
   parseBackupSettingsEnvelope,
@@ -970,10 +971,21 @@ async function readBackupSettingsSnapshot(
   if (envelope.version === 2 || envelope.hasLegacyPortableField) {
     // Migrate plaintext/v2 settings and drop any legacy portable field.
     // The compare-and-swap write never overwrites a concurrent edit.
-    const upgraded = await encryptBackupSettingsEnvelope(plaintext, env);
-    if (await decryptBackupSettingsRuntime(upgraded, env) !== plaintext) throw new Error('Backup settings migration failed');
-    await replaceBackupSettings(env.DB, raw, upgraded);
-    currentRaw = upgraded;
+    // deep25440: the rewrite is a write path — a low-entropy (or
+    // otherwise unusable) settings key refuses it, but that must not
+    // make the already-decrypted settings unreadable. Keep the old
+    // envelope; an explicit save still refuses until the key is fixed.
+    try {
+      const upgraded = await encryptBackupSettingsEnvelope(plaintext, env);
+      if (await decryptBackupSettingsRuntime(upgraded, env) !== plaintext) throw new Error('Backup settings migration failed');
+      await replaceBackupSettings(env.DB, raw, upgraded);
+      currentRaw = upgraded;
+    } catch (error) {
+      // Only the low-entropy refusal is deferred; a missing/malformed
+      // key keeps the established fail-closed migration behavior.
+      if (!(error instanceof BackupSettingsKeyError)
+        || !backupSettingsKeyLowEntropy(env)) throw error;
+    }
   }
   return { settings, raw: currentRaw };
 }

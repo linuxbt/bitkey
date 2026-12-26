@@ -221,7 +221,7 @@ const STORAGE_SCHEMA_VERSION_KEY = 'schema.version';
 // Existing D1 installs only rerun ensureStorageSchema() when this value
 // differs from config.schema.version, so an unbumped change there
 // never reaches them.
-const STORAGE_SCHEMA_VERSION = '2026-12-26-deep21840'; // deep21840: quota triggers waive non-growth rewrites of legacy non-integer sizes; existing DBs must reinstall them
+const STORAGE_SCHEMA_VERSION = '2026-12-26-deep25440'; // deep25440: vault INSERT quota triggers exempt non-growth upsert rewrites; existing DBs must reinstall them
 const REQUIRED_SCHEMA_TABLES = ['webauthn_credentials', 'webauthn_challenges', 'auth_requests', 'totp_login_replays', 'used_refresh_tokens', 'instance_file_usage', 'user_vault_usage', 'login_attempts_ip', 'rate_limit_buckets', 'rate_limit_counters'] as const;
 const REQUIRED_WEBAUTHN_CREDENTIAL_COLUMNS = [
   'purpose', 'credential_id', 'counter', 'encrypted_direct_user_key',
@@ -996,7 +996,7 @@ export class StorageService {
         'SELECT ?, ? WHERE EXISTS(SELECT 1 FROM ciphers WHERE id = ? AND user_id = ?) ' +
         'ON CONFLICT(user_id) DO UPDATE SET revision_date = ' +
         'CASE WHEN user_revisions.revision_date >= excluded.revision_date ' +
-        "THEN strftime('%Y-%m-%dT%H:%M:%fZ', user_revisions.revision_date, '+0.001 seconds') " +
+        "THEN COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', user_revisions.revision_date, '+0.001 seconds'), excluded.revision_date) " +
         'ELSE excluded.revision_date END ' +
         'RETURNING revision_date'
       ).bind(cipher.userId, date, cipher.id, cipher.userId),
@@ -1045,7 +1045,7 @@ export class StorageService {
         'SELECT ?, ? WHERE EXISTS(SELECT 1 FROM ciphers WHERE id = ? AND user_id = ? AND deleted_at = ? AND updated_at = ?) ' +
         'ON CONFLICT(user_id) DO UPDATE SET revision_date = ' +
         'CASE WHEN user_revisions.revision_date >= excluded.revision_date ' +
-        "THEN strftime('%Y-%m-%dT%H:%M:%fZ', user_revisions.revision_date, '+0.001 seconds') " +
+        "THEN COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', user_revisions.revision_date, '+0.001 seconds'), excluded.revision_date) " +
         'ELSE excluded.revision_date END ' +
         'RETURNING revision_date'
       ).bind(cipher.userId, date, ...trashedCondition.binds),
@@ -1617,9 +1617,16 @@ export class StorageService {
     return findStoredTrustedTokenUserId(this.db, key, deviceIdentifier);
   }
 
-  async revokeWebDeviceTrust(token: string): Promise<void> {
-    const key = await this.trustedTwoFactorTokenKey(token, true);
+  // deep25440 A-L2: delete exactly the presented remember token's
+  // row, keyed by its stored digest. Presenting the token proves
+  // possession, so this only ever revokes that one token.
+  async deleteTrustedTwoFactorDeviceToken(token: string, webSession = false): Promise<void> {
+    const key = await this.trustedTwoFactorTokenKey(token, webSession);
     await this.db.prepare('DELETE FROM trusted_two_factor_device_tokens WHERE token = ?').bind(key).run();
+  }
+
+  async revokeWebDeviceTrust(token: string): Promise<void> {
+    return this.deleteTrustedTwoFactorDeviceToken(token, true);
   }
 
   async consumeTotpLoginCounter(userId: string, timeCounter: number, consumedAtMs: number = Date.now()): Promise<boolean> {

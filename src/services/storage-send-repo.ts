@@ -18,28 +18,109 @@ export const SEND_FILE_UPLOAD_COMPLETED = 0;
 export const SEND_FILE_UPLOAD_PENDING = 1;
 export const SEND_FILE_UPLOAD_CLAIMED = 2;
 
+// deep25440: stored scalars read back in their declared shapes.
+// Legacy/corrupt rows can carry numeric strings, floats, explicit
+// 'false'/'0' booleans, or garbage in these columns; passing them
+// through raw made strict comparisons downstream misread the row
+// (type '1' was not File, accessCount null never incremented,
+// disabled 'false' read as disabled). Normalization is read-side
+// only and fail-closed where the value guards access:
+// - authType keeps any exact integer verbatim, unknown values
+//   included, and non-integers become the unknown sentinel -1 —
+//   never None, so public access keeps failing closed instead of
+//   opening a Send whose protection state is unreadable.
+// - a garbage maxAccessCount becomes 0 (inaccessible, owner can
+//   reset it through the widening-proof update path), not null
+//   (unlimited); exact integers keep their sign for the same
+//   widening comparison.
+// - a non-string password hash becomes the unverifiable marker
+//   protectLegacySend already uses, never null (unprotected).
+function storedExactInteger(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) ? value : null;
+  }
+  if (typeof value === 'string' && /^[+-]?\d+$/.test(value.trim())) {
+    const parsed = Number(value.trim());
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function storedNumericInteger(value: unknown): number | null {
+  const exact = storedExactInteger(value);
+  if (exact !== null) return exact;
+  const parsed = typeof value === 'number'
+    ? value
+    : typeof value === 'string' && /^[+-]?\d+(\.\d+)?$/.test(value.trim())
+      ? Number(value.trim())
+      : NaN;
+  return Number.isFinite(parsed) ? Math.trunc(parsed) : null;
+}
+
+function storedString(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function storedNullableString(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+// Dates keep any string verbatim (ISO or legacy epoch; parsers
+// downstream fail closed on garbage) and stringify numbers (epoch
+// columns); anything else non-null becomes its string form, which
+// no date parser accepts — never a silent null that opens access.
+function storedDateString(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value === null || value === undefined) return '';
+  return String(value);
+}
+
+function storedBoolean(value: unknown): boolean {
+  if (value === true || value === 1) return true;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'true' || normalized === '1') return true;
+    if (normalized === 'false' || normalized === '0' || normalized === '') return false;
+  }
+  if (value === false || value === 0 || value === null || value === undefined) return false;
+  // Unknown truthy garbage fails closed (disabled / email hidden).
+  return true;
+}
+
 function mapSendRow(row: any): Send {
+  const passwordIterations = storedNumericInteger(row.password_iterations);
+  const maxAccessCount = row.max_access_count === null
+    || row.max_access_count === undefined || row.max_access_count === ''
+    ? null
+    : storedNumericInteger(row.max_access_count) ?? 0;
+  const accessCount = storedNumericInteger(row.access_count);
   return {
-    id: row.id,
-    userId: row.user_id,
-    type: row.type,
-    name: row.name,
-    notes: row.notes,
-    data: row.data,
-    key: row.key,
-    passwordHash: row.password_hash,
-    passwordSalt: row.password_salt,
-    passwordIterations: row.password_iterations,
-    authType: row.auth_type ?? 0,
-    emails: row.emails ?? null,
-    maxAccessCount: row.max_access_count,
-    accessCount: row.access_count,
-    disabled: !!row.disabled,
-    hideEmail: row.hide_email === null || row.hide_email === undefined ? null : !!row.hide_email,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-    expirationDate: row.expiration_date,
-    deletionDate: row.deletion_date,
+    id: typeof row.id === 'string' ? row.id
+      : typeof row.id === 'number' && Number.isFinite(row.id) ? String(row.id) : '',
+    userId: typeof row.user_id === 'string' ? row.user_id
+      : typeof row.user_id === 'number' && Number.isFinite(row.user_id) ? String(row.user_id) : '',
+    type: storedExactInteger(row.type) === 1 ? 1 : 0,
+    name: storedString(row.name),
+    notes: storedNullableString(row.notes),
+    data: storedString(row.data),
+    key: storedString(row.key),
+    passwordHash: typeof row.password_hash === 'string' ? row.password_hash
+      : row.password_hash === null || row.password_hash === undefined ? null : '$invalid$',
+    passwordSalt: storedNullableString(row.password_salt),
+    passwordIterations: passwordIterations !== null && passwordIterations > 0
+      ? passwordIterations : null,
+    authType: (storedExactInteger(row.auth_type) ?? -1) as Send['authType'],
+    emails: storedNullableString(row.emails),
+    maxAccessCount,
+    accessCount: accessCount !== null && accessCount > 0 ? accessCount : 0,
+    disabled: storedBoolean(row.disabled),
+    hideEmail: row.hide_email === null || row.hide_email === undefined
+      ? null : storedBoolean(row.hide_email),
+    createdAt: storedDateString(row.created_at),
+    updatedAt: storedDateString(row.updated_at),
+    expirationDate: row.expiration_date === null || row.expiration_date === undefined
+      ? null : storedDateString(row.expiration_date),
+    deletionDate: storedDateString(row.deletion_date),
   };
 }
 
@@ -297,10 +378,13 @@ export async function incrementSendAccessCount(db: D1Database, sendId: string): 
       // Never move updated_at backwards: owner writes may stamp it 1ms
       // ahead of wall clock for monotonic CAS versions, and regressing it
       // to a stale snapshot's version would let that snapshot's CAS pass.
-      "UPDATE sends SET access_count = access_count + 1, updated_at = MAX(COALESCE(updated_at, ''), ?) " +
+      // deep25440: a legacy NULL access_count must still count
+      // (NULL + 1 stayed NULL and the cap comparison never
+      // matched, so the Send was both uncounted and inaccessible).
+      "UPDATE sends SET access_count = COALESCE(access_count, 0) + 1, updated_at = MAX(COALESCE(updated_at, ''), ?) " +
       'WHERE id = ? ' +
       'AND COALESCE(disabled, 0) = 0 ' +
-      'AND (max_access_count IS NULL OR access_count < max_access_count) ' +
+      'AND (max_access_count IS NULL OR COALESCE(access_count, 0) < max_access_count) ' +
       // Expiration is optional: NULL/empty means no expiry.
       `AND (expiration_date IS NULL OR TRIM(expiration_date, char(9,10,13,32)) = '' ` +
       `OR ${sendDateStillFuturePredicate('expiration_date')}) ` +

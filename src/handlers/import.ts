@@ -6,7 +6,7 @@ import { exceedsVaultDataQuota, exceedsVaultRowQuota, getUserVaultDataBytes, VAU
 import { errorResponse, jsonResponse } from '../utils/response';
 import { readActingDeviceIdentifier } from '../utils/device';
 import { LIMITS } from '../config/limits';
-import { parseSealedCipherBlob } from '../../shared/cipher-blob';
+import { parseSealedCipherBlob, sealedCipherBlobHasDuplicateTopLevelKeys } from '../../shared/cipher-blob';
 import { isValidEncString, nestedCipherAliasConflict, topLevelCipherAliasConflict, normalizeCipherForStorage, normalizeCipherLoginForStorage, normalizeCipherSshKeyForCompatibility, stripSensitiveProofFields, validateCipherEncryptedFieldsForCompatibility } from './ciphers';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
 import { buildCipherData } from '../services/storage-cipher-repo';
@@ -312,21 +312,28 @@ async function deterministicImportId(
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
+interface ExistingImportRow {
+  userId: string;
+  updatedAt: string | null;
+}
+
 async function findExistingImportRows(
   db: D1Database,
   table: 'folders' | 'ciphers',
   ids: string[]
-): Promise<Map<string, string>> {
-  const owners = new Map<string, string>();
+): Promise<Map<string, ExistingImportRow>> {
+  const owners = new Map<string, ExistingImportRow>();
   for (let i = 0; i < ids.length; i += 100) {
     const chunk = ids.slice(i, i + 100);
     if (!chunk.length) continue;
     const placeholders = chunk.map(() => '?').join(', ');
     const rows = await db
-      .prepare(`SELECT id, user_id FROM ${table} WHERE id IN (${placeholders})`)
+      .prepare(`SELECT id, user_id, updated_at FROM ${table} WHERE id IN (${placeholders})`)
       .bind(...chunk)
-      .all<{ id: string; user_id: string }>();
-    for (const row of rows.results || []) owners.set(row.id, row.user_id);
+      .all<{ id: string; user_id: string; updated_at: string | null }>();
+    for (const row of rows.results || []) {
+      owners.set(row.id, { userId: row.user_id, updatedAt: row.updated_at ?? null });
+    }
   }
   return owners;
 }
@@ -766,8 +773,12 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     const importedReprompt = readAliasedImportProp<unknown>(c, ['reprompt', 'Reprompt']);
     // deep4080: extra keys in a sealed blob could smuggle plaintext
     // into storage/sync/backup; only the exact three-field shape
-    // imports (matching the live write path).
+    // imports (matching the live write path). deep25440: duplicate
+    // top-level keys collapse under JSON.parse, so they are
+    // rejected here too (a sealed-only item then skips below; a
+    // named item imports without the damaged sealed payload).
     const sealedData = parseSealedCipherBlob(importedData, key)
+      && !sealedCipherBlobHasDuplicateTopLevelKeys(importedData)
       && Object.keys(JSON.parse(importedData as string)).length === 3
       ? importedData as string : null;
     // Client import: sealed shape the official client mangled, but
@@ -1039,8 +1050,8 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
     findExistingImportRows(env.DB, 'ciphers', cipherRows.map((cipher) => cipher.id)),
   ]);
   for (const owners of [existingFolderOwners, existingCipherOwners]) {
-    for (const ownerId of owners.values()) {
-      if (ownerId !== userId) return errorResponse('Import idempotency conflict', 409);
+    for (const owner of owners.values()) {
+      if (owner.userId !== userId) return errorResponse('Import idempotency conflict', 409);
     }
   }
   const missingFolders = folderRows.filter((folder) => !existingFolderOwners.has(folder.id));
@@ -1171,7 +1182,7 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
           findExistingImportRows(env.DB, 'ciphers', missingCiphers.map((cipher) => cipher.id)),
         ]);
         const landed = [...landedFolders.values(), ...landedCiphers.values()]
-          .filter((ownerId) => ownerId === userId).length;
+          .filter((owner) => owner.userId === userId).length;
         const unlanded = missingItems - landed;
         if (unlanded > 0) {
           await refundInstanceDailyLimit(
@@ -1186,6 +1197,28 @@ export async function handleCiphersImport(request: Request, env: Env, userId: st
 
   // deep1440: an empty / fully replayed import changes nothing and
   // must not bump the revision (every client would resync for free).
+  // deep25440: except when the replayed rows already in the vault
+  // carry an updated_at past the stored revision — the first attempt
+  // landed rows but died before its bump, so clients trusting the
+  // revision never sync them. Repair exactly that: bump only when a
+  // replayed row is newer than the revision (or no revision row
+  // exists), never unconditionally on replay.
+  if (missingItems === 0 && replayedItems > 0) {
+    const replayedUpdatedAt = [...existingFolderOwners.values(), ...existingCipherOwners.values()]
+      .map((owner) => Date.parse(owner.updatedAt || ''))
+      .filter((value) => Number.isFinite(value));
+    if (replayedUpdatedAt.length) {
+      const revisionRow = await env.DB
+        .prepare('SELECT revision_date FROM user_revisions WHERE user_id = ?')
+        .bind(userId)
+        .first<{ revision_date: string }>();
+      const revisionMs = revisionRow ? Date.parse(revisionRow.revision_date) : Number.NaN;
+      if (!Number.isFinite(revisionMs) || Math.max(...replayedUpdatedAt) > revisionMs) {
+        const revisionDate = await storage.updateRevisionDate(userId);
+        notifyUserVaultSync(env, userId, revisionDate, readActingDeviceIdentifier(request));
+      }
+    }
+  }
   if (missingItems > 0) {
     const revisionDate = await storage.updateRevisionDate(userId);
     notifyUserVaultSync(env, userId, revisionDate, readActingDeviceIdentifier(request));

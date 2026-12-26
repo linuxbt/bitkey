@@ -205,6 +205,16 @@ jobs:
             enable_send: "1"
             enable_api_key: "1"
             enable_invites: "1"
+          # deep25440 F7: the generated deploy copy deploy:kv
+          # actually ships (wrangler.kv.toml copied to
+          # wrangler.deploy.toml, then ensure-kv pins the KV id)
+          # gets its own dry-run leg, materialized the same way
+          # below; ensure-kv itself needs credentials and stays
+          # out of CI.
+          - config: wrangler.deploy.toml
+            enable_send: "0"
+            enable_api_key: "0"
+            enable_invites: "0"
     env:
       ENABLE_SEND: ${{ matrix.enable_send }}
       ENABLE_API_KEY: ${{ matrix.enable_api_key }}
@@ -224,6 +234,9 @@ jobs:
       # runs `npm ci` on an unvalidated lockfile.
       - run: node scripts/validate-supply-chain.mjs --lockfile && node scripts/validate-supply-chain.mjs --lockfile-registry
       - run: npm ci --legacy-peer-deps
+      - name: Materialize deploy copy (deploy:kv generated config)
+        if: matrix.config == 'wrangler.deploy.toml'
+        run: cp wrangler.kv.toml wrangler.deploy.toml
       - name: Bundle Worker (dry-run, no upload, no credentials)
         shell: bash
         env:

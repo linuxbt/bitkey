@@ -1,7 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import preact from '@preact/preset-vite';
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig, type Plugin } from 'vite';
@@ -564,7 +564,42 @@ for (const flag of ['ENABLE_API_KEY', 'ENABLE_SEND', 'ENABLE_INVITES']) {
   }
 }
 
+// deep25440: Vite copies public/ verbatim (following symlinks) into
+// dist and empties dist before writing. A symlinked public/ entry
+// would publish whatever it points at, and a symlinked dist would
+// make emptyOutDir/write land outside the tree. Assert at config
+// load — before any build step touches either path.
+function assertNoSymlinkedBuildPaths(): void {
+  const publicDir = path.resolve(rootDir, 'public');
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) {
+        throw new Error(`Refusing to build: symlinked public asset ${full}`);
+      }
+      if (entry.isDirectory()) walk(full);
+    }
+  };
+  try {
+    if (lstatSync(publicDir).isSymbolicLink()) {
+      throw new Error(`Refusing to build: symlinked public directory ${publicDir}`);
+    }
+    walk(publicDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  const distDir = path.resolve(rootDir, '../dist');
+  try {
+    if (lstatSync(distDir).isSymbolicLink()) {
+      throw new Error(`Refusing to build: symlinked dist directory ${distDir}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+}
+
 export default defineConfig(({ mode }) => {
+  assertNoSymlinkedBuildPaths();
   const isDemo = mode === 'demo';
 
   return {
@@ -645,6 +680,10 @@ export default defineConfig(({ mode }) => {
           '**/*.pem',
           '**/*.key',
           '**/wrangler.my.toml',
+          // deep25440: the tracked templates too — dev server never
+          // serves any Wrangler config from the allowed repo root.
+          '**/wrangler.toml',
+          '**/wrangler.kv.toml',
           '**/*credential*.json',
           '**/backup-private*',
           '**/secrets.json',

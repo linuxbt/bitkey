@@ -1,5 +1,5 @@
 import { KeyRound, ShieldCheck } from 'lucide-preact';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { t } from '@/lib/i18n';
 import {
   BACKUP_RECOVERY_MIN_PASSPHRASE_LENGTH,
@@ -73,6 +73,12 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
   const [importVerified, setImportVerified] = useState<{ keyId: string; publicKeyJson: string } | null>(null);
   const [verifyingImport, setVerifyingImport] = useState(false);
   const [retireNotice, setRetireNotice] = useState<{ keyId: string; disabledScheduleCount: number } | null>(null);
+  // deep25440: sequence guards for the async verify/read flows. Any
+  // change to the file, passphrase, material or a secrets clear
+  // bumps the sequence; a verify that finishes afterwards must not
+  // mark the NEW file/passphrase as verified with the old result.
+  const readBackSeqRef = useRef(0);
+  const importSeqRef = useRef(0);
 
   useEffect(() => {
     if (!open) return;
@@ -110,6 +116,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
     setGenerating(true);
     setError('');
     setDownloaded(false);
+    readBackSeqRef.current += 1;
     setReadBackFile(null);
     setReadBackVerifiedKeyId('');
     try {
@@ -147,30 +154,39 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
   }
 
   async function handleSelectReadBackFile(file: File | null) {
+    const seq = readBackSeqRef.current + 1;
+    readBackSeqRef.current = seq;
     setReadBackVerifiedKeyId('');
     setReadBackFile(null);
     if (!file) return;
     try {
-      setReadBackFile(await readSelectedRecoveryFile(file));
+      const selected = await readSelectedRecoveryFile(file);
+      if (seq !== readBackSeqRef.current) return;
+      setReadBackFile(selected);
       setError('');
     } catch (err) {
+      if (seq !== readBackSeqRef.current) return;
       setError(errorMessage(err, t('txt_backup_recovery_key_read_failed')));
     }
   }
 
   async function handleVerifyReadBack() {
     if (!material || !readBackFile || !registerPassphrase || verifyingReadBack) return;
+    const seq = readBackSeqRef.current;
+    const materialKeyId = material.keyId;
     setVerifyingReadBack(true);
     setError('');
     try {
       const verified = await verifyBackupRecoveryFile(readBackFile.text, registerPassphrase);
-      if (verified.keyId !== material.keyId) {
+      if (seq !== readBackSeqRef.current) return;
+      if (verified.keyId !== materialKeyId) {
         setReadBackVerifiedKeyId('');
         setError(t('txt_backup_recovery_key_readback_mismatch'));
         return;
       }
       setReadBackVerifiedKeyId(verified.keyId);
     } catch (err) {
+      if (seq !== readBackSeqRef.current) return;
       setReadBackVerifiedKeyId('');
       setError(errorMessage(err, t('txt_backup_recovery_key_verify_failed')));
     } finally {
@@ -214,27 +230,35 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
   }
 
   async function handleSelectImportFile(file: File | null) {
+    const seq = importSeqRef.current + 1;
+    importSeqRef.current = seq;
     setImportVerified(null);
     setImportFile(null);
     if (!file) return;
     try {
-      setImportFile(await readSelectedRecoveryFile(file));
+      const selected = await readSelectedRecoveryFile(file);
+      if (seq !== importSeqRef.current) return;
+      setImportFile(selected);
       setError('');
     } catch (err) {
+      if (seq !== importSeqRef.current) return;
       setError(errorMessage(err, t('txt_backup_recovery_key_read_failed')));
     }
   }
 
   async function handleVerifyImport() {
     if (hasActiveKey || !importFile || !importPassphrase || verifyingImport) return;
+    const seq = importSeqRef.current;
     setVerifyingImport(true);
     setError('');
     try {
       // Local-only check: decrypts the recovery file in this browser to
       // derive the public key. Nothing private leaves the device.
       const verified = await verifyBackupRecoveryFile(importFile.text, importPassphrase);
+      if (seq !== importSeqRef.current) return;
       setImportVerified(verified);
     } catch (err) {
+      if (seq !== importSeqRef.current) return;
       setImportVerified(null);
       setError(errorMessage(err, t('txt_backup_recovery_key_verify_failed')));
     } finally {
@@ -299,6 +323,8 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
   // deep1320: every secret-bearing state is cleared on close and on
   // start-over, not just the registration fields.
   function clearSecrets() {
+    readBackSeqRef.current += 1;
+    importSeqRef.current += 1;
     setPassphrase('');
     setPassphraseConfirm('');
     setMaterial(null);
@@ -445,6 +471,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                   value={importPassphrase}
                   disabled={hasActiveKey || verifyingImport || registering}
                   onInput={(event) => {
+                    importSeqRef.current += 1;
                     setImportPassphrase((event.currentTarget as HTMLInputElement).value);
                     setImportVerified(null);
                   }}
@@ -518,6 +545,7 @@ export function BackupRecoveryKeyPanel(props: BackupRecoveryKeyPanelProps) {
                     value={registerPassphrase}
                     disabled={verifyingReadBack || registering}
                     onInput={(event) => {
+                      readBackSeqRef.current += 1;
                       setRegisterPassphrase((event.currentTarget as HTMLInputElement).value);
                       setReadBackVerifiedKeyId('');
                     }}

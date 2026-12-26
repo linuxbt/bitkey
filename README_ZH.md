@@ -366,7 +366,7 @@ npx --no-install tsx scripts/bitkey-recovery.ts decrypt --backup-file .\bitkey_b
 
 Bitkey 默认使用 `workers_dev = false` 和 `preview_urls = false`。首次部署后，在 Worker 的 **Settings → Domains & Routes → Add → Custom Domain** 绑定自己的域名。没有自定义域名或其他路由时，部署成功也没有公开访问地址。
 
-`npm run deploy` 先把 [wrangler.kv.toml](./wrangler.kv.toml) 复制为被 gitignore 的 `wrangler.deploy.toml`，`ensure-kv` 解析出的 KV 命名空间 ID 只写进该副本，部署读取的也是该副本（受跟踪模板不会被改动）；直接使用 `npx --no-install wrangler deploy` 时使用 [wrangler.toml](./wrangler.toml)。同一项设置须在**两份模板** `[build]` 之前同步修改——配置校验器会比较两份模板，不一致直接报错——有本地 `wrangler.my.toml` 时也同步改同一项，然后重新部署。
+`npm run deploy` 先把 [wrangler.kv.toml](./wrangler.kv.toml) 复制为被 gitignore 的 `wrangler.deploy.toml`（复制前先删除已存在的 `wrangler.deploy.toml`，包括符号链接，绝不写穿链接；网页构建同样拒绝符号链接的 `webapp/public/` 条目或 `dist/`），`ensure-kv` 解析出的 KV 命名空间 ID 只写进该副本，部署读取的也是该副本（受跟踪模板不会被改动）；直接使用 `npx --no-install wrangler deploy` 时使用 [wrangler.toml](./wrangler.toml)。同一项设置须在**两份模板** `[build]` 之前同步修改——配置校验器会比较两份模板，不一致直接报错——有本地 `wrangler.my.toml` 时也同步改同一项，然后重新部署。
 
 - 需要默认域名时，在两份模板（及 `wrangler.my.toml`，如有）中设置 `workers_dev = true`，各文件均保留 `preview_urls = false`。
 - 支持版本预览地址的 Worker 可设置 `preview_urls = true`。当前 Bitkey 实现了 Durable Objects，Cloudflare 不为此类 Worker 生成版本地址。

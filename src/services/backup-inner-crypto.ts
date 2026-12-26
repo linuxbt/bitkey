@@ -1,4 +1,5 @@
 import type { Env } from '../types';
+import { isLowEntropyServerKey } from '../config/known-dummy-secrets';
 import { encrypt as xaesEncrypt, decrypt as xaesDecrypt } from '../crypto/backup-v4/xaes';
 
 // CONTRACT: optional inner encryption layer for instance backups.
@@ -53,7 +54,25 @@ export function backupInnerEncryptionConfigured(env: Env): boolean {
   return typeof env.BACKUP_ENCRYPTION_KEY === 'string' && env.BACKUP_ENCRYPTION_KEY.trim().length > 0;
 }
 
-function innerKeyBytes(env: Env): Uint8Array {
+// deep25440: encrypting under a low-entropy (constant-byte /
+// patterned) BACKUP_ENCRYPTION_KEY is refused — new backups must not
+// be sealed with a guessable key. Decryption still accepts it so
+// backups made before this gate stay restorable, with a warning the
+// restore result surfaces to the operator.
+export const BACKUP_INNER_LOW_ENTROPY_WARNING =
+  'BACKUP_ENCRYPTION_KEY has low entropy (too few distinct characters): this backup was ' +
+  'decrypted with it, but new backups are refused until it is replaced with an independent ' +
+  'random 32-byte key encoded as standard Base64. Keep the old value until every backup ' +
+  'made with it has been replaced.';
+
+export function backupInnerKeyLowEntropy(env: Env): boolean {
+  // Canonical shape first: a missing/malformed value is a plain
+  // invalid key (fail-closed everywhere), not a low-entropy one.
+  const encoded = (env.BACKUP_ENCRYPTION_KEY || '').trim();
+  return /^[A-Za-z0-9+/]{43}=$/.test(encoded) && isLowEntropyServerKey(encoded);
+}
+
+function innerKeyBytes(env: Env, purpose: 'encrypt' | 'decrypt'): Uint8Array {
   const encoded = (env.BACKUP_ENCRYPTION_KEY || '').trim();
   if (!encoded) {
     throw new BackupInnerKeyError(
@@ -67,7 +86,8 @@ function innerKeyBytes(env: Env): Uint8Array {
   } catch {
     throw new BackupInnerKeyError('BACKUP_ENCRYPTION_KEY must be an independent base64-encoded random 32-byte key');
   }
-  if (!/^[A-Za-z0-9+/]{43}=$/.test(encoded) || decoded.length !== 32
+  if ((purpose === 'encrypt' && isLowEntropyServerKey(encoded))
+      || !/^[A-Za-z0-9+/]{43}=$/.test(encoded) || decoded.length !== 32
       || bytesToBase64(decoded) !== encoded
       || [env.JWT_SECRET, env.ACCOUNT_ENCRYPTION_KEY, env.BACKUP_SETTINGS_ENCRYPTION_KEY, env.ADMIN_SETUP_KEY]
         .some((other) => typeof other === 'string' && other.trim() === encoded)) {
@@ -79,7 +99,13 @@ function innerKeyBytes(env: Env): Uint8Array {
 
 /** Fail early (before expensive export work) on a malformed key. */
 export function assertBackupInnerKeyValid(env: Env): void {
-  innerKeyBytes(env).fill(0);
+  // Pre-flight for backup creation (an encrypt path): low entropy refuses.
+  innerKeyBytes(env, 'encrypt').fill(0);
+}
+
+/** Restore pre-flight (a decrypt path): a low-entropy key still passes. */
+export function assertBackupInnerKeyDecryptable(env: Env): void {
+  innerKeyBytes(env, 'decrypt').fill(0);
 }
 
 async function innerAad(manifestBytes: Uint8Array): Promise<Uint8Array> {
@@ -97,7 +123,7 @@ export async function encryptBackupInner(
   manifestBytes: Uint8Array,
   env: Env
 ): Promise<Uint8Array> {
-  const key = innerKeyBytes(env);
+  const key = innerKeyBytes(env, 'encrypt');
   try {
     const { ciphertext, nonce } = await xaesEncrypt(key, dbJsonBytes, await innerAad(manifestBytes));
     const magic = new TextEncoder().encode(BACKUP_INNER_MAGIC);
@@ -126,7 +152,10 @@ export async function decryptBackupInner(
   if (!isBackupInnerContainer(container)) {
     throw new Error('Backup inner payload is not a valid inner-encrypted container');
   }
-  const key = innerKeyBytes(env);
+  const key = innerKeyBytes(env, 'decrypt');
+  if (backupInnerKeyLowEntropy(env)) {
+    console.warn('Backup inner layer decrypted with a low-entropy BACKUP_ENCRYPTION_KEY');
+  }
   try {
     const nonce = container.slice(BACKUP_INNER_MAGIC.length, BACKUP_INNER_MAGIC.length + INNER_NONCE_BYTES);
     const ciphertext = container.slice(BACKUP_INNER_MAGIC.length + INNER_NONCE_BYTES);

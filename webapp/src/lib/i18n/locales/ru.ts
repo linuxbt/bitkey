@@ -1228,6 +1228,7 @@ const ru: Record<string, string> = {
   "txt_import_no_json_found_in_zip": "В zip-архиве не найдены импортируемые данные JSON.",
   "txt_import_data_json_not_found": "data.json не найден в zip-архиве.",
   "txt_import_zip_duplicate_data_json": "ZIP-архив содержит более одного data.json; импорт прерван.",
+  "txt_import_zip_duplicate_entry": "ZIP-архив содержит повторяющиеся пути файлов; импорт прерван.",
   "txt_export_attachment_name_decrypt_failed": "Не удалось расшифровать имя вложения; экспорт ZIP прерван.",
   "txt_export_attachments_skipped_missing": "Экспорт завершён, но {count} файл(ов) вложений отсутствовало (404) и было пропущено.",
   "txt_export_damaged_unused_folders": "Экспорт завершён, но {count} неиспользуемых папок не удалось расшифровать, они экспортированы с пустым именем.",

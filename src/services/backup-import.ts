@@ -602,10 +602,16 @@ function parsePendingStagedBlobs(raw: unknown): StagedBlob[] | null {
     // key must be that live key under a staging prefix. Promotion
     // writes staged bytes to liveKey, so a crafted record must not
     // aim it at an arbitrary blob key.
-    const liveKeyShapeOk = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(liveKey)
-      || /^sends\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(liveKey);
-    if (!liveKeyShapeOk || liveKey.length > 512
-      || liveKey.split('/').some((segment) => segment === '.' || segment === '..')) return null;
+    // deep25440 E3: segment rule identical to the blob store
+    // (assertBlobKeySegment): alphanumeric first char, <=128 chars,
+    // no '..' — a looser record could name a live key promotion
+    // can never write.
+    const segmentOk = (segment: string) =>
+      /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(segment) && !segment.includes('..');
+    const liveParts = liveKey.split('/');
+    const liveKeyShapeOk = (liveParts.length === 2 && liveParts.every(segmentOk))
+      || (liveParts.length === 3 && liveParts[0] === 'sends' && liveParts.slice(1).every(segmentOk));
+    if (!liveKeyShapeOk || liveKey.length > 512) return null;
     if (!stagedKey.endsWith(`/${liveKey}`)) return null;
     if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0) return null;
     stagedBlobs.push({ stagedKey, liveKey, size });
@@ -799,6 +805,8 @@ async function validateShadowTableCounts(
 // regenerates the signer explicitly — fail-closed instead of inherited.
 const BACKUP_TRUST_ANCHOR_TABLES = [
   'backup_signer_key',
+  // deep25440 E4: clear the v2 signer table with the v1 anchor.
+  'backup_signer_key_v2',
   'backup_trusted_signer_keys',
   'backup_public_keys',
 ] as const;
@@ -1916,7 +1924,7 @@ export async function importBackupArchiveBytes(
             [...prepared.skipped.items, ...restored.skipped.items]
               .map((item) => [item.path, item] as const)).values()],
         },
-        ...(restored.warnings.length ? { warnings: restored.warnings } : {}),
+        ...((restored.warnings.length || parsed.warnings.length) ? { warnings: [...parsed.warnings, ...restored.warnings] } : {}),
       },
     };
   } catch (error) {
@@ -2156,7 +2164,7 @@ export async function importRemoteBackupArchiveBytes(
           attachments: finalSkippedItems.length,
           items: finalSkippedItems,
         },
-        ...(restored.warnings.length ? { warnings: restored.warnings } : {}),
+        ...((restored.warnings.length || parsed.warnings.length) ? { warnings: [...parsed.warnings, ...restored.warnings] } : {}),
       },
     };
   } catch (error) {

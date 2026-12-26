@@ -721,6 +721,9 @@ export default function SettingsPage(props: SettingsPageProps) {
           {activeSection === 'appearance' && (
             <div className="settings-section-stack">
               <section className="settings-submodule">
+                {/* deep25440: field-help sits outside <label> so it is
+                    not part of the control's accessible name and
+                    clicking the help text does not focus/toggle it. */}
                 <label className="field">
                   <span>{t('txt_theme')}</span>
                   <select autoComplete="off"
@@ -732,8 +735,8 @@ export default function SettingsPage(props: SettingsPageProps) {
                     <option value="light">{t('txt_light_theme')}</option>
                     <option value="dark">{t('txt_dark_theme')}</option>
                   </select>
-                  <div className="field-help">{t('txt_theme_saved_locally')}</div>
                 </label>
+                <div className="field-help">{t('txt_theme_saved_locally')}</div>
               </section>
 
               <section className="settings-submodule">
@@ -750,8 +753,8 @@ export default function SettingsPage(props: SettingsPageProps) {
                       </option>
                     ))}
                   </select>
-                  <div className="field-help">{t('txt_display_language_help')}</div>
                 </label>
+                <div className="field-help">{t('txt_display_language_help')}</div>
               </section>
             </div>
           )}
@@ -764,8 +767,8 @@ export default function SettingsPage(props: SettingsPageProps) {
                     setOfflineUnlockEnabled(props.profile.email, event.currentTarget.checked);
                     setOfflineUnlock(event.currentTarget.checked);
                   }} /> {t('txt_offline_unlock_opt_in')}</span>
-                  <div className="field-help">{t('txt_offline_unlock_opt_in_help')}</div>
                 </label>
+                <div className="field-help">{t('txt_offline_unlock_opt_in_help')}</div>
               </section>
               <section className="settings-submodule">
                 <div className="session-timeout-fields">
@@ -845,8 +848,8 @@ export default function SettingsPage(props: SettingsPageProps) {
                     placeholder={t('txt_password_hint_placeholder')}
                     onInput={(e) => setPasswordHint((e.currentTarget as HTMLInputElement).value)}
                   />
-                  <div className="field-help">{t('txt_password_hint_register_help')}</div>
                 </label>
+                <div className="field-help">{t('txt_password_hint_register_help')}</div>
                 <button
                   type="button"
                   className="btn btn-secondary"
@@ -1231,8 +1234,8 @@ export default function SettingsPage(props: SettingsPageProps) {
                         value={yubiKeyBootstrapOtp}
                         onInput={(e) => setYubiKeyBootstrapOtp(normalizeYubiKeyFieldValue((e.currentTarget as HTMLInputElement).value))}
                       />
-                      <div className="field-help">{t('txt_yubikey_reconfigure_help')}</div>
                     </label>
+                    <div className="field-help">{t('txt_yubikey_reconfigure_help')}</div>
                     <div className="actions">
                       <button type="button" className="btn btn-secondary" disabled={yubiKeySubmitting || !yubiKeyYubicoClientId.trim()} onClick={() => void saveYubiKeyConfigDialog()}>
                         {t('txt_save')}
@@ -1425,8 +1428,8 @@ export default function SettingsPage(props: SettingsPageProps) {
             placeholder={t('txt_account_passkey_name_placeholder')}
             onInput={(e) => setAccountPasskeyName((e.currentTarget as HTMLInputElement).value)}
           />
-          <div className="field-help">{t('txt_account_passkey_name_help')}</div>
         </label>
+        <div className="field-help">{t('txt_account_passkey_name_help')}</div>
         {stepUpField}
         <div className="field account-passkey-mode-field">
           <span>{t('txt_account_passkey_mode')}</span>

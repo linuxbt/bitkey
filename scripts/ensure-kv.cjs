@@ -70,6 +70,10 @@ const wrangler = (args) => {
     return execFileSync(process.execPath, [WRANGLER_CLI, ...args], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'inherit'],
+      // deep25440 F8: default maxBuffer is 1 MiB; an account with
+      // many KV namespaces overflows `kv namespace list` and the
+      // overflow surfaced as a generic wrangler failure.
+      maxBuffer: 16 * 1024 * 1024,
     });
   } catch (error) {
     // Workers Builds tokens may lack Workers KV Storage Edit permission,
@@ -140,8 +144,31 @@ function expectedTitle(toml) {
   throw new Error(`[ensure-kv] no top-level name in ${CONFIG_NAME}; refusing to resolve KV by name`);
 }
 
+// deep25440 F8: wrangler output is not trusted to be JSON (update
+// notices, partial output) — a bare JSON.parse threw a raw
+// SyntaxError with no recovery steps. Parse defensively and
+// require the array shape resolveId relies on.
+function parseNamespaceList(out) {
+  let list;
+  try {
+    list = JSON.parse(out);
+  } catch {
+    throw new Error(
+      '[ensure-kv] FAILED: could not parse `wrangler kv namespace list` output as JSON; ' +
+        'deploy stopped instead of guessing the namespace.\n' + MANUAL_STEPS
+    );
+  }
+  if (!Array.isArray(list)) {
+    throw new Error(
+      '[ensure-kv] FAILED: `wrangler kv namespace list` did not return a JSON array; ' +
+        'deploy stopped instead of guessing the namespace.\n' + MANUAL_STEPS
+    );
+  }
+  return list;
+}
+
 function resolveId(title) {
-  const list = JSON.parse(wrangler(['kv', 'namespace', 'list']));
+  const list = parseNamespaceList(wrangler(['kv', 'namespace', 'list']));
   // deep840: duplicate titles are ambiguous — never guess which
   // namespace holds the attachments.
   for (const candidate of [title, `${title}-${BINDING.toLowerCase().replace(/_/g, '-')}`]) {
@@ -178,7 +205,7 @@ function resolveId(title) {
   if (!id) throw new Error(`[ensure-kv] could not parse new namespace id from:\n${out}\n${MANUAL_STEPS}`);
   // Verify the namespace really exists now; a create that reported
   // success without producing one must fail here, not after deploy.
-  const after = JSON.parse(wrangler(['kv', 'namespace', 'list']));
+  const after = parseNamespaceList(wrangler(['kv', 'namespace', 'list']));
   if (!after.some((namespace) => namespace.id === id)) {
     throw new Error(
       `[ensure-kv] FAILED: created namespace "${title}" (${id}) does not appear in kv namespace list; ` +
@@ -291,9 +318,14 @@ function main() {
   // deep840: atomic write so an interrupted build cannot leave a
   // truncated config behind.
   const tmpConfig = `${CONFIG}.tmp-${process.pid}`;
+  // deep25440 F8: preserve the config's file mode across the atomic
+  // rename — a 0600 local config must not come back 0644.
+  const configMode = fs.statSync(CONFIG).mode & 0o777;
   // deep1080: O_EXCL ('wx') so a pre-planted symlink at the tmp path
   // cannot redirect the write.
-  fs.writeFileSync(tmpConfig, updated, { flag: 'wx' });
+  fs.writeFileSync(tmpConfig, updated, { flag: 'wx', mode: configMode });
+  // writeFileSync mode is masked by umask; chmod makes it exact.
+  fs.chmodSync(tmpConfig, configMode);
   fs.renameSync(tmpConfig, CONFIG);
   // Re-read and verify what is actually on disk: a write that did not
   // persist the pin must fail the deploy, not be reported as pinned.

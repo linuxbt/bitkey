@@ -556,6 +556,7 @@ export async function issueSendAccessToken(
     return {
       error: jsonResponse(
         {
+          message: SEND_INACCESSIBLE_MSG,
           error: 'invalid_grant',
           error_description: SEND_INACCESSIBLE_MSG,
           send_access_error_type: 'send_not_available',
@@ -578,6 +579,7 @@ export async function issueSendAccessToken(
     return {
       error: jsonResponse(
         {
+          message,
           error: 'invalid_grant',
           error_description: message,
           send_access_error_type: 'send_not_available',
@@ -591,6 +593,7 @@ export async function issueSendAccessToken(
     return {
       error: jsonResponse(
         {
+          message: 'Password not provided',
           error: 'invalid_grant',
           error_description: 'Password not provided',
           send_access_error_type: 'password_missing',
@@ -605,6 +608,7 @@ export async function issueSendAccessToken(
     return {
       error: jsonResponse(
         {
+          message,
           error: 'invalid_grant',
           error_description: message,
           send_access_error_type: 'email_verification_not_supported',
@@ -623,6 +627,7 @@ export async function issueSendAccessToken(
     return {
       error: jsonResponse(
         {
+          message: 'Password not provided',
           error: 'invalid_grant',
           error_description: 'Password not provided',
           send_access_error_type: 'password_missing',
@@ -643,6 +648,7 @@ export async function issueSendAccessToken(
       return {
         error: jsonResponse(
           {
+            message: 'Invalid password.',
             error: 'invalid_grant',
             error_description: 'Invalid password.',
             send_access_error_type: 'invalid_password',
@@ -687,6 +693,7 @@ export async function issueSendAccessToken(
       return {
         error: jsonResponse(
           {
+            message: 'Invalid password.',
             error: 'invalid_grant',
             error_description: 'Invalid password.',
             send_access_error_type: 'invalid_password',

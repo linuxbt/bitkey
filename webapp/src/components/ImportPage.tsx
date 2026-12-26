@@ -260,6 +260,23 @@ function zipEntryName(rawName: unknown): string {
   return String(rawName || '').trim().replace(/\\/g, '/');
 }
 
+// deep25440: duplicate detection runs on the normalized path
+// (separators unified, NFC, case-folded): 'a\\export.json' vs
+// 'a/export.json', or NFC vs NFD spellings of one name, are the same
+// file to every extractor, so the second entry must not silently
+// overwrite / shadow the first. Directory entries are exempt (some
+// writers repeat them harmlessly).
+function zipEntryCollisionKey(name: string): string {
+  return name.normalize('NFC').toLowerCase();
+}
+
+function assertNoDuplicateZipEntry(seen: Set<string>, name: string): void {
+  if (name.endsWith('/')) return;
+  const key = zipEntryCollisionKey(name);
+  if (seen.has(key)) throw new Error(t('txt_import_zip_duplicate_entry'));
+  seen.add(key);
+}
+
 function assertSafeZipEntryName(name: string): void {
   if (!name || name.includes('\0') || name.startsWith('/') || name.includes('//')) {
     throw new Error(t('txt_import_zip_unsafe_file_name'));
@@ -302,6 +319,7 @@ function createImportTextZipFilter(
 ): (file: UnzipFileInfo) => boolean {
   let entryCount = 0;
   let totalTextBytes = 0;
+  const seenEntryKeys = new Set<string>();
   return (entry: UnzipFileInfo): boolean => {
     entryCount += 1;
     if (entryCount > MAX_IMPORT_ZIP_ENTRY_COUNT) {
@@ -309,6 +327,9 @@ function createImportTextZipFilter(
     }
     const name = zipEntryName(entry.name);
     assertSafeZipEntryName(name);
+    // The filter sees every entry, including exact duplicates the
+    // unzip result record would collapse into one.
+    assertNoDuplicateZipEntry(seenEntryKeys, name);
     if (!isImportTextZipCandidate(source, name)) {
       // 1Password/ProtonPass bundles keep attachment bytes under files/
       // (or attachments/); this importer only reads the text payload, so
@@ -344,9 +365,11 @@ export function readZipText(bytes: Uint8Array, source: ImportSourceId): { text: 
     filter: createImportTextZipFilter(source, () => { droppedAttachmentCount += 1; }),
   });
   const unzipped: Record<string, Uint8Array> = {};
+  const seenUnzippedKeys = new Set<string>();
   for (const [rawName, entryBytes] of Object.entries(unzippedRaw)) {
     const name = zipEntryName(rawName);
     assertSafeZipEntryName(name);
+    assertNoDuplicateZipEntry(seenUnzippedKeys, name);
     assertImportEntrySize(entryBytes.byteLength, MAX_IMPORT_TEXT_ENTRY_BYTES);
     unzipped[name] = entryBytes;
   }
@@ -424,10 +447,12 @@ function validateBitwardenZipEntries(entries: Awaited<ReturnType<ZipReader<unkno
 
   let totalAttachmentBytes = 0;
   let dataJsonCount = 0;
+  const seenEntryKeys = new Set<string>();
   for (const entry of entries) {
     if (entry.directory) continue;
     const name = zipEntryName(entry.filename);
     assertSafeZipEntryName(name);
+    assertNoDuplicateZipEntry(seenEntryKeys, name);
     const lower = name.toLowerCase();
     if (lower !== 'data.json' && !bitwardenZipAttachmentMatch(name)) continue;
     // deep1320: duplicate data.json entries are ambiguous; refuse

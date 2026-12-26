@@ -53,6 +53,35 @@ function looksLikeWrappedUserKey(value: string): boolean {
   return /^2\.[A-Za-z0-9+/]{22}==\|[A-Za-z0-9+/]{107}=\|[A-Za-z0-9+/]{43}=$/.test(value);
 }
 
+// deep25440 G4: shape alone (392/736 base64 chars) accepts any bytes
+// of the right length as an "RSA public key". Probe it for real:
+// SPKI import must succeed and the modulus must be exactly 2048 or
+// 4096 bits — the sizes the web vault and official clients produce.
+// Write-side only; a stored key re-sent unchanged is not re-judged.
+async function isValidRsaPublicKeySpki(publicKey: string): Promise<boolean> {
+  if (!/^(?:[A-Za-z0-9+/]{392}|[A-Za-z0-9+/]{734}==)$/.test(publicKey)) return false;
+  try {
+    const binary = atob(publicKey);
+    // Canonical base64: re-encoding must reproduce the input.
+    if (btoa(binary) !== publicKey) return false;
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const imported = await crypto.subtle.importKey(
+      'spki', bytes, { name: 'RSA-OAEP', hash: 'SHA-256' }, true, ['encrypt']);
+    const jwk = await crypto.subtle.exportKey('jwk', imported) as JsonWebKey;
+    if (jwk.kty !== 'RSA' || typeof jwk.n !== 'string') return false;
+    const modulus = base64UrlDecodeBytes(jwk.n);
+    if (modulus.length !== 256 && modulus.length !== 512) return false;
+    // Exact bit length: top byte must carry the highest bit.
+    let topBits = 0;
+    for (let top = modulus[0]; top > 0; top >>= 1) topBits += 1;
+    const modulusBits = (modulus.length - 1) * 8 + topBits;
+    return modulusBits === 2048 || modulusBits === 4096;
+  } catch {
+    return false;
+  }
+}
+
 function normalizeTotpSecret(input: string): string {
   const raw = String(input || '').toUpperCase();
   let out = '';
@@ -534,8 +563,9 @@ export async function handleRegister(request: Request, env: Env): Promise<Respon
   // (2048: 294 bytes/392 base64 chars; 4096: 550 bytes/736 chars
   // with padding) — the shapes the web vault and official clients
   // produce here. Write-side only; stored keys are never
-  // re-judged on read.
-  if (!/^(?:[A-Za-z0-9+/]{392}|[A-Za-z0-9+/]{734}==)$/.test(publicKey)) {
+  // re-judged on read. deep25440 G4: importKey probe + exact
+  // modulus size, not shape alone.
+  if (!await isValidRsaPublicKeySpki(publicKey)) {
     return errorResponse('publicKey is not a valid base64 public key', 400);
   }
   const accountSignatures = readAccountSignatures(body.keys?.signatures);
@@ -812,6 +842,7 @@ export async function handleGetPasswordHint(request: Request, env: Env): Promise
   if (!minuteBudget.allowed) {
     return new Response(
       JSON.stringify({
+        message: `Rate limit exceeded. Try again in ${minuteBudget.retryAfterSeconds || 60} seconds.`,
         error: 'Too many requests',
         error_description: `Rate limit exceeded. Try again in ${minuteBudget.retryAfterSeconds || 60} seconds.`,
       }),
@@ -834,6 +865,7 @@ export async function handleGetPasswordHint(request: Request, env: Env): Promise
   if (!hourlyBudget.allowed) {
     return new Response(
       JSON.stringify({
+        message: `Rate limit exceeded. Try again in ${hourlyBudget.retryAfterSeconds || 3600} seconds.`,
         error: 'Too many requests',
         error_description: `Rate limit exceeded. Try again in ${hourlyBudget.retryAfterSeconds || 3600} seconds.`,
       }),
@@ -1103,7 +1135,11 @@ export async function handleSetKeys(request: Request, env: Env, userId: string):
     || !looksLikeXaesEncString(body.encryptedPrivateKey))) {
     return attachRotatedIfCurrent(errorResponse('encryptedPrivateKey is not a valid encrypted string', 400), stepUpResult, user);
   }
-  if (body.publicKey && (!/^[A-Za-z0-9+/]+={0,2}$/.test(body.publicKey) || body.publicKey.length < 64 || body.publicKey.length > 4096)) {
+  // deep25440 G4: a NEW public key gets the same SPKI probe +
+  // modulus check as registration; re-sending the stored key
+  // unchanged (signature completion) is not re-judged.
+  if (body.publicKey && body.publicKey !== user.publicKey
+    && !await isValidRsaPublicKeySpki(body.publicKey)) {
     return attachRotatedIfCurrent(errorResponse('publicKey is not a valid base64 public key', 400), stepUpResult, user);
   }
   const hasPrivateKey = body.encryptedPrivateKey !== undefined;
@@ -1421,7 +1457,10 @@ export async function handleChangePassword(request: Request, env: Env, userId: s
       'encryptedPrivateKey and publicKey must be provided together', 400
     ), stepUpResult, user);
   }
-  if (nextPublicKey && (!/^[A-Za-z0-9+/]+={0,2}$/.test(nextPublicKey) || nextPublicKey.length < 64 || nextPublicKey.length > 4096)) {
+  // deep25440 G4: same SPKI probe for a rotated-in key; the stored
+  // key re-sent unchanged is not re-judged.
+  if (nextPublicKey && nextPublicKey !== user.publicKey
+    && !await isValidRsaPublicKeySpki(nextPublicKey)) {
     return attachRotatedIfCurrent(errorResponse('publicKey is not a valid base64 public key', 400), stepUpResult, user);
   }
 

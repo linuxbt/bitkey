@@ -56,6 +56,11 @@ function resolveInitialLocale(): Locale {
     const langs = Array.isArray(navigator.languages) ? navigator.languages : [navigator.language];
     for (const lang of langs) {
       const normalized = String(lang || '').toLowerCase();
+      // deep25440: English is a supported locale — when it is the
+      // browser's first supported preference it wins outright.
+      // Skipping past en-US to a later zh-CN entry inverted the
+      // user's stated language order.
+      if (normalized === 'en' || normalized.startsWith('en-')) return 'en';
       if (normalized === 'zh-tw' || normalized === 'zh-hk' || normalized === 'zh-mo' || normalized.includes('hant')) return 'zh-TW';
       if (normalized.startsWith('zh')) return 'zh-CN';
       if (normalized.startsWith('ru')) return 'ru';

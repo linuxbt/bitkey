@@ -1121,6 +1121,7 @@ export function sendPasswordLockedOAuthResponse(retryAfterSeconds: number): Resp
   const message = sendPasswordLockMessage(retryAfterSeconds);
   return jsonResponse(
     {
+      message,
       error: 'invalid_grant',
       error_description: message,
       send_access_error_type: 'too_many_password_attempts',

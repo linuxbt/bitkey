@@ -1288,6 +1288,7 @@ const en: Record<string, string> = {
   "txt_import_no_json_found_in_zip": "No importable JSON data found in zip archive.",
   "txt_import_data_json_not_found": "data.json not found in zip archive.",
   "txt_import_zip_duplicate_data_json": "ZIP archive contains more than one data.json; import aborted.",
+  "txt_import_zip_duplicate_entry": "ZIP archive contains duplicate file paths; import aborted.",
   "txt_export_attachment_name_decrypt_failed": "An attachment name could not be decrypted; ZIP export aborted.",
   "txt_export_attachments_skipped_missing": "Export finished, but {count} attachment file(s) were missing (404) and were skipped.",
   "txt_export_damaged_unused_folders": "Export finished, but {count} unused folder(s) could not be decrypted and were exported with a blank name.",

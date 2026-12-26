@@ -1228,6 +1228,7 @@ const sv: Record<string, string> = {
   "txt_import_no_json_found_in_zip": "Ingen importerbar JSON-data hittades i zip-arkivet.",
   "txt_import_data_json_not_found": "data.json hittades inte i zip-arkivet.",
   "txt_import_zip_duplicate_data_json": "ZIP-arkivet innehåller mer än en data.json; importen avbröts.",
+  "txt_import_zip_duplicate_entry": "ZIP-arkivet innehåller dubbla filsökvägar; importen avbröts.",
   "txt_export_attachment_name_decrypt_failed": "Namnet på en bilaga kunde inte dekrypteras; ZIP-exporten avbröts.",
   "txt_export_attachments_skipped_missing": "Exporten slutfördes, men {count} bifogad(e) fil(er) saknades (404) och hoppades över.",
   "txt_export_damaged_unused_folders": "Exporten slutfördes, men {count} oanvänd(a) mapp(ar) kunde inte dekrypteras och exporterades med tomt namn.",

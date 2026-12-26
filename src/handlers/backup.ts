@@ -64,7 +64,7 @@ import {
   pruneRemoteBackupArchives,
   uploadBackupArchive,
 } from '../services/backup-uploader';
-import { assertBackupInnerKeyValid } from '../services/backup-inner-crypto';
+import { assertBackupInnerKeyDecryptable } from '../services/backup-inner-crypto';
 import { StorageService } from '../services/storage';
 import { AuthService } from '../services/auth';
 import { auditRequestMetadata, writeAuditEvent } from '../services/audit-events';
@@ -2838,7 +2838,9 @@ export async function remoteBackupEnableGateError(
 export function backupInnerKeyGateError(env: Env, hasInner: boolean): string | null {
   if (!hasInner) return null;
   try {
-    assertBackupInnerKeyValid(env);
+    // deep25440: restore is a decrypt path — a low-entropy key that
+    // sealed this archive must still open it (warning on restore).
+    assertBackupInnerKeyDecryptable(env);
     return null;
   } catch (error) {
     return error instanceof Error ? error.message : 'BACKUP_ENCRYPTION_KEY is invalid';

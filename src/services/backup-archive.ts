@@ -23,8 +23,10 @@ export { MAX_BACKUP_DB_ENC_BYTES, MAX_BACKUP_DB_JSON_BYTES, backupV4ContainerOve
 import { signBackupDigest, buildAttachmentsDigestInput, BACKUP_SIGNATURE_SCHEME } from '../crypto/backup-signing';
 import {
   BACKUP_INNER_ENCRYPTION_ID,
+  BACKUP_INNER_LOW_ENTROPY_WARNING,
   assertBackupInnerKeyValid,
   backupInnerEncryptionConfigured,
+  backupInnerKeyLowEntropy,
   decryptBackupInner,
   encryptBackupInner,
 } from './backup-inner-crypto';
@@ -729,9 +731,14 @@ function validateArchiveSize(bytes: Uint8Array): void {
 }
 
 function isSafeBackupPathSegment(value: string): boolean {
+  // deep25440 E3: exactly the blob-store segment rule
+  // (assertBlobKeySegment). The looser restore rule accepted
+  // leading '.'/'-'/'_' and embedded '..' segments that can never
+  // form a live blob key, so an archive could pass restore
+  // validation and then fail (or strand rows) at promotion.
   if (!value || value.length > MAX_BACKUP_PATH_SEGMENT_LENGTH) return false;
-  if (value === '.' || value === '..') return false;
-  return /^[A-Za-z0-9._-]+$/.test(value);
+  if (value.includes('..')) return false;
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value);
 }
 
 export function isSafeBackupAttachmentBlobName(value: unknown): boolean {
@@ -871,7 +878,8 @@ export async function parseBackupArchive(
   bytes: Uint8Array,
   env: Env,
   options: ParseBackupArchiveOptions = {}
-): Promise<{ payload: BackupPayload; files: Record<string, Uint8Array> }> {
+): Promise<{ payload: BackupPayload; files: Record<string, Uint8Array>; warnings: string[] }> {
+  const warnings: string[] = [];
   validateArchiveSize(bytes);
   let zipped: Record<string, Uint8Array>;
   try {
@@ -939,6 +947,9 @@ export async function parseBackupArchive(
     // on forged payloads).
     await assertPlaintextRestoreSignature(env, zipped);
     dbBytes = await decryptBackupInner(zipped['db.inner'], manifestBytes, env);
+    // deep25440: decrypting with a low-entropy key is allowed (the
+    // archive predates the gate) but never silent.
+    if (backupInnerKeyLowEntropy(env)) warnings.push(BACKUP_INNER_LOW_ENTROPY_WARNING);
     if (dbBytes.byteLength > MAX_BACKUP_DB_JSON_BYTES) {
       throw new Error('Backup archive database payload is too large');
     }
@@ -1004,6 +1015,7 @@ export async function parseBackupArchive(
   return {
     payload: { manifest, db },
     files: zipped,
+    warnings,
   };
 }
 
@@ -1303,15 +1315,31 @@ export async function buildBackupArchive(
         skippedAttachmentIds.push(String(row.id || ''));
         continue;
       }
+      // deep25440 E3: a non-empty but illegal blob segment (legacy /
+      // hand-edited row) likewise skips per row instead of throwing
+      // in the blob manifest map and failing the whole export; the
+      // row would also fail restore validation if exported in db.json.
+      try {
+        getAttachmentObjectKey(String(row.cipher_id).trim(), String(row.id).trim());
+      } catch {
+        skippedAttachmentIds.push(String(row.id || ''));
+        continue;
+      }
       completedAttachmentRows.push(exported);
       continue;
     }
     if (state === ATTACHMENT_UPLOAD_CLAIMED && includeAttachments) {
       const cipherId = String(row.cipher_id || '').trim();
       const attachmentId = String(row.id || '').trim();
-      const object = cipherId && attachmentId
-        ? await getBlobObject(env, getAttachmentObjectKey(cipherId, attachmentId))
-        : null;
+      // deep25440 E3: illegal segment skips this row (counted below)
+      // instead of failing the whole export on the blob key.
+      let claimedKey: string | null = null;
+      try {
+        claimedKey = cipherId && attachmentId ? getAttachmentObjectKey(cipherId, attachmentId) : null;
+      } catch {
+        claimedKey = null;
+      }
+      const object = claimedKey ? await getBlobObject(env, claimedKey) : null;
       if (object && object.size === (Number(row.size) || 0)) {
         await object.body?.cancel().catch(() => undefined);
         // Housekeeping only: if promotion fails the row stays claimed and

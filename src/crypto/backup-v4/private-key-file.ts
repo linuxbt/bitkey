@@ -281,7 +281,9 @@ export function parseRecoveryFile(source: string): RecoveryFile {
   assertNoDuplicateKeys(source);
   const parsed = JSON.parse(source) as RecoveryFile;
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
-    || typeof parsed.ciphertext !== 'string') {
+    || typeof parsed.ciphertext !== 'string'
+    // deep25440 G3: exact top-level key set (see header check below).
+    || Object.keys(parsed).sort().join(',') !== 'ciphertext,header') {
     throw new Error('Invalid recovery file structure');
   }
   assertRecoveryHeaderShape(parsed.header);
@@ -295,6 +297,14 @@ function assertRecoveryHeaderShape(header: unknown): asserts header is RecoveryF
   const fail = (): never => { throw new Error('Invalid recovery file structure'); };
   if (!header || typeof header !== 'object' || Array.isArray(header)) fail();
   const h = header as Record<string, unknown>;
+  // deep25440 G3: exact key sets for header/kdf/aead. Extra keys are
+  // not AAD-bound (recoveryAad names its fields), so a smuggled key
+  // would ride the file unauthenticated and could confuse other
+  // readers; the producer writes exactly these sets.
+  const exactKeys = (obj: Record<string, unknown>, expected: string[]) =>
+    Object.keys(obj).sort().join(',') === [...expected].sort().join(',');
+  if (!exactKeys(h, ['format', 'formatVersion', 'kem', 'classical',
+    'ecdhPublicKey', 'privateKeyEncoding', 'keyId', 'kdf', 'aead'])) fail();
   for (const key of ['format', 'kem', 'classical', 'ecdhPublicKey',
     'privateKeyEncoding', 'keyId'] as const) {
     if (typeof h[key] !== 'string' || (h[key] as string).length > 4096) fail();
@@ -302,10 +312,12 @@ function assertRecoveryHeaderShape(header: unknown): asserts header is RecoveryF
   if (typeof h.formatVersion !== 'number') fail();
   const kdf = h.kdf as Record<string, unknown> | null;
   if (!kdf || typeof kdf !== 'object' || Array.isArray(kdf)
+    || !exactKeys(kdf, ['name', 'profile', 'salt'])
     || typeof kdf.name !== 'string' || typeof kdf.profile !== 'string'
     || typeof kdf.salt !== 'string' || kdf.salt.length > 1024) fail();
   const aead = h.aead as Record<string, unknown> | null;
   if (!aead || typeof aead !== 'object' || Array.isArray(aead)
+    || !exactKeys(aead, ['name', 'nonce'])
     || typeof aead.name !== 'string'
     || typeof aead.nonce !== 'string' || aead.nonce.length > 1024) fail();
 }

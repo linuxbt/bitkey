@@ -65,17 +65,25 @@ export function readAuthRequestDeviceInfo(
   body: Record<string, string | undefined>,
   request: Request
 ): AuthRequestDeviceInfo {
-  const bodyIdentifier = body.deviceIdentifier || body.device_identifier;
+  // deep25440 H6: PascalCase aliases (DeviceIdentifier/DeviceName/
+  // DeviceType) like the other identity fields; existing camel/snake
+  // precedence is unchanged and a blank alias never shadows a later
+  // spelling. Numeric 0 is a real device type, not a missing value.
+  const firstPresent = (...values: unknown[]) =>
+    values.find((value) => value !== undefined && value !== null && value !== '');
+  const bodyIdentifier = firstPresent(
+    body.deviceIdentifier, body.device_identifier, body.DeviceIdentifier);
   const headerIdentifier = request.headers.get('X-Device-Identifier') || undefined;
-  const bodyName = body.deviceName || body.device_name;
+  const bodyName = firstPresent(body.deviceName, body.device_name, body.DeviceName);
   const headerName = request.headers.get('X-Device-Name') || undefined;
-  const bodyType = body.deviceType || body.device_type;
+  const bodyType = firstPresent(body.deviceType, body.device_type, body.DeviceType);
   const headerType = request.headers.get('Device-Type') || undefined;
 
   return {
     deviceIdentifier: normalizeDeviceIdentifier(bodyIdentifier || headerIdentifier),
     deviceName: normalizeDeviceName(bodyName || headerName),
-    deviceType: parseDeviceType(bodyType || headerType),
+    deviceType: parseDeviceType(
+      (bodyType ?? headerType) as string | number | undefined),
   };
 }
 

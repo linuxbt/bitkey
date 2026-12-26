@@ -29,7 +29,7 @@ import { readActingDeviceIdentifier } from '../utils/device';
 import { auditRequestMetadata, buildAuditLog, maybePruneAuditLogsAfterWrite, writeAuditEvent } from '../services/audit-events';
 import { readNullableFullUpdateField } from './cipher-full-update';
 import { parseBulkIds } from '../utils/bulk-ids';
-import { parseSealedCipherBlob } from '../../shared/cipher-blob';
+import { parseSealedCipherBlob, sealedCipherBlobHasDuplicateTopLevelKeys } from '../../shared/cipher-blob';
 import { LIMITS } from '../config/limits';
 import { isRestoreQuiesceActive } from '../services/backup-import';
 import { readOptionalJsonBody, verifySensitiveOperationProof } from '../services/sensitive-operation';
@@ -53,6 +53,16 @@ export function shouldPreserveRepairableCipherUris(request: Request): boolean {
 
 function cipherResponseOptionsForRequest(request: Request): CipherResponseOptions {
   return { preserveRepairableUris: shouldPreserveRepairableCipherUris(request) };
+}
+
+// deep25440: a typed cipher payload (login/card/identity/bank/
+// drivers/passport/secureNote/sshKey) is a plain object or null.
+// A scalar/array reaching a normalize function is a legacy/corrupt
+// stored shape (live writes refuse it, import skips it): it must
+// normalize to null, never ride through verbatim (string) or spread
+// into index junk (array) on the storage/response paths.
+function isPlainRecord(value: unknown): value is Record<string, any> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 function normalizeOptionalId(value: unknown): string | null {
@@ -491,6 +501,12 @@ function invalidCipherDataField(cipher: Cipher, storedData: unknown): string | n
   // three fields — extra keys would persist arbitrary (possibly
   // plaintext) content into storage/sync/backup. Stored rows echoed
   // back unchanged stay exempt above, and reads stay lenient.
+  // deep25440: duplicate top-level keys collapse under JSON.parse,
+  // so the three-key count alone let a second (plaintext) value
+  // ride in the raw string; reject duplicates on write too.
+  if (sealedCipherBlobHasDuplicateTopLevelKeys(data)) {
+    return 'Cipher data must be a sealed blob or null.';
+  }
   try {
     const keys = Object.keys(JSON.parse(data));
     if (keys.length !== 3) return 'Cipher data must be a sealed blob or null.';
@@ -523,7 +539,7 @@ function sanitizeEncryptedObject<T extends Record<string, any>>(
   source: T | null | undefined,
   encryptedKeys: readonly string[] | Record<string, number>
 ): T | null {
-  if (!source || typeof source !== 'object') return source ?? null;
+  if (!isPlainRecord(source)) return null;
   const next: Record<string, any> = { ...source };
   const entries = Array.isArray(encryptedKeys)
     ? encryptedKeys.map((key) => [key, 10000] as const)
@@ -767,6 +783,16 @@ const CIPHER_SNAKE_SCALAR_ALIASES = [
   'created_at', 'updated_at', 'archived_at', 'archived_date',
   'deleted_at', 'deleted_date',
 ] as const;
+// deep25440: snake_case spellings of the typed payloads whose
+// camelCase name is multi-word, likewise deleted outright (never
+// folded): a secure_note/ssh_key/... object beside the real
+// payload is an unvalidated plaintext hiding place. Deleted in
+// normalizeCipherForStorage, cipherToResponse, and buildCipherData
+// (storage-cipher-repo) — the same three places as the scalar set.
+const CIPHER_SNAKE_TYPED_ALIASES = [
+  'secure_note', 'ssh_key', 'bank_account', 'drivers_license',
+  'password_history',
+] as const;
 // deep19440: PascalCase created/updated stamps and the
 // preserve-revision request flag are deleted outright, never folded
 // into createdAt/updatedAt (the columns are server-owned) and never
@@ -780,6 +806,7 @@ export function normalizeCipherForStorage(cipher: Cipher): Cipher {
   for (const key of [
     ...CIPHER_SERVER_OWNED_FIELDS,
     ...CIPHER_SNAKE_SCALAR_ALIASES,
+    ...CIPHER_SNAKE_TYPED_ALIASES,
     ...CIPHER_NON_PERSISTED_FIELDS,
   ]) {
     delete (cipher as any)[key];
@@ -801,7 +828,7 @@ export function normalizeCipherForStorage(cipher: Cipher): Cipher {
     const prop = getAliasedProp(cipher as any, [key, alias]);
     if (prop.present) {
       const value = prop.value;
-      if (value && typeof value === 'object') {
+      if (isPlainRecord(value)) {
         const normalized = normalizeLoginAliases(value, [...innerKeys]);
         // Preserve differing PascalCase inner values so validation can
         // reject plaintext hiding beside a valid camelCase field.
@@ -813,15 +840,18 @@ export function normalizeCipherForStorage(cipher: Cipher): Cipher {
         }
         (cipher as any)[key] = normalized;
       } else {
-        (cipher as any)[key] = value ?? null;
+        // deep25440: non-plain-object typed payload -> null.
+        (cipher as any)[key] = null;
       }
     }
     delete (cipher as any)[alias];
   }
-  if (cipher.secureNote && typeof cipher.secureNote === 'object') {
+  if (isPlainRecord(cipher.secureNote)) {
     foldPascalAliases(cipher.secureNote as any, ['type']);
+  } else if (cipher.secureNote != null) {
+    cipher.secureNote = null;
   }
-  if (cipher.sshKey && typeof cipher.sshKey === 'object') {
+  if (isPlainRecord(cipher.sshKey)) {
     foldPascalAliases(cipher.sshKey as any,
       ['privateKey', 'publicKey', 'keyFingerprint', 'fingerprint']);
   }
@@ -944,7 +974,7 @@ function normalizeLoginAliases(source: Record<string, any>, keys: readonly strin
 }
 
 export function normalizeCipherLoginForStorage(login: any, fallbackCreationDate?: string | null): any {
-  if (!login || typeof login !== 'object') return login ?? null;
+  if (!isPlainRecord(login)) return null;
   const normalized = normalizeLoginAliases(login, [
     'username', 'password', 'totp', 'uri', 'uris', 'fido2Credentials', 'autofillOnPageLoad', 'httpAuthenticationEnabled', 'passwordRevisionDate',
   ]);
@@ -1237,7 +1267,7 @@ function normalizeFido2CredentialsForCompatibility(credentials: any, fallbackCre
 // Android 2026.2.0 requires sshKey.keyFingerprint in sync payloads.
 // Keep legacy alias "fingerprint" in parallel for older web payloads.
 export function normalizeCipherSshKeyForCompatibility(sshKey: any): any {
-  if (!sshKey || typeof sshKey !== 'object') return sshKey ?? null;
+  if (!isPlainRecord(sshKey)) return null;
 
   // PascalCase aliases fold in only when camelCase is absent and
   // never echo beside it (legacy-row plaintext must not ride out).
@@ -1284,7 +1314,7 @@ export function normalizeCipherSshKeyForCompatibility(sshKey: any): any {
 }
 
 function normalizeCipherSecureNoteForCompatibility(secureNote: any): CipherSecureNote | null {
-  if (!secureNote || typeof secureNote !== 'object') return null;
+  if (!isPlainRecord(secureNote)) return null;
   const type = Number(secureNote?.type ?? secureNote?.Type ?? 0);
   const { Type: _typeAlias, ...rest } = secureNote;
   return {
@@ -1904,6 +1934,10 @@ export function cipherToResponse(
   for (const alias of CIPHER_SNAKE_SCALAR_ALIASES) {
     delete (passthrough as any)[alias];
   }
+  // deep25440: nor snake_case typed-payload spellings.
+  for (const alias of CIPHER_SNAKE_TYPED_ALIASES) {
+    delete (passthrough as any)[alias];
+  }
   // deep19440: nor PascalCase created/updated stamps or the
   // preserve-revision request flag from a legacy stored row.
   for (const alias of CIPHER_NON_PERSISTED_FIELDS) {
@@ -2029,7 +2063,11 @@ export function cipherToResponse(
     driversLicense: responseType === 7 ? normalizedDriversLicense : null,
     passport: responseType === 8 ? normalizedPassport : null,
     key: responseCipherKey,
-    data: typeof (passthrough as any).data === 'string' ? (passthrough as any).data : null,
+    // deep25440: data only ever rides the wire as a validated
+    // sealed blob (with the response key it validates against);
+    // a legacy arbitrary string/object must not echo into sync.
+    data: parseSealedCipherBlob((passthrough as any).data, responseCipherKey)
+      ? (passthrough as any).data : null,
     encryptedFor: null,
   };
 }

@@ -14,6 +14,10 @@ import { ensureStorageSchema } from '../src/services/storage-schema';
 import { inviteId } from '../src/utils/invite-id';
 import type { Env, User } from '../src/types';
 
+// deep25440 G4: registration probes the RSA SPKI for real; fixture
+// must be a genuine RSA-2048 public key, not shape-only filler.
+const RSA2048_SPKI = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAr8mE313D3ObmAjyJR1i3WIPTuDWc0Ue/RkK5Y54r/wRG+m8PCYq+bBurDUAL4vaPcOxSsAIwpK6jOXO8YQIuKYo8LEPSqsX8tUetC8RdQdQd/j2EIYHATCI3J3SN2UJp1kO7LnMiZlYVw2U6pP6xN56lTrTLYePhK1UDqdkwvsS0PVAidV6SXrHaIUKHjMP40CusTl7QeVgJemhuf5fu4JfWXtKZDE2jKxvHs3nt1JeV1z41I4XmE/rncTm7l7dCoVqLEwPZ7CQKfh0WbVo5P+BCzdd+/jeIkblm/DMMDvHyiaPvHOTfBECTQxquyRThJ2Bh/S18BmXHbxsi8QBUCQIDAQAB';
+
 // deep13440 batch 1 (server auth + item surface): invite hash
 // cannot redeem itself; authenticated password failures/budget
 // refusals leave sampled audit; dangling direct folderId counts
@@ -132,7 +136,7 @@ test('deep13440 A1: stored invite hash cannot redeem itself', async (ctx) => {
     email,
     masterPasswordHash: `${'A'.repeat(43)}=`,
     key: `2.${Buffer.alloc(16).toString('base64')}|${Buffer.alloc(80).toString('base64')}|${Buffer.alloc(32).toString('base64')}`,
-    keys: { publicKey: 'A'.repeat(392), encryptedPrivateKey: '7.ZA==' },
+    keys: { publicKey: RSA2048_SPKI, encryptedPrivateKey: '7.ZA==' },
     inviteCode,
   }, '/api/accounts/register'), f.env);
   assert.equal((await register('hash@example.test', hash)).status, 403);

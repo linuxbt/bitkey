@@ -1,4 +1,5 @@
 import type { Env } from '../types';
+import { isLowEntropyServerKey } from '../config/known-dummy-secrets';
 
 // CONTRACT:
 // Backup settings contain provider credentials. They are stored as a v3
@@ -80,9 +81,27 @@ async function deriveLegacyRuntimeKey(secret: string): Promise<CryptoKey> {
 
 export class BackupSettingsKeyError extends Error {}
 
-function settingsKey(env: Env): Promise<CryptoKey> {
+// deep25440: writing settings under a low-entropy
+// BACKUP_SETTINGS_ENCRYPTION_KEY is refused; decrypting an envelope
+// written before the gate still works, with a warning, so stored
+// provider credentials stay readable until the key is rotated.
+export const BACKUP_SETTINGS_LOW_ENTROPY_WARNING =
+  'BACKUP_SETTINGS_ENCRYPTION_KEY has low entropy (too few distinct characters): existing ' +
+  'backup settings were decrypted with it, but saving settings is refused until it is ' +
+  'replaced with an independent random 32-byte key encoded as standard Base64 and the ' +
+  'provider credentials are re-entered.';
+
+export function backupSettingsKeyLowEntropy(env: Env): boolean {
+  // Canonical shape first: a missing/malformed value is a plain
+  // invalid key (fail-closed everywhere), not a low-entropy one.
   const encoded = (env.BACKUP_SETTINGS_ENCRYPTION_KEY || '').trim();
-  if (!/^[A-Za-z0-9+/]{43}=$/.test(encoded) || bytesToBase64(base64ToBytes(encoded)) !== encoded ||
+  return /^[A-Za-z0-9+/]{43}=$/.test(encoded) && isLowEntropyServerKey(encoded);
+}
+
+function settingsKey(env: Env, purpose: 'encrypt' | 'decrypt'): Promise<CryptoKey> {
+  const encoded = (env.BACKUP_SETTINGS_ENCRYPTION_KEY || '').trim();
+  if ((purpose === 'encrypt' && isLowEntropyServerKey(encoded))
+      || !/^[A-Za-z0-9+/]{43}=$/.test(encoded) || bytesToBase64(base64ToBytes(encoded)) !== encoded ||
       [env.JWT_SECRET, env.ACCOUNT_ENCRYPTION_KEY, env.BACKUP_ENCRYPTION_KEY, env.ADMIN_SETUP_KEY]
         .some((other) => typeof other === 'string' && other.trim() === encoded)) {
     throw new BackupSettingsKeyError('BACKUP_SETTINGS_ENCRYPTION_KEY must be an independent base64-encoded random 32-byte key');
@@ -152,7 +171,7 @@ export function parseBackupSettingsEnvelope(raw: string | null): BackupSettingsE
 }
 
 export async function encryptBackupSettingsEnvelope(plaintext: string, env: Env): Promise<string> {
-  const runtime = await encryptAesGcm(new TextEncoder().encode(plaintext), await settingsKey(env));
+  const runtime = await encryptAesGcm(new TextEncoder().encode(plaintext), await settingsKey(env, 'encrypt'));
   return JSON.stringify({
     version: 3,
     runtime: { iv: bytesToBase64(runtime.iv), ciphertext: bytesToBase64(runtime.ciphertext) },
@@ -164,7 +183,10 @@ export async function decryptBackupSettingsRuntime(raw: string, env: Env): Promi
   if (!envelope) {
     throw new Error('Backup settings envelope is invalid');
   }
-  const runtimeKey = envelope.version === 2 ? await deriveLegacyRuntimeKey(env.JWT_SECRET) : await settingsKey(env);
+  if (envelope.version !== 2 && backupSettingsKeyLowEntropy(env)) {
+    console.warn('Backup settings decrypted with a low-entropy BACKUP_SETTINGS_ENCRYPTION_KEY');
+  }
+  const runtimeKey = envelope.version === 2 ? await deriveLegacyRuntimeKey(env.JWT_SECRET) : await settingsKey(env, 'decrypt');
   const plaintext = await decryptAesGcm(
     base64ToBytes(envelope.runtime.ciphertext),
     base64ToBytes(envelope.runtime.iv),

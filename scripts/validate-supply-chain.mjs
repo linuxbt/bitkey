@@ -655,6 +655,12 @@ export function validateLockfileRoot(lockRoot, pkg) {
       );
     }
   }
+  // deep25440 F6: lockfile root engines must match package.json —
+  // otherwise the installed tree was resolved under a different
+  // Node range than the one declared.
+  if (canonicalJson(lockRoot.engines || null) !== canonicalJson(pkg?.engines || null)) {
+    problems.push('package-lock.json: root engines do not match package.json engines');
+  }
   if (pkg?.workspaces) {
     problems.push('package.json: workspaces are not allowed (link entries install local code)');
   }
@@ -701,6 +707,36 @@ export function validateNpmrc(content) {
     } else if (!SAFE_VALUES.get(key).has(value)) {
       problems.push(`.npmrc: "${key}=${value}" is not an allowed value`);
     }
+  }
+  return problems;
+}
+
+/**
+ * deep25440 F6: bind .node-version to package.json engines.node.
+ * CI and Workers Builds select Node from .node-version while npm
+ * enforces (or warns on) engines — if the two drift apart, the
+ * build silently runs a Node the declared range excludes (or the
+ * range is widened without the pinned toolchain following).
+ * .node-version must be one exact release satisfying engines.node.
+ * Exported for regression tests.
+ */
+export function validateNodeVersionBinding(pkg, nodeVersionContent) {
+  const problems = [];
+  const range = pkg?.engines?.node;
+  if (typeof range !== 'string' || !range.trim()) {
+    problems.push('package.json: engines.node is missing (Node range must be declared)');
+    return problems;
+  }
+  const pinned = String(nodeVersionContent ?? '').trim().replace(/^v/, '');
+  if (!/^\d+\.\d+\.\d+$/.test(pinned)) {
+    problems.push(`.node-version: ${JSON.stringify(String(nodeVersionContent ?? '').trim())} is not one exact Node release (x.y.z)`);
+    return problems;
+  }
+  const satisfied = satisfiesRange(pinned, range);
+  if (satisfied !== true) {
+    problems.push(
+      `.node-version: pinned Node ${pinned} does not satisfy package.json engines.node "${range}"`
+    );
   }
   return problems;
 }
@@ -880,6 +916,15 @@ function checkLockfile() {
   const npmrcPath = path.join(ROOT, '.npmrc');
   if (existsSync(npmrcPath)) {
     for (const p of validateNpmrc(readFileSync(npmrcPath, 'utf8'))) fail(p);
+  }
+  // deep25440 F6: .node-version must exist and satisfy engines.
+  const nodeVersionPath = path.join(ROOT, '.node-version');
+  const nodeVersionContent = existsSync(nodeVersionPath)
+    ? readFileSync(nodeVersionPath, 'utf8') : null;
+  if (nodeVersionContent === null) {
+    fail('.node-version: missing (CI/Workers Builds Node pin must be bound to engines)');
+  } else {
+    for (const p of validateNodeVersionBinding(pkg, nodeVersionContent)) fail(p);
   }
   return Object.keys(lock.packages || {}).filter(
     (k) => k !== '' && !lock.packages[k]?.link && !lock.packages[k]?.inBundle

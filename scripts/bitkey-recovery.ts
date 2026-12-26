@@ -383,6 +383,72 @@ function readBoundedFile(filePath: string, maxBytes: number): Buffer {
   }
 }
 
+// deep25440: external blobs are read from a downloaded destination
+// folder BEFORE the archive signature is verified. A symlinked blob
+// (or symlinked intermediate directory) would make the CLI read an
+// arbitrary local file into the merge; the manifest hash check would
+// reject it later, but the read itself must not follow links out of
+// the folder the user pointed at. The --external-blobs-dir itself may
+// be a symlink (the user's own choice); nothing below it may be.
+// O_NOFOLLOW closes the final-component race where available.
+export function readExternalBlobFile(
+  externalBlobsDir: string,
+  blobName: string,
+  maxBytes: number
+): Buffer | null {
+  const layouts = [['attachments', ...blobName.split('/')], blobName.split('/')];
+  for (const segments of layouts) {
+    let current = externalBlobsDir;
+    let usable = true;
+    for (let i = 0; i < segments.length; i += 1) {
+      current = join(current, segments[i]);
+      let stat;
+      try {
+        stat = lstatSync(current);
+      } catch {
+        usable = false;
+        break;
+      }
+      if (stat.isSymbolicLink()) {
+        throw new Error(`External attachment blob path is a symbolic link, refusing to follow it: ${current}`);
+      }
+      const isLast = i === segments.length - 1;
+      if (isLast ? !stat.isFile() : !stat.isDirectory()) {
+        usable = false;
+        break;
+      }
+    }
+    if (!usable) continue;
+    const fd = openSync(
+      current,
+      fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0)
+    );
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) throw new Error(`Not a regular file: ${current}`);
+      if (stat.size > maxBytes) {
+        throw new Error(`File is too large (${stat.size} bytes); the limit is ${maxBytes} bytes`);
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      while (true) {
+        const chunk = Buffer.alloc(Math.min(1024 * 1024, maxBytes + 1 - total));
+        const read = readSync(fd, chunk, 0, chunk.length, null);
+        if (read === 0) break;
+        total += read;
+        if (total > maxBytes) {
+          throw new Error(`File grew beyond the limit while reading (${maxBytes} bytes): ${current}`);
+        }
+        chunks.push(chunk.subarray(0, read));
+      }
+      return Buffer.concat(chunks);
+    } finally {
+      closeSync(fd);
+    }
+  }
+  return null;
+}
+
 function assertBackupArchiveBounds(files: Record<string, Uint8Array>): void {
   const names = Object.keys(files);
   if (names.length > CLI_MAX_BACKUP_ENTRY_COUNT) {
@@ -1211,14 +1277,12 @@ async function main(): Promise<void> {
           throw new Error('External attachment blobs exceed the 64 MiB local merge limit; import with the destination selected instead');
         }
         // Accept both the destination layout (DIR/attachments/<blob>)
-        // and a bare attachments folder (DIR/<blob>).
-        const candidates = [
-          join(externalBlobsDir, 'attachments', ...blobName.split('/')),
-          join(externalBlobsDir, ...blobName.split('/')),
-        ];
-        const found = candidates.find((candidate) => existsSync(candidate));
-        if (found) {
-          externalBlobs.set(blobName, readBoundedFile(found, Math.max(sizeBytes, 1)));
+        // and a bare attachments folder (DIR/<blob>). deep25440:
+        // symlinked components are refused, never followed.
+        const blobBytes = readExternalBlobFile(
+          externalBlobsDir, blobName, Math.max(sizeBytes, 1));
+        if (blobBytes) {
+          externalBlobs.set(blobName, blobBytes);
         }
       }
     }

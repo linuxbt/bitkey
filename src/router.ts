@@ -205,6 +205,7 @@ async function handleRequestInner(
     if (!clientId) {
       return new Response(
         JSON.stringify({
+          message: 'Client IP is required',
           error: 'Forbidden',
           error_description: 'Client IP is required',
         }),
@@ -228,6 +229,7 @@ async function handleRequestInner(
 
     return new Response(
       JSON.stringify({
+        message: `Rate limit exceeded. Try again in ${check.retryAfterSeconds} seconds.`,
         error: 'Too many requests',
         error_description: `Rate limit exceeded. Try again in ${check.retryAfterSeconds} seconds.`,
       }),
@@ -386,6 +388,7 @@ async function handleRequestInner(
         await refundVaultWriteQuota();
         return new Response(
           JSON.stringify({
+            message: `Rate limit exceeded. Try again in ${rateLimitCheck.retryAfterSeconds} seconds.`,
             error: 'Too many requests',
             error_description: `Rate limit exceeded. Try again in ${rateLimitCheck.retryAfterSeconds} seconds.`,
           }),

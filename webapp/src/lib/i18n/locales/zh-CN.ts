@@ -1231,6 +1231,7 @@ const zhCN: Record<string, string> = {
   "txt_import_no_json_found_in_zip": "ZIP 内未找到可导入的 JSON 数据。",
   "txt_import_data_json_not_found": "ZIP 内未找到 data.json。",
   "txt_import_zip_duplicate_data_json": "ZIP 内有多个 data.json，已中止导入。",
+  "txt_import_zip_duplicate_entry": "ZIP 内有重复的文件路径，已中止导入。",
   "txt_export_attachment_name_decrypt_failed": "附件名解密失败，已中止 ZIP 导出。",
   "txt_export_attachments_skipped_missing": "导出已完成，但有 {count} 个附件文件缺失（404），已跳过。",
   "txt_export_damaged_unused_folders": "导出完成，但有 {count} 个未使用文件夹无法解密，已以空名称导出。",

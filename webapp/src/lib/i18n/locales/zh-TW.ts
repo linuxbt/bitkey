@@ -1281,6 +1281,7 @@ const zhTW: Record<string, string> = {
   "txt_import_no_json_found_in_zip": "ZIP 內未找到可匯入的 JSON 資料。",
   "txt_import_data_json_not_found": "ZIP 內未找到 data.json。",
   "txt_import_zip_duplicate_data_json": "ZIP 內有多個 data.json，已中止匯入。",
+  "txt_import_zip_duplicate_entry": "ZIP 內有重複的檔案路徑，已中止匯入。",
   "txt_export_attachment_name_decrypt_failed": "附件名解密失敗，已中止 ZIP 匯出。",
   "txt_export_attachments_skipped_missing": "匯出已完成，但有 {count} 個附件檔案缺失（404），已跳過。",
   "txt_export_damaged_unused_folders": "匯出完成，但有 {count} 個未使用資料夾無法解密，已以空白名稱匯出。",

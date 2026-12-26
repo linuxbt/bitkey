@@ -692,7 +692,12 @@ export async function handleAdminDeleteUser(
   const attachmentMap = await storage.getAttachmentsByUserId(target.id);
   for (const [cipherId, attachments] of attachmentMap) {
     for (const att of attachments) {
-      blobKeys.push(getAttachmentObjectKey(cipherId, att.id));
+      // deep25440 E3: a legacy row with an illegal blob segment has
+      // no reachable object; skip its key instead of failing the
+      // whole user delete before it starts.
+      try {
+        blobKeys.push(getAttachmentObjectKey(cipherId, att.id));
+      } catch { /* illegal segment: no blob key to clean up */ }
     }
   }
   const sends = await storage.getAllSends(target.id);

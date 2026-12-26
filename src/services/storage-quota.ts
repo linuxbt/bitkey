@@ -226,7 +226,18 @@ function vaultBeforeTrigger(table: string, event: 'INSERT' | 'UPDATE'): string {
     const pk = table === 'domain_settings' ? 'user_id = NEW.user_id' : 'id = NEW.id AND user_id = NEW.user_id';
     const existingBytes = `COALESCE((SELECT ${vaultRowBytes[table].replaceAll('NEW.', '')} FROM ${table} WHERE ${pk}), 0)`;
     const existingRow = `(SELECT COUNT(*) FROM ${table} WHERE ${pk})`;
-    return `CREATE TRIGGER quota_vault_${table}_insert BEFORE INSERT ON ${table} BEGIN SELECT CASE WHEN ${rowBytes} > ${LIMITS.storage.maxVaultRowBytes} OR ${usageBytes('NEW.user_id')} - ${existingBytes} + ${rowBytes} > ${LIMITS.storage.maxUserVaultDataBytes} OR ${usageRows(table, 'NEW.user_id')} + 1 - ${existingRow} > ${vaultRowCap[table]} THEN RAISE(ABORT, '${VAULT_DATA_QUOTA_ERROR}') END; END`;
+    // deep25440 E1: non-growth exemption, mirroring the UPDATE
+    // trigger's shrink-free rule. The upsert save path fires this
+    // INSERT trigger for an existing row; an already over-quota
+    // legacy vault (total, row count, or this row over the row cap)
+    // must still rewrite that row at the same or smaller size —
+    // without the exemption every edit through the upsert path
+    // bricked while the plain UPDATE path allowed it. The pk match
+    // pins the same owner, so a cross-owner id collision (existing
+    // row under someone else) gets no exemption and still dies on
+    // the quota check / PK.
+    const nonGrowthRewrite = `(${existingRow} = 1 AND ${rowBytes} <= ${existingBytes})`;
+    return `CREATE TRIGGER quota_vault_${table}_insert BEFORE INSERT ON ${table} BEGIN SELECT CASE WHEN NOT ${nonGrowthRewrite} AND (${rowBytes} > ${LIMITS.storage.maxVaultRowBytes} OR ${usageBytes('NEW.user_id')} - ${existingBytes} + ${rowBytes} > ${LIMITS.storage.maxUserVaultDataBytes} OR ${usageRows(table, 'NEW.user_id')} + 1 - ${existingRow} > ${vaultRowCap[table]}) THEN RAISE(ABORT, '${VAULT_DATA_QUOTA_ERROR}') END; END`;
   }
   // Same-owner shrink stays free; growth is checked against the counter
   // with this row's old bytes swapped for its new bytes. An owner move

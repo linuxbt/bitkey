@@ -1281,6 +1281,7 @@ const ja: Record<string, string> = {
   "txt_import_no_json_found_in_zip": "ZIP アーカイブ内にインポート可能な JSON データが見つかりません。",
   "txt_import_data_json_not_found": "ZIP アーカイブ内に data.json が見つかりません。",
   "txt_import_zip_duplicate_data_json": "ZIP アーカイブに data.json が複数含まれています。インポートを中止しました。",
+  "txt_import_zip_duplicate_entry": "ZIP アーカイブに重複するファイルパスが含まれています。インポートを中止しました。",
   "txt_export_attachment_name_decrypt_failed": "添付ファイル名を復号できませんでした。ZIP エクスポートを中止しました。",
   "txt_export_attachments_skipped_missing": "エクスポートは完了しましたが、{count} 件の添付ファイルが見つからず (404)、スキップされました。",
   "txt_export_damaged_unused_folders": "エクスポートは完了しましたが、未使用のフォルダー {count} 件を復号できず、空の名前でエクスポートされました。",

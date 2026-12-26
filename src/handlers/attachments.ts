@@ -742,6 +742,27 @@ const ATTACHMENT_DELETE_WORDING = {
   webVaultHint: 'delete attachments',
 };
 
+// deep25440: a legacy row whose cipher/attachment id is not a
+// legal blob-key segment makes getAttachmentObjectKey throw —
+// evaluated before .catch() it aborted the whole bulk/deleteAll/
+// reclaim batch and stranded every later row. The row delete is
+// the authoritative half: an unaddressable blob is skipped (orphan
+// reconciliation owns any bytes), never a reason to keep the row
+// or block its siblings. Returns false when the blob was not
+// deleted (illegal key segment or storage failure).
+async function tryDeleteAttachmentBlob(
+  env: Env,
+  cipherId: string,
+  attachmentId: string
+): Promise<boolean> {
+  try {
+    await deleteBlobObject(env, getAttachmentObjectKey(cipherId, attachmentId));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // Row first, blob second: if the row delete fails the attachment is
 // still fully intact and the delete can be retried; the reverse order
 // could strand a live row whose blob is already gone. A blob failure
@@ -755,9 +776,7 @@ async function deleteAttachmentRowsThenBlobs(
   await storage.bulkDeleteAttachmentsByIds(attachmentIds);
   let failures = 0;
   await runWithConcurrency(attachmentIds, LIMITS.performance.attachmentDeleteConcurrency, async (attachmentId) => {
-    try {
-      await deleteBlobObject(env, getAttachmentObjectKey(cipherId, attachmentId));
-    } catch {
+    if (!await tryDeleteAttachmentBlob(env, cipherId, attachmentId)) {
       failures += 1;
     }
   });
@@ -833,7 +852,7 @@ export async function handleDeleteAttachment(
     await deleteAttachmentRowsThenBlobs(env, storage, cipherId, [attachmentId]);
   } else {
     // Pending rollback: row already gone; clear any stray blob.
-    await deleteBlobObject(env, getAttachmentObjectKey(cipherId, attachmentId)).catch(() => {});
+    await tryDeleteAttachmentBlob(env, cipherId, attachmentId);
   }
   return finishAttachmentDelete(request, env, storage, cipher, cipherId, [attachment], stepUpResult);
 }
@@ -876,7 +895,7 @@ export async function handleBulkDeleteAttachments(
     if (!await storage.deletePendingAttachmentForUser(id, userId)) remaining.push(id);
     else {
       deletedPending += 1;
-      await deleteBlobObject(env, getAttachmentObjectKey(cipherId, id)).catch(() => {});
+      await tryDeleteAttachmentBlob(env, cipherId, id);
     }
   }
   if (remaining.length) {
@@ -925,8 +944,7 @@ export async function deleteAllAttachmentsForCiphers(
   // Rows first, then blobs (see deleteAttachmentRowsThenBlobs).
   await storage.bulkDeleteAttachmentsByIds(attachments.map(({ attachment }) => attachment.id));
   await runWithConcurrency(attachments, LIMITS.performance.attachmentDeleteConcurrency, async ({ attachment, cipherId }) => {
-    const path = getAttachmentObjectKey(cipherId, attachment.id);
-    await deleteBlobObject(env, path).catch(() => {});
+    await tryDeleteAttachmentBlob(env, cipherId, attachment.id);
   });
 }
 
@@ -1020,9 +1038,20 @@ export async function reclaimExpiredPendingAttachments(
   let reclaimed = 0;
   const affectedUsers = new Set<string>();
   for (const row of rows.results || []) {
+    // deep25440: per-row try — one bad row (illegal blob-key
+    // segment, DB hiccup) must not abort the sweep for its
+    // siblings. An illegal segment skips only the blob: the row
+    // still deletes below (it can never be promoted or served
+    // under an unaddressable key), it is not kept forever.
+    try {
     if (await isRestoreQuiesceActive(env.DB)) break;
-    const key = getAttachmentObjectKey(row.cipher_id, row.id);
-    if (row.upload_pending === 2) {
+    let key: string | null;
+    try {
+      key = getAttachmentObjectKey(row.cipher_id, row.id);
+    } catch {
+      key = null;
+    }
+    if (row.upload_pending === 2 && key) {
       // deep1800: a blob-store ERROR is not a missing blob. Treating
       // it as missing deleted the row and the (possibly intact) blob;
       // skip the row this run and let the next sweep retry.
@@ -1056,7 +1085,10 @@ export async function reclaimExpiredPendingAttachments(
     if (deleted) {
       reclaimed += 1;
       if (row.user_id) affectedUsers.add(row.user_id);
-      await deleteBlobObject(env, key).catch(() => undefined);
+      if (key) await deleteBlobObject(env, key).catch(() => undefined);
+    }
+    } catch {
+      continue;
     }
   }
   // deep2040: promotion/deletion changes the owner's sync payload;

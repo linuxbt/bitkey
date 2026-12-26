@@ -42,6 +42,21 @@ const SERVER_SECRET_NAMES = [
   'ADMIN_SETUP_KEY',
 ] as const;
 
+// deep25440: canonical shape is not entropy — a constant-byte key
+// (Buffer.alloc(32, 9) base64) is a well-formed 32-byte key with
+// almost no guessing cost. Same distinct-character floor the
+// first-admin setup gate applies (accounts.ts): a random base64 key
+// falls below it with negligible probability, so only hand-typed /
+// patterned values are caught. Write/encrypt paths refuse such keys;
+// decrypt paths still accept them (existing data must stay readable)
+// and warn instead.
+export const MIN_SERVER_KEY_DISTINCT_CHARS = 8;
+
+export function isLowEntropyServerKey(value: string | undefined | null): boolean {
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  return trimmed.length > 0 && new Set(trimmed).size < MIN_SERVER_KEY_DISTINCT_CHARS;
+}
+
 /** Name of the first configured server secret that is a known dummy, or null. */
 export function knownDummyServerSecretName(env: Env): string | null {
   for (const name of SERVER_SECRET_NAMES) {

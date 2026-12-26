@@ -1228,6 +1228,7 @@ const fr: Record<string, string> = {
   "txt_import_no_json_found_in_zip": "Aucune donnée JSON importable trouvée dans l'archive zip.",
   "txt_import_data_json_not_found": "data.json introuvable dans l'archive zip.",
   "txt_import_zip_duplicate_data_json": "L'archive ZIP contient plusieurs fichiers data.json ; importation annulée.",
+  "txt_import_zip_duplicate_entry": "L'archive ZIP contient des chemins de fichiers en double ; importation annulée.",
   "txt_export_attachment_name_decrypt_failed": "Le nom d'une pièce jointe n'a pas pu être déchiffré ; exportation ZIP annulée.",
   "txt_export_attachments_skipped_missing": "Export terminé, mais {count} fichier(s) joint(s) étaient introuvables (404) et ont été ignorés.",
   "txt_export_damaged_unused_folders": "Export terminé, mais {count} dossier(s) inutilisé(s) n'ont pas pu être déchiffrés et ont été exportés avec un nom vide.",

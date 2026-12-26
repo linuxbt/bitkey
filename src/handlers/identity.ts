@@ -782,6 +782,17 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
 
         // Remember token missing/invalid/expired should re-enter the 2FA challenge flow.
         if (!passedByRememberToken) {
+          // deep25440 A-L2: a presented remember token that fails
+          // validation (stale stamp tag, wrong device/user, expired)
+          // deletes its own server row by digest instead of leaving
+          // it to linger until expiry — the stamp check above used
+          // to short-circuit before any lookup, so rotated-stamp
+          // rows were never cleaned. Best-effort: the re-challenge
+          // below is unchanged either way.
+          if (normalizedTwoFactorToken && normalizedTwoFactorToken.length <= 4096) {
+            await storage.deleteTrustedTwoFactorDeviceToken(
+              normalizedTwoFactorToken, webSession).catch(() => undefined);
+          }
           // Probing with forged/expired remember tokens is invisible
           // otherwise; audit it sampled (the token itself is never
           // recorded) without changing the re-challenge behavior.
@@ -1768,16 +1779,26 @@ export async function handleToken(request: Request, env: Env): Promise<Response>
         // deep840 A2: a reused refresh token is a compromise signal —
         // kill the device session stamp and push logout, not just the
         // token family.
+        // deep25440 A-L1: the same device's trusted 2FA remember
+        // tokens die too — otherwise the compromised device could
+        // still skip 2FA on the next password login. Best-effort:
+        // the invalid_grant answer below is unchanged either way.
         if (result.deviceIdentifier) {
           await storage.rotateDeviceSessionStamp(result.userId, result.deviceIdentifier, generateUUID())
             .catch(() => undefined);
+          await storage.deleteTrustedTwoFactorTokensByDevice(
+            result.userId, result.deviceIdentifier).catch(() => undefined);
         }
         notifyUserLogout(env, result.userId, result.deviceIdentifier ?? null);
       }
       const invalidResponse = identityErrorResponse('Invalid refresh token', 'invalid_grant', 400);
-      return shouldUseWebSession(request)
-        ? withWebRefreshCookie(request, invalidResponse, null)
-        : invalidResponse;
+      if (!shouldUseWebSession(request)) return invalidResponse;
+      const webInvalidResponse = withWebRefreshCookie(request, invalidResponse, null);
+      // deep25440 A-L1: clear the web trust cookie alongside the
+      // refresh cookie on a reused token, so the browser stops
+      // presenting trust the server just revoked.
+      if (result.reason === 'token_reused') setWebTrustCookie(webInvalidResponse, null);
+      return webInvalidResponse;
     }
 
     const { accessToken, refreshToken, user, device } = result;
@@ -1856,7 +1877,11 @@ export async function handleRevocation(request: Request, env: Env): Promise<Resp
       body = await request.json();
     }
   } catch {
-    return new Response(null, { status: 200, headers: { 'Cache-Control': 'no-store', Pragma: 'no-cache' } });
+    // deep25440 H3: a malformed body is treated as no body token,
+    // not as a finished revocation — the cookie fallback below
+    // still revokes the refresh/trust tokens and clears both
+    // cookies before the RFC 7009 200.
+    body = {};
   }
 
   const rawToken = body && typeof body === 'object' && !Array.isArray(body)

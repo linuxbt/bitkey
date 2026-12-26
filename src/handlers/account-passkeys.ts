@@ -246,6 +246,28 @@ function readPrfKeySet(body: Record<string, any>) {
   if (encryptedUserKey || encryptedPublicKey || encryptedPrivateKey) {
     throw new Error('Invalid encrypted key set');
   }
+  // deep25440 G1: the ML-KEM trio is all-or-none. A partial set (e.g.
+  // blob without the wrapped secret key, or a public key with no
+  // blob) can never unlock and only strands dead key material in
+  // storage/sync; the real producer always writes all three. The
+  // standalone public key must also be the blob's mlkemPk — a
+  // mismatch means the stored pair does not belong together.
+  const mlkemTrio = [mlkemPublicKey, mlkemEncryptedPrivateKey, mlkemEncryptedUserKey];
+  const mlkemPresent = mlkemTrio.filter((value) => value !== null).length;
+  if (mlkemPresent !== 0 && mlkemPresent !== 3) {
+    throw new Error('Invalid ML-KEM key set');
+  }
+  if (mlkemPresent === 3) {
+    let blobMlkemPk: unknown;
+    try {
+      blobMlkemPk = (JSON.parse(mlkemEncryptedUserKey as string) as Record<string, unknown>).mlkemPk;
+    } catch {
+      throw new Error('Invalid ML-KEM encrypted user key');
+    }
+    if (blobMlkemPk !== mlkemPublicKey) {
+      throw new Error('ML-KEM public key does not match encrypted user key');
+    }
+  }
   return {
     encryptedUserKey,
     encryptedPublicKey,

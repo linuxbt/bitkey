@@ -22,6 +22,10 @@ import { ensureStorageSchema } from '../src/services/storage-schema';
 import { runWithRotatedRecoveryCodeTracking, type TwoFactorStepUpResult } from '../src/services/two-factor-step-up';
 import type { Env, User } from '../src/types';
 
+// deep25440 G4: registration probes the RSA SPKI for real; fixture
+// must be a genuine RSA-2048 public key, not shape-only filler.
+const RSA2048_SPKI = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAr8mE313D3ObmAjyJR1i3WIPTuDWc0Ue/RkK5Y54r/wRG+m8PCYq+bBurDUAL4vaPcOxSsAIwpK6jOXO8YQIuKYo8LEPSqsX8tUetC8RdQdQd/j2EIYHATCI3J3SN2UJp1kO7LnMiZlYVw2U6pP6xN56lTrTLYePhK1UDqdkwvsS0PVAidV6SXrHaIUKHjMP40CusTl7QeVgJemhuf5fu4JfWXtKZDE2jKxvHs3nt1JeV1z41I4XmE/rncTm7l7dCoVqLEwPZ7CQKfh0WbVo5P+BCzdd+/jeIkblm/DMMDvHyiaPvHOTfBECTQxquyRThJ2Bh/S18BmXHbxsi8QBUCQIDAQAB';
+
 // deep14640 batch 1 (server A+B+C): setup gate on the three 32-byte
 // keys + ACCOUNT_ENCRYPTION_KEY required at first registration;
 // recovery-code mint recorded; login-success 2FA audit metadata;
@@ -127,7 +131,7 @@ test('deep14640 A1: setup gate requires canonical diverse 32-byte keys', async (
         email: 'owner@example.test',
         masterPasswordHash: `${'A'.repeat(43)}=`,
         key: `2.${'A'.repeat(22)}==|${'B'.repeat(107)}=|${'C'.repeat(43)}=`,
-        keys: { publicKey: 'A'.repeat(392), encryptedPrivateKey: '7.AA==' },
+        keys: { publicKey: RSA2048_SPKI, encryptedPrivateKey: '7.AA==' },
         adminSetupKey: setupKey,
       }),
     }), { DB: {}, ...env } as unknown as Env);
