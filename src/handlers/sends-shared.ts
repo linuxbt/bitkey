@@ -12,6 +12,7 @@ import { LIMITS } from '../config/limits';
 import { protectSendPasswordHash, verifyProtectedSendPasswordHash } from '../services/send-password';
 import { deleteBlobObject, getBlobObject, getSendFileObjectKey } from '../services/blob-store';
 import { isRestoreQuiesceActive } from '../services/backup-import';
+import { isValidEncString, sanitizeResponseDate } from './ciphers';
 
 export const SEND_INACCESSIBLE_MSG = 'Send does not exist or is no longer available';
 
@@ -369,10 +370,69 @@ export function parseStoredSendData(send: Send): Record<string, unknown> {
   }
 }
 
+// deep18240: response-layer scalar sanitation, same rules as
+// cipher/folder responses (deep5040/deep2520): valid stored values
+// pass through unchanged, legacy garbage is clamped to a wire-safe
+// shape instead of breaking strict clients' whole sync/list parse.
+// Stored rows are never rewritten here.
+function storedExactInteger(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) ? value : null;
+  }
+  if (typeof value === 'string' && /^[+-]?\d+$/.test(value.trim())) {
+    const parsed = Number(value.trim());
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function clampedWireCount(value: unknown, max: number): number {
+  const parsed = typeof value === 'number'
+    ? value
+    : typeof value === 'string' && /^[+-]?\d+(\.\d+)?$/.test(value.trim())
+      ? Number(value.trim())
+      : NaN;
+  if (!Number.isFinite(parsed)) return 0;
+  return Math.min(max, Math.max(0, Math.trunc(parsed)));
+}
+
+function wireSendType(value: unknown): SendType {
+  return storedExactInteger(value) === SendType.File ? SendType.File : SendType.Text;
+}
+
+function wireSendAuthType(value: unknown): SendAuthType {
+  const parsed = storedExactInteger(value);
+  return parsed === SendAuthType.Email || parsed === SendAuthType.Password
+    ? parsed
+    : SendAuthType.None;
+}
+
+function wireMaxAccessCount(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const parsed = typeof value === 'number'
+    ? value
+    : typeof value === 'string' && /^[+-]?\d+(\.\d+)?$/.test(value.trim())
+      ? Number(value.trim())
+      : NaN;
+  // Negative/garbage reads as no cap on the wire (null is the
+  // nullable shape official clients parse; echoing it back takes
+  // the access-widening proof path, never a silent strip). A cap
+  // above the write-path maximum clamps to it, like cipher type.
+  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  return Math.min(1_000_000, Math.trunc(parsed));
+}
+
 function normalizeSendDataSizeField(data: Record<string, unknown>): Record<string, unknown> {
   const normalized = { ...data };
-  if (typeof normalized.size === 'number' && Number.isFinite(normalized.size)) {
-    normalized.size = String(Math.trunc(normalized.size));
+  // deep18240: hidden is boolean on the wire (a stored "false"
+  // string read truthy in clients), size is a decimal string of a
+  // non-negative integer, sizeName a string.
+  if ('hidden' in normalized) normalized.hidden = normalized.hidden === true;
+  if ('size' in normalized) {
+    normalized.size = String(clampedWireCount(normalized.size, Number.MAX_SAFE_INTEGER));
+  }
+  if ('sizeName' in normalized && typeof normalized.sizeName !== 'string') {
+    normalized.sizeName = formatSize(Number(normalized.size) || 0);
   }
   return normalized;
 }
@@ -380,9 +440,32 @@ function normalizeSendDataSizeField(data: Record<string, unknown>): Record<strin
 // deep17040: one epoch-seconds/ms reading of deletionDate, shared by
 // availability and purge-due so a future epoch is available until it
 // passes instead of reading as unparseable garbage in one place only.
-function sendDeletionEpochMs(raw: string): number | null {
+// deep18240: exported (with parseStoredSendDateMs below) so the
+// private update handler compares stored dates through the same
+// parser instead of Date.parse, which read epoch rows as NaN.
+export function sendDeletionEpochMs(raw: string): number | null {
   if (!/^\d{10,13}$/.test(raw)) return null;
   return raw.length <= 10 ? Number(raw) * 1000 : Number(raw);
+}
+
+// Stored Send date (ISO or legacy epoch seconds/ms) as epoch ms;
+// NaN for anything else. ISO values read exactly as Date.parse did.
+export function parseStoredSendDateMs(raw: unknown): number {
+  if (typeof raw !== 'string') return NaN;
+  const trimmed = raw.trim();
+  if (!trimmed) return NaN;
+  return sendDeletionEpochMs(trimmed) ?? Date.parse(trimmed);
+}
+
+// Optional response date: valid ISO passes through byte-identical,
+// a legacy epoch converts to the same instant in ISO, anything
+// else (garbage, empty, non-string) is null.
+function sanitizeSendResponseDate(value: unknown): string | null {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const raw = value.trim();
+  const epochMs = sendDeletionEpochMs(raw);
+  if (epochMs !== null) return new Date(epochMs).toISOString();
+  return sanitizeResponseDate(raw, '') || null;
 }
 
 export function isSendAvailable(
@@ -404,8 +487,7 @@ export function isSendAvailable(
     }
   }
 
-  const deletionMs = sendDeletionEpochMs(String(send.deletionDate ?? '').trim())
-    ?? new Date(send.deletionDate).getTime();
+  const deletionMs = parseStoredSendDateMs(send.deletionDate);
   if (Number.isNaN(deletionMs) || now >= deletionMs) {
     return false;
   }
@@ -425,9 +507,7 @@ export function isSendDeletionDue(send: Send, nowMs: number = Date.now()): boole
   const raw = String(send.deletionDate ?? '').trim();
   // Numeric epoch column (seconds or ms): compare as epoch, not as
   // unparseable garbage that purge would delete immediately.
-  const epochMs = sendDeletionEpochMs(raw);
-  if (epochMs !== null) return nowMs >= epochMs;
-  const deletionMs = new Date(raw).getTime();
+  const deletionMs = parseStoredSendDateMs(raw);
   // ISO-shaped but invalid calendar date (2026-99-99T...): do not
   // purge on a typo'd future date; owner can still edit it back.
   if (Number.isNaN(deletionMs) && /^\d{4}-\d{2}-\d{2}T/.test(raw)) return false;
@@ -873,41 +953,74 @@ export function extractBearerToken(request: Request): string | null {
   return match ? match[1].trim() : null;
 }
 
+// deep18240: sync isolation for legacy Sends whose required
+// EncString fields are not EncStrings, mirroring cipher/folder
+// sync filtering (isCipherResponseSyncCompatible, folder name):
+// one such row must not break strict clients' whole sync parse.
+// Response-layer only — the row is never deleted here, and the
+// owner list/get paths still return it so it stays repairable /
+// deletable. Notes are optional, so an invalid notes value is
+// nulled in sendToResponse (cipher notes rule) instead of
+// isolating the whole Send.
+export function isSendSyncCompatible(send: Send): boolean {
+  if (!isValidEncString(send.name) || !isValidEncString(send.key)) return false;
+  const data = parseStoredSendData(send);
+  return wireSendType(send.type) === SendType.File
+    ? isValidEncString(data.fileName)
+    : isValidEncString(data.text);
+}
+
 export function sendToResponse(send: Send): SendResponse {
   const data = normalizeSendDataSizeField(parseStoredSendData(send));
+  const type = wireSendType(send.type);
   return {
     id: send.id,
     accessId: toAccessId(send.id),
-    type: Number(send.type) || 0,
-    name: send.name,
-    notes: send.notes,
-    text: send.type === SendType.Text ? data : null,
-    file: send.type === SendType.File ? data : null,
-    key: send.key,
-    maxAccessCount: send.maxAccessCount,
-    accessCount: send.accessCount,
-    password: send.passwordHash,
-    emails: send.emails,
-    authType: send.authType,
-    disabled: send.disabled,
-    hideEmail: send.hideEmail,
-    revisionDate: send.updatedAt,
-    expirationDate: send.expirationDate,
-    deletionDate: send.deletionDate,
+    type,
+    // Name/key pass through verbatim (when strings) so the owner
+    // list/get repair path sees the stored value; sync drops
+    // non-EncString rows via isSendSyncCompatible instead.
+    name: typeof send.name === 'string' ? send.name : '',
+    notes: isValidEncString(send.notes) ? send.notes.trim() : null,
+    text: type === SendType.Text ? data : null,
+    file: type === SendType.File ? data : null,
+    key: typeof send.key === 'string' ? send.key : '',
+    maxAccessCount: wireMaxAccessCount(send.maxAccessCount),
+    accessCount: clampedWireCount(send.accessCount, 2_147_483_647),
+    password: typeof send.passwordHash === 'string' ? send.passwordHash : null,
+    emails: typeof send.emails === 'string' ? send.emails : null,
+    authType: wireSendAuthType(send.authType),
+    disabled: !!send.disabled,
+    hideEmail: typeof send.hideEmail === 'boolean'
+      ? send.hideEmail
+      : send.hideEmail == null ? null : !!send.hideEmail,
+    // Required dates follow the cipher/folder rule: a valid value
+    // passes byte-identical, an unparseable one falls back
+    // (updated -> created -> epoch placeholder). Expiration is
+    // optional, so garbage there is null. A legacy epoch
+    // deletion/expiration converts to the same instant in ISO.
+    revisionDate: sanitizeSendResponseDate(send.updatedAt)
+      ?? sanitizeSendResponseDate(send.createdAt)
+      ?? sanitizeResponseDate(null),
+    expirationDate: sanitizeSendResponseDate(send.expirationDate),
+    deletionDate: sanitizeSendResponseDate(send.deletionDate)
+      ?? sanitizeResponseDate(null),
     object: 'send',
   };
 }
 
 export function sendToAccessResponse(send: Send, creatorIdentifier: string | null): Record<string, unknown> {
   const data = normalizeSendDataSizeField(parseStoredSendData(send));
+  const type = wireSendType(send.type);
   return {
     id: send.id,
-    type: Number(send.type) || 0,
-    name: send.name,
-    text: send.type === SendType.Text ? data : null,
-    file: send.type === SendType.File ? data : null,
-    expirationDate: send.expirationDate,
-    deletionDate: send.deletionDate,
+    type,
+    name: typeof send.name === 'string' ? send.name : '',
+    text: type === SendType.Text ? data : null,
+    file: type === SendType.File ? data : null,
+    expirationDate: sanitizeSendResponseDate(send.expirationDate),
+    deletionDate: sanitizeSendResponseDate(send.deletionDate)
+      ?? sanitizeResponseDate(null),
     creatorIdentifier,
     object: 'send-access',
   };

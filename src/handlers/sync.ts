@@ -3,7 +3,7 @@ import { isSendEnabled } from '../../shared/features';
 import { StorageService, primaryConsistentDb } from '../services/storage';
 import { errorResponse } from '../utils/response';
 import { cipherToResponse, isCipherResponseSyncCompatible, isValidEncString, sanitizeResponseDate, shouldPreserveRepairableCipherUris } from './ciphers';
-import { isSendDeletionDue, sendToResponse } from './sends';
+import { isSendDeletionDue, isSendSyncCompatible, sendToResponse } from './sends';
 import {
   buildUserDecryptionCompat,
   buildUserDecryptionOptions,
@@ -80,7 +80,13 @@ export async function handleSync(request: Request, env: Env, userId: string, cur
   // do not keep shipping them in every sync until a purge path runs.
   // Expiration-due but not deletion-due Sends stay: the owner may
   // still edit them back. Response-layer only, no write here.
-  const sendResponses = sends.filter((send) => !isSendDeletionDue(send)).map(sendToResponse);
+  // deep18240: legacy Sends whose name/key/content are not
+  // EncStrings are isolated here too, like invalid ciphers/folders
+  // above; the row stays stored and owner list/get still return
+  // it for repair or deletion.
+  const sendResponses = sends
+    .filter((send) => !isSendDeletionDue(send) && isSendSyncCompatible(send))
+    .map(sendToResponse);
   const syncResponse: SyncResponse = {
     revisionStamp: new Date(revisionDate).getTime() || 0,
     profile,

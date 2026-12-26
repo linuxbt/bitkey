@@ -80,6 +80,26 @@ test('vite fs.deny synced with gitignore final-low shapes', () => {
   const shapes = section.split('\n').map((line) => line.trim()).filter((line) => line && !line.startsWith('#') && !line.includes(' '));
   assert.ok(shapes.length >= 30);
   for (const shape of shapes) assert.ok(vite.includes(`'**/${shape}'`), shape);
+  // deep18240: the deep14640 .gitignore segment (separator-less zip
+  // renames + local wrangler config) must stay synced too — the two
+  // shapes that were missing from fs.deny are named explicitly.
+  const deep14640Section = gitignore.split('# deep14640:')[1] || '';
+  const deep14640Shapes = deep14640Section.split('\n').map((line) => line.trim()).filter((line) => line && !line.startsWith('#') && !line.includes(' '));
+  assert.ok(deep14640Shapes.length >= 4);
+  for (const shape of ['vault*.zip', 'wrangler.toml.local']) {
+    assert.ok(deep14640Shapes.includes(shape), shape);
+  }
+  for (const shape of deep14640Shapes) assert.ok(vite.includes(`'**/${shape}'`), shape);
+});
+
+test('backup restore progress overlay is a modal dialog with focus trap', () => {
+  const page = read('webapp/src/components/BackupCenterPage.tsx');
+  assert.match(page, /import ConfirmDialog, \{ useDialogFocusTrap \} from '@\/components\/ConfirmDialog';/);
+  assert.match(page, /const restoreProgressTrap = useDialogFocusTrap<HTMLElement>\(!!restoreProgress\);/);
+  assert.match(
+    page,
+    /<section ref=\{restoreProgressTrap\.ref\} tabIndex=\{-1\} onKeyDown=\{restoreProgressTrap\.onKeyDown\} className="restore-progress-card restore-progress-modal" role="dialog" aria-modal="true" aria-label=\{t\(getBackupProgressTitleKey\(restoreProgress\)\)\}>/,
+  );
 });
 
 test('encryptedPrivateKey length cap on key rotation paths', () => {

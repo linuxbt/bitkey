@@ -211,8 +211,15 @@ export async function parseDirectUploadPayload(
     } catch {
       return errorResponse(missingBodyMessage, 400);
     }
-    const file = formData.get('data') as File | null;
-    if (!file) {
+    const file = formData.get('data');
+    // deep18240: a plain string field named data is not an upload;
+    // reading .size/.stream off it used to throw a 500. It is the
+    // same missing-body case as an absent field. Duck-typed so a
+    // File from another realm still counts.
+    if (!file || typeof file === 'string'
+      || typeof (file as File).size !== 'number'
+      || typeof (file as File).name !== 'string'
+      || typeof (file as File).stream !== 'function') {
       return errorResponse(missingBodyMessage, 400);
     }
     if (file.size > maxFileSize) {

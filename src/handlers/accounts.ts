@@ -2700,15 +2700,29 @@ export async function handleSetUserKeyId(request: Request, env: Env, userId: str
       targetId: user.id,
       metadata: { changed: true, ...auditRequestMetadata(request) },
     });
-  } else if (!(await storage.setUserKeyId(userId, userKeyId))) {
-    // Another client may have recorded the same id after our initial read.
-    const currentUser = await storage.getUserById(userId);
-    if (!currentUser) return errorResponse('User not found', 404);
-    if (currentUser.userKeyId === userKeyId) return new Response(null, { status: 200 });
-    return errorResponse(
-      'User key id is already set. Replacing it requires master-password and two-factor proof in the Web Vault.',
-      400
-    );
+  } else {
+    if (!(await storage.setUserKeyId(userId, userKeyId))) {
+      // Another client may have recorded the same id after our initial read.
+      const currentUser = await storage.getUserById(userId);
+      if (!currentUser) return errorResponse('User not found', 404);
+      if (currentUser.userKeyId === userKeyId) return new Response(null, { status: 200 });
+      return errorResponse(
+        'User key id is already set. Replacing it requires master-password and two-factor proof in the Web Vault.',
+        400
+      );
+    }
+    // deep18240: first binding is session-only (client login), so
+    // the audit trail is the record it happened — same shape as
+    // the replace event above.
+    await writeAuditEvent(storage, {
+      actorUserId: user.id,
+      action: 'account.user_key_id.set',
+      category: 'security',
+      level: 'security',
+      targetType: 'user',
+      targetId: user.id,
+      metadata: { changed: true, ...auditRequestMetadata(request) },
+    });
   }
 
   // /api/sync is cached per revision date; bump it so the next sync carries the id.

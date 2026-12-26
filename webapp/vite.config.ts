@@ -783,6 +783,12 @@ export default defineConfig(({ mode }) => {
           '**/auth_token.txt',
           '**/session*.json',
           '**/session*.txt',
+          // deep18240: sync the deep14640 .gitignore shapes the dev
+          // server could otherwise serve from the allowed repo root
+          // (separator-less vault zip renames, local wrangler config
+          // with pinned IDs). backup*.zip/export*.zip already above.
+          '**/vault*.zip',
+          '**/wrangler.toml.local',
         ],
       },
       proxy: {

@@ -3,6 +3,7 @@ import { errorResponse, jsonResponse } from '../utils/response';
 import { enforceInstanceDailyLimit, refundInstanceDailyLimit } from '../services/ratelimit';
 import {
   type BackupArchiveBundle,
+  type BackupManifest,
   MAX_BACKUP_ARCHIVE_BYTES,
   MAX_BACKUP_DB_JSON_BYTES,
   MAX_BACKUP_MANIFEST_BYTES,
@@ -3031,6 +3032,40 @@ export async function handleDownloadAdminRemoteBackup(request: Request, env: Env
   }
 }
 
+/**
+ * deep18240: manifest completeness warnings for remote inspect.
+ * The plaintext manifest records two things the admin must see
+ * BEFORE confirming a restore: pending attachments skipped at
+ * export (the backup is incomplete) and a missing inner
+ * encryption layer (restore uploads plaintext). Synthesized from
+ * the structured manifest fields — never echoing manifest text,
+ * which a forged archive controls — at most two bounded strings,
+ * matching the existing warnings: string[] shape the UI joins
+ * into the restore guidance. When the signature was not verified
+ * (always the case for V4 archives server-side), each warning is
+ * labelled unverified so manifest claims are not read as fact.
+ */
+export function remoteInspectManifestWarnings(
+  manifest: BackupManifest | null,
+  signatureVerified: boolean
+): string[] {
+  if (!manifest) return [];
+  const prefix = signatureVerified ? '' : 'Unverified manifest: ';
+  const warnings: string[] = [];
+  const skipped = manifest.skippedPendingAttachments;
+  if (typeof skipped === 'number' && Number.isSafeInteger(skipped) && skipped > 0) {
+    warnings.push(
+      `${prefix}${skipped} pending attachment(s) had no uploaded blob and were skipped ` +
+      'at export; this backup does not contain them');
+  }
+  if (manifest.innerEncryption !== 'xaes-256-gcm-v1') {
+    warnings.push(
+      `${prefix}This backup has no inner encryption layer (BACKUP_ENCRYPTION_KEY was ` +
+      'not set at export), so restoring it uploads the plaintext restore archive');
+  }
+  return warnings.slice(0, 2).map((warning) => warning.slice(0, 512));
+}
+
 export async function handleInspectAdminRemoteBackup(request: Request, env: Env, actorUser: User): Promise<Response> {
   if (!isAdmin(actorUser)) return errorResponse('Forbidden', 403);
 
@@ -3090,7 +3125,13 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
       warnings.push(
         `${legacyExternalAttachmentsWithoutHash} external attachment blob(s) in this legacy archive have no ` +
         'SHA-256 in the signed manifest and will be restored with size-only verification');
-    } else if (legacyExternalAttachmentsWithoutHash === null && !integrity.encryptedV4) {
+    }
+    // deep18240: pending-skip / no-inner-layer completeness
+    // warnings from the manifest (labelled unverified for V4,
+    // whose signature the server cannot check).
+    warnings.push(...remoteInspectManifestWarnings(
+      archiveManifest, signaturePrecheck.signatureVerified));
+    if (legacyExternalAttachmentsWithoutHash === null && !integrity.encryptedV4) {
       // deep6000: manifest parse failure on a non-V4 archive
       // left the legacy downgrade state unknown with no warning
       // at all (V4 parse failure is expected and already
@@ -3126,6 +3167,16 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
         }
         : {}),
       legacyExternalAttachmentsWithoutHash,
+      // deep18240: structured counterparts of the manifest
+      // warnings above (null when the manifest is unreadable);
+      // additive fields, existing consumers ignore them.
+      skippedPendingAttachments: archiveManifest
+        && typeof archiveManifest.skippedPendingAttachments === 'number'
+        && Number.isSafeInteger(archiveManifest.skippedPendingAttachments)
+        && archiveManifest.skippedPendingAttachments >= 0
+        ? archiveManifest.skippedPendingAttachments : null,
+      innerEncryption: typeof archiveManifest?.innerEncryption === 'string'
+        ? archiveManifest.innerEncryption.slice(0, 64) : null,
       signatureVerified: signaturePrecheck.signatureVerified,
       ...(warnings.length ? { warnings } : {}),
     });

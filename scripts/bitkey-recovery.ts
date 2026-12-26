@@ -355,6 +355,7 @@ interface ArchiveManifestShape {
   attachmentStorage?: unknown;
   attachmentBlobs?: Array<{ blobName?: unknown; sizeBytes?: unknown; sha256Hex?: unknown }>;
   skippedPendingAttachments?: unknown;
+  innerEncryption?: unknown;
   sizeWarnings?: unknown;
 }
 
@@ -597,6 +598,52 @@ export async function assertPlaintextRestoreSignature(
   return { signerKeyId: signature.signerKeyId };
 }
 
+
+/**
+ * Export-time completeness warnings recorded in the signed manifest.
+ * deep5280: surface the pending-attachment skip — decrypting such
+ * an archive silently presented an incomplete backup as whole.
+ * deep18240: likewise surface a missing inner encryption layer;
+ * the filter used to drop that warning, so a single-layer archive
+ * decrypted with no hint that restoring it uploads plaintext.
+ * `innerLayer` is the ground truth from the decrypted payload (not
+ * the manifest claim): warn exactly when no inner container was
+ * present, preferring the manifest's own warning text and falling
+ * back to a synthesized one for archives exported before the
+ * warning existed. Bounded: at most 4 pending texts + 1 inner
+ * text, each truncated to 512 chars.
+ */
+export function manifestIntegrityWarnings(
+  archiveManifest: ArchiveManifestShape,
+  innerLayer: boolean
+): string[] {
+  const warnings: string[] = [];
+  const sizeWarnings = Array.isArray(archiveManifest.sizeWarnings)
+    ? archiveManifest.sizeWarnings.filter(
+      (warning): warning is string => typeof warning === 'string')
+    : [];
+  const pendingWarnings = sizeWarnings
+    .filter((warning) => warning.includes('pending attachment'))
+    .slice(0, 4);
+  if (pendingWarnings.length) {
+    for (const warning of pendingWarnings) warnings.push(warning.slice(0, 512));
+  } else if (Number.isSafeInteger(archiveManifest.skippedPendingAttachments)
+    && Number(archiveManifest.skippedPendingAttachments) > 0) {
+    warnings.push(
+      `${Number(archiveManifest.skippedPendingAttachments)} pending attachment(s) had no ` +
+      'uploaded blob and were skipped at export; this backup does not contain them');
+  }
+  if (!innerLayer) {
+    const innerWarning = sizeWarnings
+      .find((warning) => warning.includes('no inner encryption layer'));
+    warnings.push(innerWarning ? innerWarning.slice(0, 512)
+      : 'BACKUP_ENCRYPTION_KEY is not set: this backup has no inner encryption layer, ' +
+        'so restoring it uploads the plaintext restore archive. Set the Secret to keep ' +
+        'plaintext off the network on restore');
+  }
+  return warnings;
+}
+
 export async function decryptBackupArchive(options: DecryptBackupOptions): Promise<DecryptBackupOutput> {
   assertZipMagic(options.backupFile);
   assertZipCentralDirectoryBounds(options.backupFile);
@@ -684,24 +731,7 @@ export async function decryptBackupArchive(options: DecryptBackupOptions): Promi
       sha256Hex: typeof blob?.sha256Hex === 'string' ? blob.sha256Hex.trim().toLowerCase() : undefined,
     }))
     .filter((blob) => blob.blobName);
-  const warnings: string[] = [];
-  // deep5280: surface the export-time pending-attachment skip the
-  // signed manifest already records — decrypting such an archive
-  // silently presented an incomplete backup as whole. Prefer the
-  // manifest's own warning text; fall back to its count.
-  const manifestWarnings = Array.isArray(archiveManifest.sizeWarnings)
-    ? archiveManifest.sizeWarnings.filter(
-      (warning): warning is string => typeof warning === 'string'
-        && warning.includes('pending attachment'))
-    : [];
-  if (manifestWarnings.length) {
-    for (const warning of manifestWarnings) warnings.push(warning.slice(0, 512));
-  } else if (Number.isSafeInteger(archiveManifest.skippedPendingAttachments)
-    && Number(archiveManifest.skippedPendingAttachments) > 0) {
-    warnings.push(
-      `${Number(archiveManifest.skippedPendingAttachments)} pending attachment(s) had no ` +
-      'uploaded blob and were skipped at export; this backup does not contain them');
-  }
+  const warnings = manifestIntegrityWarnings(archiveManifest, innerLayer);
   let mergedExternalBlobs = false;
   if (externalAttachments && options.externalBlobs) {
     let legacySizeOnly = 0;

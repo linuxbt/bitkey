@@ -1306,6 +1306,10 @@ export async function handleUpdateDeviceTrust(
   const actuallyChanged: string[] = [];
   let changedWriteFailed = false;
   for (const update of updates) {
+    // deep18240: unknown devices (no row at collect time) are never
+    // written — an unguarded write would plant trust material on a
+    // row created concurrently, without the change gate above.
+    if (!update.expected) continue;
     const ok = await storage.updateDeviceKeys(
       userId, update.deviceIdentifier, update.keys,
       update.changed && update.expected

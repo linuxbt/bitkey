@@ -462,7 +462,9 @@ export async function handleAdminDeleteInvite(
   }
 
   await writeAuditLog(storage, actorUser.id, 'admin.invite.delete', 'invite', null, {
-    inviteId: await inviteId(target.code),
+    // deep18240: stored rows already carry SHA-256(code); hashing
+    // again broke correlation with create/register audit entries.
+    inviteId: isStoredInviteHash(target.code) ? target.code : await inviteId(target.code),
   }, request);
   return attachRotatedRecoveryCode(new Response(null, { status: 204 }), stepUpResult);
 }

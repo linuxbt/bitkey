@@ -932,7 +932,8 @@ async function ensureImportTargetIsFresh(db: D1Database): Promise<void> {
   }
 }
 
-function buildResetImportTargetStatements(db: D1Database): D1PreparedStatement[] {
+// Exported for the deep18240 regression test; swap-internal.
+export function buildResetImportTargetStatements(db: D1Database): D1PreparedStatement[] {
   return [
     'DELETE FROM attachments',
     'DELETE FROM ciphers',
@@ -955,7 +956,21 @@ function buildResetImportTargetStatements(db: D1Database): D1PreparedStatement[]
     // key approvable after the restore, and device rows carry per-device
     // wrapped user keys / session stamps for the old instance. None of
     // these tables is part of a backup, so nothing re-inserts them.
+// deep18240: the swap batch likewise clears backup-key PoP
+// challenges — a pre-restore challenge bound to the old admin id
+// must not be consumable to register a recovery key afterwards.
     'DELETE FROM auth_requests',
+    // deep18240: pre-restore backup-key PoP challenges must not
+    // survive the swap (consumable to register a recovery key
+    // into the restored instance). The table is created lazily
+    // and may not exist yet; create-then-delete in the same batch
+    // keeps a missing table from failing the whole swap. Schema
+    // matches ensureBackupKeyPopChallengeTable in backup-v4.ts.
+    'CREATE TABLE IF NOT EXISTS backup_key_pop_challenges (' +
+      'challenge_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, ' +
+      'key_id TEXT NOT NULL, challenge_hash TEXT NOT NULL, ' +
+      'expires_at INTEGER NOT NULL, created_at TEXT NOT NULL)',
+    'DELETE FROM backup_key_pop_challenges',
     // deep840: pre-restore passkey challenges must not survive the swap.
     'DELETE FROM webauthn_challenges',
     'DELETE FROM devices',

@@ -33,6 +33,8 @@ import {
   parseSendAuthType,
   parseSendType,
   parseStoredSendData,
+  parseStoredSendDateMs,
+  sendDeletionEpochMs,
   invalidSendTextHidden,
   isSendDeletionDue,
   isSendOwnerActive,
@@ -993,14 +995,19 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   const originalPasswordHash = send.passwordHash;
   const originalAuthType = send.authType;
   const originalEmails = send.emails;
-  const originalDeletionMs = Date.parse(send.deletionDate);
+  // deep18240: stored dates read through the shared parser, so a
+  // legacy epoch deletion/expiration compares as its instant
+  // instead of NaN (which silently disabled the moved-earlier
+  // proof, the widening check and the expiration<=deletion rule).
+  // ISO rows read exactly as Date.parse did.
+  const originalDeletionMs = parseStoredSendDateMs(send.deletionDate);
   // Stored access limits, likewise captured before mutation: widening
   // any of them (re-enable, higher/unlimited maxAccessCount, later or
   // cleared expirationDate) takes proof; tightening, equality and
   // omission stay session-only.
   const originalDisabled = send.disabled;
   const originalMaxAccessCount = send.maxAccessCount;
-  const originalExpirationMs = send.expirationDate ? Date.parse(send.expirationDate) : NaN;
+  const originalExpirationMs = send.expirationDate ? parseStoredSendDateMs(send.expirationDate) : NaN;
   let accessWidened = false;
   // Stored hideEmail/key, likewise: revealing a hidden creator email
   // (true -> false/null) or rewriting the key takes proof; echoing the
@@ -1050,9 +1057,15 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   // 400ing every edit of a legacy row whose stored value is
   // unparseable, epoch-shaped, or beyond the new-value window.
   // Any different value still goes through strict parse/validate.
-  if (deletionRaw.present
-    && !(typeof deletionRaw.value === 'string' && deletionRaw.value !== ''
-      && deletionRaw.value === originalSendSnapshot.deletionDate)) {
+  // deep18240: responses now render an epoch deletionDate as ISO,
+  // so echoing that same instant back is the same unchanged echo
+  // (stored epoch rows only; ISO rows keep the verbatim rule).
+  const deletionEchoUnchanged = typeof deletionRaw.value === 'string'
+    && deletionRaw.value !== ''
+    && (deletionRaw.value === originalSendSnapshot.deletionDate
+      || (sendDeletionEpochMs(String(originalSendSnapshot.deletionDate ?? '').trim()) !== null
+        && parseStoredSendDateMs(deletionRaw.value) === originalDeletionMs));
+  if (deletionRaw.present && !deletionEchoUnchanged) {
     const deletionDate = parseDate(deletionRaw.value);
     if (!deletionDate) return errorResponse('Invalid deletionDate', 400);
     const deletionValidation = validateDeletionDate(deletionDate);
@@ -1107,7 +1120,7 @@ export async function handleUpdateSend(request: Request, env: Env, userId: strin
   }
 
   if (send.expirationDate
-    && Date.parse(send.expirationDate) > Date.parse(send.deletionDate)) {
+    && parseStoredSendDateMs(send.expirationDate) > parseStoredSendDateMs(send.deletionDate)) {
     return errorResponse('expirationDate must not be after deletionDate', 400);
   }
   const nameRaw = getAliasedProp(body, ['name', 'Name']);

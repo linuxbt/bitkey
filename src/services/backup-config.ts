@@ -34,6 +34,14 @@ export function isBackupConfigKey(key: string): boolean {
 const BACKUP_RUNTIME_CONFIG_KEY = 'backup.runtime.v1';
 export const REDACTED_BACKUP_SECRET = '********';
 const MAX_BACKUP_DESTINATIONS = 24;
+// deep18240: WebDAV attachment sync spends one MKCOL per remotePath
+// segment (plus the shared attachments dir) out of the 50-subrequest
+// budget with 6 reserved and at least 2 left for blob work:
+// 50 - 6 - (segments + 1) >= 2  =>  segments <= 41. Deeper paths
+// could be saved but could never run attachment sync; reject them
+// at save time instead. S3 rootPath has no per-segment requests
+// and is not capped here.
+export const MAX_WEBDAV_REMOTE_PATH_SEGMENTS = 41;
 
 export type {
   BackupDestinationConfig,
@@ -316,7 +324,7 @@ function normalizeS3Destination(value: unknown, allowIncomplete = false): S3Back
   };
 }
 
-function normalizeWebDavDestination(value: unknown, allowIncomplete = false, rejectColonUsername = false): WebDavBackupDestination {
+function normalizeWebDavDestination(value: unknown, allowIncomplete = false, userInput = false): WebDavBackupDestination {
   const source = isPlainObject(value) ? value : {};
   const baseUrl = asTrimmedString(source.baseUrl);
   const username = asTrimmedString(source.username);
@@ -324,6 +332,17 @@ function normalizeWebDavDestination(value: unknown, allowIncomplete = false, rej
   assertBackupFieldLength(username, 'WebDAV username', 512);
   assertBackupFieldLength(password, 'WebDAV password', 4096);
   const remotePath = normalizePath(source.remotePath, 'WebDAV remote path');
+  // Save-time only (like the colon-username rule below): a stored
+  // legacy path deeper than the cap still loads so the admin can
+  // open the panel and shorten it; re-saving it is refused.
+  if (userInput) {
+    const segments = remotePath.split('/').filter(Boolean).length;
+    if (segments > MAX_WEBDAV_REMOTE_PATH_SEGMENTS) {
+      throw new Error(
+        `WebDAV remote path must have at most ${MAX_WEBDAV_REMOTE_PATH_SEGMENTS} segments ` +
+        `(got ${segments}); shorten the remote path so attachment sync fits the request budget`);
+    }
+  }
 
   if (!allowIncomplete || baseUrl) {
     if (!baseUrl) throw new Error('WebDAV server URL is required');
@@ -336,7 +355,7 @@ function normalizeWebDavDestination(value: unknown, allowIncomplete = false, rej
   // username can never authenticate. Reject it on user input; stored or
   // restored legacy values still load (so the admin can open the panel
   // and fix them) and are refused at use time instead.
-  if (rejectColonUsername && username.includes(':')) {
+  if (userInput && username.includes(':')) {
     throw new Error('WebDAV username must not contain a colon');
   }
   if (!allowIncomplete || password) {
@@ -355,10 +374,10 @@ function normalizeDestination(
   destinationType: BackupDestinationType,
   destination: unknown,
   allowIncomplete = false,
-  rejectColonUsername = false
+  userInput = false
 ): BackupDestinationConfig {
   if (destinationType === 's3') return normalizeS3Destination(destination, allowIncomplete);
-  return normalizeWebDavDestination(destination, allowIncomplete, rejectColonUsername);
+  return normalizeWebDavDestination(destination, allowIncomplete, userInput);
 }
 
 function shouldPreserveBackupSecret(value: unknown): boolean {
@@ -445,7 +464,7 @@ function normalizeDestinationRecord(
   previousById: Map<string, BackupDestinationRecord>,
   index: number,
   fallbackTimezone: string,
-  rejectColonUsername = false,
+  userInput = false,
   storedSettings = false
 ): BackupDestinationRecord {
   if (!isPlainObject(input)) {
@@ -486,7 +505,7 @@ function normalizeDestinationRecord(
     type,
     withPreservedDestinationSecret(type, input.destination, previous),
     !schedule.enabled,
-    rejectColonUsername
+    userInput
   );
   // New S3 destinations default to a dedicated prefix so retention pruning
   // never scans a shared bucket root. Existing destinations keep their
@@ -581,7 +600,7 @@ function parseDestinations(
   rawDestinations: unknown,
   previousById: Map<string, BackupDestinationRecord>,
   fallbackTimezone: string,
-  rejectColonUsername = false,
+  userInput = false,
   storedSettings = false
 ): BackupDestinationRecord[] {
   if (!Array.isArray(rawDestinations)) {
@@ -591,7 +610,7 @@ function parseDestinations(
     throw new Error(`You can save up to ${MAX_BACKUP_DESTINATIONS} backup destinations`);
   }
 
-  const destinations = rawDestinations.map((entry, index) => normalizeDestinationRecord(entry, previousById, index, fallbackTimezone, rejectColonUsername, storedSettings));
+  const destinations = rawDestinations.map((entry, index) => normalizeDestinationRecord(entry, previousById, index, fallbackTimezone, userInput, storedSettings));
   const ids = new Set<string>();
   for (const destination of destinations) {
     if (ids.has(destination.id)) {

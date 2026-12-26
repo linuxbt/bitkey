@@ -1,6 +1,6 @@
 import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import ConfirmDialog from '@/components/ConfirmDialog';
+import ConfirmDialog, { useDialogFocusTrap } from '@/components/ConfirmDialog';
 import {
   type AdminBackupImportResponse,
   type AdminBackupRunResponse,
@@ -234,6 +234,10 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
   const [, setLocalError] = useState('');
   const [restoreProgress, setRestoreProgress] = useState<BackupProgressState | null>(null);
   const [restoreElapsedSeconds, setRestoreElapsedSeconds] = useState(0);
+  // deep18240: the progress overlay is a modal dialog like the other
+  // standalone dialogs (import summary, password history, TOTP QR):
+  // initial focus moves inside, Tab wraps, focus restores on close.
+  const restoreProgressTrap = useDialogFocusTrap<HTMLElement>(!!restoreProgress);
   const [confirmLocalRestoreOpen, setConfirmLocalRestoreOpen] = useState(false);
   const [confirmReplaceOpen, setConfirmReplaceOpen] = useState(false);
   const [confirmRemoteReplaceOpen, setConfirmRemoteReplaceOpen] = useState(false);
@@ -1243,7 +1247,7 @@ export default function BackupCenterPage(props: BackupCenterPageProps) {
 
       {restoreProgress && typeof document !== 'undefined' ? createPortal((
         <div className="restore-progress-overlay">
-          <section className="restore-progress-card restore-progress-modal">
+          <section ref={restoreProgressTrap.ref} tabIndex={-1} onKeyDown={restoreProgressTrap.onKeyDown} className="restore-progress-card restore-progress-modal" role="dialog" aria-modal="true" aria-label={t(getBackupProgressTitleKey(restoreProgress))}>
           <div className="restore-progress-head">
             <div>
               <div className="restore-progress-kicker">{t('txt_backup_progress_kicker')}</div>

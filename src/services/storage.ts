@@ -636,7 +636,25 @@ export class StorageService {
     domainSettings: ReturnType<typeof mapUserDomainSettingsRow> | null;
   }> {
     await ensureAccountPasskeySchema(this.db);
+    // deep18240: ensure the revision row exists as the FIRST
+    // statement of the same batch. With no row, the old code read
+    // the body in the batch and only then inserted/re-read the
+    // revision (getRevisionDate), so a write landing between the
+    // batch and that insert paired its newer revision stamp with
+    // the older body — the client then believed itself current
+    // and never resynced the missed write. Inserting inside the
+    // batch (not a pre-batch round trip: sync speed matters, and
+    // the batch is one snapshot) makes stamp and body atomic.
+    // The EXISTS guard keeps a vanished user from FK-failing the
+    // whole snapshot; that case falls back to the epoch stamp
+    // below, which forces a resync instead of inventing a
+    // post-body revision.
     const statements: D1PreparedStatement[] = [
+      this.db.prepare(
+        'INSERT INTO user_revisions(user_id, revision_date) ' +
+        'SELECT ?, ? WHERE EXISTS(SELECT 1 FROM users WHERE id = ?) ' +
+        'ON CONFLICT(user_id) DO NOTHING'
+      ).bind(userId, new Date().toISOString(), userId),
       this.db.prepare('SELECT revision_date FROM user_revisions WHERE user_id = ?').bind(userId),
       this.db.prepare('SELECT * FROM webauthn_credentials WHERE user_id = ? ORDER BY created_at ASC').bind(userId),
       allCiphersStatement(this.db, userId),
@@ -647,10 +665,13 @@ export class StorageService {
     if (!options.excludeDomains) statements.push(userDomainSettingsStatement(this.db, userId));
     const results = await this.batchStatements(statements);
     let index = 0;
+    index++; // revision-row ensure insert; the SELECT below reads it back
     const revisionResult = results[index++];
     const passkeyResult = results[index++];
-    const revisionDate = revisionResult?.results?.[0]?.revision_date
-      ?? await this.getRevisionDate(userId);
+    const storedRevisionDate = revisionResult?.results?.[0]?.revision_date;
+    const revisionDate = typeof storedRevisionDate === 'string' && storedRevisionDate
+      ? storedRevisionDate
+      : '1970-01-01T00:00:00.000Z';
     const ciphers = mapCipherRows(results[index++]?.results);
     const folders = mapFolderRows(results[index++]?.results);
     const sends = options.excludeSends
