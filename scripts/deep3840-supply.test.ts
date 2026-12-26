@@ -75,9 +75,17 @@ test('deep3840: build/deploy:kv run templates-only gate, ensure-kv pinned', () =
     'templates gate must run before ensure-kv/deploy',
   );
   // Explicit config: a stray BITKEY_WRANGLER_CONFIG must not redirect
-  // the KV pin away from the config deploy:kv actually deploys.
+  // the KV pin away from the config deploy:kv actually deploys. The pin
+  // lands in the gitignored wrangler.deploy.toml copy, never the tracked
+  // template (wrangler's custom build re-runs `npm run build`, whose
+  // templates-only gate would reject a pinned template — CF build
+  // failure 2026-12-26).
   assert.ok(
-    pkg.scripts['deploy:kv'].includes('node scripts/ensure-kv.cjs wrangler.kv.toml'),
+    pkg.scripts['deploy:kv'].includes('node scripts/ensure-kv.cjs wrangler.deploy.toml'),
+    pkg.scripts['deploy:kv'],
+  );
+  assert.ok(
+    pkg.scripts['deploy:kv'].includes('node scripts/worker.cjs deploy -c wrangler.deploy.toml'),
     pkg.scripts['deploy:kv'],
   );
 });
