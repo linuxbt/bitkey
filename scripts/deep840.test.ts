@@ -91,6 +91,13 @@ test('CodeQL suppression registry reconciles with source directives', () => {
       read(entry.file).includes(`// codeql[${entry.id}]`),
       `${entry.file} missing directive for ${entry.id}`
     );
+    // Alerts #91/#161 stayed open with only the preceding-line
+    // codeql[...] form; the sink line must also carry the same-line
+    // lgtm[...] form the JS AlertSuppression query matches.
+    assert.ok(
+      read(entry.file).includes(`// lgtm[${entry.id}]`),
+      `${entry.file} missing same-line lgtm directive for ${entry.id}`
+    );
   }
   // And every directive in the tree is registered.
   const scan = (dir: string): string[] => readdirSync(new URL(`../${dir}`, import.meta.url), { withFileTypes: true })

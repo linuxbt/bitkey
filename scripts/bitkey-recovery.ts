@@ -200,24 +200,12 @@ export async function keygen(options: KeygenOptions): Promise<KeygenOutput> {
     const previous = new Map<string, { contents: Buffer; mode: number } | null>();
     for (const name of KEYGEN_FILES) {
       const target = join(options.outDir, name);
-      let stat;
-      try {
-        stat = lstatSync(target);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-          previous.set(name, null);
-          continue;
-        }
-        throw error;
-      }
-      if (stat.isSymbolicLink() || !stat.isFile()) {
-        previous.set(name, null);
-        continue;
-      }
-      // CodeQL js/file-system-race: read through a descriptor opened
-      // after the lstat gate, and take the mode from fstat of that
-      // same descriptor, so the contents and mode cannot come from
-      // two different files swapped in between check and use.
+      // CodeQL js/file-system-race (#163): no path-based check before
+      // the open — an lstat gate followed by openSync(target) is the
+      // check/use shape itself. Open directly with O_NOFOLLOW (a
+      // symlinked target fails ELOOP, snapshot stays null and
+      // writeAtomic refuses it later) and take type/mode/contents
+      // from fstat/read on that same descriptor.
       let fd: number;
       try {
         fd = openSync(
@@ -225,7 +213,8 @@ export async function keygen(options: KeygenOptions): Promise<KeygenOutput> {
           fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0)
         );
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' || code === 'ELOOP' || code === 'ENXIO') {
           previous.set(name, null);
           continue;
         }
@@ -427,7 +416,12 @@ export function readExternalBlobFile(
   for (const segments of layouts) {
     let current = externalBlobsDir;
     let usable = true;
-    for (let i = 0; i < segments.length; i += 1) {
+    // Intermediate segments only: lstat gates each directory level
+    // against symlink traversal. The final segment is opened
+    // directly below (O_NOFOLLOW) with no preceding path check —
+    // lstat-then-open on the same pathname is the
+    // js/file-system-race check/use shape (alert #163 class).
+    for (let i = 0; i < segments.length - 1; i += 1) {
       current = join(current, segments[i]);
       let stat;
       try {
@@ -439,20 +433,30 @@ export function readExternalBlobFile(
       if (stat.isSymbolicLink()) {
         throw new Error(`External attachment blob path is a symbolic link, refusing to follow it: ${current}`);
       }
-      const isLast = i === segments.length - 1;
-      if (isLast ? !stat.isFile() : !stat.isDirectory()) {
+      if (!stat.isDirectory()) {
         usable = false;
         break;
       }
     }
     if (!usable) continue;
-    const fd = openSync(
-      current,
-      fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0)
-    );
+    current = join(current, segments[segments.length - 1]);
+    let fd: number;
+    try {
+      fd = openSync(
+        current,
+        fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0)
+      );
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ELOOP') {
+        throw new Error(`External attachment blob path is a symbolic link, refusing to follow it: ${current}`);
+      }
+      if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ENXIO') continue;
+      throw error;
+    }
     try {
       const stat = fstatSync(fd);
-      if (!stat.isFile()) throw new Error(`Not a regular file: ${current}`);
+      if (!stat.isFile()) continue;
       if (stat.size > maxBytes) {
         throw new Error(`File is too large (${stat.size} bytes); the limit is ${maxBytes} bytes`);
       }

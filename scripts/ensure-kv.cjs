@@ -327,7 +327,33 @@ function pinId(toml, id) {
 }
 
 function main() {
-  const toml = fs.readFileSync(CONFIG, 'utf8');
+  // CodeQL js/file-system-race (#164): the config pathname is opened
+  // exactly once, here, with no preceding path-based check; every
+  // later read / re-check / mode lookup goes through this descriptor
+  // (the previous shape read CONFIG by path, then re-opened it by
+  // path twice more — each re-open was a check/use pair).
+  const configFd = fs.openSync(CONFIG, 'r');
+  try {
+    runWithConfigFd(configFd);
+  } finally {
+    fs.closeSync(configFd);
+  }
+}
+
+function readConfigFd(configFd) {
+  const size = fs.fstatSync(configFd).size;
+  const buffer = Buffer.alloc(size);
+  let read = 0;
+  while (read < size) {
+    const chunk = fs.readSync(configFd, buffer, read, size - read, read);
+    if (chunk === 0) break;
+    read += chunk;
+  }
+  return buffer.subarray(0, read).toString('utf8');
+}
+
+function runWithConfigFd(configFd) {
+  const toml = readConfigFd(configFd);
   const kvBlock = findBindingBlock(toml, 'kv_namespaces', BINDING);
   if (!kvBlock) {
     // No KV binding: either an R2-only deployment (attachments live in
@@ -368,14 +394,10 @@ function main() {
   // deep4560: resolveId can take seconds over the network; if the
   // config changed meanwhile, pinning into the stale text and
   // renaming over it would silently roll back the user's edit.
-  const currentFd = fs.openSync(CONFIG, 'r');
-  let currentToml;
-  try {
-    currentToml = fs.readFileSync(currentFd, 'utf8');
-  } finally {
-    fs.closeSync(currentFd);
-  }
-  if (currentToml !== toml) {
+  // Re-read through the same descriptor: in-place edits show up in
+  // the content compare, and an atomic replace/delete drops the
+  // held inode's link count to 0.
+  if (fs.fstatSync(configFd).nlink === 0 || readConfigFd(configFd) !== toml) {
     throw new Error(
       `[ensure-kv] ${CONFIG_NAME} changed while resolving the namespace id; ` +
         'refusing to overwrite the newer edit — re-run the deploy.'
@@ -388,14 +410,9 @@ function main() {
   // truncated config behind.
   const tmpConfig = `${CONFIG}.tmp-${process.pid}`;
   // deep25440 F8: preserve the config's file mode across the atomic
-  // rename — a 0600 local config must not come back 0644.
-  const configFd = fs.openSync(CONFIG, 'r');
-  let configMode;
-  try {
-    configMode = fs.fstatSync(configFd).mode & 0o777;
-  } finally {
-    fs.closeSync(configFd);
-  }
+  // rename — a 0600 local config must not come back 0644. Mode comes
+  // from fstat on the descriptor held since main(), not a re-open.
+  const configMode = fs.fstatSync(configFd).mode & 0o777;
   // deep1080: O_EXCL ('wx') so a pre-planted symlink at the tmp path
   // cannot redirect the write. CodeQL js/file-system-race: write,
   // chmod, fsync and verify through the tmp descriptor itself; the

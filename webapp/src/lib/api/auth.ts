@@ -196,11 +196,12 @@ export function saveSession(session: PersistedSessionState | null): void {
   };
   // Reviewed false positive: persisted is whitelisted to { email, authMode }
   // above; no token, key or password reaches localStorage (see
-  // .github/codeql-exclusions.yml). The suppression directive below must
-  // stand alone on its own line or the analyzer ignores it.
+  // .github/codeql-exclusions.yml). Alert #161 stayed open with only the
+  // preceding-line codeql[...] directive, so the sink line also carries
+  // the same-line lgtm[...] form the JS AlertSuppression query matches.
   try {
     // codeql[js/clear-text-storage-of-sensitive-data]
-    localStorage.setItem(SESSION_KEY, JSON.stringify(persisted));
+    localStorage.setItem(SESSION_KEY, JSON.stringify(persisted)); // lgtm[js/clear-text-storage-of-sensitive-data]
   } catch {
     // deep55440 F1: blocked storage must not abort login/logout;
     // the in-memory session still applies for this page load.
@@ -870,8 +871,9 @@ function writeAccountAnchorPin(profile: Profile, pin: AccountAnchorPin): void {
   // verifying key); no password, token or private key is stored.
   // CodeQL taints the whole login result the profile came from, so it
   // cannot tell these public fields from the credentials (see
-  // .github/codeql-exclusions.yml). The suppression directive below
-  // must stand alone on its own line or the analyzer ignores it.
+  // .github/codeql-exclusions.yml). As at saveSession (alert #161),
+  // the sink carries both suppression forms: preceding-line
+  // the codeql directive and same-line lgtm directive.
   const record: AccountAnchorPin = {
     profileId: pin.profileId,
     publicKey: pin.publicKey,
@@ -879,7 +881,7 @@ function writeAccountAnchorPin(profile: Profile, pin: AccountAnchorPin): void {
   };
   try {
     // codeql[js/clear-text-storage-of-sensitive-data]
-    localStorage.setItem(accountAnchorPinKey(profile), JSON.stringify(record));
+    localStorage.setItem(accountAnchorPinKey(profile), JSON.stringify(record)); // lgtm[js/clear-text-storage-of-sensitive-data]
   } catch {
     throw accountAnchorPinError('Cannot pin the account signing key in local storage; refusing to trust server-supplied account keys.');
   }

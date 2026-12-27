@@ -1,10 +1,13 @@
 # CodeQL exclusions for this repository.
 #
 # Documentation only: CodeQL does not read this file. Each entry below is a
-# reviewed false positive suppressed in source with a standalone
-# `// codeql[<rule-id>]` directive immediately before the sink (the directive
-# must stand alone on its line; trailing rationale text makes the analyzer
-# ignore it). GitHub code scanning ignores SARIF suppressions, so
+# reviewed false positive suppressed in source at the sink with BOTH
+# forms: a standalone `// codeql[<rule-id>]` directive immediately
+# before the sink line AND a same-line `// lgtm[<rule-id>]` on the
+# sink line itself. The preceding-line form alone did not dismiss
+# alerts #91/#161 in this repo (the JS AlertSuppression query matches
+# the same-line lgtm form), so neither form may be dropped alone.
+# GitHub code scanning ignores SARIF suppressions, so
 # .github/workflows/codeql.yml also runs the AlertSuppression query pack and
 # the advanced-security/dismiss-alerts step (default branch only) to dismiss
 # the tagged alerts; removing the directive re-opens them. The rule itself

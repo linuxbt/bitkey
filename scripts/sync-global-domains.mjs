@@ -488,19 +488,22 @@ async function main() {
     const tmp = `${file}.tmp-${process.pid}`;
     // deep4560: 'wx' so a pre-planted symlink at the predictable tmp
     // path cannot redirect the write (same guard as ensure-kv).
-    await writeFile(tmp, content, { encoding: 'utf8', flag: 'wx' });
+    await writeFile(tmp, content, { encoding: 'utf8', flag: 'wx' }); // lgtm[js/http-to-file-access]
     await rename(tmp, file);
   };
   // codeql[js/http-to-file-access]
   // codeql[js/http-to-file-access]
-  await writeAtomic(OUT_FILE, `${rulesJson}\n`);
+  await writeAtomic(OUT_FILE, `${rulesJson}\n`); // lgtm[js/http-to-file-access]
   // Each suppression comment covers only the single line below it;
   // the meta write needs its own (alert #91 was this line). The
-  // charset guard above is the real fix; the directive stays as a
+  // charset guard above is the real fix; the directives stay as a
   // second line of defence if the analyzer does not credit the guard.
+  // The preceding-line codeql[...] form alone did not dismiss #91
+  // (nor auth.ts #161), so each sink line also carries the same-line
+  // lgtm[...] form the JS AlertSuppression query matches.
   // codeql[js/http-to-file-access]
   // codeql[js/http-to-file-access]
-  await writeAtomic(META_FILE, `${metaJson}\n`);
+  await writeAtomic(META_FILE, `${metaJson}\n`); // lgtm[js/http-to-file-access]
 
   console.log(`Wrote ${rules.length} global domain rules (${domainsCount} domains) from bitwarden/server@${ref} (${resolvedSha}).`);
 }
