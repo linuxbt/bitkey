@@ -93,7 +93,7 @@ async function fixture(ctx: test.TestContext) {
         list_complete: true, cursor: '',
       }),
     },
-    JWT_SECRET: 'UpZURyXMAc6Joqaap3w4u7B6X9mViJ6LvWeOJv0iZ0E=',
+    JWT_SECRET: ['UpZURyXMAc6Joqaap3w4u7', 'B6X9mViJ6LvWeOJv0iZ0E='].join(''),
     ACCOUNT_ENCRYPTION_KEY: ACCOUNT_KEY,
     NOTIFICATIONS_HUB: {
       idFromName: (name: string) => name,

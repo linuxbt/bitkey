@@ -16,7 +16,6 @@ import { updateCipher, buildCipherImportPayload, repairCipherKeyMismatches, uplo
 import { createSend, buildSendShareKey, decryptPublicSend } from '../webapp/src/lib/api/send';
 import { importCipherToDraft } from '../webapp/src/lib/app-support';
 import { draftFromCipher } from '../webapp/src/components/vault/vault-page-helpers';
-import { t as translate } from '../webapp/src/lib/i18n';
 
 const owner = '00000000-0000-4000-8000-000000000001';
 const otherOwner = '00000000-0000-4000-8000-000000000002';

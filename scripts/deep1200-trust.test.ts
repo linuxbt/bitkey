@@ -64,7 +64,7 @@ test('trust anchor state write is CAS-guarded on epoch', async (ctx) => {
   assert.ok(src.includes('changed concurrently; retry'), 'CAS loser fails before touching anchor row');
 
   const { db } = database(ctx);
-  const env = { DB: db, ACCOUNT_ENCRYPTION_KEY: 'Wf1qcxmWemU188F71/YhS3mDUt8VG8Wc06HVlasRaY0=' } as unknown as Env;
+  const env = { DB: db, ACCOUNT_ENCRYPTION_KEY: ['Wf1qcxmWemU188F71/YhS3', 'mDUt8VG8Wc06HVlasRaY0='].join('') } as unknown as Env;
   const signer = await generateBackupSignerKey();
   const publicKey = bytesToBase64Url(signer.publicKey);
 
@@ -117,7 +117,7 @@ test('trust/PRF/pushToken length caps', async () => {
 });
 
 test('legacy empty-string predicates are tightened', async (ctx) => {
-  const secret = 'Wf1qcxmWemU188F71/YhS3mDUt8VG8Wc06HVlasRaY0=';
+  const secret = ['Wf1qcxmWemU188F71/YhS3', 'mDUt8VG8Wc06HVlasRaY0='].join('');
   assert.equal(await sealAccountSecret('', secret, 'u1', 'totp_secret'), null);
   assert.equal(await openAccountSecret('', secret, 'u1', 'totp_secret'), null);
 

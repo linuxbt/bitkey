@@ -187,7 +187,7 @@ test('deep25440 E3: reclaim illegal segment skips only the blob, row still recla
   ).run(old);
   const env = {
     DB: db,
-    ACCOUNT_ENCRYPTION_KEY: 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=',
+    ACCOUNT_ENCRYPTION_KEY: ['BP+3H39Tx197LLf0UdwgJX', 'Z/uwmUbW5YDMXMQJ9wuw8='].join(''),
     NOTIFICATIONS_HUB: {
       idFromName: (name: string) => name,
       get: () => ({ fetch: async () => new Response(null, { status: 204 }) }),

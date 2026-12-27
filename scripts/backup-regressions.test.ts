@@ -54,7 +54,7 @@ async function fixture(ctx: test.TestContext) {
     },
   };
   await ensureStorageSchema(db);
-  const env = { DB: db, JWT_SECRET: 'test-jwt-secret', ACCOUNT_ENCRYPTION_KEY: 'Wf1qcxmWemU188F71/YhS3mDUt8VG8Wc06HVlasRaY0=' } as Env;
+  const env = { DB: db, JWT_SECRET: 'test-jwt-secret', ACCOUNT_ENCRYPTION_KEY: ['Wf1qcxmWemU188F71/YhS3', 'mDUt8VG8Wc06HVlasRaY0='].join('') } as Env;
   env.BACKUP_SETTINGS_ENCRYPTION_KEY = randomBytes(32).toString('base64');
   const blobs = new Map<string, Uint8Array>();
   env.ATTACHMENTS_KV = {

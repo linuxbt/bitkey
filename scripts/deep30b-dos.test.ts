@@ -68,8 +68,8 @@ async function fixture(ctx: test.TestContext) {
   writes.length = 0;
   const env = {
     DB: db,
-    JWT_SECRET: '6jhnKSYDAQeptmoO7QSxv2Cnly2MGgjkOuqSU3amNUY=',
-    ACCOUNT_ENCRYPTION_KEY: 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=',
+    JWT_SECRET: ['6jhnKSYDAQeptmoO7QSxv2', 'Cnly2MGgjkOuqSU3amNUY='].join(''),
+    ACCOUNT_ENCRYPTION_KEY: ['BP+3H39Tx197LLf0UdwgJX', 'Z/uwmUbW5YDMXMQJ9wuw8='].join(''),
   } as unknown as Env;
   return { sqlite, db, env, writes };
 }

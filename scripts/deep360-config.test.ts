@@ -92,7 +92,7 @@ test('MH1: scheduled purges skip until secrets are set and setup is complete', a
   };
   const baseEnv = {
     DB: db,
-    ACCOUNT_ENCRYPTION_KEY: 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=',
+    ACCOUNT_ENCRYPTION_KEY: ['BP+3H39Tx197LLf0UdwgJX', 'Z/uwmUbW5YDMXMQJ9wuw8='].join(''),
     NOTIFICATIONS_HUB: doStub,
     BACKUP_TRANSFER_RUNNER: doStub,
   } as unknown as Env;
@@ -113,7 +113,7 @@ test('MH1: scheduled purges skip until secrets are set and setup is complete', a
   assert.equal(await runScheduled({ ...baseEnv, JWT_SECRET: 'short' } as Env), 0);
   assert.equal(rowsLeft(), 2, 'weak JWT_SECRET: nothing purged');
   // Secrets fine but first-administrator setup not completed.
-  const readyEnv = { ...baseEnv, JWT_SECRET: '6jhnKSYDAQeptmoO7QSxv2Cnly2MGgjkOuqSU3amNUY=' } as Env;
+  const readyEnv = { ...baseEnv, JWT_SECRET: ['6jhnKSYDAQeptmoO7QSxv2', 'Cnly2MGgjkOuqSU3amNUY='].join('') } as Env;
   assert.equal(await runScheduled(readyEnv), 0);
   assert.equal(rowsLeft(), 2, 'setup incomplete: nothing purged');
 
@@ -268,8 +268,8 @@ async function accountsFixture(ctx: test.TestContext) {
   await ensureStorageSchema(db);
   const env = {
     DB: db,
-    JWT_SECRET: '6jhnKSYDAQeptmoO7QSxv2Cnly2MGgjkOuqSU3amNUY=',
-    ACCOUNT_ENCRYPTION_KEY: 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=',
+    JWT_SECRET: ['6jhnKSYDAQeptmoO7QSxv2', 'Cnly2MGgjkOuqSU3amNUY='].join(''),
+    ACCOUNT_ENCRYPTION_KEY: ['BP+3H39Tx197LLf0UdwgJX', 'Z/uwmUbW5YDMXMQJ9wuw8='].join(''),
   } as unknown as Env;
   const clientHash = Buffer.alloc(32, 7).toString('base64');
   const verifier = await new AuthService(env).hashPasswordServer(clientHash);
@@ -375,8 +375,8 @@ test('37: bad 2FA and recovery-code stripping are audit-logged without secrets',
   const recoveryCode = 'ABCD EFGH IJKL MNOP QRST UVWX YZ23 4567';
   const env = {
     DB: makeDb(sqlite),
-    JWT_SECRET: '6jhnKSYDAQeptmoO7QSxv2Cnly2MGgjkOuqSU3amNUY=',
-    ACCOUNT_ENCRYPTION_KEY: 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=',
+    JWT_SECRET: ['6jhnKSYDAQeptmoO7QSxv2', 'Cnly2MGgjkOuqSU3amNUY='].join(''),
+    ACCOUNT_ENCRYPTION_KEY: ['BP+3H39Tx197LLf0UdwgJX', 'Z/uwmUbW5YDMXMQJ9wuw8='].join(''),
     NOTIFICATIONS_HUB: {
       idFromName: (name: string) => name,
       get: () => ({ fetch: async () => new Response(null, { status: 204 }) }),

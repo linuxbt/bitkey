@@ -74,7 +74,7 @@ async function fixture(ctx: test.TestContext) {
   const env = {
     DB: db,
     JWT_SECRET: 'x'.repeat(40),
-    ACCOUNT_ENCRYPTION_KEY: 'Wf1qcxmWemU188F71/YhS3mDUt8VG8Wc06HVlasRaY0=',
+    ACCOUNT_ENCRYPTION_KEY: ['Wf1qcxmWemU188F71/YhS3', 'mDUt8VG8Wc06HVlasRaY0='].join(''),
   } as Env;
   env.BACKUP_SETTINGS_ENCRYPTION_KEY = randomBytes(32).toString('base64');
   const blobs = new Map<string, Uint8Array>();

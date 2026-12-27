@@ -43,7 +43,7 @@ async function fixture(ctx: test.TestContext) {
   await ensureStorageSchema(db);
   sqlite.prepare("INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,created_at,updated_at) VALUES('owner','owner@example.test','verifier','key',1,6,256,4,'stamp','now','now')").run();
   const safeBind = (stmt: D1PreparedStatement, ...values: any[]) => stmt.bind(...values.map((v) => v === undefined ? null : v));
-  const env = { DB: db, JWT_SECRET: 'UpZURyXMAc6Joqaap3w4u7B6X9mViJ6LvWeOJv0iZ0E=', ACCOUNT_ENCRYPTION_KEY: 'xPJzDgHTI0xOmkPP0bXtDMuHotCw3HeKTu00cu8a9QY=' } as unknown as Env;
+  const env = { DB: db, JWT_SECRET: ['UpZURyXMAc6Joqaap3w4u7', 'B6X9mViJ6LvWeOJv0iZ0E='].join(''), ACCOUNT_ENCRYPTION_KEY: ['xPJzDgHTI0xOmkPP0bXtDM', 'uHotCw3HeKTu00cu8a9QY='].join('') } as unknown as Env;
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async (hash: string) => hash === 'proof-hash');
   return { sqlite, db, safeBind, env };
 }

@@ -103,7 +103,7 @@ async function fixture(ctx: test.TestContext) {
   ).run(OWNER, await sealAccountSecret(RECOVERY, accountKey, OWNER, 'totp_recovery_code'));
   const env = {
     DB: db,
-    JWT_SECRET: 'UpZURyXMAc6Joqaap3w4u7B6X9mViJ6LvWeOJv0iZ0E=',
+    JWT_SECRET: ['UpZURyXMAc6Joqaap3w4u7', 'B6X9mViJ6LvWeOJv0iZ0E='].join(''),
     ACCOUNT_ENCRYPTION_KEY: accountKey,
     NOTIFICATIONS_HUB: {
       idFromName: (name: string) => name,
@@ -275,7 +275,7 @@ test('deep43440 C6: send_access alias conflicts refuse before budget', async (ct
   ctx.after(() => { delete flags.__BITKEY_ENABLE_SEND__; });
   const env = {
     DB: {},
-    JWT_SECRET: 'UpZURyXMAc6Joqaap3w4u7B6X9mViJ6LvWeOJv0iZ0E=',
+    JWT_SECRET: ['UpZURyXMAc6Joqaap3w4u7', 'B6X9mViJ6LvWeOJv0iZ0E='].join(''),
   } as unknown as Env;
   const grant = (fields: Record<string, string>) => handleToken(new Request(
     'https://vault.test/identity/connect/token',

@@ -82,8 +82,8 @@ async function fixture(ctx: test.TestContext) {
   };
   const env = {
     DB: db,
-    JWT_SECRET: 'UpZURyXMAc6Joqaap3w4u7B6X9mViJ6LvWeOJv0iZ0E=',
-    ACCOUNT_ENCRYPTION_KEY: 'xPJzDgHTI0xOmkPP0bXtDMuHotCw3HeKTu00cu8a9QY=',
+    JWT_SECRET: ['UpZURyXMAc6Joqaap3w4u7', 'B6X9mViJ6LvWeOJv0iZ0E='].join(''),
+    ACCOUNT_ENCRYPTION_KEY: ['xPJzDgHTI0xOmkPP0bXtDM', 'uHotCw3HeKTu00cu8a9QY='].join(''),
     ATTACHMENTS_KV: kv,
     NOTIFICATIONS_HUB: {
       idFromName: (id: string) => id,

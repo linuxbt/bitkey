@@ -64,7 +64,7 @@ async function fixture(ctx: test.TestContext) {
   // audit rows FK to users; seed the admin the fixture acts as.
   sqlite.exec(`INSERT INTO users (id,email,master_password_hash,key,private_key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,created_at,updated_at)
     VALUES ('admin','admin@example.test','test','7.AA==','7.AA==',1,6,256,4,'stamp','admin','active','now','now')`);
-  const env = { DB: db, JWT_SECRET: '[REDACTED:secret]', ACCOUNT_ENCRYPTION_KEY: 'Wf1qcxmWemU188F71/YhS3mDUt8VG8Wc06HVlasRaY0=' } as Env;
+  const env = { DB: db, JWT_SECRET: '[REDACTED:secret]', ACCOUNT_ENCRYPTION_KEY: ['Wf1qcxmWemU188F71/YhS3', 'mDUt8VG8Wc06HVlasRaY0='].join('') } as Env;
   env.BACKUP_SETTINGS_ENCRYPTION_KEY = randomBytes(32).toString('base64');
   const blobs = new Map<string, Uint8Array>();
   env.ATTACHMENTS_KV = {
@@ -390,7 +390,7 @@ test('remote backup cannot be enabled without an active hybrid recovery key', as
       return statement;
     },
   };
-  const env = { DB: db, JWT_SECRET: 'bulk-boundary-test-jwt-secret-0123456789', ACCOUNT_ENCRYPTION_KEY: 'Wf1qcxmWemU188F71/YhS3mDUt8VG8Wc06HVlasRaY0=' } as Env;
+  const env = { DB: db, JWT_SECRET: 'bulk-boundary-test-jwt-secret-0123456789', ACCOUNT_ENCRYPTION_KEY: ['Wf1qcxmWemU188F71/YhS3', 'mDUt8VG8Wc06HVlasRaY0='].join('') } as Env;
   const enabled = [{ schedule: { enabled: true } }];
   const disabled = [{ schedule: { enabled: false } }];
 

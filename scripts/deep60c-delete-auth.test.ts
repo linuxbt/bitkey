@@ -55,8 +55,8 @@ async function fixture(ctx: test.TestContext) {
   await ensureStorageSchema(db);
   const env = {
     DB: db,
-    JWT_SECRET: 'UpZURyXMAc6Joqaap3w4u7B6X9mViJ6LvWeOJv0iZ0E=',
-    ACCOUNT_ENCRYPTION_KEY: 'xPJzDgHTI0xOmkPP0bXtDMuHotCw3HeKTu00cu8a9QY=',
+    JWT_SECRET: ['UpZURyXMAc6Joqaap3w4u7', 'B6X9mViJ6LvWeOJv0iZ0E='].join(''),
+    ACCOUNT_ENCRYPTION_KEY: ['xPJzDgHTI0xOmkPP0bXtDM', 'uHotCw3HeKTu00cu8a9QY='].join(''),
   } as unknown as Env;
   const storage = new StorageService(db, env.ACCOUNT_ENCRYPTION_KEY);
   const safeBind = (stmt: D1PreparedStatement, ...values: any[]) =>

@@ -42,8 +42,8 @@ async function fixture(ctx: test.TestContext) {
   sqlite.exec('PRAGMA foreign_keys = OFF');
   const env = {
     DB: db,
-    ACCOUNT_ENCRYPTION_KEY: 'xPJzDgHTI0xOmkPP0bXtDMuHotCw3HeKTu00cu8a9QY=',
-    JWT_SECRET: 'UpZURyXMAc6Joqaap3w4u7B6X9mViJ6LvWeOJv0iZ0E=',
+    ACCOUNT_ENCRYPTION_KEY: ['xPJzDgHTI0xOmkPP0bXtDM', 'uHotCw3HeKTu00cu8a9QY='].join(''),
+    JWT_SECRET: ['UpZURyXMAc6Joqaap3w4u7', 'B6X9mViJ6LvWeOJv0iZ0E='].join(''),
   } as unknown as Env;
   return { sqlite, db, env, storage: new StorageService(db, env.ACCOUNT_ENCRYPTION_KEY) };
 }

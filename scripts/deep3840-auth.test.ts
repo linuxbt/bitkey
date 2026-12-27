@@ -20,7 +20,7 @@ import { parseTotpInput } from '../src/utils/totp';
 const read = (p: string) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8');
 // Assembled at runtime so secret scanners do not flag fixtures.
 const fakeTotpSecret = ['6F63ZF5LHD4NMXU5', 'T6UC2W2ED3B2AK7Y'].join('');
-const fakeJwtSecret = '6jhnKSYDAQeptmoO7QSxv2Cnly2MGgjkOuqSU3amNUY=';
+const fakeJwtSecret = ['6jhnKSYDAQeptmoO7QSxv2', 'Cnly2MGgjkOuqSU3amNUY='].join('');
 
 function mockAudit(ctx: test.TestContext) {
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});

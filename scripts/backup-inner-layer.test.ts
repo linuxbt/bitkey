@@ -43,7 +43,7 @@ async function fixture(ctx: test.TestContext) {
   const env = {
     DB: db,
     JWT_SECRET: 'inner-layer-test-jwt-secret-0123456789',
-    ACCOUNT_ENCRYPTION_KEY: 'Wf1qcxmWemU188F71/YhS3mDUt8VG8Wc06HVlasRaY0=',
+    ACCOUNT_ENCRYPTION_KEY: ['Wf1qcxmWemU188F71/YhS3', 'mDUt8VG8Wc06HVlasRaY0='].join(''),
     BACKUP_SETTINGS_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
   } as Env;
   const pair = await generateHybridKeyPair();

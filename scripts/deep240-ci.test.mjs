@@ -382,7 +382,6 @@ const makeListEmptyThenCreate = () => {
     return `id = "${ID}"`;
   };
 };
-const listEmptyThenCreate = makeListEmptyThenCreate();
 
 test('14: R2-only config does not recreate a KV namespace', () => {
   const config = [

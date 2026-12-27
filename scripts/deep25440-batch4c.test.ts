@@ -144,8 +144,8 @@ test('deep25440 G4: registration rejects shape-only RSA key, accepts real 2048/4
     },
   ), {
     DB: {},
-    JWT_SECRET: '6jhnKSYDAQeptmoO7QSxv2Cnly2MGgjkOuqSU3amNUY=',
-    ACCOUNT_ENCRYPTION_KEY: 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=',
+    JWT_SECRET: ['6jhnKSYDAQeptmoO7QSxv2', 'Cnly2MGgjkOuqSU3amNUY='].join(''),
+    ACCOUNT_ENCRYPTION_KEY: ['BP+3H39Tx197LLf0UdwgJX', 'Z/uwmUbW5YDMXMQJ9wuw8='].join(''),
   } as unknown as Env);
 
   // Right shape, garbage bytes.

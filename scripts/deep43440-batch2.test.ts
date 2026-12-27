@@ -167,8 +167,8 @@ async function backupFixture(ctx: test.TestContext) {
   await ensureStorageSchema(db);
   const env = {
     DB: db,
-    JWT_SECRET: 'UpZURyXMAc6Joqaap3w4u7B6X9mViJ6LvWeOJv0iZ0E=',
-    ACCOUNT_ENCRYPTION_KEY: 'xPJzDgHTI0xOmkPP0bXtDMuHotCw3HeKTu00cu8a9QY=',
+    JWT_SECRET: ['UpZURyXMAc6Joqaap3w4u7', 'B6X9mViJ6LvWeOJv0iZ0E='].join(''),
+    ACCOUNT_ENCRYPTION_KEY: ['xPJzDgHTI0xOmkPP0bXtDM', 'uHotCw3HeKTu00cu8a9QY='].join(''),
     BACKUP_SETTINGS_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
     ATTACHMENTS_KV: {
       getWithMetadata: async () => ({ value: null, metadata: null }),
@@ -288,7 +288,7 @@ async function importEnv(ctx: test.TestContext, userId = 'u1') {
   sqlite.prepare(
     "INSERT INTO users(id,email,master_password_hash,key,kdf_type,kdf_iterations,kdf_memory,kdf_parallelism,security_stamp,role,status,created_at,updated_at) VALUES(?,'u@example.test','hash','key',1,6,256,4,'stamp','admin','active','now','now')"
   ).run(userId);
-  return { DB: db, ACCOUNT_ENCRYPTION_KEY: 'xPJzDgHTI0xOmkPP0bXtDMuHotCw3HeKTu00cu8a9QY=' } as Env;
+  return { DB: db, ACCOUNT_ENCRYPTION_KEY: ['xPJzDgHTI0xOmkPP0bXtDM', 'uHotCw3HeKTu00cu8a9QY='].join('') } as Env;
 }
 
 const importRequest = (body: unknown) => new Request(

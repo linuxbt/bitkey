@@ -129,7 +129,7 @@ test('device permanent trust and single-device deletion require fresh password p
   ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
   ctx.mock.method(AuthService.prototype, 'verifyPassword', async (hash: string) => hash === 'correct');
   const trust = ctx.mock.method(StorageService.prototype, 'updateTrustedTwoFactorTokensExpiryByDevice', async () => 1);
-  const remove = ctx.mock.method(StorageService.prototype, 'deleteDevice', async () => false);
+  ctx.mock.method(StorageService.prototype, 'deleteDevice', async () => false);
   ctx.mock.method(StorageService.prototype, 'getDevice', async () => null);
   ctx.mock.method(StorageService.prototype, 'hasExtendableTrustedTwoFactorTokenByDevice', async () => true);
   // Delete precheck sees targets on each submit; the residue check

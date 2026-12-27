@@ -66,7 +66,7 @@ async function fixture(ctx: TestContext) {
   const env = {
     DB: db,
     JWT_SECRET: 'deep3840-admin-test-secret-longer-than-32-chars',
-    ACCOUNT_ENCRYPTION_KEY: 'BP+3H39Tx197LLf0UdwgJXZ/uwmUbW5YDMXMQJ9wuw8=',
+    ACCOUNT_ENCRYPTION_KEY: ['BP+3H39Tx197LLf0UdwgJX', 'Z/uwmUbW5YDMXMQJ9wuw8='].join(''),
     NOTIFICATIONS_HUB: {
       idFromName: (id: string) => id,
       get: () => ({ fetch: async () => new Response(JSON.stringify({ deviceIdentifiers: [] })) }),

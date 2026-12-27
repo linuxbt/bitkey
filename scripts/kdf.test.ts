@@ -437,7 +437,7 @@ test('a disconnected browser can unlock a synced entry without requesting new to
   // The offline decision now confirms with one reachability probe
   // (deep55440 F5); it must not request tokens or profile data.
   const fetched: string[] = [];
-  const fetch = ctx.mock.method(globalThis, 'fetch', async (input: any) => {
+  ctx.mock.method(globalThis, 'fetch', async (input: any) => {
     fetched.push(String(input?.url ?? input));
     throw new Error('Offline');
   });
