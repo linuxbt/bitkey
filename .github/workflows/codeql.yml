@@ -41,14 +41,18 @@ jobs:
         include:
           - language: actions
             build-mode: none
-            packs: ""
+            extra-queries: ""
           - language: javascript-typescript
             build-mode: none
             # AlertSuppression tags results matched by in-source
             # // codeql[<rule-id>] comments with SARIF suppressions[] so the
             # dismiss-alerts step below can dismiss them; GitHub code
-            # scanning itself ignores SARIF suppressions.
-            packs: "codeql/javascript-queries:AlertSuppression.ql"
+            # scanning itself ignores SARIF suppressions. It must go
+            # through the init action's `queries` input: `packs` takes
+            # scope/name pack references, and passing the pack:query
+            # spec there meant the query never ran and no suppression
+            # was ever tagged (alerts #91/#161/#165/#166 stayed open).
+            extra-queries: ",codeql/javascript-queries:AlertSuppression.ql"
 
     steps:
       - name: Checkout repository
@@ -66,8 +70,7 @@ jobs:
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
-          queries: security-extended,security-and-quality
-          packs: ${{ matrix.packs }}
+          queries: security-extended,security-and-quality${{ matrix.extra-queries }}
 
       - name: Perform CodeQL Analysis
         id: analyze

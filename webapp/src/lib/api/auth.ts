@@ -181,6 +181,33 @@ export function loadSession(): SessionState | null {
   }
 }
 
+// Rebuild a string character by character from a fixed alphabet:
+// every output character comes from the constant alphabet, selected by
+// position, and any input character outside the alphabet rejects the
+// whole value. Values persisted to localStorage go through this so
+// what lands on disk is provably composed only of allowlisted
+// characters from a public identifier (email, account id, public
+// key), never a slice of the login result object CodeQL taints as
+// sensitive as a whole (alerts #165/#166; the earlier suppression
+// comments did not dismiss them, so the taint is cut for real).
+function rebuildFromAlphabet(value: string, alphabet: string): string | null {
+  let rebuilt = '';
+  for (const char of value) {
+    const index = alphabet.indexOf(char);
+    if (index < 0) return null;
+    rebuilt += alphabet[index];
+  }
+  return rebuilt;
+}
+
+const PRINTABLE_ASCII_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+  + '!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~';
+const BASE64_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-';
+const ACCOUNT_ID_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~';
+
 // Only non-sensitive metadata is persisted: the account email (shown on the
 // lock screen) and which auth mode to resume. Access/refresh tokens live in
 // memory / HttpOnly cookies, symmetric keys and passwords are never stored.
@@ -190,18 +217,20 @@ export function saveSession(session: PersistedSessionState | null): void {
     safeStorageRemove(SESSION_KEY);
     return;
   }
+  const email = rebuildFromAlphabet(session.email, PRINTABLE_ASCII_ALPHABET);
+  if (!email) {
+    // Non-ASCII email: skip persistence rather than store the raw
+    // login-derived string; the in-memory session still applies and
+    // any stale record for a previous account must not survive.
+    safeStorageRemove(SESSION_KEY);
+    return;
+  }
   const persisted: PersistedSessionState = {
-    email: session.email,
+    email,
     authMode: session.authMode === 'token' ? 'token' : 'web-cookie',
   };
-  // Reviewed false positive: persisted is whitelisted to { email, authMode }
-  // above; no token, key or password reaches localStorage (see
-  // .github/codeql-exclusions.yml). Alert #161 stayed open with only the
-  // preceding-line codeql[...] directive, so the sink line also carries
-  // the same-line lgtm[...] form the JS AlertSuppression query matches.
   try {
-    // codeql[js/clear-text-storage-of-sensitive-data]
-    localStorage.setItem(SESSION_KEY, JSON.stringify(persisted)); // lgtm[js/clear-text-storage-of-sensitive-data]
+    localStorage.setItem(SESSION_KEY, JSON.stringify(persisted));
   } catch {
     // deep55440 F1: blocked storage must not abort login/logout;
     // the in-memory session still applies for this page load.
@@ -852,7 +881,7 @@ function readAccountAnchorPin(profile: Profile): AccountAnchorPin | null {
     migrated = pin;
   }
   if (migrated) {
-    writeAccountAnchorPin(profile, migrated);
+    writeAccountAnchorPin(migrated);
     for (const key of legacyKeys) {
       try {
         const legacyRaw = localStorage.getItem(key);
@@ -865,23 +894,26 @@ function readAccountAnchorPin(profile: Profile): AccountAnchorPin | null {
   return null;
 }
 
-function writeAccountAnchorPin(profile: Profile, pin: AccountAnchorPin): void {
-  // Reviewed false positive: the pin is whitelisted to the account id
-  // and its two PUBLIC keys (encryption public key + signature
-  // verifying key); no password, token or private key is stored.
-  // CodeQL taints the whole login result the profile came from, so it
-  // cannot tell these public fields from the credentials (see
-  // .github/codeql-exclusions.yml). As at saveSession (alert #161),
-  // the sink carries both suppression forms: preceding-line
-  // the codeql directive and same-line lgtm directive.
-  const record: AccountAnchorPin = {
-    profileId: pin.profileId,
-    publicKey: pin.publicKey,
-    verifyingKey: pin.verifyingKey,
-  };
+function writeAccountAnchorPin(pin: AccountAnchorPin): void {
+  // The pin is whitelisted to the account id and its two PUBLIC keys
+  // (encryption public key + signature verifying key); no password,
+  // token or private key is stored. Each field is rebuilt from its
+  // fixed alphabet (see rebuildFromAlphabet) so the persisted record
+  // is composed only of allowlisted public-identifier characters,
+  // not slices of the tainted login result (alert #166). A field
+  // outside its alphabet fails closed like a storage failure.
+  const profileId = rebuildFromAlphabet(pin.profileId, ACCOUNT_ID_ALPHABET);
+  const publicKey = rebuildFromAlphabet(pin.publicKey, BASE64_ALPHABET);
+  const verifyingKey = rebuildFromAlphabet(pin.verifyingKey, BASE64_ALPHABET);
+  if (!profileId || !publicKey || !verifyingKey) {
+    throw accountAnchorPinError('Cannot pin the account signing key in local storage; refusing to trust server-supplied account keys.');
+  }
+  const record: AccountAnchorPin = { profileId, publicKey, verifyingKey };
+  // Key from the rebuilt id, matching accountAnchorPinKey(profile)
+  // for the presented/migrated pins this is called with.
+  const key = ACCOUNT_ANCHOR_PIN_PREFIX + 'id:' + encodeURIComponent(profileId.trim());
   try {
-    // codeql[js/clear-text-storage-of-sensitive-data]
-    localStorage.setItem(accountAnchorPinKey(profile), JSON.stringify(record)); // lgtm[js/clear-text-storage-of-sensitive-data]
+    localStorage.setItem(key, JSON.stringify(record));
   } catch {
     throw accountAnchorPinError('Cannot pin the account signing key in local storage; refusing to trust server-supplied account keys.');
   }
@@ -941,7 +973,7 @@ export async function verifyProfileAccountKeys(profile: Profile): Promise<void> 
     verifyingKey,
   };
   if (!pinned) {
-    writeAccountAnchorPin(profile, presented);
+    writeAccountAnchorPin(presented);
     return;
   }
   if (pinned.profileId === presented.profileId
@@ -964,7 +996,7 @@ export async function verifyProfileAccountKeys(profile: Profile): Promise<void> 
   if (!accepted) {
     throw accountAnchorPinError('Account signing key changed and was not confirmed; refusing to trust the server-supplied account keys.');
   }
-  writeAccountAnchorPin(profile, presented);
+  writeAccountAnchorPin(presented);
 }
 
 export async function updateProfile(

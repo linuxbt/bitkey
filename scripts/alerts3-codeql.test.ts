@@ -16,13 +16,14 @@ test('#125 kdf worker rejects a foreign message origin but keeps the empty dedic
   );
 });
 
-test('#127 account anchor pin stores only whitelisted public fields under a standalone suppression', () => {
+test('#127/#166 account anchor pin stores only alphabet-rebuilt public fields, no suppression', () => {
   const auth = read('webapp/src/lib/api/auth.ts');
-  assert.match(auth, /const record: AccountAnchorPin = \{\s+profileId: pin\.profileId,\s+publicKey: pin\.publicKey,\s+verifyingKey: pin\.verifyingKey,\s+\};/);
-  assert.match(
-    auth,
-    /\/\/ codeql\[js\/clear-text-storage-of-sensitive-data\]\n\s+localStorage\.setItem\(accountAnchorPinKey\(profile\), JSON\.stringify\(record\)\);/,
-  );
+  assert.match(auth, /const profileId = rebuildFromAlphabet\(pin\.profileId, ACCOUNT_ID_ALPHABET\);/);
+  assert.match(auth, /const publicKey = rebuildFromAlphabet\(pin\.publicKey, BASE64_ALPHABET\);/);
+  assert.match(auth, /const verifyingKey = rebuildFromAlphabet\(pin\.verifyingKey, BASE64_ALPHABET\);/);
+  assert.match(auth, /const record: AccountAnchorPin = \{ profileId, publicKey, verifyingKey \};/);
+  assert.doesNotMatch(auth, /codeql\[js\/clear-text-storage-of-sensitive-data\]/);
+  assert.doesNotMatch(auth, /lgtm\[js\/clear-text-storage-of-sensitive-data\]/);
 });
 
 test('#91 both global-domain writes sit behind charset guards and their own suppression line', () => {

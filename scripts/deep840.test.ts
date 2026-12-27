@@ -85,15 +85,15 @@ test('CodeQL suppression registry reconciles with source directives', () => {
   const registry = read('.github/codeql-exclusions.yml');
   const entries = [...registry.matchAll(/- id: (\S+)\n\s+file: (\S+)/g)]
     .map((m) => ({ id: m[1], file: m[2] }));
-  assert.ok(entries.length >= 2);
+  assert.ok(entries.length >= 1);
   for (const entry of entries) {
     assert.ok(
       read(entry.file).includes(`// codeql[${entry.id}]`),
       `${entry.file} missing directive for ${entry.id}`
     );
-    // Alerts #91/#161 stayed open with only the preceding-line
-    // codeql[...] form; the sink line must also carry the same-line
-    // lgtm[...] form the JS AlertSuppression query matches.
+    // Both directive forms stay registered; the AlertSuppression
+    // query itself is wired via the workflow `queries` input (the
+    // `packs` input never ran it, alerts #91/#161/#165/#166).
     assert.ok(
       read(entry.file).includes(`// lgtm[${entry.id}]`),
       `${entry.file} missing same-line lgtm directive for ${entry.id}`

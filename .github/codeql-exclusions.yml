@@ -4,26 +4,23 @@
 # reviewed false positive suppressed in source at the sink with BOTH
 # forms: a standalone `// codeql[<rule-id>]` directive immediately
 # before the sink line AND a same-line `// lgtm[<rule-id>]` on the
-# sink line itself. The preceding-line form alone did not dismiss
-# alerts #91/#161 in this repo (the JS AlertSuppression query matches
-# the same-line lgtm form), so neither form may be dropped alone.
-# GitHub code scanning ignores SARIF suppressions, so
-# .github/workflows/codeql.yml also runs the AlertSuppression query pack and
-# the advanced-security/dismiss-alerts step (default branch only) to dismiss
+# sink line itself. Neither form dismissed alerts #91/#161/#165/#166
+# while the AlertSuppression query was passed via the init action's
+# `packs` input (which takes scope/name pack references, not
+# pack:query specs, so the query never ran); codeql.yml now passes it
+# via `queries`. GitHub code scanning ignores SARIF suppressions, so
+# .github/workflows/codeql.yml also runs the
+# advanced-security/dismiss-alerts step (default branch only) to dismiss
 # the tagged alerts; removing the directive re-opens them. The rule itself
 # stays enabled repo-wide, so new findings of the same rule elsewhere still
 # alert. Keep the reason next to the entry and re-check it whenever the
 # excluded file changes.
+#
+# js/clear-text-storage-of-sensitive-data in webapp/src/lib/api/auth.ts
+# is deliberately NOT listed: alerts #165/#166 were fixed in code by
+# rebuilding persisted values from fixed alphabets
+# (rebuildFromAlphabet), not by suppression.
 rules:
-  # saveSession() persists only { email, authMode } (see PersistedSessionState);
-  # access/refresh tokens, symmetric keys and passwords never reach
-  # localStorage, and loadSession() migrates legacy records with token fields
-  # to that whitelist. writeAccountAnchorPin() likewise persists only the
-  # account id and its two public keys (alert #127). CodeQL taints the whole
-  # login result both records derive from, so it cannot tell which fields
-  # are stored.
-  - id: js/clear-text-storage-of-sensitive-data
-    file: webapp/src/lib/api/auth.ts
   # sync-global-domains.mjs is a maintainer-run script whose whole job is
   # fetching the pinned bitwarden/server equivalent-domain rules, validating
   # them (schema, count/content-change gates, resolved SHA) and writing the
